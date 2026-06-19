@@ -73,6 +73,50 @@ pub enum ClusterWhat {
     /// cross-node `global` registry convergence proof. Prints `converged` on
     /// success.
     GlobalConverge(GlobalConvergeArgs),
+    /// Dial a peer and issue a generic OTP `rpc:call(Mod, Fun, Args)` over the
+    /// real dist wire, printing the reply term on stdout. The reusable building
+    /// block the fixed verbs (`status`, `app-status`, `global-converge`) are
+    /// specialisations of: a transient hidden node dials `<node>`, runs one
+    /// `rpc:call`, and renders the result. Args are zero-or-more *simple* terms
+    /// (atoms / integers / strings) supplied via repeated `--arg`; richer term
+    /// shapes (tuples / lists / maps) are a deliberate follow-up.
+    Rpc(RpcArgs),
+}
+
+/// Arguments for `cluster rpc <node> <Mod> <Fun> [--arg <term> ...]`.
+#[derive(Args, Debug)]
+pub struct RpcArgs {
+    /// The peer node name to dial (`name@host`).
+    pub node: String,
+    /// The module to call (an atom, e.g. `erlang`).
+    pub module: String,
+    /// The function to call (an atom, e.g. `node`).
+    pub function: String,
+    /// A call argument, repeatable (`--arg foo --arg 42 --arg "a string"`).
+    /// Each is parsed as a SIMPLE term: a base-10 integer if it parses as one,
+    /// a string if wrapped in double quotes, otherwise an atom. Complex terms
+    /// (tuples / lists / maps) are a deliberate follow-up.
+    #[arg(long = "arg", value_name = "TERM")]
+    pub args: Vec<String>,
+    /// This prober's own (transient, hidden) node name.
+    #[arg(
+        long = "name",
+        value_name = "NODE",
+        default_value = "dream_probe@127.0.0.1"
+    )]
+    pub name: String,
+    /// The shared distribution cookie. Must match the peer's cookie.
+    #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
+    pub cookie: String,
+    /// The EPMD address to resolve the peer's dist port through (`host:port`).
+    /// Defaults to the standard `127.0.0.1:4369`. Set this when the daemon runs
+    /// against a private or embedded EPMD on a non-standard port (CB-5).
+    #[arg(long = "epmd-address", value_name = "ADDR")]
+    pub epmd_address: Option<String>,
+    /// Per-RPC timeout in milliseconds. Default 30000 (matches the
+    /// `global-converge` headroom for cluster-wide-locking calls).
+    #[arg(long = "timeout-ms", value_name = "MS", default_value_t = 30_000)]
+    pub timeout_ms: u64,
 }
 
 /// Arguments for `cluster global-converge <n1> <n2>`.
@@ -172,6 +216,7 @@ pub fn run(args: ClusterArgs) -> std::process::ExitCode {
             ClusterWhat::Status(p) => probe_status(p).await,
             ClusterWhat::AppStatus(p) => probe_app_status(p).await,
             ClusterWhat::GlobalConverge(p) => probe_global_converge(p).await,
+            ClusterWhat::Rpc(p) => probe_rpc(p).await,
         }
     });
     std::process::ExitCode::from(code)
@@ -319,6 +364,109 @@ fn arg_list(elements: Vec<Term>) -> Term {
     Term::List {
         elements,
         tail: Box::new(Term::Nil),
+    }
+}
+
+/// Parse one `--arg` token into a SIMPLE term: a base-10 integer if it parses
+/// as one, a string (Erlang charlist) when wrapped in double quotes, otherwise
+/// an atom. Complex term shapes (tuples / lists / maps) are a follow-up; this
+/// covers the atoms / ints / strings increment 1 needs.
+fn parse_simple_term(token: &str) -> Result<Term, String> {
+    // A double-quoted token is an Erlang string (a list of character codes).
+    if token.len() >= 2 && token.starts_with('"') && token.ends_with('"') {
+        let inner = &token[1..token.len() - 1];
+        let elements = inner.chars().map(|c| int_term(c as i64)).collect();
+        return Ok(Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        });
+    }
+    // A base-10 integer (allowing a leading sign). Out-of-i32-range integers
+    // would need a BigInt; the simple-term contract covers atoms / ints /
+    // strings, and i32 spans the values the harness needs -- reject anything
+    // wider with a clear message rather than silently truncating.
+    if let Ok(n) = token.parse::<i64>() {
+        if i32::try_from(n).is_err() {
+            return Err(format!(
+                "integer arg {token} out of i32 range (big integers are a follow-up)"
+            ));
+        }
+        return Ok(int_term(n));
+    }
+    // Everything else is an atom.
+    Atom::from_utf8(token.as_bytes())
+        .map(Term::Atom)
+        .map_err(|e| format!("invalid atom arg {token:?}: {e}"))
+}
+
+/// Encode a small non-negative integer as `SmallInteger` (OTP's
+/// `SMALL_INTEGER_EXT` for 0..=255), else as `Integer` (`INTEGER_EXT`, i32).
+/// Callers guarantee the value fits i32.
+fn int_term(n: i64) -> Term {
+    if (0..=255).contains(&n) {
+        Term::SmallInteger(n as u8)
+    } else {
+        Term::Integer(n as i32)
+    }
+}
+
+/// `cluster rpc <node> <Mod> <Fun> [--arg ...]`: dial `<node>` as a transient
+/// hidden node and issue a single generic `rpc:call(Mod, Fun, Args)` over the
+/// real dist wire, printing the reply term on stdout in the same `{term:?}`
+/// render the other RPC verbs use for their diagnostics. The reusable building
+/// block the fixed verbs specialise; the ClusterLab harness shells out to it.
+async fn probe_rpc(args: RpcArgs) -> u8 {
+    let mut call_args = Vec::with_capacity(args.args.len());
+    for token in &args.args {
+        match parse_simple_term(token) {
+            Ok(term) => call_args.push(term),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return EXIT_USAGE;
+            }
+        }
+    }
+
+    let mut client = match connect_rpc_client(
+        &args.name,
+        &args.node,
+        &args.cookie,
+        args.epmd_address.as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    client.set_rpc_timeout(std::time::Duration::from_millis(args.timeout_ms));
+
+    // `label` wants a `&'static str`; the call is fully described by the printed
+    // term + stderr, so a fixed label is fine here.
+    let outcome = rpc_call(
+        &client,
+        &args.module,
+        &args.function,
+        arg_list(call_args),
+        "cluster rpc",
+    )
+    .await;
+    client.shutdown().await;
+
+    match outcome {
+        Ok(term) => {
+            // Parseable single-line render: the same `{term:?}` form the other
+            // verbs print for pids / diagnostics. Stable enough for a harness to
+            // match against; richer rendering is a follow-up if needed.
+            println!("{term:?}");
+            EXIT_SUCCESS
+        }
+        Err(e) => {
+            eprintln!(
+                "error: rpc:call({}, {}, _) on {} failed: {e}",
+                args.module, args.function, args.node
+            );
+            EXIT_EXCEPTION
+        }
     }
 }
 
@@ -1047,4 +1195,47 @@ async fn global_names_diagnostic(
          select={select:?}, size={size:?}, global_locks={global_locks:?}, \
          global_pid_names={global_pid_names:?}, global_pid_ids={global_pid_ids:?}"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_simple_term_atom() {
+        assert_eq!(
+            parse_simple_term("kernel").unwrap(),
+            Term::Atom(Atom::from_utf8(b"kernel").unwrap())
+        );
+    }
+
+    #[test]
+    fn parse_simple_term_small_integer() {
+        // 0..=255 -> SMALL_INTEGER_EXT.
+        assert_eq!(parse_simple_term("42").unwrap(), Term::SmallInteger(42));
+    }
+
+    #[test]
+    fn parse_simple_term_integer() {
+        // > 255 (and negatives) -> INTEGER_EXT.
+        assert_eq!(parse_simple_term("1000").unwrap(), Term::Integer(1000));
+        assert_eq!(parse_simple_term("-7").unwrap(), Term::Integer(-7));
+    }
+
+    #[test]
+    fn parse_simple_term_string_is_charlist() {
+        // "ab" -> [97, 98] as small integers (an Erlang string/charlist).
+        let want = Term::List {
+            elements: vec![Term::SmallInteger(b'a'), Term::SmallInteger(b'b')],
+            tail: Box::new(Term::Nil),
+        };
+        assert_eq!(parse_simple_term("\"ab\"").unwrap(), want);
+    }
+
+    #[test]
+    fn parse_simple_term_big_integer_rejected() {
+        // Out-of-i32-range is a clear error (big integers are a follow-up), not
+        // a silent truncation.
+        assert!(parse_simple_term("9999999999999").is_err());
+    }
 }

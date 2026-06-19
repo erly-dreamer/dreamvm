@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+pub mod cluster_lab;
 pub mod epmd_names;
 pub mod probe;
 pub mod tls_client;
