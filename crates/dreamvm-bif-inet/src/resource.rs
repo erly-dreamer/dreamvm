@@ -781,6 +781,7 @@ impl SocketState {
 pub fn spawn_socket_reader(
     inner: SocketInner,
     tx: std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+    waker: dreamvm_resources::socket_delivery::SocketDeliveryWaker,
     handle: &tokio::runtime::Handle,
 ) {
     use dreamvm_resources::socket_delivery::SocketMessage;
@@ -816,6 +817,9 @@ pub fn spawn_socket_reader(
                     // calls `tcp_closed_message` before checking `exitf`
                     // (`inet_drv.c:12724`).
                     let _ = tx.send(SocketMessage::Closed);
+                    // Wake a parked scheduler so it drains this close promptly
+                    // (the active-mode delivery wakeup seam).
+                    waker.wake();
 
                     // exit_on_close = true (default): also close the write half
                     // so the full socket goes away, matching OTP's
@@ -843,10 +847,21 @@ pub fn spawn_socket_reader(
                     if !drain_active_frames(&inner, &buf[..n], &tx) {
                         break; // receiver dropped: socket deregistered.
                     }
+                    // Wake a parked scheduler so it drains the freshly-framed
+                    // data promptly. One wake per read event covers the whole
+                    // batch of frames pushed above: the scheduler's drain pulls
+                    // every buffered message for the socket in a single pass.
+                    // This is the active-mode delivery wakeup seam -- without it
+                    // a buffered read landing on the reactor thread while the
+                    // scheduler is parked idle (`park_for_io`) waits out the
+                    // bounded re-poll, stalling timing-sensitive `{active, once}`
+                    // protocols (ssh handshakes).
+                    waker.wake();
                 }
                 Err(e) => {
                     let reason = io_error_reason(&e);
                     let _ = tx.send(SocketMessage::Error(reason));
+                    waker.wake();
                     break;
                 }
             }
@@ -1680,6 +1695,70 @@ pub fn socket_get_linger(fd: &OwnedFd) -> (bool, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// End-to-end active-mode delivery wakeup seam: a real loopback `{active,
+    /// once}` reader task fires the registry waker after a buffered read, so a
+    /// parked scheduler is woken deterministically rather than waiting out its
+    /// idle re-poll.
+    ///
+    /// This is the integration half of the ssh-kex lane fix (the socket-free seam
+    /// proof lives in `dreamvm-sched`): it drives `spawn_socket_reader` over a
+    /// real loopback socket, hands it a `SocketDeliveryWaker` whose registered
+    /// callback pokes a local `Notify`, writes the "peer" bytes, and asserts the
+    /// `Notify` fires promptly. Before the fix the reader fired no waker, so this
+    /// `notified()` future never resolved within the window.
+    ///
+    /// Failing-first contract: the await is bounded at 500 ms (generous vs the
+    /// few-ms loopback round-trip); a missing reader-side wake leaves it
+    /// unresolved and the `timeout` errors. Not wall-clock-exact: any prompt wake
+    /// passes; only the absence of a wake (the bug) fails.
+    #[tokio::test]
+    async fn active_once_reader_fires_delivery_waker_on_buffered_read() {
+        use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        // Real loopback TCP pair.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let connect = tokio::spawn(async move { TcpStream::connect(addr).await });
+        let (server, _) = listener.accept().await.expect("accept loopback");
+        let mut client = connect.await.expect("join connect").expect("connect");
+
+        // A registry with a scheduler-style waker callback that pokes a Notify --
+        // the same shape `Scheduler::register_socket_delivery_waker` installs.
+        let registry = SocketDeliveryRegistry::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_for_waker = Arc::clone(&notify);
+        registry.register_waker(Arc::new(move || notify_for_waker.notify_one()));
+
+        // Arm the reader over the server side, {active, once}, with the registry's
+        // fan-out waker -- exactly the `inet:setopts({active, once})` wiring.
+        let state = SocketState::new(server, None);
+        let inner = state.clone_inner();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let handle = tokio::runtime::Handle::current();
+        spawn_socket_reader(inner, tx, registry.waker(), &handle);
+
+        // Arm the notified() future, then let the peer send. The reader's
+        // buffered read must fire the waker -> notify resolves.
+        let notify_clone = Arc::clone(&notify);
+        let waiter = tokio::spawn(async move { notify_clone.notified().await });
+        tokio::task::yield_now().await;
+        client
+            .write_all(b"hello-ssh-kex")
+            .await
+            .expect("peer write");
+
+        tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("reader must fire the delivery waker within 500 ms of a buffered read")
+            .expect("waiter task must not panic");
+    }
 
     /// `{packet, line}`: one full line per extraction, delimiter included; a
     /// buffer holding two lines yields both, then a trailing partial line stays

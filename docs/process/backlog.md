@@ -920,11 +920,28 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   wakeup/park interaction between the reactor push and a parked scheduler/handler
   (`park_for_io` 10ms notify-select) -- a buffered read landing while the handler
   is parked in `receive {tcp,S,_}` and the scheduler has gone idle, or two reads
-  coalescing across the active-once boundary. **NEXT LANE OWNER = dreamvm-sched +
-  dreamvm-resources (socket-delivery wakeup), NOT crypto/ssh.** Reproduction
-  recipe (escripts) in the investigation notes; the fix needs a deterministic
-  notify on the reactor-push->scheduler-drain seam (mirror the dist-inbox /
-  cross-sched poke). **SEPARATE defect found en route (NOT
+  coalescing across the active-once boundary.
+  **FIXED 2026-06-19 (the socket-delivery wakeup seam).** The reactor-push ->
+  scheduler-drain seam now has a deterministic notify, mirroring the dist-inbox /
+  cross-sched poke: `SocketDeliveryRegistry` (layer 5) gained a type-erased
+  wakeup fan-out (`register_waker`/`waker()` -> `SocketDeliveryWaker`, an
+  `Arc<dyn Fn()>` so the crate stays sans-IO per ADR 0002); each `Scheduler`
+  installs a closure poking a new `SchedulerIo::socket_delivery_notify`
+  (`Arc<tokio::sync::Notify>`) at construction; the active-mode readers
+  (`spawn_socket_reader` / `spawn_udp_reader` in `dreamvm-bif-inet`) fire the
+  fan-out after each `SocketMessage` push; and both park sites
+  (`Scheduler::do_park_for_io` + the daemon idle-select in `daemon_cmd.rs`) now
+  `select!` on that notify. A parked scheduler thus drains a buffered active-mode
+  read within one loop trip instead of waiting out the bounded re-poll. At N>1
+  every sibling registers its own poke (fan-out wakes all; each drains only its
+  owned deliveries via `drain_where`), a spurious non-owner wake costing one idle
+  trip, never a hang. Failing-first tests: `dreamvm-sched`
+  `park_for_io_wakes_when_registry_waker_fires` (the seam, socket-free, 2000ms
+  cap) + `dreamvm-bif-inet` `active_once_reader_fires_delivery_waker_on_buffered_read`
+  (a real loopback `{active, once}` reader driving the waker end-to-end). NOTE:
+  the same seam exists for TLS (`dreamvm-bif-ssl::spawn_tls_socket_reader`); ssh
+  DREAM<->OTP is plain gen_tcp so this lane is covered, but wiring the TLS reader
+  to the same waker is a clean follow-on. **SEPARATE defect found en route (NOT
   the ssh blocker, file it):** the single-process `Vm::call` path
   (`call_function`/`call_function_with_policy`) never seeds `process.module_table`,
   so applying a CROSS-MODULE closure (e.g. any `lists:foldr/foldl/map(F, ..)`

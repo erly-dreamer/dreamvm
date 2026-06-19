@@ -479,6 +479,7 @@ fn parse_active_value(val: &Term) -> Option<ActiveMode> {
 fn spawn_udp_reader(
     inner: UdpInner,
     tx: std::sync::mpsc::Sender<socket_delivery::SocketMessage>,
+    waker: socket_delivery::SocketDeliveryWaker,
     handle: &tokio::runtime::Handle,
 ) {
     let shutdown = Arc::clone(&inner.shutdown);
@@ -507,6 +508,9 @@ fn spawn_udp_reader(
                     if tx.send(msg).is_err() {
                         break;
                     }
+                    // Wake a parked scheduler so it drains this datagram
+                    // promptly (the active-mode delivery wakeup seam).
+                    waker.wake();
                 }
                 Err(_) => break,
             }
@@ -1389,7 +1393,7 @@ fn apply_udp_active_mode_inner(
     let (tx, rx) = std::sync::mpsc::channel();
     let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Udp);
     socket_delivery::arm(id, mode, owner, Some(rx));
-    spawn_udp_reader(inner, tx, &handle);
+    spawn_udp_reader(inner, tx, socket_delivery::waker(), &handle);
     res.with_value(|us| us.set_delivery_id(id))
         .map_err(|_| badarg())?;
     Ok(())

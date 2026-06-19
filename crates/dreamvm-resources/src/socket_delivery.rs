@@ -239,6 +239,62 @@ pub struct PendingDelivery {
     pub emit_passive: bool,
 }
 
+/// A tokio-free wakeup callback the scheduler installs so a reader-task push
+/// can promptly wake a parked scheduler (the active-mode delivery wakeup seam).
+///
+/// # Why type-erased (layer placement)
+///
+/// The producer side (a socket reader task in `dreamvm-bif-inet`, layer 6)
+/// pushes a [`SocketMessage`] onto the per-registration channel, and the
+/// consumer (the scheduler, layer 7) drains it at slot entry. When the
+/// scheduler has gone idle -- parked in `park_for_io` / the daemon idle-select,
+/// a bounded notify-wait -- a freshly-pushed message has no deterministic wake:
+/// it sits buffered until the next bounded re-poll, which under timing-sensitive
+/// protocols (ssh `{active, once}` handshakes) stalls or mis-sequences the
+/// exchange. This callback closes that seam: the reader fires it after each push
+/// so the parked scheduler unblocks and drains within one loop trip.
+///
+/// The wake mechanism is a `tokio::sync::Notify::notify_one` (a layer-7 type),
+/// but `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002. So the
+/// scheduler installs a *type-erased* closure -- the same discipline by which
+/// `dreamvm_process::ProcessTable::set_cross_sched_waker` wraps a
+/// `sched_inbox_notify` poke, and by which `PortTable::data_notify` exposes the
+/// analogous port-reader wakeup. The registry holds only `Fn()`; it never names
+/// tokio.
+pub type SocketDeliveryWakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// A cheap, `Clone + Send + Sync` fan-out handle a socket reader task fires
+/// after each [`SocketMessage`] push to wake every parked scheduler.
+///
+/// Mirrors the `port_table.data_notify()` clone the port reader holds, but
+/// fans out to *all* registered scheduler wakers (N>1) because the registry is
+/// per-VM (shared across the N scheduler threads) while each scheduler parks on
+/// its own `Notify`. Firing every waker wakes every parked scheduler; each then
+/// drains only the deliveries it owns via [`SocketDeliveryRegistry::drain_where`]
+/// (a spurious wake of a non-owner costs one idle re-poll trip, never a hang --
+/// the same conservative wakeup the cross-scheduler poke documents). The
+/// underlying `Notify` permit coalesces, so overlapping wakes are harmless.
+#[derive(Clone)]
+pub struct SocketDeliveryWaker {
+    wakers: Arc<Mutex<Vec<SocketDeliveryWakeFn>>>,
+}
+
+impl SocketDeliveryWaker {
+    /// Fire every registered scheduler wake callback.
+    ///
+    /// Called by the reader task on the tokio reactor thread after a successful
+    /// channel push. Holds the lock only for the duration of the fan-out (a few
+    /// `notify_one` calls); never blocks beyond that. A `None`/empty waker list
+    /// (no scheduler installed one -- bare-unit tests without a tokio idle
+    /// select) is a no-op: the delivery still drains within one bounded park.
+    pub fn wake(&self) {
+        let wakers = self.wakers.lock().expect("socket delivery wakers poisoned");
+        for w in wakers.iter() {
+            w();
+        }
+    }
+}
+
 /// Per-VM active-mode socket-delivery registry, keyed by a monotonically-issued
 /// registration id.
 ///
@@ -260,6 +316,11 @@ pub struct PendingDelivery {
 /// entirely on the hot path.
 pub struct SocketDeliveryRegistry {
     inner: Mutex<RegistryInner>,
+    /// Scheduler wakeup callbacks fired by a reader task after each push so a
+    /// parked scheduler drains the delivery promptly (the active-mode delivery
+    /// wakeup seam). Empty until a scheduler installs one via
+    /// [`Self::register_waker`]; the reader fans out via [`Self::waker`].
+    wakers: Arc<Mutex<Vec<SocketDeliveryWakeFn>>>,
 }
 
 struct RegistryInner {
@@ -275,6 +336,35 @@ impl SocketDeliveryRegistry {
                 next_id: 1,
                 sockets: HashMap::new(),
             }),
+            wakers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Install a scheduler wakeup callback (the active-mode delivery wakeup
+    /// seam).
+    ///
+    /// The scheduler (layer 7) calls this once at construction with a closure
+    /// that pokes its idle-park `Notify`. A reader task that pushes a
+    /// [`SocketMessage`] fires every installed callback via [`Self::waker`], so
+    /// a parked scheduler wakes and drains the delivery within one loop trip
+    /// instead of waiting out its bounded re-poll. See [`SocketDeliveryWaker`].
+    pub fn register_waker(&self, wake: SocketDeliveryWakeFn) {
+        self.wakers
+            .lock()
+            .expect("socket delivery wakers poisoned")
+            .push(wake);
+    }
+
+    /// A cheap, clonable fan-out handle the reader task fires after each push.
+    ///
+    /// Shares the registry's waker list, so a scheduler that installs a callback
+    /// after the reader was armed is still woken by subsequent pushes. The
+    /// handle is `Send + Sync` and carries no socket state, so it travels into a
+    /// spawned tokio reader task unchanged (mirroring the `data_notify` clone the
+    /// port reader holds).
+    pub fn waker(&self) -> SocketDeliveryWaker {
+        SocketDeliveryWaker {
+            wakers: Arc::clone(&self.wakers),
         }
     }
 
@@ -596,6 +686,15 @@ pub fn deregister(id: u64) {
     current_or_fallback().deregister(id);
 }
 
+/// A fan-out wakeup handle for the currently-installed per-VM registry.
+///
+/// Called by the arming BIF (`inet:setopts({active, _})`) to hand a wake handle
+/// to the reader task it spawns. See [`SocketDeliveryRegistry::waker`].
+#[cfg(not(loom))]
+pub fn waker() -> SocketDeliveryWaker {
+    current_or_fallback().waker()
+}
+
 /// Drain all pending socket messages across every armed registration, applying
 /// the active-mode state machine.
 ///
@@ -830,6 +929,54 @@ mod tests {
         // Subsequent drains yield nothing (finished).
         let after = reg.drain();
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn waker_fans_out_to_every_registered_callback() {
+        // The reader-task wakeup seam: the registry fans a single `wake()` out
+        // to every scheduler that installed a callback, so each parked
+        // scheduler unblocks and drains its own deliveries. (At N>1 the per-VM
+        // registry is shared; firing all wakers is what wakes the right owner.)
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reg = SocketDeliveryRegistry::new();
+        let fired_a = Arc::new(AtomicUsize::new(0));
+        let fired_b = Arc::new(AtomicUsize::new(0));
+
+        let a = Arc::clone(&fired_a);
+        reg.register_waker(Arc::new(move || {
+            a.fetch_add(1, Ordering::SeqCst);
+        }));
+        let b = Arc::clone(&fired_b);
+        reg.register_waker(Arc::new(move || {
+            b.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // A handle minted before the second push still sees both callbacks: the
+        // handle shares the registry's waker list, not a snapshot.
+        let waker = reg.waker();
+        waker.wake();
+        waker.wake();
+
+        assert_eq!(
+            fired_a.load(Ordering::SeqCst),
+            2,
+            "callback A fired per wake"
+        );
+        assert_eq!(
+            fired_b.load(Ordering::SeqCst),
+            2,
+            "callback B fired per wake"
+        );
+    }
+
+    #[test]
+    fn waker_with_no_callbacks_is_a_noop() {
+        // A registry with no scheduler waker installed (bare-unit / off-slot)
+        // must not panic on wake -- the delivery just drains on the next
+        // bounded park.
+        let reg = SocketDeliveryRegistry::new();
+        reg.waker().wake();
     }
 
     #[test]

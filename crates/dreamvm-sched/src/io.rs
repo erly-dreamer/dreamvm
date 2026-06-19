@@ -156,6 +156,27 @@ pub struct SchedulerIo {
     /// scheduler unblocks and drains. At N=1 nothing signals it.
     pub sched_inbox_notify: Arc<tokio::sync::Notify>,
 
+    /// Wake signal for an idle scheduler when a socket reader task pushes an
+    /// active-mode [`dreamvm_resources::socket_delivery::SocketMessage`].
+    ///
+    /// Mirrors `dist_inbox_notify` / `port_table.data_notify()`: the scheduler
+    /// installs a closure poking this `Notify` into the per-VM socket-delivery
+    /// registry's waker list (via `Scheduler::register_socket_delivery_waker`).
+    /// A reader task (on a tokio reactor thread) that pushes a `SocketMessage`
+    /// fires that closure, so a scheduler parked in `park_for_io` / the daemon
+    /// idle-select unblocks and drains the delivery within one loop trip rather
+    /// than waiting out its bounded re-poll.
+    ///
+    /// This closes the active-mode delivery wakeup seam: without it, a buffered
+    /// socket read landing while the scheduler is idle sits undelivered until the
+    /// next re-poll, stalling timing-sensitive `{active, once}` protocols (ssh
+    /// handshakes). `notify_one` stores a permit, so a push arriving before the
+    /// idle select arms still wakes it on the next `.notified()` call.
+    ///
+    /// Lives in the scheduler (layer 7) so `dreamvm-resources` (layer 5) stays
+    /// sans-IO per ADR 0002; the registry holds only a type-erased `Fn()`.
+    pub socket_delivery_notify: Arc<tokio::sync::Notify>,
+
     /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
     ///
     /// Accumulated by `Scheduler::apply_dist_events` when a
@@ -241,6 +262,7 @@ impl SchedulerIo {
             sched_inbox_tx,
             sched_inbox_rx,
             sched_inbox_notify: Arc::new(tokio::sync::Notify::new()),
+            socket_delivery_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
             pending_halt: None,
             halt_drain: None,

@@ -633,7 +633,7 @@ impl Scheduler {
             EtsRegistry::new(),
         );
 
-        Self {
+        let sched = Self {
             pool: Pool::new(),
             table,
             env: Arc::new(env),
@@ -654,7 +654,9 @@ impl Scheduler {
             spawn_placement_cursor: 0,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
-        }
+        };
+        sched.register_socket_delivery_waker();
+        sched
     }
 
     /// Build a *sibling* scheduler that shares this scheduler's
@@ -693,7 +695,7 @@ impl Scheduler {
         // sibling AC is never invoked. Spawn from the shared generator so the
         // placeholder pid is globally unique across the N tables.
         let controller_pid = table.spawn(SpawnOpts::default());
-        Self {
+        let sched = Self {
             pool: Pool::new(),
             table,
             env,
@@ -715,7 +717,9 @@ impl Scheduler {
             spawn_placement_cursor: id.get() as u64,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
-        }
+        };
+        sched.register_socket_delivery_waker();
+        sched
     }
 
     /// Clone this scheduler's `Arc<Environment>` for sibling construction and
@@ -1208,6 +1212,43 @@ impl Scheduler {
     /// (layer 5) to keep `dist_inbox.rs` sans-IO per ADR 0002.
     pub fn dist_inbox_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.io.dist_inbox_notify)
+    }
+
+    /// Return the active-mode socket-delivery wake signal.
+    ///
+    /// Mirrors [`Self::dist_inbox_notify`]: a socket reader task that pushes a
+    /// [`dreamvm_resources::socket_delivery::SocketMessage`] fires the registered
+    /// waker (installed by [`Self::register_socket_delivery_waker`]), which pokes
+    /// this `Notify`. The daemon's idle-select and `park_for_io` await it so a
+    /// scheduler parked idle drains the delivery within one loop trip instead of
+    /// waiting out its bounded re-poll -- the active-mode delivery wakeup seam.
+    ///
+    /// `notify_one` stores a permit, so a push that races the await arm still
+    /// wakes the waiter on its next `.notified()` call. Lives in the scheduler
+    /// (layer 7) so `socket_delivery.rs` (layer 5) stays sans-IO per ADR 0002.
+    pub fn socket_delivery_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.io.socket_delivery_notify)
+    }
+
+    /// Install this scheduler's idle-wake poke into the per-VM socket-delivery
+    /// registry, closing the reader-push -> scheduler-drain wakeup seam.
+    ///
+    /// Called once at construction. The registry (per-VM, shared across the N
+    /// scheduler threads) keeps a fan-out list of these pokes; a socket reader
+    /// task fires every one after each push, so any parked scheduler wakes and
+    /// drains the deliveries it owns (`drain_where`). At N>1 each sibling
+    /// registers its own `socket_delivery_notify`, so a push wakes every parked
+    /// sibling -- a spurious wake of a non-owner costs one idle re-poll trip,
+    /// never a hang (the same conservative wakeup the cross-scheduler poke uses).
+    ///
+    /// The registry holds the poke type-erased (`Fn()`), so `dreamvm-resources`
+    /// (layer 5) never names tokio -- the same discipline as
+    /// `ProcessTable::set_cross_sched_waker`.
+    fn register_socket_delivery_waker(&self) {
+        let notify = Arc::clone(&self.io.socket_delivery_notify);
+        self.env
+            .socket_delivery_registry
+            .register_waker(Arc::new(move || notify.notify_one()));
     }
 
     /// Clone the `HostOp` effect-channel sender (ADR 0015 C2).
@@ -5096,6 +5137,73 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(200),
             "park_for_io returned after {elapsed:?}; should be < 200 ms (notify-wakeup path)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Active-mode socket-delivery idle wakeup seam (ssh-kex lane fix)
+    // -----------------------------------------------------------------------
+
+    /// The scheduler's construction-time waker registration deterministically
+    /// pokes `socket_delivery_notify`, and `park_for_io` selects on it.
+    ///
+    /// This is the unit proof for the `{active, once}` idle-scheduler stall that
+    /// blocked ssh DREAM-client <-> OTP-server handshakes: a buffered socket read
+    /// landing on the reactor thread while the scheduler is parked idle
+    /// (`park_for_io`) previously had NO deterministic notify, so the delivery
+    /// sat until the next bounded re-poll. The fix mirrors the dist-inbox /
+    /// port-data wakeup: a reader task fires a type-erased poke registered in the
+    /// per-VM socket-delivery registry, which signals the scheduler's
+    /// `socket_delivery_notify`; `park_for_io` now selects on it.
+    ///
+    /// This test exercises the seam itself (registry waker fan-out -> scheduler
+    /// notify -> park wake) socket-free, so a failure pinpoints the mechanism
+    /// rather than loopback timing; the end-to-end reader-task proof (a real
+    /// loopback `{active, once}` delivery driving `spawn_socket_reader`) lives in
+    /// `dreamvm-bif-inet`, where the socket internals are reachable.
+    ///
+    /// Failing-first contract: an armed registration is inserted so `park_for_io`
+    /// takes the async notify-select path; the park is given a deliberately LARGE
+    /// 2000 ms cap and the registry's `waker()` is then fired (standing in for
+    /// the reader task). With the fix the poke wakes the park promptly; before
+    /// it, `park_for_io` did not select on the socket notify, so it slept the
+    /// full 2000 ms -- the assertion fails. The bound is generous-but-sub-cap, so
+    /// any prompt wakeup passes and only a full-cap sleep (the bug) fails -- not a
+    /// wall-clock-exact flaky assertion.
+    #[tokio::test]
+    async fn park_for_io_wakes_when_registry_waker_fires() {
+        use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind};
+        use std::time::{Duration, Instant};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        let registry = sched.socket_delivery_registry();
+        let owner = {
+            let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+            dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 7, 0, 0))
+        };
+        let socket_term =
+            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"sock").expect("atom"));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let id = registry.register(owner.clone(), socket_term, SocketKind::Tcp);
+        registry.arm(id, ActiveMode::Once, owner, Some(rx));
+
+        let waker = registry.waker();
+        let start = Instant::now();
+        let park = tokio::task::spawn_blocking(move || {
+            sched.park_for_io(2000);
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Stand in for the reader task: fire the registry's fan-out waker.
+        waker.wake();
+
+        park.await.expect("park_for_io task must not panic");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "park_for_io returned after {elapsed:?}; the registry waker must poke \
+             socket_delivery_notify and wake the park, NOT sleep the full cap"
         );
     }
 

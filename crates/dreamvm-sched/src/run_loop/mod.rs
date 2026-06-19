@@ -2905,17 +2905,26 @@ impl Scheduler {
         // conservative-first-cut wakeup; proactive cross-table poking is the
         // documented latency follow-on).
         let multi_sched = self.table.has_cross_sched_outbox();
-        if (!self.io.port_table.is_empty() || multi_sched)
+        // Active-mode socket delivery wakeup seam: when this scheduler owns any
+        // armed socket registration, a reader task may push a `SocketMessage`
+        // while we are parked. Wake on `socket_delivery_notify` so the delivery
+        // drains within one loop trip instead of waiting out `max_wait_ms` --
+        // the unit-level fix for the idle-scheduler `{active, once}` stall that
+        // blocks ssh handshakes.
+        let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
+        if (!self.io.port_table.is_empty() || multi_sched || has_sockets)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let port_notify = Arc::clone(self.io.port_table.data_notify());
             let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
+            let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
             handle.block_on(async move {
                 let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
                 tokio::pin!(sleep);
                 tokio::select! {
                     _ = port_notify.notified() => {}
                     _ = inbox_notify.notified() => {}
+                    _ = socket_notify.notified() => {}
                     _ = &mut sleep => {}
                 }
             });

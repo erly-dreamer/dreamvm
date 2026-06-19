@@ -2653,7 +2653,7 @@ fn apply_active_mode(
             let (tx, rx) = std::sync::mpsc::channel();
             let id = socket_delivery::register(owner.clone(), socket_term.clone(), kind);
             socket_delivery::arm(id, mode, owner, Some(rx));
-            spawn_socket_reader(inner, tx, &handle);
+            spawn_socket_reader(inner, tx, socket_delivery::waker(), &handle);
             res.with_value(|ss| ss.set_delivery_id(id))
                 .map_err(|_| badarg())?;
             Ok(())

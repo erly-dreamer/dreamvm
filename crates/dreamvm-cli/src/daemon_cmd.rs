@@ -5692,6 +5692,13 @@ async fn run_until_signal(
     // Dist-inbox wake signal. Exposed by the scheduler (layer 7) so
     // `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002.
     let dist_notify = scheduler.dist_inbox_notify();
+    // Active-mode socket-delivery wake signal. A socket reader task that pushes
+    // a `SocketMessage` (an `{active, once|true|N}` delivery to a parked
+    // `receive {tcp, S, _}`) fires this so the idle select drains the delivery
+    // promptly instead of waiting out the idle re-poll -- the wakeup seam that
+    // unblocks timing-sensitive `{active, once}` protocols (ssh handshakes).
+    // Mirrors `dist_notify`; same layer placement rationale (ADR 0002).
+    let socket_notify = scheduler.socket_delivery_notify();
     // Seed reconnect cadence: re-dial dropped seeds on this interval. Coarse --
     // reconnect is a healing background concern, not a latency-critical path.
     // Comfortably under the net-tick interval so a healed link re-ticks promptly.
@@ -5952,7 +5959,15 @@ async fn run_until_signal(
             //   3. Dist-inbox notify -- an INTERNAL producer (a completed trap,
             //      a host reply, the receive-timer) pushed events; loop
             //      immediately so run_one drains them without delay.
-            //   4. Idle re-poll deadline -- the wait that bounds how long an
+            //   4. Socket-delivery notify -- a socket reader task pushed an
+            //      active-mode `SocketMessage` (an `{active, once|true|N}`
+            //      delivery to a parked `receive {tcp, S, _}`); loop immediately
+            //      so deliver_async_io_messages drains it. Unlike a raw inbound
+            //      dist frame (arm 5's concern), this IS event-driven: the reader
+            //      fires the notify the moment it buffers a read, so a parked
+            //      idle scheduler does not wait out the re-poll -- the fix for
+            //      the `{active, once}` stall that blocked ssh handshakes.
+            //   5. Idle re-poll deadline -- the wait that bounds how long an
             //      INBOUND dist frame can sit unread in a peer's socket buffer.
             //
             // Why arm 3 is NOT enough for inbound frames: `dist_notify` is
@@ -5983,6 +5998,7 @@ async fn run_until_signal(
                     handle_accept_join(node, joined).await;
                 }
                 _ = dist_notify.notified() => {}
+                _ = socket_notify.notified() => {}
                 _ = tokio::time::sleep(idle_wait) => {}
             }
         }
