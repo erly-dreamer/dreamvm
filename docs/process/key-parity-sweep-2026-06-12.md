@@ -257,7 +257,7 @@ OTP cite: `erl_bif_info.c:2790` -- `am_multi_scheduling`; returns `am_enabled` w
 
 **Priority: LOW (informational; few tools gate on this)**
 
-DREAM returns `false`. OTP on Linux returns `true` (uses epoll via the kernel poll mechanism). While DREAM uses tokio/epoll internally, the ERTS `+K` flag is not exposed. The divergence is honestly documented in the code; flag as low-priority.
+RESOLVED: DREAM now returns `true`, matching OTP. DREAM's I/O reactor is tokio (epoll-backed on Linux), so `true` is both OTP-correct and an honest description of the actual poll mechanism. OTP 29 removed the legacy `+K` opt-in -- kernel poll is always on.
 
 OTP cite: `erl_bif_info.c:3364` -- `am_kernel_poll`; returns `am_true` when kernel poll is active.
 

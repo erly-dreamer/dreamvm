@@ -191,6 +191,23 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c:3242-3248`.
         "nif_version" => Some(charlist_from_str(NIF_VERSION)),
 
+        // `heap_type` -- the process heap model. OTP has only ever shipped
+        // `private` since the shared/hybrid heap was removed; the key still
+        // exists and always returns the atom `private`. OTP source:
+        // `erl_bif_info.c::system_info_1` `am_heap_type` -> `am_private`.
+        // DREAM's processes have private heaps, so `private` matches. It is a
+        // valid documented key, so it must return a value rather than fall
+        // through to badarg. OTP 29.0.1 probe: heap_type -> private.
+        "heap_type" => Some(atom("private")),
+
+        // `dynamic_trace` -- the compiled-in dynamic-trace backend:
+        // `none` | `dtrace` | `systemtap` | `lttng`. OTP source:
+        // `erl_bif_info.c::system_info_1` `am_dynamic_trace`. DREAM has no
+        // dynamic-trace backend, so `none` is the faithful answer -- and it is
+        // a valid documented key, so it must return a value rather than fall
+        // through to badarg. OTP 29.0.1 probe: dynamic_trace -> none.
+        "dynamic_trace" => Some(atom("none")),
+
         // ---------------------------------------------------------------------------
         // v0.6 Chain B Batch 2: new system_info keys
         // ---------------------------------------------------------------------------
@@ -585,11 +602,13 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         "multi_scheduling" => Some(atom("enabled")),
 
         // `kernel_poll` -- whether ERTS kernel-poll (kqueue/epoll) is active.
-        // OTP: returns `true` when started with `+K true`; the emulator uses
-        // kernel poll for I/O. OTP source: `erl_bif_info.c::system_info_1`
-        // `am_kernel_poll`. DREAM uses tokio (epoll under the hood) but does
-        // not expose an ERTS-style `+K` flag. Return `false` (no ERTS kernel poll).
-        "kernel_poll" => Some(atom("false")),
+        // OTP 29 on Linux returns `true`: the legacy `+K` opt-in was removed and
+        // kernel poll (epoll) is always on. OTP source:
+        // `erl_bif_info.c::system_info_1` `am_kernel_poll`. DREAM's I/O reactor
+        // is tokio, which is epoll-backed on Linux, so `true` matches OTP and is
+        // an honest description of DREAM's actual poll mechanism.
+        // OTP 29.0.1 probe: erlang:system_info(kernel_poll) -> true.
+        "kernel_poll" => Some(atom("true")),
 
         // `threads` -- whether the emulator uses async I/O threads.
         // OTP source: `erl_bif_info.c::system_info_1` `am_threads`;
@@ -1084,6 +1103,77 @@ mod tests {
             "thread_pool_size must be 1 (OTP +A default, erl_bif_info.c:3032); got {:?}",
             t
         );
+    }
+
+    // WS-5: kernel_poll must return `true`, not `false`.
+    //
+    // OTP 29.0.1 probe: erlang:system_info(kernel_poll) -> true
+    // OTP source: erl_bif_info.c `am_kernel_poll` -- returns am_true when kernel
+    // poll is active. On Linux OTP 29 uses epoll by default (the legacy `+K`
+    // opt-in was removed; kernel poll is always on). DREAM's I/O reactor is
+    // tokio, which is epoll-backed on Linux, so `true` is both OTP-correct and
+    // an honest description of DREAM's actual poll mechanism.
+    #[test]
+    fn kernel_poll_returns_true() {
+        let t = si("kernel_poll").expect("kernel_poll must be Some");
+        match t.view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "true",
+                "kernel_poll must be 'true' (OTP erl_bif_info.c am_kernel_poll; \
+                 Linux epoll always on); got '{}'",
+                a.atom().as_str()
+            ),
+            other => panic!("kernel_poll must be Atom, got {other:?}"),
+        }
+    }
+
+    // dynamic_trace is a valid system_info key; OTP returns the atom `none` on a
+    // build without DTrace/SystemTap/lttng. DREAM must NOT raise badarg for it.
+    //
+    // OTP 29.0.1 probe: erlang:system_info(dynamic_trace) -> none
+    // OTP source: erl_bif_info.c `am_dynamic_trace` -- returns am_none /
+    // am_dtrace / am_systemtap / am_lttng depending on the compiled-in tracer.
+    // DREAM has no dynamic-trace backend, so `none` is the faithful answer.
+    #[test]
+    fn dynamic_trace_returns_none() {
+        let t = si("dynamic_trace").expect(
+            "dynamic_trace must be Some (a valid system_info key, OTP returns `none`); \
+             returning None makes it raise badarg, which diverges from OTP",
+        );
+        match t.view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "none",
+                "dynamic_trace must be 'none' (OTP erl_bif_info.c am_dynamic_trace; \
+                 no dynamic-trace backend compiled in); got '{}'",
+                a.atom().as_str()
+            ),
+            other => panic!("dynamic_trace must be Atom, got {other:?}"),
+        }
+    }
+
+    // heap_type is a valid system_info key; OTP always returns the atom
+    // `private` (the shared/hybrid heap was removed long ago). DREAM must NOT
+    // raise badarg for it.
+    //
+    // OTP 29.0.1 probe: erlang:system_info(heap_type) -> private
+    // (stable across OTP 26/27/28/29). OTP source: erl_bif_info.c am_heap_type.
+    #[test]
+    fn heap_type_returns_private() {
+        let t = si("heap_type").expect(
+            "heap_type must be Some (a valid system_info key, OTP returns `private`); \
+             returning None makes it raise badarg, which diverges from OTP",
+        );
+        match t.view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "private",
+                "heap_type must be 'private' (OTP erl_bif_info.c am_heap_type); got '{}'",
+                a.atom().as_str()
+            ),
+            other => panic!("heap_type must be Atom, got {other:?}"),
+        }
     }
 
     // WS-7: alloc_util_allocators must return the OTP 29 default 10-atom list.

@@ -913,7 +913,9 @@ Items the design deliberately does NOT own (kept here):
   keys (`run_queue_lengths`/`active_tasks_all`/`microstate_accounting`)
   are classified in the observability design section 4. Architectural
   non-fixes documented there too: `time_warp_mode`/`time_offset` (no
-  multi_time_warp), `kernel_poll` (false vs true).
+  multi_time_warp). `kernel_poll` was NOT an architectural non-fix --
+  DREAM's reactor is tokio/epoll, so it now returns `true` matching OTP
+  29 (the legacy `+K` opt-in was removed; kernel poll is always on).
 - **NIF-surface sweep residuals.** From the prim_*/erts_internal
   fabricated-shape sweep:
   - **`prim_tty:wcswidth/1` arg-shape** -- OTP C NIF takes a binary of
