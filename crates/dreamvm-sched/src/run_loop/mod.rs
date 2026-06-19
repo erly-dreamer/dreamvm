@@ -2827,21 +2827,37 @@ impl Scheduler {
             // 30-second `receive...after` timer would previously not drain
             // port data until the timer fired.
             //
+            // Socket-delivery extension: gen_tcp/ssl sockets are
+            // resource-based (`socket_delivery`), not ports, so a pure-socket
+            // client leaves `port_table` empty. A process parked WITH a pending
+            // receive-timer (e.g. OTP's `ssh_connection_handler` gen_statem in
+            // `receive ... after StateTimeout`) must still wake promptly when a
+            // socket message lands -- otherwise the kex packet waits out the
+            // full timer deadline and the ssh handshake stalls. Mirror the
+            // `do_park_for_io` socket-notify arm here, gated on an armed socket
+            // registration, so a socket delivery wakes the timer-parked
+            // scheduler within one loop trip. The timer deadline stays in the
+            // select: whichever fires first wins, so the timer is never
+            // delayed past its deadline.
+            //
             // `try_current()` is `Ok` whenever the scheduler thread is
             // running inside a tokio runtime context (which is always true in
             // the daemon and acceptance tests; may be false in bare-unit tests
             // that create a Scheduler without tokio). We only take the async
             // path when a runtime is already active so we never accidentally
             // block_on from inside another async context (which would panic).
-            if !self.io.port_table.is_empty()
+            let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
+            if (!self.io.port_table.is_empty() || has_sockets)
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                let notify = Arc::clone(self.io.port_table.data_notify());
+                let port_notify = Arc::clone(self.io.port_table.data_notify());
+                let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
                 handle.block_on(async move {
                     let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
                     tokio::pin!(sleep);
                     tokio::select! {
-                        _ = notify.notified() => {}
+                        _ = port_notify.notified() => {}
+                        _ = socket_notify.notified() => {}
                         _ = &mut sleep => {}
                     }
                 });

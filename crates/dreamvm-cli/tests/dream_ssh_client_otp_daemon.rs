@@ -29,32 +29,37 @@
 //! ## Current state (the finding)
 //!
 //! The deterministic OTP<->OTP baseline passes (`baseline_otp_client_matches`).
-//! The DREAM<->OTP handshake is NOT yet deterministic even with the gen_tcp
-//! reader wired to the waker: empirically it completes only intermittently
-//! (~1 in 5 idle runs by hand; 0/6 under cargo load -- the rate tracks
-//! scheduler load, the signature of a wakeup race). A failed run is a `dream`
-//! exit 127 from the `ssh:connect` `{error,timeout}` (the handshake stalled),
-//! NOT a byte-divergence or crash -- the curve25519 crypto + decode are correct
-//! (prior lane + this baseline). The most precise residual candidate is a
-//! SECOND park site the socket-race fix did not cover:
-//! `dreamvm_sched::run_loop::do_park_until_next_timer` (the TIMER-park path)
-//! selects only on `port_table.data_notify()` under a `!port_table.is_empty()`
-//! gate -- it does NOT select on `socket_delivery_notify`, and gen_tcp sockets
-//! are resource-based (`socket_delivery`), not ports, so `port_table` is empty
-//! for a pure-socket ssh client. OTP's `ssh_connection_handler` is a
-//! `gen_statem` that parks in `receive ... after <state-timeout>` during the
-//! handshake; when the run queue empties while the handler is in a state-timeout
-//! `receive`, the scheduler enters `park_until_next_timer` (a timer is pending),
-//! NOT `park_for_io`. There it `thread::sleep`s to the deadline, deaf to the
-//! `socket_delivery_notify` the reader fires when a kex packet lands -- so the
-//! packet waits out the timer interval. That is the intermittent stall.
+//! The DREAM<->OTP handshake is NOT yet deterministic.
 //!
-//! Fix owner: `dreamvm-sched` (the park/drain seam) -- mirror the
-//! `do_park_for_io` socket-notify select into `do_park_until_next_timer` and
-//! widen its gate to `has_sockets` as well as ports. That is out of this lane's
-//! scope (the TLS-reader-wiring lane); the assertion below is `#[ignore]` with
-//! this root-cause until the timer-park gap is closed. Un-ignore it then -- it
-//! is the standing DREAM-ssh-client <-> OTP-server integration gate.
+//! The originally-named TIMER-park gap was real and is now CLOSED:
+//! `dreamvm_sched::run_loop::do_park_until_next_timer` (entered when the ssh
+//! `gen_statem` parks in `receive ... after <state-timeout>` and a timer is
+//! pending) used to select only on `port_table.data_notify()` under a
+//! `!port_table.is_empty()` gate -- deaf to `socket_delivery_notify`, and gen_tcp
+//! sockets are resource-based (`socket_delivery`), not ports, so for a pure-socket
+//! client it slept to the timer deadline. It now mirrors `do_park_for_io`: the
+//! gate widened to `has_sockets` and a `socket_delivery_notify` arm was added to
+//! its `select!`. Additionally the daemon's primary drive loop
+//! (`drive_scheduler_until_signal`) now PARKS on `Drained` instead of
+//! busy-respinning at 100% CPU -- the spin was starving the very reader tasks that
+//! deliver socket bytes.
+//!
+//! Those fixes help (0/12 -> ~5/12 under heavy load; passes when idle) but do not
+//! make the handshake deterministic. Two residuals remain, both outside the sched
+//! timer-park lane: (1) gen_tcp reader-task starvation under CPU contention times
+//! out `ssh:connect` (the single-scheduler I/O / dispatch-cliff class, see
+//! `docs/crates/dreamvm-sched.md`); and (2) an intermittent strict-kex
+//! packet-sequencing defect -- the OTP server disconnects with
+//! `KEX strict violation: send_sequence = 1 recv_sequence = 2` and the client
+//! reports `Bad packet: Couldn't decrypt`, an off-by-one in the SSH record stream
+//! that points at the `dreamvm-bif-inet` active-mode reader splitting/merging a
+//! record boundary, not at the scheduler. The strict-kex defect reproduces on
+//! classical `curve25519-sha256` as well as the PQ-hybrid `mlkem768x25519-sha256`
+//! both VMs now prefer, so it is kex-algorithm-independent.
+//!
+//! The assertion below stays `#[ignore]` with that two-part root cause. Un-ignore
+//! once both residuals are closed -- it is the standing DREAM-ssh-client <->
+//! OTP-server integration gate.
 //!
 //! OTP ssh source authority (OTP 29.0.1 / ssh-6.0): `lib/ssh/src/ssh.erl`
 //! (`connect/4`, `daemon/2`), `lib/ssh/src/ssh_connection.erl`
@@ -289,17 +294,58 @@ fn baseline_otp_client_matches() {
 /// must produce the SAME channel result the OTP baseline client does against
 /// the same daemon -- a full handshake + auth + session channel + exec.
 ///
-/// `#[ignore]` until the residual timer-park socket-delivery gap is closed in
-/// `dreamvm-sched` (see the module doc: `do_park_until_next_timer` does not
-/// select on `socket_delivery_notify`). The gen_tcp reader is now wired to the
-/// waker, but the second (timer) park site still strands kex packets that land
-/// while the ssh `gen_statem` is parked in a state-timeout `receive`, so the
-/// handshake completes only intermittently. Un-ignore once the timer-park site
-/// drains socket deliveries -- this is the standing DREAM-ssh-client <->
-/// OTP-server gate the prior lanes could not commit.
+/// ## Status: still `#[ignore]` -- the timer-park gap was real but is NOT the
+/// whole story.
+///
+/// The timer-park socket-delivery gap this test's module doc named WAS closed in
+/// `dreamvm-sched`: `do_park_until_next_timer` now mirrors `do_park_for_io`'s
+/// socket-notify select (gate widened to `has_sockets`, a `socket_delivery_notify`
+/// arm added to its `tokio::select!`), and the daemon's primary drive loop now
+/// PARKS on `Drained` (`park_for_io_public(10)`) instead of busy-respinning at
+/// 100% CPU. The latter mattered: the primary thread pegging its core starved the
+/// tokio reader tasks that pull bytes off the socket and push them into the
+/// socket-delivery channel, so kex packets never reached the drain. Together these
+/// moved the handshake from 0/12 to ~5/12 under heavy CPU load and let it pass
+/// when the box is idle -- a real robustness gain.
+///
+/// But the handshake is STILL NOT deterministic, so un-ignoring would make this a
+/// flaky test (forbidden). Two residuals remain, both OUTSIDE the sched timer-park
+/// lane:
+///
+/// 1. **Reader-task starvation under load.** DREAM's single scheduler drives the
+///    interpreter on one thread; the gen_tcp reader is a tokio task. When cores
+///    are contended (the cargo harness running other tests, or any CPU load), the
+///    reader does not get scheduled to drain the kernel socket buffer between the
+///    scheduler's park trips, so the round-trip stalls until `ssh:connect`'s 15 s
+///    timeout (`{error,timeout}`). This is the documented single-scheduler I/O /
+///    dispatch-cliff class (see `docs/crates/dreamvm-sched.md` Gate-2 + the R6
+///    socket-resource-migration plan), not a timer-park bug.
+///
+/// 2. **An intermittent strict-kex packet-sequencing defect.** Some failing runs
+///    are NOT timeouts: the OTP server disconnects with `KEX strict violation:
+///    send_sequence = 1 recv_sequence = 2` (RFC 9142 strict kex), and the client
+///    reports `Bad packet: Couldn't decrypt`. The SSH sequence numbers being off
+///    by one points at the socket-delivery / framing path splitting or merging a
+///    record boundary (or a duplicate delivery), i.e. `dreamvm-bif-inet`'s
+///    active-mode reader, NOT the scheduler. That is a separate correctness lane.
+///
+/// Both DREAM and OTP now prefer the PQ-hybrid `mlkem768x25519-sha256` kex
+/// (ML-KEM wired into `crypto:supports(kems)`); the strict-kex sequence violation
+/// reproduces on classical `curve25519-sha256` too, so it is a transport-framing
+/// defect independent of the kex algorithm.
+///
+/// Un-ignore once BOTH residuals are closed: the reader-starvation lane (sched I/O
+/// scheduling / R6) and the strict-kex framing defect (`dreamvm-bif-inet`). This
+/// stays the standing DREAM-ssh-client <-> OTP-server gate.
+///
+/// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.1 is not
+/// installed, so a box without `mise install` does not red the suite.
 #[test]
-#[ignore = "residual dreamvm-sched timer-park socket-delivery gap (do_park_until_next_timer \
-            lacks socket_delivery_notify); DREAM ssh client handshake is intermittent until fixed"]
+#[ignore = "DREAM ssh client handshake is non-deterministic: (1) gen_tcp reader-task \
+            starvation under load times out ssh:connect, (2) an intermittent strict-kex \
+            packet-sequencing defect (send_seq=1 recv_seq=2 / Couldn't decrypt) in the \
+            socket-delivery framing path (dreamvm-bif-inet). The sched timer-park + \
+            primary-loop-park fixes landed but do not fully close it."]
 fn dream_ssh_client_handshakes_against_otp_daemon() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

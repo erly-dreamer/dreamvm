@@ -5262,6 +5262,33 @@ async fn drive_scheduler_until_signal(
                                 finish(None);
                                 return;
                             }
+                            // Idle with live work parked (e.g. a process blocked
+                            // in `receive` awaiting a socket packet): PARK instead
+                            // of busy-respinning the outer loop. Without this the
+                            // primary drive thread pegs its core at 100% spinning
+                            // `run_one`, starving the tokio reader tasks that read
+                            // bytes off sockets and push them into the
+                            // socket-delivery channel -- so under load the kex
+                            // packet never lands in the channel and the ssh
+                            // handshake stalls until the connect timeout.
+                            //
+                            // Park for I/O with a 10 ms cap, mirroring the sibling
+                            // drive loop's `park_for_io_public(10)` on Drained. The
+                            // park now selects on `socket_delivery_notify` (the arm
+                            // wired into `do_park_for_io`), so a reader pushing a
+                            // delivery wakes it promptly and the next `run_one`
+                            // drains it. The 10 ms cap bounds re-checking
+                            // `stop`/`begin_teardown` (so SIGTERM teardown stays
+                            // responsive even when a long receive-timer is pending)
+                            // and bounds receive-timer firing: `run_one` calls
+                            // `expire_timers` at slot entry, so a `receive ... after
+                            // T` fires within 10 ms of T -- the same precision the
+                            // sibling loop already accepts. We deliberately do NOT
+                            // use the unbounded timer-park here: a fully-idle node
+                            // with a multi-second timer must still observe an
+                            // external `stop` within the cap, which an unbounded
+                            // timer-park (deaf to the stop flag) would not.
+                            scheduler.park_for_io_public(10);
                             break;
                         }
                         RunResult::NodeTerminated(reason) => {

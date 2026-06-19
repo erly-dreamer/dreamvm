@@ -5218,6 +5218,80 @@ mod tests {
         );
     }
 
+    /// The TIMER-park path (`park_until_next_timer`) also wakes promptly when a
+    /// socket delivery fires, not only when a port fires.
+    ///
+    /// This is the ssh-handshake-stall fix for the parked-WITH-a-pending-timer
+    /// case. OTP's `ssh_connection_handler` is a gen_statem that parks in
+    /// `receive ... after StateTimeout` while it waits for the next kex packet:
+    /// the run queue is empty AND a receive-timer is pending, so the scheduler
+    /// enters `park_until_next_timer`, not `park_for_io`. gen_tcp sockets are
+    /// resource-based (`socket_delivery`), not ports, so for a pure-socket
+    /// client the port table is empty -- before the fix, `park_until_next_timer`
+    /// selected only on the port-data notify under a `!port_table.is_empty()`
+    /// gate, so a kex packet landing while parked sat until the (multi-second)
+    /// StateTimeout fired -> the handshake stalled / timed out.
+    ///
+    /// Failing-first contract: a process is spawned and given a far-future
+    /// (5000 ms) receive-timer so `next_timer_deadline()` returns Some and the
+    /// park actually sleeps toward it. An armed socket registration makes
+    /// `park_until_next_timer` take the async notify-select path. The registry's
+    /// `waker()` is then fired (standing in for the reader task delivering the
+    /// kex packet). With the fix the socket notify wakes the park promptly; before
+    /// it, the timer-park selected only on port data, so it slept toward the
+    /// 5000 ms deadline -- the assertion fails. The 5000 ms timer is well clear of
+    /// the 1000 ms bound, so any prompt socket wakeup passes and only a
+    /// timer-deadline sleep (the bug) fails: not a wall-clock-exact flaky
+    /// assertion, and the timer deadline is never delayed past its own deadline.
+    #[tokio::test]
+    async fn park_until_next_timer_wakes_when_socket_waker_fires() {
+        use dreamvm_process::SpawnOpts;
+        use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind};
+        use std::time::{Duration, Instant};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Spawn a process and arm a far-future (5000 ms) receive-timer for it so
+        // `next_timer_deadline()` returns Some and `park_until_next_timer` sleeps
+        // toward that deadline rather than returning immediately.
+        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let deadline = dreamvm_timer::now_ms() + 5000;
+        sched
+            .process_table_mut()
+            .arm_receive_timer(&pid, deadline, 0);
+
+        // Arm a socket registration so `park_until_next_timer` takes the async
+        // notify-select path (its gate requires an armed registration for a
+        // pure-socket client with an empty port table).
+        let registry = sched.socket_delivery_registry();
+        let owner = dreamvm_term::Pid::new(pid.clone());
+        let socket_term =
+            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"sock").expect("atom"));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let id = registry.register(owner.clone(), socket_term, SocketKind::Tcp);
+        registry.arm(id, ActiveMode::Once, owner, Some(rx));
+
+        let waker = registry.waker();
+        let start = Instant::now();
+        let park = tokio::task::spawn_blocking(move || {
+            sched.park_until_next_timer();
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Stand in for the reader task delivering the kex packet: fire the
+        // registry's fan-out waker, which pokes `socket_delivery_notify`.
+        waker.wake();
+
+        park.await
+            .expect("park_until_next_timer task must not panic");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "park_until_next_timer returned after {elapsed:?}; a socket delivery must \
+             wake the timer-parked scheduler promptly, NOT sleep toward the 5000 ms timer"
+        );
+    }
+
     /// Port output drains through `drain_port_messages` after `park_for_io`
     /// yields (idle-poll gap fix, no-timer variant).
     ///
