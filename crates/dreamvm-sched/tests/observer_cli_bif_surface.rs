@@ -419,3 +419,54 @@ fn observer_cli_startup_surface_b1_b4() {
     assert_ok(v, "observer_cli startup surface B1-B4");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// B6: process_info/1 omits registered_name for an unregistered process
+// ---------------------------------------------------------------------------
+
+/// B6 -- `erlang:process_info(Pid)` (the all-keys form) must OMIT the
+/// `registered_name` entry entirely when the target process is not registered,
+/// and the list must then begin with `current_function`. When the process IS
+/// registered, `{registered_name, Name}` is the first entry.
+///
+/// `recon:info/1`, `observer_backend:procs_info/1`, and `etop` iterate the
+/// `process_info/1` proplist. OTP runs the /1 form with `always_wrap = 0`, so
+/// `process_info_bif` `continue`s past the `am_registered_name` slot when its
+/// value is `[]` (nil). DREAM previously emitted a spurious
+/// `{registered_name, []}` for every unregistered process, a shape ops tooling
+/// never sees on C BEAM.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif` -- the
+/// `is_nil(part_res[ix])` -> `continue` arm, plus the `ERTS_PI_FLAG_ALWAYS_WRAP`
+/// rationale comment. OTP 29.0.1 differential: an unregistered process's
+/// `process_info/1` key list begins with `current_function`; a registered one
+/// begins with `registered_name`.
+#[test]
+fn process_info_1_registered_name_shape_matches_otp() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("pi1-regname");
+    compile_erl(
+        &erlc,
+        &dir,
+        "pi1_regname_probe",
+        "-module(pi1_regname_probe).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             %% Unregistered: registered_name must be ABSENT; list begins with\n\
+             %% current_function (matches C BEAM's always_wrap=0 skip).\n\
+             Keys = [K || {K, _} <- erlang:process_info(self())],\n\
+             false = lists:member(registered_name, Keys),\n\
+             current_function = hd(Keys),\n\
+             %% Registered: registered_name is the FIRST entry.\n\
+             true = register(pi1_regname_self, self()),\n\
+             Keys2 = [K || {K, _} <- erlang:process_info(self())],\n\
+             registered_name = hd(Keys2),\n\
+             ok.\n",
+    );
+    let v = drive(&dir, "pi1_regname_probe", 3000);
+    assert_ok(v, "B6 process_info/1 registered_name shape");
+    let _ = std::fs::remove_dir_all(&dir);
+}

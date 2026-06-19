@@ -5107,9 +5107,25 @@ fn bif_process_info_1(
         let key = cached_atom_dyn(key_name);
         // Dispatch each key through the /2 inner body.
         let val = bif_process_info_inner(caller, pid_term.clone(), key.clone(), table)?;
-        // ALWAYS_WRAP: wrap bare sentinels (e.g. `[]` for unregistered name)
-        // into a `{Key, Val}` tuple so the result is a uniform list of
-        // 2-tuples -- same as the list-of-keys form of process_info/2.
+        // `registered_name` is the one slot the /1 form runs with
+        // `always_wrap = 0`, so OTP *skips* it entirely when the value is `[]`
+        // (an unregistered process). The all-keys list therefore begins with
+        // `current_function`, not `{registered_name, []}`. Ops tooling
+        // (observer, recon) iterates this list and must not see the spurious
+        // entry. Registered processes keep `{registered_name, Name}`.
+        // OTP source: `erl_bif_info.c::process_info_bif` -- the
+        // `is_nil(part_res[ix])` -> `continue` arm (~L1174) plus the
+        // `ERTS_PI_FLAG_ALWAYS_WRAP` rationale (~L1605).
+        if matches!(val.view(), ReprView::Nil) {
+            debug_assert!(
+                *key_name == "registered_name",
+                "only registered_name yields a bare nil in process_info/1"
+            );
+            continue;
+        }
+        // ALWAYS_WRAP: every other key dispatched through the /2 body already
+        // returns a `{Key, Val}` tuple; wrap any bare value defensively so the
+        // result is a uniform list of 2-tuples.
         // OTP source: `erl_bif_info.c:1274` -- `always_wrap = !is_atom(opt)`.
         let wrapped = match val.view() {
             ReprView::Tuple(_) => val,
@@ -14605,6 +14621,89 @@ mod tests {
         assert!(
             is_atom_named(&result, "undefined"),
             "process_info/1 on dead pid must return undefined"
+        );
+    }
+
+    /// Collect the leading key atom of each `{Key, _}` entry from a
+    /// `process_info/1` result list, in order.
+    fn pi1_keys(result: Term) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut cur = result;
+        loop {
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    match cell_h.view() {
+                        ReprView::Tuple(elems) => match elems[0].view() {
+                            ReprView::Atom(a) => keys.push(a.atom().as_str().to_string()),
+                            other => panic!("entry key not an atom: {other:?}"),
+                        },
+                        other => panic!("entry not a 2-tuple: {other:?}"),
+                    }
+                    cur = cell_t;
+                }
+                other => panic!("expected proper list, got {other:?}"),
+            }
+        }
+        keys
+    }
+
+    /// OTP omits `registered_name` from `process_info/1` when the process is
+    /// NOT registered: the all-keys form runs with `always_wrap = 0`, and
+    /// `process_info_bif` `continue`s past the `am_registered_name` slot when
+    /// its value is `[]` (nil). The list therefore begins with
+    /// `current_function`, not `registered_name`. Ops tooling (observer,
+    /// recon) iterates this list and never sees `{registered_name, []}` for an
+    /// unregistered process.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif`
+    /// (the `is_nil(part_res[ix])` -> `continue` arm, ~line 1174) and the
+    /// `ERTS_PI_FLAG_ALWAYS_WRAP` explanation at ~line 1605.
+    #[test]
+    fn process_info_1_omits_registered_name_when_unregistered() {
+        let mut pt = make_table();
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = make_pid();
+        let target_term = Term::pid(Pid::new(target_erl));
+
+        let result = bif_process_info_1_inner(&caller, target_term, &mut pt).unwrap();
+        let keys = pi1_keys(result);
+
+        assert!(
+            !keys.iter().any(|k| k == "registered_name"),
+            "unregistered process_info/1 must NOT contain registered_name; got {keys:?}"
+        );
+        assert_eq!(
+            keys.first().map(String::as_str),
+            Some("current_function"),
+            "unregistered process_info/1 list must begin with current_function; got {keys:?}"
+        );
+    }
+
+    /// OTP includes `{registered_name, Name}` as the FIRST entry of
+    /// `process_info/1` when the process IS registered. The slot is not
+    /// skipped because its value is non-nil.
+    ///
+    /// OTP source: `erl_bif_info.c::process_info_bif` -- the
+    /// `is_nil(part_res[ix])` guard only skips when the value is `[]`.
+    #[test]
+    fn process_info_1_includes_registered_name_when_registered() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = make_pid();
+        let target_term = Term::pid(Pid::new(target_erl.clone()));
+
+        let name = at.intern("my_named_proc").unwrap();
+        pt.register_name(name, target_erl).unwrap();
+
+        let result = bif_process_info_1_inner(&caller, target_term, &mut pt).unwrap();
+        let keys = pi1_keys(result);
+
+        assert_eq!(
+            keys.first().map(String::as_str),
+            Some("registered_name"),
+            "registered process_info/1 list must begin with registered_name; got {keys:?}"
         );
     }
 
