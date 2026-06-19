@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Unit tests for the Phase-0.5 verdict math (scripts/phase05_verdict.py).
+
+This is the load-bearing offline validation of the aggregate gate: the full
+live run needs a quiesced host and minutes of boot, so the verdict math itself
+must be proven correct WITHOUT a live run. The cases below feed synthetic
+per-class measurements straight into `compute_verdict` and assert the verdict.
+
+Run: python3 scripts/test_phase05_verdict.py   (exit 0 = all green)
+
+Cases (the four the task names, plus a couple of edge guards):
+  (a) all classes ~1.0                              -> PASS
+  (b) one class at 26x with a SMALL weight          -> FAIL via cond 2 (r_c>3.0)
+      even though the weighted geomean stays < 1.5
+  (c) aggregate just over 1.5, all classes < 3.0    -> FAIL on cond 1 only
+  (d) zero-vs-nonzero errors gating                 -> errors flip PASS->FAIL
+"""
+
+import math
+import os
+import sys
+
+# Do not litter scripts/ with a __pycache__ when importing the sibling module.
+sys.dont_write_bytecode = True
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from phase05_verdict import (  # noqa: E402
+    AGGREGATE_BAR,
+    ANTI_CLIFF_BAR,
+    class_ratio,
+    compute_verdict,
+    weighted_geomean,
+)
+
+_FAILURES = []
+
+
+def check(name, cond, detail=""):
+    status = "ok  " if cond else "FAIL"
+    print(f"  [{status}] {name}" + (f" -- {detail}" if detail and not cond else ""))
+    if not cond:
+        _FAILURES.append(name)
+
+
+# A helper: build a class entry. For latency classes dream/cbeam are p99s; for
+# the throughput (saturation) class they are throughputs. `compute_verdict`
+# applies the right direction from CLASS_DIRECTION, so to make a latency class
+# have ratio R we set dream = R*cbeam; to make the throughput class have ratio R
+# (r = cbeam/dream) we set dream = cbeam/R.
+def latency_class(name, ratio, cbeam=100.0, errors=0, weight=None):
+    e = {"class": name, "dream": ratio * cbeam, "cbeam": cbeam, "errors": errors}
+    if weight is not None:
+        e["weight"] = weight
+    return e
+
+
+def throughput_class(name, ratio, cbeam=1000.0, errors=0, weight=None):
+    # r = cbeam/dream  =>  dream = cbeam/ratio
+    e = {"class": name, "dream": cbeam / ratio, "cbeam": cbeam, "errors": errors}
+    if weight is not None:
+        e["weight"] = weight
+    return e
+
+
+def approx(a, b, tol=1e-6):
+    return abs(a - b) <= tol * max(1.0, abs(a), abs(b))
+
+
+# ---------------------------------------------------------------------------
+# Primitive checks: the ratio direction + geomean kernel.
+# ---------------------------------------------------------------------------
+def test_primitives():
+    print("primitives:")
+    # latency: r = DREAM/CBEAM.
+    check("latency ratio 2x", approx(class_ratio("latency", 200.0, 100.0), 2.0))
+    # throughput: r = CBEAM/DREAM (slower DREAM -> r>1).
+    check("throughput ratio 2x", approx(class_ratio("throughput", 500.0, 1000.0), 2.0))
+    # degenerate denominators -> inf, fail loud.
+    check("zero denom -> inf (lat)", class_ratio("latency", 5.0, 0.0) == float("inf"))
+    check("zero denom -> inf (thr)", class_ratio("throughput", 0.0, 1000.0) == float("inf"))
+    # geomean of all-1.0 is 1.0.
+    check("geomean of 1s == 1", approx(weighted_geomean([(1.0, 40), (1.0, 20)]), 1.0))
+    # geomean with an inf member is inf (fails loud).
+    check(
+        "geomean with inf -> inf",
+        weighted_geomean([(1.0, 40), (float("inf"), 1)]) == float("inf"),
+    )
+    # weighted geomean: ln-space weighting. r=[2,8], w=[1,1] -> exp((ln2+ln8)/2)=4.
+    check("geomean 2,8 w1,1 == 4", approx(weighted_geomean([(2.0, 1), (8.0, 1)]), 4.0))
+
+
+# ---------------------------------------------------------------------------
+# (a) all classes ~1.0 -> PASS.
+# ---------------------------------------------------------------------------
+def test_case_a_all_ones_pass():
+    print("case (a) all classes ~1.0 -> PASS:")
+    classes = [
+        latency_class("pingpong", 1.0),
+        throughput_class("saturation", 1.0),
+        latency_class("fanout", 1.05),
+        latency_class("presence", 0.98),
+        latency_class("http", 1.02),
+    ]
+    r = compute_verdict(classes)
+    check("aggregate near 1.0", approx(r["aggregate"], 1.0, tol=0.1), f"agg={r['aggregate']}")
+    check("aggregate <= 1.5", r["cond_aggregate"])
+    check("no class > 3.0", r["cond_anticliff"])
+    check("zero errors", r["cond_errors"])
+    check("PASS overall", r["pass"] is True)
+
+
+# ---------------------------------------------------------------------------
+# (b) one class at 26x with a SMALL weight -> FAIL via the r_c>3.0 ceiling,
+#     even though the weighted geomean alone might be < 1.5.
+# ---------------------------------------------------------------------------
+def test_case_b_anticliff_fail():
+    print("case (b) one 26x class, small weight -> FAIL on cond 2:")
+    # saturation at 26x but weight 1; everyone else ~1.0 at large weight, so the
+    # ln-space geomean is dominated by the 1.0s and stays under 1.5 -- the
+    # ANTI-CLIFF floor is what must catch this.
+    classes = [
+        latency_class("pingpong", 1.0, weight=80),
+        throughput_class("saturation", 26.0, weight=1),
+        latency_class("fanout", 1.0, weight=80),
+        latency_class("presence", 1.0, weight=80),
+        latency_class("http", 1.0, weight=80),
+    ]
+    r = compute_verdict(classes)
+    # The weighted geomean really is < 1.5 here (the test's whole point).
+    check(
+        "geomean stays < 1.5 despite the cliff",
+        r["aggregate"] < AGGREGATE_BAR,
+        f"agg={r['aggregate']}",
+    )
+    check("cond 1 (aggregate) PASSES", r["cond_aggregate"])
+    check("cond 2 (anti-cliff) FAILS", r["cond_anticliff"] is False)
+    check("max ratio ~26", approx(r["max_ratio"], 26.0, tol=0.01), f"max={r['max_ratio']}")
+    check("FAIL overall (via cond 2)", r["pass"] is False)
+
+
+# ---------------------------------------------------------------------------
+# (c) aggregate just over 1.5 with ALL classes < 3.0 -> FAIL on condition 1.
+# ---------------------------------------------------------------------------
+def test_case_c_aggregate_just_over_fail():
+    print("case (c) aggregate just over 1.5, all classes < 3.0 -> FAIL on cond 1:")
+    # Every class at 1.6: each r_c is under the 3.0 cliff, but the geomean of
+    # all-1.6 is exactly 1.6 > 1.5.
+    classes = [
+        latency_class("pingpong", 1.6),
+        throughput_class("saturation", 1.6),
+        latency_class("fanout", 1.6),
+        latency_class("presence", 1.6),
+        latency_class("http", 1.6),
+    ]
+    r = compute_verdict(classes)
+    check("aggregate ~1.6 (> 1.5)", approx(r["aggregate"], 1.6, tol=0.001), f"agg={r['aggregate']}")
+    check("cond 1 (aggregate) FAILS", r["cond_aggregate"] is False)
+    check("cond 2 (anti-cliff) PASSES (all < 3.0)", r["cond_anticliff"])
+    check("zero errors", r["cond_errors"])
+    check("FAIL overall (via cond 1 only)", r["pass"] is False)
+
+    # And the boundary: exactly 1.5 must PASS (<=, not <).
+    boundary = [
+        latency_class("pingpong", 1.5),
+        throughput_class("saturation", 1.5),
+        latency_class("fanout", 1.5),
+        latency_class("presence", 1.5),
+        latency_class("http", 1.5),
+    ]
+    rb = compute_verdict(boundary)
+    check("exactly 1.5 PASSES cond 1 (<=)", rb["cond_aggregate"], f"agg={rb['aggregate']}")
+    check("exactly 1.5 PASSES overall", rb["pass"] is True)
+
+
+# ---------------------------------------------------------------------------
+# (d) zero-vs-nonzero errors gating: an otherwise-passing basket flips to FAIL
+#     the instant ANY class reports a request error.
+# ---------------------------------------------------------------------------
+def test_case_d_errors_gate():
+    print("case (d) zero-vs-nonzero errors gating:")
+    base = [
+        latency_class("pingpong", 1.0),
+        throughput_class("saturation", 1.0),
+        latency_class("fanout", 1.0),
+        latency_class("presence", 1.0),
+        latency_class("http", 1.0),
+    ]
+    clean = compute_verdict(base)
+    check("clean basket PASSES", clean["pass"] is True)
+
+    # Inject a single request error into the http class -- ratios untouched.
+    dirty = [dict(c) for c in base]
+    dirty[4]["errors"] = 1
+    rd = compute_verdict(dirty)
+    check("cond 1 still PASSES", rd["cond_aggregate"])
+    check("cond 2 still PASSES", rd["cond_anticliff"])
+    check("cond 3 (errors) FAILS", rd["cond_errors"] is False)
+    check("total_errors counted", rd["total_errors"] == 1)
+    check("FAIL overall (via cond 3 only)", rd["pass"] is False)
+
+
+# ---------------------------------------------------------------------------
+# Edge guard: a degenerate (boot-failed) class -> inf ratio -> FAIL loud, never
+# a silent divide-by-zero or a spurious pass.
+# ---------------------------------------------------------------------------
+def test_case_e_degenerate_class():
+    print("edge: degenerate (zero-metric) class -> FAIL loud:")
+    classes = [
+        latency_class("pingpong", 1.0),
+        # saturation leg produced zero throughput on DREAM (boot/all-errored).
+        {"class": "saturation", "dream": 0.0, "cbeam": 1000.0, "errors": 0},
+        latency_class("fanout", 1.0),
+        latency_class("presence", 1.0),
+        latency_class("http", 1.0),
+    ]
+    r = compute_verdict(classes)
+    check("ratio is inf", math.isinf(r["max_ratio"]))
+    check("aggregate is inf", math.isinf(r["aggregate"]))
+    check("cond 1 FAILS (inf)", r["cond_aggregate"] is False)
+    check("cond 2 FAILS (inf > 3.0)", r["cond_anticliff"] is False)
+    check("FAIL overall", r["pass"] is False)
+
+
+def main():
+    print(f"Phase-0.5 verdict self-test (bar={AGGREGATE_BAR}, anti-cliff={ANTI_CLIFF_BAR})")
+    print()
+    test_primitives()
+    test_case_a_all_ones_pass()
+    test_case_b_anticliff_fail()
+    test_case_c_aggregate_just_over_fail()
+    test_case_d_errors_gate()
+    test_case_e_degenerate_class()
+    print()
+    if _FAILURES:
+        print(f"FAILED: {len(_FAILURES)} check(s): {', '.join(_FAILURES)}")
+        return 1
+    print("ALL GREEN")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
