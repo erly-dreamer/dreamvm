@@ -320,18 +320,78 @@ fn atomics_cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
     Ok(idx)
 }
 
-/// Accept a 64-bit integer argument. Rejects bignums larger than i64.
-fn int64_arg(t: &Term) -> Result<i64, Exception> {
+/// Extract a `num_bigint::BigInt` from an integer term, or `badarg`.
+fn int_bigint(t: &Term) -> Result<num_bigint::BigInt, Exception> {
     match t.view() {
-        ReprView::Int(n) => Ok(n),
-        // An `i64` outside the `i61` immediate range (e.g. `i64::MIN`) is stored
-        // as a boxed `BigInt` after the narrow-Term flip; it is still a valid
-        // 64-bit atomics operand, so accept any bignum that fits `i64`.
-        // (ADR 0013 "i61 vs i60": the small/big boundary is not observable.)
-        ReprView::BigInt(n) => {
-            num_traits::ToPrimitive::to_i64(n).ok_or_else(Exception::badarg_no_interner)
-        }
+        ReprView::Int(n) => Ok(num_bigint::BigInt::from(n)),
+        ReprView::BigInt(n) => Ok(n.clone()),
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Decode a *value* argument (`put` / `exchange` desired / `compare_exchange`
+/// expected & desired), returning the raw 64-bit pattern to store.
+///
+/// OTP `get_value` (`erl_bif_atomics.c:111`): signed arrays use `term_to_Sint64`
+/// (range `-2^63 .. 2^63-1`); unsigned arrays use `term_to_Uint64`
+/// (range `0 .. 2^64-1`). Anything outside the declared range is `badarg`.
+/// The stored bits are identical (two's-complement) regardless of mode.
+fn value_arg(mode: AtomicsMode, t: &Term) -> Result<i64, Exception> {
+    let n = int_bigint(t)?;
+    match mode {
+        AtomicsMode::Signed => {
+            num_traits::ToPrimitive::to_i64(&n).ok_or_else(Exception::badarg_no_interner)
+        }
+        AtomicsMode::Unsigned => num_traits::ToPrimitive::to_u64(&n)
+            .map(|u| u as i64)
+            .ok_or_else(Exception::badarg_no_interner),
+    }
+}
+
+/// Decode an *increment* argument (`add` / `add_get` / `sub` / `sub_get`),
+/// returning the raw 64-bit pattern to add.
+///
+/// OTP `get_incr` (`erl_bif_atomics.c:119`) is `term_to_Sint64 ||
+/// term_to_Uint64`: the increment may be any signed *or* unsigned 64-bit value
+/// (`-2^63 .. 2^64-1`). It is applied as a two's-complement 64-bit add. So
+/// `add(_, _, 2^64-1)` is the same as adding the bit pattern `-1`.
+fn incr_arg(t: &Term) -> Result<i64, Exception> {
+    let n = int_bigint(t)?;
+    if let Some(s) = num_traits::ToPrimitive::to_i64(&n) {
+        return Ok(s);
+    }
+    num_traits::ToPrimitive::to_u64(&n)
+        .map(|u| u as i64)
+        .ok_or_else(Exception::badarg_no_interner)
+}
+
+/// Decode a *decrement* argument for `sub` / `sub_get`, returning the raw
+/// 64-bit pattern of `-Decr` to add.
+///
+/// OTP `atomics:sub/3` is the Erlang wrapper `add(Ref, Ix, -Decr)`: `Decr` is
+/// negated with arbitrary precision *first*, and the result then flows through
+/// `add`'s `get_incr` range (`-2^63 .. 2^64-1`). So a `Decr` whose negation
+/// lands outside that range (e.g. `2^64-1`, whose negation is `-(2^64-1)`)
+/// raises `badarg`, exactly as OTP does.
+fn decr_arg(t: &Term) -> Result<i64, Exception> {
+    let neg = -int_bigint(t)?;
+    if let Some(s) = num_traits::ToPrimitive::to_i64(&neg) {
+        return Ok(s);
+    }
+    num_traits::ToPrimitive::to_u64(&neg)
+        .map(|u| u as i64)
+        .ok_or_else(Exception::badarg_no_interner)
+}
+
+/// Render a stored 64-bit pattern back into a `Term` per the array's sign mode.
+///
+/// OTP `bld_atomic` (`erl_bif_atomics.c:125`): signed -> the value as a signed
+/// integer; unsigned -> the value as an unsigned integer (a positive bignum
+/// when the high bit is set, i.e. `> i64::MAX`).
+fn bld_value(mode: AtomicsMode, bits: i64) -> Term {
+    match mode {
+        AtomicsMode::Signed => Term::int(bits),
+        AtomicsMode::Unsigned => Term::bigint_or_int(num_bigint::BigInt::from(bits as u64)),
     }
 }
 
@@ -385,7 +445,7 @@ pub fn bif_erts_internal_atomics_new(arity: Term, opts: Term) -> Result<Term, Ex
 pub fn bif_atomics_get(ref_term: Term, index: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let idx = atomics_cell_index(&index, a.cells.len())?;
-        Ok(Term::int(a.cells[idx].load(Ordering::SeqCst)))
+        Ok(bld_value(a.mode, a.cells[idx].load(Ordering::SeqCst)))
     })
 }
 
@@ -396,7 +456,7 @@ pub fn bif_atomics_get(ref_term: Term, index: Term) -> Result<Term, Exception> {
 pub fn bif_atomics_put(ref_term: Term, index: Term, value: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let idx = atomics_cell_index(&index, a.cells.len())?;
-        let v = int64_arg(&value)?;
+        let v = value_arg(a.mode, &value)?;
         a.cells[idx].store(v, Ordering::SeqCst);
         Ok(ok())
     })
@@ -409,7 +469,7 @@ pub fn bif_atomics_put(ref_term: Term, index: Term, value: Term) -> Result<Term,
 pub fn bif_atomics_add(ref_term: Term, index: Term, incr: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let idx = atomics_cell_index(&index, a.cells.len())?;
-        let delta = int64_arg(&incr)?;
+        let delta = incr_arg(&incr)?;
         a.cells[idx].fetch_add(delta, Ordering::SeqCst);
         Ok(ok())
     })
@@ -423,9 +483,9 @@ pub fn bif_atomics_add(ref_term: Term, index: Term, incr: Term) -> Result<Term, 
 pub fn bif_atomics_add_get(ref_term: Term, index: Term, incr: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let idx = atomics_cell_index(&index, a.cells.len())?;
-        let delta = int64_arg(&incr)?;
+        let delta = incr_arg(&incr)?;
         let prev = a.cells[idx].fetch_add(delta, Ordering::SeqCst);
-        Ok(Term::int(prev.wrapping_add(delta)))
+        Ok(bld_value(a.mode, prev.wrapping_add(delta)))
     })
 }
 
@@ -437,9 +497,9 @@ pub fn bif_atomics_add_get(ref_term: Term, index: Term, incr: Term) -> Result<Te
 pub fn bif_atomics_exchange(ref_term: Term, index: Term, desired: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let idx = atomics_cell_index(&index, a.cells.len())?;
-        let new_val = int64_arg(&desired)?;
+        let new_val = value_arg(a.mode, &desired)?;
         let old = a.cells[idx].swap(new_val, Ordering::SeqCst);
-        Ok(Term::int(old))
+        Ok(bld_value(a.mode, old))
     })
 }
 
@@ -457,11 +517,11 @@ pub fn bif_atomics_compare_exchange(
 ) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let idx = atomics_cell_index(&index, a.cells.len())?;
-        let exp = int64_arg(&expected)?;
-        let new_val = int64_arg(&desired)?;
+        let exp = value_arg(a.mode, &expected)?;
+        let new_val = value_arg(a.mode, &desired)?;
         match a.cells[idx].compare_exchange(exp, new_val, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => Ok(ok()),
-            Err(actual) => Ok(Term::int(actual)),
+            Err(actual) => Ok(bld_value(a.mode, actual)),
         }
     })
 }
@@ -473,21 +533,22 @@ pub fn bif_atomics_compare_exchange(
 pub fn bif_atomics_info(ref_term: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let size = a.cells.len() as i64;
-        let (min_val, max_val): (i64, i64) = if a.mode == AtomicsMode::Signed {
-            (i64::MIN, i64::MAX)
-        } else {
-            // Unsigned range; DREAM clamps to i64 range (0 and i64::MAX) --
-            // OTP would use bignums for the true 2^64-1 max, but DREAM's
-            // Repr::Int is i64. The info/1 result is informational only;
-            // the actual wrap semantics are still two's-complement correct.
-            (0, i64::MAX)
+        // OTP `atomics_info_1` (erl_bif_atomics.c:245): signed -> [SINT64_MIN,
+        // SINT64_MAX]; unsigned -> [0, UINT64_MAX]. For unsigned, `max` is
+        // `2^64-1`, a positive bignum -- not `i64::MAX`.
+        let (min_val, max_val): (Term, Term) = match a.mode {
+            AtomicsMode::Signed => (Term::int(i64::MIN), Term::int(i64::MAX)),
+            AtomicsMode::Unsigned => (
+                Term::int(0),
+                Term::bigint_or_int(num_bigint::BigInt::from(u64::MAX)),
+            ),
         };
         // Memory: approximate allocation (Vec<AtomicI64> = 8 bytes each).
         let memory = size * 8;
         let pairs = vec![
             (atom_named("size"), Term::int(size)),
-            (atom_named("max"), Term::int(max_val)),
-            (atom_named("min"), Term::int(min_val)),
+            (atom_named("max"), max_val),
+            (atom_named("min"), min_val),
             (atom_named("memory"), Term::int(memory)),
         ];
         Ok(Term::map_from_pairs(pairs))
@@ -580,8 +641,8 @@ pub fn bif_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
 pub fn bif_atomics_sub(ref_term: Term, index: Term, decr: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let idx = atomics_cell_index(&index, a.cells.len())?;
-        let delta = int64_arg(&decr)?;
-        a.cells[idx].fetch_add(delta.wrapping_neg(), Ordering::SeqCst);
+        let delta = decr_arg(&decr)?;
+        a.cells[idx].fetch_add(delta, Ordering::SeqCst);
         Ok(ok())
     })
 }
@@ -601,9 +662,9 @@ pub fn bif_atomics_sub(ref_term: Term, index: Term, decr: Term) -> Result<Term, 
 pub fn bif_atomics_sub_get(ref_term: Term, index: Term, decr: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
         let idx = atomics_cell_index(&index, a.cells.len())?;
-        let delta = int64_arg(&decr)?;
-        let prev = a.cells[idx].fetch_add(delta.wrapping_neg(), Ordering::SeqCst);
-        Ok(Term::int(prev.wrapping_add(delta.wrapping_neg())))
+        let delta = decr_arg(&decr)?;
+        let prev = a.cells[idx].fetch_add(delta, Ordering::SeqCst);
+        Ok(bld_value(a.mode, prev.wrapping_add(delta)))
     })
 }
 
@@ -2982,6 +3043,145 @@ mod tests {
         bif_atomics_put_inner(r.clone(), int(1), int(i64::MIN)).unwrap();
         let new_val = bif_atomics_sub_get_inner(r.clone(), int(1), int(1)).unwrap();
         assert_eq!(new_val, int(i64::MAX));
+    }
+
+    // ---- unsigned-atomics range + read semantics (OTP `erl_bif_atomics.c`) ----
+    //
+    // Differential basis (OTP 29.0.1, `mise exec -- escript`):
+    //   U = atomics:new(1, [{signed,false}]),
+    //   atomics:put(U,1,16#FFFFFFFFFFFFFFFF), atomics:get(U,1) => 18446744073709551615
+    //   atomics:put(U,1,-1)  => badarg
+    //   atomics:put(U,1,16#10000000000000000) => badarg
+    //   atomics:exchange(U,1,-1) => badarg
+    //   atomics:info(U) => max => 18446744073709551615, min => 0
+    // and the increment path accepts the full `term_to_Sint64 || term_to_Uint64`
+    // range (`-2^63 .. 2^64-1`):
+    //   atomics:add(signed,16#FFFFFFFFFFFFFFFF) => ok  (incr is u64 bit pattern)
+
+    /// `Term` holding `n` as a value (bignum when `n > i64::MAX`).
+    fn u64_term(n: u64) -> Term {
+        Term::bigint_or_int(num_bigint::BigInt::from(n))
+    }
+
+    fn is_signed_atomic(r: &Term) -> bool {
+        // helper for asserting against info-derived expectations
+        with_atomics(r, |a| Ok(a.mode == AtomicsMode::Signed)).unwrap()
+    }
+
+    #[test]
+    fn unsigned_get_renders_high_bit_as_positive_bignum() {
+        // signed=false; store 2^64-1, read back the unsigned value, not -1.
+        let r = bif_atomics_new_inner(
+            int(1),
+            list(vec![tuple(vec![atom_term("signed"), atom_term("false")])]),
+        )
+        .unwrap();
+        assert!(!is_signed_atomic(&r));
+        bif_atomics_put_inner(r.clone(), int(1), u64_term(u64::MAX)).unwrap();
+        let v = bif_atomics_get_inner(r, int(1)).unwrap();
+        assert_eq!(v, u64_term(u64::MAX));
+    }
+
+    #[test]
+    fn unsigned_add_wraps_modulo_2pow64_and_reads_unsigned() {
+        let r = bif_atomics_new_inner(
+            int(1),
+            list(vec![tuple(vec![atom_term("signed"), atom_term("false")])]),
+        )
+        .unwrap();
+        bif_atomics_put_inner(r.clone(), int(1), u64_term(u64::MAX - 1)).unwrap();
+        let v = bif_atomics_add_get_inner(r.clone(), int(1), int(1)).unwrap();
+        assert_eq!(v, u64_term(u64::MAX));
+        // one more wraps to 0
+        bif_atomics_add_inner(r.clone(), int(1), int(1)).unwrap();
+        assert_eq!(bif_atomics_get_inner(r, int(1)).unwrap(), int(0));
+    }
+
+    #[test]
+    fn unsigned_put_out_of_range_is_badarg() {
+        let r = bif_atomics_new_inner(
+            int(1),
+            list(vec![tuple(vec![atom_term("signed"), atom_term("false")])]),
+        )
+        .unwrap();
+        // -1 is below the unsigned range.
+        assert!(bif_atomics_put_inner(r.clone(), int(1), int(-1)).is_err());
+        // 2^64 is above the unsigned range.
+        assert!(bif_atomics_put_inner(r.clone(), int(1), u64_term(u64::MAX) /* ok */).is_ok());
+        let two_pow_64 = num_bigint::BigInt::from(1u8) << 64u32;
+        assert!(bif_atomics_put_inner(r, int(1), Term::bigint_or_int(two_pow_64)).is_err());
+    }
+
+    #[test]
+    fn unsigned_exchange_negative_is_badarg() {
+        let r = bif_atomics_new_inner(
+            int(1),
+            list(vec![tuple(vec![atom_term("signed"), atom_term("false")])]),
+        )
+        .unwrap();
+        assert!(bif_atomics_exchange_inner(r, int(1), int(-1)).is_err());
+    }
+
+    #[test]
+    fn unsigned_compare_exchange_high_bit_expected() {
+        let r = bif_atomics_new_inner(
+            int(1),
+            list(vec![tuple(vec![atom_term("signed"), atom_term("false")])]),
+        )
+        .unwrap();
+        bif_atomics_put_inner(r.clone(), int(1), u64_term(u64::MAX)).unwrap();
+        // matching exchange with the unsigned expected value -> ok
+        let ok = bif_atomics_compare_exchange_inner(r.clone(), int(1), u64_term(u64::MAX), int(7))
+            .unwrap();
+        assert_eq!(ok, atom_named("ok"));
+        // mismatch returns the *unsigned* actual value, not a negative i64
+        bif_atomics_put_inner(r.clone(), int(1), u64_term(u64::MAX)).unwrap();
+        let actual = bif_atomics_compare_exchange_inner(r, int(1), int(1), int(7)).unwrap();
+        assert_eq!(actual, u64_term(u64::MAX));
+    }
+
+    #[test]
+    fn unsigned_info_max_is_2pow64_minus_1() {
+        let r = bif_atomics_new_inner(
+            int(1),
+            list(vec![tuple(vec![atom_term("signed"), atom_term("false")])]),
+        )
+        .unwrap();
+        let info = bif_atomics_info_inner(r).unwrap();
+        if let ReprView::Map(pairs) = info.view() {
+            let lookup = |k: &str| {
+                let key = atom_named(k);
+                pairs
+                    .iter()
+                    .find(|(kk, _)| kk == &key)
+                    .map(|(_, v)| v.clone())
+            };
+            assert_eq!(lookup("min"), Some(int(0)));
+            assert_eq!(lookup("max"), Some(u64_term(u64::MAX)));
+        } else {
+            panic!("expected map");
+        }
+    }
+
+    #[test]
+    fn increment_accepts_full_u64_bit_pattern() {
+        // OTP `get_incr` = term_to_Sint64 || term_to_Uint64: incr 2^64-1 is the
+        // bit pattern for -1, so add(2^64-1) decrements by one.
+        let r = bif_atomics_new_inner(int(1), Term::nil()).unwrap(); // signed default
+        bif_atomics_put_inner(r.clone(), int(1), int(10)).unwrap();
+        bif_atomics_add_inner(r.clone(), int(1), u64_term(u64::MAX)).unwrap();
+        assert_eq!(bif_atomics_get_inner(r, int(1)).unwrap(), int(9));
+    }
+
+    #[test]
+    fn signed_put_out_of_range_is_badarg() {
+        let r = bif_atomics_new_inner(int(1), Term::nil()).unwrap(); // signed
+        // 2^63 is above signed max.
+        let two_pow_63 = num_bigint::BigInt::from(1u8) << 63u32;
+        assert!(bif_atomics_put_inner(r.clone(), int(1), Term::bigint_or_int(two_pow_63)).is_err());
+        // -(2^63)-1 is below signed min.
+        let below_min = -(num_bigint::BigInt::from(1u8) << 63u32) - num_bigint::BigInt::from(1u8);
+        assert!(bif_atomics_put_inner(r, int(1), Term::bigint_or_int(below_min)).is_err());
     }
 
     // ---- binary_to_integer ----

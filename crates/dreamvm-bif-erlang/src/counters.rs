@@ -162,21 +162,56 @@ fn cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
     Ok(idx)
 }
 
-/// Extract an `i64` increment / value, `badarg` on non-integer.
-///
-/// OTP accepts the full 64-bit signed range (`term_to_Sint64` /
-/// `term_to_Uint64`). After the narrow-Term flip (ADR 0013) an `i64` outside
-/// the `i61` immediate range is stored as a boxed `BigInt`, so accept any
-/// bignum that fits `i64`; a bignum genuinely outside i64 range is rejected as
-/// `badarg` (the wrap arithmetic is defined on i64).
-fn int_arg(t: &Term) -> Result<i64, Exception> {
+/// Extract a `num_bigint::BigInt` from an integer term, or `badarg`.
+fn int_bigint(t: &Term) -> Result<num_bigint::BigInt, Exception> {
     match t.view() {
-        ReprView::Int(n) => Ok(n),
-        ReprView::BigInt(n) => {
-            num_traits::ToPrimitive::to_i64(n).ok_or_else(Exception::badarg_no_interner)
-        }
+        ReprView::Int(n) => Ok(num_bigint::BigInt::from(n)),
+        ReprView::BigInt(n) => Ok(n.clone()),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Decode a *value* argument for `put/3`, returning the raw 64-bit pattern.
+///
+/// Counters are always signed: OTP `erts_internal_counters_put_3`
+/// (`erl_bif_counters.c:222`) uses `term_to_Sint64`, so the value must fit
+/// `-2^63 .. 2^63-1` or it is `badarg`.
+fn value_arg(t: &Term) -> Result<i64, Exception> {
+    num_traits::ToPrimitive::to_i64(&int_bigint(t)?).ok_or_else(Exception::badarg_no_interner)
+}
+
+/// Decode an *increment* argument for `add/3` / `sub/3`, returning the raw
+/// 64-bit pattern to add.
+///
+/// OTP `get_incr` (`erl_bif_counters.c:162`) is `term_to_Sint64 ||
+/// term_to_Uint64`: the increment may be any signed *or* unsigned 64-bit value
+/// (`-2^63 .. 2^64-1`), applied as a two's-complement 64-bit add. So
+/// `add(_, _, 2^64-1)` adds the bit pattern `-1`.
+fn incr_arg(t: &Term) -> Result<i64, Exception> {
+    let n = int_bigint(t)?;
+    if let Some(s) = num_traits::ToPrimitive::to_i64(&n) {
+        return Ok(s);
+    }
+    num_traits::ToPrimitive::to_u64(&n)
+        .map(|u| u as i64)
+        .ok_or_else(Exception::badarg_no_interner)
+}
+
+/// Decode a *decrement* argument for `sub/3`, returning the bit pattern of
+/// `-Decr`.
+///
+/// OTP `counters:sub/3` (`erts/preloaded/src/counters.erl:171`) computes
+/// `Incr = -Decr` with arbitrary precision, then applies the `add` path's
+/// `get_incr` range (`-2^63 .. 2^64-1`). A `Decr` whose negation falls outside
+/// that range is `badarg`.
+fn decr_arg(t: &Term) -> Result<i64, Exception> {
+    let neg = -int_bigint(t)?;
+    if let Some(s) = num_traits::ToPrimitive::to_i64(&neg) {
+        return Ok(s);
+    }
+    num_traits::ToPrimitive::to_u64(&neg)
+        .map(|u| u as i64)
+        .ok_or_else(Exception::badarg_no_interner)
 }
 
 /// Intern a fixed result atom (`atomics`, `ok`, `size`, `memory`, ...).
@@ -280,7 +315,7 @@ pub fn bif_counters_get(ref_term: Term, index: Term) -> Result<Term, Exception> 
 pub fn bif_counters_add(ref_term: Term, index: Term, incr: Term) -> Result<Term, Exception> {
     with_counters(&ref_term, |_backend, c| {
         let idx = cell_index(&index, c.cells.len())?;
-        let delta = int_arg(&incr)?;
+        let delta = incr_arg(&incr)?;
         // fetch_add wraps on overflow (two's-complement), matching OTP's
         // `incr + read` truncated to 64 bits.
         c.cells[idx].fetch_add(delta, Ordering::SeqCst);
@@ -305,10 +340,10 @@ pub fn bif_counters_add(ref_term: Term, index: Term, incr: Term) -> Result<Term,
 pub fn bif_counters_sub(ref_term: Term, index: Term, decr: Term) -> Result<Term, Exception> {
     with_counters(&ref_term, |_backend, c| {
         let idx = cell_index(&index, c.cells.len())?;
-        let delta = int_arg(&decr)?;
-        // `add(Ref, Ix, -Decr)`. `wrapping_neg` handles i64::MIN so the negation
-        // itself never panics; `fetch_add` then wraps like OTP's add of -Decr.
-        c.cells[idx].fetch_add(delta.wrapping_neg(), Ordering::SeqCst);
+        // `add(Ref, Ix, -Decr)`: negate at arbitrary precision then range-check
+        // as an increment, matching `counters:sub/3`'s Erlang wrapper.
+        let delta = decr_arg(&decr)?;
+        c.cells[idx].fetch_add(delta, Ordering::SeqCst);
         Ok(atom("ok"))
     })
 }
@@ -330,7 +365,7 @@ pub fn bif_counters_sub(ref_term: Term, index: Term, decr: Term) -> Result<Term,
 pub fn bif_counters_put(ref_term: Term, index: Term, value: Term) -> Result<Term, Exception> {
     with_counters(&ref_term, |_backend, c| {
         let idx = cell_index(&index, c.cells.len())?;
-        let val = int_arg(&value)?;
+        let val = value_arg(&value)?;
         c.cells[idx].store(val, Ordering::SeqCst);
         Ok(atom("ok"))
     })
@@ -380,4 +415,142 @@ pub fn bif_counters_info(ref_term: Term) -> Result<Term, Exception> {
         };
         Ok(Term::map_from_pairs(pairs))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::{ReprView, Term};
+
+    fn int(n: i64) -> Term {
+        Term::int(n)
+    }
+
+    fn u64_term(n: u64) -> Term {
+        Term::bigint_or_int(num_bigint::BigInt::from(n))
+    }
+
+    /// `counters:new(Size, [])` -> the default atomics-backed ref.
+    fn new_counter(size: i64) -> Term {
+        bif_counters_new_inner(int(size), Term::nil()).unwrap()
+    }
+
+    fn get(r: &Term, ix: i64) -> Term {
+        bif_counters_get_inner(r.clone(), int(ix)).unwrap()
+    }
+
+    // Differential basis (OTP 29.0.1, `mise exec -- escript`):
+    //   C=counters:new(1,[]),
+    //   counters:put(C,1,16#7FFFFFFFFFFFFFFF), counters:add(C,1,1),
+    //   counters:get(C,1) => -9223372036854775808   (signed 64-bit wrap)
+    //   counters:put(C,1,16#8000000000000000) => badarg  (above signed max)
+    //   counters:add(C,1,16#8000000000000000) => ok      (incr is u64 bits)
+    //   counters:add(C,1,16#FFFFFFFFFFFFFFFF) from 0 => -1
+    //   counters:add(C,1,16#10000000000000000) => badarg (above u64)
+
+    #[test]
+    fn add_wraps_at_signed_max() {
+        let c = new_counter(1);
+        bif_counters_put_inner(c.clone(), int(1), int(i64::MAX)).unwrap();
+        bif_counters_add_inner(c.clone(), int(1), int(1)).unwrap();
+        assert_eq!(get(&c, 1), int(i64::MIN));
+    }
+
+    #[test]
+    fn add_accepts_full_u64_bit_pattern() {
+        // incr 2^64-1 == bit pattern -1, so 10 + (2^64-1) == 9.
+        let c = new_counter(1);
+        bif_counters_put_inner(c.clone(), int(1), int(10)).unwrap();
+        bif_counters_add_inner(c.clone(), int(1), u64_term(u64::MAX)).unwrap();
+        assert_eq!(get(&c, 1), int(9));
+        // incr 2^63 == bit pattern i64::MIN: ok in OTP, was badarg in DREAM.
+        bif_counters_put_inner(c.clone(), int(1), int(0)).unwrap();
+        let two_pow_63 = num_bigint::BigInt::from(1u8) << 63u32;
+        bif_counters_add_inner(c.clone(), int(1), Term::bigint_or_int(two_pow_63)).unwrap();
+        assert_eq!(get(&c, 1), int(i64::MIN));
+    }
+
+    #[test]
+    fn add_increment_above_u64_is_badarg() {
+        let c = new_counter(1);
+        let two_pow_64 = num_bigint::BigInt::from(1u8) << 64u32;
+        assert!(bif_counters_add_inner(c, int(1), Term::bigint_or_int(two_pow_64)).is_err());
+    }
+
+    #[test]
+    fn put_out_of_signed_range_is_badarg() {
+        let c = new_counter(1);
+        // 2^63 is above signed max.
+        let two_pow_63 = num_bigint::BigInt::from(1u8) << 63u32;
+        assert!(
+            bif_counters_put_inner(c.clone(), int(1), Term::bigint_or_int(two_pow_63)).is_err()
+        );
+        // -(2^63)-1 is below signed min.
+        let below = -(num_bigint::BigInt::from(1u8) << 63u32) - num_bigint::BigInt::from(1u8);
+        assert!(bif_counters_put_inner(c, int(1), Term::bigint_or_int(below)).is_err());
+    }
+
+    #[test]
+    fn sub_decrement_negation_out_of_range_is_badarg() {
+        // counters:sub(C,1,2^64-1) -> -Decr = -(2^64-1) < -2^63 -> badarg.
+        let c = new_counter(1);
+        assert!(bif_counters_sub_inner(c, int(1), u64_term(u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn sub_negative_decr_adds() {
+        // counters:sub(C,1,-2^63) -> -Decr = 2^63 -> add bit pattern i64::MIN.
+        let c = new_counter(1);
+        bif_counters_put_inner(c.clone(), int(1), int(0)).unwrap();
+        let neg_two_pow_63 = -(num_bigint::BigInt::from(1u8) << 63u32);
+        bif_counters_sub_inner(c.clone(), int(1), Term::bigint_or_int(neg_two_pow_63)).unwrap();
+        assert_eq!(get(&c, 1), int(i64::MIN));
+    }
+
+    #[test]
+    fn out_of_bounds_index_is_badarg() {
+        let c = new_counter(2);
+        assert!(bif_counters_get_inner(c.clone(), int(0)).is_err());
+        assert!(bif_counters_get_inner(c.clone(), int(3)).is_err());
+        assert!(bif_counters_add_inner(c, int(0), int(1)).is_err());
+    }
+
+    #[test]
+    fn info_atomics_backend_has_min_max() {
+        let c = new_counter(3);
+        let info = bif_counters_info_inner(c).unwrap();
+        let ReprView::Map(pairs) = info.view() else {
+            panic!("expected map");
+        };
+        let lookup = |k: &str| {
+            let key = atom(k);
+            pairs
+                .iter()
+                .find(|(kk, _)| kk == &key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(lookup("size"), Some(int(3)));
+        assert_eq!(lookup("min"), Some(int(i64::MIN)));
+        assert_eq!(lookup("max"), Some(int(i64::MAX)));
+    }
+
+    #[test]
+    fn info_write_concurrency_backend_has_no_min_max() {
+        let opts = Term::cons(atom("write_concurrency"), Term::nil());
+        let c = bif_counters_new_inner(int(2), opts).unwrap();
+        let info = bif_counters_info_inner(c).unwrap();
+        let ReprView::Map(pairs) = info.view() else {
+            panic!("expected map");
+        };
+        let lookup = |k: &str| {
+            let key = atom(k);
+            pairs
+                .iter()
+                .find(|(kk, _)| kk == &key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(lookup("size"), Some(int(2)));
+        assert_eq!(lookup("min"), None);
+        assert_eq!(lookup("max"), None);
+    }
 }

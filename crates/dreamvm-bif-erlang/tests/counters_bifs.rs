@@ -366,3 +366,61 @@ fn all_counters_bifs_registered_with_cost_one() {
         assert_eq!(view.cost, 1, "counters:{func}/{arity} cost must be 1");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Increment / value range -- end-to-end through the BifTable.
+//
+// OTP `get_incr` accepts the full `term_to_Sint64 || term_to_Uint64` range
+// (`-2^63 .. 2^64-1`); `put` is signed-only (`term_to_Sint64`,
+// `-2^63 .. 2^63-1`). Pinned against OTP 29.0.1:
+//   C=counters:new(1,[]), counters:put(C,1,10),
+//   counters:add(C,1,16#FFFFFFFFFFFFFFFF), counters:get(C,1)  -> 9
+//   counters:add(C,1,16#10000000000000000)                   -> badarg
+//   counters:put(C,1,16#8000000000000000)                    -> badarg
+//   counters:sub(C,1,16#FFFFFFFFFFFFFFFF)                     -> badarg
+// ---------------------------------------------------------------------------
+
+fn u64_term(n: u64) -> Term {
+    Term::from(num_bigint::BigInt::from(n))
+}
+
+fn class_of(e: dreamvm_error::Exception) -> Class {
+    e.class
+}
+
+#[test]
+fn add_accepts_full_u64_increment_bit_pattern() {
+    let t = BifTable::new();
+    let c = new_counter(&t, 1, nil());
+    call(&t, "put", &[c.clone(), int(1), int(10)]).unwrap();
+    // incr 2^64-1 == bit pattern -1: 10 + (-1) == 9.
+    call(&t, "add", &[c.clone(), int(1), u64_term(u64::MAX)]).unwrap();
+    assert_eq!(get(&t, &c, 1), 9);
+}
+
+#[test]
+fn add_increment_above_u64_is_badarg() {
+    let t = BifTable::new();
+    let c = new_counter(&t, 1, nil());
+    let two_pow_64 = Term::from(num_bigint::BigInt::from(1u8) << 64u32);
+    let err = call(&t, "add", &[c, int(1), two_pow_64]).unwrap_err();
+    assert_eq!(class_of(err), Class::Error);
+}
+
+#[test]
+fn put_above_signed_max_is_badarg() {
+    let t = BifTable::new();
+    let c = new_counter(&t, 1, nil());
+    let two_pow_63 = Term::from(num_bigint::BigInt::from(1u8) << 63u32);
+    let err = call(&t, "put", &[c, int(1), two_pow_63]).unwrap_err();
+    assert_eq!(class_of(err), Class::Error);
+}
+
+#[test]
+fn sub_decrement_negation_out_of_range_is_badarg() {
+    let t = BifTable::new();
+    let c = new_counter(&t, 1, nil());
+    // -Decr = -(2^64-1) is below the signed-64 min -> badarg.
+    let err = call(&t, "sub", &[c, int(1), u64_term(u64::MAX)]).unwrap_err();
+    assert_eq!(class_of(err), Class::Error);
+}
