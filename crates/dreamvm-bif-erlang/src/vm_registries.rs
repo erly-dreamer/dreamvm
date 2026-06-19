@@ -56,7 +56,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
 
 use dreamvm_trace::registry::SessionMap;
@@ -170,6 +170,25 @@ pub struct VmRegistries {
     /// disabled default). Re-stamped on each enabling transition.
     pub sched_wall_enabled_at: std::sync::Mutex<Option<std::time::Instant>>,
 
+    /// The number of online normal schedulers (`+S`), `1` by default.
+    ///
+    /// Set once by the scheduler runtime at pool startup
+    /// (`SchedulerSet::set_scheduler_count`). Read by
+    /// `statistics(scheduler_wall_time)` to enumerate `1..=N` so that EVERY
+    /// online scheduler appears in the result list -- with `Active=0` for the
+    /// idle ones -- matching OTP, which gathers one record per scheduler
+    /// regardless of whether it accumulated busy time.
+    ///
+    /// A single `Relaxed` atomic: one writer (the boot-time pool setup) and
+    /// one reader (the BIF gather). At the shipped N=1 default this is `1`, so
+    /// the `1..=N` enumeration yields the single `{1, Active, Total}` entry,
+    /// identical to the historical single-scheduler behaviour.
+    ///
+    /// OTP source: `erts/preloaded/src/erts_internal.erl`'s
+    /// `gather_sched_wall_time_result/1` walks the per-scheduler records that
+    /// `erl_process.c::erts_get_sched_wall_time` produced -- one per scheduler.
+    pub online_schedulers: AtomicUsize,
+
     // -----------------------------------------------------------------------
     // Trace fast-path counters (task #106 / session isolation)
     // -----------------------------------------------------------------------
@@ -278,6 +297,7 @@ impl VmRegistries {
             total_us: AtomicU64::new(0),
             sched_wall_active_us: std::sync::Mutex::new(HashMap::new()),
             sched_wall_enabled_at: std::sync::Mutex::new(None),
+            online_schedulers: AtomicUsize::new(1),
             sessions_with_patterns: AtomicU64::new(0),
             sessions_with_call_count: AtomicU64::new(0),
             system_seq_tracer: RwLock::new(None),

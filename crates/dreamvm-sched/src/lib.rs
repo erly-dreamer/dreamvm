@@ -883,6 +883,15 @@ impl Scheduler {
         self.env
             .scheduler_count
             .store(n, std::sync::atomic::Ordering::Relaxed);
+        // Mirror the online-scheduler count into the per-VM registries so
+        // `statistics(scheduler_wall_time)` can enumerate `1..=N` and report
+        // EVERY online scheduler (idle ones with Active=0), matching OTP's
+        // one-record-per-scheduler gather. Single writer (boot-time pool setup),
+        // Relaxed read in the BIF gather; never races a reader.
+        self.env
+            .vm_registries
+            .online_schedulers
+            .store(n as usize, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Install the parsed command-line flags for `init:get_argument/1`.

@@ -140,6 +140,45 @@ fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32)
     panic!("entry did not reach a terminal state in 50000 slots")
 }
 
+/// `drive_caller` that first sets the runtime online-scheduler count to
+/// `n` (`+S n`). Used by the multi-scheduler `scheduler_wall_time`
+/// differential: at `+S>1` OTP returns one `{Id, Active, Total}` entry per
+/// online scheduler, with `Active=0` for idle ones. This harness drives a
+/// single scheduler thread (only scheduler 1 ever records busy time), so it
+/// directly exercises the idle-schedulers-report-zero enumeration.
+fn drive_caller_with_scheduler_count(dir: &Path, caller: &str, n: u32) -> Term {
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.to_path_buf());
+    sched.set_scheduler_count(n);
+
+    let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    sched.register_module(std::sync::Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exception(pid, err) if pid == entry => {
+                panic!("entry raised: {err:?}")
+            }
+            RunResult::Drained => panic!("scheduler drained with no exit"),
+            _ => {}
+        }
+    }
+    panic!("entry did not reach a terminal state in 2000 slots")
+}
+
 /// The `erlang` module atom as a spawn argument.
 fn erlang_atom() -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(b"erlang").expect("atom"))
@@ -2261,6 +2300,71 @@ fn scheduler_wall_time_enable_returns_accumulator_list() {
     assert_eq!(
         count, 1,
         "single scheduler: list must have exactly one entry"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// At `+S3`, `erlang:statistics(scheduler_wall_time)` returns one entry per
+/// online scheduler (ids 1, 2, 3), with `Active=0` for the idle ones --
+/// matching OTP's one-record-per-scheduler gather
+/// (`erl_process.c::erts_get_sched_wall_time`). This harness drives a single
+/// scheduler thread, so only scheduler 1 records busy time; 2 and 3 are idle
+/// and must still appear with `Active=0`.
+#[test]
+fn scheduler_wall_time_reports_all_schedulers_at_plus_s3() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("swt-plus-s3");
+
+    compile(
+        &erlc,
+        &dir,
+        "swt_s3",
+        "-module(swt_s3).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             _ = erts_internal:scheduler_wall_time(true),\n\
+             _ = 1 + 2 + 3 + 4 + 5,\n\
+             _ = erlang:abs(-42),\n\
+             SWT = erlang:statistics(scheduler_wall_time),\n\
+             _ = erts_internal:scheduler_wall_time(false),\n\
+             SWT.\n",
+    );
+
+    let value = drive_caller_with_scheduler_count(&dir, "swt_s3", 3);
+
+    // Collect the {Id, Active, Total} triples, sorted-by-id as DREAM emits.
+    let mut ids = Vec::new();
+    let mut cur = value.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Tuple(t) if t.len() == 3 => {
+                        let int = |x: &Term| match x.view() {
+                            ReprView::Int(n) => n,
+                            other => panic!("triple field must be int, got {other:?}"),
+                        };
+                        let (id, active, total) = (int(&t[0]), int(&t[1]), int(&t[2]));
+                        assert!(active >= 0 && total >= 0, "non-negative us");
+                        assert!(total >= active, "Active <= Total for id {id}");
+                        ids.push(id);
+                    }
+                    other => panic!("list element must be 3-tuple, got {other:?}"),
+                }
+                cur = tail.clone();
+            }
+            other => panic!("swt list must be a proper list, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        ids,
+        vec![1, 2, 3],
+        "+S3 must report one entry per online scheduler (ids 1,2,3)"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
