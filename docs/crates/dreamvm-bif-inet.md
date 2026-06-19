@@ -173,6 +173,39 @@ interp oracle fixture. OTP source: `lib/kernel/src/inet_parse.erl`.
   The closed-socket guard checks all three live tables (TCP socket, TCP
   listener, UDP socket) explicitly. Backlog item: inet-option-strictness
   part (a). Parts (b) and (c) remain deferred.
+- **Closed-handle + unconnected-handle error contract on the inspection /
+  data-path BIFs (CLOSED)** -- `inet:sockname/1`, `inet:peername/1`,
+  `inet:port/1`, `gen_tcp:recv/2,3`, `gen_tcp:send/2`, `gen_tcp:accept/1,2`,
+  `gen_tcp:controlling_process/2`, and the `gen_udp:send/3,4` / `gen_udp:recv/2,3`
+  counterparts now return an OTP-faithful **error value** instead of raising
+  `badarg` when handed a handle that DREAM created and has since closed.
+  Probed against OTP 29.0.1 (a closed handle is still `is_port/1`-true there, so
+  the `gen_tcp`/`inet`/`prim_inet` wrappers take their normal clause and surface
+  an error value, not a raised exception):
+
+  | BIF (closed handle)        | OTP / DREAM result | OTP source |
+  |----------------------------|--------------------|------------|
+  | `sockname` / `peername` / `port` | `{error, einval}` | `prim_inet:ctl_cmd/3` `catch error:_ -> {error,einval}` |
+  | `recv` / `send` / `accept` | `{error, closed}` | `gen_tcp.erl` `inet_db:lookup_socket/1` miss |
+  | `controlling_process`      | `{error, closed}` | `gen_tcp.erl:1031` lookup miss |
+
+  Unconnected-but-live handles also match OTP now: `peername` on a live TCP
+  listener or a live (never-connected) UDP socket -> `{error, enotconn}`;
+  `send`/`recv` on a live listener -> `{error, enotconn}`;
+  `controlling_process` on a live listener -> `ok` (the prior code wrongly
+  returned `{error, einval}` here -- never differentially confirmed; OTP returns
+  `ok`). A resource that was *never* one of DREAM's sockets still raises
+  (`badarg`); OTP `function_clause`s on a non-port, so both are in-family raised
+  exceptions.
+
+  Mechanism: the close paths flip the resource allocation's own closed bit
+  (`ResourceRef::close`); the query BIFs consult `ResourceRef::is_closed` to tell
+  "was a socket, now closed" from "never a socket". This rides the resource
+  framework's per-allocation flag rather than a global key set -- no
+  pointer-reuse hazard and no leak (the bit lives in the term's own `Arc`, freed
+  when the GC collects the last reference). OTP sources:
+  `erts/preloaded/src/prim_inet.erl` `ctl_cmd/3`; `lib/kernel/src/gen_tcp.erl`
+  `send/2`, `recv/2`, `accept/1`, `controlling_process/2`.
 
 ### `prim_inet:open/{3,4}` -- permanent stub rationale
 

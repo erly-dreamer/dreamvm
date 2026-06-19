@@ -221,6 +221,23 @@ fn badarg() -> Exception {
     Exception::error(Term::atom(atom_badarg()))
 }
 
+/// Classify a UDP socket reference that is not in the live UDP table for the
+/// data-path BIFs (`gen_udp:send/3,4`, `gen_udp:recv/2,3`).
+///
+/// OTP's `gen_udp` wrappers route to the inet driver after `is_port(S)`. A UDP
+/// socket DREAM created and has since closed -> `{error, closed}` (the dead-port
+/// driver call / `inet_db:lookup_socket/1` miss). Anything that was never one of
+/// DREAM's UDP handles is a genuine `badarg`.
+///
+/// OTP source: `lib/kernel/src/gen_udp.erl` (`send/4`, `recv/2` over a closed
+/// port -> `{error, closed}`).
+fn udp_dead_handle(rref: &dreamvm_term::ResourceRef) -> Result<Term, Exception> {
+    if crate::tcp::is_closed_handle_pub(rref) {
+        return Ok(error_tuple(Term::atom(atom_closed())));
+    }
+    Err(badarg())
+}
+
 fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
@@ -633,6 +650,7 @@ pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
         }
         udp_socket_close(&inner);
         udp_table().lock().expect("udp table poisoned").remove(&key);
+        crate::tcp::mark_closed(&rref);
     }
 
     Ok(Term::atom(atom_ok()))
@@ -677,6 +695,7 @@ pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
     }
     udp_socket_close(&inner);
     udp_table().lock().expect("udp table poisoned").remove(&key);
+    crate::tcp::mark_closed(&rref);
 
     Some(Term::atom(atom_ok()))
 }
@@ -693,14 +712,19 @@ pub fn close_owned_udp_for_owner(
     owner: &dreamvm_term::Pid,
     _handle: &tokio::runtime::Handle,
 ) -> usize {
-    let victims: Vec<(usize, UdpInner, Option<u64>)> = udp_table()
+    let victims: Vec<(usize, dreamvm_term::ResourceRef, UdpInner, Option<u64>)> = udp_table()
         .lock()
         .expect("udp table poisoned")
         .iter()
         .filter_map(|(key, res)| {
             res.with_value(|us| {
                 if us.owner().as_ref() == Some(owner) {
-                    Some((*key, us.clone_inner(), us.delivery_id()))
+                    Some((
+                        *key,
+                        res.as_resource_ref(),
+                        us.clone_inner(),
+                        us.delivery_id(),
+                    ))
                 } else {
                     None
                 }
@@ -710,12 +734,13 @@ pub fn close_owned_udp_for_owner(
         })
         .collect();
 
-    for (key, inner, delivery_id) in &victims {
+    for (key, rref, inner, delivery_id) in &victims {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(*id);
         }
         udp_socket_close(inner);
         udp_table().lock().expect("udp table poisoned").remove(key);
+        crate::tcp::mark_closed(rref);
     }
 
     victims.len()
@@ -748,7 +773,10 @@ pub fn bif_udp_send_3(
 
     let data = crate::tcp::extract_iodata_pub(&data_term)?;
 
-    let res = lookup_udp(&rref).ok_or_else(badarg)?;
+    let res = match lookup_udp(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+    };
     let inner = res
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
@@ -790,7 +818,10 @@ pub fn bif_udp_send_4(
 
     let data = crate::tcp::extract_iodata_pub(&data_term)?;
 
-    let res = lookup_udp(&rref).ok_or_else(badarg)?;
+    let res = match lookup_udp(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+    };
     let inner = res
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
@@ -904,7 +935,10 @@ pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn,
         _ => return Err(badarg()),
     };
 
-    let res = lookup_udp(&rref).ok_or_else(badarg)?;
+    let res = match lookup_udp(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+    };
     let inner = res
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
@@ -951,7 +985,10 @@ pub fn bif_udp_recv_3(
         _ => return Err(badarg()),
     };
 
-    let res = lookup_udp(&rref).ok_or_else(badarg)?;
+    let res = match lookup_udp(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+    };
     let inner = res
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
@@ -2314,5 +2351,88 @@ mod tests {
         let r =
             crate::tcp::bif_getopts_2_inner(socket_term, names).expect("getopts must not raise");
         assert_is_einval(&r, "getopts on closed UDP socket");
+    }
+
+    /// Assert `t` is `{error, Reason}` and return the reason atom name.
+    fn error_reason_atom(t: &Term) -> String {
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(tag), ReprView::Atom(reason))
+                        if tag.atom().as_str() == "error" =>
+                    {
+                        reason.atom().as_str().to_string()
+                    }
+                    _ => panic!("expected {{error, Atom}}, got {t:?}"),
+                }
+            }
+            _ => panic!("expected {{error, Reason}} 2-tuple, got {t:?}"),
+        }
+    }
+
+    /// A closed UDP socket reports its inspection BIFs as `{error, einval}` and
+    /// its data-path BIFs as `{error, closed}` -- never a raised `badarg`. OTP
+    /// keeps the closed term valid (`is_port/1`-true) and the wrappers surface an
+    /// error value. OTP 29.0.1 differential.
+    ///
+    /// OTP probe:
+    ///   {ok,U}=gen_udp:open(0,[]), gen_udp:close(U),
+    ///   inet:sockname(U)  -> {error,einval}
+    ///   inet:peername(U)  -> {error,einval}
+    ///   inet:port(U)      -> {error,einval}
+    ///   gen_udp:recv(U,0) -> {error,closed}
+    ///   gen_udp:send(U,{127,0,0,1},1,<<>>) -> {error,closed}
+    #[test]
+    fn closed_udp_socket_queries_return_error_values_not_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        let open_result = bif_udp_open_1_inner(int(0)).expect("open must succeed");
+        let sock = rref_of(&open_result);
+
+        let _ = bif_udp_close_1_inner(sock.clone()).expect("close must not raise");
+
+        // Inspection BIFs (routed through inet.rs) -> {error, einval}.
+        assert_is_einval(
+            &crate::tcp::bif_sockname_1_inner(sock.clone()).expect("sockname must not raise"),
+            "sockname on closed UDP socket",
+        );
+        assert_is_einval(
+            &crate::tcp::bif_peername_1_inner(sock.clone()).expect("peername must not raise"),
+            "peername on closed UDP socket",
+        );
+        assert_is_einval(
+            &crate::tcp::bif_port_1_inner(sock.clone()).expect("port must not raise"),
+            "port on closed UDP socket",
+        );
+
+        // Data-path BIFs -> {error, closed}.
+        let rcv = term_of(bif_udp_recv_2_inner(sock.clone(), int(0)).expect("recv must not raise"));
+        assert_eq!(error_reason_atom(&rcv), "closed");
+        let ip = tuple(vec![int(127), int(0), int(0), int(1)]);
+        let snd = term_of(
+            bif_udp_send_4_inner(sock.clone(), ip, int(1), binary(b""))
+                .expect("send must not raise"),
+        );
+        assert_eq!(error_reason_atom(&snd), "closed");
+    }
+
+    /// A *live* (unconnected) UDP socket has no peer: `inet:peername` is
+    /// `{error, enotconn}`, not a raised `badarg`. `gen_udp:open` never connects
+    /// the socket, so this is the always-applicable case. OTP 29.0.1 differential.
+    #[test]
+    fn live_udp_socket_peername_returns_enotconn() {
+        let rt = rt();
+        let _g = rt.enter();
+        let open_result = bif_udp_open_1_inner(int(0)).expect("open must succeed");
+        let sock = rref_of(&open_result);
+
+        let pn = crate::tcp::bif_peername_1_inner(sock.clone()).expect("peername must not raise");
+        assert_eq!(error_reason_atom(&pn), "enotconn");
+
+        // sockname on a live UDP socket still returns {ok, {Addr, Port}}.
+        let sn = crate::tcp::bif_sockname_1_inner(sock.clone()).expect("sockname must not raise");
+        assert!(is_ok(&sn), "live UDP sockname must be ok, got {sn:?}");
+
+        let _ = bif_udp_close_1_inner(sock);
     }
 }

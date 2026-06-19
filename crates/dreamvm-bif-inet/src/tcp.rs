@@ -96,6 +96,52 @@ static LISTENER_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<ListenerState>>
     OnceLock::new();
 static SOCKET_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<SocketState>>>> = OnceLock::new();
 
+// Closed-handle classification.
+//
+// OTP keeps a closed socket's term valid: it is still `is_port/1`-true, so the
+// `gen_tcp`/`inet`/`prim_inet` wrappers take their normal clause and the
+// `erlang:port_control/3` on the dead port either raises (caught -> einval) or
+// `inet_db:lookup_socket/1` misses (-> closed). The net effect a caller sees is
+// an error-as-value, *not* a `badarg`/`function_clause` exception.
+//
+// DREAM hands sockets out as resource terms, not ports. After `close/1` removes
+// the live-table entry, a plain lookup miss is indistinguishable from "never was
+// a socket", so the affected BIFs fell through to `badarg`. To distinguish "was
+// a socket, now closed" from "never a socket", the close paths flip the resource
+// allocation's own closed flag via [`mark_closed`] (`ResourceRef::close`), and
+// the query BIFs consult [`is_closed_handle`] (`ResourceRef::is_closed`).
+//
+// This rides on the resource framework's per-allocation closed bit rather than a
+// global key set: there is no pointer-reuse hazard (the bit lives in the term's
+// own `Arc`, kept alive while the term is reachable) and no unbounded growth /
+// leak (the allocation frees when the GC collects the last term reference).
+//
+// OTP source: `erts/preloaded/src/prim_inet.erl` `ctl_cmd/3`
+// (`catch error:_ -> {error,einval}`); `lib/kernel/src/gen_tcp.erl` `send/2`,
+// `recv/2`, `accept/1` (`inet_db:lookup_socket/1` miss -> `{error, closed}`).
+
+/// Flip a closed TCP socket / listener / UDP resource's own closed flag.
+///
+/// Called from the close paths *after* the live-table entry has been removed and
+/// the fd shut down. Marks the underlying allocation closed so a surviving term
+/// (one still reachable from a process heap) is classified as a closed handle by
+/// [`is_closed_handle`] rather than as a foreign resource.
+pub(crate) fn mark_closed(rref: &dreamvm_term::ResourceRef) {
+    rref.close();
+}
+
+/// Whether a resource ref refers to a socket / listener that DREAM created and
+/// has since closed (a stale-but-once-valid handle).
+fn is_closed_handle(rref: &dreamvm_term::ResourceRef) -> bool {
+    rref.is_closed()
+}
+
+/// `pub(crate)` view of [`is_closed_handle`] for `udp.rs` (the closed-flag check
+/// is shared across the TCP and UDP data paths).
+pub(crate) fn is_closed_handle_pub(rref: &dreamvm_term::ResourceRef) -> bool {
+    is_closed_handle(rref)
+}
+
 fn listener_table() -> &'static StdMutex<HashMap<usize, Resource<ListenerState>>> {
     LISTENER_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
@@ -159,6 +205,34 @@ fn error_tuple(reason: Term) -> Term {
 /// Build `error:badarg` exception.
 fn badarg() -> Exception {
     Exception::error(Term::atom(atom_badarg()))
+}
+
+/// Classify a socket reference that is *not* a live connected TCP socket for the
+/// data-path BIFs (`send/2`, `recv/2,3`, `accept/1,2`).
+///
+/// OTP's `gen_tcp` wrappers guard on `is_port(S)`, then route to the inet
+/// driver. The observable contract for a port-typed handle that is not a live
+/// connected socket is:
+///
+/// - a live *listening* socket -> `{error, enotconn}` (the driver rejects a
+///   data-path request on a socket with no peer);
+/// - a handle that was a socket / listener and is now closed -> `{error, closed}`
+///   (`inet_db:lookup_socket/1` misses the dead port).
+///
+/// Anything that was never one of DREAM's socket handles is a genuine
+/// `badarg` (the OTP wrapper would `function_clause` on a non-port term).
+///
+/// OTP source: `lib/kernel/src/gen_tcp.erl` (`send/2`, `recv/2`, `accept/1`
+/// `inet_db:lookup_socket/1` miss path); `erts/preloaded/src/prim_inet.erl`
+/// (`ENOTCONN` from the driver on an unconnected socket).
+fn data_path_dead_handle(rref: &dreamvm_term::ResourceRef) -> Result<Term, Exception> {
+    if lookup_listener(rref).is_some() {
+        return Ok(error_tuple(Term::atom(atom_enotconn())));
+    }
+    if is_closed_handle(rref) {
+        return Ok(error_tuple(Term::atom(atom_closed())));
+    }
+    Err(badarg())
 }
 
 /// Map an `std::io::Error` to an OTP-style error atom term.
@@ -526,7 +600,15 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
         _ => return Err(badarg()),
     };
 
-    let listener_res = lookup_listener(&rref).ok_or_else(badarg)?;
+    let listener_res = match lookup_listener(&rref) {
+        Some(res) => res,
+        // A listener DREAM closed -> {error, closed}, matching OTP `gen_tcp:accept`
+        // on a dead listen port (`prim_inet:accept` over a closed port).
+        None if is_closed_handle(&rref) => {
+            return Ok(BifReturn::Term(error_tuple(Term::atom(atom_closed()))));
+        }
+        None => return Err(badarg()),
+    };
     // Clone the listener cell inside with_value; drive async outside the closure.
     let cell = listener_res
         .with_value(|ls| ls.clone_inner())
@@ -571,7 +653,13 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
         _ => return Err(badarg()),
     };
 
-    let listener_res = lookup_listener(&rref).ok_or_else(badarg)?;
+    let listener_res = match lookup_listener(&rref) {
+        Some(res) => res,
+        None if is_closed_handle(&rref) => {
+            return Ok(BifReturn::Term(error_tuple(Term::atom(atom_closed()))));
+        }
+        None => return Err(badarg()),
+    };
     let cell = listener_res
         .with_value(|ls| ls.clone_inner())
         .map_err(|_| badarg())?;
@@ -1129,7 +1217,10 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Excep
 
     let data = extract_iodata(&data_term)?;
 
-    let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
+    let socket_res = match lookup_socket(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
+    };
     // Read both the inner handles and the timeout settings in one with_value call.
     let (inner_arc, send_timeout_ms, send_timeout_close) = socket_res
         .with_value(|ss| {
@@ -1200,7 +1291,10 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
         _ => return Err(badarg()),
     };
 
-    let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
+    let socket_res = match lookup_socket(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
+    };
     let inner_arc = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
@@ -1242,7 +1336,10 @@ pub fn bif_recv_3(
         _ => return Err(badarg()),
     };
 
-    let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
+    let socket_res = match lookup_socket(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
+    };
     let inner_arc = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
@@ -1313,6 +1410,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
             .lock()
             .expect("socket table poisoned")
             .remove(&key);
+        mark_closed(&rref);
         return Ok(Term::atom(atom_ok()));
     }
 
@@ -1345,6 +1443,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
             .lock()
             .expect("listener table poisoned")
             .remove(&key);
+        mark_closed(&rref);
     }
 
     // OTP always returns ok, even for unknown/already-closed handles.
@@ -1453,6 +1552,7 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
             .lock()
             .expect("socket table poisoned")
             .remove(&key);
+        mark_closed(&rref);
         return Ok(Term::atom(atom_ok()));
     }
 
@@ -1479,6 +1579,7 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
             .lock()
             .expect("listener table poisoned")
             .remove(&key);
+        mark_closed(&rref);
     }
 
     // OTP always returns ok, even for unknown/already-closed handles.
@@ -1539,24 +1640,30 @@ pub fn close_owned_sockets_for_owner(
     // Sockets: collect (key, inner-handle, delivery_id) for owner matches under
     // the lock, then close + remove. Snapshot first so the table lock is
     // not held across the close operations.
-    let socket_victims: Vec<(usize, SocketInner, Option<u64>)> = socket_table()
-        .lock()
-        .expect("socket table poisoned")
-        .iter()
-        .filter_map(|(key, res)| {
-            res.with_value(|ss| {
-                if ss.owner().as_ref() == Some(owner) {
-                    Some((*key, ss.clone_inner(), ss.delivery_id()))
-                } else {
-                    None
-                }
+    let socket_victims: Vec<(usize, dreamvm_term::ResourceRef, SocketInner, Option<u64>)> =
+        socket_table()
+            .lock()
+            .expect("socket table poisoned")
+            .iter()
+            .filter_map(|(key, res)| {
+                res.with_value(|ss| {
+                    if ss.owner().as_ref() == Some(owner) {
+                        Some((
+                            *key,
+                            res.as_resource_ref(),
+                            ss.clone_inner(),
+                            ss.delivery_id(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten()
             })
-            .ok()
-            .flatten()
-        })
-        .collect();
+            .collect();
 
-    for (key, inner, delivery_id) in socket_victims {
+    for (key, rref, inner, delivery_id) in socket_victims {
         if let Some(id) = delivery_id {
             socket_delivery::deregister(id);
         }
@@ -1565,18 +1672,29 @@ pub fn close_owned_sockets_for_owner(
             .lock()
             .expect("socket table poisoned")
             .remove(&key);
+        mark_closed(&rref);
         closed += 1;
     }
 
     // Listeners: same shape, no delivery registration to clear.
-    let listener_victims: Vec<(usize, ListenerCell, std::net::SocketAddr)> = listener_table()
+    let listener_victims: Vec<(
+        usize,
+        dreamvm_term::ResourceRef,
+        ListenerCell,
+        std::net::SocketAddr,
+    )> = listener_table()
         .lock()
         .expect("listener table poisoned")
         .iter()
         .filter_map(|(key, res)| {
             res.with_value(|ls| {
                 if ls.owner().as_ref() == Some(owner) {
-                    Some((*key, ls.clone_inner(), ls.local_addr()))
+                    Some((
+                        *key,
+                        res.as_resource_ref(),
+                        ls.clone_inner(),
+                        ls.local_addr(),
+                    ))
                 } else {
                     None
                 }
@@ -1586,7 +1704,7 @@ pub fn close_owned_sockets_for_owner(
         })
         .collect();
 
-    for (key, cell, local_addr) in listener_victims {
+    for (key, rref, cell, local_addr) in listener_victims {
         tracing::trace!(
             target: "dreamvm_bif_inet::listener_close",
             pid = ?owner,
@@ -1600,6 +1718,7 @@ pub fn close_owned_sockets_for_owner(
             .lock()
             .expect("listener table poisoned")
             .remove(&key);
+        mark_closed(&rref);
         closed += 1;
     }
 
@@ -1653,10 +1772,24 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
         _ => return Err(badarg()),
     };
 
-    // Look up the socket. An unknown/closed handle is OTP's
-    // `port_info(S, connected) =:= undefined` -> `{error, einval}`.
-    let Some(socket_res) = lookup_socket(&rref) else {
-        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+    // Look up the socket. OTP's `gen_tcp:controlling_process/2` calls
+    // `inet_db:lookup_socket(S)` first; a closed socket / listener misses that
+    // lookup and OTP returns its `{error, closed}` directly (gen_tcp.erl:1031).
+    // A live listener is an open socket there, so it passes the lookup and the
+    // transfer proceeds. A handle that was never ours is a genuine badarg.
+    let socket_res = match lookup_socket(&rref) {
+        Some(res) => res,
+        None if lookup_listener(&rref).is_some() => {
+            // A live listener: open per `inet_db:lookup_socket`, but DREAM has no
+            // active-mode owner state on a listener, so there is nothing to
+            // re-target. Record nothing and return ok (the transfer is a no-op
+            // for a listener with no queued active messages).
+            return Ok(Term::atom(atom_ok()));
+        }
+        None if is_closed_handle(&rref) => {
+            return Ok(error_tuple(Term::atom(atom_closed())));
+        }
+        None => return Err(badarg()),
     };
 
     // OTP's owner gate: `{connected, Pid} when Pid =/= self() -> {error,
@@ -2551,7 +2684,26 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
         _ => return Err(badarg()),
     };
 
-    let socket_res = lookup_socket(&rref).ok_or_else(badarg)?;
+    let socket_res = match lookup_socket(&rref) {
+        Some(res) => res,
+        None => {
+            // A live listener or an unconnected UDP socket has no peer: OTP
+            // `prim_inet:peername` issues `getpeername(2)` on a socket with no
+            // peer -> `ENOTCONN`. (DREAM's `gen_udp:open` never connects the
+            // socket, so a live UDP socket always lands here.)
+            if lookup_listener(&rref).is_some() || crate::udp::is_live_udp_socket(&rref) {
+                return Ok(error_tuple(Term::atom(atom_enotconn())));
+            }
+            // A handle DREAM created and has since closed -> {error, einval},
+            // matching OTP's `prim_inet:peername` -> dead-port `ctl_cmd` ->
+            // `catch error:_ -> {error, einval}`. Anything that is not a
+            // once-live socket/listener/UDP handle is a genuine badarg.
+            if is_closed_handle(&rref) {
+                return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+            }
+            return Err(badarg());
+        }
+    };
     let inner = socket_res
         .with_value(|ss| ss.clone_inner())
         .map_err(|_| badarg())?;
@@ -2606,6 +2758,12 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
         return Ok(ok_tuple(sockaddr_to_term(addr)));
     }
 
+    // A handle DREAM created and has since closed -> {error, einval}, matching
+    // OTP's `prim_inet:sockname` -> dead-port `ctl_cmd` -> `{error, einval}`.
+    if is_closed_handle(&rref) {
+        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+    }
+
     Err(badarg())
 }
 
@@ -2644,6 +2802,13 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
     // UDP path: the bound address was captured at open time.
     if let Some(addr) = crate::udp::try_udp_local_addr(&rref) {
         return Ok(ok_tuple(Term::from(addr.port() as i64)));
+    }
+
+    // A handle DREAM created and has since closed -> {error, einval}. OTP's
+    // `inet:port/1` delegates to `prim_inet:sockname`, whose dead-port
+    // `ctl_cmd` yields `{error, einval}` (not a `{ok, _}` it can unwrap).
+    if is_closed_handle(&rref) {
+        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
     }
 
     Err(badarg())
@@ -4059,27 +4224,53 @@ mod tests {
         );
     }
 
+    /// `gen_tcp:controlling_process/2` on a *live listener* returns `ok`, not
+    /// `{error, einval}`.
+    ///
+    /// OTP's wrapper (gen_tcp.erl:1031) calls `inet_db:lookup_socket(S)` first;
+    /// a listening socket is open, so the lookup succeeds and the transfer is a
+    /// no-op `ok` (there is no active-mode owner state to re-target on a
+    /// listener). Verified against OTP 29.0.1:
+    ///   {ok,L}=gen_tcp:listen(0,[]), gen_tcp:controlling_process(L, Pid) -> ok
+    ///
+    /// (The earlier revision of this test asserted `{error, einval}` on the
+    /// untested assumption `port_info(connected) =:= undefined -> einval`; that
+    /// was never differentially confirmed and is wrong -- OTP returns `ok`.)
     #[test]
-    fn controlling_process_unknown_socket_returns_einval() {
+    fn controlling_process_live_listener_returns_ok() {
         let rt = rt();
         let _g = rt.enter();
-        // A listener handle is a Resource but is not in SOCKET_TABLE, so it is an
-        // unknown *socket* handle -- OTP's port_info(connected) =:= undefined
-        // branch -> {error, einval}.
         let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
         let lref = rref_term(&listen);
+        let result = bif_controlling_process_2_inner(lref, pid_term(1)).expect("must not raise");
+        assert!(
+            is_ok_atom(&result),
+            "controlling_process on a live listener must return ok, got {result:?}"
+        );
+    }
+
+    /// `gen_tcp:controlling_process/2` on a *closed* handle returns
+    /// `{error, closed}` (gen_tcp.erl:1031 `inet_db:lookup_socket/1` miss), not a
+    /// raised `badarg`. OTP 29.0.1 differential.
+    #[test]
+    fn controlling_process_closed_handle_returns_closed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
+        let lref = rref_term(&listen);
+        let _ = bif_close_1_inner(lref.clone()).expect("close must not raise");
         let result = bif_controlling_process_2_inner(lref, pid_term(1)).expect("must not raise");
         match result.view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 match (elems[0].view(), elems[1].view()) {
                     (ReprView::Atom(e), ReprView::Atom(r)) => {
                         assert_eq!(e.atom().as_str(), "error");
-                        assert_eq!(r.atom().as_str(), "einval");
+                        assert_eq!(r.atom().as_str(), "closed");
                     }
-                    _ => panic!("expected {{error, einval}}, got {result:?}"),
+                    _ => panic!("expected {{error, closed}}, got {result:?}"),
                 }
             }
-            _ => panic!("expected {{error, einval}}, got {result:?}"),
+            _ => panic!("expected {{error, closed}}, got {result:?}"),
         }
     }
 
@@ -6489,5 +6680,191 @@ mod tests {
         // Off-slot (no set_current_pid): nothing of ours is queued, and a bare
         // drain would discard concurrent tests' completions from the shared
         // global inbox -- so we do not drain here.
+    }
+
+    // -----------------------------------------------------------------------
+    // Closed-socket / closed-listener query contract (OTP 29.0.1 differential)
+    // -----------------------------------------------------------------------
+    //
+    // A handle DREAM created and has since closed must yield an *error value*,
+    // not a raised exception, on the inspection / data-path BIFs. OTP keeps the
+    // closed term `is_port/1`-true: the inet/gen_tcp wrappers take their normal
+    // clause and surface an error-as-value:
+    //
+    //   sockname / peername / port -> {error, einval}  (prim_inet ctl_cmd on a
+    //                                                    dead port; gen_tcp.erl)
+    //   recv / send / accept       -> {error, closed}  (inet_db:lookup_socket
+    //                                                    miss; gen_tcp.erl)
+    //   controlling_process        -> {error, closed}  (gen_tcp.erl:1031)
+    //
+    // Before this fix DREAM removed the table entry on close and the affected
+    // BIFs fell through to `badarg`. These tests pin the OTP-faithful shapes.
+    //
+    // OTP sources:
+    // - `erts/preloaded/src/prim_inet.erl` `ctl_cmd/3`
+    //   (`catch error:_ -> {error, einval}`)
+    // - `lib/kernel/src/gen_tcp.erl` `send/2`, `recv/2`, `accept/1`,
+    //   `controlling_process/2` (`inet_db:lookup_socket/1` miss -> `{error,
+    //   closed}`)
+
+    /// A throwaway pid term (the closed-handle paths do not gate on the pid).
+    fn self_pid_term() -> Term {
+        let node: erly_symbols::Atom = "nonode@nohost".parse().expect("atom");
+        Term::pid(dreamvm_term::Pid::new(erly_symbols::Pid::new(
+            node, 7, 0, 0,
+        )))
+    }
+
+    /// A resource term that is *not* in any live socket / listener / UDP table
+    /// and was never closed -- a genuinely foreign handle. Built from a real
+    /// bound `TcpListener` wrapped in a `Resource` but deliberately NOT passed to
+    /// `register_listener`, so no table entry and no closed-key tombstone exists
+    /// for it.
+    fn make_unregistered_resource_term() -> Term {
+        let std_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind throwaway listener");
+        std_listener.set_nonblocking(true).expect("set_nonblocking");
+        let listener = TcpListener::from_std(std_listener).expect("from_std");
+        let state = Resource::new(ListenerState::new(listener, None));
+        Term::resource(state.as_resource_ref())
+    }
+
+    /// Assert `t` is the 2-tuple `{error, Reason}` and return the reason atom.
+    fn error_reason_atom(t: &Term) -> String {
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(tag), ReprView::Atom(reason))
+                        if tag.atom().as_str() == "error" =>
+                    {
+                        reason.atom().as_str().to_string()
+                    }
+                    _ => panic!("expected {{error, Atom}}, got {t:?}"),
+                }
+            }
+            _ => panic!("expected {{error, Reason}} 2-tuple, got {t:?}"),
+        }
+    }
+
+    /// A connected TCP socket that has been closed reports its inspection BIFs as
+    /// `{error, einval}` and its data-path BIFs as `{error, closed}` -- never a
+    /// raised `badarg`. OTP 29.0.1 differential.
+    #[test]
+    fn closed_connected_socket_queries_return_error_values_not_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // Close the connected socket; the handle is now a stale-but-once-valid
+        // socket term (OTP: still `is_port/1`-true).
+        let closed = bif_close_1_inner(sock.clone()).expect("close must not raise");
+        assert!(is_ok_atom(&closed), "close returns ok, got {closed:?}");
+
+        // Inspection BIFs -> {error, einval}.
+        let sn = bif_sockname_1_inner(sock.clone()).expect("sockname must not raise");
+        assert_eq!(error_reason_atom(&sn), "einval");
+        let pn = bif_peername_1_inner(sock.clone()).expect("peername must not raise");
+        assert_eq!(error_reason_atom(&pn), "einval");
+        let pt = bif_port_1_inner(sock.clone()).expect("port must not raise");
+        assert_eq!(error_reason_atom(&pt), "einval");
+
+        // Data-path BIFs -> {error, closed}.
+        let snd = t_send_2(sock.clone(), binary(b"x")).expect("send must not raise");
+        assert_eq!(error_reason_atom(&snd), "closed");
+        let rcv = t_recv_2(sock.clone(), int(0)).expect("recv/2 must not raise");
+        assert_eq!(error_reason_atom(&rcv), "closed");
+        let rcv3 = t_recv_3(sock.clone(), int(0), int(100)).expect("recv/3 must not raise");
+        assert_eq!(error_reason_atom(&rcv3), "closed");
+
+        // controlling_process -> {error, closed} (gen_tcp.erl:1031 lookup miss).
+        let cp = bif_controlling_process_2_inner(sock.clone(), self_pid_term())
+            .expect("controlling_process must not raise");
+        assert_eq!(error_reason_atom(&cp), "closed");
+
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// A closed TCP listener reports the same closed-handle contract as a closed
+    /// connected socket, and `accept` on it returns `{error, closed}` (not a
+    /// raised `badarg`). OTP 29.0.1 differential.
+    #[test]
+    fn closed_listener_queries_return_error_values_not_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener = rref_term(&listen_result);
+
+        let closed = bif_close_1_inner(listener.clone()).expect("close must not raise");
+        assert!(is_ok_atom(&closed), "close returns ok, got {closed:?}");
+
+        // Inspection BIFs -> {error, einval}.
+        assert_eq!(
+            error_reason_atom(&bif_sockname_1_inner(listener.clone()).expect("sockname")),
+            "einval"
+        );
+        assert_eq!(
+            error_reason_atom(&bif_peername_1_inner(listener.clone()).expect("peername")),
+            "einval"
+        );
+        assert_eq!(
+            error_reason_atom(&bif_port_1_inner(listener.clone()).expect("port")),
+            "einval"
+        );
+
+        // accept on a closed listener -> {error, closed} (not badarg).
+        let acc = t_accept_1(listener.clone()).expect("accept must not raise");
+        assert_eq!(error_reason_atom(&acc), "closed");
+    }
+
+    /// A *live* listener has no peer: `inet:peername` is `{error, enotconn}`, and
+    /// the data-path BIFs (`send`/`recv`) are `{error, enotconn}` as well -- OTP
+    /// rejects a data request on a socket with no connected peer. OTP 29.0.1.
+    #[test]
+    fn live_listener_peer_and_data_path_return_enotconn() {
+        let rt = rt();
+        let _g = rt.enter();
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener = rref_term(&listen_result);
+
+        // peername on an unconnected (listening) socket -> enotconn.
+        let pn = bif_peername_1_inner(listener.clone()).expect("peername must not raise");
+        assert_eq!(error_reason_atom(&pn), "enotconn");
+
+        // send / recv on a listener -> enotconn (no peer to talk to).
+        let snd = t_send_2(listener.clone(), binary(b"x")).expect("send must not raise");
+        assert_eq!(error_reason_atom(&snd), "enotconn");
+        let rcv = t_recv_2(listener.clone(), int(0)).expect("recv must not raise");
+        assert_eq!(error_reason_atom(&rcv), "enotconn");
+
+        // controlling_process on a *live* listener is a no-op ok (gen_tcp.erl:
+        // lookup_socket finds an open socket; nothing to re-target on a listener).
+        let cp = bif_controlling_process_2_inner(listener.clone(), self_pid_term())
+            .expect("controlling_process must not raise");
+        assert!(
+            is_ok_atom(&cp),
+            "cp on live listener returns ok, got {cp:?}"
+        );
+
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// A resource term that was *never* one of DREAM's sockets/listeners is a
+    /// genuine `badarg` on the data path -- the closed-handle relaxation must not
+    /// swallow truly-foreign handles. (OTP `function_clause`s on a non-port; both
+    /// are raised exceptions, so DREAM's `badarg` is the in-family stance.)
+    #[test]
+    fn unknown_resource_still_raises_on_data_path() {
+        let rt = rt();
+        let _g = rt.enter();
+        // A fresh, never-registered resource ref.
+        let foreign = make_unregistered_resource_term();
+        assert!(
+            bif_send_2_inner(foreign.clone(), binary(b"x")).is_err(),
+            "send on a foreign resource must raise, not return an error value"
+        );
+        assert!(
+            bif_sockname_1_inner(foreign).is_err(),
+            "sockname on a foreign resource must raise"
+        );
     }
 }
