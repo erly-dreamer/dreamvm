@@ -12,9 +12,12 @@ ADR 0007. See `docs/design/02-roadmap.md`.
 > **PRIORITY (2026-06-15): functional parity FIRST; Gate-2 perf drift is
 > DEFERRED.** The remaining work is dominated by Gate-1 functional-parity
 > items (the `# v0.6-IN` section below). The Gate-2 perf residual (the
-> interpreter dispatch cliff + parallelism) is reframed per ADR 0018 and
-> **de-prioritised until the functional-parity backlog is clear** -- it is
-> NOT a v0.6-blocking engineering task. Its analysis + the eventual
+> interpreter dispatch cliff + parallelism) is reframed per ADR 0019
+> (adjudicating 0017/0018 -- DECIDED) and **de-prioritised until the
+> functional-parity backlog is clear** -- it is NOT a v0.6-blocking
+> engineering task, EXCEPT the Phase-0.5 aggregate application gate, which
+> ADR 0019 promotes to a hard v0.6 release-readiness gate (see `# v0.6-IN`).
+> Its analysis + the eventual
 > path-to-parity live in the OWNER crate docs (`dreamvm-interp.md`
 > "Gate-2 dispatch performance", `dreamvm-jit-cranelift.md` "Current
 > state -> Gate-2", `dreamvm-sched.md` "Gate-2 parallelism -- R6") and
@@ -1437,29 +1440,42 @@ direction already settled.
   pre-check to the external-fun arm (mirror `try_arm_halt_via_apply`).
   Unusual path; low priority.
 - **`list_to_existing_atom/1` + `binary_to_existing_atom/{1,2}` never
-  raise `badarg` for absent atoms.** Both BIFs
-  (`dreamvm-bif-erlang/src/stdlib.rs`) delegate to the always-create path,
-  so `list_to_existing_atom("never_seen")` returns the atom where C BEAM
-  raises `error:badarg` (byte-confirmed against OTP 29.0.1). This is a
-  REAL BEAM-compat divergence on pure-BEAM input, NOT an additive
-  extension: `*_existing_atom` is the idiomatic safe way to convert
-  untrusted strings to atoms (the whole reason it exists vs
-  `list_to_atom`), so `try ... catch error:badarg -> reject end` is
-  correct OTP code, not an anti-pattern -- the in-code doc framing
-  ("additive extension / anti-pattern") is wrong and should be corrected
-  to point here. **Why it is not a quick fix:** a faithful "exists"
-  predicate needs a single authoritative registry of every atom the node
-  has ever observed (loaded module atoms + runtime `list_to_atom` +
-  dist-received + register/whereis). DREAM has none: `erly_symbols::Atom`
-  is bare `Arc<str>` with no global table (deliberate -- cheap clone, no
-  atom GC), and the per-scheduler `dreamvm-atom-table`s are not
-  authoritative (atoms exist as terms via throwaway-table interning +
-  content-based `AtomIndex` equality, so `by_name` on any one table gives
-  false `badarg`s). A fix is identity-architecture territory
-  (`erly-symbols`, ADR 0004 -- DREAM wraps, does not fork) and would add a
-  node-global observed-atom set that every atom-creation path feeds.
-  Erly-first. Low frequency in practice (most calls target atoms that do
-  exist), but a strict compat item.
+  raise `badarg` for absent atoms -- DESIGNED, the fix is small (earlier
+  "identity-architecture / erly-first / no registry" framing was STALE).**
+  Both BIFs (`dreamvm-bif-erlang/src/stdlib.rs`) delegate to the
+  always-create path and mint atom terms through a *throwaway*
+  `AtomTable::default()` (`stdlib.rs` `atom_term()`), so
+  `list_to_existing_atom("never_seen")` returns the atom where C BEAM
+  raises `error:badarg` (byte-confirmed vs OTP 29.0.1, `bif.c`
+  `list_to_existing_atom_1` -> `erts_atom_get` -> absent -> BADARG). Real
+  BEAM-compat divergence on pure-BEAM input (the idiomatic safe
+  untrusted-string->atom path); the in-code "additive extension /
+  anti-pattern" doc framing is wrong and gets corrected by the fix.
+  **Root cause is narrow:** DREAM ALREADY has a single node-global
+  authoritative atom registry -- the one `dreamvm-atom-table::AtomTable`
+  shared by `Arc::clone` to every scheduler + the dist layer
+  (`daemon_cmd.rs` "they share this one table"), already fed by the loader
+  (`AtomTableLowerer`), dist receive (`etf_to_dream`), and
+  register/whereis. It is the structural analogue of OTP's
+  `erts_atom_table` and exposes the read-only `by_name` predicate (= OTP
+  `erts_atom_get`, `atom.c:381`); BIFs reach it via
+  `ProcessBifCtx.atom_table`. The ONLY gap: `list_to_atom`/`binary_to_atom`
+  mint through the throwaway table instead of interning into the node
+  table, leaving the observed-set incomplete. **Fix (NO erly change --
+  ADR-0004-clean; the observed-set is a DREAM runtime subsystem, the ADR
+  homes the atom *table* in `dreamvm-atom-table`, identity stays canonical
+  in `erly-symbols`):** add `AtomTable::existing{,_latin1}` (= `by_name` +
+  OTP 255-char early-out); move `list_to_atom`/`binary_to_atom` and the two
+  `*_existing_atom` BIFs onto the intercept dispatcher
+  (`dispatch_erlang_runtime_bif`) so create-path interns into
+  `ctx.atom_table` (OTP `am_atom_put`) and exists-path does a read-only
+  `existing` lookup, raising `badarg` on absence; delete the throwaway
+  `atom_term()` helper + the superseded `#[bif]` registrations. Get the
+  latin1/utf8 canonicalization right for `binary_to_existing_atom`
+  (`erl_unicode.c` `ERTS_ATOM_ENC_LATIN1`). Differential-test vs OTP 29
+  (insert-then-find ordering, utf8/latin1, over-cap). Memory: atoms never
+  freed in production (matches OTP + erly), capped by `+t`; single-tenant
+  trust model makes exhaustion out-of-scope.
 - **Daemon banner residual:** `NodeTerminated` in `daemon_cmd.rs` drive
   thread uses raw `eprintln!` (not `daemon_enote!`) -- a crash path that
   should be gated on shell mode.
@@ -1517,26 +1533,43 @@ direction already settled.
   half (`setup_closure_entry`/`ApplyFunCall`, interp lib.rs ~4604-4660)
   is still deferred. (Related: the `apply_fun` substrate smell in the
   cross-cutting observations.)
-- **`controlling_process/2` mailbox flush.** Owner-gate done in inet+ssl, and
-  the process-BIF dispatch path resolves `ssl:controlling_process/2`; the
-  remaining gap is the FLUSH (re-deliver queued `{tcp,..}`/`{ssl,..}` from old
-  owner to new), which needs cross-process mailbox access in `dreamvm-sched` --
-  part of the shared "scheduler mailbox-manipulation from a BIF" capability
-  below.
-- **Scheduler mailbox-manipulation capability** (unblocks several): pg
-  `demonitor/2` flush, `controlling_process/2` flush. All need a way for a BIF
-  to drain/rewrite another process's mailbox via the scheduler. Design it once.
-  (Dist `DemonitorPName` does NOT need this -- it only removes a `monitors_in`
-  entry on the named process; done in the live-path name/alias resolution
-  chunk above.)
+- **Self-mailbox sweep capability (BIF-driven `receive ... after 0`
+  equivalent) -- DESIGNED.** OTP does NOT rewrite another process's mailbox
+  for any of these consumers (verified): `inet:tcp_sync_input/3`
+  (`inet.erl:4623`) and `pg:flush/1` (`pg.erl:672`) are caller-side
+  `receive Pat -> ... after 0` loops over the caller's OWN queue;
+  `ssl:controlling_process/2` (`ssl.erl:2745` -> `ssl_gen_statem:new_user`,
+  `ssl_gen_statem.erl:815`) does not flush at all (it swaps the monitor +
+  user pid). DREAM lost the Erlang-level loop by reimplementing inet/ssl/pg
+  as native Rust, so the heavyweight "drain/rewrite ANOTHER process's
+  mailbox via the scheduler" primitive the backlog imagined is NOT
+  OTP-faithful and NOT needed. DECISION: add a synchronous **self-mailbox
+  sweep** to `dreamvm-process`
+  (`Process::sweep_mailbox(FnMut(&Term) -> SweepAction{Keep|Remove|Forward{to}})`),
+  exposed via `ProcessBifCtx::flush_mailbox_matching`. Synchronous because
+  the target is always `self` on its home scheduler (no cross-process reach,
+  no new `CrossSchedSignal`, no `BifReturn::Trap`); flush the signal queue
+  first (the receive-path drain) to honour `after 0`; FIFO/receive-order
+  preserved for `Keep`. `Forward{to}` MUST delegate to `ProcessTable::send`
+  so the C4 off-heap detach (`table.rs:368` `detach_remote_msg` ->
+  `copy_into(off_heap)`) and cross-sched routing are inherited, never
+  hand-rolled; `Remove` drops in place (no cross-boundary move).
+  Consumers: (a) **inet `controlling_process/2`** -- `Forward` queued
+  `{tcp|udp|tcp_closed|udp_closed|inet_async,Socket,_}` to the new owner
+  (only messages enqueued since the last `socket_delivery` drain; undrained
+  data is already re-targeted by `set_owner`, `tcp.rs:1686`). (b) **pg
+  `demonitor/2`** -- `Remove` queued `{Ref,join|leave,_,_}`. (c) **ssl
+  `controlling_process/2`** -- NO flush (OTP doesn't; the `set_owner`
+  re-target suffices; close this leg). (d) Dist `DemonitorPName` does NOT
+  need this (only removes a `monitors_in` entry). Differential tests vs
+  pinned C BEAM with data queued BEFORE the transfer. Plan: `dreamvm-process`
+  primitive (+ FIFO/Remove/Forward unit tests) -> `ProcessBifCtx` exposure
+  -> inet + pg consumers -> differential.
 - **pg per-scope host isolation + `demonitor/2` flush.** `PgHostHandle`
   (`dreamvm-host-runtime`) has no scope parameter, so pg scopes collapse onto
   one host (OTP `pg:start_link(s1)`+`s2` are independent). DECISION: add a scope
-  param to the host API. The demonitor flush is the mailbox-manipulation item.
-- **Top-level bare tail-call into a trapping BIF -> `UnsupportedInstruction`.**
-  OTP rewrites heavy tail-BIF sites into a resumable `i_call_ext + deallocate_return`
-  frame; DREAM's `Deallocate + CallExtOnly` with an empty stack has no frame to
-  resume into. FIX: synthesize a top-level resume frame (interp substrate).
+  param to the host API. (The `demonitor/2` flush half is the self-mailbox
+  sweep above.)
 - **Export dual-source-of-truth** (investigate first). `function_exported/3`
   answers from the ExpT-derived registry while external dispatch scans
   `module.functions`. A mutated `.beam` (ExpT `fact/99` vs body `fact/1`) yields a
@@ -1545,12 +1578,13 @@ direction already settled.
   auditor's OTP-29 result (`function_exported(factorial,fact,99) -> false`) before
   acting -- it suggests OTP WOULD register the corrupted arity. Spans ir/sched/
   bif-erlang/interp.
-- **inet option strictness.** DECISION: (a) closed-socket
-  `setopts/getopts -> {error,einval}` -- do it (low Phoenix risk). (b) `setopts`
-  unknown-option strictness: the leniency masks UNIMPLEMENTED options, not
-  truly-unknown ones, so the chunk is "audit which options Phoenix/Cowboy pass
-  that DREAM ignores -> IMPLEMENT those -> then make truly-unknown strict (einval)",
-  gated on a `just acceptance` run.
+- **inet option strictness (residual: unknown-option strictness only).**
+  The closed-socket `setopts/getopts -> {error,einval}` leg is DONE (shipped
+  with OTP citations + 4 tests in `dreamvm-bif-inet/src/tcp.rs`). Remaining:
+  `setopts` unknown-option strictness -- the leniency masks UNIMPLEMENTED
+  options, not truly-unknown ones, so the chunk is "audit which options
+  Phoenix/Cowboy pass that DREAM ignores -> IMPLEMENT those -> then make
+  truly-unknown strict (einval)", gated on a `just acceptance` run.
   (The `+fnl`/`+fnu`/`+fna` filename-encoding flag is wired through
   `file:native_name_encoding/0`; **residual:** the `w|i|e` warning-mode suffix
   is parsed but discarded -- it selects wrongly-coded-name reporting, a channel
@@ -2360,12 +2394,15 @@ OWNER crate docs. Do NOT pull these ahead of parity.
 > A tool that OOMs is a bug to fix now; a tool that merely runs slower than
 > OTP is the deferred ratio.
 
-**Reframed bar (ADR 0018):** gate on application workloads + the compute
-mix under realistic parallel load, NOT pure-dispatch microbenches.
-fib-class microbenches are documented at "best-achievable by the in-scope
-interpreter" (the structural cost of a safe-Rust switch interpreter vs C
-BEAM's threaded-code + copy-patch JIT). The dispatch cliff is ~26x/thread
-on saturation, ~46x fib.
+**Reframed bar (ADR 0019, adjudicating 0017/0018 -- DECIDED, no longer
+"reserved for Daniel"):** the bar is per-workload-class. The
+dispatch-dominated classes (fib + message-saturation) are gated at
+"best-achievable by the in-scope interpreter" -- the oracle is BeamAsm-JIT
+(`emu_flavor=jit` on the pinned `erl`), so the comparison is
+interpreter-vs-JIT and 1.5x is structurally unreachable by any v0.6-scoped
+interpreter lever. The production commitment is the **aggregate application
+gate (Phase 0.5)**, now a hard v0.6 release-readiness gate (promoted to
+`# v0.6-IN`). The dispatch cliff is ~26x/thread on saturation, ~46x fib.
 
 - **The dispatch cliff (owner: `dreamvm-interp.md` "Gate-2 dispatch
   performance").** Cheap squeeze levers (narrow, never close): sound
@@ -2387,14 +2424,17 @@ on saturation, ~46x fib.
   (socket-resource migration so a process keeps in-flight async I/O across
   schedulers) is scaling-hygiene, NOT a per-thread-gap closer. Required
   before any "app workloads pass under parallel load" claim is honest.
-- **Phase 0.5 -- the measurement that may dissolve the problem.** Before
-  any big perf spend: benchmark a REALISTIC application (mixed
-  compute+IO+messaging) under parallel load on a quiesced host, with
-  per-workload flamegraph attribution. Most production BEAM workloads are
-  message/IO/GC-bound (C4 + scheduler + mailbox already competitive); if a
-  real app lands within 1.5x aggregate, Gate-2 is met for what matters and
-  the JIT is a 1.x nicety, not a v0.6 blocker. This decides whether the
-  JIT is ever a v0.6 commitment.
+- **Phase 0.5 -- the aggregate application gate (HARD v0.6 release-readiness
+  gate per ADR 0019; also tracked under `# v0.6-IN`).** Stand up a REALISTIC
+  mixed-workload app (compute+IO+messaging+GC) under parallel load on a
+  quiesced host, with per-workload flamegraph attribution vs the OTP 29.0.1
+  BeamAsm oracle. Within ~1.5x aggregate => Gate-2 met for v0.6; the JIT is
+  a 1.x nicety. Beyond => the attribution names the dominant lever on a real
+  app (not a microbench) and re-arms the substrate-vs-JIT decision on
+  evidence. Functional prerequisites (Phoenix.Tracker map-comp crash;
+  multi-scheduler N>1 WS-serving) are FIXED -- the owed step is to verify
+  they hold and build the rig, not re-fix. This is no longer "may dissolve
+  the problem"; it is the gate.
 
 Scattered perf prose elsewhere in this file (the `## Substrate` R6
 entries, the `## GC + reduction model` dispatch-match-tax entry) is
