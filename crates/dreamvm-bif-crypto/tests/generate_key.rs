@@ -419,6 +419,16 @@ fn generate_key_dh_small_prime_verify_pub() {
 }
 
 /// DH 3-arity: supply a known private key and verify the public value.
+///
+/// NOTE -- documented divergence from OTP 29: OTP links OpenSSL 3.0, whose
+/// `EVP_PKEY_keygen` ignores a caller-supplied DH private key and randomises,
+/// so OTP's `generate_key(dh, [P,G], PrivKey)` is non-deterministic and does
+/// not honour `PrivKey` (verified live against OTP 29.0.1). DREAM keeps the more
+/// useful deterministic re-derive (`Pub = G^PrivKey mod P`); the divergence is
+/// confined to this explicit-private-key path and never reaches the wire. See
+/// the `generate_key.rs` module-level "DH" doc. The byte-faithful, deterministic
+/// agreement primitive both VMs share is `compute_key(dh, ...)`, pinned in
+/// `key_agreement_oracle.rs`.
 #[test]
 fn generate_key_dh_known_private_3arity() {
     let bif_table = BifTable::new();

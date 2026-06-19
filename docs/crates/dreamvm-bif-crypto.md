@@ -135,13 +135,23 @@ implements an algorithm.
 - **`crypto:mod_pow/3`** -- bignum modular exponentiation. Args and result are
   `key_integer()` (integer or big-endian binary). Returns `error` atom for zero
   modulus. Backend: `num-bigint::BigUint::modpow`.
-- **`crypto:compute_key/4`** -- ECDH shared-secret derivation:
-  `compute_key(ecdh, OthersPublicKey, MyPrivateKey, Params)`. `Params` =
-  `x25519` (raw 32-byte secret, RFC 7748), `secp256r1`/`prime256v1` (32-byte
-  X-coordinate), or `secp384r1` (48-byte X-coordinate). Other types/curves raise
-  `notsup`. Backends: `x25519-dalek`, `p256`/`p384` ECDH. Byte order verified
-  byte-for-byte against OTP 29.0.1 (RFC 7748 6.1 vector for x25519).
-  OTP source: `lib/crypto/src/crypto.erl:compute_key/4`.
+- **`crypto:compute_key/4`** -- shared-secret derivation:
+  - `compute_key(ecdh, OthersPublicKey, MyPrivateKey, Curve)`: `Curve` =
+    `x25519` (raw 32-byte secret, RFC 7748), `secp256r1`/`prime256v1` (32-byte
+    X-coordinate), `secp384r1` (48-byte X-coordinate), or `secp521r1` (66-byte
+    X-coordinate). Backends: `x25519-dalek`, `p256`/`p384`/`p521` ECDH.
+  - `compute_key(dh, OthersPublic, MyPrivate, [P, G])`: classic finite-field
+    Diffie-Hellman, returns `OthersPublic^MyPrivate mod P` (big-endian binary).
+    This is deterministic and honours `MyPrivate` in OTP (it equals
+    `crypto:mod_pow/3`), so DREAM pins it byte-for-byte. It is the primitive the
+    SSH (`ssh_transport`) and TLS-1.2 finite-field key exchanges drive. Backend:
+    `num-bigint::BigUint::modpow`.
+  - Other types/curves raise `notsup`. Byte order verified byte-for-byte against
+    OTP 29.0.1 (RFC 7748 6.1 vector for x25519; fixed-key KATs for
+    secp256r1/secp384r1 + DH; cross-direction round-trip for secp521r1).
+    See `tests/key_agreement_oracle.rs`.
+  OTP source: `lib/crypto/src/crypto.erl:compute_key/4`,
+  `lib/crypto/c_src/{ec.c,dh.c}`.
 - **`crypto:public_encrypt/4`** -- RSA PKCS1v1.5 (default) or OAEP encryption.
   Key = `[E, N]` (big-endian key_integer list). Backend: `rsa` 0.9. The OAEP
   digest is SHA-1, matching OTP's default (`rsa_oaep_md = NULL` -> OpenSSL
@@ -344,11 +354,17 @@ a consumer requires ed448 or a context-bearing Ed25519 mode.
   `crypto:sign/verify(eddsa, none, ...)`) + ecdh (backed by
   `crypto:generate_key(ecdh, ...)` + `crypto:compute_key(ecdh, ...)`; also
   satisfies the TLS 1.3 gate `tls_record:sufficient_crypto_support/1`).
-  `dh` removed: not backed as a DREAM BIF, not required by the TLS 1.3 gate,
-  and DREAM has no TLS 1.2 path.
-- `curves`: secp256r1, secp384r1, x25519, ed25519 -- all backed by
-  `crypto:generate_key`/`compute_key` (p256/p384 ECDH; x25519 via `x25519-dalek`;
-  ed25519 via `ed25519-dalek` + the eddsa sign/verify BIFs).
+  `dh` is intentionally *not* advertised even though it is backed
+  (`crypto:generate_key(dh, ...)` + `crypto:compute_key(dh, ...)`): it is not a
+  TLS-1.3 gate atom and DREAM has no OTP TLS-1.2 handshake path, so advertising
+  it would imply a finite-field-DH TLS capability DREAM does not drive.
+  Advertising fewer algorithms than are backed is the OTP-conservative
+  convention; the DH BIFs remain available to direct callers (SSH kex).
+- `curves`: secp256r1, secp384r1, secp521r1, x25519, ed25519 -- all backed by
+  `crypto:generate_key`/`compute_key` (p256/p384/p521 ECDH; x25519 via
+  `x25519-dalek`; ed25519 via `ed25519-dalek` + the eddsa sign/verify BIFs).
+  secp256r1/secp384r1/secp521r1 are additionally ECDSA-backed by
+  `crypto:sign`/`verify`.
 - `rsa_opts`: rsa_pkcs1_padding + rsa_pkcs1_pss_padding -- both backed by
   `crypto:sign/5` + `crypto:verify/6` (PSS with the digest-length default salt
   and explicit `{rsa_pss_saltlen, N}`; cross-verified against OTP 29.0.1).
@@ -386,6 +402,22 @@ valid 256-byte signature); DREAM cannot match this with the current backend. Thi
 is the remaining divergence -- documented here, not silent. Promote if a consumer
 requires distinct MGF1 md (the forcing function is adding a PSS backend that
 accepts two independent digests).
+
+**DH `generate_key/3` explicit-private-key (documented divergence, not silent).**
+OTP 29 links OpenSSL 3.0, whose `EVP_PKEY_keygen` *ignores* a caller-supplied DH
+private key: `crypto:generate_key(dh, [P,G], PrivKey)` generates a fresh random
+scalar on every call and does NOT honour `PrivKey` (probed live against OTP
+29.0.1: two calls return distinct keypairs and the returned private key is not
+the supplied value -- it is a random ~200-bit scalar even for a MODP group).
+DREAM instead honours the supplied private key and re-derives deterministically
+(`Pub = G^PrivKey mod P`). This is the more useful contract for a deterministic
+VM, so it is kept rather than copying OpenSSL 3.0's surprising no-op. The
+divergence is confined to this one explicit-private-key path; the `/2` and
+`undefined` paths (fresh random key) match OTP behaviourally, and it never
+reaches the wire. The byte-faithful, deterministic part both VMs share is
+`compute_key(dh, OthersPublic, MyPrivate, [P,G]) = OthersPublic^MyPrivate mod P`
+(OTP honours `MyPrivate` and matches `mod_pow/3` exactly) -- pinned byte-for-byte
+in `tests/key_agreement_oracle.rs`.
 
 ## Password hashing -- SHIPPED (see `dreamvm-bif-password`)
 

@@ -228,13 +228,11 @@ fn public_key_atoms() -> Vec<Term> {
 
 fn curve_atoms() -> Vec<Term> {
     // P-256 is the TLS-1.3 gate atom (`secp256r1` is its NIST/SEC name).
-    // secp256r1 + secp384r1 (p256/p384 ECDH) and x25519 (x25519-dalek) are
-    // crate-backed by `crypto:generate_key`/`compute_key`; `ed25519` is backed
-    // by `crypto:generate_key(eddsa, ed25519)` + eddsa sign/verify.
-    // secp521r1 (p521) is ECDSA-backed by `crypto:sign/verify` -- ECDSA-only for
-    // now (ECDH generate_key/compute_key still cover only secp256r1/secp384r1),
-    // but `supports(curves)` reports any curve operable in *some* operation, and
-    // secp521r1 sign/verify is wired + OTP-cross-verified, so it belongs here.
+    // secp256r1 + secp384r1 + secp521r1 (p256/p384/p521) are crate-backed for
+    // both ECDH (`crypto:generate_key`/`compute_key`) and ECDSA
+    // (`crypto:sign`/`verify`); x25519 (x25519-dalek) is ECDH-backed; `ed25519`
+    // is backed by `crypto:generate_key(eddsa, ed25519)` + eddsa sign/verify.
+    // All five are OTP-cross-verified, so they belong here.
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();

@@ -18,8 +18,13 @@
 //! |--------|---------------------|----------------------------|----------------------|
 //! | `ecdh` | `secp256r1`         | 65-byte uncompressed SEC1  | 32-byte scalar BE    |
 //! | `ecdh` | `secp384r1`         | 97-byte uncompressed SEC1  | 48-byte scalar BE    |
+//! | `ecdh` | `secp521r1`         | 133-byte uncompressed SEC1 | 66-byte scalar BE    |
 //! | `rsa`  | `{ModBits, PubExp}` | `[E, N]` key_integer list  | `[E,N,D,P1,P2,E1,E2,C]` |
 //! | `dh`   | `[P, G]`            | `key_integer()` binary     | `key_integer()` binary |
+//!
+//! `crypto:compute_key/4` mirrors this: `ecdh` over secp256r1/secp384r1/
+//! secp521r1/x25519 (raw X-coordinate / 32-byte secret) and `dh` over `[P, G]`
+//! (`OthersPublic^MyPrivate mod P`).
 //!
 //! ## ECDH
 //!
@@ -56,7 +61,33 @@
 //!
 //! Returns `{y_bin, x_bin}` where both are big-endian binaries.
 //!
-//! OTP source: `lib/crypto/c_src/dh.c:dh_generate_key_nif`.
+//! **Documented divergence -- DH `generate_key/3` with an explicit private key.**
+//! OTP 29 links OpenSSL 3.0, and OpenSSL 3.0's `EVP_PKEY_keygen` *ignores* a
+//! caller-supplied DH private key: `crypto:generate_key(dh, [P,G], PrivKey)`
+//! generates a fresh random scalar every call (verified live -- two calls return
+//! distinct keypairs and the returned private key is not the supplied value).
+//! DREAM instead *honours* the supplied private key and re-derives
+//! deterministically (`y = G^PrivKey mod P`). The divergence only affects the
+//! random-vs-honoured choice on an explicit-private-key `generate_key/3` call; it
+//! never reaches the wire, since the agreement primitive
+//! (`compute_key/4`, below) is the byte-faithful, deterministic part both VMs
+//! share. DREAM's deterministic re-derive is the more useful contract for a VM
+//! (a supplied private key is supplied for a reason), so it is kept rather than
+//! copying OpenSSL 3.0's surprising no-op semantics. The 2-arity / `undefined`
+//! path (fresh random key) matches OTP behaviourally.
+//!
+//! ## DH compute_key
+//!
+//! `crypto:compute_key(dh, OthersPublic, MyPrivate, [P, G])` ->
+//! `OthersPublic^MyPrivate mod P` as a big-endian binary. This *is* deterministic
+//! in OTP and honours `MyPrivate` (it matches `crypto:mod_pow/3` exactly,
+//! verified live), so DREAM pins it byte-for-byte against OTP 29.0.1. This is the
+//! primitive the SSH (`ssh_transport`) and TLS-1.2 finite-field key exchanges
+//! drive.
+//!
+//! OTP source: `lib/crypto/c_src/dh.c:dh_generate_key_nif`,
+//!             `dh_compute_key_nif`,
+//!             `lib/crypto/src/crypto.erl:generate_key/3` (dh arm).
 //! Backend: `num-bigint::BigUint::modpow` + `rand::rngs::OsRng`.
 //!
 //! ## EdDSA (Ed25519)
@@ -232,6 +263,61 @@ fn ecdh_p384_generate(priv_term: &Term) -> Result<Term, Exception> {
     let priv_term = biguint_to_fixed_term(&priv_scalar, 48);
 
     Ok(make_tuple2(Term::binary(pub_bytes), priv_term))
+}
+
+// ---------------------------------------------------------------------------
+// ECDH: secp521r1 (P-521)
+// ---------------------------------------------------------------------------
+
+fn ecdh_p521_generate(priv_term: &Term) -> Result<Term, Exception> {
+    use p521::SecretKey;
+
+    let sk: SecretKey = if is_undefined(priv_term) {
+        use rand::rngs::OsRng;
+        SecretKey::random(&mut OsRng)
+    } else {
+        // P-521 scalars are 66 bytes (521 bits, rounded up). OTP accepts a
+        // key_integer() of any width and left-pads to the field-order size;
+        // mirror that so a short scalar (e.g. 1) re-derives correctly.
+        let bytes = match priv_term.view() {
+            ReprView::Binary(b) => pad_scalar_be(b, 66)?,
+            _ => pad_scalar_be(&key_integer_to_biguint(priv_term)?.to_bytes_be(), 66)?,
+        };
+        SecretKey::from_slice(&bytes)
+            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+    };
+
+    // Public key: uncompressed SEC1 (04 || X || Y), 133 bytes.
+    let pub_key = sk.public_key();
+    let encoded = p521::EncodedPoint::from(&pub_key);
+    let pub_bytes = encoded.as_bytes().to_vec();
+
+    // Private key: scalar big-endian, zero-padded to 66 bytes (P-521 field order).
+    let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
+    let priv_term = biguint_to_fixed_term(&priv_scalar, 66);
+
+    Ok(make_tuple2(Term::binary(pub_bytes), priv_term))
+}
+
+fn ecdh_p521_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
+    use p521::ecdh::diffie_hellman;
+    use p521::{PublicKey, SecretKey};
+
+    let priv_bytes = match my_priv.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
+    };
+    let pub_bytes = match others_pub.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    let sk = SecretKey::from_slice(&pad_scalar_be(&priv_bytes, 66)?)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let pk = PublicKey::from_sec1_bytes(&pub_bytes)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
+    Ok(Term::binary(shared.raw_secret_bytes().to_vec()))
 }
 
 // ---------------------------------------------------------------------------
@@ -496,6 +582,29 @@ fn parse_dh_params(params: &Term) -> Result<(BigUint, BigUint), Exception> {
     Ok((p, g))
 }
 
+/// Compute the classic Diffie-Hellman shared secret:
+/// `compute_key(dh, OthersPublic, MyPrivate, [P, G])` -> `OthersPublic^MyPrivate
+/// mod P`, returned as a big-endian binary.
+///
+/// OTP `dh_compute_key_nif` runs `DH_compute_key`, which yields the big-endian
+/// shared value with no fixed-width left-padding (a short result keeps its
+/// natural length) -- `BigUint::to_bytes_be` matches that. The `G` element of
+/// the params is unused for the agreement step (only `P` matters) but is
+/// accepted to mirror OTP's `[P, G]` param shape.
+///
+/// OTP source: `lib/crypto/c_src/dh.c:dh_compute_key_nif`,
+///             `lib/crypto/src/crypto.erl:compute_key/4` (dh arm).
+fn dh_compute(others_pub: &Term, my_priv: &Term, params: &Term) -> Result<Term, Exception> {
+    let (p_bn, _g_bn) = parse_dh_params(params)?;
+    if p_bn < BigUint::from(2u32) {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let y_bn = key_integer_to_biguint(others_pub)?;
+    let x_bn = key_integer_to_biguint(my_priv)?;
+    let secret = y_bn.modpow(&x_bn, &p_bn);
+    Ok(biguint_to_term(&secret))
+}
+
 // ---------------------------------------------------------------------------
 // EdDSA: Ed25519
 // ---------------------------------------------------------------------------
@@ -569,6 +678,7 @@ fn dispatch_generate_key(
             match curve.as_str() {
                 "secp256r1" | "prime256v1" => ecdh_p256_generate(priv_in),
                 "secp384r1" => ecdh_p384_generate(priv_in),
+                "secp521r1" => ecdh_p521_generate(priv_in),
                 "x25519" => x25519_generate(priv_in),
                 // x448 deferred: no Rust X448 backend is a workspace dependency.
                 _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
@@ -634,12 +744,18 @@ pub fn bif_generate_key_3(type_term: Term, params: Term, priv_in: Term) -> Resul
 
 /// `crypto:compute_key(Type, OthersPublicKey, MyPrivateKey, Params) -> SharedSecret`
 ///
-/// ECDH shared-secret derivation. Supported `Type = ecdh` with `Params` =
-/// `x25519` (raw 32-byte secret), `secp256r1`/`prime256v1` (32-byte X-coord),
-/// or `secp384r1` (48-byte X-coord). Other types/curves raise `error:notsup`.
+/// Shared-secret derivation:
+/// - `Type = ecdh`, `Params` = curve atom: `x25519` (raw 32-byte secret),
+///   `secp256r1`/`prime256v1` (32-byte X-coord), `secp384r1` (48-byte X-coord),
+///   or `secp521r1` (66-byte X-coord).
+/// - `Type = dh`, `Params` = `[P, G]`: classic Diffie-Hellman, returns
+///   `OthersPublic^MyPrivate mod P` as a big-endian binary.
+///
+/// Other types/curves raise `error:notsup`.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:compute_key/4`,
-///             `lib/crypto/c_src/ec.c` (`ecdh_compute_key_nif`).
+///             `lib/crypto/c_src/ec.c` (`ecdh_compute_key_nif`),
+///             `lib/crypto/c_src/dh.c` (`dh_compute_key_nif`).
 #[dreamvm_bif_macro::bif(module = "crypto", name = "compute_key", arity = 4, cost = 200)]
 pub fn bif_compute_key_4(
     type_term: Term,
@@ -651,17 +767,22 @@ pub fn bif_compute_key_4(
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
-    if type_atom != "ecdh" {
-        return Err(Exception::error(Term::atom(atom_notsup().clone())));
-    }
-    let curve = match params.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-    match curve.as_str() {
-        "x25519" => x25519_compute(&others_pub, &my_priv),
-        "secp256r1" | "prime256v1" => ecdh_p256_compute(&others_pub, &my_priv),
-        "secp384r1" => ecdh_p384_compute(&others_pub, &my_priv),
+    match type_atom.as_str() {
+        // DH: Params is `[P, G]`, not a curve atom.
+        "dh" => dh_compute(&others_pub, &my_priv, &params),
+        "ecdh" => {
+            let curve = match params.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
+                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+            };
+            match curve.as_str() {
+                "x25519" => x25519_compute(&others_pub, &my_priv),
+                "secp256r1" | "prime256v1" => ecdh_p256_compute(&others_pub, &my_priv),
+                "secp384r1" => ecdh_p384_compute(&others_pub, &my_priv),
+                "secp521r1" => ecdh_p521_compute(&others_pub, &my_priv),
+                _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+            }
+        }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }
