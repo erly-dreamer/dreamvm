@@ -677,6 +677,43 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
   `crypto:verify/5` native implementation.
   OTP reference: `public_key:verify/4`, `format_verify_key/1`.
 
+- **`public_key:der_encode/2`**: the inverse of `der_decode/2`. Re-encodes the
+  OTP record shapes DREAM decodes back to byte-exact DER. Supported types:
+  `'RSAPublicKey'`, `'RSAPrivateKey'`, `'ECPrivateKey'`,
+  `'SubjectPublicKeyInfo'`. The encoders are hand-written minimal-DER
+  (definite length, minimal-length INTEGER with the leading-zero rule, the
+  BIT STRING unused-bits byte) so the wire bytes match OTP exactly. Round-trip
+  holds: `der_encode(T, der_decode(T, Der)) == Der` for OTP-produced DER
+  (verified vs OTP 29.0.1 for RSA priv/pub, EC priv, raw SPKI). `'Certificate'`
+  / `'OTPCertificate'` re-encode is deferred (the decode side lossily renders
+  validity times + extension values; see deviations below).
+  OTP reference: `public_key:der_encode/2`.
+
+- **`public_key:pem_entry_encode/2`**: `pem_entry_encode(Asn1Type, Entity) ->
+  {Asn1Type, DerBin, not_encrypted}`. For `'SubjectPublicKeyInfo'` it wraps a
+  concrete public-key record (`{'RSAPublicKey', N, E}`) into the SPKI envelope
+  ({rsaEncryption, NULL} AlgorithmIdentifier + BIT STRING); for other types it
+  delegates to `der_encode/2`. EC-public SPKI encode and `pem_entry_encode/3`
+  (encrypted) raise honest `notsup`.
+  OTP reference: `public_key:pem_entry_encode/2,3`.
+
+- **`public_key:pem_encode/1`**: `pem_encode([{Asn1Type, DerBin,
+  not_encrypted}]) -> PemBin`. Wraps each DER entry in `-----BEGIN X-----` /
+  base64 (64-column) / `-----END X-----` framing with LF line endings and the
+  trailing blank line OTP emits. Byte-exact vs OTP 29.0.1 (RSA priv, SPKI, EC
+  priv goldens). Round-trips through `pem_decode/1`. Encrypted entries on the
+  encode side raise `notsup`.
+  OTP reference: `public_key:pem_encode/1`, `pubkey_pem:encode/1`.
+
+- **`public_key:sign/3,4`**: `sign(Msg, DigestType, Key[, Options])`. Converts
+  an OTP private-key record (`#'RSAPrivateKey'{}` -> `[E, N, D]`;
+  `#'ECPrivateKey'{}` -> `[PrivKey, Curve]`) to the `crypto:sign/4,5` key-list
+  form and delegates. RSA PKCS#1 v1.5 is deterministic (byte-exact with OTP
+  29.0.1 for sha256/sha512); ECDSA is nondeterministic (verified
+  cross-direction via `public_key:verify`). `Options` forwards to `crypto:sign/5`
+  (RSA PSS padding).
+  OTP reference: `public_key:sign/3,4`, `format_sign_key/1`.
+
 ### OTP record shapes
 
 Shapes match OTP's ASN.1-generated records:

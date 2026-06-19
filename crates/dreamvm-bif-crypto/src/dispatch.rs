@@ -26,8 +26,9 @@ use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
 use crate::mac::bif_mac_4_shim;
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
 use crate::pki::{
-    bif_der_decode_2_shim, bif_pem_decode_1_shim, bif_pem_entry_decode_1_shim,
-    bif_pem_entry_decode_2_shim, bif_pk_verify_4_shim,
+    bif_der_decode_2_shim, bif_der_encode_2_shim, bif_pem_decode_1_shim, bif_pem_encode_1_shim,
+    bif_pem_entry_decode_1_shim, bif_pem_entry_decode_2_shim, bif_pem_entry_encode_2_shim,
+    bif_pem_entry_encode_3_shim, bif_pk_sign_3_shim, bif_pk_sign_4_shim, bif_pk_verify_4_shim,
 };
 use crate::pubkey::{
     bif_mod_pow_3_shim, bif_private_decrypt_4_shim, bif_private_encrypt_4_shim,
@@ -135,6 +136,15 @@ const PK_DER_DECODE_COST: u32 = 50;
 
 /// public_key:verify/4: thin wrapper over crypto:verify/5; same cost class.
 const PK_VERIFY_COST: u32 = 80;
+
+/// DER encode: ASN.1 serialise of a single record; same class as decode.
+const PK_DER_ENCODE_COST: u32 = 50;
+
+/// PEM encode / pem_entry_encode: base64 + framing; same class as decode.
+const PK_PEM_ENCODE_COST: u32 = 80;
+
+/// public_key:sign/3,4: thin wrapper over crypto:sign/4,5; signing cost class.
+const PK_SIGN_COST: u32 = 100;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -455,6 +465,57 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_pk_verify_4_shim,
     },
     // ---------------------------------------------------------------------------
+    // public_key:der_encode/2 -- the inverse of der_decode/2.
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "public_key",
+        function: "der_encode",
+        arity: 2,
+        cost: PK_DER_ENCODE_COST,
+        func: bif_der_encode_2_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // public_key:pem_entry_encode/2,3 + pem_encode/1 -- PEM/DER serialise.
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "public_key",
+        function: "pem_entry_encode",
+        arity: 2,
+        cost: PK_PEM_ENCODE_COST,
+        func: bif_pem_entry_encode_2_shim,
+    },
+    BifEntry {
+        module: "public_key",
+        function: "pem_entry_encode",
+        arity: 3,
+        cost: PK_PEM_ENCODE_COST,
+        func: bif_pem_entry_encode_3_shim,
+    },
+    BifEntry {
+        module: "public_key",
+        function: "pem_encode",
+        arity: 1,
+        cost: PK_PEM_ENCODE_COST,
+        func: bif_pem_encode_1_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // public_key:sign/3,4 -- digest-and-delegate over crypto:sign/4,5.
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "public_key",
+        function: "sign",
+        arity: 3,
+        cost: PK_SIGN_COST,
+        func: bif_pk_sign_3_shim,
+    },
+    BifEntry {
+        module: "public_key",
+        function: "sign",
+        arity: 4,
+        cost: PK_SIGN_COST,
+        func: bif_pk_sign_4_shim,
+    },
+    // ---------------------------------------------------------------------------
     // crypto:exor/2 -- pairwise XOR of two equal-length binaries.
     // Used by WebSocket mask handling (RFC 6455 §5.3) and custom crypto wrapping.
     // OTP source: lib/crypto/c_src/math.c:do_exor
@@ -542,5 +603,31 @@ impl Default for BifTable {
 impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The new `public_key` encode/sign BIFs must be registered and resolvable
+    /// through the dispatch table (the registration contract, alongside the
+    /// debug-assert that catches duplicate MFAs at table build).
+    #[test]
+    fn public_key_encode_sign_bifs_are_registered() {
+        let table = BifTable::new();
+        for (func, arity) in [
+            ("der_encode", 2),
+            ("pem_entry_encode", 2),
+            ("pem_entry_encode", 3),
+            ("pem_encode", 1),
+            ("sign", 3),
+            ("sign", 4),
+        ] {
+            assert!(
+                table.lookup("public_key", func, arity).is_some(),
+                "public_key:{func}/{arity} must resolve"
+            );
+        }
     }
 }

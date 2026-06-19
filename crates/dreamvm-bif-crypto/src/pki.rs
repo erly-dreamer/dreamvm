@@ -1,4 +1,4 @@
-//! `public_key:*` BIFs: PEM decode, DER decode, and signature verify.
+//! `public_key:*` BIFs: PEM/DER decode + encode, and signature verify + sign.
 //!
 //! ## Scope (v0.6 #pk-1 / #pk-2 / #pk-3)
 //!
@@ -25,6 +25,22 @@
 //! - `public_key:verify/4` (#pk-3)
 //!   Verify a digital signature using OTP key record shapes.
 //!   OTP reference: `lib/public_key/src/public_key.erl:verify/4,5`, `format_verify_key/1`.
+//!
+//! - `public_key:der_encode/2`, `pem_entry_encode/2,3`, `pem_encode/1`
+//!   The encode direction (inverse of der_decode / pem_decode). DER encoders
+//!   are hand-written minimal-DER (definite length, minimal INTEGER, BIT STRING
+//!   unused-bits byte) so the wire bytes are byte-exact with OTP. Supported DER
+//!   types: `'RSAPublicKey'`, `'RSAPrivateKey'`, `'ECPrivateKey'`,
+//!   `'SubjectPublicKeyInfo'`. `pem_entry_encode/3` (encrypted) and EC-public
+//!   SPKI encode are deferred (raise `notsup`).
+//!   OTP reference: `lib/public_key/src/public_key.erl:der_encode/2`,
+//!   `pem_entry_encode/2`, `pem_encode/1`, `lib/public_key/src/pubkey_pem.erl`.
+//!
+//! - `public_key:sign/3,4`
+//!   Digest-and-delegate over `crypto:sign/4,5`. RSA PKCS#1 v1.5 is
+//!   deterministic (byte-exact with OTP); ECDSA is nondeterministic (verified
+//!   cross-direction). OTP reference: `lib/public_key/src/public_key.erl:sign/3,4`,
+//!   `format_sign_key/1`.
 //!
 //! ## OTP record shapes produced
 //!
@@ -1630,6 +1646,611 @@ fn signed_int_term(content: &[u8]) -> Term {
 }
 
 // ---------------------------------------------------------------------------
+// Minimal DER encoders (the inverse of the decode helpers above)
+//
+// Hand-written so the wire bytes are byte-exact with OTP: DER definite-length,
+// minimal-length INTEGER encoding (strip leading zeros, prepend a single 0x00
+// only when the high bit would otherwise mark the value negative), and the
+// BIT STRING unused-bits prefix byte. A general-purpose ASN.1 library would
+// also produce valid DER, but threading the OTP record shapes through one is
+// more code than these few primitives.
+// ---------------------------------------------------------------------------
+
+/// Encode a DER definite length.
+fn enc_len(len: usize, out: &mut Vec<u8>) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let mut bytes = Vec::new();
+        let mut n = len;
+        while n > 0 {
+            bytes.push((n & 0xff) as u8);
+            n >>= 8;
+        }
+        bytes.reverse();
+        out.push(0x80 | bytes.len() as u8);
+        out.extend_from_slice(&bytes);
+    }
+}
+
+/// Emit a complete TLV: tag, definite length, content.
+fn enc_tlv(tag: u8, content: &[u8], out: &mut Vec<u8>) {
+    out.push(tag);
+    enc_len(content.len(), out);
+    out.extend_from_slice(content);
+}
+
+/// Encode an unsigned magnitude (big-endian bytes) as a DER INTEGER body
+/// (minimal encoding: strip leading zeros, prepend 0x00 if the top bit is set
+/// so the value reads as non-negative). Zero encodes as a single 0x00 byte.
+fn enc_uint_body(mag_be: &[u8]) -> Vec<u8> {
+    let mut i = 0;
+    while i + 1 < mag_be.len() && mag_be[i] == 0 {
+        i += 1;
+    }
+    let trimmed = if mag_be.is_empty() {
+        &[0u8][..]
+    } else {
+        &mag_be[i..]
+    };
+    let mut body = Vec::with_capacity(trimmed.len() + 1);
+    if trimmed[0] & 0x80 != 0 {
+        body.push(0x00);
+    }
+    body.extend_from_slice(trimmed);
+    body
+}
+
+/// Read a non-negative integer Term (`Int` or `BigInt`) into big-endian
+/// magnitude bytes. Negatives are `badarg` -- OTP's key-record integers
+/// (modulus, exponents, primes) are always non-negative.
+fn int_term_to_mag(t: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    match t.view() {
+        ReprView::Int(n) if n >= 0 => {
+            if n == 0 {
+                return Ok(vec![0]);
+            }
+            let mut b = (n as u64).to_be_bytes().to_vec();
+            while b.first() == Some(&0) {
+                b.remove(0);
+            }
+            Ok(b)
+        }
+        ReprView::BigInt(n) => {
+            let (sign, bytes) = n.to_bytes_be();
+            if sign == num_bigint::Sign::Minus {
+                return Err(bad());
+            }
+            Ok(if bytes.is_empty() { vec![0] } else { bytes })
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// Encode a non-negative integer Term as a DER INTEGER TLV.
+fn enc_int_term(t: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    let mag = int_term_to_mag(t)?;
+    enc_tlv(0x02, &enc_uint_body(&mag), out);
+    Ok(())
+}
+
+/// Encode a DER OBJECT IDENTIFIER from an arc tuple Term (`{1,2,840,...}`).
+fn enc_oid_term(t: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(arcs) = t.view() else {
+        return Err(bad());
+    };
+    if arcs.len() < 2 {
+        return Err(bad());
+    }
+    let vals: Vec<u64> = arcs
+        .iter()
+        .map(|a| match a.view() {
+            ReprView::Int(n) if n >= 0 => Ok(n as u64),
+            _ => Err(bad()),
+        })
+        .collect::<Result<_, _>>()?;
+    let mut body = Vec::new();
+    body.push((vals[0] * 40 + vals[1]) as u8);
+    for &v in &vals[2..] {
+        // Base-128, big-endian, high bit set on all but the last byte.
+        let mut chunk = Vec::new();
+        let mut n = v;
+        chunk.push((n & 0x7f) as u8);
+        n >>= 7;
+        while n > 0 {
+            chunk.push(0x80 | (n & 0x7f) as u8);
+            n >>= 7;
+        }
+        chunk.reverse();
+        body.extend_from_slice(&chunk);
+    }
+    enc_tlv(0x06, &body, out);
+    Ok(())
+}
+
+/// Encode a DER NULL.
+fn enc_null(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0x05, 0x00]);
+}
+
+// ---------------------------------------------------------------------------
+// Record -> DER encoders (the inverse of the DER -> record decoders)
+// ---------------------------------------------------------------------------
+
+/// `der_encode('RSAPublicKey', {'RSAPublicKey', N, E})` -> PKCS#1 DER.
+/// `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`.
+fn encode_rsa_pub_key(rec: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = rec.view() else {
+        return Err(bad());
+    };
+    if f.len() != 3
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPublicKey")
+    {
+        return Err(bad());
+    }
+    let mut body = Vec::new();
+    enc_int_term(&f[1], &mut body)?;
+    enc_int_term(&f[2], &mut body)?;
+    let mut out = Vec::new();
+    enc_tlv(0x30, &body, &mut out);
+    Ok(out)
+}
+
+/// `der_encode('RSAPrivateKey', Record)` -> PKCS#1 DER.
+///
+/// `RSAPrivateKey ::= SEQUENCE { version INTEGER, modulus, publicExponent,
+/// privateExponent, prime1, prime2, exponent1, exponent2, coefficient,
+/// otherPrimeInfos OPTIONAL }`. OTP's record carries the `version` field as the
+/// atom `'two-prime'` (PKCS1-Version named integer 0), which we encode as
+/// INTEGER 0. `otherPrimeInfos` is `asn1_NOVALUE` for two-prime keys and is
+/// omitted (matching OTP's DER, which has no 10th element for two-prime keys).
+fn encode_rsa_priv_key(rec: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = rec.view() else {
+        return Err(bad());
+    };
+    // {tag, version, n, e, d, p, q, exp1, exp2, coeff, otherPrimeInfos}
+    if f.len() != 11
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPrivateKey")
+    {
+        return Err(bad());
+    }
+    let mut body = Vec::new();
+    // version: 'two-prime' atom -> 0; an integer is also accepted.
+    match f[1].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "two-prime" => enc_tlv(0x02, &[0x00], &mut body),
+        ReprView::Int(0) => enc_tlv(0x02, &[0x00], &mut body),
+        ReprView::Int(_) | ReprView::BigInt(_) => enc_int_term(&f[1], &mut body)?,
+        _ => return Err(bad()),
+    }
+    for field in &f[2..10] {
+        enc_int_term(field, &mut body)?;
+    }
+    let mut out = Vec::new();
+    enc_tlv(0x30, &body, &mut out);
+    Ok(out)
+}
+
+/// `der_encode('ECPrivateKey', Record)` -> SEC1 DER.
+///
+/// `ECPrivateKey ::= SEQUENCE { version INTEGER, privateKey OCTET STRING,
+/// parameters [0] EXPLICIT OID OPTIONAL, publicKey [1] EXPLICIT BIT STRING
+/// OPTIONAL }`. OTP's record version is the atom `ecPrivkeyVer1` (-> 1).
+fn encode_ec_priv_key(rec: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = rec.view() else {
+        return Err(bad());
+    };
+    // {tag, version, privKey, params, pubKey, attributes}
+    if f.len() != 6
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPrivateKey")
+    {
+        return Err(bad());
+    }
+    let mut body = Vec::new();
+    // version: ecPrivkeyVer1 atom -> 1.
+    match f[1].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "ecPrivkeyVer1" => {
+            enc_tlv(0x02, &[0x01], &mut body)
+        }
+        ReprView::Int(_) | ReprView::BigInt(_) => enc_int_term(&f[1], &mut body)?,
+        _ => return Err(bad()),
+    }
+    // privateKey OCTET STRING.
+    let ReprView::Binary(priv_bytes) = f[2].view() else {
+        return Err(bad());
+    };
+    enc_tlv(0x04, priv_bytes, &mut body);
+    // parameters [0] EXPLICIT -- {namedCurve, OID} | asn1_NOVALUE.
+    if let ReprView::Tuple(params) = f[3].view()
+        && params.len() == 2
+        && matches!(params[0].view(), ReprView::Atom(a) if a.atom().as_str() == "namedCurve")
+    {
+        let mut oid = Vec::new();
+        enc_oid_term(&params[1], &mut oid)?;
+        enc_tlv(0xa0, &oid, &mut body);
+    }
+    // publicKey [1] EXPLICIT BIT STRING -- binary | asn1_NOVALUE.
+    if let ReprView::Binary(pub_bytes) = f[4].view() {
+        let mut bits = Vec::with_capacity(pub_bytes.len() + 1);
+        bits.push(0x00); // unused bits
+        bits.extend_from_slice(pub_bytes);
+        let mut bit_str = Vec::new();
+        enc_tlv(0x03, &bits, &mut bit_str);
+        enc_tlv(0xa1, &bit_str, &mut body);
+    }
+    let mut out = Vec::new();
+    enc_tlv(0x30, &body, &mut out);
+    Ok(out)
+}
+
+/// Encode an `#'AlgorithmIdentifier'{}` record `{'AlgorithmIdentifier', Oid,
+/// Params}` as DER. `Params` is rendered the way `der_decode` produced it:
+/// `'NULL'` -> DER NULL, `asn1_NOVALUE` -> absent, `{namedCurve, Oid}` -> the
+/// bare curve OID.
+fn encode_algorithm_identifier(rec: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = rec.view() else {
+        return Err(bad());
+    };
+    if f.len() != 3
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "AlgorithmIdentifier")
+    {
+        return Err(bad());
+    }
+    let mut body = Vec::new();
+    enc_oid_term(&f[1], &mut body)?;
+    match f[2].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "NULL" => enc_null(&mut body),
+        ReprView::Atom(a) if a.atom().as_str() == "asn1_NOVALUE" => {}
+        ReprView::Tuple(p)
+            if p.len() == 2
+                && matches!(p[0].view(), ReprView::Atom(a) if a.atom().as_str() == "namedCurve") =>
+        {
+            enc_oid_term(&p[1], &mut body)?;
+        }
+        _ => return Err(bad()),
+    }
+    let mut out = Vec::new();
+    enc_tlv(0x30, &body, &mut out);
+    Ok(out)
+}
+
+/// `der_encode('SubjectPublicKeyInfo', RawRecord)` -> DER.
+///
+/// Inverse of [`decode_spki_raw`]: wraps `{'SubjectPublicKeyInfo',
+/// AlgorithmIdentifier, KeyDer}` (the raw record) into
+/// `SEQUENCE { AlgorithmIdentifier, BIT STRING(KeyDer) }`.
+fn encode_spki_raw(rec: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = rec.view() else {
+        return Err(bad());
+    };
+    if f.len() != 3
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
+    {
+        return Err(bad());
+    }
+    let alg = encode_algorithm_identifier(&f[1])?;
+    let ReprView::Binary(key_der) = f[2].view() else {
+        return Err(bad());
+    };
+    let mut bits = Vec::with_capacity(key_der.len() + 1);
+    bits.push(0x00); // unused bits
+    bits.extend_from_slice(key_der);
+    let mut body = Vec::new();
+    body.extend_from_slice(&alg);
+    enc_tlv(0x03, &bits, &mut body);
+    let mut out = Vec::new();
+    enc_tlv(0x30, &body, &mut out);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// BIF: public_key:der_encode/2
+// ---------------------------------------------------------------------------
+
+/// `public_key:der_encode(Asn1Type, Record) -> DerBin`
+///
+/// The inverse of [`bif_der_decode_2`]. Supported types:
+/// `'RSAPublicKey'`, `'RSAPrivateKey'`, `'ECPrivateKey'`,
+/// `'SubjectPublicKeyInfo'`. Round-trips byte-exact with OTP 29.0.1 for
+/// records DREAM's `der_decode/2` produced.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:der_encode/2`.
+#[bif(module = "public_key", name = "der_encode", arity = 2, cost = 50)]
+pub fn bif_der_encode_2(asn1_type: Term, record: Term) -> Result<Term, Exception> {
+    let type_str = match asn1_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    let der = match type_str.as_str() {
+        "RSAPublicKey" => encode_rsa_pub_key(&record)?,
+        "RSAPrivateKey" => encode_rsa_priv_key(&record)?,
+        "ECPrivateKey" => encode_ec_priv_key(&record)?,
+        "SubjectPublicKeyInfo" => encode_spki_raw(&record)?,
+        _ => {
+            return Err(Exception::error(Term::tuple(vec![
+                Term::atom(atom_badarg().clone()),
+                Term::tuple(vec![
+                    Term::atom(Atom::from_utf8(b"unsupported_type").expect("ascii")),
+                    asn1_type.clone(),
+                ]),
+            ])));
+        }
+    };
+    Ok(Term::binary(der))
+}
+
+// ---------------------------------------------------------------------------
+// BIF: public_key:pem_entry_encode/2,3 and public_key:pem_encode/1
+// ---------------------------------------------------------------------------
+
+/// Map an ASN.1 type atom to its PEM header string (`-----BEGIN <X>-----`).
+///
+/// OTP source: `lib/public_key/src/pubkey_pem.erl:pem_start/1` /
+/// `pem_end/1` (the `'SubjectPublicKeyInfo'`/`'RSAPublicKey'` etc. mapping).
+fn pem_header_for_tag(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "Certificate" => "CERTIFICATE",
+        "RSAPrivateKey" => "RSA PRIVATE KEY",
+        "RSAPublicKey" => "RSA PUBLIC KEY",
+        "SubjectPublicKeyInfo" => "PUBLIC KEY",
+        "PrivateKeyInfo" => "PRIVATE KEY",
+        "ECPrivateKey" => "EC PRIVATE KEY",
+        "DSAPrivateKey" => "DSA PRIVATE KEY",
+        "CertificateList" => "X509 CRL",
+        "CertificationRequest" => "CERTIFICATE REQUEST",
+        "EcpkParameters" => "EC PARAMETERS",
+        "DHParameter" => "DH PARAMETERS",
+        _ => return None,
+    })
+}
+
+/// `pem_entry_encode(Asn1Type, Entity) -> {Asn1Type, DerBin, not_encrypted}`.
+///
+/// For `'SubjectPublicKeyInfo'` OTP accepts the concrete public-key record
+/// (`#'RSAPublicKey'{}` / `{#'ECPoint'{}, Params}`) and wraps it into the SPKI
+/// envelope before DER-encoding. For all other types it `der_encode`s the
+/// record directly.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_encode/2`,
+/// `encode_supported_key/2`.
+#[bif(module = "public_key", name = "pem_entry_encode", arity = 2, cost = 80)]
+pub fn bif_pem_entry_encode_2(asn1_type: Term, entity: Term) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let type_str = match asn1_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(bad()),
+    };
+    let der = if type_str == "SubjectPublicKeyInfo" {
+        encode_spki_from_pubkey(&entity)?
+    } else {
+        match bif_der_encode_2_inner(asn1_type.clone(), entity)?.view() {
+            ReprView::Binary(b) => b.to_vec(),
+            _ => return Err(bad()),
+        }
+    };
+    Ok(Term::tuple(vec![
+        asn1_type,
+        Term::binary(der),
+        Term::atom(atom_not_encrypted().clone()),
+    ]))
+}
+
+/// `pem_entry_encode('SubjectPublicKeyInfo', PubKeyRecord)` wraps a concrete
+/// public-key record into the SPKI envelope and DER-encodes it. Supports the
+/// RSA shape (`{'RSAPublicKey', N, E}`); EC public keys (`{#'ECPoint'{}, Curve}`)
+/// are deferred (see crate scope doc) and raise `notsup`.
+fn encode_spki_from_pubkey(entity: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = entity.view() else {
+        return Err(bad());
+    };
+    if !f.is_empty()
+        && matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPublicKey")
+    {
+        // Inner key DER = PKCS#1 RSAPublicKey.
+        let key_der = encode_rsa_pub_key(entity)?;
+        // AlgorithmIdentifier = {rsaEncryption, NULL}.
+        let alg = record(
+            "AlgorithmIdentifier",
+            vec![
+                oid_bytes_to_term(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]),
+                Term::atom(atom_null().clone()),
+            ],
+        );
+        let spki = record("SubjectPublicKeyInfo", vec![alg, Term::binary(key_der)]);
+        return encode_spki_raw(&spki);
+    }
+    // EC and other public-key SPKI encodes are not yet modelled on the encode
+    // side; raise notsup rather than fabricate.
+    Err(Exception::error(Term::atom(atom_notsup().clone())))
+}
+
+/// `pem_entry_encode(Asn1Type, Entity, {CipherInfo, Password})` -- encrypted
+/// PEM entries. Not yet implemented on the encode side (see crate scope doc);
+/// raises `notsup`.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_encode/3`.
+#[bif(
+    module = "public_key",
+    name = "pem_entry_encode",
+    arity = 3,
+    cost = 200
+)]
+pub fn bif_pem_entry_encode_3(
+    _asn1_type: Term,
+    _entity: Term,
+    _info: Term,
+) -> Result<Term, Exception> {
+    Err(Exception::error(Term::atom(atom_notsup().clone())))
+}
+
+/// `pem_encode([{Asn1Type, DerBin, not_encrypted}]) -> PemBin`.
+///
+/// Wraps each DER entry in the `-----BEGIN X-----` / base64 (64-column) /
+/// `-----END X-----` framing. Matches OTP's exact output: LF line endings,
+/// 64-character base64 lines, and a trailing blank line after each entry.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:pem_encode/1`,
+/// `pubkey_pem:encode/1`, `encode_pem_entries/1`.
+#[bif(module = "public_key", name = "pem_encode", arity = 1, cost = 80)]
+pub fn bif_pem_encode_1(entries: Term) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let mut out: Vec<u8> = Vec::new();
+    let mut cur = entries.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                encode_pem_entry(head, &mut out)?;
+                cur = tail.clone();
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(Term::binary(out))
+}
+
+/// Append a single `{Tag, Der, not_encrypted}` PEM entry to `out`.
+fn encode_pem_entry(entry: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = entry.view() else {
+        return Err(bad());
+    };
+    if f.len() != 3 {
+        return Err(bad());
+    }
+    let tag = match f[0].view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(bad()),
+    };
+    let header = pem_header_for_tag(&tag).ok_or_else(bad)?;
+    let ReprView::Binary(der) = f[1].view() else {
+        return Err(bad());
+    };
+    // Encrypted entries on the encode side are not yet supported.
+    if !matches!(f[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted") {
+        return Err(Exception::error(Term::atom(atom_notsup().clone())));
+    }
+
+    out.extend_from_slice(b"-----BEGIN ");
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(b"-----\n");
+    let b64 = base64_encode(der);
+    for chunk in b64.as_bytes().chunks(64) {
+        out.extend_from_slice(chunk);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"-----END ");
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(b"-----\n");
+    // OTP appends a trailing blank line after each entry.
+    out.push(b'\n');
+    Ok(())
+}
+
+/// Standard base64 (RFC 4648, no line wrapping). Local impl to avoid pulling a
+/// base64 crate just for PEM framing; the wrapping is applied by the caller.
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18 & 0x3f) as usize] as char);
+        out.push(ALPHABET[(n >> 12 & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// BIF: public_key:sign/3,4
+// ---------------------------------------------------------------------------
+
+/// `public_key:sign(Msg, DigestType, Key) -> Signature`
+///
+/// Converts an OTP private-key record (`#'RSAPrivateKey'{}` /
+/// `#'ECPrivateKey'{}`) to the `crypto:sign/4` key-list form and delegates.
+/// RSA PKCS#1 v1.5 is deterministic (byte-exact with OTP); ECDSA is
+/// nondeterministic but verifies cross-direction.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:sign/3,4`,
+/// `format_sign_key/1`.
+#[bif(module = "public_key", name = "sign", arity = 3, cost = 100)]
+pub fn bif_pk_sign_3(msg: Term, digest_type: Term, key: Term) -> Result<Term, Exception> {
+    let (algo_str, crypto_key) = format_sign_key(&key)?;
+    let algo = Term::atom(Atom::from_utf8(algo_str.as_bytes()).expect("ascii"));
+    crate::pubkey::bif_sign_4_inner(algo, digest_type, msg, crypto_key)
+}
+
+/// `public_key:sign(Msg, DigestType, Key, Options) -> Signature`
+///
+/// As `sign/3`, plus an RSA padding `Options` proplist forwarded to
+/// `crypto:sign/5`.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:sign/4`.
+#[bif(module = "public_key", name = "sign", arity = 4, cost = 100)]
+pub fn bif_pk_sign_4(
+    msg: Term,
+    digest_type: Term,
+    key: Term,
+    options: Term,
+) -> Result<Term, Exception> {
+    let (algo_str, crypto_key) = format_sign_key(&key)?;
+    let algo = Term::atom(Atom::from_utf8(algo_str.as_bytes()).expect("ascii"));
+    crate::pubkey::bif_sign_5_inner(algo, digest_type, msg, crypto_key, options)
+}
+
+/// Convert an OTP private-key record to `(algorithm, crypto_key_list)` for
+/// `crypto:sign/4,5`.
+///
+/// - `#'RSAPrivateKey'{}` (11-tuple, version + N + E + D + ...): `crypto:sign`
+///   wants `[E, N, D]`.
+/// - `#'ECPrivateKey'{}` (6-tuple): `crypto:sign` wants `[PrivKey, Curve]`.
+///
+/// OTP source: `public_key:format_sign_key/1`.
+fn format_sign_key(key: &Term) -> Result<(String, Term), Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = key.view() else {
+        return Err(bad());
+    };
+    let tag = match f.first().map(|t| t.view()) {
+        Some(ReprView::Atom(a)) => a.atom().as_str().to_string(),
+        _ => return Err(bad()),
+    };
+    match tag.as_str() {
+        // {'RSAPrivateKey', Ver, N, E, D, P, Q, ...} -> "rsa", [E, N, D]
+        "RSAPrivateKey" if f.len() >= 5 => Ok((
+            "rsa".to_string(),
+            t_list(vec![f[3].clone(), f[2].clone(), f[4].clone()]),
+        )),
+        // {'ECPrivateKey', Ver, PrivKey, Params, PubKey, Attrs} -> "ecdsa", [PrivKey, Curve]
+        "ECPrivateKey" if f.len() >= 4 => {
+            let curve_atom = ec_curve_atom(&f[3])?;
+            Ok(("ecdsa".to_string(), t_list(vec![f[2].clone(), curve_atom])))
+        }
+        _ => Err(bad()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // BIF: public_key:der_decode/2 (#pk-2)
 // ---------------------------------------------------------------------------
 
@@ -3058,4 +3679,509 @@ ZerXLqSwYhngjaGDa3II5eACQUW68s+UPKUPv/YZ45aEJOxHDe6sgVg=\n\
             .expect_err("garbage third field matches no clause");
         assert_error_reason(&ex, "function_clause");
     }
+
+    // ========================================================================
+    // ENCODE + SIGN tests (der_encode/2, pem_entry_encode/2, pem_encode/1,
+    // sign/3,4). All goldens captured against the mise-pinned OTP 29.0.1.
+    //
+    // Test key material (committed as fixtures, provenance noted): a throwaway
+    // RSA-2048 key (PKCS#8 PEM) and a throwaway P-256 EC key (SEC1 PEM), both
+    // generated once via openssl 3.x and run through OTP 29.0.1's public_key
+    // to produce the golden DER / PEM / signature bytes below. The keys carry
+    // no production secrets -- they exist solely to anchor these round-trip and
+    // byte-exact differential tests.
+    // ========================================================================
+
+    /// Throwaway RSA-2048 PKCS#8 private key (provenance: generated by
+    /// `openssl genrsa 2048` then run through OTP 29.0.1). Fixture only.
+    const FIXTURE_RSA_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCbDWr3URHyBvo6\n\
+kcFEIbfVdNHOtDFIkfASEWtu9DkMKYQNuL7+0uhs90lUk/ARuT4BTE68I1NlrMxK\n\
+itAPg1+/TXWXzJuztujdFaySLBXfXywiiVyPWjFAXU1Hv1mXv2SBLyeJy0UjubV6\n\
+gADA5S53YOmEznSbEtYTiK0dPDq+a59Q+WFFH0O2Y8+lMlLZzWxfAZ/gI97CkEgy\n\
+XP1/YJ8ULnGq5frENfaP936TPLqfHctStcFPaXsaPIkO9uo1O4kbqqv6laymlCq3\n\
+Ppx5QefnVvN3SelnKZASQJAS4e5gD45U4Plhu9duvaOKFDEUKCIACrpdsv66uwPD\n\
+p6jpJYNrAgMBAAECggEATFHR9XNbrHCfyaWF5mXcaX6raR3L5mcjLpmRcpdW3zQu\n\
+Mlzd8mtZCY289Bsvf2HZceUgGj4fJjxkgEqMeB5Xyj+z4qjNeSvOukgZXgfCKmVb\n\
+wZIwU8V22bIzQF4hGO8V5vqRcSNzYE7gU7Be7pPAh/VVbE/9GHmwkwPjBjFnzuNB\n\
+OQFivR4yCx1JNSMltZGAv3FizWdpypg5dl2fmrADHJV6CHOBPFrhC1m1w+lAzLPT\n\
+OETnPXagKOvh934bRLyTYiwXDMatvAPlHR80Y8gk8kfRQPIRXintAO37ryAiQHIY\n\
+xfe5hbF8sWmsdUcFIuV4NcQiCsxelpQwRsRZlKWI3QKBgQDQ5BCxUzn3aJlX08OC\n\
+0Em6W/XPYdy9IuDgW88i1qCTeOiy93DGei7nwjtRaXvbvW/d2k+DxN6PBsXLh2H5\n\
+CxOPZN4RFgzdfzdPxKkFdWLuSTlUCiSN5ExfEvXjfLdg5lH2K2guGJY75MLxrKzZ\n\
+icxytCy7xQnPhLbsau7HmiJRVQKBgQC+BRY1qB/IyKjifzfZkQOfl9bQB9tUILLo\n\
+qy4ITdDZ5zzycpPf/8tYUefEca4i43fMKaF1PICNjiHvL3wg316Z6PVQfaXQlq+3\n\
+hIXbXfiL8rrmZRu4hqSllqtAydywyyoAO5fuPnYN+7i1d9ghqxbBt7ieNBwe8Fk6\n\
+hdQsQFOBvwKBgDPpqdhXxZ0dypYQE5OL7fa5aeJLAM+kPlyjlFulGSztLG9lnQpG\n\
+TSfdll5KJ7TZZFavLXmi0GidF0TYdVmuDgNh3upCH5pgRj+1sQehP5/WZL/k8Wat\n\
+6Ojrzl3lnbEgLBhQe0iRZaym0me7MQ2y+DM9YayccC65Xbhtbr/+Jy8tAoGBALke\n\
+rYdylhx+2IFoXRm5fCUzwNQEg3mPLZ0cf4kZfll7PNYaJ9Q3GHyftsKb2YElx+T/\n\
+vctAOSEvEgI6aZyA4GHjIXLcJflzhBaupdWT0/tLayff4sS/b5HemlJRFo6qLu3x\n\
+IM+6zDpNPKKV8drDGjV5bgO6UpcVomgwTwcZWAFzAoGBAIe7cCwMVerW3kHohXIb\n\
+LjOusTKnWo1uKf2HBq1yOJmzlh0ODZx/+LI3kaXCG8RxvUjXCij32TPaEf0aJfL4\n\
+Qw2n+9Q5fYlTL+8QG/qHFT5M4h8MxXx01GOVXOvw9uR1Pvw9uTj7YbcquQMvPwex\n\
+kuxweB86f3wgKUJXHLEP0FNO\n\
+-----END PRIVATE KEY-----\n";
+
+    /// Throwaway P-256 EC private key (SEC1 PEM; provenance: `openssl ecparam
+    /// -name prime256v1 -genkey`). Fixture only.
+    const FIXTURE_EC_SEC1_PEM: &str = "-----BEGIN EC PRIVATE KEY-----\n\
+MHcCAQEEIMjGOdIV4a4DYm5vDV1YUPW9dtys8j+ViAK9QFCmwkUCoAoGCCqGSM49\n\
+AwEHoUQDQgAESaA+0774Nj4AWKCnfLrkop07bOpvIoglcQDy4v2KZ/HwGG+7rxqt\n\
+IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
+-----END EC PRIVATE KEY-----\n";
+
+    /// The message used for all signing goldens.
+    const SIGN_MSG: &[u8] = b"the quick brown fox jumps over the lazy dog";
+
+    /// OTP 29.0.1 golden: `public_key:sign(SIGN_MSG, sha256, RsaRec)` over the
+    /// RSA fixture key (RSA PKCS#1 v1.5 is deterministic).
+    const GOLDEN_RSA_SIGN_SHA256: &str = "7966c5f9fb68753a0e1d7c3f50567bbffbfa32c6041c5cfc226075a078989c236b27cc68ca5898bdf3a147108265422e1deabaf72d33240cb7c01058060ed705aa0a1f1d63ac5a84f48682e5551b22ac97152b1bd57691294d5e76b870a5984baf2a9e2915006cbbd2a77f7d659731263f5a5aeb7f0183c8087eaf099433566f45ea712bb195bdda3117c1cc1a3498462cd60ad95cbbd754db561b8859cadad9ab53cf9d30bfa29bcbf3081163a2a59ab20ae1c42c9a04deb699952c22569a46198538d033d28de2b30569c78cc9e24bdf58fdff13c63db62a1c3d9bbc71088691f75dfbbf9fb9604bdbfa7c185b741d19302527c28e99d6a258fa68d17140ff";
+
+    /// OTP 29.0.1 golden: `public_key:sign(SIGN_MSG, sha512, RsaRec)`.
+    const GOLDEN_RSA_SIGN_SHA512: &str = "64be25e4d1c722f6d2601623b8004a14af38f99c445be771275d90f889a91ded8a14d9300ba5fb550188f5ca3dd6a1ffe29a7c0a9110c5323ac07fb631ee4154082dc37888daefa177ed1d6c3c56f342be71bbf5dafa0eebe028ab1a3d06546fc74d32ee3f35cdef3d468acb74a3ef0dcad11d6fc2b5ef303920bc220c517cd20de87d4e28fbdd4060c4b98d48724725445089c8016d2a65552d9a45f66521aadffc390a5e64ac7b3ea3737b7b734273e162fbcbee189d398817ba2afb2b4d7b765463d9f67d1ea5f5c966854640769f16e91e8c832e321e53aa435d60375b007419c1116fd70e4e049e7771fc012add7efd3ee895481f284f13417e5418328f";
+
+    /// Build a Term atom from a static ASCII tag.
+    fn t_atom(s: &str) -> Term {
+        Term::atom(Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    /// Decode the inner RSAPrivateKey DER from the RSA PKCS#8 fixture PEM (via
+    /// the pkcs8 crate), so encode tests start from the exact OTP-shaped record.
+    fn fixture_rsa_priv_der() -> Vec<u8> {
+        let entries =
+            bif_pem_decode_1_inner(Term::binary(FIXTURE_RSA_PKCS8_PEM.as_bytes().to_vec()))
+                .unwrap();
+        let ReprView::Cons(head, _) = entries.view() else {
+            panic!("no PKCS#8 entry")
+        };
+        let ReprView::Tuple(f) = head.view() else {
+            panic!("entry not a tuple")
+        };
+        let ReprView::Binary(der) = f[1].view() else {
+            panic!("der not binary")
+        };
+        // PrivateKeyInfo -> RSAPrivateKey record; re-encode to canonical PKCS#1.
+        let rec =
+            bif_der_decode_2_inner(t_atom("PrivateKeyInfo"), Term::binary(der.to_vec())).unwrap();
+        match bif_der_encode_2_inner(t_atom("RSAPrivateKey"), rec)
+            .unwrap()
+            .view()
+        {
+            ReprView::Binary(b) => b.to_vec(),
+            _ => panic!(),
+        }
+    }
+
+    fn fixture_ec_priv_der() -> Vec<u8> {
+        let entries =
+            bif_pem_decode_1_inner(Term::binary(FIXTURE_EC_SEC1_PEM.as_bytes().to_vec())).unwrap();
+        let ReprView::Cons(head, _) = entries.view() else {
+            panic!("no EC entry")
+        };
+        let ReprView::Tuple(f) = head.view() else {
+            panic!("entry not a tuple")
+        };
+        let ReprView::Binary(der) = f[1].view() else {
+            panic!("der not binary")
+        };
+        der.to_vec()
+    }
+
+    /// `der_encode('RSAPrivateKey', der_decode('RSAPrivateKey', Der)) == Der`
+    /// for an OTP-produced PKCS#1 DER. Byte-exact round-trip vs OTP 29.0.1.
+    #[test]
+    fn der_encode_rsa_priv_key_round_trips_otp() {
+        let der = fixture_rsa_priv_der();
+        let rec =
+            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(der.clone())).unwrap();
+        let out = bif_der_encode_2_inner(t_atom("RSAPrivateKey"), rec).unwrap();
+        match out.view() {
+            ReprView::Binary(b) => assert_eq!(b.to_vec(), der, "RSAPrivateKey DER must round-trip"),
+            other => panic!("expected binary, got {other:?}"),
+        }
+    }
+
+    /// `der_encode('RSAPublicKey', der_decode('RSAPublicKey', Der)) == Der`.
+    #[test]
+    fn der_encode_rsa_pub_key_round_trips_otp() {
+        // Derive the public DER from the private record (modulus + exponent).
+        let priv_der = fixture_rsa_priv_der();
+        let priv_rec =
+            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(priv_der)).unwrap();
+        let ReprView::Tuple(f) = priv_rec.view() else {
+            panic!()
+        };
+        // {tag, ver, N, E, ...} -> {'RSAPublicKey', N, E}
+        let pub_rec = Term::tuple(vec![t_atom("RSAPublicKey"), f[2].clone(), f[3].clone()]);
+        let pub_der = match bif_der_encode_2_inner(t_atom("RSAPublicKey"), pub_rec)
+            .unwrap()
+            .view()
+        {
+            ReprView::Binary(b) => b.to_vec(),
+            _ => panic!(),
+        };
+        // Round-trip: decode then re-encode must reproduce the same bytes.
+        let rec2 =
+            bif_der_decode_2_inner(t_atom("RSAPublicKey"), Term::binary(pub_der.clone())).unwrap();
+        let out2 = bif_der_encode_2_inner(t_atom("RSAPublicKey"), rec2).unwrap();
+        match out2.view() {
+            ReprView::Binary(b) => assert_eq!(b.to_vec(), pub_der),
+            _ => panic!(),
+        }
+    }
+
+    /// `der_encode('ECPrivateKey', der_decode('ECPrivateKey', Der)) == Der`
+    /// for an OTP-produced SEC1 DER.
+    #[test]
+    fn der_encode_ec_priv_key_round_trips_otp() {
+        let der = fixture_ec_priv_der();
+        let rec =
+            bif_der_decode_2_inner(t_atom("ECPrivateKey"), Term::binary(der.clone())).unwrap();
+        let out = bif_der_encode_2_inner(t_atom("ECPrivateKey"), rec).unwrap();
+        match out.view() {
+            ReprView::Binary(b) => assert_eq!(b.to_vec(), der, "ECPrivateKey DER must round-trip"),
+            other => panic!("expected binary, got {other:?}"),
+        }
+    }
+
+    /// `der_encode('SubjectPublicKeyInfo', der_decode('SubjectPublicKeyInfo',
+    /// Der)) == Der`. Exercises the raw-SPKI record encode (AlgorithmIdentifier
+    /// with the 'NULL' params + BIT STRING wrap).
+    #[test]
+    fn der_encode_spki_raw_round_trips_otp() {
+        // Build the SPKI DER via pem_entry_encode from the RSA public key.
+        let priv_der = fixture_rsa_priv_der();
+        let priv_rec =
+            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(priv_der)).unwrap();
+        let ReprView::Tuple(f) = priv_rec.view() else {
+            panic!()
+        };
+        let pub_rec = Term::tuple(vec![t_atom("RSAPublicKey"), f[2].clone(), f[3].clone()]);
+        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), pub_rec).unwrap();
+        let ReprView::Tuple(ef) = entry.view() else {
+            panic!("pem_entry_encode must return a 3-tuple")
+        };
+        let ReprView::Binary(spki_der) = ef[1].view() else {
+            panic!("entry der must be binary")
+        };
+        let spki_der = spki_der.to_vec();
+        // Now round-trip the raw SPKI record.
+        let raw = bif_der_decode_2_inner(
+            t_atom("SubjectPublicKeyInfo"),
+            Term::binary(spki_der.clone()),
+        )
+        .unwrap();
+        let out = bif_der_encode_2_inner(t_atom("SubjectPublicKeyInfo"), raw).unwrap();
+        match out.view() {
+            ReprView::Binary(b) => assert_eq!(b.to_vec(), spki_der, "SPKI DER must round-trip"),
+            _ => panic!(),
+        }
+    }
+
+    /// `der_encode` on an unsupported type errors (does not panic, does not
+    /// fabricate bytes).
+    #[test]
+    fn der_encode_unknown_type_errors() {
+        bif_der_encode_2_inner(t_atom("NoSuchType"), Term::tuple(vec![t_atom("X")]))
+            .expect_err("unknown type must error");
+    }
+
+    /// `pem_entry_encode('SubjectPublicKeyInfo', {'RSAPublicKey', N, E})`
+    /// produces the `{'SubjectPublicKeyInfo', SpkiDer, not_encrypted}` entry,
+    /// and that SpkiDer decodes back to the same SPKI record (OTP shape).
+    #[test]
+    fn pem_entry_encode_spki_from_rsa_pubkey_matches_otp() {
+        let priv_der = fixture_rsa_priv_der();
+        let priv_rec =
+            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(priv_der)).unwrap();
+        let ReprView::Tuple(f) = priv_rec.view() else {
+            panic!()
+        };
+        let pub_rec = Term::tuple(vec![t_atom("RSAPublicKey"), f[2].clone(), f[3].clone()]);
+        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), pub_rec).unwrap();
+        let ReprView::Tuple(ef) = entry.view() else {
+            panic!("entry must be a 3-tuple")
+        };
+        assert_eq!(ef.len(), 3);
+        assert!(
+            matches!(ef[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
+        );
+        assert!(matches!(ef[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted"));
+        // SpkiDer must decode to a SubjectPublicKeyInfo record with the RSA OID.
+        let ReprView::Binary(spki_der) = ef[1].view() else {
+            panic!()
+        };
+        let raw = bif_der_decode_2_inner(
+            t_atom("SubjectPublicKeyInfo"),
+            Term::binary(spki_der.to_vec()),
+        )
+        .unwrap();
+        let ReprView::Tuple(rf) = raw.view() else {
+            panic!()
+        };
+        assert!(
+            matches!(rf[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
+        );
+        let ReprView::Tuple(alg) = rf[1].view() else {
+            panic!()
+        };
+        // params must be the atom 'NULL' (RSA SPKI) -- the encode-side default.
+        assert!(matches!(alg[2].view(), ReprView::Atom(a) if a.atom().as_str() == "NULL"));
+    }
+
+    /// `pem_entry_encode/2` for a non-SPKI type delegates to der_encode and
+    /// wraps the result. RSAPrivateKey round-trips through pem_entry_encode.
+    #[test]
+    fn pem_entry_encode_rsa_priv_key_round_trips() {
+        let der = fixture_rsa_priv_der();
+        let rec =
+            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(der.clone())).unwrap();
+        let entry = bif_pem_entry_encode_2_inner(t_atom("RSAPrivateKey"), rec).unwrap();
+        let ReprView::Tuple(ef) = entry.view() else {
+            panic!()
+        };
+        assert_eq!(ef.len(), 3);
+        let ReprView::Binary(out_der) = ef[1].view() else {
+            panic!()
+        };
+        assert_eq!(out_der.to_vec(), der, "pem_entry_encode der must match OTP");
+    }
+
+    /// `pem_entry_encode/3` (encrypted) is deferred and raises notsup.
+    #[test]
+    fn pem_entry_encode_3_is_notsup() {
+        let ex = bif_pem_entry_encode_3_inner(t_atom("RSAPrivateKey"), Term::nil(), Term::nil())
+            .expect_err("encrypted pem_entry_encode/3 must raise");
+        assert_error_reason(&ex, "notsup");
+    }
+
+    /// `pem_encode([{'RSAPrivateKey', Der, not_encrypted}])` must match OTP
+    /// 29.0.1's PEM output byte-for-byte (header strings, 64-col wrapping, LF
+    /// line endings, trailing blank line).
+    #[test]
+    fn pem_encode_rsa_priv_key_byte_exact_otp() {
+        let der = fixture_rsa_priv_der();
+        let entry = Term::tuple(vec![
+            t_atom("RSAPrivateKey"),
+            Term::binary(der),
+            t_atom("not_encrypted"),
+        ]);
+        let out = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+        // OTP golden PEM bytes captured against 29.0.1.
+        let golden = mise_golden_pem_rsa();
+        match out.view() {
+            ReprView::Binary(b) => assert_eq!(
+                String::from_utf8_lossy(b),
+                String::from_utf8_lossy(&golden),
+                "RSA private key PEM must match OTP byte-for-byte"
+            ),
+            _ => panic!(),
+        }
+    }
+
+    /// `pem_encode([{'SubjectPublicKeyInfo', Der, not_encrypted}])` byte-exact.
+    #[test]
+    fn pem_encode_spki_byte_exact_otp() {
+        let priv_der = fixture_rsa_priv_der();
+        let priv_rec =
+            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(priv_der)).unwrap();
+        let ReprView::Tuple(f) = priv_rec.view() else {
+            panic!()
+        };
+        let pub_rec = Term::tuple(vec![t_atom("RSAPublicKey"), f[2].clone(), f[3].clone()]);
+        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), pub_rec).unwrap();
+        let out = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+        let golden = mise_golden_pem_spki();
+        match out.view() {
+            ReprView::Binary(b) => assert_eq!(
+                String::from_utf8_lossy(b),
+                String::from_utf8_lossy(&golden),
+                "SPKI PEM must match OTP byte-for-byte"
+            ),
+            _ => panic!(),
+        }
+    }
+
+    /// `pem_encode([{'ECPrivateKey', Der, not_encrypted}])` byte-exact.
+    #[test]
+    fn pem_encode_ec_priv_key_byte_exact_otp() {
+        let der = fixture_ec_priv_der();
+        let entry = Term::tuple(vec![
+            t_atom("ECPrivateKey"),
+            Term::binary(der),
+            t_atom("not_encrypted"),
+        ]);
+        let out = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+        let golden = mise_golden_pem_ec();
+        match out.view() {
+            ReprView::Binary(b) => assert_eq!(
+                String::from_utf8_lossy(b),
+                String::from_utf8_lossy(&golden),
+                "EC private key PEM must match OTP byte-for-byte"
+            ),
+            _ => panic!(),
+        }
+    }
+
+    /// `pem_encode` round-trips through `pem_decode`: encoding an entry then
+    /// decoding it must recover the original tag + DER.
+    #[test]
+    fn pem_encode_round_trips_through_pem_decode() {
+        let der = fixture_rsa_priv_der();
+        let entry = Term::tuple(vec![
+            t_atom("RSAPrivateKey"),
+            Term::binary(der.clone()),
+            t_atom("not_encrypted"),
+        ]);
+        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+        let ReprView::Binary(pem_bytes) = pem.view() else {
+            panic!()
+        };
+        let decoded = bif_pem_decode_1_inner(Term::binary(pem_bytes.to_vec())).unwrap();
+        let ReprView::Cons(head, tail) = decoded.view() else {
+            panic!("pem_decode of encoded entry returned empty")
+        };
+        assert_eq!(*tail, Term::nil());
+        let ReprView::Tuple(df) = head.view() else {
+            panic!()
+        };
+        assert!(matches!(df[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPrivateKey"));
+        let ReprView::Binary(round_der) = df[1].view() else {
+            panic!()
+        };
+        assert_eq!(round_der.to_vec(), der, "pem round-trip must preserve DER");
+    }
+
+    /// `pem_encode` on an unsupported tag errors.
+    #[test]
+    fn pem_encode_unknown_tag_errors() {
+        let entry = Term::tuple(vec![
+            t_atom("NoSuchTag"),
+            Term::binary(vec![0x30, 0x00]),
+            t_atom("not_encrypted"),
+        ]);
+        bif_pem_encode_1_inner(t_list(vec![entry])).expect_err("unknown tag must error");
+    }
+
+    /// `public_key:sign(Msg, sha256, RSAPrivateKeyRecord)` must produce the
+    /// exact RSA PKCS#1 v1.5 signature OTP 29.0.1 produces (deterministic).
+    #[test]
+    fn pk_sign_rsa_sha256_byte_exact_otp() {
+        let der = fixture_rsa_priv_der();
+        let rec = bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(der)).unwrap();
+        let sig =
+            bif_pk_sign_3_inner(Term::binary(SIGN_MSG.to_vec()), t_atom("sha256"), rec).unwrap();
+        match sig.view() {
+            ReprView::Binary(b) => assert_eq!(
+                bytes_to_hex(b),
+                GOLDEN_RSA_SIGN_SHA256,
+                "RSA sha256 signature must match OTP byte-for-byte"
+            ),
+            other => panic!("signature must be a binary, got {other:?}"),
+        }
+    }
+
+    /// RSA sha512 signature byte-exact vs OTP.
+    #[test]
+    fn pk_sign_rsa_sha512_byte_exact_otp() {
+        let der = fixture_rsa_priv_der();
+        let rec = bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(der)).unwrap();
+        let sig =
+            bif_pk_sign_3_inner(Term::binary(SIGN_MSG.to_vec()), t_atom("sha512"), rec).unwrap();
+        match sig.view() {
+            ReprView::Binary(b) => assert_eq!(bytes_to_hex(b), GOLDEN_RSA_SIGN_SHA512),
+            _ => panic!(),
+        }
+    }
+
+    /// `sign/4` with an empty options list behaves exactly like `sign/3`.
+    #[test]
+    fn pk_sign_4_empty_options_equals_sign_3() {
+        let der = fixture_rsa_priv_der();
+        let rec = bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(der)).unwrap();
+        let sig3 = bif_pk_sign_3_inner(
+            Term::binary(SIGN_MSG.to_vec()),
+            t_atom("sha256"),
+            rec.clone(),
+        )
+        .unwrap();
+        let sig4 = bif_pk_sign_4_inner(
+            Term::binary(SIGN_MSG.to_vec()),
+            t_atom("sha256"),
+            rec,
+            Term::nil(),
+        )
+        .unwrap();
+        assert_eq!(
+            format!("{sig3:?}"),
+            format!("{sig4:?}"),
+            "sign/4 [] == sign/3"
+        );
+    }
+
+    /// ECDSA `public_key:sign` is nondeterministic, so we verify cross-direction:
+    /// the signature DREAM produces must verify via `public_key:verify`.
+    #[test]
+    fn pk_sign_ecdsa_verifies_cross_direction() {
+        let der = fixture_ec_priv_der();
+        let rec = bif_der_decode_2_inner(t_atom("ECPrivateKey"), Term::binary(der)).unwrap();
+        let ReprView::Tuple(f) = rec.view() else {
+            panic!()
+        };
+        // {'ECPrivateKey', ver, Priv, Params, Pub, Attrs}
+        let params = f[3].clone();
+        let pub_point = f[4].clone();
+        let sig = bif_pk_sign_3_inner(
+            Term::binary(SIGN_MSG.to_vec()),
+            t_atom("sha256"),
+            rec.clone(),
+        )
+        .unwrap();
+        // Build the public key {{'ECPoint', Point}, Curve}.
+        let ec_point = Term::tuple(vec![t_atom("ECPoint"), pub_point]);
+        let pub_key = Term::tuple(vec![ec_point, params]);
+        let verified = bif_pk_verify_4_inner(
+            Term::binary(SIGN_MSG.to_vec()),
+            t_atom("sha256"),
+            sig,
+            pub_key,
+        )
+        .unwrap();
+        assert!(
+            matches!(verified.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+            "ECDSA signature must verify cross-direction"
+        );
+    }
+
+    /// `public_key:sign` on a non-key term raises badarg.
+    #[test]
+    fn pk_sign_bad_key_errors() {
+        bif_pk_sign_3_inner(
+            Term::binary(SIGN_MSG.to_vec()),
+            t_atom("sha256"),
+            t_atom("not_a_key"),
+        )
+        .expect_err("non-key must be badarg");
+    }
+
+    fn bytes_to_hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    // OTP 29.0.1 golden PEM outputs (hex of the exact bytes pem_encode/1
+    // produced), decoded back to bytes for the byte-exact comparisons above.
+    fn mise_golden_pem_rsa() -> Vec<u8> {
+        hex_to_bytes(GOLDEN_PEM_RSA_HEX)
+    }
+    fn mise_golden_pem_spki() -> Vec<u8> {
+        hex_to_bytes(GOLDEN_PEM_SPKI_HEX)
+    }
+    fn mise_golden_pem_ec() -> Vec<u8> {
+        hex_to_bytes(GOLDEN_PEM_EC_HEX)
+    }
+
+    const GOLDEN_PEM_RSA_HEX: &str = "2d2d2d2d2d424547494e205253412050524956415445204b45592d2d2d2d2d0a4d4949457041494241414b43415145416d77317139314552386762364f70484252434733315854527a725178534a4877456846726276513544436d454462692b0a2f744c6f6250644a564a507745626b2b4155784f76434e545a617a4d536f725144344e66763031316c3879627337626f335257736b69775633313873496f6c630a6a316f785146314e5237395a6c37396b6753386e6963744649376d31656f4141774f557564324470684d35306d784c574534697448547736766d756655506c680a52523944746d505070544a53326331735877476634435065777042494d6c7a39663243664643357871755836784458326a2f642b6b7a79366e78334c557258420a54326c37476a794a447662714e54754a473671722b70577370705171747a36636555486e3531627a64306e705a796d51456b43514575487559412b4f564f44350a596276586272326a69685178464367694141713658624c2b757273447736656f365357446177494441514142416f4942414578523066567a573678776e386d6c0a68655a6c33476c2b71326b64792b5a6e4979365a6b584b58567438304c6a4a6333664a7257516d4e765051624c3339683258486c49426f2b487959385a49424b0a6a48676556386f2f732b4b6f7a586b727a727049475634487769706c573847534d46504664746d794d30426549526a76466562366b58456a6332424f34464f770a5875365477496631565778502f526835734a4d44347759785a38376a51546b42597230654d6773645354556a4a625752674c39785973316e616371594f585a640a6e357177417879566567687a675478613451745a74635070514d797a307a6845357a31326f436a723466642b473053386b32497346777a4772627744355230660a4e4750494a504a483055447945563470375144742b363867496b4279474d583375595778664c46707248564842534c6c654458454967724d587061554d4562450a575a536c694e304367594541304f515173564d353932695a563950446774424a756c76317a32486376534c6734467650497461676b336a6f73766477786e6f750a3538493755576c373237317633647050673854656a776246793464682b5173546a3254654552594d335838335438537042585669376b6b3556416f6b6a65524d0a58784c3134337933594f5a523969746f4c6869574f2b54433861797332596e4d637251737538554a7a3453323747727578356f695556554367594541766755570a4e616766794d696f346e3833325a45446e3566573041666256434379364b73754345335132656338386e4b54332f2f4c5746486e7848477549754e337a436d680a645479416a59346837793938494e39656d656a315548326c304a61767434534632313334692f4b36356d55627549616b705a6172514d6e63734d7371414475580a376a3532446675347458665949617357776265346e6a51634876425a4f6f58554c454254676238436759417a36616e59563857644863715745424f54692b33320a75576e6953774450704435636f35526270526b73375378765a5a304b526b306e335a5a655369653032575257727931356f74426f6e5264453248565a726734440a5964377151682b615945592f746245486f542b66316d532f3550466d72656a6f36383564355a327849437759554874496b57577370744a6e757a454e7376677a0a505747736e484175755632346257362f2f6963764c514b42675143354871324863705963667469426146305a7558776c4d38445542494e356a79326448482b4a0a4758355a657a7a57476966554e7868386e3762436d396d424a63666b2f37334c51446b684c7849434f6d6d63674f4268347946793343583563345157727158560a6b3950375332736e332b4c4576322b52337070535552614f716937743853445075737736545479696c66486177786f3165573444756c4b5846614a6f4d4538480a4756674263774b4267514348753341734446587131743542364956794779347a727245797031714e62696e3968776174636a695a7335596444673263662f69790a4e35476c776876456362314931776f6f39396b7a32684839476958792b454d4e702f76554f58324a55792f76454276366878552b544f4966444d5638644e526a0a6c567a723850626b6454373850626b342b3247334b726b444c7a3848735a4c73634867664f6e393849436c43567879784439425454673d3d0a2d2d2d2d2d454e44205253412050524956415445204b45592d2d2d2d2d0a0a";
+    const GOLDEN_PEM_SPKI_HEX: &str = "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d494942496a414e42676b71686b6947397730424151454641414f43415138414d49494243674b43415145416d77317139314552386762364f704842524347330a315854527a725178534a4877456846726276513544436d454462692b2f744c6f6250644a564a507745626b2b4155784f76434e545a617a4d536f725144344e660a763031316c3879627337626f335257736b69775633313873496f6c636a316f785146314e5237395a6c37396b6753386e6963744649376d31656f4141774f55750a64324470684d35306d784c574534697448547736766d756655506c6852523944746d505070544a53326331735877476634435065777042494d6c7a39663243660a4643357871755836784458326a2f642b6b7a79366e78334c5572584254326c37476a794a447662714e54754a473671722b70577370705171747a36636555486e0a3531627a64306e705a796d51456b43514575487559412b4f564f4435596276586272326a69685178464367694141713658624c2b757273447736656f365357440a61774944415141420a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a";
+    const GOLDEN_PEM_EC_HEX: &str = "2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a4d48634341514545494d6a474f64495634613444596d3576445631595550573964747973386a2b5669414b395146436d776b55436f416f4743437147534d34390a417745486f555144516741455361412b303737344e6a3441574b436e664c726b6f703037624f7076496f676c635144793476324b5a2f487747472b37727871740a49654b5235677152647641332f4a666e4430537a5459416d34326f796f6f504853773d3d0a2d2d2d2d2d454e442045432050524956415445204b45592d2d2d2d2d0a0a";
 }
