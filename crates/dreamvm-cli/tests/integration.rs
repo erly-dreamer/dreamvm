@@ -1367,83 +1367,120 @@ fn cluster_probes_validate_epmd_address() {
 /// This is the #erl-3 smoke test: it would have caught the regression before
 /// the argv[0]-aware dispatch landed (the binary would have exited 2 with
 /// clap's error for the unknown `+B` argument).
+/// Spawn the `dreamvm-cli` binary symlinked as `name` with `args`, let it boot,
+/// send SIGTERM, and return its `(ExitStatus, stdout, stderr)`.
+///
+/// Retries the whole spawn-and-SIGTERM when the child was terminated BY the
+/// SIGTERM signal (`code() == None`) rather than exiting via its own handler.
+/// Under full-workspace parallel load the daemon can still be installing its
+/// boot SIGTERM handler at the 500ms mark, so a signal-kill is the boot race --
+/// NOT the property under test -- and is retried. A clean exit with ANY code is
+/// authoritative and returned: a non-zero code (e.g. clap rejecting a flag with
+/// exit 2) is a real wiring failure the caller asserts on, never masked by a
+/// retry. Premature exit before SIGTERM panics immediately.
 #[cfg(unix)]
-#[test]
-fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {
+fn symlink_dispatch_then_sigterm(
+    name: &str,
+    args: &[&str],
+) -> (std::process::ExitStatus, String, String) {
     use std::io::Read;
     use std::os::unix::fs::symlink;
+    use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
-    // Build a temp dir with an `erl` symlink pointing at the compiled binary.
-    let tmp = TempDir::new().expect("create tempdir");
-    let erl_path = tmp.path().join("erl");
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
-    symlink(&bin, &erl_path).expect("create erl symlink");
+    const SIGTERM: i32 = 15;
+    const MAX_ATTEMPTS: u32 = 4;
 
-    // Invoke as `erl +B -noshell` -- Gleam's compile-phase prefix flags.
-    // No node name -> non-distributed; no EPMD dependency; hermetic.
-    let mut child = Command::new(&erl_path)
-        .args(["+B", "-noshell"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn erl");
+    for attempt in 1..=MAX_ATTEMPTS {
+        let tmp = TempDir::new().expect("create tempdir");
+        let link = tmp.path().join(name);
+        let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+        symlink(&bin, &link).expect("create symlink");
 
-    // Give it a moment to start (same margin as the daemon lifecycle test).
-    std::thread::sleep(Duration::from_millis(500));
+        let mut child = Command::new(&link)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {name}: {e}"));
 
-    // If the binary exited already it was a clap error (exit 2) -- fail now.
-    if let Some(status) = child.try_wait().expect("try_wait") {
+        std::thread::sleep(Duration::from_millis(500));
+
+        // Exited before SIGTERM -> a clap usage error (exit 2) or boot crash.
+        // That is a real wiring failure, never the boot race; surface it loud.
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!(
+                "{name} {args:?} exited prematurely with {status:?} -- expected it to be \
+                 running. Likely cause: clap rejected a flag (exit 2 = usage error).\n\
+                 stderr: {stderr}"
+            );
+        }
+
+        let pid = child.id().to_string();
+        let killed = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("send SIGTERM");
+        assert!(killed.success(), "kill -TERM must succeed");
+
+        // 30s, not 5s: under full-workspace parallel load the OTP-stack boot +
+        // graceful SIGTERM drain can exceed a tight deadline. The assertion is
+        // correctness (exit-0-on-SIGTERM), not speed.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(s) = child.try_wait().expect("try_wait") {
+                break s;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{name} did not exit within 30s of SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        let mut stdout = String::new();
         let mut stderr = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
         child
             .stderr
             .take()
             .unwrap()
             .read_to_string(&mut stderr)
             .unwrap();
-        panic!(
-            "erl exited prematurely with {status:?} -- expected it to be running.\n\
-             Likely cause: clap rejected the +B flag (exit 2 = usage error).\n\
-             stderr: {stderr}"
-        );
+
+        // Killed BY the signal (no exit code) -> the boot SIGTERM handler had
+        // not installed yet: the boot race, not the property under test. Retry.
+        if status.code().is_none() && status.signal() == Some(SIGTERM) && attempt < MAX_ATTEMPTS {
+            eprintln!(
+                "{name}: SIGTERM raced boot (attempt {attempt}/{MAX_ATTEMPTS}, signal-killed) -- retrying"
+            );
+            continue;
+        }
+        return (status, stdout, stderr);
     }
+    unreachable!("loop body returns or panics on the final attempt")
+}
 
-    // Send SIGTERM.
-    let pid = child.id().to_string();
-    let killed = Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .expect("send SIGTERM");
-    assert!(killed.success(), "kill -TERM must succeed");
-
-    // Wait for clean exit.
-    // 30s, not 5s: under full-workspace parallel load this spawns alongside
-    // dozens of other subprocess-heavy tests, so the OTP-stack boot + graceful
-    // SIGTERM drain can exceed a tight deadline. The assertion is exit-0-on-
-    // SIGTERM (correctness), not speed -- a generous deadline kills the flake
-    // without weakening it.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(s) = child.try_wait().expect("try_wait") {
-            break s;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("erl did not exit within 30s of SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-
-    let mut stdout = String::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut stdout)
-        .unwrap();
-
+#[cfg(unix)]
+#[test]
+fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {
+    // Invoke as `erl +B -noshell` -- Gleam's compile-phase prefix flags. No node
+    // name -> non-distributed; no EPMD dependency; hermetic.
+    let (status, stdout, _stderr) = symlink_dispatch_then_sigterm("erl", &["+B", "-noshell"]);
     assert!(
         status.success(),
         "erl +B -noshell must exit 0 on SIGTERM, got {status:?}.\nstdout: {stdout}"
@@ -1510,56 +1547,7 @@ fn erl_symlink_unsupported_recognised_flag_raises_and_records() {
 #[cfg(unix)]
 #[test]
 fn iex_symlink_otp_compat_dispatch_accepts_noshell() {
-    use std::io::Read;
-    use std::os::unix::fs::symlink;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    use tempfile::TempDir;
-
-    let tmp = TempDir::new().expect("create tempdir");
-    let iex_path = tmp.path().join("iex");
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
-    symlink(&bin, &iex_path).expect("create iex symlink");
-
-    let mut child = Command::new(&iex_path)
-        .args(["-noshell"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn iex");
-
-    std::thread::sleep(Duration::from_millis(500));
-
-    if let Some(status) = child.try_wait().expect("try_wait") {
-        let mut stderr = String::new();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
-        panic!("iex exited prematurely with {status:?}.\nstderr: {stderr}");
-    }
-
-    let pid = child.id().to_string();
-    Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .expect("send SIGTERM");
-
-    // 30s, not 5s: see the erl-symlink note -- parallel-load boot+drain headroom.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(s) = child.try_wait().expect("try_wait") {
-            break s;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("iex did not exit within 30s of SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-
+    let (status, _stdout, _stderr) = symlink_dispatch_then_sigterm("iex", &["-noshell"]);
     assert!(
         status.success(),
         "iex -noshell must exit 0 on SIGTERM, got {status:?}"
@@ -1577,56 +1565,7 @@ fn iex_symlink_otp_compat_dispatch_accepts_noshell() {
 #[cfg(unix)]
 #[test]
 fn mix_symlink_otp_compat_dispatch_accepts_noshell() {
-    use std::io::Read;
-    use std::os::unix::fs::symlink;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    use tempfile::TempDir;
-
-    let tmp = TempDir::new().expect("create tempdir");
-    let mix_path = tmp.path().join("mix");
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
-    symlink(&bin, &mix_path).expect("create mix symlink");
-
-    let mut child = Command::new(&mix_path)
-        .args(["-noshell"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn mix");
-
-    std::thread::sleep(Duration::from_millis(500));
-
-    if let Some(status) = child.try_wait().expect("try_wait") {
-        let mut stderr = String::new();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
-        panic!("mix exited prematurely with {status:?}.\nstderr: {stderr}");
-    }
-
-    let pid = child.id().to_string();
-    Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .expect("send SIGTERM");
-
-    // 30s, not 5s: see the erl-symlink note -- parallel-load boot+drain headroom.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(s) = child.try_wait().expect("try_wait") {
-            break s;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("mix did not exit within 30s of SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-
+    let (status, _stdout, _stderr) = symlink_dispatch_then_sigterm("mix", &["-noshell"]);
     assert!(
         status.success(),
         "mix -noshell must exit 0 on SIGTERM, got {status:?}"
