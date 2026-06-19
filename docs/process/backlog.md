@@ -1376,13 +1376,7 @@ direction already settled.
   `APPLY_FUN_TAIL_RETURN` frame already exists to build on. (Step 4) harden the
   `apply_fun_interp_fault` cold path to a typed `system_limit` (the fabricated
   `apply_fun_interp_fault:*` atom is a silent-divergence smell). Both are
-  non-blocking. NOTE on the stale-doc question: the design pass claimed
-  `dreamvm-bif-lists/src/lib.rs:30-33` + `plan.md:336` (native-HO sync-trap
-  limitation) are stale because the HO-BIF trap-resume substrate is DONE; the
-  implementation pass did NOT touch the apply_fun trap path and so could not
-  confirm those comments are actually rendered stale -- VERIFY the multi-item
-  `ets:foldl`/`lists:sort` receive-parking trap-resume empirically before editing
-  those comments.
+  non-blocking.
 - **ETS compiled match-spec must be a magic ref -- GOVERNED BY ADR 0013
   (chunk N5).** `ets:match_spec_compile/1` returns `{'$dream_ms', Spec}`
   (a tuple); OTP returns a MAGIC REF (`erts_db_make_match_prog_ref`), and
@@ -1424,20 +1418,15 @@ direction already settled.
   (an interp-intercept on `pg:demonitor/2` driving `flush_mailbox_matching`
   with a Remove predicate). Needs the pg BIF + interp; differential vs C BEAM
   with a join/leave notification queued before the demonitor.
-- **pg per-scope host isolation -- BIF-dispatch wiring (host half DONE).** The
-  host half landed: `dreamvm-host-runtime` now keeps one independent `PgHost`
-  registry per scope (`HashMap<Atom, PgHost>` in `task.rs`, lazily created),
-  every scope-bearing `HostCommand` carries a `scope: Atom`, and `PgHostHandle`
-  exposes scope-explicit `*_in(scope, ...)` methods (`join_in` / `leave_in` /
-  `monitor_scope_in` / `monitor_in` / `demonitor_in` / `get_members_in` /
-  `get_local_members_in` / `which_groups_in` / `enable_peer_broadcast_in` /
-  `peer_message_in`); the scope-free methods are default-scope shims so existing
-  consumers are unchanged (test `scopes_are_independent_registries`). REMAINING
-  seam: `dreamvm-bif-pg::host_dispatch` extracts the scope atom
-  (`extract_scope_atom(&args[0])`) but then DROPS it -- it calls the default-scope
-  `handle.join(group, pids)` etc. Wire each `bif_*` to convert the extracted
-  scope `&str` to an `erly_symbols::Atom` and call the `*_in` method instead, so
-  `pg:join(s1, ...)` reaches the `s1` registry. `enable_peer_broadcast` /
+- **pg per-scope host isolation -- BIF-dispatch wiring (host half shipped).**
+  The host half is done (`dreamvm-host-runtime` keeps one independent `PgHost`
+  per scope + scope-explicit `*_in` methods; default-scope shims keep existing
+  consumers unchanged). REMAINING seam: `dreamvm-bif-pg::host_dispatch` extracts
+  the scope atom (`extract_scope_atom(&args[0])`) but then DROPS it -- it calls
+  the default-scope `handle.join(group, pids)` etc. Wire each `bif_*` to convert
+  the extracted scope `&str` to an `erly_symbols::Atom` and call the `*_in`
+  method instead, so `pg:join(s1, ...)` reaches the `s1` registry.
+  `enable_peer_broadcast` /
   `peer_message` (the node-coordinator inbound + the `SupervisedPgHost`
   registered-name forwarding) must learn each scope's name so multiple
   `SupervisedPgHost`s (one per registered scope name) route inbound REG_SENDs to
