@@ -5345,24 +5345,17 @@ fn validate_timer_dest(dest: &Term, table: &ProcessTable) -> Result<(), Exceptio
 /// `erlang:start_timer/3` -- start a one-shot timer that sends
 /// `{timeout, TimerRef, Msg}` to `Dest` after `Time` milliseconds.
 ///
-/// At v0.4 there is no timer wheel. We accept the call (validating arg
-/// shape per OTP), return a freshly-allocated `Ref`, and let the timer
-/// never fire. Callers that subsequently call `erlang:cancel_timer/2`
-/// see `false` (timer not found), which is a valid BEAM outcome for a
-/// timer that has already expired/been cleaned up.
+/// Registers the timer in the node-wide `dreamvm-timer` wheel relative to the
+/// shared monotonic clock and returns its freshly-minted `Ref` immediately.
+/// `Time` must be a non-negative integer whose deadline (`now + Time`) does
+/// not exceed `ERTS_MONOTONIC_END` ([`TIMER_MONOTONIC_END_MS`]); otherwise
+/// the call raises `badarg`. `Dest` must be a local pid or an atom (a locally
+/// registered name resolved at fire time); a remote pid or any other term is
+/// `badarg`. The scheduler delivers `{timeout, Ref, Msg}` on expiry
+/// ([`dreamvm_timer::DeliveryKind::Wrapped`]).
 ///
-/// Why this is safe at v0.4: gen_server's `handle_timer` path calls
-/// `start_timer` to install a timeout deadline, then either receives
-/// the timeout message (which we don't deliver -- the receive will
-/// park, but if the gen_server gets a real message first it proceeds
-/// normally) or `cancel_timer`s it on next callback completion. The
-/// supervisor smoke does not depend on the timer firing.
-///
-/// Engineering reason for deferral: the timer wheel is a v0.5+ concern
-/// per `~/projects/dreamvm-docs/timer-wheel/`. v0.4 supervisor / gen_server
-/// smoke only needs `start_timer` to return a valid Ref.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_timer.c` `start_timer_3`.
+/// OTP source: `erts/emulator/beam/erl_hl_timer.c` `start_timer_3` ->
+/// `parse_timeout_pos` (the `Time` range check) + `setup_bif_timer`.
 /// Signature: `start_timer(Time :: non_neg_integer(),
 ///                          Dest :: pid() | atom(),
 ///                          Msg :: term()) -> reference()`.
@@ -5380,8 +5373,10 @@ fn bif_start_timer_3(
     msg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    // Validate Time is a non-negative integer; OTP raises badarg otherwise.
-    let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
+    // Validate Time is a non-negative integer whose deadline (`now + Time`)
+    // does not exceed `ERTS_MONOTONIC_END`; OTP raises badarg otherwise.
+    let now = dreamvm_timer::now_ms();
+    let Some(delay_ms) = relative_delay_ms(&time, now) else {
         return Err(Exception::badarg_no_interner());
     };
     // Validate Dest is a *local* pid or an atom; a remote pid or any other
@@ -5394,7 +5389,6 @@ fn bif_start_timer_3(
     // `OffHeapTerm` -- the wheel is node-wide non-root storage that outlives this
     // slot's GC, so a raw arena `Term` would dangle after the caller's next GC.
     let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
-    let now = dreamvm_timer::now_ms();
     let r = table.timers_mut().start(
         now,
         delay_ms,
@@ -5434,42 +5428,30 @@ fn bif_start_timer_4(
     // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
     validate_timer_dest(&dest, table)?;
 
+    // Resolve + range-check `Time` BEFORE detaching: OTP validates the timeout
+    // position (`parse_timeout_pos`) before `setup_bif_timer`, rejecting a
+    // deadline past `ERTS_MONOTONIC_END` with badarg.
+    let now = dreamvm_timer::now_ms();
+    let deadline = if abs_opt {
+        // {abs, true}: Time is an absolute monotonic-ms deadline.
+        let Some(d) = abs_deadline_ms(&time) else {
+            return Err(Exception::badarg_no_interner());
+        };
+        d
+    } else {
+        // {abs, false} / absent: Time is a non-negative relative delay.
+        let Some(delay_ms) = relative_delay_ms(&time, now) else {
+            return Err(Exception::badarg_no_interner());
+        };
+        now.saturating_add(delay_ms)
+    };
+
     // Detach Dest/Msg off-heap before the wheel stores them (non-root storage
     // outliving this slot's GC; `OffHeapTerm` makes the detach unskippable).
     let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
-    let now = dreamvm_timer::now_ms();
-    let r = if abs_opt {
-        // {abs, true}: Time is an absolute monotonic-ms deadline. DREAM's
-        // monotonic epoch (dreamvm_timer::now_ms) starts at 0, so a negative
-        // absolute deadline is already in the past; clamp to 0 (fires next
-        // sweep). Non-integer Time is badarg.
-        let deadline = match time.view() {
-            ReprView::Int(n) => n.max(0) as u64,
-            ReprView::BigInt(b) => {
-                if b.sign() == num_bigint::Sign::Minus {
-                    0
-                } else {
-                    bigint_to_u64_saturating(b)
-                }
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        };
-        table
-            .timers_mut()
-            .start_abs(deadline, dest, msg, dreamvm_timer::DeliveryKind::Wrapped)
-    } else {
-        // {abs, false} / absent: Time is a non-negative relative delay.
-        let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
-            return Err(Exception::badarg_no_interner());
-        };
-        table.timers_mut().start(
-            now,
-            delay_ms,
-            dest,
-            msg,
-            dreamvm_timer::DeliveryKind::Wrapped,
-        )
-    };
+    let r = table
+        .timers_mut()
+        .start_abs(deadline, dest, msg, dreamvm_timer::DeliveryKind::Wrapped);
     Ok(Term::reference(Ref::new(r)))
 }
 
@@ -5502,7 +5484,8 @@ fn bif_send_after_3(
     msg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
+    let now = dreamvm_timer::now_ms();
+    let Some(delay_ms) = relative_delay_ms(&time, now) else {
         return Err(Exception::badarg_no_interner());
     };
     // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
@@ -5510,7 +5493,6 @@ fn bif_send_after_3(
     // Detach Dest/Msg off-heap before the wheel stores them (`OffHeapTerm` makes
     // the detach unskippable -- the wheel cannot take a raw arena `Term`).
     let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
-    let now = dreamvm_timer::now_ms();
     let r = table
         .timers_mut()
         .start(now, delay_ms, dest, msg, dreamvm_timer::DeliveryKind::Bare);
@@ -5540,49 +5522,85 @@ fn bif_send_after_4(
     let abs_opt = is_abs_true(&opts)?;
     // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
     validate_timer_dest(&dest, table)?;
+
+    // Resolve + range-check `Time` BEFORE detaching (OTP validates the timeout
+    // position before `setup_bif_timer`; a deadline past `ERTS_MONOTONIC_END`
+    // is badarg).
+    let now = dreamvm_timer::now_ms();
+    let deadline = if abs_opt {
+        let Some(d) = abs_deadline_ms(&time) else {
+            return Err(Exception::badarg_no_interner());
+        };
+        d
+    } else {
+        let Some(delay_ms) = relative_delay_ms(&time, now) else {
+            return Err(Exception::badarg_no_interner());
+        };
+        now.saturating_add(delay_ms)
+    };
+
     // Detach Dest/Msg off-heap before the wheel stores them (`OffHeapTerm` makes
     // the detach unskippable -- the wheel cannot take a raw arena `Term`).
     let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
-    let now = dreamvm_timer::now_ms();
-    let r = if abs_opt {
-        let deadline = match time.view() {
-            ReprView::Int(n) => n.max(0) as u64,
-            ReprView::BigInt(b) => {
-                if b.sign() == num_bigint::Sign::Minus {
-                    0
-                } else {
-                    bigint_to_u64_saturating(b)
-                }
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        };
-        table
-            .timers_mut()
-            .start_abs(deadline, dest, msg, dreamvm_timer::DeliveryKind::Bare)
-    } else {
-        let Some(delay_ms) = non_neg_delay_ms(&time, false) else {
-            return Err(Exception::badarg_no_interner());
-        };
-        table
-            .timers_mut()
-            .start(now, delay_ms, dest, msg, dreamvm_timer::DeliveryKind::Bare)
-    };
+    let r = table
+        .timers_mut()
+        .start_abs(deadline, dest, msg, dreamvm_timer::DeliveryKind::Bare);
     Ok(Term::reference(Ref::new(r)))
+}
+
+/// The upper bound on a BIF-timer deadline, in monotonic milliseconds.
+///
+/// OTP rejects a timer (relative `Time` or absolute deadline) whose monotonic
+/// position would exceed `ERTS_MONOTONIC_END` with `badarg`
+/// (`erl_hl_timer.c::parse_timeout_pos`: `t > ERTS_MONOTONIC_TO_MSEC(
+/// ERTS_MONOTONIC_END) -> return 1`, turned into `BADARG | EXF_HAS_EXT_INFO`
+/// with `fvalue = am_time` by the calling BIFs). The boundary is *inclusive*
+/// (`> END`, not `>= END`): a deadline exactly at `END` is accepted.
+///
+/// The value is `ERTS_MONOTONIC_END` converted to milliseconds, measured on
+/// the `mise.toml`-pinned OTP via
+/// `erlang:convert_time_unit(erlang:system_info(end_time), native,
+/// millisecond)` = `8_646_911_283_000`. It is an architectural constant
+/// (`(2^63 - 1) ns / 10^6` floored to the unit), stable across runs.
+///
+/// DREAM's monotonic clock (`dreamvm_timer::now_ms`) starts near 0 at VM boot,
+/// so for the relative form the effective span before `END` is essentially the
+/// whole constant; the check uses `now + Time <= END`, mirroring OTP whose
+/// relative bound likewise moves with `now`. Practically a program only trips
+/// this on absurd (~274-year) delays -- but the *observable contract* is that
+/// such a call raises `badarg`, never a silently-saturated never-firing timer.
+pub const TIMER_MONOTONIC_END_MS: u64 = 8_646_911_283_000;
+
+/// Resolve a non-negative relative-delay (ms) from a `Time` term, rejecting a
+/// delay whose resulting deadline (`now + Time`) would exceed
+/// [`TIMER_MONOTONIC_END_MS`].
+///
+/// Returns `None` (caller raises badarg) for a negative or non-integer value,
+/// or for a deadline (`now + Time`, computed with a saturating add so a huge
+/// value cannot wrap) past the end bound.
+///
+/// OTP source: `erl_hl_timer.c::parse_timeout_pos` (the non-`abs` arm: `t < 0
+/// -> badarg`; then `ticks = MSEC_TO_CLKTCKS(t) + now ...`; then `ticks >
+/// MONOTONIC_TO_CLKTCKS(ERTS_MONOTONIC_END) -> badarg`).
+fn relative_delay_ms(time: &Term, now: u64) -> Option<u64> {
+    let raw = non_neg_delay_ms(time)?;
+    if now.saturating_add(raw) > TIMER_MONOTONIC_END_MS {
+        return None;
+    }
+    Some(raw)
 }
 
 /// Extract a non-negative relative-delay (ms) from a `Time` term.
 ///
-/// Returns `None` (caller raises badarg) for a negative or non-integer value
-/// unless `allow_neg` is set. A bigint delay is saturated to `u64::MAX`
-/// (effectively "never" on a single-node v0.4 substrate; OTP caps at
-/// `ERTS_MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END)`).
-fn non_neg_delay_ms(time: &Term, allow_neg: bool) -> Option<u64> {
+/// Returns `None` (caller raises badarg) for a negative or non-integer value.
+/// A bigint delay is saturated to `u64::MAX`; the upper-bound check lives in
+/// the caller ([`relative_delay_ms`]), so this helper handles only the
+/// sign/type guard. OTP caps at `ERTS_MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END)`.
+fn non_neg_delay_ms(time: &Term) -> Option<u64> {
     match time.view() {
         ReprView::Int(n) => {
             if n >= 0 {
                 Some(n as u64)
-            } else if allow_neg {
-                Some(0)
             } else {
                 None
             }
@@ -5590,14 +5608,43 @@ fn non_neg_delay_ms(time: &Term, allow_neg: bool) -> Option<u64> {
         ReprView::BigInt(b) => {
             if b.sign() != num_bigint::Sign::Minus {
                 Some(bigint_to_u64_saturating(b))
-            } else if allow_neg {
-                Some(0)
             } else {
                 None
             }
         }
         _ => None,
     }
+}
+
+/// Resolve an absolute-deadline `Time` term (the `{abs, true}` form) to a
+/// monotonic-ms deadline, or `None` (caller raises badarg) for a non-integer
+/// value or a deadline past [`TIMER_MONOTONIC_END_MS`].
+///
+/// A negative absolute deadline is clamped to 0 (already in the past -> fires
+/// next sweep): OTP accepts any deadline within `[BEGIN, END]`, and DREAM's
+/// monotonic epoch starts at 0, so a negative deadline is simply "past" and
+/// fires immediately -- behaviourally equivalent to OTP delivering it on the
+/// next timer-service tick. DREAM's `BEGIN` is 0, so the OTP `t < BEGIN ->
+/// badarg` lower bound folds into this clamp.
+///
+/// OTP source: `erl_hl_timer.c::parse_timeout_pos` (the `abs` arm: `t < BEGIN
+/// -> badarg`, `t > MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END) -> badarg`).
+fn abs_deadline_ms(time: &Term) -> Option<u64> {
+    let deadline = match time.view() {
+        ReprView::Int(n) => n.max(0) as u64,
+        ReprView::BigInt(b) => {
+            if b.sign() == num_bigint::Sign::Minus {
+                0
+            } else {
+                bigint_to_u64_saturating(b)
+            }
+        }
+        _ => return None,
+    };
+    if deadline > TIMER_MONOTONIC_END_MS {
+        return None;
+    }
+    Some(deadline)
 }
 
 /// Saturating conversion of a non-negative bigint to `u64`.

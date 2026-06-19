@@ -1486,3 +1486,216 @@ fn spawn_monitor_3_non_list_args_raises_badarg() {
         "must be an error-class exception"
     );
 }
+
+// ---------------------------------------------------------------------------
+// erlang:start_timer/send_after -- the OTP upper time-bound (ERTS_MONOTONIC_END)
+//
+// OTP 29.0.1 rejects a relative `Time` (or an absolute deadline) that would
+// place the timer past `ERTS_MONOTONIC_END` with `error:badarg`
+// (`fvalue = am_time`), NOT a silently-saturated never-firing timer. Verified
+// against the mise-pinned OTP: `erlang:system_info(end_time)` converted to
+// milliseconds is 8_646_911_283_000, and
+//   erlang:start_timer(8_646_911_283_001, self(), x, [{abs,true}])  -> badarg
+//   erlang:start_timer(8_646_911_283_000, self(), x, [{abs,true}])  -> ref
+// For the relative form OTP checks `now + Time` against the same end, so a
+// relative `Time` well past the end span raises while ordinary delays succeed.
+//
+// OTP source: `erl_hl_timer.c::parse_timeout_pos` (the
+// `t > ERTS_MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END) -> return 1` arm, which the
+// BIFs turn into `BADARG` with `fvalue = am_time`).
+// ---------------------------------------------------------------------------
+
+/// OTP `ERTS_MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END)` for the pinned build,
+/// measured via `erlang:convert_time_unit(erlang:system_info(end_time),
+/// native, millisecond)`. Keep in sync with the constant in
+/// `dreamvm-bif-erlang::process`.
+const OTP_MONOTONIC_END_MS: i64 = 8_646_911_283_000;
+
+fn assert_badarg(err: &dreamvm_error::Exception, ctx: &str) {
+    assert_eq!(
+        err.class,
+        dreamvm_error::Class::Error,
+        "{ctx}: must be an error-class exception"
+    );
+    match err.value.view() {
+        ReprView::Atom(a) => {
+            assert_eq!(a.atom().as_str(), "badarg", "{ctx}: reason must be badarg")
+        }
+        other => panic!("{ctx}: reason must be the badarg atom, got {other:?}"),
+    }
+}
+
+fn abs_true_opts() -> Term {
+    Term::cons(
+        Term::tuple(vec![atom_term("abs"), atom_term("true")]),
+        Term::nil(),
+    )
+}
+
+#[test]
+fn start_timer_3_over_monotonic_end_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    // A relative delay far past ERTS_MONOTONIC_END (~274 years): OTP badarg.
+    let err = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[
+            Term::from(OTP_MONOTONIC_END_MS + 1_000_000),
+            dest,
+            atom_term("x"),
+        ],
+        &mut pt,
+    )
+    .expect_err("start_timer/3 past ERTS_MONOTONIC_END must raise badarg");
+    assert_badarg(&err, "start_timer/3 over-limit");
+}
+
+#[test]
+fn send_after_3_over_monotonic_end_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let err = dispatch(
+        &table,
+        "erlang",
+        "send_after",
+        3,
+        &caller,
+        &[
+            Term::from(OTP_MONOTONIC_END_MS + 1_000_000),
+            dest,
+            atom_term("x"),
+        ],
+        &mut pt,
+    )
+    .expect_err("send_after/3 past ERTS_MONOTONIC_END must raise badarg");
+    assert_badarg(&err, "send_after/3 over-limit");
+}
+
+#[test]
+fn start_timer_4_abs_over_monotonic_end_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    // An ABSOLUTE deadline one ms past the fixed end boundary: OTP badarg.
+    let err = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        4,
+        &caller,
+        &[
+            Term::from(OTP_MONOTONIC_END_MS + 1),
+            dest,
+            atom_term("x"),
+            abs_true_opts(),
+        ],
+        &mut pt,
+    )
+    .expect_err("start_timer/4 {abs,true} past end must raise badarg");
+    assert_badarg(&err, "start_timer/4 abs over-limit");
+}
+
+#[test]
+fn send_after_4_abs_over_monotonic_end_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let err = dispatch(
+        &table,
+        "erlang",
+        "send_after",
+        4,
+        &caller,
+        &[
+            Term::from(OTP_MONOTONIC_END_MS + 1),
+            dest,
+            atom_term("x"),
+            abs_true_opts(),
+        ],
+        &mut pt,
+    )
+    .expect_err("send_after/4 {abs,true} past end must raise badarg");
+    assert_badarg(&err, "send_after/4 abs over-limit");
+}
+
+#[test]
+fn start_timer_4_abs_at_monotonic_end_succeeds() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    // The boundary itself is INCLUSIVE in OTP (`t > END -> badarg`), so a
+    // deadline exactly at END must return a ref. Cancel it so the test leaves
+    // no live far-future timer behind.
+    let r = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        4,
+        &caller,
+        &[
+            Term::from(OTP_MONOTONIC_END_MS),
+            dest,
+            atom_term("x"),
+            abs_true_opts(),
+        ],
+        &mut pt,
+    )
+    .expect("start_timer/4 {abs,true} AT the end boundary must succeed");
+    assert!(
+        matches!(r.view(), ReprView::Ref(_)),
+        "must return a timer ref, got {:?}",
+        r.view()
+    );
+
+    // The returned ref cancels cleanly (timer is live, far in the future).
+    let cancelled = dispatch(&table, "erlang", "cancel_timer", 1, &caller, &[r], &mut pt)
+        .expect("cancel_timer/1 must not raise");
+    assert!(
+        matches!(cancelled.view(), ReprView::Int(_)),
+        "cancel of a live far-future timer returns remaining ms, got {:?}",
+        cancelled.view()
+    );
+}
+
+#[test]
+fn start_timer_3_small_time_still_succeeds() {
+    // Guard against an over-eager bound: an ordinary short relative delay must
+    // keep working (the bound only rejects past-end values).
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let r = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(50_i64), dest, atom_term("x")],
+        &mut pt,
+    )
+    .expect("start_timer/3 with a 50ms delay must succeed");
+    assert!(
+        matches!(r.view(), ReprView::Ref(_)),
+        "a normal short timer must return a ref"
+    );
+    let _ = dispatch(&table, "erlang", "cancel_timer", 1, &caller, &[r], &mut pt)
+        .expect("cancel must not raise");
+}
