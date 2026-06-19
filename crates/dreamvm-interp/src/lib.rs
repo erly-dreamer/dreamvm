@@ -3880,6 +3880,29 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
+            // OTP consults `is_loaded/1` FIRST (`code.erl:1782-1789`):
+            //   is_loaded(M) of false -> where_is_file(M ++ ".beam");
+            //                   {file, File} -> File
+            // So a *loaded* module returns its recorded file -- which is a path
+            // string, or the atom `preloaded` (a load_binary'd / boot-preloaded
+            // module with no on-disk source). Only a NOT-loaded module falls
+            // through to the code-path search (and `non_existing` on a miss).
+            // DREAM's old `which` skipped the loaded check and went straight to
+            // the path search, so a `load_binary`'d or preloaded module wrongly
+            // reported `non_existing`. Differential-verified on OTP 29.0.1:
+            //   code:which(erlang) => preloaded
+            //   code:which(<load_binary'd Mod>) => its recorded filename.
+            {
+                let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                if let Some(server) = server_guard.as_deref()
+                    && server.is_loaded(&m)
+                {
+                    return Some(Ok(match server.source_path(&m) {
+                        Some(p) => charlist_from_str(&p.to_string_lossy()),
+                        None => atom("preloaded"),
+                    }));
+                }
+            }
             let path_arc = ctx.code_path.clone();
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
@@ -4286,10 +4309,16 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
             };
-            // Filename arg: atom or charlist -- advisory; we accept both.
-            if term_to_path_string(&args[1]).is_none() {
+            // Filename arg: atom or charlist -- we accept both. OTP records it
+            // as the module's loaded-from path so `code:is_loaded/1` and
+            // `code:which/1` report it (verbatim, not absolutised); a
+            // `load_binary`'d module is therefore NOT `preloaded`. OTP source:
+            // `code_server.erl::do_load_binary/4` stores `File` in the `?moddb`
+            // table. Verified on OTP 29.0.1: `code:is_loaded(M)` =>
+            // `{file, "<File>"}`, `code:which(M)` => `"<File>"`.
+            let Some(recorded_file) = term_to_path_string(&args[1]) else {
                 return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
-            }
+            };
             // Binary arg: must be a Repr::Binary carrying the .beam bytes.
             let beam_bytes = match args[2].view() {
                 ReprView::Binary(b) => b.to_vec(),
@@ -4301,8 +4330,16 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             };
             // Verify the module name in the binary matches the given `Module`.
+            //
+            // OTP returns `{error, badfile}` here, NOT `{error, badarg}`: the
+            // mismatch is detected by the loader itself (`beam_load.c:186`
+            // "module name in object code is <X>") which defaults its return
+            // value to `am_badfile` (`beam_load.c:129`). The `code.erl:333`
+            // doc spells it out: badfile means "incorrect format OR the module
+            // name in object code is different from the name of the requested
+            // module". Differential-verified on OTP 29.0.1.
             if repr.name.as_str() != m.as_str() {
-                return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
+                return Some(Ok(tuple(vec![atom("error"), atom("badfile")])));
             }
             // Lower to IR.
             let atom_table = ctx.atom_table;
@@ -4323,6 +4360,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             {
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
             }
+            // Record the advisory filename as the loaded-from path so that
+            // `code:is_loaded/1` reports `{file, File}` and `code:which/1`
+            // reports `File` (not `preloaded`). OTP stores this verbatim.
+            server.set_source_path(&m, std::path::PathBuf::from(recorded_file));
             // Mirror into module_table snapshot so same-slot dispatch works.
             if let Some(dm) = server.lookup_current(&m) {
                 splice_and_track_loaded(ctx, dm);
@@ -29100,6 +29141,176 @@ mod tests {
         );
         drop(guard);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // code:load_binary/3 with a module-name mismatch.
+    //
+    // The requested module atom differs from the module name baked into the
+    // `.beam`. OTP returns `{error, badfile}` (the loader's default failure
+    // value; `beam_load.c:129,186` + `code.erl:333` doc), NOT `{error,
+    // badarg}`. Differential-verified on OTP 29.0.1:
+    //   `code:load_binary(wrong_name, "tv.beam", <validBeamForTv>)`
+    //   => `{error, badfile}`.
+    //
+    // Driven through a REAL OTP-compiled fixture (`factorial.beam`, module name
+    // `factorial`) loaded under the deliberately-wrong atom `wrong_name`.
+    #[test]
+    fn dispatch_code_bif_load_binary_module_mismatch_is_badfile() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+
+        // Real OTP-compiled fixture: module name in the bytes is `factorial`.
+        let beam_bytes = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
+
+        // x0 = the WRONG module atom; x1 = advisory filename atom; x2 = beam bytes.
+        process.x_regs[0] = Term::atom(erly_symbols::Atom::from_utf8(b"wrong_name").unwrap());
+        process.x_regs[1] = Term::atom(erly_symbols::Atom::from_utf8(b"factorial.beam").unwrap());
+        process.x_regs[2] = Term::binary(beam_bytes);
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+
+        let result = dispatch_code_bif(&mut process, &mut ctx, "load_binary", 3, &bif_resolver);
+
+        let Some(Ok(term)) = result else {
+            panic!("dispatch_code_bif must intercept load_binary/3, got {result:?}");
+        };
+
+        // Expect `{error, badfile}` (OTP), not `{error, badarg}`.
+        let ReprOwned::Tuple(elems) = term.into_repr_owned() else {
+            panic!("load_binary/3 mismatch must return a 2-tuple");
+        };
+        assert_eq!(elems.len(), 2, "expected {{error, badfile}}");
+        let ReprOwned::Atom(tag) = elems[0].clone().into_repr_owned() else {
+            panic!("first element must be the `error` atom");
+        };
+        let ReprOwned::Atom(reason) = elems[1].clone().into_repr_owned() else {
+            panic!("second element must be the reason atom");
+        };
+        assert_eq!(tag.atom().as_str(), "error");
+        assert_eq!(
+            reason.atom().as_str(),
+            "badfile",
+            "module-name mismatch must be {{error, badfile}} (OTP 29.0.1), not badarg"
+        );
+
+        // The wrong-named module must NOT have been registered.
+        assert!(
+            !code_server
+                .lock()
+                .unwrap()
+                .is_loaded(&erly_symbols::Atom::from_utf8(b"wrong_name").unwrap()),
+            "a mismatched load_binary must not register the module"
+        );
+    }
+
+    // code:which/1 of a loaded module consults is_loaded FIRST.
+    //
+    // OTP `which(M)` (`code.erl:1782`) checks `is_loaded(M)`: a loaded module
+    // returns its recorded file (a path string, or the atom `preloaded` for an
+    // in-memory module); only a NOT-loaded module falls through to the code-path
+    // search returning `non_existing`. DREAM's old `which` skipped the loaded
+    // check, so a `load_binary`'d module (recorded file, never on the code path)
+    // wrongly reported `non_existing`. Differential-verified on OTP 29.0.1:
+    //   code:which(<load_binary'd Mod>) => its recorded filename.
+    //
+    // Driven through a REAL OTP-compiled fixture (`factorial.beam`) loaded via
+    // `load_binary/3` with the recorded advisory filename `"fact_fake.beam"`,
+    // never placed on the (empty) code path.
+    #[test]
+    fn dispatch_code_bif_which_of_load_binary_module_returns_recorded_file() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+
+        let beam_bytes = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
+        let factorial = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+
+        // load_binary(factorial, "fact_fake.beam", <bytes>) -> {module, factorial}.
+        process.x_regs[0] = Term::atom(factorial.clone());
+        process.x_regs[1] = Term::atom(erly_symbols::Atom::from_utf8(b"fact_fake.beam").unwrap());
+        process.x_regs[2] = Term::binary(beam_bytes);
+        let loaded = dispatch_code_bif(&mut process, &mut ctx, "load_binary", 3, &bif_resolver);
+        assert!(
+            matches!(loaded, Some(Ok(_))),
+            "load_binary of the real fixture must succeed, got {loaded:?}"
+        );
+
+        // which(factorial) -- the module is loaded but NOT on the code path.
+        process.x_regs[0] = Term::atom(factorial);
+        let which = dispatch_code_bif(&mut process, &mut ctx, "which", 1, &bif_resolver);
+        let Some(Ok(term)) = which else {
+            panic!("dispatch_code_bif must intercept which/1, got {which:?}");
+        };
+
+        // OTP returns the recorded filename charlist, not `non_existing`.
+        match term.into_repr_owned() {
+            ReprOwned::Atom(a) => panic!(
+                "which/1 of a loaded module must return its file, got atom `{}` \
+                 (DREAM regressed to the path-only lookup)",
+                a.atom().as_str()
+            ),
+            other => {
+                // Collect the charlist into a String and assert the recorded name.
+                let mut s = String::new();
+                let mut cur: Term = match other {
+                    ReprOwned::Cons(h, t) => {
+                        let ReprOwned::Int(c) = h.into_repr_owned() else {
+                            panic!("charlist head must be Int");
+                        };
+                        s.push(c as u8 as char);
+                        t
+                    }
+                    ReprOwned::Nil => Term::nil(),
+                    bad => panic!("which/1 must return a charlist, got {bad:?}"),
+                };
+                loop {
+                    match cur.into_repr_owned() {
+                        ReprOwned::Nil => break,
+                        ReprOwned::Cons(h, t) => {
+                            let ReprOwned::Int(c) = h.into_repr_owned() else {
+                                panic!("charlist element must be Int");
+                            };
+                            s.push(c as u8 as char);
+                            cur = t;
+                        }
+                        bad => panic!("unexpected repr in charlist: {bad:?}"),
+                    }
+                }
+                assert_eq!(
+                    s, "fact_fake.beam",
+                    "which/1 must return the recorded load_binary filename"
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
