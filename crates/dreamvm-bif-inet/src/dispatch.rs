@@ -18,6 +18,10 @@ use crate::address::{
     bif_parse_ipv4strict_address_1_shim, bif_parse_ipv6_address_1_shim,
     bif_parse_ipv6strict_address_1_shim, bif_parse_strict_address_1_shim,
 };
+use crate::resolve::{
+    bif_getaddr_2_shim, bif_getaddrs_2_shim, bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim,
+    bif_gethostname_0_shim,
+};
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
     bif_controlling_process_2_shim, bif_getopts_2_shim, bif_inet_close_1_shim, bif_listen_2_shim,
@@ -438,6 +442,47 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 3,
         func: bif_ntoa_1_shim,
+    },
+    // v0.6 name/address resolution -- the surface OTP routes through the
+    // `inet_gethost_native` port program (forward/reverse) or `prim_inet`
+    // (gethostname), neither of which DREAM runs. Without these, the string /
+    // hostname / reverse paths crash with
+    // `{could_not_start_server,inet_gethost_native}` and `gethostname/0`
+    // returns the `"nohost.nodomain"` fallback. See `resolve.rs`.
+    BifEntry {
+        module: "inet",
+        function: "getaddr",
+        arity: 2,
+        cost: 30,
+        func: bif_getaddr_2_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "getaddrs",
+        arity: 2,
+        cost: 30,
+        func: bif_getaddrs_2_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "gethostbyaddr",
+        arity: 1,
+        cost: 30,
+        func: bif_gethostbyaddr_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "gethostbyaddr",
+        arity: 2,
+        cost: 30,
+        func: bif_gethostbyaddr_2_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "gethostname",
+        arity: 0,
+        cost: 3,
+        func: bif_gethostname_0_shim,
     },
 ];
 

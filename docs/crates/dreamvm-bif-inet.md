@@ -102,6 +102,46 @@ Resolves via `tokio::net::lookup_host` (OS `getaddrinfo`). Returns
 caller-supplied hostname as a `string()` (char list), matching OTP's
 `make_hostent/4` (`lib/kernel/src/inet.erl:3876-3881`) -- not an atom.
 
+### inet name/address resolution (`resolve.rs`, v0.6)
+
+The surface OTP routes through the `inet_gethost_native` port program
+(forward/reverse name lookups) or `prim_inet:gethostname` -- neither of which
+DREAM runs. Before these intercepts, the string/hostname/reverse paths crashed
+with `{could_not_start_server,inet_gethost_native}` and `gethostname/0` returned
+the `"nohost.nodomain"` fallback (confirmed differentially against OTP 29.0.1).
+
+- `inet:getaddr/2`, `inet:getaddrs/2` -- resolve a host to one / all addresses
+  in a family. The IP-tuple path is pure validation matching OTP's
+  `getaddrs_tm/3` (`lib/kernel/src/inet.erl:3702-3737`): a valid tuple in the
+  matching family returns verbatim; a recognised tuple in the wrong family
+  (incl. `any`) is `{error,eafnosupport}`; an out-of-range tuple is
+  `{error,einval}`; a non-`visible_string()` argument is `{error,einval}`.
+  Name / IP-literal strings resolve via `tokio::net::lookup_host` (OS
+  `getaddrinfo`); a resolver miss or family-filtered-empty is `{error,nxdomain}`.
+- `inet:gethostbyaddr/1,2` -- reverse lookup. This is the `inet_gethost_native`
+  path the httpd lane flagged. DREAM resolves it in pure Rust over the hosts
+  file (`/etc/hosts`, consulted by `nss-files` for exactly these addresses) plus
+  OTP's loopback self-entry special case (`inet.erl:3912-3915`). The hosts file
+  takes precedence over the self-entry, matching the `native` resolver
+  (`getnameinfo`): `{127,0,0,1}` -> `"localhost"`. A miss is `{error,nxdomain}`;
+  a malformed Address is `{error,einval}`. Wide-area PTR queries are out of
+  scope (no embedded resolver); the common hermetic cases match C BEAM.
+- `inet:gethostname/0` -- reads the OS hostname (`/proc/sys/kernel/hostname`),
+  shortened to the part before the first `.` (OTP's `do_gethostname/1`), with
+  the `"nohost.nodomain"` fallback only if the read fails.
+
+`is_ipv4_address/1`, `is_ipv6_address/1`, and `ipv4_mapped_ipv6_address/1` are
+pure Erlang guards in `inet.erl` and run correctly as DREAM bytecode (verified
+differentially incl. the `function_clause` raise on a bad
+`ipv4_mapped_ipv6_address` arg) -- no BIF intercept needed.
+
+**Forward-resolution duplicate nuance**: tokio requests a single socktype, so
+it collapses the per-socktype duplicates OTP's hint-less `getaddrinfo`
+enumeration returns -- `getaddrs("localhost", inet)` yields `[{127,0,0,1}]` here
+vs OTP's `[{127,0,0,1},{127,0,0,1}]`. The resolved address *set* is identical;
+only OTP's incidental multiplicity differs. Consistent with the pre-existing
+`gethostbyname/1,2` BIF.
+
 ### inet IP-address parsers (`address.rs`, v0.6)
 
 Pure value transforms (no socket, no I/O) -- OTP's `inet_parse` family:

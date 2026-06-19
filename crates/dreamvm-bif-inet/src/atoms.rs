@@ -42,3 +42,5 @@ cached_atom!(atom_eacces, "eacces");
 cached_atom!(atom_infinity, "infinity");
 cached_atom!(atom_inet_async, "inet_async");
 cached_atom!(atom_not_owner, "not_owner");
+cached_atom!(atom_inet, "inet");
+cached_atom!(atom_inet6, "inet6");

@@ -1,0 +1,734 @@
+//! Name- and address-resolution BIFs that OTP routes through the
+//! `inet_gethost_native` port program (or `prim_inet`), neither of which DREAM
+//! runs. These intercept the cross-module entry points and resolve in pure
+//! Rust (OS `getaddrinfo` for forward lookups; the hosts file + loopback
+//! self-entry for reverse). Without them, `inet:getaddr/2`, `getaddrs/2`,
+//! `gethostbyaddr/1,2` crash with `{could_not_start_server,inet_gethost_native}`
+//! and `gethostname/0` returns the `"nohost.nodomain"` fallback instead of the
+//! real OS hostname -- a live BEAM-compat divergence (confirmed differentially
+//! against OTP 29.0.1).
+//!
+//! # Why a BIF and not bytecode
+//!
+//! `inet:getaddr/2` is pure Erlang in `lib/kernel/src/inet.erl`, but it calls
+//! the *internal* `gethostbyname_tm/3` (not the exported `gethostbyname/1,2`
+//! that DREAM already intercepts), which bottoms out in
+//! `inet_gethost_native:gethostbyname/1` -- a C port program DREAM has no
+//! driver for. Shadowing `getaddr/2` whole is cleaner than trying to splice the
+//! native sub-path (it is a same-module call, not a BIF-dispatched one), so the
+//! intercept replicates the full OTP semantics including the tuple-family
+//! validation (`einval` / `eafnosupport`) that bytecode handles today.
+//!
+//! # Reverse-DNS scope (`inet_gethost_native`)
+//!
+//! OTP's default resolver `lookup` is `[native]`, so `gethostbyaddr/1,2` does a
+//! PTR query via `getnameinfo` in the `inet_gethost_native` port program. DREAM
+//! has no port program; a faithful pure-Rust reverse path covers the common,
+//! hermetic cases: the hosts file (`/etc/hosts`, which `nss-files` consults for
+//! exactly these addresses) plus OTP's loopback self-entry special case
+//! (`inet.erl:3912-3915`: `{127,0,0,1}` / `{0,0,0,0,0,0,0,1}` resolve to the
+//! local hostname even when every method misses). Addresses with neither a
+//! hosts-file entry nor a PTR record return `{error,nxdomain}` -- exactly what
+//! OTP returns when `native`/`file` all miss. Real wide-area PTR queries are
+//! out of scope (they need a resolver DREAM does not embed); the common cases
+//! resolved here match C BEAM byte-for-byte.
+//!
+//! # Forward-resolution duplicate nuance
+//!
+//! `getaddr`/`getaddrs` resolve non-literal names via `tokio::net::lookup_host`
+//! (OS `getaddrinfo`). Tokio requests a single socktype, so it collapses the
+//! per-socktype duplicates that OTP's hint-less `getaddrinfo` enumeration
+//! returns: e.g. `getaddrs("localhost", inet)` yields `[{127,0,0,1}]` here vs
+//! OTP's `[{127,0,0,1},{127,0,0,1}]`. The *set* of resolved addresses is
+//! identical; only OTP's incidental duplicate multiplicity differs. This
+//! matches the existing `inet:gethostbyname/1,2` BIF (`udp.rs`), which made the
+//! same choice -- replicating the exact multiplicity would require unsafe,
+//! platform-specific `getaddrinfo` FFI for a cosmetic match.
+
+use std::net::IpAddr;
+
+use dreamvm_error::{BifReturn, Exception};
+use dreamvm_term::{ReprView, Term};
+
+use crate::atoms::{
+    atom_eafnosupport, atom_einval, atom_error, atom_inet, atom_inet6, atom_nxdomain, atom_ok,
+};
+use crate::trap::trap_io;
+
+/// `{ok, Inner}`.
+fn ok_tuple(inner: Term) -> Term {
+    Term::tuple(vec![Term::atom(atom_ok()), inner])
+}
+
+/// `{error, Reason}`.
+fn error_tuple(reason: erly_symbols::Atom) -> Term {
+    Term::tuple(vec![Term::atom(atom_error()), Term::atom(reason)])
+}
+
+/// Build an ASCII string as an Erlang char list (`string()`).
+fn charlist(s: &str) -> Term {
+    s.chars().rev().fold(Term::nil(), |tail, ch| {
+        Term::cons(Term::from(ch as i64), tail)
+    })
+}
+
+/// An IP-address tuple: 4-tuple for v4, 8-tuple for v6.
+fn ip_to_tuple(ip: IpAddr) -> Term {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Term::tuple(o.iter().map(|&b| Term::from(b as i64)).collect())
+        }
+        IpAddr::V6(v6) => Term::tuple(
+            v6.segments()
+                .iter()
+                .map(|&s| Term::from(s as i64))
+                .collect(),
+        ),
+    }
+}
+
+/// Read the family argument: `inet` -> v4, `inet6` -> v6. Anything else is a
+/// family DREAM cannot resolve here; OTP's tuple clauses answer `eafnosupport`
+/// for a recognised tuple in the wrong family and `einval` for a bad string in
+/// an unsupported family, so the caller distinguishes. Returns `None` for a
+/// non-`inet`/`inet6` family atom (e.g. `any`, `local`).
+fn family_wants_v6(family: &Term) -> Option<bool> {
+    match family.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "inet" => Some(false),
+            "inet6" => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The result of classifying a `getaddr`/`getaddrs` Host argument.
+enum HostArg {
+    /// A syntactically valid IP-address tuple (already resolved).
+    Ip(IpAddr),
+    /// A tuple shaped like an address but out of range -> `{error,einval}`.
+    BadTuple,
+    /// A host name / IP-literal string to resolve via the OS resolver.
+    Name(String),
+    /// Not a tuple and not a `visible_string()` -> `{error,einval}`.
+    Invalid,
+}
+
+/// Validate a `getaddr`/`getaddrs` Host argument, mirroring
+/// `inet:getaddrs_tm/3` (`lib/kernel/src/inet.erl:3702-3737`):
+///
+/// - a 4-tuple of `0..=255` ints -> a v4 `IpAddr`; otherwise `BadTuple`;
+/// - an 8-tuple of `0..=65535` ints -> a v6 `IpAddr`; otherwise `BadTuple`;
+/// - an atom -> `atom_to_list` then string handling;
+/// - a string/binary that is a `visible_string()` (every char `0x21..=0x7e`)
+///   -> `Name`; otherwise `Invalid`.
+fn classify_host(host: &Term) -> HostArg {
+    match host.view() {
+        ReprView::Tuple(elems) => match elems.len() {
+            4 => match read_ints(elems, 255) {
+                Some(v) => HostArg::Ip(IpAddr::from([
+                    v[0] as u8, v[1] as u8, v[2] as u8, v[3] as u8,
+                ])),
+                None => HostArg::BadTuple,
+            },
+            8 => match read_ints(elems, 0xFFFF) {
+                Some(v) => {
+                    let mut s = [0u16; 8];
+                    for (slot, &x) in s.iter_mut().zip(v.iter()) {
+                        *slot = x as u16;
+                    }
+                    HostArg::Ip(IpAddr::from(s))
+                }
+                None => HostArg::BadTuple,
+            },
+            _ => HostArg::Invalid,
+        },
+        ReprView::Atom(a) => name_from_str(a.atom().as_str()),
+        ReprView::Binary(b) => match std::str::from_utf8(b) {
+            Ok(s) => name_from_str(s),
+            Err(_) => HostArg::Invalid,
+        },
+        ReprView::Cons(_, _) | ReprView::Nil => match crate::tcp::collect_list_bytes_pub(host) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => name_from_str(&s),
+                Err(_) => HostArg::Invalid,
+            },
+            Err(_) => HostArg::Invalid,
+        },
+        _ => HostArg::Invalid,
+    }
+}
+
+/// `visible_string/1` (`inet_parse.erl:395`): every char in `0x21..=0x7e`.
+/// An empty string is a `visible_string()` in OTP but resolves to nothing.
+fn name_from_str(s: &str) -> HostArg {
+    if s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        HostArg::Name(s.to_string())
+    } else {
+        HostArg::Invalid
+    }
+}
+
+/// Read every tuple element as a non-negative int in `0..=max`. `None` if any
+/// element is out of range or not an integer (matches OTP's `?ip`/`?ip6` guard,
+/// which rejects negatives via the `band (bnot mask)` test).
+fn read_ints(elems: &[Term], max: i64) -> Option<Vec<i64>> {
+    elems
+        .iter()
+        .map(|e| match e.view() {
+            ReprView::Int(i) if (0..=max).contains(&i) => Some(i),
+            _ => None,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// inet:getaddr/2, inet:getaddrs/2
+// ---------------------------------------------------------------------------
+
+/// `inet:getaddr(Host, Family) -> {ok, ip_address()} | {error, posix()}`
+///
+/// First address of `getaddrs/2`. OTP: `lib/kernel/src/inet.erl:2809` ->
+/// `getaddr_tm/3` -> `getaddrs_tm/3`.
+#[dreamvm_bif_macro::bif(module = "inet", name = "getaddr", arity = 2, cost = 30)]
+pub fn bif_getaddr_2(host: Term, family: Term) -> Result<BifReturn, Exception> {
+    resolve_addrs(host, family, /* first_only = */ true)
+}
+
+/// `inet:getaddrs(Host, Family) -> {ok, [ip_address()]} | {error, posix()}`
+///
+/// OTP: `lib/kernel/src/inet.erl:2856` -> `getaddrs_tm/3`.
+#[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs", arity = 2, cost = 30)]
+pub fn bif_getaddrs_2(host: Term, family: Term) -> Result<BifReturn, Exception> {
+    resolve_addrs(host, family, /* first_only = */ false)
+}
+
+fn resolve_addrs(host: Term, family: Term, first_only: bool) -> Result<BifReturn, Exception> {
+    let want_v6 = family_wants_v6(&family);
+    match classify_host(&host) {
+        // A valid IP-address tuple: only "syntactic" validation + family check
+        // (`getaddrs_tm({A,B,C,D}=IP, Fam, _)`). The address is returned
+        // verbatim if the family matches, `eafnosupport` otherwise -- the OS
+        // resolver is never consulted.
+        HostArg::Ip(ip) => {
+            let family_ok = match want_v6 {
+                Some(true) => ip.is_ipv6(),
+                Some(false) => ip.is_ipv4(),
+                None => false, // `any` / other: neither inet nor inet6 -> eafnosupport
+            };
+            let term = if family_ok {
+                let addr = ip_to_tuple(ip);
+                ok_tuple(if first_only {
+                    addr
+                } else {
+                    Term::cons(addr, Term::nil())
+                })
+            } else {
+                error_tuple(atom_eafnosupport())
+            };
+            wrap(term)
+        }
+        // A tuple shaped like an address but out of range -> einval.
+        HostArg::BadTuple => wrap(error_tuple(atom_einval())),
+        // A non-string, non-tuple argument (or a string with non-visible
+        // chars) -> einval, mirroring `getaddrs_tm`'s `visible_string` gate.
+        HostArg::Invalid => wrap(error_tuple(atom_einval())),
+        // A host name / IP-literal string. An unsupported family (`any`, etc.)
+        // reaches `gethostbyname_tm` which rejects it as `einval` (matches OTP).
+        HostArg::Name(name) => {
+            let Some(want_v6) = want_v6 else {
+                return wrap(error_tuple(atom_einval()));
+            };
+            // An IP literal resolves without a network round-trip; answer it
+            // synchronously (no task spawn, no runtime requirement). The
+            // family must match or it filters to empty -> nxdomain, mirroring
+            // OTP's `getaddr("127.0.0.1", inet6) => {error,nxdomain}`.
+            if let Ok(ip) = name.parse::<IpAddr>() {
+                let matches = if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() };
+                return wrap(if matches {
+                    addrs_ok(&[ip], first_only)
+                } else {
+                    error_tuple(atom_nxdomain())
+                });
+            }
+            trap_io(async move {
+                match resolve_host(&name, want_v6).await {
+                    Some(addrs) if !addrs.is_empty() => addrs_ok(&addrs, first_only),
+                    _ => error_tuple(atom_nxdomain()),
+                }
+            })
+        }
+    }
+}
+
+/// Resolve `name` (a non-literal host name) to addresses of the requested
+/// family via the OS resolver (`getaddrinfo`, through
+/// `tokio::net::lookup_host`). Returns `None` on resolver failure, `Some(vec)`
+/// (possibly empty if the family filtered all addresses out) on success.
+async fn resolve_host(name: &str, want_v6: bool) -> Option<Vec<IpAddr>> {
+    match tokio::net::lookup_host((name, 0u16)).await {
+        Ok(it) => Some(
+            it.map(|sa| sa.ip())
+                .filter(|ip| if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() })
+                .collect(),
+        ),
+        Err(_) => None,
+    }
+}
+
+/// `{ok, ip()}` (getaddr) or `{ok, [ip()]}` (getaddrs) for a non-empty,
+/// already-family-filtered address list.
+fn addrs_ok(addrs: &[IpAddr], first_only: bool) -> Term {
+    if first_only {
+        ok_tuple(ip_to_tuple(addrs[0]))
+    } else {
+        let list = addrs
+            .iter()
+            .rev()
+            .fold(Term::nil(), |tail, ip| Term::cons(ip_to_tuple(*ip), tail));
+        ok_tuple(list)
+    }
+}
+
+/// Wrap an already-computed term as a `BifReturn` (no I/O). Used for the
+/// validation arms so they return without trapping.
+fn wrap(term: Term) -> Result<BifReturn, Exception> {
+    Ok(BifReturn::Term(term))
+}
+
+// ---------------------------------------------------------------------------
+// inet:gethostbyaddr/1,2  (reverse DNS -- the inet_gethost_native path)
+// ---------------------------------------------------------------------------
+
+/// `inet:gethostbyaddr(Address) -> {ok, hostent()} | {error, posix()}`
+///
+/// OTP: `lib/kernel/src/inet.erl:2616` -> `gethostbyaddr_tm/3` ->
+/// `inet_gethost_native:gethostbyaddr/1`. See the module doc for the reverse
+/// resolution scope.
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 1, cost = 30)]
+pub fn bif_gethostbyaddr_1(address: Term) -> Result<BifReturn, Exception> {
+    gethostbyaddr_impl(address)
+}
+
+/// `inet:gethostbyaddr(Address, Timeout) -> {ok, hostent()} | {error, posix()}`
+///
+/// DREAM's reverse path is local (hosts file / loopback), so the timeout never
+/// fires; it is accepted and ignored, matching OTP for the cases resolved here.
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 2, cost = 30)]
+pub fn bif_gethostbyaddr_2(address: Term, _timeout: Term) -> Result<BifReturn, Exception> {
+    gethostbyaddr_impl(address)
+}
+
+fn gethostbyaddr_impl(address: Term) -> Result<BifReturn, Exception> {
+    // The Address is an ip_address() tuple or a string/binary IP literal.
+    // A non-address (bad tuple, garbage string, non-list) -> {error,einval},
+    // matching OTP (a malformed reverse argument fails the IP parse).
+    let ip = match classify_addr(&address) {
+        Some(ip) => ip,
+        None => return wrap(error_tuple(atom_einval())),
+    };
+
+    // Consult the hosts file first -- this is what the `native` resolver
+    // (`getnameinfo` via `nss-files`) returns for the addresses OTP resolves
+    // locally, and it takes precedence over the loopback self-entry. On a box
+    // with the standard `127.0.0.1 localhost` line this yields `"localhost"`,
+    // matching OTP.
+    if let Some(name) = hosts_file_name_for(ip) {
+        return wrap(ok_tuple(make_hostent(&name, ip)));
+    }
+
+    // Loopback self-entry: OTP's `[]`-tail special case answers the local
+    // hostname for the loopback addresses even when every lookup method misses
+    // (`inet.erl:3912-3915`). Only reached if the hosts file has no entry for
+    // the loopback address.
+    if ip.is_loopback()
+        && let Some(name) = os_hostname()
+    {
+        return wrap(ok_tuple(make_hostent(&name, ip)));
+    }
+
+    // No hosts-file entry and not a loopback self-entry -> nxdomain, exactly
+    // what OTP returns when `native`/`file` all miss.
+    wrap(error_tuple(atom_nxdomain()))
+}
+
+/// Classify a `gethostbyaddr` Address: an ip_address() tuple or an IP-literal
+/// string/binary. `None` for anything else (matches OTP's `{error,einval}`).
+fn classify_addr(address: &Term) -> Option<IpAddr> {
+    match address.view() {
+        ReprView::Tuple(_) => match classify_host(address) {
+            HostArg::Ip(ip) => Some(ip),
+            _ => None,
+        },
+        ReprView::Atom(a) => a.atom().as_str().parse::<IpAddr>().ok(),
+        ReprView::Binary(b) => std::str::from_utf8(b).ok()?.parse::<IpAddr>().ok(),
+        ReprView::Cons(_, _) | ReprView::Nil => {
+            let bytes = crate::tcp::collect_list_bytes_pub(address).ok()?;
+            std::str::from_utf8(&bytes).ok()?.parse::<IpAddr>().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Build an OTP `hostent` record: `{hostent, Name, Aliases, AddrType, AddrLen,
+/// AddrList}` (`lib/kernel/include/inet.hrl`). Reverse lookups carry a single
+/// address and no aliases, matching OTP's `make_hostent/4` for the loopback /
+/// hosts-file path.
+fn make_hostent(name: &str, ip: IpAddr) -> Term {
+    let hostent_atom: erly_symbols::Atom =
+        erly_symbols::Atom::from_utf8(b"hostent").expect("static atom");
+    let (addr_type, addr_len) = if ip.is_ipv6() {
+        (atom_inet6(), 16i64)
+    } else {
+        (atom_inet(), 4i64)
+    };
+    Term::tuple(vec![
+        Term::atom(hostent_atom),
+        charlist(name),
+        Term::nil(), // Aliases = []
+        Term::atom(addr_type),
+        Term::from(addr_len),
+        Term::cons(ip_to_tuple(ip), Term::nil()),
+    ])
+}
+
+/// First hostname mapped to `ip` in `/etc/hosts`, if any. The hosts file maps
+/// `address  name [aliases...]`; the first name on a matching line is the
+/// canonical reverse name (what `nss-files` returns).
+fn hosts_file_name_for(ip: IpAddr) -> Option<String> {
+    let contents = std::fs::read_to_string("/etc/hosts").ok()?;
+    for line in contents.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut fields = line.split_whitespace();
+        let Some(addr_field) = fields.next() else {
+            continue;
+        };
+        if addr_field.parse::<IpAddr>().ok() == Some(ip)
+            && let Some(name) = fields.next()
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// inet:gethostname/0
+// ---------------------------------------------------------------------------
+
+/// `inet:gethostname() -> {ok, Hostname}`
+///
+/// OTP: `lib/kernel/src/inet.erl:2436` -> `prim_inet`/`net:gethostname()`,
+/// shortened to the part before the first `.` (`do_gethostname/1`). DREAM has
+/// no port driver, so the bytecode path returns the `"nohost.nodomain"`
+/// fallback; this intercept reads the real OS hostname.
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostname", arity = 0, cost = 3)]
+pub fn bif_gethostname_0() -> Result<Term, Exception> {
+    let name = os_hostname().unwrap_or_else(|| "nohost.nodomain".to_string());
+    Ok(ok_tuple(charlist(&name)))
+}
+
+/// The OS hostname, shortened to the part before the first `.` (OTP's
+/// `do_gethostname/1` `splitwith($.)`). Reads `/proc/sys/kernel/hostname` on
+/// Linux. Returns `None` only if the read fails (the caller then uses OTP's
+/// `"nohost.nodomain"` fallback).
+fn os_hostname() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.split('.').next().unwrap_or(trimmed).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Every expected value here was captured live from OTP 29.0.1
+    //! (`mise exec -- escript`, `inet:getaddr` / `getaddrs` / `gethostbyaddr` /
+    //! `gethostname`). The pure-validation arms (tuple family, einval) are a
+    //! true differential against C BEAM; the resolver arms exercise loopback
+    //! and the hosts file, which are deterministic on a box with the standard
+    //! `/etc/hosts` `127.0.0.1 localhost` entry.
+    use dreamvm_error::BifReturn;
+
+    use super::*;
+
+    /// Drive an async-or-sync BifReturn to its Term (off-slot path returns
+    /// `Term` directly; see `trap::trap_io`).
+    fn term_of(r: Result<BifReturn, Exception>) -> Term {
+        match r.expect("bif ok") {
+            BifReturn::Term(t) => t,
+            other => panic!("expected an immediate term, got {other:?}"),
+        }
+    }
+
+    fn v4(a: i64, b: i64, c: i64, d: i64) -> Term {
+        Term::tuple(vec![
+            Term::from(a),
+            Term::from(b),
+            Term::from(c),
+            Term::from(d),
+        ])
+    }
+
+    fn fam(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    /// `{error, Atom}` matcher.
+    fn is_error(t: &Term, reason: &str) -> bool {
+        match t.view() {
+            ReprView::Tuple(top) if top.len() == 2 => {
+                matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
+                    && matches!(top[1].view(), ReprView::Atom(a) if a.atom().as_str() == reason)
+            }
+            _ => false,
+        }
+    }
+
+    /// `{ok, Inner}` -> Inner.
+    fn ok_inner(t: &Term) -> Term {
+        let ReprView::Tuple(top) = t.view() else {
+            panic!("expected a 2-tuple, got {t:?}");
+        };
+        assert_eq!(top.len(), 2, "expected {{ok, _}}");
+        assert!(
+            matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "expected ok tag, got {t:?}"
+        );
+        top[1].clone()
+    }
+
+    fn tuple_ints(t: &Term) -> Vec<i64> {
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!("expected a tuple, got {t:?}");
+        };
+        elems
+            .iter()
+            .map(|e| match e.view() {
+                ReprView::Int(i) => i,
+                other => panic!("non-int element: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn getaddr_tuple_family_matches_otp() {
+        // OTP 29.0.1:
+        //   inet:getaddr({1,2,3,4}, inet)            => {ok,{1,2,3,4}}
+        //   inet:getaddr({0,..,1}, inet)             => {error,eafnosupport}
+        //   inet:getaddr({1,2,3,4}, inet6)           => {error,eafnosupport}
+        //   inet:getaddr({1,2,3,4}, any)             => {error,eafnosupport}
+        //   inet:getaddr({256,0,0,1}, inet)          => {error,einval}
+        //   inet:getaddr(42, inet)                   => {error,einval}
+        assert_eq!(
+            tuple_ints(&ok_inner(&term_of(bif_getaddr_2_inner(
+                v4(1, 2, 3, 4),
+                fam("inet")
+            )))),
+            vec![1, 2, 3, 4]
+        );
+        let v6 = Term::tuple(
+            (0..8)
+                .map(|i| Term::from(if i == 7 { 1 } else { 0 }))
+                .collect(),
+        );
+        assert!(is_error(
+            &term_of(bif_getaddr_2_inner(v6.clone(), fam("inet"))),
+            "eafnosupport"
+        ));
+        assert!(is_error(
+            &term_of(bif_getaddr_2_inner(v4(1, 2, 3, 4), fam("inet6"))),
+            "eafnosupport"
+        ));
+        assert!(is_error(
+            &term_of(bif_getaddr_2_inner(v4(1, 2, 3, 4), fam("any"))),
+            "eafnosupport"
+        ));
+        assert!(is_error(
+            &term_of(bif_getaddr_2_inner(v4(256, 0, 0, 1), fam("inet"))),
+            "einval"
+        ));
+        assert!(is_error(
+            &term_of(bif_getaddr_2_inner(Term::from(42i64), fam("inet"))),
+            "einval"
+        ));
+    }
+
+    #[test]
+    fn getaddr_v6_tuple_in_v6_family() {
+        // OTP: inet:getaddr({0,..,1}, inet6) => {ok,{0,0,0,0,0,0,0,1}}.
+        let v6 = Term::tuple(
+            (0..8)
+                .map(|i| Term::from(if i == 7 { 1 } else { 0 }))
+                .collect(),
+        );
+        assert_eq!(
+            tuple_ints(&ok_inner(&term_of(bif_getaddr_2_inner(v6, fam("inet6"))))),
+            vec![0, 0, 0, 0, 0, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn getaddr_ip_literal_string_resolves() {
+        // OTP: inet:getaddr("127.0.0.1", inet) => {ok,{127,0,0,1}}.
+        // An IP literal resolves without a network round-trip, so this runs on
+        // the off-slot sync path.
+        assert_eq!(
+            tuple_ints(&ok_inner(&term_of(bif_getaddr_2_inner(
+                charlist("127.0.0.1"),
+                fam("inet")
+            )))),
+            vec![127, 0, 0, 1]
+        );
+        // Wrong family for an IPv4 literal -> nxdomain (filtered to empty).
+        // OTP: inet:getaddr("127.0.0.1", inet6) => {error,nxdomain}.
+        assert!(is_error(
+            &term_of(bif_getaddr_2_inner(charlist("127.0.0.1"), fam("inet6"))),
+            "nxdomain"
+        ));
+    }
+
+    #[test]
+    fn getaddr_bad_string_or_family_is_einval() {
+        // OTP: inet:getaddr("127.0.0.1", any) => {error,einval} (family rejected
+        // before resolution). A string with a space fails visible_string.
+        assert!(is_error(
+            &term_of(bif_getaddr_2_inner(charlist("127.0.0.1"), fam("any"))),
+            "einval"
+        ));
+        assert!(is_error(
+            &term_of(bif_getaddr_2_inner(charlist("a b"), fam("inet"))),
+            "einval"
+        ));
+    }
+
+    #[test]
+    fn getaddrs_ip_literal_returns_list() {
+        // OTP: inet:getaddrs("127.0.0.1", inet) => {ok,[{127,0,0,1}]}.
+        let inner = ok_inner(&term_of(bif_getaddrs_2_inner(
+            charlist("127.0.0.1"),
+            fam("inet"),
+        )));
+        let ReprView::Cons(head, tail) = inner.view() else {
+            panic!("expected a list");
+        };
+        assert_eq!(tuple_ints(head), vec![127, 0, 0, 1]);
+        assert!(matches!(tail.view(), ReprView::Nil));
+        // Tuple form is also a singleton list.
+        // OTP: inet:getaddrs({1,2,3,4}, inet) => {ok,[{1,2,3,4}]}.
+        let inner2 = ok_inner(&term_of(bif_getaddrs_2_inner(v4(1, 2, 3, 4), fam("inet"))));
+        let ReprView::Cons(h2, t2) = inner2.view() else {
+            panic!("expected a list");
+        };
+        assert_eq!(tuple_ints(h2), vec![1, 2, 3, 4]);
+        assert!(matches!(t2.view(), ReprView::Nil));
+    }
+
+    #[test]
+    fn gethostbyaddr_loopback_yields_hostent() {
+        // OTP: inet:gethostbyaddr({127,0,0,1}) =>
+        //   {ok,{hostent,"localhost",[],inet,4,[{127,0,0,1}]}}.
+        // The hosts file (`127.0.0.1 localhost`, universal on Linux) is
+        // consulted before the loopback self-entry, so h_name is "localhost",
+        // matching OTP's `native` resolver byte-for-byte.
+        let inner = ok_inner(&term_of(bif_gethostbyaddr_1_inner(v4(127, 0, 0, 1))));
+        let ReprView::Tuple(rec) = inner.view() else {
+            panic!("expected hostent");
+        };
+        assert_eq!(rec.len(), 6);
+        assert!(matches!(rec[0].view(), ReprView::Atom(a) if a.atom().as_str() == "hostent"));
+        // h_name = "localhost".
+        assert_eq!(
+            crate::tcp::collect_list_bytes_pub(&rec[1]).unwrap(),
+            b"localhost"
+        );
+        // Aliases = [].
+        assert!(matches!(rec[2].view(), ReprView::Nil));
+        // AddrType = inet, AddrLen = 4.
+        assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet"));
+        assert!(matches!(rec[4].view(), ReprView::Int(4)));
+        // AddrList = [{127,0,0,1}].
+        let ReprView::Cons(addr, atail) = rec[5].view() else {
+            panic!("expected addr list");
+        };
+        assert_eq!(tuple_ints(addr), vec![127, 0, 0, 1]);
+        assert!(matches!(atail.view(), ReprView::Nil));
+    }
+
+    #[test]
+    fn gethostbyaddr_v6_loopback_addr_type() {
+        // OTP: inet:gethostbyaddr({0,0,0,0,0,0,0,1}) =>
+        //   {ok,{hostent,_,[],inet6,16,[{0,0,0,0,0,0,0,1}]}}.
+        let v6 = Term::tuple(
+            (0..8)
+                .map(|i| Term::from(if i == 7 { 1 } else { 0 }))
+                .collect(),
+        );
+        let inner = ok_inner(&term_of(bif_gethostbyaddr_1_inner(v6)));
+        let ReprView::Tuple(rec) = inner.view() else {
+            panic!("expected hostent");
+        };
+        assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet6"));
+        assert!(matches!(rec[4].view(), ReprView::Int(16)));
+    }
+
+    #[test]
+    fn gethostbyaddr_bad_argument_is_einval() {
+        // OTP: inet:gethostbyaddr({1,2,3})   => {error,einval}
+        //      inet:gethostbyaddr({256,0,0,1})=> {error,einval}
+        //      inet:gethostbyaddr(42)        => {error,einval}
+        //      inet:gethostbyaddr("not-an-ip")=> {error,einval}
+        assert!(is_error(
+            &term_of(bif_gethostbyaddr_1_inner(Term::tuple(vec![
+                Term::from(1i64),
+                Term::from(2i64),
+                Term::from(3i64),
+            ]))),
+            "einval"
+        ));
+        assert!(is_error(
+            &term_of(bif_gethostbyaddr_1_inner(v4(256, 0, 0, 1))),
+            "einval"
+        ));
+        assert!(is_error(
+            &term_of(bif_gethostbyaddr_1_inner(Term::from(42i64))),
+            "einval"
+        ));
+        assert!(is_error(
+            &term_of(bif_gethostbyaddr_1_inner(charlist("not-an-ip"))),
+            "einval"
+        ));
+    }
+
+    #[test]
+    fn gethostbyaddr_string_literal_resolves() {
+        // OTP: inet:gethostbyaddr("127.0.0.1") =>
+        //   {ok,{hostent,"localhost",[],inet,4,[{127,0,0,1}]}}.
+        let inner = ok_inner(&term_of(bif_gethostbyaddr_1_inner(charlist("127.0.0.1"))));
+        let ReprView::Tuple(rec) = inner.view() else {
+            panic!("expected hostent");
+        };
+        assert_eq!(rec.len(), 6);
+        assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet"));
+    }
+
+    #[test]
+    fn gethostname_returns_short_name() {
+        // OTP: inet:gethostname() => {ok, ShortName} (part before first '.').
+        // The exact name is host-specific, but the shape is {ok, NonEmptyList}
+        // and the name carries no '.' (do_gethostname shortens).
+        let inner = ok_inner(&bif_gethostname_0_inner().unwrap());
+        let ReprView::Cons(_, _) = inner.view() else {
+            panic!("expected a non-empty char list, got {inner:?}");
+        };
+        let bytes = crate::tcp::collect_list_bytes_pub(&inner).unwrap();
+        assert!(!bytes.is_empty());
+        assert!(
+            !bytes.contains(&b'.'),
+            "gethostname must return the short name (no '.')"
+        );
+    }
+}
