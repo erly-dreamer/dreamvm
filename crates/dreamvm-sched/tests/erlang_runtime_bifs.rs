@@ -2603,9 +2603,12 @@ fn erlang_system_info_observer_cli_keys_return_correct_shapes() {
         other => panic!("multi_scheduling must be atom, got {other:?}"),
     }
 
-    // kernel_poll: `false` atom (DREAM uses tokio, not ERTS poll).
+    // kernel_poll: `true` atom. OTP 29 removed the legacy `+K` opt-in -- kernel
+    // poll (epoll) is always on; DREAM's tokio reactor is epoll-backed on Linux,
+    // so `true` is both OTP-correct and honest (see dreamvm-interp's
+    // runtime_system_info kernel_poll parity fix).
     match elems[2].view() {
-        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "false", "kernel_poll must be false"),
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "true", "kernel_poll must be true"),
         other => panic!("kernel_poll must be atom, got {other:?}"),
     }
 
