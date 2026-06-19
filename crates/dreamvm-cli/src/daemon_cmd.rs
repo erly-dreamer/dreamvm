@@ -1993,8 +1993,18 @@ async fn run_node(
     // returns its own Stream over the same registry.
     let boot_sigterm_watch = {
         use tokio::signal::unix::{SignalKind, signal};
-        tokio::spawn(async {
-            let mut term = match signal(SignalKind::terminate()) {
+        // Register the SIGTERM sigaction SYNCHRONOUSLY here -- not inside the
+        // spawned task. `signal()` installs the kernel-level disposition the
+        // moment it is called; deferring it into the task body means a
+        // saturated runtime can delay the task's first poll long enough that
+        // an early SIGTERM still hits the *default* disposition (exit 143)
+        // instead of this clean exit(0) -- defeating the whole point of the
+        // watchdog. Creating the stream here and only awaiting it in the task
+        // closes that window to "execution reaches this line", which is before
+        // the slow boot-script work below.
+        let term = signal(SignalKind::terminate());
+        tokio::spawn(async move {
+            let mut term = match term {
                 Ok(s) => s,
                 Err(_) => return,
             };
