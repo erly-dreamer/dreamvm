@@ -752,6 +752,7 @@ impl TlsSocketState {
 pub fn spawn_tls_socket_reader(
     inner: TlsSocketInner,
     tx: std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+    waker: dreamvm_resources::socket_delivery::SocketDeliveryWaker,
     handle: &tokio::runtime::Handle,
 ) {
     use dreamvm_resources::socket_delivery::SocketMessage;
@@ -782,6 +783,10 @@ pub fn spawn_tls_socket_reader(
             match read_result {
                 Ok(0) => {
                     let _ = tx.send(SocketMessage::Closed);
+                    // Wake a parked scheduler so it drains this close promptly
+                    // (the active-mode delivery wakeup seam) -- mirrors the
+                    // gen_tcp reader in `dreamvm_bif_inet::resource`.
+                    waker.wake();
                     break;
                 }
                 Ok(n) => {
@@ -789,6 +794,13 @@ pub fn spawn_tls_socket_reader(
                     if tx.send(SocketMessage::Data(buf[..n].to_vec())).is_err() {
                         break;
                     }
+                    // Wake a parked scheduler so it drains the freshly-decrypted
+                    // bytes promptly. Without this a buffered TLS read landing on
+                    // the reactor thread while the scheduler is parked idle
+                    // (`park_for_io`) waits out the bounded re-poll, stalling
+                    // timing-sensitive `{ssl, once}` protocols (ssh handshakes
+                    // over TLS-wrapped transports). Same seam as gen_tcp.
+                    waker.wake();
                 }
                 Err(e) => {
                     let reason = match e.kind() {
@@ -799,6 +811,7 @@ pub fn spawn_tls_socket_reader(
                     }
                     .to_string();
                     let _ = tx.send(SocketMessage::Error(reason));
+                    waker.wake();
                     break;
                 }
             }

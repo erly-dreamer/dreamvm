@@ -4587,7 +4587,7 @@ fn apply_active_mode(socket_term: &Term, mode: ActiveMode) -> Result<(), Excepti
             let (tx, rx) = std::sync::mpsc::channel();
             let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Ssl);
             socket_delivery::arm(id, mode, owner, Some(rx));
-            spawn_tls_socket_reader(inner, tx, &handle);
+            spawn_tls_socket_reader(inner, tx, socket_delivery::waker(), &handle);
             res.with_value(|ss| ss.set_delivery_id(id))
                 .map_err(|_| badarg())?;
             Ok(())
@@ -6141,6 +6141,75 @@ mod tests {
                 "after active:once delivery, getopts active must be false: {active_now:?}"
             );
         }
+
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
+    }
+
+    /// The TLS active-mode reader fires the socket-delivery waker on a buffered
+    /// read, so a parked scheduler is woken deterministically rather than
+    /// waiting out its idle re-poll. This is the TLS twin of the gen_tcp
+    /// `active_once_reader_fires_delivery_waker_on_buffered_read` test
+    /// (`dreamvm_bif_inet::resource`): the gen_tcp reader was wired to the waker
+    /// by the socket-race fix; the TLS reader is wired here.
+    ///
+    /// It drives `spawn_tls_socket_reader` over a real handshaked TLS read half
+    /// (the server side of a loopback `ssl:listen`/`ssl:connect` pair), hands it
+    /// a registry whose waker pokes a local `Notify`, has the client send an
+    /// application record, and asserts the `Notify` fires promptly. Before the
+    /// wiring the reader fired no waker, so a process parked in
+    /// `receive {ssl, S, _}` under an idle scheduler had the same wakeup-loss
+    /// race the gen_tcp path just closed.
+    ///
+    /// Failing-first contract: the await is bounded at 500 ms (generous vs the
+    /// few-ms loopback round-trip); a missing reader-side wake leaves it
+    /// unresolved and the `timeout` errors. Not wall-clock-exact: any prompt
+    /// wake passes; only the absence of a wake (the bug) fails.
+    #[test]
+    fn active_once_tls_reader_fires_delivery_waker_on_buffered_read() {
+        use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let (listener, server, data_tx) = tls_connected_server();
+
+        // The server side's decrypted read half, driven directly by the reader.
+        let ReprView::Resource(rref) = server.view() else {
+            panic!("server term must be a TLS socket resource");
+        };
+        let inner = lookup_tls_socket(rref)
+            .expect("server socket resource")
+            .with_value(|ss| ss.clone_inner())
+            .expect("clone inner");
+
+        // A registry with a scheduler-style waker callback that pokes a Notify --
+        // the same shape `Scheduler::register_socket_delivery_waker` installs.
+        let registry = SocketDeliveryRegistry::new();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_for_waker = Arc::clone(&notify);
+        registry.register_waker(Arc::new(move || notify_for_waker.notify_one()));
+
+        rt.block_on(async move {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let handle = tokio::runtime::Handle::current();
+            spawn_tls_socket_reader(inner, tx, registry.waker(), &handle);
+
+            // Arm the notified() future, then let the peer send. The reader's
+            // buffered TLS read must fire the waker -> notify resolves.
+            let notify_clone = Arc::clone(&notify);
+            let waiter = tokio::spawn(async move { notify_clone.notified().await });
+            tokio::task::yield_now().await;
+            data_tx.send(b"ssl-kex".to_vec()).expect("client send");
+
+            tokio::time::timeout(Duration::from_millis(500), waiter)
+                .await
+                .expect("TLS reader must fire the delivery waker within 500 ms of a buffered read")
+                .expect("waiter task must not panic");
+        });
 
         let _ = t_close_1(server);
         let _ = t_close_1(listener);
