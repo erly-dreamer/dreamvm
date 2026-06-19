@@ -505,6 +505,15 @@ fn erlexec_value_skip(erl_flags: &[String], flag_index: usize) -> usize {
         "-name" | "-sname" | "-proto_dist" | "-epmd" | "-start_epmd" | "-configfd"
         | "-emu_type" | "-emu_flavor" | "-boot" => fixed_erlexec_value_skip(rest, 1),
         "-config" => rest.iter().take_while(|t| !is_erl_flag_token(t)).count(),
+        // `-smp` consumes ONE following token only when it is a mode word
+        // (`auto`/`enable`/`disable`); any other token is left for the next
+        // flag. Mirrors erlexec.c's pre-scan, which `i++`s only on those three
+        // literals (erlexec.c:498-519) -- the same conditional-consume shape as
+        // `+B`'s break-mode check.
+        "-smp" => rest
+            .first()
+            .is_some_and(|value| matches!(value.as_str(), "auto" | "enable" | "disable"))
+            as usize,
         "+B" => {
             rest.first()
                 .is_some_and(|value| matches!(value.as_str(), "c" | "d" | "i")) as usize
@@ -632,6 +641,18 @@ fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), Dae
         if tok == "-extra" {
             break;
         }
+        // `-smp disable` is the two-token spelling of `-smpdisable`; OTP 29
+        // rejects both ("Argument '-smp disable' not supported. Use \"+S 1\"
+        // instead.", erlexec.c:521). The per-token classifier sees `-smp`
+        // (passthrough) + `disable` (its consumed mode word), so the
+        // pair must be caught here to stay faithful. Report it under the
+        // OTP-visible `-smp disable` name.
+        if tok == "-smp" && erl_flags.get(i + 1).is_some_and(|v| v == "disable") {
+            record_compat_flag_gap(tool, "-smp disable");
+            return Err(DaemonError::usage(format!(
+                "dream: {tool}: flag '-smp disable' not yet supported"
+            )));
+        }
         if compat_flag_support(tok) == Some(CompatFlagSupport::RaiseNotYet) {
             record_compat_flag_gap(tool, tok);
             return Err(DaemonError::usage(format!(
@@ -695,7 +716,14 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-user" | "-extra" | "-s" | "-run" | "-eval" | "-name" | "-sname" | "-setcookie"
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
-        | "-heart" => Passthrough,
+        | "-heart"
+        // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
+        // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
+        // emulator effect), `-nohup`/`-no_epmd` (erlexec.c:788-793 -- forwarded
+        // to init; DREAM owns the dist/epmd lifecycle and honours the intent).
+        // Classifying them keeps the discovery surface complete -- a recognised
+        // flag must land in a class, not silently fall through as "unknown".
+        | "-smp" | "-smpenable" | "-smpauto" | "-nohup" | "-no_epmd" => Passthrough,
 
         // Recognised erlexec/front-end flags whose OTP behaviour DREAM does
         // not yet reproduce. Failing loud is the CB-4f discovery discipline.
@@ -715,6 +743,11 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-emu_args_exit"
         | "-emu_name_exit"
         | "-emu_qouted_cmd_exit"
+        // `-smpdisable` (and `-smp disable`) is a recognised flag OTP 29 itself
+        // rejects with `usage_notsup` ("Use \"+S 1\" instead.", erlexec.c:521).
+        // DREAM is always SMP, so the faithful response is the same loud refusal
+        // -- raise-and-record, not a silent accept.
+        | "-smpdisable"
         | "-master" => RaiseNotYet,
 
         _ => return None,
@@ -8477,6 +8510,68 @@ mod tests {
         let err = check_compat_flag_support("erl", &flags(&["+Ax"]))
             .expect_err("invalid glued +A values remain a recognised gap");
         assert_eq!(err.message, "dream: erl: flag '+Ax' not yet supported");
+    }
+
+    /// `-smp auto`/`-smp enable`/`-smpenable`/`-smpauto` are recognised erlexec
+    /// no-ops on an always-SMP VM; they must classify as passthrough (not fall
+    /// through as "unknown") and not raise. The mode word is consumed
+    /// positionally so a trailing `-noshell` is still seen as its own flag.
+    #[test]
+    fn compat_support_accepts_smp_no_op_forms() {
+        check_compat_flag_support("erl", &flags(&["-smp", "auto", "-noshell"]))
+            .expect("`-smp auto` is a recognised no-op, not a gap");
+        check_compat_flag_support("erl", &flags(&["-smp", "enable"]))
+            .expect("`-smp enable` is a recognised no-op");
+        check_compat_flag_support("erl", &flags(&["-smpenable", "-smpauto"]))
+            .expect("`-smpenable`/`-smpauto` are recognised no-ops");
+    }
+
+    /// `-smp` consumes its mode word positionally (erlexec.c:498-519): the
+    /// following `auto`/`enable`/`disable` token is part of the flag, but any
+    /// other token (here `-noshell`) is left for the next flag. The shell
+    /// decision must still see the trailing `-noshell`.
+    #[test]
+    fn smp_mode_word_consumed_positionally() {
+        // `auto` is consumed, so `-noshell` is seen -> shell suppressed.
+        assert!(!erl_shim_wants_shell(&flags(&["-smp", "auto", "-noshell"])));
+        // bare `-smp` with no mode word: the next token is NOT consumed.
+        assert!(!erl_shim_wants_shell(&flags(&["-smp", "-noshell"])));
+    }
+
+    /// `-smpdisable` (and `-smp disable`) is a flag OTP 29 itself rejects with
+    /// `usage_notsup` ("Use \"+S 1\" instead."). DREAM is always SMP, so the
+    /// faithful response is the same loud refusal -- raise and record.
+    #[test]
+    fn compat_support_raises_smpdisable() {
+        let err = check_compat_flag_support("erl", &flags(&["-smpdisable"]))
+            .expect_err("-smpdisable is rejected by OTP too; DREAM raises faithfully");
+        assert_eq!(
+            err.message,
+            "dream: erl: flag '-smpdisable' not yet supported"
+        );
+    }
+
+    /// The two-token spelling `-smp disable` is the same OTP usage error as
+    /// `-smpdisable`; the per-token classifier (which treats `disable` as
+    /// `-smp`'s consumed mode word) must still catch the pair. Reported under
+    /// the OTP-visible `-smp disable` name.
+    #[test]
+    fn compat_support_raises_smp_disable_two_token_form() {
+        let err = check_compat_flag_support("erl", &flags(&["-smp", "disable", "-noshell"]))
+            .expect_err("`-smp disable` is the two-token usage error OTP rejects");
+        assert_eq!(
+            err.message,
+            "dream: erl: flag '-smp disable' not yet supported"
+        );
+    }
+
+    /// `-nohup`/`-no_epmd` are recognised erlexec flags forwarded to init;
+    /// DREAM owns the dist/epmd lifecycle and accepts them as passthrough rather
+    /// than letting them fall through as silently-unrecognised.
+    #[test]
+    fn compat_support_accepts_nohup_and_no_epmd() {
+        check_compat_flag_support("erl", &flags(&["-nohup", "-no_epmd", "-noshell"]))
+            .expect("-nohup/-no_epmd are recognised passthrough flags");
     }
 
     /// `configure_init_args` seeds a real filesystem path (or the "dream"

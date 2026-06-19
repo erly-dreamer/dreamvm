@@ -108,6 +108,10 @@ them later).
 | `-emu_flavor` | 1 | 532-535 (pre-scan loop) |
 | `-boot` | 1 (Win32 only in erlexec) | 647-654 -- **see note A** |
 | `-config` | N, >=1 (Win32 only in erlexec) | 673-683 -- **see note A** |
+| `-smp` | 0 or 1 (consumes a following `auto`/`enable`/`disable` mode word only) | 498-519 (pre-scan; `i++` only on those three literals) -- conditional like `+B` |
+| `-smpenable` / `-smpauto` | 0 | 517-521 (pre-scan no-ops) |
+| `-smpdisable` / `-smp disable` | 0 (rejected) | 521 (`usage_notsup` "Use \"+S 1\" instead.") -- a recognised flag OTP refuses; DREAM raises faithfully |
+| `-nohup` / `-no_epmd` | 0 | 788-793 (`add_arg`, forwarded to init) |
 | `-noshell` | 0 | not special-cased in erlexec; interpreted by `init`/`user_sup` |
 | `-noinput` | 0 (rewrites to `-noshell -noinput`) | 786-787 |
 | `-nouser` | 0 | passed through (`the_default`); interpreted by `init` |
@@ -463,8 +467,36 @@ unsupported flags with the stable user-facing tool name, and appends a
 tab-separated `DREAM_COMPAT_REPORT` record when that environment variable
 names a file. The regression suite covers `-env`, tool-specific error text,
 unrecognised pass-through, `-extra`, consumed dash-looking values, supported
-and passthrough flags, glued `+` forms DREAM does not yet parse, and an
-`erl` symlink e2e with the report sink.
+and passthrough flags, glued `+` forms DREAM does not yet parse, the `-smp`
+family (no-op `-smp auto`/`-smpenable`/`-smpauto` = passthrough; the OTP usage
+error `-smpdisable` / `-smp disable` = raise-and-record, matching erlexec.c:521),
+`-nohup`/`-no_epmd` passthrough, and an `erl` symlink e2e with the report sink.
+
+**Recognised-flag coverage (completeness of the discovery surface).** Every
+`-`/`+` flag `erlexec.c` recognises now lands in an explicit support class
+(`supported` / `passthrough` / `raise-not-yet`) -- a recognised flag must not
+fall through the classifier as if it were an unknown user flag, or the
+self-generating "missing flags" map under-reports. The full erlexec `-` set
+(`-smp*`, `-nohup`, `-no_epmd`, ...) is classified; truly unknown `-xxx`/`+xxx`
+flags stay OTP-faithful (passed to `init`).
+
+**Per-tool classification (scoped follow-up).** The support classes are
+currently tool-AGNOSTIC: a flag classifies the same regardless of which compat
+binary is invoked. This is sound for the shipped launchers because each
+launcher injects its tool-specific flags AFTER `-extra` (where the scan stops)
+-- `mix`'s `-S mix`, `iex`'s `+iex`, `escript`'s script tail -- so no launcher
+trips a raise on its own injected flags (verified: the `*_erl_flags`
+assemblers place tool flags post-`-extra` or use only supported/passthrough
+flags pre-`-extra`). A genuinely per-tool table (e.g. a flag `supported` for
+`elixir` but `raise-not-yet` for `erl`) is a follow-up that earns its place
+only when a real divergence appears; the engine already threads the `tool`
+name through `check_compat_flag_support`, so adding a per-tool dimension is a
+localised change to `compat_flag_support`'s signature, not a re-architecture.
+The Elixir/`iex`/`mix` user-facing flag surface (`-e`, `-r`, `-S`, `--erl`,
+`--no-halt`, `--dot-iex`, ...) is consumed by the `:elixir` CLI past `-extra`
+and is therefore out of the erlexec-arity classifier's scope by construction;
+classifying it would require an Elixir-CLI arity table, which is the scoped
+Elixir/mix follow-up.
 
 **CB-4c: basename symlink wiring + test-PATH validation (LANDED).** The
 v0.6 goal is that the binaries **behave identically when
