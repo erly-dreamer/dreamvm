@@ -1063,11 +1063,10 @@ pub fn bif_io_put_chars_3(
 // landing in a later Phase 4/5 substrate chunk.
 //
 // Default opt values returned by `io:getopts` when nothing has been set
-// match OTP `group.erl::getopts/1` for a freshly-started shell-less io_server:
-// `binary -> false`, `encoding -> latin1`, `echo -> true`,
-// `expand_fun -> false`, `line_history -> true`, `log -> none`.
-// The exact value set varies by io_server type in OTP; DREAM's defaults
-// cover the ones a Phoenix / Elixir boot pattern-matches against.
+// match OTP `group.erl::getopts/1` for a freshly-started shell-less io_server
+// on a non-tty driver (see `default_getopts` for the full key set and the
+// OTP-29 differential): `binary/echo/line_history/expand_fun/terminal/
+// stdin/stdout/stderr -> false`, `encoding -> latin1`, `log -> none`.
 
 /// `io:setopts/2` -- configure io-server options.
 ///
@@ -1295,17 +1294,38 @@ fn build_getopts_reply(caller: &Pid, table: &mut ProcessTable) -> Term {
     list_of_pairs(entries)
 }
 
-/// The OTP-default getopts key set, per `group.erl::getopts/1`'s state
-/// projection minus the terminal-map (`{terminal, ...}`) which depends on
-/// a live driver DREAM does not model at v0.5.
+/// The OTP-default getopts key set, matching `group.erl::getopts/1` for a
+/// `-noshell` io_server whose driver is not a terminal (DREAM is always
+/// headless).
+///
+/// C BEAM's `getopts/1` builds, in order, `[{expand_fun,Exp}, {echo,Echo},
+/// {line_history,LineHist}, {log,Log}, {binary,Bin}, {encoding,Uni},
+/// {terminal,T} | maps:to_list(Terminal)]`. For the headless non-tty noshell
+/// case: `echo` = `not Dumb` (noshell is dumb, so `false`); `line_history`
+/// (`save_history`) = `false`; and `get_terminal_state/1` returns
+/// `#{stdin=>false, stdout=>false, stderr=>false}`, so `{terminal,
+/// maps:get(stdout, _)}` = `{terminal,false}` and the flattened map adds
+/// `{stderr,false}, {stdin,false}, {stdout,false}`.
+///
+/// Verified against `io:getopts()` on OTP 29 under `erl -noshell` (sorted):
+/// `[{binary,false}, {echo,false}, {encoding,latin1}, {expand_fun,false},
+/// {line_history,false}, {log,none}, {stderr,false}, {stdin,false},
+/// {stdout,false}, {terminal,false}]`.
+///
+/// Earlier this reported `echo => true`, `line_history => true`, and omitted
+/// the four terminal keys -- a real divergence from C BEAM's `io:getopts()`.
 fn default_getopts() -> Vec<(&'static str, Term)> {
     vec![
         ("expand_fun", term_atom("false")),
-        ("echo", term_atom("true")),
-        ("line_history", term_atom("true")),
+        ("echo", term_atom("false")),
+        ("line_history", term_atom("false")),
         ("log", term_atom("none")),
         ("binary", term_atom("false")),
         ("encoding", term_atom("latin1")),
+        ("terminal", term_atom("false")),
+        ("stderr", term_atom("false")),
+        ("stdin", term_atom("false")),
+        ("stdout", term_atom("false")),
     ]
 }
 
@@ -2293,13 +2313,20 @@ mod phase4_iter_tests {
     fn getopts_returns_otp_defaults_with_no_setopts() {
         let (mut table, caller) = make_table_with_caller();
         let reply = bif_io_getopts_0_inner(&caller, &mut table).unwrap();
-        // OTP-default keys all present.
+        // OTP-29 `-noshell` non-tty defaults (differential vs C BEAM's
+        // `io:getopts()`): echo/line_history/terminal/stdin/stdout/stderr are
+        // all `false`; encoding is latin1; log is none.
         assert_eq!(lookup_opt(&reply, "binary"), Some(atom("false")));
         assert_eq!(lookup_opt(&reply, "encoding"), Some(atom("latin1")));
-        assert_eq!(lookup_opt(&reply, "echo"), Some(atom("true")));
-        assert_eq!(lookup_opt(&reply, "line_history"), Some(atom("true")));
+        assert_eq!(lookup_opt(&reply, "echo"), Some(atom("false")));
+        assert_eq!(lookup_opt(&reply, "line_history"), Some(atom("false")));
         assert_eq!(lookup_opt(&reply, "log"), Some(atom("none")));
         assert_eq!(lookup_opt(&reply, "expand_fun"), Some(atom("false")));
+        // The four terminal-state keys must be present (were omitted before).
+        assert_eq!(lookup_opt(&reply, "terminal"), Some(atom("false")));
+        assert_eq!(lookup_opt(&reply, "stdin"), Some(atom("false")));
+        assert_eq!(lookup_opt(&reply, "stdout"), Some(atom("false")));
+        assert_eq!(lookup_opt(&reply, "stderr"), Some(atom("false")));
     }
 
     #[test]

@@ -202,6 +202,94 @@ fn dream_escript_noshell_latin1_downcodes_like_otp() {
     }
 }
 
+/// Raw STDERR bytes of `OTP erl -noshell -eval <expr>`.
+fn run_otp_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
+    let out = Command::new(otp_bin(otp_root, "erl"))
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(expr)
+        .output()
+        .expect("spawn OTP erl");
+    out.stderr
+}
+
+/// Raw STDERR bytes of `dream erl -noshell -eval <expr>`. Filters the daemon's
+/// own boot/banner diagnostics (which OTP does not emit) so only the program's
+/// `standard_error` writes remain for comparison.
+fn run_dream_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
+    let out = Command::new(dream_bin())
+        .arg("erl")
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(expr)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn dream erl");
+    // Drop DREAM's own boot/banner lines (each terminated by `\n`); keep the
+    // remaining bytes exactly so a program that wrote no trailing newline is
+    // compared byte-for-byte against OTP. Splitting on `\n` and re-joining
+    // without re-adding a terminator preserves the final-line bytes verbatim.
+    let text = String::from_utf8_lossy(&out.stderr);
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.strip_suffix('\n').unwrap_or(line);
+        let is_banner = trimmed.starts_with("dreamvm daemon:")
+            || trimmed.starts_with("note:")
+            || trimmed.starts_with("DREAM ")
+            || trimmed.starts_with("BEAM-compatible VM");
+        if !is_banner {
+            kept.push(line);
+        }
+    }
+    kept.concat().into_bytes()
+}
+
+/// A local pid rendered to `standard_error` via `io:format/3` `~p`/`~w` must
+/// match C BEAM's three-field local form `<0.Id.Serial>`, never the two-field
+/// `<Id.Serial>`.
+///
+/// ## Root cause (traced 2026-06-19)
+///
+/// `io:format(standard_io, ...)` and `io:format/1` short-circuit through
+/// `dreamvm-bif-erlang`'s `Device::Stdout` BIF path, which renders pids
+/// correctly. But `io:format(standard_error, ...)` / `io:format(user, ...)`
+/// resolve (in `io.erl`) to a registered io-server pid, so the request routes
+/// to the erly io-host, which rendered pids via `erly_io_lib::write` --
+/// emitting only `<Id.Serial>` and dropping OTP's mandatory leading node-index
+/// field (`0` for any local pid). Fixed in `erly-io-lib`'s pid render to emit
+/// the full `<0.Id.Serial>` for local (creation-0) pids.
+///
+/// `c:pid(0,42,0)` is a deterministic, non-volatile pid, so the comparison is
+/// exact -- no normalization needed.
+#[test]
+fn dream_noshell_pid_to_stderr_renders_three_fields_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_noshell_pid_to_stderr_renders_three_fields_like_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    for ctl in ["~p", "~w"] {
+        let expr = format!("io:format(standard_error, \"{ctl}\", [c:pid(0,42,0)]), halt(0).");
+        let otp_bytes = run_otp_noshell_eval_stderr(&otp_root, &expr);
+        assert_eq!(
+            otp_bytes,
+            b"<0.42.0>".to_vec(),
+            "sanity: OTP {ctl} renders c:pid(0,42,0) to stderr as <0.42.0>"
+        );
+        let dream_bytes = run_dream_noshell_eval_stderr(&otp_root, &expr);
+        assert_eq!(
+            dream_bytes,
+            otp_bytes,
+            "DREAM {ctl} pid->stderr diverged: dream={:?} otp={:?} \
+             (local pid must render the three-field <0.Id.Serial> form, not <Id.Serial>)",
+            String::from_utf8_lossy(&dream_bytes),
+            String::from_utf8_lossy(&otp_bytes),
+        );
+    }
+}
+
 /// `~ts` with a codepoint above latin1 (8364 = euro sign) emits the literal
 /// ASCII escape `\x{20AC}` (uppercase hex) under `-noshell`, NOT UTF-8.
 #[test]

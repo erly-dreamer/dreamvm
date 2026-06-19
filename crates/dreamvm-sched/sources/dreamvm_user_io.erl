@@ -54,14 +54,33 @@
          loop/2]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
-%% server. Keys: binary, encoding, echo, line_history, expand_fun, log.
+%% server on a non-tty.
+%%
+%% C BEAM's `group:getopts/1` returns
+%%   [{expand_fun,false},{echo,false},{line_history,false},{log,none},
+%%    {binary,false},{encoding,latin1},{terminal,false},
+%%    {stderr,false},{stdin,false},{stdout,false}]
+%% for a `-noshell` server whose driver is not a terminal: `echo` is `not Dumb`
+%% (noshell is dumb, so `false`), `line_history` (save_history) is `false`, and
+%% `get_terminal_state/1` reports a `#{stdin|stdout|stderr => false}` map that
+%% `getopts/1` flattens in (with `{terminal, maps:get(stdout, Terminal)}` ->
+%% `{terminal,false}`). DREAM is always headless, so these are the fixed reply.
+%% Earlier this list reported `echo => true` and omitted the terminal keys,
+%% diverging from C BEAM's `io:getopts()`.
+%%
+%% Order is irrelevant (callers use `proplists`/`lists:sort`); the key/value set
+%% must match.
 -define(DEFAULT_OPTS,
         [{binary,       false},
          {encoding,     latin1},
-         {echo,         true},
+         {echo,         false},
          {line_history, false},
          {expand_fun,   false},
-         {log,          none}]).
+         {log,          none},
+         {terminal,     false},
+         {stderr,       false},
+         {stdin,        false},
+         {stdout,       false}]).
 
 %% --- boot entry: register the headless kernel IO tree ----------------------
 %%
