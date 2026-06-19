@@ -31,10 +31,16 @@
 //!   are hand-written minimal-DER (definite length, minimal INTEGER, BIT STRING
 //!   unused-bits byte) so the wire bytes are byte-exact with OTP. Supported DER
 //!   types: `'RSAPublicKey'`, `'RSAPrivateKey'`, `'ECPrivateKey'`,
-//!   `'SubjectPublicKeyInfo'`. `pem_entry_encode/3` (encrypted) and EC-public
-//!   SPKI encode are deferred (raise `notsup`).
+//!   `'SubjectPublicKeyInfo'`. `pem_entry_encode/2` wraps both RSA
+//!   (`#'RSAPublicKey'{}`) and EC (`{#'ECPoint'{}, {namedCurve, OID}}`) public
+//!   keys into the SPKI envelope. `pem_entry_encode/3` (encrypted) implements
+//!   the legacy OpenSSL "DEK-Info" form (`Proc-Type: 4,ENCRYPTED` /
+//!   `DEK-Info: AES-{128,256}-CBC,<HexSalt>`, EVP_BytesToKey/MD5 KDF); the
+//!   PBES2 and PBES1 envelope-build forms are scoped out on the encode side
+//!   (decode-side PBES2 is supported via `pem_entry_decode/2`).
 //!   OTP reference: `lib/public_key/src/public_key.erl:der_encode/2`,
-//!   `pem_entry_encode/2`, `pem_encode/1`, `lib/public_key/src/pubkey_pem.erl`.
+//!   `pem_entry_encode/2,3`, `pem_encode/1`, `lib/public_key/src/pubkey_pem.erl`,
+//!   `lib/public_key/src/pubkey_pbe.erl`.
 //!
 //! - `public_key:sign/3,4`
 //!   Digest-and-delegate over `crypto:sign/4,5`. RSA PKCS#1 v1.5 is
@@ -174,7 +180,17 @@ pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
     let encrypted_entries = extract_encrypted_private_key_pem(&pem_bytes);
     entries.extend(encrypted_entries);
 
-    let mut remaining: &[u8] = &pem_bytes;
+    // Pre-pass: scan for legacy DEK-Info encrypted sections (`Proc-Type:
+    // 4,ENCRYPTED` / `DEK-Info: <Cipher>,<HexSalt>`). Unlike the PKCS#8
+    // ENCRYPTED-PRIVATE-KEY case, these reuse a KNOWN PEM label (e.g.
+    // `EC PRIVATE KEY`), so rustls_pemfile WOULD try to parse the body and the
+    // header lines would corrupt the base64. We extract them ourselves and
+    // strip the whole section from what rustls sees.
+    let (dek_entries, stripped) = extract_dek_info_pem(&pem_bytes);
+    entries.extend(dek_entries);
+    let scan_bytes = stripped;
+
+    let mut remaining: &[u8] = &scan_bytes;
 
     // Iterate over all PEM sections using the no-std slice API.
     loop {
@@ -269,6 +285,156 @@ fn extract_encrypted_private_key_pem(pem_bytes: &[u8]) -> Vec<Term> {
     }
 
     results
+}
+
+/// Scan `pem_bytes` for legacy OpenSSL "DEK-Info" encrypted sections and
+/// return `(entries, stripped_bytes)`. Each detected section yields a PEM
+/// entry Term matching OTP's `pem_decode/1` shape for the legacy form:
+///
+/// `{Tag, <<EncryptedData>>, {CipherStr, <<Salt>>}}`
+///
+/// where `Tag` is the ASN.1 type atom for the section label (e.g.
+/// `'ECPrivateKey'`), `CipherStr` is the DEK-Info cipher string as a charlist
+/// (OTP returns a string, not a binary), and `Salt` is the un-hexed salt.
+///
+/// The returned `stripped_bytes` has each consumed section removed so the
+/// caller's `rustls_pemfile` pass does not re-parse (and choke on) it.
+///
+/// OTP source: `lib/public_key/src/pubkey_pem.erl:decode_pem_entry/2`
+/// (the `Proc-Type: 4,ENCRYPTED` clause).
+fn extract_dek_info_pem(pem_bytes: &[u8]) -> (Vec<Term>, Vec<u8>) {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    const END: &[u8] = b"-----END ";
+
+    let mut entries = Vec::new();
+    let mut stripped: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < pem_bytes.len() {
+        let Some(begin_off) = memmem(pem_bytes, pos, BEGIN) else {
+            stripped.extend_from_slice(&pem_bytes[pos..]);
+            break;
+        };
+        // Label runs from after BEGIN to the closing "-----".
+        let label_start = begin_off + BEGIN.len();
+        let Some(label_end) = memmem(pem_bytes, label_start, b"-----") else {
+            stripped.extend_from_slice(&pem_bytes[pos..]);
+            break;
+        };
+        let label = &pem_bytes[label_start..label_end];
+        // Find the matching END for this label.
+        let Some(end_off) = memmem(pem_bytes, label_end, END) else {
+            stripped.extend_from_slice(&pem_bytes[pos..]);
+            break;
+        };
+        let Some(end_close) = memmem(pem_bytes, end_off + END.len(), b"-----") else {
+            stripped.extend_from_slice(&pem_bytes[pos..]);
+            break;
+        };
+        let section_end = end_close + 5;
+        let body = &pem_bytes[label_end + 5..end_off];
+
+        // Only sections carrying a `Proc-Type: 4,ENCRYPTED` header are legacy
+        // DEK-Info; everything else is left for the rustls pass.
+        if memmem(body, 0, b"Proc-Type: 4,ENCRYPTED").is_some()
+            && let Some(entry) = parse_dek_info_section(label, body)
+        {
+            entries.push(entry);
+            // Emit the pre-BEGIN bytes to `stripped`, drop the section.
+            stripped.extend_from_slice(&pem_bytes[pos..begin_off]);
+            pos = section_end;
+            continue;
+        }
+        // Not a DEK-Info section: keep it (up to and including this section).
+        stripped.extend_from_slice(&pem_bytes[pos..section_end]);
+        pos = section_end;
+    }
+
+    (entries, stripped)
+}
+
+/// Parse one DEK-Info section body into a PEM entry Term, or `None` if the
+/// header is malformed. `label` is the BEGIN label (e.g. `EC PRIVATE KEY`).
+fn parse_dek_info_section(label: &[u8], body: &[u8]) -> Option<Term> {
+    let tag = pem_label_to_tag(label)?;
+
+    // Find the `DEK-Info: <Cipher>,<HexSalt>` line.
+    let dek_off = memmem(body, 0, b"DEK-Info: ")?;
+    let after = &body[dek_off + b"DEK-Info: ".len()..];
+    let line_end = after
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(after.len());
+    let dek_line = &after[..line_end];
+    let comma = dek_line.iter().position(|&b| b == b',')?;
+    let cipher = &dek_line[..comma];
+    let salt_hex: Vec<u8> = dek_line[comma + 1..]
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let salt = unhex(&salt_hex)?;
+
+    // The base64 body follows the blank line after the headers.
+    let blank = memmem(body, dek_off, b"\n\n")?;
+    let b64_region = &body[blank + 2..];
+    let b64: Vec<u8> = b64_region
+        .iter()
+        .copied()
+        .filter(|&b| !matches!(b, b'\n' | b'\r' | b' ' | b'\t'))
+        .collect();
+    let enc_data = base64_decode(&b64).ok()?;
+
+    // OTP returns the cipher as a charlist string and the salt as a binary.
+    let cipher_str = bytes_to_charlist(cipher);
+    Some(Term::tuple(vec![
+        Term::atom(Atom::from_utf8(tag.as_bytes()).expect("ascii tag")),
+        Term::binary(enc_data),
+        Term::tuple(vec![cipher_str, Term::binary(salt)]),
+    ]))
+}
+
+/// Map a PEM BEGIN label (without the dashes) to its ASN.1 type atom string.
+/// Inverse of [`pem_header_for_tag`].
+fn pem_label_to_tag(label: &[u8]) -> Option<&'static str> {
+    Some(match label {
+        b"CERTIFICATE" => "Certificate",
+        b"RSA PRIVATE KEY" => "RSAPrivateKey",
+        b"RSA PUBLIC KEY" => "RSAPublicKey",
+        b"PUBLIC KEY" => "SubjectPublicKeyInfo",
+        b"PRIVATE KEY" => "PrivateKeyInfo",
+        b"EC PRIVATE KEY" => "ECPrivateKey",
+        b"DSA PRIVATE KEY" => "DSAPrivateKey",
+        b"X509 CRL" => "CertificateList",
+        b"CERTIFICATE REQUEST" => "CertificationRequest",
+        _ => return None,
+    })
+}
+
+/// Build an Erlang charlist (list of code points) from ASCII/Latin-1 bytes.
+fn bytes_to_charlist(bytes: &[u8]) -> Term {
+    t_list(bytes.iter().map(|&b| Term::int(b as i64)).collect())
+}
+
+/// Decode an ASCII hex string to bytes. Returns `None` on odd length or a
+/// non-hex digit.
+fn unhex(hex: &[u8]) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    fn nib(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.chunks(2) {
+        out.push((nib(pair[0])? << 4) | nib(pair[1])?);
+    }
+    Some(out)
 }
 
 /// Naive substring search: find the first occurrence of `needle` in
@@ -2042,9 +2208,17 @@ pub fn bif_pem_entry_encode_2(asn1_type: Term, entity: Term) -> Result<Term, Exc
 }
 
 /// `pem_entry_encode('SubjectPublicKeyInfo', PubKeyRecord)` wraps a concrete
-/// public-key record into the SPKI envelope and DER-encodes it. Supports the
-/// RSA shape (`{'RSAPublicKey', N, E}`); EC public keys (`{#'ECPoint'{}, Curve}`)
-/// are deferred (see crate scope doc) and raise `notsup`.
+/// public-key record into the SPKI envelope and DER-encodes it. Supports:
+///   - RSA: `{'RSAPublicKey', N, E}` -- inner key DER is PKCS#1 RSAPublicKey,
+///     AlgorithmIdentifier `{rsaEncryption, NULL}`.
+///   - EC:  `{#'ECPoint'{point = Point}, ECParam}` -- inner key bytes are the
+///     raw uncompressed EC point, AlgorithmIdentifier
+///     `{id-ecPublicKey, ECParam}` where `ECParam` is `{namedCurve, OID}`.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_encode/2`
+/// (`#'RSAPublicKey'{}` and `{#'ECPoint'{}, ECParam}` clauses). The latter
+/// builds `subject_public_key_info(#'AlgorithmIdentifier'{algorithm =
+/// ?'id-ecPublicKey', parameters = ECParam}, Key)`.
 fn encode_spki_from_pubkey(entity: &Term) -> Result<Vec<u8>, Exception> {
     let bad = || Exception::error(Term::atom(atom_badarg().clone()));
     let ReprView::Tuple(f) = entity.view() else {
@@ -2066,16 +2240,75 @@ fn encode_spki_from_pubkey(entity: &Term) -> Result<Vec<u8>, Exception> {
         let spki = record("SubjectPublicKeyInfo", vec![alg, Term::binary(key_der)]);
         return encode_spki_raw(&spki);
     }
-    // EC and other public-key SPKI encodes are not yet modelled on the encode
-    // side; raise notsup rather than fabricate.
+
+    // EC public key: `{#'ECPoint'{point = Point}, ECParam}` where the outer is
+    // a 2-tuple `{ECPointTuple, ECParam}` and `ECPointTuple` is
+    // `{'ECPoint', <<Point>>}`.
+    if f.len() == 2
+        && let ReprView::Tuple(inner) = f[0].view()
+        && inner.len() == 2
+        && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPoint")
+        && let ReprView::Binary(point) = inner[1].view()
+    {
+        // ECParam must be `{namedCurve, OID}` (the only shape DREAM models on
+        // both directions; an Ed25519/Ed448 OID would key off id-EdXXX, which
+        // is not in the EC-public scope here).
+        let ec_param = &f[1];
+        if !matches!(ec_param.view(), ReprView::Tuple(p)
+            if p.len() == 2
+                && matches!(p[0].view(), ReprView::Atom(a) if a.atom().as_str() == "namedCurve"))
+        {
+            return Err(Exception::error(Term::atom(atom_notsup().clone())));
+        }
+        // AlgorithmIdentifier = {id-ecPublicKey, ECParam}.
+        // id-ecPublicKey = 1.2.840.10045.2.1.
+        let alg = record(
+            "AlgorithmIdentifier",
+            vec![
+                oid_bytes_to_term(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
+                ec_param.clone(),
+            ],
+        );
+        // The subjectPublicKey BIT STRING content is the raw EC point bytes.
+        let spki = record(
+            "SubjectPublicKeyInfo",
+            vec![alg, Term::binary(point.to_vec())],
+        );
+        return encode_spki_raw(&spki);
+    }
+
+    // Other public-key SPKI encodes (DSA, ML-DSA, ...) are not yet modelled on
+    // the encode side; raise notsup rather than fabricate.
     Err(Exception::error(Term::atom(atom_notsup().clone())))
 }
 
 /// `pem_entry_encode(Asn1Type, Entity, {CipherInfo, Password})` -- encrypted
-/// PEM entries. Not yet implemented on the encode side (see crate scope doc);
-/// raises `notsup`.
+/// PEM entries.
 ///
-/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_encode/3`.
+/// OTP's `pem_entry_encode/3` accepts three CipherInfo shapes
+/// (`lib/public_key/src/public_key.erl:586-608`):
+///   1. `{Cipher, #'PBES2-params'{}}`        -> PKCS#8 ENCRYPTED PRIVATE KEY
+///   2. `{Cipher, {#'PBEParameter'{}, Hash}}` -> legacy PBES1 (PKCS#5)
+///   3. `{Cipher, Salt}` (Salt 8|16 bytes)    -> the OpenSSL "DEK-Info" form
+///
+/// DREAM implements form 3 (the legacy DEK-Info / `Proc-Type: 4,ENCRYPTED` /
+/// `DEK-Info: <Cipher>,<HexSalt>` envelope) for AES-128-CBC / AES-256-CBC. The
+/// key is derived with OpenSSL's `EVP_BytesToKey` (MD5, no iteration), exactly
+/// as OTP's `pubkey_pbe:password_to_key_and_iv/3` does for this case, and the
+/// IV is the salt itself. The produced entry's third field is the
+/// `{Cipher, Salt}` tuple OTP's `pem_encode/1` and `pem_decode/1` round-trip.
+///
+/// Forms 1 (PBES2) and 2 (PBES1) on the encode side are SCOPED OUT: they
+/// require building the full PBES2/PBKDF2 (or PBEParameter) ASN.1 envelope,
+/// which is a larger chunk than this lane covers. DREAM already DECODES the
+/// PBES2 form (see [`pbes2_decrypt`]); only the encode direction is deferred.
+/// They raise `notsup` here.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_encode/3`,
+/// `do_pem_entry_encode/4`, `lib/public_key/src/pubkey_pem.erl:cipher/3` +
+/// `encode_pem_entry/1` (the `{Type, Decrypted, {Cipher, Salt}}` clause),
+/// `lib/public_key/src/pubkey_pbe.erl:encode/4` +
+/// `password_to_key_and_iv/3` (the `KeyDevParams` binary-salt clause).
 #[bif(
     module = "public_key",
     name = "pem_entry_encode",
@@ -2083,11 +2316,160 @@ fn encode_spki_from_pubkey(entity: &Term) -> Result<Vec<u8>, Exception> {
     cost = 200
 )]
 pub fn bif_pem_entry_encode_3(
-    _asn1_type: Term,
-    _entity: Term,
-    _info: Term,
+    asn1_type: Term,
+    entity: Term,
+    info: Term,
 ) -> Result<Term, Exception> {
-    Err(Exception::error(Term::atom(atom_notsup().clone())))
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let notsup = || Exception::error(Term::atom(atom_notsup().clone()));
+
+    // `info` = `{CipherInfo, Password}`.
+    let ReprView::Tuple(info_f) = info.view() else {
+        return Err(bad());
+    };
+    if info_f.len() != 2 {
+        return Err(bad());
+    }
+    let cipher_info = &info_f[0];
+    let password = flatten_password(&info_f[1])?;
+
+    // `CipherInfo` = `{Cipher, Salt | #'PBES2-params'{} | {#'PBEParameter'{}, _}}`.
+    let ReprView::Tuple(ci) = cipher_info.view() else {
+        return Err(bad());
+    };
+    if ci.len() != 2 {
+        return Err(bad());
+    }
+    // Cipher is a charlist (string) like "AES-256-CBC".
+    let cipher_name = flatten_password(&ci[0])?;
+
+    // The second CipherInfo element selects the envelope form.
+    let salt = match ci[1].view() {
+        // Form 3: legacy DEK-Info -- Salt is a binary (8 or 16 bytes).
+        ReprView::Binary(s) => s.to_vec(),
+        // Forms 1 (PBES2) and 2 (PBES1) are scoped out on the encode side.
+        _ => return Err(notsup()),
+    };
+
+    // DER-encode the entity first (`do_pem_entry_encode`: Der = der_encode/2).
+    let der = match bif_der_encode_2_inner(asn1_type.clone(), entity)?.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => return Err(bad()),
+    };
+
+    // Encrypt with the legacy DEK-Info AES-CBC scheme.
+    let encrypted = pem_legacy_encrypt(&cipher_name, &salt, &password, &der)?;
+
+    // The PEM entry third field is the `{Cipher, Salt}` tuple (OTP keeps the
+    // ORIGINAL string + binary salt so pem_encode/1 can emit the DEK-Info line).
+    let cipher_term = ci[0].clone();
+    let salt_term = Term::binary(salt);
+    Ok(Term::tuple(vec![
+        asn1_type,
+        Term::binary(encrypted),
+        Term::tuple(vec![cipher_term, salt_term]),
+    ]))
+}
+
+/// Map a legacy DEK-Info cipher name to its AES key length, or `Err` (notsup)
+/// for ciphers DREAM does not implement here (DES/DES-EDE3/RC2/AES-192).
+///
+/// OTP source: `lib/public_key/src/pubkey_pbe.erl:derived_key_length/2`.
+fn legacy_cipher_keylen(cipher: &[u8]) -> Result<usize, Exception> {
+    match cipher {
+        b"AES-128-CBC" => Ok(16),
+        b"AES-256-CBC" => Ok(32),
+        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    }
+}
+
+/// Derive the AES key for the legacy DEK-Info / OpenSSL `EVP_BytesToKey`
+/// scheme: iterate `MD5(Prev || Password || KdfSalt)` for `ceil(KeyLen/16)`
+/// rounds, concatenate, take the first `KeyLen` bytes.
+///
+/// IMPORTANT: OTP derives the key from only the FIRST 8 BYTES of the salt
+/// (`<<Salt:8/binary,_/binary>> = KeyDevParams`, PKCS5_SALT_LEN), even though
+/// the IV uses the full 16-byte salt. The caller passes `kdf_salt` already
+/// truncated to 8 bytes.
+///
+/// OTP source: `lib/public_key/src/pubkey_pbe.erl:password_to_key_and_iv/3`
+/// (the binary-`KeyDevParams` clause) + `pem_encrypt/6`. OTP uses
+/// `ceiling(KeyLen div 16)` rounds with `Prev` seeded empty.
+fn pem_legacy_derive_key(key_len: usize, password: &[u8], kdf_salt: &[u8]) -> Vec<u8> {
+    use md5::{Digest, Md5};
+    let mut acc: Vec<u8> = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
+    while acc.len() < key_len {
+        let mut h = Md5::new();
+        h.update(&prev);
+        h.update(password);
+        h.update(kdf_salt);
+        prev = h.finalize().to_vec();
+        acc.extend_from_slice(&prev);
+    }
+    acc.truncate(key_len);
+    acc
+}
+
+/// The salt bytes used for the EVP_BytesToKey KDF: the first 8 bytes of the
+/// DEK-Info salt (PKCS5_SALT_LEN). The full 16-byte salt remains the IV.
+fn legacy_kdf_salt(salt: &[u8]) -> &[u8] {
+    &salt[..salt.len().min(8)]
+}
+
+/// Encrypt `der` with the legacy DEK-Info AES-CBC scheme. PKCS#7-pads to the
+/// 16-byte block, derives the key from the password+salt, and CBC-encrypts
+/// with the salt as IV. Returns the ciphertext.
+///
+/// OTP source: `lib/public_key/src/pubkey_pbe.erl:encode/4` (AES arms) +
+/// `pbe_pad/2`.
+fn pem_legacy_encrypt(
+    cipher: &[u8],
+    salt: &[u8],
+    password: &[u8],
+    der: &[u8],
+) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let key_len = legacy_cipher_keylen(cipher)?;
+    // AES-CBC IV is 16 bytes; the salt doubles as the IV (OTP returns
+    // `{Key, KeyDevParams}` where KeyDevParams is the salt itself).
+    if salt.len() != 16 {
+        return Err(bad());
+    }
+    let key = pem_legacy_derive_key(key_len, password, legacy_kdf_salt(salt));
+
+    // PKCS#7 pad to the AES block size (16). OTP always appends a full block of
+    // padding when the input is already block-aligned.
+    let mut padded = der.to_vec();
+    let pad = 16 - (padded.len() % 16);
+    padded.extend(std::iter::repeat_n(pad as u8, pad));
+
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(salt);
+    crate::cipher::cbc_encrypt(&key, &mut iv, &padded)
+}
+
+/// Decrypt a legacy DEK-Info entry: derive the key, CBC-decrypt with the salt
+/// as IV, and strip PKCS#7 padding.
+///
+/// OTP source: `lib/public_key/src/pubkey_pbe.erl:decode/4` (AES arms).
+fn pem_legacy_decrypt(
+    cipher: &[u8],
+    salt: &[u8],
+    password: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let key_len = legacy_cipher_keylen(cipher)?;
+    if salt.len() != 16 || data.is_empty() || !data.len().is_multiple_of(16) {
+        return Err(bad());
+    }
+    let key = pem_legacy_derive_key(key_len, password, legacy_kdf_salt(salt));
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(salt);
+    let mut decrypted = crate::cipher::cbc_decrypt(&key, &mut iv, data)?;
+    pkcs7_unpad(&mut decrypted).map_err(|_| bad())?;
+    Ok(decrypted)
 }
 
 /// `pem_encode([{Asn1Type, DerBin, not_encrypted}]) -> PemBin`.
@@ -2133,14 +2515,40 @@ fn encode_pem_entry(entry: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     let ReprView::Binary(der) = f[1].view() else {
         return Err(bad());
     };
-    // Encrypted entries on the encode side are not yet supported.
-    if !matches!(f[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted") {
-        return Err(Exception::error(Term::atom(atom_notsup().clone())));
-    }
+
+    // Third field: `not_encrypted` (plain) or `{Cipher, Salt}` (legacy
+    // DEK-Info). The PBES2 `{'PrivateKeyInfo', EncDer, EncParams}` encode
+    // form is scoped out (no encrypt-side PBES2 envelope builder yet).
+    let dek_info = match f[2].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "not_encrypted" => None,
+        // `{Cipher, Salt}`: Cipher is a string (charlist), Salt a binary.
+        ReprView::Tuple(ci) if ci.len() == 2 => {
+            let cipher = flatten_password(&ci[0])?;
+            let ReprView::Binary(salt) = ci[1].view() else {
+                return Err(Exception::error(Term::atom(atom_notsup().clone())));
+            };
+            Some((cipher, salt.to_vec()))
+        }
+        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    };
 
     out.extend_from_slice(b"-----BEGIN ");
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(b"-----\n");
+    // Legacy DEK-Info header block (OTP `pubkey_pem:pem_decrypt/0` +
+    // `pem_decrypt_info/2`): `Proc-Type: 4,ENCRYPTED` then
+    // `DEK-Info: <Cipher>,<HEXSALT>` then a blank line, all before the body.
+    if let Some((cipher, salt)) = &dek_info {
+        out.extend_from_slice(b"Proc-Type: 4,ENCRYPTED\n");
+        out.extend_from_slice(b"DEK-Info: ");
+        out.extend_from_slice(cipher);
+        out.push(b',');
+        for b in salt {
+            // OTP `hexify/1` renders salt bytes as UPPERCASE hex.
+            out.extend_from_slice(format!("{b:02X}").as_bytes());
+        }
+        out.extend_from_slice(b"\n\n");
+    }
     let b64 = base64_encode(der);
     for chunk in b64.as_bytes().chunks(64) {
         out.extend_from_slice(chunk);
@@ -2377,14 +2785,35 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
         _ => return Err(Exception::function_clause_no_interner()),
     };
 
-    // Check third field: not_encrypted vs {CipherStr, EncPKIDer} (PBES2 encrypted).
+    // Check third field. Three shapes:
+    //   `not_encrypted`                       -> plain entry (decode below)
+    //   `{<<CipherStr>>, <<EncPKIDer>>}`      -> PBES2 (both binaries; the 2nd
+    //                                            is the full EncryptedPrivateKeyInfo DER)
+    //   `{CipherStr, <<Salt>>}` (Cipher is a  -> legacy DEK-Info; CipherStr is a
+    //     charlist/string, Salt a short bin)     string, Salt the 8/16-byte salt
     let is_not_enc =
         matches!(fields[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted");
+
+    enum CipherInfo {
+        /// PBES2: the full EncryptedPrivateKeyInfo DER.
+        Pbes2(Vec<u8>),
+        /// Legacy DEK-Info: (cipher name bytes, salt bytes).
+        Legacy(Vec<u8>, Vec<u8>),
+    }
     let cipher_info = if !is_not_enc {
-        // Try to extract {<<CipherStr>>, <<EncPKIDer>>} tuple.
         match fields[2].view() {
             ReprView::Tuple(ci) if ci.len() == 2 => match (ci[0].view(), ci[1].view()) {
-                (ReprView::Binary(_), ReprView::Binary(full_der)) => Some(full_der.to_vec()),
+                // PBES2: pem_decode stored {<<Cipher>>, <<FullEncPkiDer>>}. The
+                // 2nd binary is a DER SEQUENCE (long); distinguished from the
+                // legacy salt (<= 16 bytes) by the charlist-vs-binary cipher.
+                (ReprView::Binary(_), ReprView::Binary(full_der)) => {
+                    Some(CipherInfo::Pbes2(full_der.to_vec()))
+                }
+                // Legacy DEK-Info: cipher is a charlist (string), salt a binary.
+                (ReprView::Cons(_, _) | ReprView::Nil, ReprView::Binary(salt)) => {
+                    let cipher = flatten_password(&ci[0])?;
+                    Some(CipherInfo::Legacy(cipher, salt.to_vec()))
+                }
                 _ => None,
             },
             _ => None,
@@ -2393,14 +2822,22 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
         None
     };
 
-    if let Some(full_enc_pki_der) = cipher_info {
-        // Encrypted PKCS#8 path: derive key, decrypt, unpad, decode inner key.
-        // Only 'PrivateKeyInfo' tag is produced by pem_decode for encrypted entries.
-        // OTP source: do_pem_entry_decode -> pubkey_pem:decipher -> pubkey_pbe:decode.
-        let pw_bytes = flatten_password(&password)?;
-        let inner_der = pbes2_decrypt(&full_enc_pki_der, &pw_bytes)?;
-        // Inner DER is a PrivateKeyInfo -- decode it.
-        return decode_private_key_info(&inner_der);
+    match cipher_info {
+        Some(CipherInfo::Pbes2(full_enc_pki_der)) => {
+            // Encrypted PKCS#8 path: derive key, decrypt, unpad, decode inner.
+            // OTP: do_pem_entry_decode -> pubkey_pem:decipher -> pubkey_pbe:decode.
+            let pw_bytes = flatten_password(&password)?;
+            let inner_der = pbes2_decrypt(&full_enc_pki_der, &pw_bytes)?;
+            return decode_private_key_info(&inner_der);
+        }
+        Some(CipherInfo::Legacy(cipher, salt)) => {
+            // Legacy DEK-Info path: EVP_BytesToKey + AES-CBC, then der_decode
+            // the recovered plaintext as the entry's ASN.1 type.
+            let pw_bytes = flatten_password(&password)?;
+            let plain = pem_legacy_decrypt(&cipher, &salt, &pw_bytes, &der)?;
+            return bif_der_decode_2_inner(fields[0].clone(), Term::binary(plain));
+        }
+        None => {}
     }
 
     if !is_not_enc {
@@ -3948,12 +4385,14 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
         assert_eq!(out_der.to_vec(), der, "pem_entry_encode der must match OTP");
     }
 
-    /// `pem_entry_encode/3` (encrypted) is deferred and raises notsup.
+    /// `pem_entry_encode/3` with a malformed `Info` (not a `{CipherInfo,
+    /// Password}` tuple) raises `badarg`. (The DEK-Info success path and the
+    /// PBES2 `notsup` path are covered by the dedicated tests below.)
     #[test]
-    fn pem_entry_encode_3_is_notsup() {
+    fn pem_entry_encode_3_malformed_info_errors() {
         let ex = bif_pem_entry_encode_3_inner(t_atom("RSAPrivateKey"), Term::nil(), Term::nil())
-            .expect_err("encrypted pem_entry_encode/3 must raise");
-        assert_error_reason(&ex, "notsup");
+            .expect_err("malformed pem_entry_encode/3 info must raise");
+        assert_error_reason(&ex, "badarg");
     }
 
     /// `pem_encode([{'RSAPrivateKey', Der, not_encrypted}])` must match OTP
@@ -4184,4 +4623,241 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     const GOLDEN_PEM_RSA_HEX: &str = "2d2d2d2d2d424547494e205253412050524956415445204b45592d2d2d2d2d0a4d4949457041494241414b43415145416d77317139314552386762364f70484252434733315854527a725178534a4877456846726276513544436d454462692b0a2f744c6f6250644a564a507745626b2b4155784f76434e545a617a4d536f725144344e66763031316c3879627337626f335257736b69775633313873496f6c630a6a316f785146314e5237395a6c37396b6753386e6963744649376d31656f4141774f557564324470684d35306d784c574534697448547736766d756655506c680a52523944746d505070544a53326331735877476634435065777042494d6c7a39663243664643357871755836784458326a2f642b6b7a79366e78334c557258420a54326c37476a794a447662714e54754a473671722b70577370705171747a36636555486e3531627a64306e705a796d51456b43514575487559412b4f564f44350a596276586272326a69685178464367694141713658624c2b757273447736656f365357446177494441514142416f4942414578523066567a573678776e386d6c0a68655a6c33476c2b71326b64792b5a6e4979365a6b584b58567438304c6a4a6333664a7257516d4e765051624c3339683258486c49426f2b487959385a49424b0a6a48676556386f2f732b4b6f7a586b727a727049475634487769706c573847534d46504664746d794d30426549526a76466562366b58456a6332424f34464f770a5875365477496631565778502f526835734a4d44347759785a38376a51546b42597230654d6773645354556a4a625752674c39785973316e616371594f585a640a6e357177417879566567687a675478613451745a74635070514d797a307a6845357a31326f436a723466642b473053386b32497346777a4772627744355230660a4e4750494a504a483055447945563470375144742b363867496b4279474d583375595778664c46707248564842534c6c654458454967724d587061554d4562450a575a536c694e304367594541304f515173564d353932695a563950446774424a756c76317a32486376534c6734467650497461676b336a6f73766477786e6f750a3538493755576c373237317633647050673854656a776246793464682b5173546a3254654552594d335838335438537042585669376b6b3556416f6b6a65524d0a58784c3134337933594f5a523969746f4c6869574f2b54433861797332596e4d637251737538554a7a3453323747727578356f695556554367594541766755570a4e616766794d696f346e3833325a45446e3566573041666256434379364b73754345335132656338386e4b54332f2f4c5746486e7848477549754e337a436d680a645479416a59346837793938494e39656d656a315548326c304a61767434534632313334692f4b36356d55627549616b705a6172514d6e63734d7371414475580a376a3532446675347458665949617357776265346e6a51634876425a4f6f58554c454254676238436759417a36616e59563857644863715745424f54692b33320a75576e6953774450704435636f35526270526b73375378765a5a304b526b306e335a5a655369653032575257727931356f74426f6e5264453248565a726734440a5964377151682b615945592f746245486f542b66316d532f3550466d72656a6f36383564355a327849437759554874496b57577370744a6e757a454e7376677a0a505747736e484175755632346257362f2f6963764c514b42675143354871324863705963667469426146305a7558776c4d38445542494e356a79326448482b4a0a4758355a657a7a57476966554e7868386e3762436d396d424a63666b2f37334c51446b684c7849434f6d6d63674f4268347946793343583563345157727158560a6b3950375332736e332b4c4576322b52337070535552614f716937743853445075737736545479696c66486177786f3165573444756c4b5846614a6f4d4538480a4756674263774b4267514348753341734446587131743542364956794779347a727245797031714e62696e3968776174636a695a7335596444673263662f69790a4e35476c776876456362314931776f6f39396b7a32684839476958792b454d4e702f76554f58324a55792f76454276366878552b544f4966444d5638644e526a0a6c567a723850626b6454373850626b342b3247334b726b444c7a3848735a4c73634867664f6e393849436c43567879784439425454673d3d0a2d2d2d2d2d454e44205253412050524956415445204b45592d2d2d2d2d0a0a";
     const GOLDEN_PEM_SPKI_HEX: &str = "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d494942496a414e42676b71686b6947397730424151454641414f43415138414d49494243674b43415145416d77317139314552386762364f704842524347330a315854527a725178534a4877456846726276513544436d454462692b2f744c6f6250644a564a507745626b2b4155784f76434e545a617a4d536f725144344e660a763031316c3879627337626f335257736b69775633313873496f6c636a316f785146314e5237395a6c37396b6753386e6963744649376d31656f4141774f55750a64324470684d35306d784c574534697448547736766d756655506c6852523944746d505070544a53326331735877476634435065777042494d6c7a39663243660a4643357871755836784458326a2f642b6b7a79366e78334c5572584254326c37476a794a447662714e54754a473671722b70577370705171747a36636555486e0a3531627a64306e705a796d51456b43514575487559412b4f564f4435596276586272326a69685178464367694141713658624c2b757273447736656f365357440a61774944415141420a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a";
     const GOLDEN_PEM_EC_HEX: &str = "2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a4d48634341514545494d6a474f64495634613444596d3576445631595550573964747973386a2b5669414b395146436d776b55436f416f4743437147534d34390a417745486f555144516741455361412b303737344e6a3441574b436e664c726b6f703037624f7076496f676c635144793476324b5a2f487747472b37727871740a49654b5235677152647641332f4a666e4430537a5459416d34326f796f6f504853773d3d0a2d2d2d2d2d454e442045432050524956415445204b45592d2d2d2d2d0a0a";
+
+    // ========================================================================
+    // #pk: EC-public SPKI encode + pem_entry_encode/3 (legacy DEK-Info).
+    // Goldens captured against the mise-pinned OTP 29.0.1 over the throwaway
+    // P-256 fixture key (FIXTURE_EC_SEC1_PEM). Provenance: /tmp/golden2.escript
+    // run on `mise exec erlang -- escript`.
+    // ========================================================================
+
+    /// OTP 29.0.1 golden: the `SubjectPublicKeyInfo` DER for the EC fixture
+    /// key's public point, produced by
+    /// `public_key:pem_entry_encode('SubjectPublicKeyInfo',
+    ///   {#'ECPoint'{point=Pub}, {namedCurve, secp256r1}})`.
+    const EC_FIXTURE_SPKI_DER_HEX: &str = "3059301306072a8648ce3d020106082a8648ce3d0301070342000449a03ed3bef8363e0058a0a77cbae4a29d3b6cea6f2288257100f2e2fd8a67f1f0186fbbaf1aad21e291e60a9176f037fc97e70f44b34d8026e36a32a283c74b";
+
+    /// OTP 29.0.1 golden: `pem_encode([pem_entry_encode('SubjectPublicKeyInfo',
+    /// PubEntity)])` over the same EC fixture public key.
+    const EC_FIXTURE_SPKI_PEM_HEX: &str = "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d466b77457759484b6f5a497a6a3043415159494b6f5a497a6a304441516344516741455361412b303737344e6a3441574b436e664c726b6f703037624f70760a496f676c635144793476324b5a2f487747472b377278717449654b5235677152647641332f4a666e4430537a5459416d34326f796f6f504853773d3d0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a";
+
+    /// The fixed 16-byte salt used by the encrypted-PEM goldens.
+    const ENC_SALT16: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
+    const ENC_PASSWORD: &str = "hunter2";
+
+    /// OTP 29.0.1 golden: `pem_encode([pem_entry_encode('ECPrivateKey', Rec,
+    /// {{"AES-256-CBC", ENC_SALT16}, "hunter2"})])` over the EC fixture key.
+    const ENC_PEM_AES256_HEX: &str = "2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a50726f632d547970653a20342c454e435259505445440a44454b2d496e666f3a204145532d3235362d4342432c30303131323233333434353536363737383839394141424243434444454546460a0a586d594b6b33734e6d2f79624b68574d58382b794b3834344d434e65312b6f48484152335a5a566a67496b7731706449344a65344c3633323054516a586854550a4e3843614c6863372f4c6c3474645a47685a6f694761486c464a4b634f4946744861306d777737324c4c5a4138636e782b4a467744374e584876654271346f6a0a792f692f7450526a366b6b7730594d566451597047704c53494f657968616f326e58624672647a574344773d0a2d2d2d2d2d454e442045432050524956415445204b45592d2d2d2d2d0a0a";
+
+    /// OTP 29.0.1 golden: the same with `"AES-128-CBC"`.
+    const ENC_PEM_AES128_HEX: &str = "2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a50726f632d547970653a20342c454e435259505445440a44454b2d496e666f3a204145532d3132382d4342432c30303131323233333434353536363737383839394141424243434444454546460a0a45706877636d48506f6b30614b64646e304b564b7a674e68726656736e637a6e6c4b6c4a494f7843474e6e364259517a7731466d3545713848304b38444f43380a6634756e51306c4d66467a484f6f4978336f6f4c3645386f714e51624366593944624671706c3855614646583032386b6137302b52626e775745424570324e410a6f4d6335556748564c512f69445a7476726e436d62745976577a475a714234326a647532715453586352383d0a2d2d2d2d2d454e442045432050524956415445204b45592d2d2d2d2d0a0a";
+
+    /// Build the EC fixture's `#'ECPrivateKey'{}` record (the encode-test
+    /// starting point), via the existing SEC1 decode path.
+    fn fixture_ec_priv_rec() -> Term {
+        let der = fixture_ec_priv_der();
+        bif_der_decode_2_inner(t_atom("ECPrivateKey"), Term::binary(der)).unwrap()
+    }
+
+    /// Build the EC fixture's public key entity `{{'ECPoint', Point}, Curve}`
+    /// from the decoded `#'ECPrivateKey'{}` record's public-point + params.
+    fn fixture_ec_pub_entity() -> Term {
+        let rec = fixture_ec_priv_rec();
+        let ReprView::Tuple(f) = rec.view() else {
+            panic!("ec rec not a tuple")
+        };
+        // {'ECPrivateKey', ver, Priv, Params, Pub, Attrs}
+        let ec_point = Term::tuple(vec![t_atom("ECPoint"), f[4].clone()]);
+        Term::tuple(vec![ec_point, f[3].clone()])
+    }
+
+    /// (#1) `pem_entry_encode('SubjectPublicKeyInfo', {#'ECPoint'{}, Curve})`
+    /// wraps an EC public key into the SPKI envelope byte-exact with OTP.
+    /// Red-before-green: the EC arm previously raised `notsup`.
+    #[test]
+    fn pem_entry_encode_ec_spki_byte_exact_otp() {
+        let entity = fixture_ec_pub_entity();
+        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), entity).unwrap();
+        let ReprView::Tuple(ef) = entry.view() else {
+            panic!("entry not a tuple")
+        };
+        assert!(
+            matches!(ef[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
+        );
+        let ReprView::Binary(spki_der) = ef[1].view() else {
+            panic!("der not binary")
+        };
+        assert_eq!(
+            bytes_to_hex(spki_der),
+            EC_FIXTURE_SPKI_DER_HEX,
+            "EC SPKI DER must match OTP byte-for-byte"
+        );
+    }
+
+    /// (#1) `der_encode('SubjectPublicKeyInfo', RawRec)` over the raw EC SPKI
+    /// record (the shape `der_decode` returns) round-trips byte-exact.
+    #[test]
+    fn der_encode_ec_spki_raw_round_trips_otp() {
+        let der = hex_to_bytes(EC_FIXTURE_SPKI_DER_HEX);
+        let raw = bif_der_decode_2_inner(t_atom("SubjectPublicKeyInfo"), Term::binary(der.clone()))
+            .unwrap();
+        let out = bif_der_encode_2_inner(t_atom("SubjectPublicKeyInfo"), raw).unwrap();
+        let ReprView::Binary(b) = out.view() else {
+            panic!()
+        };
+        assert_eq!(b.to_vec(), der, "EC raw-SPKI der_encode must round-trip");
+    }
+
+    /// (#1) `pem_encode([EC SPKI entry])` byte-exact with OTP.
+    #[test]
+    fn pem_encode_ec_spki_byte_exact_otp() {
+        let entity = fixture_ec_pub_entity();
+        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), entity).unwrap();
+        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+        let ReprView::Binary(b) = pem.view() else {
+            panic!()
+        };
+        assert_eq!(bytes_to_hex(b), EC_FIXTURE_SPKI_PEM_HEX);
+    }
+
+    /// (#2) `pem_entry_encode/3` legacy DEK-Info AES-256-CBC + `pem_encode/1`
+    /// produces the exact `Proc-Type/DEK-Info` PEM OTP emits.
+    /// Red-before-green: `pem_entry_encode/3` previously raised `notsup`.
+    #[test]
+    fn pem_entry_encode_3_dek_info_aes256_byte_exact_otp() {
+        let rec = fixture_ec_priv_rec();
+        let info = Term::tuple(vec![
+            Term::tuple(vec![
+                t_charlist("AES-256-CBC"),
+                Term::binary(ENC_SALT16.to_vec()),
+            ]),
+            t_charlist(ENC_PASSWORD),
+        ]);
+        let entry = bif_pem_entry_encode_3_inner(t_atom("ECPrivateKey"), rec, info).unwrap();
+        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+        let ReprView::Binary(b) = pem.view() else {
+            panic!()
+        };
+        assert_eq!(
+            bytes_to_hex(b),
+            ENC_PEM_AES256_HEX,
+            "AES-256-CBC DEK-Info PEM must match OTP byte-for-byte"
+        );
+    }
+
+    /// (#2) Same for AES-128-CBC.
+    #[test]
+    fn pem_entry_encode_3_dek_info_aes128_byte_exact_otp() {
+        let rec = fixture_ec_priv_rec();
+        let info = Term::tuple(vec![
+            Term::tuple(vec![
+                t_charlist("AES-128-CBC"),
+                Term::binary(ENC_SALT16.to_vec()),
+            ]),
+            t_charlist(ENC_PASSWORD),
+        ]);
+        let entry = bif_pem_entry_encode_3_inner(t_atom("ECPrivateKey"), rec, info).unwrap();
+        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+        let ReprView::Binary(b) = pem.view() else {
+            panic!()
+        };
+        assert_eq!(bytes_to_hex(b), ENC_PEM_AES128_HEX);
+    }
+
+    /// (#2) Round-trip through DREAM: `pem_entry_decode(pem_decode(
+    /// pem_encode([pem_entry_encode/3(...)])), Password)` recovers the key.
+    #[test]
+    fn pem_entry_encode_3_dek_info_round_trips_through_dream() {
+        let rec = fixture_ec_priv_rec();
+        let info = Term::tuple(vec![
+            Term::tuple(vec![
+                t_charlist("AES-256-CBC"),
+                Term::binary(ENC_SALT16.to_vec()),
+            ]),
+            t_charlist(ENC_PASSWORD),
+        ]);
+        let entry =
+            bif_pem_entry_encode_3_inner(t_atom("ECPrivateKey"), rec.clone(), info).unwrap();
+        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+
+        // Decode the PEM back to entries; the encrypted entry carries the
+        // `{Cipher, Salt}` cipher-info.
+        let entries = bif_pem_decode_1_inner(pem).unwrap();
+        let ReprView::Cons(head, _) = entries.view() else {
+            panic!("no decoded entry")
+        };
+        let recovered =
+            bif_pem_entry_decode_2_inner((*head).clone(), t_charlist(ENC_PASSWORD)).unwrap();
+        assert_eq!(
+            format!("{recovered}"),
+            format!("{rec}"),
+            "DEK-Info round-trip must recover the original ECPrivateKey record"
+        );
+    }
+
+    /// (#2) DREAM must decode OTP's golden encrypted PEM (cross-VM compat).
+    #[test]
+    fn pem_entry_decode_otp_dek_info_pem() {
+        let rec = fixture_ec_priv_rec();
+        let pem = hex_to_bytes(ENC_PEM_AES256_HEX);
+        let entries = bif_pem_decode_1_inner(Term::binary(pem)).unwrap();
+        let ReprView::Cons(head, _) = entries.view() else {
+            panic!("no decoded entry from OTP PEM")
+        };
+        // The decoded entry shape: {'ECPrivateKey', <<EncData>>, {Cipher, Salt}}.
+        let ReprView::Tuple(f) = head.view() else {
+            panic!("entry not a tuple")
+        };
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPrivateKey"));
+        let recovered =
+            bif_pem_entry_decode_2_inner((*head).clone(), t_charlist(ENC_PASSWORD)).unwrap();
+        assert_eq!(format!("{recovered}"), format!("{rec}"));
+    }
+
+    /// (#2) A wrong password fails the PKCS#7 unpad (no silent garbage).
+    #[test]
+    fn pem_entry_decode_dek_info_wrong_password_errors() {
+        let rec = fixture_ec_priv_rec();
+        let info = Term::tuple(vec![
+            Term::tuple(vec![
+                t_charlist("AES-256-CBC"),
+                Term::binary(ENC_SALT16.to_vec()),
+            ]),
+            t_charlist(ENC_PASSWORD),
+        ]);
+        let entry = bif_pem_entry_encode_3_inner(t_atom("ECPrivateKey"), rec, info).unwrap();
+        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
+        let entries = bif_pem_decode_1_inner(pem).unwrap();
+        let ReprView::Cons(head, _) = entries.view() else {
+            panic!()
+        };
+        // Most wrong passwords corrupt the final block and fail PKCS#7 unpad.
+        let res = bif_pem_entry_decode_2_inner((*head).clone(), t_charlist("wrongpw!"));
+        assert!(res.is_err(), "wrong password must not silently succeed");
+    }
+
+    /// (#2) PBES2 (`#'PBES2-params'{}`) on the encode side is SCOPED OUT and
+    /// raises `notsup` (documented limitation; decode-side PBES2 still works).
+    #[test]
+    fn pem_entry_encode_3_pbes2_is_notsup() {
+        let rec = fixture_ec_priv_rec();
+        // CipherInfo second element is a record tuple, not a binary salt.
+        let pbes2 = Term::tuple(vec![t_atom("PBES2-params"), Term::nil(), Term::nil()]);
+        let info = Term::tuple(vec![
+            Term::tuple(vec![t_charlist("AES-256-CBC"), pbes2]),
+            t_charlist(ENC_PASSWORD),
+        ]);
+        let ex = bif_pem_entry_encode_3_inner(t_atom("ECPrivateKey"), rec, info)
+            .expect_err("PBES2 encode must raise");
+        assert_error_reason(&ex, "notsup");
+    }
+
+    /// Build an Erlang charlist Term from an ASCII string (for cipher names and
+    /// passwords, which OTP passes as strings).
+    fn t_charlist(s: &str) -> Term {
+        t_list(s.bytes().map(|b| Term::int(b as i64)).collect())
+    }
 }

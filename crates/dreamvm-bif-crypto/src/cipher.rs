@@ -854,7 +854,11 @@ fn chacha20_poly1305_op(
 // CBC encrypt / decrypt (block-aligned, no padding)
 // ---------------------------------------------------------------------------
 
-fn cbc_encrypt(key: &[u8], iv: &mut [u8; 16], data: &[u8]) -> Result<Vec<u8>, Exception> {
+pub(crate) fn cbc_encrypt(
+    key: &[u8],
+    iv: &mut [u8; 16],
+    data: &[u8],
+) -> Result<Vec<u8>, Exception> {
     debug_assert_eq!(data.len() % 16, 0);
     let mut out = vec![0u8; data.len()];
     match key.len() {

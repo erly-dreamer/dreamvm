@@ -691,18 +691,37 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
 
 - **`public_key:pem_entry_encode/2`**: `pem_entry_encode(Asn1Type, Entity) ->
   {Asn1Type, DerBin, not_encrypted}`. For `'SubjectPublicKeyInfo'` it wraps a
-  concrete public-key record (`{'RSAPublicKey', N, E}`) into the SPKI envelope
-  ({rsaEncryption, NULL} AlgorithmIdentifier + BIT STRING); for other types it
-  delegates to `der_encode/2`. EC-public SPKI encode and `pem_entry_encode/3`
-  (encrypted) raise honest `notsup`.
-  OTP reference: `public_key:pem_entry_encode/2,3`.
+  concrete public-key record into the SPKI envelope -- both RSA
+  (`{'RSAPublicKey', N, E}` -> {rsaEncryption, NULL} AlgorithmIdentifier) and EC
+  (`{#'ECPoint'{point=Point}, {namedCurve, OID}}` -> {id-ecPublicKey, namedCurve}
+  AlgorithmIdentifier, the uncompressed point as the BIT STRING). For other
+  types it delegates to `der_encode/2`. Byte-exact vs OTP 29.0.1.
+  OTP reference: `public_key:pem_entry_encode/2`.
+
+- **`public_key:pem_entry_encode/3`**: `pem_entry_encode(Asn1Type, Entity,
+  {CipherInfo, Password})`. Implements the legacy OpenSSL "DEK-Info" encrypted
+  form -- `CipherInfo = {Cipher, Salt}` where `Cipher` is `"AES-128-CBC"` or
+  `"AES-256-CBC"` (string) and `Salt` is a 16-byte binary. Emits the
+  `Proc-Type: 4,ENCRYPTED` / `DEK-Info: <Cipher>,<UpperHexSalt>` PEM header
+  block; key is derived with OpenSSL's `EVP_BytesToKey` (MD5, no iteration,
+  KDF over the FIRST 8 SALT BYTES per PKCS5_SALT_LEN), IV is the full 16-byte
+  salt. Byte-exact vs OTP 29.0.1 and round-trips through `pem_entry_decode/2`
+  (DREAM<->OTP both directions). The PBES2 (`#'PBES2-params'{}`) and PBES1
+  (`{#'PBEParameter'{}, _}`) envelope-build forms are SCOPED OUT on the encode
+  side (they require building the full PBES2/PBKDF2 ASN.1 wrapper) and raise
+  `notsup`; the decode side already handles PBES2 (see `pem_entry_decode/2`).
+  OTP reference: `public_key:pem_entry_encode/3`, `do_pem_entry_encode/4`,
+  `pubkey_pem:cipher/3`, `pubkey_pbe:encode/4` + `password_to_key_and_iv/3`.
 
 - **`public_key:pem_encode/1`**: `pem_encode([{Asn1Type, DerBin,
-  not_encrypted}]) -> PemBin`. Wraps each DER entry in `-----BEGIN X-----` /
-  base64 (64-column) / `-----END X-----` framing with LF line endings and the
-  trailing blank line OTP emits. Byte-exact vs OTP 29.0.1 (RSA priv, SPKI, EC
-  priv goldens). Round-trips through `pem_decode/1`. Encrypted entries on the
-  encode side raise `notsup`.
+  not_encrypted | {Cipher, Salt}}]) -> PemBin`. Wraps each DER entry in
+  `-----BEGIN X-----` / base64 (64-column) / `-----END X-----` framing with LF
+  line endings and the trailing blank line OTP emits; emits the DEK-Info header
+  block for the legacy-encrypted `{Cipher, Salt}` third-field form. Byte-exact
+  vs OTP 29.0.1 (RSA priv, SPKI, EC priv, EC SPKI, and AES-{128,256}-CBC
+  DEK-Info goldens). Round-trips through `pem_decode/1` (which now recognises
+  the `Proc-Type: 4,ENCRYPTED` DEK-Info sections). The PBES2 ENCRYPTED-PRIVATE-
+  KEY encode form is scoped out (see `pem_entry_encode/3`).
   OTP reference: `public_key:pem_encode/1`, `pubkey_pem:encode/1`.
 
 - **`public_key:sign/3,4`**: `sign(Msg, DigestType, Key[, Options])`. Converts
