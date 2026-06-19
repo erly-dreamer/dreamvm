@@ -2013,6 +2013,40 @@ fn args_list_from_slice(regs: &[Term]) -> Term {
     list
 }
 
+/// Build the `error:badarg` exception OTP raises for `Dest ! Msg` (and
+/// `erlang:send/2,3`) when `Dest` is a bare atom with no registered process or
+/// port -- with the OTP-faithful top stack frame.
+///
+/// The `!` operator lowers to `erlang:send/2` semantics: OTP's `do_send`
+/// (`erts/emulator/beam/bif.c::do_send` -> `SEND_BADARG` at the
+/// `is_not_internal_pid/port` + unresolved-name branch) raises `badarg`, and
+/// `save_stacktrace` (`beam_common.c:880-1003`) names the BIF MFA -- `{erlang,
+/// send, [Name, Msg], _}` -- as the top frame with `error_info` `#{module =>
+/// erl_erts_errors}` (the `erlang` module's `format_module`). The `!` opcode
+/// path and the `erlang:send/2,3` BIF path therefore MUST produce a
+/// byte-identical stacktrace.
+///
+/// This mirrors exactly what [`Interpreter::inject_erlang_bif_fault`] stamps
+/// onto a faulting `erlang:send/2` BIF call (synthetic `{erlang, send, Args}`
+/// frame + `erl_erts_errors` `error_info`), so neither path diverges. Verified
+/// differentially vs OTP 29.0.1:
+/// ```text
+/// catch (some_unregistered_atom ! hi) ->
+///   {error, badarg, [{erlang, send, [some_unregistered_atom, hi],
+///                     [{error_info, #{module => erl_erts_errors}}]}, ...]}
+/// ```
+fn send_badarg(to_term: &Term, msg_term: &Term) -> dreamvm_error::Exception {
+    let atom =
+        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+    let args = Term::cons(to_term.clone(), Term::cons(msg_term.clone(), Term::nil()));
+    dreamvm_error::Exception::badarg_no_interner()
+        .with_synthetic_top_frame(atom("erlang"), atom("send"), args)
+        .with_top_frame_error_info(Term::map_from_pairs(vec![(
+            atom("module"),
+            atom("erl_erts_errors"),
+        )]))
+}
+
 /// Map a BIF's module name to the `format_module` OTP `save_stacktrace` stamps
 /// into the faulting BIF frame's `error_info` (`#{module => FormatModule}`).
 ///
@@ -15265,9 +15299,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let delivered = ctx
                 .table
                 .deliver_send(caller.inner(), &to_term, msg_term.clone(), false)
-                .map_err(|_| {
-                    InterpError::Exception(dreamvm_error::Exception::badarg_no_interner())
-                })?;
+                .map_err(|_| InterpError::Exception(send_badarg(&to_term, &msg_term)))?;
 
             // Seq_trace SEND event: `deliver_send` has already advanced the
             // sender's token serial (OTP's `seq_trace_update_serial`), so the
@@ -15309,9 +15341,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // unregistered atom name -- all silent except the
                     // bare-atom case (BEAM raises badarg there).
                     if target_was_atom {
-                        return Err(InterpError::Exception(
-                            dreamvm_error::Exception::badarg_no_interner(),
-                        ));
+                        return Err(InterpError::Exception(send_badarg(&to_term, &msg_term)));
                     }
                 }
             }
@@ -26759,6 +26789,240 @@ mod tests {
             }
             other => panic!("expected Exception(error:badarg), got {other:?}"),
         }
+    }
+
+    /// Stacktrace-fidelity (differential vs OTP 29.0.1): the `!` operator
+    /// (`Instruction::Send` -> `op_send`) on an unregistered atom target must
+    /// synthesise OTP's `{erlang, send, [Name, Msg], [{error_info, #{module =>
+    /// erl_erts_errors}}]}` top frame, NOT attribute the badarg to the calling
+    /// function.
+    ///
+    /// OTP 29.0.1 oracle (`erlc` + `erl -noshell`, `try (atom ! hi) catch
+    /// C:E:S -> {C, E, S} end`):
+    /// ```erlang
+    /// {error, badarg,
+    ///  [{erlang, send, [some_unregistered_atom, hi],
+    ///    [{error_info, #{module => erl_erts_errors}}]},
+    ///   {st, go, 0, ...}, ...]}
+    /// ```
+    /// The `!` op and `erlang:send/2` share OTP's `do_send` + `save_stacktrace`
+    /// (`bif.c` / `beam_common.c`), so the synthesised frame is identical for
+    /// both. Before the fix `op_send` raised a bare `badarg` whose top frame was
+    /// the caller, with no `error_info` -- a silent divergence from C BEAM.
+    #[test]
+    fn send_op_unregistered_name_synthesises_erlang_send_top_frame() {
+        let exc = send_badarg(
+            &Term::atom(erly_symbols::Atom::from_utf8(b"some_unregistered_atom").unwrap()),
+            &Term::atom(erly_symbols::Atom::from_utf8(b"hi").unwrap()),
+        );
+
+        // Reason term is the bare `badarg` atom (so catch/try see what OTP raises).
+        assert_eq!(exc.class, dreamvm_error::Class::Error);
+        assert!(
+            matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "reason must be the bare badarg atom, got {:?}",
+            exc.value
+        );
+
+        // Top frame MFA: {erlang, send, [Name, Msg]}.
+        let (m, f, args) = exc
+            .synthetic_top_frame
+            .as_deref()
+            .expect("op_send badarg must carry a synthetic {erlang, send, Args} top frame");
+        assert!(
+            matches!(m.view(), ReprView::Atom(a) if a.atom().as_str() == "erlang"),
+            "top frame module must be erlang, got {m:?}"
+        );
+        assert!(
+            matches!(f.view(), ReprView::Atom(a) if a.atom().as_str() == "send"),
+            "top frame function must be send, got {f:?}"
+        );
+        let expected_args = Term::cons(
+            Term::atom(erly_symbols::Atom::from_utf8(b"some_unregistered_atom").unwrap()),
+            Term::cons(
+                Term::atom(erly_symbols::Atom::from_utf8(b"hi").unwrap()),
+                Term::nil(),
+            ),
+        );
+        assert_eq!(
+            *args, expected_args,
+            "top frame args must be the verbatim [Name, Msg]"
+        );
+
+        // EEP-54 error_info: #{module => erl_erts_errors} (no `cause` key).
+        let error_info = exc
+            .top_frame_error_info
+            .as_deref()
+            .expect("op_send badarg must carry an erl_erts_errors error_info map");
+        let expected_info = Term::map_from_pairs(vec![(
+            Term::atom(erly_symbols::Atom::from_utf8(b"module").unwrap()),
+            Term::atom(erly_symbols::Atom::from_utf8(b"erl_erts_errors").unwrap()),
+        )]);
+        assert_eq!(
+            *error_info, expected_info,
+            "error_info must be exactly #{{module => erl_erts_errors}}"
+        );
+    }
+
+    /// The `!` operator and `erlang:send/2` BIF must produce byte-identical
+    /// badarg stacktraces (they share OTP's `do_send` + `save_stacktrace`).
+    /// Drive BOTH through the full interpreter (`Instruction::Send` for the op,
+    /// `CallExt erlang:send/2` for the BIF), each wrapped in `catch`, then assert
+    /// the materialised top stack frames are equal -- and equal to the OTP
+    /// 29.0.1 oracle `{erlang, send, [Name, Msg], [{error_info, #{module =>
+    /// erl_erts_errors}}]}`.
+    #[test]
+    fn send_op_and_bif_badarg_materialised_frames_are_identical() {
+        use dreamvm_atom_table::AtomTable as AtTable;
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        // Build a `catch <body>` module: body is the caller-supplied opcode(s)
+        // that fault badarg. `catch` materialises `{'EXIT', {badarg, Stack}}`.
+        let build_module =
+            |atom_table: &AtTable, mod_name: &str, body: Vec<Instruction>| -> DreamModule {
+                let m = atom_table.intern(mod_name).unwrap();
+                let f = atom_table.intern("run").unwrap();
+                let mut instrs = vec![
+                    Instruction::Label { n: 10 },
+                    Instruction::Allocate {
+                        stack_need: 1,
+                        live: 0,
+                    },
+                    Instruction::Catch {
+                        y: 0,
+                        fail: Label(20),
+                    },
+                ];
+                instrs.extend(body);
+                instrs.extend(vec![
+                    Instruction::CatchEnd { y: 0 },
+                    Instruction::Return,
+                    Instruction::Label { n: 20 },
+                    Instruction::CatchEnd { y: 0 },
+                    Instruction::Return,
+                ]);
+                let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+                for (i, instr) in instrs.iter().enumerate() {
+                    if let Instruction::Label { n } = instr {
+                        label_offsets.insert(Label(*n), i);
+                    }
+                }
+                DreamModule::with_defaults(
+                    m,
+                    vec![FunctionIr {
+                        name: f,
+                        arity: 0,
+                        entry: Label(10),
+                    }],
+                    instrs,
+                    label_offsets,
+                )
+            };
+
+        // Run a catch-wrapped module under a real process table and return the
+        // materialised top stack frame of the {badarg, Stack} the catch yields.
+        let run_and_top_frame = |atom_table: &Arc<AtTable>, module: &DreamModule| -> Term {
+            let mut process_table = ProcessTable::new(Arc::clone(atom_table));
+            let sender = process_table.spawn(SpawnOpts::default());
+            let bif_table = BifTable::new();
+            let process_bif_table = ProcessBifTable::new();
+            let mut process = Process::new(Pid::new(sender));
+            process.ip = 0;
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, atom_table);
+            let result = run(&mut process, module, &bif_table, Some(&mut ctx))
+                .expect("catch must trap the badarg and return {'EXIT', {badarg, Stack}}");
+            let ReprView::Tuple(exit) = result.view() else {
+                panic!("expected {{'EXIT', {{badarg, Stack}}}}, got {result:?}");
+            };
+            let ReprView::Tuple(inner) = exit[1].view() else {
+                panic!("expected {{badarg, Stack}}, got {:?}", exit[1]);
+            };
+            assert!(
+                matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+                "reason must be badarg, got {:?}",
+                inner[0]
+            );
+            let ReprView::Cons(frame, _) = inner[1].view() else {
+                panic!("expected non-empty stacktrace, got {:?}", inner[1]);
+            };
+            (*frame).clone()
+        };
+
+        let atom_table = Arc::new(AtTable::default());
+        let name = atom_table.intern("no_such_name").unwrap();
+
+        // Op path: `Name ! Msg` via Instruction::Send (X[0]=Name, X[1]=Msg).
+        let op_body = vec![
+            Instruction::Move {
+                src: Operand::Literal(Term::atom_indexed(name.clone())),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(1i64)),
+                dst: Register::X(1),
+            },
+            Instruction::Send,
+        ];
+        let op_module = build_module(&atom_table, "send_op_caller", op_body);
+        let op_frame = run_and_top_frame(&atom_table, &op_module);
+
+        // BIF path: `erlang:send(Name, Msg)` via CallExt.
+        let erlang_atom = atom_table.intern("erlang").unwrap();
+        let send_atom = atom_table.intern("send").unwrap();
+        let bif_body = vec![
+            Instruction::Move {
+                src: Operand::Literal(Term::atom_indexed(name.clone())),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(1i64)),
+                dst: Register::X(1),
+            },
+            Instruction::CallExt {
+                arity: 2,
+                dest: ExtFunc {
+                    module: erlang_atom,
+                    function: send_atom,
+                    arity: 2,
+                },
+            },
+        ];
+        let bif_module = build_module(&atom_table, "send_bif_caller", bif_body);
+        let bif_frame = run_and_top_frame(&atom_table, &bif_module);
+
+        // The two materialised top frames must be byte-identical.
+        assert_eq!(
+            op_frame, bif_frame,
+            "`!` op and erlang:send/2 must produce identical badarg top frames"
+        );
+
+        // ...and equal to the OTP 29.0.1 oracle:
+        // {erlang, send, [no_such_name, 1], [{error_info, #{module => erl_erts_errors}}]}.
+        let atom =
+            |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("valid ASCII atom"));
+        let expected = Term::tuple(vec![
+            atom(b"erlang"),
+            atom(b"send"),
+            Term::cons(
+                Term::atom_indexed(name),
+                Term::cons(Term::from(1i64), Term::nil()),
+            ),
+            Term::cons(
+                Term::tuple(vec![
+                    atom(b"error_info"),
+                    Term::map_from_pairs(vec![(atom(b"module"), atom(b"erl_erts_errors"))]),
+                ]),
+                Term::nil(),
+            ),
+        ]);
+        assert_eq!(
+            op_frame, expected,
+            "top frame must match the OTP 29.0.1 send-badarg oracle"
+        );
     }
 
     /// `ProcessBifCtx::flush_mailbox_matching` is the in-VM `tcp_sync_input/3`:
