@@ -491,37 +491,23 @@ remaining work items.
     runtime guard, mirroring the ETS key; a key-side newtype would need a
     `Borrow<Term>` impl for lookups -- deferred as the keys are overwhelmingly
     immediates/atoms.)
-- **ARENA-CHECKER-LIVE (P1 -- the enforcement gap; IMPLEMENTATION IN FLIGHT).**
-  `Term::debug_assert_off_heap` is DORMANT in normal CI: it gates on
-  `arena::leak_poison_enabled()` (`DREAMVM_GC_LEAK_POISON`), which no
-  just/xtask/CI path sets -- so `cargo test --features unsafe-arena` never
-  exercises it and a future missed detach ships as ASan-only UB. Fix: gate on
-  `cfg!(debug_assertions) || leak_poison_enabled()` so every existing
-  `debug_assert_off_heap` call (ETS `Stored`, persistent_term `OffHeap`,
-  monitor-tag, spawn-args) becomes a live tripwire in the default debug/test
-  sweep (O(term) walk, debug-only, off the cons hot path; zero-cost in release
-  + under flip-OFF). Add the missing `debug_assert_off_heap` to
-  `detach_timer_terms` (the one sibling lacking it). The 2026-06-19 audit
-  predicts a CLEAN run (no open instance) -- this is a permanent regression
-  guard, not a bug fix.
-- **ARENA-OFFHEAP-NEWTYPE (P2 -- converge per-site copy_into onto choke-points).**
-  Introduce `dreamvm_term::OffHeapTerm` (private field, sole ctor `detach` =
-  `copy_into(off_heap)` + `debug_assert_off_heap`), generalising the proven
-  `ets::Stored` / `persistent_term::OffHeap` newtypes. Re-base both onto it;
-  convert `dreamvm-timer::TimerEntry.{dest,msg}` to `OffHeapTerm` so the timer
-  detach is UNSKIPPABLE at compile time (closes the gap that `detach_timer_terms`
-  is hand-called at 4 sites). Per-site `copy_into` into LIVE arenas (mailbox
-  send, trap-result resume, ETS read copy-out) stays raw -- destination is a
-  live arena, not off-heap; ARENA-CHECKER-LIVE covers those.
-- **ARENA-PENDING-ROOTSET-EXHAUSTIVE (P2 -- self-enforcing rootset).** The
-  `pending_dist_*` queues use root-across-GC (`ProcessTable::pending_dist_term_roots_mut`,
-  `table.rs:1237`), a HAND-MAINTAINED list with no compile guard -- a new
-  `Pending*` struct that adds a `Term` field and is forgotten silently UAFs.
-  Refactor the rootset builder to destructure each `Pending*` with an EXHAUSTIVE
-  field pattern (no `..`), mirroring `Signal::detach_terms`' exhaustive match, so
-  a new Term-carrying field fails to COMPILE until rooted. Term-free `Pending*`
-  (Monitor/Demonitor/Link/Unlink/SpawnReply) stay out of the rootset by
-  construction.
+- **Off-heap boundary enforcement -- COMPLETE (3 layers, the discipline to
+  follow for any new long-lived Term store).** The recurring flip-ON
+  ownership-boundary UB class (a `Term` escaping its young arena into a
+  destination that outlives the slot without an off-heap `copy_into`) is now
+  closed AND structurally hard to regress: (1) the runtime `Term::debug_assert_off_heap`
+  checker is ARMED in debug builds (`cfg!(debug_assertions)`, registry-free live
+  `Region` walk) so a missed detach PANICS deterministically in any debug/test
+  run instead of shipping as ASan-only UB; (2) `dreamvm_term::OffHeapTerm` (the
+  detach-only newtype) backs `ets::Stored`/`persistent_term::OffHeap` and
+  `dreamvm-timer::TimerEntry`, making those detaches compile-enforced; (3) the
+  `pending_dist_*` GC rootset is an EXHAUSTIVE destructure (a new Term-carrying
+  `Pending*` field fails to compile until rooted). The 2026-06-19 audit found
+  ZERO open instances; the full `--features unsafe-arena` suite (3146 tests) +
+  the dist-churn and VM-core soaks all ran with the checker live and SILENT.
+  New rule for any new retention store: detach via `OffHeapTerm`/`copy_into(off_heap)`
+  at the boundary; a live-arena destination (mailbox send, trap-resume, ETS
+  read copy-out) stays raw and is covered by the runtime checker.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
