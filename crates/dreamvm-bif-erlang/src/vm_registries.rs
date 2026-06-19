@@ -220,6 +220,14 @@ pub struct VmRegistries {
     /// acquisition when no session has call_time tracking. The `call_time`
     /// analogue of `sessions_with_call_count` (the `:eprof` substrate).
     pub sessions_with_call_time: AtomicU64,
+    /// Number of sessions that currently have at least one MFA in
+    /// `call_memory_enabled`.
+    ///
+    /// Read by the interpreter's call-enter hook (via `any_call_memory_active`)
+    /// with `Ordering::Relaxed` to skip the write-lock acquisition when no
+    /// session has call_memory tracking. The `call_memory` analogue of
+    /// `sessions_with_call_time` (the OTP 27+ `tprof` `call_memory` substrate).
+    pub sessions_with_call_memory: AtomicU64,
 
     /// The node-global sequential-trace system tracer.
     ///
@@ -309,6 +317,7 @@ impl VmRegistries {
             sessions_with_patterns: AtomicU64::new(0),
             sessions_with_call_count: AtomicU64::new(0),
             sessions_with_call_time: AtomicU64::new(0),
+            sessions_with_call_memory: AtomicU64::new(0),
             system_seq_tracer: RwLock::new(None),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),

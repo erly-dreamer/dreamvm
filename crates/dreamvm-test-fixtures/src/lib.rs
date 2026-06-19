@@ -101,6 +101,15 @@ static EPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/eprof_driver.beam"
 // of the trace layer). `run/1` takes a hermetic tempdir for the analysis file.
 // Source: sources/fprof_driver.erl.
 static FPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/fprof_driver.beam");
+// tprof differential driver: runs the OTP 27+ unified `tprof` profiler over its
+// own heap-ALLOCATING go/1 + alloc/1 recursion, once for each of the three
+// profile types (call_count / call_time / call_memory), and returns the
+// deterministic per-MFA hit COUNTS (the volatile time/words measurement is
+// dropped). On C BEAM all three types produce identical counts; the call_memory
+// list is the load-bearing differential -- a VM that does not account per-call
+// heap allocation returns an empty call_memory summary. Source:
+// sources/tprof_driver.erl.
+static TPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tprof_driver.beam");
 // Conversion-BIF differential oracle: drives pid/ref/port <-> charlist
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
 // and round-trip identity against OTP 29.0.1.
@@ -1278,6 +1287,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "cprof_driver" => CPROF_DRIVER_BEAM,
         "eprof_driver" => EPROF_DRIVER_BEAM,
         "fprof_driver" => FPROF_DRIVER_BEAM,
+        "tprof_driver" => TPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "stacktrace_fidelity" => STACKTRACE_FIDELITY_BEAM,
@@ -1892,6 +1902,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "telemetry_attach_many_probe",
         "telemetry_handler_fire_probe",
         "timetrap_SUITE",
+        "tprof_driver",
         "trace_events",
         "trace_matchspec",
         "trace_o2_events",

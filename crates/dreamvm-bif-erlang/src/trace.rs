@@ -148,6 +148,25 @@ fn call_time_session_delta(delta: i64) {
     }
 }
 
+/// Notify that a session's `call_memory_enabled` set just became non-empty
+/// (delta=+1) or empty (delta=-1).
+///
+/// Writes through to the current VM's `sessions_with_call_memory` counter. The
+/// `call_memory` analogue of [`call_time_session_delta`].
+fn call_memory_session_delta(delta: i64) {
+    let vm = trace_vm();
+    if delta > 0 {
+        vm.sessions_with_call_memory
+            .fetch_add(delta as u64, Ordering::Relaxed);
+    } else {
+        let _ =
+            vm.sessions_with_call_memory
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub((-delta) as u64))
+                });
+    }
+}
+
 /// Notify that a session just got its first pattern (or its last was removed).
 ///
 /// Writes through to the current VM's `sessions_with_patterns` counter.
@@ -844,6 +863,8 @@ struct PatternFlags {
     call_count: bool,
     /// `call_time` present (eprof).
     call_time: bool,
+    /// `call_memory` present (tprof `call_memory` type, OTP 27+).
+    call_memory: bool,
     /// `reset` present (re-arm + zero the accumulator).
     reset: bool,
 }
@@ -861,8 +882,9 @@ fn parse_pattern_flag_list(flag_list: &Term) -> PatternFlags {
                     match a.atom().as_str() {
                         "call_count" => out.call_count = true,
                         "call_time" => out.call_time = true,
+                        "call_memory" => out.call_memory = true,
                         "reset" => out.reset = true,
-                        _ => {} // call_memory, etc. -- accepted/ignored
+                        _ => {} // other flags -- accepted/ignored
                     }
                 }
                 cur = tail;
@@ -901,6 +923,7 @@ fn apply_trace_pattern_body(
     let pflags = parse_pattern_flag_list(flag_list);
     let call_count_flag = pflags.call_count;
     let call_time_flag = pflags.call_time;
+    let call_memory_flag = pflags.call_memory;
     let reset_flag = pflags.reset;
 
     let vm = trace_vm();
@@ -945,7 +968,7 @@ fn apply_trace_pattern_body(
     // `call_count`/`call_time`/`call_memory` to `erts_set_{count,time,mem}_
     // trace_pattern` (breakpoint install) -- distinct from the `global`/`local`
     // call-trace pattern set (`erts_set_trace_pattern` match-spec path).
-    let breakpoint_only = call_count_flag || call_time_flag;
+    let breakpoint_only = call_count_flag || call_time_flag || call_memory_flag;
     if !breakpoint_only {
         // Maintain the SESSIONS_WITH_PATTERNS fast-path counter.
         //
@@ -1087,6 +1110,63 @@ fn apply_trace_pattern_body(
     match (had_call_time, has_call_time) {
         (false, true) => call_time_session_delta(1),
         (true, false) => call_time_session_delta(-1),
+        _ => {}
+    }
+
+    // call_memory tracking: enable, disable, pause, or reset. The `call_memory`
+    // analogue of the call_time state machine above (the OTP 27+ `tprof`
+    // `call_memory` type). `tprof:profile(M, F, A, #{type => call_memory})`
+    // installs `[call_memory]` on the `{'_','_','_'}` wildcard, runs the
+    // workload, then `pause`s and reads each MFA back with
+    // `trace_info(Mfa, call_memory)` (`tools/src/tprof.erl`). The pause-
+    // preserves / false-clears contract matches call_count / call_time.
+    //
+    // DREAM accounts the per-pid hit COUNT (incremented in
+    // `maybe_increment_call_memory` at the call-enter site); the per-call WORDS
+    // measurement is reported as 0 (a documented scoped gap -- the arena/copying
+    // collector does not expose a precise per-call heap delta yet). The function
+    // set + counts now match C BEAM, so `tprof`'s `combine_trace` no longer
+    // drops every function (which it did when DREAM returned `{call_memory,
+    // false}`).
+    let had_call_memory = !reg.call_memory_enabled.is_empty();
+    if call_memory_flag {
+        match &msv {
+            MatchSpecValue::Disable if is_pause => {
+                // pause + call_memory: stop counting, keep the counts readable.
+                reg.call_memory_enabled.remove(&key);
+                reg.call_memory_paused.insert(key.clone());
+                // counts intentionally retained.
+            }
+            MatchSpecValue::Disable => {
+                // false + call_memory: disable and clear.
+                reg.call_memory_enabled.remove(&key);
+                reg.call_memory_paused.remove(&key);
+                reg.call_memories.remove(&key);
+            }
+            MatchSpecValue::Enable => {
+                if reset_flag || is_restart {
+                    // restart + call_memory: zero counts and re-enable.
+                    reg.call_memories.remove(&key);
+                }
+                reg.call_memory_paused.remove(&key);
+                reg.call_memory_enabled.insert(key.clone());
+            }
+            MatchSpecValue::MatchSpec(_) => {
+                // A real match-spec with call_memory: enable counting.
+                reg.call_memory_paused.remove(&key);
+                reg.call_memory_enabled.insert(key.clone());
+            }
+        }
+    } else if matches!(msv, MatchSpecValue::Disable) && !is_pause {
+        // trace_pattern(MFA, false, []) also clears call_memory state.
+        reg.call_memory_enabled.remove(&key);
+        reg.call_memory_paused.remove(&key);
+        reg.call_memories.remove(&key);
+    }
+    let has_call_memory = !reg.call_memory_enabled.is_empty();
+    match (had_call_memory, has_call_memory) {
+        (false, true) => call_memory_session_delta(1),
+        (true, false) => call_memory_session_delta(-1),
         _ => {}
     }
 
@@ -1437,7 +1517,61 @@ fn trace_info_mfa_item_with_key(
                 _ => atom_named("false"),
             }
         }
-        "traced" | "call_memory" => atom_named("false"),
+        "call_memory" => {
+            // Return the per-pid call-memory accumulators for the given MFA.
+            //
+            // OTP semantics (`trace_info({M,F,A}, call_memory)`):
+            //   - `{call_memory, [{Pid, Count, Words}, ...]}` when memory
+            //     tracking is enabled for this MFA and at least one call was
+            //     recorded.
+            //   - `{call_memory, []}` when enabled but no calls recorded yet.
+            //   - `{call_memory, false}` when memory tracking is NOT enabled.
+            //
+            // `tprof`'s `combine_trace({call_memory, Mem})` folds the list; a
+            // `false` is mapped to `fail` and DROPS the function (the silent-
+            // divergence symptom this read-back closes). The `Count` column is
+            // OTP-exact; `Words` is reported as 0 -- the documented scoped gap
+            // (DREAM does not yet account per-call heap allocation). The
+            // coverage check spans the active + paused key sets (tprof pauses
+            // before collecting), mirroring call_time.
+            //
+            // OTP source: `erl_bif_trace.c::trace_info_func` case
+            // `am_call_memory` -> `erts_build_mem_info` (`beam_bp.c`).
+            let covering = covering_call_count_keys(key);
+            let vm = trace_vm();
+            let map = vm.trace.read().unwrap();
+            match map.get(session_id) {
+                Some(reg)
+                    if covering.iter().any(|k| {
+                        reg.call_memory_enabled.contains(k) || reg.call_memory_paused.contains(k)
+                    }) =>
+                {
+                    match reg.call_memories.get(key) {
+                        Some(per_pid) if !per_pid.is_empty() => {
+                            let elems: Vec<Term> = per_pid
+                                .iter()
+                                .map(|(pid, count)| {
+                                    Term::tuple(vec![
+                                        Term::pid(DreamPid::new(pid.clone())),
+                                        Term::int(*count as i64),
+                                        // Words: scoped measurement gap -> 0.
+                                        Term::int(0),
+                                    ])
+                                })
+                                .collect();
+                            elems
+                                .into_iter()
+                                .rev()
+                                .fold(Term::nil(), |tail, e| Term::cons(e, tail))
+                        }
+                        // Enabled (or paused) but no recorded calls -> [].
+                        _ => Term::nil(),
+                    }
+                }
+                _ => atom_named("false"),
+            }
+        }
+        "traced" => atom_named("false"),
         "match_spec" | "meta" | "meta_match_spec" => atom_named("false"),
         _ => atom_undefined(),
     };
@@ -1935,6 +2069,64 @@ pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
         // A covering pattern is the exact MFA or any of the wildcard keys.
         if keys.iter().any(|k| reg.call_count_enabled.contains(k)) {
             *reg.call_counts.entry(concrete.clone()).or_insert(0) += 1;
+        }
+    }
+}
+
+/// Whether any session has `call_memory` tracking active right now.
+///
+/// The `call_memory` analogue of [`any_call_count_active`]. The interpreter's
+/// call-enter hook reads this (one relaxed atomic load through the slot-scoped
+/// `trace_vm()` Arc) to skip the per-pid count bookkeeping when no `tprof`
+/// `call_memory` session is profiling.
+#[inline]
+pub fn any_call_memory_active() -> bool {
+    trace_vm().sessions_with_call_memory.load(Ordering::Relaxed) != 0
+}
+
+/// Increment the per-MFA, per-pid call_memory hit count for every session that
+/// has `call_memory` tracking enabled for `(module, function, arity)`.
+///
+/// The `call_memory` analogue of [`maybe_increment_call_count`], but per-pid
+/// (OTP's `call_memory` is restricted to the traced process set, like
+/// `call_time`, and its `trace_info` result is `[{Pid, Count, Words}]`).
+///
+/// DREAM records the per-pid hit COUNT here; the per-call WORDS measurement is
+/// a documented scoped gap reported as 0 by the `trace_info` read-back -- the
+/// arena/copying collector does not expose a precise per-call heap delta at the
+/// call-enter / return seam. The count is the column `tprof`'s `combine_trace`
+/// folds into the profile, so the function set + counts match C BEAM even with
+/// `Words = 0`.
+///
+/// **Fast-path:** returns immediately when `sessions_with_call_memory == 0`.
+///
+/// OTP source: `erts/emulator/beam/beam_bp.c` -- the memory breakpoint shares
+/// the per-process `call_memory` accounting trap (`erts_set_memory_trace_bif`).
+pub fn maybe_increment_call_memory(pid: &ErlPid, module: &str, function: &str, arity: u32) {
+    if !any_call_memory_active() {
+        return;
+    }
+    let concrete = MfaKey {
+        module: module.to_string(),
+        function: function.to_string(),
+        arity,
+    };
+    let keys = covering_call_count_keys(&concrete);
+
+    let vm = trace_vm();
+    let mut map = vm.trace.write().unwrap();
+    for reg in map.0.values_mut() {
+        if reg.call_memory_enabled.is_empty() {
+            continue;
+        }
+        if keys.iter().any(|k| reg.call_memory_enabled.contains(k)) {
+            let count = reg
+                .call_memories
+                .entry(concrete.clone())
+                .or_default()
+                .entry(pid.clone())
+                .or_default();
+            *count = count.saturating_add(1);
         }
     }
 }
@@ -3784,6 +3976,165 @@ mod tests {
         assert!(any_call_time_active(), "enabled -> active");
         apply_trace_pattern_body(&mfa, &atom("false"), &call_time_list(), SESSION_DEFAULT).unwrap();
         assert!(!any_call_time_active(), "cleared -> inactive");
+    }
+
+    // ---------------------------------------------------------------------------
+    // call_memory tests (tprof `call_memory` substrate, OTP 27+)
+    // ---------------------------------------------------------------------------
+
+    fn call_memory_list() -> Term {
+        list1(atom("call_memory"))
+    }
+
+    /// `trace_info(Mfa, call_memory)` on an enabled-but-uncalled MFA is the
+    /// empty list (`[]`), distinct from `false` (not enabled) -- mirroring the
+    /// call_time / call_count enabled-vs-disabled contract. This is what closes
+    /// the original divergence: while the `[call_memory]` pattern is armed,
+    /// `trace_info` must NOT report `false` (the "not enabled" signal `tprof`'s
+    /// `combine_trace` maps to `fail`).
+    #[test]
+    fn call_memory_enabled_uncalled_is_empty_list() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("cm_mod_empty", "f", 1);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
+            .unwrap();
+
+        let info = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&info).view(), ReprView::Nil),
+            "enabled-but-uncalled call_memory must be [], got {:?}",
+            tuple_value(&info)
+        );
+    }
+
+    /// `trace_info(Mfa, call_memory)` on a not-traced MFA is `false`.
+    #[test]
+    fn call_memory_not_enabled_is_false() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("cm_mod_off", "f", 1);
+        let info = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&info).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+            "not-enabled call_memory must be false, got {:?}",
+            tuple_value(&info)
+        );
+    }
+
+    /// The accumulator records the per-pid CALL COUNT exactly; the per-call
+    /// WORDS measurement is the documented scoped gap, reported as 0. Three
+    /// enters in one pid -> `[{Pid, 3, 0}]`.
+    #[test]
+    fn call_memory_records_count_per_pid_words_zero() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("cm_mod_count", "go", 0);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
+            .unwrap();
+
+        let pid = test_pid(10);
+        for _ in 0..3 {
+            maybe_increment_call_memory(&pid, "cm_mod_count", "go", 0);
+        }
+
+        let info = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
+        let entries = list_to_vec(&tuple_value(&info));
+        assert_eq!(entries.len(), 1, "exactly one pid bucket, got {entries:?}");
+        if let ReprView::Tuple(t) = entries[0].view() {
+            assert_eq!(t.len(), 3, "bucket must be a 3-tuple {{Pid, Count, Words}}");
+            assert!(
+                matches!(t[1].view(), ReprView::Int(3)),
+                "count must be 3, got {:?}",
+                t[1]
+            );
+            assert!(
+                matches!(t[2].view(), ReprView::Int(0)),
+                "Words must be 0 (scoped measurement gap), got {:?}",
+                t[2]
+            );
+        } else {
+            panic!("bucket must be a tuple, got {:?}", entries[0]);
+        }
+    }
+
+    /// `pause` (what `tprof` installs before collecting) stops counting but
+    /// PRESERVES the per-pid counts as readable; `false` clears them. Mirrors
+    /// the call_count / call_time pause contract.
+    #[test]
+    fn call_memory_pause_preserves_false_clears() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("cm_pause_mod", "fun_pause", 0);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
+            .unwrap();
+
+        let pid = test_pid(7);
+        for _ in 0..4 {
+            maybe_increment_call_memory(&pid, "cm_pause_mod", "fun_pause", 0);
+        }
+
+        // pause: counting stops, but the count of 4 stays readable.
+        apply_trace_pattern_body(&mfa, &atom("pause"), &call_memory_list(), SESSION_DEFAULT)
+            .unwrap();
+        for _ in 0..10 {
+            maybe_increment_call_memory(&pid, "cm_pause_mod", "fun_pause", 0);
+        }
+
+        let paused = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
+        let entries = list_to_vec(&tuple_value(&paused));
+        assert_eq!(entries.len(), 1, "paused bucket must still be readable");
+        if let ReprView::Tuple(t) = entries[0].view() {
+            assert!(
+                matches!(t[1].view(), ReprView::Int(4)),
+                "paused counter must still read 4 (counting stopped, value preserved); got {:?}",
+                t[1]
+            );
+        } else {
+            panic!("bucket must be a tuple");
+        }
+
+        // false: now the breakpoint and counts are cleared -> false.
+        apply_trace_pattern_body(&mfa, &atom("false"), &call_memory_list(), SESSION_DEFAULT)
+            .unwrap();
+        let cleared = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&cleared).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+            "false must clear the counts -> false; got {:?}",
+            tuple_value(&cleared)
+        );
+    }
+
+    /// `any_call_memory_active` tracks the enable/disable transition, gating the
+    /// interpreter's hot-path increment.
+    #[test]
+    fn call_memory_active_probe_tracks_enable_disable() {
+        let _vm = VmGuard::new();
+        assert!(
+            !any_call_memory_active(),
+            "fresh VM has no call_memory session"
+        );
+        let mfa = mfa_tuple("cm_probe", "f", 0);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
+            .unwrap();
+        assert!(any_call_memory_active(), "enabled -> active");
+        apply_trace_pattern_body(&mfa, &atom("false"), &call_memory_list(), SESSION_DEFAULT)
+            .unwrap();
+        assert!(!any_call_memory_active(), "cleared -> inactive");
+    }
+
+    /// A `[call_memory]` breakpoint-only pattern does NOT install a call-MESSAGE
+    /// trace pattern -- `trace_info(MFA, traced)` stays `false` (mirroring
+    /// call_count / call_time). Otherwise a process with the `call` flag would
+    /// spuriously emit `{trace, _, call, MFA}` for every call.
+    #[test]
+    fn call_memory_breakpoint_only_does_not_set_traced() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("cm_bp_only", "f", 1);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
+            .unwrap();
+        let traced = trace_info_body(None, &mfa, &atom("traced"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&traced).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+            "call_memory-only pattern must not set a call-message trace (traced=false); got {:?}",
+            tuple_value(&traced)
+        );
     }
 
     // ---------------------------------------------------------------------------

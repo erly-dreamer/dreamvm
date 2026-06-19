@@ -205,6 +205,47 @@ pub struct TraceRegistry {
     ///
     /// OTP source: `erts_trace_call_acc` (`beam_bp.c`).
     pub call_time_cursors: HashMap<ErlPid, CallTimeFrame>,
+    /// MFAs for which call-memory tracking is enabled (`tprof` `call_memory`
+    /// type, OTP 27+).
+    ///
+    /// Set by `trace_pattern(MFA, MatchSpec, [call_memory])`. The `call_memory`
+    /// analogue of [`Self::call_time_enabled`]: OTP accounts the per-call heap
+    /// words allocated, broken out per pid, alongside the hit count
+    /// (`trace_info(MFA, call_memory)` -> `[{Pid, Count, Words}]`).
+    ///
+    /// DREAM accounts the per-pid hit COUNT (the deterministic column `tprof`
+    /// folds into its profile via `combine_trace`), but reports `Words = 0`:
+    /// the arena/copying-collector does not yet expose a precise per-call heap
+    /// delta at the call-enter / return seam. This is a documented scoped gap
+    /// (the measurement column), distinct from the function-set + count, which
+    /// now match C BEAM. Before this, `trace_info(MFA, call_memory)` returned
+    /// `{call_memory, false}`, which `tprof`'s `combine_trace({_, false}) ->
+    /// fail` mapped to a dropped function -- so the whole call_memory profile
+    /// came back empty (a silent divergence) plus a spurious "was it reloaded
+    /// or untraced?" warning.
+    ///
+    /// OTP: `ERTS_BPF_MEM_TRACE | ERTS_BPF_MEM_TRACE_ACTIVE` set by
+    /// `erts_set_memory_trace_bif` (`beam_bp.c`); the per-function `BpDataTime`-
+    /// shaped accumulator holds `{count, allocated}`. `tprof`'s `enable_pattern`
+    /// installs `[call_memory]` on the `{'_','_','_'}` wildcard.
+    pub call_memory_enabled: HashSet<MfaKey>,
+    /// MFAs whose call-memory breakpoint is installed but *paused*.
+    ///
+    /// `tprof` pauses the wildcard pattern (`trace:function(Session,
+    /// {'_','_','_'}, pause, [call_memory])`) after the profiled run and *then*
+    /// reads each MFA back with `trace_info(MFA, call_memory)` -- so a paused
+    /// breakpoint must keep its per-pid counts readable while no longer
+    /// accumulating. Mirrors the `call_count` / `call_time` pause contract.
+    /// `false` clears the counts; `restart` zeroes them.
+    pub call_memory_paused: HashSet<MfaKey>,
+    /// Per-MFA, per-pid call-memory hit counts.
+    ///
+    /// `call_memories[mfa][pid] = count`. Read back by `trace_info(Mfa,
+    /// call_memory)` as `[{Pid, Count, Words}]` with `Words = 0` (the scoped
+    /// measurement gap; see [`Self::call_memory_enabled`]). The `Count` column
+    /// is OTP-exact -- it is the same per-call hit count `call_count` records,
+    /// which is what `tprof`'s `combine_trace({call_memory, Mem})` sums.
+    pub call_memories: HashMap<MfaKey, HashMap<ErlPid, u64>>,
     /// Per-process tracee membership for this session.
     ///
     /// Maps tracee pid -> `(flags_mask, tracer_pid)` for every process that

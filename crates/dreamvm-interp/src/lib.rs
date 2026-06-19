@@ -9531,9 +9531,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mut return_trace_mark = None;
         if dreamvm_bif_erlang::trace::any_call_count_active()
             || dreamvm_bif_erlang::trace::any_call_time_active()
+            || dreamvm_bif_erlang::trace::any_call_memory_active()
             || self.process.trace_flags != 0
         {
-            use dreamvm_bif_erlang::trace::{call_time_enter, maybe_increment_call_count};
+            use dreamvm_bif_erlang::trace::{
+                call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
+            };
             let mod_name = self.cur_module.name.atom().as_str().to_string();
             let callee = self.cur_module.function_at_ip(target_ip);
             if let Some(fi) = callee {
@@ -9541,6 +9544,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let callee_arity = fi.arity;
                 maybe_increment_call_count(&mod_name, &func_name, callee_arity);
                 call_time_enter(
+                    self.process.pid.inner(),
+                    &mod_name,
+                    &func_name,
+                    callee_arity,
+                );
+                maybe_increment_call_memory(
                     self.process.pid.inner(),
                     &mod_name,
                     &func_name,
@@ -11181,6 +11190,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
+    /// Fire the per-MFA call-count / call-time breakpoint hooks for a function
+    /// being ENTERED via an `erlang:apply/{2,3}` user-module dispatch.
+    ///
+    /// The static `CallExt` path counts every user-module call at its dispatch
+    /// site (see `op_call_ext`), but the `apply/{2,3}` intercepts jump straight
+    /// into the target module by swapping `cur_module`/`ip` without routing
+    /// through that site -- so an `apply`-entered call was silently UNcounted.
+    /// OTP counts it: its code-pointer breakpoint fires on the callee's entry
+    /// regardless of how control reached it (`beam_emu.c` `apply` expands the
+    /// args and jumps to the same labelled entry the breakpoint guards), so
+    /// `tprof:profile(M, F, A, ...)` -- which runs the workload via
+    /// `catch erlang:apply(M, F, A)` -- counts that first frame. Without this
+    /// hook DREAM's call_count/call_time were short by exactly that one entry
+    /// (e.g. `tprof_driver:go/1` reported 20 calls vs OTP's 21).
+    ///
+    /// Both helpers are themselves fast-path gated (one relaxed atomic load
+    /// each) and return immediately when no trace session is active, so a
+    /// non-profiled `apply` pays only those two loads. Mirrors the
+    /// `maybe_increment_call_count` + `call_time_enter` pair at the static
+    /// `CallExt` user-module dispatch site.
+    ///
+    /// OTP source: `erts/emulator/beam/beam_bp.c` (the breakpoint fires on
+    /// callee entry); `erts/emulator/beam/erl_bif_trace.c` (the call_count /
+    /// call_time / call_memory breakpoint share the same entry trap).
+    fn count_apply_call_entry(&self, module_name: &str, func_name: &str, arity: u32) {
+        use dreamvm_bif_erlang::trace::{
+            call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
+        };
+        let pid = self.process.pid.inner();
+        maybe_increment_call_count(module_name, func_name, arity);
+        call_time_enter(pid, module_name, func_name, arity);
+        maybe_increment_call_memory(pid, module_name, func_name, arity);
+    }
+
     /// Try the `erlang:apply/3` intercept. Returns `None` for non-apply MFAs;
     /// `Some(Ok(step))` when handled (caller returns the step); `Some(Err(_))`
     /// on badarg / undef / BIF failure.
@@ -11325,6 +11368,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             eff_arity,
                             DispatchOutcome::UserModule,
                         );
+                        // Chain B (f): count the callee entry. The static CallExt
+                        // path counts at its dispatch site; apply/3 jumps straight
+                        // into the target, so it must count here too (else the
+                        // apply-entered frame is uncounted -- the tprof off-by-one).
+                        self.count_apply_call_entry(&target_mod_name, &target_fun_name, eff_arity);
                         if !is_tail {
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
@@ -11452,6 +11500,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 target_module,
                 entry_ip,
             }) => {
+                // Chain B (f): count the callee entry. As with apply/3, the
+                // static CallExt path counts at its dispatch site but apply/2
+                // jumps straight into the target body, so the entered frame must
+                // be counted here too. The MFA is read back off the resolved
+                // target (`prepare_apply2_dispatch` already emitted trace_dispatch
+                // but kept no MFA fields on UserCall).
+                if let Some(fi) = target_module.function_at_ip(entry_ip) {
+                    let mod_name = target_module.name.atom().as_str().to_owned();
+                    let fun_name = fi.name.atom().as_str().to_owned();
+                    self.count_apply_call_entry(&mod_name, &fun_name, fi.arity);
+                }
                 if !is_tail {
                     self.process.call_stack.push(ReturnFrame {
                         return_ip: self.process.ip + 1,
@@ -12644,9 +12703,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Chain B (f): call_count + call trace event (unconditional count
             // per OTP's code-pointer breakpoint model; emit gated on TRACE_CALLS).
             {
-                use dreamvm_bif_erlang::trace::{call_time_enter, maybe_increment_call_count};
+                use dreamvm_bif_erlang::trace::{
+                    call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
+                };
                 maybe_increment_call_count(module_name, func_name, dest_arity);
                 call_time_enter(self.process.pid.inner(), module_name, func_name, dest_arity);
+                maybe_increment_call_memory(
+                    self.process.pid.inner(),
+                    module_name,
+                    func_name,
+                    dest_arity,
+                );
             }
             if self.process.trace_flags != 0
                 && let Some(ctx) = self.proc_ctx.as_deref_mut()
@@ -13189,9 +13256,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             {
                                 use dreamvm_bif_erlang::trace::{
                                     call_time_enter, maybe_increment_call_count,
+                                    maybe_increment_call_memory,
                                 };
                                 maybe_increment_call_count(module_name, func_name, dest_arity);
                                 call_time_enter(
+                                    self.process.pid.inner(),
+                                    module_name,
+                                    func_name,
+                                    dest_arity,
+                                );
+                                maybe_increment_call_memory(
                                     self.process.pid.inner(),
                                     module_name,
                                     func_name,
