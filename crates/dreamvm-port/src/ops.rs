@@ -181,8 +181,8 @@ pub fn open_port(
         let port_id = table.register_ram_file(binary_mode, owner_pid);
         return Ok(Term::from(Port::new(port_id)));
     }
-    let (program, spawn_args, name_tag) = parse_port_name(port_name)?;
-    let config = parse_port_opts(program, spawn_args, name_tag, opts)?;
+    let (program, spawn_args, otp_name, name_tag) = parse_port_name(port_name)?;
+    let config = parse_port_opts(program, spawn_args, otp_name, name_tag, opts)?;
     let port_id = table
         .open_port(&config, owner_pid, handle)
         .map_err(|_| badarg())?;
@@ -345,8 +345,13 @@ pub(crate) enum PortNameTag {
 /// For `{spawn_executable, Path}`: the path is used as-is and the argument
 /// list comes from the `{args, [...]}` option.
 ///
-/// Returns `(program_string, args_from_spawn_name, tag)`.
-fn parse_port_name(t: Term) -> Result<(String, Vec<String>, PortNameTag), Exception> {
+/// Returns `(program_string, args_from_spawn_name, port_name, tag)`.
+///
+/// `port_name` is the OTP `erlang:port_info(P, name)` value: the literal
+/// command/path the user passed -- the `Cmd` for `{spawn, Cmd}` (NOT the
+/// `/bin/sh` DREAM execs it through) and the `Path` for
+/// `{spawn_executable, Path}`.
+fn parse_port_name(t: Term) -> Result<(String, Vec<String>, String, PortNameTag), Exception> {
     let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
         return Err(badarg());
     };
@@ -365,16 +370,24 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>, PortNameTag), Except
             // OTP: `{spawn, Command}` runs Command through the shell.
             // Equivalent to C BEAM's `erts/emulator/beam/io.c` `open_driver`
             // `spawn` path which invokes `sh -c Command` on POSIX systems.
+            // The port *name* is the full Command string (the value observer's
+            // port panel renders), not the `/bin/sh` executable.
             let cmd = term_to_string(&elems[1])?;
             Ok((
                 "/bin/sh".to_string(),
-                vec!["-c".to_string(), cmd],
+                vec!["-c".to_string(), cmd.clone()],
+                cmd,
                 PortNameTag::Spawn,
             ))
         }
         "spawn_executable" => {
             let program = term_to_string(&elems[1])?;
-            Ok((program, vec![], PortNameTag::SpawnExecutable))
+            Ok((
+                program.clone(),
+                vec![],
+                program,
+                PortNameTag::SpawnExecutable,
+            ))
         }
         _ => Err(badarg()),
     }
@@ -396,6 +409,7 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>, PortNameTag), Except
 fn parse_port_opts(
     program: String,
     mut args: Vec<String>,
+    otp_name: String,
     name_tag: PortNameTag,
     opts: Term,
 ) -> Result<PortConfig, Exception> {
@@ -433,6 +447,7 @@ fn parse_port_opts(
     }
 
     Ok(PortConfig {
+        name: otp_name,
         program,
         args,
         cd,
@@ -1493,6 +1508,71 @@ mod tests {
             .expect("normal spawn must still work");
         assert!(matches!(port_term.view(), ReprView::Port(_)));
         assert_eq!(table.len(), 1, "shell port is an OS-backed port");
+    }
+
+    /// `port_info(P, name)` on a `{spawn, Cmd}` port returns the *command
+    /// string the user passed*, not the `/bin/sh` shell that DREAM execs it
+    /// through. This is the value observer's port panel renders in the "Name"
+    /// column.
+    ///
+    /// Live OTP 29.0.1 probe (`observer_backend:get_port_list/0` -> the `name`
+    /// proplist key is `erlang:port_info(P, name)`):
+    ///   `open_port({spawn, "cat"}, [binary])` -> `{name, "cat"}`
+    ///   `open_port({spawn, "grep foo"}, [binary])` -> `{name, "grep foo"}`
+    /// The full command string (with arguments) is the port name -- NOT the
+    /// resolved `/bin/sh` executable DREAM forks to honour shell semantics.
+    ///
+    /// OTP: the spawn driver's port name is the command string
+    /// (`erts/emulator/beam/sys.c` spawn driver `name` = the `Cmd` token);
+    /// `erl_bif_info.c` `make_port_info_term` `am_name` returns it verbatim.
+    #[test]
+    fn port_info_name_for_spawn_is_command_not_shell() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"grep foo".to_vec())]);
+        let opts = Term::cons(atom_term("binary"), Term::nil());
+        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+            .expect("spawn grep must succeed");
+
+        let name_item = atom_term("name");
+        let result =
+            port_info_2(port_term, name_item, &table).expect("port_info/2 name must succeed");
+        // result is {name, Charlist}
+        let ReprOwned::Tuple(elems) = result.into_repr_owned() else {
+            panic!("port_info(P, name) must return a 2-tuple");
+        };
+        assert_eq!(elems.len(), 2);
+        assert_eq!(charlist_to_string(&elems[1]), "grep foo");
+        table.drain_port_messages();
+    }
+
+    /// `port_info(P, name)` on a `{spawn_executable, Path}` port returns the
+    /// exact `Path` -- this path was already correct (DREAM stored the program
+    /// directly), and this test pins it against the OTP 29.0.1 contract so the
+    /// spawn-name fix above does not regress it.
+    ///
+    /// Live OTP 29.0.1 probe:
+    ///   `open_port({spawn_executable, "/bin/cat"}, [binary])` -> `{name, "/bin/cat"}`
+    #[test]
+    fn port_info_name_for_spawn_executable_is_path() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term::tuple(vec![
+            atom_term("spawn_executable"),
+            Term::binary(b"/bin/cat".to_vec()),
+        ]);
+        let opts = Term::cons(atom_term("binary"), Term::nil());
+        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+            .expect("spawn_executable cat must succeed");
+
+        let name_item = atom_term("name");
+        let result =
+            port_info_2(port_term, name_item, &table).expect("port_info/2 name must succeed");
+        let ReprOwned::Tuple(elems) = result.into_repr_owned() else {
+            panic!("port_info(P, name) must return a 2-tuple");
+        };
+        assert_eq!(charlist_to_string(&elems[1]), "/bin/cat");
+        table.drain_port_messages();
     }
 
     /// At the `+Q` cap, `open_port` raises `error:system_limit` instead of

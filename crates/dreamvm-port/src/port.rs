@@ -115,6 +115,20 @@ pub enum PacketMode {
 /// `stderr_to_stdout: false`.
 #[derive(Debug, Clone, Default)]
 pub struct PortConfig {
+    /// The OTP port *name*, reported by `erlang:port_info(P, name)` and shown
+    /// in observer's port panel "Name" column.
+    ///
+    /// This is the command string the user passed to `open_port`, NOT the
+    /// resolved executable:
+    /// - For `{spawn, Cmd}` this is `Cmd` (e.g. `"grep foo"`), even though
+    ///   `program` is `/bin/sh` and `args` is `["-c", Cmd]`.
+    /// - For `{spawn_executable, Path}` this is `Path` (same as `program`).
+    ///
+    /// When empty (direct `PortConfig` construction that does not set it), the
+    /// port name falls back to `program`. OTP: `erl_bif_info.c`
+    /// `make_port_info_term` `am_name` returns the driver-supplied port name.
+    pub name: String,
+
     /// Path to the executable.
     ///
     /// For `{spawn, Cmd}` this is `/bin/sh`; `args` will be `["-c", Cmd]`.
@@ -177,6 +191,19 @@ pub struct PortConfig {
     /// OTP: `erts/preloaded/src/erlang.erl` line 7960 `stderr_to_stdout`
     /// option. Used by `peer.erl` when spawning attached child nodes.
     pub stderr_to_stdout: bool,
+}
+
+impl PortConfig {
+    /// The OTP port name for `erlang:port_info(P, name)`: the explicit `name`
+    /// if set, else the `program` (the fallback for direct construction sites
+    /// that do not distinguish the user command from the resolved executable).
+    pub fn port_name(&self) -> &str {
+        if self.name.is_empty() {
+            &self.program
+        } else {
+            &self.name
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -531,7 +558,7 @@ impl Port {
             return Ok(Self {
                 id,
                 owner_pid,
-                name: config.program.clone(),
+                name: config.port_name().to_string(),
                 os_pid,
                 binary_mode: config.binary_mode,
                 packet: config.packet,
@@ -547,7 +574,7 @@ impl Port {
         Ok(Self {
             id,
             owner_pid,
-            name: config.program.clone(),
+            name: config.port_name().to_string(),
             os_pid,
             binary_mode: config.binary_mode,
             packet: config.packet,
