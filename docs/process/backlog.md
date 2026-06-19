@@ -1192,25 +1192,6 @@ Items the design deliberately does NOT own (kept here):
 - **PKCS#12 parsing** (#75) -- `.p12` / `.pfx` cert bundle loading.
   v0.6-CONTINGENT (trigger: operator with PKCS#12 provisioning).
 
-### Binary_to_term safety (single-tenant)
-
-- **`binary_to_term/2 [safe]` EXPORT_EXT active-export liveness (the only
-  residual; the safe atom-gate SHIPPED).** Verified vs OTP 29.0.1: the safe
-  prescan (`dreamvm-etf::codec.rs` `prescan_atoms_safe`) is complete + wired
-  into `bif_binary_to_term_2` and OTP-faithful -- modern OTP `[safe]` gates
-  ATOMS only (rejects novel atoms; the legacy "funs->badarg" is gone: a
-  `NEW_FUN_EXT` whose atoms exist decodes fine on both VMs; legacy `FUN_EXT`
-  is undecodable either way). Differential-tested (golden OTP bytes). The ONE
-  remaining gap: OTP rejects an `fun M:F/A` (`EXPORT_EXT`) under `[safe]` if
-  the MFA is not a currently-LOADED export (`external.c` `erts_active_export_entry`)
-  even when all three atoms exist; DREAM's codec admits any export whose atoms
-  exist. That liveness check needs the loaded-code table, so it belongs in the
-  `binary_to_term/2` BIF tier (`dreamvm-bif-erlang`), not the format crate.
-  Narrow (the MFA must be unloaded AND its atoms already-existing). Also: the
-  `term_to_binary.rs` doc comments (~L454-455, L517, "forbids Fun
-  deserialization / rejects Fun terms") are stale vs modern OTP -- safe gates
-  atoms, not funs -- correct them when that crate is next touched.
-
 ## Production monitor hooks
 
 > Classified in ADR 0016 / the observability design (section 2 +
@@ -1521,38 +1502,17 @@ direction already settled.
   half (`setup_closure_entry`/`ApplyFunCall`, interp lib.rs ~4604-4660)
   is still deferred. (Related: the `apply_fun` substrate smell in the
   cross-cutting observations.)
-- **Self-mailbox sweep capability (BIF-driven `receive ... after 0`
-  equivalent) -- DESIGNED.** OTP does NOT rewrite another process's mailbox
-  for any of these consumers (verified): `inet:tcp_sync_input/3`
-  (`inet.erl:4623`) and `pg:flush/1` (`pg.erl:672`) are caller-side
-  `receive Pat -> ... after 0` loops over the caller's OWN queue;
-  `ssl:controlling_process/2` (`ssl.erl:2745` -> `ssl_gen_statem:new_user`,
-  `ssl_gen_statem.erl:815`) does not flush at all (it swaps the monitor +
-  user pid). DREAM lost the Erlang-level loop by reimplementing inet/ssl/pg
-  as native Rust, so the heavyweight "drain/rewrite ANOTHER process's
-  mailbox via the scheduler" primitive the backlog imagined is NOT
-  OTP-faithful and NOT needed. DECISION: add a synchronous **self-mailbox
-  sweep** to `dreamvm-process`
-  (`Process::sweep_mailbox(FnMut(&Term) -> SweepAction{Keep|Remove|Forward{to}})`),
-  exposed via `ProcessBifCtx::flush_mailbox_matching`. Synchronous because
-  the target is always `self` on its home scheduler (no cross-process reach,
-  no new `CrossSchedSignal`, no `BifReturn::Trap`); flush the signal queue
-  first (the receive-path drain) to honour `after 0`; FIFO/receive-order
-  preserved for `Keep`. `Forward{to}` MUST delegate to `ProcessTable::send`
-  so the C4 off-heap detach (`table.rs:368` `detach_remote_msg` ->
-  `copy_into(off_heap)`) and cross-sched routing are inherited, never
-  hand-rolled; `Remove` drops in place (no cross-boundary move).
-  Consumers: (a) **inet `controlling_process/2`** -- `Forward` queued
-  `{tcp|udp|tcp_closed|udp_closed|inet_async,Socket,_}` to the new owner
-  (only messages enqueued since the last `socket_delivery` drain; undrained
-  data is already re-targeted by `set_owner`, `tcp.rs:1686`). (b) **pg
-  `demonitor/2`** -- `Remove` queued `{Ref,join|leave,_,_}`. (c) **ssl
-  `controlling_process/2`** -- NO flush (OTP doesn't; the `set_owner`
-  re-target suffices; close this leg). (d) Dist `DemonitorPName` does NOT
-  need this (only removes a `monitors_in` entry). Differential tests vs
-  pinned C BEAM with data queued BEFORE the transfer. Plan: `dreamvm-process`
-  primitive (+ FIFO/Remove/Forward unit tests) -> `ProcessBifCtx` exposure
-  -> inet + pg consumers -> differential.
+- **Self-mailbox sweep -- pg `demonitor/2` flush (the last consumer; primitive
+  + inet leg SHIPPED).** The `Process::sweep_mailbox`/`ProcessTable::sweep_self_mailbox`
+  primitive + `ProcessBifCtx::flush_mailbox_matching` shipped, and the inet
+  `controlling_process/2` flush is wired (via the interp-intercept pattern,
+  forwarding OTP's `tcp_sync_input/3` message shapes to the new owner; ssl
+  needs no flush, confirmed -- both legs closed). REMAINING: the **pg
+  `demonitor/2`** consumer -- `Remove` queued `{Ref, join|leave, _, _}` from
+  the caller's own mailbox (OTP `pg:flush/1`, `pg.erl:672`), wired the same way
+  (an interp-intercept on `pg:demonitor/2` driving `flush_mailbox_matching`
+  with a Remove predicate). Needs the pg BIF + interp; differential vs C BEAM
+  with a join/leave notification queued before the demonitor.
 - **pg per-scope host isolation -- BIF-dispatch wiring (host half DONE).** The
   host half landed: `dreamvm-host-runtime` now keeps one independent `PgHost`
   registry per scope (`HashMap<Atom, PgHost>` in `task.rs`, lazily created),
