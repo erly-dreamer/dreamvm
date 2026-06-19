@@ -682,6 +682,34 @@ remaining io-encoding residuals are above (the `dream escript` `~ts` UTF-8
 follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
 `-noshell` standard_io latin1 down-code shipped.
 
+- `rand:` native module (`dreamvm-bif-erlang::rand_mod`) residual surface.
+  The core seeded-reproducibility spine is OTP-faithful (verified vs pinned
+  OTP 29.0.1): `exsss`/`exrop`/`exsp` `uniform/0,1` + `uniform_s/1,2` (incl.
+  the `?uniform_range` integer path and the `uniform_range/4` multi-word
+  bignum path for `N > 2^58`), `normal/0,2,3`, the `[S0|S1]` improper-list
+  state shape, and `export_seed/0` round-trip all byte-match C BEAM. Residual
+  gaps, none blocking the named reproducibility bar:
+  - **`exsplus` legacy alias diverges.** DREAM aliases both `exsp` and
+    `exsplus` to the modern xorshift116+ (`exsp`) semantics. `exsp` byte-
+    matches OTP; `rand:seed(exsplus, _)` does NOT -- OTP's legacy `exsplus`
+    is the `max`-based skewed-probability algorithm (`mk_alg(exsplus)`:
+    `max=>?MASK(58)`, no `bits`/`weak_low_bits`) with a different float low
+    bit and a `(V rem N)+1`/scaled integer path. Give `exsplus` its own
+    `max`-based `Alg` variant when an `exsplus`-named consumer surfaces.
+  - **Missing algorithms:** `exro928ss`, `exs1024s`, `exs64`, `exs1024`
+    (and `mwc59`/`dummy`) are not implemented; seeding them raises `badarg`
+    where OTP succeeds. Add per OTP `rand.erl` when a consumer needs them.
+  - **Missing surface:** `uniform_real/0` + `uniform_real_s/1`, `bytes/1` +
+    `bytes_s/2`, and `jump/0,1` are not registered as BIFs. The algorithms
+    are specced in OTP `rand.erl` (`uniform_real_s/1`, `bytes_r/*`,
+    `exsplus_jump`/`exrop_jump` with `?JUMPCONST1/2` / `?JUMP_116`); port
+    them into `rand_mod` against captured OTP streams.
+  - **Handler-map closures + `max` key:** DREAM's handler map omits the
+    `next`/`uniform`/`uniform_n`/`jump` fun values (cannot build callable
+    funs from the BIF surface) and adds a `max` key to the 58-bit algs that
+    OTP only carries on legacy `max`-based ones. Data fields match; the
+    closures are unrepresentable until the BIF surface can mint fun values.
+
 ## Network / TLS
 
 - **Ranch echo round-trip probe** -- static investigation complete;
