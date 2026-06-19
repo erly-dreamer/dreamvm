@@ -137,14 +137,14 @@ loop(Opts, Device) ->
         %% -- output requests --------------------------------------------------
 
         {io_request, From, ReplyAs, {put_chars, _Encoding, Chars}} ->
-            write_chars(Device, Chars),
+            write_chars(Device, Chars, effective_encoding(Opts)),
             reply(From, ReplyAs, ok),
             loop(Opts, Device);
 
         {io_request, From, ReplyAs, {put_chars, _Encoding, Mod, Fun, Args}} ->
             try apply(Mod, Fun, Args) of
                 Chars when is_list(Chars); is_binary(Chars) ->
-                    write_chars(Device, Chars),
+                    write_chars(Device, Chars, effective_encoding(Opts)),
                     reply(From, ReplyAs, ok);
                 _ ->
                     reply(From, ReplyAs, {error, request})
@@ -156,7 +156,7 @@ loop(Opts, Device) ->
 
         %% BC with pre-R13: {put_chars, Chars} (latin1 implied)
         {io_request, From, ReplyAs, {put_chars, Chars}} ->
-            write_chars(Device, Chars),
+            write_chars(Device, Chars, effective_encoding(Opts)),
             reply(From, ReplyAs, ok),
             loop(Opts, Device);
 
@@ -243,10 +243,10 @@ handle_requests([{setopts, NewOpts} | Rest], From, ReplyAs, Opts, Device) ->
     Merged = merge_opts(NewOpts, Opts),
     handle_requests(Rest, From, ReplyAs, Merged, Device);
 handle_requests([{put_chars, _Encoding, Chars} | Rest], From, ReplyAs, Opts, Device) ->
-    write_chars(Device, Chars),
+    write_chars(Device, Chars, effective_encoding(Opts)),
     handle_requests(Rest, From, ReplyAs, Opts, Device);
 handle_requests([{put_chars, Chars} | Rest], From, ReplyAs, Opts, Device) ->
-    write_chars(Device, Chars),
+    write_chars(Device, Chars, effective_encoding(Opts)),
     handle_requests(Rest, From, ReplyAs, Opts, Device);
 handle_requests([_ | Rest], From, ReplyAs, Opts, Device) ->
     %% Unknown sub-request: skip, continue.
@@ -283,9 +283,73 @@ reply(From, ReplyAs, Reply) ->
 %% and re-enter this server. The `standard_io` device resolves to this
 %% process's group leader, which is self (a registered server has no explicit
 %% GL), so DREAM takes the fast path straight to host stdout.
-write_chars(Device, Chars) ->
-    try io:put_chars(Device, Chars) catch _:_ -> ok end,
+write_chars(Device, Chars, Encoding) ->
+    Bytes = encode_for_device(Chars, Encoding),
+    try io:put_chars(Device, Bytes) catch _:_ -> ok end,
     ok.
+
+%% The effective output encoding of this server, read from its stored opts.
+%% Defaults to `latin1` (the OTP `-noshell` standard_io default) when no
+%% `{encoding, _}` opt has been set -- matching `?DEFAULT_OPTS`.
+effective_encoding(Opts) ->
+    proplists:get_value(encoding, Opts, latin1).
+
+%% Down-code output to match C BEAM's `-noshell` standard_io behaviour.
+%%
+%% A `~ts` request reaches this server in one of two shapes, and BOTH may carry
+%% codepoints above 255:
+%%
+%%   * `{put_chars, unicode, Chars}` -- `Chars` is a unicode binary or charlist
+%%     the producer already assembled.
+%%   * `{put_chars, unicode, io_lib, format, Args}` -- the function form; we
+%%     `apply(io_lib, format, Args)`, which returns a *deep charlist of
+%%     codepoints* (e.g. `[[8364]]`), NOT UTF-8 bytes.
+%%
+%% So the payload is unicode codepoints, not pre-encoded bytes:
+%% `iolist_to_binary/1` would raise `badarg` on any codepoint > 255 (which
+%% crashed the io_server and wedged the caller's io trap). Down-code each
+%% codepoint per OTP's `prim_tty:char_to_latin1/2` (lib/kernel/src/prim_tty.erl)
+%% for the non-tty case:
+%%
+%%   * `CP >= 512` (16#200) -> the literal ASCII escape `\x{HEX}` with uppercase
+%%     hex digits, no leading zeros (`integer_to_binary(CP, 16)`).
+%%   * otherwise (CP < 512) -> the single byte `<<CP>>`, which truncates a
+%%     256..511 codepoint to its low byte (`CP band 255`), as `<<CP>>` does.
+%%
+%% The octal `\NNN` middle clause of `char_to_latin1/2` is gated on `TTY=true`
+%% and so does NOT apply to the non-tty `-noshell` server. Proven against
+%% OTP 29: `[233]` -> `e9`; `[256]` -> `00`; `[300]` -> `2c`; `[511]` -> `ff`;
+%% `[512]` -> `\x{200}`; `[8364]` -> `\x{20AC}`.
+encode_for_device(Chars, latin1) ->
+    downcode_latin1(Chars, <<>>);
+encode_for_device(Chars, _Encoding) ->
+    Chars.
+
+%% Walk an iodata payload of unicode codepoints, appending each codepoint's
+%% latin1 down-coded byte(s). An embedded binary is treated as UTF-8 bytes and
+%% decoded a codepoint at a time; an embedded integer is a codepoint directly;
+%% nested lists recurse. A binary byte that is not a valid UTF-8 sequence start
+%% (a raw latin1 byte that never went through ~ts conversion) passes through.
+downcode_latin1([], Acc) ->
+    Acc;
+downcode_latin1([H | T], Acc) when is_integer(H) ->
+    downcode_latin1(T, <<Acc/binary, (latin1_bytes(H))/binary>>);
+downcode_latin1([H | T], Acc) ->
+    downcode_latin1(T, downcode_latin1(H, Acc));
+downcode_latin1(<<C/utf8, Rest/binary>>, Acc) ->
+    downcode_latin1(Rest, <<Acc/binary, (latin1_bytes(C))/binary>>);
+downcode_latin1(<<Byte, Rest/binary>>, Acc) ->
+    downcode_latin1(Rest, <<Acc/binary, Byte>>);
+downcode_latin1(<<>>, Acc) ->
+    Acc.
+
+%% One codepoint to its latin1 down-coded byte(s), per OTP
+%% `prim_tty:char_to_latin1/2` for the non-tty case: escape at 16#200+,
+%% otherwise the truncated low byte.
+latin1_bytes(C) when C >= 512 ->
+    <<"\\x{", (integer_to_binary(C, 16))/binary, "}">>;
+latin1_bytes(C) ->
+    <<C>>.
 
 %% Merge a new proplist of opts into the stored opts. Later entries in
 %% NewOpts win over existing entries (matching OTP's do_setopts behaviour

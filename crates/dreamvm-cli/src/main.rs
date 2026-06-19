@@ -1096,11 +1096,22 @@ fn main() -> ExitCode {
         Command::Cluster(args) => cluster_cmd::run(args),
         Command::Doctor(args) => doctor_cmd::run(args),
         Command::Erl(mut args) => {
-            // `dream erl` is a discoverable alias for `dream daemon --shell`:
-            // it forces the interactive-shell flag on regardless of how the
-            // operator typed the command. Phase 2 of
-            // `docs/design/interactive-erl-shell.md`.
-            args.shell = true;
+            // `dream erl` is a discoverable alias for `dream daemon --shell`,
+            // but the shell decision must respect OTP's shell-suppressor flags.
+            // Bare `dream erl` opens the REPL (`erl_shim_wants_shell([]) == true`);
+            // `-noshell`/`-noinput`/`-nouser`/`-user` defer to the flag-derived
+            // decision so the headless `dreamvm_user_io` server (latin1 std_io)
+            // is installed instead of the interactive UTF-8 `user_drv`. Without
+            // this, `-noshell` printed UTF-8 where C BEAM down-codes to latin1.
+            // Phase 2 of `docs/design/interactive-erl-shell.md`.
+            args.shell = args.shell || daemon_cmd::erl_shim_wants_shell(&args.erl_flags);
+            // `dream erl` is a user-facing `erl`: stdout belongs to the program
+            // (the REPL, or an `-eval` result), never the `dreamvm daemon: ...`
+            // boot notes. Shell mode already demotes them via SHELL_MODE, but a
+            // `-noshell` run (shell=false) must too -- otherwise the banner +
+            // boot notes leak onto the `-eval` stdout contract. `run_as_erl_tool`
+            // sets this for the other launchers; the `erl` arm bypasses it.
+            daemon_cmd::mark_quiet_launcher();
             daemon_cmd::run(args)
         }
         Command::Erlc { args } => daemon_cmd::run_as_erl_tool("erlc", erlc_erl_flags(args)),

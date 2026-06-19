@@ -101,6 +101,19 @@ static SHELL_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// scraped by the integration tests.
 static QUIET_LAUNCHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Mark this run as an OTP-tool launcher invocation so the DREAM banner and
+/// `dreamvm daemon: ...` progress notes are demoted to `tracing` (off by
+/// default; `DREAM_LOG=info` recovers them).
+///
+/// `run_as_erl_tool` sets this for `erlc`/`escript`/`iex`/... The `dream erl`
+/// arm in `main.rs` routes through `run` (not `run_as_erl_tool`) to preserve
+/// the interactive REPL, so it must set the flag itself. Without this, a
+/// `-noshell` `dream erl` (shell=false, so SHELL_MODE off) would leak the
+/// banner + boot notes onto stdout, corrupting the `-eval` output contract.
+pub(crate) fn mark_quiet_launcher() {
+    QUIET_LAUNCHER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether daemon progress notes should be suppressed (demoted to `tracing`).
 ///
 /// True in interactive shell mode (`dream erl`) and in OTP-tool launcher mode
@@ -578,7 +591,7 @@ fn erl_shim_sees_flag(erl_flags: &[String], needle: &str) -> bool {
 ///
 /// Scanning stops at `-extra`: everything after it belongs to
 /// `init:get_plain_arguments/0`, not the flag set.
-fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
+pub(crate) fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
     let detached = erl_shim_sees_flag(erl_flags, "-detached");
     let mut wants = true;
     let mut i = 0;
@@ -2622,12 +2635,20 @@ fn configure_code_path(
     // `needs_otp_libs` here, so kernel/stdlib join the path. Elixir's sibling
     // app ebins (eex/iex/logger/mix/...) are then added by `elixir:start/2` via
     // `code:add_pathsa/2` once `-elixir_root` is honoured (init:get_argument).
-    let needs_otp_libs = args.shell || args.boot.is_some();
+    //
+    // `!erl_flags.is_empty()` widens the gate to cover `dream erl -noshell
+    // -eval '...'` with no `-pa`/`-boot`: such a run is shell=false yet still
+    // needs kernel/stdlib so `io:format`/`-eval` resolve. (Empirically: without
+    // this, `-noshell -eval 'io:format(...)'` resolved no `io` module and
+    // printed nothing.) A bare `dream daemon` with no erl_flags keeps the
+    // old config-only behaviour.
+    let needs_otp_libs = args.shell || args.boot.is_some() || !args.erl_flags.is_empty();
     if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
         match discover_otp_lib_ebins() {
             Some((root, ebins)) => {
-                // Only reachable in shell mode (`args.shell` gate above);
-                // tracing keeps the REPL tty clean, `DREAM_LOG=info` recovers it.
+                // Reached via the `needs_otp_libs` gate (shell, an explicit
+                // -boot, or any erl_flags). Tracing keeps the REPL tty / the
+                // `-noshell -eval` stdout clean; `DREAM_LOG=info` recovers it.
                 tracing::info!(
                     root = %root.display(),
                     "using OTP libs from discovered install"
@@ -8124,6 +8145,22 @@ mod tests {
     #[test]
     fn erl_shim_bare_invocation_wants_shell() {
         assert!(erl_shim_wants_shell(&[]));
+    }
+
+    /// `dream erl` computes its shell flag from `erl_shim_wants_shell` so the
+    /// `Command::Erl` arm in main.rs no longer hardcodes `shell = true`. Bare
+    /// `dream erl` keeps the REPL on; `dream erl -noshell ...` defers to the
+    /// flag-derived decision (off) so the headless latin1 std_io server is
+    /// installed instead of the interactive UTF-8 `user_drv`. Guards the
+    /// `-noshell` ~ts down-code fix without an OTP install.
+    #[test]
+    fn dream_erl_arm_shell_flag_follows_suppressors() {
+        // Bare `dream erl`: shell on.
+        assert!(false || erl_shim_wants_shell(&[]));
+        // `dream erl -noshell -eval '...'`: shell off.
+        assert!(!(false || erl_shim_wants_shell(&flags(&["-noshell", "-eval", "ok"]))));
+        // `dream erl -noinput`: shell off.
+        assert!(!(false || erl_shim_wants_shell(&flags(&["-noinput"]))));
     }
 
     /// Distribution flags alone do not suppress the shell:
