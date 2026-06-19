@@ -3188,6 +3188,92 @@ mod gl_routing_tests {
             "trap future must be Ready after slot is filled by GL DOWN"
         );
     }
+
+    /// Regression: a NORMAL `{io_reply, Ref, ok}` must remove the monitor the
+    /// io_request round-trip placed on the io-server, mirroring OTP's
+    /// `erlang:demonitor(Mref, [flush])` in `io.erl::execute_request/3`.
+    ///
+    /// Before the fix, `send_io_request_to_pid` monitored the GL (so a dead GL
+    /// resolves the trap -- the F11 path above) but never demonitored on the
+    /// happy path. Every `io:format` therefore leaked one monitor on the GL,
+    /// and when the GL (or a transient io-server it relayed through) later
+    /// exited, a spurious `{'DOWN', Ref, process, Pid, normal}` landed in the
+    /// caller's mailbox. A do-nothing escript ended up with several stray DOWN
+    /// messages that C BEAM never produces.
+    ///
+    /// OTP source: lib/stdlib/src/io.erl::execute_request/3 --
+    ///   `receive {io_reply, Mref, Reply} -> erlang:demonitor(Mref, [flush]), ...`
+    #[test]
+    fn io_reply_demonitors_the_io_server_no_leaked_monitor() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller_erl = table.spawn(SpawnOpts::default());
+        let gl_erl = table.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        {
+            let proc = table.get_mut(&caller_erl).unwrap();
+            proc.group_leader = Some(gl_erl.clone());
+        }
+
+        // BIF call: local live GL -> Trap. This registers a reply slot AND a
+        // monitor on the GL (keyed by the reply ref).
+        let r = bif_io_format_1_inner(&caller, estr("hello~n"), &mut table).unwrap();
+        assert!(
+            matches!(r, BifReturn::Trap(_)),
+            "live local GL must return a Trap"
+        );
+
+        // The monitor is present while the request is outstanding.
+        let mons_pending = table
+            .get(&caller_erl)
+            .map(|p| p.monitors_out.len())
+            .unwrap_or(0);
+        assert_eq!(
+            mons_pending, 1,
+            "the io_request round-trip must monitor the io-server while pending"
+        );
+
+        // Pull the io_request out of the GL's mailbox to learn ReplyAs (the ref
+        // that is ALSO the monitor ref), then deliver the normal io_reply.
+        let req = table
+            .get(&gl_erl)
+            .and_then(|p| p.mailbox.peek_all().first().cloned())
+            .expect("GL must have received the io_request");
+        let ReprView::Tuple(fields) = req.view() else {
+            panic!("io_request must be a tuple");
+        };
+        let reply_as = fields[2].clone();
+        let reply = Term::tuple(vec![atom("io_reply"), reply_as, atom("ok")]);
+        table.send_with_token(&caller_erl, reply, None);
+
+        // The slot must be consumed...
+        assert_eq!(
+            table
+                .get(&caller_erl)
+                .map(|p| p.io_reply_waiters.len())
+                .unwrap_or(99),
+            0,
+            "io_reply must consume the reply slot"
+        );
+
+        // ...AND the monitor on the GL must be gone (OTP demonitor+flush).
+        let mons_after = table
+            .get(&caller_erl)
+            .map(|p| p.monitors_out.len())
+            .unwrap_or(99);
+        assert_eq!(
+            mons_after, 0,
+            "a normal io_reply must demonitor the io-server (OTP demonitor(Mref, [flush])); \
+             a lingering monitor leaks spurious {{'DOWN',...}} messages into the mailbox"
+        );
+
+        // And the caller's mailbox must NOT carry a leaked DOWN.
+        let mailbox_len = table.get(&caller_erl).map(|p| p.mailbox.len()).unwrap_or(0);
+        assert_eq!(
+            mailbox_len, 0,
+            "no DOWN (or any) message may leak into the caller's mailbox on a clean io_reply"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -2835,6 +2835,25 @@ impl ProcessTable {
                     if let Ok(mut guard) = slot.lock() {
                         *guard = Some(reply);
                     }
+                    // The io_request round-trip (`send_io_request_to_pid`)
+                    // monitored the io-server using `erl_ref` as the monitor ref
+                    // so a dead io-server resolves the trap (the F11 path). OTP's
+                    // `io.erl::execute_request/3` demonitors with `[flush]` the
+                    // instant the `{io_reply, Mref, Reply}` arrives:
+                    //   `receive {io_reply, Mref, Reply} ->
+                    //        erlang:demonitor(Mref, [flush]), ...`
+                    // Without this, every io:format leaks a monitor on the GL,
+                    // and a later io-server exit drops a spurious
+                    // `{'DOWN', Ref, process, Pid, normal}` into the caller's
+                    // mailbox -- a do-nothing escript accumulated several DOWNs
+                    // C BEAM never produces. Capture the monitor target now (the
+                    // observer is this `send` target -- the caller awaiting the
+                    // reply) and demonitor+flush after the `proc` borrow ends.
+                    let demonitor_target = proc.monitors_out.get(&erl_ref).cloned();
+                    if let Some(mon_target) = demonitor_target {
+                        let observer = target.clone();
+                        self.demonitor(&observer, &mon_target, &MonitorRef(erl_ref), true);
+                    }
                     // Slot filled; skip mailbox delivery entirely.
                     return true;
                 }
