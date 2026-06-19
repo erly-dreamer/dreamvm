@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-19T18:58:55Z"
-git_commit   = "34fbac402555fe269ecec545e9747cffe46585f3"
+generated_at = "2026-06-19T19:33:21Z"
+git_commit   = "401b9e9f62a53bb2a0b320a7e872485778d8aa56"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
