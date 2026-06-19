@@ -8155,12 +8155,14 @@ mod tests {
     /// `-noshell` ~ts down-code fix without an OTP install.
     #[test]
     fn dream_erl_arm_shell_flag_follows_suppressors() {
-        // Bare `dream erl`: shell on.
-        assert!(false || erl_shim_wants_shell(&[]));
+        // The `dream erl` arm computes `args.shell || erl_shim_wants_shell(flags)`;
+        // args.shell defaults false, so the flag scan decides. Bare `dream erl`:
+        // shell on.
+        assert!(erl_shim_wants_shell(&[]));
         // `dream erl -noshell -eval '...'`: shell off.
-        assert!(!(false || erl_shim_wants_shell(&flags(&["-noshell", "-eval", "ok"]))));
+        assert!(!erl_shim_wants_shell(&flags(&["-noshell", "-eval", "ok"])));
         // `dream erl -noinput`: shell off.
-        assert!(!(false || erl_shim_wants_shell(&flags(&["-noinput"]))));
+        assert!(!erl_shim_wants_shell(&flags(&["-noinput"])));
     }
 
     /// Distribution flags alone do not suppress the shell:
