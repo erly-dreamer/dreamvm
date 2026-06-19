@@ -143,7 +143,14 @@ fn make_listener(bif_table: &BifTable) -> (Term, u16) {
     let listen_ref = bif_table
         .lookup("gen_tcp", "listen", 2)
         .expect("gen_tcp:listen/2 registered");
-    let listen_args = vec![Term::from(0i64), Term::nil()];
+    // Open in binary mode: OTP's gen_tcp default is `list`, and these trap
+    // tests assert binary recv payloads. A real binary-wanting consumer asks
+    // for `binary` explicitly; the accepted socket inherits the listener mode.
+    let binary_opts = Term::cons(
+        Term::atom(erly_symbols::Atom::from_utf8(b"binary").expect("atom")),
+        Term::nil(),
+    );
+    let listen_args = vec![Term::from(0i64), binary_opts];
     let listen_res = expect_term(
         bif_table
             .dispatch(listen_ref, &listen_args)
