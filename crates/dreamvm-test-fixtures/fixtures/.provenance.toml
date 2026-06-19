@@ -10,6 +10,7 @@ git_commit   = "b3364f6a8fc4a24123b7ac87300cd22deaa4e81c"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
+apply_intercept_dispatch_test = "145b49c3ac66a9a0d1241eb62d91405bc00d697da6f6d259cfd7bc33f2810509"
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
 b1_app_driver = "8e3866385ed51fe8850f231a8476aebc9f9e16d2fc2c4aa80faab73063c3a82f"
 b1_simple_app = "f40dfb0c021436a8b5b88e4f9f3c9b176b1388bc3c20faf34cc6e0943da86c43"

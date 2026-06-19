@@ -230,6 +230,11 @@ static FOLDL_CLOSURE_ENV_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/foldl_closure_env_test.beam");
 static PARALLEL_POOL_APPLY_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/parallel_pool_apply_test.beam");
+// Dynamic-apply intercept-dispatch consolidation: direct vs apply differential
+// for the previously-diverging intercept families (erlang:hibernate/3,
+// code:soft_purge/1 + code:purge/1, maps:iterator/2 fun-comparator HO form).
+static APPLY_INTERCEPT_DISPATCH_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/apply_intercept_dispatch_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
 static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold_throw_probe.beam");
 // Chain T: large-map iteration order (100-entry map) and cross-path map equality.
@@ -1172,6 +1177,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.5 Phase 3 iter 30: closure-with-env passed to lists:foldl/3.
         "foldl_closure_env_test" => FOLDL_CLOSURE_ENV_TEST_BEAM,
         "parallel_pool_apply_test" => PARALLEL_POOL_APPLY_TEST_BEAM,
+        "apply_intercept_dispatch_test" => APPLY_INTERCEPT_DISPATCH_TEST_BEAM,
         // v0.4 A1d receive-marker opcode-coverage fixture.
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
@@ -1457,6 +1463,7 @@ pub fn fixture_path(name: &str) -> PathBuf {
 pub fn list_fixtures() -> &'static [&'static str] {
     &[
         "alloc_pressure_probe",
+        "apply_intercept_dispatch_test",
         "arith",
         "b1_app_driver",
         "b1_simple_app",
