@@ -95,6 +95,166 @@ static TLS_LISTENER_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<TlsListener
 static TLS_SOCKET_TABLE: OnceLock<StdMutex<HashMap<usize, Resource<TlsSocketState>>>> =
     OnceLock::new();
 
+/// Process-global client session store for TLS session resumption.
+///
+/// rustls's resumption is keyed off a `ClientSessionStore` carried by the
+/// `ClientConfig`. DREAM rebuilds a fresh `ClientConfig` on every
+/// `ssl:connect/3,4` call, so a per-config store (rustls's default) is
+/// created and dropped each call -- a second connect could never reuse the
+/// first connect's ticket/session. Sharing one process-global store across
+/// every `ssl:connect` makes resumption observable: the ticket a server
+/// issues on the first connection is found and offered on the second.
+///
+/// This mirrors OTP's per-VM session cache (`ssl_session_cache`), which is a
+/// single process-wide table the client consults across `ssl:connect` calls.
+/// The store is keyed internally by server name, so connections to different
+/// hosts do not cross-contaminate. 256 entries matches rustls's own default
+/// (`Resumption::in_memory_sessions`).
+///
+/// OTP: `ssl_manager` / `ssl_session_cache` (`lib/ssl/src/ssl_session.erl`);
+/// `{reuse_sessions, true}` and `{session_tickets, auto}` consult this cache.
+static CLIENT_SESSION_STORE: OnceLock<Arc<dyn rustls::client::ClientSessionStore>> =
+    OnceLock::new();
+
+/// Return the shared process-global client session store, initialising it on
+/// first use with a 256-entry in-memory cache (rustls's recommended default).
+fn client_session_store() -> Arc<dyn rustls::client::ClientSessionStore> {
+    CLIENT_SESSION_STORE
+        .get_or_init(|| Arc::new(rustls::client::ClientSessionMemoryCache::new(256)))
+        .clone()
+}
+
+/// A `ServerCertVerifier` that accepts any server certificate.
+///
+/// Backs the client-side `{verify, verify_none}` option (dev/test). Lifted to
+/// module scope (rather than a per-call local type) so the resumption path can
+/// hand out a *single shared `Arc`* across `ssl:connect` calls: rustls binds a
+/// stored TLS session to the verifier `Arc` it was created with
+/// (`persist::compatible_config` uses `Weak::ptr_eq`), so a fresh verifier per
+/// connect would defeat resumption.
+#[derive(Debug)]
+struct VerifyNone;
+
+impl rustls::client::danger::ServerCertVerifier for VerifyNone {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Process-global shared `VerifyNone` for the resumption path. See `VerifyNone`.
+static SHARED_VERIFY_NONE: OnceLock<SharedServerVerifier> = OnceLock::new();
+
+fn shared_verify_none() -> SharedServerVerifier {
+    SHARED_VERIFY_NONE
+        .get_or_init(|| Arc::new(VerifyNone))
+        .clone()
+}
+
+/// Process-global shared no-client-auth resolver for the resumption path.
+///
+/// rustls's `with_no_client_auth()` allocates a *fresh* `FailResolveClientCert`
+/// `Arc` each call; `persist::compatible_config` rejects resumption when the
+/// `ResolvesClientCert` `Arc` differs between the storing and resuming connect.
+/// Sharing one instance keeps the no-client-cert resumption path compatible.
+static SHARED_NO_CLIENT_AUTH: OnceLock<Arc<dyn rustls::client::ResolvesClientCert>> =
+    OnceLock::new();
+
+fn shared_no_client_auth() -> Arc<dyn rustls::client::ResolvesClientCert> {
+    SHARED_NO_CLIENT_AUTH
+        .get_or_init(|| {
+            // A client config with no client cert; reuse its resolver. The
+            // simplest stable source of the `FailResolveClientCert` resolver is
+            // to construct one config and steal its resolver Arc.
+            let cfg = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(shared_verify_none())
+                .with_no_client_auth();
+            cfg.client_auth_cert_resolver.clone()
+        })
+        .clone()
+}
+
+/// Shorthand for a type-erased shared server-cert verifier `Arc`.
+type SharedServerVerifier = Arc<dyn rustls::client::danger::ServerCertVerifier>;
+
+/// Process-global cache of `verify_peer` server-cert verifiers, keyed by the
+/// (sorted, concatenated) DER bytes of the trust-anchor set.
+///
+/// rustls binds a stored TLS session to the verifier `Arc` it was built with
+/// (`persist::compatible_config`), so resuming a `verify_peer` connection
+/// requires the *same* `WebPkiServerVerifier` `Arc` to be reused for the same
+/// root set. DREAM rebuilds `ClientConfig` per `ssl:connect`, so without this
+/// cache a production HTTPS client using stable system roots
+/// (`public_key:cacerts_get()`) would build a fresh verifier each time and
+/// never resume. The cache returns the same `Arc` for an identical root set.
+static VERIFY_PEER_VERIFIERS: OnceLock<StdMutex<HashMap<Vec<u8>, SharedServerVerifier>>> =
+    OnceLock::new();
+
+/// Return a shared `WebPkiServerVerifier` `Arc` for `root_store`, building and
+/// caching one keyed by the root set's DER bytes on first use. `None` if the
+/// root store is empty or the verifier cannot be built (caller falls back to
+/// the default per-connect path, i.e. resumption simply won't engage).
+fn shared_verify_peer(
+    root_store: &rustls::RootCertStore,
+    key: &[u8],
+) -> Option<SharedServerVerifier> {
+    if root_store.is_empty() {
+        return None;
+    }
+    let cache = VERIFY_PEER_VERIFIERS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    if let Some(v) = guard.get(key) {
+        return Some(v.clone());
+    }
+    let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store.clone()))
+        .build()
+        .ok()?;
+    let dyn_v: SharedServerVerifier = verifier;
+    guard.insert(key.to_vec(), dyn_v.clone());
+    Some(dyn_v)
+}
+
+/// Build the cache key for a root set: each anchor's DER bytes, sorted so the
+/// key is order-independent, length-prefixed to avoid ambiguous concatenation.
+fn root_set_key(ders: &[Vec<u8>]) -> Vec<u8> {
+    let mut sorted: Vec<&Vec<u8>> = ders.iter().collect();
+    sorted.sort();
+    let mut key = Vec::new();
+    for der in sorted {
+        key.extend_from_slice(&(der.len() as u32).to_le_bytes());
+        key.extend_from_slice(der);
+    }
+    key
+}
+
 fn tls_listener_table() -> &'static StdMutex<HashMap<usize, Resource<TlsListenerState>>> {
     TLS_LISTENER_TABLE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
@@ -825,6 +985,60 @@ fn parse_listen_alpn(opts: &Term) -> Vec<Vec<u8>> {
     Vec::new()
 }
 
+/// Whether an `ssl:listen/2` options list requests TLS 1.3 session-ticket
+/// issuance, so a resuming client can perform an abbreviated handshake.
+///
+/// rustls's default server `ticketer` is a no-op (`NeverProducesTickets`), so
+/// without this a TLS 1.3 client never receives a NewSessionTicket and can
+/// never resume. TLS 1.2 stateful resumption already works out of the box via
+/// the default 256-entry `session_storage` because the listener reuses its
+/// `ServerConfig` across `transport_accept` calls.
+///
+/// Returns `true` for `{session_tickets, stateless}` / `{session_tickets,
+/// stateful}` or `{reuse_sessions, true | save}`. `{session_tickets,
+/// disabled}` (OTP server default) returns `false`.
+///
+/// OTP: `server_option_tls13()` `{session_tickets, disabled | stateful |
+/// stateless | ...}` (`lib/ssl/src/ssl.erl:2063`) and the server
+/// `{reuse_sessions, boolean()}` option (`lib/ssl/src/ssl.erl:1962`).
+fn parse_server_issues_tickets(opts: &Term) -> bool {
+    let mut current = opts;
+    let mut issues = false;
+    loop {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Tuple(elems) = cell_h.view()
+                    && elems.len() == 2
+                    && let ReprView::Atom(k) = elems[0].view()
+                    && let ReprView::Atom(v) = elems[1].view()
+                {
+                    match (k.atom().as_str(), v.atom().as_str()) {
+                        ("session_tickets", "stateless" | "stateful") => issues = true,
+                        ("reuse_sessions", "true" | "save") => issues = true,
+                        _ => {}
+                    }
+                }
+                current = cell_t;
+            }
+            _ => break,
+        }
+    }
+    issues
+}
+
+/// Install a TLS 1.3 ticketer on a server config so it issues NewSessionTickets
+/// (enabling client-side resumption). Uses the ring provider's recommended
+/// AEAD ticketer. A failure to construct the ticketer is non-fatal -- the
+/// server simply runs without ticket issuance (resumption silently off) rather
+/// than failing the listen, since ticketing is an optimisation, not a
+/// correctness requirement.
+fn apply_server_ticketer(config: &mut ServerConfig) {
+    if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
+        config.ticketer = ticketer;
+    }
+}
+
 fn load_server_config(
     cert_path: &str,
     key_path: &str,
@@ -1218,7 +1432,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
 
     // Build the ServerConfig. If `sni_hosts` is non-empty, use the SNI
     // resolver path; otherwise fall back to the single-cert path.
-    let server_config = if !sni_hosts.is_empty() {
+    let mut server_config = if !sni_hosts.is_empty() {
         // Optional default cert alongside sni_hosts.
         let default_ck = extract_certkey_paths(&opts_term).ok();
         match load_server_config_sni(sni_hosts, default_ck, client_verifier, &alpn_protocols) {
@@ -1236,6 +1450,15 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
             Err(err_term) => return Ok(err_term),
         }
     };
+
+    // TLS 1.3 ticket issuance for client-side session resumption. Default-off
+    // (no ticketer) unless `{session_tickets, stateless|stateful}` /
+    // `{reuse_sessions, true}` is requested, matching OTP's `disabled` server
+    // default. The listener's `ServerConfig` is reused across accepts, so the
+    // TLS 1.2 stateful cache already resumes without extra setup.
+    if parse_server_issues_tickets(&opts_term) {
+        apply_server_ticketer(&mut server_config);
+    }
 
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
@@ -2086,10 +2309,11 @@ pub fn close_owned_sockets_for_owner(
 ///
 /// Return the DER-encoded peer certificate.  `Cert` is a `Repr::Binary`.
 ///
-/// At v0.4 the peer certificate is extracted from the rustls handshake
-/// state immediately after `transport_accept/1` completes.  Server-side
-/// TLS connections will typically not have a peer cert unless mutual TLS
-/// is configured (deferred to v0.5).
+/// The peer certificate is captured from the rustls handshake state at
+/// socket-construction time (`peer_certificates()`), for both client and
+/// server sockets. A server returns the *client's* cert here only under
+/// mutual TLS (`{verify, verify_peer}` + client auth); otherwise
+/// `{error, no_peercert}`. A client returns the server's leaf cert.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:peercert/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "peercert", arity = 1, cost = 3)]
@@ -2331,6 +2555,80 @@ struct TlsConnectOpts {
     /// `tracing::warn!` is emitted once per call and the connection proceeds
     /// without stapling.  See the "OCSP stapling" backlog entry.
     stapling: bool,
+    /// TLS session resumption policy assembled from the OTP knobs
+    /// `{session_tickets, _}` (TLS 1.3) and `{reuse_sessions, _}` (TLS 1.2).
+    /// See `ResumptionPolicy` for the per-value mapping.
+    resumption: ResumptionPolicy,
+}
+
+/// How `ssl:connect/3,4` should configure rustls's resumption store from the
+/// OTP `{session_tickets, _}` (TLS 1.3) and `{reuse_sessions, _}` (TLS 1.2)
+/// option pair.
+///
+/// DREAM implements the *automatic* resumption modes -- the ones rustls can
+/// drive transparently against the process-global session store:
+///
+/// - `{session_tickets, auto}` (TLS 1.3) and `{reuse_sessions, true}`
+///   (TLS 1.2) enable resumption: the store is installed so a later connect
+///   reuses an earlier connection's ticket / session id.
+/// - `{session_tickets, disabled}` (the OTP default) and
+///   `{reuse_sessions, false}` disable resumption for their respective TLS
+///   versions.
+///
+/// `{session_tickets, manual}` (the `{ssl, session_ticket, _}` mailbox round
+/// trip with an explicit `{use_ticket, _}` reply) and the explicit
+/// `{reuse_session, Ref}` form are *not* implemented: both require bridging
+/// the rustls handshake task back to the BEAM scheduler/mailbox, the same
+/// tokio/scheduler-boundary constraint that defers `sni_fun` and `verify_fun`.
+/// Scoped to backlog; see `docs/crates/dreamvm-bif-ssl.md`.
+///
+/// OTP: `client_option_tls13()` `{session_tickets, disabled | manual | auto}`
+/// (`lib/ssl/src/ssl.erl:1631`) and `client_option_pre_tls13()`
+/// `{reuse_sessions, boolean() | save}` (`lib/ssl/src/ssl.erl:1698`).
+#[derive(Default, Clone, Copy)]
+struct ResumptionPolicy {
+    /// `{session_tickets, auto}` was requested -> resume TLS 1.3 sessions.
+    tls13_auto: bool,
+    /// Whether `{session_tickets, _}` appeared at all (so an explicit
+    /// `disabled` can override the rustls default for clarity / forward
+    /// compatibility; functionally `disabled` and absent are identical for
+    /// TLS 1.3 since DREAM only resumes on explicit `auto`).
+    tls13_seen: bool,
+    /// `{reuse_sessions, true | save}` -> resume TLS 1.2 sessions.
+    tls12_reuse: bool,
+    /// `{reuse_sessions, _}` appeared at all (see `tls13_seen`).
+    tls12_seen: bool,
+}
+
+impl ResumptionPolicy {
+    /// Build the rustls `Resumption` value for these knobs.
+    ///
+    /// `None` => leave rustls's `ClientConfig` default in place (which is a
+    /// per-config in-memory cache that DREAM's per-connect rebuild renders
+    /// inert -- effectively no resumption). `Some(r)` => install our explicit
+    /// policy over the process-global store.
+    fn to_rustls(self) -> Option<rustls::client::Resumption> {
+        use rustls::client::{Resumption, Tls12Resumption};
+        // If neither knob was supplied, do not override rustls defaults.
+        if !self.tls13_seen && !self.tls12_seen {
+            return None;
+        }
+        // Any "on" knob installs the shared store; the TLS 1.2 sub-policy is
+        // gated by `tls12_reuse`. With only `session_tickets` supplied (no
+        // reuse_sessions), TLS 1.2 resumption stays off; with only
+        // reuse_sessions, TLS 1.3 ticket resumption is still served by the
+        // shared store (rustls always stores 1.3 tickets when the store is
+        // present), matching OTP where `reuse_sessions` does not suppress
+        // TLS 1.3 PSK resumption.
+        let store = client_session_store();
+        let resumption = Resumption::store(store);
+        let resumption = if self.tls12_reuse {
+            resumption.tls12_resumption(Tls12Resumption::SessionIdOrTickets)
+        } else {
+            resumption.tls12_resumption(Tls12Resumption::Disabled)
+        };
+        Some(resumption)
+    }
 }
 
 /// Parse the connect options proplist into `TlsConnectOpts`.
@@ -2479,6 +2777,34 @@ fn parse_connect_opts(opts: &Term) -> TlsConnectOpts {
                         // OTP: `lib/ssl/src/ssl.erl` line 1550.
                         "stapling" => {
                             result.stapling = parse_stapling_value(&elems[1]);
+                        }
+                        // `{session_tickets, auto | disabled | manual}` -- TLS 1.3
+                        // session-ticket resumption policy (client side). `auto`
+                        // resumes transparently via the shared store; `disabled`
+                        // (OTP default) does not; `manual` is not implemented
+                        // (mailbox round trip; see ResumptionPolicy doc). Any
+                        // other value is treated as `disabled`.
+                        // OTP: `client_option_tls13()`, `lib/ssl/src/ssl.erl:1631`.
+                        "session_tickets" => {
+                            result.resumption.tls13_seen = true;
+                            if let ReprView::Atom(a) = elems[1].view()
+                                && a.atom().as_str() == "auto"
+                            {
+                                result.resumption.tls13_auto = true;
+                            }
+                        }
+                        // `{reuse_sessions, true | save | false}` -- TLS 1.2
+                        // session-id resumption (client side). `true`/`save`
+                        // enable; `false` disables. OTP:
+                        // `client_option_pre_tls13()`, `lib/ssl/src/ssl.erl:1698`.
+                        "reuse_sessions" => {
+                            result.resumption.tls12_seen = true;
+                            if let ReprView::Atom(a) = elems[1].view() {
+                                match a.atom().as_str() {
+                                    "true" | "save" => result.resumption.tls12_reuse = true,
+                                    _ => result.resumption.tls12_reuse = false,
+                                }
+                            }
                         }
                         // `{versions, [AtomVersion]}` -- restrict TLS protocol versions.
                         //
@@ -2699,46 +3025,6 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
     };
 
     if opts.verify_none {
-        use rustls::client::danger::{
-            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-        };
-        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-        use rustls::{DigitallySignedStruct, Error, SignatureScheme};
-        #[derive(Debug)]
-        struct VerifyNone;
-        impl ServerCertVerifier for VerifyNone {
-            fn verify_server_cert(
-                &self,
-                _: &CertificateDer<'_>,
-                _: &[CertificateDer<'_>],
-                _: &ServerName<'_>,
-                _: &[u8],
-                _: UnixTime,
-            ) -> Result<ServerCertVerified, Error> {
-                Ok(ServerCertVerified::assertion())
-            }
-            fn verify_tls12_signature(
-                &self,
-                _: &[u8],
-                _: &CertificateDer<'_>,
-                _: &DigitallySignedStruct,
-            ) -> Result<HandshakeSignatureValid, Error> {
-                Ok(HandshakeSignatureValid::assertion())
-            }
-            fn verify_tls13_signature(
-                &self,
-                _: &[u8],
-                _: &CertificateDer<'_>,
-                _: &DigitallySignedStruct,
-            ) -> Result<HandshakeSignatureValid, Error> {
-                Ok(HandshakeSignatureValid::assertion())
-            }
-            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-                rustls::crypto::ring::default_provider()
-                    .signature_verification_algorithms
-                    .supported_schemes()
-            }
-        }
         // Apply optional `{versions, [...]}` constraint.
         // The dangerous() builder does not have a builder_with_protocol_versions
         // equivalent, so we select the right base builder first, then chain
@@ -2761,11 +3047,17 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
             }
             VersionFilter::Both => rustls::ClientConfig::builder(),
         };
+        // Use the shared process-global verifier `Arc` so a resumption ticket
+        // stored on an earlier connect is `compatible_config`-eligible on a
+        // later one (rustls binds the session to the verifier `Arc` identity).
         let builder = base_builder
             .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(VerifyNone));
+            .with_custom_certificate_verifier(shared_verify_none());
         let mut cfg = match client_cert_material {
-            None => builder.with_no_client_auth(),
+            // No client cert: use the shared no-auth resolver so the
+            // `ResolvesClientCert` `Arc` is also stable across connects (a
+            // fresh `with_no_client_auth()` resolver would break resumption).
+            None => builder.with_client_cert_resolver(shared_no_client_auth()),
             Some((certs, key)) => builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|_| error_tuple(Term::atom(atom_einval())))?,
@@ -2773,10 +3065,16 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
         if !opts.alpn_protocols.is_empty() {
             cfg.alpn_protocols = opts.alpn_protocols.clone();
         }
+        if let Some(resumption) = opts.resumption.to_rustls() {
+            cfg.resumption = resumption;
+        }
         return Ok(cfg);
     }
 
     let mut root_store = rustls::RootCertStore::empty();
+    // Collect the trust-anchor DER bytes alongside the store so a resumption
+    // verifier can be cached keyed by the root set (see `shared_verify_peer`).
+    let mut root_ders: Vec<Vec<u8>> = Vec::new();
     if let Some(ref cacertfile) = opts.cacertfile {
         let file =
             std::fs::File::open(cacertfile).map_err(|_| error_tuple(Term::atom(atom_enoent())))?;
@@ -2784,6 +3082,7 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
         for cert in rustls_pemfile::certs(&mut reader) {
             match cert {
                 Ok(c) => {
+                    root_ders.push(c.as_ref().to_vec());
                     root_store.add(c).ok();
                 }
                 Err(_) => return Err(error_tuple(Term::atom(atom_einval()))),
@@ -2793,6 +3092,7 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
     // `{cacerts, List}` trust anchors -- the `public_key:cacerts_get()` path.
     // OTP: `ssl_config:init_cacerts/2` adds these to the connection's root set.
     for der in &opts.cacerts {
+        root_ders.push(der.clone());
         root_store
             .add(rustls::pki_types::CertificateDer::from(der.clone()))
             .ok();
@@ -2803,15 +3103,53 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
         .as_deref()
         .map(parse_version_filter)
         .unwrap_or_default();
-    let builder = versioned_client_builder_with_roots(&version_filter_vp, root_store);
-    let mut cfg = match client_cert_material {
-        None => builder.with_no_client_auth(),
-        Some((certs, key)) => builder
-            .with_client_auth_cert(certs, key)
-            .map_err(|_| error_tuple(Term::atom(atom_einval())))?,
+
+    // When resumption is requested AND there is no client cert, build the
+    // config from the *shared* verifier + resolver `Arc`s (keyed by root set)
+    // so a stored ticket/session is `compatible_config`-eligible on a later
+    // connect. Without resumption, keep the lighter default path (a fresh
+    // per-connect verifier) -- it carries no cross-connect state to preserve.
+    let want_resumption = opts.resumption.to_rustls().is_some();
+    let shared_verifier = if want_resumption && client_cert_material.is_none() {
+        let key = root_set_key(&root_ders);
+        shared_verify_peer(&root_store, &key)
+    } else {
+        None
+    };
+
+    let mut cfg = if let Some(verifier) = shared_verifier {
+        // Resumption-compatible path: shared verifier + shared no-auth resolver.
+        let base_builder = match version_filter_vp {
+            VersionFilter::Tls13Only => {
+                static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] =
+                    &[&rustls::version::TLS13];
+                rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
+            }
+            VersionFilter::Tls12Only => {
+                static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] =
+                    &[&rustls::version::TLS12];
+                rustls::ClientConfig::builder_with_protocol_versions(TLS12_ONLY)
+            }
+            VersionFilter::Both => rustls::ClientConfig::builder(),
+        };
+        base_builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_cert_resolver(shared_no_client_auth())
+    } else {
+        let builder = versioned_client_builder_with_roots(&version_filter_vp, root_store);
+        match client_cert_material {
+            None => builder.with_no_client_auth(),
+            Some((certs, key)) => builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|_| error_tuple(Term::atom(atom_einval())))?,
+        }
     };
     if !opts.alpn_protocols.is_empty() {
         cfg.alpn_protocols = opts.alpn_protocols.clone();
+    }
+    if let Some(resumption) = opts.resumption.to_rustls() {
+        cfg.resumption = resumption;
     }
     Ok(cfg)
 }
@@ -2947,15 +3285,18 @@ pub fn bif_connection_information_2(
 fn build_conn_info_list(info: &crate::resource::TlsSessionInfo) -> Term {
     // Keys returned by connection_information/1 (all readable items).
     //
-    // OTP returns a richer set including session_data, session_resumption,
-    // srp_username, ecc, max_fragment_length, and ssl_options. Those require
-    // internal OTP state not available from rustls; the items below cover the
-    // subset that rustls exposes. Gaps are documented in
+    // OTP returns a richer set including session_data, srp_username, ecc,
+    // max_fragment_length, and ssl_options. Those require internal OTP state
+    // not available from rustls; the items below cover the subset that rustls
+    // exposes. `session_resumption` is sourced from rustls's
+    // `CommonState::handshake_kind()`. Gaps are documented in
     // `docs/crates/dreamvm-bif-ssl.md`.
     //
-    // OTP: `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`.
+    // OTP: `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`,
+    // `connection_info()` type `lib/ssl/src/ssl.erl:2124-2130`.
     let keys = [
         "protocol",
+        "session_resumption",
         "selected_cipher_suite",
         "sni_hostname",
         "session_id",
@@ -3025,6 +3366,18 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
                     ])
                 }
             }
+        }
+        // `{session_resumption, boolean()}` -- whether this connection used an
+        // abbreviated (resumed) handshake. Sourced from rustls's
+        // `HandshakeKind::Resumed`. OTP: `connection_info()` type,
+        // `lib/ssl/src/ssl.erl:2125`.
+        "session_resumption" => {
+            let a = if info.session_resumption {
+                erly_symbols::Atom::from_utf8(b"true").expect("static atom")
+            } else {
+                erly_symbols::Atom::from_utf8(b"false").expect("static atom")
+            };
+            Term::atom(a)
         }
         "sni_hostname" => match &info.sni_hostname {
             Some(sni) => Term::binary(sni.as_bytes().to_vec()),
@@ -7993,5 +8346,536 @@ mod tests {
             !parsed.stapling,
             "stapling must default to false when not in opts"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // mTLS -- server-side peercert (the client cert reaches ssl:peercert/1)
+    // -----------------------------------------------------------------------
+
+    /// A `verify_peer` DREAM server's `ssl:peercert/1` returns EXACTLY the
+    /// client certificate the client presented.
+    ///
+    /// The accept/reject classification is already covered by
+    /// `listen_verify_peer_accepts_trusted_client_cert`; this test pins the
+    /// load-bearing mTLS contract that the *verified client cert* is surfaced
+    /// to the server through `ssl:peercert/1` (the same `peer_certificates()`
+    /// capture OTP exposes). The expected DER is the client's leaf cert,
+    /// parsed from the same PEM the client presents -- a byte-for-byte match.
+    ///
+    /// OTP: `ssl:peercert/1` returns the peer's DER cert; on a server that
+    /// requested client auth this is the client's certificate.
+    /// `lib/ssl/src/ssl.erl:peercert/1`.
+    #[test]
+    fn server_peercert_returns_the_presented_client_cert() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (ca_pem, client_cert_pem, client_key_pem) = gen_mtls_certs();
+        let (server_cert_pem, server_key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("pc-srv-cert", &server_cert_pem);
+        let key_path = write_temp_pem("pc-srv-key", &server_key_pem);
+        let ca_path = write_temp_pem("pc-ca", &ca_pem);
+
+        // The DER we EXPECT peercert to return: the client's leaf certificate.
+        let expected_client_der =
+            rustls_pemfile::certs(&mut BufReader::new(client_cert_pem.as_slice()))
+                .next()
+                .expect("client cert entry")
+                .expect("client cert parse")
+                .to_vec();
+
+        let opts = verify_peer_listen_opts(&cert_path, &key_path, &ca_path, Some(true));
+        let listen = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let lref = rref_term(&listen);
+        let port = listener_port(&lref);
+
+        // Client presents the trusted cert; holds the socket open across accept.
+        let _hold = spawn_mtls_client(
+            port,
+            client_config_with_cert(&client_cert_pem, &client_key_pem),
+        );
+
+        let accept = t_accept_1(lref.clone()).expect("accept must not raise");
+        assert!(
+            is_ok_tuple(&accept),
+            "verify_peer server must accept the trusted client cert: {accept:?}"
+        );
+        let server_socket = rref_term(&accept);
+
+        // The load-bearing assertion: server peercert == the client's cert DER.
+        let peercert =
+            bif_peercert_1_inner(server_socket.clone()).expect("peercert must not raise");
+        let got_der = expect_ok_binary(peercert);
+        assert_eq!(
+            got_der, expected_client_der,
+            "ssl:peercert/1 on the server must return the client's presented cert DER"
+        );
+
+        // connection_information/1 must also surface the same peer cert.
+        let ci = bif_connection_information_1_inner(server_socket.clone())
+            .expect("connection_information must not raise");
+        if let ReprView::Tuple(elems) = ci.view()
+            && elems.len() == 2
+            && let Some(peer_cert_val) = find_proplist_value(&elems[1], "peer_cert")
+            && let ReprView::Binary(b) = peer_cert_val.view()
+        {
+            assert_eq!(
+                b.to_vec(),
+                expected_client_der,
+                "connection_information peer_cert must match the client cert"
+            );
+        } else {
+            panic!("connection_information must carry {{peer_cert, Der}}: {ci:?}");
+        }
+
+        let _ = t_close_1(server_socket);
+        let _ = t_close_1(lref);
+    }
+
+    // -----------------------------------------------------------------------
+    // Session resumption -- option parsing + handshake_kind capture + wiring
+    // -----------------------------------------------------------------------
+
+    /// `{session_tickets, auto}` sets the TLS 1.3 auto-resumption knob.
+    #[test]
+    fn parse_connect_opts_session_tickets_auto() {
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("session_tickets"),
+            atom_term("auto"),
+        ])]);
+        let parsed = parse_connect_opts(&opts);
+        assert!(parsed.resumption.tls13_seen, "session_tickets must be seen");
+        assert!(
+            parsed.resumption.tls13_auto,
+            "auto must enable tls13 resume"
+        );
+        assert!(
+            parsed.resumption.to_rustls().is_some(),
+            "auto must install a resumption policy"
+        );
+    }
+
+    /// `{session_tickets, disabled}` is seen but does not enable resumption.
+    #[test]
+    fn parse_connect_opts_session_tickets_disabled() {
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("session_tickets"),
+            atom_term("disabled"),
+        ])]);
+        let parsed = parse_connect_opts(&opts);
+        assert!(parsed.resumption.tls13_seen);
+        assert!(!parsed.resumption.tls13_auto);
+    }
+
+    /// `{reuse_sessions, true}` enables TLS 1.2 session reuse.
+    #[test]
+    fn parse_connect_opts_reuse_sessions_true() {
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("reuse_sessions"),
+            atom_term("true"),
+        ])]);
+        let parsed = parse_connect_opts(&opts);
+        assert!(parsed.resumption.tls12_seen);
+        assert!(parsed.resumption.tls12_reuse);
+        assert!(parsed.resumption.to_rustls().is_some());
+    }
+
+    /// `{reuse_sessions, false}` is seen but disables TLS 1.2 reuse.
+    #[test]
+    fn parse_connect_opts_reuse_sessions_false() {
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("reuse_sessions"),
+            atom_term("false"),
+        ])]);
+        let parsed = parse_connect_opts(&opts);
+        assert!(parsed.resumption.tls12_seen);
+        assert!(!parsed.resumption.tls12_reuse);
+    }
+
+    /// No resumption knob -> `to_rustls()` is `None` (rustls default left in
+    /// place; effectively no cross-connect resumption).
+    #[test]
+    fn parse_connect_opts_no_resumption_knob_is_none() {
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("verify"),
+            atom_term("verify_none"),
+        ])]);
+        let parsed = parse_connect_opts(&opts);
+        assert!(!parsed.resumption.tls13_seen);
+        assert!(!parsed.resumption.tls12_seen);
+        assert!(
+            parsed.resumption.to_rustls().is_none(),
+            "absent resumption knobs must not override rustls defaults"
+        );
+    }
+
+    /// The server-side `{session_tickets, stateless}` / `{reuse_sessions, true}`
+    /// knobs request TLS 1.3 ticket issuance; `disabled` / absent do not.
+    #[test]
+    fn parse_server_issues_tickets_matrix() {
+        let stateless = list(vec![Term::tuple(vec![
+            atom_term("session_tickets"),
+            atom_term("stateless"),
+        ])]);
+        assert!(parse_server_issues_tickets(&stateless));
+
+        let reuse = list(vec![Term::tuple(vec![
+            atom_term("reuse_sessions"),
+            atom_term("true"),
+        ])]);
+        assert!(parse_server_issues_tickets(&reuse));
+
+        let disabled = list(vec![Term::tuple(vec![
+            atom_term("session_tickets"),
+            atom_term("disabled"),
+        ])]);
+        assert!(!parse_server_issues_tickets(&disabled));
+
+        let absent = list(vec![Term::tuple(vec![
+            atom_term("certfile"),
+            binary(b"/x"),
+        ])]);
+        assert!(!parse_server_issues_tickets(&absent));
+    }
+
+    /// `connection_information/1` includes `{session_resumption, false}` on a
+    /// fresh (non-resumed) connection. This is the OTP-observable surface
+    /// (`connection_info()` type, `ssl.erl:2125`). The value is `false`
+    /// because a first connection is always a full handshake.
+    #[test]
+    fn connection_information_reports_session_resumption_false_on_fresh_conn() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("sr-cert", &cert_pem);
+        let key_path = write_temp_pem("sr-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listener_rref = rref_term(&listen_result);
+        let port = listener_port(&listener_rref);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept");
+        let server_socket = rref_term(&accept_result);
+        ready_rx.recv().expect("client ready");
+
+        let ci = bif_connection_information_1_inner(server_socket.clone())
+            .expect("connection_information must not raise");
+        let proplist = match ci.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected {{ok, _}}: {ci:?}"),
+        };
+        let val = find_proplist_value(&proplist, "session_resumption")
+            .expect("session_resumption item must be present");
+        match val.view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "false",
+                "fresh connection must report session_resumption=false"
+            ),
+            _ => panic!("session_resumption must be a boolean atom: {val:?}"),
+        }
+
+        let _ = t_close_1(server_socket);
+        let _ = t_close_1(listener_rref);
+    }
+
+    /// End-to-end TLS 1.3 client resumption: a DREAM `ssl:connect` client with
+    /// `{session_tickets, auto}` connecting twice to a ticket-issuing server
+    /// resumes on the second connection.
+    ///
+    /// The first connect performs a full handshake and (after reading the
+    /// post-handshake NewSessionTicket) stores the ticket in the shared
+    /// process-global client session store. The second connect to the SAME
+    /// server name finds the ticket, offers a PSK, and the server accepts it:
+    /// `connection_information/2` then reports `{session_resumption, true}`.
+    ///
+    /// This proves the OTP-observable resumption surface is wired end to end
+    /// (the gap closed by this lane). OTP: `{session_tickets, auto}`
+    /// (`ssl.erl:1631`) + `{session_resumption, true}` (`ssl.erl:2125`).
+    #[test]
+    fn tls13_client_session_tickets_auto_resumes_second_connection() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (server_port, stop_tx) = spawn_resumption_tls13_server();
+
+        // Connect twice with the SAME options through the shared store. A
+        // test-unique SNI keys the shared session store distinctly from other
+        // resumption tests that also reach a `localhost` server in parallel
+        // (the store is keyed by server name; verify_none ignores cert/SNI
+        // match, so any name works here).
+        let connect_opts = || {
+            list(vec![
+                Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+                Term::tuple(vec![
+                    atom_term("server_name_indication"),
+                    binary(b"resume-verify-none.test"),
+                ]),
+                Term::tuple(vec![atom_term("session_tickets"), atom_term("auto")]),
+                // TLS 1.3 only so resumption uses the ticket/PSK path.
+                Term::tuple(vec![
+                    atom_term("versions"),
+                    list(vec![atom_term("tlsv1.3")]),
+                ]),
+            ])
+        };
+
+        // First connection: full handshake. Drive a recv so the client reads
+        // and stores the server's post-handshake NewSessionTicket.
+        let first = term_of(
+            bif_connect_3_inner(
+                binary(b"localhost"),
+                int(server_port as i64),
+                connect_opts(),
+            )
+            .expect("first connect must not raise"),
+        );
+        assert!(is_ok_tuple(&first), "first connect must succeed: {first:?}");
+        let first_sock = rref_term(&first);
+        let resumed_1 = read_session_resumption(&first_sock);
+        assert!(!resumed_1, "first connection must be a full handshake");
+        // Pull the ticket: `recv(5)` blocks until the server's 5-byte payload
+        // arrives. In rustls TLS 1.3 the NewSessionTicket is emitted with the
+        // server's first write flush, ahead of the app data, so by the time
+        // `read_exact(5)` returns the client has processed and stored the
+        // ticket in the shared session store.
+        let payload = t_recv_2(first_sock.clone(), int(5)).expect("recv must not raise");
+        assert_eq!(
+            expect_ok_binary(payload),
+            b"hello".to_vec(),
+            "first connection must read the server payload"
+        );
+        let _ = t_close_1(first_sock);
+
+        // Second connection: same server name + shared store -> resumed.
+        let second = term_of(
+            bif_connect_3_inner(
+                binary(b"localhost"),
+                int(server_port as i64),
+                connect_opts(),
+            )
+            .expect("second connect must not raise"),
+        );
+        assert!(
+            is_ok_tuple(&second),
+            "second connect must succeed: {second:?}"
+        );
+        let second_sock = rref_term(&second);
+        let resumed_2 = read_session_resumption(&second_sock);
+        assert!(
+            resumed_2,
+            "second connection with {{session_tickets, auto}} must resume"
+        );
+        let _ = t_close_1(second_sock);
+
+        let _ = stop_tx.send(());
+    }
+
+    /// End-to-end TLS 1.3 client resumption on the `verify_peer` path: a DREAM
+    /// `ssl:connect` client trusting a CA via `{cacerts, [CaDer]}` with
+    /// `{session_tickets, auto}` resumes on its second connection to the same
+    /// (CA-signed) server.
+    ///
+    /// This exercises the keyed shared-verifier cache (`shared_verify_peer`):
+    /// the per-connect `ClientConfig` rebuild reuses the same
+    /// `WebPkiServerVerifier` `Arc` for an identical root set, keeping the
+    /// stored ticket `compatible_config`-eligible. OTP: `{cacerts, _}` +
+    /// `{session_tickets, auto}` (`ssl.erl:1631`, `ssl_config:init_cacerts/2`).
+    #[test]
+    fn tls13_verify_peer_session_resumes_with_shared_root_verifier() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (ca_der, server_cert_chain, server_key) = gen_ca_signed_localhost_server();
+        let (server_port, stop_tx) =
+            spawn_resumption_tls13_server_with_certs(server_cert_chain, server_key);
+
+        let connect_opts = || {
+            list(vec![
+                Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
+                Term::tuple(vec![atom_term("cacerts"), list(vec![binary(&ca_der)])]),
+                Term::tuple(vec![atom_term("session_tickets"), atom_term("auto")]),
+                Term::tuple(vec![
+                    atom_term("versions"),
+                    list(vec![atom_term("tlsv1.3")]),
+                ]),
+            ])
+        };
+
+        let first = term_of(
+            bif_connect_3_inner(
+                binary(b"localhost"),
+                int(server_port as i64),
+                connect_opts(),
+            )
+            .expect("first connect must not raise"),
+        );
+        assert!(is_ok_tuple(&first), "first verify_peer connect: {first:?}");
+        let first_sock = rref_term(&first);
+        assert!(
+            !read_session_resumption(&first_sock),
+            "first connection must be a full handshake"
+        );
+        let payload = t_recv_2(first_sock.clone(), int(5)).expect("recv");
+        assert_eq!(expect_ok_binary(payload), b"hello".to_vec());
+        let _ = t_close_1(first_sock);
+
+        let second = term_of(
+            bif_connect_3_inner(
+                binary(b"localhost"),
+                int(server_port as i64),
+                connect_opts(),
+            )
+            .expect("second connect must not raise"),
+        );
+        assert!(
+            is_ok_tuple(&second),
+            "second verify_peer connect: {second:?}"
+        );
+        let second_sock = rref_term(&second);
+        assert!(
+            read_session_resumption(&second_sock),
+            "second verify_peer connection must resume via the shared root verifier"
+        );
+        let _ = t_close_1(second_sock);
+
+        let _ = stop_tx.send(());
+    }
+
+    /// Read the `session_resumption` boolean from a connected socket's
+    /// `connection_information/2`.
+    fn read_session_resumption(sock: &Term) -> bool {
+        let items = list(vec![atom_term("session_resumption")]);
+        let ci = bif_connection_information_2_inner(sock.clone(), items)
+            .expect("connection_information/2 must not raise");
+        let proplist = match ci.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected {{ok, _}}: {ci:?}"),
+        };
+        match find_proplist_value(&proplist, "session_resumption") {
+            Some(v) => matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+            None => false,
+        }
+    }
+
+    /// Spawn a TLS 1.3 server that issues session tickets (so a client can
+    /// resume) and accepts an unbounded number of connections until the
+    /// returned sender is dropped/signalled. Each connection writes a small
+    /// payload (driving the post-handshake ticket) then waits.
+    ///
+    /// Returns `(port, stop_tx)`; sending on / dropping `stop_tx` ends the
+    /// accept loop.
+    fn spawn_resumption_tls13_server() -> (u16, std::sync::mpsc::Sender<()>) {
+        let (cert_pem, key_pem) = gen_self_signed();
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_slice()))
+                .map(|r| r.expect("valid server cert PEM"))
+                .collect();
+        let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_slice()))
+            .expect("parse server key")
+            .expect("server key present");
+        spawn_resumption_tls13_server_with_certs(certs, key)
+    }
+
+    /// Generate a CA + a `localhost`-SAN server cert signed by it. Returns
+    /// `(ca_der, server_cert_chain_der, server_key_der)` -- the CA DER for the
+    /// client's `{cacerts, [_]}`, the server's leaf cert chain, and its key.
+    fn gen_ca_signed_localhost_server() -> (
+        Vec<u8>,
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        use rcgen::{CertificateParams, KeyPair};
+
+        let ca_kp = KeyPair::generate().expect("ca keypair");
+        let mut ca_params =
+            CertificateParams::new(vec!["resume-test-ca".to_string()]).expect("ca params");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_kp).expect("ca self-sign");
+        let ca_der = ca_cert.der().to_vec();
+
+        let srv_kp = KeyPair::generate().expect("server keypair");
+        let srv_params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("server params");
+        let srv_cert = srv_params
+            .signed_by(&srv_kp, &ca_cert, &ca_kp)
+            .expect("server sign");
+        let server_chain = vec![rustls::pki_types::CertificateDer::from(
+            srv_cert.der().to_vec(),
+        )];
+        let server_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(srv_kp.serialize_der()),
+        );
+        (ca_der, server_chain, server_key)
+    }
+
+    /// Spawn a ticket-issuing TLS 1.3 server from explicit cert chain + key.
+    /// See `spawn_resumption_tls13_server`.
+    fn spawn_resumption_tls13_server_with_certs(
+        certs: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> (u16, std::sync::mpsc::Sender<()>) {
+        use tokio::io::AsyncWriteExt;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // TLS 1.3 only + a real ticketer so the server sends NewSessionTickets.
+        static TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        let mut config = rustls::ServerConfig::builder_with_protocol_versions(TLS13)
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server config");
+        config.ticketer = rustls::crypto::ring::Ticketer::new().expect("ticketer");
+        config.send_tls13_tickets = 1;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("resumption server rt");
+            rt.block_on(async move {
+                let tok_listener =
+                    tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+                loop {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    let accept = tok_listener.accept();
+                    let stream =
+                        match tokio::time::timeout(std::time::Duration::from_millis(200), accept)
+                            .await
+                        {
+                            Ok(Ok((s, _))) => s,
+                            Ok(Err(_)) => break,
+                            // Timeout: re-check the stop channel and loop.
+                            Err(_) => continue,
+                        };
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tls) = acceptor.accept(stream).await {
+                            // Write the payload: this completes the TLS 1.3
+                            // handshake and flushes the NewSessionTicket ahead
+                            // of the app data in the same write, so a client
+                            // reading the 5 bytes also processes the ticket.
+                            let _ = tls.write_all(b"hello").await;
+                            let _ = tls.flush().await;
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                    });
+                }
+            });
+        });
+
+        (port, stop_tx)
     }
 }

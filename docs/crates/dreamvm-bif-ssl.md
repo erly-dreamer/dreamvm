@@ -79,8 +79,13 @@ configured -- see *Server-side mutual TLS* below.
   `ssl::PROCESS_BIF_REGISTRY` (wiring step deferred). OTP
   `{error, not_owner}` check deferred (needs caller-pid in BIF
   surface). See *v0.6 Network/TLS surface -- landed* below.
-- **TLS session resumption**. Correctness-irrelevant at v0.4
-  single-tenant; deferred to v0.5 as a performance concern.
+- ~~**TLS session resumption**. Correctness-irrelevant at v0.4
+  single-tenant; deferred as a performance concern.~~ LANDED (v0.6): the
+  automatic modes (`{session_tickets, auto}`, `{reuse_sessions, true}`,
+  server-side ticket issuance) plus the OTP-observable
+  `{session_resumption, _}` `connection_information` item. `manual` mode
+  scoped out (scheduler boundary). See *v0.6 Network/TLS surface -- landed
+  (client mTLS + session resumption)* below.
 - **Trap-resume for blocking BIFs** -- **landed at v0.5 K1.**
   `transport_accept/1`, `accept/1,2`, `recv/2,3`, and `send/2` now trap via the
   shared `dreamvm_bif_inet::trap_io` (the TLS handshake + reads/writes are driven
@@ -617,13 +622,100 @@ OTP: `lib/ssl/src/ssl.erl:listen/2`, `lib/ssl/src/ssl_config.erl`
   does not expose the SNI value post-handshake without additional config. A
   `{sni_fun, F}` callback could capture it during the handshake. Deferred.
 
-- **Mutual TLS (client certificate on the client side).** `ssl:connect/3,4`
-  options `{certfile, Path}` + `{keyfile, Path}` for presenting a client cert
-  are accepted but ignored. Full client-cert support requires loading the cert
-  + key and building `rustls::ClientConfig::with_client_auth_cert(...)`.
-
 - **OCSP stapling.** `{ocsp_stapling, true}` in `ssl:listen/2` opts. Not
   required for Phoenix. Deferred.
+
+## v0.6 Network/TLS surface -- landed (client mTLS + session resumption)
+
+### Client-side mutual TLS -- presenting a client certificate
+
+`ssl:connect/3,4` honours the OTP client-cert options so a DREAM client can
+authenticate to a `verify_peer` / `fail_if_no_peer_cert` server (full mTLS,
+both directions):
+
+- File form: `{certfile, Path}` + `{keyfile, Path}` (+ optional
+  `{password, Pwd}` -- encrypted-PEM keys are not supported by the ring
+  backend and a non-empty password is rejected with `{error, einval}`).
+- DER form: `{cert, Der | [Der]}` + `{key, {Algorithm, Der}}`, where
+  `Algorithm` is the OTP key-record tag (`RSAPrivateKey` -> PKCS#1,
+  `ECPrivateKey` -> SEC1, `PrivateKeyInfo` / `DSAPrivateKey` -> PKCS#8).
+
+When a client cert is configured, `build_client_config` switches from
+`with_no_client_auth()` to `with_client_auth_cert(chain, key)`; otherwise no
+cert is presented. The file form takes precedence over the DER form when both
+are supplied (OTP `ssl_handshake` merge order). The two forms map to OTP's
+`common_option_legacy()` (`lib/ssl/src/ssl.erl:1091-1095`).
+
+The verified client cert is surfaced to the **server's** `ssl:peercert/1` and
+to `connection_information` `{peer_cert, Der}` (the server-side accept path
+captures `peer_certificates()` into `TlsSessionInfo`). Covered by
+`connect_with_certfile_keyfile_passes_mtls`, `connect_with_cert_key_der_passes_mtls`,
+`connect_with_mismatched_client_cert_is_rejected`, and the load-bearing
+`server_peercert_returns_the_presented_client_cert` (a DREAM `verify_peer`
+server's `ssl:peercert/1` returns byte-for-byte the client's presented cert).
+
+OTP: `ssl:connect/3,4` client cert options `lib/ssl/src/ssl.erl:1091-1095`;
+`ssl:peercert/1` `lib/ssl/src/ssl.erl:peercert/1`.
+
+### TLS session resumption -- `{session_tickets, auto}` + `{reuse_sessions, true}`
+
+The OTP-observable *automatic* resumption modes are wired:
+
+- **Client `{session_tickets, auto}` (TLS 1.3)** and **`{reuse_sessions, true}`
+  (TLS 1.2)** install resumption over a **process-global shared
+  `ClientSessionStore`** (`CLIENT_SESSION_STORE`, a 256-entry in-memory cache
+  -- rustls's recommended default), so a later `ssl:connect` to the same server
+  reuses an earlier connection's ticket / session id and performs an
+  abbreviated handshake. This mirrors OTP's per-VM `ssl_session_cache`. The
+  store is keyed internally by server name, so different hosts do not
+  cross-contaminate. `{session_tickets, disabled}` (OTP client default) and
+  `{reuse_sessions, false}` leave resumption off.
+
+  A subtlety: rustls binds a stored session to the *identity* of the
+  `ServerCertVerifier` and `ResolvesClientCert` `Arc`s it was created with
+  (`persist::compatible_config` uses `Weak::ptr_eq`). Because DREAM rebuilds
+  `ClientConfig` per `ssl:connect`, the resumption path reuses **shared `Arc`s**:
+  a process-global `VerifyNone` + no-auth resolver for `verify_none`, and a
+  per-root-set-cached `WebPkiServerVerifier` (`VERIFY_PEER_VERIFIERS`, keyed by
+  the sorted trust-anchor DER bytes) for `verify_peer`. Without this, every
+  connect would build a fresh verifier and resumption would never engage.
+
+- **Server `{session_tickets, stateless|stateful}` / `{reuse_sessions, true}`
+  (`ssl:listen/2`)** install a ring `Ticketer` on the `ServerConfig` so the
+  server issues TLS 1.3 NewSessionTickets (rustls's default ticketer is a
+  no-op). TLS 1.2 stateful resumption already works via rustls's default
+  256-entry server `session_storage` because a listener reuses its
+  `ServerConfig` across `transport_accept` calls. Absent / `disabled` (OTP
+  server default) issues no tickets.
+
+- **Observability:** `ssl:connection_information/1,2` now returns
+  `{session_resumption, boolean()}` (sourced from rustls's
+  `CommonState::handshake_kind() == Resumed`), the OTP-observable resumption
+  signal. OTP: `connection_info()` type `lib/ssl/src/ssl.erl:2124-2130`.
+
+Covered by `tls13_client_session_tickets_auto_resumes_second_connection`
+(verify_none, end-to-end: connect twice, second is `{session_resumption, true}`),
+`tls13_verify_peer_session_resumes_with_shared_root_verifier` (the keyed
+`verify_peer` shared-verifier path), `connection_information_reports_session_resumption_false_on_fresh_conn`,
+and the option-parse matrix tests.
+
+**Scoped out (honest):**
+
+- **`{session_tickets, manual}`** -- OTP sends the ticket to the user process
+  as `{ssl, session_ticket, Ticket}` and the user passes it back via
+  `{use_ticket, [Ticket]}` on the next connect. This requires bridging the
+  rustls handshake task to the BEAM mailbox + a `use_ticket` retrieval round
+  trip -- the same tokio/scheduler-boundary constraint that defers `sni_fun`
+  and `verify_fun`. `auto` covers the transparent-resumption use case.
+- **Explicit `{reuse_session, Ref}` / `{use_ticket, _}` reference forms** --
+  same boundary; the automatic store-backed path is implemented instead.
+- **`early_data` (0-RTT)** -- not wired; separate post-v0.6 item.
+
+OTP: `client_option_tls13()` `{session_tickets, disabled | manual | auto}`
+(`lib/ssl/src/ssl.erl:1631`); `client_option_pre_tls13()`
+`{reuse_sessions, boolean() | save}` (`lib/ssl/src/ssl.erl:1698`);
+`server_option_tls13()` `{session_tickets, disabled | stateful | stateless}`
+(`lib/ssl/src/ssl.erl:2063`).
 
 ## OTP citations
 

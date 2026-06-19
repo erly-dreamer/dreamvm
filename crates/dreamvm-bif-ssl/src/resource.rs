@@ -94,6 +94,19 @@ pub(crate) struct TlsSessionInfo {
     /// OTP: `{sni_hostname, SNIHostname}` from
     /// `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`.
     pub(crate) sni_hostname: Option<String>,
+    /// Whether this connection was established via session resumption (an
+    /// abbreviated handshake reusing a TLS 1.2 session ID or a TLS 1.3
+    /// session ticket / PSK) rather than a full handshake.
+    ///
+    /// Captured from `rustls::CommonState::handshake_kind()` at
+    /// handshake-complete time: `Some(HandshakeKind::Resumed)` => `true`,
+    /// any other value (`Full`, `FullWithHelloRetryRequest`, or `None` when
+    /// the handshake is not yet complete) => `false`.
+    ///
+    /// Surfaced as the OTP-observable `{session_resumption, boolean()}` item
+    /// of `ssl:connection_information/1,2`.
+    /// OTP: `connection_info()` type, `lib/ssl/src/ssl.erl:2125`.
+    pub(crate) session_resumption: bool,
 }
 
 /// Extract negotiated TLS session metadata from a `rustls::CommonState`.
@@ -119,11 +132,17 @@ pub(crate) fn extract_session_info(
         _ => "unknown",
     };
     let cipher_suite = state.negotiated_cipher_suite();
+    // `handshake_kind()` is `Some(Resumed)` only on an abbreviated handshake
+    // (TLS 1.2 session-id reuse or a TLS 1.3 PSK/ticket resumption). `Full` /
+    // `FullWithHelloRetryRequest` and a not-yet-complete handshake (`None`)
+    // are all non-resumptions. OTP `{session_resumption, boolean()}`.
+    let session_resumption = matches!(state.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
     TlsSessionInfo {
         protocol,
         cipher_suite,
         peer_cert_der,
         sni_hostname,
+        session_resumption,
     }
 }
 
