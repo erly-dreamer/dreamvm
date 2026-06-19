@@ -495,8 +495,40 @@ localised change to `compat_flag_support`'s signature, not a re-architecture.
 The Elixir/`iex`/`mix` user-facing flag surface (`-e`, `-r`, `-S`, `--erl`,
 `--no-halt`, `--dot-iex`, ...) is consumed by the `:elixir` CLI past `-extra`
 and is therefore out of the erlexec-arity classifier's scope by construction;
-classifying it would require an Elixir-CLI arity table, which is the scoped
-Elixir/mix follow-up.
+classifying it requires a dedicated Elixir-CLI arity table.
+
+**CB-4f Elixir follow-up (LANDED).** That Elixir-CLI table now exists:
+`check_elixir_cli_flag_support` (`daemon_cmd.rs`) classifies the
+`elixir`/`iex`/`mix` user-facing flag surface, run from `run_as_erl_tool` over
+the post-`-extra` slice for the Elixir family. Its arities mirror the `bin/elixir`
+launcher's own `C`/`S` argument scanner (Elixir 1.19; verified via
+`ELIXIR_CLI_DRY_RUN=1`), the authority for how many tokens each flag groups:
+
+- `passthrough` (copied verbatim into the `:elixir` CLI arg stream, or
+  translated to an `erl -logger`/`-hidden`-style pair forwarded to `init`):
+  `+elixirc`, `+iex`, `-v`, `--no-halt`, `--color`, `--no-color` (C=1); `-e`,
+  `-r`, `-pr`, `-pa`, `-pz`, `--eval`, `--remsh`, `--dot-iex`, `--dbg` (C=2);
+  `--rpc-eval` (C=3); `--logger-otp-reports`, `--logger-sasl-reports` (S=2).
+- `supported` (translates to an `erl` flag DREAM honours): `--hidden` (S=1);
+  `--erl`, `--cookie`, `--sname`, `--name`, `--erl-config`, `--vm-args`,
+  `--boot` (S=2); `--boot-var` (S=3).
+- `raise-not-yet`: `--pipe-to` (S=3 -- the `run_erl` detached wrapper; DREAM
+  has no `run_erl`). Raises the uniform `dream: <tool>: flag '--pipe-to' not
+  yet supported` + records the gap, exactly like the erlexec classifier.
+
+`-S SCRIPT` (and any bare script path) is NOT in `bin/elixir`'s case list: it
+falls to the `*)` branch which breaks the scan (`Kernel.CLI` then matches
+`[~c"-S", h | t]`, `lib/elixir/lib/kernel/cli.ex:238`). So the Elixir-CLI
+classifier stops at the first unrecognised token -- the script / `-S` tail is
+the Elixir CLI's job (the Elixir analogue of `-extra`), and per-task `mix` flags
+past the script remain the scoped follow-up. `iex` shares the `elixir` table
+(`bin/iex` = `elixir --no-halt --erl "-user elixir" +iex "$@"`); `mix` is
+`elixir -S mix <args>` (`bin/mix` is `#!/usr/bin/env elixir` running
+`Mix.CLI.main()`), so the mix-LEVEL surface is `elixir` plus the `-S mix` break.
+
+A genuinely per-binary table (a flag `supported` for `elixir` but
+`raise-not-yet` for `erl`) is still a follow-up that earns its place only when a
+real divergence appears; both classifiers already thread the `tool` name.
 
 **CB-4c: basename symlink wiring + test-PATH validation (LANDED).** The
 v0.6 goal is that the binaries **behave identically when

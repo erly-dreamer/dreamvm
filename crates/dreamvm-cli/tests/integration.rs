@@ -1539,6 +1539,72 @@ fn erl_symlink_unsupported_recognised_flag_raises_and_records() {
     );
 }
 
+/// CB-4f (Elixir follow-up): a recognised-but-unimplemented Elixir CLI flag
+/// (`--pipe-to`, the `run_erl` detached wrapper DREAM has no analogue for) fails
+/// loud through the `elixir` symlink, names the tool, and records the gap to
+/// `DREAM_COMPAT_REPORT`. The flag lives PAST `-extra` in the assembled flags --
+/// the erlexec-arity classifier stops there, so this exercises the dedicated
+/// Elixir-CLI classifier. Authority: `bin/elixir`'s `--pipe-to` case (S=3).
+#[cfg(unix)]
+#[test]
+fn elixir_symlink_unsupported_cli_flag_raises_and_records() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("create tempdir");
+    let elixir_path = tmp.path().join("elixir");
+    let report = tmp.path().join("compat.report");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    symlink(&bin, &elixir_path).expect("create elixir symlink");
+
+    let out = Command::new(&elixir_path)
+        .args(["--pipe-to", "/tmp/pipe", "/tmp/log"])
+        .env("DREAM_COMPAT_REPORT", &report)
+        .output()
+        .expect("spawn elixir");
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "unsupported Elixir CLI flag is a usage error"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("dream: elixir: flag '--pipe-to' not yet supported"),
+        "stderr must name the unsupported Elixir CLI flag, got:\n{stderr}"
+    );
+
+    let report_text = std::fs::read_to_string(&report).expect("compat report must be written");
+    assert!(
+        report_text.contains("tool=elixir\tflag=--pipe-to\tsupport=raise-not-yet"),
+        "compat report must record the missing Elixir flag, got:\n{report_text}"
+    );
+}
+
+/// CB-4f (Elixir follow-up): a recognised + accepted Elixir CLI flag set must
+/// NOT raise -- the classifier only fails loud for the genuinely-unimplemented
+/// surface. `-e` (passthrough to the `:elixir` CLI) plus `-S` (which ends the
+/// Elixir-level scan, handing the task tail to the CLI) must reach the daemon's
+/// boot path, not a usage error. SIGTERM-clean proves the wiring.
+#[cfg(unix)]
+#[test]
+fn elixir_symlink_accepted_cli_flags_do_not_raise() {
+    // `-S mix` ends the Elixir-level classification at `-S`; a flag-looking
+    // token in the task tail must not trip the classifier.
+    let (status, _stdout, stderr) =
+        symlink_dispatch_then_sigterm("elixir", &["-S", "mix", "--pipe-to"]);
+    assert!(
+        status.success(),
+        "accepted Elixir CLI flags must boot + exit 0 on SIGTERM, got {status:?}\n\
+         stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("not yet supported"),
+        "the -S task tail must not raise the compat gap, got:\n{stderr}"
+    );
+}
+
 /// `iex` symlink routes through the same OTP-compat path as `erl`.
 ///
 /// Elixir's `iex` invokes `erl -noshell -s elixir start_iex -extra ...`.

@@ -391,6 +391,19 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
         eprintln!("error: {message}");
         return std::process::ExitCode::from(code);
     }
+    // CB-4f (Elixir follow-up): the erlexec classifier above stops at `-extra`,
+    // but the Elixir/iex/mix user-facing flags (`-e`, `--erl`, `--pipe-to`, ...)
+    // are consumed by the `:elixir` CLI from the post-`-extra` plain args. Run the
+    // Elixir-CLI classifier over that tail for the Elixir family so a recognised
+    // unimplemented Elixir flag raises + records rather than silently mis-running.
+    if matches!(tool, "elixir" | "iex" | "mix")
+        && let Some(extra) = erl_flags.iter().position(|t| t == "-extra")
+        && let Err(DaemonError { code, message }) =
+            check_elixir_cli_flag_support(tool, &erl_flags[extra + 1..])
+    {
+        eprintln!("error: {message}");
+        return std::process::ExitCode::from(code);
+    }
     // CB-0: surface any `-boot <value>` so the boot-script executor
     // (`run_boot_script`) drives it. A NAMED value (`-boot no_dot_erlang`, as
     // passed by the `erlc`/`escript` launchers) resolves to its `.boot` file
@@ -810,6 +823,138 @@ fn is_supported_filename_encoding_flag(tok: &str) -> bool {
         tok,
         "+fnl" | "+fnu" | "+fnuw" | "+fnui" | "+fnue" | "+fna" | "+fnaw" | "+fnai" | "+fnae"
     )
+}
+
+/// Classify the Elixir/`iex`/`mix` user-facing CLI flag surface (the
+/// `-e`/`-r`/`-S`/`--erl`/`--no-halt`/... flags the `:elixir` CLI consumes),
+/// raising the uniform `dream: <tool>: flag X not yet supported` for any
+/// recognised-but-unimplemented Elixir flag and recording the gap (CB-4f's
+/// discovery discipline, extended past the erlexec-arity classifier's scope).
+///
+/// ## Why this is a separate classifier from `check_compat_flag_support`
+///
+/// The erlexec-arity classifier stops at `-extra` -- that is correct for the
+/// `erl`/`erlc`/`escript` flag surface, but the Elixir family's user flags are
+/// consumed by the `:elixir` CLI *past* `-extra` (the `*_erl_flags` assemblers
+/// place the user args after `-extra`, where `init:get_plain_arguments/0` hands
+/// them to `elixir:start_cli/0`). So they never reach the erlexec classifier.
+/// This pass runs on the post-`-extra` slice of the assembled flags (the exact
+/// tokens the `:elixir` CLI receives via `init:get_plain_arguments/0`) and
+/// mirrors the `bin/elixir` launcher's own argument grouping. For `iex` that
+/// slice begins with the assembler's injected `--no-halt +iex` (both
+/// passthrough); for `mix` it begins with `-S mix`, and `-S` ends the scan so
+/// the per-task mix args are left untouched (the scoped follow-up).
+///
+/// ## Authority -- the `bin/elixir` argument scanner
+///
+/// `bin/elixir` (Elixir 1.19) groups each recognised flag by two counts, the
+/// `C` (copy verbatim into the Elixir CLI arg stream) and `S` (shift: consume +
+/// translate into an `erl` flag) accounting in its `while` loop:
+///
+/// ```text
+///   +elixirc | +iex                                   C=1   (mode word, copied)
+///   -v | --no-halt | --color | --no-color             C=1
+///   -e -r -pr -pa -pz --eval --remsh --dot-iex --dbg  C=2   (flag + 1 value)
+///   --rpc-eval                                         C=3   (flag + 2 values)
+///   --hidden                                           S=1   -> erl -hidden
+///   --logger-otp-reports | --logger-sasl-reports      S=2   -> erl -logger ...
+///   --erl                                             S=2   -> erl <switches>
+///   --cookie                                          S=2   -> erl -setcookie
+///   --sname | --name                                  S=2   -> erl -sname/-name
+///   --erl-config                                      S=2   -> erl -config
+///   --vm-args                                         S=2   -> erl -args_file
+///   --boot                                            S=2   -> erl -boot
+///   --boot-var                                        S=3   -> erl -boot_var
+///   --pipe-to                                         S=3   -> run_erl wrapper
+///   *  (any other token)                              break -- script/`-S`
+///                                                              tail, copied
+///                                                              verbatim
+/// ```
+///
+/// The `-S SCRIPT` form is NOT in `bin/elixir`'s case list: it falls to the `*)`
+/// branch, which **breaks** the scan and copies the rest verbatim. `Kernel.CLI`
+/// then matches `[~c"-S", h | t]` (`lib/elixir/lib/kernel/cli.ex:238`) and runs
+/// the rest as the script + its args. So `-S` (and any script path) ends the
+/// Elixir-level classification: everything after is task/script territory, the
+/// Elixir analogue of `-extra`.
+///
+/// `iex` is `elixir --no-halt --erl "-user elixir" +iex "$@"` (`bin/iex`), so its
+/// user flags (`--dot-iex`/`--remsh`/`--dbg`) are already in this table. `mix` is
+/// `elixir -S mix <args>` (`bin/mix` is `#!/usr/bin/env elixir` running
+/// `Mix.CLI.main()`), so the mix-LEVEL surface is just `elixir` plus the `-S mix`
+/// tail; per-task mix flags are consumed by the task past the script break and
+/// are out of scope here (scoped follow-up).
+///
+/// ## Support classes
+///
+/// - `passthrough`: forwarded to the `:elixir` CLI `.beam` DREAM consumes
+///   (ADR 0012), which interprets it unchanged (`-e`, `-r`, `--no-halt`,
+///   `--rpc-eval`, `+iex`, ...). The `--logger-*` switches translate to an erl
+///   `-logger ...` pair forwarded to `init`.
+/// - `supported`: translates to an `erl` flag DREAM honours directly
+///   (`--name`/`--sname`/`--cookie`/`--erl`/`--hidden`/`--erl-config`/
+///   `--vm-args`/`--boot`/`--boot-var`).
+/// - `raise-not-yet`: a recognised Elixir flag whose OTP behaviour DREAM does
+///   not implement (`--pipe-to` -> `run_erl`; DREAM has no `run_erl`).
+///
+/// An unrecognised token ends the scan (the `*)` break) -- it is the script /
+/// `-S` tail, never a gap, exactly as `bin/elixir` treats it.
+fn check_elixir_cli_flag_support(tool: &str, user_args: &[String]) -> Result<(), DaemonError> {
+    let mut i = 0;
+    while i < user_args.len() {
+        let tok = user_args[i].as_str();
+        let Some((class, arity)) = elixir_cli_flag_class(tok) else {
+            // The `*)` branch in bin/elixir: the first unrecognised token is the
+            // script name / `-S` tail. Stop -- the rest is the Elixir CLI's job.
+            break;
+        };
+        if class == CompatFlagSupport::RaiseNotYet {
+            record_compat_flag_gap(tool, tok);
+            return Err(DaemonError::usage(format!(
+                "dream: {tool}: flag '{tok}' not yet supported"
+            )));
+        }
+        // Consume the flag's value tokens positionally, the bin/elixir C/S model.
+        // Clamp to the remaining args so a truncated final flag does not panic;
+        // bin/elixir likewise just stops at end-of-argv.
+        i += 1 + (arity - 1).min(user_args.len().saturating_sub(i + 1));
+    }
+    Ok(())
+}
+
+/// The support class and total token arity (the flag plus its values) for a
+/// recognised Elixir/`iex`/`mix` CLI flag, or `None` for any other token (which
+/// ends the Elixir-level scan -- the script / `-S` tail). The arities are the
+/// `C`/`S` counts from `bin/elixir`'s argument scanner; see
+/// [`check_elixir_cli_flag_support`] for the full table and citations.
+fn elixir_cli_flag_class(tok: &str) -> Option<(CompatFlagSupport, usize)> {
+    use CompatFlagSupport::{Passthrough, RaiseNotYet, Supported};
+
+    let entry = match tok {
+        // C=1: copied verbatim into the Elixir CLI arg stream.
+        "+elixirc" | "+iex" | "-v" | "--no-halt" | "--color" | "--no-color" => (Passthrough, 1),
+        // C=2: flag + one value, copied verbatim.
+        "-e" | "-r" | "-pr" | "-pa" | "-pz" | "--eval" | "--remsh" | "--dot-iex" | "--dbg" => {
+            (Passthrough, 2)
+        }
+        // C=3: flag + two values (`NODE COMMAND`), copied verbatim.
+        "--rpc-eval" => (Passthrough, 3),
+        // S=2: translates to `erl -logger handle_*_reports BOOL`, forwarded to init.
+        "--logger-otp-reports" | "--logger-sasl-reports" => (Passthrough, 2),
+        // S=1: translates to `erl -hidden`, which DREAM honours.
+        "--hidden" => (Supported, 1),
+        // S=2: translate to an `erl` flag DREAM honours directly.
+        "--erl" | "--cookie" | "--sname" | "--name" | "--erl-config" | "--vm-args" | "--boot" => {
+            (Supported, 2)
+        }
+        // S=3: `--boot-var VAR VALUE` -> `erl -boot_var VAR VALUE`.
+        "--boot-var" => (Supported, 3),
+        // S=3: `--pipe-to PIPEDIR LOGDIR` is the `run_erl` detached wrapper; DREAM
+        // has no `run_erl`, so this is a recognised gap, not a silent accept.
+        "--pipe-to" => (RaiseNotYet, 3),
+        _ => return None,
+    };
+    Some(entry)
 }
 
 /// A daemon-startup failure: an exit code + a human-readable diagnostic.
@@ -8573,6 +8718,127 @@ mod tests {
         check_compat_flag_support("erl", &flags(&["-nohup", "-no_epmd", "-noshell"]))
             .expect("-nohup/-no_epmd are recognised passthrough flags");
     }
+
+    // CB-4f (Elixir follow-up): Elixir/iex/mix CLI flag classification. The
+    // arities mirror `bin/elixir`'s C/S argument scanner; see
+    // `check_elixir_cli_flag_support`.
+
+    /// The copy-class flags (`-e`, `-r`, `--no-halt`, `+iex`, `--rpc-eval`, ...)
+    /// are forwarded verbatim to the `:elixir` CLI DREAM consumes (ADR 0012):
+    /// passthrough, never a raise. The value tokens are consumed positionally so
+    /// a dash-looking value (`-e "-x"`) does not re-trip the scanner.
+    #[test]
+    fn elixir_cli_passthrough_flags_do_not_raise() {
+        check_elixir_cli_flag_support(
+            "elixir",
+            &flags(&[
+                "--no-halt",
+                "-e",
+                "IO.puts(:ok)",
+                "-r",
+                "foo.exs",
+                "--rpc-eval",
+                "n@h",
+                ":erlang.node()",
+                "+iex",
+                "--color",
+            ]),
+        )
+        .expect("recognised copy-class Elixir flags forward to the :elixir CLI");
+    }
+
+    /// The shift-class flags that translate to an `erl` flag DREAM honours
+    /// (`--name`/`--sname`/`--cookie`/`--erl`/`--hidden`/`--vm-args`/`--boot`/
+    /// `--boot-var`) classify as supported.
+    #[test]
+    fn elixir_cli_supported_erl_translations_do_not_raise() {
+        check_elixir_cli_flag_support(
+            "elixir",
+            &flags(&[
+                "--name",
+                "n@h",
+                "--cookie",
+                "secret",
+                "--erl",
+                "-kernel inet_dist_listen_min 9100",
+                "--hidden",
+                "--boot-var",
+                "RELEASE",
+                "/rel",
+            ]),
+        )
+        .expect("Elixir flags that translate to honoured erl flags are supported");
+    }
+
+    /// `--pipe-to PIPEDIR LOGDIR` is the `run_erl` detached wrapper; DREAM has no
+    /// `run_erl`, so it is a recognised gap -- raise the uniform error + record,
+    /// named for the calling tool.
+    #[test]
+    fn elixir_cli_raises_pipe_to() {
+        let err = check_elixir_cli_flag_support("elixir", &flags(&["--pipe-to", "/p", "/l"]))
+            .expect_err("--pipe-to (run_erl) is a recognised Elixir flag DREAM lacks");
+        assert_eq!(err.code, EXIT_USAGE);
+        assert_eq!(
+            err.message,
+            "dream: elixir: flag '--pipe-to' not yet supported"
+        );
+    }
+
+    /// The raise names the invoking tool, mirroring the erlexec classifier.
+    #[test]
+    fn elixir_cli_raise_names_the_tool() {
+        let err = check_elixir_cli_flag_support("iex", &flags(&["--pipe-to", "/p", "/l"]))
+            .expect_err("--pipe-to is unimplemented for iex too");
+        assert_eq!(
+            err.message,
+            "dream: iex: flag '--pipe-to' not yet supported"
+        );
+    }
+
+    /// `-S SCRIPT` is not in `bin/elixir`'s case list -- it falls to the `*)`
+    /// branch which breaks the scan, copying the script + its args verbatim.
+    /// The classifier must stop at `-S`: the task tail is the Elixir CLI's job,
+    /// never a gap (the scoped per-task follow-up). A `--pipe-to` AFTER the
+    /// script tail must therefore NOT raise.
+    #[test]
+    fn elixir_cli_stops_at_script_tail() {
+        // `mix`'s assembled tail: `-S mix <task args>`. The `-S` ends the scan,
+        // so a later flag-looking token is the task's argument, not a gap.
+        check_elixir_cli_flag_support("mix", &flags(&["-S", "mix", "deps.get", "--pipe-to"]))
+            .expect("-S ends the Elixir-level scan; the task tail is not classified");
+        // A bare script path likewise ends the scan.
+        check_elixir_cli_flag_support("elixir", &flags(&["script.exs", "--pipe-to"]))
+            .expect("the script path ends the scan; its args are not classified");
+    }
+
+    /// The iex assembler injects `--no-halt +iex` ahead of the user args; both
+    /// are passthrough, so classifying the post-`-extra` slice for iex is a
+    /// no-op up to the user's real flags.
+    #[test]
+    fn elixir_cli_iex_injected_prefix_is_passthrough() {
+        check_elixir_cli_flag_support("iex", &flags(&["--no-halt", "+iex", "--dot-iex", "my.exs"]))
+            .expect("iex's injected --no-halt +iex prefix is passthrough");
+    }
+
+    /// An empty user-arg tail (bare `elixir`/`iex`) classifies cleanly.
+    #[test]
+    fn elixir_cli_empty_tail_is_ok() {
+        check_elixir_cli_flag_support("elixir", &flags(&[])).expect("no user flags is not a gap");
+    }
+
+    /// A truncated trailing flag (missing its value) must not panic; bin/elixir
+    /// likewise just stops at end-of-argv.
+    #[test]
+    fn elixir_cli_truncated_trailing_flag_does_not_panic() {
+        check_elixir_cli_flag_support("elixir", &flags(&["-e"]))
+            .expect("a value-less trailing -e is forwarded, not a gap");
+        check_elixir_cli_flag_support("elixir", &flags(&["--rpc-eval", "n@h"]))
+            .expect("a truncated --rpc-eval is forwarded, not a panic");
+    }
+
+    // The DREAM_COMPAT_REPORT recorded-gap side effect is covered end-to-end in
+    // `integration.rs` (the env-var sink requires a real subprocess; the unit
+    // crate is `#![forbid(unsafe_code)]`, so it cannot `set_var` the global env).
 
     /// `configure_init_args` seeds a real filesystem path (or the "dream"
     /// sentinel), not a placeholder. In the test binary context,
