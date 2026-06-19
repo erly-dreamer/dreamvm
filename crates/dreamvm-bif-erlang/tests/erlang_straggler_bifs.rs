@@ -10,6 +10,7 @@
 //!   - `erlang:iolist_to_iovec/1`   -- bare binary, nested, binary tail, errors.
 //!   - `erlang:binary_to_list/3`    -- 1-based inclusive range edges.
 //!   - `erlang:fun_info_mfa/1`      -- `{M,F,A}` shape for external/local funs.
+//!   - `erlang:max/2` + `min/2`     -- numeric-tie first-arg + cross-type order.
 //!
 //! Each golden line cites the exact OTP value it pins. Tests drive through the
 //! real `BIF_REGISTRY` (not the `_inner` fns) so they exercise the same
@@ -500,4 +501,64 @@ fn fun_info_mfa_non_fun_is_badarg() {
     // OTP: fun_info_mfa/1 on a non-fun raises badarg.
     assert_badarg(call("fun_info_mfa", 1, &[int(5)]));
     assert_badarg(call("fun_info_mfa", 1, &[atom_term("foo")]));
+}
+
+// ---------------------------------------------------------------------------
+// erlang:max/2 + erlang:min/2 -- tie-break + cross-type term order
+//
+// OTP `erl_bif_guard.c`:
+//   max_2: CMP_LT(A, B) ? B : A   (arithmetic <, exact==0)
+//   min_2: CMP_GT(A, B) ? B : A
+// On a NUMERIC tie the relation is false, so the FIRST argument is returned:
+//   max(1, 1.0) = 1 ; max(1.0, 1) = 1.0  (verified, OTP 29.0.1)
+// Cross-type operands fall back to the standard term order (number < atom):
+//   max(1, a) = a ; max(a, 1) = a.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_2_numeric_tie_returns_first_argument() {
+    // OTP: max(1, 1.0) = 1 (the integer, first arg); max(1.0, 1) = 1.0.
+    let r = call("max", 2, &[int(1), float(1.0)]).unwrap();
+    assert_eq!(r, int(1), "numeric tie returns the FIRST arg (the integer)");
+    let r = call("max", 2, &[float(1.0), int(1)]).unwrap();
+    assert_eq!(
+        r,
+        float(1.0),
+        "numeric tie returns the FIRST arg (the float)"
+    );
+}
+
+#[test]
+fn min_2_numeric_tie_returns_first_argument() {
+    // OTP: min(1, 1.0) = 1; min(1.0, 1) = 1.0.
+    let r = call("min", 2, &[int(1), float(1.0)]).unwrap();
+    assert_eq!(r, int(1));
+    let r = call("min", 2, &[float(1.0), int(1)]).unwrap();
+    assert_eq!(r, float(1.0));
+}
+
+#[test]
+fn max_2_picks_larger_numeric_value() {
+    // OTP: max(2, 1.0) = 2 ; max(1, 2.0) = 2.0 (the larger, regardless of type).
+    assert_eq!(call("max", 2, &[int(2), float(1.0)]).unwrap(), int(2));
+    assert_eq!(call("max", 2, &[int(1), float(2.0)]).unwrap(), float(2.0));
+}
+
+#[test]
+fn max_min_2_cross_type_uses_term_order() {
+    // OTP term order: number < atom < tuple < list. max/min must honour it.
+    // max(1, a) = a ; max(a, 1) = a ; min(a, 1) = 1 ; min(foo, [1]) = foo.
+    assert_eq!(
+        call("max", 2, &[int(1), atom_term("a")]).unwrap(),
+        atom_term("a")
+    );
+    assert_eq!(
+        call("max", 2, &[atom_term("a"), int(1)]).unwrap(),
+        atom_term("a")
+    );
+    assert_eq!(call("min", 2, &[atom_term("a"), int(1)]).unwrap(), int(1));
+    assert_eq!(
+        call("min", 2, &[atom_term("foo"), list_of(&[int(1)])]).unwrap(),
+        atom_term("foo"),
+    );
 }

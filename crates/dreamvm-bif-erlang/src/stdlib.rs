@@ -2426,6 +2426,8 @@ fn atom_term(name: &str) -> Term {
 ///   - `uniq`      -> `old_uniq` (small integer); `undefined` for external.
 ///   - `new_index` -> the chunk `fun_index`; `undefined` for external.
 ///   - `pid`       -> the creating process pid; `undefined` for external.
+///   - `refc`      -> a constant `1` for local funs; `undefined` for external
+///                    (OTP returns a fixed placeholder, not the live refcount).
 ///
 /// `new_uniq` is the only key DREAM cannot answer faithfully: OTP returns the
 /// 16-byte MD5 of the compiled fun body (`ErlFunEntry.uniq`), which DREAM does
@@ -2486,6 +2488,17 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
             (true, Some(pid)) => Term::pid(pid.clone()),
             _ => undefined(),
         },
+        // OTP `fun_info_2` case `am_refc`: a local fun reports a constant
+        // refcount of 1 (`make_small(1)`); external funs report `undefined`.
+        // The value is a fixed placeholder in OTP -- it does not expose the
+        // live `ErlFunEntry` refcount -- so DREAM returns the same constant.
+        "refc" => {
+            if is_local {
+                Term::int(1)
+            } else {
+                undefined()
+            }
+        }
         // `new_uniq` is the 16-byte module MD5 checksum (OTP `ErlFunEntry.uniq`,
         // set from `stp->beam.checksum` at load time). DREAM populates it in
         // `op_make_fun3` from `DreamModule::metadata.md5`. For external funs or

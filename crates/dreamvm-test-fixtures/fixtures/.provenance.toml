@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-19T16:37:20Z"
-git_commit   = "15d1e2cb652c2fe56ca40c6646c2ba8a5c0f6f35"
+generated_at = "2026-06-19T17:32:14Z"
+git_commit   = "981092dfdceb5c139329739b19ac13b76286017b"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -138,6 +138,7 @@ os_mon_callback_probe = "5a837d51bb4ec03efe00f3281cb657dfa1eefb05a945cc472fcb88c
 parallel_pool_apply_test = "760e04b5b2ea3ecc0d32dcaa2a371ff5941d26a0d3f939ac636087342ccbc52b"
 ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9cd8"
 proc_info_self_my_info = "1c37b576a37e67d5554721c9bde5e82e630307530245e1d3f5f7ce229e993087"
+process_info_cross_list = "b8125bfe9a4b0f53977a063bfd41fea8ab51d7b843dad6bc545b4a5bd243f81d"
 process_info_cross_o4b = "ddd142f6e2faefb1c2fc5aeed5b4376fc5d31470836d71e1324bde7f01606004"
 process_info_cross_o4c = "6b3eea4ed74993526f84f68321c25e5b55671e5398962994f9a1d5456a7eca25"
 process_info_cross_stacktrace = "3867663dc60be71e48faf8a00b03e27715ee9c7e39bfe4a95f81e1d3d5c98248"
