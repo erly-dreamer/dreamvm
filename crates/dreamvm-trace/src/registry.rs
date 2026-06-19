@@ -65,6 +65,49 @@ pub struct CallTimeFrame {
     pub entered_us: u64,
 }
 
+/// A per-pid call-memory accumulator: how many times the MFA was entered in
+/// that pid, and the (exclusive) heap WORDS allocated while inside it.
+///
+/// The `call_memory` analogue of [`CallTimeAcc`]: `count` is the OTP-exact hit
+/// column `tprof`'s `combine_trace` folds; `words` is the per-MFA allocated-word
+/// measurement (OTP's `allocator`-dependent column). Where `CallTimeAcc` charges
+/// elapsed microseconds between consecutive instrumented calls, this charges the
+/// process's cumulative allocated-word delta over the same interval -- the same
+/// single-slot cursor model OTP runs (`get_allocated_words` read at the call seam
+/// rather than the monotonic clock).
+///
+/// OTP analog: a `bp_pid_timem_bucket_t` (`{pid, count, accumulator}`) in the
+/// per-function `bp_pid_timem_hash`, where `accumulator` holds allocated words
+/// for the memory breakpoint (`beam_bp.c::erts_trace_call_acc` with the
+/// `ERTS_PSD_CALL_MEMORY_BP` slot).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallMemoryAcc {
+    /// Number of times this MFA was entered in this pid (the OTP-exact column).
+    pub count: u64,
+    /// Exclusive heap words allocated inside this MFA in this pid (the
+    /// `call_memory` measurement column, `Words` in `trace_info`'s
+    /// `[{Pid, Count, Words}]`).
+    pub words: u64,
+}
+
+/// One frame of the per-pid call-memory cursor: the instrumented MFA currently
+/// executing and the process's cumulative allocated-word count at the moment it
+/// was (re-)entered. The `call_memory` analogue of [`CallTimeFrame`]: on the
+/// next instrumented call-enter the delta `now_words - entered_words` is charged
+/// to this MFA's accumulator, then the cursor advances.
+///
+/// OTP analog: the `(ci, accumulator)` pair on `process_breakpoint_trace_t`
+/// where `accumulator` is `get_allocated_words(c_p, pbt->allocated)`.
+#[derive(Debug, Clone)]
+pub struct CallMemoryFrame {
+    /// The concrete MFA key whose accumulator this frame charges on the next
+    /// instrumented call-enter / return.
+    pub mfa: MfaKey,
+    /// The process's cumulative allocated-word count at the most recent
+    /// (re-)entry of this MFA.
+    pub entered_words: u64,
+}
+
 /// Monotonic time in microseconds, backed by a process-wide `Instant` epoch.
 ///
 /// Used by the call-time accumulator for enter/exit timestamping. Strictly
@@ -238,14 +281,33 @@ pub struct TraceRegistry {
     /// accumulating. Mirrors the `call_count` / `call_time` pause contract.
     /// `false` clears the counts; `restart` zeroes them.
     pub call_memory_paused: HashSet<MfaKey>,
-    /// Per-MFA, per-pid call-memory hit counts.
+    /// Per-MFA, per-pid call-memory accumulators (hit count + allocated words).
     ///
-    /// `call_memories[mfa][pid] = count`. Read back by `trace_info(Mfa,
-    /// call_memory)` as `[{Pid, Count, Words}]` with `Words = 0` (the scoped
-    /// measurement gap; see [`Self::call_memory_enabled`]). The `Count` column
-    /// is OTP-exact -- it is the same per-call hit count `call_count` records,
-    /// which is what `tprof`'s `combine_trace({call_memory, Mem})` sums.
-    pub call_memories: HashMap<MfaKey, HashMap<ErlPid, u64>>,
+    /// `call_memories[mfa][pid] = CallMemoryAcc { count, words }`. Read back by
+    /// `trace_info(Mfa, call_memory)` as `[{Pid, Count, Words}]`. The `Count`
+    /// column is OTP-exact -- it is the same per-call hit count `call_count`
+    /// records, which is what `tprof`'s `combine_trace({call_memory, Mem})`
+    /// sums. The `Words` column is the cumulative heap words allocated while
+    /// inside this MFA, charged by the per-pid [`Self::call_memory_cursors`]
+    /// delta (the `call_time` allocated-words analogue); a non-zero `Words` is
+    /// what lets `tprof`'s `Words > 0` filter keep the entry.
+    pub call_memories: HashMap<MfaKey, HashMap<ErlPid, CallMemoryAcc>>,
+    /// Per-pid call-memory cursor: the instrumented MFA currently executing in
+    /// that pid plus the process's cumulative allocated-word count when it was
+    /// entered.
+    ///
+    /// The `call_memory` analogue of [`Self::call_time_cursors`]: a single slot
+    /// per pid (not a stack). On each instrumented call-enter the previously-
+    /// active MFA's allocated-word delta (`now_words - entered_words`) is flushed
+    /// into its accumulator, then the cursor advances to the new callee at the
+    /// current word count. This charges each instrumented MFA the words allocated
+    /// from its entry until the *next* instrumented call in the same pid --
+    /// bounded, leak-free, no return-pairing required, mirroring the call_time
+    /// model exactly.
+    ///
+    /// OTP source: `erts_trace_call_acc` with the `ERTS_PSD_CALL_MEMORY_BP` slot
+    /// (`beam_bp.c`); `accum` is `get_allocated_words(c_p, pbt->allocated)`.
+    pub call_memory_cursors: HashMap<ErlPid, CallMemoryFrame>,
     /// Per-process tracee membership for this session.
     ///
     /// Maps tracee pid -> `(flags_mask, tracer_pid)` for every process that

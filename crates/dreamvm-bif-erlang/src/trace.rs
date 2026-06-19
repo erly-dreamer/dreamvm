@@ -79,8 +79,8 @@ use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term}
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
 use dreamvm_trace::registry::{
-    CallTimeFrame, MatchSpecValue, MfaKey, SESSION_DEFAULT, TraceRegistry, TraceSessionHandle,
-    monotonic_micros,
+    CallMemoryFrame, CallTimeFrame, MatchSpecValue, MfaKey, SESSION_DEFAULT, TraceRegistry,
+    TraceSessionHandle, monotonic_micros,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -1121,13 +1121,13 @@ fn apply_trace_pattern_body(
     // `trace_info(Mfa, call_memory)` (`tools/src/tprof.erl`). The pause-
     // preserves / false-clears contract matches call_count / call_time.
     //
-    // DREAM accounts the per-pid hit COUNT (incremented in
-    // `maybe_increment_call_memory` at the call-enter site); the per-call WORDS
-    // measurement is reported as 0 (a documented scoped gap -- the arena/copying
-    // collector does not expose a precise per-call heap delta yet). The function
-    // set + counts now match C BEAM, so `tprof`'s `combine_trace` no longer
-    // drops every function (which it did when DREAM returned `{call_memory,
-    // false}`).
+    // DREAM accounts both columns: the per-pid hit COUNT and the per-MFA heap
+    // WORDS allocated (charged by the per-pid memory cursor in
+    // `maybe_increment_call_memory` / `call_memory_return`, the call_time
+    // allocated-words analogue). The function set + counts match C BEAM and the
+    // Words are non-zero for allocating MFAs, so `tprof`'s `combine_trace` keeps
+    // every function (it dropped them all when DREAM returned `{call_memory,
+    // false}`, and the `Words > 0` filter dropped them when Words was 0).
     let had_call_memory = !reg.call_memory_enabled.is_empty();
     if call_memory_flag {
         match &msv {
@@ -1529,9 +1529,10 @@ fn trace_info_mfa_item_with_key(
             //
             // `tprof`'s `combine_trace({call_memory, Mem})` folds the list; a
             // `false` is mapped to `fail` and DROPS the function (the silent-
-            // divergence symptom this read-back closes). The `Count` column is
-            // OTP-exact; `Words` is reported as 0 -- the documented scoped gap
-            // (DREAM does not yet account per-call heap allocation). The
+            // divergence symptom this read-back closes), and a `Words = 0` entry
+            // is dropped by tprof's `Words > 0` filter. Both the `Count` column
+            // (OTP-exact) and the `Words` column (heap words allocated inside
+            // the MFA, charged by the per-pid memory cursor) are reported. The
             // coverage check spans the active + paused key sets (tprof pauses
             // before collecting), mirroring call_time.
             //
@@ -1550,12 +1551,11 @@ fn trace_info_mfa_item_with_key(
                         Some(per_pid) if !per_pid.is_empty() => {
                             let elems: Vec<Term> = per_pid
                                 .iter()
-                                .map(|(pid, count)| {
+                                .map(|(pid, acc)| {
                                     Term::tuple(vec![
                                         Term::pid(DreamPid::new(pid.clone())),
-                                        Term::int(*count as i64),
-                                        // Words: scoped measurement gap -> 0.
-                                        Term::int(0),
+                                        Term::int(acc.count as i64),
+                                        Term::int(acc.words as i64),
                                     ])
                                 })
                                 .collect();
@@ -2084,25 +2084,56 @@ pub fn any_call_memory_active() -> bool {
     trace_vm().sessions_with_call_memory.load(Ordering::Relaxed) != 0
 }
 
-/// Increment the per-MFA, per-pid call_memory hit count for every session that
-/// has `call_memory` tracking enabled for `(module, function, arity)`.
+/// Flush the per-pid memory cursor for `reg` at cumulative word count
+/// `now_words`: charge the elapsed `now_words - entered_words` into the
+/// currently-active MFA's accumulator. Shared by [`call_memory_enter`] (flush
+/// previous before advancing) and [`call_memory_return`] (flush then clear).
+/// The `call_memory` analogue of [`call_time_flush_cursor`].
+fn call_memory_flush_cursor(reg: &mut TraceRegistry, pid: &ErlPid, now_words: u64) {
+    if let Some(frame) = reg.call_memory_cursors.get(pid).cloned() {
+        let allocated = now_words.saturating_sub(frame.entered_words);
+        if let Some(acc) = reg
+            .call_memories
+            .get_mut(&frame.mfa)
+            .and_then(|m| m.get_mut(pid))
+        {
+            acc.words = acc.words.saturating_add(allocated);
+        }
+    }
+}
+
+/// Record a call-enter for `(pid, module, function, arity)` under any session
+/// that has `call_memory` tracking covering that MFA, charging the process's
+/// cumulative allocated-word count `now_words` so the heap WORDS allocated from
+/// this entry until the *next* instrumented call in this pid is attributed to
+/// this MFA.
 ///
-/// The `call_memory` analogue of [`maybe_increment_call_count`], but per-pid
-/// (OTP's `call_memory` is restricted to the traced process set, like
-/// `call_time`, and its `trace_info` result is `[{Pid, Count, Words}]`).
+/// The `call_memory` analogue of [`call_time_enter`]: it bumps the per-pid call
+/// COUNT (the OTP-exact column `tprof` folds) and advances the per-pid single-
+/// slot memory cursor. Where `call_time_enter` reads the monotonic clock,
+/// `call_memory_enter` reads the caller-supplied cumulative allocated-word count
+/// (`now_words`), the DREAM analogue of OTP's `get_allocated_words(c_p, ...)`.
 ///
-/// DREAM records the per-pid hit COUNT here; the per-call WORDS measurement is
-/// a documented scoped gap reported as 0 by the `trace_info` read-back -- the
-/// arena/copying collector does not expose a precise per-call heap delta at the
-/// call-enter / return seam. The count is the column `tprof`'s `combine_trace`
-/// folds into the profile, so the function set + counts match C BEAM even with
-/// `Words = 0`.
+/// **Memory model:** OTP keeps a per-process cursor (`process_breakpoint_trace_t`)
+/// of the currently-running instrumented MFA plus its allocated-word baseline;
+/// on each call-enter the previously-active MFA's allocated-word delta is flushed
+/// and the cursor advances. DREAM mirrors that enter-side flush with a single
+/// per-pid slot. The COUNT is matched against OTP exactly; the per-MFA word total
+/// is allocator-shaped (DREAM's term layout is not OTP's flat-word layout), so it
+/// is asserted non-zero / structurally, not byte-for-byte against C BEAM.
 ///
 /// **Fast-path:** returns immediately when `sessions_with_call_memory == 0`.
 ///
-/// OTP source: `erts/emulator/beam/beam_bp.c` -- the memory breakpoint shares
-/// the per-process `call_memory` accounting trap (`erts_set_memory_trace_bif`).
-pub fn maybe_increment_call_memory(pid: &ErlPid, module: &str, function: &str, arity: u32) {
+/// OTP source: `erts/emulator/beam/beam_bp.c::erts_trace_call_acc` with the
+/// `ERTS_PSD_CALL_MEMORY_BP` slot; the per-process accounting trap is installed
+/// by `erts_set_memory_trace_bif`.
+pub fn maybe_increment_call_memory(
+    pid: &ErlPid,
+    now_words: u64,
+    module: &str,
+    function: &str,
+    arity: u32,
+) {
     if !any_call_memory_active() {
         return;
     }
@@ -2119,14 +2150,88 @@ pub fn maybe_increment_call_memory(pid: &ErlPid, module: &str, function: &str, a
         if reg.call_memory_enabled.is_empty() {
             continue;
         }
-        if keys.iter().any(|k| reg.call_memory_enabled.contains(k)) {
-            let count = reg
-                .call_memories
-                .entry(concrete.clone())
-                .or_default()
-                .entry(pid.clone())
-                .or_default();
-            *count = count.saturating_add(1);
+        if !keys.iter().any(|k| reg.call_memory_enabled.contains(k)) {
+            // This MFA is not covered by this session's call_memory patterns.
+            continue;
+        }
+        // Flush the previously-active MFA's allocated-word delta before advancing
+        // the cursor to this callee. OTP: `sitem.accumulator = accum - pbt->accumulator`.
+        call_memory_flush_cursor(reg, pid, now_words);
+        // Bump this callee's per-pid count.
+        let acc = reg
+            .call_memories
+            .entry(concrete.clone())
+            .or_default()
+            .entry(pid.clone())
+            .or_default();
+        acc.count = acc.count.saturating_add(1);
+        // Advance the cursor to this MFA at the current word count.
+        reg.call_memory_cursors.insert(
+            pid.clone(),
+            CallMemoryFrame {
+                mfa: concrete.clone(),
+                entered_words: now_words,
+            },
+        );
+    }
+}
+
+/// Record a return for `pid` under any session that has `call_memory` tracking:
+/// flush the currently-active MFA's allocated-word delta at cumulative count
+/// `now_words`, then RE-ARM the per-pid cursor onto the CALLER MFA (`caller`,
+/// the MFA now active at the restored return IP) if that MFA is itself
+/// call_memory-covered. This is OTP's `pbt->ci = prev_info` restore: heap the
+/// caller allocates between this return and its own next instrumented call is
+/// charged to the caller, not the callee. The `call_memory` analogue of
+/// [`call_time_return`], plus the caller-restore refinement OTP's
+/// `erts_call_trace_return` performs (which DREAM's call_time intentionally
+/// drops, since wall-time exclusivity is not the same correctness lever as the
+/// allocated-word attribution `tprof`'s `Words > 0` filter depends on).
+///
+/// `caller` is `None` when the return IP resolves to no enclosing function (the
+/// top frame / a sentinel), in which case the cursor is simply cleared.
+///
+/// OTP source: `erts/emulator/beam/beam_bp.c::erts_call_trace_return` (the
+/// `ERTS_BPF_MEM_TRACE_ACTIVE` arm, `beam_bp.c:1399-1410`).
+pub fn call_memory_return(pid: &ErlPid, now_words: u64, caller: Option<(&str, &str, u32)>) {
+    if !any_call_memory_active() {
+        return;
+    }
+    let caller_keys = caller.map(|(m, f, a)| {
+        let concrete = MfaKey {
+            module: m.to_string(),
+            function: f.to_string(),
+            arity: a,
+        };
+        let covering = covering_call_count_keys(&concrete);
+        (concrete, covering)
+    });
+
+    let vm = trace_vm();
+    let mut map = vm.trace.write().unwrap();
+    for reg in map.0.values_mut() {
+        if !reg.call_memory_cursors.contains_key(pid) {
+            continue;
+        }
+        // Flush the returning callee's delta.
+        call_memory_flush_cursor(reg, pid, now_words);
+        // Re-arm onto the caller MFA if it is covered by this session's
+        // call_memory patterns; otherwise clear the cursor.
+        match &caller_keys {
+            Some((concrete, covering))
+                if covering.iter().any(|k| reg.call_memory_enabled.contains(k)) =>
+            {
+                reg.call_memory_cursors.insert(
+                    pid.clone(),
+                    CallMemoryFrame {
+                        mfa: concrete.clone(),
+                        entered_words: now_words,
+                    },
+                );
+            }
+            _ => {
+                reg.call_memory_cursors.remove(pid);
+            }
         }
     }
 }
@@ -4020,20 +4125,32 @@ mod tests {
         );
     }
 
-    /// The accumulator records the per-pid CALL COUNT exactly; the per-call
-    /// WORDS measurement is the documented scoped gap, reported as 0. Three
-    /// enters in one pid -> `[{Pid, 3, 0}]`.
+    /// The accumulator records the per-pid CALL COUNT exactly AND the heap WORDS
+    /// allocated, charged by the per-pid memory cursor. A self-recursive MFA
+    /// entered three times at cumulative word counts 0, 2, 4 (each call alloced
+    /// 2 words before the next enter) accrues count=3 and the delta-summed words.
+    ///
+    /// Cursor model (mirrors `call_time`): enter@0 advances the cursor to
+    /// (go, 0); enter@2 flushes the previous (go) frame's delta 2-0=2 then
+    /// re-advances to (go, 2); enter@4 flushes 4-2=2 -> words=4. The third call's
+    /// open interval is bounded by `call_memory_return` (here we close it with a
+    /// final return@6, flushing 6-4=2 -> words=6, count=3).
     #[test]
-    fn call_memory_records_count_per_pid_words_zero() {
+    fn call_memory_records_count_and_words_per_pid() {
         let _vm = VmGuard::new();
         let mfa = mfa_tuple("cm_mod_count", "go", 0);
         apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
             .unwrap();
 
         let pid = test_pid(10);
-        for _ in 0..3 {
-            maybe_increment_call_memory(&pid, "cm_mod_count", "go", 0);
+        // Cumulative allocated-word counts at each instrumented call-enter: each
+        // call allocated 2 words before the next enter (a cons cell).
+        for words in [0u64, 2, 4] {
+            maybe_increment_call_memory(&pid, words, "cm_mod_count", "go", 0);
         }
+        // Close the last open interval (the third enter's words are charged on
+        // return), final cumulative count 6. No caller to re-arm onto here.
+        call_memory_return(&pid, 6, None);
 
         let info = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
         let entries = list_to_vec(&tuple_value(&info));
@@ -4046,8 +4163,8 @@ mod tests {
                 t[1]
             );
             assert!(
-                matches!(t[2].view(), ReprView::Int(0)),
-                "Words must be 0 (scoped measurement gap), got {:?}",
+                matches!(t[2].view(), ReprView::Int(6)),
+                "Words must be 6 (three 2-word allocations charged by the cursor), got {:?}",
                 t[2]
             );
         } else {
@@ -4066,15 +4183,15 @@ mod tests {
             .unwrap();
 
         let pid = test_pid(7);
-        for _ in 0..4 {
-            maybe_increment_call_memory(&pid, "cm_pause_mod", "fun_pause", 0);
+        for words in 0..4u64 {
+            maybe_increment_call_memory(&pid, words, "cm_pause_mod", "fun_pause", 0);
         }
 
         // pause: counting stops, but the count of 4 stays readable.
         apply_trace_pattern_body(&mfa, &atom("pause"), &call_memory_list(), SESSION_DEFAULT)
             .unwrap();
-        for _ in 0..10 {
-            maybe_increment_call_memory(&pid, "cm_pause_mod", "fun_pause", 0);
+        for words in 4..14u64 {
+            maybe_increment_call_memory(&pid, words, "cm_pause_mod", "fun_pause", 0);
         }
 
         let paused = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();

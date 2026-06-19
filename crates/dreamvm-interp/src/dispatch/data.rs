@@ -19,6 +19,23 @@ use crate::{
     store_register,
 };
 
+/// Charge `words` heap words to the process's cumulative allocated-word counter
+/// for `call_memory` accounting, but only while a `call_memory` trace session is
+/// active. The `any_call_memory_active()` gate is one relaxed atomic load, so a
+/// non-profiled run pays essentially nothing on the allocation hot path.
+///
+/// The `words` are the OTP shallow heap-word cost of the allocation just made
+/// (the NEW cell only -- sub-terms were charged when they were built), so the
+/// cumulative total mirrors OTP's `htop` advance: a cons is 2 words, a tuple of
+/// arity N is N+1 (arity word + N element slots). See `beam_bp.c:989`
+/// (`get_allocated_words`) for the OTP quantity this feeds.
+#[inline(always)]
+fn charge_alloc_words<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, words: u64) {
+    if dreamvm_bif_erlang::trace::any_call_memory_active() {
+        process.alloc_words = process.alloc_words.saturating_add(words);
+    }
+}
+
 /// put_list {head, tail, dst} -- build a cons cell.
 pub(crate) fn put_list<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
@@ -30,6 +47,8 @@ pub(crate) fn put_list<P: SchedulingPolicy>(
     let t = eval_operand(tail, process)?;
     let cons = Term::cons(h, t);
     store_register(dst, cons, process)?;
+    // OTP heap cost of a cons cell: 2 words (head + tail).
+    charge_alloc_words(process, 2);
     process.ip += 1;
     Ok(())
 }
@@ -44,8 +63,11 @@ pub(crate) fn put_tuple<P: SchedulingPolicy>(
     for elem in elements {
         terms.push(eval_operand(elem, process)?);
     }
+    let arity = terms.len() as u64;
     let tuple = Term::tuple(terms);
     store_register(dst, tuple, process)?;
+    // OTP heap cost of a tuple of arity N: N+1 words (arity header + N slots).
+    charge_alloc_words(process, arity + 1);
     process.ip += 1;
     Ok(())
 }

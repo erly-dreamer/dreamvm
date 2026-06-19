@@ -1928,6 +1928,24 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// `X_REG_COUNT` slots -- conservative but safe.
     pub gc_live_hint: Option<u16>,
 
+    /// Cumulative heap WORDS this process has allocated while executing
+    /// bytecode -- a monotonic count, never decreased by GC.
+    ///
+    /// This is the DREAM analogue of OTP's per-process allocated-word total
+    /// (`get_allocated_words(c_p, ...)` = `allocated + htop - high_water +
+    /// mbuf_sz`, `beam_bp.c:989`), the quantity the `call_memory` breakpoint
+    /// reads at the call seam to charge each instrumented MFA the heap it
+    /// allocated. Bumped by the OTP shallow word-size of each bytecode heap
+    /// allocation (`put_list` = 2, `put_tuple/N` = N+1, ...) at the data-
+    /// construction opcodes, but ONLY when a `call_memory` session is active
+    /// (`any_call_memory_active()`), so a non-profiled run pays nothing on the
+    /// allocation hot path (one relaxed atomic load gates the bump).
+    ///
+    /// The `call_memory` enter / return hooks snapshot this and charge the
+    /// delta over each instrumented interval to the per-pid memory cursor,
+    /// exactly as `call_time` snapshots the monotonic clock.
+    pub alloc_words: u64,
+
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -5676,6 +5694,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             trace_flags: 0,
             save_calls_depth: None,
             gc_live_hint: None,
+            alloc_words: 0,
             _policy: std::marker::PhantomData,
         }
     }
@@ -9212,6 +9231,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.cur_module = caller_module;
                 }
 
+                // call_memory: flush the returning callee's allocated-word delta
+                // and RE-ARM the per-pid memory cursor onto the CALLER (the MFA
+                // now active at the restored return IP), so heap that the caller
+                // allocates after this return -- before its own next instrumented
+                // call -- is charged to the caller, not the callee. This is OTP's
+                // `pbt->ci = prev_info` restore in `erts_call_trace_return`
+                // (`beam_bp.c:1407`); without it a `go(N) -> [alloc(N)|go(N-1)]`
+                // caller's post-call `put_list` would be misattributed to
+                // `alloc/1` and `go/1` would record zero words (dropped by
+                // tprof's `Words > 0` filter). Gated on the VM-level call_memory
+                // counter (one relaxed atomic load) so a non-profiled return pays
+                // nothing; the caller-MFA resolution runs only while profiling.
+                if dreamvm_bif_erlang::trace::any_call_memory_active() {
+                    let caller = self.cur_module.function_at_ip(self.process.ip).map(|fi| {
+                        (
+                            self.cur_module.name.atom().as_str().to_string(),
+                            fi.name.atom().as_str().to_string(),
+                            fi.arity,
+                        )
+                    });
+                    dreamvm_bif_erlang::trace::call_memory_return(
+                        self.process.pid.inner(),
+                        self.process.alloc_words,
+                        caller
+                            .as_ref()
+                            .map(|(m, f, a)| (m.as_str(), f.as_str(), *a)),
+                    );
+                }
+
                 // Chain B: emit return_to trace event if TRACE_RETURN_TO is set.
                 // OTP: `erts_trace_return_to` in erl_trace.c:1038.
                 if self.process.trace_flags != 0
@@ -9590,6 +9638,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
                 maybe_increment_call_memory(
                     self.process.pid.inner(),
+                    self.process.alloc_words,
                     &mod_name,
                     &func_name,
                     callee_arity,
@@ -11260,7 +11309,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let pid = self.process.pid.inner();
         maybe_increment_call_count(module_name, func_name, arity);
         call_time_enter(pid, module_name, func_name, arity);
-        maybe_increment_call_memory(pid, module_name, func_name, arity);
+        maybe_increment_call_memory(pid, self.process.alloc_words, module_name, func_name, arity);
     }
 
     /// Try the `erlang:apply/3` intercept. Returns `None` for non-apply MFAs;
@@ -12749,6 +12798,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 call_time_enter(self.process.pid.inner(), module_name, func_name, dest_arity);
                 maybe_increment_call_memory(
                     self.process.pid.inner(),
+                    self.process.alloc_words,
                     module_name,
                     func_name,
                     dest_arity,
@@ -13306,6 +13356,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 );
                                 maybe_increment_call_memory(
                                     self.process.pid.inner(),
+                                    self.process.alloc_words,
                                     module_name,
                                     func_name,
                                     dest_arity,

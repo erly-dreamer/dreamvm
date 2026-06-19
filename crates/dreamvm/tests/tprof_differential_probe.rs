@@ -45,7 +45,31 @@
 //! C BEAM; an integer-only driver would record zero words even on a VM that
 //! fully supports call_memory, making the differential vacuous.
 //!
-//! ## The apply-entry off-by-one (fixed) + the call_memory gap (scoped)
+//! ## call_memory Words oracle (C BEAM, OTP 29.0.1)
+//!
+//! Reading the raw per-MFA `{Count, Words}` (before the driver's `summarize`
+//! drops the Words column) gives, on C BEAM:
+//!
+//! ```text
+//! [{alloc,1,[{20,180}]}, {go,1,[{21,40}]}]
+//! ```
+//!
+//! These confirm the OTP heap-word model DREAM's `alloc_words` counter mirrors:
+//! - `alloc/1`: `{N, [N,N,N]}` = a tuple-2 (3 words: arity + 2 slots) + a
+//!   3-element list (3 cons cells x 2 words = 6) = 9 words/call x 20 = **180**.
+//! - `go/1`: `[alloc(N) | go(N-1)]` = one cons (2 words) per call; 20 conses
+//!   (go(0) returns `[]`, no cons) = **40**.
+//!
+//! i.e. cons = 2 words, tuple-N = N+1 words -- exactly the shallow per-opcode
+//! cost DREAM charges at `put_list` / `put_tuple` (`dispatch::data`). DREAM's
+//! term layout is not OTP's flat-word layout (boxed payloads live off the cons
+//! arena), so DREAM's TOTAL allocated-word figure is allocator-shaped and the
+//! driver drops the Words measurement; the per-opcode shallow costs above,
+//! however, are pinned byte-exact against this oracle by the `dreamvm-trace`
+//! `call_memory_records_count_and_words_per_pid` unit test and the cons=2 /
+//! tuple-N=N+1 increments in `dispatch::data::{put_list,put_tuple}`.
+//!
+//! ## The apply-entry off-by-one (fixed) + the call_memory Words counter (done)
 //!
 //! Two findings, both surfaced by this probe (neither caught by the cprof /
 //! eprof probes, whose drivers call the target directly rather than via apply):
@@ -61,25 +85,27 @@
 //!    reached it. Fixed by counting the callee entry at the apply user-module
 //!    dispatch sites (`count_apply_call_entry` in `dreamvm-interp`).
 //!
-//! 2. **call_memory measurement (SCOPED GAP).** `call_count` and `call_time`
-//!    are wired in DREAM (the `cprof`/`eprof` substrate). `call_memory` is the
-//!    third type. DREAM now tracks the call_memory breakpoint's enabled state +
-//!    per-pid hit COUNT, so `trace_info({M,F,A}, call_memory)` returns the
-//!    OTP-correct list SHAPE `[{Pid, Count, Words}]` with the right enabled
-//!    signal -- closing the original divergence where it returned `{call_memory,
-//!    false}` (the "not enabled" signal) while the pattern was armed, which made
-//!    tprof's `combine_trace({_, false}) -> fail` drop every function AND log a
-//!    spurious "was it reloaded or untraced?" warning. But the per-call WORDS
-//!    measurement is reported as 0: DREAM's arena/copying-collector does not yet
-//!    expose a precise per-call cumulative heap-allocation delta surviving GC
-//!    (a GC/process substrate counter, out of the trace layer's scope). And
-//!    tprof's `combine_trace({call_memory, Mem})` FILTERS the per-pid list on
-//!    `Words > 0`, so a zero-word entry is dropped -- the tprof call_memory
-//!    summary therefore comes back EMPTY on DREAM. Fabricating a non-zero Words
-//!    would be a worse divergence (invented data), so the honest end state is
-//!    correct-shape + correct-count + empty-tprof-summary + no-spurious-warning.
-//!    This probe asserts call_count + call_time match the oracle exactly and
-//!    pins the call_memory summary as empty (the documented scoped gap).
+//! 2. **call_memory Words counter (DONE).** `call_count`/`call_time` are the
+//!    cprof/eprof substrate; `call_memory` is the third type. DREAM now accounts
+//!    BOTH the per-pid hit COUNT and the per-MFA heap WORDS allocated: a per-
+//!    process cumulative allocated-word counter (`ProcessImpl::alloc_words`,
+//!    bumped by the OTP shallow word-size of each bytecode heap allocation --
+//!    cons = 2, tuple/N = N+1 -- gated on `any_call_memory_active()` so a non-
+//!    profiled run pays nothing) is snapshotted at the `call_memory` call-enter /
+//!    return seam, and the delta over each instrumented interval is charged to a
+//!    per-pid memory cursor (the `call_time` allocated-words analogue; OTP
+//!    `beam_bp.c::erts_trace_call_acc` with the memory breakpoint slot, `accum =
+//!    get_allocated_words(c_p, ...)`). `trace_info({M,F,A}, call_memory)` returns
+//!    `[{Pid, Count, Words}]` with Words > 0 for the allocating MFAs, so tprof's
+//!    `combine_trace({call_memory, Mem})` `Words > 0` filter KEEPS every entry
+//!    and the summary is no longer empty -- it carries the same per-MFA hit
+//!    counts as call_count / call_time. This closes the original `{call_memory,
+//!    false}` divergence (which made tprof drop every function + log a spurious
+//!    "reloaded or untraced?" warning) AND the empty-summary divergence (Words =
+//!    0). The probe now asserts all THREE types match the oracle exactly. The
+//!    per-MFA Words *value* is allocator-shaped (DREAM's term layout is not OTP's
+//!    flat-word layout), so the driver drops it; the words model itself is pinned
+//!    byte-exact by the `dreamvm-trace` unit tests against the OTP word counts.
 //!
 //! ## Reference
 //!
@@ -392,41 +418,32 @@ fn tprof_profile_all_types_match_otp() {
          expected {expected:?}\n  got      {ct:?}"
     );
 
-    // call_memory: DOCUMENTED SCOPED GAP (the measurement column).
+    // call_memory: now a FULL differential (the scoped Words gap is closed).
     //
-    // DREAM accounts the per-pid hit COUNT for the call_memory breakpoint and
-    // `trace_info(MFA, call_memory)` now returns the OTP-correct list SHAPE
-    // (`[{Pid, Count, Words}]`) with the correct enabled/disabled signal --
-    // closing the original divergence where it returned `{call_memory, false}`
-    // (the "not enabled" signal) while the pattern was armed, which made tprof
-    // log a spurious "was it reloaded or untraced?" warning and drop every
-    // function.
+    // DREAM accounts both the per-pid hit COUNT and the per-MFA heap WORDS
+    // allocated: a per-process cumulative allocated-word counter
+    // (`ProcessImpl::alloc_words`, bumped by the OTP shallow word-size of each
+    // bytecode heap allocation -- cons = 2, tuple/N = N+1) is snapshotted at the
+    // `call_memory` call-enter / return seam, and the delta over each
+    // instrumented interval is charged to the per-pid memory cursor (the
+    // `call_time` allocated-words analogue; OTP `beam_bp.c::erts_trace_call_acc`
+    // with the memory breakpoint slot). `trace_info(MFA, call_memory)` returns
+    // `[{Pid, Count, Words}]` with Words > 0 for the allocating MFAs.
     //
-    // The per-call WORDS measurement, however, is reported as 0: DREAM's
-    // arena/copying collector does not yet expose a precise per-call cumulative
-    // heap-allocation delta at the call-enter / return seam (that needs a
-    // monotonic per-process words-allocated counter surviving GC, a GC/process
-    // substrate addition out of the trace layer's scope). And tprof's own
-    // `combine_trace({call_memory, Mem})` FILTERS the per-pid list on
-    // `Words > 0` (`lib/tools/src/tprof.erl`): a zero-word entry is dropped, so
-    // the tprof-level call_memory summary comes back EMPTY on DREAM. Reporting a
-    // fabricated non-zero Words would be a worse divergence (invented data), so
-    // the honest end state is: correct shape + correct enabled signal + count,
-    // empty tprof summary, no spurious warning.
-    //
-    // This assertion pins that documented behavior. The `Words > 0` filter in
-    // tprof means call_memory cannot be made non-empty without real heap
-    // accounting; when DREAM grows a per-process cumulative-allocation counter,
-    // wire it into `maybe_increment_call_memory`'s Words column and flip this to
-    // `assert_eq!(cm, expected)`.
+    // Because the Words are now non-zero, tprof's `combine_trace({call_memory,
+    // Mem})` `Words > 0` filter (`lib/tools/src/tprof.erl`) KEEPS every entry,
+    // so the call_memory summary is no longer empty -- it carries the SAME
+    // per-MFA hit COUNTs as call_count / call_time (the driver's `summarize`
+    // drops the volatile per-MFA Words measurement, which is allocator-shaped
+    // and would differ between DREAM and C BEAM by their distinct heap layouts).
+    // So the load-bearing assertion is that call_memory now matches the C BEAM
+    // oracle's per-MFA counts exactly -- the empty-summary divergence is closed.
     let cm = decode_summary(&top[3], "call_memory");
-    assert!(
-        cm.is_empty(),
-        "call_memory summary is expected EMPTY on DREAM: the per-call Words \
-         measurement is a documented scoped gap (reported as 0), and tprof's \
-         combine_trace filters per-pid entries on `Words > 0`, dropping the \
-         zero-word entries. If this fires non-empty, DREAM grew real per-call \
-         heap accounting -- update the oracle to `expected` ({expected:?}).\n  \
-         got {cm:?}"
+    assert_eq!(
+        cm, expected,
+        "call_memory per-MFA hit counts must match the C BEAM oracle (the \
+         per-call Words measurement is now non-zero, so tprof's `Words > 0` \
+         filter keeps the entries and the summary is no longer empty):\n  \
+         expected {expected:?}\n  got      {cm:?}"
     );
 }
