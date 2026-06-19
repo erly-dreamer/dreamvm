@@ -77,6 +77,36 @@ pub(crate) fn extract_datetime_pub(dt: &Term) -> Option<(i64, u32, u32, u32, u32
     extract_datetime(dt)
 }
 
+/// Whether `year` is a leap year in the proleptic Gregorian calendar.
+///
+/// Matches OTP's `is_leap_year` macro in `erl_time_sup.c`:
+/// `(y % 4 == 0 && y % 100 != 0) || y % 400 == 0`.
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Last day of `month` (1-12) in `year`, leap-aware. The OTP `mdays` table
+/// in `erl_time_sup.c` plus the `+1` Feb-leap adjustment in
+/// `univ_to_seconds` / `local_to_univ`.
+fn last_day_of_month(year: i64, month: u32) -> u32 {
+    const MDAYS: [u32; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let base = MDAYS[month as usize];
+    if month == 2 && is_leap_year(year) {
+        base + 1
+    } else {
+        base
+    }
+}
+
+/// Extract and range-validate the six fields of a `{{Y,M,D},{H,Mi,S}}` tuple.
+///
+/// Validates structure plus the field ranges OTP enforces in
+/// `erl_time_sup.c` (`univ_to_seconds` / `local_to_univ`): month 1-12, day
+/// `1..=last_day_of_month(year, month)` (leap-aware -- Feb 31 and Feb 30 on a
+/// leap year both fail), hour 0-23, minute/second 0-59. The year is *not*
+/// lower-bounded here because the two BIFs disagree on the floor
+/// (`universaltime_to_posixtime` allows >= 1600, `localtime_to_universaltime`
+/// >= 1902); each caller applies its own bound. Returns `None` on any mismatch.
 fn extract_datetime(dt: &Term) -> Option<(i64, u32, u32, u32, u32, u32)> {
     let ReprView::Tuple(top) = dt.view() else {
         return None;
@@ -102,7 +132,7 @@ fn extract_datetime(dt: &Term) -> Option<(i64, u32, u32, u32, u32, u32)> {
         _ => return None,
     };
     let dy = match date[2].view() {
-        ReprView::Int(n) if (1..=31).contains(&n) => n as u32,
+        ReprView::Int(n) if n >= 1 && n as u32 <= last_day_of_month(yi, mo) => n as u32,
         _ => return None,
     };
     let h = match time[0].view() {
@@ -353,8 +383,8 @@ pub fn bif_erlang_localtime_to_universaltime_1(local_dt: Term) -> Result<Term, E
 ///
 /// OTP source: `bif.c` `localtime_to_universaltime_2` (NIF stub
 /// `erlang.erl:5103`). The second argument is `true` (DST active), `false`
-/// (DST not active), or `unknown`. Raises `badarg` on a structurally invalid
-/// datetime or an unrecognised DST hint.
+/// (DST not active), or `undefined` (no DST hint). Raises `badarg` on a
+/// structurally invalid datetime or an unrecognised DST hint.
 ///
 /// DREAM uses the hint to select `earliest` vs `latest` in the ambiguous-time
 /// window, which matches OTP's `bif.c` `ERTS_WALL_CLOCK_IS_DST_ON/OFF` check.
@@ -368,11 +398,13 @@ pub fn bif_erlang_localtime_to_universaltime_2(
     local_dt: Term,
     dst: Term,
 ) -> Result<Term, Exception> {
+    // OTP `bif.c` `localtime_to_universaltime_2`: the hint atom is
+    // `true` | `false` | `undefined` (am_undefined). NOT `unknown`.
     let hint = match dst.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "true" => DstHint::On,
             "false" => DstHint::Off,
-            "unknown" => DstHint::Unknown,
+            "undefined" => DstHint::Unknown,
             _ => return Err(Exception::badarg_no_interner()),
         },
         _ => return Err(Exception::badarg_no_interner()),
@@ -391,34 +423,86 @@ enum DstHint {
 fn local_to_utc_tuple(local_dt: &Term, hint: DstHint) -> Result<Term, Exception> {
     let (y, mo, d, h, mi, s) =
         extract_datetime(local_dt).ok_or_else(Exception::badarg_no_interner)?;
+    // OTP `erl_time_sup.c` `local_to_univ`: IN_RANGE(BASEYEAR=1902, year,
+    // INT_MAX-1). The 1902 floor is the earliest year OTP guarantees mktime
+    // handles on all platforms; it is stricter than the 1600 floor that
+    // `universaltime_to_posixtime` (pure arithmetic) uses.
+    if !(1902..=i64::from(i32::MAX - 1)).contains(&y) {
+        return Err(Exception::badarg_no_interner());
+    }
 
-    // chrono::Local::with_ymd_and_hms returns a `LocalResult` which may be
-    // Ambiguous, Single, or None. Disambiguate per the DST hint.
-    use chrono::LocalResult;
-    let local_result = Local.with_ymd_and_hms(y as i32, mo, d, h, mi, s);
-    let local_dt_chr = match local_result {
-        LocalResult::Single(dt) => dt,
-        LocalResult::Ambiguous(early, late) => match hint {
-            DstHint::On => late,       // DST is on -> the later (non-DST) is the real one
-            DstHint::Off => early,     // DST is off -> the earlier (DST) interpretation
-            DstHint::Unknown => early, // default: take earliest
-        },
-        LocalResult::None => {
-            // Non-existent local time (in a DST gap). Fall back to UTC round-trip.
-            let approx_posix = calendar_to_posix(y, mo, d, h, mi, s);
-            return Ok(posix_to_utc_tuple(approx_posix));
+    let naive = chrono::NaiveDate::from_ymd_opt(y as i32, mo, d)
+        .and_then(|nd| nd.and_hms_opt(h, mi, s))
+        .ok_or_else(Exception::badarg_no_interner)?;
+
+    // OTP `local_to_univ` forces the interpretation via `mktime(tm_isdst)`:
+    // `true` treats the wall clock as DST (summer-time offset), `false` as
+    // standard time, `undefined` lets the OS pick per the date. chrono's
+    // `LocalResult` only disambiguates the genuinely-ambiguous fold hour, so
+    // for the common unambiguous case we must apply the offset ourselves to
+    // mirror the forced interpretation. Derive the zone's standard and DST
+    // offsets by probing two unambiguous instants in the same year.
+    let utc_secs = match hint {
+        DstHint::Unknown => {
+            // Natural offset for this instant (OS decides per the date).
+            chrono_natural_utc_secs(&naive, y, mo, d, h, mi, s)
+        }
+        DstHint::On | DstHint::Off => {
+            let (std_off, dst_off) = zone_offsets_for_year(y as i32);
+            let off = match hint {
+                DstHint::On => dst_off,
+                _ => std_off,
+            };
+            // utc = local_wall_clock - utc_offset.
+            naive.and_utc().timestamp().saturating_sub(i64::from(off))
         }
     };
 
-    let utc = local_dt_chr.with_timezone(&Utc);
-    Ok(datetime_tuple(
-        utc.year() as i64,
-        utc.month() as i64,
-        utc.day() as i64,
-        utc.hour() as i64,
-        utc.minute() as i64,
-        utc.second() as i64,
-    ))
+    Ok(posix_to_utc_tuple(utc_secs))
+}
+
+/// UTC seconds for `naive` interpreted in `chrono::Local`, taking the OS's
+/// natural DST decision for the date. Falls back to the pure-UTC reading on a
+/// DST gap (non-existent local time) -- matching the prior behaviour.
+fn chrono_natural_utc_secs(
+    naive: &chrono::NaiveDateTime,
+    y: i64,
+    mo: u32,
+    d: u32,
+    h: u32,
+    mi: u32,
+    s: u32,
+) -> i64 {
+    use chrono::LocalResult;
+    match Local.from_local_datetime(naive) {
+        LocalResult::Single(dt) => dt.with_timezone(&Utc).timestamp(),
+        // Fall hour: the earlier instant is DST (summer-time), the later is
+        // standard. `undefined` takes the standard (later) reading, matching
+        // OTP's `tm_isdst = -1` -> non-DST default on the overlap.
+        LocalResult::Ambiguous(_early, late) => late.with_timezone(&Utc).timestamp(),
+        // Spring gap: the wall clock does not exist; read as pure UTC.
+        LocalResult::None => calendar_to_posix(y, mo, d, h, mi, s),
+    }
+}
+
+/// The (standard, dst) UTC offsets in seconds for `year` in `chrono::Local`.
+///
+/// Probes two unambiguous local noons (mid-January and mid-July) and returns
+/// the smaller offset as standard time and the larger as DST. In a zone
+/// without DST both probes agree and the pair is equal -- mirroring OTP's
+/// `!sys_daylight` path where the hint becomes a no-op.
+fn zone_offsets_for_year(year: i32) -> (i32, i32) {
+    use chrono::Offset;
+    let probe = |month: u32| -> i32 {
+        chrono::NaiveDate::from_ymd_opt(year, month, 15)
+            .and_then(|nd| nd.and_hms_opt(12, 0, 0))
+            .and_then(|naive| Local.from_local_datetime(&naive).single())
+            .map(|dt| dt.offset().fix().local_minus_utc())
+            .unwrap_or(0)
+    };
+    let a = probe(1);
+    let b = probe(7);
+    (a.min(b), a.max(b))
 }
 
 // ---------------------------------------------------------------------------
@@ -449,6 +533,10 @@ fn local_to_utc_tuple(local_dt: &Term, hint: DstHint) -> Result<Term, Exception>
 pub fn bif_erlang_universaltime_to_posixtime_1(utc_dt: Term) -> Result<Term, Exception> {
     let (y, mo, d, h, mi, s) =
         extract_datetime(&utc_dt).ok_or_else(Exception::badarg_no_interner)?;
+    // OTP `erl_time_sup.c` `univ_to_seconds`: IN_RANGE(1600, year, INT_MAX-1).
+    if !(1600..=i64::from(i32::MAX - 1)).contains(&y) {
+        return Err(Exception::badarg_no_interner());
+    }
     Ok(Term::int(calendar_to_posix(y, mo, d, h, mi, s)))
 }
 
@@ -753,7 +841,7 @@ mod tests {
     #[test]
     fn localtime_to_universaltime_2_returns_nested_tuple() {
         let dt = datetime_tuple(2024, 6, 15, 10, 30, 0);
-        let dst = atom_term("unknown");
+        let dst = atom_term("undefined");
         let result = bif_erlang_localtime_to_universaltime_2_inner(dt, dst).expect("ok");
         let ReprView::Tuple(top) = result.view() else {
             panic!()
