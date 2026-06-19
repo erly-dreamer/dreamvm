@@ -41,6 +41,7 @@
 
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_process::ExitReason;
@@ -258,6 +259,29 @@ pub struct Port {
 
     /// Whether the port has been marked as closed (eof or explicit close).
     pub closed: bool,
+
+    /// Count of bytes the port has delivered up to Erlang -- data read from
+    /// the child's stdout/stderr and forwarded to the owner. Surfaced by
+    /// `port_info(P, input)`.
+    ///
+    /// Shared with the stdout/stderr reader tokio tasks via `Arc` so they can
+    /// accumulate from a background context. OTP: `prt->bytes_in`, incremented
+    /// in `deliver_read_message` by the delivered data length
+    /// (`erts/emulator/beam/io.c` line 6344; read by `erl_bif_info.c` line
+    /// 3787, the `am_input` arm).
+    ///
+    /// Counts data-payload bytes only. For a spawn port in raw mode OTP's
+    /// `hlen` (packet-header length) is 0, so this matches `prt->bytes_in`.
+    pub bytes_in: Arc<AtomicU64>,
+
+    /// Count of bytes Erlang has output to the port -- data written to the
+    /// child's stdin via the `port_command`/write path. Surfaced by
+    /// `port_info(P, output)`.
+    ///
+    /// OTP: `prt->bytes_out`, incremented in the port-command output path by
+    /// the command payload length (`erts/emulator/beam/io.c` lines 1402 and
+    /// 1514; read by `erl_bif_info.c` line 3794, the `am_output` arm).
+    pub bytes_out: Arc<AtomicU64>,
 }
 
 impl Port {
@@ -376,6 +400,13 @@ impl Port {
         // Create channel for messages from the reader task.
         let (tx, rx) = mpsc::channel::<PortMessage>(64);
 
+        // Byte counters for `port_info(P, input | output)`. `bytes_in` is
+        // shared with the stdout/stderr reader tasks so they can accumulate
+        // delivered-data lengths from their background context; `bytes_out` is
+        // incremented on the write path (`Port::write`).
+        let bytes_in = Arc::new(AtomicU64::new(0));
+        let bytes_out = Arc::new(AtomicU64::new(0));
+
         // `stderr_to_stdout`: drain stderr in raw mode and forward each chunk
         // as a `PortMessage::Data` through the same channel, matching OTP's
         // fd-level merge.  Spawned before the stdout reader so an early stderr
@@ -384,8 +415,9 @@ impl Port {
         if let Some(stderr) = stderr {
             let tx_err = tx.clone();
             let notify_err = Arc::clone(&data_notify);
+            let bytes_in_err = Arc::clone(&bytes_in);
             handle.spawn(async move {
-                read_stderr_raw(stderr, &tx_err, &notify_err).await;
+                read_stderr_raw(stderr, &tx_err, &notify_err, &bytes_in_err).await;
             });
         }
 
@@ -413,8 +445,16 @@ impl Port {
             // We move the child into the task; self.child is set to None here.
             let mut child_for_task = child;
             let notify_for_task = Arc::clone(&data_notify);
+            let bytes_in_for_task = Arc::clone(&bytes_in);
             handle.spawn(async move {
-                let eof = read_stdout_framed(stdout, packet_mode, &tx, &notify_for_task).await;
+                let eof = read_stdout_framed(
+                    stdout,
+                    packet_mode,
+                    &tx,
+                    &notify_for_task,
+                    &bytes_in_for_task,
+                )
+                .await;
                 if eof {
                     // Stdout is at EOF.  Reap the child to capture exit status
                     // and avoid zombies, regardless of options.
@@ -461,6 +501,8 @@ impl Port {
                 messages: rx,
                 child: None, // child moved into reader task
                 closed: false,
+                bytes_in,
+                bytes_out,
             });
         }
 
@@ -474,6 +516,8 @@ impl Port {
             messages: rx,
             child: Some(child),
             closed: false,
+            bytes_in,
+            bytes_out,
         })
     }
 
@@ -498,6 +542,7 @@ impl Port {
     /// write is genuinely async (the pipe buffer may be full).
     pub fn write(&mut self, data: &[u8]) -> Result<BifReturn, Exception> {
         let stdin_arc = Arc::clone(&self.stdin);
+        let bytes_out = Arc::clone(&self.bytes_out);
         let data = data.to_vec();
         let fut = async move {
             let true_atom =
@@ -512,7 +557,14 @@ impl Port {
                     error_atom
                 }
                 Some(stdin) => match stdin.write_all(&data).await {
-                    Ok(()) => true_atom,
+                    Ok(()) => {
+                        // Count only bytes actually written to the child's
+                        // stdin. OTP increments `prt->bytes_out` once the
+                        // driver has accepted the command payload
+                        // (`io.c` lines 1402 / 1514).
+                        bytes_out.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        true_atom
+                    }
                     Err(_) => {
                         // Broken pipe: clear the handle so subsequent writes
                         // immediately fail rather than hanging on a closed pipe.
@@ -618,13 +670,14 @@ async fn read_stdout_framed(
     mode: PacketMode,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
+    bytes_in: &AtomicU64,
 ) -> bool {
     match mode {
-        PacketMode::Raw => read_raw(stdout, tx, notify).await,
-        PacketMode::N1 => read_n_byte_prefix(stdout, tx, notify, 1).await,
-        PacketMode::N2 => read_n_byte_prefix(stdout, tx, notify, 2).await,
-        PacketMode::N4 => read_n_byte_prefix(stdout, tx, notify, 4).await,
-        PacketMode::Line => read_lines(stdout, tx, notify).await,
+        PacketMode::Raw => read_raw(stdout, tx, notify, bytes_in).await,
+        PacketMode::N1 => read_n_byte_prefix(stdout, tx, notify, bytes_in, 1).await,
+        PacketMode::N2 => read_n_byte_prefix(stdout, tx, notify, bytes_in, 2).await,
+        PacketMode::N4 => read_n_byte_prefix(stdout, tx, notify, bytes_in, 4).await,
+        PacketMode::Line => read_lines(stdout, tx, notify, bytes_in).await,
     }
 }
 
@@ -639,6 +692,7 @@ async fn read_raw(
     mut stdout: ChildStdout,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
+    bytes_in: &AtomicU64,
 ) -> bool {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -648,6 +702,7 @@ async fn read_raw(
                 if tx.send(PortMessage::Data(buf[..n].to_vec())).await.is_err() {
                     return false; // receiver dropped
                 }
+                bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                 notify.notify_one();
             }
             Err(_) => return true, // read error -- treat as EOF
@@ -668,6 +723,7 @@ async fn read_stderr_raw(
     mut stderr: tokio::process::ChildStderr,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
+    bytes_in: &AtomicU64,
 ) {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -677,6 +733,7 @@ async fn read_stderr_raw(
                 if tx.send(PortMessage::Data(buf[..n].to_vec())).await.is_err() {
                     return; // receiver dropped
                 }
+                bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                 notify.notify_one();
             }
             Err(_) => return,
@@ -696,6 +753,7 @@ async fn read_n_byte_prefix(
     mut stdout: ChildStdout,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
+    bytes_in: &AtomicU64,
     prefix_bytes: usize,
 ) -> bool {
     let mut hdr = vec![0u8; prefix_bytes];
@@ -720,9 +778,11 @@ async fn read_n_byte_prefix(
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return true,
             Err(_) => return true,
         }
+        let len = data.len();
         if tx.send(PortMessage::Data(data)).await.is_err() {
             return false;
         }
+        bytes_in.fetch_add(len as u64, Ordering::Relaxed);
         notify.notify_one();
     }
 }
@@ -736,7 +796,12 @@ async fn read_n_byte_prefix(
 /// OTP: `erts/emulator/beam/io.c` `ERTS_PORT_IOFLAGS_IS_LINE` path.
 ///
 /// Fires `notify.notify_one()` after each successful send.
-async fn read_lines(stdout: ChildStdout, tx: &mpsc::Sender<PortMessage>, notify: &Notify) -> bool {
+async fn read_lines(
+    stdout: ChildStdout,
+    tx: &mpsc::Sender<PortMessage>,
+    notify: &Notify,
+    bytes_in: &AtomicU64,
+) -> bool {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     loop {
@@ -750,9 +815,11 @@ async fn read_lines(stdout: ChildStdout, tx: &mpsc::Sender<PortMessage>, notify:
                 } else {
                     line.as_bytes().to_vec()
                 };
+                let len = bytes.len();
                 if tx.send(PortMessage::Data(bytes)).await.is_err() {
                     return false;
                 }
+                bytes_in.fetch_add(len as u64, Ordering::Relaxed);
                 notify.notify_one();
             }
             Err(_) => return true,

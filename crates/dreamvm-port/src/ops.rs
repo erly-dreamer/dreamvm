@@ -20,6 +20,7 @@
 //!   `erts/emulator/beam/erl_bif_info.c` `erts_bld_port_info` line 3661.
 
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_term::{Port, ReprOwned, ReprView, Term};
@@ -646,11 +647,19 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
             "connected",
             Term::pid(dreamvm_term::Pid::new(port.owner_pid.clone())),
         ),
-        // input/output: bytes transferred.  DREAM does not yet instrument
-        // per-port byte counters; stub as 0 (matching OTP's prt->bytes_in /
-        // prt->bytes_out -- `erl_bif_info.c` lines 3787-3799).
-        info_pair("input", Term::from(0i64)),
-        info_pair("output", Term::from(0i64)),
+        // input/output: bytes transferred.  `input` is bytes the port has
+        // delivered up to Erlang (read from the child's stdout/stderr);
+        // `output` is bytes Erlang has written to the port (the child's
+        // stdin via `port_command`).  OTP: `prt->bytes_in` / `prt->bytes_out`
+        // (`erl_bif_info.c` lines 3787-3795).
+        info_pair(
+            "input",
+            Term::from(port.bytes_in.load(Ordering::Relaxed) as i64),
+        ),
+        info_pair(
+            "output",
+            Term::from(port.bytes_out.load(Ordering::Relaxed) as i64),
+        ),
         match port.os_pid {
             Some(pid) => info_pair("os_pid", Term::from(pid as i64)),
             None => info_pair("os_pid", atom_term("undefined")),
@@ -673,7 +682,7 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 /// |------------------|----------------|---------|
 /// | `connected`      | `port.owner_pid` | real  |
 /// | `id`             | `port.id`        | real  |
-/// | `input`          | bytes received   | stub 0 |
+/// | `input`          | `port.bytes_in`  | real  |
 /// | `links`          | link table       | stub [] |
 /// | `locking`        | driver flags     | stub `port_level` |
 /// | `memory`         | port alloc size  | stub 0 |
@@ -681,7 +690,7 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 /// | `monitors`       | monitor tree     | stub [] |
 /// | `name`           | `port.name`      | real  |
 /// | `os_pid`         | `port.os_pid`    | real  |
-/// | `output`         | bytes sent       | stub 0 |
+/// | `output`         | `port.bytes_out` | real  |
 /// | `parallelism`    | sched flags      | stub `false` |
 /// | `queue_size`     | output queue     | stub 0 |
 /// | `registered_name`| name registry    | stub [] |
@@ -753,15 +762,15 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         // DREAM does not track port monitor sets yet; stub as `[]`.
         "monitored_by" => Term::nil(),
 
-        // `input` -- bytes received from the port driver.
+        // `input` -- bytes the port has delivered up to Erlang (read from the
+        // child's stdout/stderr and forwarded to the owner).
         // OTP: `erl_bif_info.c` line 3787: `prt->bytes_in`.
-        // DREAM does not instrument per-port byte counters yet; stub as 0.
-        "input" => Term::from(0i64),
+        "input" => Term::from(port.bytes_in.load(Ordering::Relaxed) as i64),
 
-        // `output` -- bytes sent to the port driver.
+        // `output` -- bytes Erlang has written to the port (the child's stdin
+        // via the `port_command` write path).
         // OTP: `erl_bif_info.c` line 3794: `prt->bytes_out`.
-        // DREAM does not instrument per-port byte counters yet; stub as 0.
-        "output" => Term::from(0i64),
+        "output" => Term::from(port.bytes_out.load(Ordering::Relaxed) as i64),
 
         // `memory` -- bytes consumed by the port (links + monitors + queue + linebuf).
         // OTP: `erl_bif_info.c` line 3825: `erts_port_data_size(prt) + ...`.
@@ -2108,29 +2117,155 @@ mod tests {
 
     // Stub keys: each must return {Key, StubValue} rather than `undefined`.
 
+    /// Extract the integer value `N` from a `port_info_2` result tuple
+    /// `{Key, N}`, asserting the key atom matches `expected_key`.
+    fn port_info_int(port_term: Term, item: &str, table: &PortTable, expected_key: &str) -> i64 {
+        let t = port_info_2(port_term, atom_term(item), table).expect("port_info_2 must succeed");
+        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
+            panic!("port_info {item} must return a tuple");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == expected_key),
+            "key must be atom '{expected_key}'"
+        );
+        match elems[1].view() {
+            ReprView::Int(n) => n,
+            other => panic!("port_info {item} value must be an integer, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn port_info_2_input_returns_zero() {
-        // `input` -- bytes received from port.  DREAM stubs at 0 until per-port
-        // byte counters are wired (OTP: `erl_bif_info.c` line 3787: `prt->bytes_in`).
+    fn port_info_2_fresh_port_input_output_are_zero() {
+        // A port that has neither read nor written any bytes reports 0/0.
+        // OTP initialises `prt->bytes_in = prt->bytes_out = 0` in `setup_port`
+        // (`erts/emulator/beam/io.c` line 377-378).
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
 
-        let result = port_info_2(port_term, atom_term("input"), &table);
-        assert!(result.is_ok());
-        let t = result.unwrap();
-        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
-            panic!("port_info input must return a tuple");
-        };
-        assert_eq!(elems.len(), 2);
-        assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "input"),
-            "key must be atom 'input'"
+        assert_eq!(
+            port_info_int(port_term.clone(), "input", &table, "input"),
+            0,
+            "fresh port `input` must be 0"
         );
-        assert!(
-            matches!(elems[1].view(), ReprView::Int(0)),
-            "input stub must be 0"
+        assert_eq!(
+            port_info_int(port_term, "output", &table, "output"),
+            0,
+            "fresh port `output` must be 0"
         );
+    }
+
+    #[test]
+    fn port_info_2_output_counts_bytes_written() {
+        // `output` (`prt->bytes_out`) counts bytes Erlang writes to the port's
+        // stdin via `port_command`. OTP: `erl_bif_info.c` line 3794;
+        // increment at `io.c` lines 1402 / 1514.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        // Write 5 bytes, then 4 more -- the counter must accumulate to 9.
+        for payload in [b"ping\n".as_slice(), b"abc\n".as_slice()] {
+            let _guard = handle.enter();
+            port_command(
+                port_term.clone(),
+                Term::binary(payload.to_vec()),
+                &mut table,
+            )
+            .expect("port_command must succeed");
+        }
+
+        assert_eq!(
+            port_info_int(port_term, "output", &table, "output"),
+            9,
+            "`output` must accumulate bytes written across multiple writes"
+        );
+    }
+
+    #[test]
+    fn port_info_2_input_counts_bytes_delivered() {
+        // `input` (`prt->bytes_in`) counts bytes the port delivers up to Erlang
+        // -- data read from the child's stdout. OTP: `erl_bif_info.c` line 3787;
+        // increment in `deliver_read_message` at `io.c` line 6344.
+        //
+        // /bin/cat echoes its stdin to stdout, so writing N bytes and waiting
+        // for the echo gives `input == N` once the reader task has forwarded it.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        {
+            let _guard = handle.enter();
+            port_command(
+                port_term.clone(),
+                Term::binary(b"ping\n".to_vec()),
+                &mut table,
+            )
+            .expect("port_command must succeed");
+        }
+
+        // Wait for cat to echo and the reader task to forward the bytes into
+        // the channel (which is where `bytes_in` is accumulated).
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        assert_eq!(
+            port_info_int(port_term, "input", &table, "input"),
+            5,
+            "`input` must count the 5 bytes /bin/cat echoed back"
+        );
+    }
+
+    #[test]
+    fn port_info_1_input_output_reflect_counters() {
+        // The full proplist form (`port_info/1`) must surface the same live
+        // counters as `port_info/2`. Round-trip 5 bytes through /bin/cat and
+        // confirm both `{input,5}` and `{output,5}` appear in the list.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_term = make_cat_port(&mut table, &handle);
+
+        {
+            let _guard = handle.enter();
+            port_command(
+                port_term.clone(),
+                Term::binary(b"hello".to_vec()),
+                &mut table,
+            )
+            .expect("port_command must succeed");
+        }
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        let list = port_info_1(port_term, &table).expect("port_info/1");
+        let mut input_val: Option<i64> = None;
+        let mut output_val: Option<i64> = None;
+        let mut cur = list;
+        loop {
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(head, tail) => {
+                    if let ReprView::Tuple(elems) = head.view()
+                        && elems.len() == 2
+                        && let ReprView::Atom(a) = elems[0].view()
+                        && let ReprView::Int(n) = elems[1].view()
+                    {
+                        match a.atom().as_str() {
+                            "input" => input_val = Some(n),
+                            "output" => output_val = Some(n),
+                            _ => {}
+                        }
+                    }
+                    cur = tail;
+                }
+                _ => break,
+            }
+        }
+        assert_eq!(
+            output_val,
+            Some(5),
+            "port_info/1 must include {{output, 5}}"
+        );
+        assert_eq!(input_val, Some(5), "port_info/1 must include {{input, 5}}");
     }
 
     #[test]
