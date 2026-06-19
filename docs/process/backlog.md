@@ -1855,10 +1855,13 @@ by referencing an erly API before it existed). DREAM consumes erly via path deps
 to `~/projects/erly` -- a broken erly main breaks every DREAM build.
 
 **ACTIONABLE erly frontier (scoped 2026-06-19, all verified-open in erly source):**
-- **Wave 1 (self-contained leaves, no DREAM change):**
-  - **`.boot` `$ROOT`/`$<Var>` placeholder resolution** -- `erly-boot-script`
-    (stores raw placeholder strings, no resolver; add a sans-io
-    `resolve_paths(env_lookup)`). S-M, LOW risk.
+- **Wave 1 (self-contained leaves, no DREAM change):** DONE 2026-06-19. The
+  `.boot` `$ROOT`/`$<Var>` resolver shipped to erly main as
+  `erly_boot_script::resolve_paths(lookup)` (sans-io, OTP `init.erl::fix_path`
+  parity). DREAM-side consume is gated on the daemon populating
+  `CodePathSources::boot_paths` (today empty -- see
+  `dreamvm-code-server/src/boot.rs::path_dirs`); not dead-code-wired until a live
+  consumer exists. (The `list_dir` leaf was a non-issue -- already OTP-faithful.)
 - **Wave 2 (additive erly API + trivial DREAM consume; erly-first ordering):**
   - **`+pc unicode` `~p` printable-range entry point** -- `erly-io-lib`
     (`format`/`write` are latin1-hardwired; add a `PrintableRange`-aware entry

@@ -197,8 +197,12 @@ impl BootScript {
     /// These feed `CodePathSources::boot_paths` so the code path resolves
     /// modules from the dirs the boot script declares (ADR 0010). The
     /// strings may contain `$ROOT` / `$<Var>` placeholders OTP resolves at
-    /// boot; resolution of those is deferred (see erly-boot-script's
-    /// path-variable note).
+    /// boot. `erly_boot_script::resolve_paths(lookup)` performs that
+    /// substitution (OTP `init.erl::fix_path` parity); wire it in at the
+    /// site that populates `CodePathSources::boot_paths` once the daemon
+    /// feeds non-empty boot paths (today `boot_paths` is empty -- the code
+    /// path comes from `-pa`/`-pz` and the lib-dir scan, so the raw strings
+    /// are never resolved against a live root yet).
     pub fn path_dirs(&self) -> Vec<String> {
         self.instructions
             .iter()
