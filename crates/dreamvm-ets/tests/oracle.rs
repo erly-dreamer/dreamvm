@@ -4390,3 +4390,355 @@ fn ets_oracle_artifact_matches() {
         );
     }
 }
+
+// ===========================================================================
+// EEP-54 error_info `cause` sub-key differential tests
+// ===========================================================================
+//
+// OTP 29.0.1 attaches `#{cause => <Cause>, module => erl_stdlib_errors}` to the
+// top stacktrace frame of a faulting `ets:*` BIF (where a cause applies), or
+// `#{module => erl_stdlib_errors}` where no cause applies. The exact cause atom
+// per condition was captured against the live OTP 29.0.1 oracle via
+// `escript`-driven `try ... catch error:R:S` inspection of the top frame's
+// 4th element; the OTP C source is `erts/emulator/beam/erl_db.c` (the `EXI_*`
+// cause macros, lines 53-62).
+//
+// These tests assert the FULL `error_info` map (cause + module) that
+// `EtsError::into_exception` stamps onto the exception's `top_frame_error_info`.
+// The interpreter's BIF intercept honours that map verbatim, so the map built
+// here is what a faulting ETS BIF ultimately surfaces.
+//
+// Cause table (verified against OTP 29.0.1):
+//   bad/nonexistent table id          -> cause `id`
+//   protected/private access violation -> cause `access`
+//   named_table duplicate              -> cause `already_exists`
+//   lookup_element/3, update_counter/3 absent key -> cause `badkey`
+//   update_counter on bag/duplicate_bag -> cause `table_type`
+//   update_*/3 position == keypos       -> cause `keypos`
+//   update_*/3 position out of range    -> cause `position`
+//   give_away/3 to the current owner    -> cause `owner`
+//   give_away/3 from a non-owner        -> cause `not_owner`
+//   lookup_element/3 position out of range -> NO cause (just module)
+//   update_element/3 on bag             -> NO cause (just module)
+//   bad option list / match-spec / non-tuple insert -> NO cause (just module)
+mod error_info_cause {
+    use super::*;
+    use dreamvm_ets::EtsCause;
+
+    fn set_table(reg: &mut EtsRegistry, owner: &ErlPid, name: &str) -> Term {
+        let opts = TableOptions {
+            table_type: TableType::Set,
+            access: AccessMode::Public,
+            ..TableOptions::default()
+        };
+        reg.new_table(atom_term(name), opts, owner.clone())
+            .unwrap()
+            .to_term()
+    }
+
+    /// The `error_info` map OTP attaches for a given cause: `#{cause => C,
+    /// module => erl_stdlib_errors}`.
+    fn map_with_cause(cause: &str) -> Term {
+        Term::map_from_pairs(vec![
+            (atom_term("cause"), atom_term(cause)),
+            (atom_term("module"), atom_term("erl_stdlib_errors")),
+        ])
+    }
+
+    /// The `error_info` map OTP attaches when no cause applies:
+    /// `#{module => erl_stdlib_errors}`.
+    fn map_no_cause() -> Term {
+        Term::map_from_pairs(vec![(atom_term("module"), atom_term("erl_stdlib_errors"))])
+    }
+
+    /// Extract the `top_frame_error_info` map an `EtsError` produces.
+    fn error_info_of(err: EtsError) -> Term {
+        let exc = err.into_exception();
+        *exc.top_frame_error_info
+            .expect("ETS errors must carry a top-frame error_info map")
+    }
+
+    // --- The EtsError -> error_info map mapping (unit level) ----------------
+
+    #[test]
+    fn cause_atom_strings_match_otp() {
+        assert_eq!(EtsCause::Id.as_atom_str(), "id");
+        assert_eq!(EtsCause::Access.as_atom_str(), "access");
+        assert_eq!(EtsCause::TableType.as_atom_str(), "table_type");
+        assert_eq!(EtsCause::BadKey.as_atom_str(), "badkey");
+        assert_eq!(EtsCause::KeyPos.as_atom_str(), "keypos");
+        assert_eq!(EtsCause::Position.as_atom_str(), "position");
+        assert_eq!(EtsCause::Owner.as_atom_str(), "owner");
+        assert_eq!(EtsCause::NotOwner.as_atom_str(), "not_owner");
+        assert_eq!(EtsCause::AlreadyExists.as_atom_str(), "already_exists");
+    }
+
+    #[test]
+    fn no_such_table_error_info_has_cause_id() {
+        assert_eq!(error_info_of(EtsError::NoSuchTable), map_with_cause("id"));
+    }
+
+    #[test]
+    fn access_denied_error_info_has_cause_access() {
+        assert_eq!(
+            error_info_of(EtsError::AccessDenied),
+            map_with_cause("access")
+        );
+    }
+
+    #[test]
+    fn already_exists_error_info_has_cause_already_exists() {
+        assert_eq!(
+            error_info_of(EtsError::AlreadyExists),
+            map_with_cause("already_exists")
+        );
+    }
+
+    #[test]
+    fn bad_key_error_info_has_cause_badkey() {
+        assert_eq!(error_info_of(EtsError::BadKey), map_with_cause("badkey"));
+    }
+
+    #[test]
+    fn wrong_table_type_error_info_has_cause_table_type() {
+        assert_eq!(
+            error_info_of(EtsError::WrongTableType),
+            map_with_cause("table_type")
+        );
+    }
+
+    #[test]
+    fn keypos_error_info_has_cause_keypos() {
+        assert_eq!(error_info_of(EtsError::KeyPos), map_with_cause("keypos"));
+    }
+
+    #[test]
+    fn bad_position_error_info_has_cause_position() {
+        assert_eq!(
+            error_info_of(EtsError::BadPosition),
+            map_with_cause("position")
+        );
+    }
+
+    #[test]
+    fn owner_error_info_has_cause_owner() {
+        assert_eq!(error_info_of(EtsError::Owner), map_with_cause("owner"));
+    }
+
+    #[test]
+    fn not_owner_error_info_has_cause_not_owner() {
+        assert_eq!(
+            error_info_of(EtsError::NotOwner),
+            map_with_cause("not_owner")
+        );
+    }
+
+    #[test]
+    fn no_cause_errors_carry_module_only() {
+        // Generic badarg paths emit just `#{module => erl_stdlib_errors}`.
+        for err in [
+            EtsError::BadArg,
+            EtsError::BadKeyPos,
+            EtsError::NotATuple,
+            EtsError::ElementNotFound,
+        ] {
+            assert_eq!(
+                error_info_of(err.clone()),
+                map_no_cause(),
+                "{err:?} must carry module-only error_info (no cause)"
+            );
+        }
+    }
+
+    #[test]
+    fn system_limit_error_info_carries_module_only() {
+        // `ets:new/2` over the table cap is `error:system_limit`, no cause.
+        assert_eq!(error_info_of(EtsError::SystemLimit), map_no_cause());
+    }
+
+    // --- The registry call paths (real fault sites) ------------------------
+
+    #[test]
+    fn lookup_on_missing_table_has_cause_id() {
+        let reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let err = reg
+            .lookup(&atom_term("no_such_tab"), &owner, int(1))
+            .unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("id"));
+    }
+
+    #[test]
+    fn lookup_element_missing_key_has_cause_badkey() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = set_table(&mut reg, &owner, "t");
+        let err = reg.lookup_element(&tid, &owner, int(99), 1).unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("badkey"));
+    }
+
+    #[test]
+    fn lookup_element_out_of_range_pos_has_no_cause() {
+        // OTP: position past tuple arity -> badarg with NO cause.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = set_table(&mut reg, &owner, "t");
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        let err = reg.lookup_element(&tid, &owner, int(1), 5).unwrap_err();
+        assert_eq!(error_info_of(err), map_no_cause());
+    }
+
+    #[test]
+    fn update_counter_missing_key_has_cause_badkey() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = set_table(&mut reg, &owner, "t");
+        let err = reg
+            .update_counter(&tid, &owner, int(99), &int(1), None)
+            .unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("badkey"));
+    }
+
+    #[test]
+    fn update_counter_on_bag_has_cause_table_type() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = bag_table(&mut reg, &owner, "t");
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        let err = reg
+            .update_counter(&tid, &owner, int(1), &int(1), None)
+            .unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("table_type"));
+    }
+
+    #[test]
+    fn update_counter_position_is_keypos_has_cause_keypos() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = set_table(&mut reg, &owner, "t");
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        // {Pos=1, Incr=5}: position 1 is the keypos.
+        let upop = tuple(vec![int(1), int(5)]);
+        let err = reg
+            .update_counter(&tid, &owner, int(1), &upop, None)
+            .unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("keypos"));
+    }
+
+    #[test]
+    fn update_counter_position_out_of_range_has_cause_position() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = set_table(&mut reg, &owner, "t");
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        // {Pos=9, Incr=5}: position 9 is past the tuple arity (2).
+        let upop = tuple(vec![int(9), int(5)]);
+        let err = reg
+            .update_counter(&tid, &owner, int(1), &upop, None)
+            .unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("position"));
+    }
+
+    #[test]
+    fn update_element_position_is_keypos_has_cause_keypos() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = set_table(&mut reg, &owner, "t");
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        let pv = tuple(vec![int(1), int(99)]); // pos 1 == keypos
+        let err = reg.update_element(&tid, &owner, int(1), &pv).unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("keypos"));
+    }
+
+    #[test]
+    fn update_element_position_out_of_range_has_cause_position() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = set_table(&mut reg, &owner, "t");
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        let pv = tuple(vec![int(9), int(99)]); // pos 9 > arity 2
+        let err = reg.update_element(&tid, &owner, int(1), &pv).unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("position"));
+    }
+
+    #[test]
+    fn update_element_on_bag_has_no_cause() {
+        // OTP: update_element on a bag is a plain badarg with NO cause
+        // (unlike update_counter, which uses `table_type`).
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = bag_table(&mut reg, &owner, "t");
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        let pv = tuple(vec![int(2), int(99)]);
+        let err = reg.update_element(&tid, &owner, int(1), &pv).unwrap_err();
+        assert_eq!(error_info_of(err), map_no_cause());
+    }
+
+    #[test]
+    fn give_away_to_current_owner_has_cause_owner() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let tid = set_table(&mut reg, &owner, "t");
+        // Give the table to its own owner.
+        let err = reg
+            .give_away(&tid, &owner, owner.clone(), atom_term("data"))
+            .unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("owner"));
+    }
+
+    #[test]
+    fn give_away_from_non_owner_has_cause_not_owner() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let other = make_pid(2);
+        let tid = set_table(&mut reg, &owner, "t");
+        let err = reg
+            .give_away(&tid, &other, make_pid(3), atom_term("data"))
+            .unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("not_owner"));
+    }
+
+    #[test]
+    fn named_table_duplicate_has_cause_already_exists() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let opts = TableOptions {
+            named_table: true,
+            access: AccessMode::Public,
+            ..TableOptions::default()
+        };
+        reg.new_table(atom_term("dup"), opts.clone(), owner.clone())
+            .unwrap();
+        let err = reg
+            .new_table(atom_term("dup"), opts, owner.clone())
+            .unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("already_exists"));
+    }
+
+    #[test]
+    fn protected_table_write_from_non_owner_has_cause_access() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let other = make_pid(2);
+        let opts = TableOptions {
+            table_type: TableType::Set,
+            access: AccessMode::Protected,
+            ..TableOptions::default()
+        };
+        let tid = reg
+            .new_table(atom_term("t"), opts, owner.clone())
+            .unwrap()
+            .to_term();
+        let err = reg
+            .insert(&tid, &other, tuple(vec![int(1), int(2)]))
+            .unwrap_err();
+        assert_eq!(error_info_of(err), map_with_cause("access"));
+    }
+}

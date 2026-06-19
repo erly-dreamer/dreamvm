@@ -829,11 +829,14 @@ impl Table {
     /// either case).
     pub(crate) fn lookup_element(&self, key: &Term, pos: usize) -> Result<Term, EtsError> {
         if pos == 0 {
+            // OTP: position out of range -> badarg with NO cause.
             return Err(EtsError::ElementNotFound);
         }
         let objects = self.lookup(key);
         if objects.is_empty() {
-            return Err(EtsError::ElementNotFound);
+            // OTP: no object matches the key -> badarg with cause `badkey`
+            // (erl_db.c `EXI_BAD_KEY`).
+            return Err(EtsError::BadKey);
         }
         let idx = pos.wrapping_sub(1);
         if self.options.table_type.is_bag() {
@@ -1205,7 +1208,9 @@ impl Table {
         key: &Term,
         updates: &[(usize, Term)],
     ) -> Result<bool, EtsError> {
-        // Restriction: only set / ordered_set.
+        // Restriction: only set / ordered_set. OTP `ets:update_element/3` on a
+        // bag raises a plain `badarg` with NO `cause` sub-key (verified against
+        // OTP 29.0.1 -- unlike `update_counter`, which uses `table_type` here).
         if self.options.table_type.is_bag() {
             return Err(EtsError::BadArg);
         }
@@ -1213,15 +1218,14 @@ impl Table {
 
         // Validate positions before acquiring the write lock: all positions
         // must be >= 1, != keypos, and within tuple arity.
+        // OTP `do_update_element`: `position == keypos` -> `keypos`,
+        // out-of-range -> `position`.
         for (pos, _) in updates {
-            if *pos == 0 {
-                return Err(EtsError::BadArg);
-            }
             if *pos == keypos {
-                // OTP raises badarg when a position equals keypos.
-                // Source: erl_db.c::do_update_element "position == keypos"
-                // check (line ~1415).
-                return Err(EtsError::BadArg);
+                return Err(EtsError::KeyPos);
+            }
+            if *pos == 0 {
+                return Err(EtsError::BadPosition);
             }
         }
 
@@ -1245,8 +1249,9 @@ impl Table {
         };
         for (pos, _) in updates {
             if *pos > arity {
-                // OTP: "position > arityval(handle.dbterm->tpl[0])" -> badarg.
-                return Err(EtsError::BadArg);
+                // OTP: "position > arityval(handle.dbterm->tpl[0])" -> badarg
+                // with cause `position`.
+                return Err(EtsError::BadPosition);
             }
         }
 
@@ -1293,18 +1298,14 @@ impl Table {
         key: &Term,
         ops: &[CounterOp],
     ) -> Result<Option<Vec<Term>>, EtsError> {
-        // Restriction: only set / ordered_set.
+        // Restriction: only set / ordered_set. OTP checks the table type FIRST
+        // (erl_db.c `do_update_counter`, `EXI_TAB_TYPE`), before the key lookup
+        // and per-op position checks, so `table_type` takes precedence over
+        // `badkey`/`keypos`/`position`.
         if self.options.table_type.is_bag() {
-            return Err(EtsError::BadArg);
+            return Err(EtsError::WrongTableType);
         }
         let keypos = self.options.keypos; // 1-based
-
-        // Validate positions.
-        for op in ops {
-            if op.pos == 0 || op.pos == keypos {
-                return Err(EtsError::BadArg);
-            }
-        }
 
         let mut guard = self.inner.write().unwrap();
         let entries = match &mut *guard {
@@ -1312,6 +1313,9 @@ impl Table {
             TableBackend::BTree(map) => map.get_mut(&OrderedKey(key.clone())),
         };
 
+        // OTP `do_update_counter` performs the key lookup (`db_lookup_dbterm`)
+        // BEFORE validating positions, so a missing key (`badkey`) takes
+        // precedence over `keypos`/`position`.
         let Some(vec) = entries else {
             return Ok(None); // key not found
         };
@@ -1324,12 +1328,15 @@ impl Table {
             _ => return Err(EtsError::BadArg),
         };
 
-        // Validate that all positions are within arity and point to integers.
-        // OTP accepts both small (i64-range) and big integers as counter
-        // fields; `is_big(oldcnt)` is handled (erl_db.c line 1594-1596).
+        // Validate positions: `position == keypos` -> `keypos`, out-of-range
+        // (`< 1` or `> arity`) -> `position`. OTP `do_update_counter`
+        // (`EXI_KEY_POS` / `EXI_POSITION`).
         for op in ops {
-            if op.pos > arity {
-                return Err(EtsError::BadArg);
+            if op.pos == keypos {
+                return Err(EtsError::KeyPos);
+            }
+            if op.pos == 0 || op.pos > arity {
+                return Err(EtsError::BadPosition);
             }
             let ReprView::Tuple(elems) = obj.view() else {
                 return Err(EtsError::BadArg);
@@ -1339,6 +1346,7 @@ impl Table {
                 ReprView::Int(_) | ReprView::BigInt(_)
             ) {
                 // OTP: counter field must be an integer (small or big).
+                // This is a generic badarg with no cause.
                 return Err(EtsError::BadArg);
             }
         }
@@ -1878,7 +1886,8 @@ mod tests {
     fn lookup_element_missing_key_returns_error() {
         let t = make_table(TableType::Set);
         let result = t.lookup_element(&key(99), 1);
-        assert_eq!(result, Err(EtsError::ElementNotFound));
+        // OTP: absent key -> badarg with cause `badkey`.
+        assert_eq!(result, Err(EtsError::BadKey));
     }
 
     #[test]
@@ -1944,7 +1953,8 @@ mod tests {
     fn lookup_element_duplicate_bag_missing_key_returns_error() {
         let t = make_table(TableType::DuplicateBag);
         let result = t.lookup_element(&key(99), 1);
-        assert_eq!(result, Err(EtsError::ElementNotFound));
+        // OTP: absent key -> badarg with cause `badkey`.
+        assert_eq!(result, Err(EtsError::BadKey));
     }
 
     // -----------------------------------------------------------------------

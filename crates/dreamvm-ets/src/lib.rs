@@ -51,7 +51,7 @@ mod owner_exit;
 mod registry;
 mod table;
 
-pub use error::EtsError;
+pub use error::{EtsCause, EtsError};
 pub use ets_bif_table::{
     ETS_BIF_REGISTRY, ETS_HO_BIF_REGISTRY, EtsBifEntry, EtsBifFn, EtsBifTable, EtsHoBifEntry,
     EtsHoBifTable, FoldKind,

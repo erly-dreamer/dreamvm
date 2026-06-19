@@ -443,8 +443,10 @@ impl EtsRegistry {
     /// to deliver). The plain [`Self::give_away`] wrapper is retained for the
     /// registry unit tests, which assert on the message shape directly.
     ///
-    /// Returns `AccessDenied` if `caller` is not the current owner (OTP raises
-    /// `badarg`), matching the access check the other owner-only ops use.
+    /// Returns `NotOwner` if `caller` is not the current owner, or `Owner` if
+    /// the table is being given to its current owner -- OTP raises `badarg`
+    /// with cause `not_owner` / `owner` respectively (`erl_db.c::ets_give_away_3`,
+    /// `EXI_NOT_OWNER` / `EXI_OWNER`).
     pub fn give_away_with_transfer(
         &self,
         tid: &Term,
@@ -455,9 +457,14 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let id = {
             let t = arc.read().unwrap();
-            // Access check: only the owner can give away.
-            if &t.owner != caller {
-                return Err(EtsError::AccessDenied);
+            // OTP `ets_give_away_3` order: first reject a non-owner caller with
+            // cause `not_owner` (`EXI_NOT_OWNER`), then reject giving the table
+            // to its current owner with cause `owner` (`EXI_OWNER`).
+            if t.owner != *caller {
+                return Err(EtsError::NotOwner);
+            }
+            if t.owner == new_owner {
+                return Err(EtsError::Owner);
             }
             TableId(t.id)
         };
@@ -1464,7 +1471,9 @@ impl EtsRegistry {
         drop(t);
 
         match result {
-            None => Err(EtsError::BadArg), // key not found
+            // OTP: key not found -> badarg with cause `badkey`
+            // (erl_db.c `do_update_counter`, `EXI_BAD_KEY`).
+            None => Err(EtsError::BadKey),
             Some(vals) => {
                 if returns_list {
                     Ok(vec_to_list(vals))
@@ -3644,7 +3653,7 @@ mod tests {
     }
 
     #[test]
-    fn give_away_by_non_owner_returns_access_denied() {
+    fn give_away_by_non_owner_returns_not_owner() {
         let mut reg = EtsRegistry::new();
         let owner = make_pid(1);
         let other = make_pid(2);
@@ -3653,7 +3662,9 @@ mod tests {
             .unwrap();
         let tid = id.to_term();
         let result = reg.give_away(&tid, &other, make_pid(3), atom("data"));
-        assert_eq!(result, Err(EtsError::AccessDenied));
+        // OTP `ets_give_away_3`: non-owner caller -> cause `not_owner`
+        // (distinct from the generic `access` cause).
+        assert_eq!(result, Err(EtsError::NotOwner));
     }
 
     // -----------------------------------------------------------------------
@@ -3862,8 +3873,8 @@ mod tests {
     }
 
     #[test]
-    fn update_element_keypos_raises_badarg() {
-        // OTP: updating the key position is not allowed.
+    fn update_element_keypos_raises_keypos() {
+        // OTP: updating the key position is not allowed -> cause `keypos`.
         // Source: erl_db.c::do_update_element "position == keypos" check (line ~1415).
         let mut reg = EtsRegistry::new();
         let owner = make_pid(1);
@@ -3876,7 +3887,7 @@ mod tests {
         // Attempt to update position 1 (the keypos).
         let pv = tuple(vec![int(1), int(99)]);
         let result = reg.update_element(&tid, &owner, int(1), &pv);
-        assert_eq!(result, Err(EtsError::BadArg));
+        assert_eq!(result, Err(EtsError::KeyPos));
     }
 
     #[test]
@@ -3980,9 +3991,10 @@ mod tests {
     }
 
     #[test]
-    fn update_counter_missing_key_raises_badarg() {
-        // OTP: ets:update_counter/3 raises badarg when key not found.
-        // Source: erl_db.c::do_update_counter DB_ERROR_BADPARAM on missing key.
+    fn update_counter_missing_key_raises_badkey() {
+        // OTP: ets:update_counter/3 raises badarg with cause `badkey` when the
+        // key is not found.
+        // Source: erl_db.c::do_update_counter `EXI_BAD_KEY` on missing key.
         let mut reg = EtsRegistry::new();
         let owner = make_pid(1);
         let id = reg
@@ -3990,7 +4002,7 @@ mod tests {
             .unwrap();
         let tid = id.to_term();
         let result = reg.update_counter(&tid, &owner, int(99), &int(1), None);
-        assert_eq!(result, Err(EtsError::BadArg));
+        assert_eq!(result, Err(EtsError::BadKey));
     }
 
     #[test]

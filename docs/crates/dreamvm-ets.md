@@ -724,6 +724,34 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   match-spec correctness vectors.
 - **Real fixtures**: OTP-behaviour and Phoenix.PubSub `.beam` files that use ETS
   (deferred to G1 acceptance chunk).
+- **EEP-54 `error_info` cause**: `EtsError::into_exception` stamps the
+  top-frame `error_info` map OTP attaches to a faulting `ets:*` BIF
+  (`#{cause => <Cause>, module => erl_stdlib_errors}`, or module-only where no
+  cause applies). The interpreter's BIF intercept honours that map verbatim, so
+  the cause built in `dreamvm-ets` is what surfaces in the stacktrace. The
+  cause-per-condition table is verified against the live OTP 29.0.1 oracle in
+  `tests/oracle.rs::error_info_cause` and grounded in
+  `erl_db.c`'s `EXI_*` macros:
+
+  | condition | OTP cause |
+  | --- | --- |
+  | bad / nonexistent table id (`EXI_ID`) | `id` |
+  | protection violation (`EXI_ACCESS`) | `access` |
+  | `give_away/3` from a non-owner (`EXI_NOT_OWNER`) | `not_owner` |
+  | `give_away/3` to the current owner (`EXI_OWNER`) | `owner` |
+  | `named_table` duplicate (`EXI_ALREADY_EXISTS`) | `already_exists` |
+  | `lookup_element/3` / `update_counter/3` absent key (`EXI_BAD_KEY`) | `badkey` |
+  | `update_counter` on bag (`EXI_TAB_TYPE`) | `table_type` |
+  | `update_*` position == keypos (`EXI_KEY_POS`) | `keypos` |
+  | `update_*` position out of range (`EXI_POSITION`) | `position` |
+  | `lookup_element/3` position out of range | none (module-only) |
+  | `update_element/3` on bag | none (module-only) |
+  | bad option list / match-spec / non-tuple insert | none (module-only) |
+
+  Note the deliberate asymmetries OTP exhibits and DREAM mirrors exactly:
+  `update_element` on a bag carries NO cause (whereas `update_counter` on a bag
+  uses `table_type`), and a position out of range in `lookup_element/3` carries
+  NO cause (whereas in `update_element`/`update_counter` it is `position`).
 
 ## Runtime stance
 
