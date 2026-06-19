@@ -27,6 +27,7 @@ use crate::generate_key::{
     bif_compute_key_4_shim, bif_generate_key_2_shim, bif_generate_key_3_shim,
 };
 use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
+use crate::hash_equals::bif_hash_equals_2_shim;
 use crate::mac::bif_mac_4_shim;
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
 use crate::pki::{
@@ -210,6 +211,15 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: CRYPTO_MAC_COST,
         func: bif_mac_4_shim,
+    },
+    // crypto:hash_equals/2 -- constant-time compare of two equal-length
+    // binaries. Plug.Crypto / Phoenix.Token verify recomputed MACs with this.
+    BifEntry {
+        module: "crypto",
+        function: "hash_equals",
+        arity: 2,
+        cost: CRYPTO_HASH_COST,
+        func: bif_hash_equals_2_shim,
     },
     BifEntry {
         module: "crypto",

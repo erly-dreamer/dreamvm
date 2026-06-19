@@ -107,6 +107,19 @@ implements an algorithm.
 - **`crypto:mac/4` with `poly1305`**: Poly1305 MAC (RFC 8439). SubType: `undefined`.
   Key: 32 bytes. Backend: `poly1305` 0.9.
 
+### Constant-time compare
+
+- **`crypto:hash_equals/2`** (OTP 25+) -- constant-time comparison of two
+  **equal-length** binaries. Both arguments must be `binary()` (NOT iodata --
+  a list is not flattened, it raises `error:badarg`). A size mismatch raises
+  `error:badarg` (it does not return `false`). Equal contents -> `true`, else
+  `false`. The compare is the volatile-accumulator XOR-fold (same shape as
+  OpenSSL's `CRYPTO_memcmp`): no data-dependent branch or early exit, runs the
+  full length, and only over equal-length inputs (length check first, as in
+  OTP). `Plug.Crypto.MessageVerifier` / `Phoenix.Token` verify a recomputed
+  HMAC against a user-supplied token with this. OTP source:
+  `lib/crypto/c_src/hash_equals.c:hash_equals_nif`.
+
 ### Streaming cipher API (OTP 22+)
 
 - **`crypto:crypto_init/3`** -- initialize cipher state, no IV.

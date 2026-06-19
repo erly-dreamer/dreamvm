@@ -31,6 +31,11 @@
 //!   WebSocket mask handling and general crypto utilities.
 //!   OTP source: `lib/crypto/c_src/math.c:do_exor`.
 //!
+//! - `crypto:hash_equals/2` -- constant-time comparison of two equal-length
+//!   binaries (OTP 25+). Used by `Plug.Crypto` / `Phoenix.Token` to verify a
+//!   recomputed MAC against a user-supplied token without a timing oracle.
+//!   OTP source: `lib/crypto/c_src/hash_equals.c:hash_equals_nif`.
+//!
 //! ## OTP citations
 //!
 //! - `crypto:hash/2`: `lib/crypto/src/crypto.erl:hash/2`, C NIF `lib/crypto/c_src/hash.c`.
@@ -52,6 +57,7 @@ mod dispatch;
 mod exor;
 mod generate_key;
 mod hash;
+mod hash_equals;
 mod mac;
 mod pbkdf2;
 mod pki;
