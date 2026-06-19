@@ -45,5 +45,8 @@ defmodule DreamAcceptanceWeb.Router do
     get "/feature", FeatureController, :show
     post "/echo", FeatureController, :echo
     get "/boom", FeatureController, :boom
+    # Phase-0.5 mixed-workload endpoint: compute + GC + JSON serialize + ETS
+    # on one request path (ADR 0019 aggregate-application gate).
+    get "/work", FeatureController, :work
   end
 end

@@ -214,3 +214,92 @@ fn phoenix_runtime_features_match_c_beam() {
     );
     eprintln!("phoenix_features: endpoint still serving after crash (listener survived)");
 }
+
+/// Phase-0.5 mixed-workload endpoint (`GET /api/work?n=..&size=..`):
+/// compute + GC + large-JSON serialize + ETS on one request path (ADR 0019
+/// aggregate-application gate). PHASE 1 is correctness-before-perf: this test
+/// proves the endpoint's response body is BYTE-IDENTICAL to the C BEAM
+/// reference for the same request. The load driver + attribution shim +
+/// aggregate script are later Phase-0.5 phases, not here.
+///
+/// ## C BEAM oracle (the differential reference)
+///
+/// The expected bodies below were captured by running the *identical*
+/// `FeatureController.work/2` logic (compute kernel + GC churn + `Jason.encode!`
+/// frame reduced to `byte_size`/`phash2` + ETS reset-and-`update_counter`)
+/// under the `mise.toml`-pinned C BEAM (OTP 29 / Elixir 1.20) with
+/// `mix run --no-start`. The whole body is a pure function of `n`/`size`
+/// (see `work/2`'s determinism docstring), so the same request yields the
+/// same bytes on both VMs regardless of call order. Phoenix's `json/2`
+/// encodes via Jason with sorted keys, so the byte order is stable. A
+/// mismatch is a real DREAM-vs-C-BEAM divergence in one of the four work
+/// classes (ADR 0008), not test flake. To regenerate after a logic change,
+/// re-run `work/2` under mise OTP and update these constants in lockstep.
+#[test]
+fn phoenix_work_endpoint_matches_c_beam() {
+    let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
+        return;
+    };
+    if Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("SKIP: `curl` not found on PATH");
+        return;
+    }
+
+    let ca_pem = single.pki.ca_pem.clone();
+    let port = single
+        .daemon
+        .endpoint_port
+        .expect("no-dist daemon allocates an endpoint port");
+
+    // Settle: let the Phoenix supervision tree (incl. the WorkTable ETS owner)
+    // finish starting.
+    std::thread::sleep(std::time::Duration::from_secs(8));
+
+    // (query, exact C BEAM reference body). Two (n, size) points: a small one
+    // and a larger one that pushes more rows through the JSON frame + GC.
+    let cases: &[(&str, &str)] = &[
+        (
+            "/api/work?n=100&size=8",
+            r#"{"compute":4670,"ets_value":108,"frame_bytes":450,"frame_digest":15734223,"gc_count":100,"n":100,"ok":true,"size":8}"#,
+        ),
+        (
+            "/api/work?n=500&size=32",
+            r#"{"compute":23744,"ets_value":532,"frame_bytes":1709,"frame_digest":36204784,"gc_count":500,"n":500,"ok":true,"size":32}"#,
+        ),
+    ];
+
+    for (path, expected) in cases {
+        let out = curl_get(port, &ca_pem, path);
+        let body = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "GET {path} failed (exit {:?}).\nbody:{body}\nerr:{err}",
+            out.status.code()
+        );
+        // Byte-identical to the C BEAM oracle. A diff here means one of
+        // compute / GC-count / JSON-serialize / ETS diverged from C BEAM.
+        assert_eq!(
+            body.trim_end(),
+            *expected,
+            "GET {path}: response body must be byte-identical to the C BEAM \
+             reference (compute+GC+JSON+ETS differential).\n  dream:{}\n  cbeam:{expected}",
+            body.trim_end()
+        );
+        eprintln!("phoenix_features: GET {path} byte-matches C BEAM");
+    }
+
+    // Re-issue the first case to prove the ETS counter is per-request
+    // deterministic (reset-and-bump), not free-running: an identical request
+    // must yield the identical body again regardless of prior call count.
+    let (path, expected) = cases[0];
+    let out = curl_get(port, &ca_pem, path);
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        body.trim_end(),
+        expected,
+        "GET {path} (repeat): body must be identical on a repeat request -- \
+         the ETS counter is reset-and-bumped per request, not monotonic.\nbody:{body}"
+    );
+    eprintln!("phoenix_features: GET {path} repeat is deterministic (ETS reset-and-bump)");
+}

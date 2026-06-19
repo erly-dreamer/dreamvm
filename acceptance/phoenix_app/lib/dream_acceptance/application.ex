@@ -21,6 +21,10 @@ defmodule DreamAcceptance.Application do
       # Telemetry hit counter -- starts before the endpoint so its handler is
       # attached before any request can emit the feature event.
       DreamAcceptance.FeatureMetrics,
+      # Owns the named public ETS table for the Phase-0.5 `/api/work`
+      # mixed-workload endpoint; starts before the endpoint so the table
+      # exists before any request can touch it.
+      DreamAcceptance.WorkTable,
       DreamAcceptanceWeb.Presence,
       DreamAcceptanceWeb.Endpoint
     ]
