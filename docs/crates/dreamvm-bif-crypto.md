@@ -706,12 +706,26 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
   block; key is derived with OpenSSL's `EVP_BytesToKey` (MD5, no iteration,
   KDF over the FIRST 8 SALT BYTES per PKCS5_SALT_LEN), IV is the full 16-byte
   salt. Byte-exact vs OTP 29.0.1 and round-trips through `pem_entry_decode/2`
-  (DREAM<->OTP both directions). The PBES2 (`#'PBES2-params'{}`) and PBES1
-  (`{#'PBEParameter'{}, _}`) envelope-build forms are SCOPED OUT on the encode
-  side (they require building the full PBES2/PBKDF2 ASN.1 wrapper) and raise
-  `notsup`; the decode side already handles PBES2 (see `pem_entry_decode/2`).
-  OTP reference: `public_key:pem_entry_encode/3`, `do_pem_entry_encode/4`,
-  `pubkey_pem:cipher/3`, `pubkey_pbe:encode/4` + `password_to_key_and_iv/3`.
+  (DREAM<->OTP both directions). Also implements the **PBES2** PKCS#8
+  `EncryptedPrivateKeyInfo` form (RFC 8018) -- `CipherInfo = {Cipher,
+  #'PBES2-params'{}}` with `Cipher` `"AES-128-CBC"`/`"AES-256-CBC"` and the
+  PBES2-params record carrying salt, iteration count, PRF
+  (`hmacWithSHA{1,224,256,384,512}`) and the encryption-scheme IV. Like OTP,
+  PBES2 is modelled only over a `'PrivateKeyInfo'` entity; DREAM has no
+  `#'PrivateKeyInfo'{}` record DER encoder, so the entity is the raw PKCS#8
+  `PrivateKeyInfo` DER binary (the same bytes OTP's
+  `der_encode('PrivateKeyInfo', Record)` yields). The emitted
+  `EncryptedPrivateKeyInfo` DER is byte-exact with OTP (pinned-salt/IV golden);
+  the encrypted blob round-trips both directions (OTP decodes DREAM's output,
+  DREAM decodes OTP's). The produced entry is the DREAM-internal shape
+  `{'PrivateKeyInfo', EncData, {pbes2_epki, EpkiDer}}` that `pem_encode/1`
+  recognises to emit the `ENCRYPTED PRIVATE KEY` body. Legacy **PBES1**
+  (`{#'PBEParameter'{}, _}`) is SCOPED OUT on the encode side (obsolete RC2/DES,
+  no PBKDF2; DREAM ships no RC2/DES) and raises `notsup`. OTP reference:
+  `public_key:pem_entry_encode/3`, `do_pem_entry_encode/4`,
+  `pubkey_pem:cipher/3` + `encode_encrypted_private_keyinfo/2`,
+  `pubkey_pbe:encode/4` + `encrypt_parameters/2` + `password_to_key_and_iv/3`,
+  `lib/public_key/asn1/PKCS5v2-0.asn1`.
 
 - **`public_key:pem_encode/1`**: `pem_encode([{Asn1Type, DerBin,
   not_encrypted | {Cipher, Salt}}]) -> PemBin`. Wraps each DER entry in
