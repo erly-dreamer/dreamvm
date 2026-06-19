@@ -940,6 +940,20 @@ fn deliver_send(
         .deliver_send(caller.inner(), to, msg.clone(), true)
         .map_err(|_| Exception::badarg_no_interner())?;
 
+    // OTP `bif.c::do_send` returns `SEND_BADARG` (bif.c:2526) when the target
+    // is a *bare atom* with no registered process or port: sending to an
+    // unregistered local name raises `error:badarg`, it is NOT a silent drop.
+    // `deliver_send` resolves that case to `Ok(None)` (no live registration),
+    // so we have to distinguish it here. The `!` operator's `op_send`
+    // (dreamvm-interp) carries the identical guard; this keeps the
+    // `erlang:send/2,3` BIF entry points (and the `erlang:'!'/2` function form)
+    // byte-identical to it. Pid / `{Name, Node}` / alias-ref misses are BEAM's
+    // silent drop (the inner pid / remote peer / alias is just gone) -- only
+    // the bare-atom case raises. Verified differentially vs OTP 29.0.1.
+    if delivered.is_none() && matches!(to.view(), ReprView::Atom(_)) {
+        return Err(Exception::badarg_no_interner());
+    }
+
     // Seq_trace SEND event for `erlang:send/2,3` (the BIF path; the `!`
     // operator emits from `op_send` in dreamvm-interp). `deliver_send` already
     // advanced the sender's token serial, so the token now carries the
@@ -10133,6 +10147,34 @@ mod tests {
     }
 
     #[test]
+    fn send_2_to_unregistered_atom_name_raises_badarg() {
+        // OTP `bif.c::do_send` returns `SEND_BADARG` (bif.c:2526) when the
+        // target is a *bare atom* with no registered process or port: sending
+        // to an unregistered local name raises `error:badarg`, it is NOT a
+        // silent drop. The `!` operator (`op_send` in dreamvm-interp) already
+        // enforces this; this pins the `erlang:send/2` BIF path to the same
+        // semantics (it previously dropped the unresolved-name case silently
+        // and returned the message). Verified differentially vs OTP 29.0.1:
+        //   erlang:send(no_such_name, hi) -> error:badarg.
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let target_term = atom_term(&at, "no_such_registered_name_xyz");
+        let msg = Term::from(1i64);
+
+        let err = bif_send_inner(&caller, target_term, msg, &mut pt).expect_err(
+            "send/2 to an unregistered atom name must raise error:badarg (OTP do_send \
+             SEND_BADARG), not silently drop",
+        );
+        assert!(matches!(err.class, dreamvm_error::Class::Error));
+        assert!(
+            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "unregistered-atom send must raise error:badarg, got {:?}",
+            err.value.view()
+        );
+    }
+
+    #[test]
     fn send_2_non_pid_target_raises_badarg() {
         let mut pt = make_table();
         let caller = make_pid();
@@ -10264,6 +10306,28 @@ mod tests {
 
         let err = bif_send_3_inner(&caller, target_term, msg, opts, &mut pt).unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
+    }
+
+    #[test]
+    fn send_3_to_unregistered_atom_name_raises_badarg() {
+        // send/3 shares OTP's `do_send` path with send/2: a bare-atom target
+        // with no registered process raises `error:badarg`, not a silent
+        // ok-return. Verified differentially vs OTP 29.0.1.
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller = make_pid();
+        let target_term = atom_term(&at, "no_such_registered_name_xyz");
+        let msg = Term::from(1i64);
+
+        let err = bif_send_3_inner(&caller, target_term, msg, Term::nil(), &mut pt).expect_err(
+            "send/3 to an unregistered atom name must raise error:badarg (same do_send path as \
+             send/2)",
+        );
+        assert!(
+            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "unregistered-atom send/3 must raise error:badarg, got {:?}",
+            err.value.view()
+        );
     }
 
     // -----------------------------------------------------------------------

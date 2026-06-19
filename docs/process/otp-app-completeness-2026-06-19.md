@@ -1,0 +1,157 @@
+# OTP 29.0.1 application completeness map (2026-06-19)
+
+A per-application boot/use map answering the v0.6 "what's left" question:
+which OTP applications and their key modules **WORK** (boot + basic ops match
+C BEAM), are **PARTIAL** (boot but a named op fails), or are
+**ABSENT/BLOCKED** on DREAM.
+
+This is a scoping deliverable, not a bug hunt. Method: for each app, load its
+real `.beam` off the `mise.toml`-pinned OTP 29.0.1 tree
+(`.../erlang/29.0.1/lib/`) under `dream escript` and exercise a representative
+op, differentially against `mise exec -- escript` (the C BEAM oracle). A verdict
+is **WORKS** only when DREAM's result matches OTP's *byte-for-byte* on the same
+probe (including matching OTP's own failures -- several probes fail identically
+on both VMs, which is itself parity evidence).
+
+Pinned reference: OTP **29.0.1** (`erts-17.0.1`). Probe binary: the
+`dreamvm-cli` debug build, `escript` subcommand.
+
+## Verdict counts
+
+- **WORKS: 33** applications (full headless library/runtime parity).
+- **PARTIAL: 1** (`debugger` -- backend modules load; the `int:i` interpreter
+  path is blocked, see below).
+- **ABSENT-BY-DESIGN: 4** (`wx`, `jinterface`, `erl_interface`/`ei`, the GUI
+  surface of `observer`/`debugger`/`et`/`reltool`) -- headless / other-language,
+  permanently out of v0.6 scope.
+- **N/A in this OTP build: 1** (`erl_docgen` -- no `ebin/` shipped in the
+  pinned tree; nothing to load).
+
+No **BLOCKED-but-in-scope** network/protocol application was found. Every
+in-scope app that should boot, boots; the sole runtime blocker is the
+`debugger`'s C-level breakpoint mechanism, which is a deliberate, documented
+stub (not a regression, not a silent gap).
+
+## Per-application verdict table
+
+| Application | Verdict | Evidence / blocker (owning crate) |
+|---|---|---|
+| `kernel` | WORKS | spot-confirmed: send/register/spawn/timers/code all match |
+| `stdlib` | WORKS | `lists`/`maps`/`erl_scan`+`erl_parse`/`io_lib` byte-exact |
+| `crypto` | WORKS | `crypto:hash/2`, `generate_key(rsa,...)` match |
+| `public_key` | WORKS | key gen + PEM paths confirmed (prior + this session) |
+| `ssl` | WORKS | prior session (DREAM<->DREAM, ALPN, mTLS) |
+| `inets` (httpc/httpd) | WORKS | prior session |
+| `ssh` | WORKS (DREAM<->DREAM) | prior session; sftp/ssh_sftpd subsystems = ssh sibling lane (not re-probed here) |
+| `mnesia` | WORKS | start/create_table/stop `{atomic,ok}` match |
+| `dets` | WORKS | open_file/insert/lookup/close match |
+| `sasl` (systools/release_handler) | WORKS | prior session R1-R7 release arc |
+| `tools` (cover/xref/eprof/cprof/fprof) | WORKS | prior session; `cover:start/stop` reconfirmed |
+| `tools` (make/tags/lcnt/instrument) | WORKS | all four `code:ensure_loaded` OK on both |
+| `eunit` | WORKS | inline `eunit:test/2` generator passes |
+| `common_test` | WORKS | prior session (full framework boot) |
+| `parsetools` (yecc/leex) | WORKS | prior session; modules load |
+| `runtime_tools` (dbg/tprof) | WORKS | `dbg:tracer()`/`dbg:stop()` match |
+| `os_mon` | WORKS | `cpu_sup:avg1()` via ensure_all_started match |
+| `asn1` | WORKS | prior session; `asn1rt` encode/decode paths |
+| `xmerl` | WORKS | `xmerl_scan:string/1` -> `xmlElement` match |
+| `compiler` | WORKS | `compile:forms/2` -> binary module match |
+| `syntax_tools` | WORKS | `erl_scan`/`erl_parse` exercised, match |
+| `dialyzer` | WORKS | prior session: `--build_plt` writes valid PLT, byte-exact |
+| `typer` | WORKS | prior session: cross-VM-portable PLT analysis |
+| `eldap` | WORKS | `equalityMatch`/`'and'`/`present` filter encoding match; `eldap:open` against unreachable host gives identical `{error,"connect failed"}` |
+| `ftp` | WORKS | `ftp:open` against dead host -> identical `{noproc,...}` (app not started); module loads |
+| `tftp` | WORKS | `tftp:start([{port,0}])` -> `{ok,Pid}` on both; start/stop match |
+| `snmp` (agent+manager) | WORKS | `snmp_pdus` enc/dec roundtrip (v1 PDU, v2c message, v3 scoped PDU) all byte-match; `application:ensure_all_started(snmp)` boots the supervision tree identically |
+| `megaco` | WORKS | start/stop; pretty-text + BER encoder paths execute identically (incl. identical errors on malformed probe input) |
+| `diameter` | WORKS | start/start_service/services/stop match; `diameter_gen_base_rfc6733:name()/id()` dict lookup match |
+| `et` (event tracer) | WORKS (non-GUI core) | `et_selector:make_pattern`, pattern encoding match; `et_collector:start_link` default-opts crashes headless on **both** VMs (pulls wx viewer) -- equivalent behaviour |
+| `reltool` | WORKS (server core) | `start_server`/`get_config` match (`config_tag => sys`); `get_target_spec` gives identical error in the escript probe context |
+| `edoc` | WORKS | `edoc:get_doc/1` + `edoc:files/2` full HTML generation (`edm.html` written) match |
+| `xmerl` (edoc dep) | WORKS | see xmerl row |
+| `odbc` | WORKS (load) | module loads on both; no DB to exercise a live connection |
+| `observer` (backend) | WORKS (modules) | `etop`, `crashdump_viewer`, `ttb` all `code:ensure_loaded` OK; GUI front-end ABSENT-BY-DESIGN. **Note:** `etop:config/2` value-level divergence fixed this session (see below) |
+| `debugger` (backend) | **PARTIAL** | `int` module loads; **`int:i/1` BLOCKED** at `erts_debug:breakpoint/2` -> `error:undef`. See blocker detail |
+| `wx` | ABSENT-BY-DESIGN | GUI toolkit; headless out of v0.6 scope |
+| `observer`/`debugger`/`et`/`reltool` GUI | ABSENT-BY-DESIGN | wx front-ends; backend modules covered above |
+| `erl_interface` / `ei` | N/A | C-node library; not callable from Erlang |
+| `jinterface` | N/A | Java library; out of scope |
+| `erl_docgen` | N/A (this build) | no `ebin/` in the pinned 29.0.1 tree -- nothing to load |
+
+## Blocker detail: `debugger` (`int:i/1`)
+
+**Precise failing call:** `erts_debug:breakpoint/2`.
+
+`int:i("mod.erl")` -> `int:load/2` (`debugger-7.0/src/int.erl:876`) calls
+`erts_debug:breakpoint({Mod, '_', '_'}, false)` (and `... , true)` after
+loading) to install the debugger's line breakpoints. DREAM raises
+`error:undef` there.
+
+**Owning crate / status:** `dreamvm-bif-erlang`
+(`src/erts_debug.rs::bif_erts_debug_breakpoint_2`). This is a **deliberate,
+documented stub** that raises `error:undef` -- DREAM has no C-level breakpoint
+mechanism, and OTP's `error_handler:breakpoint/3` re-route does not apply. This
+is the only application backend that does not run; it is a known scoping
+decision, not a fresh gap. Reviving the interactive debugger is a substantial
+interpreter-tier feature (instruction-level breakpoint trapping), correctly
+out of the current actionable tier.
+
+Everything else in `debugger` that does not need live breakpoints (the `int`
+module's load/list/clear paths up to the breakpoint call, `dbg_*` decoders)
+loads fine.
+
+## Fixed this session: `erlang:send/2,3` + `!` unregistered-atom badarg
+
+A real **Gate-1 value-level divergence** surfaced while probing `observer`'s
+`etop:config/2` (which does `etop_server ! {config, ...}` to an unregistered
+name) and was fixed failing-first.
+
+**Bug:** `erlang:send(UnregisteredAtom, Msg)` returned `Msg` and
+`erlang:send/3` returned `ok` on DREAM, where OTP raises `error:badarg`. OTP's
+`bif.c::do_send` returns `SEND_BADARG` (bif.c:2526) for a *bare-atom* target
+with no registered process/port -- it is **not** a silent drop. The `!` operator
+(`op_send` in `dreamvm-interp`) already had the correct guard; only the
+`erlang:send/2,3` **BIF entry points** (and the `erlang:'!'/2` function form
+used by `erl_eval`) dropped the unresolved-name case silently.
+
+**Fix (owning crate `dreamvm-bif-erlang`, `src/process.rs::deliver_send`):** the
+shared send funnel now raises `error:badarg` when delivery resolved to `None`
+*and* the target was a bare atom -- mirroring `op_send` exactly. Pid /
+`{Name, Node}` / alias-ref misses remain BEAM's silent drop (verified
+differentially: dead pid, `{Name, node()}`, `{Name, nonode@nohost}` all still
+return the message on both VMs).
+
+Failing-first tests added (red before, green after):
+`send_2_to_unregistered_atom_name_raises_badarg`,
+`send_3_to_unregistered_atom_name_raises_badarg`. End-to-end the escript probe
+now matches OTP including the top stack frame `{erlang,send,[Name,Msg]}`.
+
+## Residual discrete divergence (NOT fixed -- sibling lane)
+
+The `!` **opcode** (compiled-module `Name ! Msg`, not the BIF/`erl_eval` path)
+still attributes the unregistered-atom badarg to the *calling* function frame
+rather than synthesizing OTP's `{erlang,send,[Name,Msg],...}` top frame.
+
+- Repro: a compiled `go() -> unreg ! hello` raises badarg with top frame
+  `{bangmod,go,0,...}` on DREAM vs `{erlang,send,[unreg,hello],...}` on OTP.
+- This is a **stacktrace-frame-synthesis** gap in `op_send`
+  (`dreamvm-interp`), distinct from the value-level fix above (which IS closed).
+  It belongs to the interp lane and is filed here for the owner, not fixed in
+  this pass.
+
+A second, smaller residual: OTP attaches an EEP-54 `error_info` map to the
+`erlang:send` badarg (extended error). DREAM raises the same `error:badarg`
+value/frame but does not attach the `error_info` map. Same interp/erts-errors
+lane; orthogonal to app completeness.
+
+## Bottom line for v0.6
+
+The OTP 29.0.1 application surface is **substantially complete** on DREAM. Of
+the apps in scope (excluding GUI/C-node/Java by design and `erl_docgen` which
+ships no `ebin` here), **every one boots and matches C BEAM on its
+representative ops**, with the single exception of the `debugger`'s interactive
+`int:i` path, blocked behind the deliberate `erts_debug:breakpoint/2` stub.
+There is no in-scope network or protocol application left dark. The "what's
+left" for application completeness is exactly: (1) the debugger breakpoint
+mechanism (large, principled-deferred interpreter feature) and (2) the two
+interp-lane stacktrace residuals noted above.
