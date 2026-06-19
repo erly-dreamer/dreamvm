@@ -4114,6 +4114,16 @@ fn bif_process_flag(
             // `list => true`. Absence of the marker => map-shaped Info.
             let wants_map_info = !monitor_nodes_opt_present(opts, "list");
             let wants_reason = monitor_nodes_opt_present(opts, "nodedown_reason");
+            // OTP includes the `node_type` / `connection_id` Info association
+            // ONLY when the subscriber explicitly requested it. A `node_type`
+            // option (`visible|hidden|all`) sets the type bits; `connection_id
+            // => true` sets `ERTS_NODES_MON_OPT_CONN_ID`. Absent options mean
+            // an Info term WITHOUT those keys -- e.g.
+            // `monitor_nodes(true, #{connection_id => true})` yields
+            // `{nodeup, Node, #{connection_id => CId}}` with no `node_type`.
+            // OTP source: `dist.c::erts_monitor_nodes` + `send_nodes_mon_msgs`.
+            let wants_node_type = monitor_nodes_opt_present(opts, "node_type");
+            let wants_conn_id = monitor_nodes_opt_present(opts, "connection_id");
             let prev_count = proc.flags.monitor_nodes_count;
             let result = match value.view() {
                 ReprView::Atom(a) if is_atom_named_idx(a, "true") => {
@@ -4130,6 +4140,18 @@ fn bif_process_flag(
                         proc.flags.monitor_nodes_with_reason_count =
                             proc.flags.monitor_nodes_with_reason_count.saturating_add(1);
                     }
+                    if wants_node_type {
+                        proc.flags.monitor_nodes_with_node_type_count = proc
+                            .flags
+                            .monitor_nodes_with_node_type_count
+                            .saturating_add(1);
+                    }
+                    if wants_conn_id {
+                        proc.flags.monitor_nodes_with_conn_id_count = proc
+                            .flags
+                            .monitor_nodes_with_conn_id_count
+                            .saturating_add(1);
+                    }
                     Ok(Term::from(prev_count as i64))
                 }
                 ReprView::Atom(a) if is_atom_named_idx(a, "false") => {
@@ -4145,6 +4167,18 @@ fn bif_process_flag(
                     if wants_reason {
                         proc.flags.monitor_nodes_with_reason_count =
                             proc.flags.monitor_nodes_with_reason_count.saturating_sub(1);
+                    }
+                    if wants_node_type {
+                        proc.flags.monitor_nodes_with_node_type_count = proc
+                            .flags
+                            .monitor_nodes_with_node_type_count
+                            .saturating_sub(1);
+                    }
+                    if wants_conn_id {
+                        proc.flags.monitor_nodes_with_conn_id_count = proc
+                            .flags
+                            .monitor_nodes_with_conn_id_count
+                            .saturating_sub(1);
                     }
                     Ok(Term::from(prev_count as i64))
                 }
@@ -15556,6 +15590,16 @@ mod tests {
             flags.monitor_nodes_with_map_info_count, 1,
             "map-form subscriber must request MAP-shaped Info"
         );
+        // `#{connection_id => true}` requests the connection_id key but NOT
+        // node_type. OTP delivers `#{connection_id => CId}` with no node_type.
+        assert_eq!(
+            flags.monitor_nodes_with_conn_id_count, 1,
+            "connection_id => true must record a connection_id-key request"
+        );
+        assert_eq!(
+            flags.monitor_nodes_with_node_type_count, 0,
+            "a subscriber that did NOT pass node_type must not record one"
+        );
 
         // --- LIST subscriber: {monitor_nodes, #{list => true,
         //     connection_id => true}} (how net_kernel normalises the legacy
@@ -15575,5 +15619,51 @@ mod tests {
             flags.monitor_nodes_with_map_info_count, 0,
             "list-form subscriber must NOT request MAP-shaped Info"
         );
+        assert_eq!(
+            flags.monitor_nodes_with_conn_id_count, 1,
+            "[connection_id] must record a connection_id-key request"
+        );
+        assert_eq!(flags.monitor_nodes_with_node_type_count, 0);
+
+        // --- node_type-only subscriber: {monitor_nodes, #{node_type => all}}.
+        //     OTP records the node_type key request but NOT connection_id;
+        //     the delivered Info is `#{node_type => visible|hidden}` only.
+        let node_type_key = table.atom_table().intern("node_type").unwrap();
+        let all_idx = table.atom_table().intern("all").unwrap();
+        let nt_pid = Pid::new(table.spawn(SpawnOpts::default()));
+        let nt_opts = Term::map_from_pairs(vec![(
+            Term::atom_indexed(node_type_key),
+            Term::atom_indexed(all_idx),
+        )]);
+        let flag = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), nt_opts]);
+        let res = bif_process_flag_inner(&nt_pid, flag, true_atom.clone(), &mut table);
+        assert!(res.is_ok(), "node_type-form monitor_nodes must succeed");
+        let flags = &table.get(nt_pid.inner()).unwrap().flags;
+        assert_eq!(flags.monitor_nodes_count, 1);
+        assert_eq!(flags.monitor_nodes_with_info_count, 1);
+        assert_eq!(flags.monitor_nodes_with_map_info_count, 1);
+        assert_eq!(
+            flags.monitor_nodes_with_node_type_count, 1,
+            "node_type => all must record a node_type-key request"
+        );
+        assert_eq!(
+            flags.monitor_nodes_with_conn_id_count, 0,
+            "a subscriber that did NOT pass connection_id must not record one"
+        );
+
+        // Unsubscribing the node_type subscriber clears its option counters.
+        let false_idx = table.atom_table().intern("false").unwrap();
+        let false_atom = Term::atom_indexed(false_idx);
+        let nt_opts2 = Term::map_from_pairs(vec![(
+            Term::atom_indexed(table.atom_table().intern("node_type").unwrap()),
+            Term::atom_indexed(table.atom_table().intern("all").unwrap()),
+        )]);
+        let flag = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), nt_opts2]);
+        let res = bif_process_flag_inner(&nt_pid, flag, false_atom, &mut table);
+        assert!(res.is_ok(), "node_type unsubscribe must succeed");
+        let flags = &table.get(nt_pid.inner()).unwrap().flags;
+        assert_eq!(flags.monitor_nodes_count, 0);
+        assert_eq!(flags.monitor_nodes_with_node_type_count, 0);
+        assert_eq!(flags.monitor_nodes_with_conn_id_count, 0);
     }
 }

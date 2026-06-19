@@ -534,26 +534,32 @@ pub(super) fn collect_list_terms(term: &Term) -> Vec<Term> {
 /// node coordinator now pushes `DistEvent::NodeUp` when a peer joins, and
 /// the scheduler delivers subscriber messages at slot entry.
 ///
-/// Three subscriber shapes are honoured, matching OTP's emitter
+/// Subscriber shapes are honoured per OTP's emitter
 /// (`dist.c::send_nodes_mon_msgs`):
 ///
 ///   * bare subscribers (`monitor_nodes(true)`) get `{nodeup, Node}`;
-///   * legacy LIST-info subscribers (`monitor_nodes(true, [..])`) get
-///     `{nodeup, Node, [{node_type, visible}]}`;
-///   * MAP-info subscribers (`monitor_nodes(true, #{connection_id => true})`,
-///     which is what OTP 29's `global_name_server` uses) get
-///     `{nodeup, Node, #{connection_id => CId, node_type => visible}}`.
+///   * info-style subscribers get `{nodeup, Node, Info}`, where the `Info`
+///     term (a map for the map-option form, a proplist for the legacy
+///     list form) carries ONLY the keys the subscriber requested:
+///     `connection_id` iff it passed `connection_id => true`, and
+///     `node_type` iff it passed a `node_type` option. So
+///     `monitor_nodes(true, #{connection_id => true})` (the global shape)
+///     gets `{nodeup, Node, #{connection_id => CId}}` -- with NO `node_type`
+///     key -- while `monitor_nodes(true, #{node_type => all})` gets
+///     `{nodeup, Node, #{node_type => visible}}` and `monitor_nodes(true,
+///     #{})` gets the empty `{nodeup, Node, #{}}`.
 ///
 /// The map shape is load-bearing: `global.erl:1433` matches
-/// `{nodeup, Node, #{connection_id := CId}}` and rejects the legacy proplist,
-/// so without it the cross-node `global` name registry never converges. The
+/// `{nodeup, Node, #{connection_id := CId}}`, so without the `connection_id`
+/// key the cross-node `global` name registry never converges. The
 /// `connection_id` value is the node coordinator's per-peer id; `None`
 /// degrades to OTP's `undefined` atom (the emulator emits `am_undefined` when
 /// `dep->connection_id == ~0`).
 ///
 /// OTP citation: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
 /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
-/// (`ERTS_NODES_MON_OPT_INFO_MAP` / `ERTS_NODES_MON_OPT_CONN_ID`).
+/// (`ERTS_NODES_MON_OPT_INFO_MAP` / `ERTS_NODES_MON_OPT_CONN_ID` / the
+/// `ERTS_NODES_MON_OPT_TYPE_*` key-inclusion conditions).
 pub(super) fn apply_nodeup_to_subscribers(
     node: &str,
     connection_id: Option<u64>,
@@ -587,15 +593,24 @@ pub(super) fn apply_nodeup_to_subscribers(
         None => Term::atom_indexed(undefined_atom_idx.clone()),
     };
 
-    let subscribers: Vec<(ErlPid, u32, u32, u32)> = table
+    let subscribers: Vec<(ErlPid, u32, u32, u32, u32, u32)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {
                 let total = p.flags.monitor_nodes_count;
                 let with_info = p.flags.monitor_nodes_with_info_count;
                 let with_map = p.flags.monitor_nodes_with_map_info_count;
+                let with_node_type = p.flags.monitor_nodes_with_node_type_count;
+                let with_conn_id = p.flags.monitor_nodes_with_conn_id_count;
                 if total > 0 {
-                    Some((pid, total, with_info, with_map))
+                    Some((
+                        pid,
+                        total,
+                        with_info,
+                        with_map,
+                        with_node_type,
+                        with_conn_id,
+                    ))
                 } else {
                     None
                 }
@@ -613,38 +628,70 @@ pub(super) fn apply_nodeup_to_subscribers(
         );
     }
 
-    for (pid, total, with_info, with_map) in subscribers {
+    for (pid, total, with_info, with_map, with_node_type, with_conn_id) in subscribers {
         let bare_count = total.saturating_sub(with_info);
         let list_info_count = with_info.saturating_sub(with_map);
 
-        // MAP-info subscribers: `#{connection_id => CId, node_type => visible}`.
-        for _ in 0..with_map {
-            let info_map = Term::map_from_pairs(vec![
-                (
+        // OTP only includes the `connection_id` / `node_type` Info association
+        // when the subscriber requested it. The count model assigns the
+        // requested-key subscriptions to the map shape first, then the list
+        // shape (the single-info-subscription-per-process case -- which is the
+        // real-world shape: `global` subscribes once, user code subscribes
+        // once -- is then exact). OTP source: `dist.c::send_nodes_mon_msgs`.
+        let map_node_type = with_node_type.min(with_map);
+        let list_node_type = with_node_type
+            .saturating_sub(map_node_type)
+            .min(list_info_count);
+        let map_conn_id = with_conn_id.min(with_map);
+        let list_conn_id = with_conn_id
+            .saturating_sub(map_conn_id)
+            .min(list_info_count);
+
+        // MAP-info subscribers. Key order matches OTP: connection_id, node_type.
+        for i in 0..with_map {
+            let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
+            if i < map_conn_id {
+                pairs.push((
                     Term::atom_indexed(connection_id_atom_idx.clone()),
                     conn_id_term.clone(),
-                ),
-                (
+                ));
+            }
+            if i < map_node_type {
+                pairs.push((
                     Term::atom_indexed(node_type_atom_idx.clone()),
                     Term::atom_indexed(visible_atom_idx.clone()),
-                ),
-            ]);
+                ));
+            }
             let msg = Term::tuple(vec![
                 Term::atom_indexed(nodeup_atom_idx.clone()),
                 Term::atom_indexed(node_atom_idx.clone()),
-                info_map,
+                Term::map_from_pairs(pairs),
             ]);
             table.deliver_external(&pid, msg);
         }
-        // Legacy LIST-info subscribers: `[{node_type, visible}]`.
-        for _ in 0..list_info_count {
-            let info_list = Term::cons(
-                Term::tuple(vec![
-                    Term::atom_indexed(node_type_atom_idx.clone()),
-                    Term::atom_indexed(visible_atom_idx.clone()),
-                ]),
-                Term::nil(),
-            );
+        // Legacy LIST-info subscribers. OTP conses node_type innermost then
+        // connection_id outermost, so the list reads `[{connection_id, CId},
+        // {node_type, visible}]` (`dist.c` lines 7041-7074).
+        for i in 0..list_info_count {
+            let mut info_list = Term::nil();
+            if i < list_node_type {
+                info_list = Term::cons(
+                    Term::tuple(vec![
+                        Term::atom_indexed(node_type_atom_idx.clone()),
+                        Term::atom_indexed(visible_atom_idx.clone()),
+                    ]),
+                    info_list,
+                );
+            }
+            if i < list_conn_id {
+                info_list = Term::cons(
+                    Term::tuple(vec![
+                        Term::atom_indexed(connection_id_atom_idx.clone()),
+                        conn_id_term.clone(),
+                    ]),
+                    info_list,
+                );
+            }
             let msg = Term::tuple(vec![
                 Term::atom_indexed(nodeup_atom_idx.clone()),
                 Term::atom_indexed(node_atom_idx.clone()),
@@ -826,7 +873,7 @@ pub(super) fn apply_nodedown_subscriber_messages(
         return;
     };
 
-    let subscribers: Vec<(ErlPid, u32, u32, u32, u32)> = table
+    let subscribers: Vec<(ErlPid, u32, u32, u32, u32, u32, u32)> = table
         .iter_pids()
         .filter_map(|pid| {
             table.get(&pid).and_then(|p| {
@@ -834,8 +881,18 @@ pub(super) fn apply_nodedown_subscriber_messages(
                 let with_info = p.flags.monitor_nodes_with_info_count;
                 let with_reason = p.flags.monitor_nodes_with_reason_count;
                 let with_map = p.flags.monitor_nodes_with_map_info_count;
+                let with_node_type = p.flags.monitor_nodes_with_node_type_count;
+                let with_conn_id = p.flags.monitor_nodes_with_conn_id_count;
                 if total > 0 {
-                    Some((pid, total, with_info, with_reason, with_map))
+                    Some((
+                        pid,
+                        total,
+                        with_info,
+                        with_reason,
+                        with_map,
+                        with_node_type,
+                        with_conn_id,
+                    ))
                 } else {
                     None
                 }
@@ -843,35 +900,63 @@ pub(super) fn apply_nodedown_subscriber_messages(
         })
         .collect();
 
-    // Builders for the legacy proplist Info and the flat-map Info. `reason`
-    // controls whether the `nodedown_reason` association is included.
-    let build_list_info = |reason: bool| -> Term {
+    // Builders for the legacy proplist Info and the flat-map Info. Each key
+    // (`connection_id`, `node_type`, `nodedown_reason`) is included only when
+    // the subscriber requested it -- matching OTP's per-monitor option bits
+    // (`dist.c::send_nodes_mon_msgs`). The `connection_id` value for nodedown
+    // is `undefined`: the peer connection is already gone and
+    // `DistEvent::NodeDown` does not carry the per-peer id (the emulator's
+    // `~0 -> am_undefined` whole-VM-down path).
+    let build_list_info = |conn_id: bool, node_type: bool, reason: bool| -> Term {
+        // OTP conses node_type innermost, then nodedown_reason, then
+        // connection_id outermost (`dist.c` lines 7041-7074), so the list
+        // reads `[{connection_id, undefined}, {nodedown_reason, R},
+        // {node_type, visible}]`.
+        let mut info = Term::nil();
+        if node_type {
+            info = Term::cons(
+                Term::tuple(vec![
+                    Term::atom_indexed(node_type_atom_idx.clone()),
+                    Term::atom_indexed(visible_atom_idx.clone()),
+                ]),
+                info,
+            );
+        }
         if reason {
-            Term::cons(
+            info = Term::cons(
                 Term::tuple(vec![
                     Term::atom_indexed(nodedown_reason_atom_idx.clone()),
                     Term::atom_indexed(reason_atom_idx.clone()),
                 ]),
-                Term::nil(),
-            )
-        } else {
-            Term::nil()
+                info,
+            );
         }
+        if conn_id {
+            info = Term::cons(
+                Term::tuple(vec![
+                    Term::atom_indexed(connection_id_atom_idx.clone()),
+                    Term::atom_indexed(undefined_atom_idx.clone()),
+                ]),
+                info,
+            );
+        }
+        info
     };
-    let build_map_info = |reason: bool| -> Term {
-        // `connection_id => undefined`: the peer connection is already gone
-        // and `DistEvent::NodeDown` does not carry the per-peer id, so we
-        // mirror the emulator's whole-VM-down path (`~0 -> am_undefined`).
-        let mut pairs = vec![
-            (
+    let build_map_info = |conn_id: bool, node_type: bool, reason: bool| -> Term {
+        // Key order matches OTP: connection_id, node_type, nodedown_reason.
+        let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(3);
+        if conn_id {
+            pairs.push((
                 Term::atom_indexed(connection_id_atom_idx.clone()),
                 Term::atom_indexed(undefined_atom_idx.clone()),
-            ),
-            (
+            ));
+        }
+        if node_type {
+            pairs.push((
                 Term::atom_indexed(node_type_atom_idx.clone()),
                 Term::atom_indexed(visible_atom_idx.clone()),
-            ),
-        ];
+            ));
+        }
         if reason {
             pairs.push((
                 Term::atom_indexed(nodedown_reason_atom_idx.clone()),
@@ -881,16 +966,21 @@ pub(super) fn apply_nodedown_subscriber_messages(
         Term::map_from_pairs(pairs)
     };
 
-    for (pid, total, with_info, with_reason, with_map) in subscribers {
+    for (pid, total, with_info, with_reason, with_map, with_node_type, with_conn_id) in subscribers
+    {
         let bare_count = total.saturating_sub(with_info);
         let list_count = with_info.saturating_sub(with_map);
-        // Assign the `nodedown_reason` subscriptions to LIST subscribers
-        // first, then to MAP subscribers. `global` subscribes map + no
-        // reason (`with_reason == 0`), so this keeps its map Info reason-free.
-        let list_with_reason = with_reason.min(list_count);
-        let list_no_reason = list_count.saturating_sub(list_with_reason);
-        let map_with_reason = with_reason.saturating_sub(list_with_reason).min(with_map);
-        let map_no_reason = with_map.saturating_sub(map_with_reason);
+
+        // Assign each requested-key subscription to the MAP shape first, then
+        // the LIST shape (the single-info-subscription-per-process case -- the
+        // real-world shape -- is then exact). OTP tracks these per-monitor.
+        let map_node_type = with_node_type.min(with_map);
+        let list_node_type = with_node_type.saturating_sub(map_node_type).min(list_count);
+        let map_conn_id = with_conn_id.min(with_map);
+        let list_conn_id = with_conn_id.saturating_sub(map_conn_id).min(list_count);
+        // `nodedown_reason` keeps the historical LIST-first assignment.
+        let list_reason = with_reason.min(list_count);
+        let map_reason = with_reason.saturating_sub(list_reason).min(with_map);
 
         let mut emit = |info: Term, pid: &ErlPid| {
             let msg = Term::tuple(vec![
@@ -901,17 +991,13 @@ pub(super) fn apply_nodedown_subscriber_messages(
             table.deliver_external(pid, msg);
         };
 
-        for _ in 0..map_with_reason {
-            emit(build_map_info(true), &pid);
+        for i in 0..with_map {
+            let info = build_map_info(i < map_conn_id, i < map_node_type, i < map_reason);
+            emit(info, &pid);
         }
-        for _ in 0..map_no_reason {
-            emit(build_map_info(false), &pid);
-        }
-        for _ in 0..list_with_reason {
-            emit(build_list_info(true), &pid);
-        }
-        for _ in 0..list_no_reason {
-            emit(build_list_info(false), &pid);
+        for i in 0..list_count {
+            let info = build_list_info(i < list_conn_id, i < list_node_type, i < list_reason);
+            emit(info, &pid);
         }
         for _ in 0..bare_count {
             let msg = Term::tuple(vec![

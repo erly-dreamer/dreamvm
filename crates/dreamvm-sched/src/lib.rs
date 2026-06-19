@@ -4215,21 +4215,53 @@ mod tests {
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        // MAP-option subscriber: with_info=1, with_map=1 (the global shape).
+        // The global shape: `monitor_nodes(true, #{connection_id => true})`
+        // -- with_info=1, with_map=1, with_conn_id=1, NO node_type. OTP
+        // delivers `#{connection_id => CId}` with NO `node_type` key (the
+        // emulator only adds `node_type` when the subscriber passed a
+        // `node_type` option). OTP: `dist.c::send_nodes_mon_msgs`,
+        // `net_kernel.erl::monitor_nodes/2`.
         let map_sub = sched.process_table_mut().spawn(SpawnOpts::default());
         {
             let flags = &mut sched.process_table_mut().get_mut(&map_sub).unwrap().flags;
             flags.monitor_nodes_count = 1;
             flags.monitor_nodes_with_info_count = 1;
             flags.monitor_nodes_with_map_info_count = 1;
+            flags.monitor_nodes_with_conn_id_count = 1;
         }
 
-        // Legacy LIST-option subscriber: with_info=1, with_map=0.
+        // A `monitor_nodes(true, #{node_type => all})` subscriber: with_map=1,
+        // with_node_type=1, NO connection_id. OTP delivers `#{node_type =>
+        // visible}` with NO `connection_id` key.
+        let nt_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        {
+            let flags = &mut sched.process_table_mut().get_mut(&nt_sub).unwrap().flags;
+            flags.monitor_nodes_count = 1;
+            flags.monitor_nodes_with_info_count = 1;
+            flags.monitor_nodes_with_map_info_count = 1;
+            flags.monitor_nodes_with_node_type_count = 1;
+        }
+
+        // A legacy LIST subscriber `monitor_nodes(true, [connection_id])`:
+        // with_info=1, with_map=0, with_conn_id=1. OTP delivers
+        // `[{connection_id, CId}]`.
         let list_sub = sched.process_table_mut().spawn(SpawnOpts::default());
         {
             let flags = &mut sched.process_table_mut().get_mut(&list_sub).unwrap().flags;
             flags.monitor_nodes_count = 1;
             flags.monitor_nodes_with_info_count = 1;
+            flags.monitor_nodes_with_conn_id_count = 1;
+        }
+
+        // An empty-options subscriber `monitor_nodes(true, #{})`: with_info=1,
+        // with_map=1, NO conn_id / node_type. OTP delivers the EMPTY map
+        // `{nodeup, Node, #{}}`.
+        let empty_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        {
+            let flags = &mut sched.process_table_mut().get_mut(&empty_sub).unwrap().flags;
+            flags.monitor_nodes_count = 1;
+            flags.monitor_nodes_with_info_count = 1;
+            flags.monitor_nodes_with_map_info_count = 1;
         }
 
         sched.process_table_mut().take_pending_wakeups();
@@ -4245,50 +4277,74 @@ mod tests {
         let node_type_idx = sched.env.atom_table().intern("node_type").unwrap();
         let visible_idx = sched.env.atom_table().intern("visible").unwrap();
 
-        // --- MAP subscriber: {nodeup, peer@host, #{connection_id => 42,
-        //     node_type => visible}}.
-        let map_proc = sched.process_table().get(&map_sub).unwrap();
-        assert_eq!(map_proc.mailbox.len(), 1, "map subscriber gets one nodeup");
-        match map_proc.mailbox.peek_all()[0].view() {
-            ReprView::Tuple(elems) if elems.len() == 3 => {
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodeup_idx),
-                    "tag must be nodeup"
-                );
-                assert!(
-                    matches!(elems[1].view(), ReprView::Atom(idx) if *idx == peer_idx),
-                    "node must be peer@host"
-                );
-                let map = match elems[2].view() {
-                    ReprView::Map(sm) => sm.iter().cloned().collect::<Vec<_>>(),
-                    ReprView::HamtMap(hm) => {
-                        hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        // Read a subscriber's single nodeup Info map as a Vec of (key,value).
+        let read_map_info = |sched: &Scheduler, pid: &ErlPid| -> Vec<(Term, Term)> {
+            let proc = sched.process_table().get(pid).unwrap();
+            assert_eq!(proc.mailbox.len(), 1, "subscriber gets exactly one nodeup");
+            match proc.mailbox.peek_all()[0].view() {
+                ReprView::Tuple(elems) if elems.len() == 3 => {
+                    assert!(
+                        matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodeup_idx),
+                        "tag must be nodeup"
+                    );
+                    assert!(
+                        matches!(elems[1].view(), ReprView::Atom(idx) if *idx == peer_idx),
+                        "node must be peer@host"
+                    );
+                    match elems[2].view() {
+                        ReprView::Map(sm) => sm.iter().cloned().collect(),
+                        ReprView::HamtMap(hm) => {
+                            hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        }
+                        other => panic!("Info must be a MAP; got {other:?}"),
                     }
-                    other => panic!("map subscriber Info must be a MAP; got {other:?}"),
-                };
-                let conn = map
-                    .iter()
-                    .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == conn_id_idx))
-                    .map(|(_, v)| v.clone())
-                    .expect("Info map must carry the connection_id key");
-                assert!(
-                    matches!(conn.view(), ReprView::Int(42)),
-                    "connection_id value must be 42; got {conn:?}"
-                );
-                let node_type = map
-                    .iter()
-                    .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == node_type_idx))
-                    .map(|(_, v)| v.clone())
-                    .expect("Info map must carry the node_type key");
-                assert!(
-                    matches!(node_type.view(), ReprView::Atom(idx) if *idx == visible_idx),
-                    "node_type must be visible"
-                );
+                }
+                other => panic!("subscriber must get a 3-tuple nodeup; got {other:?}"),
             }
-            other => panic!("map subscriber must get a 3-tuple nodeup; got {other:?}"),
-        }
+        };
 
-        // --- LIST subscriber: {nodeup, peer@host, [{node_type, visible}]}.
+        // --- global shape: `#{connection_id => 42}` -- exactly ONE key.
+        let map = read_map_info(&sched, &map_sub);
+        assert_eq!(
+            map.len(),
+            1,
+            "connection_id-only subscriber gets a single-key Info map (NO node_type)"
+        );
+        let conn = map
+            .iter()
+            .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == conn_id_idx))
+            .map(|(_, v)| v.clone())
+            .expect("Info map must carry the connection_id key");
+        assert!(
+            matches!(conn.view(), ReprView::Int(42)),
+            "connection_id value must be 42; got {conn:?}"
+        );
+
+        // --- node_type-only shape: `#{node_type => visible}` -- ONE key, no cid.
+        let nt = read_map_info(&sched, &nt_sub);
+        assert_eq!(
+            nt.len(),
+            1,
+            "node_type-only subscriber gets a single-key Info map (NO connection_id)"
+        );
+        let node_type = nt
+            .iter()
+            .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == node_type_idx))
+            .map(|(_, v)| v.clone())
+            .expect("Info map must carry the node_type key");
+        assert!(
+            matches!(node_type.view(), ReprView::Atom(idx) if *idx == visible_idx),
+            "node_type must be visible"
+        );
+
+        // --- empty-options shape: `#{}` -- ZERO keys.
+        let empty = read_map_info(&sched, &empty_sub);
+        assert!(
+            empty.is_empty(),
+            "empty-options subscriber gets an EMPTY Info map; got {empty:?}"
+        );
+
+        // --- LIST subscriber `[connection_id]`: `[{connection_id, 42}]`.
         let list_proc = sched.process_table().get(&list_sub).unwrap();
         assert_eq!(
             list_proc.mailbox.len(),
@@ -4300,17 +4356,17 @@ mod tests {
                 ReprView::Cons(head, tail) => {
                     assert!(
                         matches!(tail.view(), ReprView::Nil),
-                        "legacy Info list has exactly one element"
+                        "Info list has exactly one element"
                     );
                     match head.view() {
                         ReprView::Tuple(pair) if pair.len() == 2 => {
                             assert!(
-                                matches!(pair[0].view(), ReprView::Atom(idx) if *idx == node_type_idx),
-                                "list Info element key must be node_type"
+                                matches!(pair[0].view(), ReprView::Atom(idx) if *idx == conn_id_idx),
+                                "list Info element key must be connection_id"
                             );
                             assert!(
-                                matches!(pair[1].view(), ReprView::Atom(idx) if *idx == visible_idx),
-                                "list Info element value must be visible"
+                                matches!(pair[1].view(), ReprView::Int(42)),
+                                "list Info connection_id value must be 42"
                             );
                         }
                         other => panic!("list Info element must be a 2-tuple; got {other:?}"),

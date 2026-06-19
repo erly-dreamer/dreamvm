@@ -539,9 +539,11 @@ pub struct ProcessFlags {
     /// distinguished by a `list => true` key the emulator injects
     /// (`net_kernel.erl::monitor_nodes/2`). The emulator then sets
     /// `ERTS_NODES_MON_OPT_INFO_MAP` for map subscribers and emits a
-    /// **flat-map** Info term `#{connection_id => CId, node_type =>
-    /// visible}` instead of the legacy proplist `[{node_type, visible}]`
-    /// (`dist.c::send_nodes_mon_msgs`).
+    /// **flat-map** Info term (e.g. `#{connection_id => CId}`) instead of the
+    /// legacy proplist (e.g. `[{connection_id, CId}]`)
+    /// (`dist.c::send_nodes_mon_msgs`). Which keys the Info carries depends on
+    /// the requested options (`monitor_nodes_with_conn_id_count` /
+    /// `monitor_nodes_with_node_type_count`), not on the map-vs-list shape.
     ///
     /// This distinction is load-bearing: OTP 29's `global_name_server`
     /// subscribes with the MAP form and its nodeup `handle_info` clauses
@@ -556,6 +558,45 @@ pub struct ProcessFlags {
     /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
     /// (`ERTS_NODES_MON_OPT_INFO_MAP`); `lib/kernel/src/global.erl:1433`.
     pub monitor_nodes_with_map_info_count: u32,
+
+    /// Subset of `monitor_nodes_with_info_count` that requested a `node_type`
+    /// option (`net_kernel:monitor_nodes(true, #{node_type => visible|hidden|
+    /// all})` or the LIST form `{node_type, _}`).
+    ///
+    /// OTP only includes the `node_type` association in the `Info` term when
+    /// the subscriber explicitly passed a `node_type` option. Quoting
+    /// `net_kernel`'s docs: "If no `node_type => NodeType` association is
+    /// included in the `Options` map, the caller will subscribe for status
+    /// change messages for visible nodes only, but _no_ `node_type => visible`
+    /// association will be included in the `Info` map." The emulator implements
+    /// this by including the `am_node_type` key only when
+    /// `opts & (ERTS_NODES_MON_OPT_TYPE_VISIBLE | ERTS_NODES_MON_OPT_TYPE_HIDDEN)`
+    /// is set (`dist.c::send_nodes_mon_msgs` lines 7021-7026 / 7041-7047).
+    ///
+    /// Tracking this subset lets the fan-out include the `node_type` key only
+    /// for subscribers that asked, instead of unconditionally (the prior
+    /// behaviour, which diverged from C BEAM for the common
+    /// `#{connection_id => true}` subscription).
+    ///
+    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
+    /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
+    /// (`ERTS_NODES_MON_OPT_TYPE_VISIBLE` / `ERTS_NODES_MON_OPT_TYPE_HIDDEN`).
+    pub monitor_nodes_with_node_type_count: u32,
+
+    /// Subset of `monitor_nodes_with_info_count` that requested the
+    /// `connection_id` option (`net_kernel:monitor_nodes(true,
+    /// #{connection_id => true})` or the LIST form `connection_id`).
+    ///
+    /// OTP only includes the `connection_id` association in the `Info` term
+    /// when the subscriber set `connection_id => true`
+    /// (`ERTS_NODES_MON_OPT_CONN_ID`, `dist.c::send_nodes_mon_msgs` lines
+    /// 7005-7020 / 7058-7074). A subscriber that passed only `node_type => all`
+    /// must NOT receive a `connection_id` key.
+    ///
+    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
+    /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
+    /// (`ERTS_NODES_MON_OPT_CONN_ID`).
+    pub monitor_nodes_with_conn_id_count: u32,
 
     /// `process_flag(error_handler, Module)` -- the module to call when an
     /// undefined function is invoked on this process.
@@ -957,6 +998,8 @@ impl Default for ProcessFlags {
             monitor_nodes_with_info_count: 0,
             monitor_nodes_with_reason_count: 0,
             monitor_nodes_with_map_info_count: 0,
+            monitor_nodes_with_node_type_count: 0,
+            monitor_nodes_with_conn_id_count: 0,
             trace_flags: 0,
             tracer: None,
             error_handler: None,
