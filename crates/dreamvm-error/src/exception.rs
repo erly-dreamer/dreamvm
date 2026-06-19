@@ -531,6 +531,25 @@ impl Exception {
         self
     }
 
+    /// Attach the argument list for the *raise-site* (innermost) frame.
+    ///
+    /// When set, `build_stacktrace` substitutes `args` for the arity slot of
+    /// the top frame recovered from the live instruction pointer, producing
+    /// `{M, F, Args, Loc}` -- a single frame carrying both the actual
+    /// arguments AND the source location. This is the shape OTP emits for
+    /// `function_clause` (and `error/2`): the `func_info` opcode names the
+    /// failing function via `c_p->current = ip - 3` while the saved arglist
+    /// fills the args slot, all in one `erts_build_mfa_item` call.
+    ///
+    /// Use this -- not `with_synthetic_top_frame` -- when the raise-site
+    /// `process.ip` already resolves to the function OTP would name (i.e. the
+    /// args belong to the innermost interpreted frame, not to an
+    /// outside-the-callee dispatch failure such as `undef`).
+    pub fn with_top_frame_args(mut self, args: dreamvm_term::Term) -> Self {
+        self.top_frame_args = Some(Box::new(args));
+        self
+    }
+
     /// `error:timeout_value` -- a `receive ... after T` had an invalid `T`.
     ///
     /// Interner-free variant. Raised by `wait_timeout` when the timeout

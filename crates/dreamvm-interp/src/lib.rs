@@ -8862,19 +8862,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         // The `func_info` opcode is the fall-through target when no
         // clause head matched. OTP's `find_func_info` walks back to
-        // the surrounding `func_info` to name the failing function;
-        // DREAM has the M:F:A in the opcode operand directly, so
-        // attach it as the synthetic top frame on the exception
-        // (the IP-based lookup in `build_stacktrace_term` would name
-        // the *previous* function whose entry label lies below the
-        // FuncInfo of THIS function -- a real off-by-one when the
-        // failing function is the immediate successor of another).
+        // the surrounding `func_info` to name the failing function and
+        // sets `c_p->current = ip - 3` (the FuncInfo MFA); the saved
+        // arglist then fills the args slot, so `build_stacktrace` emits
+        // ONE top frame `{M, F, Args, Loc}` carrying both the actual
+        // arguments AND the source location (`erts_build_mfa_item`).
         //
-        // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`
-        // sets `c_p->current = ip - 3` (the FuncInfo MFA), which is
-        // what `build_stacktrace` reads via `erts_lookup_function_info`.
-        // The synthetic-top-frame field already exists for `undef`'s
-        // missing-MFA shape and serves the same purpose here.
+        // DREAM's `function_at_ip` has a FuncInfo fast path: when
+        // `process.ip` lands ON the FuncInfo opcode (exactly the
+        // function-clause sentinel), it names this function directly
+        // from the operand -- no off-by-one. So the raise-site frame
+        // already resolves to the right M:F + location; we only need to
+        // supply the args. Use `top_frame_args` (the error/2 path's
+        // mechanism) so the single raise-site frame gets the arglist in
+        // the args slot, instead of a separate synthetic frame which
+        // would duplicate the function as `{M,F,Args,[]}` +
+        // `{M,F,Arity,Loc}` (a two-frame divergence from OTP).
+        //
+        // OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
         //
         // Build the args list from x_regs[0..arity] so the top frame
         // reports actual arguments (matching OTP's behaviour for the
@@ -8912,11 +8917,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 "funcinfo",
             );
         }
-        let exc = dreamvm_error::Exception::function_clause_no_interner().with_synthetic_top_frame(
-            Term::atom_indexed(fi_module.clone()),
-            Term::atom_indexed(fi_function.clone()),
-            args_list,
-        );
+        let exc =
+            dreamvm_error::Exception::function_clause_no_interner().with_top_frame_args(args_list);
         Err(InterpError::Exception(exc))
     }
 
@@ -11815,18 +11817,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .await
         });
 
-        // Tail call: no return frame to pop -- on resume the process returns to
-        // its caller via the tail-return sentinel (same convention as the port
-        // async-write trap). Non-tail: resume at the instruction after the call.
-        let resume_ip = if is_tail {
-            APPLY_FUN_RETURN_SENTINEL
-        } else {
-            self.process.ip + 1
-        };
-        Some(Err(InterpError::Trapped {
-            resume_ip,
-            future: dreamvm_process::DebugFuture(trap_future),
-        }))
+        // Route through the canonical `bif_trap_step`: non-tail parks at
+        // `ip + 1`; tail pops the caller frame and restores its `return_ip`
+        // (or routes a top-level / sentinel-caller tail through the
+        // `APPLY_FUN_RETURN_SENTINEL` terminal). Hardcoding the sentinel for
+        // EVERY tail call -- as this did before -- is only correct when the
+        // trapping call is the process's top-level tail. A tail-position
+        // `process_info(OtherPid, _)` inside a helper called from a deeper
+        // frame (e.g. `proc_lib:get_dictionary` -> `get_process_info` ->
+        // `proc_info` -> `process_info`, all tail) has a REAL caller frame to
+        // resume into; the sentinel would set `task.interp.ip = usize::MAX` and
+        // fault `InstructionPointerOutOfRange` on the resume slot. This is the
+        // exact crash `proc_lib:translate_initial_call/1` triggered on any
+        // non-self pid.
+        Some(self.bif_trap_step(trap_future, is_tail))
     }
 
     /// Try the `erlang:check_process_code/{2,3}` intercept (R1 -- the relup
@@ -11979,15 +11983,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             })
             .await
         });
-        let resume_ip = if is_tail {
-            APPLY_FUN_RETURN_SENTINEL
-        } else {
-            self.process.ip + 1
-        };
-        Some(Err(InterpError::Trapped {
-            resume_ip,
-            future: dreamvm_process::DebugFuture(trap_future),
-        }))
+        // Route through `bif_trap_step` so a tail-position trap pops the real
+        // caller frame instead of hardcoding the top-level sentinel (which
+        // faults `InstructionPointerOutOfRange` when there IS a caller frame).
+        // See the matching note on `try_process_info_cross_intercept`.
+        Some(self.bif_trap_step(trap_future, is_tail))
     }
 
     /// Try the `erlang:get_stacktrace/0` intercept.
@@ -25456,15 +25456,15 @@ mod tests {
     // `boom() -> error(deliberate)`.  Asserts each frame's Loc slot carries
     // `[{file, "stacktrace_fidelity.erl"}, {line, N}]` with the line numbers
     // the OTP 29.0.1 oracle reports for the same source: boom/0 raises at
-    // line 31, catch_local_error/0 calls boom at line 26.  This pins the
+    // line 32, catch_local_error/0 calls boom at line 27.  This pins the
     // loader Line chunk -> IR LineMap -> StackFrame location wiring.
     //
     // OTP oracle (run against the same .beam under erl):
     //   {error, deliberate,
     //     [{stacktrace_fidelity, boom, 0,
-    //         [{file, "stacktrace_fidelity.erl"}, {line, 31}]},
+    //         [{file, "stacktrace_fidelity.erl"}, {line, 32}]},
     //      {stacktrace_fidelity, catch_local_error, 0,
-    //         [{file, "stacktrace_fidelity.erl"}, {line, 26}]} | _]}
+    //         [{file, "stacktrace_fidelity.erl"}, {line, 27}]} | _]}
     // (DREAM runs the compiled code directly, so it lacks OTP's erl_eval
     // frames; the two stacktrace_fidelity frames are byte-identical.)
     #[test]
@@ -25495,7 +25495,7 @@ mod tests {
             frames.len()
         );
 
-        // Top frame: boom/0 at line 31, file stacktrace_fidelity.erl.
+        // Top frame: boom/0 at line 32, file stacktrace_fidelity.erl.
         let frame_fn = |f: &[Term]| match f[1].view() {
             ReprView::Atom(a) => a.atom().as_str().to_string(),
             other => panic!("expected function atom, got {other:?}"),
@@ -25503,9 +25503,9 @@ mod tests {
         assert_eq!(frame_fn(&frames[0]), "boom", "top frame must be boom/0");
         let (file0, line0) = frame_file_line(&frames[0][3]);
         assert_eq!(file0, "stacktrace_fidelity.erl", "top frame file");
-        assert_eq!(line0, 31, "boom/0 raises at line 31 (OTP oracle)");
+        assert_eq!(line0, 32, "boom/0 raises at line 32 (OTP oracle)");
 
-        // Second frame: catch_local_error/0 at line 26.
+        // Second frame: catch_local_error/0 at line 27.
         assert_eq!(
             frame_fn(&frames[1]),
             "catch_local_error",
@@ -25514,9 +25514,110 @@ mod tests {
         let (file1, line1) = frame_file_line(&frames[1][3]);
         assert_eq!(file1, "stacktrace_fidelity.erl", "second frame file");
         assert_eq!(
-            line1, 26,
-            "catch_local_error/0 calls boom at line 26 (OTP oracle)"
+            line1, 27,
+            "catch_local_error/0 calls boom at line 27 (OTP oracle)"
         );
+    }
+
+    // catch_function_clause/0: `try fc_target(nope) catch C:R:S -> {C,R,S} end`
+    // where `fc_target(matches) -> ok.` -- the non-matching arg falls through
+    // to `func_info`, raising `function_clause`.
+    //
+    // OTP emits a SINGLE top frame combining the failing function's args AND
+    // its source location:
+    //   {stacktrace_fidelity, fc_target, [nope],
+    //       [{file, "stacktrace_fidelity.erl"}, {line, 46}]}
+    // (OTP oracle, same .beam under erl. OTP's `func_info` sets
+    // `c_p->current = ip - 3` for the location and fills the args slot from
+    // the saved arglist -- one `erts_build_mfa_item` call, one frame.)
+    //
+    // DREAM previously split this into two frames -- `{..., fc_target, [nope],
+    // []}` (args, no location) followed by `{..., fc_target, 1, [{file,
+    // line}]}` (arity, located) -- because `op_func_info` attached the args
+    // via a separate `synthetic_top_frame` while the raise-site frame still
+    // emitted the arity. The fix routes the args through `top_frame_args` so
+    // the single raise-site frame (resolved by `function_at_ip`'s FuncInfo
+    // fast path) carries both. This test pins the single-frame shape.
+    //
+    // OTP source: erts/emulator/beam/beam_emu.c OpCase(func_info).
+    #[test]
+    fn fixture_function_clause_top_frame_carries_args_and_location() {
+        let result = run_fixture("stacktrace_fidelity", "catch_function_clause", &[]).unwrap();
+        let elems = match result.view() {
+            ReprView::Tuple(e) if e.len() == 3 => e,
+            other => panic!("expected 3-tuple {{C, R, S}}, got {other:?}"),
+        };
+        // Class error, reason function_clause.
+        match elems[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error", "class must be 'error'"),
+            other => panic!("expected class 'error', got {other:?}"),
+        }
+        match elems[1].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "function_clause"),
+            other => panic!("expected reason 'function_clause', got {other:?}"),
+        }
+
+        // Collect the trace frames.
+        let mut frames: Vec<Vec<Term>> = Vec::new();
+        let mut cur = elems[2].clone();
+        while let ReprView::Cons(h, t) = cur.view() {
+            match h.view() {
+                ReprView::Tuple(f) if f.len() == 4 => frames.push(f.to_vec()),
+                other => panic!("expected {{M,F,A,Loc}} frame, got {other:?}"),
+            }
+            cur = t.clone();
+        }
+        assert!(!frames.is_empty(), "expected at least one frame");
+
+        // Top frame names fc_target.
+        let frame_fn = |f: &[Term]| match f[1].view() {
+            ReprView::Atom(a) => a.atom().as_str().to_string(),
+            other => panic!("expected function atom, got {other:?}"),
+        };
+        assert_eq!(
+            frame_fn(&frames[0]),
+            "fc_target",
+            "top frame must be fc_target"
+        );
+
+        // Element 3 must be the ARGS LIST `[nope]`, NOT the arity integer 1.
+        // This is the heart of the function_clause shape: args + location in
+        // ONE frame.
+        match frames[0][2].view() {
+            ReprView::Cons(arg_h, arg_t) => {
+                match arg_h.view() {
+                    ReprView::Atom(a) => {
+                        assert_eq!(a.atom().as_str(), "nope", "arg must be 'nope'")
+                    }
+                    other => panic!("expected arg 'nope', got {other:?}"),
+                }
+                assert!(
+                    matches!(arg_t.view(), ReprView::Nil),
+                    "args list must be exactly [nope]"
+                );
+            }
+            ReprView::Int(n) => panic!(
+                "top frame element 3 is the arity {n}, not the args list -- the \
+                 two-frame function_clause regression has returned"
+            ),
+            other => panic!("expected args list [nope], got {other:?}"),
+        }
+
+        // Location: file + line 46 (fc_target's defining line, OTP oracle).
+        let (file0, line0) = frame_file_line(&frames[0][3]);
+        assert_eq!(file0, "stacktrace_fidelity.erl", "top frame file");
+        assert_eq!(line0, 46, "fc_target defined at line 46 (OTP oracle)");
+
+        // There must be NO duplicate fc_target frame: the second frame (if any)
+        // is the caller catch_function_clause/0, never a second fc_target.
+        if frames.len() > 1 {
+            assert_ne!(
+                frame_fn(&frames[1]),
+                "fc_target",
+                "function_clause must not emit a duplicate fc_target frame \
+                 (the synthetic-frame + arity-frame split)"
+            );
+        }
     }
 
     // raise_with_custom_trace/0: catches an exception then re-raises it via

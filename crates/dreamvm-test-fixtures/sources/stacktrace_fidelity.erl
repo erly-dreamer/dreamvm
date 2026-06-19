@@ -15,6 +15,7 @@
 -module(stacktrace_fidelity).
 -export([
     catch_local_error/0,
+    catch_function_clause/0,
     raise_with_custom_trace/0,
     raise_passthrough/0
 ]).
@@ -29,6 +30,20 @@ catch_local_error() ->
 
 boom() ->
     error(deliberate).
+
+%% Raise function_clause and catch it, returning the caught stacktrace.
+%% The `func_info` fall-through (no clause head matches `nope`) must
+%% produce a SINGLE top frame `{stacktrace_fidelity, fc_target, [nope],
+%% [{file, "stacktrace_fidelity.erl"}, {line, N}]}` -- args AND location
+%% in one frame, matching OTP. The earlier DREAM bug split this into two
+%% frames ({...,[nope],[]} then {...,1,[{file,line}]}).
+%% OTP source: erts/emulator/beam/beam_emu.c OpCase(func_info).
+catch_function_clause() ->
+    try fc_target(nope) catch
+        C:R:S -> {C, R, S}
+    end.
+
+fc_target(matches) -> ok.
 
 %% Catch an exception, then re-raise it with a hand-built (doctored)
 %% stacktrace. erlang:raise/3 must round-trip the SUPPLIED trace, not

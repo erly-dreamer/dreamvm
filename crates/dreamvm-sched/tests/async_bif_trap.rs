@@ -606,6 +606,182 @@ fn exit_while_trap_parked_cancels_trap() {
     );
 }
 
+/// Build a two-function module that exercises a TAIL-position cross-process
+/// `erlang:process_info/2` reached through a real caller frame:
+///
+/// ```erlang
+/// outer(Target) -> helper(Target).        %% Call (pushes a return frame)
+/// helper(Target) -> erlang:process_info(Target, dictionary).  %% CallExtOnly (tail)
+/// ```
+///
+/// `process_info(OtherPid, dictionary)` traps (the cross-process introspection
+/// snapshot). Because the trapping call is in TAIL position of `helper`, the
+/// trap took the `is_tail` arm; the buggy code hardcoded
+/// `resume_ip = APPLY_FUN_RETURN_SENTINEL (usize::MAX)` as if `helper` were the
+/// process's top-level tail call. But `helper` was called NON-tail from
+/// `outer`, so there is a REAL caller frame to resume into. On resume the
+/// scheduler set `task.interp.ip = usize::MAX` and the next slot faulted
+/// `InstructionPointerOutOfRange` -- crashing the whole VM. This is the exact
+/// shape `proc_lib:translate_initial_call/1` hit (its `get_dictionary` ->
+/// `get_process_info` -> `proc_info` -> `process_info` chain is all tail calls).
+fn tail_cross_process_info_module(
+    atom_table: &AtomTable,
+    target_arg: Term,
+) -> (DreamModule, AtomIndex, Vec<Term>) {
+    let name_idx = atom_table.intern("pi_tail_proc").unwrap();
+    let outer_idx = atom_table.intern("outer").unwrap();
+    let helper_idx = atom_table.intern("helper").unwrap();
+    let erlang_idx = atom_table.intern("erlang").unwrap();
+    let pi_idx = atom_table.intern("process_info").unwrap();
+    let dictionary = Term::atom(erly_symbols::Atom::from_utf8(b"dictionary").expect("atom"));
+
+    // outer/1 @ L1: Call helper/1 (non-tail, pushes a return frame), then Return.
+    // helper/1 @ L2: load `dictionary` into X[1], then CallExtOnly
+    //                erlang:process_info/2 (TAIL).
+    let instructions = vec![
+        // --- outer/1 ---
+        Instruction::Label { n: 1 },
+        Instruction::Call {
+            arity: 1,
+            label: Label(2),
+        },
+        Instruction::Return,
+        // --- helper/1 ---
+        Instruction::Label { n: 2 },
+        Instruction::Move {
+            src: Operand::Literal(dictionary),
+            dst: Register::X(1),
+        },
+        Instruction::CallExtOnly {
+            arity: 2,
+            dest: ExtFunc {
+                module: erlang_idx,
+                function: pi_idx,
+                arity: 2,
+            },
+        },
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 3);
+    let module = DreamModule::with_defaults(
+        name_idx,
+        vec![
+            FunctionIr {
+                name: outer_idx.clone(),
+                arity: 1,
+                entry: Label(1),
+            },
+            FunctionIr {
+                name: helper_idx,
+                arity: 1,
+                entry: Label(2),
+            },
+        ],
+        instructions,
+        label_offsets,
+    );
+    (module, outer_idx, vec![target_arg])
+}
+
+/// REGRESSION: a TAIL-position cross-process `erlang:process_info/2` trap reached
+/// through a real caller frame must resume into that caller, NOT fault
+/// `InstructionPointerOutOfRange` by mistaking the tail call for a top-level
+/// one. Drives the scenario through the real scheduler + interp; the trap is the
+/// genuine cross-process introspection snapshot (a live local target).
+///
+/// Before the fix, this PANICKED the scheduler thread with
+/// `ip=18446744073709551615 (usize::MAX)` -- the `proc_lib:translate_initial_call`
+/// crash on any non-self pid.
+#[test]
+fn tail_cross_process_info_resumes_into_caller_frame() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let atom_table = AtomTable::default();
+    let mut sched = Scheduler::new(atom_table, BifTable::new());
+
+    // A long-lived target to introspect: it blocks forever in a receive so it
+    // stays a live LOCAL target while the introspector traps on it. Reuse the
+    // recv-on-socket parking shape is overkill; a simpler infinite-loop worker
+    // suffices -- but it must NOT exit, so use a self-call loop.
+    let t_atoms = AtomTable::default();
+    let target_idx = t_atoms.intern("pi_target").unwrap();
+    let loop_fun = t_atoms.intern("spin").unwrap();
+    let target_mod = {
+        // spin/0 @ L1: CallOnly spin/0 (infinite tail self-loop -> never exits,
+        // stays a live target). Yields each iteration so the scheduler stays
+        // responsive.
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::CallOnly {
+                arity: 0,
+                label: Label(1),
+            },
+        ];
+        let mut lo = dreamvm_ir::LabelOffsets::new();
+        lo.insert(Label(1), 0);
+        DreamModule::with_defaults(
+            target_idx,
+            vec![FunctionIr {
+                name: loop_fun.clone(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            lo,
+        )
+    };
+    let target = sched.spawn(
+        target_mod,
+        EntryPoint {
+            function: loop_fun,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // The introspector: outer(Target) -> helper(Target) -> process_info(Target,
+    // dictionary), the helper's call being a TAIL call.
+    let i_atoms = AtomTable::default();
+    let target_term = Term::pid(dreamvm_term::Pid::new(target.clone()));
+    let (i_mod, i_fun, i_args) = tail_cross_process_info_module(&i_atoms, target_term);
+    let introspector = sched.spawn(
+        i_mod,
+        EntryPoint {
+            function: i_fun,
+            args: i_args,
+        },
+        SpawnOpts::default(),
+    );
+
+    // Drive until the introspector exits. With the bug, the scheduler thread
+    // panics here (caught as a test failure). With the fix, the introspector
+    // resumes into `outer`'s frame, returns, and exits with the dictionary
+    // snapshot result `{dictionary, []}` (the target has an empty pdict).
+    let result = drive_until_exit(&mut sched, &introspector, 500)
+        .expect("introspector must resume into its caller frame and exit, not fault");
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(
+                matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "dictionary"),
+                "process_info(Pid, dictionary) resumes with {{dictionary, _}}, got {result:?}"
+            );
+            assert!(
+                matches!(t[1].view(), ReprView::Nil),
+                "the spinning target has an empty process dictionary, got {result:?}"
+            );
+        }
+        other => {
+            panic!("tail cross-process process_info resumed with an unexpected term: {other:?}")
+        }
+    }
+}
+
 /// THE no-wedge proof: a process parked on a trapping `gen_tcp:accept` does not
 /// block the scheduler; a second process runs to completion while it waits, and
 /// the parked process resumes with `{ok, Socket}` only once a client connects.
