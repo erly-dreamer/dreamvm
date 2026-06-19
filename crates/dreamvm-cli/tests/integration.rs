@@ -1922,6 +1922,124 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
     );
 }
 
+/// DT-CT-2 (deep surface): run OTP's Common Test runner against a prebuilt
+/// suite that exercises the *full* per-case surface -- a passing case, a
+/// crashing failure, a `ct:fail/1` failure, an explicit `{skip, _}` return,
+/// `ct:comment/1`, `ct:get_config`, `ct:pal`/`ct:log`, init/end suite-,
+/// group-, and testcase-callbacks (asserted in-band so a wrong Config thread
+/// or a wrong callback order fails the case), and a test group via
+/// `groups/0` + `{group, _}` in `all/0`.
+///
+/// The captured C BEAM oracle (OTP 29.0.1, `ct:run_test/1` on the same
+/// `deep_SUITE.beam`) is `{5, 2, {1, 0}}` -- 5 ok, 2 failed, 1 user-skip,
+/// 0 auto-skip of 8 test cases -> `EXIT_STATUS_TEST_CASE_FAILED` (1). DREAM
+/// must match the summary tally, the exit code, and the per-case results in
+/// the suite.log.
+#[cfg(unix)]
+#[test]
+fn ct_run_deep_suite_matches_c_beam_oracle() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skipping DT-CT-2 deep acceptance: mise OTP 29.0.1 not installed");
+        return;
+    };
+
+    let suite_dir = tempfile::TempDir::new().expect("create CT suite tempdir");
+    let log_dir = tempfile::TempDir::new().expect("create CT log tempdir");
+    std::fs::write(
+        suite_dir.path().join("deep_SUITE.beam"),
+        dreamvm_test_fixtures::fixture_bytes("deep_SUITE"),
+    )
+    .expect("write prebuilt deep_SUITE.beam");
+    // `ct:get_config(deep_key)` requires the config file; tc_config asserts it.
+    let cfg_path = suite_dir.path().join("deep_SUITE.cfg");
+    std::fs::write(&cfg_path, dreamvm_test_fixtures::deep_suite_cfg_bytes())
+        .expect("write deep_SUITE.cfg");
+
+    let node = format!(
+        "ctdeep{}{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut command = std::process::Command::new(&bin);
+    command
+        .arg("ct_run")
+        .arg("-sname")
+        .arg(&node)
+        .arg("-no_auto_compile")
+        .arg("-dir")
+        .arg(suite_dir.path())
+        .arg("-suite")
+        .arg("deep_SUITE")
+        .arg("-config")
+        .arg(&cfg_path)
+        .arg("-logdir")
+        .arg(log_dir.path())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_LOG", "warn")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERLC_EMULATOR");
+
+    let out = command_output_with_timeout_drained(
+        command,
+        std::time::Duration::from_secs(240),
+        "DREAM ct_run DT-CT-2 deep_SUITE",
+    );
+    let combined = format!("{}{}", out.stdout, out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "ct_run must use EXIT_STATUS_TEST_CASE_FAILED for failed cases\n\
+         stdout:\n{}\nstderr:\n{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        combined.contains("TEST COMPLETE"),
+        "ct_run must reach the final Common Test summary\n{combined}"
+    );
+    assert!(
+        combined.contains("5 ok, 2 failed, 1 skipped of 8 test cases"),
+        "ct_run summary must match the captured C BEAM oracle {{5,2,{{1,0}}}}\n{combined}"
+    );
+    assert!(
+        !combined.contains("exceeded slot budget"),
+        "ct_run must not regress to the boot-driver budget spin\n{combined}"
+    );
+
+    // Per-case results must match OTP: the crash and ct:fail cases failed, the
+    // {skip,_} return skipped, and the group + comment + config cases passed.
+    let suite_log = find_file_named(log_dir.path(), "suite.log")
+        .expect("CT logdir must contain a per-suite suite.log");
+    let suite_log_text = std::fs::read_to_string(&suite_log)
+        .unwrap_or_else(|e| panic!("read {}: {e}", suite_log.display()));
+    for needle in [
+        "deep_SUITE:tc_crash",
+        "deep_SUITE:tc_ctfail",
+        "deep_SUITE:tc_skip_return",
+        "deep_SUITE:grp_a",
+        "deep_SUITE:grp_b",
+    ] {
+        assert!(
+            suite_log_text.contains(needle),
+            "suite.log must record {needle}. suite.log:\n{suite_log_text}"
+        );
+    }
+    assert!(
+        suite_log_text.contains("skipped: \"deliberately skipped\""),
+        "suite.log must record the {{skip,_}} return reason. suite.log:\n{suite_log_text}"
+    );
+    assert!(
+        suite_log_text.contains("test_case_failed"),
+        "suite.log must record the ct:fail reason. suite.log:\n{suite_log_text}"
+    );
+}
+
 /// CB-4c: with DREAM's `elixir`, `iex`, and `mix` symlinks first on PATH, the
 /// launchers still find the real Elixir install behind those compat entries.
 #[cfg(unix)]

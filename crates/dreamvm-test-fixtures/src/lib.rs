@@ -818,6 +818,18 @@ static DETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/dets_probe.beam");
 // ---------------------------------------------------------------------------
 static CT_UTIL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/ct_util_probe.beam");
 static TRIVIAL_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/trivial_SUITE.beam");
+// Common Test deep-surface suite: exercises groups, an explicit `{skip,_}`
+// return, `ct:fail/1`, `ct:comment/1`, init/end callback ordering (asserted
+// in-band), `ct:get_config`, and `ct:pal`/`ct:log`. OTP 29.0.1 oracle:
+// `ct:run_test/1 -> {5,2,{1,0}}` (5 ok, 2 failed, 1 user-skip of 8 cases).
+// Source: sources/deep_SUITE.erl + the deep_SUITE.cfg require-config file.
+static DEEP_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/deep_SUITE.beam");
+static DEEP_SUITE_CFG: &[u8] = include_bytes!("../fixtures/deep_SUITE.cfg");
+// Common Test timetrap suite: one in-budget case + one that exceeds a 2s
+// timetrap. The over-budget case must be killed by the parked timetrap
+// watchdog (B-CT-TSSPIN regression guard) and counted Failed. OTP 29.0.1
+// oracle: `ct:run_test/1 -> {1,1,{0,0}}`. Source: sources/timetrap_SUITE.erl.
+static TIMETRAP_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/timetrap_SUITE.beam");
 
 // ---------------------------------------------------------------------------
 // inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
@@ -1458,6 +1470,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ct_util_probe" => CT_UTIL_PROBE_BEAM,
         // Common Test MVP suite: two passing and two failing cases.
         "trivial_SUITE" => TRIVIAL_SUITE_BEAM,
+        // Common Test deep-surface suite (groups/skip/ct:fail/comment/config).
+        "deep_SUITE" => DEEP_SUITE_BEAM,
+        // Common Test timetrap suite (B-CT-TSSPIN regression guard).
+        "timetrap_SUITE" => TIMETRAP_SUITE_BEAM,
         // :dbg / recon-style end-to-end trace smoke (observability O5).
         "dbg_trace_smoke" => DBG_TRACE_SMOKE_BEAM,
         // dets readiness probe (v0.6 investigation).
@@ -1532,6 +1548,16 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
             known = list_fixtures()
         ),
     }
+}
+
+/// Returns the committed `deep_SUITE.cfg` bytes -- the Common Test
+/// `ct:require`/`ct:get_config` config file consumed by `deep_SUITE`'s
+/// `tc_config` case (it asserts `ct:get_config(deep_key) == grpval`). Not a
+/// `.beam`; a `{Key, Value}.`-term file passed to `ct_run -config <path>`.
+///
+/// O(1): returns a compile-time-embedded `&'static [u8]`.
+pub fn deep_suite_cfg_bytes() -> &'static [u8] {
+    DEEP_SUITE_CFG
 }
 
 /// Returns the committed R3 `relup` bytes (the `systools:make_relup` output for
@@ -1654,6 +1680,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_try_caller",
         "ct_util_probe",
         "dbg_trace_smoke",
+        "deep_SUITE",
         "dets_probe",
         "dreamvm_rolling_sentinel",
         // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().
@@ -1823,6 +1850,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "tcp_two_active_sockets_probe",
         "telemetry_attach_many_probe",
         "telemetry_handler_fire_probe",
+        "timetrap_SUITE",
         "trace_events",
         "trace_matchspec",
         "trace_o2_events",

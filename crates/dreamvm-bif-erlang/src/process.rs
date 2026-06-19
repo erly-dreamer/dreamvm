@@ -4483,11 +4483,17 @@ fn bif_process_info(
         //
         // OTP: returns `{current_stacktrace, [{M, F, A, [{file, F}, {line, L}]}...]}`.
         // The target's saved stacktrace requires its `ProcessImpl` execution
-        // state (layer 7), not reachable from here. Return an empty-list
-        // stacktrace: callers (gen_server error_info) treat the value as an
-        // opaque term for logging; an empty list is well-formed and does not
-        // crash downstream pattern-matches. Matches OTP semantics for a process
-        // with no frames executed yet.
+        // state (layer 7), not reachable from here. The SINGLE-key cross-process
+        // form is served correctly by the interpreter's O4a introspection-signal
+        // substrate (`try_process_info_cross_intercept` ->
+        // `serve_introspect_items`), so this BIF arm is reached only for the
+        // LIST-of-keys form `process_info(Pid, [current_stacktrace, ...])`, which
+        // the cross-intercept does NOT yet route through the substrate -- a known
+        // gap (common_test's `test_server:get_loc/1` uses the list form; see
+        // backlog "Cross-process `process_info(Pid, [Key, ...])` LIST form skips
+        // the O4a introspection substrate"). Return an empty-list stacktrace
+        // here: well-formed and non-crashing, but the empty value is the source
+        // of the CT timetrap-reason divergence until the list form is routed.
         //
         // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_stacktrace`.
         Ok(Term::tuple(vec![key, Term::nil()]))
