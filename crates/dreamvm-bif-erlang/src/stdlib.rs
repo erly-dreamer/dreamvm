@@ -6568,6 +6568,23 @@ mod phase4_iter_tests {
         assert_eq!(charlist_to_string(&r), "123.456");
     }
 
+    #[test]
+    fn float_to_list_2_short_round_half_to_even_tie() {
+        // 0x42be97328014bd50 is exactly 33634736149693.3125 -- a shortest-repr
+        // tie. OTP 29.0.1 `float_to_list(F, [short])` rounds the last digit to
+        // even, yielding "33634736149693.312"; Rust's shortest `{:e}` rounds
+        // half-away to "...313". The BIF must surface OTP's even form (the
+        // `format_float` tie correction must reach the public surface).
+        let f = f64::from_bits(0x42be_9732_8014_bd50);
+        let opts = list_of(&[atom("short")]);
+        let r = bif_float_to_list_2_inner(flt(f), opts).unwrap();
+        assert_eq!(charlist_to_string(&r), "33634736149693.312");
+        // And via float_to_binary/2 [short].
+        let opts = list_of(&[atom("short")]);
+        let rb = bif_float_to_binary_2_inner(flt(f), opts).unwrap();
+        assert_eq!(bin_str(&rb), "33634736149693.312");
+    }
+
     // ---- list_to_float/1 ----
 
     fn charlist(s: &str) -> Term {

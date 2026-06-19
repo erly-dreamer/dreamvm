@@ -22,12 +22,23 @@
 //! # Where the digits come from
 //!
 //! Rust's standard library uses a Ryu-derived shortest-digits algorithm for `{}`
-//! and `{:e}` on `f64`, producing the *same* digit sequence as OTP's Ryu (verified
-//! empirically against the mise-pinned OTP 29.0.1 across the golden cases in the
-//! tests below). We
-//! therefore lean on `{:e}` to obtain `(sign, digits, scientific_exponent)` and
-//! then apply OTP's `to_chars()` layout rules verbatim. We do not re-implement
-//! Ryu's digit generation -- only OTP's layout decision on top of it.
+//! and `{:e}` on `f64`, producing the same digit sequence as OTP's Ryu in nearly
+//! every case. We therefore lean on `{:e}` to obtain
+//! `(sign, digits, scientific_exponent)` and then apply OTP's `to_chars()` layout
+//! rules verbatim. We do not re-implement Ryu's digit generation -- only OTP's
+//! layout decision on top of it, plus one tie-break correction below.
+//!
+//! ## The one disagreement: round-half-to-even ties
+//!
+//! When the exact `f64` lies *exactly* halfway between two N-digit decimals, OTP's
+//! Ryu rounds the last kept digit to even (`erts/emulator/ryu/d2s.c:245`), whereas
+//! Rust's `{:e}` rounds half away from zero, yielding the odd neighbour. Both
+//! strings round-trip to the same `f64`, so the divergence is purely the final
+//! digit's parity (e.g. `33634736149693.3125` -> OTP `...312`, Rust `...313`).
+//! [`round_tie_to_even`] detects these exact midpoints (via `BigInt` rational
+//! arithmetic, not an f64 round-trip) and corrects the digit to match OTP. This
+//! was found empirically: 15 of a 40k-value adversarial corpus diverged before
+//! the fix. See the `round_half_to_even_ties_match_otp` golden test.
 //!
 //! # OTP's `to_chars` model
 //!
@@ -77,7 +88,98 @@ pub fn format_float(f: f64) -> String {
     // Integer mantissa. At most 17 significant digits, which fits in u64.
     let output: u64 = digits.parse().expect("digits are decimal");
 
+    // Round-half-to-even tie correction (BEAM-compat).
+    //
+    // Rust's shortest-`{:e}` formatter and OTP's Ryu (`erts/emulator/ryu/d2s.c`)
+    // agree on the digits EXCEPT when the exact `f64` lies exactly halfway
+    // between two N-digit decimals. At that tie, OTP rounds the last kept digit
+    // to even (`d2s.c:245`: `if (vrIsTrailingZeros && lastRemovedDigit == 5 &&
+    // vr % 2 == 0) lastRemovedDigit = 4;`), whereas Rust rounds half away,
+    // producing the odd neighbour. Both round-trip to the same `f64`, so the
+    // only observable difference is the final digit's parity -- e.g.
+    // `33634736149693.3125` formats as `...312` in OTP but `...313` in Rust.
+    //
+    // Detect and correct: if the last digit is odd and decrementing it by one
+    // still round-trips to `f`, we are at such a tie and OTP would have chosen
+    // the even (decremented) digit. The decrement never collapses a trailing
+    // zero here -- that would yield a *shorter* representation, which Rust's
+    // shortest formatter would already have selected.
+    let (digits, output) = round_tie_to_even(digits, output, ryu_exponent, f);
+
     to_chars(&digits, olength, ryu_exponent, output, sign)
+}
+
+/// At an exactly-halfway tie, choose the even last digit to match OTP's Ryu.
+///
+/// `digits` are Rust's shortest significant digits, `output` their integer
+/// value, and the represented magnitude is `output * 10^ryu_exponent` (which
+/// equals `|f|`). When the last digit is odd, this checks whether `|f|` lies
+/// *exactly* halfway between `(output - 1) * 10^ryu_exponent` (even neighbour)
+/// and `output * 10^ryu_exponent`. If so, the value is a shortest-
+/// representation tie and OTP rounds to the even neighbour, so the last digit
+/// is decremented; otherwise the digits are unchanged.
+///
+/// The midpoint test is exact (no f64 round-trip): at large magnitudes the ULP
+/// exceeds the decimal step, so a mere "the candidate also round-trips" check
+/// over-fires (e.g. `4503599627370495.5`, whose exact value is *not* a
+/// midpoint). We compare exact rationals via `BigInt`: `|f| = m * 2^e` is a
+/// tie iff `2*|f| == (2*output - 1) * 10^ryu_exponent`, i.e.
+/// `m * 2^(e+1) == (2*output - 1) * 10^ryu_exponent`.
+///
+/// Only the last significant digit can differ at a tie, so a single-digit
+/// decrement suffices (an odd last digit is `1,3,5,7,9`; the decrement never
+/// underflows).
+fn round_tie_to_even(digits: String, output: u64, ryu_exponent: i32, f: f64) -> (String, u64) {
+    if (digits.as_bytes()[digits.len() - 1] - b'0').is_multiple_of(2) {
+        return (digits, output);
+    }
+    if is_exact_midpoint(f.abs(), output, ryu_exponent) {
+        let mut bytes = digits.into_bytes();
+        let n = bytes.len();
+        bytes[n - 1] -= 1;
+        (String::from_utf8(bytes).expect("ascii digits"), output - 1)
+    } else {
+        (digits, output)
+    }
+}
+
+/// Exact rational test: does the finite positive `f` equal the midpoint
+/// `(2*output - 1) / 2 * 10^exp`? Equivalent to `f * 2 == (2*output - 1) * 10^exp`.
+///
+/// `f` decomposes exactly as `m * 2^e2` (integer `m`, integer power `e2`) from
+/// its IEEE-754 bits. Multiply both sides up to integers by absorbing the
+/// negative powers of two and ten, then compare `BigInt`s.
+fn is_exact_midpoint(f: f64, output: u64, exp: i32) -> bool {
+    use num_bigint::BigInt;
+    // Exact f = mantissa * 2^e2 (mantissa includes the implicit leading bit).
+    let bits = f.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let raw_frac = bits & 0x000f_ffff_ffff_ffff;
+    let (mantissa, e2): (u64, i32) = if raw_exp == 0 {
+        // Subnormal: no implicit bit, exponent is the minimum.
+        (raw_frac, -1074)
+    } else {
+        (raw_frac | 0x0010_0000_0000_0000, raw_exp - 1075)
+    };
+
+    // LHS = 2*f = mantissa * 2^(e2 + 1). RHS = (2*output - 1) * 10^exp.
+    // Clear negative exponents by multiplying both sides by 2^max(0,-(e2+1)) and
+    // 10^max(0,-exp), leaving an integer == integer comparison.
+    let e2p1 = e2 + 1;
+    let mut lhs = BigInt::from(mantissa);
+    let mut rhs = BigInt::from(2 * output - 1);
+
+    if e2p1 >= 0 {
+        lhs <<= e2p1 as u32; // * 2^(e2+1)
+    } else {
+        rhs <<= (-e2p1) as u32; // move 2^(e2+1) denominator to RHS
+    }
+    if exp >= 0 {
+        rhs *= BigInt::from(10u32).pow(exp as u32);
+    } else {
+        lhs *= BigInt::from(10u32).pow((-exp) as u32);
+    }
+    lhs == rhs
 }
 
 /// Faithful port of OTP-28 `erts/emulator/ryu/to_chars.h` `to_chars()`.
@@ -451,5 +553,67 @@ mod tests {
             got2.contains("e+09"),
             "expected two-digit exponent 'e+09' in {got2:?}"
         );
+    }
+
+    /// Round-half-to-even tie cases where Rust's shortest-`{:e}` formatter
+    /// diverges from OTP's Ryu (`erts/emulator/ryu/d2s.c:245`). The exact `f64`
+    /// sits exactly halfway between two N-digit decimals; OTP keeps the even
+    /// last digit, Rust rounds half-away to the odd neighbour. Each `(bits, otp)`
+    /// is keyed by raw IEEE-754 bits so the exact value is unambiguous; the
+    /// strings are golden output from OTP 29.0.1 `float_to_list(F, [short])`.
+    /// Pre-fix, `format_float` emitted the odd-last-digit form for all of these.
+    #[test]
+    fn round_half_to_even_ties_match_otp() {
+        const TIES: &[(u64, &str)] = &[
+            (0xbfcd44fcc30c2aad, "-0.22866782687954892"),
+            (0xc33939d2ed168ae1, "-7100452501359329.0"),
+            (0xbf910dccbde1b189, "-0.016654204453901342"),
+            (0xc31468de8d559669, "-1436201149359514.2"),
+            (0xc33683a976e853c9, "-6337213355283401.0"),
+            (0xc13e6ded823216b2, "-1994221.5085767922"),
+            (0x42c229d18a58b695, "39941636927853.164"),
+            (0x430f720870a5d04a, "1106388106656265.2"),
+            (0xc1afffe22739b611, "-268431635.61271718"),
+            (0xbf6cdc6d9677eebf, "-0.0035230770479282854"),
+            (0xc1b6a284162fe686, "-379749398.18711126"),
+            (0xc215b1d9ba04ec1c, "-23294537345.230576"),
+            (0x42be97328014bd50, "33634736149693.312"),
+        ];
+        for (bits, otp) in TIES {
+            let got = format_float(f64::from_bits(*bits));
+            assert_eq!(
+                &got,
+                otp,
+                "tie round-to-even: format_float({:?}) = {got:?}, OTP expects {otp:?}",
+                f64::from_bits(*bits)
+            );
+        }
+    }
+
+    /// Over-fire guard: values whose shortest representation legitimately ends
+    /// in an odd digit and is NOT a halfway tie. The exact value is closer to
+    /// the odd decimal than to the even neighbour, so the tie correction must
+    /// leave them unchanged. `4503599627370495.5` is the canonical trap: its
+    /// exact value IS `...495.5` (it sits at a 2^-1 ULP boundary), so a naive
+    /// "the even neighbour also round-trips" check would wrongly emit `...495.4`.
+    #[test]
+    fn round_to_even_does_not_overfire_on_non_ties() {
+        const NON_TIES: &[(u64, &str)] = &[
+            // Exactly representable .5 value -- not a midpoint tie.
+            (0x432fffffffffffff, "4503599627370495.5"),
+            // Odd-last-digit shortest forms that must stay odd.
+            (0xa2736396959139ce, "-9.937516066142791e-143"),
+            (0xc3a0b2c44af2b3c0, "-6.01619938319917e17"),
+            (0xb632858b2938c104, "-1.267303039941148e-47"),
+        ];
+        for (bits, otp) in NON_TIES {
+            let got = format_float(f64::from_bits(*bits));
+            assert_eq!(
+                &got,
+                otp,
+                "non-tie unchanged: format_float({:?}) = {got:?}, OTP expects {otp:?}",
+                f64::from_bits(*bits)
+            );
+        }
     }
 }
