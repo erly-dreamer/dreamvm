@@ -43,22 +43,34 @@ The `BifFn` calling convention carries no ETS/process handle, so reading
 `Backend` global (the same singleton `configure` / `set_primary_level` use) is
 the correct seam.  OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0`.
 
-Handler registration: the boot script inserts `logger:add_handler(dream_ring_buffer,
-dream_log_handler, #{})` AFTER `logger_server` starts and BEFORE
-`ensure_all_started(kernel)`. The default `logger_std_h` handler is suppressed
-via `application:set_env(kernel, logger, [{handler, default, undefined}])` to
-avoid starting `logger_olp`/`logger_sup` processes that DREAM's substrate
-doesn't fully support.
+Handler registration: the boot preamble starts `logger_server` and then
+inserts `logger:add_handler(dream_ring_buffer, dream_log_handler, #{})` BEFORE
+`ensure_all_started(kernel)`. It does NOT suppress OTP's default handler: the
+`dream_ring_buffer` handler is *additive*, co-existing with OTP's own `default`
+`logger_std_h`.
 
-**Known BEAM-observable divergence (not silent):** because the `default`
-handler is suppressed, `logger:get_handler_ids/0` reports `[dream_ring_buffer]`
-where OTP 29 reports `[default]` on a fresh boot, and
-`logger:get_handler_config(default)` / `update_handler_config(default, ...)`
-operate on a handler DREAM did not install. Option (a) restores the handler
-*chain* (user-installed handlers fire), but does not yet restore OTP's `default`
-`logger_std_h` handler itself. Fully restoring it needs the `logger_olp` /
-`logger_sup` overload-protection supervision wired into the scheduler / boot
-substrate -- a cross-crate v0.6 ops-hardening item outside this crate's scope.
+**OTP default `logger_std_h` handler: restored (was a documented divergence).**
+The preamble previously seeded the OTP-documented disable marker
+`application:set_env(kernel, logger, [{handler, default, undefined}])` (written
+directly into `ac_tab`), which made `logger:add_handlers(kernel)` skip the
+default handler. With the marker removed, `ensure_all_started(kernel)` runs
+`kernel:start/2`, whose `logger:internal_init_logger/0 -> init_default_config/2`
+(`logger.erl:1825`) synthesises the `{handler, default, logger_std_h, _}` env
+and `logger:add_handlers(kernel)` (`kernel.erl:42`) boots the native handler.
+The supervision it needs (`logger_sup`) is a `kernel_sup` child
+(`kernel.erl:163`), which DREAM's AC-driven kernel boot already brings up. The
+result is byte-faithful by construction -- it IS OTP's `logger_std_h` /
+`logger.beam` code running on DREAM. `logger:get_handler_ids/0` now reports
+`[default, dream_ring_buffer]` (matching OTP's `[default]`, plus DREAM's
+additive co-handler), and `logger:get_handler_config(default)` /
+`update_handler_config(default, ...)` operate on the real handler. Pinned
+differentially against OTP 29.0.1 by
+`crates/dreamvm-cli/tests/dream_default_logger_handler_diff.rs` (boots `dream
+daemon --start kernel` and a parallel `erl`, diffs the load-bearing config keys
+and the `level` round-trip). The earlier worry that `logger_olp` /
+`logger_sup` could not be wired was stale: the `#80` smoke
+(`tests/logger_olp_smoke.rs`) proved every primitive is present, and the
+end-to-end boot confirms the handler renders events.
 
 OTP's `:logger` / `error_logger` is the modern/legacy logging API; it dispatches
 log events through a set of handlers. OTP's eight levels are `emergency`,
@@ -328,9 +340,10 @@ move. See `docs/crates/dreamvm-cli.md`.
       so the ring buffer + tracing bridge still receive every event. The only
       remaining chain-side BIF is `dream_internal:emit_log_event/1`; the two
       `error_logger` pure accessors (`get_format_depth/0`, `limit_term/1`) also
-      ship for `proc_lib:crash_report` (see "What this crate is"). Boot scripts include
-      `{handler, default, undefined}` in kernel's logger env to suppress
-      `logger_std_h` (which needs `logger_olp` substrate that is not yet wired).
+      ship for `proc_lib:crash_report` (see "What this crate is"). The boot
+      preamble adds `dream_log_handler` as an *additive* co-handler; OTP's own
+      `default` `logger_std_h` handler is no longer suppressed and boots via
+      `logger:add_handlers(kernel)` (see "Handler registration" above).
 - [x] `error_logger:get_format_depth/0` reads the `error_logger_format_depth`
       kernel env value from the `Backend` global (`backend::format_depth()`),
       applying OTP's exact clamp (`max(10, Depth)` for integers, `unlimited`

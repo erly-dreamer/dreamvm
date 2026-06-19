@@ -27,19 +27,21 @@
 //!
 //! ## What is NOT tested here (and why)
 //!
-//! The full end-to-end `logger_olp` smoke (start `logger_olp:start_link/4`,
-//! flood it with `logger_olp:load/2` calls, observe mode transitions) requires
-//! the OTP `timer` server running (for `overload_kill_restart_after`) and a
-//! live `logger_sup` supervision tree. Both are blocked on Chain A
-//! (`application_controller` gen_server boot -- plan.md item #36). Until Chain
-//! A lands, the gen_server lifecycle test is deferred.
+//! This file is a harness-level (`dreamvm-test-harness`) probe: it loads
+//! fixtures and calls functions, but it does NOT boot a full
+//! `application_controller` + `kernel_sup` tree, so it cannot start the live
+//! `logger_sup` supervision the default `logger_std_h` handler needs.
 //!
-//! The probe here covers the two execution paths that DO NOT need Chain A:
-//! the BIF-level primitives (items 2a-2d above) and the IR-loadability check
-//! (item 1). Together they prove that the building blocks are in place and
-//! will narrow the failure surface when the gen_server lifecycle test arrives.
-//!
-//! See `docs/process/backlog.md` for the full-lifecycle deferred item.
+//! The probe here covers the BIF-level primitives (items 2a-2d above) and the
+//! IR-loadability check (item 1) -- the building blocks `logger_olp` /
+//! `logger_std_h` rely on. The full default-handler lifecycle (boot kernel,
+//! `logger:add_handlers(kernel)` installs the native `logger_std_h`, emit an
+//! event, observe it render) DOES run now that Chain A landed; that lifecycle
+//! is asserted differentially against OTP 29.0.1 by the CLI-level test
+//! `crates/dreamvm-cli/tests/dream_default_logger_handler_diff.rs`, which boots
+//! the real `dream daemon --start kernel` and compares
+//! `logger:get_handler_ids/0` + `logger:get_handler_config(default)` to a
+//! parallel `erl` boot.
 
 use dreamvm_test_harness::{Harness, Term};
 

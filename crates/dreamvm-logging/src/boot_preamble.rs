@@ -3,33 +3,37 @@
 //!
 //! Every consumer that boots `:logger` -- the daemon
 //! (`dreamvm-cli::daemon_cmd::run_start_apps_inner`) and the Phase 4 / 5
-//! integration probes -- runs the same three-step preamble before
+//! integration probes -- runs the same two-step preamble before
 //! `application:ensure_all_started(kernel)`:
 //!
 //! 1. Start `logger_server` as a kernel process so `logger:add_handler/3`
-//!    finds a live gen_server to call.
-//! 2. Seed the kernel `logger` env to suppress OTP's default `logger_std_h`
-//!    handler (its `logger_olp` / `logger_sup` supervision is substrate
-//!    DREAM does not fully wire).
-//!    Use `ets:insert(ac_tab, ...)` directly instead of
-//!    `application:set_env/3`, which requires the `application_controller`
-//!    gen_server to be running. Since `ac_tab` is a named public ETS table
-//!    pre-created by `Scheduler::new`, a direct `ets:insert` writes the env
-//!    without going through the gen_server. The OTP `ac_tab` object format
-//!    is `{{env, App, Key}, Val}` (a 2-tuple keyed by a 3-tuple).
-//! 3. Register `dream_log_handler` as the `dream_ring_buffer` handler so
+//!    finds a live gen_server to call. In real OTP the `.boot` script starts
+//!    `logger_server` via a `kernelProcess` directive before the kernel app
+//!    runs, so `kernel:start/2 -> logger:internal_init_logger/0` has a live
+//!    server to configure; this preamble mirrors that pre-kernel start.
+//! 2. Register `dream_log_handler` as the `dream_ring_buffer` handler so
 //!    events route into `backend::emit` (ring buffer + `tracing` bridge).
+//!    This is an *additive* DREAM co-handler: it sits alongside OTP's own
+//!    `default` `logger_std_h` handler, which `kernel:start/2` installs via
+//!    `logger:add_handlers(kernel)` (kernel.erl:42) when no suppression env
+//!    is present. DREAM no longer seeds the documented OTP disable marker
+//!    `{{env, kernel, logger}, [{handler, default, undefined}]}`, so kernel's
+//!    own default-handler env (synthesised by `logger:init_default_config/2`,
+//!    logger.erl:1825) flows through and the native `logger_std_h` boots --
+//!    `logger:get_handler_ids/0` then reports `[default, dream_ring_buffer]`,
+//!    byte-faithful to OTP for `default` because it IS OTP's code on DREAM.
+//!    The smoke test `tests/logger_olp_smoke.rs` and the differential test
+//!    `tests/default_handler_diff.rs` pin this.
 //!
-//! Before this helper, the same nine-line sequence was duplicated across
-//! the daemon and three test files; a change to the preamble (a new flag
-//! on `set_env`, a different handler name) would have to land in all four
-//! places. Now: change here, all callers update.
+//! Before this helper, the same sequence was duplicated across the daemon and
+//! three test files; a change to the preamble (a different handler name) would
+//! have to land in all four places. Now: change here, all callers update.
 
 use dreamvm_code_server::{ApplyEntry, BootInstruction, KernelProcessEntry};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
-/// Build the three-instruction logger preamble.
+/// Build the two-instruction logger preamble.
 ///
 /// `include_logger_server` controls whether to prepend the
 /// `KernelProcess(logger_server)` start. When a `.boot` script has already
@@ -41,7 +45,7 @@ pub fn make_logger_preamble(include_logger_server: bool) -> Vec<BootInstruction>
     fn atom(s: &[u8]) -> Atom {
         Atom::from_utf8(s).expect("static atom name is valid utf8")
     }
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::with_capacity(2);
     if include_logger_server {
         out.push(BootInstruction::KernelProcess(KernelProcessEntry {
             name: atom(b"logger"),
@@ -50,36 +54,17 @@ pub fn make_logger_preamble(include_logger_server: bool) -> Vec<BootInstruction>
             args: vec![],
         }));
     }
-    // Seed `kernel.logger` directly into `ac_tab` via `ets:insert`
-    // instead of `application:set_env/3` (which requires the
-    // `application_controller` gen_server to be running -- it isn't yet at
-    // preamble time). The format matches OTP's `ac_tab` object shape:
-    // `{{env, App, Key}, Val}`.
-    out.push(BootInstruction::Apply(ApplyEntry {
-        module: atom(b"ets"),
-        function: atom(b"insert"),
-        args: vec![
-            EtfTerm::Atom(atom(b"ac_tab")),
-            // {{env, kernel, logger}, [{handler, default, undefined}]}
-            EtfTerm::Tuple(vec![
-                // Key: {env, kernel, logger}
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Atom(atom(b"env")),
-                    EtfTerm::Atom(atom(b"kernel")),
-                    EtfTerm::Atom(atom(b"logger")),
-                ]),
-                // Val: [{handler, default, undefined}]
-                EtfTerm::List {
-                    elements: vec![EtfTerm::Tuple(vec![
-                        EtfTerm::Atom(atom(b"handler")),
-                        EtfTerm::Atom(atom(b"default")),
-                        EtfTerm::Atom(atom(b"undefined")),
-                    ])],
-                    tail: Box::new(EtfTerm::Nil),
-                },
-            ]),
-        ],
-    }));
+    // NOTE: DREAM no longer seeds the OTP default-handler disable marker
+    // `{{env, kernel, logger}, [{handler, default, undefined}]}` into `ac_tab`.
+    // With it gone, `ensure_all_started(kernel)` runs `kernel:start/2`, whose
+    // `logger:internal_init_logger/0 -> init_default_config/2` synthesises the
+    // `{handler, default, logger_std_h, _}` env (logger.erl:1825) and
+    // `logger:add_handlers(kernel)` (kernel.erl:42) boots OTP's native default
+    // handler. `logger_sup` (the supervision `logger_std_h` needs) is started
+    // by `kernel_sup` (kernel.erl:163), which DREAM's AC-driven kernel boot
+    // already brings up. The `dream_ring_buffer` handler below is additive:
+    // it co-exists with `default`, so the ring buffer + tracing bridge still
+    // receive every event.
     out.push(BootInstruction::Apply(ApplyEntry {
         module: atom(b"logger"),
         function: atom(b"add_handler"),
