@@ -458,6 +458,22 @@ remaining work items.
 
 ## Process model + signals
 
+- **Dying process reports `process_info(self(), messages)` as `undefined`
+  too early (supervisor restart-intensity bug).** Root-caused 2026-06-19
+  (behaviors differential sweep): DREAM marks a process `Exiting` (-> not-alive
+  -> `process_info` returns `undefined`) BEFORE the process runs its own
+  `terminate`/`proc_lib:exit_p` crash-report code. OTP only flips to `undefined`
+  once the exit fully completes / for an *external* observer (see the comment at
+  `dreamvm-bif-erlang/src/process.rs:4128`). Consequence: `proc_lib`'s
+  `get_process_messages/1` crashes inside every child crash report, the corrupted
+  reports cascade, restarts are NOT counted toward `MaxRestarts/MaxTime`, and a
+  supervisor that should hit `reached_max_restart_intensity` and shut down stays
+  alive -- a real supervisor-correctness bug. Fix requires a process-state-
+  transition change in the exit lifecycle (sched/process tier): keep the dying
+  process self-observable (alive-to-itself) through its own terminate code, flip
+  to `undefined` only at final exit or for external observers. HIGH value,
+  higher-risk (exit lifecycle); deferred from the 2026-06-19 sweep with the two
+  lower-risk fixes (try/after class, process_info list-form pdict) landed.
 - **`spawn(M, F, A)` into a BIF entry point (residual).** `spawn(erlang, send,
   [Pid, Msg])` / `spawn(erlang, display, [X])` -- spawning a process whose entry
   MFA is a BIF rather than a bytecode function -- still does not run the child:
@@ -523,6 +539,35 @@ remaining work items.
 
 ## Stdlib BIFs
 
+- **2026-06-19 differential-sweep residuals (small, promote-per-consumer).**
+  A broad differential sweep this session closed dozens of real divergences
+  (re/unicode/binary, float-shortest Ryu tie-to-even, lists error-class,
+  ets semantics + EEP-54 cause keys, crypto poly1305 + md4, bit-syntax
+  bignum-float overflow, `erlang:'--'/2` `=:=` vs `==`, math/datetime bounds,
+  ssl cert decode + encode/sign, rand parity, zlib gzip OS byte, uri_string
+  inet parsers, code-server load/which, atomics/counters 64-bit range, ports
+  line/packet framing, timer monotonic-end, the try/after exception-class
+  backbone bug). Residual gaps each degrade honestly (notsup/badarg, never a
+  silent wrong answer), promote per consumer:
+  - **`rand` 16-word-ring algorithms process-implicit path.** `exs1024s` /
+    `exro928ss` reproduce OTP exactly via the *state-passing* API, but the
+    process-implicit path (`rand:seed(exs1024s)` then `rand:uniform()`) raises
+    `badarg` -- `Process::rand_state` is `Option<[u64;4]>` and cannot hold the
+    16-word state. Fix = widen `rand_state` in `dreamvm-process` (a one-field
+    change in a different tier than `rand_mod`).
+  - **Ports: `{fd,_}` / `overlapped_io` / `in` / `out` direction modes** reject
+    with `badarg` rather than implementing the semantics (chosen over a silent
+    mis-accept). Implemented modes (spawn/spawn_executable, packet 1/2/4, line,
+    stream, exit_status, binary) match OTP.
+  - **`code:which(M)` for genuinely-preloaded modules** returns a disk path,
+    not the atom `preloaded` -- DREAM loads its "preloaded" set from real
+    `.beam` files (no in-emulator blob). Substrate distinction, not a code-server
+    bug. Also `code:M(NonAtom)` returns `badarg` where OTP raises
+    `function_clause` (OTP's `code.erl` wrapper carries `when is_atom(M)`
+    guards; DREAM has no Erlang wrapper layer) -- a principled wrapper-layer gap.
+  - **json atom-keyed map encode order** follows DREAM's term order, not OTP's
+    non-portable atom-table-index order (pinned as `known_divergence`; binary-
+    and integer-keyed maps -- the real-world JSON case -- match byte-for-byte).
 - **Map iteration order in `~p` / `maps:to_list` / `maps:keys` is NOT a
   BEAM-compat bug (do not chase).** DREAM iterates maps in stable term-sorted
   order; C BEAM iterates atom-keyed flatmaps in an internal order that is
@@ -1070,6 +1115,15 @@ Items the design deliberately does NOT own (kept here):
 
 ### `:public_key` surface
 
+- **`public_key` encode-direction residuals (2026-06-19).** `der_encode/2`,
+  `pem_encode/1`, `pem_entry_encode/2`, and `sign/3,4` now land byte-exact vs
+  OTP 29.0.1 for RSA/EC private + public keys and SPKI (see
+  `dreamvm-bif-crypto`). DEFERRED, each raising honest `notsup`/`badarg`:
+  (a) `pem_entry_encode/3` (encrypted PEM -- needs the cipher+KDF envelope);
+  (b) EC-public-key SPKI encode; (c) `'Certificate'`/`'OTPCertificate'`
+  re-encode -- the decode side lossily renders validity times + extension
+  values, so a byte-exact round-trip is impossible without a non-lossy cert
+  decoder first. Promote per consumer.
 - **`public_key:pkix_path_validation/3` leaf -- residual non-standard
   cert algorithms.** The `crypto:verify/{5,6}` leaf is now correct for
   RSA + ECDSA cert signatures (any digest x any wired curve; the
