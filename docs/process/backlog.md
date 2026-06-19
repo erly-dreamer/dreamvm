@@ -467,19 +467,6 @@ remaining work items.
     sends `link_exit_noconnection` if the dist-link insert fails on a
     mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Out
     of scope for single-tenant resilience; note only.
-  - **Remote apply of a wire-decoded fun raises `badarg`** (surfaced by the
-    rpc/erpc surface differential `tests/rpc_erpc_surface_diff.rs`, carved out
-    as `KNOWN_DIVERGENT_FUN`). `erpc:call(Peer, Fun)` /
-    `erpc:multicall(Ns, Fun)` ship a `NewFun` closure as a `spawn_request`
-    arg; the remote child runs `erlang:apply(Fun, [])`. The closure decodes
-    over the wire correctly (module/old_index/uniq intact) and the spawn
-    SUCCEEDS, but `apply`-ing the decoded `NewFun` raises `error:badarg` where
-    C BEAM runs the fun (DREAM -> `{exception, undef, ...}` per node; OTP ->
-    the fun's value, e.g. `peer_fun_ran` / `{ok, ok}`). MFA-based
-    `erpc:call(Peer, M, F, A)` is correct; only the FUN payload path fails.
-    Owning crate: `dreamvm-interp` (resolve a wire-decoded `NewFun` to its
-    loaded-module lambda-table entry before apply). The differential test
-    asserts the divergent value so it flips loudly when fixed.
   - **`erpc:multicall([Up, Down], M, F, A)` hangs when `Down` was never
     connected** (carved out as `KNOWN_DIVERGENT_NOCONN_MC` in the same test).
     The single-node `erpc:call(Down, ...)` noconnection path is correct

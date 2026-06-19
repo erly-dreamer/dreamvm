@@ -2686,6 +2686,26 @@ pub struct DreamModule {
     /// the first call into a module pays the build, every subsequent call
     /// is a single hash probe.
     function_index: std::sync::OnceLock<std::collections::HashMap<(AtomIndex, u32), usize>>,
+    /// Lazily-built `(fun_index, arity) -> (function, fun_label)` resolution
+    /// map for this module's local closures (`FunT` lambdas).
+    ///
+    /// A closure decoded off the wire (`NEW_FUN_EXT`) carries the defining
+    /// `module`, the `FunT` `index`, the `arity`, and the MD5 `uniq`, but NOT
+    /// the compiler-generated function-name atom or the entry label -- those
+    /// were dropped from the lowered IR (only `MakeFun3` instructions keep
+    /// them). OTP resolves such a fun to its loaded `ErlFunEntry` at call time
+    /// via `erts_fun_entry_get_or_make_stub`, keying on
+    /// `(module, index, arity, md5_uniq)` (`erl_fun.c` `fun_cmp`). DREAM does
+    /// the same here: this map recovers the real `(function, fun_label)` so a
+    /// wire-decoded local fun can be applied against the loaded module's code.
+    ///
+    /// Built by scanning this module's `MakeFun3` instructions (each carries
+    /// the full lambda tuple). The module MD5 is constant across all of a
+    /// module's funs (`metadata.md5`), so `(index, arity)` uniquely identifies
+    /// a lambda within a single loaded module version -- matching OTP's
+    /// per-module FunT keying without threading the MD5 through every entry.
+    /// See [`DreamModule::resolve_lambda`].
+    lambda_index: std::sync::OnceLock<std::collections::HashMap<(u32, u32), (AtomIndex, u32)>>,
 }
 
 impl DreamModule {
@@ -2717,6 +2737,7 @@ impl DreamModule {
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
             function_index: std::sync::OnceLock::new(),
+            lambda_index: std::sync::OnceLock::new(),
         }
     }
 
@@ -2761,6 +2782,52 @@ impl DreamModule {
             map
         });
         index.get(&(name.clone(), arity)).copied()
+    }
+
+    /// Resolve a wire-decoded local closure to its loaded `(function, fun_label)`.
+    ///
+    /// A `NEW_FUN_EXT` closure decoded off the wire (or via
+    /// `binary_to_term`) carries the defining module, the `FunT` `index`, and
+    /// the callable `arity`, but its `function` atom is a placeholder and its
+    /// `fun_label` is the `u32::MAX` "resolve at call time" sentinel -- the
+    /// lowered IR drops the lambda's function-name atom and entry label
+    /// everywhere except the `MakeFun3` instructions that mint the closure
+    /// locally. This recovers the real pair so the interpreter can apply the
+    /// fun against this module's loaded code, the way OTP's
+    /// `erts_fun_entry_get_or_make_stub` resolves a decoded fun against the
+    /// loaded module's `ErlFunEntry` table (`erl_fun.c` `fun_cmp` keys on
+    /// `(module, index, arity, md5_uniq)`; the MD5 is constant per loaded
+    /// module, so `(index, arity)` is the per-module discriminator).
+    ///
+    /// O(1) after the first call: the first invocation scans this module's
+    /// `MakeFun3` instructions once (O(n)), every later one is a single hash
+    /// probe. Returns `None` when no lambda with that `(index, arity)` exists
+    /// in this module (a stale or alien fun -- the caller raises `badfun`,
+    /// matching OTP).
+    pub fn resolve_lambda(&self, index: u32, arity: u32) -> Option<(AtomIndex, u32)> {
+        let table = self.lambda_index.get_or_init(|| {
+            let mut map: std::collections::HashMap<(u32, u32), (AtomIndex, u32)> =
+                std::collections::HashMap::new();
+            for instr in &self.instructions {
+                if let Instruction::MakeFun3 {
+                    function,
+                    arity: lambda_arity,
+                    fun_label,
+                    index: lambda_index,
+                    ..
+                } = instr
+                {
+                    // First-wins: a module never emits two `MakeFun3` for the
+                    // same `(index, arity)` lambda, so insertion order is
+                    // immaterial; `or_insert` keeps the map build allocation-
+                    // free of overwrites.
+                    map.entry((*lambda_index, *lambda_arity))
+                        .or_insert_with(|| (function.clone(), *fun_label));
+                }
+            }
+            map
+        });
+        table.get(&(index, arity)).cloned()
     }
 
     /// Return the `FunctionIr` whose body contains instruction offset `ip`.

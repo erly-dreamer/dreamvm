@@ -5994,6 +5994,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ));
             }
         };
+        // A wire-decoded local closure (NEW_FUN_EXT off distribution /
+        // binary_to_term) carries a placeholder function atom + the u32::MAX
+        // label sentinel; resolve it to its loaded module's lambda so the
+        // dispatch below treats it as a regular closure (the `erpc:call(Peer,
+        // Fun)` fix). No-op for external funs and locally-minted closures.
+        let closure = resolve_wire_decoded_local_fun(
+            &closure,
+            self.module.as_ref(),
+            self.module_table.as_ref(),
+        );
 
         let expected_arity = closure.arity as usize;
         if args.len() != expected_arity {
@@ -6223,6 +6233,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ));
             }
         };
+        // A wire-decoded local closure (NEW_FUN_EXT off distribution /
+        // binary_to_term) carries a placeholder function atom + the u32::MAX
+        // label sentinel; resolve it to its loaded module's lambda so the
+        // regular-closure dispatch below runs it (the `erpc:call(Peer, Fun)`
+        // fix). No-op for external funs and locally-minted closures.
+        let closure = resolve_wire_decoded_local_fun(
+            &closure,
+            self.module.as_ref(),
+            self.module_table.as_ref(),
+        );
 
         let expected_arity = closure.arity as usize;
         if args.len() != expected_arity {
@@ -7016,6 +7036,72 @@ enum Apply2Setup {
     },
 }
 
+/// Normalise a wire-decoded local closure against its loaded module.
+///
+/// A `NEW_FUN_EXT` closure that arrived over distribution or through
+/// `binary_to_term` is a [`FunKind::Local`](dreamvm_term::FunKind::Local) fun
+/// whose `fun_label` is the `u32::MAX` "resolve at call time" sentinel and
+/// whose `function` atom is a placeholder (the ETF decode mirrors `module`
+/// into it -- `dreamvm-etf::conv` NEW_FUN_EXT arm). Such a closure cannot be
+/// dispatched by either the external-`fun M:F/A` path (its placeholder
+/// `function` is the module name, not an exported function) or the
+/// regular-closure path (its `fun_label` is the sentinel). Before this, that
+/// raised `badarg`/`undef` where C BEAM runs the fun -- the
+/// `erpc:call(Peer, Fun)` divergence (`rpc_erpc_surface_diff`).
+///
+/// OTP resolves the decoded fun against the loaded module's `ErlFunEntry`
+/// table at decode/call time via `erts_fun_entry_get_or_make_stub`, keying on
+/// `(module, index, arity, md5_uniq)` (`erts/emulator/beam/erl_fun.c`
+/// `fun_cmp`). DREAM does the same here: it looks the defining module up among
+/// the already-loaded modules (the caller's home module, then the module
+/// table) and recovers the lambda's real `(function, fun_label)` from the
+/// loaded `MakeFun3` instructions ([`DreamModule::resolve_lambda`]). The
+/// returned closure carries the captured `env` unchanged and a real label, so
+/// the existing regular-closure dispatch runs it.
+///
+/// Returns the input closure UNCHANGED when:
+/// - it is not a wire-decoded local fun (already has a real label, or is an
+///   external `fun M:F/A` -- both dispatch correctly as-is);
+/// - the defining module is not currently loaded (OTP raises here too; the
+///   downstream path autoloads then raises `badfun`/`undef` -- the
+///   module-not-loaded error, distinct from this resolve bug);
+/// - the loaded module has no lambda with the fun's `(index, arity)` (a stale
+///   or alien fun -- the downstream path raises `badfun`, matching OTP).
+fn resolve_wire_decoded_local_fun(
+    closure: &FunClosure,
+    home_module: Option<&Arc<DreamModule>>,
+    module_table: Option<&Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+) -> FunClosure {
+    // Only wire-decoded LOCAL funs need resolution. An external `fun M:F/A`
+    // also carries `fun_label == u32::MAX` but dispatches by MFA; a locally-
+    // minted closure carries a real label already.
+    if closure.fun_label != u32::MAX || closure.kind != dreamvm_term::FunKind::Local {
+        return closure.clone();
+    }
+
+    // Find the defining module among the already-loaded modules. We do NOT
+    // autoload here: OTP's module-not-loaded path raises a distinct error the
+    // downstream sync path already reproduces faithfully.
+    let module = match home_module {
+        Some(home) if home.name == closure.module => Some(home),
+        _ => module_table.and_then(|mt| mt.get(&closure.module)),
+    };
+    let Some(module) = module else {
+        return closure.clone();
+    };
+
+    // Recover the lambda's real function atom + entry label by FunT index.
+    let Some((function, fun_label)) = module.resolve_lambda(closure.index, closure.arity) else {
+        return closure.clone();
+    };
+
+    FunClosure {
+        function,
+        fun_label,
+        ..closure.clone()
+    }
+}
+
 /// Validate and prepare the dispatch for an `erlang:apply(Fun, Args)`
 /// intercept. Iter-36 dedup of the previously-duplicated apply/2 bodies in
 /// the CallExt and CallExtOnly arms. Adds reduction charging at the same
@@ -7052,6 +7138,13 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         ReprView::Fun(f) => f.clone(),
         _ => return Err(dreamvm_error::Exception::badfun_no_interner(apply_fun)),
     };
+    // A wire-decoded local closure (NEW_FUN_EXT off distribution /
+    // binary_to_term) carries a placeholder function atom + the u32::MAX label
+    // sentinel; resolve it to its loaded module's lambda so the regular-closure
+    // dispatch below runs it (the `erpc:call(Peer, Fun)` fix). No-op for
+    // external funs and locally-minted closures.
+    let closure =
+        resolve_wire_decoded_local_fun(&closure, Some(cur_module), process.module_table.as_ref());
 
     // Expand the args list; a non-proper list is badarg.
     let mut expanded: Vec<Term> = Vec::new();
@@ -16098,6 +16191,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Exception(exc));
             }
         };
+        // A wire-decoded local closure (NEW_FUN_EXT off distribution /
+        // binary_to_term) carries a placeholder function atom + the u32::MAX
+        // label sentinel; resolve it to its loaded module's lambda so the
+        // regular-closure dispatch below runs it (the `erpc:call(Peer, Fun)`
+        // fix). No-op for external funs and locally-minted closures. The
+        // module table is the process's own (the same one the regular-closure
+        // arm and autoload path consult).
+        let closure = resolve_wire_decoded_local_fun(
+            &closure,
+            Some(&self.cur_module),
+            self.process.module_table.as_ref(),
+        );
         if closure.arity as usize != arity_usize {
             let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
                 Term::cons(self.process.x_regs[i].clone(), acc)

@@ -46,17 +46,27 @@
 //! dispatch intercept + the `dist_spawn_abandoned` reply-drop) makes the whole
 //! timeout + multicall-bad-node surface match C BEAM.
 //!
-//! # Known divergences (durably captured, filed; carved out of the diff)
+//! # Remote-fun apply: now MATCHES C BEAM (the wire-decoded-fun fix)
 //!
-//! Two probe families still diverge and are EXCLUDED from the strict diff with a
+//! `erpc:call(Peer, Fun)` and `erpc:multicall([Peer], Fun)` ship a `NewFun`
+//! closure as a `spawn_request` arg; the remote child runs
+//! `erlang:apply(Fun, [])`. The closure decodes over the wire correctly, the
+//! spawn succeeds, but applying the decoded `NewFun` USED to raise
+//! `error:badarg` where C BEAM runs the fun: the wire-decoded closure carries a
+//! placeholder function atom and the `u32::MAX` "resolve at call time" label
+//! sentinel, and DREAM never resolved it back to its loaded-module lambda.
+//! `dreamvm-interp` now resolves a wire-decoded local fun against the loaded
+//! module's `FunT` lambda table before apply (OTP's
+//! `erts_fun_entry_get_or_make_stub`), so the `erpc_call_fun` and the
+//! `erpc_mc_{ok,error,exit,throw}` probes match C BEAM and are part of the
+//! STRICT diff again.
+//!
+//! # Known divergence (durably captured, filed; carved out of the diff)
+//!
+//! One probe family still diverges and is EXCLUDED from the strict diff with a
 //! documented reason + backlog reference (the test asserts DREAM's CURRENT
-//! divergent output so it flips loudly the moment either is fixed):
+//! divergent output so it flips loudly the moment it is fixed):
 //!
-//!   * [`KNOWN_DIVERGENT_FUN`] -- `erpc:call(Peer, Fun)` / `erpc:multicall(Ns,
-//!     Fun)`: applying a WIRE-DECODED `NewFun` closure on the remote node raises
-//!     `badarg` (`erlang:apply(DecodedFun, [])`), where C BEAM runs it. The spawn
-//!     itself succeeds; only the remote `apply` of the decoded closure fails.
-//!     Owning crate: `dreamvm-interp` (closure resolution for wire-decoded funs).
 //!   * [`KNOWN_DIVERGENT_NOCONN_MC`] -- `erpc:multicall([Up, Down], M, F, A)`
 //!     where `Down` was never connected HANGS (the per-node `noconnection` result
 //!     the collection receive expects is never produced for the never-connected
@@ -83,10 +93,14 @@ use harness::cluster_lab::{ClusterLab, NodeSpec};
 
 const DRIVER_MODULE: &str = "rpc_sweep_drv";
 
-/// Probe keys whose remote-fun-apply path diverges (wire-decoded `NewFun`
-/// `apply` raises `badarg` on the remote). Filed: DREAM-as-target remote fun
-/// apply -- `dreamvm-interp` closure resolution for wire-decoded funs.
-const KNOWN_DIVERGENT_FUN: &[&str] = &[
+/// Probe keys exercising the remote apply of a WIRE-DECODED fun
+/// (`erpc:call(Peer, Fun)` and the single-node `erpc:multicall([Peer], Fun)`
+/// variants). These USED to diverge -- applying a wire-decoded `NewFun` on the
+/// remote raised `badarg` -- but `dreamvm-interp` now resolves the decoded fun
+/// against its loaded-module lambda, so they MATCH C BEAM and are part of the
+/// STRICT diff. Kept as a named group so the test can assert they are present
+/// in both outputs (the fix-landed presence guard).
+const REMOTE_FUN_PROBES: &[&str] = &[
     "erpc_call_fun",
     "erpc_mc_ok",
     "erpc_mc_error",
@@ -557,12 +571,11 @@ fn rpc_erpc_full_surface_matches_c_beam() {
     let dream = parse_battery(&dream_str);
 
     // 4. Diff every probe the oracle produced, skipping the documented-divergent
-    //    keys. A divergence on ANY other probe FAILS (a real rpc/erpc bug).
-    let carved: Vec<&str> = KNOWN_DIVERGENT_FUN
-        .iter()
-        .chain(KNOWN_DIVERGENT_NOCONN_MC.iter())
-        .copied()
-        .collect();
+    //    keys. A divergence on ANY other probe FAILS (a real rpc/erpc bug). The
+    //    remote-fun probes are NO LONGER carved -- they are diffed strictly
+    //    (the wire-decoded-fun resolution fix); only the noconnection-multicall
+    //    hang stays carved out (owned by the dist multicall-collection lane).
+    let carved: Vec<&str> = KNOWN_DIVERGENT_NOCONN_MC.to_vec();
 
     let mut mismatches: Vec<String> = Vec::new();
     let mut matched = 0usize;
@@ -589,15 +602,21 @@ fn rpc_erpc_full_surface_matches_c_beam() {
          (battery shrank or many probes went absent -- investigate)"
     );
 
-    // The carved-out probes must STILL be present in BOTH outputs (the oracle
-    // ran them; DREAM's fun path returns a divergent-but-present value). The
-    // noconnection-multicall hang means DREAM may NOT return it within the RPC
-    // budget -- so it is excluded from the presence check; its absence here is
-    // the known hang, not a battery regression.
-    for key in KNOWN_DIVERGENT_FUN {
-        assert!(
-            oracle.contains_key(*key),
-            "carved-out probe {key} vanished from the OTP oracle -- battery drifted"
+    // The remote-fun probes must be present in BOTH outputs AND match (they are
+    // in the strict diff above now). This loop pins that the wire-decoded-fun
+    // fix holds: each remote-fun probe DREAM produced equals the OTP oracle's
+    // value (e.g. `erpc_call_fun` -> `ok(peer_fun_ran)`), not the old
+    // divergent `ex(error,badarg)`. A miss here means the fix regressed.
+    for key in REMOTE_FUN_PROBES {
+        let want = oracle.get(*key).unwrap_or_else(|| {
+            panic!("remote-fun probe {key} vanished from the OTP oracle -- battery drifted")
+        });
+        assert_eq!(
+            dream.get(*key),
+            Some(want),
+            "remote-fun probe {key} must match C BEAM (wire-decoded-fun apply fix); \
+             OTP={want:?}, DREAM={:?}",
+            dream.get(*key)
         );
     }
 

@@ -222,6 +222,7 @@ pub fn lower(
         metadata,
         line_map,
         function_index: std::sync::OnceLock::new(),
+        lambda_index: std::sync::OnceLock::new(),
     })
 }
 

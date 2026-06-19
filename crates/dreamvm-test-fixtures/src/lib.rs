@@ -226,6 +226,8 @@ static JUMP_TEST_BEAM: &[u8] = include_bytes!("../fixtures/jump_test.beam");
 static FUNCTION_CLAUSE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/function_clause_test.beam");
 static CONS_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/cons_ops_test.beam");
 static FUN_CALL_TEST_BEAM: &[u8] = include_bytes!("../fixtures/fun_call_test.beam");
+static FUN_ROUNDTRIP_APPLY_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/fun_roundtrip_apply_test.beam");
 static FOLDL_CLOSURE_ENV_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/foldl_closure_env_test.beam");
 static PARALLEL_POOL_APPLY_TEST_BEAM: &[u8] =
@@ -1278,6 +1280,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "cons_ops_test" => CONS_OPS_TEST_BEAM,
         // v0.4 A1c fun-call opcode-coverage fixture.
         "fun_call_test" => FUN_CALL_TEST_BEAM,
+        // Wire-decoded fun apply: a closure round-tripped through
+        // term_to_binary/binary_to_term then applied (the `erpc:call(Peer, Fun)`
+        // resolution fix).
+        "fun_roundtrip_apply_test" => FUN_ROUNDTRIP_APPLY_TEST_BEAM,
         // v0.5 Phase 3 iter 30: closure-with-env passed to lists:foldl/3.
         "foldl_closure_env_test" => FOLDL_CLOSURE_ENV_TEST_BEAM,
         "parallel_pool_apply_test" => PARALLEL_POOL_APPLY_TEST_BEAM,
@@ -1649,6 +1655,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "float_arith",
         "foldl_closure_env_test",
         "fun_call_test",
+        "fun_roundtrip_apply_test",
         "function_clause_test",
         "g1_app",
         "g1_counter",
