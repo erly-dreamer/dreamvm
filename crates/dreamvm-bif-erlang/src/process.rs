@@ -114,8 +114,9 @@ use crate::io_format::{
     bif_io_put_chars_2_shim, bif_io_put_chars_3_shim, bif_io_setopts_1_shim, bif_io_setopts_2_shim,
 };
 use crate::rand_mod::{
-    bif_rand_export_seed_0_shim, bif_rand_normal_0_shim, bif_rand_normal_2_shim,
-    bif_rand_seed_1_shim, bif_rand_seed_2_shim, bif_rand_uniform_0_shim, bif_rand_uniform_1_shim,
+    bif_rand_bytes_1_shim, bif_rand_export_seed_0_shim, bif_rand_jump_0_shim,
+    bif_rand_normal_0_shim, bif_rand_normal_2_shim, bif_rand_seed_1_shim, bif_rand_seed_2_shim,
+    bif_rand_uniform_0_shim, bif_rand_uniform_1_shim, bif_rand_uniform_real_0_shim,
 };
 // Trace BIF shims -- `erts_internal:trace/{3,4}` and related `erlang:trace_*`
 // are `wants_process = true` so they are NOT submitted to the inventory by the
@@ -8674,6 +8675,32 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 2,
         cost: 10,
         func: bif_rand_normal_2_shim,
+    },
+    // --- rand:uniform_real/0, rand:bytes/1, rand:jump/0 (process-implicit) ---
+    // These read/update `Process::rand_state` like seed/uniform/normal, so they
+    // are `wants_process` and must be registered here (the `#[bif]` macro
+    // suppresses inventory for such BIFs). Their state-passing siblings
+    // (`uniform_real_s/1`, `bytes_s/2`, `jump/1`) auto-register via inventory.
+    ProcessBifEntry {
+        module: "rand",
+        function: "uniform_real",
+        arity: 0,
+        cost: crate::rand_mod::RAND_COST,
+        func: bif_rand_uniform_real_0_shim,
+    },
+    ProcessBifEntry {
+        module: "rand",
+        function: "bytes",
+        arity: 1,
+        cost: crate::rand_mod::RAND_COST,
+        func: bif_rand_bytes_1_shim,
+    },
+    ProcessBifEntry {
+        module: "rand",
+        function: "jump",
+        arity: 0,
+        cost: 20,
+        func: bif_rand_jump_0_shim,
     },
     // --- erts_internal:trace/{3,4} -- session-less + session-scoped trace ---
     //

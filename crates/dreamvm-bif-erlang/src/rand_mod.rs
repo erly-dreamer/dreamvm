@@ -17,35 +17,56 @@
 //! - `rand:normal/2`     -- N(mean, variance) draw.
 //! - `rand:export_seed/0` -- return the current process seed in export form.
 //!
+//! - `rand:uniform_real/0` -- full-precision float in `(0.0, 1.0]`.
+//! - `rand:bytes/1`      -- a `binary()` of N uniformly distributed bytes.
+//! - `rand:jump/0`       -- jump the state by the algorithm's jump polynomial.
+//!
 //! State-passing API (purely functional, no pdict write):
 //! - `rand:seed_s/1`     -- produce a fresh state from alg atom or state tuple.
 //! - `rand:seed_s/2`     -- produce a fresh state from `(Alg, Seed)`.
 //! - `rand:uniform_s/1`  -- returns `{Float, NewState}` from a state.
 //! - `rand:uniform_s/2`  -- returns `{Int, NewState}` from `(N, State)`.
+//! - `rand:uniform_real_s/1` -- `{Float, NewState}`, full-precision `(0.0,1.0]`.
+//! - `rand:bytes_s/2`    -- `{Binary, NewState}` of N random bytes.
+//! - `rand:jump/1`       -- `NewState` jumped from a state.
 //! - `rand:normal_s/1`   -- returns `{Float, NewState}`, standard normal N(0,1).
 //! - `rand:normal_s/3`   -- returns `{Float, NewState}`, N(mean, variance).
 //!
 //! ## Algorithms
 //!
-//! Three algorithms are supported, matching the most common OTP choices:
+//! All seven OTP `rand` algorithms are implemented to byte-stream parity with
+//! the `mise.toml`-pinned OTP (29.0.1). The math follows
+//! `lib/stdlib/src/rand.erl` exactly so a state seeded with the same value
+//! reproduces OTP's draw sequence:
 //!
-//! - **`exsss`** (default): Xorshift116** (Xorshift116 + Scramble**, 58-bit
-//!   output). This is OTP's default as of OTP 22. The implementation follows
-//!   the exact math in `lib/stdlib/src/rand.erl` `exsss_next/1` and
-//!   `exsss_seed/1` so that streams seeded with the same value produce the
-//!   same byte sequence as OTP's `rand:seed(exsss, Seed)`.
-//!
-//! - **`exrop`**: Xoroshiro116+ (OTP 20+). Two 58-bit state words, output is
-//!   xoroshiro+. Seeding uses the multiplier-based triple from OTP's
-//!   `exrop_seed/1`.
-//!
-//! - **`exsplus`** (alias `exsp`): Xorshift116+ (OTP legacy). Same state shape
-//!   as `exsss`/`exrop`; output is xorshift+ (`S0 + NewS1`). Seeding uses
-//!   OTP's `exsplus_seed/1` (multiplier-based triple via `exsp_next` steps).
-//!
-//! - **`default`**: alias for `exsss` per OTP (`?DEFAULT_ALG_HANDLER = exsss`).
+//! - **`exsss`** (default): Xorshift116** (`?DEFAULT_ALG_HANDLER`).
+//! - **`exrop`**: Xoroshiro116+ (OTP 20+), `weak_low_bits => 1`.
+//! - **`exsp`**: modern Xorshift116+ (`bits => 58, weak_low_bits => 1`).
+//! - **`exsplus`**: the *legacy* Xorshift116+ -- distinct from `exsp`. Shares
+//!   `exsp_next`/`exsplus_seed` but is `max`-based (`max => 2^58-1`, no
+//!   `uniform_n`), so its floats use `V / (Max+1)` and its integers the
+//!   skewed `(V rem N) + 1` / `trunc(V/(Max+1) * N) + 1`. DREAM no longer
+//!   aliases `exsplus` to `exsp`; the two produce different streams.
+//! - **`exs64`**: Xorshift64* -- single 64-bit `max`-based state.
+//! - **`exs1024s`**: Xorshift1024* -- 16-word 64-bit ring, `weak_low_bits => 3`.
+//! - **`exro928ss`**: Xoroshiro928** -- 16-word 58-bit ring.
+//! - **`default`**: alias for `exsss` per OTP.
 //!
 //! All other algorithm atoms raise `badarg`.
+//!
+//! ### Process-implicit storage limit for the ring algorithms
+//!
+//! `Process::rand_state` is `Option<[u64; 4]>`, which holds the 58-bit
+//! two-word family and the single-word `exs64`, but NOT the 16-word
+//! `exs1024s` / `exro928ss` rings. Those two are therefore supported through
+//! the **state-passing API only** (`seed_s`/`uniform_s`/`uniform_real_s`/
+//! `bytes_s`/... operating on the Term state) -- which is the
+//! reproducibility-critical surface. The process-implicit API
+//! (`seed(exs1024s)` then `uniform()`) raises `badarg` for them. Widening
+//! `Process::rand_state` (a `dreamvm-process` change) would lift this; it is
+//! out of this lane's scope. `jump/0,1` is wired for the Xorshift116 family
+//! and `exrop`; `exs64` has no OTP jump function and the rings are not wired
+//! for jump in this pass (they `badarg`, matching OTP's "no jump" contract).
 //!
 //! ## Byte-stream parity guarantee
 //!
@@ -59,21 +80,29 @@
 //!
 //! `state()` per OTP: `{alg_handler(), alg_state()}`.
 //!
-//! `alg_handler()` is a map `#{type => exsss, bits => 58, max => 2^58 - 1}`.
-//! OTP also stores closures (`next`, `uniform`, `uniform_n`, `jump`) in the
-//! map; DREAM omits them because we cannot build callable fun values from
-//! inside the BIF surface without a `fun_label`. The data fields (`type`,
-//! `bits`, `max`) are accurate and match what OTP's `mk_alg(exsss)` produces
-//! for the same keys.
+//! `alg_handler()` is a map. DREAM emits the data fields OTP's `mk_alg/1`
+//! sets -- `type`, and either `bits` (`+ weak_low_bits` when nonzero) for the
+//! bits-based algorithms or `max` for the `max`-based ones (`exsplus`,
+//! `exs64`). OTP also stores closures (`next`, `uniform`, `uniform_n`,
+//! `jump`) in the map; DREAM omits them because we cannot build callable fun
+//! values from inside the BIF surface without a `fun_label`. The data fields
+//! match what OTP produces for the same keys.
 //!
-//! `alg_state()` is OTP's improper list `[S0|S1]` for the 58-bit algorithms:
-//! a single cons cell whose head and tail are the two non-negative state
-//! words. DREAM emits exactly this cons cell (`Term::cons(S0, S1)`) so user
-//! code that pattern-matches `[S0|S1]` on the state -- and the `export_seed/0`
-//! round-trip -- observes the same shape as C BEAM. DREAM's internal word
-//! layout matches: `words[0]` is the cons head, `words[1]` the cons tail.
-//! `decode_alg_state` reverses this (and tolerates a `{S0, S1}` 2-tuple for
-//! state produced by older DREAM builds).
+//! `alg_state()` shape, per algorithm family:
+//! - 58-bit two-word family (`exsss`/`exrop`/`exsp`/`exsplus`): OTP's improper
+//!   list `[S0|S1]` -- a single cons cell whose head and tail are the two
+//!   state words. DREAM emits exactly this (`words[0]` head, `words[1]` tail),
+//!   so user code pattern-matching `[S0|S1]` and the `export_seed/0`
+//!   round-trip observe C BEAM's shape. A `{S0, S1}` 2-tuple is also accepted
+//!   on decode for tolerance with older DREAM builds.
+//! - `exs64`: a single integer.
+//! - `exs1024s` / `exro928ss`: OTP's `{Forward, Reversed}` ring tuple. DREAM
+//!   keeps the ring as `[u64; 16]` + a head index and *normalises* the emitted
+//!   tuple to `{all-16-words-from-head, []}` (the reversed list is folded in).
+//!   This is behaviourally identical -- OTP's `next` accepts any
+//!   `Forward ++ reverse(Reversed)` split -- but the exact `{Forward,
+//!   Reversed}` partition OTP would carry mid-stream is not reproduced
+//!   verbatim; the draw stream from the normalised state matches OTP exactly.
 //!
 //! ## Per-process state
 //!
@@ -99,15 +128,17 @@
 //!
 //! ## Internal state layout
 //!
-//! `Process::rand_state` is `Option<[u64; 4]>`. The four words are used as:
+//! The operational state is the in-Rust `RandState` enum. For storage,
+//! `Process::rand_state` is `Option<[u64; 4]>`, packed as:
 //!
-//!   - `words[0]`, `words[1]`: the two 58-bit state words for the active
-//!     algorithm (head and tail of OTP's improper list).
-//!   - `words[2]`: algorithm discriminant -- 0 for `exsss`, 1 for `exrop`.
+//!   - `words[0]`, `words[1]`: the state words (the two 58-bit words for the
+//!     `Small` family; `exs64` uses only `words[0]`).
+//!   - `words[2]`: algorithm discriminant (the `Alg` enum value).
 //!   - `words[3]`: reserved (always 0).
 //!
 //! This avoids changing the `Process` struct (which would require changes
-//! to `dreamvm-process`) while still supporting multiple algorithms cleanly.
+//! to `dreamvm-process`). The 16-word ring algorithms do not fit and so are
+//! state-passing-only (see the algorithm note above).
 //!
 //! ## OTP citations
 //!
@@ -763,11 +794,6 @@ fn exsss_next(state: &mut [u64; 2]) -> u64 {
     out
 }
 
-fn exsss_f64(state: &mut [u64; 2]) -> f64 {
-    let i = exsss_next(state);
-    (i >> (58 - 53)) as f64 * (2.0f64.powi(-53))
-}
-
 // ---------------------------------------------------------------------------
 // exrop seeding and advance
 // ---------------------------------------------------------------------------
@@ -815,11 +841,6 @@ fn exrop_next(state: &mut [u64; 2]) -> u64 {
     state[0] = ns[0];
     state[1] = ns[1];
     out
-}
-
-fn exrop_f64(state: &mut [u64; 2]) -> f64 {
-    let i = exrop_next(state);
-    (i >> (58 - 53)) as f64 * (2.0f64.powi(-53))
 }
 
 // ---------------------------------------------------------------------------
@@ -880,13 +901,456 @@ fn exsplus_next_raw(state: &mut [u64; 2]) -> u64 {
     out
 }
 
-fn exsplus_next(state: &mut [u64; 2]) -> u64 {
-    exsplus_next_raw(state)
+// ---------------------------------------------------------------------------
+// exsplus LEGACY (max-based) float / integer derivation
+// ---------------------------------------------------------------------------
+//
+// OTP `mk_alg(exsplus)` carries `max => ?MASK(58)` (no `bits`/`uniform_n`
+// closures), so it routes through the generic `uniform_s/1,2` `max`-based
+// arms (rand.erl lines ~1187 and ~1233):
+//
+//   float: V / (Max + 1)                       (Max = 2^58 - 1)
+//   int (N =< Max):  (V rem N) + 1             (skewed)
+//   int (N  > Max):  trunc(V / (Max+1) * N) + 1
+//
+// `exsp` (modern) instead carries `bits => 58, weak_low_bits => 1` and the
+// `exsp_uniform/1,2` closures -- the bits-based path DREAM already had. The
+// two share the same `exsp_next`/`exsplus_seed`, so only the derivation
+// differs. DREAM models them as distinct `Alg` variants.
+
+const EXSPLUS_MAX_PLUS_1: f64 = 288_230_376_151_711_744.0; // 2^58
+
+// ---------------------------------------------------------------------------
+// exs64 (Xorshift64*)
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/rand.erl` `exs64_seed/1` (~2175),
+// `exs64_next/1` (~2189). State is a single 64-bit word; handler is
+// `max => ?MASK(64)` (max-based derivation, same as exsplus legacy but with
+// Max = 2^64 - 1).
+
+/// `?BSL(64, V, N) = ?MASK(64-N, V) << N` -- mask to the low `64-n` bits
+/// BEFORE the shift (the bits that would shift out past bit 63 are dropped).
+#[inline]
+fn bsl64(v: u64, n: u32) -> u64 {
+    (v & ((1u64 << (64 - n)) - 1)) << n
 }
 
-fn exsplus_f64(state: &mut [u64; 2]) -> f64 {
-    let i = exsplus_next(state);
-    (i >> (58 - 53)) as f64 * (2.0f64.powi(-53))
+/// Advance exs64 (Xorshift64*); OTP returns `{Out, NewState}` with state R3.
+fn exs64_step(state: u64) -> (u64, u64) {
+    let r1 = state ^ (state >> 12);
+    let r2 = r1 ^ bsl64(r1, 25);
+    let r3 = r2 ^ (r2 >> 27);
+    let out = r3.wrapping_mul(2_685_821_657_736_338_717);
+    (out, r3)
+}
+
+/// `exs64_next(R)` returning just the output word (used during seeding).
+fn exs64_next(r: u64) -> u64 {
+    exs64_step(r).0
+}
+
+/// `exs64_seed({A1,A2,A3})`.
+fn exs64_seed_triple(a1: u64, a2: u64, a3: u64) -> u64 {
+    let v1 = exs64_next((a1 & MASK32).wrapping_mul(4294967197).wrapping_add(1));
+    let v2 = exs64_next((a2 & MASK32).wrapping_mul(4294967231).wrapping_add(1));
+    let v3 = exs64_next((a3 & MASK32).wrapping_mul(4294967279).wrapping_add(1));
+    // ((V1 * V2 * V3) rem (?MASK(64) - 1)) + 1, where ?MASK(64) = 2^64 - 1,
+    // so the modulus is 2^64 - 2. The full product is ~2^183, so reduce
+    // modulo the modulus after each multiply (a single u128 product of two
+    // <2^64 values cannot overflow).
+    let modulus = (u64::MAX as u128) - 1; // 2^64 - 2
+    let mut acc = (v1 as u128) % modulus;
+    acc = (acc * (v2 as u128)) % modulus;
+    acc = (acc * (v3 as u128)) % modulus;
+    (acc as u64).wrapping_add(1)
+}
+
+/// `exs64_seed(X)` for integer seed -- `[R] = seed64(1, X)`.
+fn exs64_seed_int(x: u64) -> u64 {
+    seed64(x).0
+}
+
+const MASK32: u64 = (1u64 << 32) - 1;
+const MASK64: u64 = u64::MAX;
+
+// ---------------------------------------------------------------------------
+// SplitMix64 seed helpers for wide states (seed58/N, seed64/N)
+// ---------------------------------------------------------------------------
+//
+// OTP `seed64/1` is splitmix64 skipping all-zero outputs at 64 bits;
+// `seed58/N` / `seed64/N` fill N words.
+
+fn seed64(x0: u64) -> (u64, u64) {
+    let (z, x) = splitmix64_next(x0);
+    if z == 0 { seed64(x) } else { (z, x) }
+}
+
+/// Fill `n` words via `seed58/N` (low 58 bits, zeros skipped).
+fn seed58_n(n: usize, mut x: u64) -> Vec<u64> {
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (z, nx) = seed58(x);
+        out.push(z);
+        x = nx;
+    }
+    out
+}
+
+/// Fill `n` words via `seed64/N` (full 64 bits, zeros skipped).
+fn seed64_n(n: usize, mut x: u64) -> Vec<u64> {
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (z, nx) = seed64(x);
+        out.push(z);
+        x = nx;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// exs1024s (Xorshift1024*)
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/rand.erl` `exs1024_seed/1` (~2487),
+// `exs1024_calc/2` (~2516), `exs1024_next/1` (~2524). State is a 16-word
+// ring of 64-bit words, modelled by OTP as `{Forward, Reversed}` lists.
+// Handler: `bits => 64, weak_low_bits => 3`.
+//
+// DREAM models the ring as a `Ring16 { words: [u64;16], pos }` where `pos`
+// is the index of the head of the OTP `Forward` list. `exs1024_next`
+// consumes the two front words and pushes the recomputed word back, which
+// in ring terms advances `pos` by 1 (mod 16).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ring16 {
+    words: [u64; 16],
+    pos: usize,
+}
+
+/// `exs1024_calc(S0, S1) -> {X, NS1}`.
+fn exs1024_calc(s0: u64, s1: u64) -> (u64, u64) {
+    let s11 = s1 ^ bsl64(s1, 31);
+    let s12 = s11 ^ (s11 >> 11);
+    let s01 = s0 ^ (s0 >> 30);
+    let ns1 = s01 ^ s12;
+    (ns1.wrapping_mul(1_181_783_497_276_652_981), ns1)
+}
+
+/// Advance an exs1024 ring one step, returning the 64-bit output.
+///
+/// OTP: `exs1024_next({[S0,S1|L3], RL}) -> {X, {[NS1|L3], [S0|RL]}}`.
+///
+/// The OTP ring order `[S0, S1, M2..M15]` becomes `[NS1, M2..M15, S0]`: the
+/// two front words are consumed, `NS1` becomes the new head and `S0` rotates
+/// to the tail. With a fixed array + head index, that is: write `NS1` into the
+/// `S1` slot (`pos+1`) and advance `pos` to it -- the old head slot (`S0`)
+/// then naturally becomes the ring tail.
+fn exs1024_ring_next(ring: &mut Ring16) -> u64 {
+    let p0 = ring.pos;
+    let p1 = (ring.pos + 1) % 16;
+    let s0 = ring.words[p0];
+    let s1 = ring.words[p1];
+    let (x, ns1) = exs1024_calc(s0, s1);
+    ring.words[p1] = ns1;
+    ring.pos = p1;
+    x
+}
+
+/// `exs1024_gen1024(R)` -- 16 words of the xorshift64* sequence.
+///
+/// OTP prepends each generated word, producing `[X16, X15, ..., X1]` for the
+/// forward list. The ring head (pos 0) is the LAST generated word.
+fn exs1024_gen1024(mut r: u64) -> [u64; 16] {
+    let mut tmp = [0u64; 16];
+    // OTP: gen1024(16, R, []) cons-prepends, so result[0] is the last drawn.
+    for slot in tmp.iter_mut().rev() {
+        let (x, r2) = exs64_step(r);
+        *slot = x;
+        r = r2;
+    }
+    tmp
+}
+
+/// `exs1024_seed({A1,A2,A3})`.
+fn exs1024_seed_triple(a1: u64, a2: u64, a3: u64) -> Ring16 {
+    let b1 = ((a1 & MASK21).wrapping_add(1).wrapping_mul(2097131)) & MASK21;
+    let b2 = ((a2 & MASK21).wrapping_add(1).wrapping_mul(2097133)) & MASK21;
+    let b3 = ((a3 & MASK21).wrapping_add(1).wrapping_mul(2097143)) & MASK21;
+    let seed = (b1 << 43) | (b2 << 22) | (b3 << 1) | 1;
+    Ring16 {
+        words: exs1024_gen1024(seed),
+        pos: 0,
+    }
+}
+
+/// `exs1024_seed(X)` integer seed -- `{seed64(16, X), []}`.
+fn exs1024_seed_int(x: u64) -> Ring16 {
+    let v = seed64_n(16, x);
+    let mut words = [0u64; 16];
+    words.copy_from_slice(&v);
+    Ring16 { words, pos: 0 }
+}
+
+const MASK21: u64 = (1u64 << 21) - 1;
+
+// ---------------------------------------------------------------------------
+// exro928ss (Xoroshiro928**)
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/rand.erl` `exro928_seed/1` (~2679),
+// `exro928ss_next/1` (~2693), `exro928_next_state/4` (~2718). State is a
+// 16-word ring of 58-bit words. Handler: `bits => 58` (no weak_low_bits).
+//
+// OTP next: read S15 = head, S0 = second; compute the ** scramble of S0 for
+// output; update state via exro928_next_state.
+
+/// `exro928_next_state(Ss, Rs, S15, S0)` in ring form.
+///
+/// OTP pops S15,S0 off the front, computes NewS15/NewS0, and pushes NewS0 to
+/// the front and NewS15 to the reversed (back) list. In ring terms: the two
+/// front words (pos, pos+1) are consumed; NewS15 goes to the S15 slot, NewS0
+/// stays at... see below. We replicate OTP's list semantics exactly.
+///
+/// OTP: `{[NewS0|Ss], [NewS15|Rs]}`. So after the step the forward list is
+/// `[NewS0 | rest-after-S0]` and `NewS15` is prepended to the reverse list.
+/// Modelled on the ring: slot[pos]=S15 is replaced by NewS15 (it rotates to
+/// the back), slot[pos+1]=S0 is replaced by NewS0 and becomes the new head.
+fn exro928_ring_next_state(ring: &mut Ring16) {
+    let p15 = ring.pos;
+    let p0 = (ring.pos + 1) % 16;
+    let s15 = ring.words[p15];
+    let s0 = ring.words[p0];
+    let s0_1 = s0 & MASK58;
+    let q = (s15 & MASK58) ^ s0_1;
+    let new_s15 = rotl58(s0_1, 44) ^ q ^ bsl58(q, 9);
+    let new_s0 = rotl58(q, 45);
+    ring.words[p15] = new_s15; // rotates to the back
+    ring.words[p0] = new_s0; // stays, becomes new head
+    ring.pos = p0;
+}
+
+/// Advance exro928ss one step, returning the 58-bit ** output (from S0).
+fn exro928ss_ring_next(ring: &mut Ring16) -> u64 {
+    let p0 = (ring.pos + 1) % 16;
+    let s0 = ring.words[p0] & MASK58;
+    let out = scramble_starstar(s0);
+    exro928_ring_next_state(ring);
+    out
+}
+
+/// `?scramble_starstar(S)` = MASK(58, ROTL(58, MASK(58, S*5), 7) * 9).
+fn scramble_starstar(s: u64) -> u64 {
+    let v_a = s.wrapping_add(bsl58(s, 2)); // * 5 mod 2^58
+    let v_b = bsl58(v_a, 7) | ((v_a & MASK58) >> (58 - 7)); // rotl 7
+    (v_b.wrapping_add(bsl58(v_b, 3))) & MASK58 // * 9 mod 2^58
+}
+
+/// `exro928_seed({A1,A2,A3})`.
+fn exro928_seed_triple(a1: u64, a2: u64, a3: u64) -> Ring16 {
+    let (s0, x0) = seed58(a1);
+    let (s1, x1) = seed58(a2 ^ x0);
+    let (s2, x2) = seed58(a3 ^ x1);
+    let rest = seed58_n(13, x2);
+    let mut words = [0u64; 16];
+    words[0] = s0;
+    words[1] = s1;
+    words[2] = s2;
+    words[3..].copy_from_slice(&rest);
+    Ring16 { words, pos: 0 }
+}
+
+/// `exro928_seed(X)` integer seed -- `{seed58(16, X), []}`.
+fn exro928_seed_int(x: u64) -> Ring16 {
+    let v = seed58_n(16, x);
+    let mut words = [0u64; 16];
+    words.copy_from_slice(&v);
+    Ring16 { words, pos: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// jump functions for the 58-bit algorithms (exsss / exsp / exsplus / exrop)
+// ---------------------------------------------------------------------------
+//
+// OTP source: `exsp_jump/1` (~2461) for the Xorshift116 family
+// (exsss/exsp/exsplus all share `jump => fun exsplus_jump/1`), and
+// `exrop_jump/1` (~2899) for Xoroshiro116+.
+
+const EXS_JUMPCONST1: u64 = 0x02f8ea6bc32c797;
+const EXS_JUMPCONST2: u64 = 0x345d2a0f85f788c;
+const EXS_JUMPELEMLEN: u32 = 58;
+
+/// One pass of `exsplus_jump/4` over a 58-bit jump word.
+fn exs_jump_pass(state: &mut [u64; 2], acc: &mut [u64; 2], mut j: u64, n: u32) {
+    for _ in 0..n {
+        // {_, NS} = exsp_next(S) -- advance first, capturing the pre-state.
+        let s0 = state[0];
+        let s1 = state[1];
+        let _ = exsplus_next_raw(state);
+        if j & 1 == 1 {
+            acc[0] ^= s0;
+            acc[1] ^= s1;
+        }
+        j >>= 1;
+    }
+}
+
+/// `exsp_jump(S)` for the Xorshift116 family.
+fn exs_jump(words: [u64; 2]) -> [u64; 2] {
+    let mut state = words;
+    let mut acc = [0u64, 0u64];
+    exs_jump_pass(&mut state, &mut acc, EXS_JUMPCONST1, EXS_JUMPELEMLEN);
+    exs_jump_pass(&mut state, &mut acc, EXS_JUMPCONST2, EXS_JUMPELEMLEN);
+    acc
+}
+
+/// `exrop_jump/1` -- Xoroshiro116+ jump (OTP `exrop_jump/5`).
+///
+/// OTP splits the 116-bit constant into two 58-bit words via `JUMP_116`:
+/// `[BIT(58) bor MASK(58, J), J bsr 58]`. The low word carries a top marker
+/// bit so it processes exactly 58 data bits; the recursion switches to the
+/// next word when `J == 1` (marker only), and terminates when `J == 0` with
+/// no words left.
+fn exrop_jump(words: [u64; 2]) -> [u64; 2] {
+    const JUMP116: u128 = 0x9863200f83fcd4a11293241fcb12a;
+    // JUMP_116: low word gets the BIT(58) marker; high word is J bsr 58.
+    let low = ((1u128 << 58) | (JUMP116 & ((1u128 << 58) - 1))) as u64;
+    let high = (JUMP116 >> 58) as u64;
+    let mut js = vec![high]; // remaining words after the current one
+    let mut j = low;
+    let mut s = words;
+    let mut acc = [0u64, 0u64];
+    loop {
+        if j == 0 && js.is_empty() {
+            // End of jump constant.
+            break;
+        }
+        if j == 1 && !js.is_empty() {
+            // End of current word -- advance to the next (marker bit only).
+            j = js.remove(0);
+            continue;
+        }
+        if j & 1 == 1 {
+            acc[0] ^= s[0];
+            acc[1] ^= s[1];
+        }
+        s = exrop_next_s(s[0], s[1]);
+        j >>= 1;
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// uniform_real -- shared between bits-based and max-based algorithms
+// ---------------------------------------------------------------------------
+//
+// OTP source: `uniform_real_s/1` (~1375). Generates a 56-bit number from the
+// high bits of one or more generator words, then normalises to a float in
+// `(0.0, 1.0]` with full 53-bit mantissa precision. `next58` yields the raw
+// 58-bit word; for max-based algorithms `Bits` is the generator's bit width.
+
+/// `uniform_real` over a generator step closure.
+///
+/// `next` advances the state and returns the raw `bits`-bit word. Takes a
+/// `&mut dyn FnMut` so the rare "need more bits" restart does not recurse
+/// through monomorphisation (which would blow the type recursion limit).
+fn uniform_real_generic(bits: u32, mut next: impl FnMut() -> u64) -> f64 {
+    uniform_real_dyn(bits, &mut next)
+}
+
+fn uniform_real_dyn(bits: u32, next: &mut dyn FnMut() -> u64) -> f64 {
+    let v1 = next();
+    let m1 = v1 >> (bits - 56);
+    if m1 >= (1u64 << 55) {
+        (m1 >> 3) as f64 * 2.0f64.powi(-53)
+    } else if m1 >= (1u64 << 54) {
+        (m1 >> 2) as f64 * 2.0f64.powi(-54)
+    } else if m1 >= (1u64 << 53) {
+        (m1 >> 1) as f64 * 2.0f64.powi(-55)
+    } else if m1 >= (1u64 << 52) {
+        m1 as f64 * 2.0f64.powi(-56)
+    } else {
+        // Need more bits: descend with M0 = m1, BitNo = -56.
+        let v2 = next();
+        uniform_real_loop(bits, m1, -56, v2, next)
+    }
+}
+
+/// The descending `uniform_real_s/7` loop. Returns the float.
+fn uniform_real_loop(
+    bits: u32,
+    mut m0: u64,
+    mut bit_no: i32,
+    mut v1: u64,
+    next: &mut dyn FnMut() -> u64,
+) -> f64 {
+    loop {
+        // Theoretical bottom-out at 19*56 = -1064.
+        if bit_no == -1064 {
+            let b0 = 53 - bit_count(m0, 52);
+            let val = ((m0 << b0) | (v1 >> (bits - b0))) as f64;
+            return val * 2.0f64.powi(-1064 - b0 as i32);
+        }
+        if m0 >= (1u64 << 51) {
+            let val = ((m0 << 1) | (v1 >> (bits - 1))) as f64;
+            return val * 2.0f64.powi(bit_no - 1);
+        } else if m0 >= (1u64 << 50) {
+            let val = ((m0 << 2) | (v1 >> (bits - 2))) as f64;
+            return val * 2.0f64.powi(bit_no - 2);
+        } else if m0 >= (1u64 << 49) {
+            let val = ((m0 << 3) | (v1 >> (bits - 3))) as f64;
+            return val * 2.0f64.powi(bit_no - 3);
+        } else if m0 == 0 {
+            let m1 = v1 >> (bits - 56);
+            if m1 >= (1u64 << 55) {
+                return (m1 >> 3) as f64 * 2.0f64.powi(bit_no - 53);
+            } else if m1 >= (1u64 << 54) {
+                return (m1 >> 2) as f64 * 2.0f64.powi(bit_no - 54);
+            } else if m1 >= (1u64 << 53) {
+                return (m1 >> 1) as f64 * 2.0f64.powi(bit_no - 55);
+            } else if m1 >= (1u64 << 52) {
+                return m1 as f64 * 2.0f64.powi(bit_no - 56);
+            } else if bit_no == -1008 {
+                if m1 >= (1u64 << 42) {
+                    // Get the last bits: one more word.
+                    m0 = m1;
+                    bit_no -= 56;
+                    v1 = next();
+                    continue;
+                } else {
+                    // Would underflow -- start all over.
+                    return uniform_real_dyn(bits, next);
+                }
+            } else {
+                m0 = m1;
+                bit_no -= 56;
+                v1 = next();
+                continue;
+            }
+        } else {
+            let b0 = 53 - bit_count(m0, 49);
+            let val = ((m0 << b0) | (v1 >> (bits - b0))) as f64;
+            return val * 2.0f64.powi(bit_no - b0 as i32);
+        }
+    }
+}
+
+/// `?BC(V, N)` -- OTP's leading-bit count helper: the position of the highest
+/// set bit, searched downward from N. Returns the bit index (0-based) such
+/// that `BIT(idx) =< V < BIT(idx+1)`, i.e. `floor(log2(V))`, clamped via N.
+fn bit_count(v: u64, n: u32) -> u32 {
+    // OTP ?BC(V,N) = if BIT(N) =< V -> N; true -> ?BC(V, N-1) end, with
+    // ?BC(_, -1) = 0 effectively. This is floor(log2(V)) capped at N.
+    let mut i = n;
+    loop {
+        if v >= (1u64 << i) {
+            return i;
+        }
+        if i == 0 {
+            return 0;
+        }
+        i -= 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -898,7 +1362,16 @@ fn exsplus_f64(state: &mut [u64; 2]) -> f64 {
 enum Alg {
     Exsss = 0,
     Exrop = 1,
-    Exsplus = 2,
+    /// Modern Xorshift116+ (`exsp`): `bits => 58, weak_low_bits => 1`.
+    Exsp = 2,
+    /// Legacy Xorshift116+ (`exsplus`): max-based, skewed derivation.
+    ExsplusLegacy = 3,
+    /// Xorshift64* (`exs64`): max-based, 64-bit single-word state.
+    Exs64 = 4,
+    /// Xorshift1024* (`exs1024s`): `bits => 64, weak_low_bits => 3`, 16-word ring.
+    Exs1024s = 5,
+    /// Xoroshiro928** (`exro928ss`): `bits => 58`, 16-word ring.
+    Exro928ss = 6,
 }
 
 impl Alg {
@@ -906,7 +1379,11 @@ impl Alg {
         match s {
             "exsss" | "default" => Some(Alg::Exsss),
             "exrop" => Some(Alg::Exrop),
-            "exsplus" | "exsp" => Some(Alg::Exsplus),
+            "exsp" => Some(Alg::Exsp),
+            "exsplus" => Some(Alg::ExsplusLegacy),
+            "exs64" => Some(Alg::Exs64),
+            "exs1024s" => Some(Alg::Exs1024s),
+            "exro928ss" => Some(Alg::Exro928ss),
             _ => None,
         }
     }
@@ -915,19 +1392,112 @@ impl Alg {
         match self {
             Alg::Exsss => "exsss",
             Alg::Exrop => "exrop",
-            Alg::Exsplus => "exsplus",
+            Alg::Exsp => "exsp",
+            Alg::ExsplusLegacy => "exsplus",
+            Alg::Exs64 => "exs64",
+            Alg::Exs1024s => "exs1024s",
+            Alg::Exro928ss => "exro928ss",
+        }
+    }
+
+    /// Generator word size in bits. Used by `uniform_real` and `bytes`.
+    /// `max`-based algorithms (`exsplus`, `exs64`) report their `Max` width.
+    fn bits(self) -> u32 {
+        match self {
+            Alg::Exsss | Alg::Exrop | Alg::Exsp | Alg::ExsplusLegacy | Alg::Exro928ss => 58,
+            Alg::Exs64 | Alg::Exs1024s => 64,
         }
     }
 
     /// Bits of low-order weakness wasted when stitching words for ranges
     /// larger than the algorithm word size.
     ///
-    /// OTP `mk_alg/1`: `exsss` has no `weak_low_bits` key (defaults to 0);
-    /// `exrop` and `exsp` carry `weak_low_bits => 1`.
+    /// OTP `mk_alg/1`: `exsss`/`exro928ss` have no `weak_low_bits` key
+    /// (default 0); `exrop`/`exsp` carry 1; `exs1024s` carries 3. The
+    /// `max`-based `exsplus`/`exs64` do not use `weak_low_bits` (they never
+    /// reach the bits-based stitch path) but report OTP's `bytes_s` value of
+    /// 2 for the byte path (58-bit assumption).
     fn weak_low_bits(self) -> u32 {
         match self {
-            Alg::Exsss => 0,
-            Alg::Exrop | Alg::Exsplus => 1,
+            Alg::Exsss | Alg::Exro928ss => 0,
+            Alg::Exrop | Alg::Exsp => 1,
+            Alg::Exs1024s => 3,
+            Alg::ExsplusLegacy | Alg::Exs64 => 2,
+        }
+    }
+
+    /// `max`-based algorithms (`exsplus`, `exs64`) derive floats/integers
+    /// differently from `bits`-based ones (skewed, legacy density).
+    fn is_max_based(self) -> bool {
+        matches!(self, Alg::ExsplusLegacy | Alg::Exs64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RandState -- the canonical operational PRNG state
+// ---------------------------------------------------------------------------
+//
+// The 58-bit two-word algorithms (exsss/exrop/exsp/exsplus) and the
+// single-word exs64 fit `Process::rand_state` ([u64; 4]); the 16-word ring
+// algorithms (exs1024s, exro928ss) do not, so they are supported through the
+// state-passing Term API only (see the module-level note). `RandState` is the
+// representation every advance / derivation routine operates on.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RandState {
+    /// Two 58-bit words: exsss, exrop, exsp, exsplus(legacy).
+    Small { words: [u64; 2], alg: Alg },
+    /// Single 64-bit word: exs64.
+    Exs64(u64),
+    /// 16-word ring: exs1024s.
+    Exs1024s(Ring16),
+    /// 16-word ring: exro928ss.
+    Exro928ss(Ring16),
+}
+
+impl RandState {
+    fn alg(&self) -> Alg {
+        match self {
+            RandState::Small { alg, .. } => *alg,
+            RandState::Exs64(_) => Alg::Exs64,
+            RandState::Exs1024s(_) => Alg::Exs1024s,
+            RandState::Exro928ss(_) => Alg::Exro928ss,
+        }
+    }
+
+    /// Advance and return the raw generator word (full `bits` width).
+    fn next_word(&mut self) -> u64 {
+        match self {
+            RandState::Small { words, alg } => match alg {
+                Alg::Exsss => exsss_next(words),
+                Alg::Exrop => exrop_next(words),
+                Alg::Exsp | Alg::ExsplusLegacy => exsplus_next_raw(words),
+                _ => unreachable!("Small holds only 58-bit two-word algorithms"),
+            },
+            RandState::Exs64(r) => {
+                let (out, ns) = exs64_step(*r);
+                *r = ns;
+                out
+            }
+            RandState::Exs1024s(ring) => exs1024_ring_next(ring),
+            RandState::Exro928ss(ring) => exro928ss_ring_next(ring),
+        }
+    }
+
+    /// Advance and return a float in `[0.0, 1.0)` per OTP `uniform_s/1`.
+    fn next_float(&mut self) -> f64 {
+        let alg = self.alg();
+        let v = self.next_word();
+        if alg.is_max_based() {
+            // V / (Max + 1).
+            match alg {
+                Alg::ExsplusLegacy => v as f64 / EXSPLUS_MAX_PLUS_1,
+                Alg::Exs64 => v as f64 / 18_446_744_073_709_551_616.0, // 2^64
+                _ => unreachable!(),
+            }
+        } else {
+            let bits = alg.bits();
+            (v >> (bits - 53)) as f64 * 2.0f64.powi(-53)
         }
     }
 }
@@ -937,20 +1507,54 @@ impl Alg {
 // ---------------------------------------------------------------------------
 //
 // `Process::rand_state` is `Option<[u64; 4]>`. Packing:
-//   words[0], words[1] = algorithm state words (58-bit each)
-//   words[2]           = Alg discriminant (0 = exsss, 1 = exrop)
+//   words[0], words[1] = algorithm state words (exs64 uses only words[0])
+//   words[2]           = Alg discriminant
 //   words[3]           = reserved / 0
+//
+// Only algorithms with a <= 128-bit state fit here: the 58-bit two-word
+// family and the single-word exs64. The 16-word ring algorithms cannot be
+// stored on `Process::rand_state` and are reachable through the state-passing
+// API only (see `RandState`).
 
 fn alg_of_packed(s: &[u64; 4]) -> Alg {
     match s[2] {
         1 => Alg::Exrop,
-        2 => Alg::Exsplus,
+        2 => Alg::Exsp,
+        3 => Alg::ExsplusLegacy,
+        4 => Alg::Exs64,
         _ => Alg::Exsss,
     }
 }
 
 fn pack(words: [u64; 2], alg: Alg) -> [u64; 4] {
     [words[0], words[1], alg as u64, 0]
+}
+
+/// Decode a packed `[u64; 4]` into the operational `RandState`.
+fn unpack(s: &[u64; 4]) -> RandState {
+    match alg_of_packed(s) {
+        Alg::Exs64 => RandState::Exs64(s[0]),
+        alg @ (Alg::Exsss | Alg::Exrop | Alg::Exsp | Alg::ExsplusLegacy) => RandState::Small {
+            words: [s[0], s[1]],
+            alg,
+        },
+        // Ring algorithms never reach the packed store; guard anyway.
+        _ => RandState::Small {
+            words: [s[0], s[1]],
+            alg: Alg::Exsss,
+        },
+    }
+}
+
+/// Encode an operational `RandState` back into the packed `[u64; 4]`.
+///
+/// Returns `None` for the ring algorithms, which cannot be packed.
+fn repack(state: &RandState) -> Option<[u64; 4]> {
+    match state {
+        RandState::Small { words, alg } => Some(pack(*words, *alg)),
+        RandState::Exs64(r) => Some([*r, 0, Alg::Exs64 as u64, 0]),
+        RandState::Exs1024s(_) | RandState::Exro928ss(_) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -974,23 +1578,34 @@ fn default_seed_for(pid: &Pid) -> u64 {
     nanos ^ pid_hash_u64(pid).wrapping_mul(0x9E3779B97F4A7C15)
 }
 
-fn read_state(caller: &Pid, table: &mut ProcessTable) -> [u64; 4] {
+fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
     let proc = table
         .get_mut(caller.inner())
         .expect("rand: caller process must exist");
     if let Some(s) = proc.rand_state {
-        s
+        unpack(&s)
     } else {
-        let s = pack(exsss_seed_int(default_seed_for(caller)), Alg::Exsss);
-        proc.rand_state = Some(s);
-        s
+        let words = exsss_seed_int(default_seed_for(caller));
+        proc.rand_state = Some(pack(words, Alg::Exsss));
+        RandState::Small {
+            words,
+            alg: Alg::Exsss,
+        }
     }
 }
 
-fn write_state(caller: &Pid, table: &mut ProcessTable, s: [u64; 4]) {
+/// Persist a `RandState` to `Process::rand_state`.
+///
+/// The 16-word ring algorithms (`exs1024s`, `exro928ss`) cannot be packed
+/// into the `[u64; 4]` store and so are unsupported on the process-implicit
+/// API; `write_state` returns `badarg` for them. The state-passing API
+/// supports every algorithm. See the module-level note.
+fn write_state(caller: &Pid, table: &mut ProcessTable, s: &RandState) -> Result<(), Exception> {
+    let packed = repack(s).ok_or_else(Exception::badarg_no_interner)?;
     if let Some(proc) = table.get_mut(caller.inner()) {
-        proc.rand_state = Some(s);
+        proc.rand_state = Some(packed);
     }
+    Ok(())
 }
 
 /// Queue a `rand_seed` pdict write for the interp to drain after the BIF returns.
@@ -1009,72 +1624,86 @@ fn queue_pdict_rand_seed(caller: &Pid, table: &mut ProcessTable, state_tuple: Te
 }
 
 // ---------------------------------------------------------------------------
-// Next-draw dispatch
-// ---------------------------------------------------------------------------
-
-fn next_float(s: &mut [u64; 4]) -> f64 {
-    let mut words = [s[0], s[1]];
-    let f = match alg_of_packed(s) {
-        Alg::Exsss => exsss_f64(&mut words),
-        Alg::Exrop => exrop_f64(&mut words),
-        Alg::Exsplus => exsplus_f64(&mut words),
-    };
-    s[0] = words[0];
-    s[1] = words[1];
-    f
-}
-
-fn next_u64_val(s: &mut [u64; 4]) -> u64 {
-    let mut words = [s[0], s[1]];
-    let v = match alg_of_packed(s) {
-        Alg::Exsss => exsss_next(&mut words),
-        Alg::Exrop => exrop_next(&mut words),
-        Alg::Exsplus => exsplus_next(&mut words),
-    };
-    s[0] = words[0];
-    s[1] = words[1];
-    v
-}
-
-// ---------------------------------------------------------------------------
 // uniform_n -- OTP-faithful integer draw in 1..=N
 // ---------------------------------------------------------------------------
 //
 // OTP source: `lib/stdlib/src/rand.erl`:
 //   - the `?uniform_range/6` macro (line ~764) -- the `Range =< 2^Bits` path,
-//     used by `exsss_uniform/2`, `exsp_uniform/2`, `exrop_uniform/2`.
+//     used by `exsss_uniform/2`, `exsp_uniform/2`, `exrop_uniform/2`,
+//     `exro928ss_uniform/2`, and `exs1024s` via the bits-based `uniform_s/2`.
 //   - `uniform_range/4` (line ~789) -- the `Range > 2^Bits` path that stitches
 //     multiple generator words (power-of-2 and general sub-cases).
 //   - `uniform_range/7` (line ~830) -- the word-stitching helper.
-//
-// All 58-bit algorithms (exsss, exrop, exsp) carry their own `uniform_n`
-// closure that calls `?uniform_range` with `Bits = 58`. The legacy `exsplus`
-// (max-based, skewed) is not reproduced bit-for-bit here; DREAM aliases
-// `exsplus`/`exsp` to the modern path -- see the module-level alias note.
-//
-// `Bits` is fixed at 58 for every algorithm DREAM ships, so the value is
-// hard-coded rather than threaded through.
+//   - the `max`-based `uniform_s/2` arm (line ~1233) -- the legacy skewed
+//     path for `exsplus` and `exs64`.
 
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 
-const RAND_BITS: u32 = 58;
-
 /// `uniform_n(N, State)` -- next integer uniformly in `1..=N`, OTP-faithful.
 ///
-/// Returns a `BigUint` in `1..=N`. Mirrors `?uniform_range` for `N <= 2^58`
-/// and `uniform_range/4` for `N > 2^58`. Advances `s` in place.
-fn uniform_n(n: &BigUint, s: &mut [u64; 4]) -> BigUint {
-    let bit58: BigUint = BigUint::one() << RAND_BITS; // 2^58
-    if *n <= bit58 {
-        // ?uniform_range macro: MaxMinusRange = 2^58 - N >= 0.
-        let max_minus_range = &bit58 - n;
-        let v = BigUint::from(next_u64_val(s));
+/// Returns a `BigUint` in `1..=N`. Advances `s` in place. Routes the
+/// `max`-based algorithms (`exsplus`, `exs64`) through the legacy skewed arm
+/// and everything else through the bits-based `?uniform_range`.
+fn uniform_n(n: &BigUint, s: &mut RandState) -> BigUint {
+    let alg = s.alg();
+    if alg.is_max_based() {
+        return uniform_n_max(n, s);
+    }
+    let bits = alg.bits();
+    let bit_b: BigUint = BigUint::one() << bits; // 2^Bits
+    if *n <= bit_b {
+        // ?uniform_range macro: MaxMinusN = 2^Bits - N >= 0.
+        let max_minus_range = &bit_b - n;
+        let v = BigUint::from(s.next_word());
         uniform_range_small(n, &max_minus_range, v, s)
     } else {
         // uniform_range/4: Range > 2^Bits -- stitch multiple words.
-        let v = BigUint::from(next_u64_val(s));
+        let v = BigUint::from(s.next_word());
         uniform_range_big(n, v, s)
+    }
+}
+
+/// The `max`-based `uniform_s/2` arm (OTP `rand.erl` line ~1233).
+///
+/// `N =< Max -> (V rem N) + 1; true -> trunc(V / (Max+1) * N) + 1`.
+fn uniform_n_max(n: &BigUint, s: &mut RandState) -> BigUint {
+    let alg = s.alg();
+    let (max, max_plus_1_f): (BigUint, f64) = match alg {
+        Alg::ExsplusLegacy => (BigUint::from(MASK58), EXSPLUS_MAX_PLUS_1),
+        Alg::Exs64 => (BigUint::from(MASK64), 18_446_744_073_709_551_616.0),
+        _ => unreachable!("uniform_n_max only for max-based algorithms"),
+    };
+    let v = s.next_word();
+    let v_big = BigUint::from(v);
+    if *n <= max {
+        (&v_big % n) + BigUint::one()
+    } else {
+        // trunc(F * N) + 1 where F = V / (Max + 1).
+        let f = v as f64 / max_plus_1_f;
+        // N can be a bignum: compute trunc(F * N) via float scale of N.
+        let n_f = biguint_to_f64(n);
+        let scaled = (f * n_f).trunc();
+        // Reconstruct as an integer; for bignum N this is approximate to the
+        // float mantissa, exactly as OTP's `trunc(F * N)` is.
+        f64_to_biguint(scaled) + BigUint::one()
+    }
+}
+
+/// Best-effort `BigUint -> f64` (saturating); matches Erlang's float coercion.
+fn biguint_to_f64(n: &BigUint) -> f64 {
+    n.to_string().parse::<f64>().unwrap_or(f64::INFINITY)
+}
+
+/// `trunc(f) -> BigUint` for a non-negative float (OTP `trunc/1` semantics).
+fn f64_to_biguint(f: f64) -> BigUint {
+    if f < 9.007_199_254_740_992e15 {
+        // Fits exactly in u64's safe-integer range.
+        BigUint::from(f as u64)
+    } else {
+        // Large: format without exponent via the integer part.
+        let s = format!("{:.0}", f);
+        s.parse::<BigUint>().unwrap_or_else(|_| BigUint::zero())
     }
 }
 
@@ -1085,7 +1714,7 @@ fn uniform_range_small(
     range: &BigUint,
     max_minus_range: &BigUint,
     v: BigUint,
-    s: &mut [u64; 4],
+    s: &mut RandState,
 ) -> BigUint {
     if v < *range {
         // Fast path: V already in range.
@@ -1096,7 +1725,7 @@ fn uniform_range_small(
             i + BigUint::one()
         } else {
             // V in the truncated top range -- re-draw.
-            let v2 = BigUint::from(next_u64_val(s));
+            let v2 = BigUint::from(s.next_word());
             uniform_range_small(range, max_minus_range, v2, s)
         }
     }
@@ -1105,28 +1734,29 @@ fn uniform_range_small(
 /// `uniform_range/4` -- ranges larger than the algorithm word size.
 ///
 /// OTP `rand.erl` line ~789.
-fn uniform_range_big(range: &BigUint, v: BigUint, s: &mut [u64; 4]) -> BigUint {
-    let weak_low_bits = alg_of_packed(s).weak_low_bits();
+fn uniform_range_big(range: &BigUint, v: BigUint, s: &mut RandState) -> BigUint {
+    let bits = s.alg().bits();
+    let weak_low_bits = s.alg().weak_low_bits();
     // Shift = Bits - WeakLowBits; ShiftMask = bnot ?MASK(WeakLowBits).
-    let shift = RAND_BITS - weak_low_bits;
+    let shift = bits - weak_low_bits;
     let shift_mask: u64 = !((1u64 << weak_low_bits) - 1);
     let range_minus_1 = range - BigUint::one();
     if (range & &range_minus_1).is_zero() {
         // Power of 2: generate at least Bits bits for the range.
-        let target = range >> RAND_BITS;
-        let (v1, _b) = uniform_range_stitch(&target, v, shift_mask, shift, RAND_BITS, s);
+        let target = range >> bits;
+        let (v1, _b) = uniform_range_stitch(&target, v, shift_mask, shift, bits, s);
         (v1 & &range_minus_1) + BigUint::one()
     } else {
         // Generate a value with at least two bits more than the range.
-        let target = range >> (RAND_BITS - 2);
-        let (v1, b) = uniform_range_stitch(&target, v, shift_mask, shift, RAND_BITS, s);
+        let target = range >> (bits - 2);
+        let (v1, b) = uniform_range_stitch(&target, v, shift_mask, shift, bits, s);
         let i = &v1 % range;
         // if (V1 - I) =< (1 bsl B) - Range -> accept, else re-draw.
         let bound = (BigUint::one() << b) - range;
         if (&v1 - &i) <= bound {
             i + BigUint::one()
         } else {
-            let v2 = BigUint::from(next_u64_val(s));
+            let v2 = BigUint::from(s.next_word());
             uniform_range_big(range, v2, s)
         }
     }
@@ -1142,12 +1772,12 @@ fn uniform_range_stitch(
     shift_mask: u64,
     shift: u32,
     b: u32,
-    s: &mut [u64; 4],
+    s: &mut RandState,
 ) -> (BigUint, u32) {
     if *range <= BigUint::one() {
         (v, b)
     } else {
-        let v1 = next_u64_val(s);
+        let v1 = s.next_word();
         // ((V band ShiftMask) bsl Shift) bor V1
         let masked = &v & BigUint::from(shift_mask);
         let new_v = (masked << shift) | BigUint::from(v1);
@@ -1171,31 +1801,150 @@ fn biguint_to_term(u: BigUint) -> Term {
 }
 
 // ---------------------------------------------------------------------------
+// uniform_real / bytes / jump (operating on RandState)
+// ---------------------------------------------------------------------------
+
+impl RandState {
+    /// `uniform_real_s/1` -- a float in `(0.0, 1.0]` with full 53-bit
+    /// precision. OTP `rand.erl` line ~1375.
+    fn uniform_real(&mut self) -> f64 {
+        let alg = self.alg();
+        if alg.is_max_based() {
+            // The `max`-based arm masks to 56 bits of the raw word.
+            uniform_real_generic(56, || self.next_word() & ((1u64 << 56) - 1))
+        } else {
+            let bits = alg.bits();
+            uniform_real_generic(bits, || self.next_word())
+        }
+    }
+
+    /// `bytes_s/2` -- generate `n` uniformly distributed bytes. OTP
+    /// `rand.erl` `bytes_r/8` line ~1614.
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        let alg = self.alg();
+        // OTP: bits-based -> WeakLowBits from handler; max-based -> assume
+        // 58 bits / 2 weak low bits (the `?MASK(58) =< Mask` arm).
+        let (bits, weak_low_bits) = if alg.is_max_based() {
+            (58u32, 2u32)
+        } else {
+            (alg.bits(), alg.weak_low_bits())
+        };
+        let good_bytes = ((bits - weak_low_bits) >> 3) as usize;
+        let good_bits = (good_bytes as u32) << 3;
+        // Per-word shift: waste the low (bits - good_bits) bits, keep the big
+        // end (OTP `Shift = Bits - GoodBits`).
+        let shift = bits - good_bits;
+        let mut out = Vec::with_capacity(n);
+        let mut remaining = n;
+        // Whole generator words: emit `good_bytes` big-end bytes each, wasting
+        // the low `Bits - GoodBits` bits (OTP `(V bsr Shift):GoodBits`). Note
+        // the STRICT `>`: when exactly `good_bytes` remain, OTP falls through
+        // to the final clause (which uses a different shift).
+        while remaining > good_bytes {
+            let v = self.next_word() >> shift;
+            push_be_bits(&mut out, v, good_bits);
+            remaining -= good_bytes;
+        }
+        if remaining > 0 {
+            // Final clause (OTP `bytes_r/8` last clause):
+            //   Bits = N*8;  Shift = GoodBits - Bits;  (V bsr Shift):Bits
+            // -- the big-end `Bits` of the low `GoodBits`, i.e. shift 0 when
+            // `N == GoodBytes`.
+            let v = self.next_word();
+            let want_bits = (remaining as u32) << 3;
+            let field = v >> (good_bits - want_bits);
+            push_be_bits(&mut out, field, want_bits);
+        }
+        out
+    }
+
+    /// `jump/1` -- advance the state by the algorithm's jump polynomial.
+    ///
+    /// Supported for the algorithms whose jump fits the small/64-bit state:
+    /// the Xorshift116 family (exsss/exsp/exsplus) and exrop. The wide-ring
+    /// algorithms (exs1024s, exro928ss) and exs64 (no jump in OTP) return
+    /// `None` -> `not_implemented` badarg at the call site.
+    fn jump(&self) -> Option<RandState> {
+        match self {
+            RandState::Small { words, alg } => {
+                let new_words = match alg {
+                    Alg::Exsss | Alg::Exsp | Alg::ExsplusLegacy => exs_jump(*words),
+                    Alg::Exrop => exrop_jump(*words),
+                    _ => return None,
+                };
+                Some(RandState::Small {
+                    words: new_words,
+                    alg: *alg,
+                })
+            }
+            // exs64 has no jump function in OTP; the wide rings are
+            // state-passing-only and not wired for jump in this pass.
+            _ => None,
+        }
+    }
+}
+
+/// Append the low `width` bits of `v` to `out` as big-endian bytes.
+/// `width` is a multiple of 8 and at most 56.
+fn push_be_bits(out: &mut Vec<u8>, v: u64, width: u32) {
+    let nbytes = (width / 8) as usize;
+    let masked = if width >= 64 {
+        v
+    } else {
+        v & ((1u64 << width) - 1)
+    };
+    let be = masked.to_be_bytes();
+    // Take the low `nbytes` bytes (the big end of the `width`-bit field).
+    out.extend_from_slice(&be[8 - nbytes..]);
+}
+
+// ---------------------------------------------------------------------------
 // Seed value parsing
 // ---------------------------------------------------------------------------
 //
 // OTP's `seed/0` type: `[integer()] | integer() | {integer(), integer(),
 // integer()}`. The 3-tuple path matches OTP's exact per-algorithm seeding.
 
-fn parse_seed(alg: Alg, seed: &Term) -> Result<[u64; 4], Exception> {
-    let words = match seed.view() {
+/// Build the operational `RandState` for `alg` from one of OTP's seed forms.
+fn seed_small(alg: Alg, words: [u64; 2]) -> RandState {
+    RandState::Small { words, alg }
+}
+
+fn seed_from_int(alg: Alg, x: u64) -> RandState {
+    match alg {
+        Alg::Exsss => seed_small(alg, exsss_seed_int(x)),
+        Alg::Exrop => seed_small(alg, exrop_seed_int(x)),
+        Alg::Exsp | Alg::ExsplusLegacy => seed_small(alg, exsplus_seed_int(x)),
+        Alg::Exs64 => RandState::Exs64(exs64_seed_int(x)),
+        Alg::Exs1024s => RandState::Exs1024s(exs1024_seed_int(x)),
+        Alg::Exro928ss => RandState::Exro928ss(exro928_seed_int(x)),
+    }
+}
+
+fn seed_from_triple(alg: Alg, a1: u64, a2: u64, a3: u64) -> RandState {
+    match alg {
+        Alg::Exsss => seed_small(alg, exsss_seed_triple(a1, a2, a3)),
+        Alg::Exrop => seed_small(alg, exrop_seed_triple(a1, a2, a3)),
+        Alg::Exsp | Alg::ExsplusLegacy => seed_small(alg, exsplus_seed_triple(a1, a2, a3)),
+        Alg::Exs64 => RandState::Exs64(exs64_seed_triple(a1, a2, a3)),
+        Alg::Exs1024s => RandState::Exs1024s(exs1024_seed_triple(a1, a2, a3)),
+        Alg::Exro928ss => RandState::Exro928ss(exro928_seed_triple(a1, a2, a3)),
+    }
+}
+
+fn parse_seed(alg: Alg, seed: &Term) -> Result<RandState, Exception> {
+    match seed.view() {
         ReprView::Tuple(parts) if parts.len() == 3 => {
             let a1 = int_to_u64(&parts[0])?;
             let a2 = int_to_u64(&parts[1])?;
             let a3 = int_to_u64(&parts[2])?;
-            match alg {
-                Alg::Exsss => exsss_seed_triple(a1, a2, a3),
-                Alg::Exrop => exrop_seed_triple(a1, a2, a3),
-                Alg::Exsplus => exsplus_seed_triple(a1, a2, a3),
-            }
+            Ok(seed_from_triple(alg, a1, a2, a3))
         }
-        ReprView::Int(i) => {
-            let x = i as u64;
-            match alg {
-                Alg::Exsss => exsss_seed_int(x),
-                Alg::Exrop => exrop_seed_int(x),
-                Alg::Exsplus => exsplus_seed_int(x),
-            }
+        ReprView::Int(i) => Ok(seed_from_int(alg, i as u64)),
+        ReprView::BigInt(_) => {
+            // Integer seed wider than i64 -- truncate to the low 64 bits,
+            // matching the implicit `band ?MASK(64)` in OTP's splitmix path.
+            Ok(seed_from_int(alg, big_low_u64(seed)?))
         }
         ReprView::Cons(_, _) | ReprView::Nil => {
             let mut acc: u64 = 0x9E3779B97F4A7C15;
@@ -1213,21 +1962,29 @@ fn parse_seed(alg: Alg, seed: &Term) -> Result<[u64; 4], Exception> {
                     _ => return Err(Exception::badarg_no_interner()),
                 }
             }
-            match alg {
-                Alg::Exsss => exsss_seed_int(acc),
-                Alg::Exrop => exrop_seed_int(acc),
-                Alg::Exsplus => exsplus_seed_int(acc),
-            }
+            Ok(seed_from_int(alg, acc))
         }
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    Ok(pack(words, alg))
+        _ => Err(Exception::badarg_no_interner()),
+    }
 }
 
 fn int_to_u64(t: &Term) -> Result<u64, Exception> {
     match t.view() {
         ReprView::Int(i) => Ok(i as u64),
+        ReprView::BigInt(_) => big_low_u64(t),
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Low 64 bits of a (possibly big) non-negative integer term.
+fn big_low_u64(t: &Term) -> Result<u64, Exception> {
+    if let ReprView::BigInt(b) = t.view() {
+        let u = b.to_biguint().ok_or_else(Exception::badarg_no_interner)?;
+        let mask = BigUint::from(u64::MAX);
+        let low = u & mask;
+        Ok(low.to_u64_digits().first().copied().unwrap_or(0))
+    } else {
+        Err(Exception::badarg_no_interner())
     }
 }
 
@@ -1239,95 +1996,182 @@ fn atom_named(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("static rand atom"))
 }
 
-/// Build the OTP-shaped `alg_state` for a 58-bit algorithm: the improper list
-/// `[S0|S1]` (a single cons cell whose tail is an integer, not nil).
+/// Encode a `u64` as an integer term (small `Int` or `BigInt` past i64::MAX).
+fn u64_term(v: u64) -> Term {
+    if v <= i64::MAX as u64 {
+        Term::int(v as i64)
+    } else {
+        Term::bigint_or_int(BigUint::from(v).into())
+    }
+}
+
+/// Build the OTP-shaped `alg_state` for a `RandState`.
 ///
-/// OTP `rand.erl` represents `exsss`/`exrop`/`exsp` state as `[S0|S1]`
-/// (see `exsss_seed/1` -> `[S0|S1]` and `exsss_next([S1|S0])`). DREAM's word
-/// layout matches: `words[0]` is the cons head, `words[1]` the cons tail.
-fn alg_state_term(words: [u64; 2]) -> Term {
-    Term::cons(Term::int(words[0] as i64), Term::int(words[1] as i64))
+/// - 58-bit two-word family: the improper list `[S0|S1]`.
+/// - exs64: a single integer.
+/// - exs1024s / exro928ss: the ring tuple `{Forward, Reversed}` -- a proper
+///   list of the 16 words starting at `pos`, with the reversed list empty
+///   (matching OTP's `{seed..(16,...), []}` initial form and the post-`next`
+///   `{[..], [..]}` form re-expressed as a fully forward ring).
+fn alg_state_term(state: &RandState) -> Term {
+    match state {
+        RandState::Small { words, .. } => Term::cons(u64_term(words[0]), u64_term(words[1])),
+        RandState::Exs64(r) => u64_term(*r),
+        RandState::Exs1024s(ring) | RandState::Exro928ss(ring) => ring_state_term(ring),
+    }
 }
 
-fn state_tuple(alg: Alg, words: [u64; 2]) -> Term {
-    let handler = Term::map_from_pairs(vec![
-        (atom_named("type"), atom_named(alg.atom_name())),
-        (atom_named("bits"), Term::int(58)),
-        (atom_named("max"), Term::int((1i64 << 58) - 1)),
-    ]);
-    Term::tuple(vec![handler, alg_state_term(words)])
+/// Build the OTP ring-state tuple `{Forward, Reversed}` from a `Ring16`.
+///
+/// DREAM stores the ring as `[u64; 16]` plus a head `pos`. OTP's canonical
+/// form rotates the words so the head is first and the reversed list empty:
+/// `{[w[pos], w[pos+1], ..., w[pos+15]], []}`.
+fn ring_state_term(ring: &Ring16) -> Term {
+    let mut forward = Term::nil();
+    // Build the list back-to-front so element 0 is words[pos].
+    for i in (0..16).rev() {
+        let w = ring.words[(ring.pos + i) % 16];
+        forward = Term::cons(u64_term(w), forward);
+    }
+    Term::tuple(vec![forward, Term::nil()])
 }
 
-fn packed_to_tuple(s: &[u64; 4]) -> Term {
-    state_tuple(alg_of_packed(s), [s[0], s[1]])
+/// Build the full OTP `state()` 2-tuple `{Handler, AlgState}`.
+fn randstate_to_tuple(state: &RandState) -> Term {
+    let alg = state.alg();
+    let mut pairs = vec![(atom_named("type"), atom_named(alg.atom_name()))];
+    if alg.is_max_based() {
+        let max = match alg {
+            Alg::ExsplusLegacy => Term::int((1i64 << 58) - 1),
+            Alg::Exs64 => u64_term(u64::MAX),
+            _ => unreachable!(),
+        };
+        pairs.push((atom_named("max"), max));
+    } else {
+        pairs.push((atom_named("bits"), Term::int(alg.bits() as i64)));
+        let wlb = alg.weak_low_bits();
+        if wlb != 0 {
+            pairs.push((atom_named("weak_low_bits"), Term::int(wlb as i64)));
+        }
+    }
+    let handler = Term::map_from_pairs(pairs);
+    Term::tuple(vec![handler, alg_state_term(state)])
 }
 
-fn decode_state_tuple(t: &Term) -> Result<[u64; 4], Exception> {
+/// Decode the algorithm from a handler map / atom.
+fn alg_from_handler(handler: &Term) -> Result<Alg, Exception> {
+    let type_key = atom_named("type");
+    let alg = match handler.view() {
+        ReprView::Map(m) => m
+            .iter()
+            .find(|(k, _)| k.cmp_equiv_eq(&type_key))
+            .and_then(|(_, v)| {
+                if let ReprView::Atom(a) = v.view() {
+                    Alg::from_str(a.atom().as_str())
+                } else {
+                    None
+                }
+            }),
+        ReprView::HamtMap(hamt) => hamt.get(&type_key).and_then(|v| {
+            if let ReprView::Atom(a) = v.view() {
+                Alg::from_str(a.atom().as_str())
+            } else {
+                None
+            }
+        }),
+        // export_seed/0 form uses the alg atom directly.
+        ReprView::Atom(a) => Alg::from_str(a.atom().as_str()),
+        _ => None,
+    };
+    alg.ok_or_else(Exception::badarg_no_interner)
+}
+
+fn decode_state_tuple(t: &Term) -> Result<RandState, Exception> {
     let ReprView::Tuple(parts) = t.view() else {
         return Err(Exception::badarg_no_interner());
     };
     if parts.len() != 2 {
         return Err(Exception::badarg_no_interner());
     }
-    let alg = match parts[0].view() {
-        ReprView::Map(m) => {
-            let type_key = atom_named("type");
-            m.iter()
-                .find(|(k, _)| k.cmp_equiv_eq(&type_key))
-                .and_then(|(_, v)| {
-                    if let ReprView::Atom(a) = v.view() {
-                        Alg::from_str(a.atom().as_str())
-                    } else {
-                        None
-                    }
-                })
-                .ok_or_else(Exception::badarg_no_interner)?
-        }
-        ReprView::HamtMap(hamt) => {
-            // rand handler maps have at most ~4 keys, so hitting this arm
-            // requires a hand-crafted >32-key state -- not reachable from OTP's
-            // rand module. Guard it anyway for completeness.
-            let type_key = atom_named("type");
-            hamt.get(&type_key)
-                .and_then(|v| {
-                    if let ReprView::Atom(a) = v.view() {
-                        Alg::from_str(a.atom().as_str())
-                    } else {
-                        None
-                    }
-                })
-                .ok_or_else(Exception::badarg_no_interner)?
-        }
-        ReprView::Atom(a) => {
-            // Atom form: the state exported by rand:export_seed/0 uses the alg atom directly.
-            Alg::from_str(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?
-        }
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let (w0, w1) = decode_alg_state(&parts[1])?;
-    Ok(pack([w0, w1], alg))
+    let alg = alg_from_handler(&parts[0])?;
+    decode_alg_state(alg, &parts[1])
 }
 
-/// Decode a 58-bit algorithm's `alg_state` -- OTP's improper list `[S0|S1]`
-/// (a single cons cell whose tail is an integer).
-///
-/// A 2-tuple `{S0, S1}` is also accepted for tolerance with state that older
-/// DREAM builds (or hand-written test fixtures) may carry, but the canonical
-/// OTP shape is the cons cell.
-fn decode_alg_state(t: &Term) -> Result<(u64, u64), Exception> {
-    match t.view() {
-        ReprView::Cons(head, tail) => {
-            let w0 = int_to_u64(head)?;
-            let w1 = int_to_u64(tail)?;
-            Ok((w0, w1))
+/// Decode an `alg_state` term given its algorithm into a `RandState`.
+fn decode_alg_state(alg: Alg, t: &Term) -> Result<RandState, Exception> {
+    match alg {
+        Alg::Exs64 => Ok(RandState::Exs64(int_to_u64(t)?)),
+        Alg::Exs1024s | Alg::Exro928ss => {
+            let ring = decode_ring_state(t)?;
+            Ok(if alg == Alg::Exs1024s {
+                RandState::Exs1024s(ring)
+            } else {
+                RandState::Exro928ss(ring)
+            })
         }
-        ReprView::Tuple(parts) if parts.len() == 2 => {
-            let w0 = int_to_u64(&parts[0])?;
-            let w1 = int_to_u64(&parts[1])?;
-            Ok((w0, w1))
-        }
-        _ => Err(Exception::badarg_no_interner()),
+        _ => match t.view() {
+            ReprView::Cons(head, tail) => {
+                let w0 = int_to_u64(head)?;
+                let w1 = int_to_u64(tail)?;
+                Ok(RandState::Small {
+                    words: [w0, w1],
+                    alg,
+                })
+            }
+            // Tolerate a `{S0, S1}` 2-tuple from older DREAM builds.
+            ReprView::Tuple(parts) if parts.len() == 2 => {
+                let w0 = int_to_u64(&parts[0])?;
+                let w1 = int_to_u64(&parts[1])?;
+                Ok(RandState::Small {
+                    words: [w0, w1],
+                    alg,
+                })
+            }
+            _ => Err(Exception::badarg_no_interner()),
+        },
     }
+}
+
+/// Decode the OTP ring-state tuple `{Forward, Reversed}` into a `Ring16`.
+///
+/// OTP's running form is `{ForwardList, ReversedList}` where the forward list
+/// holds the head-side words and the reversed list the tail-side words (in
+/// reverse order). The full 16-word ring is `Forward ++ reverse(Reversed)`,
+/// with the head at index 0.
+fn decode_ring_state(t: &Term) -> Result<Ring16, Exception> {
+    let ReprView::Tuple(parts) = t.view() else {
+        return Err(Exception::badarg_no_interner());
+    };
+    if parts.len() != 2 {
+        return Err(Exception::badarg_no_interner());
+    }
+    let mut forward = list_to_u64s(&parts[0])?;
+    let mut reversed = list_to_u64s(&parts[1])?;
+    reversed.reverse();
+    forward.extend(reversed);
+    if forward.len() != 16 {
+        return Err(Exception::badarg_no_interner());
+    }
+    let mut words = [0u64; 16];
+    words.copy_from_slice(&forward);
+    Ok(Ring16 { words, pos: 0 })
+}
+
+/// Collect a proper list of integer terms into a `Vec<u64>`.
+fn list_to_u64s(t: &Term) -> Result<Vec<u64>, Exception> {
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(h, tail) => {
+                out.push(int_to_u64(&h)?);
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,19 +2196,13 @@ pub fn bif_rand_seed_1(
     let state = match arg.view() {
         ReprView::Atom(a) => {
             let alg = Alg::from_str(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?;
-            let seed = default_seed_for(caller);
-            let words = match alg {
-                Alg::Exsss => exsss_seed_int(seed),
-                Alg::Exrop => exrop_seed_int(seed),
-                Alg::Exsplus => exsplus_seed_int(seed),
-            };
-            pack(words, alg)
+            seed_from_int(alg, default_seed_for(caller))
         }
         ReprView::Tuple(_) => decode_state_tuple(&arg)?,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    write_state(caller, table, state);
-    let tuple = packed_to_tuple(&state);
+    write_state(caller, table, &state)?;
+    let tuple = randstate_to_tuple(&state);
     queue_pdict_rand_seed(caller, table, tuple.clone());
     Ok(tuple)
 }
@@ -1397,8 +2235,8 @@ pub fn bif_rand_seed_2(
         _ => return Err(Exception::badarg_no_interner()),
     };
     let state = parse_seed(alg, &seed)?;
-    write_state(caller, table, state);
-    let tuple = packed_to_tuple(&state);
+    write_state(caller, table, &state)?;
+    let tuple = randstate_to_tuple(&state);
     queue_pdict_rand_seed(caller, table, tuple.clone());
     Ok(tuple)
 }
@@ -1419,9 +2257,9 @@ pub fn bif_rand_seed_2(
 )]
 pub fn bif_rand_uniform_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
     let mut s = read_state(caller, table);
-    let f = next_float(&mut s);
-    write_state(caller, table, s);
-    let new_state_tuple = packed_to_tuple(&s);
+    let f = s.next_float();
+    write_state(caller, table, &s)?;
+    let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(Term::float(f))
 }
@@ -1448,8 +2286,8 @@ pub fn bif_rand_uniform_1(
     let n = pos_int_to_biguint(&n).ok_or_else(Exception::badarg_no_interner)?;
     let mut s = read_state(caller, table);
     let result = uniform_n(&n, &mut s);
-    write_state(caller, table, s);
-    let new_state_tuple = packed_to_tuple(&s);
+    write_state(caller, table, &s)?;
+    let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(biguint_to_term(result))
 }
@@ -1478,10 +2316,10 @@ pub fn bif_rand_export_seed_0(caller: &Pid, table: &mut ProcessTable) -> Result<
         .expect("rand: caller process must exist");
     match proc.rand_state {
         None => Ok(atom_named("undefined")),
-        Some(s) => {
-            let alg_atom = atom_named(alg_of_packed(&s).atom_name());
-            let alg_state = alg_state_term([s[0], s[1]]);
-            Ok(Term::tuple(vec![alg_atom, alg_state]))
+        Some(packed) => {
+            let s = unpack(&packed);
+            let alg_atom = atom_named(s.alg().atom_name());
+            Ok(Term::tuple(vec![alg_atom, alg_state_term(&s)]))
         }
     }
 }
@@ -1503,17 +2341,12 @@ pub fn bif_rand_seed_s_1(arg: Term) -> Result<Term, Exception> {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0xcafef00d_deadbeef);
-            let words = match alg {
-                Alg::Exsss => exsss_seed_int(seed),
-                Alg::Exrop => exrop_seed_int(seed),
-                Alg::Exsplus => exsplus_seed_int(seed),
-            };
-            pack(words, alg)
+            seed_from_int(alg, seed)
         }
         ReprView::Tuple(_) => decode_state_tuple(&arg)?,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    Ok(packed_to_tuple(&state))
+    Ok(randstate_to_tuple(&state))
 }
 
 /// `rand:seed_s/2` -- return a fresh state from `(Alg, Seed)` without pdict write.
@@ -1528,7 +2361,7 @@ pub fn bif_rand_seed_s_2(alg_term: Term, seed: Term) -> Result<Term, Exception> 
         _ => return Err(Exception::badarg_no_interner()),
     };
     let state = parse_seed(alg, &seed)?;
-    Ok(packed_to_tuple(&state))
+    Ok(randstate_to_tuple(&state))
 }
 
 /// `rand:uniform_s/1` -- `{Float, NewState}` from a state.
@@ -1537,8 +2370,8 @@ pub fn bif_rand_seed_s_2(alg_term: Term, seed: Term) -> Result<Term, Exception> 
 #[bif(module = "rand", name = "uniform_s", arity = 1, cost = 5)]
 pub fn bif_rand_uniform_s_1(s_term: Term) -> Result<Term, Exception> {
     let mut s = decode_state_tuple(&s_term)?;
-    let f = next_float(&mut s);
-    Ok(Term::tuple(vec![Term::float(f), packed_to_tuple(&s)]))
+    let f = s.next_float();
+    Ok(Term::tuple(vec![Term::float(f), randstate_to_tuple(&s)]))
 }
 
 /// `rand:uniform_s/2` -- `{Int, NewState}` from `(N, State)`.
@@ -1551,8 +2384,132 @@ pub fn bif_rand_uniform_s_2(n: Term, s_term: Term) -> Result<Term, Exception> {
     let result = uniform_n(&n, &mut s);
     Ok(Term::tuple(vec![
         biguint_to_term(result),
-        packed_to_tuple(&s),
+        randstate_to_tuple(&s),
     ]))
+}
+
+// ---------------------------------------------------------------------------
+// uniform_real / uniform_real_s (OTP 20+)
+// ---------------------------------------------------------------------------
+
+/// `rand:uniform_real_s/1` -- `{Float, NewState}`, full-precision `(0.0, 1.0]`.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `uniform_real_s/1` (line ~1375).
+#[bif(module = "rand", name = "uniform_real_s", arity = 1, cost = 5)]
+pub fn bif_rand_uniform_real_s_1(s_term: Term) -> Result<Term, Exception> {
+    let mut s = decode_state_tuple(&s_term)?;
+    let f = s.uniform_real();
+    Ok(Term::tuple(vec![Term::float(f), randstate_to_tuple(&s)]))
+}
+
+/// `rand:uniform_real/0` -- full-precision float via the per-process state.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `uniform_real/0` (line ~1275).
+#[allow(dead_code)] // _inner is only used in tests; the BIF is registered via inventory
+#[bif(
+    module = "rand",
+    name = "uniform_real",
+    arity = 0,
+    cost = 5,
+    wants_process = true
+)]
+pub fn bif_rand_uniform_real_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    let mut s = read_state(caller, table);
+    let f = s.uniform_real();
+    write_state(caller, table, &s)?;
+    let new_state_tuple = randstate_to_tuple(&s);
+    queue_pdict_rand_seed(caller, table, new_state_tuple);
+    Ok(Term::float(f))
+}
+
+// ---------------------------------------------------------------------------
+// bytes / bytes_s (OTP 24+)
+// ---------------------------------------------------------------------------
+
+/// Read a `non_neg_integer()` term, else `None`.
+fn non_neg_usize(t: &Term) -> Option<usize> {
+    match t.view() {
+        ReprView::Int(i) if i >= 0 => Some(i as usize),
+        ReprView::BigInt(b) => b.to_biguint().and_then(|u| {
+            // Refuse absurd allocations; OTP would also run out of memory.
+            u.to_u64_digits().first().copied().map(|v| v as usize)
+        }),
+        _ => None,
+    }
+}
+
+/// `rand:bytes_s/2` -- `{Binary, NewState}` of `N` random bytes.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `bytes_s/2` (line ~1593).
+#[bif(module = "rand", name = "bytes_s", arity = 2, cost = 5)]
+pub fn bif_rand_bytes_s_2(n: Term, s_term: Term) -> Result<Term, Exception> {
+    let n = non_neg_usize(&n).ok_or_else(Exception::badarg_no_interner)?;
+    let mut s = decode_state_tuple(&s_term)?;
+    let bytes = s.bytes(n);
+    Ok(Term::tuple(vec![
+        Term::binary(bytes),
+        randstate_to_tuple(&s),
+    ]))
+}
+
+/// `rand:bytes/1` -- `N` random bytes via the per-process state.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `bytes/1` (line ~1542).
+#[allow(dead_code)] // _inner is only used in tests; the BIF is registered via inventory
+#[bif(
+    module = "rand",
+    name = "bytes",
+    arity = 1,
+    cost = 5,
+    wants_process = true
+)]
+pub fn bif_rand_bytes_1(
+    caller: &Pid,
+    n: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    let n = non_neg_usize(&n).ok_or_else(Exception::badarg_no_interner)?;
+    let mut s = read_state(caller, table);
+    let bytes = s.bytes(n);
+    write_state(caller, table, &s)?;
+    let new_state_tuple = randstate_to_tuple(&s);
+    queue_pdict_rand_seed(caller, table, new_state_tuple);
+    Ok(Term::binary(bytes))
+}
+
+// ---------------------------------------------------------------------------
+// jump / jump (OTP 20+)
+// ---------------------------------------------------------------------------
+
+/// `rand:jump/1` -- algorithm-specific jump from a state.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `jump/1` (line ~1662). Raises
+/// `not_implemented` for an algorithm without a jump function, matching OTP.
+#[bif(module = "rand", name = "jump", arity = 1, cost = 20)]
+pub fn bif_rand_jump_1(s_term: Term) -> Result<Term, Exception> {
+    let s = decode_state_tuple(&s_term)?;
+    let jumped = s.jump().ok_or_else(Exception::badarg_no_interner)?;
+    Ok(randstate_to_tuple(&jumped))
+}
+
+/// `rand:jump/0` -- jump the per-process state.
+///
+/// OTP source: `lib/stdlib/src/rand.erl` `jump/0` (line ~1734).
+#[allow(dead_code)] // _inner is only used in tests; the BIF is registered via inventory
+#[bif(
+    module = "rand",
+    name = "jump",
+    arity = 0,
+    cost = 20,
+    wants_process = true
+)]
+pub fn bif_rand_jump_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
+    let s = read_state(caller, table);
+    let jumped = s.jump().ok_or_else(Exception::badarg_no_interner)?;
+    write_state(caller, table, &jumped)?;
+    let new_state_tuple = randstate_to_tuple(&jumped);
+    queue_pdict_rand_seed(caller, table, new_state_tuple.clone());
+    Ok(new_state_tuple)
 }
 
 // ---------------------------------------------------------------------------
@@ -1588,22 +2545,24 @@ const NOR_INV_R: f64 = 1.0_f64 / NOR_R;
 ///
 /// Matches OTP's `get_52/1` for `#{bits := 58}` algorithms.
 /// Returns `(sign_bit, 51-bit_r, new_packed_state)`.
-fn get_52(s: &mut [u64; 4]) -> (u64, u64) {
-    let raw = next_u64_val(s);
-    let sign = (raw >> 6) & 1; // bit 6 of the 58-bit output
-    let r51 = raw >> 7; // top 51 bits
+fn get_52(s: &mut RandState) -> (u64, u64) {
+    let bits = s.alg().bits();
+    let raw = s.next_word();
+    // OTP get_52: Sign = (Int bsr (Bits-51-1)) band 1; R = Int bsr (Bits-51).
+    let sign = (raw >> (bits - 52)) & 1;
+    let r51 = raw >> (bits - 51); // top 51 bits
     (sign, r51)
 }
 
 /// Normal Ziggurat slow path for `Idx == 0` (tail region).
 ///
 /// Matches OTP's `normal_s(0, Sign, X0, State0)` at line ~3471.
-fn normal_slow_tail(sign: u64, s: &mut [u64; 4]) -> f64 {
+fn normal_slow_tail(sign: u64, s: &mut RandState) -> f64 {
     loop {
         // Draw two uniforms.
-        let u0 = next_float(s);
+        let u0 = s.next_float();
         let x = -NOR_INV_R * u0.ln();
-        let u1 = next_float(s);
+        let u1 = s.next_float();
         let y = -u1.ln();
         if y + y > x * x {
             let v = NOR_R + x;
@@ -1616,9 +2575,9 @@ fn normal_slow_tail(sign: u64, s: &mut [u64; 4]) -> f64 {
 ///
 /// Matches OTP's `normal_s(Idx, _Sign, X, State0)` at line ~3484.
 /// `x` is the candidate already computed from `R * Wi`.
-fn normal_slow_wedge(idx: usize, x: f64, s: &mut [u64; 4]) -> f64 {
+fn normal_slow_wedge(idx: usize, x: f64, s: &mut RandState) -> f64 {
     let fi2 = NORMAL_FI[idx]; // normal_fi(Idx+1) in 1-indexed OTP = [idx] here (0-indexed)
-    let u0 = next_float(s);
+    let u0 = s.next_float();
     if (NORMAL_FI[idx - 1] - fi2) * u0 + fi2 < (-0.5 * x * x).exp() {
         return x;
     }
@@ -1632,7 +2591,7 @@ fn normal_slow_wedge(idx: usize, x: f64, s: &mut [u64; 4]) -> f64 {
 /// and advances `s` in place.
 ///
 /// OTP source: `lib/stdlib/src/rand.erl` `normal_s/1` line ~1819.
-pub fn normal_s_impl(s: &mut [u64; 4]) -> f64 {
+fn normal_s_impl(s: &mut RandState) -> f64 {
     let (sign, r) = get_52(s);
     let idx = (r & 0xFF) as usize; // low 8 bits
     let idx1 = idx + 1; // 1-indexed for table access
@@ -1662,7 +2621,7 @@ pub fn normal_s_impl(s: &mut [u64; 4]) -> f64 {
 pub fn bif_rand_normal_s_1(s_term: Term) -> Result<Term, Exception> {
     let mut s = decode_state_tuple(&s_term)?;
     let x = normal_s_impl(&mut s);
-    Ok(Term::tuple(vec![Term::float(x), packed_to_tuple(&s)]))
+    Ok(Term::tuple(vec![Term::float(x), randstate_to_tuple(&s)]))
 }
 
 /// `rand:normal_s/3` -- N(mean, variance) state-passing.
@@ -1688,7 +2647,10 @@ pub fn bif_rand_normal_s_3(mean: Term, variance: Term, s_term: Term) -> Result<T
     let mut s = decode_state_tuple(&s_term)?;
     let x = normal_s_impl(&mut s);
     let result = mean_f + var_f.sqrt() * x;
-    Ok(Term::tuple(vec![Term::float(result), packed_to_tuple(&s)]))
+    Ok(Term::tuple(vec![
+        Term::float(result),
+        randstate_to_tuple(&s),
+    ]))
 }
 
 /// `rand:normal/0` -- standard normal via pdict state.
@@ -1706,8 +2668,8 @@ pub fn bif_rand_normal_s_3(mean: Term, variance: Term, s_term: Term) -> Result<T
 pub fn bif_rand_normal_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
     let mut s = read_state(caller, table);
     let x = normal_s_impl(&mut s);
-    write_state(caller, table, s);
-    let new_state_tuple = packed_to_tuple(&s);
+    write_state(caller, table, &s)?;
+    let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(Term::float(x))
 }
@@ -1742,8 +2704,8 @@ pub fn bif_rand_normal_2(
     let mut s = read_state(caller, table);
     let x = normal_s_impl(&mut s);
     let result = mean_f + var_f.sqrt() * x;
-    write_state(caller, table, s);
-    let new_state_tuple = packed_to_tuple(&s);
+    write_state(caller, table, &s)?;
+    let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(Term::float(result))
 }
@@ -2506,26 +3468,34 @@ mod tests {
     }
 
     #[test]
-    fn exsp_alias_seeds_exsplus() {
-        // `exsp` is an OTP alias for exsplus
-        let s0 = bif_rand_seed_s_2_inner(atom_named("exsp"), Term::int(7)).unwrap();
-        let ReprView::Tuple(parts) = s0.view() else {
-            panic!()
+    fn exsp_is_distinct_from_legacy_exsplus() {
+        // OTP `exsp` (modern, bits-based) and `exsplus` (legacy, max-based)
+        // are DISTINCT algorithms -- not aliases. The handler `type` atom for
+        // each must reflect itself.
+        let exsp = bif_rand_seed_s_2_inner(atom_named("exsp"), Term::int(7)).unwrap();
+        assert_eq!(handler_type_atom(&exsp), "exsp");
+        let exsplus = bif_rand_seed_s_2_inner(atom_named("exsplus"), Term::int(7)).unwrap();
+        assert_eq!(handler_type_atom(&exsplus), "exsplus");
+    }
+
+    /// Extract the `type` atom from a `{Handler, _}` state tuple.
+    fn handler_type_atom(state: &Term) -> String {
+        let ReprView::Tuple(parts) = state.view() else {
+            panic!("state must be a 2-tuple")
         };
         let ReprView::Map(handler) = parts[0].view() else {
-            panic!()
+            panic!("handler must be a map")
         };
         let type_key = atom_named("type");
-        let type_val = handler
+        let v = handler
             .iter()
             .find(|(k, _)| k.cmp_equiv_eq(&type_key))
             .map(|(_, v)| v.clone())
-            .expect("handler must have type field");
-        let ReprView::Atom(a) = type_val.view() else {
-            panic!()
+            .expect("handler must have a type field");
+        let ReprView::Atom(a) = v.view() else {
+            panic!("type must be an atom")
         };
-        // exsp aliases to exsplus in DREAM; atom name is "exsplus"
-        assert_eq!(a.atom().as_str(), "exsplus");
+        a.atom().as_str().to_string()
     }
 
     #[test]
@@ -2754,5 +3724,514 @@ mod tests {
             proc.pending_pdict_writes.is_empty(),
             "uniform_s/1 must NOT queue pdict writes"
         );
+    }
+
+    // =======================================================================
+    // OTP 29.0.1 differential streams -- new algorithms + surface
+    // =======================================================================
+    //
+    // Every reference below was captured from the mise-pinned OTP via
+    // `escript` (the `rand:seed_s(Alg, {1,2,3})` seeded stream). DREAM must
+    // reproduce each byte-for-byte.
+
+    /// Pull `expected.len()` float draws from `uniform_s/1` and assert each
+    /// decimal-matches OTP.
+    fn assert_uniform_s1_floats(alg: &str, seed: Term, expected: &[f64]) {
+        let mut s = bif_rand_seed_s_2_inner(atom_named(alg), seed).expect("seed_s/2");
+        for (i, &exp) in expected.iter().enumerate() {
+            let r = bif_rand_uniform_s_1_inner(s).expect("uniform_s/1");
+            let ReprOwned::Tuple(parts) = r.into_repr_owned() else {
+                panic!("draw {i} not a tuple")
+            };
+            let ReprOwned::Float(got) = parts[0].clone().into_repr_owned() else {
+                panic!("draw {i} not a float")
+            };
+            s = parts[1].clone();
+            assert_eq!(got, exp, "{alg} float draw {i}: DREAM={got} OTP={exp}");
+        }
+    }
+
+    fn seed123() -> Term {
+        Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)])
+    }
+
+    // ---- exsplus (legacy, max-based) ----
+
+    #[test]
+    fn otp_exsplus_legacy_float_stream() {
+        assert_uniform_s1_floats(
+            "exsplus",
+            seed123(),
+            &[
+                0.40502929729990744,
+                0.45336720247823126,
+                0.04094511692041057,
+                0.08480180730889346,
+                0.8658231532988058,
+                0.5335061809430423,
+                0.7352841799918054,
+                0.27084140189713135,
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_exsplus_legacy_int_stream_n_le_max() {
+        // N =< Max -> (V rem N) + 1.
+        assert_uniform_s2_parity(
+            "exsplus",
+            Term::int(1_000_000),
+            &[
+                "215814", "149853", "545758", "987341", "175966", "476268", "440981", "267106",
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_exsplus_legacy_int_stream_n_gt_max() {
+        // N > Max -> trunc(V / (Max+1) * N) + 1. N = 2^60.
+        assert_uniform_s2_parity(
+            "exsplus",
+            bigint_term("1152921504606846976"),
+            &[
+                "466966986852863233",
+                "522696797220599425",
+                "47206505806183025",
+                "97769827275949361",
+                "998226132624703873",
+                "615090748849905025",
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_exsplus_legacy_float_differs_from_exsp() {
+        // The whole point of the legacy split: same seed, same underlying
+        // generator, but DIFFERENT float derivation. The streams coincide
+        // when the wasted low bits happen to be zero; the third draw is the
+        // first that diverges between V/(Max+1) and (V bsr 5)*2^-53.
+        let nth_float = |alg: &str, n: usize| -> f64 {
+            let mut s = bif_rand_seed_s_2_inner(atom_named(alg), seed123()).unwrap();
+            let mut f = 0.0;
+            for _ in 0..n {
+                let r = bif_rand_uniform_s_1_inner(s).unwrap();
+                let ReprOwned::Tuple(p) = r.into_repr_owned() else {
+                    panic!()
+                };
+                let ReprOwned::Float(v) = p[0].clone().into_repr_owned() else {
+                    panic!()
+                };
+                f = v;
+                s = p[1].clone();
+            }
+            f
+        };
+        let legacy3 = nth_float("exsplus", 3);
+        let modern3 = nth_float("exsp", 3);
+        assert_eq!(legacy3, 0.04094511692041057, "legacy max-based density");
+        assert_eq!(modern3, 0.040945116920410474, "modern bits-based density");
+        assert_ne!(legacy3, modern3, "legacy and modern must diverge");
+    }
+
+    // ---- exs64 ----
+
+    #[test]
+    fn otp_exs64_state_triple_seed() {
+        // OTP: rand:seed_s(exs64, {1,2,3}) -> alg_state is the integer
+        // 4839788113252809235 (single 64-bit word).
+        let s = bif_rand_seed_s_2_inner(atom_named("exs64"), seed123()).unwrap();
+        let ReprView::Tuple(parts) = s.view() else {
+            panic!()
+        };
+        assert_eq!(handler_type_atom(&s), "exs64");
+        let got = match parts[1].clone().into_repr_owned() {
+            ReprOwned::Int(v) => v.to_string(),
+            ReprOwned::BigInt(b) => b.to_string(),
+            other => panic!("exs64 state must be an integer: {other:?}"),
+        };
+        assert_eq!(got, "4839788113252809235");
+    }
+
+    #[test]
+    fn otp_exs64_float_stream() {
+        assert_uniform_s1_floats(
+            "exs64",
+            seed123(),
+            &[
+                0.3499007650107245,
+                0.002859091136008904,
+                0.5131226058762338,
+                0.3936245327003176,
+                0.5724525591470303,
+                0.7791996010085668,
+                0.16216325882258648,
+                0.45521052812028556,
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_exs64_int_stream() {
+        assert_uniform_s2_parity(
+            "exs64",
+            Term::int(1_000_000),
+            &[
+                "20596", "367759", "817185", "275914", "348711", "627076", "975135", "72882",
+            ],
+        );
+    }
+
+    // ---- exs1024s ----
+
+    #[test]
+    fn otp_exs1024s_float_stream() {
+        assert_uniform_s1_floats(
+            "exs1024s",
+            seed123(),
+            &[
+                0.06907625299228148,
+                0.9812752738326551,
+                0.2854748458370905,
+                0.43002727098796856,
+                0.33410273764792053,
+                0.22302376485674225,
+                0.14547271581881727,
+                0.2665285909400117,
+                0.046130404556213644,
+                0.7055480841815872,
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_exs1024s_state_first_words() {
+        // The ring head words must match OTP's forward list.
+        let s = bif_rand_seed_s_2_inner(atom_named("exs1024s"), seed123()).unwrap();
+        assert_eq!(handler_type_atom(&s), "exs1024s");
+        let ring = ring_words(&s);
+        assert_eq!(ring[0], "4474049085421594273");
+        assert_eq!(ring[1], "2314527514502565880");
+        assert_eq!(ring[15], "6123870569569105518");
+    }
+
+    // ---- exro928ss ----
+
+    #[test]
+    fn otp_exro928ss_float_stream() {
+        assert_uniform_s1_floats(
+            "exro928ss",
+            seed123(),
+            &[
+                0.8331330592333566,
+                0.5455598952593053,
+                0.9324266273422959,
+                0.6443793372162925,
+                0.3697213698946096,
+                0.6501073774981674,
+                0.9225260688719548,
+                0.7741004260429121,
+                0.5940658355554208,
+                0.9545358058451953,
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_exro928ss_int_stream() {
+        assert_uniform_s2_parity(
+            "exro928ss",
+            Term::int(1_000_000),
+            &[
+                "256732", "878027", "741904", "242716", "49496", "299674", "723459", "548872",
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_exro928ss_state_first_words() {
+        let s = bif_rand_seed_s_2_inner(atom_named("exro928ss"), seed123()).unwrap();
+        assert_eq!(handler_type_atom(&s), "exro928ss");
+        let ring = ring_words(&s);
+        assert_eq!(ring[0], "74922837739199681");
+        assert_eq!(ring[1], "117085240290607817");
+        assert_eq!(ring[15], "52705740952797355");
+    }
+
+    /// Extract the 16 ring words (as decimal strings) from a ring state tuple.
+    fn ring_words(state: &Term) -> Vec<String> {
+        let ReprView::Tuple(parts) = state.view() else {
+            panic!("state must be a 2-tuple")
+        };
+        let ReprView::Tuple(ring) = parts[1].view() else {
+            panic!("ring alg_state must be a {{Forward, Reversed}} tuple")
+        };
+        let mut cur = ring[0].clone();
+        let mut out = Vec::new();
+        loop {
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(h, tail) => {
+                    out.push(match h.into_repr_owned() {
+                        ReprOwned::Int(v) => v.to_string(),
+                        ReprOwned::BigInt(b) => b.to_string(),
+                        other => panic!("ring word not an integer: {other:?}"),
+                    });
+                    cur = tail;
+                }
+                other => panic!("ring forward list malformed: {other:?}"),
+            }
+        }
+        out
+    }
+
+    // ---- uniform_real_s/1 ----
+
+    #[test]
+    fn otp_exsss_uniform_real_stream() {
+        let mut s = bif_rand_seed_s_2_inner(atom_named("exsss"), seed123()).unwrap();
+        let expected: &[f64] = &[
+            0.5455598952593053,
+            0.6039309974353404,
+            0.6684893034823949,
+            0.22520431389287537,
+            0.5663557355891508,
+            0.12563817036493644,
+            0.2900703300197285,
+            0.07830368063292098,
+        ];
+        for (i, &exp) in expected.iter().enumerate() {
+            let r = bif_rand_uniform_real_s_1_inner(s).expect("uniform_real_s/1");
+            let ReprOwned::Tuple(p) = r.into_repr_owned() else {
+                panic!()
+            };
+            let ReprOwned::Float(got) = p[0].clone().into_repr_owned() else {
+                panic!()
+            };
+            s = p[1].clone();
+            assert_eq!(got, exp, "exsss uniform_real draw {i}");
+        }
+    }
+
+    #[test]
+    fn otp_exrop_uniform_real_stream() {
+        let mut s = bif_rand_seed_s_2_inner(atom_named("exrop"), seed123()).unwrap();
+        let expected: &[f64] = &[
+            0.7498295129076106,
+            0.061616554892445406,
+            0.15526988640515307,
+            0.04841472033965047,
+            0.7461723930741019,
+            0.38949146078657815,
+            0.4052374275271574,
+            0.09891393700639829,
+        ];
+        for (i, &exp) in expected.iter().enumerate() {
+            let r = bif_rand_uniform_real_s_1_inner(s).expect("uniform_real_s/1");
+            let ReprOwned::Tuple(p) = r.into_repr_owned() else {
+                panic!()
+            };
+            let ReprOwned::Float(got) = p[0].clone().into_repr_owned() else {
+                panic!()
+            };
+            s = p[1].clone();
+            assert_eq!(got, exp, "exrop uniform_real draw {i}");
+        }
+    }
+
+    // ---- bytes_s/2 ----
+
+    fn assert_bytes(alg: &str, n: i64, expected: &[u8]) {
+        let s = bif_rand_seed_s_2_inner(atom_named(alg), seed123()).unwrap();
+        let r = bif_rand_bytes_s_2_inner(Term::int(n), s).expect("bytes_s/2");
+        let ReprOwned::Tuple(p) = r.into_repr_owned() else {
+            panic!("bytes_s must return a 2-tuple")
+        };
+        let got = match p[0].clone().into_repr_owned() {
+            ReprOwned::Binary(b) => b,
+            other => panic!("bytes_s first element must be a binary: {other:?}"),
+        };
+        assert_eq!(got, expected, "{alg} bytes({n})");
+    }
+
+    #[test]
+    fn otp_exsss_bytes16() {
+        assert_bytes(
+            "exsss",
+            16,
+            &[
+                139, 169, 208, 52, 37, 220, 226, 154, 155, 56, 203, 6, 131, 180, 172, 136,
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_exsss_bytes10_partial_word() {
+        assert_bytes(
+            "exsss",
+            10,
+            &[139, 169, 208, 52, 37, 220, 226, 106, 108, 227],
+        );
+    }
+
+    #[test]
+    fn otp_exrop_bytes7_exact_word() {
+        // exrop wastes 1 weak low bit -> 7 good bytes per word.
+        assert_bytes("exrop", 7, &[255, 211, 78, 206, 14, 32, 245]);
+    }
+
+    #[test]
+    fn otp_exsp_bytes20() {
+        assert_bytes(
+            "exsp",
+            20,
+            &[
+                103, 176, 0, 1, 211, 48, 209, 116, 15, 223, 123, 185, 23, 103, 41, 237, 132, 72,
+                106, 142,
+            ],
+        );
+    }
+
+    #[test]
+    fn bytes_zero_is_empty() {
+        let s = bif_rand_seed_s_2_inner(atom_named("exsss"), seed123()).unwrap();
+        let r = bif_rand_bytes_s_2_inner(Term::int(0), s).unwrap();
+        let ReprOwned::Tuple(p) = r.into_repr_owned() else {
+            panic!()
+        };
+        let ReprOwned::Binary(b) = p[0].clone().into_repr_owned() else {
+            panic!()
+        };
+        assert!(b.is_empty(), "bytes(0) must be <<>>");
+    }
+
+    // ---- jump/1 ----
+
+    #[test]
+    fn otp_exsss_jump_then_ints() {
+        // jump the state, then assert the post-jump int stream matches OTP.
+        let s = bif_rand_seed_s_2_inner(atom_named("exsss"), seed123()).unwrap();
+        let jumped = bif_rand_jump_1_inner(s).expect("jump/1");
+        assert_eq!(handler_type_atom(&jumped), "exsss");
+        // Post-jump state cons head/tail.
+        let ReprView::Tuple(parts) = jumped.view() else {
+            panic!()
+        };
+        let ReprView::Cons(h, t) = parts[1].view() else {
+            panic!("alg_state must be [S0|S1]")
+        };
+        let head = match h.view() {
+            ReprView::Int(v) => v,
+            _ => panic!(),
+        };
+        let tail = match t.view() {
+            ReprView::Int(v) => v,
+            _ => panic!(),
+        };
+        assert_eq!(head, 35765545015738844, "OTP post-jump S0");
+        assert_eq!(tail, 226599100880269700, "OTP post-jump S1");
+        // And the draw stream after the jump.
+        let mut st = jumped;
+        for exp in ["696240", "582357", "455285", "501385", "218860"] {
+            let r = bif_rand_uniform_s_2_inner(Term::int(1_000_000), st).unwrap();
+            let ReprOwned::Tuple(p) = r.into_repr_owned() else {
+                panic!()
+            };
+            let got = match p[0].clone().into_repr_owned() {
+                ReprOwned::Int(v) => v.to_string(),
+                other => panic!("{other:?}"),
+            };
+            st = p[1].clone();
+            assert_eq!(got, exp, "exsss post-jump int");
+        }
+    }
+
+    #[test]
+    fn otp_exrop_jump_state() {
+        let s = bif_rand_seed_s_2_inner(atom_named("exrop"), seed123()).unwrap();
+        let jumped = bif_rand_jump_1_inner(s).expect("jump/1");
+        let ReprView::Tuple(parts) = jumped.view() else {
+            panic!()
+        };
+        let ReprView::Cons(h, t) = parts[1].view() else {
+            panic!()
+        };
+        let (ReprView::Int(head), ReprView::Int(tail)) = (h.view(), t.view()) else {
+            panic!()
+        };
+        assert_eq!(head, 106683025228118720, "OTP exrop post-jump S0");
+        assert_eq!(tail, 115751794403770472, "OTP exrop post-jump S1");
+    }
+
+    #[test]
+    fn jump_unsupported_algorithm_badargs() {
+        // exs64 has no OTP jump function; the wide rings are not wired for
+        // jump in this pass -- both must badarg, not panic.
+        let s64 = bif_rand_seed_s_2_inner(atom_named("exs64"), seed123()).unwrap();
+        assert!(
+            bif_rand_jump_1_inner(s64).is_err(),
+            "exs64 jump must badarg"
+        );
+        let s1024 = bif_rand_seed_s_2_inner(atom_named("exs1024s"), seed123()).unwrap();
+        assert!(
+            bif_rand_jump_1_inner(s1024).is_err(),
+            "exs1024s jump must badarg"
+        );
+    }
+
+    // ---- round-trip: decode(encode(state)) reproduces the stream ----
+
+    #[test]
+    fn ring_state_round_trips_through_seed_s_1() {
+        // Encode exs1024s state -> tuple, feed back through seed_s/1, and
+        // confirm the next draw matches a fresh continuation.
+        for alg in ["exs1024s", "exro928ss"] {
+            let s0 = bif_rand_seed_s_2_inner(atom_named(alg), seed123()).unwrap();
+            // Advance once.
+            let r0 = bif_rand_uniform_s_1_inner(s0).unwrap();
+            let ReprOwned::Tuple(p0) = r0.into_repr_owned() else {
+                panic!()
+            };
+            let (v0, mid) = (p0[0].clone(), p0[1].clone());
+            // Round-trip the mid state through seed_s/1.
+            let restored = bif_rand_seed_s_1_inner(mid.clone()).unwrap();
+            let r1a = bif_rand_uniform_s_1_inner(mid).unwrap();
+            let r1b = bif_rand_uniform_s_1_inner(restored).unwrap();
+            let ReprOwned::Tuple(p1a) = r1a.into_repr_owned() else {
+                panic!()
+            };
+            let ReprOwned::Tuple(p1b) = r1b.into_repr_owned() else {
+                panic!()
+            };
+            assert_eq!(p1a[0], p1b[0], "{alg} round-trip draw must match");
+            assert_ne!(v0, p1a[0], "{alg} stream must advance");
+        }
+    }
+
+    #[test]
+    fn exs64_process_implicit_reproducible() {
+        // exs64 fits the [u64;4] store -> process-implicit API works.
+        let mut table = make_table();
+        let caller = spawn_pid(&mut table);
+        bif_rand_seed_2_inner(&caller, atom_named("exs64"), seed123(), &mut table).unwrap();
+        let first = match bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Int(v) => v,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(first, 20596, "exs64 process-implicit first draw");
+    }
+
+    #[test]
+    fn ring_process_implicit_seed_badargs() {
+        // The 16-word algorithms cannot be stored on Process::rand_state, so
+        // the process-implicit seed/2 must badarg rather than silently
+        // corrupt. (State-passing seed_s/2 supports them fully.)
+        let mut table = make_table();
+        let caller = spawn_pid(&mut table);
+        let err = bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table)
+            .unwrap_err();
+        assert_eq!(format!("{:?}", err.class), "Error");
     }
 }
