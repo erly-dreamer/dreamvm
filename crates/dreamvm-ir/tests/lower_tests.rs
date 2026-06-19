@@ -957,6 +957,66 @@ fn all_five_fixtures_lower_without_error() {
 }
 
 // ---------------------------------------------------------------------------
+// Real fixture: `module_info(exports)` ordering matches C BEAM
+// ---------------------------------------------------------------------------
+
+/// `erlang:get_module_info(M, exports)` must return the exported functions in
+/// function-definition (code/funtab) order, NOT raw ExpT-chunk order.
+///
+/// OTP's `exported_from_module` (erl_bif_info.c) walks the runtime export
+/// table built alongside the funtab, so the observable order is the source
+/// order -- identical to `module_info(functions)` for the exported subset.
+/// The on-disk ExpT chunk is in atom-index order, which is neither source
+/// order nor a name sort. Echoing the chunk order diverged from C BEAM and
+/// broke eunit, whose `eunit_autoexport` discovers `_test` functions in
+/// `module_info(exports)` order -- so the divergence reordered (and, with a
+/// `{timeout, _}` test present, silently dropped) test results.
+///
+/// `exceptions.beam` is a faithful oracle: its source declares
+/// `raise_error/1, raise_throw/1, raise_exit/1, divide/2, raise_error_with_args/0`,
+/// whose committed ExpT chunk is in a different (atom-index) order. C BEAM's
+/// `exceptions:module_info(exports)` on the same bytes returns source order
+/// plus the compiler-appended `module_info/{0,1}`.
+#[test]
+fn module_info_exports_in_funtab_order_matches_c_beam() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("exceptions");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    let got: Vec<(String, u32)> = dm
+        .metadata
+        .exports
+        .iter()
+        .map(|(idx, arity)| {
+            let name = table
+                .by_index(idx.clone())
+                .expect("interned export atom must resolve")
+                .to_string();
+            (name, *arity)
+        })
+        .collect();
+
+    // The exact order C BEAM (OTP 29.0.1) returns from
+    // `exceptions:module_info(exports)` against these committed bytes.
+    let expected = vec![
+        ("raise_error".to_string(), 1),
+        ("raise_throw".to_string(), 1),
+        ("raise_exit".to_string(), 1),
+        ("divide".to_string(), 2),
+        ("raise_error_with_args".to_string(), 0),
+        ("module_info".to_string(), 0),
+        ("module_info".to_string(), 1),
+    ];
+
+    assert_eq!(
+        got, expected,
+        "module_info(exports) must be in C-BEAM funtab order, not ExpT-chunk order"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Real fixture: factorial structural assertions
 // ---------------------------------------------------------------------------
 

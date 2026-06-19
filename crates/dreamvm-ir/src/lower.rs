@@ -177,14 +177,27 @@ pub fn lower(
 
     // Reflection metadata for `erlang:get_module_info`.
     //
-    // Exports: walk ExpT in chunk order and intern each name. ExpT order
-    // is what OTP's module_info(exports) returns; preserve it rather than
-    // sorting.
-    let exports: Vec<(AtomIndex, u32)> = module
+    // Exports: OTP's `module_info(exports)` does NOT echo the on-disk ExpT
+    // chunk order. `erlang:get_module_info` walks the runtime's funtab
+    // (`functions_in_module` in erl_bif_info.c) and the export table built
+    // alongside it, so the observable order is the function-definition
+    // (code/funtab) order -- identical to `module_info(functions)` for the
+    // exported subset. The raw ExpT chunk is in atom-index order, which is
+    // neither source order nor a stable sort across OTP versions, so echoing
+    // it diverges from C BEAM (e.g. eunit's autoexport test discovery, which
+    // runs tests in `module_info(exports)` order). Build the export list by
+    // filtering the in-order `functions` list to the exported {name, arity}
+    // set, reproducing C BEAM's funtab-order result.
+    let exported: std::collections::HashSet<(AtomIndex, u32)> = module
         .exports
         .iter()
         .map(|e| Ok((atom_table.try_lower_atom(&e.name)?, e.arity)))
-        .collect::<Result<Vec<_>, IrError>>()?;
+        .collect::<Result<_, IrError>>()?;
+    let exports: Vec<(AtomIndex, u32)> = functions
+        .iter()
+        .map(|f| (f.name.clone(), f.arity))
+        .filter(|key| exported.contains(key))
+        .collect();
 
     // Attributes / compile info: lower the ETF blob to a dreamvm_term::Term
     // once at load time so the runtime returns it verbatim. Chunk-level
