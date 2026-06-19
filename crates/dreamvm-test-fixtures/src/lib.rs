@@ -110,6 +110,13 @@ static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
 // erlang:raise/3 verbatim-trace round-trip. Compiled WITH line info (erlc
 // default) so the Line chunk threads through to the frame locations.
 static STACKTRACE_FIDELITY_BEAM: &[u8] = include_bytes!("../fixtures/stacktrace_fidelity.beam");
+// SSH KEXINIT decode regression guard: replays OTP's `ssh_message:decode/1`
+// (decode_kex_init/3) verbatim on a real OTP 29.0.1 `ssh:daemon` first-KEXINIT
+// payload captured off the wire. Proves DREAM decodes a FOREIGN (OTP/OpenSSH)
+// daemon's KEXINIT byte-faithfully (the post-quantum + strict-kex name-lists,
+// the Cookie:128 segment, the empty trailing language lists) -- refuting the
+// "ssh-client-vs-OTP-server badarg is a KEXINIT binary-decode bug" hypothesis.
+static SSH_KEXINIT_DECODE_BEAM: &[u8] = include_bytes!("../fixtures/ssh_kexinit_decode.beam");
 // Phase 3 iter 11 reproduction: cross-module try-catch over apply/3.
 // `cross_module_try_caller` wraps `apply/3` of `cross_module_try_callee:F/0`
 // in a try-catch, asserting the catch fires for error / throw / exit / a
@@ -1274,6 +1281,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "stacktrace_fidelity" => STACKTRACE_FIDELITY_BEAM,
+        "ssh_kexinit_decode" => SSH_KEXINIT_DECODE_BEAM,
         "cross_module_try_caller" => CROSS_MODULE_TRY_CALLER_BEAM,
         "cross_module_try_callee" => CROSS_MODULE_TRY_CALLEE_BEAM,
         "cross_module_ho_fun_caller" => CROSS_MODULE_HO_FUN_CALLER_BEAM,
@@ -1860,6 +1868,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "select_arity_test",
         "seq_trace_events",
         "sieve",
+        "ssh_kexinit_decode",
         "statistics_profile_probe",
         "system_monitor_large_heap",
         "system_monitor_long_gc",

@@ -862,12 +862,37 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   `ssh_transport:is_valid_mac/3` uses; its absence raised `undef` -> caught as
   `false` -> "bad mac" on the first encrypted packet; the earlier "strict-kex
   sequence desync" was a downstream symptom the gen_tcp fix had already moved past).
-  REMAINING (filed for a dedicated ssh-client lane): DREAM's ssh **client** raises
-  `error:badarg` in `ssh_transport:handle_packet_part` parsing a FOREIGN (OTP)
-  daemon's KEXINIT, then DISCONNECTs instead of sending ECDH_INIT -- only triggers
-  against a non-DREAM peer (DREAM<->DREAM agrees). It's in the ssh client
-  KEXINIT-decode path, NOT transport/MAC/cipher (curve25519 + symmetric primitives
-  round-trip byte-exact). Needed for interop with real OpenSSH/OTP servers.
+  REMAINING (foreign-peer ssh-client lane): DREAM's ssh **client** raises
+  `error:badarg` parsing a FOREIGN (OTP/OpenSSH) daemon's KEXINIT, then
+  DISCONNECTs instead of sending ECDH_INIT -- only against a non-DREAM peer
+  (DREAM<->DREAM agrees). **The "KEXINIT binary-decode divergence" hypothesis is
+  REFUTED (2026-06-19).** A real OTP 29.0.1 `ssh:daemon` first-KEXINIT payload
+  was captured off the wire (898 bytes: post-quantum `mlkem768x25519-sha256` +
+  `kex-strict-s` name-lists, empty trailing language lists, `Cookie:128` integer
+  segment) and replayed through OTP's `ssh_message:decode/1` ->
+  `decode_kex_init/3` (verbatim, macros expanded) on DREAM. **DREAM decodes
+  these exact bytes to the SAME 14-tuple OTP returns** -- the framing math
+  (`get_length`/`payload`), the `Cookie:128` segment, `binary:split(.., [global])`
+  with empty name-lists, and the trailing bool+uint32 all round-trip byte-exact.
+  The original `handle_packet_part` attribution is a misread of
+  ssh_connection_handler.erl:1166-1184, where one `try/catch` wraps BOTH
+  `handle_packet_part` AND the inner `ssh_message:decode` (also note
+  `set_kex_overload_prefix` is a no-op for KEXINIT/op=20). So the real `badarg`
+  is DOWNSTREAM of decode -- algorithm negotiation (`handle_kexinit_msg` ->
+  `select_algorithm`/`verify_algorithm`, the `mlkem768x25519` / strict-kex /
+  ext-info offer) or a missing kex primitive -- NOT a binary-decode bug. Regression
+  guard committed: `ssh_kexinit_decode` fixture + `dreamvm-interp` test (proves
+  the decode, run via the scheduler path the live client uses). Next lane:
+  reproduce the actual client crash via a standing OTP-daemon escript handshake
+  and trace the post-decode negotiation. **SEPARATE defect found en route (NOT
+  the ssh blocker, file it):** the single-process `Vm::call` path
+  (`call_function`/`call_function_with_policy`) never seeds `process.module_table`,
+  so applying a CROSS-MODULE closure (e.g. any `lists:foldr/foldl/map(F, ..)`
+  where `F` is a closure from the caller's module) raises `undef` -- OTP runs it.
+  Same-module closure apply and the scheduler path both work; the gap is the
+  no-scheduler convenience entry not having an `Arc<DreamModule>` table to resolve
+  the closure's defining module. Fix is more invasive (Vm stores `DreamModule`
+  by value, would need an Arc-table) -- separate ticket, hot-path-sensitive.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and
