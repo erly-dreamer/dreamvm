@@ -81,6 +81,26 @@ pub fn port_data_payload(data: Vec<u8>, binary_mode: bool) -> Term {
     }
 }
 
+/// Build the line-mode `Data` payload: `{eol | noeol, Line}`.
+///
+/// In `{line, L}` mode OTP wraps the line bytes in an `eol`/`noeol` 2-tuple
+/// before the `data` tag, so the owner receives
+/// `{Port, {data, {eol, Line}}}` for a complete line and
+/// `{Port, {data, {noeol, Line}}}` for a length-capped chunk or a trailing
+/// partial line at EOF.
+///
+/// OTP: `erts/emulator/beam/io.c` `deliver_read_message`:
+/// `listp = TUPLE2(hp, (eol) ? am_eol : am_noeol, listp)`.
+pub fn port_line_data_payload(data: Vec<u8>, eol: bool, binary_mode: bool) -> Term {
+    let line = port_data_payload(data, binary_mode);
+    let tag = if eol {
+        atom_term("eol")
+    } else {
+        atom_term("noeol")
+    };
+    Term::tuple(vec![tag, line])
+}
+
 /// Build `{Port, eof}`.
 ///
 /// OTP: `erts/emulator/beam/io.c` `deliver_read_message` EOF path.
@@ -303,9 +323,12 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>, PortNameTag), Except
 
 /// Parse the `PortSettings` option list.
 ///
-/// Recognises `{args, [String]}`, `{cd, Dir}`, `binary`, `eof`,
-/// `exit_status`, and `{packet, N}`.  Raises `badarg` on any unrecognised
-/// option, matching OTP semantics (`erts/preloaded/src/erlang.erl` line 7960).
+/// Recognises `{args, [String]}`, `{cd, Dir}`, `{env, [...]}`, `binary`, `eof`,
+/// `exit_status`, `hide`, `use_stdio`/`nouse_stdio`, `stderr_to_stdout`,
+/// `stream`, `{packet, 1|2|4}`, the bare `line` atom, and `{line, L}`.  Raises
+/// `badarg` on any unrecognised option (and on `{packet, 0}` / `{packet, line}`,
+/// which OTP rejects), matching OTP semantics
+/// (`erts/preloaded/src/erlang.erl` line 7960).
 ///
 /// `{args, [...]}` is only valid for `spawn_executable`; for `spawn` it
 /// raises `badarg` (OTP raises `badarg` in this case too -- the shell gets
@@ -382,6 +405,18 @@ fn parse_one_opt(
             "binary" => *binary_mode = true,
             "eof" => *eof = true,
             "exit_status" => *exit_status = true,
+            // The bare `line` atom selects line mode with the default maximum
+            // line length of 512 bytes.
+            //
+            // OTP: `erts/emulator/beam/erl_bif_port.c` line 985:
+            //   `} else if (*nargs == am_line) { linebuf = 512; }`.
+            "line" => *packet = Some(PacketMode::Line(512)),
+            // `stream` is the default packet mode (no framing). It is an
+            // explicit no-op: OTP accepts it and leaves `packet_bytes = 0`.
+            //
+            // OTP: `erts/emulator/beam/erl_bif_port.c` line 979:
+            //   `} else if (*nargs == am_stream) { opts.packet_bytes = 0; }`.
+            "stream" => {}
             // `hide` is a Windows-only option that suppresses the console window.
             // On Linux it is a documented no-op.
             //
@@ -440,21 +475,23 @@ fn parse_one_opt(
                     *env = parse_env_list(&elems[1])?;
                 }
                 "line" => {
-                    // `{line, MaxLineLen}` -- enable line-mode delivery; each port
-                    // message delivers one complete newline-terminated line (up to
-                    // MaxLineLen bytes).  This is the form rebar_utils:sh/2 uses:
+                    // `{line, MaxLineLen}` -- enable line-mode delivery. Each
+                    // delivered unit is `{Port, {data, {eol | noeol, Line}}}`:
+                    // a complete line (<= MaxLineLen, newline stripped) is `eol`;
+                    // an over-long line is split into `noeol` chunks of
+                    // MaxLineLen bytes. This is the form rebar_utils:sh/2 uses:
                     // `open_port({spawn, Cmd}, [{line, 16384}, ...])`.
                     //
-                    // OTP: `erts/emulator/beam/erl_bif_port.c` line 862:
-                    //   `} else if (option == am_line) { linebuf = signed_val(*tp); }`
-                    // MaxLineLen must be a positive integer; we accept and use Line
-                    // mode but do not cap at the caller's limit (DREAM's line reader
-                    // already handles arbitrary lengths).
-                    match elems[1].view() {
-                        ReprView::Int(n) if n > 0 => {}
+                    // OTP: `erts/emulator/beam/erl_bif_port.c` lines 862-868:
+                    //   `} else if (option == am_line) {
+                    //        linebuf = signed_val(*tp);
+                    //        if (linebuf <= 0) goto bad_settings; }`.
+                    // MaxLineLen must be a positive small integer.
+                    let max = match elems[1].view() {
+                        ReprView::Int(n) if n > 0 => n as usize,
                         _ => return Err(badarg()),
-                    }
-                    *packet = Some(PacketMode::Line);
+                    };
+                    *packet = Some(PacketMode::Line(max));
                 }
                 // Unknown tuple option -- badarg per OTP.
                 _ => return Err(badarg()),
@@ -506,25 +543,23 @@ fn parse_env_list(t: &Term) -> Result<Vec<(String, Option<String>)>, Exception> 
     Ok(out)
 }
 
-/// Parse the `{packet, N}` option value.
+/// Parse the `{packet, N}` open_port option value.
 ///
-/// OTP accepts `0` (raw/disabled), `1`, `2`, `4` (length-prefix sizes in
-/// bytes), and `line` (deliver data line by line up to `line_length`).
-/// `raw` and `0` are synonyms.
+/// OTP's `open_port` accepts *only* `1`, `2`, and `4` (length-prefix sizes in
+/// bytes) for the `{packet, N}` tuple. Every other value -- including `0`, the
+/// atom `line`, and the atom `raw` -- is `bad_settings` (raises `badarg`). Line
+/// mode is selected by the separate `{line, L}` / bare `line` options, and the
+/// stream (no-framing) default by the `stream` atom.
 ///
-/// OTP: `erts/preloaded/src/erlang.erl` port option `{packet, PacketType}`.
+/// OTP: `erts/emulator/beam/erl_bif_port.c` lines 849-866:
+/// the `am_packet` branch switches on `packet_bytes` and `goto bad_settings`
+/// for anything other than 1/2/4 (and `is_not_small` rejects non-integers).
 fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
     match t.view() {
         ReprView::Int(n) => match n {
-            0 => Ok(PacketMode::Raw),
             1 => Ok(PacketMode::N1),
             2 => Ok(PacketMode::N2),
             4 => Ok(PacketMode::N4),
-            _ => Err(badarg()),
-        },
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "raw" => Ok(PacketMode::Raw),
-            "line" => Ok(PacketMode::Line),
             _ => Err(badarg()),
         },
         _ => Err(badarg()),
@@ -1638,6 +1673,151 @@ mod tests {
             result.is_ok(),
             "open_port with rebar_utils:sh option set must not raise badarg; got: {result:?}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // {packet, N} / line / stream option validation
+    // ------------------------------------------------------------------
+
+    fn open_with_opt(opt: Term) -> Result<Term, Exception> {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term::tuple(vec![atom_term("spawn"), Term::binary(b"true".to_vec())]);
+        let opts = build_list(vec![opt]);
+        open_port(port_name, opts, test_owner(), &mut table, &handle)
+    }
+
+    #[test]
+    fn open_port_packet_zero_raises_badarg() {
+        // OTP 29.0.1: open_port({spawn,"true"}, [{packet,0}]) raises badarg.
+        // {packet,N} accepts only 1/2/4; 0 is bad_settings.
+        // OTP: `erts/emulator/beam/erl_bif_port.c` lines 853-866.
+        let opt = Term::tuple(vec![atom_term("packet"), Term::from(0i64)]);
+        assert!(
+            open_with_opt(opt).is_err(),
+            "{{packet,0}} must raise badarg (OTP rejects it)"
+        );
+    }
+
+    #[test]
+    fn open_port_packet_three_raises_badarg() {
+        // OTP: {packet,3} is bad_settings (only 1/2/4 valid).
+        let opt = Term::tuple(vec![atom_term("packet"), Term::from(3i64)]);
+        assert!(
+            open_with_opt(opt).is_err(),
+            "{{packet,3}} must raise badarg"
+        );
+    }
+
+    #[test]
+    fn open_port_packet_line_atom_raises_badarg() {
+        // OTP: {packet,line} is bad_settings -- the `am_packet` branch requires a
+        // small integer (`is_not_small` -> bad_settings). Line mode is selected
+        // by {line,L} / the bare `line` atom, not via {packet, line}.
+        // OTP: `erts/emulator/beam/erl_bif_port.c` lines 850-852.
+        let opt = Term::tuple(vec![atom_term("packet"), atom_term("line")]);
+        assert!(
+            open_with_opt(opt).is_err(),
+            "{{packet,line}} must raise badarg (OTP rejects it)"
+        );
+    }
+
+    #[test]
+    fn open_port_packet_two_is_accepted() {
+        // OTP: {packet,2} is valid.
+        let opt = Term::tuple(vec![atom_term("packet"), Term::from(2i64)]);
+        assert!(open_with_opt(opt).is_ok(), "{{packet,2}} must be accepted");
+    }
+
+    #[test]
+    fn open_port_bare_line_atom_is_accepted() {
+        // OTP 29.0.1: open_port({spawn,"true"}, [line]) is accepted (line mode,
+        // linebuf 512). OTP: `erts/emulator/beam/erl_bif_port.c` line 985.
+        assert!(
+            open_with_opt(atom_term("line")).is_ok(),
+            "bare `line` atom must be accepted (OTP line mode, 512)"
+        );
+    }
+
+    #[test]
+    fn open_port_stream_atom_is_accepted() {
+        // OTP 29.0.1: open_port({spawn,"true"}, [stream]) is accepted (no
+        // framing -- the default). OTP: `erts/emulator/beam/erl_bif_port.c`
+        // line 979 (`am_stream` -> packet_bytes = 0).
+        assert!(
+            open_with_opt(atom_term("stream")).is_ok(),
+            "`stream` atom must be accepted (default no-framing mode)"
+        );
+    }
+
+    #[test]
+    fn parse_line_tuple_captures_max_length() {
+        // {line, L} must select Line(L), not a fixed length. Verified via the
+        // PacketMode the parser produces.
+        let opt = Term::tuple(vec![atom_term("line"), Term::from(7i64)]);
+        let mut packet: Option<PacketMode> = None;
+        let mut args = Vec::new();
+        let (mut cd, mut bin, mut eof, mut exit_status, mut env, mut s2s) =
+            (None, false, false, false, Vec::new(), false);
+        parse_one_opt(
+            &opt,
+            PortNameTag::Spawn,
+            &mut args,
+            &mut cd,
+            &mut bin,
+            &mut eof,
+            &mut exit_status,
+            &mut packet,
+            &mut env,
+            &mut s2s,
+        )
+        .expect("{line,7} must parse");
+        assert_eq!(packet, Some(PacketMode::Line(7)));
+    }
+
+    #[test]
+    fn parse_line_zero_raises_badarg() {
+        // OTP: {line, L} with L <= 0 is bad_settings.
+        // OTP: `erts/emulator/beam/erl_bif_port.c` lines 866-868.
+        let opt = Term::tuple(vec![atom_term("line"), Term::from(0i64)]);
+        let mut packet: Option<PacketMode> = None;
+        let mut args = Vec::new();
+        let (mut cd, mut bin, mut eof, mut exit_status, mut env, mut s2s) =
+            (None, false, false, false, Vec::new(), false);
+        let r = parse_one_opt(
+            &opt,
+            PortNameTag::Spawn,
+            &mut args,
+            &mut cd,
+            &mut bin,
+            &mut eof,
+            &mut exit_status,
+            &mut packet,
+            &mut env,
+            &mut s2s,
+        );
+        assert!(r.is_err(), "{{line,0}} must raise badarg");
+    }
+
+    #[test]
+    fn port_line_data_payload_wraps_eol_and_noeol() {
+        // Line-mode payload must be `{eol, Line}` / `{noeol, Line}`.
+        // OTP: `erts/emulator/beam/io.c` `deliver_read_message` line path.
+        for (eol, tag) in [(true, "eol"), (false, "noeol")] {
+            let payload = port_line_data_payload(b"hi".to_vec(), eol, true);
+            let ReprOwned::Tuple(elems) = payload.into_repr_owned() else {
+                panic!("line payload must be a 2-tuple");
+            };
+            assert_eq!(elems.len(), 2);
+            assert!(
+                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == tag),
+                "line payload tag must be `{tag}`"
+            );
+            assert!(
+                matches!(elems[1].view(), ReprView::Binary(_)),
+                "line payload (binary mode) must carry a binary"
+            );
+        }
     }
 
     // ------------------------------------------------------------------

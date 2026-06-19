@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_process::ExitReason;
 use dreamvm_term::Term;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
@@ -67,8 +67,17 @@ use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 /// - `N1` / `N2` / `N4`: big-endian length prefix of 1/2/4 bytes
 ///   followed by exactly that many data bytes.  Each framed unit
 ///   is delivered as a single `PortMessage::Data`.
-/// - `Line`: deliver complete newline-terminated lines (newline excluded
-///   from the delivered bytes, matching OTP's `line` mode).
+/// - `Line(max)`: line-buffered delivery (`{line, max}` / the bare `line`
+///   option which uses 512). Each delivered unit is a [`PortMessage::LineData`]
+///   carrying the line bytes and an `eol` flag. A complete line (ended by `\n`,
+///   newline stripped) delivers `eol = true`; a line longer than `max` is split
+///   into `eol = false` chunks of `max` bytes each, with the final newline-
+///   terminated remainder delivered `eol = true`. A trailing partial line at
+///   EOF (no `\n`) delivers `eol = false`.
+///
+///   OTP: `erts/emulator/beam/io.c` `read_linebuf` (`LINEBUF_EOL` /
+///   `LINEBUF_NOEOL`); `deliver_read_message` wraps line data as
+///   `{eol | noeol, Line}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PacketMode {
     /// No framing. Pass data through as it arrives (default).
@@ -80,11 +89,13 @@ pub enum PacketMode {
     N2,
     /// 4-byte big-endian length prefix.
     N4,
-    /// Line mode: deliver one complete line per `PortMessage::Data`.
+    /// Line mode with a maximum line length (the `{line, L}` open_port option;
+    /// the bare `line` atom uses 512).
     ///
-    /// The newline character is stripped before delivery, matching OTP's
-    /// `{packet, line}` behaviour.
-    Line,
+    /// Each delivered unit is a [`PortMessage::LineData`] carrying the line
+    /// bytes and an `eol` flag, matching OTP's `{eol | noeol, Line}` line-buffer
+    /// framing (`erts/emulator/beam/io.c` `read_linebuf`).
+    Line(usize),
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +204,20 @@ pub struct PortConfig {
 pub enum PortMessage {
     /// Stdout data arrived from the child.
     Data(Vec<u8>),
+    /// A line-mode data unit: the line bytes plus an `eol` flag. `eol = true`
+    /// means the line was terminated by a newline (or is the final newline-
+    /// terminated remainder of an over-long line); `eol = false` means the
+    /// chunk hit the `{line, L}` length cap or is a trailing partial line at
+    /// EOF. Delivered to the owner as `{Port, {data, {eol | noeol, Line}}}`.
+    ///
+    /// OTP: `erts/emulator/beam/io.c` `deliver_read_message` line-buffer path
+    /// wraps the data as `TUPLE2(hp, eol ? am_eol : am_noeol, listp)`.
+    LineData {
+        /// The line bytes (newline stripped).
+        bytes: Vec<u8>,
+        /// `true` for a complete (`eol`) line, `false` for a `noeol` chunk.
+        eol: bool,
+    },
     /// Child stdout closed (EOF on the pipe). Emitted only with the `eof`
     /// (soft-eof) option; otherwise EOF produces an [`Exit`](Self::Exit).
     Eof,
@@ -242,6 +267,13 @@ pub struct Port {
 
     /// Whether `{Port, {data, Data}}` payloads are binaries or byte lists.
     pub binary_mode: bool,
+
+    /// Packet framing mode. On the write path (`port_command`), packet 1/2/4
+    /// modes prepend a big-endian length header of that many bytes to each
+    /// command, matching OTP's `outputv`
+    /// (`erts/emulator/sys/unix/sys_drivers.c` line 1055). `Raw`/`Line` write
+    /// the payload bytes unframed.
+    pub packet: PacketMode,
 
     /// Stdin write handle, shared with the async write future.
     ///
@@ -497,6 +529,7 @@ impl Port {
                 name: config.program.clone(),
                 os_pid,
                 binary_mode: config.binary_mode,
+                packet: config.packet,
                 stdin: Arc::new(AsyncMutex::new(stdin)),
                 messages: rx,
                 child: None, // child moved into reader task
@@ -512,6 +545,7 @@ impl Port {
             name: config.program.clone(),
             os_pid,
             binary_mode: config.binary_mode,
+            packet: config.packet,
             stdin: Arc::new(AsyncMutex::new(stdin)),
             messages: rx,
             child: Some(child),
@@ -537,13 +571,29 @@ impl Port {
     /// The stdin handle is shared via `Arc<AsyncMutex<_>>` so it can be moved
     /// into the async future without exclusive ownership of `Port`.
     ///
+    /// ## Packet framing on output
+    ///
+    /// In `{packet, 1 | 2 | 4}` mode the driver prepends a big-endian length
+    /// header of that many bytes ahead of each command's payload, matching
+    /// OTP's `outputv` (`erts/emulator/sys/unix/sys_drivers.c` line 1055:
+    /// `put_int32(len, lb); lbp = lb + (4-pb); iov[0] = {lbp, pb}`). `Raw` and
+    /// `Line` modes write the payload unframed.
+    ///
+    /// A payload too large for the header width (`> 0xff` for packet-1,
+    /// `> 0xffff` for packet-2) raises `badarg`. OTP instead lets
+    /// `port_command` return and asynchronously fails the port with `EINVAL`
+    /// (`driver_failure_posix`, line 1071); DREAM surfaces the same invalid
+    /// command loudly as a synchronous `badarg` rather than a silent port death.
+    ///
     /// OTP: `port_command(Port, Data)` -- `erl_port.c` `erts_port_command`.
     /// The BEAM process is suspended until the port accepts the command; the
     /// write is genuinely async (the pipe buffer may be full).
     pub fn write(&mut self, data: &[u8]) -> Result<BifReturn, Exception> {
+        let payload_len = data.len();
+        let framed = frame_packet_output(self.packet, data)?;
+
         let stdin_arc = Arc::clone(&self.stdin);
         let bytes_out = Arc::clone(&self.bytes_out);
-        let data = data.to_vec();
         let fut = async move {
             let true_atom =
                 Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"));
@@ -556,13 +606,13 @@ impl Port {
                     // Return the error atom; the caller raises `badarg`.
                     error_atom
                 }
-                Some(stdin) => match stdin.write_all(&data).await {
+                Some(stdin) => match stdin.write_all(&framed).await {
                     Ok(()) => {
-                        // Count only bytes actually written to the child's
-                        // stdin. OTP increments `prt->bytes_out` once the
-                        // driver has accepted the command payload
-                        // (`io.c` lines 1402 / 1514).
-                        bytes_out.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        // Count only the command *payload* bytes, not the packet
+                        // header. OTP increments `prt->bytes_out` by the command
+                        // size in `erts_port_output` before `outputv` prepends
+                        // the header (`io.c` lines 1402 / 1514).
+                        bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
                         true_atom
                     }
                     Err(_) => {
@@ -646,6 +696,43 @@ impl Port {
 }
 
 // ---------------------------------------------------------------------------
+// Packet-mode stdin framing
+// ---------------------------------------------------------------------------
+
+/// Prepend the big-endian packet length header to an outgoing command payload.
+///
+/// In `{packet, 1 | 2 | 4}` mode OTP's `outputv` prepends a `pb`-byte big-endian
+/// length header (`erts/emulator/sys/unix/sys_drivers.c` line 1055). `Raw` and
+/// `Line` modes write the payload unframed. A payload whose length does not fit
+/// the header width returns `badarg` (OTP fails the port with `EINVAL` -- see
+/// [`Port::write`] for the deviation note).
+fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exception> {
+    let pb = match mode {
+        PacketMode::Raw | PacketMode::Line(_) => return Ok(payload.to_vec()),
+        PacketMode::N1 => 1usize,
+        PacketMode::N2 => 2,
+        PacketMode::N4 => 4,
+    };
+    let len = payload.len();
+    // OTP: `(pb == 2 && len > 0xffff) || (pb == 1 && len > 0xff)` -> EINVAL.
+    // packet-4 covers the full 32-bit range, so only 1/2 can overflow here.
+    let max = match pb {
+        1 => 0xff,
+        2 => 0xffff,
+        _ => u32::MAX as usize,
+    };
+    if len > max {
+        return Err(Exception::badarg_no_interner());
+    }
+    // Big-endian header: the low `pb` bytes of the 32-bit length.
+    let be = (len as u32).to_be_bytes();
+    let mut out = Vec::with_capacity(pb + len);
+    out.extend_from_slice(&be[4 - pb..]);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // Packet-mode stdout reader
 // ---------------------------------------------------------------------------
 
@@ -677,7 +764,7 @@ async fn read_stdout_framed(
         PacketMode::N1 => read_n_byte_prefix(stdout, tx, notify, bytes_in, 1).await,
         PacketMode::N2 => read_n_byte_prefix(stdout, tx, notify, bytes_in, 2).await,
         PacketMode::N4 => read_n_byte_prefix(stdout, tx, notify, bytes_in, 4).await,
-        PacketMode::Line => read_lines(stdout, tx, notify, bytes_in).await,
+        PacketMode::Line(max) => read_lines(stdout, tx, notify, bytes_in, max).await,
     }
 }
 
@@ -787,42 +874,127 @@ async fn read_n_byte_prefix(
     }
 }
 
-/// Line mode: deliver one newline-terminated line per `PortMessage::Data`.
+/// Line mode: deliver line-buffered data as [`PortMessage::LineData`] units.
 ///
-/// The newline character (`\n`) is stripped before delivery, matching OTP's
-/// `{packet, line}` behaviour.  Carriage returns (`\r`) before the newline
-/// are preserved (OTP does not strip CR; only `\n` is the delimiter).
+/// Each complete line (terminated by `\n`, newline stripped) up to `max` bytes
+/// is delivered with `eol = true`.  A line longer than `max` is split into
+/// `eol = false` chunks of exactly `max` bytes, with the final newline-
+/// terminated remainder delivered `eol = true`.  A trailing partial line at
+/// EOF (no `\n`) is flushed with `eol = false`.
 ///
-/// OTP: `erts/emulator/beam/io.c` `ERTS_PORT_IOFLAGS_IS_LINE` path.
+/// `max` is the `{line, L}` length cap (the bare `line` atom uses 512).
+///
+/// `\n` is the line delimiter. A `\r` immediately followed by `\n` (CRLF) is
+/// dropped -- only the `\n` ends the line and the CR is not delivered. A `\r`
+/// followed by any other byte is preserved. This mirrors OTP's `read_linebuf`
+/// CR-hold states (`LINEBUF_CR_INSIDE` / `LINEBUF_CR_AFTER`): the CR is held
+/// back and only materialised into the line when the following byte is not a
+/// `\n`.
+///
+/// OTP: `erts/emulator/beam/io.c` `read_linebuf` -- `LINEBUF_EOL` when a `\n`
+/// is seen, `LINEBUF_NOEOL` when the buffer fills first, plus the CR-hold
+/// states; `deliver_read_message` wraps each unit as `{eol | noeol, Line}`.
 ///
 /// Fires `notify.notify_one()` after each successful send.
 async fn read_lines(
-    stdout: ChildStdout,
+    mut stdout: ChildStdout,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
+    max: usize,
 ) -> bool {
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
+    // `pending` accumulates bytes of the current (not-yet-terminated) line.
+    let mut pending: Vec<u8> = Vec::new();
+    // `cr_held` is set when the previous byte was a `\r` that has not yet been
+    // committed to `pending` -- mirrors OTP's `LINEBUF_CR_INSIDE` state. If the
+    // next byte is `\n` the CR is dropped (CRLF); otherwise the CR is committed.
+    let mut cr_held = false;
+    let mut buf = vec![0u8; 4096];
+
+    // Emit a single LineData unit, accounting for its bytes. Returns `false`
+    // if the receiver was dropped (port closed before EOF).
+    async fn emit(
+        tx: &mpsc::Sender<PortMessage>,
+        notify: &Notify,
+        bytes_in: &AtomicU64,
+        bytes: Vec<u8>,
+        eol: bool,
+    ) -> bool {
+        let len = bytes.len();
+        if tx.send(PortMessage::LineData { bytes, eol }).await.is_err() {
+            return false;
+        }
+        bytes_in.fetch_add(len as u64, Ordering::Relaxed);
+        notify.notify_one();
+        true
+    }
+
     loop {
-        line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) => return true, // EOF
-            Ok(_) => {
-                // Strip the trailing newline; deliver the rest as bytes.
-                let bytes = if line.ends_with('\n') {
-                    line.as_bytes()[..line.len() - 1].to_vec()
-                } else {
-                    line.as_bytes().to_vec()
-                };
-                let len = bytes.len();
-                if tx.send(PortMessage::Data(bytes)).await.is_err() {
+        let n = match stdout.read(&mut buf).await {
+            Ok(0) => {
+                // EOF. A held CR with no following byte is a real trailing byte:
+                // commit it before the final flush.
+                if cr_held {
+                    pending.push(b'\r');
+                }
+                // Flush any trailing partial line as a `noeol` unit, but only
+                // when non-empty: a stream that ends exactly on a newline leaves
+                // `pending` empty and OTP emits nothing further.
+                if !pending.is_empty()
+                    && !emit(tx, notify, bytes_in, std::mem::take(&mut pending), false).await
+                {
                     return false;
                 }
-                bytes_in.fetch_add(len as u64, Ordering::Relaxed);
-                notify.notify_one();
+                return true;
             }
-            Err(_) => return true,
+            Ok(n) => n,
+            Err(_) => return true, // read error -- treat as EOF
+        };
+
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                // CRLF: a held CR is dropped (the `\n` is the delimiter).
+                cr_held = false;
+                // Complete line: deliver pending (newline stripped) as `eol`.
+                // This fires even when `pending` is exactly `max` bytes long: OTP
+                // checks for the newline at the top of `read_linebuf` *before* the
+                // FULL->NOEOL transition, so a line of exactly `max` bytes followed
+                // by `\n` is `{eol, Line}`, not `{noeol, Line}` + `{eol, <<>>}`.
+                if !emit(tx, notify, bytes_in, std::mem::take(&mut pending), true).await {
+                    return false;
+                }
+                continue;
+            }
+
+            // A held CR was not followed by `\n`: commit it as a normal byte
+            // (it counts toward the line length, like any other byte).
+            if cr_held {
+                cr_held = false;
+                if pending.len() == max
+                    && !emit(tx, notify, bytes_in, std::mem::take(&mut pending), false).await
+                {
+                    return false;
+                }
+                pending.push(b'\r');
+            }
+
+            if b == b'\r' {
+                // Hold the CR: its fate depends on whether the next byte is `\n`.
+                cr_held = true;
+                continue;
+            }
+
+            // Over-long line: flush a `noeol` chunk only once the buffer is
+            // already full (`max` bytes) AND the next byte is a non-newline.
+            // OTP's LINEBUF_FULL state defers the emit until it sees the byte
+            // past the cap (`read_linebuf` LINEBUF_FULL arm), so the split lands
+            // one byte later than a naive `len >= max` flush.
+            if pending.len() == max
+                && !emit(tx, notify, bytes_in, std::mem::take(&mut pending), false).await
+            {
+                return false;
+            }
+            pending.push(b);
         }
     }
 }
@@ -1140,6 +1312,332 @@ mod tests {
             !msgs.iter().any(|m| matches!(m, PortMessage::Exit(_))),
             "`eof` option must suppress the port-exit signal, got {msgs:?}"
         );
+    }
+
+    /// Drain a port until a terminal condition, sleeping in short bursts so the
+    /// reader task has time to produce output without a fixed long sleep.
+    /// Returns every message drained.
+    fn drain_until_quiet(port: &mut Port, handle: &tokio::runtime::Handle) -> Vec<PortMessage> {
+        let mut all = Vec::new();
+        // Up to ~1s total in 50ms bursts; stop early once we have seen an exit
+        // or two consecutive empty drains after receiving data.
+        let mut empty_streak = 0;
+        for _ in 0..20 {
+            handle
+                .block_on(async { tokio::time::sleep(std::time::Duration::from_millis(50)).await });
+            let batch = port.drain_messages();
+            if batch.is_empty() {
+                empty_streak += 1;
+                if !all.is_empty() && empty_streak >= 2 {
+                    break;
+                }
+            } else {
+                empty_streak = 0;
+                let saw_exit = batch
+                    .iter()
+                    .any(|m| matches!(m, PortMessage::Exit(_) | PortMessage::Eof));
+                all.extend(batch);
+                if saw_exit {
+                    break;
+                }
+            }
+        }
+        all
+    }
+
+    fn line_units(msgs: &[PortMessage]) -> Vec<(Vec<u8>, bool)> {
+        msgs.iter()
+            .filter_map(|m| {
+                if let PortMessage::LineData { bytes, eol } = m {
+                    Some((bytes.clone(), *eol))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn line_mode_wraps_complete_line_as_eol() {
+        // OTP 29.0.1: open_port({spawn, "printf 'hello\\n'"}, [{line,80},binary])
+        // delivers {P, {data, {eol, <<"hello">>}}}.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "printf 'hello\\nwo'".to_string()],
+            binary_mode: true,
+            packet: PacketMode::Line(80),
+            eof: true,
+            ..Default::default()
+        };
+        let id = make_port_id(20);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/sh must succeed");
+
+        let msgs = drain_until_quiet(&mut port, &handle);
+        let units = line_units(&msgs);
+        // Complete line "hello" => eol; trailing partial "wo" => noeol at EOF.
+        assert_eq!(
+            units,
+            vec![(b"hello".to_vec(), true), (b"wo".to_vec(), false)],
+            "line mode must wrap data as eol/noeol, got {msgs:?}"
+        );
+        port.close(&handle);
+    }
+
+    #[test]
+    fn line_mode_splits_overlong_line_into_noeol_chunks() {
+        // OTP 29.0.1: open_port({spawn, "printf 'abcdefXY\\nZ'"}, [{line,3},...])
+        // delivers [{noeol,<<"abc">>},{noeol,<<"def">>},{eol,<<"XY">>}] then the
+        // trailing "Z" as {noeol,<<"Z">>} at EOF.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "printf 'abcdefXY\\nZ'".to_string()],
+            binary_mode: true,
+            packet: PacketMode::Line(3),
+            eof: true,
+            ..Default::default()
+        };
+        let id = make_port_id(21);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/sh must succeed");
+
+        let msgs = drain_until_quiet(&mut port, &handle);
+        let units = line_units(&msgs);
+        assert_eq!(
+            units,
+            vec![
+                (b"abc".to_vec(), false),
+                (b"def".to_vec(), false),
+                (b"XY".to_vec(), true),
+                (b"Z".to_vec(), false),
+            ],
+            "over-long line must split into noeol chunks of L bytes, got {msgs:?}"
+        );
+        port.close(&handle);
+    }
+
+    #[test]
+    fn line_mode_exact_newline_end_emits_no_trailing_unit() {
+        // A stream ending exactly on a newline produces a single eol unit and
+        // nothing further (no spurious empty noeol). OTP does the same.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "printf 'one\\n'".to_string()],
+            binary_mode: true,
+            packet: PacketMode::Line(80),
+            eof: true,
+            ..Default::default()
+        };
+        let id = make_port_id(22);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/sh must succeed");
+
+        let msgs = drain_until_quiet(&mut port, &handle);
+        let units = line_units(&msgs);
+        assert_eq!(
+            units,
+            vec![(b"one".to_vec(), true)],
+            "exact-newline end must emit one eol unit and nothing more, got {msgs:?}"
+        );
+        port.close(&handle);
+    }
+
+    #[test]
+    fn frame_packet_output_prepends_be_length_header() {
+        // OTP `outputv` prepends a `pb`-byte big-endian length header.
+        // Verified against OTP 29.0.1: a {packet,2} `port_command(P, <<"hi">>)`
+        // puts `00 02 68 69` on the child's stdin (captured via `od`).
+        // OTP: `erts/emulator/sys/unix/sys_drivers.c` line 1055.
+        assert_eq!(
+            frame_packet_output(PacketMode::N2, b"hi").unwrap(),
+            vec![0x00, 0x02, b'h', b'i'],
+            "packet-2 must prepend a 2-byte BE length"
+        );
+        assert_eq!(
+            frame_packet_output(PacketMode::N1, b"hi").unwrap(),
+            vec![0x02, b'h', b'i'],
+            "packet-1 must prepend a 1-byte length"
+        );
+        assert_eq!(
+            frame_packet_output(PacketMode::N4, b"hi").unwrap(),
+            vec![0x00, 0x00, 0x00, 0x02, b'h', b'i'],
+            "packet-4 must prepend a 4-byte BE length"
+        );
+        // Raw and Line modes write the payload unframed.
+        assert_eq!(frame_packet_output(PacketMode::Raw, b"hi").unwrap(), b"hi");
+        assert_eq!(
+            frame_packet_output(PacketMode::Line(80), b"hi").unwrap(),
+            b"hi"
+        );
+    }
+
+    #[test]
+    fn frame_packet_output_rejects_overflow() {
+        // packet-1 caps at 255 bytes, packet-2 at 65535. Over-cap payloads are
+        // EINVAL in OTP (the port fails); DREAM surfaces badarg.
+        // OTP: `erts/emulator/sys/unix/sys_drivers.c` line 1069.
+        let big1 = vec![0u8; 256];
+        assert!(
+            frame_packet_output(PacketMode::N1, &big1).is_err(),
+            "packet-1 payload > 255 bytes must be rejected"
+        );
+        let exactly255 = vec![0u8; 255];
+        assert!(
+            frame_packet_output(PacketMode::N1, &exactly255).is_ok(),
+            "packet-1 payload of exactly 255 bytes is valid"
+        );
+        let big2 = vec![0u8; 0x1_0000];
+        assert!(
+            frame_packet_output(PacketMode::N2, &big2).is_err(),
+            "packet-2 payload > 65535 bytes must be rejected"
+        );
+    }
+
+    #[test]
+    fn port_command_packet2_frames_wire_bytes_end_to_end() {
+        // Full path: a {packet,2} port_command must put `00 02 68 69` on the
+        // child's actual stdin. Capture the wire bytes by piping stdin to a
+        // temp file via `sh -c 'cat > FILE'`.
+        let handle = local_handle();
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("dream_pkt2_wire_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), format!("cat > {}", path.display())],
+            binary_mode: true,
+            packet: PacketMode::N2,
+            ..Default::default()
+        };
+        let id = make_port_id(30);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/sh must succeed");
+
+        {
+            let _guard = handle.enter();
+            port.write(b"hi").expect("packet-2 write must succeed");
+        }
+        // Close stdin so `cat` sees EOF and flushes the file.
+        port.close(&handle);
+        // Give the child time to flush + exit.
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let wire = std::fs::read(&path).expect("capture file must exist");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            wire,
+            vec![0x00, 0x02, b'h', b'i'],
+            "packet-2 wire bytes must be the 2-byte BE header + payload"
+        );
+    }
+
+    #[test]
+    fn line_mode_strips_crlf_but_keeps_lone_cr() {
+        // OTP 29.0.1: line mode drops the CR in a CRLF (only `\n` is the
+        // delimiter) but keeps a lone CR not followed by `\n`.
+        //   printf 'a\r\nx\ry\n' => [{eol,<<"a">>}, {eol,<<"x\ry">>}].
+        // OTP: `erts/emulator/beam/io.c` `read_linebuf` CR-hold states.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "printf 'a\\r\\nx\\ry\\n'".to_string()],
+            binary_mode: true,
+            packet: PacketMode::Line(80),
+            eof: true,
+            ..Default::default()
+        };
+        let id = make_port_id(32);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/sh must succeed");
+
+        let msgs = drain_until_quiet(&mut port, &handle);
+        let units = line_units(&msgs);
+        assert_eq!(
+            units,
+            vec![(b"a".to_vec(), true), (b"x\ry".to_vec(), true)],
+            "CRLF must drop the CR; a lone CR must be kept, got {msgs:?}"
+        );
+        port.close(&handle);
+    }
+
+    #[test]
+    fn packet2_round_trip_through_cat() {
+        // Bidirectional packet-2: writing <<"hello">> through a {packet,2} port
+        // backed by `cat` (which echoes the framed bytes verbatim) must deliver
+        // back exactly <<"hello">> -- the write framer and read deframer agree.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/cat".to_string(),
+            binary_mode: true,
+            packet: PacketMode::N2,
+            ..Default::default()
+        };
+        let id = make_port_id(31);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/cat must succeed");
+
+        {
+            let _guard = handle.enter();
+            port.write(b"hello").expect("packet-2 write must succeed");
+        }
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        let msgs = port.drain_messages();
+        let data = msgs.iter().find_map(|m| {
+            if let PortMessage::Data(b) = m {
+                Some(b.clone())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            data.expect("cat must echo the framed packet back"),
+            b"hello",
+            "packet-2 round-trip must strip the header and recover the payload"
+        );
+        port.close(&handle);
+    }
+
+    #[test]
+    fn line_mode_exact_length_then_newline_is_eol_not_noeol() {
+        // A line of exactly `L` bytes terminated by a newline is a single
+        // `{eol, Line}`, NOT `{noeol, Line}` + `{eol, <<>>}`. OTP checks for the
+        // newline at the top of `read_linebuf` before the FULL->NOEOL transition,
+        // so the cap-length split lands one byte late.
+        //
+        // OTP 29.0.1: open_port({spawn,"printf 'abc\\ndef\\n'"}, [{line,3},...])
+        // => [{eol,<<"abc">>}, {eol,<<"def">>}].
+        let handle = local_handle();
+        let cfg = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "printf 'abc\\ndef\\n'".to_string()],
+            binary_mode: true,
+            packet: PacketMode::Line(3),
+            eof: true,
+            ..Default::default()
+        };
+        let id = make_port_id(23);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/sh must succeed");
+
+        let msgs = drain_until_quiet(&mut port, &handle);
+        let units = line_units(&msgs);
+        assert_eq!(
+            units,
+            vec![(b"abc".to_vec(), true), (b"def".to_vec(), true)],
+            "exact-length line + newline must be eol, not a noeol split, got {msgs:?}"
+        );
+        port.close(&handle);
     }
 
     #[test]

@@ -2492,6 +2492,7 @@ impl Scheduler {
     ///
     /// OTP shapes (`erts/emulator/beam/io.c` `deliver_read_message`):
     /// - `Data`       -> `{Port, {data, Data}}`
+    /// - `LineData`   -> `{Port, {data, {eol | noeol, Line}}}` (line mode)
     /// - `Eof`        -> `{Port, eof}`
     /// - `ExitStatus` -> `{Port, {exit_status, N}}`
     /// - `Closed`     -> `{Port, closed}`
@@ -2502,6 +2503,19 @@ impl Scheduler {
                 Term::tuple(vec![
                     self.intern_atom("data"),
                     dreamvm_port::ops::port_data_payload(bytes.clone(), binary_mode),
+                ]),
+            ]),
+            // Line mode: the data payload is wrapped in `{eol | noeol, Line}`.
+            // OTP: `erts/emulator/beam/io.c` `deliver_read_message` line-buffer
+            // path: `{Port, {data, {eol | noeol, Line}}}`.
+            PortMessage::LineData { bytes, eol } => Term::tuple(vec![
+                port_term.clone(),
+                Term::tuple(vec![
+                    self.intern_atom("data"),
+                    Term::tuple(vec![
+                        self.intern_atom(if *eol { "eol" } else { "noeol" }),
+                        dreamvm_port::ops::port_data_payload(bytes.clone(), binary_mode),
+                    ]),
                 ]),
             ]),
             PortMessage::Eof => Term::tuple(vec![port_term.clone(), self.intern_atom("eof")]),

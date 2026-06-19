@@ -440,6 +440,102 @@ fn port_stdout_delivered_to_owner_mailbox() {
         .exit_process(&spinner, ExitReason::Normal);
 }
 
+/// A line-mode (`{line, L}`) port delivers `{Port, {data, {eol, Line}}}` into
+/// the owner mailbox -- the full scheduler-path proof of the eol/noeol wrap.
+///
+/// OTP 29.0.1: `open_port({spawn, "printf 'hi\\n'"}, [{line,80}, binary])`
+/// delivers `{P, {data, {eol, <<"hi">>}}}`.
+/// OTP: `erts/emulator/beam/io.c` `deliver_read_message` line-buffer path.
+#[test]
+fn port_line_mode_delivers_eol_wrapped_data() {
+    use dreamvm_port::{PacketMode, PortConfig};
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _guard = rt.enter();
+
+    let mut sched = scheduler();
+
+    let owner = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&owner)
+        .expect("owner live")
+        .status = ProcessStatus::Waiting;
+
+    let cfg = PortConfig {
+        program: "/bin/sh".to_string(),
+        args: vec!["-c".to_string(), "printf 'hi\\n'".to_string()],
+        binary_mode: true,
+        packet: PacketMode::Line(80),
+        eof: true,
+        ..Default::default()
+    };
+    let handle = tokio::runtime::Handle::current();
+    sched
+        .port_table_mut()
+        .open_port(&cfg, owner.clone(), &handle)
+        .expect("open line-mode port");
+
+    let atom_table = AtomTable::default();
+    let (module, func) = spinner_module(&atom_table, "spinner_line_mode");
+    let spinner = sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    for _ in 0..50 {
+        sched.run_one();
+        let got = sched
+            .process_table()
+            .get(&owner)
+            .map(|p| !p.mailbox.is_empty())
+            .unwrap_or(false);
+        if got {
+            break;
+        }
+    }
+
+    let proc = sched.process_table().get(&owner).expect("owner live");
+    let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
+        matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
+            && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
+                && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
+    });
+    let data_msg = data_msg.expect("owner must receive a {Port, {data, _}} message");
+    // Full shape must be {Port, {data, {eol, <<"hi">>}}}.
+    let ReprView::Tuple(e) = data_msg.view() else {
+        panic!("outer must be a 2-tuple");
+    };
+    assert!(
+        matches!(e[0].view(), ReprView::Port(_)),
+        "element 0 is the Port"
+    );
+    let ReprView::Tuple(inner) = e[1].view() else {
+        panic!("inner must be {{data, _}}");
+    };
+    let ReprView::Tuple(line) = inner[1].view() else {
+        panic!("line-mode payload must be a {{eol|noeol, Line}} 2-tuple, not bare data");
+    };
+    assert_eq!(line.len(), 2, "line payload must be a 2-tuple");
+    assert!(
+        matches!(line[0].view(), ReprView::Atom(a) if a.atom().as_str() == "eol"),
+        "complete line must be tagged `eol`"
+    );
+    assert!(
+        matches!(line[1].view(), ReprView::Binary(b) if b == b"hi"),
+        "line payload must be the newline-stripped bytes `hi`"
+    );
+
+    sched
+        .process_table_mut()
+        .exit_process(&spinner, ExitReason::Normal);
+}
+
 /// A real `/bin/echo` port in the default non-binary mode delivers a byte list.
 #[test]
 fn port_stdout_default_mode_delivered_as_byte_list() {

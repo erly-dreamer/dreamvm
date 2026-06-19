@@ -72,8 +72,15 @@ command.
 - `open_port/2` for `{spawn, Cmd}` (via `/bin/sh -c Cmd`, matching C BEAM
   semantics) and `{spawn_executable, Path}` (direct exec with explicit args).
 - Port option parsing: `{args, [String]}` (spawn_executable only), `{cd, Dir}`,
-  `{env, [{Key, Val | false}]}`, `binary`, `eof`, `exit_status`,
-  `{packet, N}` (0/raw/1/2/4/line). Unknown options raise `badarg` per OTP.
+  `{env, [{Key, Val | false}]}`, `binary`, `eof`, `exit_status`, `stream`,
+  `hide`, `use_stdio`/`nouse_stdio`, `stderr_to_stdout`, `{packet, 1|2|4}`,
+  the bare `line` atom (line mode, max 512), and `{line, L}`. `{packet, N}`
+  accepts only 1/2/4 -- `{packet, 0}` and `{packet, line}` raise `badarg`, as
+  in OTP (`erl_bif_port.c` lines 849-866). Line mode delivers
+  `{Port, {data, {eol | noeol, Line}}}` (`deliver_read_message` line-buffer
+  path): a complete line up to `L` bytes is `eol`; an over-long line splits
+  into `noeol` chunks of `L` bytes; a trailing partial line at EOF is `noeol`.
+  Unknown options raise `badarg` per OTP.
 
 ### Child-spawn environment: the VM env table is the base
 
@@ -246,8 +253,9 @@ env model and the documented `std::env` boundary. The crate depends on
 - [x] stdin write (`port_command/2`) async via trap_io / BifReturn::Trap.
 - [x] `port_command/2`, `port_close/1`, `port_connect/2`, `port_info/1-2` implemented.
 - [x] `port_info/1-2` include `connected` key (owner stored as `erly_symbols::Pid`).
-- [x] `{packet, N}` framing: `PacketMode` enum (Raw/N1/N2/N4/Line) in `PortConfig`;
-  applied by stdout reader task.
+- [x] `{packet, N}` framing: `PacketMode` enum (Raw/N1/N2/N4/Line(L)) in
+  `PortConfig`; applied by stdout reader task. Line mode delivers
+  `{eol | noeol, Line}`-wrapped data with `{line, L}` length-capping.
 - [x] Owner-exit wired in scheduler (`close_ports_for_owner`).
 - [x] Oracle entries committed (8 entries; message shapes + connected key +
   spawn shell mode against OTP 29.0.1).

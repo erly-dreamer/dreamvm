@@ -387,8 +387,14 @@ impl PortTable {
                 // the VM from an external program, counted once at the single
                 // delivery chokepoint (each `Data` frame is delivered to the
                 // owner exactly once from here).
-                if let PortMessage::Data(bytes) = &msg {
-                    crate::io_accounting::record_input(bytes.len());
+                match &msg {
+                    PortMessage::Data(bytes) => {
+                        crate::io_accounting::record_input(bytes.len());
+                    }
+                    PortMessage::LineData { bytes, .. } => {
+                        crate::io_accounting::record_input(bytes.len());
+                    }
+                    _ => {}
                 }
                 out.push((port.id.clone(), port.owner_pid.clone(), msg));
             }
