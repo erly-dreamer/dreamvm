@@ -1,0 +1,177 @@
+%% mnesia_dist_driver: the 2-node distributed-mnesia + spawn_request differential
+%% driver. Each entry point takes simple args (atoms supplied via `cluster rpc
+%% --arg`) and returns a printable term the harness substring-matches against the
+%% OTP oracle. All complex term shapes (the `create_table` option lists, records)
+%% live here in Erlang so the `cluster rpc` simple-arg surface (atoms/ints/
+%% strings) is sufficient to drive the sequence.
+%%
+%% Compiled at test time by the pinned mise erlc into a temp ebin that is added
+%% to each daemon's code path (the test self-skips if the toolchain is absent).
+%%
+%% Two surfaces:
+%%
+%%   * The irreducible spawn_request primitive (`sr_default` / `sr_customtag`):
+%%     the OTP `erpc:multicall` -> `spawn_request(.., [{reply,error_only},
+%%     {reply_tag,T},{monitor,[{tag,T}]}])` shape that distributed mnesia's
+%%     `mnesia_monitor:negotiate_protocol/1` is built on. This is the narrowest
+%%     reproduction of the cluster-form blocker.
+%%
+%%   * The full 2-node mnesia sequence (`start` / `join` / replicated tables /
+%%     cross-node transactions / dirty ops / disc_copies).
+%%
+%% OTP source authority:
+%%   lib/kernel/src/erpc.erl       mcall_send_request/5 (the {reply_tag,T} +
+%%                                 {monitor,[{tag,T}]} spawn_request shape)
+%%   lib/kernel/src/rpc.erl:878    multicall/5 -> erpc:multicall/5
+%%   lib/mnesia/src/mnesia_monitor.erl:150  negotiate_protocol_impl/2 ->
+%%                                 multicall/2 -> rpc:multicall/4
+%%   lib/mnesia/src/mnesia_controller.erl:494  connect_nodes2/3 (change_config)
+-module(mnesia_dist_driver).
+-export([
+    %% spawn_request primitive (cluster-form blocker, irreducible)
+    sr_default/1, sr_customtag/1, erpc_multicall/1, rpc_multicall/1,
+    %% mnesia 2-node sequence
+    start/0, join/1, running_nodes/0,
+    make_ram/1, make_disc_pair/2, schema_to_disc/0,
+    twrite/3, tread/2, sync_twrite/3, dwrite/3, dread/2,
+    wait_tables/1, tables/0, where_to_read/1, table_storage/2, stop/0
+]).
+
+-record(t, {k, v}).
+-record(d, {k, v}).
+
+%% --- spawn_request primitive -------------------------------------------------
+
+%% Default-tagged spawn_request with {reply, error_only}: OTP sends NO success
+%% spawn_reply; the result arrives as the monitor DOWN ({'DOWN', Ref, process,
+%% Pid, normal}). OTP oracle: {down, Pid, normal}.
+sr_default(Node) ->
+    RID = spawn_request(Node, erlang, node, [], [{reply, error_only}, monitor]),
+    receive
+        {spawn_reply, RID, error, R} -> {spawn_reply_error, R};
+        {'DOWN', RID, process, P, R} -> {down, P, R};
+        Other -> {other, Other}
+    after 5000 -> timeout
+    end.
+
+%% Custom-tagged spawn_request -- the exact erpc:multicall shape: {reply_tag, T}
+%% renames the spawn_reply tag and {monitor, [{tag, T}]} renames the DOWN tag.
+%% With {reply, error_only}, success -> custom-tagged DOWN {T, RID, process, Pid,
+%% normal}. OTP oracle: {custom_down, Pid, normal}.
+sr_customtag(Node) ->
+    T = mytag,
+    RID = spawn_request(Node, erlang, node, [],
+                        [{reply, error_only}, {reply_tag, T}, {monitor, [{tag, T}]}]),
+    receive
+        {T, RID, error, R} -> {custom_spawn_reply_error, R};
+        {T, RID, process, P, R} -> {custom_down, P, R};
+        {'DOWN', RID, process, P, R} -> {wrong_default_down, P, R};
+        {spawn_reply, RID, S, R} -> {wrong_default_reply, S, R};
+        Other -> {other, Other}
+    after 5000 -> timeout
+    end.
+
+%% The library primitive mnesia is built on. OTP oracle: [{ok, Node}].
+erpc_multicall(Node) ->
+    erpc:multicall([Node], erlang, node, []).
+
+%% rpc:multicall -> erpc:multicall. OTP oracle: {[Node], []}.
+rpc_multicall(Node) ->
+    {R, Bad} = rpc:multicall([Node], erlang, node, []),
+    {R, Bad}.
+
+%% --- mnesia 2-node sequence --------------------------------------------------
+
+start() ->
+    application:set_env(mnesia, dir, mnesia_dir()),
+    case mnesia:start() of
+        ok -> ok;
+        {error, {already_started, mnesia}} -> ok;
+        Other -> {start_error, Other}
+    end.
+
+%% A per-node schema dir under MNESIA_DIST_BASE (set by the harness to a
+%% throwaway tempdir), keyed on the node name so the two daemons never share a
+%% schema. Falls back to /tmp when the base is unset (manual invocation).
+mnesia_dir() ->
+    Base = case os:getenv("MNESIA_DIST_BASE") of
+               false -> "/tmp";
+               B -> B
+           end,
+    [NamePart | _] = string:split(atom_to_list(node()), "@"),
+    filename:join(Base, "mnesia_" ++ NamePart).
+
+join(Node) when is_atom(Node) ->
+    case mnesia:change_config(extra_db_nodes, [Node]) of
+        {ok, Ns} -> {ok, lists:sort(Ns)};
+        Err -> Err
+    end.
+
+running_nodes() ->
+    lists:sort(mnesia:system_info(running_db_nodes)).
+
+make_ram(both) ->
+    create(t, record_info(fields, t), {ram_copies, lists:sort([node() | nodes()])}).
+
+schema_to_disc() ->
+    case mnesia:change_table_copy_type(schema, node(), disc_copies) of
+        {atomic, ok} -> ok;
+        {aborted, {already_exists, schema, _, disc_copies}} -> already_disc;
+        Other -> Other
+    end.
+
+make_disc_pair(N1, N2) when is_atom(N1), is_atom(N2) ->
+    create(d, record_info(fields, d), {disc_copies, [N1, N2]}).
+
+create(Tab, Fields, StorageOpt) ->
+    case mnesia:create_table(Tab, [{attributes, Fields}, StorageOpt]) of
+        {atomic, ok} -> ok;
+        {aborted, {already_exists, Tab}} -> already_exists;
+        Other -> Other
+    end.
+
+twrite(Tab, K, V) ->
+    Fun = fun() -> mnesia:write(Tab, mkrec(Tab, K, V), write) end,
+    case mnesia:transaction(Fun) of {atomic, ok} -> ok; E -> E end.
+
+sync_twrite(Tab, K, V) ->
+    Fun = fun() -> mnesia:write(Tab, mkrec(Tab, K, V), write) end,
+    case mnesia:sync_transaction(Fun) of {atomic, ok} -> ok; E -> E end.
+
+tread(Tab, K) ->
+    Fun = fun() -> mnesia:read(Tab, K) end,
+    case mnesia:transaction(Fun) of
+        {atomic, [Rec]} -> {ok, element(3, Rec)};
+        {atomic, []} -> not_found;
+        E -> E
+    end.
+
+dwrite(Tab, K, V) -> mnesia:dirty_write(Tab, mkrec(Tab, K, V)).
+
+dread(Tab, K) ->
+    case mnesia:dirty_read(Tab, K) of
+        [Rec] -> {ok, element(3, Rec)};
+        [] -> not_found
+    end.
+
+mkrec(t, K, V) -> #t{k = K, v = V};
+mkrec(d, K, V) -> #d{k = K, v = V}.
+
+wait_tables(ram) -> mnesia:wait_for_tables([t], 10000);
+wait_tables(disc) -> mnesia:wait_for_tables([d], 10000);
+wait_tables(all) -> mnesia:wait_for_tables([t, d], 10000).
+
+tables() -> lists:sort(mnesia:system_info(tables)).
+
+where_to_read(Tab) -> mnesia:table_info(Tab, where_to_read).
+
+table_storage(Tab, Node) ->
+    Ram = mnesia:table_info(Tab, ram_copies),
+    Disc = mnesia:table_info(Tab, disc_copies),
+    case {lists:member(Node, Ram), lists:member(Node, Disc)} of
+        {true, _} -> ram_copies;
+        {_, true} -> disc_copies;
+        _ -> none
+    end.
+
+stop() -> mnesia:stop().

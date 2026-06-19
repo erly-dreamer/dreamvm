@@ -57,6 +57,41 @@ fn mise_otp_root() -> Option<PathBuf> {
     root.is_dir().then_some(root)
 }
 
+/// Compile an `.erl` source fixture with the pinned mise `erlc` into `out_ebin`,
+/// returning the ebin dir on success or `None` (the caller self-skips) when the
+/// toolchain is absent or the compile fails. Lets a ClusterLab test materialise
+/// a driver module onto the nodes' code path from committed `.erl` source rather
+/// than committed `.beam` bytes -- the pinned `erlc` is required to run the test
+/// anyway (`mise_otp_root` is the same self-skip gate the boot uses), and `.erl`
+/// source reads far better in review than an opaque base64 blob.
+pub fn compile_fixture(src: &Path, out_ebin: &Path) -> Option<PathBuf> {
+    let otp_root = mise_otp_root()?;
+    let erlc = otp_root.join("bin/erlc");
+    if !erlc.is_file() {
+        eprintln!(
+            "SKIP compile_fixture: mise erlc not found at {}",
+            erlc.display()
+        );
+        return None;
+    }
+    std::fs::create_dir_all(out_ebin).expect("create fixture ebin dir");
+    let status = Command::new(&erlc)
+        .arg("-o")
+        .arg(out_ebin)
+        .arg(src)
+        .status();
+    match status {
+        Ok(s) if s.success() => Some(out_ebin.to_owned()),
+        other => {
+            eprintln!(
+                "SKIP compile_fixture: erlc {} failed: {other:?}",
+                src.display()
+            );
+            None
+        }
+    }
+}
+
 /// Collect every `lib/<app>/ebin` directory under the OTP root.
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
     let Ok(read) = std::fs::read_dir(otp_root.join("lib")) else {
@@ -158,6 +193,9 @@ struct DaemonGuard {
     toml: PathBuf,
     /// The node's optional `sys.config` path (passed via `--sys-config`).
     sys_config: Option<PathBuf>,
+    /// Extra environment variables to re-apply on a `restart` so the relaunched
+    /// node sees the same scratch-dir pointers as the original spawn.
+    env: Vec<(String, String)>,
 }
 
 impl DaemonGuard {
@@ -197,7 +235,7 @@ impl DaemonGuard {
         if self.child.is_some() {
             return Ok(());
         }
-        let mut guard = spawn_daemon(&self.bin, &self.toml, self.sys_config.as_deref())?;
+        let mut guard = spawn_daemon(&self.bin, &self.toml, self.sys_config.as_deref(), &self.env)?;
         // Move the freshly spawned child out of the temporary guard (which then
         // drops without a process to tear down) and adopt it.
         self.child = guard.child.take();
@@ -273,6 +311,11 @@ pub struct NodeSpec {
     /// 750ms; global_converge staggers 2s). `Duration::ZERO` (the default) boots
     /// back-to-back.
     pub start_delay: Duration,
+    /// Extra environment variables to set on the daemon's OS process (on top of
+    /// the inherited environment). Used to point a node at a per-node scratch
+    /// dir (e.g. `MNESIA_DIST_BASE` for the distributed-mnesia probe). Empty by
+    /// default.
+    pub env: Vec<(String, String)>,
 }
 
 impl NodeSpec {
@@ -287,7 +330,14 @@ impl NodeSpec {
             extra_ebins: Vec::new(),
             epmd_mode: "auto".to_owned(),
             start_delay: Duration::ZERO,
+            env: Vec::new(),
         }
+    }
+
+    /// Set an environment variable on this node's daemon OS process (repeatable).
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
     }
 
     /// Set the OTP applications this node runs `application:ensure_all_started/1`
@@ -434,9 +484,9 @@ impl ClusterLab {
                 .as_ref()
                 .map(|body| write_sys_config(dir.path(), &spec.name, body));
 
-            // `spawn_daemon` records the bin / toml / sys.config in the guard so
-            // `restart` can re-launch this exact node after a `kill9`.
-            match spawn_daemon(&bin, &toml, sys_config.as_deref()) {
+            // `spawn_daemon` records the bin / toml / sys.config / env in the
+            // guard so `restart` can re-launch this exact node after a `kill9`.
+            match spawn_daemon(&bin, &toml, sys_config.as_deref(), &spec.env) {
                 Ok(guard) => daemons.push(guard),
                 Err(e) => {
                     eprintln!(
@@ -832,11 +882,15 @@ fn spawn_daemon(
     bin: &Path,
     toml: &Path,
     sys_config: Option<&Path>,
+    env: &[(String, String)],
 ) -> std::io::Result<DaemonGuard> {
     let mut cmd = Command::new(bin);
     cmd.arg("daemon").arg("--config").arg(toml);
     if let Some(sys) = sys_config {
         cmd.arg("--sys-config").arg(sys);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
     }
     let child = cmd
         .stdin(Stdio::null())
@@ -848,5 +902,6 @@ fn spawn_daemon(
         bin: bin.to_owned(),
         toml: toml.to_owned(),
         sys_config: sys_config.map(Path::to_owned),
+        env: env.to_vec(),
     })
 }
