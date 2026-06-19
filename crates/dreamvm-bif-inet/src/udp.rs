@@ -1417,6 +1417,14 @@ pub fn bif_gethostbyname_1(hostname: Term) -> Result<BifReturn, Exception> {
 ///
 /// Resolve `Hostname` for `Family` (`inet` or `inet6`).
 ///
+/// OTP's `gethostbyname/2` is a thin shim over `gethostbyname_tm/3`
+/// (`inet.erl:2573`), so a bad family (`any`, `local`, a non-atom, ...)
+/// answers `{error,einval}` rather than raising -- resolution reaches
+/// `gethostbyname_string/2` with a `Type` that matches no clause and falls
+/// through to `{error,einval}`. Probed against OTP 29.0.1:
+/// `inet:gethostbyname("127.0.0.1", any) => {error,einval}` and likewise for
+/// `frobnicate`, `123`, `{a,b}`. Mirror the `_tm` variant exactly.
+///
 /// OTP: `lib/kernel/src/inet.erl:gethostbyname/2`
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 2, cost = 30)]
 pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<BifReturn, Exception> {
@@ -1424,9 +1432,9 @@ pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<BifReturn, Ex
         ReprView::Atom(a) => match a.atom().as_str() {
             "inet" => false,
             "inet6" => true,
-            _ => return Err(badarg()),
+            _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
         },
-        _ => return Err(badarg()),
+        _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
     };
     bif_gethostbyname_impl(hostname, want_v6)
 }
@@ -2067,6 +2075,86 @@ mod tests {
             chars, "127.0.0.1",
             "h_name must be the original name string"
         );
+    }
+
+    /// `inet:gethostbyname/2` with a family that is neither `inet` nor
+    /// `inet6` must answer `{error,einval}`, never raise. OTP's
+    /// `gethostbyname/2` is a shim over `gethostbyname_tm/3`, so the bad
+    /// family falls through `gethostbyname_string/2` to `{error,einval}`.
+    ///
+    /// Probed against OTP 29.0.1:
+    /// ```text
+    /// inet:gethostbyname("127.0.0.1", any)        => {error,einval}
+    /// inet:gethostbyname("127.0.0.1", frobnicate) => {error,einval}
+    /// inet:gethostbyname("127.0.0.1", 123)        => {error,einval}
+    /// inet:gethostbyname("127.0.0.1", {a,b})      => {error,einval}
+    /// ```
+    #[test]
+    fn gethostbyname_2_bad_family_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let assert_einval = |result: Term, label: &str| match result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(e), ReprView::Atom(r)) => {
+                        assert_eq!(e.atom().as_str(), "error", "{label}: {result:?}");
+                        assert_eq!(r.atom().as_str(), "einval", "{label}: {result:?}");
+                    }
+                    _ => panic!("{label}: expected {{error, einval}}: {result:?}"),
+                }
+            }
+            _ => panic!("{label}: expected {{error, einval}} 2-tuple: {result:?}"),
+        };
+
+        let host = || binary(b"127.0.0.1");
+
+        // Bad atom family.
+        let r = term_of(
+            bif_gethostbyname_2_inner(host(), atom_term("any")).expect("any: must not raise"),
+        );
+        assert_einval(r, "family any");
+
+        let r = term_of(
+            bif_gethostbyname_2_inner(host(), atom_term("frobnicate"))
+                .expect("frobnicate: must not raise"),
+        );
+        assert_einval(r, "family frobnicate");
+
+        // Non-atom family (integer).
+        let r =
+            term_of(bif_gethostbyname_2_inner(host(), int(123)).expect("integer: must not raise"));
+        assert_einval(r, "family integer");
+
+        // Non-atom family (tuple).
+        let r = term_of(
+            bif_gethostbyname_2_inner(host(), tuple(vec![int(1), int(2)]))
+                .expect("tuple: must not raise"),
+        );
+        assert_einval(r, "family tuple");
+    }
+
+    /// `inet:gethostbyname/2` with a valid family still resolves an IP
+    /// literal to a hostent. OTP 29.0.1:
+    /// `inet:gethostbyname("127.0.0.1", inet) => {ok,{hostent,...,inet,...}}`.
+    #[test]
+    fn gethostbyname_2_valid_family_resolves_literal() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let result = term_of(
+            bif_gethostbyname_2_inner(binary(b"127.0.0.1"), atom_term("inet"))
+                .expect("must not raise"),
+        );
+        match result.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
+                assert!(
+                    matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "inet on a v4 literal must succeed: {result:?}"
+                );
+            }
+            _ => panic!("expected {{ok, Hostent}}: {result:?}"),
+        }
     }
 
     /// Helper: decode an Erlang char list (list of small ints) back to a

@@ -1677,6 +1677,39 @@ mod tests {
         }
     }
 
+    /// `system_info(schedulers_online)` must report the live scheduler count
+    /// (a positive integer), and it must agree with `system_info(schedulers)`.
+    /// `system_flag(schedulers_online, N)` accepts exactly `1..=schedulers`
+    /// and returns the prior online count (see the `bif_system_flag_2`
+    /// `schedulers_online` arm + its tests in `dreamvm-bif-erlang`), so the
+    /// readback here is the other half of that accept/readback contract on a
+    /// single-scheduler substrate.
+    ///
+    /// OTP 29.0.1 (single-scheduler, `+S 1:1`):
+    /// ```text
+    /// erlang:system_info(schedulers)            => 1
+    /// erlang:system_info(schedulers_online)     => 1
+    /// erlang:system_flag(schedulers_online, 1)  => 1   (prior)
+    /// erlang:system_flag(schedulers_online, 2)  => badarg
+    /// ```
+    #[test]
+    fn schedulers_online_reports_scheduler_count() {
+        let online = si("schedulers_online").expect("schedulers_online must be Some");
+        let total = si("schedulers").expect("schedulers must be Some");
+        let (ReprView::Int(n_online), ReprView::Int(n_total)) = (online.view(), total.view())
+        else {
+            panic!("schedulers/schedulers_online must be integers: {online:?} {total:?}");
+        };
+        assert!(
+            n_online >= 1,
+            "schedulers_online must be a positive integer, got {n_online}"
+        );
+        assert_eq!(
+            n_online, n_total,
+            "schedulers_online must equal schedulers on a fully-online VM"
+        );
+    }
+
     #[test]
     fn scheduler_bind_type_is_unbound() {
         let t = si("scheduler_bind_type").expect("scheduler_bind_type must be Some");
