@@ -32,7 +32,7 @@ pub use registry::ModuleRegistry;
 use std::path::Path;
 
 use erly_beam_disasm::{Disassembly, Function};
-use erly_beam_format::{Export, Import, LineTable, Local, ParsedBeam};
+use erly_beam_format::{AtomEncoding, Export, Import, LineTable, Local, ParsedBeam};
 use erly_etf::Term;
 use erly_symbols::Atom;
 use thiserror::Error;
@@ -130,6 +130,25 @@ pub enum LoaderError {
     /// The `Code` chunk failed bytecode decode (from `erly-beam-disasm`).
     #[error("disassembly error: {0}")]
     Disasm(#[from] erly_beam_disasm::DisasmError),
+
+    /// The `.beam` carries only the obsolete latin-1 `Atom` chunk (no
+    /// modern UTF-8 `AtU8`), so it was compiled by OTP 20-or-earlier.
+    ///
+    /// C BEAM rejects these in `beamfile_read`: when the `AtU8` chunk is
+    /// absent and the obsolete `Atom` chunk is present it sets
+    /// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`, which `beam_load.c` turns into
+    /// the `PLEASE_RECOMPILE` load error. DREAM matches that rejection so
+    /// the loader's accept/reject behaviour is identical to C BEAM's.
+    /// Reference: `erts/emulator/beam/beam_file.c` (`beamfile_read`,
+    /// lines ~1650-1656) and `erts/emulator/beam/beam_load.c`
+    /// (`BEAMFILE_READ_OBSOLETE_ATOM_TABLE` -> `PLEASE_RECOMPILE`, lines
+    /// ~52 and ~149-150), confirmed against the pinned OTP.
+    #[error(
+        "please re-compile this module with a modern Erlang/OTP compiler \
+         or update your Erlang/OTP version (obsolete latin-1 atom table; \
+         no AtU8 chunk)"
+    )]
+    ObsoleteAtomTable,
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +178,19 @@ pub fn load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError> {
 /// `CInf`.
 pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError> {
     let beam = ParsedBeam::parse(bytes)?;
+
+    // BEAM-compat: reject a file whose only atom table is the obsolete
+    // latin-1 `Atom` chunk (no `AtU8`). erly decodes both chunks but stays
+    // mechanism-not-policy, reporting which one was present; matching C BEAM
+    // is the loader's job. C BEAM rejects an `Atom`-only file with
+    // `BEAMFILE_READ_OBSOLETE_ATOM_TABLE` -> `PLEASE_RECOMPILE`. A file that
+    // carries `AtU8` is reported `Utf8` even if it also has a legacy `Atom`
+    // chunk (erly checks `AtU8` first, mirroring C BEAM's precedence), so
+    // this never over-rejects a loadable file.
+    if beam.atom_encoding() == AtomEncoding::Latin1Obsolete {
+        return Err(LoaderError::ObsoleteAtomTable);
+    }
+
     build_module_repr(&beam)
 }
 
@@ -689,6 +721,115 @@ mod tests {
             matches!(err, LoaderError::Disasm(_)),
             "expected Disasm error for corrupted Code chunk, got: {err}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Obsolete atom-table rejection (BEAM-compat with C BEAM)
+    // -----------------------------------------------------------------------
+    //
+    // C BEAM rejects a `.beam` whose only atom table is the obsolete latin-1
+    // `Atom` chunk (compiled by OTP 20-or-earlier, no `AtU8`):
+    // `beamfile_read` sets `BEAMFILE_READ_OBSOLETE_ATOM_TABLE` and
+    // `beam_load.c` turns that into `PLEASE_RECOMPILE`. The committed `.beam`
+    // fixtures are all modern OTP output (AtU8), so the reject case has no
+    // real-fixture analogue; these tests build minimal IFF containers, the
+    // same approach `erly-beam-format`'s own decode tests use for the legacy
+    // `Atom` chunk. The accept case (AtU8) is still exercised by the real
+    // fixtures above; here we assert the constructed AtU8 container loads too
+    // so the precedence guarantee (AtU8 present -> accept) is pinned beside
+    // the rejection.
+
+    /// Build a minimal IFF BEAM container from `(chunk_id, payload)` pairs.
+    /// Mirrors `erly-beam-format`'s `build_beam` test helper: per-chunk
+    /// 4-byte id + big-endian size + payload + 4-byte zero pad, wrapped in a
+    /// `FOR1`/`BEAM` form with a corrected form size.
+    fn build_iff_beam(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut chunk_bytes: Vec<u8> = Vec::new();
+        for (id, payload) in chunks {
+            chunk_bytes.extend_from_slice(*id);
+            chunk_bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            chunk_bytes.extend_from_slice(payload);
+            let pad = (4 - (payload.len() % 4)) % 4;
+            chunk_bytes.extend(std::iter::repeat_n(0u8, pad));
+        }
+        let form_size = (4 + chunk_bytes.len()) as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FOR1");
+        out.extend_from_slice(&form_size.to_be_bytes());
+        out.extend_from_slice(b"BEAM");
+        out.extend_from_slice(&chunk_bytes);
+        out
+    }
+
+    /// Build an atom-table payload (shared wire shape for `AtU8` and the
+    /// legacy `Atom` chunk): u32 count, then `<<Len:8, Name/binary>>` per
+    /// atom. The chunk id (`AtU8` vs `Atom`) decides the encoding tag.
+    fn build_atom_payload(names: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(names.len() as u32).to_be_bytes());
+        for name in names {
+            out.push(name.len() as u8);
+            out.extend_from_slice(name);
+        }
+        out
+    }
+
+    #[test]
+    fn obsolete_atom_only_beam_is_rejected_with_obsolete_atom_table_error() {
+        // A structurally-valid file carrying ONLY the legacy latin-1 `Atom`
+        // chunk -- no `AtU8`. erly accepts it (mechanism-not-policy); the
+        // DREAM loader must reject it to match C BEAM's
+        // BEAMFILE_READ_OBSOLETE_ATOM_TABLE -> PLEASE_RECOMPILE.
+        let atom_payload = build_atom_payload(&[b"mymod", b"hello"]);
+        let beam = build_iff_beam(&[
+            (b"Atom", &atom_payload),
+            (b"Code", &[]),
+            (b"ExpT", &[]),
+            (b"ImpT", &[]),
+            (b"StrT", &[]),
+        ]);
+        let err = parse_beam(&beam).expect_err("obsolete Atom-only file must be rejected");
+        assert!(
+            matches!(err, LoaderError::ObsoleteAtomTable),
+            "expected ObsoleteAtomTable, got: {err}"
+        );
+        // The message must clearly be the recompile rejection, not a generic
+        // parse error -- C BEAM's PLEASE_RECOMPILE text shape.
+        assert!(
+            err.to_string().contains("re-compile"),
+            "rejection message must mention re-compiling: {err}"
+        );
+    }
+
+    #[test]
+    fn modern_atu8_beam_is_accepted_by_obsolete_check() {
+        // The mirror of the reject case: an `AtU8`-bearing container is the
+        // accept case C BEAM loads without complaint. It must clear the
+        // obsolete-atom-table gate. (build_module_repr then fails on the
+        // empty Code chunk -- expected; the point is the failure is NOT
+        // ObsoleteAtomTable.)
+        let atu8_payload = build_atom_payload(&[b"mymod", b"hello"]);
+        let beam = build_iff_beam(&[
+            (b"AtU8", &atu8_payload),
+            (b"Code", &[]),
+            (b"ExpT", &[]),
+            (b"ImpT", &[]),
+            (b"StrT", &[]),
+        ]);
+        let result = parse_beam(&beam);
+        assert!(
+            !matches!(result, Err(LoaderError::ObsoleteAtomTable)),
+            "an AtU8 file must not be rejected as an obsolete atom table"
+        );
+    }
+
+    #[test]
+    fn real_atu8_fixture_clears_obsolete_atom_table_gate() {
+        // A real modern fixture (AtU8) loads cleanly all the way through --
+        // the obsolete-atom gate never trips on current OTP output.
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let module = parse_beam(bytes).expect("modern AtU8 fixture must load");
+        assert_eq!(module.name.as_str(), "factorial");
     }
 
     // -----------------------------------------------------------------------
