@@ -833,7 +833,18 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   ranch/cowboy/Bandit -- already pass `binary` explicitly, so they are safe).
   The implementation exists on branch `probe/ssh-handshake-blockers` commit
   `10b3858e` (bif-inet) -- cherry-pick + validate the FULL workspace, do not land
-  without it green. Dropped from the ssh batch because it shipped unvalidated.
+  without it green. **EXACT breakage characterized 2026-06-19** (`cargo test
+  --workspace --no-fail-fast` with the flip applied: 7151 pass, 10 fail, ALL in
+  `crates/dreamvm/tests/` gen_tcp probes that assumed the binary default):
+  `httpc_surface`, `inets_probe`, `inets_with_active_check`, `tcp_active_once_probe`,
+  `tcp_active_controlling_process_probe`, `tcp_active_wait_infinity_probe`,
+  `tcp_active_with_otp_path`, `tcp_active_with_trap_waiting`, `tcp_client_active_probe`,
+  `tcp_two_active_sockets_probe`. Fix per probe: add `binary` to its
+  `gen_tcp:connect`/`listen` opts (the OTP-faithful real-consumer pattern -- the
+  probes test binary delivery, so they should ask for it), recompile the fixture,
+  re-validate. Mechanical + contained = a clean focused lane; deferred from the
+  ssh batch because a behavioral default-mode change deserves a dedicated unrushed
+  pass (the marathon tail is where a sloppy fixture edit slips through).
 - **Listen-socket `controlling_process/2` owner re-home** (found 2026-06-19, ssh
   probe; bundled in the same dropped `10b3858e`). A `gen_tcp:controlling_process`
   on a LISTEN socket was a no-op, so when a short-lived control-provider process
