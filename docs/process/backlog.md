@@ -512,13 +512,22 @@ remaining work items.
 
 ## Distribution
 
+> **Two-node harness LANDED (`ClusterLab`).** The 2-daemon /
+> 2-node-differential residuals below are no longer blocked on test
+> infrastructure: `crates/dreamvm-acceptance/tests/harness/cluster_lab.rs`
+> boots N DREAM daemons on a shared embedded EPMD with the generic
+> `cluster rpc <node> <M> <F>` control plane; r5b/r6/global_converge run on
+> it. Remaining harness increment: the `NodeKind::CBeam` differential-peer
+> path (a real `erl -name` peer on a private EPMD) for the consumers that
+> need a C BEAM oracle peer rather than two DREAM daemons.
+
 - **Distributed-spawn residuals.**
   - **DREAM-as-INITIATOR + true two-DREAM-daemon.** DREAM driving
     `spawn_request/4` as the initiator end to end from inside a running
     daemon (not just the unit paths), and a full two-DREAM-daemon pair.
-    Needs the acceptance suite to gain a second live DREAM daemon with a
-    control-plane (pairs with the alias/monitor + timer-ref two-node
-    residuals below). Candidate when the acceptance harness grows.
+    Build on the now-landed `ClusterLab` (a daemon-resident driver app runs
+    `spawn_request/4` to the peer and parks the outcome behind a registered
+    name read back via `cluster rpc`; differential vs `peer`-driven OTP).
   - **`erts_link_dist_insert` failure window** (degenerate race): OTP
     sends `link_exit_noconnection` if the dist-link insert fails on a
     mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Out
@@ -538,8 +547,8 @@ remaining work items.
   daemon legs are pinned (cross-node `demonitor(Ref, [flush])` differentially
   over a real TLS-dist wire; `DOP_ALIAS_SEND` wired both directions and
   exercised by every `cluster status`/`app-status` RPC). Remaining: a dedicated
-  user-`alias/1` 2-node differential -- 2-daemon-harness-gated, only re-tests
-  composition of already-pinned legs.
+  user-`alias/1` 2-node differential on `ClusterLab` (the `NodeKind::CBeam`
+  peer path), only re-tests composition of already-pinned legs.
 - **`TimerWheel::set_node` has no production caller** (dead-ish pre-1.0 API;
   only matters if dynamic dist-up via `net_kernel:start/1` ever lands, at which
   point DREAM's pre-dist sentinel-keyed timers would epoch-split where OTP's
@@ -1612,9 +1621,6 @@ direction already settled.
 
 ### Cleanups / low
 
-- **`float_to_list_scientific20` duplication.** `dreamvm-bif-lists::construction.rs`
-  duplicates the exponent fix-up in `dreamvm-bif-erlang::stdlib::format_scientific_otp`;
-  hoist one copy into `dreamvm-term` (shared dep).
 - **Remaining RSA-PSS gaps** (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md, X}`
   where X != signing digest -> `notsup` (the `rsa` crate ties MGF1 to the signing
   digest); a true RFC-8017 MAX-salt (`-2`) verifier. Documented in the crypto
