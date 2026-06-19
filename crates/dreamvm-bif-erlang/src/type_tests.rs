@@ -139,21 +139,33 @@ pub fn bif_is_function(term: Term) -> Result<Term, Exception> {
 }
 
 /// `erlang:is_function/2` -- arity-restricted form. Returns `true` only when
-/// `term` is a function AND its user-visible arity equals `arity`. `arity`
-/// must be a non-negative integer in `0..=255` (OTP's range for fun arity);
-/// other values raise `badarg`.
+/// `term` is a function AND its user-visible arity equals `arity`.
 ///
-/// OTP source: `erl_bif_op.c::is_function_2` (line 279). Type test on the
-/// first arg, integer range check on the second.
+/// `arity` must be a non-negative integer; otherwise `badarg`. OTP does NOT
+/// cap the value at the fun-arity ceiling (255): any non-negative small
+/// integer or *positive* bignum is accepted -- it simply cannot match
+/// (`is_function(F, 256)` and `is_function(F, <bignum>)` both return
+/// `false`, not `badarg`). Only a negative small integer or a negative
+/// bignum raises `badarg`.
+///
+/// OTP source: `erl_bif_op.c::erl_is_function` (line 237):
+/// `is_small(arg2)` with `signed_val < 0` -> badarg; a positive bignum is
+/// "OK, but can't possibly match" (`arity = -1`); everything else (incl.
+/// negative bignum) -> badarg.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 2, cost = 1)]
 pub fn bif_is_function_2(term: Term, arity: Term) -> Result<Term, Exception> {
     use dreamvm_term::ReprView;
-    let want_arity = match arity.view() {
-        ReprView::Int(n) if (0..=255).contains(&n) => n as u32,
+    use num_traits::Signed;
+    // OTP accepts any non-negative integer; a positive bignum is valid but
+    // can never match a real fun arity (sentinel `want_arity = None`).
+    let want_arity: Option<u32> = match arity.view() {
+        ReprView::Int(n) if n >= 0 => Some(n as u32),
+        ReprView::Int(_) => return Err(Exception::badarg_no_interner()),
+        ReprView::BigInt(b) if !b.is_negative() => None,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let matched = match term.view() {
-        ReprView::Fun(c) => c.arity == want_arity,
+    let matched = match (term.view(), want_arity) {
+        (ReprView::Fun(c), Some(want)) => c.arity == want,
         _ => false,
     };
     Ok(bool_term(matched))
@@ -383,5 +395,102 @@ pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Te
         ReprView::Int(size) => Ok(bool_term(term.is_tuple_record_with_arity(&tag, size))),
         // OTP's `is_small` rejects bignums (and everything else) with badarg.
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::{FunClosure, FunKind, ReprView, Term};
+    use num_bigint::BigInt;
+
+    /// Build a local fun of the given user-visible arity (env-free).
+    fn fun_of_arity(arity: u32) -> Term {
+        use dreamvm_term::AtomIndex;
+        Term::fun(FunClosure {
+            module: AtomIndex::pack(erly_symbols::Atom::from_utf8(b"mod").unwrap(), 0, 0),
+            function: AtomIndex::pack(erly_symbols::Atom::from_utf8(b"f").unwrap(), 0, 0),
+            arity,
+            fun_label: 0,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        })
+    }
+
+    fn is_true(t: &Term) -> bool {
+        matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
+    }
+
+    // --- erlang:is_function/2 arity argument semantics ---
+    //
+    // OTP `erl_bif_op.c::erl_is_function`: arity must be >= 0. Any
+    // non-negative small integer or positive bignum is accepted; it just
+    // cannot match a real fun arity. Only a negative integer (small or
+    // bignum) raises badarg. DREAM previously capped at 0..=255, wrongly
+    // raising badarg for 256+ and any positive bignum.
+
+    #[test]
+    fn is_function_2_matching_arity_is_true() {
+        assert!(is_true(
+            &bif_is_function_2_inner(fun_of_arity(1), Term::int(1)).unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_function_2_nonmatching_arity_is_false() {
+        // OTP 29.0.1: is_function(F/1, 0) -> false.
+        assert!(!is_true(
+            &bif_is_function_2_inner(fun_of_arity(1), Term::int(0)).unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_function_2_arity_256_is_false_not_badarg() {
+        // OTP 29.0.1: is_function(F/0, 256) -> false (NOT badarg). 256 is a
+        // valid non-negative arity argument; it just exceeds the fun-arity
+        // ceiling so nothing matches.
+        let r = bif_is_function_2_inner(fun_of_arity(0), Term::int(256)).unwrap();
+        assert!(!is_true(&r));
+    }
+
+    #[test]
+    fn is_function_2_positive_bignum_is_false_not_badarg() {
+        // OTP 29.0.1: is_function(F/0, <positive bignum>) -> false. A
+        // positive bignum is "OK, but can't possibly match".
+        let huge = Term::bigint(BigInt::from(1u64) << 100);
+        let r = bif_is_function_2_inner(fun_of_arity(0), huge).unwrap();
+        assert!(!is_true(&r));
+    }
+
+    #[test]
+    fn is_function_2_negative_arity_is_badarg() {
+        // OTP 29.0.1: is_function(F/0, -1) -> badarg.
+        assert!(bif_is_function_2_inner(fun_of_arity(0), Term::int(-1)).is_err());
+    }
+
+    #[test]
+    fn is_function_2_negative_bignum_is_badarg() {
+        // OTP 29.0.1: a negative bignum -> badarg.
+        let neg = Term::bigint(-(BigInt::from(1u64) << 100i32));
+        assert!(bif_is_function_2_inner(fun_of_arity(0), neg).is_err());
+    }
+
+    #[test]
+    fn is_function_2_non_integer_arity_is_badarg() {
+        // OTP 29.0.1: is_function(F/0, a) -> badarg.
+        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
+        assert!(bif_is_function_2_inner(fun_of_arity(0), a).is_err());
+    }
+
+    #[test]
+    fn is_function_2_non_fun_first_arg_is_false() {
+        // OTP 29.0.1: is_function(x, 0) -> false.
+        let x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
+        let r = bif_is_function_2_inner(x, Term::int(0)).unwrap();
+        assert!(!is_true(&r));
     }
 }

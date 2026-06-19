@@ -2207,6 +2207,13 @@ pub fn bif_erlang_universaltime_to_localtime_1(dt: Term) -> Result<Term, Excepti
     // Delegate structure validation + field extraction to time_calendar.
     let (y, mo, d, h, mi, s) = crate::time_calendar::extract_datetime_pub(&dt)
         .ok_or_else(Exception::badarg_no_interner)?;
+    // OTP `erl_time_sup.c` `univ_to_local`: IN_RANGE(BASEYEAR=1902, year,
+    // INT_MAX-1). The 1902 floor is the earliest year OTP's localtime
+    // conversion guarantees on all platforms; years below it raise badarg,
+    // mirroring the bound `localtime_to_universaltime` already applies.
+    if !(1902..=i64::from(i32::MAX - 1)).contains(&y) {
+        return Err(Exception::badarg_no_interner());
+    }
     // Build a UTC DateTime, then convert to Local.
     let utc_result = Utc.with_ymd_and_hms(y as i32, mo, d, h, mi, s);
     let utc_dt: DateTime<Utc> = match utc_result {
@@ -2629,8 +2636,13 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
         }
     }
     // For each element of right, remove the first occurrence in left.
+    // OTP `erl_bif_lists.c` `subtract_2` matches elements with `EQ`
+    // (the naive path) / `CMP_TERM` (the set path) -- both are exact
+    // `=:=` semantics, so an integer never matches a numerically-equal
+    // float (`[1.0] -- [1]` keeps the `1.0`). Use strict `==` on Term
+    // (which maps to `=:=`), NOT the loose `cmp_equiv_eq` (`==`).
     for r in right {
-        if let Some(pos) = left.iter().position(|l| l.cmp_equiv_eq(&r)) {
+        if let Some(pos) = left.iter().position(|l| *l == r) {
             left.remove(pos);
         }
     }
@@ -7912,6 +7924,98 @@ mod phase4_iter_tests {
         let input = list_of_ints(&"3.e1".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
         assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
+    }
+
+    // ---- erlang:'--'/2 element equality is `=:=`, not `==` ----
+    //
+    // OTP `erl_bif_lists.c` `subtract_2`: the naive path uses `EQ(...)`
+    // (`=:=`) and the set path uses `CMP_TERM` (term order). Both treat
+    // an integer and a numerically-equal float as DISTINCT, so
+    // `[1.0] -- [1]` does NOT remove the element. DREAM previously used
+    // the loose `==` (`cmp_equiv_eq`) here, which wrongly matched
+    // `1.0` against `1`.
+
+    #[test]
+    fn subtract_float_not_equal_to_int() {
+        // OTP 29.0.1: `[1.0] -- [1]` -> `[1.0]` (1.0 =/= 1 under =:=).
+        let r =
+            bif_subtract_op_inner(list_of(&[Term::float(1.0)]), list_of(&[Term::int(1)])).unwrap();
+        assert_eq!(r, list_of(&[Term::float(1.0)]));
+    }
+
+    #[test]
+    fn subtract_int_not_equal_to_float() {
+        // OTP 29.0.1: `[1,1.0,1] -- [1.0]` -> `[1,1]` (only the 1.0 is
+        // removed; the integer 1s do not match the float 1.0).
+        let r = bif_subtract_op_inner(
+            list_of(&[Term::int(1), Term::float(1.0), Term::int(1)]),
+            list_of(&[Term::float(1.0)]),
+        )
+        .unwrap();
+        assert_eq!(r, list_of(&[Term::int(1), Term::int(1)]));
+    }
+
+    #[test]
+    fn subtract_exact_int_match_still_works() {
+        // OTP 29.0.1: `[1,2,1] -- [1]` -> `[2,1]` (first occurrence removed).
+        let r = bif_subtract_op_inner(
+            list_of(&[Term::int(1), Term::int(2), Term::int(1)]),
+            list_of(&[Term::int(1)]),
+        )
+        .unwrap();
+        assert_eq!(r, list_of(&[Term::int(2), Term::int(1)]));
+    }
+
+    #[test]
+    fn subtract_improper_list1_is_badarg() {
+        // OTP 29.0.1: `[1|2] -- [1]` -> badarg (improper first list).
+        let improper = Term::cons(Term::int(1), Term::int(2));
+        assert!(bif_subtract_op_inner(improper, list_of(&[Term::int(1)])).is_err());
+    }
+
+    #[test]
+    fn subtract_improper_list2_is_badarg() {
+        // OTP 29.0.1: `[1,2] -- [2|3]` -> badarg (improper second list).
+        let improper = Term::cons(Term::int(2), Term::int(3));
+        assert!(bif_subtract_op_inner(list_of(&[Term::int(1), Term::int(2)]), improper).is_err());
+    }
+
+    // ---- erlang:universaltime_to_localtime/1 year lower bound ----
+    //
+    // OTP `erl_time_sup.c` `univ_to_local`: IN_RANGE(BASEYEAR=1902, year,
+    // INT_MAX-1). Years below 1902 raise badarg -- the same bound
+    // `localtime_to_universaltime` already enforces.
+
+    /// Build `{{Y,Mo,D},{H,Mi,S}}`.
+    fn datetime(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
+        Term::tuple(vec![
+            Term::tuple(vec![Term::int(y), Term::int(mo), Term::int(d)]),
+            Term::tuple(vec![Term::int(h), Term::int(mi), Term::int(s)]),
+        ])
+    }
+
+    #[test]
+    fn universaltime_to_localtime_below_1902_is_badarg() {
+        // OTP 29.0.1: universaltime_to_localtime({{1901,12,31},{23,59,59}})
+        // -> badarg.
+        let dt = datetime(1901, 12, 31, 23, 59, 59);
+        assert!(super::bif_erlang_universaltime_to_localtime_1_inner(dt).is_err());
+    }
+
+    #[test]
+    fn universaltime_to_localtime_year_1900_is_badarg() {
+        // OTP 29.0.1: universaltime_to_localtime({{1900,1,1},{0,0,0}}) -> badarg.
+        let dt = datetime(1900, 1, 1, 0, 0, 0);
+        assert!(super::bif_erlang_universaltime_to_localtime_1_inner(dt).is_err());
+    }
+
+    #[test]
+    fn universaltime_to_localtime_1902_is_accepted() {
+        // OTP 29.0.1: the year-1902 floor is inclusive -- {{1902,1,1},{0,0,0}}
+        // converts successfully (returns a {{Y,Mo,D},{H,Mi,S}} tuple).
+        let dt = datetime(1902, 1, 1, 0, 0, 0);
+        let r = super::bif_erlang_universaltime_to_localtime_1_inner(dt).unwrap();
+        assert!(matches!(r.view(), ReprView::Tuple(t) if t.len() == 2));
     }
 }
 
