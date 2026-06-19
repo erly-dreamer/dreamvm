@@ -1619,11 +1619,30 @@ impl Table {
     /// Return the value for a single `ets:info/2` key, or `None` if unknown.
     ///
     /// OTP source: `erl_db.c::ets_info_2`.
+    ///
+    /// `fixed`, `safe_fixed`, and `safe_fixed_monotonic_time` are
+    /// `info/2`-only items: OTP's `ets:info/1` proplist
+    /// (`erl_db.c::ets_info_1` `fields[]` array) does not include them, so
+    /// they are resolved here rather than in `info_items()` (which feeds the
+    /// `info/1` proplist). DREAM's `safe_fixtable/2` is a documented no-op
+    /// (the snapshot-based traversal in `select/3`/`foldl/3` is fixation-free,
+    /// see `registry.rs::safe_fixtable`), so a DREAM table is never fixed and
+    /// all three honestly report `false`:
+    ///
+    /// - `fixed` -> `false` (OTP `am_fixed`: `true` iff fixated by any process).
+    /// - `safe_fixed` -> `false` (OTP `am_safe_fixed`: `{FixTime, [{Pid,Cnt}]}`
+    ///   when fixed, else `false`).
+    /// - `safe_fixed_monotonic_time` -> `false` (OTP `am_safe_fixed_monotonic_time`:
+    ///   the monotonic fixation time when fixed, else `false`).
     pub(crate) fn info_item(&self, key: &str) -> Option<Term> {
-        self.info_items()
-            .into_iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| v)
+        match key {
+            "fixed" | "safe_fixed" | "safe_fixed_monotonic_time" => Some(atom_term("false")),
+            _ => self
+                .info_items()
+                .into_iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v),
+        }
     }
 }
 

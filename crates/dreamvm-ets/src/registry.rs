@@ -4337,6 +4337,32 @@ mod tests {
         );
     }
 
+    /// A fresh (never-fixed) table reports `false` for `fixed`,
+    /// `safe_fixed`, and `safe_fixed_monotonic_time` -- not `undefined`.
+    ///
+    /// DREAM's `safe_fixtable/2` is a documented no-op (snapshot-based
+    /// traversal is fixation-free), so a table is never fixed and OTP's
+    /// honest value for all three is `false`.
+    ///
+    /// OTP source: `erl_db.c::ets_info_2` cases for `am_fixed`,
+    /// `am_safe_fixed`, and `am_safe_fixed_monotonic_time` (each returns
+    /// `am_false` when the table is not fixated).
+    #[test]
+    fn fresh_table_reports_false_for_fixed_items() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let opts = parse_table_options(&list_term(vec![atom("set")])).unwrap();
+        let id = reg.new_table(atom("fix_tab"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        for item in ["fixed", "safe_fixed", "safe_fixed_monotonic_time"] {
+            let val = reg.info_item(&tid, &owner, item).unwrap();
+            assert!(
+                matches!(val.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+                "ets:info(T, {item}) must return false (not undefined), got {val:?}"
+            );
+        }
+    }
+
     /// `{write_concurrency, auto}` is accepted and treated as true.
     ///
     /// OTP: `write_concurrency` accepts `boolean() | auto`; `auto` enables
