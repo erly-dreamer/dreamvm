@@ -318,10 +318,30 @@ pub fn bif_erts_debug_disassemble_1(_what: Term) -> Result<Term, Exception> {
 
 /// `erts_debug:breakpoint/2` -- set/clear debugger breakpoints.
 ///
-/// Reroutes calls through `error_handler:breakpoint/3`. DREAM does not have
-/// a C-level breakpoint mechanism. Raises `error:undef`.
+/// In OTP this reroutes **all calls** to the matched MFA to
+/// `error_handler:breakpoint/3`, returning the count of functions affected
+/// (`lib/kernel/src/erts_debug.erl:50`). This is the sole mechanism the `int`
+/// debugger uses to make a module "interpreted": `int:i/1` reloads the module
+/// then asserts `true = erts_debug:breakpoint({Mod,'_','_'},true) > 0`
+/// (`lib/debugger/src/int.erl:891`). A rerouted call lands in
+/// `error_handler:breakpoint(M,F,A) -> int:eval/3 -> dbg_debugged:eval/3 ->
+/// dbg_ieval:eval/3`, the pure-Erlang meta-interpreter. The meta-interpreter
+/// is pure Erlang but is *only reached* via this reroute -- there is no
+/// "meta-interpreter-only" path that bypasses the breakpoint mechanism.
 ///
-/// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_breakpoint_2`.
+/// DREAM has no per-call MFA-reroute hook, so this raises `error:undef`. That
+/// blocks `int:i/1` / `int:break/2` / a live debug session. The full
+/// implementation scope (an interpreter-level reroute installed at the call
+/// dispatch site, mirroring DREAM's existing `maybe_emit_call_trace` /
+/// `error_handler:undefined_function/3` trap) is a dedicated lane, NOT a stub
+/// fix: making `breakpoint/2` return a positive count without actually
+/// rerouting calls would make `int:i/1` *believe* the module is interpreted
+/// while every call runs natively -- a silent BEAM divergence. The honest
+/// stub (undef) keeps `int:i/1` failing loudly. The verdict is pinned
+/// executable in `dreamvm/tests/int_interpret_probe.rs`.
+///
+/// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_breakpoint_2`,
+/// `lib/kernel/src/erts_debug.erl:50-66`.
 #[bif(module = "erts_debug", name = "breakpoint", arity = 2, cost = 1)]
 pub fn bif_erts_debug_breakpoint_2(_mfa: Term, _flag: Term) -> Result<Term, Exception> {
     Err(Exception::undef_no_interner())
