@@ -847,6 +847,17 @@ static INETS_WITH_ACTIVE_CHECK_BEAM: &[u8] =
 static HTTPC_SURFACE_BEAM: &[u8] = include_bytes!("../fixtures/httpc_surface.beam");
 
 // ---------------------------------------------------------------------------
+// httpd_serve_probe: differential probe of the inets `httpd` HTTP SERVER.
+// Boots httpd on a loopback port serving a hermetic tempdir, then drives raw
+// gen_tcp HTTP/1.1 requests (GET file/200, missing/404, HEAD, dir/403) at its
+// own server and writes the normalized response bytes. Run on DREAM and C BEAM
+// from the IDENTICAL fixture; the byte-streams are diffed.
+// Used by crates/dreamvm/tests/httpd_serve_diff.rs.
+// Source: sources/httpd_serve_probe.erl.
+// ---------------------------------------------------------------------------
+static HTTPD_SERVE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_serve_probe.beam");
+
+// ---------------------------------------------------------------------------
 // tcp_active_once_probe: isolated active-mode socket delivery probe.
 // Tests: listen + spawn-writer + connect + {active, once} + receive {tcp,...}.
 // Source: sources/tcp_active_once_probe.erl.
@@ -1450,6 +1461,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "inets_with_active_check" => INETS_WITH_ACTIVE_CHECK_BEAM,
         // Deep differential probe of the httpc HTTP client surface.
         "httpc_surface" => HTTPC_SURFACE_BEAM,
+        // Differential probe of the inets httpd HTTP SERVER (file serving).
+        "httpd_serve_probe" => HTTPD_SERVE_PROBE_BEAM,
         // Isolated active-mode socket delivery probe.
         "tcp_active_once_probe" => TCP_ACTIVE_ONCE_PROBE_BEAM,
         // controlling_process + active-mode probe.
@@ -1696,6 +1709,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ho_bif_oracle_ext",
         "ho_bif_preempt",
         "httpc_surface",
+        "httpd_serve_probe",
         "inets_probe",
         "inets_with_active_check",
         "json_decode_unicode",
