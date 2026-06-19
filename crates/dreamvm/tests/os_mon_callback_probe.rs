@@ -215,7 +215,10 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
             "os_mon_app_starts_and_livedashboard_callback_returns_real_data: probe failed.\n\
              Steps: ensure_all_started(os_mon) / which_applications / \
              cpu_sup:util([detailed,per_cpu]) / disksup:get_disk_data / \
-             cpu_sup:avg1/avg5/avg15/nprocs / memsup:get_system_memory_data\n\
+             cpu_sup:avg1/avg5/avg15/nprocs / memsup:get_system_memory_data / \
+             memsup:get_memory_data/get_os_wordsize/get_check_interval / \
+             disksup:get_disk_info/0,1 + get_check_interval + \
+             get_almost_full_threshold\n\
              First failure:\n  {e}\n\n\
              Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace."
         );

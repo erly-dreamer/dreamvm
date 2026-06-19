@@ -460,3 +460,20 @@ fn disksup_config_getters_return_otp_defaults() {
         80
     );
 }
+
+#[test]
+fn memsup_get_check_interval_returns_otp_default() {
+    // OTP `memsup:get_check_interval/0` returns `minutes_to_ms(
+    // memory_check_interval)`; the default `memory_check_interval = 1` minute
+    // -> 60_000 ms (memsup.erl param_default/1 + minutes_to_ms/1). Verified
+    // against the live OTP 29.0.1 oracle (`memsup:get_check_interval =>
+    // 60000`). This MFA must be intercepted: os_mon's default env has
+    // start_memsup=true, so the real os_mon:call/3 re-raises {noproc,...}
+    // rather than answering from dummy_reply when memsup is not running -- the
+    // os_mon_callback_probe end-to-end test pins that divergence.
+    let table = BifTable::new();
+    assert_eq!(
+        as_int(&call0(&table, "memsup", "get_check_interval")),
+        60_000
+    );
+}

@@ -115,6 +115,15 @@ Landed (O-2..O-5):
   use `Worst`).
 - `memsup:get_os_wordsize/0` -> `64` on x86_64/aarch64
   (`memsup.erl::get_os_wordsize_with_uname/0`).
+- `memsup:get_check_interval/0` -> `60_000` (the `memory_check_interval
+  = 1` minute default -> `minutes_to_ms(1)`; `memsup.erl::param_default/1`).
+  Intercepted for the same reason as disksup's config getters, but with a
+  sharper edge: os_mon's default app env sets `start_memsup = true`
+  (`os_mon.app.src`), so `startp(memsup)` is true and `os_mon:call/3`'s
+  `noproc` handler **re-raises** `exit({noproc, ...})` rather than falling
+  to `dummy_reply` when the (never-started) memsup gen_server is absent.
+  Without the intercept DREAM crashes where OTP returns `60_000`; the
+  `os_mon_callback_probe` end-to-end test pins that divergence.
 - `disksup:get_disk_data/0` -> `[{Id::string(), KiBTotal, Capacity}]`
   per local mount (`disksup.erl::check_disks_solaris/2`).
   `disksup:get_disk_info/0,1` (OTP 26+) ->

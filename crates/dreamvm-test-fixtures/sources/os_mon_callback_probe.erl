@@ -88,6 +88,49 @@ run() ->
     true = is_list(SystemMem),
     ok = check_system_mem(SystemMem),
 
+    %% ----- Step 3: the remaining public-API getters PromEx / monitoring -----
+    %% These are not on the LiveDashboard hot path but are part of the os_mon
+    %% public surface; they go through the SAME dispatch intercept and must
+    %% return OTP-faithful shapes (verified against the live OTP 29.0.1 oracle).
+
+    %% memsup:get_memory_data/0 -> {Total, Allocated, Worst}. DREAM serves the
+    %% `memsup_system_only` shape, so Worst is the atom `undefined` (a
+    %% documented, tested deviation: the largest-process scan needs the process
+    %% table, which a layer-6 #[bif] body cannot reach -- see the crate's
+    %% "Known deviations"). OTP under the default config returns {Pid, Bytes}.
+    %% We pin DREAM's contract loudly here so it can never regress silently.
+    {MemTotal, MemAlloc, undefined} = memsup:get_memory_data(),
+    true = (is_integer(MemTotal) andalso MemTotal > 0),
+    true = (is_integer(MemAlloc) andalso MemAlloc >= 0 andalso MemAlloc =< MemTotal),
+
+    %% memsup:get_os_wordsize/0 -> 32 | 64 (64 on this host).
+    Wordsize = memsup:get_os_wordsize(),
+    true = (Wordsize =:= 32 orelse Wordsize =:= 64),
+
+    %% memsup:get_check_interval/0 -> minutes_to_ms(memory_check_interval),
+    %% default 1 minute = 60000 ms. NOT intercepted: it runs OTP's real
+    %% memsup.erl, whose get_check_interval/0 does os_mon:call(memsup, ...).
+    %% Since DREAM's no-op os_mon supervisor starts no memsup gen_server, that
+    %% call raises {noproc,...}, which os_mon:call/3 catches and answers from
+    %% memsup:dummy_reply(get_check_interval) = minutes_to_ms(1) = 60000. So
+    %% the OTP fallthrough already yields the BEAM-faithful value -- verified
+    %% against the live OTP 29.0.1 oracle (memsup:get_check_interval => 60000).
+    60000 = memsup:get_check_interval(),
+
+    %% disksup config getters -> the OTP default-config integers.
+    1800000 = disksup:get_check_interval(),
+    80 = disksup:get_almost_full_threshold(),
+
+    %% disksup:get_disk_info/0 -> [{Id, KiBTotal, KiBAvail, Capacity}] (OTP 26+);
+    %% get_disk_info/1 -> the single-mount slice for a path.
+    DiskInfo = disksup:get_disk_info(),
+    true = is_list(DiskInfo),
+    true = (length(DiskInfo) >= 1),
+    ok = check_disk_info(DiskInfo),
+    RootInfo = disksup:get_disk_info("/"),
+    true = is_list(RootInfo),
+    ok = check_disk_info(RootInfo),
+
     %% Assemble the exact map LiveDashboard's os_mon_callback/0 returns, so a
     %% shape regression in any field fails the build map construction.
     _Result = #{
@@ -100,6 +143,17 @@ run() ->
         system_mem => SystemMem
     },
     ok.
+
+%% disksup:get_disk_info/0,1 entries are {Id::string(), KiBTotal::int,
+%% KiBAvail::int, Cap::int} with 0 =< Cap =< 100 (OTP 26+). KiBTotal/KiBAvail
+%% may be 0 for an unresolvable path, so we only bound them as non-negative.
+check_disk_info([]) ->
+    ok;
+check_disk_info([{Id, KiBTotal, KiBAvail, Cap} | Rest])
+        when is_list(Id), is_integer(KiBTotal), KiBTotal >= 0,
+             is_integer(KiBAvail), KiBAvail >= 0,
+             is_integer(Cap), Cap >= 0, Cap =< 100 ->
+    check_disk_info(Rest).
 
 %% Each per_cpu util_desc is {N, Busy, NonBusy, Misc}; N an integer index,
 %% Busy/NonBusy [{State::atom(), Share::number()}] lists, Misc = [].

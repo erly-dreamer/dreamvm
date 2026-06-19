@@ -21,9 +21,9 @@ use crate::nif::{
     bif_cpu_sup_nprocs_0_shim, bif_cpu_sup_util_0_shim, bif_cpu_sup_util_1_shim,
     bif_disksup_get_almost_full_threshold_0_shim, bif_disksup_get_check_interval_0_shim,
     bif_disksup_get_disk_data_0_shim, bif_disksup_get_disk_info_0_shim,
-    bif_disksup_get_disk_info_1_shim, bif_memsup_get_memory_data_0_shim,
-    bif_memsup_get_os_wordsize_0_shim, bif_memsup_get_system_memory_data_0_shim,
-    bif_os_mon_init_1_shim,
+    bif_disksup_get_disk_info_1_shim, bif_memsup_get_check_interval_0_shim,
+    bif_memsup_get_memory_data_0_shim, bif_memsup_get_os_wordsize_0_shim,
+    bif_memsup_get_system_memory_data_0_shim, bif_os_mon_init_1_shim,
 };
 
 /// A single BIF registration entry (mirrors `dreamvm-bif-crypto::BifEntry`).
@@ -114,6 +114,17 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 0,
         cost: 1,
         func: bif_memsup_get_os_wordsize_0_shim,
+    },
+    // memsup:get_check_interval/0 is intercepted because os_mon's default app
+    // env sets start_memsup=true, so os_mon:call/3's noproc handler re-raises
+    // (it does not fall to dummy_reply) when the memsup gen_server is absent.
+    // See nif::bif_memsup_get_check_interval_0 for the full divergence note.
+    BifEntry {
+        module: "memsup",
+        function: "get_check_interval",
+        arity: 0,
+        cost: 1,
+        func: bif_memsup_get_check_interval_0_shim,
     },
     // disksup -- local disk usage via /proc/mounts + statvfs(2) (disksup.erl
     // get_disk_data/get_disk_info; native equivalent of `df -lk -x squashfs`).

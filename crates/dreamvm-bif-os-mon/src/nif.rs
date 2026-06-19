@@ -237,6 +237,29 @@ pub fn bif_memsup_get_os_wordsize_0() -> Result<Term, Exception> {
     Ok(Term::int((usize::BITS) as i64))
 }
 
+/// `memsup:get_check_interval() -> Milliseconds`. The OTP default
+/// `memory_check_interval = 1` minute -> `minutes_to_ms(1)` = `60_000` ms
+/// (`memsup.erl::param_default/1` + `minutes_to_ms/1`).
+///
+/// This intercept is load-bearing, not cosmetic. Unlike disksup's two config
+/// getters (whose OTP bodies are plain `os_mon:call`s that resolve to
+/// `dummy_reply` when `startp(disksup)` is false), `memsup:get_check_interval/0`
+/// is reached with `startp(memsup) = true` -- os_mon's default app env sets
+/// `start_memsup = true` (`os_mon.app.src`). So when the (never-started, since
+/// DREAM's `os_mon:init/1` ships an empty child list) memsup gen_server is
+/// absent, `os_mon:call/3` does NOT fall to `dummy_reply`; its `noproc`
+/// handler **re-raises** `exit({noproc, ...})` (`os_mon.erl`, the `startp ->
+/// true` branch). Without this intercept DREAM therefore crashes where OTP
+/// returns `60_000` -- a real, verified divergence (see the
+/// `os_mon_callback_probe` end-to-end test, which fails with
+/// `{noproc, {gen_server, call, [memsup, get_check_interval, infinity]}}`
+/// when this entry is removed). Serving the value natively (the same data the
+/// booted memsup gen_server would have returned) restores BEAM fidelity.
+#[dreamvm_bif_macro::bif(module = "memsup", name = "get_check_interval", arity = 0, cost = 1)]
+pub fn bif_memsup_get_check_interval_0() -> Result<Term, Exception> {
+    Ok(Term::int(60_000))
+}
+
 // ===========================================================================
 // os_mon -- application no-op supervisor (O-6)
 // ===========================================================================
