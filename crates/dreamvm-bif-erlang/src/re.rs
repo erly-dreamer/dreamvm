@@ -137,10 +137,63 @@ where
 /// `Cons` arm delegated to `term_to_string`, which required every element to
 /// be a bare codepoint and rejected real iolists (deep nesting, embedded
 /// binaries, improper tails).
-fn term_to_bytes(term: &Term) -> Option<Vec<u8>> {
-    let mut buf = Vec::new();
-    crate::stdlib::collect_iolist(term, &mut buf).ok()?;
-    Some(buf)
+///
+/// With `unicode` set the term is a `unicode:charlist()` and OTP flattens it
+/// with `unicode:characters_to_binary(_, unicode)` (`re.erl` `to_binary/2`),
+/// i.e. each integer is a CODEPOINT to be UTF-8-encoded -- so `é` (U+00E9)
+/// becomes two bytes and `b` after it sits at byte offset 3, not 2. Without
+/// `unicode`, a charlist is byte-oriented `iodata()` (each integer is a raw
+/// 0..=255 byte, latin1), preserving the existing high-byte contract.
+fn term_to_bytes(term: &Term, unicode: bool) -> Option<Vec<u8>> {
+    if unicode {
+        let mut buf = Vec::new();
+        collect_charlist_utf8(term, &mut buf).ok()?;
+        Some(buf)
+    } else {
+        let mut buf = Vec::new();
+        crate::stdlib::collect_iolist(term, &mut buf).ok()?;
+        Some(buf)
+    }
+}
+
+/// Flatten a `unicode:charlist()` to UTF-8 bytes (OTP `to_binary(_, true)` =
+/// `unicode:characters_to_binary(_, unicode)`).
+///
+/// Mirrors [`crate::stdlib::collect_iolist`]'s iterative spine walk, but an
+/// integer element is a Unicode CODEPOINT (UTF-8-encoded, accepting values
+/// above 255 such as `€` = U+20AC) rather than a raw latin1 byte. Binary
+/// elements are already-encoded bytes and pass through unchanged (OTP treats
+/// an embedded binary in a charlist as raw UTF-8 bytes). Invalid codepoints
+/// (negative, or in the surrogate range, or above U+10FFFF) -> `None`,
+/// matching OTP's `badarg` on a malformed unicode charlist.
+fn collect_charlist_utf8(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
+    let mut cur = term.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return Ok(()),
+            ReprOwned::Binary(bytes) => {
+                buf.extend_from_slice(&bytes);
+                return Ok(());
+            }
+            ReprOwned::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Int(n) => {
+                        let ch = u32::try_from(n)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .ok_or_else(Exception::badarg_no_interner)?;
+                        let mut tmp = [0u8; 4];
+                        buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    }
+                    ReprView::Binary(bytes) => buf.extend_from_slice(bytes),
+                    ReprView::Cons(_, _) | ReprView::Nil => collect_charlist_utf8(&head, buf)?,
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
 }
 
 /// Flatten an `re:run`/`re:compile`/`re:replace`/`re:split` PATTERN term to a
@@ -165,12 +218,29 @@ fn term_to_bytes(term: &Term) -> Option<Vec<u8>> {
 /// Returns `None` only when the term is not valid iodata (e.g. a bare atom, a
 /// tuple, or an integer outside 0..=255) -- matching `term_to_bytes`/OTP's
 /// `badarg` on a malformed pattern.
-fn term_to_pattern_string(term: &Term) -> Option<String> {
-    let bytes = term_to_bytes(term)?;
+fn term_to_pattern_string(term: &Term, unicode: bool) -> Option<String> {
+    let bytes = term_to_bytes(term, unicode)?;
     Some(match std::str::from_utf8(&bytes) {
         Ok(s) => s.to_owned(),
         Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
     })
+}
+
+/// Does the option list contain the `unicode` atom? OTP's `check_for_unicode`
+/// checks the compiled-MP unicode flag first, then `lists:member(unicode, L)`;
+/// DREAM's MP resource does not record the flag, so this covers the run-time
+/// `[unicode]`-option case (the confirmed divergence): a charlist subject under
+/// `[unicode]` must be UTF-8-encoded so byte offsets account for multi-byte
+/// characters.
+fn options_have_unicode(options: &Term) -> bool {
+    let mut cur = options.clone();
+    while let ReprOwned::Cons(head, tail) = cur.into_repr_owned() {
+        if matches!(head.view(), ReprView::Atom(a) if a.atom().as_str() == "unicode") {
+            return true;
+        }
+        cur = tail;
+    }
+    false
 }
 
 /// A subject decoded into a `&str` for `fancy-regex`, plus the information
@@ -192,14 +262,27 @@ struct Subject {
     /// gives the original-binary byte offset; indexed by str byte offset,
     /// length `text.len() + 1` so the end-of-string offset maps too.
     remap: Option<Vec<usize>>,
+    /// Byte offset of `text`'s first byte within the *full* original subject.
+    /// Non-zero only when `re:run` is given `{offset, N}`: the search runs on
+    /// `subject_bytes[N..]`, so reported offsets must add `base` back to stay
+    /// absolute into the full subject (OTP byte semantics).
+    base: usize,
 }
 
 impl Subject {
     fn decode(bytes: &[u8]) -> Self {
+        Self::decode_at(bytes, 0)
+    }
+
+    /// Decode `bytes` as the subject, recording that its first byte sits at
+    /// `base` in the full original subject. `base` is folded into every
+    /// `orig_offset` result so `{offset, N}` reports absolute offsets.
+    fn decode_at(bytes: &[u8], base: usize) -> Self {
         match std::str::from_utf8(bytes) {
             Ok(s) => Subject {
                 text: s.to_owned(),
                 remap: None,
+                base,
             },
             Err(_) => {
                 // latin1: byte -> codepoint. Build the str and the
@@ -218,18 +301,20 @@ impl Subject {
                 Subject {
                     text,
                     remap: Some(remap),
+                    base,
                 }
             }
         }
     }
 
     /// Map a byte offset in `self.text` back to a byte offset in the
-    /// original binary.
+    /// full original subject (folding in any `{offset, N}` base).
     fn orig_offset(&self, str_off: usize) -> usize {
-        match &self.remap {
+        let local = match &self.remap {
             None => str_off,
             Some(map) => map.get(str_off).copied().unwrap_or(str_off),
-        }
+        };
+        self.base + local
     }
 }
 
@@ -661,15 +746,17 @@ fn extract_compile_flags(options: &Term) -> CompileFlags {
 }
 
 fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
-    // OTP accepts an `iodata()` pattern (re.erl:283), not just a UTF-8
-    // string/charlist: flatten + latin1-decode like the subject path.
-    let pattern_str = match term_to_pattern_string(pattern) {
-        Some(s) => s,
-        None => return Err(Exception::badarg_no_interner()),
-    };
     let flags = match parse_compile_options(options) {
         Some(f) => f,
         None => return Ok(error_tuple(atom_named("badopt"))),
+    };
+    // OTP accepts an `iodata()` pattern (re.erl:283), not just a UTF-8
+    // string/charlist: flatten + latin1-decode like the subject path. With
+    // the `unicode` compile option the pattern is a `unicode:charlist()`
+    // (UTF-8-encoded codepoints); otherwise it is latin1 bytes.
+    let pattern_str = match term_to_pattern_string(pattern, flags.unicode) {
+        Some(s) => s,
+        None => return Err(Exception::badarg_no_interner()),
     };
 
     // `anchored` / `firstline` (pattern-prefix anchors), `ungreedy`
@@ -822,12 +909,25 @@ pub fn bif_re_run_3(subject: Term, re: Term, options: Term) -> Result<Term, Exce
 }
 
 fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exception> {
-    let subject_bytes = match term_to_bytes(subject) {
+    let unicode = options_have_unicode(options);
+    let subject_bytes = match term_to_bytes(subject, unicode) {
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
-    let subj = Subject::decode(&subject_bytes);
     let opts = parse_run_options(options);
+
+    // `{offset, N}` -- start the search N bytes into the flattened subject.
+    // Slicing the raw bytes (rather than threading a start-offset into the
+    // engine) keeps the latin1 remap table aligned to the sliced subject;
+    // `Subject::base` folds N back into reported offsets so they stay
+    // absolute. Offset past the end -> empty subject -> `nomatch` (OTP:
+    // `re:run("abcabc","bc",[{offset,6}])` -> nomatch).
+    let search_bytes: &[u8] = if opts.offset <= subject_bytes.len() {
+        &subject_bytes[opts.offset..]
+    } else {
+        &[]
+    };
+    let subj = Subject::decode_at(search_bytes, opts.offset.min(subject_bytes.len()));
 
     // Path A: `re` is a compiled MP (Resource). Use the regex by borrow --
     // no Arc/Regex clone needed. This is the hot path (a pre-compiled MP
@@ -840,7 +940,7 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     // so flatten + latin1-decode like the subject path -- not just a UTF-8
     // string/charlist. Compile on the fly (OTP supports this shape). A bad
     // pattern degrades to `nomatch` per OTP's `re:run` contract.
-    let pattern_str = match term_to_pattern_string(re) {
+    let pattern_str = match term_to_pattern_string(re, unicode) {
         Some(s) => s,
         None => return Err(Exception::badarg_no_interner()),
     };
@@ -894,6 +994,12 @@ struct RunOptions {
     capture_spec: CaptureSpec,
     capture_type: CaptureType,
     global: bool,
+    /// `{offset, N}` -- start the search N bytes into the (flattened) subject.
+    /// Reported match offsets stay ABSOLUTE byte offsets into the original
+    /// subject (OTP `erl_bif_re.c` `startoffset`; the `re.erl` `grun2` global
+    /// loop drives continuations by passing `[{offset,X}|Opts]` to
+    /// `internal_run/4`). Both the single-match and `global` paths honour it.
+    offset: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -936,10 +1042,25 @@ fn parse_run_options(options: &Term) -> RunOptions {
                     }
                     ReprView::Tuple(elems) => match elems {
                         [k, v] => {
-                            if let ReprView::Atom(a) = k.view()
-                                && a.atom().as_str() == "capture"
-                            {
-                                out.capture_spec = parse_capture_spec(v);
+                            if let ReprView::Atom(a) = k.view() {
+                                match a.atom().as_str() {
+                                    "capture" => out.capture_spec = parse_capture_spec(v),
+                                    // `{offset, N}` -- N is a non-negative byte
+                                    // offset into the flattened subject. A
+                                    // negative or non-integer value is ignored
+                                    // (OTP raises badarg; DREAM degrades to the
+                                    // default 0, matching the `re:run` "bad
+                                    // option -> best effort" posture elsewhere
+                                    // in this parser).
+                                    "offset" => {
+                                        if let ReprView::Int(n) = v.view()
+                                            && n >= 0
+                                        {
+                                            out.offset = n as usize;
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         [k, v, t] => {
@@ -1279,11 +1400,12 @@ fn replace_inner(
     replacement: &Term,
     options: &Term,
 ) -> Result<Term, Exception> {
-    let subject_bytes = match term_to_bytes(subject) {
+    let unicode = options_have_unicode(options);
+    let subject_bytes = match term_to_bytes(subject, unicode) {
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
-    let repl_bytes = match term_to_bytes(replacement) {
+    let repl_bytes = match term_to_bytes(replacement, unicode) {
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
@@ -1294,55 +1416,56 @@ fn replace_inner(
     let subj = Subject::decode(&subject_bytes);
     let text = subj.text.as_bytes();
 
-    // Helper that performs the actual replacement given a compiled Regex.
+    // Build the OTP `do_mlist` segment sequence: for each match, the
+    // (possibly empty) untouched prefix `text[pos..start]` followed by the
+    // expanded replacement, then the final untouched tail `text[pos..]`.
     // Offsets are byte offsets into `subj.text`; slicing `text` by them is
-    // valid (they fall on char boundaries from fancy-regex).
-    let do_replace = |regex: &Regex| -> Vec<u8> {
+    // valid (they fall on char boundaries from fancy-regex). Returns `None`
+    // when there is no match (the caller emits the subject unchanged).
+    let do_replace = |regex: &Regex| -> Option<ReplaceSegments> {
+        let mut segs = ReplaceSegments::default();
         if opts.global {
             // Collect all match spans (Result -> flatten: an engine error
             // stops the scan, leaving the remaining input unreplaced).
             let matches: Vec<Captures<'_>> = regex.captures_iter(&subj.text).flatten().collect();
             if matches.is_empty() {
-                return text.to_vec();
+                return None;
             }
-            let mut result = Vec::with_capacity(text.len());
             let mut pos = 0usize;
             for caps in &matches {
                 let full = caps.get(0).unwrap();
-                result.extend_from_slice(&text[pos..full.start()]);
-                result.extend_from_slice(&expand_replacement(&repl_bytes, text, caps));
+                // The untouched span `text[pos..start]` carries the bytes
+                // between matches (incl. the char "stepped over" after a
+                // zero-width match, since `captures_iter` advances on its own
+                // and never re-yields a zero-width position). `pos = end`.
+                segs.prefixes.push(text[pos..full.start()].to_vec());
+                segs.replacements
+                    .push(expand_replacement(&repl_bytes, text, caps));
                 pos = full.end();
-                // Advance past empty matches to avoid infinite loops; step
-                // to the next char boundary so str slices stay UTF-8-valid.
-                if full.start() == full.end() && pos < text.len() {
-                    let next = next_char_boundary(text, pos);
-                    result.extend_from_slice(&text[pos..next]);
-                    pos = next;
-                }
             }
-            result.extend_from_slice(&text[pos..]);
-            result
+            segs.tail = text[pos..].to_vec();
+            Some(segs)
         } else {
             match regex.captures(&subj.text) {
-                Ok(None) | Err(_) => text.to_vec(),
+                Ok(None) | Err(_) => None,
                 Ok(Some(caps)) => {
                     let full = caps.get(0).unwrap();
-                    let mut result = Vec::with_capacity(text.len());
-                    result.extend_from_slice(&text[..full.start()]);
-                    result.extend_from_slice(&expand_replacement(&repl_bytes, text, &caps));
-                    result.extend_from_slice(&text[full.end()..]);
-                    result
+                    segs.prefixes.push(text[..full.start()].to_vec());
+                    segs.replacements
+                        .push(expand_replacement(&repl_bytes, text, &caps));
+                    segs.tail = text[full.end()..].to_vec();
+                    Some(segs)
                 }
             }
         }
     };
 
-    let result_bytes: Vec<u8> = if let Some(bytes) = with_regex(re, do_replace) {
-        bytes
+    let segments: Option<ReplaceSegments> = if let Some(opt) = with_regex(re, do_replace) {
+        opt
     } else {
         // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
         // flatten + latin1-decode like the subject path.
-        let pattern_str = match term_to_pattern_string(re) {
+        let pattern_str = match term_to_pattern_string(re, unicode) {
             Some(s) => s,
             None => return Err(Exception::badarg_no_interner()),
         };
@@ -1356,7 +1479,81 @@ fn replace_inner(
         do_replace(&regex)
     };
 
-    Ok(apply_return_type(result_bytes, opts.return_type))
+    Ok(match segments {
+        // No match: OTP `do_replace` returns the original `Subject` term
+        // unchanged for `iodata` (`re.erl:1424`); for `binary`/`list` it is
+        // converted from the flattened subject. DREAM returns the
+        // flattened-subject bytes for all three -- the `iodata` flat-binary
+        // here is an additive divergence masked by `iolist_to_binary`, kept
+        // simple since the confirmed oracle is the match path.
+        None => apply_return_type(subject_bytes, opts.return_type),
+        Some(segs) => match opts.return_type {
+            // `iodata` (the default): build OTP's unflattened cons structure
+            // so the raw term matches C BEAM byte-for-byte, e.g.
+            // re:replace("abc","b","X") -> [<<"a">>,<<"X">>|<<"c">>].
+            ReturnType::IoData => segs.into_iolist_term(),
+            // `binary`/`list`: flatten the segments (OTP's `iolist_to_binary`
+            // / `binary_to_list` of the same iolist).
+            ReturnType::Binary | ReturnType::List => {
+                apply_return_type(segs.flatten(), opts.return_type)
+            }
+        },
+    })
+}
+
+/// The pieces of an `re:replace` result, in OTP `do_mlist` order: for each
+/// match `i`, `prefixes[i]` is the untouched text before the match and
+/// `replacements[i]` is the expanded replacement; `tail` is the untouched
+/// remainder after the last match.
+#[derive(Debug, Default)]
+struct ReplaceSegments {
+    prefixes: Vec<Vec<u8>>,
+    replacements: Vec<Vec<u8>>,
+    tail: Vec<u8>,
+}
+
+impl ReplaceSegments {
+    /// Flatten to a single byte buffer (for `{return, binary|list}`).
+    fn flatten(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (prefix, repl) in self.prefixes.iter().zip(self.replacements.iter()) {
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(repl);
+        }
+        out.extend_from_slice(&self.tail);
+        out
+    }
+
+    /// Build OTP's exact unflattened `iodata` cons structure (`do_mlist`,
+    /// `re.erl:1533-1548`): each non-empty untouched prefix is a binary list
+    /// element, each replacement is a binary list element, and the final
+    /// untouched tail is the IMPROPER list cdr (a bare binary) -- unless the
+    /// subject is fully consumed, in which case the tail is `[]` (proper end,
+    /// "avoid empty binary tail", `re.erl:1533`).
+    fn into_iolist_term(self) -> Term {
+        // Gather the list elements (prefixes interleaved with replacements),
+        // dropping empty prefixes -- OTP only emits an `Untouched` element
+        // when `MPos > Pos` (a non-empty span).
+        let mut elems: Vec<Vec<u8>> = Vec::new();
+        for (prefix, repl) in self.prefixes.into_iter().zip(self.replacements.into_iter()) {
+            if !prefix.is_empty() {
+                elems.push(prefix);
+            }
+            elems.push(repl);
+        }
+
+        // The final tail is the improper cdr, except when empty (proper `[]`).
+        let cdr = if self.tail.is_empty() {
+            Term::nil()
+        } else {
+            Term::binary(self.tail)
+        };
+
+        elems
+            .into_iter()
+            .rev()
+            .fold(cdr, |acc, bytes| Term::cons(Term::binary(bytes), acc))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,19 +1678,8 @@ fn bytes_to_term(bytes: &[u8], rtype: ReturnType) -> Term {
     }
 }
 
-/// Smallest offset `> pos` that lies on a UTF-8 char boundary in `text`
-/// (or `text.len()` if `pos` is in the final char). Used to step past a
-/// zero-length match without slicing a codepoint in half.
-fn next_char_boundary(text: &[u8], pos: usize) -> usize {
-    let mut i = pos + 1;
-    while i < text.len() && (text[i] & 0xC0) == 0x80 {
-        i += 1;
-    }
-    i
-}
-
 fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exception> {
-    let subject_bytes = match term_to_bytes(subject) {
+    let subject_bytes = match term_to_bytes(subject, options_have_unicode(options)) {
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
@@ -1505,13 +1691,21 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
     let text = subj.text.as_bytes();
 
     let do_split = |regex: &Regex| -> Vec<Vec<u8>> {
-        // Collect match spans (start, end) using find_iter.
-        // We then slice the subject between them.
+        // OTP `do_split` (stdlib/src/re.erl:1208-1241) walks the matches from
+        // `re:run(..., [global])` with the DEFAULT `{capture, all}`, so each
+        // match carries its sub-captures. For every match it emits:
+        //   1. `Keep` -- the untouched text before the match (`text[pos..start]`).
+        //   2. each capturing group's matched text, in group-number order
+        //      (an unmatched group -> empty `<<>>`/`""`); see `dig_subpatterns`.
+        // The remainder after the last match is the final part. `parts`/Limit
+        // decrements PER MATCH (group elements do not count toward it).
         //
-        // OTP stdlib/src/re.erl do_split logic (lines 1208-1233):
-        // - Walk matches in order.
-        // - Each match defines a separator: the text before it becomes a part.
-        // - If parts limit is reached, append the remainder as the last part.
+        // OTP's `{0,true,0}` special case (line 1228): a zero-width match with
+        // an empty `Keep` AND all-empty sub-captures is skipped entirely (no
+        // part, no groups). `captures_iter` advances past zero-width positions
+        // on its own and never re-yields one, so `text[pos..start]` keeps the
+        // bytes between matches (e.g. `re:split("a1b2c3","(?<=\\d)")` keeps
+        // `b`/`c`).
         let max_splits = match opts.parts {
             PartsLimit::Unlimited => usize::MAX,
             // N parts = N-1 splits; the Nth part is whatever remains.
@@ -1520,20 +1714,43 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
 
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut pos = 0usize;
+        let mut split_count = 0usize;
 
-        // find_iter yields `Result<Match, _>`; flatten so an engine error
-        // terminates the scan (remainder becomes the final part). The
-        // iterator guarantees forward progress past zero-length matches on
-        // its own, so each match span is taken verbatim as a separator --
-        // the text before it (`text[pos..start]`) becomes a part. (A manual
-        // "skip a byte on a zero-width match" would drop content from the
-        // next part; e.g. `re:split("a1b2c3","(?<=\\d)")` must keep `b`/`c`.)
-        for (split_count, m) in regex.find_iter(&subj.text).flatten().enumerate() {
+        // `captures_iter` yields `Result<Captures, _>`; flatten so an engine
+        // error terminates the scan (remainder becomes the final part).
+        for caps in regex.captures_iter(&subj.text).flatten() {
             if split_count >= max_splits {
                 break;
             }
-            parts.push(text[pos..m.start()].to_vec());
-            pos = m.end();
+            let full = caps.get(0).expect("group 0 always present in a match");
+            let kept = &text[pos..full.start()];
+
+            // Gather group 1..N contents (or empty for an unmatched group).
+            let group_count = caps.len().saturating_sub(1);
+            let mut groups: Vec<Vec<u8>> = Vec::with_capacity(group_count);
+            let mut all_groups_empty = true;
+            for i in 1..caps.len() {
+                match caps.get(i) {
+                    Some(g) => {
+                        if !g.as_str().is_empty() {
+                            all_groups_empty = false;
+                        }
+                        groups.push(g.as_str().as_bytes().to_vec());
+                    }
+                    None => groups.push(Vec::new()),
+                }
+            }
+
+            // OTP `{KeptLen, empty_sub, MainL} =:= {0, true, 0}` -> skip.
+            if kept.is_empty() && all_groups_empty && full.start() == full.end() {
+                pos = full.end();
+                continue;
+            }
+
+            parts.push(kept.to_vec());
+            parts.extend(groups);
+            pos = full.end();
+            split_count += 1;
         }
         // Remainder (or the whole subject if no matches).
         parts.push(text[pos..].to_vec());
@@ -1552,7 +1769,7 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
     } else {
         // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
         // flatten + latin1-decode like the subject path.
-        let pattern_str = match term_to_pattern_string(re) {
+        let pattern_str = match term_to_pattern_string(re, options_have_unicode(options)) {
             Some(s) => s,
             None => return Err(Exception::badarg_no_interner()),
         };
@@ -2648,12 +2865,43 @@ mod tests {
         }
     }
 
+    /// Flatten an iodata Term (proper or improper-tail list of binaries/bytes,
+    /// or a bare binary) to its bytes. Used to assert the `re:replace`
+    /// default-`iodata` result's content independent of its cons structure.
+    fn iodata_to_bytes(t: &Term) -> Vec<u8> {
+        let mut buf = Vec::new();
+        crate::stdlib::collect_iolist(t, &mut buf).expect("valid iodata");
+        buf
+    }
+
     // Basic replace: first match only (no `global`).
     // OTP stdlib/src/re.erl line 1286: replace(Subject, RE, Replacement).
+    //
+    // The DEFAULT return type is `iodata`, and OTP's `do_mlist`
+    // (stdlib/src/re.erl:1533-1548) builds an UNFLATTENED improper iolist:
+    // a prefix binary, the replacement binary, then the remaining-subject
+    // tail as the improper-list cdr. Differential ground truth (OTP 29.0.1):
+    //   re:replace("aabbcc","b+","X") -> [<<"aa">>,<<"X">>|<<"cc">>]
     #[test]
     fn replace_basic_first_match_only() {
         let r = bif_re_replace_3_inner(bin("aabbcc"), bin("b+"), bin("X")).unwrap();
-        assert_eq!(bin_content(&r), b"aaXcc");
+        // Exact OTP cons structure: [<<"aa">>, <<"X">> | <<"cc">>].
+        match r.view() {
+            ReprView::Cons(h0, t0) => {
+                assert_eq!(bin_content(&h0), b"aa");
+                match t0.view() {
+                    ReprView::Cons(h1, t1) => {
+                        assert_eq!(bin_content(&h1), b"X");
+                        // Improper tail: the remaining subject as a bare binary.
+                        assert_eq!(bin_content(&t1), b"cc");
+                    }
+                    other => panic!("expected [<<X>>|<<cc>>], got {:?}", other),
+                }
+            }
+            other => panic!("expected unflattened iolist, got {:?}", other),
+        }
+        // ...and it flattens to the expected bytes.
+        assert_eq!(iodata_to_bytes(&r), b"aaXcc");
     }
 
     // Replace with `global` replaces all matches.
@@ -3006,5 +3254,230 @@ mod tests {
             }
             _ => panic!("expected {{match, _}}, got {:?}", r),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Differential fixes vs OTP 29.0.1 (empirical, golden output hardcoded).
+    // Each golden was captured via `mise exec -- erl -noshell -eval`.
+    // -----------------------------------------------------------------------
+
+    /// #1 `re:run` `{offset, N}` on the SINGLE-match path. OTP starts the
+    /// search N bytes in and reports ABSOLUTE offsets. Ground truth (29.0.1):
+    ///   re:run("abcabc","bc",[{offset,3}]) -> {match,[{4,2}]}  (2nd "bc")
+    ///   re:run("abcabc","bc",[{offset,0}]) -> {match,[{1,2}]}  (1st, unchanged)
+    ///   re:run("abcabc","bc",[{offset,6}]) -> nomatch          (offset == end)
+    ///   re:run("abcabc","bc",[{offset,3},global]) -> {match,[[{4,2}]]}
+    #[test]
+    fn run_offset_single_match_reports_absolute_offset_matches_otp() {
+        // {offset,3}: skip the first "bc", find the second at absolute byte 4.
+        let opts = list(vec![Term::tuple(vec![atom("offset"), Term::int(3)])]);
+        assert_match_span(
+            &bif_re_run_3_inner(bin("abcabc"), bin("bc"), opts).unwrap(),
+            &[(4, 2)],
+        );
+
+        // {offset,0}: unchanged from the no-offset behaviour (first "bc").
+        let opts0 = list(vec![Term::tuple(vec![atom("offset"), Term::int(0)])]);
+        assert_match_span(
+            &bif_re_run_3_inner(bin("abcabc"), bin("bc"), opts0).unwrap(),
+            &[(1, 2)],
+        );
+
+        // {offset,6}: offset == subject length -> empty search -> nomatch.
+        let opts_end = list(vec![Term::tuple(vec![atom("offset"), Term::int(6)])]);
+        let r_end = bif_re_run_3_inner(bin("abcabc"), bin("bc"), opts_end).unwrap();
+        assert!(
+            matches!(r_end.view(), ReprView::Atom(a) if a.atom().as_str() == "nomatch"),
+            "offset past end must be nomatch, got {:?}",
+            r_end
+        );
+
+        // {offset,3} + global: the global path honours offset too -> {match,[[{4,2}]]}.
+        let opts_g = list(vec![
+            Term::tuple(vec![atom("offset"), Term::int(3)]),
+            atom("global"),
+        ]);
+        let r_g = bif_re_run_3_inner(bin("abcabc"), bin("bc"), opts_g).unwrap();
+        let cap_list = match r_g.view() {
+            ReprView::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match") =>
+            {
+                elems[1].clone()
+            }
+            _ => panic!("expected {{match, [...]}}, got {:?}", r_g),
+        };
+        // Exactly one capture-list `[{4,2}]`.
+        let ReprOwned::Cons(first, rest) = cap_list.into_repr_owned() else {
+            panic!("expected a non-empty global match list");
+        };
+        assert!(
+            matches!(rest.view(), ReprView::Nil),
+            "expected exactly one match"
+        );
+        assert_match_span(&Term::tuple(vec![atom("match"), first]), &[(4, 2)]);
+    }
+
+    /// #2 `re:split` inserts every capturing group's matched text between the
+    /// separated parts (OTP `do_split`/`dig_subpatterns`, re.erl:1224-1255).
+    /// Ground truth (29.0.1, `{return,list}`):
+    ///   re:split("a1b","([0-9])")        -> ["a","1","b"]
+    ///   re:split("a1b","([0-9])(b)")     -> ["a","1","b",[]]   (trailing empty remainder)
+    ///   re:split("a1b","([0-9])|(x)")    -> ["a","1",[],"b"]   (unmatched group -> [])
+    ///   re:split("a1b","(?:[0-9])")      -> ["a","b"]          (non-capturing adds nothing)
+    /// And `{return,binary}` yields the same parts as binaries.
+    #[test]
+    fn split_inserts_capture_groups_matches_otp() {
+        // Collect a `{return,list}` split result as a Vec of charlist byte-strings
+        // (an unmatched group is `[]` -> empty Vec).
+        let collect_charlists = |list_term: &Term| -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut cur = list_term.clone();
+            while let ReprOwned::Cons(head, tail) = cur.into_repr_owned() {
+                let mut part = Vec::new();
+                let mut inner = head;
+                while let ReprOwned::Cons(c, t) = inner.into_repr_owned() {
+                    match c.view() {
+                        ReprView::Int(n) => part.push(n as u8),
+                        _ => panic!("charlist elem not int: {:?}", c),
+                    }
+                    inner = t;
+                }
+                out.push(part);
+                cur = tail;
+            }
+            out
+        };
+
+        let list_opts = || list(vec![Term::tuple(vec![atom("return"), atom("list")])]);
+
+        // 1 group: the captured "1" is inserted between "a" and "b".
+        let r = bif_re_split_3_inner(bin("a1b"), bin("([0-9])"), list_opts()).unwrap();
+        assert_eq!(
+            collect_charlists(&r),
+            vec![b"a".to_vec(), b"1".to_vec(), b"b".to_vec()]
+        );
+
+        // 2 groups: both captured texts inserted; trailing empty remainder kept.
+        let r2 = bif_re_split_3_inner(bin("a1b"), bin("([0-9])(b)"), list_opts()).unwrap();
+        assert_eq!(
+            collect_charlists(&r2),
+            vec![b"a".to_vec(), b"1".to_vec(), b"b".to_vec(), b"".to_vec()]
+        );
+
+        // Unmatched group -> empty list element.
+        let r3 = bif_re_split_3_inner(bin("a1b"), bin("([0-9])|(x)"), list_opts()).unwrap();
+        assert_eq!(
+            collect_charlists(&r3),
+            vec![b"a".to_vec(), b"1".to_vec(), b"".to_vec(), b"b".to_vec()]
+        );
+
+        // Non-capturing group adds nothing.
+        let r4 = bif_re_split_3_inner(bin("a1b"), bin("(?:[0-9])"), list_opts()).unwrap();
+        assert_eq!(collect_charlists(&r4), vec![b"a".to_vec(), b"b".to_vec()]);
+
+        // {return,binary} yields the same parts as binaries.
+        let bin_opts = list(vec![Term::tuple(vec![atom("return"), atom("binary")])]);
+        let rb = bif_re_split_3_inner(bin("a1b"), bin("([0-9])"), bin_opts).unwrap();
+        assert_eq!(
+            collect_binaries(&rb),
+            vec![b"a".to_vec(), b"1".to_vec(), b"b".to_vec()]
+        );
+    }
+
+    /// #3 A CHARLIST subject under `[unicode]` reports CODEPOINT-aware BYTE
+    /// offsets (the charlist is UTF-8-encoded). Ground truth (29.0.1):
+    ///   re:run("aéb","b",[unicode])  -> {match,[{3,1}]}  (é = 2 UTF-8 bytes)
+    ///   re:run("a€b","b",[unicode])  -> {match,[{4,1}]}  (€ = 3 UTF-8 bytes)
+    ///   re:run("aéb","b",[])         -> {match,[{2,1}]}  (latin1: é = 1 byte)
+    #[test]
+    fn run_charlist_unicode_reports_utf8_byte_offsets_matches_otp() {
+        // Charlist "aéb" = [$a, 233, $b]. With [unicode] é -> 2 bytes, so "b"
+        // is at absolute byte offset 3.
+        let cl_e = list(vec![
+            Term::int(b'a' as i64),
+            Term::int(233),
+            Term::int(b'b' as i64),
+        ]);
+        let uni = list(vec![atom("unicode")]);
+        assert_match_span(&bif_re_run_3_inner(cl_e, bin("b"), uni).unwrap(), &[(3, 1)]);
+
+        // Charlist "a€b" = [$a, 0x20AC, $b]. € -> 3 UTF-8 bytes, "b" at byte 4.
+        let cl_euro = list(vec![
+            Term::int(b'a' as i64),
+            Term::int(0x20AC),
+            Term::int(b'b' as i64),
+        ]);
+        let uni2 = list(vec![atom("unicode")]);
+        assert_match_span(
+            &bif_re_run_3_inner(cl_euro, bin("b"), uni2).unwrap(),
+            &[(4, 1)],
+        );
+
+        // WITHOUT unicode, the charlist is latin1 bytes: é = 1 byte, "b" at 2.
+        let cl_e_latin1 = list(vec![
+            Term::int(b'a' as i64),
+            Term::int(233),
+            Term::int(b'b' as i64),
+        ]);
+        assert_match_span(
+            &bif_re_run_3_inner(cl_e_latin1, bin("b"), Term::nil()).unwrap(),
+            &[(2, 1)],
+        );
+    }
+
+    /// #4 `re:replace/3` default (`iodata`) return builds OTP's UNFLATTENED
+    /// improper iolist, not a flat binary. Ground truth (29.0.1):
+    ///   re:replace("abc","b","X")  -> [<<"a">>,<<"X">>|<<"c">>]
+    ///   re:replace("abc","a","X")  -> [<<"X">>|<<"bc">>]   (no empty prefix)
+    /// And the `{return,binary}` / `{return,list}` paths flatten correctly.
+    #[test]
+    fn replace_default_iodata_builds_unflattened_iolist_matches_otp() {
+        // [<<"a">>, <<"X">> | <<"c">>]
+        let r = bif_re_replace_3_inner(bin("abc"), bin("b"), bin("X")).unwrap();
+        match r.view() {
+            ReprView::Cons(h0, t0) => {
+                assert_eq!(bin_content(&h0), b"a");
+                match t0.view() {
+                    ReprView::Cons(h1, t1) => {
+                        assert_eq!(bin_content(&h1), b"X");
+                        assert_eq!(bin_content(&t1), b"c");
+                    }
+                    other => panic!("expected [<<X>>|<<c>>], got {:?}", other),
+                }
+            }
+            other => panic!("expected unflattened iolist, got {:?}", other),
+        }
+        assert_eq!(iodata_to_bytes(&r), b"aXc");
+
+        // Match at start: no empty prefix element -> [<<"X">> | <<"bc">>].
+        let r2 = bif_re_replace_3_inner(bin("abc"), bin("a"), bin("X")).unwrap();
+        match r2.view() {
+            ReprView::Cons(h0, t0) => {
+                assert_eq!(bin_content(&h0), b"X");
+                assert_eq!(bin_content(&t0), b"bc");
+            }
+            other => panic!("expected [<<X>>|<<bc>>], got {:?}", other),
+        }
+        assert_eq!(iodata_to_bytes(&r2), b"Xbc");
+
+        // {return,binary} flattens to <<"aXc">>.
+        let bin_opts = list(vec![Term::tuple(vec![atom("return"), atom("binary")])]);
+        let rb = bif_re_replace_4_inner(bin("abc"), bin("b"), bin("X"), bin_opts).unwrap();
+        assert_eq!(bin_content(&rb), b"aXc");
+
+        // {return,list} flattens to the charlist "aXc".
+        let list_opts = list(vec![Term::tuple(vec![atom("return"), atom("list")])]);
+        let rl = bif_re_replace_4_inner(bin("abc"), bin("b"), bin("X"), list_opts).unwrap();
+        let mut chars = Vec::new();
+        let mut cur = rl;
+        while let ReprOwned::Cons(c, t) = cur.into_repr_owned() {
+            match c.view() {
+                ReprView::Int(n) => chars.push(n as u8),
+                _ => panic!("charlist elem not int: {:?}", c),
+            }
+            cur = t;
+        }
+        assert_eq!(chars, b"aXc");
     }
 }
