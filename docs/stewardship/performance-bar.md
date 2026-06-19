@@ -45,8 +45,9 @@ hidden behind a softened number. Ideally all comparable or better.
 **The aggregate application gate (Phase 0.5, ADR 0019).** The actual
 production-grade commitment is a realistic mixed-workload Phoenix/OTP app
 (compute + IO + messaging + GC) under parallel load on a quiesced host,
-measured against OTP 29.0.1 BeamAsm with per-workload flamegraph
-attribution, landing within ~1.5x aggregate. This Phase-0.5 measurement
+measured against OTP 29.0.1 BeamAsm with per-workload attribution
+(portable in-VM scheduler/GC/reduction counters; OS flamegraph where the
+host permits), landing within ~1.5x aggregate. This Phase-0.5 measurement
 is a hard v0.6 release-readiness gate. It has not yet been run; standing
 up the rig is the owed step (its functional prerequisites -- the
 Phoenix.Tracker map-comp crash and the multi-scheduler N>1 WS-serving

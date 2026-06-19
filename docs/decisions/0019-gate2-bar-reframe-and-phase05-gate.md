@@ -61,8 +61,11 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
 2. **The production-grade v0.6 perf commitment is a realistic
    mixed-application aggregate within ~1.5x of BeamAsm C BEAM, measured by
    Phase 0.5.** A representative Phoenix/OTP app (compute + IO + messaging +
-   GC) under parallel load on a quiesced host, with per-workload flamegraph
-   attribution against OTP 29.0.1, is the **release gate**. Within ~1.5x
+   GC) under matched-`+S` parallel load on a quiesced host, with per-workload
+   attribution against OTP 29.0.1 (portable in-VM
+   `scheduler_wall_time`/GC/reduction counters, sampled identically on both
+   VMs; an OS flamegraph is an opt-in confirmation where the host has `perf`),
+   is the **release gate**. Within ~1.5x
    aggregate => Gate-2 met for v0.6. Beyond ~1.5x => the attribution names
    the dominant lever (dispatch vs scheduler vs mailbox vs GC) on a real
    app rather than a microbench, and *that* evidence re-arms the

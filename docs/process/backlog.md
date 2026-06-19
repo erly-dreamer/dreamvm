@@ -129,6 +129,65 @@ Per `docs/stewardship/scope-and-completeness.md`:
 > DEFERRED`. Do NOT couple the functional drop-in work to the ratio; DO
 > treat the usability floor (CB-4u) as part of it.
 
+## Phase 0.5 -- aggregate application perf gate (ADR 0019, HARD v0.6 gate)
+
+> The production-grade v0.6 perf commitment (ADR 0019): a realistic mixed
+> Phoenix/OTP app (compute + IO + messaging + GC) under MATCHED-`+S` parallel
+> load on a quiesced host, vs OTP 29.0.1 BeamAsm, landing within ~1.5x
+> aggregate with per-workload attribution. Gates v0.6 release-readiness. The
+> dispatch-dominated microbenches (fib, saturation-in-isolation) are NOT the
+> gate -- they are at the interpreter-vs-JIT structural floor (ADR 0018/0019).
+> Design + plan: the rig extends `scripts/perf-phoenix-liveview-load.sh` +
+> `crates/dreamvm-acceptance` (full design in the 2026-06-19 rig-design pass;
+> promote to a design doc when implementation starts).
+
+Prerequisites: BOTH HOLD (verified 2026-06-19). Phoenix.Tracker crash fixed
+(cross-module tail-HO-BIF closure dispatch; the map-comprehension hypothesis
+was exonerated). Multi-scheduler N>1 WS serving CORRECT -- but STATIC (R6
+socket-migration open, `dreamvm-sched.md`), so it does not scale under
+serving; `+S1` is the honest per-thread gate.
+
+Metric (decided): request-weighted GEOMETRIC mean of per-class ratios
+(`r_c` = DREAM/CBEAM p99-latency, or CBEAM/DREAM throughput for the
+saturation class). PASS = (aggregate <= 1.5) AND (no class `r_c` > 3.0,
+the anti-cliff floor) AND (zero request errors), GATED AT `+S1`. `+S{4,32}`
+are MANDATORY-to-run + report but inform the R6 scheduler lever, NOT the
+verdict. Attribution is portable in-VM counters
+(`erlang:statistics(scheduler_wall_time | garbage_collection | reductions)`,
+identical on both VMs -- this host has no `perf`/`flamegraph`); an OS
+flamegraph is an opt-in `PERF=1` confirmation where the host permits.
+
+Work items (sequenced; correctness precedes perf):
+- [ ] App: add `GET /api/work` (compute + GC + large-JSON-serialize + ETS) to
+      `acceptance/phoenix_app/` + a boot-time ETS table; differential-assert it
+      in `crates/dreamvm-acceptance/tests/phoenix_features.rs` FIRST (byte-exact
+      on both VMs) before it is load-tested. Rebuild ebins.
+- [ ] Driver: add `https_post_body` + a weighted `mixed` mode to
+      `dreamvm-acceptance::ws_load` (40% WS-event / 15% saturation / 15% fanout
+      / 10% presence / 20% HTTP-work); wire flags in `ws-load-client`; unblock
+      the `presence` mode (Tracker fixed) + drop the stale "BLOCKED" comment in
+      the liveview rig.
+- [ ] Attribution shim: per-class `scheduler_wall_time`/`garbage_collection`/
+      `reductions` snapshots, identical on both VMs.
+- [ ] Rig: `scripts/perf-phase05-aggregate.sh` -- source the liveview rig's
+      boot/PKI/`SCHEDULERS` helpers; run the basket at MATCHED `+S{1,4,32}`;
+      compute the geomean aggregate + the 3-condition verdict (gated at `+S1`);
+      print the per-class attribution table + the `+S` scaling axis. Mandatory
+      resource guards (`remaining-perf-rigs.md` S4); `PERF=1` self-skips if
+      `perf` absent.
+- [ ] Doc: `docs/process/perf-phase05-aggregate-<date>.md` (verbatim output,
+      verdict, attribution, matched-`+S` scaling finding). Flip
+      `remaining-perf-rigs.md` S2 DESIGN-ONLY -> LANDED; point the
+      `performance-bar.md` aggregate-gate subsection at the new rig.
+- [ ] Follow-on (CI hygiene, not the gate): an acceptance-tier N>1 WS-serving
+      test so "0 errors at `+S32`" is CI-asserted, not just documented.
+
+Honest expectation: likely FAILS at `+S1` on the saturation + fanout classes
+(the per-class `r_c` > 3.0 ceiling fires), naming the dispatch/scheduler lever
+on a real app -- the evidence ADR 0019 says re-arms substrate-vs-JIT. A pass
+needs the dispatch cliff (`dreamvm-interp.md` "Gate-2 dispatch") and/or R6
+socket migration (`dreamvm-sched.md`), not the JIT.
+
 ## Substrate / scheduler readiness
 
 > **Governing direction: `docs/design/multi-scheduler-runtime.md` +
@@ -2376,17 +2435,13 @@ gate (Phase 0.5)**, now a hard v0.6 release-readiness gate (promoted to
   (socket-resource migration so a process keeps in-flight async I/O across
   schedulers) is scaling-hygiene, NOT a per-thread-gap closer. Required
   before any "app workloads pass under parallel load" claim is honest.
-- **Phase 0.5 -- the aggregate application gate (HARD v0.6 release-readiness
-  gate per ADR 0019; also tracked under `# v0.6-IN`).** Stand up a REALISTIC
-  mixed-workload app (compute+IO+messaging+GC) under parallel load on a
-  quiesced host, with per-workload flamegraph attribution vs the OTP 29.0.1
-  BeamAsm oracle. Within ~1.5x aggregate => Gate-2 met for v0.6; the JIT is
-  a 1.x nicety. Beyond => the attribution names the dominant lever on a real
-  app (not a microbench) and re-arms the substrate-vs-JIT decision on
-  evidence. Functional prerequisites (Phoenix.Tracker map-comp crash;
-  multi-scheduler N>1 WS-serving) are FIXED -- the owed step is to verify
-  they hold and build the rig, not re-fix. This is no longer "may dissolve
-  the problem"; it is the gate.
+- **Phase 0.5 -- the aggregate application gate.** The HARD v0.6
+  release-readiness gate (ADR 0019). Full design, metric, attribution, and
+  the sequenced work items live in the `## Phase 0.5 -- aggregate application
+  perf gate` section under `# v0.6-IN` (it is the gate, not a deferred item).
+  Decided: geomean-of-per-class-ratios, gated at `+S1`, in-VM counter
+  attribution. Likely fails first on saturation/fanout (the dispatch/
+  scheduler lever) -- the evidence that re-arms substrate-vs-JIT.
 
 Scattered perf prose elsewhere in this file (the `## Substrate` R6
 entries, the `## GC + reduction model` dispatch-match-tax entry) is
