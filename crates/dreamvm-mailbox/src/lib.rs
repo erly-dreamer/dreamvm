@@ -54,6 +54,61 @@ use dreamvm_term::Term;
 // Public types
 // ---------------------------------------------------------------------------
 
+/// The action a [`Mailbox::sweep`] predicate requests for one message.
+///
+/// A sweep is a synchronous, self-mailbox pass: the running process walks its
+/// OWN mailbox in receive (FIFO) order and decides, per message, one of three
+/// fates. This is the primitive behind a caller-side `receive Pat -> ... after 0`
+/// drain -- the only mailbox-rewrite shape OTP ever performs (OTP never mutates
+/// another process's mailbox cross-process). Two consumers motivate it:
+///
+/// - `pg`'s `demonitor/2` flush: drop stale `{'DOWN', ...}` messages
+///   ([`SweepAction::Remove`]).
+/// - `inet`'s `controlling_process/2` ownership handoff: re-send buffered
+///   `{tcp, ...}` / `{udp, ...}` data to the new controlling process
+///   ([`SweepAction::Forward`]).
+///
+/// The action is generic over the forward target type `F` so that this crate
+/// (layer 5, below `dreamvm-process`) never has to name a pid type. The
+/// `dreamvm-process` wrapper instantiates `F` as `erly_symbols::Pid` and routes
+/// each forward through `ProcessTable::send`, inheriting the C4 off-heap detach
+/// and cross-scheduler routing rather than hand-rolling the enqueue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepAction<F> {
+    /// Leave the message in place. Receive-order relative to other kept
+    /// messages is preserved; the receive cursor is undisturbed.
+    Keep,
+    /// Remove the message from the mailbox and drop it. No term crosses a
+    /// process boundary, so no off-heap detach is needed.
+    Remove,
+    /// Remove the message here and re-send it to `F`. The term crosses into
+    /// another process's mailbox, so the caller MUST route it through the
+    /// normal send path (which performs the C4 detach). [`Mailbox::sweep`]
+    /// only excises it and hands it back tagged with the target.
+    Forward(F),
+}
+
+/// One non-`Keep` outcome returned by [`Mailbox::sweep`].
+///
+/// Carries the original queue index (so a positionally-parallel companion
+/// queue -- e.g. `dreamvm-process`'s `mailbox_tokens` -- can be kept in
+/// lockstep by excising the same indices), the removed [`Term`], and whether
+/// it was a [`SweepAction::Remove`] (term dropped) or [`SweepAction::Forward`]
+/// (term to be re-sent to the carried target).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepRemoval<F> {
+    /// The message's index in the mailbox queue at the time of the sweep, in
+    /// receive (arrival) order. Removals are returned in ascending index
+    /// order, so a companion queue can be excised back-to-front without index
+    /// invalidation.
+    pub index: usize,
+    /// The removed message term.
+    pub term: Term,
+    /// The fate the predicate chose: `Remove` (drop) or `Forward(target)`.
+    /// `Keep` never appears here -- kept messages stay in the mailbox.
+    pub action: SweepAction<F>,
+}
+
 /// The outcome of a [`Mailbox::try_receive`] call.
 ///
 /// The caller (the interpreter dispatch loop or a future `dreamvm-process`
@@ -358,6 +413,75 @@ impl Mailbox {
     /// Intended for process teardown; not a BEAM-observable operation.
     pub fn drain(self) -> impl Iterator<Item = Term> {
         self.queue.into_iter()
+    }
+
+    /// Synchronous self-mailbox sweep in receive (FIFO) order.
+    ///
+    /// Walks every message in arrival order and asks `decide` for one of three
+    /// fates ([`SweepAction`]):
+    ///
+    /// - [`SweepAction::Keep`]: the message stays in the mailbox. Kept messages
+    ///   retain their relative arrival order -- the same order a real
+    ///   `receive Pat -> ... after 0` would leave them in -- so the receive
+    ///   cursor it presents to the next `try_receive` is undisturbed.
+    /// - [`SweepAction::Remove`]: the message is excised and returned, for the
+    ///   caller to drop (the `pg` flush case).
+    /// - [`SweepAction::Forward(target)`]: the message is excised and returned
+    ///   tagged with `target`, for the caller to re-send (the `inet`
+    ///   ownership-handoff case). This crate does NOT send -- it cannot reach a
+    ///   process table, and the forwarded term must cross a process boundary
+    ///   with a C4 off-heap detach that only the send path performs. The
+    ///   `dreamvm-process` wrapper owns that step.
+    ///
+    /// Returns every non-`Keep` message as a [`SweepRemoval`] in ascending
+    /// original-index order, so a positionally-parallel companion queue (the
+    /// process's `mailbox_tokens`) can be kept in lockstep by excising the same
+    /// indices back-to-front. The save pointer is reset to the head, because
+    /// the sweep is a full-queue pass that rewrites the queue contents: the
+    /// next receive must rescan from the front (the same reset
+    /// [`Mailbox::reset_save`] applies after a timeout).
+    ///
+    /// # Why a full rebuild rather than in-place `remove`
+    ///
+    /// `VecDeque::remove` is O(n) per call, so removing k messages in a scan
+    /// degrades to O(n*k). Building the kept queue in one pass is O(n) and, more
+    /// importantly, makes the "keep relative order" guarantee structural rather
+    /// than dependent on index-shift bookkeeping during mutation. This mirrors
+    /// `dreamvm-process`'s existing `flush_down_message`, which drains and
+    /// rebuilds for exactly the same lockstep reason.
+    ///
+    /// # OTP reference
+    ///
+    /// OTP implements both consumers as caller-side selective receives:
+    /// `pg`'s `demonitor` flush (`lib/kernel/src/pg.erl`) and `inet`'s
+    /// `controlling_process/2` buffer drain (`lib/kernel/src/inet.erl`,
+    /// `tcp_sync_input`/`udp_sync_input`). Neither rewrites another process's
+    /// mailbox; both `receive ... after 0` over their own. This primitive is
+    /// the in-VM form of that idiom.
+    pub fn sweep<F, D>(&mut self, mut decide: D) -> Vec<SweepRemoval<F>>
+    where
+        D: FnMut(&Term) -> SweepAction<F>,
+    {
+        let old = std::mem::take(&mut self.queue);
+        let mut removed = Vec::new();
+        // `kept` reuses one fresh allocation; in the common all-Keep case it
+        // ends up holding every message and `removed` stays empty.
+        let mut kept = VecDeque::with_capacity(old.len());
+        for (index, term) in old.into_iter().enumerate() {
+            match decide(&term) {
+                SweepAction::Keep => kept.push_back(term),
+                action => removed.push(SweepRemoval {
+                    index,
+                    term,
+                    action,
+                }),
+            }
+        }
+        self.queue = kept;
+        // A full-queue rewrite invalidates any in-flight save pointer; the next
+        // receive rescans from the head, matching post-timeout `reset_save`.
+        self.save_ptr = 0;
+        removed
     }
 }
 
@@ -768,6 +892,233 @@ mod tests {
             big_words > small_words,
             "word-size fold must weight larger terms more ({big_words} > {small_words}); \
              the old len()-based placeholder counted both as 2 words"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // sweep(): synchronous self-mailbox pass (Keep / Remove / Forward)
+    // -----------------------------------------------------------------------
+
+    /// A pid-shaped stand-in for the forward target. `sweep` is generic over
+    /// the target type and never inspects it, so a plain integer is a faithful
+    /// (and dependency-free) `F` for the mailbox-level tests. `dreamvm-process`
+    /// exercises the real `erly_symbols::Pid` forward path.
+    type FakePid = u32;
+
+    /// Drain a mailbox to a Vec of its integer payloads (arrival order).
+    fn ints(mb: Mailbox) -> Vec<i64> {
+        mb.drain()
+            .map(|t| match t.view() {
+                ReprView::Int(n) => n,
+                _ => panic!("unexpected variant"),
+            })
+            .collect()
+    }
+
+    /// Read an integer payload out of a Term.
+    fn as_int(t: &Term) -> i64 {
+        match t.view() {
+            ReprView::Int(n) => n,
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
+    fn sweep_empty_mailbox_is_a_noop() {
+        let mut mb = Mailbox::new();
+        let removed = mb.sweep(|_| -> SweepAction<FakePid> { SweepAction::Remove });
+        assert!(removed.is_empty(), "empty mailbox yields no removals");
+        assert!(mb.is_empty(), "mailbox stays empty");
+        assert_eq!(mb.save_ptr(), 0);
+    }
+
+    #[test]
+    fn sweep_all_keep_leaves_mailbox_and_order_untouched() {
+        let mut mb = Mailbox::new();
+        mb.push(int(1));
+        mb.push(int(2));
+        mb.push(int(3));
+
+        let removed = mb.sweep(|_| -> SweepAction<FakePid> { SweepAction::Keep });
+
+        assert!(removed.is_empty(), "all-Keep removes nothing");
+        assert_eq!(mb.len(), 3, "every message stays in the mailbox");
+        assert_eq!(
+            ints(mb),
+            vec![1, 2, 3],
+            "all-Keep preserves arrival order exactly"
+        );
+    }
+
+    #[test]
+    fn sweep_remove_excises_only_matched_and_preserves_kept_order() {
+        // Queue [1, 2, 3, 4, 5]. Remove the even ones; keep the odds.
+        let mut mb = Mailbox::new();
+        for n in 1..=5 {
+            mb.push(int(n));
+        }
+
+        let removed = mb.sweep(|t| -> SweepAction<FakePid> {
+            if as_int(t) % 2 == 0 {
+                SweepAction::Remove
+            } else {
+                SweepAction::Keep
+            }
+        });
+
+        // Removed: 2 (index 1) and 4 (index 3), in ascending index order.
+        let removed_view: Vec<(usize, i64)> = removed
+            .iter()
+            .map(|r| {
+                assert_eq!(r.action, SweepAction::Remove, "only Remove actions here");
+                (r.index, as_int(&r.term))
+            })
+            .collect();
+        assert_eq!(
+            removed_view,
+            vec![(1, 2), (3, 4)],
+            "removals carry original index in ascending order"
+        );
+
+        // Kept: 1, 3, 5 in their original relative order.
+        assert_eq!(
+            ints(mb),
+            vec![1, 3, 5],
+            "kept messages retain arrival order after Remove sweep"
+        );
+    }
+
+    #[test]
+    fn sweep_forward_excises_and_tags_target_leaving_kept_in_place() {
+        // Queue [10, 20, 30]. Forward 20 to pid 99; keep the rest.
+        let mut mb = Mailbox::new();
+        mb.push(int(10));
+        mb.push(int(20));
+        mb.push(int(30));
+
+        let removed = mb.sweep(|t| {
+            if as_int(t) == 20 {
+                SweepAction::Forward(99u32)
+            } else {
+                SweepAction::Keep
+            }
+        });
+
+        assert_eq!(removed.len(), 1, "exactly one forward");
+        assert_eq!(removed[0].index, 1, "20 was at index 1");
+        assert_eq!(as_int(&removed[0].term), 20);
+        assert_eq!(
+            removed[0].action,
+            SweepAction::Forward(99),
+            "forward carries its target pid for the caller to re-send"
+        );
+
+        assert_eq!(
+            ints(mb),
+            vec![10, 30],
+            "forwarded message is excised; the rest keep order"
+        );
+    }
+
+    #[test]
+    fn sweep_interleaved_keep_remove_forward_in_one_pass() {
+        // A realistic mix exercising all three actions and asserting both the
+        // surviving mailbox order and the removal stream order.
+        //
+        // Queue: 1 2 3 4 5 6
+        //   1 -> Keep      3 -> Forward(7)   5 -> Keep
+        //   2 -> Remove    4 -> Keep         6 -> Remove
+        let mut mb = Mailbox::new();
+        for n in 1..=6 {
+            mb.push(int(n));
+        }
+
+        let removed = mb.sweep(|t| match as_int(t) {
+            2 | 6 => SweepAction::Remove,
+            3 => SweepAction::Forward(7u32),
+            _ => SweepAction::Keep,
+        });
+
+        // Removals in ascending index order: 2@1 (Remove), 3@2 (Forward), 6@5 (Remove).
+        let removed_view: Vec<(usize, i64, SweepAction<FakePid>)> = removed
+            .into_iter()
+            .map(|r| (r.index, as_int(&r.term), r.action))
+            .collect();
+        assert_eq!(
+            removed_view,
+            vec![
+                (1, 2, SweepAction::Remove),
+                (2, 3, SweepAction::Forward(7)),
+                (5, 6, SweepAction::Remove),
+            ],
+            "removal stream is ascending by original index with correct actions"
+        );
+
+        // Surviving mailbox keeps 1, 4, 5 in arrival order.
+        assert_eq!(
+            ints(mb),
+            vec![1, 4, 5],
+            "kept messages keep their relative receive order across a mixed sweep"
+        );
+    }
+
+    #[test]
+    fn sweep_resets_save_pointer_to_head() {
+        // A prior failed scan parks the save pointer at the tail. A sweep is a
+        // full-queue rewrite, so it must reset to the head -- the next receive
+        // has to reconsider everything that survived from the front.
+        let mut mb = Mailbox::new();
+        mb.push(int(1));
+        mb.push(int(2));
+        mb.push(int(3));
+
+        mb.try_receive(|_| false); // save_ptr -> 3 (tail)
+        assert_eq!(mb.save_ptr(), 3);
+
+        mb.sweep(|t| -> SweepAction<FakePid> {
+            if as_int(t) == 2 {
+                SweepAction::Remove
+            } else {
+                SweepAction::Keep
+            }
+        });
+
+        assert_eq!(
+            mb.save_ptr(),
+            0,
+            "sweep resets the save pointer so the next receive rescans from head"
+        );
+
+        // The surviving head message (1) is now matchable from the front.
+        let result = mb.try_receive(|t| as_int(t) == 1);
+        assert_eq!(result, RecvResult::Consumed(int(1)));
+    }
+
+    #[test]
+    fn sweep_then_try_receive_sees_kept_messages_in_receive_order() {
+        // End-to-end: after a Remove sweep, the mailbox behaves exactly like a
+        // mailbox that had only ever received the kept messages.
+        let mut mb = Mailbox::new();
+        for n in [1, 2, 3, 4] {
+            mb.push(int(n));
+        }
+
+        // Drop the evens.
+        mb.sweep(|t| -> SweepAction<FakePid> {
+            if as_int(t) % 2 == 0 {
+                SweepAction::Remove
+            } else {
+                SweepAction::Keep
+            }
+        });
+
+        // Receiving "any" must hand back 1 then 3 in order.
+        assert_eq!(mb.try_receive(any), RecvResult::Consumed(int(1)));
+        assert_eq!(mb.try_receive(any), RecvResult::Consumed(int(3)));
+        assert_eq!(
+            mb.try_receive(any),
+            RecvResult::Suspend,
+            "nothing left after the two kept messages"
         );
     }
 }

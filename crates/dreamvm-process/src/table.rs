@@ -52,6 +52,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::ExportLookup;
+use dreamvm_mailbox::SweepAction;
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 
@@ -2448,6 +2449,98 @@ impl ProcessTable {
         } else {
             false
         }
+    }
+
+    /// Synchronous self-mailbox sweep with full `Keep`/`Remove`/`Forward`
+    /// handling: the in-VM form of a caller-side `receive Pat -> ... after 0`
+    /// drain over the running process's OWN mailbox.
+    ///
+    /// `who` is the sweeping process (it scans its own mailbox -- OTP never
+    /// rewrites another process's mailbox cross-process). For each message in
+    /// receive (FIFO) order, `decide` returns a [`SweepAction`]:
+    ///
+    /// - [`SweepAction::Keep`]: the message stays, keeping its relative receive
+    ///   order. The receive cursor is left clean (rescans from the head next
+    ///   receive), exactly as an `after 0` drain leaves it.
+    /// - [`SweepAction::Remove`]: the message is dropped (the `pg` `demonitor`
+    ///   flush case). No term crosses a process boundary.
+    /// - [`SweepAction::Forward(to)`]: the message is removed here and re-sent
+    ///   to `to` via [`ProcessTable::send`] (the `inet` `controlling_process/2`
+    ///   ownership-handoff case). Routing through `send` is deliberate: it
+    ///   inherits `push_with_token`'s C4 off-heap detach (and, on the target,
+    ///   the cross-scheduler delivery machinery) so a term moving into another
+    ///   process's arena is never left dangling. The forward is delivered with
+    ///   no seq_trace token, matching `inet`'s plain-`!` re-send of buffered
+    ///   socket data.
+    ///
+    /// Returns `(forwarded, removed)`: the count of messages re-sent to a live
+    /// target via `Forward`, and the count dropped via `Remove`. A `Forward` to
+    /// an already-dead pid is silently dropped (BEAM `!`-to-dead-pid semantics)
+    /// and is NOT counted in `forwarded`. Returns `(0, 0)` if `who` is not in
+    /// the table.
+    ///
+    /// # Token lockstep
+    ///
+    /// The process keeps a `mailbox_tokens` queue positionally parallel to the
+    /// mailbox. [`dreamvm_mailbox::Mailbox::sweep`] reports each removal's
+    /// original index, so this method excises the matching token slots in
+    /// descending index order (later removals first) to avoid invalidating the
+    /// earlier indices. This preserves the `mailbox_tokens[i]` aligns-with
+    /// `mailbox[i]` invariant, the same discipline `flush_down_message` uses.
+    ///
+    /// # OTP reference
+    ///
+    /// `lib/kernel/src/pg.erl` (`demonitor` flush) and `lib/kernel/src/inet.erl`
+    /// (`tcp_sync_input` / `udp_sync_input` under `controlling_process/2`) are
+    /// both self-mailbox `receive ... after 0` drains; this is their in-VM
+    /// primitive.
+    pub fn sweep_self_mailbox<D>(&mut self, who: &ErlPid, decide: D) -> (usize, usize)
+    where
+        D: FnMut(&Term) -> SweepAction<ErlPid>,
+    {
+        let who = self.localize_pid_for_lookup(who).into_owned();
+        let Some(proc) = self.processes.get_mut(&who) else {
+            return (0, 0);
+        };
+
+        // Phase 1: iterate the mailbox, excising Remove + Forward messages and
+        // keeping the rest in receive order. `Mailbox::sweep` resets the save
+        // pointer; here we additionally keep the parallel token queue aligned.
+        let removed = proc.mailbox.sweep(decide);
+
+        // Excise the token slots at the same indices. Descending so each removal
+        // does not shift the indices of removals still pending.
+        for r in removed.iter().rev() {
+            // `remove` is a no-op (returns None) if the token queue is shorter
+            // than the index -- defensive against a queue drift bug, never
+            // expected in correct operation.
+            proc.mailbox_tokens.remove(r.index);
+        }
+
+        // Collect the forward set before releasing the &mut borrow on `proc`,
+        // so we can call `self.send` (which needs &mut self) for each.
+        let mut forwards: Vec<(ErlPid, Term)> = Vec::new();
+        let mut removed_count = 0usize;
+        for r in removed {
+            match r.action {
+                SweepAction::Forward(to) => forwards.push((to, r.term)),
+                SweepAction::Remove => removed_count += 1,
+                // `Mailbox::sweep` never returns `Keep` in its removal stream.
+                SweepAction::Keep => {}
+            }
+        }
+
+        // Phase 2: re-send each forwarded message through the normal send path.
+        // `send` performs the C4 detach via `push_with_token`; a dead target is
+        // a silent drop (BEAM `!`-to-dead-pid), not counted as forwarded.
+        let mut forwarded_count = 0usize;
+        for (to, term) in forwards {
+            if self.send(&to, term) {
+                forwarded_count += 1;
+            }
+        }
+
+        (forwarded_count, removed_count)
     }
 
     /// Enqueue a message into the target process's mailbox, attaching the
@@ -6165,6 +6258,210 @@ mod tests {
             proc.mailbox.peek_all(),
             vec![Term::from(99i64)],
             "the mailbox moves with the record verbatim"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // sweep_self_mailbox: Keep / Remove / Forward over the running process's
+    // own mailbox (the in-VM `receive Pat -> ... after 0` drain).
+    // -----------------------------------------------------------------------
+
+    /// Read the integer payloads of a process's mailbox in arrival order.
+    fn mailbox_ints(t: &ProcessTable, pid: &ErlPid) -> Vec<i64> {
+        t.get(pid)
+            .expect("process present")
+            .mailbox
+            .peek_all()
+            .iter()
+            .map(|term| match term.view() {
+                ReprView::Int(n) => n,
+                other => panic!("expected an int payload, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sweep_self_mailbox_on_dead_pid_is_a_noop() {
+        let mut t = table();
+        // A pid that was never spawned (no table entry).
+        let ghost = t.spawn(SpawnOpts::default());
+        t.processes.remove(&ghost);
+
+        let (fwd, rm) = t.sweep_self_mailbox(&ghost, |_| SweepAction::Remove);
+        assert_eq!((fwd, rm), (0, 0), "absent process yields no work");
+    }
+
+    #[test]
+    fn sweep_self_mailbox_all_keep_leaves_mailbox_untouched() {
+        let mut t = table();
+        let p = t.spawn(SpawnOpts::default());
+        for n in [1, 2, 3] {
+            t.send(&p, Term::from(n as i64));
+        }
+
+        let (fwd, rm) = t.sweep_self_mailbox(&p, |_| SweepAction::Keep);
+        assert_eq!((fwd, rm), (0, 0), "all-Keep removes and forwards nothing");
+        assert_eq!(
+            mailbox_ints(&t, &p),
+            vec![1, 2, 3],
+            "all-Keep preserves the mailbox verbatim"
+        );
+    }
+
+    #[test]
+    fn sweep_self_mailbox_remove_drops_only_matched_keeps_order() {
+        // The pg `demonitor` flush shape: drop the matched messages, keep the
+        // rest in receive order.
+        let mut t = table();
+        let p = t.spawn(SpawnOpts::default());
+        for n in [1, 2, 3, 4, 5] {
+            t.send(&p, Term::from(n as i64));
+        }
+
+        let (fwd, rm) = t.sweep_self_mailbox(&p, |term| match term.view() {
+            ReprView::Int(n) if n % 2 == 0 => SweepAction::Remove,
+            _ => SweepAction::Keep,
+        });
+
+        assert_eq!(fwd, 0, "no forwards");
+        assert_eq!(rm, 2, "dropped 2 and 4");
+        assert_eq!(
+            mailbox_ints(&t, &p),
+            vec![1, 3, 5],
+            "kept odds retain receive order after the Remove sweep"
+        );
+    }
+
+    #[test]
+    fn sweep_self_mailbox_forward_delivers_to_target_and_excises_here() {
+        // The inet `controlling_process/2` handoff shape: re-send buffered data
+        // to the new owner, removing it from the old owner's mailbox.
+        let mut t = table();
+        let old_owner = t.spawn(SpawnOpts::default());
+        let new_owner = t.spawn(SpawnOpts::default());
+
+        for n in [10, 20, 30] {
+            t.send(&old_owner, Term::from(n as i64));
+        }
+
+        // Forward 20 to the new owner; keep 10 and 30.
+        let target = new_owner.clone();
+        let (fwd, rm) = t.sweep_self_mailbox(&old_owner, move |term| match term.view() {
+            ReprView::Int(20) => SweepAction::Forward(target.clone()),
+            _ => SweepAction::Keep,
+        });
+
+        assert_eq!((fwd, rm), (1, 0), "one forward, no plain removes");
+        assert_eq!(
+            mailbox_ints(&t, &old_owner),
+            vec![10, 30],
+            "forwarded message left the old owner; the rest keep order"
+        );
+        assert_eq!(
+            mailbox_ints(&t, &new_owner),
+            vec![20],
+            "the forwarded message was delivered to the new owner's mailbox"
+        );
+    }
+
+    #[test]
+    fn sweep_self_mailbox_forward_to_dead_pid_drops_silently() {
+        // BEAM `!` to a dead pid is a silent no-op, never an error. A Forward
+        // whose target has exited must drop the message without panicking and
+        // must NOT be counted as forwarded.
+        let mut t = table();
+        let p = t.spawn(SpawnOpts::default());
+        let dead = t.spawn(SpawnOpts::default());
+        t.processes.remove(&dead); // dead is gone from the table
+
+        t.send(&p, Term::from(7i64));
+
+        let target = dead.clone();
+        let (fwd, rm) = t.sweep_self_mailbox(&p, move |_| SweepAction::Forward(target.clone()));
+
+        assert_eq!(
+            (fwd, rm),
+            (0, 0),
+            "forward to a dead pid is dropped, not counted as forwarded"
+        );
+        assert!(
+            mailbox_ints(&t, &p).is_empty(),
+            "the message still left the sweeping process's mailbox"
+        );
+    }
+
+    #[test]
+    fn sweep_self_mailbox_interleaved_keep_remove_forward() {
+        // All three actions in one pass, asserting both the surviving mailbox
+        // order and the forward delivery.
+        //
+        //   1 -> Keep      2 -> Remove   3 -> Forward(dst)
+        //   4 -> Keep      5 -> Remove   6 -> Forward(dst)
+        let mut t = table();
+        let src = t.spawn(SpawnOpts::default());
+        let dst = t.spawn(SpawnOpts::default());
+        for n in 1..=6 {
+            t.send(&src, Term::from(n as i64));
+        }
+
+        let target = dst.clone();
+        let (fwd, rm) = t.sweep_self_mailbox(&src, move |term| match term.view() {
+            ReprView::Int(2) | ReprView::Int(5) => SweepAction::Remove,
+            ReprView::Int(3) | ReprView::Int(6) => SweepAction::Forward(target.clone()),
+            _ => SweepAction::Keep,
+        });
+
+        assert_eq!((fwd, rm), (2, 2), "two forwards, two removes");
+        assert_eq!(
+            mailbox_ints(&t, &src),
+            vec![1, 4],
+            "kept messages retain receive order across the mixed sweep"
+        );
+        assert_eq!(
+            mailbox_ints(&t, &dst),
+            vec![3, 6],
+            "forwards delivered to the target in receive order"
+        );
+    }
+
+    #[test]
+    fn sweep_self_mailbox_keeps_token_queue_in_lockstep() {
+        // The mailbox has a positionally-parallel `mailbox_tokens` queue. A
+        // sweep that removes messages must excise the matching token slots so
+        // the `mailbox_tokens.len() == mailbox.len()` invariant survives -- a
+        // desync would mis-attribute seq_trace tokens to the wrong message.
+        //
+        // The default `send` path pushes a `None` token per message, so after a
+        // Remove sweep the two queues must have equal, reduced lengths.
+        let mut t = table();
+        let p = t.spawn(SpawnOpts::default());
+        for n in [1, 2, 3, 4] {
+            t.send(&p, Term::from(n as i64));
+        }
+
+        let proc_before = t.get(&p).expect("present");
+        assert_eq!(
+            proc_before.mailbox.len(),
+            proc_before.mailbox_tokens.len(),
+            "queues start in lockstep"
+        );
+
+        // Remove the first and third messages (indices 0 and 2).
+        t.sweep_self_mailbox(&p, |term| match term.view() {
+            ReprView::Int(1) | ReprView::Int(3) => SweepAction::Remove,
+            _ => SweepAction::Keep,
+        });
+
+        let proc_after = t.get(&p).expect("present");
+        assert_eq!(
+            proc_after.mailbox.len(),
+            2,
+            "two messages survive (2 and 4)"
+        );
+        assert_eq!(
+            proc_after.mailbox.len(),
+            proc_after.mailbox_tokens.len(),
+            "token queue stays positionally aligned with the mailbox after a sweep"
         );
     }
 }
