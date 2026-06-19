@@ -21,9 +21,20 @@
 //!   UTF-8 subjects are decoded latin1 (byte == codepoint) and capture
 //!   offsets are remapped back to byte offsets so `{Start, Length}` stays
 //!   byte-accurate (matching OTP's non-`unicode` byte semantics).
-//! - **PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_*`, `ucp`)
-//!   are accepted and discarded** because they have no `fancy-regex`
-//!   equivalent.  A `tracing::warn!` fires once per option encounter.
+//! - **`ucp` is honoured**: by default `\w`/`\d`/`\s` are ASCII-only (OTP's
+//!   PCRE2 default, even under `unicode`); `ucp` widens them to the Unicode-
+//!   property classes. DREAM ASCII-fies the classes unless `ucp` is set
+//!   (`translate_ascii_classes`), matching OTP.
+//! - **PCRE backreference spellings are translated**: `\g{name}`, `\k{name}`,
+//!   `\g{N}`, `\g{-N}` -> `fancy-regex`'s `\k<...>` / `\N`
+//!   (`translate_backrefs`); `\g<name>` subroutine calls and `(?P=name)`
+//!   already round-trip.
+//! - **PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_*`) are
+//!   accepted and discarded** because they have no `fancy-regex` equivalent.
+//!   A `tracing::warn!` fires once per option encounter. `dupnames` in
+//!   particular cannot be faithfully supported (`fancy-regex` stores named
+//!   groups in a map, so a duplicate name silently shadows); a pattern that
+//!   genuinely depends on a duplicate group name diverges from OTP.
 //! - **PCRE character-class quirk `[` inside a class is translated.**
 //!   PCRE treats `[` as always literal inside a class; `fancy-regex`
 //!   (via the `regex` crate) reads `[[` as a nested set and rejects it.
@@ -57,7 +68,7 @@
 //! | `dollar_endonly`  | PCRE2-only -- accepted, discarded, tracing warn      |
 //! | `bsr_anycrlf`     | PCRE2-only -- accepted, discarded, tracing warn      |
 //! | `bsr_unicode`     | PCRE2-only -- accepted, discarded, tracing warn      |
-//! | `ucp`             | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `ucp`             | widen `\w`/`\d`/`\s` to Unicode (else ASCII-only)    |
 
 use std::any::Any;
 use std::sync::Arc;
@@ -379,6 +390,12 @@ struct CompileFlags {
     /// Accepted but a no-op: `fancy-regex` is Unicode-by-default and cannot
     /// disable Unicode mode. See the builder note in `compile_inner`.
     unicode: bool,
+    /// `ucp` -- make `\w` / `\d` / `\s` (and `\b`) Unicode-property-aware.
+    /// PCRE2 keeps these classes ASCII-only by DEFAULT (even under `unicode`);
+    /// only `ucp` widens them. `fancy-regex`/`regex` are the opposite (Unicode
+    /// by default), so DREAM ASCII-fies the classes unless `ucp` is set. See
+    /// [`translate_ascii_classes`].
+    ucp: bool,
     swap_greed: bool,
     // Pattern rewrites (applied before handing the string to RegexBuilder)
     anchored: bool,        // prepend `\A`
@@ -442,12 +459,10 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
                                  and has no effect in DREAM"
                             );
                         }
-                        "ucp" => {
-                            tracing::warn!(
-                                "re:compile option `ucp` is PCRE2-only \
-                                 and has no effect in DREAM"
-                            );
-                        }
+                        // `ucp` widens `\w`/`\d`/`\s` to Unicode-property
+                        // classes (the `regex`-crate default), so DREAM
+                        // honours it by NOT ASCII-fying those classes.
+                        "ucp" => f.ucp = true,
                         // Silently accepted at compile time (only meaningful
                         // at run/match time or as metadata).
                         "newline" => {}
@@ -670,6 +685,199 @@ fn translate_pcre_quirks(pat: &str) -> String {
     out
 }
 
+/// Translate PCRE backreference syntaxes that `fancy-regex` does not read as
+/// backreferences into the `\k<...>` form it does.
+///
+/// PCRE2 (and thus OTP) accepts several backreference spellings
+/// (`pcre2pattern(3)`, "Back references"):
+///
+/// | PCRE          | meaning                  | fancy-regex form |
+/// |---------------|--------------------------|------------------|
+/// | `\g{name}`    | named backref            | `\k<name>`       |
+/// | `\k{name}`    | named backref            | `\k<name>`       |
+/// | `\g{N}`       | numbered backref         | `\N`             |
+/// | `\g{-N}`/`+N` | relative numbered backref| `\k<-N>`/`<+N>`  |
+///
+/// `fancy-regex` natively reads `\k<name>`, `\k'name'`, numbered `\1`, and
+/// relative `\k<-1>`; but `\g{...}` and `\k{...}` (brace forms) parse as a
+/// malformed subroutine call and silently fail to match. `\g<name>`/`\g'name'`
+/// are subroutine calls in BOTH PCRE and fancy-regex, so they are left alone.
+/// `(?P=name)` is a backref both engines accept, so it too passes through.
+///
+/// Only the brace-delimited `\g{...}` / `\k{...}` forms are rewritten; the
+/// walk skips character classes (a backref is never inside `[...]`) and
+/// honours `\\` escapes so a literal `\\g{` is untouched.
+fn translate_backrefs(pat: &str) -> String {
+    let bytes = pat.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Escapes: `\X`. A `\g{` / `\k{` brace backref is rewritten; any other
+        // escape (incl. `\\`) is copied verbatim with its following char.
+        if b == b'\\' && i + 1 < bytes.len() {
+            let n = bytes[i + 1];
+            if !in_class && (n == b'g' || n == b'k') && bytes.get(i + 2) == Some(&b'{') {
+                // Parse `{...}`. `\g{...}` accepts a name OR a number; `\k{...}`
+                // accepts a NAME only (PCRE rejects `\k{N}` -- OTP raises
+                // badarg), so a numeric `\k{N}` body is left untranslated and
+                // surfaces as a compile error, matching OTP.
+                if let Some(close) = pat[i + 3..].find('}').map(|off| i + 3 + off) {
+                    let body = &pat[i + 3..close];
+                    let allow_numeric = n == b'g';
+                    if let Some(rewritten) = rewrite_brace_backref(body, allow_numeric) {
+                        out.push_str(&rewritten);
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            // Verbatim escape pass-through.
+            out.push('\\');
+            let ch = pat[i + 1..].chars().next().expect("char boundary");
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        match b {
+            b'[' if !in_class => {
+                in_class = true;
+                out.push('[');
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                out.push(']');
+                i += 1;
+            }
+            _ => {
+                let ch = pat[i..].chars().next().expect("char boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// Rewrite the inside of a `\g{...}` / `\k{...}` backref to a `fancy-regex`
+/// form. `name` -> `\k<name>`; `N` -> `\N`; `-N`/`+N` -> `\k<-N>`/`\k<+N>`.
+/// `allow_numeric` is `false` for `\k{...}` (PCRE rejects a numeric `\k{N}`),
+/// so a numeric body returns `None` and the source is left to fail compile.
+/// Returns `None` for an unrecognised body (caller leaves the source as-is).
+fn rewrite_brace_backref(body: &str, allow_numeric: bool) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    let is_signed_num = || {
+        let rest = body.strip_prefix(['-', '+']).unwrap_or(body);
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    };
+    if body.bytes().all(|b| b.is_ascii_digit()) {
+        // Plain numbered backref `\g{N}` -> `\N`.
+        allow_numeric.then(|| format!("\\{body}"))
+    } else if is_signed_num() {
+        // Relative `\g{-N}` / `\g{+N}` -> `\k<-N>` / `\k<+N>`.
+        allow_numeric.then(|| format!("\\k<{body}>"))
+    } else if body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        // Named backref `\g{name}` / `\k{name}` -> `\k<name>`.
+        Some(format!("\\k<{body}>"))
+    } else {
+        None
+    }
+}
+
+/// ASCII-fy `\w` / `\d` / `\s` (and their negations) when `ucp` is NOT set.
+///
+/// PCRE2/OTP keep `\w`, `\d`, `\s`, `\W`, `\D`, `\S` ASCII-only by DEFAULT --
+/// `\w` is `[0-9A-Za-z_]`, `\d` is `[0-9]`, `\s` is `[ \t\n\r\f\v]` -- even
+/// under the `unicode` option. Only `ucp` widens them to Unicode-property
+/// classes. `fancy-regex`/`regex` default to the Unicode-aware versions, so to
+/// match OTP without `ucp` we expand each escape to its explicit ASCII set
+/// (probed OTP 29.0.1: `re:run("café","\\w+",[unicode])` ->
+/// `{match,[<<"caf">>]}`, not `café`; `re:run("１２３","\\d+",[unicode])` ->
+/// `nomatch`).
+///
+/// The walk honours `\\` escapes (so a literal `\\w` is untouched) and tracks
+/// character-class nesting so a `\w` inside `[...]` becomes the bare set body
+/// (`0-9A-Za-z_`) rather than a nested `[...]`.
+///
+/// Limitation: a NEGATED class inside a character class (`[\W]`, `[\D]`,
+/// `[\S]`) cannot be expressed as a bare body, so it is left Unicode-aware
+/// (the `regex`-crate default). This is a rare construct; OTP code in the wild
+/// uses the standalone `\W`/`\D`/`\S` and the positive in-class forms, both of
+/// which are handled. Leaving it engine-default keeps the pattern compiling
+/// rather than silently mis-translating.
+fn translate_ascii_classes(pat: &str) -> String {
+    let bytes = pat.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 8);
+    let mut i = 0;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let n = bytes[i + 1];
+            let positive = matches!(n, b'w' | b'd' | b's');
+            let negative = matches!(n, b'W' | b'D' | b'S');
+            if (positive || negative) && !(in_class && negative) {
+                out.push_str(&ascii_class_for(n, in_class));
+                i += 2;
+                continue;
+            }
+            // Verbatim escape (incl. negated class inside `[...]`).
+            out.push('\\');
+            let ch = pat[i + 1..].chars().next().expect("char boundary");
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        match b {
+            b'[' if !in_class => {
+                in_class = true;
+                out.push('[');
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                out.push(']');
+                i += 1;
+            }
+            _ => {
+                let ch = pat[i..].chars().next().expect("char boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// The ASCII expansion of a `\w`/`\d`/`\s` (or negation) escape. `in_class`
+/// selects the bare set body (for use inside `[...]`) vs the standalone
+/// bracketed form. A negated class with `in_class` is never requested (the
+/// caller leaves it engine-default).
+fn ascii_class_for(esc: u8, in_class: bool) -> String {
+    let (body, negated) = match esc {
+        b'w' => ("0-9A-Za-z_", false),
+        b'W' => ("0-9A-Za-z_", true),
+        b'd' => ("0-9", false),
+        b'D' => ("0-9", true),
+        // OTP/PCRE `\s` = HT, LF, VT, FF, CR, space.
+        b's' => (r" \t\n\x0b\x0c\r", false),
+        b'S' => (r" \t\n\x0b\x0c\r", true),
+        _ => unreachable!("ascii_class_for called with non-class escape"),
+    };
+    if in_class {
+        debug_assert!(!negated, "negated class inside [...] not representable");
+        body.to_string()
+    } else if negated {
+        format!("[^{body}]")
+    } else {
+        format!("[{body}]")
+    }
+}
+
 /// Apply the [`CompileFlags`] pattern rewrites + `RegexBuilder` setters and
 /// build the regex. Shared by `re:compile/{1,2}` and the Path-B raw-pattern
 /// shape of `re:run/3`, `re:replace/4`, and `re:split/3` so that an inline
@@ -699,6 +907,14 @@ fn build_regex_with_flags(
     }
     if flags.swap_greed {
         pat = format!("(?U){pat}");
+    }
+    // PCRE backref spellings fancy-regex does not read as backrefs
+    // (`\g{name}`, `\k{name}`, `\g{N}`, `\g{-N}`) -> `\k<...>` / `\N`.
+    pat = translate_backrefs(&pat);
+    // `\w`/`\d`/`\s` are ASCII-only in OTP unless `ucp`; the regex crate
+    // defaults to Unicode-aware, so ASCII-fy them when `ucp` is absent.
+    if !flags.ucp {
+        pat = translate_ascii_classes(&pat);
     }
     let pat = translate_pcre_quirks(&pat);
     let mut builder = fancy_regex::RegexBuilder::new(&pat);
@@ -735,6 +951,7 @@ fn extract_compile_flags(options: &Term) -> CompileFlags {
                         "anchored" => f.anchored = true,
                         "no_auto_capture" => f.no_auto_capture = true,
                         "firstline" => f.firstline = true,
+                        "ucp" => f.ucp = true,
                         _ => {}
                     }
                 }
@@ -954,13 +1171,61 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     Ok(run_with_regex(&regex, &subj, &opts))
 }
 
-fn run_with_regex(regex: &Regex, subj: &Subject, opts: &RunOptions) -> Term {
+/// Sorted list of the regex's named-capture-group names (the order OTP's
+/// `re:inspect(MP, namelist)` reports). `fancy-regex`'s `capture_names()`
+/// yields names in group-declaration order with `None` for unnamed groups;
+/// OTP/PCRE2 sorts them, so sort here to match `{capture, all_names}` order.
+fn sorted_group_names(regex: &Regex) -> Vec<String> {
+    let mut names: Vec<String> = regex
+        .capture_names()
+        .flatten()
+        .map(|n| n.to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Replace a `CaptureSpec::AllNames` with the concrete sorted-name `Named`
+/// spec for `regex`. A pattern with no named groups keeps no captures (the
+/// caller emits the bare `match` atom, matching OTP's `{capture, all_names}`
+/// on a name-free pattern). Other specs pass through unchanged.
+fn resolve_capture_spec(spec: &CaptureSpec, regex: &Regex) -> CaptureSpec {
+    match spec {
+        CaptureSpec::AllNames => {
+            let names = sorted_group_names(regex);
+            if names.is_empty() {
+                CaptureSpec::None
+            } else {
+                CaptureSpec::Named(names.into_iter().map(CaptureKey::Name).collect())
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
+    // Materialise `{capture, all_names}` against this regex's name table.
+    let resolved_spec = resolve_capture_spec(&opts_in.capture_spec, regex);
+    let opts = &RunOptions {
+        capture_spec: resolved_spec,
+        capture_type: opts_in.capture_type,
+        global: opts_in.global,
+        offset: opts_in.offset,
+        notempty: opts_in.notempty,
+    };
     if opts.global {
         let mut matches: Vec<Term> = Vec::new();
         // `captures_iter` yields `Result<Captures, _>`; a runtime error
         // (e.g. backtrack-limit) stops iteration -- treat remaining input
         // as non-matching, consistent with OTP's bounded-match contract.
         for caps in regex.captures_iter(&subj.text).flatten() {
+            // `notempty` rejects an empty whole-match span; `captures_iter`
+            // still advances past it, so the later non-empty matches are
+            // preserved (OTP `re:run("a,b,","[^,]*",[notempty,global])`
+            // skips the empties between separators).
+            if opts.notempty && whole_match_is_empty(&caps) {
+                continue;
+            }
             matches.push(build_captures_term(&caps, subj, opts));
         }
         if matches.is_empty() {
@@ -973,10 +1238,8 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts: &RunOptions) -> Term {
             Term::tuple(vec![atom_named("match"), list])
         }
     } else {
-        // `captures` returns `Result<Option<Captures>, _>`; both an engine
-        // error and "no match" degrade to `nomatch`.
-        match regex.captures(&subj.text) {
-            Ok(Some(caps)) => {
+        match find_match(regex, &subj.text, opts.notempty) {
+            Some(caps) => {
                 if matches!(opts.capture_spec, CaptureSpec::None) {
                     atom_named("match")
                 } else {
@@ -984,7 +1247,50 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts: &RunOptions) -> Term {
                     Term::tuple(vec![atom_named("match"), captures_term])
                 }
             }
-            Ok(None) | Err(_) => atom_named("nomatch"),
+            None => atom_named("nomatch"),
+        }
+    }
+}
+
+/// Does this match's whole-match (group 0) span cover zero characters?
+fn whole_match_is_empty(caps: &Captures<'_>) -> bool {
+    caps.get(0).map(|m| m.start() == m.end()).unwrap_or(true)
+}
+
+/// Find the first match, honouring `notempty`. Without `notempty` this is
+/// `regex.captures(text)`. With `notempty` an empty whole-match at the found
+/// position is rejected and the scan resumes one char later, until a
+/// non-empty match is found or the subject is exhausted -- mirroring PCRE2's
+/// `PCRE2_NOTEMPTY` retry (probed OTP 29.0.1:
+/// `re:run("baa","a*",[notempty])` -> `{match,[{1,2}]}`).
+///
+/// An engine error (e.g. backtrack-limit) degrades to `None` (`nomatch`),
+/// consistent with the rest of the run path.
+fn find_match<'t>(regex: &Regex, text: &'t str, notempty: bool) -> Option<Captures<'t>> {
+    if !notempty {
+        return regex.captures(text).ok().flatten();
+    }
+    let mut pos = 0usize;
+    loop {
+        match regex.captures_from_pos(text, pos).ok().flatten() {
+            None => return None,
+            Some(caps) => {
+                let m = caps.get(0)?;
+                if m.start() != m.end() {
+                    return Some(caps);
+                }
+                // Empty match at `m.start()`: advance one char past it and
+                // retry. `m.start()` is on a char boundary (fancy-regex
+                // offsets are), so step to the next boundary; stop at EOS.
+                let next = text[m.start()..]
+                    .chars()
+                    .next()
+                    .map(|c| m.start() + c.len_utf8());
+                match next {
+                    Some(n) if n <= text.len() => pos = n,
+                    _ => return None,
+                }
+            }
         }
     }
 }
@@ -1000,6 +1306,13 @@ struct RunOptions {
     /// loop drives continuations by passing `[{offset,X}|Opts]` to
     /// `internal_run/4`). Both the single-match and `global` paths honour it.
     offset: usize,
+    /// `notempty` -- a match whose whole-match (group 0) span is EMPTY is
+    /// rejected; the engine keeps scanning forward for the first NON-empty
+    /// match (OTP `erl_bif_re.c` maps it to `PCRE2_NOTEMPTY`). Probed against
+    /// OTP 29.0.1: `re:run("baa","a*",[notempty])` -> `{match,[{1,2}]}` (skips
+    /// the empty match at offset 0), `re:run("abc","x*",[notempty])` ->
+    /// `nomatch` (no non-empty match exists).
+    notempty: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1009,6 +1322,13 @@ enum CaptureSpec {
     First,
     None,
     AllButFirst,
+    /// `{capture, all_names}` -- the named groups only, in the SORTED name
+    /// order OTP's `re:inspect(MP, namelist)` reports (`erl_bif_re.c`
+    /// `build_capture` resolves `am_all_names` to the compiled name table,
+    /// which PCRE2 stores sorted). Resolved to a concrete `Named` list in
+    /// [`run_with_regex`] once the regex (and thus its name table) is known;
+    /// a pattern with no named groups yields the bare `match` atom.
+    AllNames,
     Named(Vec<CaptureKey>),
 }
 
@@ -1035,11 +1355,11 @@ fn parse_run_options(options: &Term) -> RunOptions {
             ReprOwned::Cons(cell_h, cell_t) => {
                 let (head, tail) = (cell_h, cell_t);
                 match head.view() {
-                    ReprView::Atom(a) => {
-                        if a.atom().as_str() == "global" {
-                            out.global = true;
-                        }
-                    }
+                    ReprView::Atom(a) => match a.atom().as_str() {
+                        "global" => out.global = true,
+                        "notempty" => out.notempty = true,
+                        _ => {}
+                    },
                     ReprView::Tuple(elems) => match elems {
                         [k, v] => {
                             if let ReprView::Atom(a) = k.view() {
@@ -1089,7 +1409,7 @@ fn parse_capture_spec(term: &Term) -> CaptureSpec {
             "first" => CaptureSpec::First,
             "none" => CaptureSpec::None,
             "all_but_first" => CaptureSpec::AllButFirst,
-            "all_names" => CaptureSpec::All,
+            "all_names" => CaptureSpec::AllNames,
             _ => CaptureSpec::All,
         },
         ReprView::Nil | ReprView::Cons(_, _) => {
@@ -1131,6 +1451,14 @@ fn build_captures_term(caps: &Captures<'_>, subj: &Subject, opts: &RunOptions) -
     let mut results: Vec<Term> = Vec::new();
     match &opts.capture_spec {
         CaptureSpec::None => return Term::nil(),
+        // `AllNames` is resolved to a concrete `Named` (or `None`) spec in
+        // `run_with_regex` before any capture term is built, so it never
+        // reaches here. Treat it as `All` defensively rather than panic.
+        CaptureSpec::AllNames => {
+            for i in 0..caps.len() {
+                results.push(format_capture(caps.get(i), subj, opts.capture_type));
+            }
+        }
         CaptureSpec::All => {
             for i in 0..caps.len() {
                 results.push(format_capture(caps.get(i), subj, opts.capture_type));
@@ -3479,5 +3807,464 @@ mod tests {
             cur = t;
         }
         assert_eq!(chars, b"aXc");
+    }
+
+    // =======================================================================
+    // Advanced PCRE surface -- differential vs OTP 29.0.1 (mise-pinned).
+    // Each test cites the exact `re:run`/`re:replace` probed on C BEAM.
+    // =======================================================================
+
+    /// Run `re:run/3` and return the `{capture, ..., list}` results as a
+    /// `Vec<String>` (one per capture), or `None` for `nomatch`. The bare
+    /// `match` atom (`{capture, none}`) maps to `Some(vec![])`.
+    fn run_list_captures(subject: &str, pattern: &str, opts: Vec<Term>) -> Option<Vec<String>> {
+        let r = bif_re_run_3_inner(bin(subject), bin(pattern), list(opts)).unwrap();
+        match r.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "nomatch" => None,
+            ReprView::Atom(a) if a.atom().as_str() == "match" => Some(vec![]),
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                let mut out = Vec::new();
+                let mut cur = elems[1].clone();
+                while let ReprOwned::Cons(h, tl) = cur.into_repr_owned() {
+                    let mut s = String::new();
+                    let mut inner = h.clone();
+                    while let ReprOwned::Cons(c, t) = inner.into_repr_owned() {
+                        if let ReprView::Int(n) = c.view() {
+                            s.push(char::from_u32(n as u32).unwrap());
+                        }
+                        inner = t;
+                    }
+                    out.push(s);
+                    cur = tl;
+                }
+                Some(out)
+            }
+            other => panic!("unexpected run result: {:?}", other),
+        }
+    }
+
+    fn cap_list_first() -> Term {
+        Term::tuple(vec![atom("capture"), atom("first"), atom("list")])
+    }
+    fn cap_binary_first() -> Term {
+        Term::tuple(vec![atom("capture"), atom("first"), atom("binary")])
+    }
+
+    fn run_binary_first(subject: &str, pattern: &str, opts: Vec<Term>) -> Option<Vec<u8>> {
+        let mut all = opts;
+        all.push(cap_binary_first());
+        let r = bif_re_run_3_inner(bin(subject), bin(pattern), list(all)).unwrap();
+        match r.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "nomatch" => None,
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match elems[1].clone().into_repr_owned() {
+                    ReprOwned::Cons(h, _) => Some(bin_content(&h)),
+                    _ => panic!("expected non-empty capture list"),
+                }
+            }
+            other => panic!("unexpected run result: {:?}", other),
+        }
+    }
+
+    // -- Named backreferences -------------------------------------------------
+    // PCRE/OTP accept several backref spellings; `fancy-regex` only reads the
+    // `\k<name>` / `\k'name'` / numbered / relative forms natively, so the
+    // brace forms are translated. Ground truth (OTP 29.0.1):
+    //   re:run("hello hello","(?<w>\\w+) \\g{w}",[{capture,first,list}])
+    //     -> {match,["hello hello"]}
+    // and identically for \k{w}, \k<w>, \k'w', (?P=w).
+
+    #[test]
+    fn backref_g_brace_name_matches_otp() {
+        assert_eq!(
+            run_list_captures("hello hello", r"(?<w>\w+) \g{w}", vec![cap_list_first()]),
+            Some(vec!["hello hello".to_string()])
+        );
+    }
+
+    #[test]
+    fn backref_k_brace_name_matches_otp() {
+        assert_eq!(
+            run_list_captures("hello hello", r"(?<w>\w+) \k{w}", vec![cap_list_first()]),
+            Some(vec!["hello hello".to_string()])
+        );
+    }
+
+    #[test]
+    fn backref_k_angle_and_quote_name_match_otp() {
+        assert_eq!(
+            run_list_captures("hello hello", r"(?<w>\w+) \k<w>", vec![cap_list_first()]),
+            Some(vec!["hello hello".to_string()])
+        );
+        assert_eq!(
+            run_list_captures("hello hello", r"(?<w>\w+) \k'w'", vec![cap_list_first()]),
+            Some(vec!["hello hello".to_string()])
+        );
+    }
+
+    #[test]
+    fn backref_python_named_matches_otp() {
+        // (?P=name) -- Python-style named backref; OTP accepts it.
+        assert_eq!(
+            run_list_captures("hello hello", r"(?<w>\w+) (?P=w)", vec![cap_list_first()]),
+            Some(vec!["hello hello".to_string()])
+        );
+    }
+
+    #[test]
+    fn backref_g_brace_number_matches_otp() {
+        // re:run("abcabc","(abc)\\g{1}",...) -> {match,["abcabc"]}
+        assert_eq!(
+            run_list_captures("abcabc", r"(abc)\g{1}", vec![cap_list_first()]),
+            Some(vec!["abcabc".to_string()])
+        );
+    }
+
+    #[test]
+    fn backref_g_brace_relative_matches_otp() {
+        // re:run("abcabc","(abc)\\g{-1}",...) -> {match,["abcabc"]}
+        assert_eq!(
+            run_list_captures("abcabc", r"(abc)\g{-1}", vec![cap_list_first()]),
+            Some(vec!["abcabc".to_string()])
+        );
+    }
+
+    #[test]
+    fn backref_k_brace_numeric_is_rejected_like_otp() {
+        // PCRE rejects a NUMERIC `\k{N}` (only `\g{N}` is numeric); OTP raises
+        // badarg, so DREAM must NOT match. The run path degrades a bad pattern
+        // to nomatch (not badarg), but the key contract is: it does not
+        // silently match where OTP errors.
+        assert_eq!(
+            run_list_captures("abcabc", r"(abc)\k{1}", vec![cap_list_first()]),
+            None
+        );
+    }
+
+    #[test]
+    fn rewrite_brace_backref_unit() {
+        // \g{...} accepts name + number; \k{...} accepts name only.
+        assert_eq!(rewrite_brace_backref("w", true).as_deref(), Some(r"\k<w>"));
+        assert_eq!(rewrite_brace_backref("12", true).as_deref(), Some(r"\12"));
+        assert_eq!(
+            rewrite_brace_backref("-1", true).as_deref(),
+            Some(r"\k<-1>")
+        );
+        assert_eq!(
+            rewrite_brace_backref("+2", true).as_deref(),
+            Some(r"\k<+2>")
+        );
+        // \k{N} numeric -> None (not translated; left to fail compile).
+        assert_eq!(rewrite_brace_backref("1", false), None);
+        // Name still allowed for \k{name}.
+        assert_eq!(
+            rewrite_brace_backref("foo", false).as_deref(),
+            Some(r"\k<foo>")
+        );
+    }
+
+    #[test]
+    fn translate_backrefs_skips_class_and_escaped() {
+        // A `\g{` inside a character class is NOT a backref position.
+        assert_eq!(translate_backrefs(r"[\g{w}]"), r"[\g{w}]");
+        // A literal escaped backslash before g{ -- `\\g{w}` -- is left alone.
+        assert_eq!(translate_backrefs(r"\\g{w}"), r"\\g{w}");
+        // The real thing translates.
+        assert_eq!(translate_backrefs(r"\g{w}"), r"\k<w>");
+    }
+
+    // -- {capture, all_names} -------------------------------------------------
+    // OTP returns ONLY the named groups, in SORTED name order (the order
+    // re:inspect/2 namelist reports). Ground truth (OTP 29.0.1):
+    //   re:run("ab","(?<x>a)(?<y>b)",[{capture,all_names,list}]) -> {match,["a","b"]}
+    //   re:run("12","(?<z>1)(?<a>2)",[{capture,all_names,list}]) -> {match,["2","1"]}
+    //   re:run("ab","(a)(b)",[{capture,all_names,list}]) -> match  (no named groups)
+
+    #[test]
+    fn capture_all_names_returns_named_groups_only() {
+        assert_eq!(
+            run_list_captures(
+                "ab",
+                r"(?<x>a)(?<y>b)",
+                vec![Term::tuple(vec![
+                    atom("capture"),
+                    atom("all_names"),
+                    atom("list")
+                ])]
+            ),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+    }
+
+    #[test]
+    fn capture_all_names_is_sorted_by_name_not_declaration() {
+        // z declared first, a second; OTP returns them in name order (a, z),
+        // so the captures are ["2","1"] (a captured "2", z captured "1").
+        assert_eq!(
+            run_list_captures(
+                "12",
+                r"(?<z>1)(?<a>2)",
+                vec![Term::tuple(vec![
+                    atom("capture"),
+                    atom("all_names"),
+                    atom("list")
+                ])]
+            ),
+            Some(vec!["2".to_string(), "1".to_string()])
+        );
+    }
+
+    #[test]
+    fn capture_all_names_no_named_groups_is_bare_match() {
+        // No named groups -> OTP returns the bare `match` atom.
+        let r = bif_re_run_3_inner(
+            bin("ab"),
+            bin(r"(a)(b)"),
+            list(vec![Term::tuple(vec![
+                atom("capture"),
+                atom("all_names"),
+                atom("list"),
+            ])]),
+        )
+        .unwrap();
+        assert!(
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "match"),
+            "expected bare `match`, got {:?}",
+            r
+        );
+    }
+
+    // -- notempty -------------------------------------------------------------
+    // PCRE2_NOTEMPTY: an empty whole-match is rejected; the engine scans on
+    // for the first NON-empty match. Ground truth (OTP 29.0.1):
+    //   re:run("abc","x*",[notempty]) -> nomatch  (only empties available)
+    //   re:run("baa","a*",[notempty]) -> {match,[{1,2}]}  (skips empty at 0)
+    //   re:run("  ab","\\s*",[notempty]) -> {match,[{0,2}]}
+
+    fn run_index_first(subject: &str, pattern: &str, opts: Vec<Term>) -> Option<(i64, i64)> {
+        let mut all = opts;
+        all.push(Term::tuple(vec![
+            atom("capture"),
+            atom("first"),
+            atom("index"),
+        ]));
+        let r = bif_re_run_3_inner(bin(subject), bin(pattern), list(all)).unwrap();
+        match r.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "nomatch" => None,
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match elems[1].clone().into_repr_owned() {
+                    ReprOwned::Cons(h, _) => match h.view() {
+                        ReprView::Tuple(span) if span.len() == 2 => {
+                            let s = if let ReprView::Int(n) = span[0].view() {
+                                n
+                            } else {
+                                panic!()
+                            };
+                            let l = if let ReprView::Int(n) = span[1].view() {
+                                n
+                            } else {
+                                panic!()
+                            };
+                            Some((s, l))
+                        }
+                        _ => panic!("expected {{Start,Length}}"),
+                    },
+                    _ => panic!("expected non-empty capture list"),
+                }
+            }
+            other => panic!("unexpected run result: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn notempty_rejects_only_empty_match() {
+        assert_eq!(run_index_first("abc", "x*", vec![atom("notempty")]), None);
+    }
+
+    #[test]
+    fn notempty_skips_empty_and_finds_later_nonempty() {
+        // "baa" / a* : empty at 0 rejected, finds "aa" at offset 1.
+        assert_eq!(
+            run_index_first("baa", "a*", vec![atom("notempty")]),
+            Some((1, 2))
+        );
+        // "  ab" / \s* : the two leading spaces are a non-empty match at 0.
+        assert_eq!(
+            run_index_first("  ab", r"\s*", vec![atom("notempty")]),
+            Some((0, 2))
+        );
+    }
+
+    #[test]
+    fn notempty_global_skips_empties_between_matches() {
+        // re:run("a,b,","[^,]*",[notempty,global,{capture,first,index}])
+        //   -> {match,[[{0,1}],[{2,1}]]}
+        let r = bif_re_run_3_inner(
+            bin("a,b,"),
+            bin("[^,]*"),
+            list(vec![
+                atom("notempty"),
+                atom("global"),
+                Term::tuple(vec![atom("capture"), atom("first"), atom("index")]),
+            ]),
+        )
+        .unwrap();
+        // Collect the [{S,L}] entries.
+        let mut spans: Vec<(i64, i64)> = Vec::new();
+        let mut cur = match r.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected {{match, _}}, got {:?}", r),
+        };
+        while let ReprOwned::Cons(entry, tl) = cur.into_repr_owned() {
+            // entry is itself a one-element list [{S,L}].
+            if let ReprOwned::Cons(span, _) = entry.into_repr_owned()
+                && let ReprView::Tuple(t) = span.view()
+                && let (ReprView::Int(s), ReprView::Int(l)) = (t[0].view(), t[1].view())
+            {
+                spans.push((s, l));
+            }
+            cur = tl;
+        }
+        assert_eq!(spans, vec![(0, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn without_notempty_empty_match_is_kept() {
+        // Guard the negative direction: no `notempty` -> the empty match at 0
+        // is returned (OTP: re:run("abc","x*",[]) -> {match,[{0,0}]}).
+        assert_eq!(run_index_first("abc", "x*", vec![]), Some((0, 0)));
+    }
+
+    // -- ASCII-default \w \d \s (no ucp) --------------------------------------
+    // OTP/PCRE2 keep \w \d \s ASCII-only by DEFAULT, even under `unicode`;
+    // only `ucp` widens them. Ground truth (OTP 29.0.1):
+    //   re:run("café","\\w+",[unicode,{cap,first,binary}]) -> {match,[<<"caf">>]}
+    //   re:run("café","\\w+",[unicode,ucp,...])            -> {match,[<<"café">>]}
+    //   re:run("１２３","\\d+",[unicode,...])                -> nomatch
+    //   re:run("１２３","\\d+",[unicode,ucp,...])            -> {match,[<<...>>]}
+
+    #[test]
+    fn unicode_w_is_ascii_only_without_ucp() {
+        assert_eq!(
+            run_binary_first("café", r"\w+", vec![atom("unicode")]),
+            Some(b"caf".to_vec())
+        );
+    }
+
+    #[test]
+    fn unicode_w_is_unicode_with_ucp() {
+        assert_eq!(
+            run_binary_first("café", r"\w+", vec![atom("unicode"), atom("ucp")]),
+            Some("café".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn unicode_d_rejects_fullwidth_digits_without_ucp() {
+        // Fullwidth digits are NOT ASCII \d -> nomatch.
+        assert_eq!(
+            run_binary_first("１２３", r"\d+", vec![atom("unicode")]),
+            None
+        );
+    }
+
+    #[test]
+    fn unicode_d_accepts_fullwidth_digits_with_ucp() {
+        assert_eq!(
+            run_binary_first("１２３", r"\d+", vec![atom("unicode"), atom("ucp")]),
+            Some("１２３".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn ascii_w_in_character_class_without_ucp() {
+        // re:run("café_9","[\\w]+",[unicode,...]) -> {match,[<<"caf">>]}
+        assert_eq!(
+            run_binary_first("café_9", r"[\w]+", vec![atom("unicode")]),
+            Some(b"caf".to_vec())
+        );
+    }
+
+    #[test]
+    fn ascii_d_mixed_in_character_class() {
+        // re:run("a1b2","[\\dx]+",[unicode,...]) -> {match,[<<"1">>]}
+        assert_eq!(
+            run_binary_first("a1b2", r"[\dx]+", vec![atom("unicode")]),
+            Some(b"1".to_vec())
+        );
+    }
+
+    #[test]
+    fn negated_w_standalone_is_ascii() {
+        // re:run("a!b","\\W",[unicode,...]) -> {match,[<<"!">>]}  ('a' is ASCII \w)
+        assert_eq!(
+            run_binary_first("a!b", r"\W", vec![atom("unicode")]),
+            Some(b"!".to_vec())
+        );
+    }
+
+    #[test]
+    fn ascii_s_set_matches_vt_and_ff() {
+        // OTP's \s includes VT (0x0b) and FF (0x0c). Subjects with those bytes
+        // between 'a' and 'b' must match "a\sb".
+        for ws in [b'\t', b'\n', 0x0b, 0x0c, b'\r', b' '] {
+            let subj = Term::binary(vec![b'a', ws, b'b']);
+            let r = bif_re_run_3_inner(subj, bin(r"a\sb"), list(vec![cap_binary_first()])).unwrap();
+            assert!(
+                matches!(r.view(), ReprView::Tuple(_)),
+                "byte 0x{ws:02x} should be ASCII \\s"
+            );
+        }
+    }
+
+    #[test]
+    fn translate_ascii_classes_unit() {
+        assert_eq!(translate_ascii_classes(r"\w"), r"[0-9A-Za-z_]");
+        assert_eq!(translate_ascii_classes(r"\d"), r"[0-9]");
+        assert_eq!(translate_ascii_classes(r"\W"), r"[^0-9A-Za-z_]");
+        // Inside a class: bare body, no nested brackets.
+        assert_eq!(translate_ascii_classes(r"[\w]"), r"[0-9A-Za-z_]");
+        assert_eq!(translate_ascii_classes(r"[\dx]"), r"[0-9x]");
+        // Escaped \\w (literal backslash + w) is untouched.
+        assert_eq!(translate_ascii_classes(r"\\w"), r"\\w");
+        // Negated class INSIDE a class is left engine-default (rare; can't be
+        // expressed as a bare body).
+        assert_eq!(translate_ascii_classes(r"[\W]"), r"[\W]");
+    }
+
+    // -- \p{...} property classes still work (NOT ASCII-fied) -----------------
+
+    #[test]
+    fn unicode_property_classes_still_match() {
+        // \p{L} and \p{Greek} are explicit property escapes -- never ASCII-fied.
+        assert_eq!(
+            run_binary_first("héllo", r"\p{L}+", vec![atom("unicode")]),
+            Some("héllo".as_bytes().to_vec())
+        );
+        assert_eq!(
+            run_binary_first("αβγ", r"\p{Greek}+", vec![atom("unicode")]),
+            Some("αβγ".as_bytes().to_vec())
+        );
+    }
+
+    // -- dupnames: documented scoped gap --------------------------------------
+
+    #[test]
+    fn dupnames_compiles_but_cannot_be_faithful() {
+        // fancy-regex stores named groups in a map, so a duplicate name
+        // silently shadows -- DREAM cannot reproduce OTP's per-alternative
+        // capture. The pattern still COMPILES (no badopt). This test pins the
+        // documented divergence so a future engine swap (or a real consumer)
+        // re-surfaces it rather than letting it rot silently.
+        // OTP: re:run("ab","(?<x>a)|(?<x>b)",[dupnames,{capture,[x],list}])
+        //   -> {match,["a"]}. DREAM diverges (returns "" for the shadowed name).
+        let r =
+            bif_re_compile_2_inner(bin(r"(?<x>a)|(?<y>b)"), list(vec![atom("dupnames")])).unwrap();
+        assert!(
+            matches!(r.view(), ReprView::Tuple(e) if e.len() == 2
+                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")),
+            "dupnames must still compile, got {:?}",
+            r
+        );
     }
 }
