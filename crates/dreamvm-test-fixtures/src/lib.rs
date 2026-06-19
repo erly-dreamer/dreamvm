@@ -834,6 +834,17 @@ static INETS_WITH_ACTIVE_CHECK_BEAM: &[u8] =
     include_bytes!("../fixtures/inets_with_active_check.beam");
 
 // ---------------------------------------------------------------------------
+// httpc_surface: deep differential probe of the httpc HTTP client. Drives
+// httpc:request through GET/POST/HEAD/DELETE, the result-tuple shape, body_format
+// string/binary, full_result, the async {sync,false} form, content-length +
+// chunked bodies, the 404 body, and the connection-refused error shape -- all
+// against a hand-rolled in-process gen_tcp HTTP/1.1 responder. Every assertion
+// matches C BEAM (OTP 29.0.1, verified by running the fixture under real `erl`).
+// Source: sources/httpc_surface.erl.
+// ---------------------------------------------------------------------------
+static HTTPC_SURFACE_BEAM: &[u8] = include_bytes!("../fixtures/httpc_surface.beam");
+
+// ---------------------------------------------------------------------------
 // tcp_active_once_probe: isolated active-mode socket delivery probe.
 // Tests: listen + spawn-writer + connect + {active, once} + receive {tcp,...}.
 // Source: sources/tcp_active_once_probe.erl.
@@ -1399,6 +1410,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "inets_probe" => INETS_PROBE_BEAM,
         // Active-mode delivery check within the inets boot context.
         "inets_with_active_check" => INETS_WITH_ACTIVE_CHECK_BEAM,
+        // Deep differential probe of the httpc HTTP client surface.
+        "httpc_surface" => HTTPC_SURFACE_BEAM,
         // Isolated active-mode socket delivery probe.
         "tcp_active_once_probe" => TCP_ACTIVE_ONCE_PROBE_BEAM,
         // controlling_process + active-mode probe.
@@ -1643,6 +1656,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ho_bif_oracle",
         "ho_bif_oracle_ext",
         "ho_bif_preempt",
+        "httpc_surface",
         "inets_probe",
         "inets_with_active_check",
         "json_decode_unicode",
