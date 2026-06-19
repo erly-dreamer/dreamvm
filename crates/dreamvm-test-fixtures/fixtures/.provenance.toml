@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-19T20:22:42Z"
-git_commit   = "0485bacf1f6ddbe439f75293400a90f71d93e0cc"
+generated_at = "2026-06-19T20:38:12Z"
+git_commit   = "712054b66ff5cb6e2a5d78674da39f13128f1d5b"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -113,6 +113,8 @@ ho_bif_oracle = "526f0f5af76b36ac4b20f541153ec9dc08ac1dec4c670ac93451626d3a74242
 ho_bif_oracle_ext = "0ef6c90a0b4e4b642ab4c5890ca86e3f72e6ccfa527f2220b21d6f8d967f2a97"
 ho_bif_preempt = "868595919b0c2258b44196d86d0e8e884a5cea72ba60abd9b027e163591e0e13"
 httpc_surface = "ebef80160a022b2d98f6070cf27c50c98cceb5be64e26ec428b08aa08e98d447"
+httpd_esi_callbacks = "a91cbb8814562bd8cf7e335f57051184dc17765995d3fe2eebeec7ced8bf2a73"
+httpd_modchain_probe = "e33ee4bcbe6878d4e507e73e7ea9aa1d4093ee8879d4224dfb2434a9d4b1d2ce"
 httpd_serve_probe = "a6ba93f9a342063112ff5ba24c3ecc0fd4bb382d9051fcc6bb08cae4fe2a753c"
 inets_probe = "7713bf59700714ce44215ed6e1b4f9659a41074973419bc9fd2214077b704c96"
 inets_with_active_check = "b25b4f1687693c374eff760649fbf364e18d8d8c5a7a3ae655e993491e4491b5"

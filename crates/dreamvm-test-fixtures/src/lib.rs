@@ -918,6 +918,21 @@ static HTTPC_SURFACE_BEAM: &[u8] = include_bytes!("../fixtures/httpc_surface.bea
 static HTTPD_SERVE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_serve_probe.beam");
 
 // ---------------------------------------------------------------------------
+// httpd_modchain_probe: differential probe of the DEEP inets `httpd` request
+// pipeline. Boots httpd with the full mod chain (mod_alias / mod_esi /
+// mod_auth / mod_range / mod_responsecontrol / mod_get / mod_head) and drives
+// raw gen_tcp HTTP/1.1 requests exercising each: URL rewrite, dynamic Erlang
+// handlers (chunked + status override + crash->500), Range->206, conditional
+// GET->304, and Basic-auth (401/200/401). Run on DREAM and C BEAM from the
+// IDENTICAL fixture; the normalized byte-streams are diffed.
+// httpd_esi_callbacks is the ESI callback module mod_esi dispatches to.
+// Used by crates/dreamvm/tests/httpd_modchain_diff.rs.
+// Sources: sources/httpd_modchain_probe.erl, sources/httpd_esi_callbacks.erl.
+// ---------------------------------------------------------------------------
+static HTTPD_MODCHAIN_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_modchain_probe.beam");
+static HTTPD_ESI_CALLBACKS_BEAM: &[u8] = include_bytes!("../fixtures/httpd_esi_callbacks.beam");
+
+// ---------------------------------------------------------------------------
 // tcp_active_once_probe: isolated active-mode socket delivery probe.
 // Tests: listen + spawn-writer + connect + {active, once} + receive {tcp,...}.
 // Source: sources/tcp_active_once_probe.erl.
@@ -1533,6 +1548,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "httpc_surface" => HTTPC_SURFACE_BEAM,
         // Differential probe of the inets httpd HTTP SERVER (file serving).
         "httpd_serve_probe" => HTTPD_SERVE_PROBE_BEAM,
+        "httpd_modchain_probe" => HTTPD_MODCHAIN_PROBE_BEAM,
+        "httpd_esi_callbacks" => HTTPD_ESI_CALLBACKS_BEAM,
         // Isolated active-mode socket delivery probe.
         "tcp_active_once_probe" => TCP_ACTIVE_ONCE_PROBE_BEAM,
         // controlling_process + active-mode probe.
@@ -1793,6 +1810,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ho_bif_oracle_ext",
         "ho_bif_preempt",
         "httpc_surface",
+        "httpd_esi_callbacks",
+        "httpd_modchain_probe",
         "httpd_serve_probe",
         "inets_probe",
         "inets_with_active_check",
