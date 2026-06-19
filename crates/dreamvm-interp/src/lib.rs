@@ -11729,7 +11729,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `Process`, no allocation, no work -- so this is byte-identical for every
     /// process that is not being introspected.
     fn serve_pending_introspect(&mut self) {
-        let self_erl = self.process.pid.inner();
+        // Owned copy: the `self` destructure below moves out `self.process`,
+        // which would conflict with an immutable `self.process.pid` borrow.
+        let self_erl = self.process.pid.inner().clone();
         // Clone the code-server handle up front: the O4d `CheckProcessCode` op
         // resolves the OLD-instance `Arc<DreamModule>` from it, and cloning the
         // `Arc` releases the `ctx` borrow before the per-request loop reborrows
@@ -11739,7 +11741,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .proc_ctx
             .as_deref()
             .and_then(|ctx| ctx.code_server.clone());
-        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+        // Destructure `self` into disjoint field borrows: the `KeyList` arm
+        // (DT-CT-3) needs `&mut ctx.table` (for the layer-6 `process_info` BIF)
+        // ALONGSIDE a shared snapshot of `process` / `cur_module` (for the
+        // exec-state builder). Reborrowing both off `self` via method calls
+        // would alias the whole struct; the explicit destructure keeps the
+        // `process`/`cur_module`/`proc_ctx` field borrows provably disjoint.
+        let Self {
+            process,
+            cur_module,
+            proc_ctx,
+            ..
+        } = self;
+        let Some(ctx) = proc_ctx.as_deref_mut() else {
             return;
         };
         // Drain the parked requests and, in the same borrow, snapshot the layer-6
@@ -11747,7 +11761,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // exec-state keys ignore it). The interp threads `y_top` for the one
         // layer-7 element (`stack_size`).
         let (parked, gc_info, proc_reductions): (Vec<dreamvm_process::PendingIntrospect>, _, u64) =
-            match ctx.table.get_mut(self_erl) {
+            match ctx.table.get_mut(&self_erl) {
                 Some(p) if !p.pending_introspect.is_empty() => {
                     let gc = p.gc_info_snapshot();
                     let reds = p.reductions;
@@ -11756,16 +11770,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 _ => return,
             };
         let live_reductions = {
-            let in_flight = (P::SLOT_BUDGET as i64 - self.process.fcalls as i64).max(0) as u64;
+            let in_flight = (P::SLOT_BUDGET as i64 - process.fcalls as i64).max(0) as u64;
             Some(proc_reductions.saturating_add(in_flight))
         };
         let state = ExecStateSnapshot {
-            cur_module: &self.cur_module,
-            cur_ip: self.process.ip,
-            call_stack: &self.process.call_stack,
-            pdict: &self.process.pdict,
-            y_top: self.process.y_top,
-            catch_depth: self.process.catch_stack.len(),
+            cur_module,
+            cur_ip: process.ip,
+            call_stack: &process.call_stack,
+            pdict: &process.pdict,
+            y_top: process.y_top,
+            catch_depth: process.catch_stack.len(),
             gc_info: Some(&gc_info),
             live_reductions,
         };
@@ -11775,14 +11789,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // (resolved from the code server) plus this process's running module
             // -- so it is served here rather than in the term-only
             // `serve_introspect_items` builder.
-            let result =
-                if let dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(module) =
-                    &req.items
-                {
-                    self.serve_check_process_code(module, code_server.as_ref())
-                } else {
-                    serve_introspect_items(&req.items, &state)
-                };
+            let result = match &req.items {
+                dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(module) => {
+                    Self::serve_check_process_code(
+                        process,
+                        cur_module,
+                        module,
+                        code_server.as_ref(),
+                    )
+                }
+                // DT-CT-3: the LIST form. Fill the layer-7 snapshot slots
+                // against this process's live exec state; the layer-6 slots were
+                // already resolved by the requester (while this process was
+                // parked) and ride along as `Resolved`. Assemble the OTP-ordered
+                // `[{Key, Value}, ...]` list with ALWAYS_WRAP.
+                dreamvm_resources::cross_sched::IntrospectItems::KeyList(list_items) => {
+                    serve_introspect_key_list(list_items, &state)
+                }
+                _ => serve_introspect_items(&req.items, &state),
+            };
+            // Flip-ON arena: the reply term was built from THIS (target)
+            // process's young arena cells (pdict / call-stack / layer-6 BIF
+            // reads) and now crosses the serve-point -> requester boundary via
+            // the `IntrospectReply` cell. The target may GC at its slot boundary
+            // BEFORE the requester takes the cell, reclaiming those cells out
+            // from under the shared word-copy. Detach off-heap HERE, ahead of
+            // the target's GC, so the reply is heap-independent before it leaves
+            // this process (the same cross-boundary discipline the design review
+            // flagged for ETS read copy-out / dist-send payloads). Flip-OFF this
+            // is a no-op-shaped deep copy, so the default-OFF reference build is
+            // byte-identical.
+            #[cfg(feature = "unsafe-arena")]
+            let result = result.copy_into(&mut dreamvm_term::Arena::off_heap());
             // Deliver to the requester's trap cell (N=1 on-thread transport).
             // No explicit wakeup needed: `resume_completed_traps` polls EVERY
             // TrapWaiting process with a pending_trap at every slot boundary
@@ -11808,8 +11846,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// wired -- in every "cannot determine" case the answer is the SAFE
     /// direction for the orchestrator's aggregate (a `false` from one process
     /// never causes a refuse; a real old frame elsewhere still does).
+    ///
+    /// `process` / `cur_module` are passed explicitly (not read off `self`) so
+    /// the serve loop can hold them as disjoint local borrows alongside the
+    /// `ctx.table` mutable reborrow the `KeyList` layer-6 dispatch needs.
     fn serve_check_process_code(
-        &self,
+        process: &ProcessImpl<P>,
+        cur_module: &Arc<DreamModule>,
         module: &Term,
         code_server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     ) -> Term {
@@ -11834,7 +11877,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // No old generation -> no old frames possible.
             return false_atom();
         };
-        if process_has_live_frame_in_old(self.process, &self.cur_module, &old) {
+        if process_has_live_frame_in_old(process, cur_module, &old) {
             true_atom()
         } else {
             false_atom()
@@ -11889,42 +11932,111 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // layer-6 `Process` directly (OTP's fast/slow split).
         use dreamvm_resources::cross_sched::IntrospectItems;
         let key_term = self.process.x_regs[1].clone();
-        let items = match key_term.view() {
-            ReprView::Atom(idx) => match idx.atom().as_str() {
-                "current_stacktrace" => IntrospectItems::CurrentStacktrace,
-                "dictionary" => IntrospectItems::Dictionary,
-                "stack_size" => IntrospectItems::StackSize,
-                "catchlevel" => IntrospectItems::CatchLevel,
-                "label" => IntrospectItems::Label,
-                "backtrace" => IntrospectItems::Backtrace,
-                // O4c: function / location / GC keys. current_function and
-                // current_location derive the top frame's MFA from the target's
-                // live `ip` + `call_stack`; garbage_collection_info reads the
-                // layer-6 heap counters + the layer-7 `y_top` (stack_size element)
-                // -- both layer-7-reachable only, hence routed via the snapshot.
-                "current_function" => IntrospectItems::CurrentFunction,
-                "current_location" => IntrospectItems::CurrentLocation,
-                "garbage_collection_info" => IntrospectItems::GcInfo,
-                _ => return None,
-            },
-            // `{dictionary, Key}` tuple-key form -- carry the lookup key in the
-            // request (OTP `ERTS_PI_IX_DICTIONARY_LOOKUP`).
-            ReprView::Tuple(elems)
-                if elems.len() == 2
-                    && matches!(elems[0].view(), ReprView::Atom(a)
-                        if a.atom().as_str() == "dictionary") =>
-            {
-                IntrospectItems::DictionaryKey(elems[1].clone())
+        // List-of-keys form `process_info(B, [K1, K2, ...])` (DT-CT-3)? Collect
+        // the requested key TERMS in order, validating each shape (bare atom or
+        // `{dictionary, Key}` 2-tuple). A malformed element / improper list is
+        // `badarg`: return `None` so generic dispatch raises the canonical
+        // badarg (as the self list-form does). `None` here = "not a list form".
+        let list_keys: Option<Vec<Term>> = match key_term.view() {
+            ReprView::Cons(_, _) | ReprView::Nil => {
+                let mut keys: Vec<Term> = Vec::new();
+                let mut cur = key_term.clone();
+                loop {
+                    match cur.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(head, tail) => {
+                            let inner = head.clone();
+                            let valid = match inner.view() {
+                                ReprView::Atom(_) => true,
+                                ReprView::Tuple(elems) if elems.len() == 2 => {
+                                    matches!(elems[0].view(), ReprView::Atom(a)
+                                        if a.atom().as_str() == "dictionary")
+                                }
+                                _ => false,
+                            };
+                            if !valid {
+                                return None;
+                            }
+                            keys.push(inner);
+                            cur = tail.clone();
+                        }
+                        // Improper list -> badarg; fall through to the BIF.
+                        _ => return None,
+                    }
+                }
+                Some(keys)
             }
-            _ => return None,
+            // Single-key form: classify below via the shared helper.
+            _ => None,
         };
 
+        // For the SINGLE-key form, classify now: a layer-6 key returns `None`
+        // (-> generic BIF, OTP's fast/slow split). The list form defers until
+        // after the alive check (it resolves its layer-6 keys against the
+        // parked target).
+        let single_item = if list_keys.is_none() {
+            Some(key_term_to_snapshot_item(&key_term)?)
+        } else {
+            None
+        };
+
+        let caller = self.process.pid.clone();
         let ctx = self.proc_ctx.as_deref_mut()?;
         // Only trap for a live LOCAL target. A dead/exiting/unknown target
         // falls through so the generic BIF returns OTP's `undefined`.
         if !ctx.table.is_alive(&target_erl) {
             return None;
         }
+
+        // Build the request items. The single-key form carries the classified
+        // snapshot item directly. The LIST form resolves its LAYER-6 keys HERE,
+        // against the still-parked target, so scheduling-state-dependent keys
+        // (e.g. `status`) observe the parked state -- NOT the transient
+        // `running` the target's serve slot would show (OTP `erl_bif_info.c`
+        // applies the same request-for-other correction). The layer-7 SNAPSHOT
+        // keys are carried as `Snapshot` markers for the serve point to fill
+        // against the target's live `ProcessImpl`.
+        let items = match (single_item, list_keys) {
+            (Some(item), _) => item,
+            (None, Some(keys)) => {
+                use dreamvm_bif_erlang::process_info_single_key;
+                use dreamvm_resources::cross_sched::KeyListItem;
+                let target_pid_term = self.process.x_regs[0].clone();
+                let mut list_items: Vec<KeyListItem> = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if let Some(snap) = key_term_to_snapshot_item(&key) {
+                        list_items.push(KeyListItem::Snapshot(snap));
+                    } else {
+                        // Layer-6 key: resolve against the parked target now.
+                        // ALWAYS_WRAP: a bare `[]` (single-key absence sentinel,
+                        // e.g. unregistered `registered_name`) becomes `{Key, []}`.
+                        let resolved = match process_info_single_key(
+                            &caller,
+                            target_pid_term.clone(),
+                            key.clone(),
+                            ctx.table,
+                        ) {
+                            Ok(v) => v,
+                            Err(_) => Term::tuple(vec![key.clone(), Term::nil()]),
+                        };
+                        let wrapped = match resolved.view() {
+                            ReprView::Tuple(_) => resolved,
+                            _ => Term::tuple(vec![key.clone(), resolved]),
+                        };
+                        // Flip-ON: the layer-6 read shares the target's arena
+                        // cells; the request outlives this slot (parked onto the
+                        // target). Detach off-heap so the carried term survives
+                        // the target's GC. Flip-OFF: no-op-shaped deep copy.
+                        #[cfg(feature = "unsafe-arena")]
+                        let wrapped = wrapped.copy_into(&mut dreamvm_term::Arena::off_heap());
+                        list_items.push(KeyListItem::Resolved(wrapped));
+                    }
+                }
+                IntrospectItems::KeyList(list_items)
+            }
+            // Unreachable: `single_item` is `Some` iff `list_keys` is `None`.
+            (None, None) => return None,
+        };
 
         // Mint a correlation ref (same 3-word shape as erlang:make_ref/0).
         let req_ref = {
@@ -19166,8 +19278,96 @@ fn serve_introspect_items(
                 erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom"),
             );
         }
+        // DT-CT-3: the LIST form is served by `serve_introspect_key_list` (it
+        // needs the layer-6 `process_info` BIF for the non-snapshot keys, which
+        // this term-only builder cannot reach), so it never arrives here.
+        // Degrade to `[]` rather than panic on user-facing infrastructure
+        // (resilience.md) if a future path ever routes it here.
+        IntrospectItems::KeyList(_) => return Term::nil(),
     };
     process_info_self_exec_state(&key, state).unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
+}
+
+/// Map a `process_info/2` key TERM to the [`IntrospectItems`] snapshot variant
+/// the O4 substrate serves cross-process, or `None` when the key is a *layer-6*
+/// key (`messages`, `registered_name`, `status`, `links`, `reductions`,
+/// `heap_size`, ...) whose value the layer-6 `process_info` BIF reads directly
+/// from the target's `Process`.
+///
+/// The single source of truth for "which keys live in the layer-7 `ProcessImpl`
+/// and so must route through the introspection signal": shared by the
+/// single-key cross-process intercept and the [`serve_introspect_key_list`]
+/// LIST-form serve point (DT-CT-3), so the two paths classify keys identically.
+fn key_term_to_snapshot_item(
+    key: &Term,
+) -> Option<dreamvm_resources::cross_sched::IntrospectItems> {
+    use dreamvm_resources::cross_sched::IntrospectItems;
+    match key.view() {
+        ReprView::Atom(idx) => match idx.atom().as_str() {
+            "current_stacktrace" => Some(IntrospectItems::CurrentStacktrace),
+            "dictionary" => Some(IntrospectItems::Dictionary),
+            "stack_size" => Some(IntrospectItems::StackSize),
+            "catchlevel" => Some(IntrospectItems::CatchLevel),
+            "label" => Some(IntrospectItems::Label),
+            "backtrace" => Some(IntrospectItems::Backtrace),
+            "current_function" => Some(IntrospectItems::CurrentFunction),
+            "current_location" => Some(IntrospectItems::CurrentLocation),
+            "garbage_collection_info" => Some(IntrospectItems::GcInfo),
+            _ => None,
+        },
+        ReprView::Tuple(elems)
+            if elems.len() == 2
+                && matches!(elems[0].view(), ReprView::Atom(a)
+                    if a.atom().as_str() == "dictionary") =>
+        {
+            Some(IntrospectItems::DictionaryKey(elems[1].clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Serve the cross-process `process_info(B, [Key, ...])` LIST form (DT-CT-3)
+/// at B's own serve point, assembling the OTP-ordered `[{Key, Value}, ...]`
+/// list.
+///
+/// Each [`KeyListItem`] is emitted in request order:
+/// - [`Snapshot`](KeyListItem::Snapshot): served against B's live exec state
+///   via the shared exec-state builder ([`serve_introspect_items`], which
+///   yields the `{Key, Value}` / `{{dictionary, K}, V}` tuple already).
+/// - [`Resolved`](KeyListItem::Resolved): a layer-6 entry the REQUESTER already
+///   computed (while B was parked), emitted verbatim. Resolving layer-6 keys on
+///   the requester side -- NOT here -- is deliberate: at this serve point B is
+///   transiently `running` (it is being scheduled to service the request), so a
+///   layer-6 `status` read here would wrongly report `running` instead of the
+///   parked `waiting`. OTP makes the identical correction in
+///   `erl_bif_info.c:1665-1685` (request-for-other `running` -> `waiting`).
+///
+/// `ERTS_PI_FLAG_ALWAYS_WRAP` is enforced upstream (both the snapshot builder
+/// and the requester's layer-6 resolution wrap every entry), so e.g.
+/// `{registered_name, []}` appears even where the single-key form returns a
+/// bare `[]`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif` -- the
+/// list arm runs the SAME per-item dispatch as the single form, then assembles
+/// the result by descending `item_ix` (request order).
+fn serve_introspect_key_list(
+    items: &[dreamvm_resources::cross_sched::KeyListItem],
+    state: &ExecStateSnapshot<'_>,
+) -> Term {
+    use dreamvm_resources::cross_sched::KeyListItem;
+    let mut entries: Vec<Term> = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = match item {
+            KeyListItem::Snapshot(snap) => serve_introspect_items(snap, state),
+            KeyListItem::Resolved(term) => term.clone(),
+        };
+        entries.push(entry);
+    }
+    let mut list = Term::nil();
+    for entry in entries.into_iter().rev() {
+        list = Term::cons(entry, list);
+    }
+    list
 }
 
 /// Whether `pid_term` refers to the running process `self_pid` -- the gate for

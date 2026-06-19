@@ -1073,39 +1073,6 @@ Items the design deliberately does NOT own (kept here):
 > tracing, crash stacktraces, the io_server / SASL / logger kernel-boot
 > stack).
 
-- **Cross-process `process_info(Pid, [Key, ...])` LIST form skips the O4a
-  introspection substrate (CT timetrap-reason divergence).** DREAM's
-  cross-process `process_info` intercept
-  (`dreamvm-interp::try_process_info_cross_intercept`) routes the SINGLE-key
-  atom form of an exec-state key (`current_stacktrace`, `current_function`,
-  `dictionary`, ...) to the O4a introspection-signal substrate -- correct,
-  matches OTP (the `process_info_cross_stacktrace` oracle is green). But the
-  LIST-of-keys form `process_info(Pid, [current_stacktrace, dictionary])`
-  falls through (`_ => return None` at the key-match) to the layer-6 BIF
-  (`dreamvm-bif-erlang::bif_process_info`), whose cross-process
-  `current_stacktrace`/`current_function`/`current_location` arms are
-  empty-`[]`/`undefined` stubs (the value lives in the target's layer-7
-  `ProcessImpl`). So the list form returns empty exec-state values for a live
-  parked target, diverging from OTP which returns the real frames for both
-  forms (verified live, OTP 29.0.1). **Observable consequence:** common_test's
-  `test_server:get_loc/1` (`test_server.erl:1700`) reads a timed-out testcase's
-  stack via the LIST form, so the timetrap `Trap = {timetrap_timeout, TVal,
-  MFLs}` (`test_server_sup.erl:83`) carries `MFLs = []`; the 3-tuple then leaks
-  past `test_server_ctrl`'s 2-tuple `{died,{timetrap_timeout,T}}` rendering arm
-  (`test_server_ctrl.erl:3904`) into the generic `{died,Reason}` arm. DREAM
-  reports `failed: {timetrap_timeout,2000,[]}` where OTP reports
-  `failed: timeout`. The CT counted tally still matches (`{1,1,{0,0}}`); only
-  the reason TERM diverges. Fix: extend `try_process_info_cross_intercept` to
-  handle the list-of-keys form for cross-process targets, mirroring the
-  self-path `process_info_self_list` -- serve the exec-state keys via the O4a
-  substrate (likely a new `IntrospectItems::KeyList(Vec<Term>)` variant +
-  serve arm in `serve_introspect_items`, `dreamvm-resources` +
-  `dreamvm-interp`) and the local keys via the layer-6 BIF, with OTP's
-  `ERTS_PI_FLAG_ALWAYS_WRAP` `{Key,Value}` wrapping. O4 follow-on
-  (ADR 0016). Repro fixture: a worker parked through a non-tail call chain +
-  `process_info(B, [current_stacktrace, dictionary])`; CT guard:
-  `timetrap_SUITE` (committed). The single-key path already proves the
-  substrate works, so this is a routing/serve extension, not new capability.
 - **Statistics key-parity context (subsumed by ADR 0016).** Per-key
   detail + OTP 29.0.1 citations in
   `docs/process/key-parity-sweep-2026-06-12.md`. The fix-now keys

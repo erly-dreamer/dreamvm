@@ -343,6 +343,41 @@ pub enum IntrospectItems {
     /// the orchestrator collects (a barrier over N replies), not a single-target
     /// request/reply (O4 design section 3).
     CheckProcessCode(Term),
+    /// `process_info(Pid, [Key, ...])` -- the LIST-of-keys form (DT-CT-3). The
+    /// carried `Vec` holds one [`KeyListItem`] per requested key, IN REQUEST
+    /// ORDER. Each item is either a layer-7 [`Snapshot`](KeyListItem::Snapshot)
+    /// key (served at the target's serve point against its live `ProcessImpl`)
+    /// or an already-`Resolved` layer-6 entry (computed by the REQUESTER at
+    /// request time, while the target was still parked -- so layer-6 keys whose
+    /// value depends on the target's scheduling state, e.g. `status`, observe
+    /// the parked state, NOT the transient `running` the serve slot would show;
+    /// OTP `erl_bif_info.c:1665-1685` makes the same correction for a
+    /// request-for-other).
+    ///
+    /// The serve point fills the `Snapshot` slots and emits the `Resolved` slots
+    /// verbatim, assembling the OTP-ordered `[{Key, Value}, ...]` list with
+    /// `ERTS_PI_FLAG_ALWAYS_WRAP` (every entry wrapped, so `{registered_name,
+    /// []}` appears even where the single-key form returns a bare `[]`).
+    ///
+    /// Routing the WHOLE list through one parked request (rather than N parked
+    /// requests) gives a single point-in-time snapshot + a single trap/resume,
+    /// matching OTP's single-pass `process_info_bif` over the item array.
+    /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif` (the
+    /// list arm + the `for (item_ix_ix = item_len - 1; ...)` result builder).
+    KeyList(Vec<KeyListItem>),
+}
+
+/// One element of a [`IntrospectItems::KeyList`] (DT-CT-3), in request order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyListItem {
+    /// A layer-7 snapshot key: the carried [`IntrospectItems`] is served at the
+    /// target's serve point against its live `ProcessImpl`. (Never itself a
+    /// `KeyList` -- one level only.)
+    Snapshot(IntrospectItems),
+    /// A layer-6 key the requester already resolved (while the target was
+    /// parked). The carried `Term` is the FINAL `{Key, Value}` entry, emitted
+    /// verbatim by the serve point.
+    Resolved(Term),
 }
 /// (observability O4a).
 ///

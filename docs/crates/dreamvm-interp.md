@@ -1883,8 +1883,21 @@ Items deferred from v0.3-v0.5 that need v0.6 attention.
   were bundled into an `ExecStateSnapshot` struct (one cohesive borrow,
   under clippy's arg cap). The cross-intercept maps the O4b + O4c keys
   (atom form + the `{dictionary, Key}` tuple) to `IntrospectItems`;
-  local keys still fall through to the layer-6 BIF. See
-  `docs/design/observability-o4-introspection.md`.
+  local keys still fall through to the layer-6 BIF. **DT-CT-3 added the
+  LIST-of-keys form** `process_info(Pid, [Key, ...])` for a non-self
+  target (the form `test_server:get_loc/1` uses on every CT timetrap):
+  the requester classifies each key via the shared
+  `key_term_to_snapshot_item` helper, resolves the LAYER-6 keys itself
+  against the still-parked target (so scheduling-state keys like `status`
+  observe the parked `waiting`, not the transient `running` of the serve
+  slot -- OTP `erl_bif_info.c:1665` makes the same correction), and parks
+  ONE `IntrospectItems::KeyList(Vec<KeyListItem>)` carrying the layer-7
+  `Snapshot` markers + the pre-`Resolved` layer-6 entries. The target's
+  serve point fills the snapshot slots and assembles the OTP-ordered
+  `[{Key, Value}, ...]` list with `ERTS_PI_FLAG_ALWAYS_WRAP`. Before this,
+  the list form fell to the empty layer-6 stub -> empty `get_loc` -> the
+  CT timetrap reason rendered `{timetrap_timeout, T, []}` instead of OTP's
+  `timeout`. See `docs/design/observability-o4-introspection.md`.
 - **`soft_purge` / `check_process_code` live-frame correctness** (the
   audit FALSE NEGATIVE -- RESOLVED by observability O4d, ADR 0016).
   `code:soft_purge/1` and `code:purge/1` are intercepted in

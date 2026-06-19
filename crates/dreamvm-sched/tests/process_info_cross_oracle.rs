@@ -589,3 +589,132 @@ fn process_info_cross_o4c_keys_match_otp() {
     // the layer-6 heap snapshot too; ONE builder, two entry points).
     assert_gc_proplist(&proplist_get(pl, "self_gc_info"), "self gc_info");
 }
+
+// ---------------------------------------------------------------------------
+// DT-CT-3: the cross-process LIST form `process_info(B, [Key, ...])`.
+//
+// The single-key cross-process path routes snapshot keys through the O4a
+// substrate; the LIST form previously fell to the layer-6 BIF stub, which
+// returns an EMPTY `current_stacktrace` / `dictionary` for a non-self target.
+// `test_server:get_loc/1` (every CT timetrap) reads
+// `process_info(Pid, [current_stacktrace, dictionary])` on a timed-out process
+// via this exact list form -> empty loc -> wrong CT timetrap reason term.
+//
+// The list form must return the SAME `{Key, Value}` pairs, in the SAME order,
+// as N single-key calls, with ALWAYS_WRAP (every entry wrapped, so
+// `{registered_name, []}` appears even though the single-key form returns a
+// bare `[]`). OTP 29.0.1 reference captured live in the fixture doc.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn process_info_cross_list_form_matches_otp() {
+    // The fixture returns `{ok, B, ListResult}` where ListResult is the reply of
+    // `process_info(B, [current_stacktrace, dictionary, messages,
+    // registered_name, status])` served while B is parked in the innermost
+    // receive of the worker -> deeper -> innermost non-tail chain, with its
+    // dictionary seeded `{marker, found}`.
+    let result = run_fixture("process_info_cross_list");
+
+    let top = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => elems,
+        other => panic!("run/0 must return {{ok, B, ListResult}}, got {other:?}"),
+    };
+    assert_eq!(atom_str(&top[0], "leading tag"), "ok");
+    let b_pid = match top[1].view() {
+        ReprView::Pid(_) => top[1].clone(),
+        other => panic!("expected B to be a pid, got {other:?}"),
+    };
+
+    // The result is a PROPER LIST of `{Key, Value}` 2-tuples, in REQUEST order
+    // (current_stacktrace, dictionary, messages, registered_name, status). The
+    // ordering is OTP-load-bearing: the list form preserves the requested key
+    // order (erl_bif_info.c::process_info_bif builds the result by descending
+    // item_ix, yielding the request order).
+    let entries = list_elems(&top[2]);
+    let keys: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            let (k, _) = key_value(e, "list entry");
+            k
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "current_stacktrace".to_owned(),
+            "dictionary".to_owned(),
+            "messages".to_owned(),
+            "registered_name".to_owned(),
+            "status".to_owned(),
+        ],
+        "cross-process list form must preserve the requested key order with \
+         ALWAYS_WRAP (every entry a {{Key, Value}} tuple, B = {b_pid:?})"
+    );
+
+    // current_stacktrace: the LOAD-BEARING assertion. Before the fix, this was
+    // the layer-6 stub's EMPTY list -> the CT timetrap-reason divergence. After
+    // the fix it carries B's live three-frame MFA chain via the O4a substrate.
+    let st_val = proplist_get(&top[2], "current_stacktrace");
+    let frames = list_elems(&st_val);
+    let mfa_chain: Vec<(String, String, i64)> = frames
+        .iter()
+        .map(|f| {
+            let (m, fun, a, _loc) = frame_mfa(f);
+            (m, fun, a)
+        })
+        .collect();
+    assert_eq!(
+        mfa_chain,
+        vec![
+            (
+                "process_info_cross_list".to_owned(),
+                "innermost".to_owned(),
+                1
+            ),
+            ("process_info_cross_list".to_owned(), "deeper".to_owned(), 1),
+            (
+                "process_info_cross_list".to_owned(),
+                "worker_loop".to_owned(),
+                1
+            ),
+        ],
+        "list-form current_stacktrace must carry B's live MFA chain (NOT the \
+         empty layer-6 stub) -- this is the DT-CT-3 regression"
+    );
+
+    // dictionary: B's live pdict via the O4a substrate (NOT the empty stub).
+    let dict_val = proplist_get(&top[2], "dictionary");
+    assert_eq!(
+        dict_pairs_sorted(&dict_val),
+        vec![(
+            format!("{:?}", mk_atom("marker")),
+            format!("{:?}", mk_atom("found"))
+        )],
+        "list-form dictionary must carry B's live pdict `{{marker, found}}`"
+    );
+
+    // messages: layer-6 key served in the list form -> `{messages, []}` (B has
+    // no pending messages). Proves layer-6 keys are merged in OTP order.
+    let msgs = proplist_get(&top[2], "messages");
+    assert!(
+        matches!(msgs.view(), ReprView::Nil),
+        "B has no pending messages -> {{messages, []}}, got {msgs:?}"
+    );
+
+    // registered_name: ALWAYS_WRAP makes the unregistered process appear as
+    // `{registered_name, []}` in the list form (the single-key form returns a
+    // bare `[]`). This is the OTP ERTS_PI_FLAG_ALWAYS_WRAP contract.
+    let reg = proplist_get(&top[2], "registered_name");
+    assert!(
+        matches!(reg.view(), ReprView::Nil),
+        "unregistered B -> {{registered_name, []}} under ALWAYS_WRAP, got {reg:?}"
+    );
+
+    // status: layer-6 key -> `{status, waiting}` (B parked in a receive).
+    let status = proplist_get(&top[2], "status");
+    assert_eq!(
+        atom_str(&status, "status value"),
+        "waiting",
+        "B parked in a receive -> {{status, waiting}}"
+    );
+}

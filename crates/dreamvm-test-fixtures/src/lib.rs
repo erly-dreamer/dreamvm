@@ -677,6 +677,16 @@ static PROCESS_INFO_CROSS_O4B_BEAM: &[u8] =
 /// introspection signal + shared builder.
 static PROCESS_INFO_CROSS_O4C_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_o4c.beam");
+
+/// Cross-process `process_info(B, [Key, ...])` LIST-form oracle (observability
+/// O4a, ADR 0016; DT-CT-3). A introspects B parked in a known non-tail chain
+/// with a MIX of snapshot keys (current_stacktrace, dictionary) and layer-6
+/// keys (messages, registered_name, status); the list form must return the
+/// same `{Key, Value}` pairs, same order, as N single-key calls (ALWAYS_WRAP).
+/// See `sources/process_info_cross_list.erl`.
+static PROCESS_INFO_CROSS_LIST_BEAM: &[u8] =
+    include_bytes!("../fixtures/process_info_cross_list.beam");
+
 /// `process_info(self(), [dictionary | _])` list-form must return the LIVE
 /// pdict (not the layer-6 stub's `[]`). See
 /// `sources/process_info_self_list_dict.erl`.
@@ -1382,6 +1392,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_cross_stacktrace" => PROCESS_INFO_CROSS_STACKTRACE_BEAM,
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
         "process_info_cross_o4c" => PROCESS_INFO_CROSS_O4C_BEAM,
+        "process_info_cross_list" => PROCESS_INFO_CROSS_LIST_BEAM,
         "process_info_self_list_dict" => PROCESS_INFO_SELF_LIST_DICT_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
@@ -1800,6 +1811,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "parallel_pool_apply_test",
         "ping_pong_bench",
         "proc_info_self_my_info",
+        "process_info_cross_list",
         "process_info_cross_o4b",
         "process_info_cross_o4c",
         "process_info_cross_stacktrace",

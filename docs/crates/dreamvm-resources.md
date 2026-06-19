@@ -96,8 +96,12 @@ becomes a priority.
   `Label`, `Backtrace`; O4c added `CurrentFunction`, `CurrentLocation`,
   `GcInfo` [`garbage_collection_info`]; O4d added `CheckProcessCode(Term)`
   -- a BOOLEAN frame-scan op, not a key-term build, carrying the module
-  name for the `soft_purge` / `check_process_code` live-frame scan; grows
-  additively) and the companion fire-and-forget
+  name for the `soft_purge` / `check_process_code` live-frame scan;
+  DT-CT-3 added `KeyList(Vec<KeyListItem>)` -- the `process_info(Pid,
+  [Key, ...])` LIST form, each item either a layer-7 `Snapshot` key
+  (served at the target) or a layer-6 entry the requester pre-`Resolved`
+  while the target was parked; grows additively) and the companion
+  fire-and-forget
   `CrossSchedSignal::CheckProcessCode { target, requester, req_ref,
   module }` (the N>1 envelope for the O4d fan-out, dormant at N=1) and
   `IntrospectReply` (the on-scheduler-thread reply cell, an
