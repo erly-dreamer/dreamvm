@@ -532,18 +532,47 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
 
 /// `gen_tcp:listen(Port, Opts) -> {ok, ListenSocket} | {error, Reason}`
 ///
+/// Resolve the `{mode, binary | list}` from a `gen_tcp:connect`/`listen` option
+/// list, applying OTP's left-to-right / last-write-wins ordering.
+///
+/// `binary` / `list` are aliases for `{mode, binary}` / `{mode, list}`
+/// (`inet:con_add`, `inet.erl:3130`). Returns `true` for binary, `false` for
+/// list. The default is **list** -- OTP's `gen_tcp` default mode -- so an opts
+/// list with no mode option yields `false`. Non-list/garbage opts (handled
+/// elsewhere with a `badarg`) leave the default in place here.
+///
+/// Honoured at open time because consumers set mode on the open call and never
+/// re-set it: `inets`' `http_transport:connect/4` prepends `binary` to the
+/// connect opts (`lib/inets/src/http_lib/http_transport.erl:70`) and reads the
+/// response as a binary without a later `setopts({mode, _})`.
+fn binary_mode_from_opts(opts: &Term) -> bool {
+    let mut mode = false; // OTP gen_tcp default: list.
+    let mut current = opts;
+    while let ReprView::Cons(cell_h, cell_t) = current.view() {
+        if let Ok(SetoptsEntry::Soft(SoftOptSet::BinaryMode(b))) = parse_setopts_entry(cell_h) {
+            mode = b;
+        }
+        current = cell_t;
+    }
+    mode
+}
+
 /// Bind a TCP listener on `Port` (0 = OS-assigned). Returns an opaque
 /// `Repr::Resource(ListenerState)` as the listen socket handle.
 ///
 /// `Port` is an integer 0..=65535 (0 = OS-assigned) or a known service-name
 /// atom (`http` -> 80, etc.); OTP resolves the latter via `getserv/1`.
 ///
-/// At v0.4 opts are accepted and ignored. Full option support deferred to v0.5.
+/// The `{mode, binary | list}` option (and the bare `binary` / `list` aliases)
+/// is honoured: the listener records it and every accepted socket inherits it,
+/// matching OTP's accepted-descriptor option inheritance. Other inet options are
+/// applied per-socket via `setopts`.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:listen/2`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "listen", arity = 2, cost = 20)]
-pub fn bif_listen_2(port_term: Term, _opts: Term) -> Result<Term, Exception> {
+pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     let port: u16 = resolve_port(&port_term)?;
+    let binary_mode = binary_mode_from_opts(&opts);
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
 
@@ -572,7 +601,7 @@ pub fn bif_listen_2(port_term: Term, _opts: Term) -> Result<Term, Exception> {
             // from the scheduler slot) so the owner-EOL sweep can release the
             // listen fd if this process exits without `gen_tcp:close/1`.
             let owner = async_bif::owning_pid_attribution();
-            let state = Resource::new(ListenerState::new(listener, owner));
+            let state = Resource::new(ListenerState::new(listener, owner, binary_mode));
             let (_key, rref) = register_listener(state);
             Ok(ok_tuple(Term::resource(rref)))
         }
@@ -611,8 +640,10 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
         None => return Err(badarg()),
     };
     // Clone the listener cell inside with_value; drive async outside the closure.
-    let cell = listener_res
-        .with_value(|ls| ls.clone_inner())
+    // Capture the listener's `binary | list` mode at the same time -- the
+    // accepted socket inherits it (OTP option inheritance).
+    let (cell, binary_mode) = listener_res
+        .with_value(|ls| (ls.clone_inner(), ls.binary_mode()))
         .map_err(|_| badarg())?;
 
     // Capture the accepting process pid here, on the scheduler slot, before the
@@ -627,8 +658,9 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
     trap_io(async move {
         match listener_accept(&cell).await {
             Ok((stream, _peer)) => {
-                let state = Resource::new(SocketState::new(stream, owner));
-                let (_key, rref) = register_socket(state);
+                let state = SocketState::new(stream, owner);
+                state.set_binary_mode(binary_mode);
+                let (_key, rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(e) => error_tuple(io_error_term(&e)),
@@ -661,8 +693,8 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
         }
         None => return Err(badarg()),
     };
-    let cell = listener_res
-        .with_value(|ls| ls.clone_inner())
+    let (cell, binary_mode) = listener_res
+        .with_value(|ls| (ls.clone_inner(), ls.binary_mode()))
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot (see accept/1).
@@ -682,8 +714,9 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
         };
         match result {
             Ok((stream, _peer)) => {
-                let state = Resource::new(SocketState::new(stream, owner));
-                let (_key, rref) = register_socket(state);
+                let state = SocketState::new(stream, owner);
+                state.set_binary_mode(binary_mode);
+                let (_key, rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -804,8 +837,8 @@ pub fn bif_prim_inet_async_accept_2(
     // per-descriptor `op_ref`); minting here -- on the scheduler thread, before
     // spawning -- means the caller gets the value synchronously, exactly as
     // OTP's driver does.
-    let (cell, async_ref): (_, u16) = listener_res
-        .with_value(|ls| (ls.clone_inner(), ls.next_async_ref()))
+    let (cell, async_ref, binary_mode): (_, u16, bool) = listener_res
+        .with_value(|ls| (ls.clone_inner(), ls.next_async_ref(), ls.binary_mode()))
         .map_err(|_| badarg())?;
 
     // Require a tokio runtime: the spawned accept task needs one. On failure
@@ -871,8 +904,9 @@ pub fn bif_prim_inet_async_accept_2(
         // Build the Result element: {ok, AcceptedSocket} | {error, Reason}.
         let result_elem = match accept_result {
             Ok((stream, _peer)) => {
-                let state = Resource::new(SocketState::new(stream, owner));
-                let (_key, accepted_rref) = register_socket(state);
+                let state = SocketState::new(stream, owner);
+                state.set_binary_mode(binary_mode);
+                let (_key, accepted_rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(accepted_rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -916,11 +950,7 @@ pub fn bif_prim_inet_async_accept_2(
 /// `lib/kernel/src/inet.erl` `getaddrs_tm/3` (atom/tuple address handling) and
 /// `inet_res` / `inet_gethost_native` (DNS resolution).
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "connect", arity = 3, cost = 30)]
-pub fn bif_connect_3(
-    host_term: Term,
-    port_term: Term,
-    _opts: Term,
-) -> Result<BifReturn, Exception> {
+pub fn bif_connect_3(host_term: Term, port_term: Term, opts: Term) -> Result<BifReturn, Exception> {
     let host = parse_connect_host(&host_term)?;
 
     // OTP's `inet:port_number()` is `0..65535` (`inet.erl:377`). Port 0 is
@@ -930,6 +960,11 @@ pub fn bif_connect_3(
         ReprView::Int(n) if (0..=65535).contains(&n) => n as u16,
         _ => return Err(badarg()),
     };
+
+    // Honour the open-time `{mode, binary | list}` option (default list, the
+    // OTP gen_tcp default). inets' httpc opens with `binary` at connect and
+    // never re-sets mode (`http_transport:connect`), so this must apply here.
+    let binary_mode = binary_mode_from_opts(&opts);
 
     // Capture the connecting pid on the scheduler slot (see accept/1).
     let owner = async_bif::owning_pid_attribution();
@@ -984,8 +1019,9 @@ pub fn bif_connect_3(
 
         match result {
             Ok(stream) => {
-                let state = Resource::new(SocketState::new(stream, owner));
-                let (_key, rref) = register_socket(state);
+                let state = SocketState::new(stream, owner);
+                state.set_binary_mode(binary_mode);
+                let (_key, rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
@@ -1013,7 +1049,7 @@ pub fn bif_connect_3(
 pub fn bif_connect_4(
     host_term: Term,
     port_term: Term,
-    _opts: Term,
+    opts: Term,
     timeout_term: Term,
 ) -> Result<BifReturn, Exception> {
     let host = parse_connect_host(&host_term)?;
@@ -1034,6 +1070,11 @@ pub fn bif_connect_4(
         ReprView::Int(n) if n >= 0 => Some(n as u64),
         _ => return Err(badarg()),
     };
+
+    // Honour the open-time `{mode, binary | list}` option (default list). This
+    // is the 4-arg form httpc_handler uses (`http_transport:connect/4`, which
+    // prepends `binary`); the mode is set once here and never re-set.
+    let binary_mode = binary_mode_from_opts(&opts);
 
     let owner = async_bif::owning_pid_attribution();
 
@@ -1088,8 +1129,9 @@ pub fn bif_connect_4(
 
         match result {
             Ok(stream) => {
-                let state = Resource::new(SocketState::new(stream, owner));
-                let (_key, rref) = register_socket(state);
+                let state = SocketState::new(stream, owner);
+                state.set_binary_mode(binary_mode);
+                let (_key, rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
@@ -1447,6 +1489,13 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
 
     // K1: trap. recv is the HTTP request leg -- it parks the process until the
     // peer sends data instead of wedging the scheduler thread.
+    //
+    // NB: the passive `recv` path always returns a binary, independent of the
+    // socket's `{mode, list}` flag. The list-mode flip honours `{mode, list}`
+    // on the *active* delivery path (the reader); the passive list-mode return
+    // shape is a separate, narrowly-scoped gap (no current consumer reads
+    // passive list-mode -- ssh's banner read is active). See the SoftOpts and
+    // active-reader docs in `resource.rs`.
     trap_io(async move {
         // {packet, http*} returns a parsed tuple, not raw bytes.
         if let Some(FrameMode::Http { binary }) = frame_mode {
@@ -1509,7 +1558,8 @@ pub fn bif_recv_3(
 
     // K1: trap (timeout applied inside the driver future). The recv future
     // yields the inner `{ok, _}` payload term: a binary for raw / length-prefix
-    // / line modes, or a parsed `http_*` tuple for `{packet, http*}`.
+    // / line modes (passive recv always returns a binary; see the note in
+    // recv/2), or a parsed `http_*` tuple for `{packet, http*}`.
     trap_io(async move {
         let recv = async {
             match frame_mode {
@@ -1954,10 +2004,21 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
     let socket_res = match lookup_socket(&rref) {
         Some(res) => res,
         None if lookup_listener(&rref).is_some() => {
-            // A live listener: open per `inet_db:lookup_socket`, but DREAM has no
-            // active-mode owner state on a listener, so there is nothing to
-            // re-target. Record nothing and return ok (the transfer is a no-op
-            // for a listener with no queued active messages).
+            // A live listener: open per `inet_db:lookup_socket`. There is no
+            // active-mode message stream to re-target (a listener delivers no
+            // `{tcp, _, _}`), but the listener's *owner* must move to the new
+            // controlling process. The owner drives the EOL sweep
+            // (`close_owned_sockets_for_owner`): if it stayed pinned to the
+            // original `gen_tcp:listen/2` caller, that caller's exit would reap
+            // the live listen socket out from under the new owner -- exactly
+            // what OTP `ssh` does (its `ssh_lsocket` provider opens the listen
+            // socket, transfers control to the acceptor sup, then exits). So
+            // re-home the listener; the acceptor's `accept` keeps working after
+            // the provider exits. OTP: lib/ssh/src/ssh_lsocket.erl
+            // (`provide_lsocket` -> `controlling_process` -> provider exit).
+            if let Some(listener) = lookup_listener(&rref) {
+                let _ = listener.with_value(|ls| ls.set_owner(new_owner.clone()));
+            }
             return Ok(Term::atom(atom_ok()));
         }
         None if is_closed_handle(&rref) => {
@@ -4130,12 +4191,21 @@ mod tests {
         let _g = rt.enter();
         let (sock, listener) = connected_server_socket();
 
-        // Default is binary mode.
+        // Default is list mode: the listener was opened with no mode option, so
+        // the accepted socket inherits the OTP gen_tcp default (`binary` flips it).
+        let got = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("mode")]))
+            .expect("getopts must not raise");
+        assert_atom(&getopt_value(&got, "mode"), "list");
+
+        // Bare `binary` atom switches to binary mode.
+        let r = bif_setopts_2_inner(sock.clone(), list(vec![atom_term("binary")]))
+            .expect("setopts must not raise");
+        assert!(is_ok_atom(&r));
         let got = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("mode")]))
             .expect("getopts must not raise");
         assert_atom(&getopt_value(&got, "mode"), "binary");
 
-        // Bare `list` atom switches to list mode.
+        // Bare `list` atom switches back to list mode.
         let r = bif_setopts_2_inner(sock.clone(), list(vec![atom_term("list")]))
             .expect("setopts must not raise");
         assert!(is_ok_atom(&r));
@@ -5274,9 +5344,12 @@ mod tests {
             "controlling_process must return ok: {cp:?}"
         );
 
-        // Arm active:once. This spawns the reader task on the server read half.
+        // Arm binary + active:once. This spawns the reader task on the server
+        // read half. `binary` is set so the raw payload is a `Data(<<bin>>)`
+        // message (OTP's gen_tcp default is list; this test asserts the binary
+        // shape, which a consumer gets by asking for `binary`).
         let active_opt = Term::tuple(vec![atom_term("active"), atom_term("once")]);
-        let so = bif_setopts_2_inner(server.clone(), list(vec![active_opt]))
+        let so = bif_setopts_2_inner(server.clone(), list(vec![atom_term("binary"), active_opt]))
             .expect("setopts must not raise");
         assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
 
@@ -5390,7 +5463,7 @@ mod tests {
             })
             .expect("bind ephemeral listener");
         let port = listener.local_addr().expect("local_addr").port();
-        let state = Resource::new(ListenerState::new(listener, Some(owner)));
+        let state = Resource::new(ListenerState::new(listener, Some(owner), false));
         let (_key, rref) = register_listener(state);
         (Term::resource(rref), port)
     }
@@ -7140,8 +7213,12 @@ mod tests {
     }
 
     /// `gen_tcp:recv/2` returns `{ok, Binary}` -- the second element is a binary.
+    /// The passive `recv` path always returns a binary, independent of the
+    /// socket's `{mode, _}` (the list-mode flip honours `list` on the active
+    /// delivery path only; see the note in `bif_recv_2`), so a default-mode
+    /// listener is sufficient here.
     ///
-    /// OTP 29.0.1 probe: `gen_tcp:recv(S, 0) -> {ok, <<...>>}`
+    /// OTP 29.0.1 probe: `gen_tcp:recv(S, 0) -> {ok, <<...>>}`.
     /// OTP source: `lib/kernel/src/gen_tcp.erl` `recv/2` ->
     ///   `prim_inet:recv(S, 0, infinity) -> {ok, Data}`.
     #[test]
@@ -7180,6 +7257,112 @@ mod tests {
         let _ = bif_close_1_inner(client_rref);
         let _ = bif_close_1_inner(server_rref);
         let _ = bif_close_1_inner(lrref);
+    }
+
+    /// Regression for the OTP-correct `gen_tcp` default mode on the active
+    /// delivery path: a listen socket opened with NO mode option (the OTP
+    /// gen_tcp default) delivers active raw `{tcp, S, Data}` payloads as a LIST
+    /// (charlist of byte integers), while a listener opened with `binary`
+    /// delivers them as a BINARY. The accepted socket inherits the listener's
+    /// mode (DREAM previously defaulted every socket to binary).
+    ///
+    /// This pins both arms of the open-time-mode contract so a regression back
+    /// to a binary default -- or a dropped open-time `binary` -- is caught loud.
+    /// The companion `active_line_list_mode_delivers_charlist` covers the
+    /// `{packet, line}` framing; this covers the raw (`{packet, 0}`) path and
+    /// the `binary` arm.
+    ///
+    /// OTP source: `lib/kernel/src/inet.erl:3130` (`binary` == `{mode, binary}`,
+    /// default list) and `lib/kernel/src/prim_inet.erl` `type_opt_1(mode)`.
+    #[test]
+    fn active_default_mode_is_list_binary_listen_is_binary() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        // Drain a worker's raw active delivery for a listener opened with `opts`,
+        // returning the single delivered message.
+        let one_active_delivery = |opts: Term, worker_pid: u32| -> socket_delivery::SocketMessage {
+            let lref = rref_term(&bif_listen_2_inner(int(0), opts).expect("listen"));
+            let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+            let client = raw_connect_and_register(port);
+            let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+            let worker = pid_term(worker_pid);
+            bif_controlling_process_2_inner(server.clone(), worker.clone())
+                .expect("controlling_process");
+
+            // Arm raw active:true WITHOUT a mode option, so the accepted socket's
+            // inherited mode (from the listener) decides the payload shape.
+            let active_opt = Term::tuple(vec![atom_term("active"), atom_term("true")]);
+            bif_setopts_2_inner(server.clone(), list(vec![active_opt])).expect("setopts");
+
+            t_send_2(client.clone(), binary(b"abc")).expect("send");
+            rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(120)).await });
+
+            let ReprView::Pid(w) = worker.view() else {
+                panic!("pid");
+            };
+            let w_inner = w.inner().clone();
+            let mut d: Vec<_> = socket_delivery::drain()
+                .into_iter()
+                .filter(|x| x.owner.inner() == &w_inner)
+                .collect();
+            assert_eq!(d.len(), 1, "exactly one active delivery expected");
+            let msg = d.remove(0).message;
+
+            let _ = bif_close_1_inner(client);
+            let _ = bif_close_1_inner(server);
+            let _ = bif_close_1_inner(lref);
+            msg
+        };
+
+        // Default (no mode option): the raw active payload is a charlist,
+        // delivered as a `Framed` message (the active reader's list-mode shape).
+        match one_active_delivery(nil(), 5301) {
+            socket_delivery::SocketMessage::Framed {
+                payload,
+                http: false,
+            } => {
+                let mut bytes = Vec::new();
+                let mut cursor = payload.clone();
+                loop {
+                    match cursor.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(h, t) => {
+                            let ReprView::Int(b) = h.view() else {
+                                panic!("list element must be a byte integer, got {h:?}");
+                            };
+                            bytes.push(b as u8);
+                            cursor = t.clone();
+                        }
+                        other => {
+                            panic!("default-mode active payload must be a charlist, got {other:?}")
+                        }
+                    }
+                }
+                assert_eq!(
+                    bytes, b"abc",
+                    "list-mode active delivery must carry the sent bytes"
+                );
+            }
+            other => panic!(
+                "default gen_tcp mode is list; expected a charlist Framed delivery, got {other:?}"
+            ),
+        }
+
+        // `binary` listen: the accepted socket inherits binary, so the raw active
+        // payload is a `Data(<<bin>>)` message.
+        match one_active_delivery(list(vec![atom_term("binary")]), 5302) {
+            socket_delivery::SocketMessage::Data(bytes) => {
+                assert_eq!(
+                    bytes, b"abc",
+                    "binary-mode active delivery must carry the sent bytes"
+                );
+            }
+            other => {
+                panic!("binary listen must inherit binary; expected a Data delivery, got {other:?}")
+            }
+        }
     }
 
     /// `inet:peername/1` returns `{ok, {{A,B,C,D}, Port}}` -- a nested
@@ -7394,7 +7577,7 @@ mod tests {
             std::net::TcpListener::bind("127.0.0.1:0").expect("bind throwaway listener");
         std_listener.set_nonblocking(true).expect("set_nonblocking");
         let listener = TcpListener::from_std(std_listener).expect("from_std");
-        let state = Resource::new(ListenerState::new(listener, None));
+        let state = Resource::new(ListenerState::new(listener, None, false));
         Term::resource(state.as_resource_ref())
     }
 
@@ -7564,11 +7747,16 @@ mod tests {
         bif_controlling_process_2_inner(server.clone(), worker.clone())
             .expect("controlling_process");
 
-        // Set the packet mode FIRST, then arm active:true -- matching the real
-        // setopts flow (ranch/cowboy set packet+active on the accepted socket).
+        // Set the packet mode + binary FIRST, then arm active:true -- matching
+        // the real setopts flow (ranch/cowboy set `binary` + packet + active on
+        // the accepted socket; OTP's gen_tcp default is list, so the framed
+        // payload is a binary only because consumers ask for `binary`).
         let active_opt = Term::tuple(vec![atom_term("active"), atom_term("true")]);
-        let so = bif_setopts_2_inner(server.clone(), list(vec![packet_opt, active_opt]))
-            .expect("setopts must not raise");
+        let so = bif_setopts_2_inner(
+            server.clone(),
+            list(vec![atom_term("binary"), packet_opt, active_opt]),
+        )
+        .expect("setopts must not raise");
         assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
 
         t_send_2(client.clone(), binary(bytes)).expect("send");
@@ -7736,7 +7924,13 @@ mod tests {
             .expect("controlling_process");
         let packet = Term::tuple(vec![atom_term("packet"), int(4)]);
         let active_opt = Term::tuple(vec![atom_term("active"), atom_term("true")]);
-        bif_setopts_2_inner(server.clone(), list(vec![packet, active_opt])).expect("setopts");
+        // `binary` so the framed payload is a binary (OTP gen_tcp default is
+        // list; this test asserts the binary frame a `binary` consumer gets).
+        bif_setopts_2_inner(
+            server.clone(),
+            list(vec![atom_term("binary"), packet, active_opt]),
+        )
+        .expect("setopts");
 
         // Write the 4-byte length (5) first, then the payload, in two sends.
         t_send_2(client.clone(), binary(&[0, 0, 0, 5])).expect("send len");
@@ -7754,6 +7948,75 @@ mod tests {
             .collect();
         assert_eq!(d.len(), 1, "one frame reassembled across two reads");
         assert_eq!(framed_bin(&d[0]), b"abcde");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// `{packet, line}` in the default (list) mode delivers the line as an
+    /// Erlang string (list of byte integers), not a binary. This is the exact
+    /// shape OTP `ssh` reads its version-exchange banner in: the handler matches
+    /// `"SSH-" ++ _` (`ssh_connection_handler.erl:1154`), which only matches a
+    /// list. A binary payload here regresses the entire ssh handshake.
+    #[test]
+    fn active_line_list_mode_delivers_charlist() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+        let worker = pid_term(5251);
+        bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process");
+
+        // {packet, line} + {active, true}, NO `binary` -> list mode (OTP default).
+        let packet = Term::tuple(vec![atom_term("packet"), atom_term("line")]);
+        let active_opt = Term::tuple(vec![atom_term("active"), atom_term("true")]);
+        bif_setopts_2_inner(server.clone(), list(vec![packet, active_opt])).expect("setopts");
+
+        t_send_2(client.clone(), binary(b"SSH-2.0-Test/1.0\r\n")).expect("send");
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(120)).await });
+
+        let ReprView::Pid(w) = worker.view() else {
+            panic!("pid");
+        };
+        let w_inner = w.inner().clone();
+        let d: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|x| x.owner.inner() == &w_inner)
+            .collect();
+        assert_eq!(d.len(), 1, "one line delivered");
+        let socket_delivery::SocketMessage::Framed {
+            payload,
+            http: false,
+        } = &d[0].message
+        else {
+            panic!(
+                "line-mode delivery must be a Framed message, got {:?}",
+                d[0].message
+            );
+        };
+        // The payload must be a proper list of the banner's byte values.
+        let mut bytes = Vec::new();
+        let mut cursor = payload.clone();
+        loop {
+            match cursor.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(h, t) => {
+                    let ReprView::Int(b) = h.view() else {
+                        panic!("list element must be a byte integer, got {h:?}");
+                    };
+                    bytes.push(b as u8);
+                    cursor = t.clone();
+                }
+                other => panic!("payload must be a proper charlist, got {other:?}"),
+            }
+        }
+        assert_eq!(bytes, b"SSH-2.0-Test/1.0\r\n");
 
         let _ = bif_close_1_inner(client);
         let _ = bif_close_1_inner(server);

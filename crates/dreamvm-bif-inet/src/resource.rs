@@ -138,15 +138,22 @@ pub struct ListenerState {
     inner: ListenerCell,
     /// The local address the listener is bound to, captured at construction.
     local_addr: SocketAddr,
-    /// The owning process pid -- the process that called `gen_tcp:listen/2`.
+    /// The owning process pid -- initially the process that called
+    /// `gen_tcp:listen/2`, updated by `controlling_process/2`.
     ///
-    /// Unlike a connection socket, a listener is not handed off via
-    /// `controlling_process/2`; its owner is fixed at creation. Recorded so the
-    /// owner-EOL sweep (`close_owned_sockets_for_owner`) can release the listen
-    /// fd if the listening process exits without `gen_tcp:close/1`. `None` only
-    /// for listeners created off a scheduler slot (unit tests), which the sweep
-    /// never runs against.
-    owner: Option<Pid>,
+    /// Recorded so the owner-EOL sweep (`close_owned_sockets_for_owner`) can
+    /// release the listen fd if the owning process exits without
+    /// `gen_tcp:close/1`. A listen socket *is* handed off via
+    /// `controlling_process/2` in practice -- OTP `ssh` opens its listen socket
+    /// in a short-lived `ssh_lsocket` provider process, transfers control to the
+    /// acceptor supervisor, then lets the provider exit. If the owner stayed
+    /// fixed at creation, the provider's exit would reap the live listen socket
+    /// out from under the acceptor (the acceptor's next `accept` sees
+    /// `{error, closed}`). So the owner must move with `controlling_process/2`.
+    /// Interior-mutable (mirrors `SocketState::owner`). `None` only for listeners
+    /// created off a scheduler slot (unit tests), which the sweep never runs
+    /// against.
+    owner: std::sync::Mutex<Option<Pid>>,
     /// Per-listener async-operation reference counter.
     ///
     /// OTP's C inet driver keeps the async-ref counter *per descriptor* --
@@ -161,24 +168,42 @@ pub struct ListenerState {
     /// value here (post-increment, wrapping at `u16::MAX` to match OTP's 2-byte
     /// `?u16(R1,R0)` wire encoding in `erts/preloaded/src/prim_inet.erl`).
     async_ref: std::sync::atomic::AtomicU16,
+    /// The `{mode, binary | list}` the listen socket was opened with.
+    ///
+    /// `true` == binary. OTP's `gen_tcp` default is list; a listener opened with
+    /// an explicit `binary` / `{mode, binary}` records `true` here so the
+    /// sockets it `accept`s inherit binary mode -- exactly as OTP does (the
+    /// accepted descriptor inherits the listen socket's options). `inets`'
+    /// httpd acceptor relies on this: it opens its listen socket with `binary`
+    /// and reads each accepted connection as a binary without re-setting mode.
+    binary_mode: bool,
 }
 
 impl ListenerState {
-    /// Wrap a `TcpListener` in `ListenerState`, recording the owning pid.
+    /// Wrap a `TcpListener` in `ListenerState`, recording the owning pid and the
+    /// `binary | list` mode the listen socket was opened with (inherited by
+    /// every socket this listener `accept`s).
     ///
     /// `owner` is the process that called `gen_tcp:listen/2` (captured from the
     /// scheduler slot via `async_bif::current_pid()`). `None` for off-slot
     /// construction (unit tests).
-    pub fn new(listener: TcpListener, owner: Option<Pid>) -> Self {
+    pub fn new(listener: TcpListener, owner: Option<Pid>, binary_mode: bool) -> Self {
         let local_addr = listener
             .local_addr()
             .expect("TcpListener::local_addr must succeed on a bound listener");
         Self {
             inner: Arc::new(std::sync::Mutex::new(Some(Arc::new(listener)))),
             local_addr,
-            owner,
+            owner: std::sync::Mutex::new(owner),
             async_ref: std::sync::atomic::AtomicU16::new(0),
+            binary_mode,
         }
+    }
+
+    /// The `binary | list` mode (`true` == binary) the listen socket was opened
+    /// with; the mode each accepted socket inherits.
+    pub(crate) fn binary_mode(&self) -> bool {
+        self.binary_mode
     }
 
     /// Mint the next async-operation reference for *this* listener.
@@ -203,9 +228,19 @@ impl ListenerState {
         self.local_addr
     }
 
-    /// Return the owning process pid, if one was recorded at creation.
+    /// Return the current owning process pid, if one is recorded.
     pub(crate) fn owner(&self) -> Option<Pid> {
-        self.owner.clone()
+        self.owner
+            .lock()
+            .expect("listener owner mutex poisoned")
+            .clone()
+    }
+
+    /// Re-home the listener to a new owning process. Called by
+    /// `gen_tcp:controlling_process/2` so the owner-EOL sweep follows the live
+    /// controlling process rather than the original `gen_tcp:listen/2` caller.
+    pub(crate) fn set_owner(&self, pid: Pid) {
+        *self.owner.lock().expect("listener owner mutex poisoned") = Some(pid);
     }
 
     /// Clone the inner `ListenerCell` so the caller can drive accept or close
@@ -341,6 +376,23 @@ pub(crate) struct SocketInner {
     /// reason as `recv_buf`/`http_state`: the reader only holds a `SocketInner`
     /// clone, taken outside the `Resource::with_value` boundary.
     pub(crate) packet_mode: Arc<std::sync::Mutex<PacketMode>>,
+    /// Live `{mode, binary | list}` flag for the active-mode reader task.
+    ///
+    /// `true` == binary (the default). When a socket is in `list` mode the
+    /// active-mode reader must deliver the payload of `{tcp, S, Data}` (and the
+    /// `line`/length framings) as an Erlang *string* (list of byte integers),
+    /// not a binary -- exactly like a passive `recv` in list mode. OTP `ssh`
+    /// relies on this: its version-exchange handler reads the hello banner under
+    /// `{packet, line}` in the default (list) mode and matches `"SSH-" ++ _`
+    /// (`ssh_connection_handler.erl:1154`); a binary payload never matches that
+    /// list pattern, so the banner is misclassified as an info-line and the
+    /// handshake fails with "Protocol mismatch".
+    ///
+    /// Mirror of `SocketState::soft_opts.binary_mode`, kept in lock-step by
+    /// `setopts` for the same reason as `packet_mode`: the reader holds only a
+    /// `SocketInner` clone and cannot reach `SocketState`. `http`/`http_bin`
+    /// payloads are tuples and unaffected by this flag.
+    pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Packet-framing mode for the `packet` inet option.
@@ -374,8 +426,13 @@ pub enum PacketMode {
 pub struct SoftOpts {
     /// `{mode, binary | list}` (and the bare `binary` / `list` aliases).
     /// `true` == binary. Default binary for `gen_tcp` (`inet:translate` adds
-    /// `{mode, binary}` from a bare `binary`, `inet.erl:3130`). DREAM always
-    /// delivers binaries, so `list` is stored but not honoured on the read path.
+    /// `{mode, binary}` from a bare `binary`, `inet.erl:3130`). Honoured on the
+    /// active-mode reader path (mirrored to `SocketInner::binary_mode`): `list`
+    /// delivers the payload of `{tcp, S, Data}` as an Erlang string of byte
+    /// integers, matching OTP and required by `ssh`'s line-mode version-exchange
+    /// banner read. (The passive `recv` path still returns a binary regardless;
+    /// no current consumer exercises passive list-mode, and ssh's banner read is
+    /// active.)
     ///
     /// OTP: `prim_inet:type_opt_1(mode)` enum (`prim_inet.erl:1765`).
     pub binary_mode: bool,
@@ -405,7 +462,14 @@ pub struct SoftOpts {
 impl Default for SoftOpts {
     fn default() -> Self {
         SoftOpts {
-            binary_mode: true,
+            // OTP's `gen_tcp` default is *list* mode: a socket opened without an
+            // explicit `binary` / `{mode, binary}` option delivers byte-list
+            // payloads. (`inet:getopts(L, [mode])` on a bare
+            // `gen_tcp:listen(0, [])` returns `{mode, list}`.) Consumers that
+            // want binaries pass `binary` explicitly (cowboy/ranch/Bandit all
+            // do). ssh leaves the default and relies on list-mode for its
+            // version-exchange banner read, so the default must be list to match.
+            binary_mode: false,
             packet: PacketMode::Size(0),
             buffer: 1460,
             delay_send: false,
@@ -527,6 +591,9 @@ impl SocketState {
                 http_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 // Default raw, mirroring SoftOpts::default().packet.
                 packet_mode: Arc::new(std::sync::Mutex::new(PacketMode::Size(0))),
+                // Default list, mirroring SoftOpts::default().binary_mode (OTP
+                // gen_tcp defaults to list mode; `binary` flips it true).
+                binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
@@ -535,6 +602,25 @@ impl SocketState {
             active_count: std::sync::Mutex::new(0),
             soft_opts: std::sync::Mutex::new(SoftOpts::default()),
         }
+    }
+
+    /// Set the `{mode, binary | list}` flag on a freshly-created socket,
+    /// honouring the `binary` / `list` / `{mode, _}` option passed to
+    /// `gen_tcp:connect/3,4` (and inherited from the listen socket by `accept`).
+    ///
+    /// OTP applies the open-time option list to the new descriptor before any
+    /// data flows; DREAM's `connect`/`accept` create the `SocketState` with the
+    /// list-mode default (matching `gen_tcp`) and then call this to apply an
+    /// explicit `binary`. Required for real consumers: `inets` opens its httpc
+    /// client and httpd acceptor sockets with `binary` at connect/listen time
+    /// (`http_transport:connect/4`, `lib/inets/.../http_transport.erl:70`) and
+    /// never re-sets the mode via a later `setopts`, so a dropped open-time
+    /// `binary` makes httpc parse the response as a charlist and fail.
+    ///
+    /// Goes through [`Self::update_soft_opts`] so the `soft_opts` store and the
+    /// reader-visible [`SocketInner::binary_mode`] mirror stay in lock-step.
+    pub(crate) fn set_binary_mode(&self, binary: bool) {
+        self.update_soft_opts(|so| so.binary_mode = binary);
     }
 
     /// Clone the inner socket handles so the caller can drive async operations
@@ -624,11 +710,11 @@ impl SocketState {
 
     /// Apply a mutation to the stored soft inet-driver options.
     ///
-    /// Mirrors the resulting `packet` mode into the shared
-    /// [`SocketInner::packet_mode`] so the active-mode reader task observes a
-    /// mid-stream `setopts({packet, _})` on its next frame. The two copies are
-    /// kept in lock-step here (the single write point), so the reader never sees
-    /// a stale framing mode.
+    /// Mirrors the resulting `packet` mode and `binary | list` mode into the
+    /// shared [`SocketInner::packet_mode`] / [`SocketInner::binary_mode`] so the
+    /// active-mode reader task observes a mid-stream `setopts({packet, _})` /
+    /// `setopts({mode, _})` on its next frame. The copies are kept in lock-step
+    /// here (the single write point), so the reader never sees a stale mode.
     pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut SoftOpts)) {
         let mut opts = self.soft_opts.lock().expect("soft_opts mutex poisoned");
         f(&mut opts);
@@ -637,6 +723,9 @@ impl SocketState {
             .packet_mode
             .lock()
             .expect("packet_mode mutex poisoned") = opts.packet.clone();
+        self.inner
+            .binary_mode
+            .store(opts.binary_mode, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return the current `exit_on_close` value.
@@ -808,11 +897,26 @@ fn drain_active_frames(
         .expect("packet_mode mutex poisoned")
         .clone();
     let frame_mode = FrameMode::from_packet_mode(&packet);
+    // `{mode, list}` delivers the payload as an Erlang string (list of byte
+    // integers) instead of a binary, matching a passive `recv` in list mode.
+    // OTP `ssh` reads its `{packet, line}` hello banner this way and matches
+    // `"SSH-" ++ _` (`ssh_connection_handler.erl:1154`). Read live so a
+    // mid-stream `setopts({mode, _})` takes effect on the next frame.
+    let binary_mode = inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
 
     // Raw / unframed: deliver the bytes as-is, one Data message (the historical
-    // reader behaviour). Bypass recv_buf so a raw socket carries no leftover.
+    // reader behaviour). Bypass recv_buf so a raw socket carries no leftover. In
+    // list mode wrap the bytes as a charlist payload instead of a binary.
     let Some(mode) = frame_mode else {
-        return tx.send(SocketMessage::Data(new_bytes.to_vec())).is_ok();
+        let msg = if binary_mode {
+            SocketMessage::Data(new_bytes.to_vec())
+        } else {
+            SocketMessage::Framed {
+                payload: bytes_to_charlist(new_bytes),
+                http: false,
+            }
+        };
+        return tx.send(msg).is_ok();
     };
 
     // Framed: accumulate into the shared leftover buffer, then emit every
@@ -864,9 +968,14 @@ fn drain_active_frames(
         }
         other => {
             while let Some(frame) = try_extract_frame(&mut leftover, &other) {
+                let payload = if binary_mode {
+                    Term::binary(frame)
+                } else {
+                    bytes_to_charlist(&frame)
+                };
                 if tx
                     .send(SocketMessage::Framed {
-                        payload: Term::binary(frame),
+                        payload,
                         http: false,
                     })
                     .is_err()
@@ -877,6 +986,17 @@ fn drain_active_frames(
             true
         }
     }
+}
+
+/// Build an Erlang string term (proper list of byte integers) from raw bytes,
+/// the payload shape a passive `recv` returns under `{mode, list}`. Used by the
+/// active-mode reader to honour `{mode, list}` for raw and length/line framings.
+fn bytes_to_charlist(bytes: &[u8]) -> Term {
+    let mut list = Term::nil();
+    for &b in bytes.iter().rev() {
+        list = Term::cons(Term::int(b as i64), list);
+    }
+    list
 }
 
 /// Map a read-side `std::io::Error` to an OTP POSIX reason atom name for the
