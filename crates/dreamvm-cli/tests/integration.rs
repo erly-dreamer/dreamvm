@@ -1391,7 +1391,7 @@ fn symlink_dispatch_then_sigterm(
     use tempfile::TempDir;
 
     const SIGTERM: i32 = 15;
-    const MAX_ATTEMPTS: u32 = 4;
+    const MAX_ATTEMPTS: u32 = 6;
 
     for attempt in 1..=MAX_ATTEMPTS {
         let tmp = TempDir::new().expect("create tempdir");
@@ -1406,7 +1406,11 @@ fn symlink_dispatch_then_sigterm(
             .spawn()
             .unwrap_or_else(|e| panic!("spawn {name}: {e}"));
 
-        std::thread::sleep(Duration::from_millis(500));
+        // Scale the pre-SIGTERM boot wait UP with each attempt: a heavy boot
+        // path (e.g. elixir `-S mix`) under full-workspace parallel load can take
+        // longer than a fixed window to install its SIGTERM handler, so a
+        // signal-kill (the boot race) on attempt N gets a longer window on N+1.
+        std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
 
         // Exited before SIGTERM -> a clap usage error (exit 2) or boot crash.
         // That is a real wiring failure, never the boot race; surface it loud.
