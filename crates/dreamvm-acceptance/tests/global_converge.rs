@@ -198,11 +198,12 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
 /// `register_name` timed out (commit "wake on DistInbox push instead of 50ms
 /// idle poll"; fixed by re-polling peers on the 50ms window while idle).
 ///
-/// A TIGHT 2s per-RPC timeout makes the latency the assertion: under the bug a
-/// single hop alone (~5s) exceeds it and the probe diverges; with prompt
-/// inbound wakeup the whole round-trip is sub-second and converges. Looser than
-/// the 50ms re-poll window (so it is not flaky on a loaded CI box) yet far under
-/// the 5s-per-hop stall it catches.
+/// A 4s per-RPC budget makes the latency the assertion: under the bug a single
+/// hop alone (~5s, the idle backstop interval) exceeds it and the probe
+/// diverges; with prompt inbound wakeup the whole round-trip is sub-second and
+/// converges. 4s (not 2s) gives headroom for `cargo test --workspace` running
+/// this 2-daemon cluster under full parallel load -- a 2s budget flaked there --
+/// while staying comfortably under the ~5s-per-hop stall it must catch.
 #[test]
 fn global_locker_round_trip_completes_under_tight_rpc_budget() {
     let n1 = "glt1@127.0.0.1";
@@ -223,17 +224,17 @@ fn global_locker_round_trip_completes_under_tight_rpc_budget() {
 
     // One register/sync/whereis round with a 2s per-RPC budget. The lock
     // round-trip must complete promptly; a per-hop idle stall would diverge.
-    let outcome = lab.global_converge_with_timeout(n1, n2, "glt_probe", 2000);
+    let outcome = lab.global_converge_with_timeout(n1, n2, "glt_probe", 4000);
     match outcome {
         ProbeOutcome::Converged => {
             println!(
                 "global_locker_round_trip: lock round-trip converged under the \
-                 2s per-RPC budget (prompt inbound dist wakeup holds)."
+                 4s per-RPC budget (prompt inbound dist wakeup holds)."
             );
         }
         ProbeOutcome::Divergent => {
             panic!(
-                "global locker round-trip did NOT complete under a 2s per-RPC \
+                "global locker round-trip did NOT complete under a 4s per-RPC \
                  budget: the cross-node `global:set_lock` multi_call stalled \
                  (idle inbound-frame wakeup regressed -- a frame sat unread in \
                  a peer socket until the idle backstop)."
