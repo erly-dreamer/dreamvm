@@ -1496,39 +1496,27 @@ direction already settled.
   `system_version`, the CLI boot/daemon banners, and the CBOR crashdump
   header. Bump `Cargo.toml workspace.package.version` when v0.6
   versioning is decided; the strings self-heal.
-- **Consolidate dynamic-apply intercept dispatch (Gate-1; DESIGNED 2026-06-19,
-  spans `dreamvm-interp` only).** The direct-call path
-  (`op_call_ext`/`op_call_ext_only`) routes every intercept family -- term-only
-  AND trapping/step-shaped (port, `erlang:send` to a port, `check_process_code`,
-  cross-process `process_info`, `hibernate`, async `file:pread/pwrite`,
-  `code:{purge,soft_purge}`) plus the HO tables (lists/maps/ets/ssl) -- through
-  one ordered chain of `try_intercept_*(... is_tail)` helpers returning
-  `DispatchStep`. The dynamic sites (`Apply`/`ApplyLast` opcodes, external-fun
-  `call_fun`, `erlang:apply/2,3`) hand-roll a SHORTER chain over term-only
-  `*_for_apply` shadows, so the trapping families + HO tables are unreachable via
-  apply. **Real divergences (narrow):** `apply(erlang, hibernate, [M,F,A])` and
-  `apply(code, {purge,soft_purge}, [...])` fall through to a doomed
-  autoload/`undef` (shell/`erpc`/`release_handler` route through apply); the rest
-  (port ops, async file, cross-process `process_info`, `maps:iterator/2`
-  fun-order via apply) are latent (no current consumer) but close for free.
-  **Fix = ONE consolidation, not N one-offs:** extract the direct-path chain into
-  `dispatch_resolved_mfa(module, func, arity, site) -> MfaDispatchOutcome`; have
-  the dynamic sites splat args into x_regs (`install_dynamic_apply_args`) + call
-  it; delete `dispatch_sync_intercept_for_apply`/`dispatch_runtime_bif_for_apply`/
-  `dispatch_pdict_bif_for_apply`. Land as: Step 1 pure refactor (NO behaviour
-  change, full 6245-test suite + flip-OFF reference green -- the risk-bearing
-  step, do in isolation), Step 2 route dynamic sites, Step 3 close the HO-BIF
-  top-level-tail-call `UnsupportedInstruction` arm (the `APPLY_FUN_TAIL_RETURN`
-  frame already exists), Step 4 harden the `apply_fun_interp_fault` cold path to
-  a typed `system_limit` (the fabricated `apply_fun_interp_fault:*` atom is a
-  silent-divergence smell). Differential `.beam` oracles vs C BEAM (hibernate,
-  code:purge, maps:iterator via apply). NOTE the design CORRECTED two stale
-  framings: `maps:iterator/2` fun-order is ALREADY correct (the
-  `is_maps_iterator_fun_order` skip-guard + the `maps_iterator_fun` oracle), and
-  the HO-BIF trap-resume substrate is DONE (all 7 lists HO BIFs + maps combiners
-  + `ets:foldl/foldr` already trap-resume across all items via
-  `ApplyFunContinuation`; `dreamvm-bif-lists/src/lib.rs:30-33` + `plan.md:336` say
-  otherwise and are stale -- fix in Step 5).
+- **Dynamic-apply dispatch consolidation -- Steps 3-4 residual (the core
+  SHIPPED; spans `dreamvm-interp` only).** The `dispatch_resolved_mfa`
+  choke-point landed (Steps 1-2): the direct + the 5 dynamic apply sites
+  (`Apply`/`ApplyLast`, external-fun `call_fun`, `erlang:apply/2,3`) now share
+  ONE intercept chain, the `*_for_apply` shadows are deleted (-1779 lines), and
+  the two real Gate-1 divergences are CLOSED + differential-tested vs OTP 29.0.1
+  (`apply(erlang,hibernate,...)` + `apply(code,{purge,soft_purge},...)` now match
+  the direct call; `apply(maps,iterator,Fun)` fun-order too --
+  `tests/apply_intercept_dispatch.rs`). Remaining narrow follow-ups: (Step 3)
+  the HO-BIF top-level-tail-call `UnsupportedInstruction` arm -- a pathological
+  edge (a bare HO BIF tail-called as a process's whole body); the
+  `APPLY_FUN_TAIL_RETURN` frame already exists to build on. (Step 4) harden the
+  `apply_fun_interp_fault` cold path to a typed `system_limit` (the fabricated
+  `apply_fun_interp_fault:*` atom is a silent-divergence smell). Both are
+  non-blocking. NOTE on the stale-doc question: the design pass claimed
+  `dreamvm-bif-lists/src/lib.rs:30-33` + `plan.md:336` (native-HO sync-trap
+  limitation) are stale because the HO-BIF trap-resume substrate is DONE; the
+  implementation pass did NOT touch the apply_fun trap path and so could not
+  confirm those comments are actually rendered stale -- VERIFY the multi-item
+  `ets:foldl`/`lists:sort` receive-parking trap-resume empirically before editing
+  those comments.
 - **ETS compiled match-spec must be a magic ref -- GOVERNED BY ADR 0013
   (chunk N5).** `ets:match_spec_compile/1` returns `{'$dream_ms', Spec}`
   (a tuple); OTP returns a MAGIC REF (`erts_db_make_match_prog_ref`), and
