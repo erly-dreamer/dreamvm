@@ -36,20 +36,34 @@ wired."
   (`collect_bpdf`'s `{call_time, false}` arm skips every MFA). The blocker is
   the **`call_time` per-MFA timing accumulator** (item 1 below) -- a real
   feature (call enter/exit timestamping in the interpreter), not a wiring gap.
-- **`fprof` -- BLOCKED on `return_to` + `{cp, CP}` call-trace + a file
-  tracer.** `fprof` sets `erlang:trace(P, true, [call, return_to, running,
-  procs, garbage_collection, arity, timestamp, set_on_spawn])` to a tracer that
-  writes trace messages to a file, then analyses offline. It requires the
-  `{trace_ts, Pid, call, {M,F,Arity}, {cp, CP}, TS}` shape (the `{cp, CP}`
-  caller annotation + `return_to` events). DREAM emits `call` + `procs` +
-  `running` + timestamp events, but the `return_to` events and the `{cp, CP}`
-  caller field on call events are not yet emitted, and the file-writing tracer
-  path is unexercised. A substantial separate increment.
+- **`fprof` -- GREEN via the tracer-PROCESS path.** `fprof` sets
+  `erlang:trace(P, true, [call, return_to, running, procs,
+  garbage_collection, arity, timestamp, set_on_spawn])` with the
+  `[{'_',[],[{message,{{cp,{caller}}}}]}]` local match-spec, and rebuilds the
+  call tree from the `{trace_ts, Pid, call, {M,F,Arity}, {cp, CP}, TS}` +
+  `{trace_ts, Pid, return_to, {M,F,A}, TS}` stream. DREAM emits all of these:
+  the `{cp, CP}` annotation rides the `{caller}` match-spec result (5th
+  element), `return_to` is emitted from `op_return` (gated on TRACE_RETURN_TO),
+  and trace messages route to a designated tracer process via
+  `route_trace_event` -> `deliver_external`. The full
+  `fprof:profile([start])` -> `fprof:trace` -> `fprof:analyse` pipeline runs
+  end-to-end on DREAM and the call-graph COUNTS match the C BEAM oracle
+  (`crates/dreamvm/tests/fprof_differential_probe.rs`, `{go,6,helper,5}`).
+  **Scoped out:** fprof's *default* `type = file` trace sink (what
+  `fprof:apply/3` forces) opens a `dbg:trace_port(file, _)` linked-in
+  `trace_file_drv` PORT to stream the raw trace to disk. DREAM has the in-VM
+  `trace_ip_drv` + `ram_file_drv` linked-in drivers but not `trace_file_drv`;
+  that native file-trace-driver subsystem is a separate port-crate build, out
+  of the trace layer's scope. The probe drives fprof's documented "skip the
+  file step, trace to a tracer process" path instead, which needs no
+  `trace_file_drv`. A future consumer that requires the on-disk `fprof.trace`
+  format would add the `trace_file_drv` driver to `dreamvm-port`.
 
 The call COUNTS are deterministic across all three (verified against the
 OTP oracle escripts); only the timing is volatile. cprof is the clean
-differential and is now green; eprof / fprof stay CONTINGENT on the
-accumulator / event-surface work below.
+differential and is now green; fprof is green via the tracer-process path
+(scoped remainder: the `trace_file_drv` file sink above); eprof stays
+CONTINGENT on the accumulator work below.
 
 ## What this crate is for
 

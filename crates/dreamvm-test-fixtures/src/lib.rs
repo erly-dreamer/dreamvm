@@ -91,11 +91,15 @@ static CPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/cprof_driver.beam"
 // deterministic per-pid CALL COUNTS for a differential against C BEAM (time is
 // volatile and dropped). Source: sources/eprof_driver.erl.
 static EPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/eprof_driver.beam");
-// fprof differential driver: runs the OTP `fprof` profiler (call + return_to
-// tracing with the {message,{{cp,{caller}}}} local match-spec) over its own
-// go/1 + helper/1 and returns the deterministic per-MFA CALL COUNTS parsed from
-// the fprof:analyse call-graph report (time is volatile and dropped). Source:
-// sources/fprof_driver.erl.
+// fprof differential driver: runs the OTP `fprof` profiler over its own
+// go/1 + helper/1 via the LIVE TRACER-PROCESS path (fprof:profile([start]) +
+// fprof:trace([start, {tracer, Pid}, ...]) + return_to tracing with the
+// {message,{{cp,{caller}}}} local match-spec), then fprof:analyse, and returns
+// the deterministic per-MFA CALL COUNTS parsed from the call-graph report (time
+// is volatile and dropped). The tracer-process path avoids fprof's default
+// `trace_file_drv` file-trace PORT, which DREAM does not implement (scoped out
+// of the trace layer). `run/1` takes a hermetic tempdir for the analysis file.
+// Source: sources/fprof_driver.erl.
 static FPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/fprof_driver.beam");
 // Conversion-BIF differential oracle: drives pid/ref/port <-> charlist
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
