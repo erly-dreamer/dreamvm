@@ -90,6 +90,15 @@ struct HandshakeEntry {
     /// Expected error tag atom (e.g. "tls_alert"). None = not checked.
     #[serde(default)]
     expected_error_tag: Option<String>,
+    /// Expected inner alert description atom for a `{tls_alert, {Atom, Desc}}`
+    /// reason (e.g. "no_application_protocol"). Only set where the alert atom
+    /// is deterministic across TLS stacks (peer-sent alerts and the wrong-CA
+    /// case); cert-validation faults are classified library-specifically and
+    /// only the `{tls_alert, {atom(), string()}}` *shape* is asserted.
+    /// None = atom not checked (shape still checked when `expected_error_tag`
+    /// is `tls_alert`).
+    #[serde(default)]
+    expected_alert_atom: Option<String>,
     /// Expected peercert presence: "present" or "absent". None = not checked.
     #[serde(default)]
     expected_peercert: Option<String>,
@@ -406,6 +415,17 @@ fn build_connect_opts(variant: &str, ca_cert_path: Option<&str>) -> Term {
             ]),
         ]),
 
+        // Client advertises a protocol the server does not offer; the server
+        // must abort the handshake with a no_application_protocol alert.
+        // OTP: ssl:connect -> {error, {tls_alert, {no_application_protocol, _}}}.
+        "alpn_mismatch" => list(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![
+                atom_term("alpn_advertised_protocols"),
+                list(vec![binary(b"spdy/3")]),
+            ]),
+        ]),
+
         other => panic!("unknown connect_opts variant: {other:?}"),
     }
 }
@@ -418,6 +438,25 @@ fn atom_str(t: &Term) -> String {
     match t.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         other => panic!("expected atom, got {other:?}"),
+    }
+}
+
+/// True if `t` is a proper list of small integers (an Erlang `string()` /
+/// charlist), including the empty list. OTP's tls_alert description is a
+/// `unicode:chardata()` observed as a charlist, never a binary.
+fn is_charlist(t: &Term) -> bool {
+    let mut cur = t.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => return true,
+            ReprView::Cons(h, tail) => {
+                if !matches!(h.view(), ReprView::Int(n) if (0..=0x10FFFF).contains(&n)) {
+                    return false;
+                }
+                cur = tail.clone();
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -670,6 +709,44 @@ fn tls_handshake_oracle_passes() {
                                 "entry {:?}: error tag mismatch (got {tag:?}, want {expected_tag:?})",
                                 entry.name
                             );
+
+                            // For a tls_alert reason, OTP's inner shape is
+                            // `{DescriptionAtom, DescriptionString::charlist}`
+                            // (NOT a binary). Assert that shape, and the exact
+                            // atom where deterministic.
+                            // OTP: lib/ssl/src/ssl_alert.erl:58,70.
+                            if tag == "tls_alert" {
+                                let inner = match reason.view() {
+                                    ReprView::Tuple(i) if i.len() == 2 => i,
+                                    other => panic!(
+                                        "entry {:?}: tls_alert reason must be {{tls_alert, Inner}}, got {other:?}",
+                                        entry.name
+                                    ),
+                                };
+                                let inner_reason = &inner[1];
+                                match inner_reason.view() {
+                                    ReprView::Tuple(pair) if pair.len() == 2 => {
+                                        let alert_atom = atom_str(&pair[0]);
+                                        assert!(
+                                            is_charlist(&pair[1]),
+                                            "entry {:?}: tls_alert description must be a charlist (string), got {:?}",
+                                            entry.name,
+                                            pair[1]
+                                        );
+                                        if let Some(ref want_atom) = entry.expected_alert_atom {
+                                            assert_eq!(
+                                                alert_atom, *want_atom,
+                                                "entry {:?}: alert atom mismatch (got {alert_atom:?}, want {want_atom:?})",
+                                                entry.name
+                                            );
+                                        }
+                                    }
+                                    other => panic!(
+                                        "entry {:?}: tls_alert inner reason must be {{Atom, String}}, got {other:?}",
+                                        entry.name
+                                    ),
+                                }
+                            }
                         }
                         other => panic!(
                             "entry {:?}: expected {{error, _}} 2-tuple, got {other:?}",

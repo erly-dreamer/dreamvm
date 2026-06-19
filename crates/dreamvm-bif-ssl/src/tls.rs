@@ -202,6 +202,123 @@ fn io_error_term(e: &std::io::Error) -> Term {
     Term::atom(atom)
 }
 
+/// Build an Erlang charlist (`string()`) Term from a Rust `&str`.
+///
+/// OTP's `{tls_alert, {Atom, Description}}` carries the description as a
+/// `unicode:chardata()`, observed at runtime as a flat list of codepoints
+/// (a charlist), *not* a binary. We mirror that: bytes of the UTF-8 string
+/// become integer codepoints in a proper list.
+fn charlist(s: &str) -> Term {
+    s.chars().rev().fold(Term::nil(), |tail, c| {
+        Term::cons(Term::from(c as i64), tail)
+    })
+}
+
+/// Map a rustls `AlertDescription` to OTP's `description_atom/1` atom.
+///
+/// The alert codepoints are the RFC 5246 / RFC 8446 numeric codes, identical
+/// in both stacks; we match by the rustls variant name and emit the atom OTP's
+/// `ssl_alert:description_atom/1` produces for the same code.
+/// OTP: `lib/ssl/src/ssl_alert.erl:231` (`description_atom/1`).
+fn alert_description_atom(alert: rustls::AlertDescription) -> &'static str {
+    use rustls::AlertDescription as A;
+    match alert {
+        A::CloseNotify => "close_notify",
+        A::UnexpectedMessage => "unexpected_message",
+        A::BadRecordMac => "bad_record_mac",
+        A::DecryptionFailed => "decryption_failed_reserved",
+        A::RecordOverflow => "record_overflow",
+        A::DecompressionFailure => "decompression_failure",
+        A::HandshakeFailure => "handshake_failure",
+        A::NoCertificate => "no_certificate_reserved",
+        A::BadCertificate => "bad_certificate",
+        A::UnsupportedCertificate => "unsupported_certificate",
+        A::CertificateRevoked => "certificate_revoked",
+        A::CertificateExpired => "certificate_expired",
+        A::CertificateUnknown => "certificate_unknown",
+        A::IllegalParameter => "illegal_parameter",
+        A::UnknownCA => "unknown_ca",
+        A::AccessDenied => "access_denied",
+        A::DecodeError => "decode_error",
+        A::DecryptError => "decrypt_error",
+        A::ExportRestriction => "export_restriction",
+        A::ProtocolVersion => "protocol_version",
+        A::InsufficientSecurity => "insufficient_security",
+        A::InternalError => "internal_error",
+        A::InappropriateFallback => "inappropriate_fallback",
+        A::UserCanceled => "user_canceled",
+        A::NoRenegotiation => "no_renegotiation",
+        A::MissingExtension => "missing_extension",
+        A::UnsupportedExtension => "unsupported_extension",
+        A::CertificateUnobtainable => "certificate_unobtainable",
+        A::UnrecognisedName => "unrecognized_name",
+        A::BadCertificateStatusResponse => "bad_certificate_status_response",
+        A::BadCertificateHashValue => "bad_certificate_hash_value",
+        A::UnknownPSKIdentity => "unknown_psk_identity",
+        A::CertificateRequired => "certificate_required",
+        A::NoApplicationProtocol => "no_application_protocol",
+        // EncryptedClientHelloRequired (0x79) has no OTP description_atom yet;
+        // OTP would fall through to its catch-all 'unsupported/unknown_alert'.
+        _ => "unsupported/unknown_alert",
+    }
+}
+
+/// If `e` wraps a rustls handshake failure that corresponds to a TLS alert,
+/// build OTP's `{tls_alert, {DescriptionAtom, DescriptionString}}` reason.
+///
+/// OTP surfaces handshake failures as `{error, {tls_alert, {Atom, Desc}}}`
+/// where `Atom` is the alert description atom and `Desc` is a `chardata()`
+/// (observed as a charlist).
+/// OTP: `lib/ssl/src/ssl_alert.erl:58,70` (the `tls_alert/0` type and the
+/// `{tls_alert, {description_atom(Description), Txt}}` construction).
+///
+/// Returns `None` when the error is not an alert-bearing handshake failure
+/// (e.g. a plain transport reset / EOF), so the caller can fall back to the
+/// transport-level reason atom (`closed`, `timeout`).
+fn tls_alert_reason(e: &std::io::Error) -> Option<Term> {
+    let rustls_err = e.get_ref()?.downcast_ref::<rustls::Error>()?;
+
+    // The alert atom: either an alert we received from the peer, or the alert
+    // our side generates for a locally-detected fault (bad cert, ALPN, etc.).
+    // For locally-detected cert validation faults, reuse rustls's own
+    // `CertificateError -> AlertDescription` mapping so the atom reflects the
+    // alert DREAM actually sends on the wire (the truthful local behaviour).
+    let alert_atom: &'static str = match rustls_err {
+        rustls::Error::AlertReceived(desc) => alert_description_atom(*desc),
+        rustls::Error::InvalidCertificate(cert_err) => {
+            alert_description_atom(rustls::AlertDescription::from(cert_err.clone()))
+        }
+        rustls::Error::NoApplicationProtocol => "no_application_protocol",
+        rustls::Error::NoCertificatesPresented => "certificate_required",
+        rustls::Error::DecryptError => "decrypt_error",
+        rustls::Error::PeerIncompatible(_) => "protocol_version",
+        // Any other rustls error is still a handshake failure; OTP would emit a
+        // handshake_failure alert. Tag it as such with the rustls detail string.
+        _ => "handshake_failure",
+    };
+
+    let atom = erly_symbols::Atom::from_utf8(alert_atom.as_bytes()).expect("static alert atom");
+    let desc = charlist(&format!("{rustls_err}"));
+    Some(Term::tuple(vec![
+        Term::atom(erly_symbols::Atom::from_utf8(b"tls_alert").expect("static atom")),
+        Term::tuple(vec![Term::atom(atom), desc]),
+    ]))
+}
+
+/// Map a handshake-phase `io::Error` to an OTP `{error, Reason}` body.
+///
+/// Prefers the `{tls_alert, {Atom, Desc}}` shape when the error wraps a rustls
+/// alert; otherwise falls back to the transport-level reason atom
+/// (`closed` / `timeout`). Shared by the client connect path and the
+/// server-side `transport_accept` / `handshake` / `accept` paths so both
+/// surfaces report alerts identically to OTP.
+fn handshake_error_tuple(e: &std::io::Error) -> Term {
+    match tls_alert_reason(e) {
+        Some(reason) => error_tuple(reason),
+        None => error_tuple(io_error_term(e)),
+    }
+}
+
 /// Get the tokio runtime handle for the current thread.
 ///
 /// Used by `apply_active_mode` to spawn the reader task. Degrades gracefully
@@ -1467,7 +1584,12 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<BifReturn, Exceptio
                 let (_key, rref) = register_tls_socket(state);
                 ok_tuple(Term::resource(rref))
             }
-            Err(e) => error_tuple(io_error_term(&e)),
+            // A handshake-phase failure (e.g. the client's cert is rejected
+            // under `{verify, verify_peer}`) surfaces as
+            // `{error, {tls_alert, {Atom, Desc}}}` like OTP's server-side
+            // `ssl:handshake/1`; a bare transport drop falls back to `closed`.
+            // OTP: `lib/ssl/src/ssl_gen_statem.erl` handshake alert path.
+            Err(e) => handshake_error_tuple(&e),
         }
     })
 }
@@ -1585,7 +1707,9 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 error_tuple(Term::atom(atom_timeout()))
             }
-            Err(e) => error_tuple(io_error_term(&e)),
+            // `ssl:accept/1,2` (deprecated combined accept+handshake) reports
+            // a handshake-phase alert the same as `transport_accept/1`.
+            Err(e) => handshake_error_tuple(&e),
         }
     })
 }
@@ -2088,25 +2212,22 @@ fn bif_connect_inner(
         let tls_stream = match connector.connect(server_name, tcp_stream).await {
             Ok(s) => s,
             Err(e) => {
-                let reason = match e.kind() {
+                // A TLS alert (e.g. bad_certificate from verify_peer, or
+                // no_application_protocol from an ALPN mismatch) surfaces as
+                // `{error, {tls_alert, {Atom, Desc}}}` exactly like OTP. A plain
+                // transport reset / EOF (peer dropped the TCP connection before
+                // any alert) falls back to `{error, closed}`.
+                // OTP: `lib/ssl/src/ssl_alert.erl:70`.
+                if let Some(reason) = tls_alert_reason(&e) {
+                    return error_tuple(reason);
+                }
+                let atom = match e.kind() {
                     std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::UnexpectedEof
                     | std::io::ErrorKind::NotConnected => atom_closed(),
-                    _ => {
-                        let msg = format!("{e}");
-                        return Term::tuple(vec![
-                            Term::atom(atom_error()),
-                            Term::tuple(vec![
-                                Term::atom(
-                                    erly_symbols::Atom::from_utf8(b"tls_alert")
-                                        .expect("static atom"),
-                                ),
-                                Term::binary(msg.into_bytes()),
-                            ]),
-                        ]);
-                    }
+                    _ => atom_closed(),
                 };
-                return error_tuple(Term::atom(reason));
+                return error_tuple(Term::atom(atom));
             }
         };
         let peer_addr = tls_stream
