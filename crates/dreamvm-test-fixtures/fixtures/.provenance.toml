@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-16T13:19:36Z"
-git_commit   = "b3364f6a8fc4a24123b7ac87300cd22deaa4e81c"
+generated_at = "2026-06-19T07:56:44Z"
+git_commit   = "1cea7892acf250b97e5d6894a09aa0cfa26674cd"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -107,6 +107,7 @@ ho_bif_preempt = "868595919b0c2258b44196d86d0e8e884a5cea72ba60abd9b027e163591e0e
 inets_probe = "7713bf59700714ce44215ed6e1b4f9659a41074973419bc9fd2214077b704c96"
 inets_with_active_check = "b25b4f1687693c374eff760649fbf364e18d8d8c5a7a3ae655e993491e4491b5"
 json_decode_unicode = "4607d2d9d73db41abc3996ce0244e41931d9387b0d153067df6c7cac35f56750"
+json_differential = "c05050020f9b6ac79d9c69090adf609e07af396d0acdd5cb44721df9a66003f4"
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
 logger_calls = "c73d6a0eae8fe41d861abca97b93ba54377961e15947ee7e80cf88ef98531c22"
 logger_olp_probe = "96c254663e9c15dd2be144cc7438f475a04037dcc08642231b01376c974116e1"
@@ -186,5 +187,6 @@ try_catch_test = "896530565da4ceed5c8897029f12ceea19753bc3eae9ee0e23924b0eb7bd19
 unlink_ack_protocol = "636d6d7bd5c853f098ff63d4794af7d73707743b7a797e9db03af91bebae8ee7"
 unlink_kill_sever = "ea595c95ea7ed3541ac4da8643ecd431f5f800614b17d523d97e238a0b502b6c"
 update_record_test = "74036d6eb852861f1a48fa832e3af1ebdd2d0aff872584a5a386efb6fe7ea789"
+uri_string_differential = "11d6a70e33eca4484acf4ac085f6870295bbb95030d566c314c2f4ea4debde5f"
 wait_timeout_test = "1e9801d2de6d4c70c3a5dfac929e5aeecf8d42ce9067d42b97f73e0ba4aa36bf"
 writable_binary = "a1dfa91d2cea9304aab786d859837606407393f12858736b5f612028dbd0abbc"

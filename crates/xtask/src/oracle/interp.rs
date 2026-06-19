@@ -297,9 +297,10 @@ fn drive_fixture(
         "-pa".into(),
         fmt_dir.display().to_string(),
     ];
-    // json_decode_unicode calls into json.beam (otp/json); add it to the path
-    // (mirrors the DREAM-side test's extra load_fixture("otp/json")).
-    if fixture == "json_decode_unicode" {
+    // json_decode_unicode / json_differential call into json.beam (otp/json);
+    // add it to the path (mirrors the DREAM-side test's extra
+    // load_fixture("otp/json")).
+    if fixture == "json_decode_unicode" || fixture == "json_differential" {
         args.push("-pa".into());
         args.push(fixtures_dir.join("otp").display().to_string());
     }

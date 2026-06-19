@@ -102,6 +102,32 @@ Resolves via `tokio::net::lookup_host` (OS `getaddrinfo`). Returns
 caller-supplied hostname as a `string()` (char list), matching OTP's
 `make_hostent/4` (`lib/kernel/src/inet.erl:3876-3881`) -- not an atom.
 
+### inet IP-address parsers (`address.rs`, v0.6)
+
+Pure value transforms (no socket, no I/O) -- OTP's `inet_parse` family:
+
+- `inet:parse_ipv4strict_address/1`, `inet:parse_ipv6strict_address/1`,
+  `inet:parse_strict_address/1` -- canonical-form only. Backed by Rust's
+  `std::net::Ipv4Addr` / `Ipv6Addr` `FromStr`, which match OTP's strict
+  grammar exactly (rejects leading zeros, short forms, out-of-range,
+  surrounding whitespace; accepts `::ffff:1.2.3.4`). Cross-checked case-by-case
+  against OTP 29.0.1.
+- `inet:parse_ipv4_address/1`, `inet:parse_ipv6_address/1`,
+  `inet:parse_address/1` -- the non-strict forms. IPv4 adds OTP's abbreviated
+  grammar (`a.b.c` -> `{a,b,0,c}`, `a` -> `{0,0,0,a}`, leading zeros allowed);
+  IPv6 has no abbreviation over the strict form so it delegates to the strict
+  parser.
+- `inet:ntoa/1` -- the inverse (4-/8-tuple -> canonical RFC 5952 string).
+  Returns `{error, einval}` (does NOT raise) on a malformed tuple, matching OTP.
+
+**Motivation**: `uri_string`'s host classification
+(`validate_ipv4_address/1` / `validate_ipv6_address/1` ->
+`inet:parse_ipv*strict_address/1`) needs these. Without them
+`uri_string:recompose/1` / `normalize/1,2` / `parse/1` raised `undef` the
+moment a host component was present -- a live BEAM-compat divergence (C BEAM
+produced the URI; DREAM crashed). Closed via the `uri_string_differential`
+interp oracle fixture. OTP source: `lib/kernel/src/inet_parse.erl`.
+
 ### Deferred / known gaps
 
 - **IPv6 multicast**: `join_multicast_v6` / `leave_multicast_v6` require

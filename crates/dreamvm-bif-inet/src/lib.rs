@@ -67,6 +67,7 @@
 //!
 //! `docs/crates/dreamvm-bif-inet.md`.
 
+mod address;
 mod atoms;
 mod dispatch;
 mod resource;

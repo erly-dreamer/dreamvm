@@ -13,6 +13,11 @@ use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
+use crate::address::{
+    bif_ntoa_1_shim, bif_parse_address_1_shim, bif_parse_ipv4_address_1_shim,
+    bif_parse_ipv4strict_address_1_shim, bif_parse_ipv6_address_1_shim,
+    bif_parse_ipv6strict_address_1_shim, bif_parse_strict_address_1_shim,
+};
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
     bif_controlling_process_2_shim, bif_getopts_2_shim, bif_inet_close_1_shim, bif_listen_2_shim,
@@ -380,6 +385,59 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 30,
         func: bif_gethostbyname_2_shim,
+    },
+    // v0.6 pure IP-address parsers (no socket / no I/O). uri_string's host
+    // classification (validate_ipv4_address / validate_ipv6_address) calls the
+    // strict variants; without them recompose/normalize/parse-with-host raised
+    // undef. OTP: lib/kernel/src/inet_parse.erl.
+    BifEntry {
+        module: "inet",
+        function: "parse_ipv4_address",
+        arity: 1,
+        cost: 3,
+        func: bif_parse_ipv4_address_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "parse_ipv4strict_address",
+        arity: 1,
+        cost: 3,
+        func: bif_parse_ipv4strict_address_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "parse_ipv6_address",
+        arity: 1,
+        cost: 3,
+        func: bif_parse_ipv6_address_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "parse_ipv6strict_address",
+        arity: 1,
+        cost: 3,
+        func: bif_parse_ipv6strict_address_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "parse_address",
+        arity: 1,
+        cost: 4,
+        func: bif_parse_address_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "parse_strict_address",
+        arity: 1,
+        cost: 4,
+        func: bif_parse_strict_address_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "ntoa",
+        arity: 1,
+        cost: 3,
+        func: bif_ntoa_1_shim,
     },
 ];
 

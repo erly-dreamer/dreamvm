@@ -436,6 +436,28 @@ static BITSTRING_BADARG_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_bada
 static JSON_DECODE_UNICODE_BEAM: &[u8] = include_bytes!("../fixtures/json_decode_unicode.beam");
 
 // ---------------------------------------------------------------------------
+// v0.6 OTP-27 `json` module encode/decode byte/structural differential.
+// Broadens the json_decode_unicode proof to the full lane surface: encode key
+// ordering (small-map term order), float formatting (~p shortest), string
+// escaping (quote/backslash/control/raw-unicode), decode int-vs-float, surrogate
+// pairs, whitespace tolerance, duplicate keys, and the decode error reason
+// shapes (error:unexpected_end / error:{invalid_byte, B}). All values pinned
+// against OTP 29.0.1 in interp_oracle.toml. Requires otp/json on the path.
+// ---------------------------------------------------------------------------
+static JSON_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/json_differential.beam");
+
+// ---------------------------------------------------------------------------
+// v0.6 OTP uri_string (RFC 3986) parse/recompose/normalize/percent-coding
+// differential. Drives the committed otp/uri_string.beam (+ its pure-Erlang
+// deps string/unicode/binary/proplists) and asserts byte/structural equality
+// with OTP 29.0.1 -- including the error-VALUE tuple shapes (uri_string never
+// raises) and the absent-component contract (parse omits missing components).
+// All values pinned in interp_oracle.toml.
+// ---------------------------------------------------------------------------
+static URI_STRING_DIFFERENTIAL_BEAM: &[u8] =
+    include_bytes!("../fixtures/uri_string_differential.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 opcode 121: bs_test_tail2 -- standalone tail-size assertion.
 // Exercises the pre-OTP-25 form of the exact-remaining-bits check. OTP 25+
 // compilers fold this into bs_match's ensure_exactly command; the standalone
@@ -1087,6 +1109,17 @@ static OTP_IO_LIB_BEAM: &[u8] = include_bytes!("../fixtures/otp/io_lib.beam");
 // OTP 27+ json module (pure Erlang; binary pattern matching + unicode).
 // Required by the json_decode_unicode fixture in the interp oracle.
 static OTP_JSON_BEAM: &[u8] = include_bytes!("../fixtures/otp/json.beam");
+// OTP `uri_string` (RFC 3986; pure Erlang, stdlib). Required by the
+// uri_string_differential fixture in the interp oracle. Its pure-Erlang deps
+// (string, unicode, binary, proplists) ship alongside; the BIF-backed callees
+// (erlang, lists, maps) resolve natively.
+static OTP_URI_STRING_BEAM: &[u8] = include_bytes!("../fixtures/otp/uri_string.beam");
+static OTP_STRING_BEAM: &[u8] = include_bytes!("../fixtures/otp/string.beam");
+static OTP_UNICODE_BEAM: &[u8] = include_bytes!("../fixtures/otp/unicode.beam");
+static OTP_BINARY_BEAM: &[u8] = include_bytes!("../fixtures/otp/binary.beam");
+static OTP_PROPLISTS_BEAM: &[u8] = include_bytes!("../fixtures/otp/proplists.beam");
+static OTP_UNICODE_UTIL_BEAM: &[u8] = include_bytes!("../fixtures/otp/unicode_util.beam");
+static OTP_SETS_BEAM: &[u8] = include_bytes!("../fixtures/otp/sets.beam");
 static OTP_SYS_BEAM: &[u8] = include_bytes!("../fixtures/otp/sys.beam");
 static OTP_LOGGER_CONFIG_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_config.beam");
 static OTP_LOGGER_BACKEND_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_backend.beam");
@@ -1168,6 +1201,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "cfg_reload_cb_v2" => CFG_RELOAD_CB_V2_BEAM,
         // v0.6 bit-binary arc closing proof: json:decode/encode non-ASCII differential.
         "json_decode_unicode" => JSON_DECODE_UNICODE_BEAM,
+        // v0.6 OTP-27 json encode/decode byte/structural differential.
+        "json_differential" => JSON_DIFFERENTIAL_BEAM,
+        // v0.6 OTP uri_string (RFC 3986) byte/structural differential.
+        "uri_string_differential" => URI_STRING_DIFFERENTIAL_BEAM,
         // v0.4 A1a opcode-coverage fixtures.
         "jump_test" => JUMP_TEST_BEAM,
         "function_clause_test" => FUNCTION_CLAUSE_TEST_BEAM,
@@ -1370,6 +1407,13 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "otp/io" => OTP_IO_BEAM,
         "otp/io_lib" => OTP_IO_LIB_BEAM,
         "otp/json" => OTP_JSON_BEAM,
+        "otp/uri_string" => OTP_URI_STRING_BEAM,
+        "otp/string" => OTP_STRING_BEAM,
+        "otp/unicode" => OTP_UNICODE_BEAM,
+        "otp/binary" => OTP_BINARY_BEAM,
+        "otp/proplists" => OTP_PROPLISTS_BEAM,
+        "otp/unicode_util" => OTP_UNICODE_UTIL_BEAM,
+        "otp/sets" => OTP_SETS_BEAM,
         "otp/sys" => OTP_SYS_BEAM,
         "otp/logger_config" => OTP_LOGGER_CONFIG_BEAM,
         "otp/logger_backend" => OTP_LOGGER_BACKEND_BEAM,
@@ -1562,6 +1606,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "inets_probe",
         "inets_with_active_check",
         "json_decode_unicode",
+        "json_differential",
         "jump_test",
         "logger_calls",
         "logger_olp_probe",
@@ -1583,6 +1628,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "os_mon_callback_probe",
         "otp/application",
         "otp/application_controller",
+        "otp/binary",
         "otp/code",
         "otp/dict",
         "otp/error_logger",
@@ -1601,8 +1647,14 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/logger_olp",
         "otp/maps",
         "otp/proc_lib",
+        "otp/proplists",
+        "otp/sets",
+        "otp/string",
         "otp/supervisor",
         "otp/sys",
+        "otp/unicode",
+        "otp/unicode_util",
+        "otp/uri_string",
         "parallel_pool_apply_test",
         "ping_pong_bench",
         "process_info_cross_o4b",
@@ -1656,6 +1708,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "unlink_ack_protocol",
         "unlink_kill_sever",
         "update_record_test",
+        "uri_string_differential",
         "wait_timeout_test",
         "writable_binary",
     ]
@@ -1685,6 +1738,13 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
         "io" => Some(OTP_IO_BEAM),
         "io_lib" => Some(OTP_IO_LIB_BEAM),
         "json" => Some(OTP_JSON_BEAM),
+        "uri_string" => Some(OTP_URI_STRING_BEAM),
+        "string" => Some(OTP_STRING_BEAM),
+        "unicode" => Some(OTP_UNICODE_BEAM),
+        "binary" => Some(OTP_BINARY_BEAM),
+        "proplists" => Some(OTP_PROPLISTS_BEAM),
+        "unicode_util" => Some(OTP_UNICODE_UTIL_BEAM),
+        "sets" => Some(OTP_SETS_BEAM),
         "logger_config" => Some(OTP_LOGGER_CONFIG_BEAM),
         "logger_backend" => Some(OTP_LOGGER_BACKEND_BEAM),
         "logger_filters" => Some(OTP_LOGGER_FILTERS_BEAM),
@@ -1701,6 +1761,7 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
     &[
         "application",
         "application_controller",
+        "binary",
         "code",
         "error_logger",
         "gen",
@@ -1718,8 +1779,14 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "logger_olp",
         "maps",
         "proc_lib",
+        "proplists",
+        "sets",
+        "string",
         "supervisor",
         "sys",
+        "unicode",
+        "unicode_util",
+        "uri_string",
     ]
 }
 
@@ -1767,7 +1834,7 @@ mod tests {
     #[test]
     fn list_otp_fixtures_returns_names_in_sorted_order() {
         let names = list_otp_fixtures();
-        assert_eq!(names.len(), 21, "expected 21 OTP fixtures; got {names:?}");
+        assert_eq!(names.len(), 28, "expected 28 OTP fixtures; got {names:?}");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
         assert_eq!(

@@ -2552,3 +2552,449 @@ function = "decode_map_unicode_val"
 args = []
 expected_value = "<<195,169>>"
 scheduled = true
+
+# ---------------------------------------------------------------------------
+# json_differential fixture: OTP-27 `json` encode/decode byte/structural
+# differential. Broadens json_decode_unicode to the full lane surface --
+# encode key ordering, float formatting (~p shortest), string escaping, decode
+# int-vs-float, surrogate pairs, whitespace, and the decode error reason
+# shapes. `json.beam` (otp/json) is added to the code path by both the DREAM
+# test (oracle.rs) and the generator (oracle/interp.rs). All values OTP 29.0.1.
+#
+# OTP source: lib/stdlib/src/json.erl
+#   encode_value/2 + do_encode_map/2 (the `Key := Value <- Map` comprehension,
+#   whose order is the flatmap internal key order), encode_float/1 (~p
+#   shortest-round-trip), the decode_value/3 invalid_byte / unexpected_end
+#   raises.
+# ---------------------------------------------------------------------------
+
+# encode -- KNOWN, PRINCIPLED divergence: small-map ATOM-key order.
+# C BEAM stores flatmap atom keys by atom-TABLE-INDEX (interning order), not
+# term/string order (utils.c:1999 + compare_flatmap_atom_keys utils.c:1536).
+# That index order is an artifact of each runtime's atom-interning sequence and
+# is non-portable across BEAM implementations (verified: keys come out in the
+# order their atoms were first interned, and shift across OTP versions). DREAM
+# orders atom map keys by term/string order, so it emits {"a":1,"b":2,"c":3}
+# where C BEAM emits {"c":3,"a":1,"b":2}. The oracle pins C BEAM's value; the
+# test asserts DREAM does NOT match (the divergence is principled and permanent
+# -- real JSON keys are binaries/strings, which ARE portable: see
+# json_diff_enc_map_order_bin below). Matching C BEAM here would require
+# replicating its exact boot-time atom-interning sequence, which is neither
+# possible nor desirable.
+[[entries]]
+name = "json_diff_enc_map_order_atom_keys"
+fixture = "json_differential"
+function = "enc_map_order"
+args = []
+expected_value = "<<123,34,99,34,58,51,44,34,97,34,58,49,44,34,98,34,58,50,125>>"
+scheduled = true
+known_divergence = "atom-table-index flatmap key order is non-portable (utils.c:1999); DREAM uses term order"
+
+# encode -- BINARY-key order: flatmap binary keys sort by true term order
+# (portable). DREAM must match byte-for-byte.
+[[entries]]
+name = "json_diff_enc_map_order_bin_keys"
+fixture = "json_differential"
+function = "enc_map_order_bin"
+args = []
+expected_value = "<<123,34,97,34,58,49,44,34,98,34,58,50,44,34,99,34,58,51,125>>"
+scheduled = true
+
+# encode -- INTEGER-key order: numeric term order (portable). DREAM must match.
+[[entries]]
+name = "json_diff_enc_map_order_int_keys"
+fixture = "json_differential"
+function = "enc_map_order_int"
+args = []
+expected_value = "<<123,34,49,34,58,49,48,44,34,50,34,58,50,48,44,34,51,34,58,51,48,125>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_str_escape"
+fixture = "json_differential"
+function = "enc_str_escape"
+args = []
+expected_value = "<<34,97,92,34,98,92,92,99,92,110,100,92,116,101,34>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_control"
+fixture = "json_differential"
+function = "enc_control"
+args = []
+expected_value = "<<34,92,117,48,48,48,49,92,117,48,48,48,50,92,117,48,48,48,51,92,117,48,48,49,70,34>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_unicode_raw"
+fixture = "json_differential"
+function = "enc_unicode_raw"
+args = []
+expected_value = "<<34,104,195,169,108,108,111,32,99,97,102,195,169,32,226,152,131,34>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_float_pi"
+fixture = "json_differential"
+function = "enc_float_pi"
+args = []
+expected_value = "<<51,46,49,52>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_float_one"
+fixture = "json_differential"
+function = "enc_float_one"
+args = []
+expected_value = "<<49,46,48>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_float_e21"
+fixture = "json_differential"
+function = "enc_float_e21"
+args = []
+expected_value = "<<49,46,48,101,50,49>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_float_tenth"
+fixture = "json_differential"
+function = "enc_float_tenth"
+args = []
+expected_value = "<<48,46,49>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_bignum"
+fixture = "json_differential"
+function = "enc_bignum"
+args = []
+expected_value = "<<49,50,51,52,53,54,55,56,57,48,49,50,51,52,53,54,55,56,57,48,49,50,51,52,53,54,55,56,57,48>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_atoms"
+fixture = "json_differential"
+function = "enc_atoms"
+args = []
+expected_value = "<<91,116,114,117,101,44,102,97,108,115,101,44,110,117,108,108,93>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_nested"
+fixture = "json_differential"
+function = "enc_nested"
+args = []
+expected_value = "<<123,34,107,34,58,91,49,44,123,34,120,34,58,110,117,108,108,125,44,34,115,34,93,125>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_empty_map"
+fixture = "json_differential"
+function = "enc_empty_map"
+args = []
+expected_value = "<<123,125>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_empty_list"
+fixture = "json_differential"
+function = "enc_empty_list"
+args = []
+expected_value = "<<91,93>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_enc_key_int"
+fixture = "json_differential"
+function = "enc_key_int"
+args = []
+expected_value = "<<123,34,49,34,58,50,125>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_obj_keys"
+fixture = "json_differential"
+function = "dec_obj_keys"
+args = []
+expected_value = "[<<97>>,<<98>>]"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_obj_nested_val"
+fixture = "json_differential"
+function = "dec_obj_nested_val"
+args = []
+expected_value = "[2,3]"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_float"
+fixture = "json_differential"
+function = "dec_float"
+args = []
+expected_value = "true"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_int"
+fixture = "json_differential"
+function = "dec_int"
+args = []
+expected_value = "true"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_neg_zero_is_float"
+fixture = "json_differential"
+function = "dec_neg_zero_is_float"
+args = []
+expected_value = "true"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_str_escapes"
+fixture = "json_differential"
+function = "dec_str_escapes"
+args = []
+expected_value = "<<97,10,98,65,34>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_surrogate"
+fixture = "json_differential"
+function = "dec_surrogate"
+args = []
+expected_value = "<<240,159,152,128>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_ws"
+fixture = "json_differential"
+function = "dec_ws"
+args = []
+expected_value = "[1,2]"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_dup_key"
+fixture = "json_differential"
+function = "dec_dup_key"
+args = []
+expected_value = "1"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_unicode"
+fixture = "json_differential"
+function = "dec_unicode"
+args = []
+expected_value = "<<99,97,102,195,169>>"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_err_eof"
+fixture = "json_differential"
+function = "dec_err_eof"
+args = []
+expected_value = "{error,unexpected_end}"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_err_trailing"
+fixture = "json_differential"
+function = "dec_err_trailing"
+args = []
+expected_value = "{error,{invalid_byte,32}}"
+scheduled = true
+
+[[entries]]
+name = "json_diff_dec_err_bad_array"
+fixture = "json_differential"
+function = "dec_err_bad_array"
+args = []
+expected_value = "{error,{invalid_byte,93}}"
+scheduled = true
+
+# ---------------------------------------------------------------------------
+# uri_string_differential fixture: OTP `uri_string` (RFC 3986)
+# parse/recompose/normalize/percent-coding byte/structural differential.
+# Drives the committed otp/uri_string.beam (+ its pure-Erlang deps
+# binary/unicode/unicode_util/sets/string/proplists, loaded by oracle.rs).
+# The host-classification path routes through the inet address parsers
+# (inet:parse_ipv4strict_address/1, parse_ipv6strict_address/1), which are
+# dreamvm-bif-inet BIFs added this lane -- before them, recompose/normalize/
+# parse-with-host raised undef (a live BEAM-compat divergence). All values
+# OTP 29.0.1.
+#
+# uri_string returns ERROR VALUES (tuples), never exceptions -- the error
+# entries (parse_bad_port, percent_decode_bad) pin the exact tuple shape.
+# parse/1 omits absent components, so each parse entry's key SET is part of
+# the contract (the fixture flattens the map to a sorted proplist).
+#
+# OTP source: lib/stdlib/src/uri_string.erl (parse/1, recompose/1,
+# normalize/1,2, percent_decode/1, quote/1, unquote/1, compose_query/1,
+# dissect_query/1, transcode/2); the strict address parsers at
+# lib/kernel/src/inet_parse.erl.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "uri_parse_full"
+fixture = "uri_string_differential"
+function = "parse_full"
+args = []
+expected_value = "[{fragment,[110,111,115,101]},{host,[104,111,115,116]},{path,[47,111,118,101,114,47,116,104,101,114,101]},{port,8042},{query,[110,97,109,101,61,102,101,114,114,101,116]},{scheme,[102,111,111]},{userinfo,[117,115,101,114]}]"
+scheduled = true
+
+[[entries]]
+name = "uri_parse_rel"
+fixture = "uri_string_differential"
+function = "parse_rel"
+args = []
+expected_value = "[{fragment,[102]},{path,[47,112,97,116,104]},{query,[113]}]"
+scheduled = true
+
+[[entries]]
+name = "uri_parse_noscheme"
+fixture = "uri_string_differential"
+function = "parse_noscheme"
+args = []
+expected_value = "[{host,[104,111,115,116]},{path,[47,112,97,116,104]}]"
+scheduled = true
+
+[[entries]]
+name = "uri_parse_ipv6"
+fixture = "uri_string_differential"
+function = "parse_ipv6"
+args = []
+expected_value = "[{host,[58,58,49]},{path,[47,120]},{port,80},{scheme,[104,116,116,112]}]"
+scheduled = true
+
+[[entries]]
+name = "uri_parse_empty"
+fixture = "uri_string_differential"
+function = "parse_empty"
+args = []
+expected_value = "[{path,[]}]"
+scheduled = true
+
+[[entries]]
+name = "uri_parse_mailto"
+fixture = "uri_string_differential"
+function = "parse_mailto"
+args = []
+expected_value = "[{path,[97,64,98,46,99,111,109]},{scheme,[109,97,105,108,116,111]}]"
+scheduled = true
+
+[[entries]]
+name = "uri_parse_bad_port"
+fixture = "uri_string_differential"
+function = "parse_bad_port"
+args = []
+expected_value = "{error,invalid_uri,[58]}"
+scheduled = true
+
+[[entries]]
+name = "uri_parse_bin"
+fixture = "uri_string_differential"
+function = "parse_bin"
+args = []
+expected_value = "[{host,<<104>>},{path,<<47,112>>},{scheme,<<104,116,116,112>>}]"
+scheduled = true
+
+[[entries]]
+name = "uri_recompose_full"
+fixture = "uri_string_differential"
+function = "recompose_full"
+args = []
+expected_value = "[104,116,116,112,58,47,47,104,47,112,63,97,61,98]"
+scheduled = true
+
+[[entries]]
+name = "uri_recompose_partial"
+fixture = "uri_string_differential"
+function = "recompose_partial"
+args = []
+expected_value = "[47,112,35,102]"
+scheduled = true
+
+[[entries]]
+name = "uri_recompose_ipv6"
+fixture = "uri_string_differential"
+function = "recompose_ipv6"
+args = []
+expected_value = "[104,116,116,112,58,47,47,37,53,66,37,51,65,37,51,65,49,37,53,68,58,56,48]"
+scheduled = true
+
+[[entries]]
+name = "uri_normalize_dotseg"
+fixture = "uri_string_differential"
+function = "normalize_dotseg"
+args = []
+expected_value = "[104,116,116,112,58,47,47,101,120,97,109,112,108,101,46,99,111,109,47,97,47,99]"
+scheduled = true
+
+[[entries]]
+name = "uri_normalize_pct"
+fixture = "uri_string_differential"
+function = "normalize_pct"
+args = []
+expected_value = "[104,116,116,112,58,47,47,104,47,126,117,115,101,114]"
+scheduled = true
+
+[[entries]]
+name = "uri_percent_decode_abc"
+fixture = "uri_string_differential"
+function = "percent_decode_abc"
+args = []
+expected_value = "[65,66,67]"
+scheduled = true
+
+[[entries]]
+name = "uri_percent_decode_bad"
+fixture = "uri_string_differential"
+function = "percent_decode_bad"
+args = []
+expected_value = "{error,invalid_percent_encoding,<<37,122,122>>}"
+scheduled = true
+
+[[entries]]
+name = "uri_quote_spaces"
+fixture = "uri_string_differential"
+function = "quote_spaces"
+args = []
+expected_value = "[97,37,50,48,98,37,50,70,99]"
+scheduled = true
+
+[[entries]]
+name = "uri_unquote_pct"
+fixture = "uri_string_differential"
+function = "unquote_pct"
+args = []
+expected_value = "[97,32,98]"
+scheduled = true
+
+[[entries]]
+name = "uri_compose_query_basic"
+fixture = "uri_string_differential"
+function = "compose_query_basic"
+args = []
+expected_value = "[97,61,98,43,99,38,120,61,49]"
+scheduled = true
+
+[[entries]]
+name = "uri_dissect_query_plus"
+fixture = "uri_string_differential"
+function = "dissect_query_plus"
+args = []
+expected_value = "[{[113],[97,32,98]}]"
+scheduled = true
+
+[[entries]]
+name = "uri_transcode_pct"
+fixture = "uri_string_differential"
+function = "transcode_pct"
+args = []
+expected_value = "[37,67,51,37,65,57]"
+scheduled = true
