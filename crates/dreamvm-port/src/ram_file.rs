@@ -1,0 +1,532 @@
+//! In-VM `ram_file_drv` linked-in driver.
+//!
+//! OTP's `ram_file` module (`lib/kernel/src/ram_file.erl`) backs
+//! `file:open(Bin, [ram, ...])` and `erl_tar:extract({binary, _}, ...)`. It
+//! does *not* touch the filesystem: it opens an in-memory byte buffer via
+//! `erlang:open_port({spawn, "ram_file_drv"}, Opts)` and drives it with a
+//! binary command protocol over `port_command/2`, receiving each reply as a
+//! `{Port, {data, Reply}}` mailbox message.
+//!
+//! DREAM has no loadable `.so` drivers, so -- exactly like `trace_ip_drv`
+//! (`ip_tracer.rs`) -- this driver is implemented in-VM. `open_port` recognises
+//! the `{spawn, "ram_file_drv"}` name and creates a [`RamFilePort`] instead of
+//! forking a shell. `port_command/2` feeds command bytes to
+//! [`RamFilePort::command`], which mutates the in-memory buffer and queues a
+//! reply; the scheduler's drain loop delivers each queued reply to the owner.
+//!
+//! ## Wire protocol (OTP `erts/emulator/beam/drivers/common/ram_file_drv.c`)
+//!
+//! Each command is a binary whose first byte is the op code. Replies are
+//! delivered as a port `data` payload. Critically, even when the port is opened
+//! with `binary`, the *reply* is an **improper list with a binary tail** for
+//! data replies (`[Code, S0, S1, S2, S3 | <<Data>>]`) and a flat list for
+//! number / ok / error replies. This matches `ram_file.erl`'s `get_response/1`,
+//! which pattern-matches `{Port, {data, [Response | Rest]}}` -- a list head
+//! regardless of the open mode. (Confirmed against OTP 29.0.1 by probing the
+//! raw port: `READ_RESP [2,0,0,0,4|<<"abcd">>]`, `SIZE_RESP [3,0,0,0,9]`.)
+//!
+//! Op codes and reply codes are the `RAM_FILE_*` defines in `ram_file.erl`.
+
+/// Op code: open with initial data (`<<1, Mode:32, Data/binary>>`).
+const RAM_FILE_OPEN: u8 = 1;
+/// Op code: read `Sz` bytes from the cursor (`<<2, Sz:32>>`).
+const RAM_FILE_READ: u8 = 2;
+/// Op code: seek (`<<3, Offset:32, Whence:32>>`).
+const RAM_FILE_LSEEK: u8 = 3;
+/// Op code: write at the cursor (`<<4, Bytes/binary>>`).
+const RAM_FILE_WRITE: u8 = 4;
+/// Op code: fsync (no-op for RAM) (`<<9>>`).
+const RAM_FILE_FSYNC: u8 = 9;
+/// Op code: truncate at the cursor (`<<14>>`).
+const RAM_FILE_TRUNCATE: u8 = 14;
+/// Op code: positional read (`<<17, At:32, Sz:32>>`).
+const RAM_FILE_PREAD: u8 = 17;
+/// Op code: positional write (`<<18, At:32, Bytes/binary>>`).
+const RAM_FILE_PWRITE: u8 = 18;
+/// Op code: fdatasync (no-op for RAM) (`<<19>>`).
+const RAM_FILE_FDATASYNC: u8 = 19;
+/// Op code: return a full copy of the buffer (`<<30>>`).
+const RAM_FILE_GET: u8 = 30;
+/// Op code: return the buffer size (`<<37>>`).
+const RAM_FILE_SIZE: u8 = 37;
+/// Op code: `posix_fadvise` hint -- no-op for RAM (`<<38, ...>>`).
+const RAM_FILE_ADVISE: u8 = 38;
+/// Op code: `posix_fallocate` hint -- no-op for RAM (`<<39, ...>>`).
+const RAM_FILE_ALLOCATE: u8 = 39;
+
+/// Open-mode bit: readable.
+const RAM_FILE_MODE_READ: u32 = 1;
+/// Open-mode bit: writable.
+const RAM_FILE_MODE_WRITE: u32 = 2;
+
+/// Seek whence: from the start of the buffer.
+const RAM_FILE_SEEK_SET: u32 = 0;
+/// Seek whence: from the current cursor.
+const RAM_FILE_SEEK_CUR: u32 = 1;
+/// Seek whence: from the end of valid data.
+const RAM_FILE_SEEK_END: u32 = 2;
+
+/// Reply code: success, no payload.
+const RAM_FILE_RESP_OK: u8 = 0;
+/// Reply code: error, payload is the POSIX error name (e.g. `"ebadf"`).
+const RAM_FILE_RESP_ERROR: u8 = 1;
+/// Reply code: data, payload is `<<Size:32, Bytes/binary>>`.
+const RAM_FILE_RESP_DATA: u8 = 2;
+/// Reply code: a single 32-bit number (`<<N:32>>`).
+const RAM_FILE_RESP_NUMBER: u8 = 3;
+
+/// A queued reply to be delivered to the port owner as `{Port, {data, Reply}}`.
+///
+/// The reply head bytes are always delivered as a list (matching
+/// `ram_file.erl`'s `get_response/1`). When [`Self::binary_tail`] is `Some`,
+/// the tail is delivered as a binary forming an improper list
+/// (`[h0, h1, ... | <<tail>>]`), exactly as `driver_output_binary` does for a
+/// binary-mode port. In list mode the tail bytes are appended to the head as
+/// ordinary list elements (a proper list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamReply {
+    /// The leading bytes (reply code plus any fixed-width header) -- always a
+    /// list head.
+    pub head: Vec<u8>,
+    /// The variable-length data tail, delivered as the binary improper-list
+    /// tail in binary mode or as list elements in list mode.
+    pub binary_tail: Option<Vec<u8>>,
+}
+
+impl RamReply {
+    /// An OK reply (`[0]`).
+    fn ok() -> Self {
+        RamReply {
+            head: vec![RAM_FILE_RESP_OK],
+            binary_tail: None,
+        }
+    }
+
+    /// An error reply: `[1 | "posixname"]` (the error name as list bytes).
+    fn error(name: &str) -> Self {
+        let mut head = Vec::with_capacity(1 + name.len());
+        head.push(RAM_FILE_RESP_ERROR);
+        head.extend_from_slice(name.as_bytes());
+        RamReply {
+            head,
+            binary_tail: None,
+        }
+    }
+
+    /// A number reply: `[3, b0, b1, b2, b3]` (32-bit big-endian).
+    fn number(n: i64) -> Self {
+        let v = (n as u32).to_be_bytes();
+        RamReply {
+            head: vec![RAM_FILE_RESP_NUMBER, v[0], v[1], v[2], v[3]],
+            binary_tail: None,
+        }
+    }
+
+    /// A data reply: head `[2, s0, s1, s2, s3]`, binary tail `<<Data>>`.
+    fn data(bytes: Vec<u8>) -> Self {
+        let s = (bytes.len() as u32).to_be_bytes();
+        RamReply {
+            head: vec![RAM_FILE_RESP_DATA, s[0], s[1], s[2], s[3]],
+            binary_tail: Some(bytes),
+        }
+    }
+}
+
+/// State for one in-memory `ram_file_drv` port.
+///
+/// Mirrors the C `RamFile` struct (`ram_file_drv.c`): a growable byte buffer
+/// (`buf`), the valid-data length (`end`), and the read/write cursor (`cur`).
+/// The mode flags gate read / write access. Unlike the C driver we do not track
+/// a separate allocation `size`; the `Vec` grows on demand, and `end` is the
+/// authoritative valid length.
+pub struct RamFilePort {
+    /// Open-mode flags (`RAM_FILE_MODE_READ` / `RAM_FILE_MODE_WRITE`), set by
+    /// the `RAM_FILE_OPEN` command. Zero until opened.
+    flags: u32,
+    /// The in-memory file contents (valid bytes are `buf[..end]`).
+    buf: Vec<u8>,
+    /// Valid-data length (the logical file size). `buf.len()` may be larger
+    /// after a truncate (we keep the allocation), so `end` is authoritative.
+    end: usize,
+    /// The current read/write cursor.
+    cur: usize,
+    /// Whether the owning port was opened in binary mode (the `binary`
+    /// open-port option). Governs how the data-reply tail is delivered.
+    pub binary_mode: bool,
+    /// Replies queued for delivery to the owner's mailbox, in order.
+    pending: Vec<RamReply>,
+}
+
+impl RamFilePort {
+    /// Create a fresh, unopened ram_file port.
+    ///
+    /// `binary_mode` reflects the `binary` open-port option. The buffer is
+    /// empty until the first `RAM_FILE_OPEN` command arrives.
+    pub fn new(binary_mode: bool) -> Self {
+        RamFilePort {
+            flags: 0,
+            buf: Vec::new(),
+            end: 0,
+            cur: 0,
+            binary_mode,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Process one binary command, queueing exactly one reply.
+    ///
+    /// Empty commands and unknown op codes are ignored with no reply, matching
+    /// the C driver (`rfile_command` falls through the `switch` and "lets the
+    /// caller hang"). For DREAM we still queue nothing -- the caller's
+    /// `receive` would block, which is the same observable behaviour.
+    ///
+    /// OTP: `erts/emulator/beam/drivers/common/ram_file_drv.c` `rfile_command`.
+    pub fn command(&mut self, cmd: &[u8]) {
+        let Some((&op, args)) = cmd.split_first() else {
+            return; // empty command: C driver does `count--` then reads garbage
+        };
+        let reply = match op {
+            RAM_FILE_OPEN => self.op_open(args),
+            RAM_FILE_READ => self.op_read(args),
+            RAM_FILE_LSEEK => self.op_lseek(args),
+            RAM_FILE_WRITE => self.op_write(args),
+            RAM_FILE_PREAD => self.op_pread(args),
+            RAM_FILE_PWRITE => self.op_pwrite(args),
+            RAM_FILE_TRUNCATE => self.op_truncate(),
+            RAM_FILE_GET => self.op_get(),
+            RAM_FILE_SIZE => RamReply::number(self.end as i64),
+            RAM_FILE_FSYNC | RAM_FILE_FDATASYNC => self.op_sync(),
+            RAM_FILE_ADVISE | RAM_FILE_ALLOCATE => self.op_advise_allocate(),
+            _ => return, // unknown op: no reply (C driver hangs the caller)
+        };
+        self.pending.push(reply);
+    }
+
+    /// `RAM_FILE_OPEN`: `<<Mode:32, Data/binary>>`. Installs the initial buffer
+    /// and replies with a (conventionally ignored) number `0`.
+    fn op_open(&mut self, args: &[u8]) -> RamReply {
+        if args.len() < 4 {
+            return RamReply::error("einval");
+        }
+        self.flags = read_u32(args, 0);
+        let data = &args[4..];
+        self.buf = data.to_vec();
+        self.end = data.len();
+        self.cur = 0;
+        // OTP replies `numeric_reply(f, 0)` -- the value is documented unused.
+        RamReply::number(0)
+    }
+
+    /// `RAM_FILE_READ`: `<<Sz:32>>`. Reads up to `Sz` bytes from the cursor.
+    fn op_read(&mut self, args: &[u8]) -> RamReply {
+        if self.flags & RAM_FILE_MODE_READ == 0 {
+            return RamReply::error("ebadf");
+        }
+        let len = read_u32(args, 0) as usize;
+        let bytes = self.read_at(self.cur, len);
+        self.cur += bytes.len();
+        RamReply::data(bytes)
+    }
+
+    /// `RAM_FILE_PREAD`: `<<At:32, Sz:32>>`. Positional read (cursor unchanged).
+    fn op_pread(&mut self, args: &[u8]) -> RamReply {
+        if self.flags & RAM_FILE_MODE_READ == 0 {
+            return RamReply::error("ebadf");
+        }
+        if args.len() < 8 {
+            return RamReply::error("einval");
+        }
+        let at = read_u32(args, 0) as usize;
+        let len = read_u32(args, 4) as usize;
+        RamReply::data(self.read_at(at, len))
+    }
+
+    /// `RAM_FILE_WRITE`: `<<Bytes/binary>>`. Writes at the cursor, growing the
+    /// buffer; replies with the byte count written.
+    fn op_write(&mut self, args: &[u8]) -> RamReply {
+        if self.flags & RAM_FILE_MODE_WRITE == 0 {
+            return RamReply::error("ebadf");
+        }
+        let n = args.len();
+        self.write_at(self.cur, args);
+        self.cur += n;
+        RamReply::number(n as i64)
+    }
+
+    /// `RAM_FILE_PWRITE`: `<<At:32, Bytes/binary>>`. Positional write (cursor
+    /// unchanged); replies with the byte count written.
+    fn op_pwrite(&mut self, args: &[u8]) -> RamReply {
+        if self.flags & RAM_FILE_MODE_WRITE == 0 {
+            return RamReply::error("ebadf");
+        }
+        if args.len() < 4 {
+            return RamReply::error("einval");
+        }
+        let at = read_u32(args, 0) as usize;
+        let data = &args[4..];
+        self.write_at(at, data);
+        RamReply::number(data.len() as i64)
+    }
+
+    /// `RAM_FILE_LSEEK`: `<<Offset:32, Whence:32>>`. Moves the cursor; replies
+    /// with the new absolute position.
+    fn op_lseek(&mut self, args: &[u8]) -> RamReply {
+        if self.flags == 0 {
+            return RamReply::error("ebadf");
+        }
+        if args.len() < 8 {
+            return RamReply::error("einval");
+        }
+        // The offset is a signed 32-bit value (relative seeks can go backward).
+        let offset = read_u32(args, 0) as i32 as i64;
+        let whence = read_u32(args, 4);
+        let base = match whence {
+            RAM_FILE_SEEK_SET => 0,
+            RAM_FILE_SEEK_CUR => self.cur as i64,
+            RAM_FILE_SEEK_END => self.end as i64,
+            _ => return RamReply::error("einval"),
+        };
+        let pos = base + offset;
+        if pos < 0 {
+            return RamReply::error("einval");
+        }
+        self.cur = pos as usize;
+        RamReply::number(self.cur as i64)
+    }
+
+    /// `RAM_FILE_TRUNCATE`: drops everything from the cursor onward.
+    fn op_truncate(&mut self) -> RamReply {
+        if self.flags & RAM_FILE_MODE_WRITE == 0 {
+            return RamReply::error("eacces");
+        }
+        // Zero the dropped region to match the C driver, then move `end`.
+        if self.end > self.cur {
+            for b in &mut self.buf[self.cur..self.end] {
+                *b = 0;
+            }
+        }
+        self.end = self.cur;
+        RamReply::ok()
+    }
+
+    /// `RAM_FILE_GET`: returns a full copy of the valid buffer.
+    fn op_get(&self) -> RamReply {
+        RamReply::data(self.buf[..self.end].to_vec())
+    }
+
+    /// `RAM_FILE_FSYNC` / `RAM_FILE_FDATASYNC`: no-op for RAM, but requires an
+    /// open file (non-zero flags), matching the C driver's `EBADF` guard.
+    fn op_sync(&self) -> RamReply {
+        if self.flags == 0 {
+            RamReply::error("ebadf")
+        } else {
+            RamReply::ok()
+        }
+    }
+
+    /// `RAM_FILE_ADVISE` / `RAM_FILE_ALLOCATE`: advisory no-ops, gated on an
+    /// open file (the C driver replies OK without touching the buffer).
+    fn op_advise_allocate(&self) -> RamReply {
+        if self.flags == 0 {
+            RamReply::error("ebadf")
+        } else {
+            RamReply::ok()
+        }
+    }
+
+    /// Read up to `len` bytes starting at `at`, clamped to valid data
+    /// (`[at, end)`). Returns an empty vector at or past EOF.
+    fn read_at(&self, at: usize, len: usize) -> Vec<u8> {
+        if at >= self.end {
+            return Vec::new();
+        }
+        let avail = self.end - at;
+        let take = len.min(avail);
+        self.buf[at..at + take].to_vec()
+    }
+
+    /// Write `data` at `at`, growing the buffer with zero fill as needed and
+    /// extending `end` if the write runs past it.
+    fn write_at(&mut self, at: usize, data: &[u8]) {
+        let needed = at + data.len();
+        if needed > self.buf.len() {
+            self.buf.resize(needed, 0);
+        }
+        self.buf[at..needed].copy_from_slice(data);
+        if needed > self.end {
+            self.end = needed;
+        }
+    }
+
+    /// Take all queued replies, leaving the queue empty. Called by the
+    /// scheduler drain to deliver `{Port, {data, Reply}}` to the owner.
+    pub fn take_pending(&mut self) -> Vec<RamReply> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Whether this port has queued replies awaiting delivery.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
+/// Read a 32-bit big-endian value at byte offset `off`. Out-of-range bytes read
+/// as zero -- the callers pre-validate length where it matters.
+fn read_u32(buf: &[u8], off: usize) -> u32 {
+    let mut v = 0u32;
+    for i in 0..4 {
+        v = (v << 8) | *buf.get(off + i).unwrap_or(&0) as u32;
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `erl_tar:extract({binary, _}, [memory])` path: open read-only,
+    /// SIZE, READ, LSEEK. Confirms the exact reply shapes probed from OTP.
+    #[test]
+    fn read_only_open_read_size_lseek() {
+        let mut f = RamFilePort::new(true);
+        // OPEN read-only (mode 1) with initial data "abcdefXYZ".
+        let mut open = vec![RAM_FILE_OPEN];
+        open.extend_from_slice(&RAM_FILE_MODE_READ.to_be_bytes());
+        open.extend_from_slice(b"abcdefXYZ");
+        f.command(&open);
+        // OTP: OPEN replies number 0.
+        assert_eq!(f.take_pending(), vec![RamReply::number(0)]);
+
+        // SIZE -> number 9.
+        f.command(&[RAM_FILE_SIZE]);
+        assert_eq!(f.take_pending(), vec![RamReply::number(9)]);
+
+        // READ 4 -> data "abcd" (improper-list tail).
+        let mut read = vec![RAM_FILE_READ];
+        read.extend_from_slice(&4u32.to_be_bytes());
+        f.command(&read);
+        assert_eq!(f.take_pending(), vec![RamReply::data(b"abcd".to_vec())]);
+
+        // LSEEK to set 6 -> number 6.
+        let mut seek = vec![RAM_FILE_LSEEK];
+        seek.extend_from_slice(&6u32.to_be_bytes());
+        seek.extend_from_slice(&RAM_FILE_SEEK_SET.to_be_bytes());
+        f.command(&seek);
+        assert_eq!(f.take_pending(), vec![RamReply::number(6)]);
+
+        // READ 100 from pos 6 -> "XYZ" (EOF-clamped).
+        let mut read2 = vec![RAM_FILE_READ];
+        read2.extend_from_slice(&100u32.to_be_bytes());
+        f.command(&read2);
+        assert_eq!(f.take_pending(), vec![RamReply::data(b"XYZ".to_vec())]);
+
+        // READ at EOF -> empty data (ram_file maps this to `eof`).
+        let mut read3 = vec![RAM_FILE_READ];
+        read3.extend_from_slice(&4u32.to_be_bytes());
+        f.command(&read3);
+        assert_eq!(f.take_pending(), vec![RamReply::data(Vec::new())]);
+    }
+
+    /// The data-reply head matches OTP's probed `[2,0,0,0,4 | <<"abcd">>]`.
+    #[test]
+    fn data_reply_wire_shape() {
+        let r = RamReply::data(b"abcd".to_vec());
+        assert_eq!(r.head, vec![2, 0, 0, 0, 4]);
+        assert_eq!(r.binary_tail, Some(b"abcd".to_vec()));
+    }
+
+    /// Number reply matches OTP's probed `[3,0,0,0,9]`.
+    #[test]
+    fn number_reply_wire_shape() {
+        let r = RamReply::number(9);
+        assert_eq!(r.head, vec![3, 0, 0, 0, 9]);
+        assert_eq!(r.binary_tail, None);
+    }
+
+    /// Read on a write-only file is `EBADF`.
+    #[test]
+    fn read_without_read_flag_is_ebadf() {
+        let mut f = RamFilePort::new(true);
+        let mut open = vec![RAM_FILE_OPEN];
+        open.extend_from_slice(&RAM_FILE_MODE_WRITE.to_be_bytes());
+        f.command(&open);
+        f.take_pending();
+        let mut read = vec![RAM_FILE_READ];
+        read.extend_from_slice(&4u32.to_be_bytes());
+        f.command(&read);
+        assert_eq!(f.take_pending(), vec![RamReply::error("ebadf")]);
+    }
+
+    /// Write then GET round-trips the buffer, and SIZE tracks the high-water
+    /// mark.
+    #[test]
+    fn write_get_size_round_trip() {
+        let mut f = RamFilePort::new(true);
+        let mut open = vec![RAM_FILE_OPEN];
+        open.extend_from_slice(&RAM_FILE_MODE_READ_WRITE().to_be_bytes());
+        f.command(&open);
+        f.take_pending();
+
+        let mut write = vec![RAM_FILE_WRITE];
+        write.extend_from_slice(b"hello");
+        f.command(&write);
+        assert_eq!(f.take_pending(), vec![RamReply::number(5)]);
+
+        // PWRITE " world" at offset 5.
+        let mut pwrite = vec![RAM_FILE_PWRITE];
+        pwrite.extend_from_slice(&5u32.to_be_bytes());
+        pwrite.extend_from_slice(b" world");
+        f.command(&pwrite);
+        assert_eq!(f.take_pending(), vec![RamReply::number(6)]);
+
+        f.command(&[RAM_FILE_SIZE]);
+        assert_eq!(f.take_pending(), vec![RamReply::number(11)]);
+
+        f.command(&[RAM_FILE_GET]);
+        assert_eq!(
+            f.take_pending(),
+            vec![RamReply::data(b"hello world".to_vec())]
+        );
+    }
+
+    /// Truncate drops bytes from the cursor onward.
+    #[test]
+    fn truncate_at_cursor() {
+        let mut f = RamFilePort::new(true);
+        let mut open = vec![RAM_FILE_OPEN];
+        open.extend_from_slice(&RAM_FILE_MODE_READ_WRITE().to_be_bytes());
+        open.extend_from_slice(b"hello world");
+        f.command(&open);
+        f.take_pending();
+
+        // Seek to 5, truncate.
+        let mut seek = vec![RAM_FILE_LSEEK];
+        seek.extend_from_slice(&5u32.to_be_bytes());
+        seek.extend_from_slice(&RAM_FILE_SEEK_SET.to_be_bytes());
+        f.command(&seek);
+        f.take_pending();
+
+        f.command(&[RAM_FILE_TRUNCATE]);
+        assert_eq!(f.take_pending(), vec![RamReply::ok()]);
+
+        f.command(&[RAM_FILE_SIZE]);
+        assert_eq!(f.take_pending(), vec![RamReply::number(5)]);
+    }
+
+    /// Read-write open mode bits (test helper).
+    #[allow(non_snake_case)]
+    fn RAM_FILE_MODE_READ_WRITE() -> u32 {
+        RAM_FILE_MODE_READ | RAM_FILE_MODE_WRITE
+    }
+
+    /// An empty command and an unknown op queue no reply (the C driver hangs
+    /// the caller; we leave nothing pending).
+    #[test]
+    fn empty_and_unknown_commands_queue_no_reply() {
+        let mut f = RamFilePort::new(true);
+        f.command(&[]);
+        assert!(!f.has_pending());
+        f.command(&[200]); // unknown op
+        assert!(!f.has_pending());
+    }
+}

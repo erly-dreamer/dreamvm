@@ -225,11 +225,42 @@ env model and the documented `std::env` boundary. The crate depends on
   (`route_trace_event` / `drain_pending_ip_traces`) so L6 takes no
   `dreamvm-port` dependency.
 
+- **`ram_file_drv` port driver (`ram_file`)**: the in-memory file device
+  behind `file:open(Bin, [ram, ...])`, `ram_file:open/2`, and
+  `erl_tar:extract({binary, _}, ...)` (the release-extraction path used by
+  `rebar3` / `mix` and `escript` archives). OTP's `ram_file`
+  (`lib/kernel/src/ram_file.erl`) opens this via
+  `open_port({spawn, "ram_file_drv"}, Opts)` and drives it with a binary
+  command protocol over `port_command/2`, receiving each reply as a
+  `{Port, {data, Reply}}` message. There is no `ram_file_drv` executable -- it
+  is a linked-in driver -- so DREAM emulates it in-VM exactly like the IP
+  tracer: `open_port` recognises the `{spawn, "ram_file_drv"}` name
+  (`is_ram_file_drv`) and creates a `RamFilePort` (`register_ram_file`) instead
+  of forking a shell. `port_command/2` runs the command synchronously against an
+  in-memory byte buffer (`RamFilePort::command`) and queues a reply; the
+  scheduler's `drain_port_messages` delivers it. The wire protocol mirrors
+  `erts/emulator/beam/drivers/common/ram_file_drv.c` (op codes `RAM_FILE_OPEN`
+  / `READ` / `LSEEK` / `WRITE` / `PREAD` / `PWRITE` / `TRUNCATE` / `GET` /
+  `SIZE`, reply codes `OK` / `ERROR` / `DATA` / `NUMBER`). A subtlety pinned by
+  probing real OTP: even in `binary` mode the reply is an improper list with a
+  binary tail for data replies (`[2, S0..S3 | <<Data>>]`) and a flat list for
+  number / ok / error replies, because `ram_file.erl`'s `get_response/1`
+  matches a `[Response | Rest]` list head regardless of mode. Pinned end-to-end
+  by `dreamvm-cli`'s `dream_ram_file_tar_diff.rs` (ram_file read / write paths +
+  `erl_tar:extract({binary, _})`, all byte-differential against OTP-29) and by
+  `dreamvm-port`'s `ram_file` unit tests (the exact OTP-probed wire shapes).
+  Before this driver existed, opening it fell through to the OS-spawn path
+  (`ram_file_drv: command not found`) and the caller hung forever.
+
 ## Out of scope
 
 ### Out of domain
 
-- **Linked-in drivers.** Deprecated upstream; never to ship in DREAM.
+- **User-loaded linked-in drivers (`erl_ddll`).** Loading arbitrary `.so`
+  drivers at runtime is deprecated upstream and never ships in DREAM. (OTP's
+  *built-in* linked-in drivers that BEAM code depends on -- `trace_ip_drv`,
+  `ram_file_drv` -- are emulated in-VM, above; this exclusion is about the
+  dynamic-load mechanism, not the built-ins.)
 - **`port_control/3`.** Deprecated upstream.
 - **UDP / TCP socket ports.** `inet_drv` is separate; defers to networking
   stack work (v0.4+).

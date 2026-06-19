@@ -170,6 +170,17 @@ pub fn open_port(
     if let Some(spec) = ip_tracer_spec(&port_name) {
         return open_ip_tracer_port(spec, table);
     }
+    // `file:open(Bin, [ram, ...])` and `erl_tar:extract({binary, _}, ...)` open
+    // the in-VM `ram_file_drv` via `open_port({spawn, "ram_file_drv"}, Opts)`
+    // (`lib/kernel/src/ram_file.erl` `ll_open`). There is no such executable;
+    // create an in-memory `RamFilePort` instead of forking a shell. `Opts` is
+    // `[binary]` (read mode) or `[]` (list mode); the `binary` flag governs how
+    // the data-reply tail is delivered.
+    if is_ram_file_drv(&port_name) {
+        let binary_mode = opts_contains_binary(&opts);
+        let port_id = table.register_ram_file(binary_mode, owner_pid);
+        return Ok(Term::from(Port::new(port_id)));
+    }
     let (program, spawn_args, name_tag) = parse_port_name(port_name)?;
     let config = parse_port_opts(program, spawn_args, name_tag, opts)?;
     let port_id = table
@@ -237,6 +248,54 @@ fn parse_trace_ip_drv_cmd(cmd: &str) -> Option<IpTracerSpec> {
         port_no,
         queue_size,
     })
+}
+
+/// Recognise the `{spawn, "ram_file_drv"}` port name.
+///
+/// The driver name is matched exactly (no trailing args, unlike `trace_ip_drv`)
+/// -- `ram_file.erl` always spawns the bare driver name and passes the file
+/// data via the first `port_command` (`RAM_FILE_OPEN`), not the spawn string.
+///
+/// OTP: `erlang:open_port({spawn, ?RAM_FILE_DRV}, Opts)` with
+/// `?RAM_FILE_DRV = "ram_file_drv"` (`lib/kernel/src/ram_file.erl`).
+fn is_ram_file_drv(port_name: &Term) -> bool {
+    let ReprView::Tuple(elems) = port_name.view() else {
+        return false;
+    };
+    if elems.len() != 2 {
+        return false;
+    }
+    let ReprView::Atom(tag) = elems[0].view() else {
+        return false;
+    };
+    if tag.atom().as_str() != "spawn" {
+        return false;
+    }
+    matches!(term_to_string(&elems[1]), Ok(cmd) if cmd == "ram_file_drv")
+}
+
+/// Whether the `open_port` options list contains the bare `binary` atom.
+///
+/// `ram_file:open_mode/1` translates a `binary` open mode into a `[binary]`
+/// `open_port` option (`lib/kernel/src/ram_file.erl`), which sets the port to
+/// binary delivery mode. Non-list opts (already validated elsewhere) read as
+/// list mode.
+fn opts_contains_binary(opts: &Term) -> bool {
+    let mut cur = opts.clone();
+    loop {
+        let next = match cur.view() {
+            ReprView::Cons(head, tail) => {
+                if let ReprView::Atom(a) = head.view()
+                    && a.atom().as_str() == "binary"
+                {
+                    return true;
+                }
+                tail.clone()
+            }
+            _ => return false,
+        };
+        cur = next;
+    }
 }
 
 /// Bind the IP-tracer's TCP listener and register it in the port table.

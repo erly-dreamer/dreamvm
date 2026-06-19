@@ -37,6 +37,7 @@ use dreamvm_term::Term;
 use crate::ip_tracer::IpTracerPort;
 use crate::port::{Port, PortConfig, PortMessage};
 use crate::port_id::PortIdGenerator;
+use crate::ram_file::RamFilePort;
 
 // ---------------------------------------------------------------------------
 // PortTable
@@ -75,6 +76,21 @@ pub struct PortTable {
     /// (`erts/emulator/beam/io.c`); DREAM separates the two backing maps but
     /// shares the `PortIdGenerator` so the ID spaces do not collide.
     ip_tracers: HashMap<u64, IpTracerPort>,
+    /// In-VM `ram_file_drv` ports keyed by numeric port ID.
+    ///
+    /// These back `file:open(Bin, [ram, ...])` and
+    /// `erl_tar:extract({binary, _}, ...)`. Like IP tracers they have no child
+    /// process; each holds an in-memory byte buffer driven by the binary
+    /// `ram_file_drv` command protocol. `port_command/2` runs the command
+    /// synchronously and queues a reply, which [`Self::drain_port_messages`]
+    /// delivers to the owner as `{Port, {data, Reply}}`. Stored alongside the
+    /// owner's canonical `ErlPort` / `ErlPid` for drain and owner-exit cleanup.
+    ///
+    /// OTP: `ram_file_drv` is a linked-in driver in the same port table as
+    /// spawn ports (`erts/emulator/beam/drivers/common/ram_file_drv.c`); DREAM
+    /// separates the backing maps but shares the `PortIdGenerator` so the ID
+    /// spaces do not collide.
+    ram_files: HashMap<u64, (RamFilePort, ErlPort, ErlPid)>,
     id_gen: PortIdGenerator,
     /// Shared wakeup notifier fired by port reader tasks on every data arrival.
     ///
@@ -115,6 +131,7 @@ impl PortTable {
         Self {
             ports: HashMap::new(),
             ip_tracers: HashMap::new(),
+            ram_files: HashMap::new(),
             id_gen: PortIdGenerator::local(),
             data_notify: Arc::new(Notify::new()),
             max_ports: Self::DEFAULT_MAX_PORTS,
@@ -139,7 +156,7 @@ impl PortTable {
     /// `max_ports`, mirroring OTP's single `erts_port` table that holds spawn
     /// drivers and the IP tracer alike (`erts/emulator/beam/io.c`).
     fn occupied_slots(&self) -> usize {
-        self.ports.len() + self.ip_tracers.len()
+        self.ports.len() + self.ip_tracers.len() + self.ram_files.len()
     }
 
     /// `true` when a new port would exceed the configured `+Q` limit.
@@ -259,6 +276,37 @@ impl PortTable {
         }
     }
 
+    /// Register an in-VM `ram_file_drv` port and return its fresh `ErlPort`.
+    ///
+    /// `binary_mode` reflects the `binary` open-port option (it governs how the
+    /// data-reply tail is delivered to the owner). The buffer is empty until the
+    /// first `RAM_FILE_OPEN` command arrives via [`Self::write`].
+    ///
+    /// OTP: `erlang:open_port({spawn, "ram_file_drv"}, Opts)` --
+    /// `lib/kernel/src/ram_file.erl` `ll_open`.
+    pub fn register_ram_file(&mut self, binary_mode: bool, owner_pid: ErlPid) -> ErlPort {
+        let id = self.id_gen.next();
+        self.ram_files.insert(
+            id.id(),
+            (RamFilePort::new(binary_mode), id.clone(), owner_pid),
+        );
+        id
+    }
+
+    /// `true` if the numeric ID names a registered ram_file port.
+    pub fn is_ram_file(&self, port_id: u64) -> bool {
+        self.ram_files.contains_key(&port_id)
+    }
+
+    /// The binary-mode flag of a ram_file port, if the ID names one.
+    ///
+    /// Governs how the scheduler builds the `{Port, {data, Reply}}` term: in
+    /// binary mode the data-reply tail is an improper binary list tail; in list
+    /// mode it is appended as ordinary list elements.
+    pub fn ram_file_binary_mode(&self, port_id: u64) -> Option<bool> {
+        self.ram_files.get(&port_id).map(|(r, _, _)| r.binary_mode)
+    }
+
     /// Look up a port by its numeric ID.
     pub fn get(&self, id: u64) -> Option<&Port> {
         self.ports.get(&id)
@@ -278,6 +326,17 @@ impl PortTable {
     ///
     /// Delegates to [`Port::write`] which uses `trap_io` (chunk 5 path).
     pub fn write(&mut self, port_id: u64, data: &[u8]) -> Result<BifReturn, Exception> {
+        // ram_file_drv: run the binary command synchronously against the
+        // in-memory buffer and queue its reply. `port_command/2` returns the
+        // `true` atom; the reply is delivered to the owner's mailbox on the
+        // next drain as `{Port, {data, Reply}}`.
+        if let Some((ram, _, _)) = self.ram_files.get_mut(&port_id) {
+            crate::io_accounting::record_output(data.len());
+            ram.command(data);
+            let true_atom =
+                Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"));
+            return Ok(BifReturn::Term(true_atom));
+        }
         let port = self
             .ports
             .get_mut(&port_id)
@@ -304,6 +363,12 @@ impl PortTable {
         port_id: u64,
         handle: &tokio::runtime::Handle,
     ) -> Option<(ErlPort, ErlPid)> {
+        // ram_file ports have no child to reap: just drop the entry. OTP's
+        // `ll_close` calls `port_close/1` then expects the owner to receive
+        // `{Port, closed}` (caller-delivered, as for spawn ports).
+        if let Some((_, id, owner)) = self.ram_files.remove(&port_id) {
+            return Some((id, owner));
+        }
         let mut port = self.ports.remove(&port_id)?;
         port.close(handle);
         Some((port.id, port.owner_pid))
@@ -340,6 +405,20 @@ impl PortTable {
                 closed.push((port.id, port.owner_pid.clone()));
             }
         }
+        // ram_file ports owned by the exiting process: drop them too (no child
+        // to reap). The owner is gone, so the `{Port, closed}` delivery is a
+        // best-effort no-op, matching the spawn-port path above.
+        let ram_owned: Vec<u64> = self
+            .ram_files
+            .iter()
+            .filter(|(_, (_, _, o))| o == owner)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in ram_owned {
+            if let Some((_, id, o)) = self.ram_files.remove(&key) {
+                closed.push((id, o));
+            }
+        }
         closed
     }
 
@@ -353,6 +432,7 @@ impl PortTable {
     /// with `Process::is_migratable` before granting a `MigrateRequest`.
     pub fn any_owned_by(&self, owner: &ErlPid) -> bool {
         self.ports.values().any(|p| &p.owner_pid == owner)
+            || self.ram_files.values().any(|(_, _, o)| o == owner)
     }
 
     /// Transfer port ownership to a new process (`port_connect/2`).
@@ -363,10 +443,13 @@ impl PortTable {
     pub fn connect_port(&mut self, port_id: u64, new_owner: ErlPid) -> bool {
         if let Some(port) = self.ports.get_mut(&port_id) {
             port.connect(new_owner);
-            true
-        } else {
-            false
+            return true;
         }
+        if let Some((_, _, owner)) = self.ram_files.get_mut(&port_id) {
+            *owner = new_owner;
+            return true;
+        }
+        false
     }
 
     /// Drain pending messages from all open ports.
@@ -399,6 +482,16 @@ impl PortTable {
                 out.push((port.id.clone(), port.owner_pid.clone(), msg));
             }
         }
+        // ram_file_drv replies: each queued reply is delivered to the owner as
+        // `{Port, {data, Reply}}`. The reply payload byte count is the input
+        // accounting (data entering the VM from the in-memory "device").
+        for (ram, id, owner) in self.ram_files.values_mut() {
+            for reply in ram.take_pending() {
+                let n = reply.head.len() + reply.binary_tail.as_ref().map_or(0, |t| t.len());
+                crate::io_accounting::record_input(n);
+                out.push((id.clone(), owner.clone(), PortMessage::RamReply(reply)));
+            }
+        }
         out
     }
 
@@ -416,7 +509,7 @@ impl PortTable {
     /// OTP: the terminated port is removed from the port table in
     /// `erts_deliver_port_exit` -> `terminate_port` (`erts/emulator/beam/io.c`).
     pub fn remove_port(&mut self, port_id: u64) -> bool {
-        self.ports.remove(&port_id).is_some()
+        self.ports.remove(&port_id).is_some() || self.ram_files.remove(&port_id).is_some()
     }
 
     /// Iterate over the `erly_symbols::Port` identifiers of all open ports.
@@ -428,17 +521,21 @@ impl PortTable {
     ///
     /// OTP source: `erts/emulator/beam/bif.c::ports_0` -- `erts_ptab_list`.
     pub fn port_erl_ids(&self) -> impl Iterator<Item = ErlPort> + '_ {
-        self.ports.values().map(|p| p.id.clone())
+        self.ports
+            .values()
+            .map(|p| p.id.clone())
+            .chain(self.ram_files.values().map(|(_, id, _)| id.clone()))
     }
 
-    /// Number of currently open ports.
+    /// Number of currently open ports (spawn + ram_file; IP tracers excluded,
+    /// matching the historical `len()` contract used by tests).
     pub fn len(&self) -> usize {
-        self.ports.len()
+        self.ports.len() + self.ram_files.len()
     }
 
     /// Returns `true` if no ports are open.
     pub fn is_empty(&self) -> bool {
-        self.ports.is_empty()
+        self.ports.is_empty() && self.ram_files.is_empty()
     }
 }
 

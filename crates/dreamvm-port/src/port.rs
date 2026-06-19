@@ -218,6 +218,11 @@ pub enum PortMessage {
         /// `true` for a complete (`eol`) line, `false` for a `noeol` chunk.
         eol: bool,
     },
+    /// An in-VM `ram_file_drv` command reply, to be delivered to the owner as
+    /// `{Port, {data, Reply}}`. The reply head is always a list; the binary
+    /// tail (when present) forms the improper-list tail in binary mode or extra
+    /// list elements in list mode. See [`crate::ram_file::RamReply`].
+    RamReply(crate::ram_file::RamReply),
     /// Child stdout closed (EOF on the pipe). Emitted only with the `eof`
     /// (soft-eof) option; otherwise EOF produces an [`Exit`](Self::Exit).
     Eof,

@@ -2326,6 +2326,7 @@ impl Scheduler {
                         .port_table
                         .get(port.id())
                         .map(|p| p.binary_mode)
+                        .or_else(|| self.io.port_table.ram_file_binary_mode(port.id()))
                         .unwrap_or(false);
                     let port_term = Term::port(dreamvm_term::Port::new(port));
                     let msg_term = self.port_message_term(&port_term, &other, binary_mode);
@@ -2560,6 +2561,18 @@ impl Scheduler {
                         self.intern_atom(if *eol { "eol" } else { "noeol" }),
                         dreamvm_port::ops::port_data_payload(bytes.clone(), binary_mode),
                     ]),
+                ]),
+            ]),
+            // ram_file_drv reply: `{Port, {data, Reply}}`. The reply head is
+            // always a list of integers; in binary mode the data tail is the
+            // binary improper-list tail (`[h0, .. | <<tail>>]`), in list mode
+            // the tail bytes are appended as list elements. OTP:
+            // `ram_file.erl` `get_response/1` matches `[Response | Rest]`.
+            PortMessage::RamReply(reply) => Term::tuple(vec![
+                port_term.clone(),
+                Term::tuple(vec![
+                    self.intern_atom("data"),
+                    ram_reply_payload(reply, binary_mode),
                 ]),
             ]),
             PortMessage::Eof => Term::tuple(vec![port_term.clone(), self.intern_atom("eof")]),
@@ -3125,4 +3138,32 @@ impl Scheduler {
             }
         }
     }
+}
+
+/// Build the `Reply` term for a `ram_file_drv` `{Port, {data, Reply}}` message.
+///
+/// The reply head bytes are always list elements (`ram_file.erl`'s
+/// `get_response/1` matches `[Response | Rest]`). When the port is in binary
+/// mode and the reply carries a data tail, that tail is delivered as the binary
+/// improper-list tail (`[h0, h1, .. | <<tail>>]`), matching OTP's
+/// `driver_output_binary` on a binary-mode port (probed: `[2,0,0,0,4 |
+/// <<"abcd">>]`). In list mode the tail bytes are appended as ordinary list
+/// integers, yielding a proper list.
+fn ram_reply_payload(reply: &dreamvm_port::RamReply, binary_mode: bool) -> Term {
+    // The improper tail: a binary in binary mode, the byte list in list mode,
+    // or nil when there is no data tail.
+    let tail = match &reply.binary_tail {
+        Some(bytes) if binary_mode => Term::binary(bytes.clone()),
+        Some(bytes) => bytes
+            .iter()
+            .rev()
+            .fold(Term::nil(), |acc, &b| Term::cons(Term::from(b as i64), acc)),
+        None => Term::nil(),
+    };
+    // Prepend the head bytes (always list integers) onto the tail.
+    reply
+        .head
+        .iter()
+        .rev()
+        .fold(tail, |acc, &b| Term::cons(Term::from(b as i64), acc))
 }
