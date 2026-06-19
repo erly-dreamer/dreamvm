@@ -31,28 +31,33 @@ fn seq_int_arg(t: &Term) -> Option<i64> {
 /// `lists:seq/2` -- return integer sequence `[First, ..., Last]` with step 1.
 ///
 /// OTP: `lib/stdlib/src/lists.erl:478` `seq(First, Last) when is_integer(First),
-/// is_integer(Last), First-1 =< Last`.
-/// `seq(1, 0)` returns `[]`. Raises `badarg` on non-integer arguments or
-/// if `First - 1 > Last` (i.e. the sequence would be empty backwards).
+/// is_integer(Last), First-1 =< Last` is the ONLY clause -- unlike `seq/3` it
+/// has no `error(badarg, ...)` fall-through. A non-integer argument or a
+/// `First-1 > Last` range fails the guard and raises `function_clause`, NOT
+/// `badarg`. Verified against OTP 29.0.1: `lists:seq(5, 3)`, `lists:seq(2, 0)`,
+/// and `lists:seq(a, 5)` all raise `error:function_clause`, while
+/// `lists:seq(1, 0)` returns `[]` (`First-1 =< Last`, i.e. `0 =< 0`, holds, so
+/// `seq_loop(0, ...) -> []`).
 ///
-/// Exact OTP rule: `First - 1 =< Last` must hold; if `First > Last + 1`,
-/// raises `badarg`. `seq(1, 0, 1)` -> `[]` (handled via seq/3 delegation).
-/// seq/2 is equivalent to seq/3 with Inc = 1.
+/// (Contrast `seq/3`, which OTP terminates with an explicit
+/// `seq(First, Last, Inc) -> error(badarg, ...)` clause, so its shape failures
+/// stay `badarg`.)
 #[dreamvm_bif_macro::bif(module = "lists", name = "seq", arity = 2, cost = 3)]
 pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
     let Some(f) = seq_int_arg(&first) else {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     };
     let Some(l) = seq_int_arg(&last) else {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     };
-    // OTP: First - 1 =< Last must hold.
-    // OTP: `lib/stdlib/src/lists.erl:478` -- guard is `First-1 =< Last`.
+    // OTP guard `First-1 =< Last`. The only "backward" input that is NOT an
+    // error is `First = Last + 1` (e.g. `seq(1, 0) -> []`); anything more
+    // backward fails the guard -> function_clause.
     if f.saturating_sub(1) > l {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     }
     if f > l {
-        // e.g. seq(1, 0) -> []
+        // e.g. seq(1, 0) -> []  (First-1 =< Last holds, seq_loop(0,...) -> [])
         return Ok(Term::nil());
     }
     // OTP computes the count with bignums, so it never overflows; an i64

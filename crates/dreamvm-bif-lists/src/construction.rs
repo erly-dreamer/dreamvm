@@ -429,9 +429,12 @@ pub fn bif_flatten_1(list: Term) -> Result<Term, Exception> {
 /// push its tail first and its head second (so head is processed next).
 fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
     // Validate that the top-level input is a list (Nil or Cons).
+    // OTP: `flatten(List) when is_list(List)` is the only clause -- a non-list
+    // top-level argument fails the guard and raises `function_clause`, not
+    // `badarg`. Verified against OTP 29.0.1: `lists:flatten(foo)`.
     match list.view() {
         ReprView::Nil | ReprView::Cons(_, _) => {}
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(Exception::function_clause_no_interner()),
     }
     // Work stack: each item is a Term awaiting processing.
     let mut stack: Vec<Term> = vec![list];
@@ -455,10 +458,12 @@ fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
                 }
             }
             _ => {
-                // Non-list item encountered at the top level of a sublist:
-                // this can only happen if the original input contained an
-                // improper list tail, which is a badarg in OTP's flatten.
-                return Err(Exception::badarg_no_interner());
+                // Non-list item encountered as a (sub)list tail: the input
+                // contained an improper-list tail. OTP's `do_flatten` reaches
+                // such a value with no matching clause (`[H|T]` / `[]`), which
+                // raises `function_clause`, not `badarg`. Verified against OTP
+                // 29.0.1: `lists:flatten([1,[2|3]])` and `lists:flatten([a|b])`.
+                return Err(Exception::function_clause_no_interner());
             }
         }
     }
@@ -471,17 +476,23 @@ fn do_flatten(list: Term, out: &mut Vec<Term>) -> Result<(), Exception> {
 
 /// `lists:flatten/2` -- flatten with tail appended.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1320` `flatten(List, Tail) when is_list(List), is_list(Tail)`.
-/// Raises `badarg` if either argument is not a list.
+/// OTP: `lib/stdlib/src/lists.erl:1320`
+/// `flatten(List, Tail) when is_list(List), is_list(Tail)` is the only clause --
+/// a non-list `List` OR `Tail` fails the guard and raises `function_clause`,
+/// not `badarg`. Verified against OTP 29.0.1: `lists:flatten(1, [2])` and
+/// `lists:flatten([1], x)` both raise `error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "flatten", arity = 2, cost = 3)]
 pub fn bif_flatten_2(list: Term, tail: Term) -> Result<Term, Exception> {
     if !matches!(tail.view(), ReprView::Nil | ReprView::Cons(_, _)) {
-        return Err(Exception::badarg_no_interner());
+        return Err(Exception::function_clause_no_interner());
     }
     let mut result = Vec::new();
+    // `do_flatten` validates `List` (function_clause on a non-list / improper
+    // tail), matching OTP's `is_list(List)` guard + `do_flatten` clauses.
     do_flatten(list, &mut result)?;
-    // Append the tail elements.
-    let tail_elems = term_to_vec(&tail).ok_or_else(Exception::badarg_no_interner)?;
+    // Append the tail elements. The tail was already guarded to be a list
+    // above; an improper tail (e.g. `[a|b]`) likewise raises function_clause.
+    let tail_elems = term_to_vec(&tail).ok_or_else(Exception::function_clause_no_interner)?;
     result.extend(tail_elems);
     Ok(vec_to_list(result))
 }
@@ -558,20 +569,27 @@ pub fn bif_nth_2(n: Term, list: Term) -> Result<Term, Exception> {
 
 /// `lists:nthtail/2` -- return the list after the first N elements (0-indexed).
 ///
-/// OTP: `lib/stdlib/src/lists.erl:349` `nthtail(0, L) -> L; nthtail(N, [_|T]) ->
-/// nthtail(N-1, T)`. N=0 returns the list unchanged. Raises `badarg` on
-/// N < 0, N > length, or non-list / non-integer arguments.
+/// OTP: `lib/stdlib/src/lists.erl:349`
+/// `nthtail(0, []) -> []; nthtail(0, [_|_]=L) -> L; nthtail(1, [_|T]) -> T;`
+/// `nthtail(N, [_|_]=L) when is_integer(N), N > 1 -> nthtail_1(N, L).`
+/// N=0 returns the list unchanged. There is NO `badarg` clause: N < 0,
+/// non-integer N, N > length, a non-list, or an improper tail all fail to match
+/// a clause (or `nthtail_1` recurses onto `[]`) and raise `function_clause`.
+/// Verified against OTP 29.0.1: `lists:nthtail(5, [a,b])`,
+/// `lists:nthtail(-1, [a,b])`, `lists:nthtail(a, [1,2])`, and
+/// `lists:nthtail(1, foo)` all raise `error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "nthtail", arity = 2, cost = 3)]
 pub fn bif_nthtail_2(n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = match n.view() {
         ReprView::Int(v) if v >= 0 => v as usize,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(Exception::function_clause_no_interner()),
     };
     if n_int == 0 {
-        // Validate it's a list (including empty).
+        // OTP: nthtail(0, []) -> [] and nthtail(0, [_|_]=L) -> L. A non-list
+        // (e.g. an improper or scalar argument) matches neither -> function_clause.
         match list.view() {
             ReprView::Nil | ReprView::Cons(_, _) => return Ok(list),
-            _ => return Err(Exception::badarg_no_interner()),
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
     let mut cur = list;
@@ -585,8 +603,10 @@ pub fn bif_nthtail_2(n: Term, list: Term) -> Result<Term, Exception> {
                 }
                 cur = cell_t;
             }
-            ReprOwned::Nil => return Err(Exception::badarg_no_interner()),
-            _ => return Err(Exception::badarg_no_interner()),
+            // Ran off the end (N > length) or hit an improper tail: OTP's
+            // `nthtail_1` finds no matching clause -> function_clause.
+            ReprOwned::Nil => return Err(Exception::function_clause_no_interner()),
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
 }
@@ -719,13 +739,16 @@ pub fn bif_droplast_1(list: Term) -> Result<Term, Exception> {
 
 /// `lists:duplicate/2` -- return a list of N copies of Elem.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:591` `duplicate(N, X) when is_integer(N), N >= 0`.
-/// Raises `badarg` on N < 0 or non-integer N.
+/// OTP: `lib/stdlib/src/lists.erl:591` `duplicate(N, X) when is_integer(N), N >= 0`
+/// is the only clause -- N < 0 or a non-integer N fails the guard with no
+/// `badarg` fall-through and raises `function_clause`. Verified against OTP
+/// 29.0.1: `lists:duplicate(-1, x)` and `lists:duplicate(a, x)` both raise
+/// `error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "duplicate", arity = 2, cost = 3)]
 pub fn bif_duplicate_2(n: Term, elem: Term) -> Result<Term, Exception> {
     let count = match n.view() {
         ReprView::Int(v) if v >= 0 => v as usize,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Err(Exception::function_clause_no_interner()),
     };
     let elems: Vec<Term> = (0..count).map(|_| elem.clone()).collect();
     Ok(vec_to_list(elems))
