@@ -3535,25 +3535,15 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
         atom("mode"),
         singleton_charlist(mode_value),
     ]));
-    // Synthesise `user -> ["dreamvm_user_io"]` only when the operator did
-    // not pass an explicit `-user` flag (an explicit flag is appended from
-    // init_args in the loop below, which already wins by position in
-    // check_flags/3's left-to-right scan), AND only when we are NOT booting
-    // as an interactive shell. Interactive-shell mode drops the entry so
-    // `user_sup:check_flags/3` falls through to `{user_drv, start, []}`,
-    // the real OTP shell stack on top of `prim_tty`. See Phase 2 of
-    // `docs/design/interactive-erl-shell.md`.
+    // Whether the operator passed an explicit `-user <mod>` flag (appended
+    // from init_args in the ordered-flags loop below) and whether this is an
+    // interactive-shell boot. The synthetic `dreamvm_user_io` entry is gated
+    // on both, and its *position* is load-bearing (see the late push below).
     let explicit_user = init_args
         .and_then(|a| a.get("user"))
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     let interactive_shell = init_args.is_some_and(|a| a.interactive_shell);
-    if !explicit_user && !interactive_shell {
-        entries.push(Term::tuple(vec![
-            atom("user"),
-            singleton_charlist("dreamvm_user_io"),
-        ]));
-    }
 
     // Append every command-line flag the operator passed. OTP's
     // `init:get_arguments/0` flattens multi-occurrence flags into the
@@ -3576,6 +3566,42 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
             }
             entries.push(Term::tuple(vec![flag_atom, value_list]));
         }
+    }
+
+    // Synthesise `user -> ["dreamvm_user_io"]` only when the operator did NOT
+    // pass an explicit `-user` flag, AND only when we are NOT booting as an
+    // interactive shell. Interactive-shell mode drops the entry so
+    // `user_sup:check_flags/3` falls through to `{user_drv, start, []}`, the
+    // real OTP unicode shell stack on top of `prim_tty`.
+    //
+    // The entry is appended LAST, after the operator's command-line flags,
+    // because `user_sup:check_flags/3` is a last-match-wins fold and the
+    // `-noshell` / `-noinput` suppressors map to `{user_drv, start, [#{
+    // initial_shell => noshell, ...}]}`. If the synthetic `{user,
+    // ["dreamvm_user_io"]}` came BEFORE `{noshell, []}`, the suppressor would
+    // win the fold and bring up OTP's `user_drv`/`group`/`prim_tty` stack --
+    // whose `-noshell` rendering derives `UnicodeMode` from the host locale
+    // (UTF-8 under a `*.UTF-8` LANG), so `io:format("~ts", [[233]])` printed
+    // `c3 a9` where C BEAM's non-interactive escript writes the bare latin1
+    // byte `e9`. `escript` (which runs the `no_dot_erlang.boot` script, so
+    // `user_sup:init/1` actually runs `check_flags`) tripped exactly this; the
+    // lazy-load `erl -noshell` path was unaffected because it skips
+    // `user_sup` and installs `dreamvm_user_io` directly. Appending the
+    // synthetic entry last makes `dreamvm_user_io` (the headless latin1
+    // standard_io server) win the fold over the shell-suppressors, so every
+    // `-noshell`/non-interactive boot routes output through the same latin1
+    // server -- matching C BEAM. See the
+    // `dream_escript_noshell_latin1_downcodes_like_otp` differential test.
+    //
+    // OTP authority: `lib/kernel/src/user_sup.erl::check_flags/3` --
+    //   `{user, [User]} -> {list_to_atom(User), start, []}` and
+    //   `{noshell, []} -> {user_drv, start, [#{initial_shell => noshell,
+    //   input => cooked}]}`, both folded last-match-wins.
+    if !explicit_user && !interactive_shell {
+        entries.push(Term::tuple(vec![
+            atom("user"),
+            singleton_charlist("dreamvm_user_io"),
+        ]));
     }
 
     let mut list = Term::nil();
@@ -19785,6 +19811,40 @@ mod tests {
             get_arguments_contains_key(answer, "user"),
             "init:get_arguments/0 must keep the synthesised {{user, [\"dreamvm_user_io\"]}} \
              entry when interactive_shell is off (the default headless boot)"
+        );
+    }
+
+    /// The synthesised `{user, ["dreamvm_user_io"]}` entry must come AFTER a
+    /// `-noshell` suppressor so it wins `user_sup:check_flags/3`'s
+    /// last-match-wins fold (which maps `-noshell` to `{user_drv, start,
+    /// [#{initial_shell => noshell, ...}]}`). If the synthetic entry came
+    /// first, the suppressor would win and bring up OTP's UTF-8
+    /// `user_drv`/`prim_tty` stack on the `no_dot_erlang.boot` escript path,
+    /// printing `~ts` latin1 codepoints as UTF-8 where C BEAM down-codes to the
+    /// bare byte. Pins the boot-side half of
+    /// `dream_escript_noshell_latin1_downcodes_like_otp` without an OTP install.
+    #[test]
+    fn init_get_arguments_synthetic_user_follows_noshell_suppressor() {
+        // The escript prefix shape: `-noshell` with no explicit `-user`.
+        let init_args = InitArgs::from_pairs(vec![("-noshell".to_string(), Vec::<String>::new())]); // interactive_shell: false (default)
+        let answer = init_get_arguments_answer(None, Some(&init_args));
+        let keys = get_arguments_keys(answer);
+        let noshell_pos = keys.iter().position(|k| k == "noshell");
+        let user_pos = keys.iter().position(|k| k == "user");
+        assert_eq!(
+            keys,
+            vec![
+                "mode".to_string(),
+                "noshell".to_string(),
+                "user".to_string()
+            ],
+            "synthetic {{user, [\"dreamvm_user_io\"]}} must be appended AFTER -noshell so \
+             check_flags/3's last-match-wins fold selects dreamvm_user_io (latin1), not \
+             user_drv (UTF-8). keys={keys:?}"
+        );
+        assert!(
+            user_pos > noshell_pos,
+            "user entry (pos {user_pos:?}) must follow noshell (pos {noshell_pos:?})"
         );
     }
 

@@ -161,11 +161,19 @@ fn write_escript(body: &str) -> PathBuf {
 /// matching `dream erl -noshell`), which is a `dreamvm-cli` boot-stack change
 /// outside the scan/parse/eval/pp/lint lane that surfaced it.
 ///
-/// `#[ignore]`d as a failing-first pin until that boot follow-on lands; remove
-/// the attribute when the escript path routes to the latin1 server.
+/// ## Fix (2026-06-19)
+///
+/// The boot follow-on landed in `dreamvm-interp`'s `init:get_arguments/0`
+/// builder: the synthetic `{user, ["dreamvm_user_io"]}` entry is now appended
+/// AFTER the operator's command-line flags. `user_sup:check_flags/3` is a
+/// last-match-wins fold and `-noshell` maps to `{user_drv, start, [#{
+/// initial_shell => noshell, ...}]}`; with the synthetic `user` entry coming
+/// last, `dreamvm_user_io` (the headless latin1 standard_io server) wins the
+/// fold over the shell-suppressor, so the `no_dot_erlang.boot` escript path
+/// registers the same latin1 server `erl -noshell` already used. The
+/// interactive shell (`InitArgs::interactive_shell`) still drops the synthetic
+/// entry, keeping the unicode `user_drv`/`prim_tty` REPL.
 #[test]
-#[ignore = "escript -noshell stdout uses the UTF-8 prim_tty/user_drv stack; \
-            boot-stack follow-on (see backlog `dream escript` ~ts residual)"]
 fn dream_escript_noshell_latin1_downcodes_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_escript_noshell_latin1_downcodes_like_otp requires mise OTP 29.0.1");
