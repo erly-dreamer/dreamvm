@@ -843,6 +843,9 @@ static OS_MON_CALLBACK_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/os_mon_ca
 // Compiled against OTP 29.0.1 (mise-pinned).
 // ---------------------------------------------------------------------------
 static DBG_TRACE_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/dbg_trace_smoke.beam");
+static TPL_TAIL_CALL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_tail_call.beam");
+static TPL_XMOD_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tpl_xmod_driver.beam");
+static TPL_XMOD_CALLEE_BEAM: &[u8] = include_bytes!("../fixtures/tpl_xmod_callee.beam");
 static DETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/dets_probe.beam");
 
 // ---------------------------------------------------------------------------
@@ -1538,6 +1541,11 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "timetrap_SUITE" => TIMETRAP_SUITE_BEAM,
         // :dbg / recon-style end-to-end trace smoke (observability O5).
         "dbg_trace_smoke" => DBG_TRACE_SMOKE_BEAM,
+        // dbg:tpl local-TAIL-call trace regression (observability O5).
+        "tpl_tail_call" => TPL_TAIL_CALL_BEAM,
+        // dbg:tpl cross-module-TAIL-call trace regression (observability O5).
+        "tpl_xmod_driver" => TPL_XMOD_DRIVER_BEAM,
+        "tpl_xmod_callee" => TPL_XMOD_CALLEE_BEAM,
         // dets readiness probe (v0.6 investigation).
         "dets_probe" => DETS_PROBE_BEAM,
         // inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
@@ -1744,6 +1752,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_try_caller",
         "ct_util_probe",
         "dbg_trace_smoke",
+        "tpl_tail_call",
+        "tpl_xmod_driver",
+        "tpl_xmod_callee",
         "deep_SUITE",
         "dets_probe",
         "dreamvm_rolling_sentinel",

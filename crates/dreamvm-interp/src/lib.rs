@@ -1400,6 +1400,26 @@ pub enum DispatchStep {
 /// (a module's instruction stream is bounded well below `usize::MAX`).
 pub const APPLY_FUN_RETURN_SENTINEL: usize = usize::MAX;
 
+/// Resume-IP marker for a synthetic *trace return frame* inserted at a local
+/// tail call (`call_only` / `call_last`) whose callee match-spec ran the
+/// `{return_trace}` / `{exception_trace}` action.
+///
+/// A tail call pushes no return frame, so without this there is nowhere to
+/// hang the [`ReturnTraceMark`] that fires `return_from` on the callee's
+/// return. OTP grows the stack with a `return_trace` continuation pointer at
+/// exactly this seam (`erts_call_trace` -> the BEAM `return_trace` trampoline,
+/// counted by `p->return_trace_frames`, `erl_trace.c:1062`). DREAM mirrors it:
+/// the tail-call site pushes a frame carrying ONLY the mark with this sentinel
+/// `return_ip`. On `Return` (and the BIF-tail `tail_return_step`), the
+/// dispatcher fires `return_from` from the mark, then immediately re-returns
+/// through the *real* caller frame below it -- so the trace frame is invisible
+/// to control flow and the tail call's semantics (no extra y-frame, lands at
+/// the original caller) are preserved.
+///
+/// Picked as `usize::MAX - 1` for the same reason as
+/// [`APPLY_FUN_RETURN_SENTINEL`]: it cannot be a real `return_ip`.
+pub const TAIL_TRACE_RETURN_SENTINEL: usize = usize::MAX - 1;
+
 /// Resume-IP marker for a HO BIF that was invoked as a *tail call*
 /// (`call_ext_only`) when the caller frame was itself a sentinel/halt frame
 /// (top-level entry, or a closure body whose final action is the tail HO
@@ -8183,6 +8203,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
                     return self.return_terminal();
                 }
+                if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL {
+                    // `{return_trace}`-armed tail-call trace frame (see
+                    // `op_call_only` / `op_return`): fire `return_from`, then
+                    // re-return through the real caller frame below.
+                    self.emit_tail_trace_return_from(frame.return_trace);
+                    return self.tail_return_step();
+                }
                 tracing::trace!(
                     target: "dreamvm_interp::tail_return",
                     pid = self.process.pid.0.id(),
@@ -9153,6 +9180,41 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
+    /// Emit `{trace, Pid, return_from, {M,F,Arity}, RetVal}` for a tail-call
+    /// trace frame (the [`TAIL_TRACE_RETURN_SENTINEL`] frame `op_call_only`
+    /// pushes when a `[local]` match spec runs `{return_trace}`).
+    ///
+    /// The return value is `x_regs[0]` (the callee's result). Muted while the
+    /// tracee carries `F_TRACE_SILENT`, matching the non-tail `return_from`
+    /// path in `op_return`. OTP: `erts_trace_return` (`erl_trace.c:1062`).
+    fn emit_tail_trace_return_from(&mut self, mark: Option<Box<ReturnTraceMark>>) {
+        let Some(mark) = mark else { return };
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return;
+        };
+        use dreamvm_bif_erlang::trace::emit_return_from_event;
+        use dreamvm_trace::flags::TRACE_SILENT;
+        let cur_pid = self.process.pid.inner().clone();
+        let silent = ctx
+            .table
+            .get(&cur_pid)
+            .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
+            .unwrap_or(false);
+        if silent {
+            return;
+        }
+        let ret_val = self.process.x_regs[0].clone();
+        emit_return_from_event(
+            ctx.table,
+            &cur_pid,
+            &mark.tracer,
+            &mark.module,
+            &mark.function,
+            mark.arity,
+            ret_val,
+        );
+    }
+
     /// return
     /// Opcode helper for [`Instruction::Return`] (extracted iter 42 Stage 2).
     fn op_return(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
@@ -9165,6 +9227,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // else Halt) -- the same terminal the trap+resume empty-stack
                     // path reaches.
                     return self.return_terminal();
+                }
+                if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL {
+                    // A `{return_trace}`-armed local TAIL call (`op_call_only`)
+                    // inserted this trace-only frame. Fire `return_from` for the
+                    // tail-called callee, then re-return through the REAL caller
+                    // frame below so the tail call's continuation is reached and
+                    // the trace frame is invisible to control flow. The y_top /
+                    // module restore is owned by the real frame -- this frame
+                    // touches neither.
+                    self.emit_tail_trace_return_from(frame.return_trace);
+                    return self.op_return(module);
                 }
                 // Per-Return trace (companion to `tail_return`). The tail trace
                 // fires from `tail_return_step` (BIF-tail-pop, call_ext_only
@@ -9589,6 +9662,102 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Run the local-call trace seam for a call into the function at
+    /// `target_ip` in `self.cur_module`: bump call_count / call_time /
+    /// call_memory, then (if this process carries trace flags) emit the
+    /// `{trace, Pid, call, {M,F,Args}}` event subject to the MFA's match spec.
+    ///
+    /// Returns `Some(mark)` when the match spec ran `{return_trace}` /
+    /// `{exception_trace}` so the caller can arm `return_from` -- the non-tail
+    /// form (`op_call`) hangs it on the return frame it pushes; the tail form
+    /// (`op_call_only`) inserts a [`TAIL_TRACE_RETURN_SENTINEL`] trace frame.
+    ///
+    /// Shared between the local NON-tail `call` and the local TAIL
+    /// `call_only` / `call_last` opcodes. Both compile to a jump into a label
+    /// in `cur_module`, and OTP's `local` breakpoint (`dbg:tpl`, the most
+    /// common form) fires on EVERY call into the patterned MFA regardless of
+    /// the tail/non-tail distinction. OTP: the generic `call` breakpoint
+    /// (`beam_bp.c::erts_generic_breakpoint`) under the same `erts_call_trace`
+    /// gating (`erl_trace.c:1173`).
+    ///
+    /// HOT-PATH GATE: every allocation here (the two MFA name strings, the
+    /// O(n) `function_at_ip` scan, the args `Vec`) feeds only tracing /
+    /// counting and is skipped entirely when no call_count/time/memory session
+    /// is active AND this process has no trace flags -- the `fib`/`sieve`
+    /// recursion spine pays nothing. OTP gets this free from its per-code
+    /// breakpoint bit; DREAM gates on the VM-level counters.
+    fn local_call_trace(&mut self, target_ip: usize) -> Option<Box<ReturnTraceMark>> {
+        if !(dreamvm_bif_erlang::trace::any_call_count_active()
+            || dreamvm_bif_erlang::trace::any_call_time_active()
+            || dreamvm_bif_erlang::trace::any_call_memory_active()
+            || self.process.trace_flags != 0)
+        {
+            return None;
+        }
+
+        use dreamvm_bif_erlang::trace::{
+            call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
+        };
+        let mod_name = self.cur_module.name.atom().as_str().to_string();
+        let fi = self.cur_module.function_at_ip(target_ip)?;
+        let func_name = fi.name.atom().as_str().to_string();
+        let callee_arity = fi.arity;
+        maybe_increment_call_count(&mod_name, &func_name, callee_arity);
+        call_time_enter(
+            self.process.pid.inner(),
+            &mod_name,
+            &func_name,
+            callee_arity,
+        );
+        maybe_increment_call_memory(
+            self.process.pid.inner(),
+            self.process.alloc_words,
+            &mod_name,
+            &func_name,
+            callee_arity,
+        );
+
+        if self.process.trace_flags == 0 {
+            return None;
+        }
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        let call_args: Vec<Term> = (0..callee_arity as usize)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+        let cur_pid = self.process.pid.inner().clone();
+        // The caller frame is the running position `(cur_module, ip)`: the
+        // function making this traced call. O4e `{caller}` / `{process_dump}`
+        // self-read it here.
+        let trace_ctx = TraceCallerContext {
+            cur_module: &self.cur_module,
+            cur_ip: self.process.ip,
+            call_stack: &self.process.call_stack,
+        };
+        let decision = maybe_emit_call_trace(
+            ctx.table,
+            &cur_pid,
+            &mod_name,
+            &func_name,
+            callee_arity,
+            &call_args,
+            trace_ctx,
+        );
+        if !decision.return_trace {
+            return None;
+        }
+        let tracer = ctx
+            .table
+            .get(&cur_pid)
+            .and_then(|p| p.flags.tracer.clone())?;
+        Some(Box::new(ReturnTraceMark {
+            module: mod_name,
+            function: func_name,
+            arity: callee_arity,
+            tracer,
+            exception: decision.exception_trace,
+        }))
+    }
+
     /// call {arity, label}
     /// Opcode helper for [`Instruction::Call`] (extracted iter 42 Stage 2).
     fn op_call(
@@ -9600,94 +9769,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         let target_ip = resolve_label(&self.cur_module, *label)?;
 
-        // O1: local-call trace. A `local` trace pattern (`dbg:tpl`, the most
-        // common form) fires on intra-module calls, which the BEAM compiler
-        // emits as a plain `call/2` (not `call_ext`). Resolve the callee MFA
-        // from the target label, run call_count + the match-spec-gated call
-        // trace, and arm `return_from` on the frame we push below.
-        //
-        // OTP: local-call breakpoints fire from the generic `call` path
-        // (`beam_bp.c::erts_generic_breakpoint`), the same gating
-        // `erts_call_trace` (`erl_trace.c:1173`) applies.
-        //
-        // HOT-PATH GATE: everything in this block (the two MFA name
-        // allocations, the O(n) `function_at_ip` scan, the args `Vec` collect)
-        // exists solely to feed call-count tracking and the match-spec call
-        // trace. Both are inert unless a call_count session is active OR this
-        // process carries trace flags. A non-traced recursive call (`fib/1` is
-        // the canonical case: one `call` per recursion, 2^N times) must not pay
-        // any of it. `any_call_count_active()` is one relaxed atomic load; the
-        // trace-flag read is a plain field. When both are clear we skip
-        // straight to the frame push below. OTP gets this for free: its
-        // breakpoint dispatch only runs when the code's breakpoint bit is set;
-        // DREAM has no per-code-pointer bit, so it gates on the VM counter.
-        let mut return_trace_mark = None;
-        if dreamvm_bif_erlang::trace::any_call_count_active()
-            || dreamvm_bif_erlang::trace::any_call_time_active()
-            || dreamvm_bif_erlang::trace::any_call_memory_active()
-            || self.process.trace_flags != 0
-        {
-            use dreamvm_bif_erlang::trace::{
-                call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
-            };
-            let mod_name = self.cur_module.name.atom().as_str().to_string();
-            let callee = self.cur_module.function_at_ip(target_ip);
-            if let Some(fi) = callee {
-                let func_name = fi.name.atom().as_str().to_string();
-                let callee_arity = fi.arity;
-                maybe_increment_call_count(&mod_name, &func_name, callee_arity);
-                call_time_enter(
-                    self.process.pid.inner(),
-                    &mod_name,
-                    &func_name,
-                    callee_arity,
-                );
-                maybe_increment_call_memory(
-                    self.process.pid.inner(),
-                    self.process.alloc_words,
-                    &mod_name,
-                    &func_name,
-                    callee_arity,
-                );
-                if self.process.trace_flags != 0
-                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
-                {
-                    let call_args: Vec<Term> = (0..callee_arity as usize)
-                        .map(|i| self.process.x_regs[i].clone())
-                        .collect();
-                    let cur_pid = self.process.pid.inner().clone();
-                    // The caller frame is the running position `(cur_module,
-                    // ip)`: the function making this traced call. O4e `{caller}`
-                    // / `{process_dump}` self-read it here.
-                    let trace_ctx = TraceCallerContext {
-                        cur_module: &self.cur_module,
-                        cur_ip: self.process.ip,
-                        call_stack: &self.process.call_stack,
-                    };
-                    let decision = maybe_emit_call_trace(
-                        ctx.table,
-                        &cur_pid,
-                        &mod_name,
-                        &func_name,
-                        callee_arity,
-                        &call_args,
-                        trace_ctx,
-                    );
-                    if decision.return_trace {
-                        let tracer = ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone());
-                        if let Some(tracer) = tracer {
-                            return_trace_mark = Some(Box::new(ReturnTraceMark {
-                                module: mod_name,
-                                function: func_name,
-                                arity: callee_arity,
-                                tracer,
-                                exception: decision.exception_trace,
-                            }));
-                        }
-                    }
-                }
-            }
-        }
+        // O1: local-call trace + call_count/time/memory. Shared with the
+        // tail-call form (`op_call_only`). Returns the `{return_trace}` mark
+        // (if any) to hang on the frame we push below.
+        let return_trace_mark = self.local_call_trace(target_ip);
 
         // C16: a local `call` always targets a label IN `cur_module` (the
         // `resolve_label(&self.cur_module, ..)` above), so at push time the
@@ -9742,6 +9827,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// call_only {arity, label} -- tail call; no return frame pushed.
     /// Opcode helper for [`Instruction::CallOnly`] (extracted iter 42 Stage 2).
+    ///
+    /// Also handles `call_last` (the IR collapses both into `CallOnly`). A
+    /// local `[local]` trace pattern (`dbg:tpl`) fires on the tail call exactly
+    /// as on the non-tail `call` -- OTP's local breakpoint is per-MFA, not
+    /// per-call-shape -- so the same `local_call_trace` seam runs here. When the
+    /// match spec requests `{return_trace}`, the tail call has no return frame
+    /// to hang the mark on, so insert a synthetic [`TAIL_TRACE_RETURN_SENTINEL`]
+    /// trace frame (OTP grows the stack with a `return_trace` continuation at
+    /// this seam, `erl_trace.c:1062`); `op_return` fires `return_from` and then
+    /// re-returns through the real caller, keeping the tail call's semantics.
     fn op_call_only(
         &mut self,
         arity: &u32,
@@ -9749,7 +9844,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        self.process.ip = resolve_label(&self.cur_module, *label)?;
+        let target_ip = resolve_label(&self.cur_module, *label)?;
+        if let Some(mark) = self.local_call_trace(target_ip) {
+            // `{return_trace}` armed on a tail call: insert the trace return
+            // frame. `caller_y_top` is the current watermark, but the sentinel
+            // path skips the y_top restore (re-returning through the real frame
+            // below restores it), so it is inert here. `return_module` is set to
+            // the current module (non-`None`) purely so a subsequent
+            // cross-module tail call's `stamp_caller_return_module` skips this
+            // synthetic frame and stamps the REAL caller frame below it; the
+            // value itself is never consumed (the sentinel path re-returns
+            // without a module switch).
+            let cur_mod = Arc::clone(&self.cur_module);
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: TAIL_TRACE_RETURN_SENTINEL,
+                return_module: Some(cur_mod),
+                caller_y_top: self.process.y_top,
+                return_trace: Some(mark),
+            });
+        }
+        self.process.ip = target_ip;
         let _ = arity;
         Ok(DispatchStep::Continue)
     }
@@ -13911,6 +14025,70 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 dest_arity,
                                 DispatchOutcome::UserModule,
                             );
+                            // Chain B (f): call_count + call trace for the
+                            // cross-module TAIL call. A `[local]` pattern
+                            // (`dbg:tpl`) fires on the callee regardless of
+                            // how it is reached -- including a `call_ext_only`
+                            // tail call into another module's user code (the
+                            // gen_server / gen mutual-tail pattern). The
+                            // non-tail CallExt arm runs the identical seam; the
+                            // tail arm previously skipped it, dropping the
+                            // `call` event (OTP delivers it). call_count fires
+                            // unconditionally (OTP beam_bp.c model); the emit is
+                            // gated on TRACE_CALLS.
+                            {
+                                use dreamvm_bif_erlang::trace::{
+                                    call_time_enter, maybe_increment_call_count,
+                                    maybe_increment_call_memory,
+                                };
+                                maybe_increment_call_count(module_name, func_name, dest_arity);
+                                call_time_enter(
+                                    self.process.pid.inner(),
+                                    module_name,
+                                    func_name,
+                                    dest_arity,
+                                );
+                                maybe_increment_call_memory(
+                                    self.process.pid.inner(),
+                                    self.process.alloc_words,
+                                    module_name,
+                                    func_name,
+                                    dest_arity,
+                                );
+                            }
+                            let mut return_trace_mark = None;
+                            if self.process.trace_flags != 0 {
+                                let call_args: Vec<Term> = (0..dest.arity as usize)
+                                    .map(|i| self.process.x_regs[i].clone())
+                                    .collect();
+                                let cur_pid = self.process.pid.inner().clone();
+                                let trace_ctx = TraceCallerContext {
+                                    cur_module: &self.cur_module,
+                                    cur_ip: self.process.ip,
+                                    call_stack: &self.process.call_stack,
+                                };
+                                let decision = maybe_emit_call_trace(
+                                    ctx.table,
+                                    &cur_pid,
+                                    module_name,
+                                    func_name,
+                                    dest_arity,
+                                    &call_args,
+                                    trace_ctx,
+                                );
+                                if decision.return_trace
+                                    && let Some(tracer) =
+                                        ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone())
+                                {
+                                    return_trace_mark = Some(Box::new(ReturnTraceMark {
+                                        module: module_name.to_string(),
+                                        function: func_name.to_string(),
+                                        arity: dest_arity,
+                                        tracer,
+                                        exception: decision.exception_trace,
+                                    }));
+                                }
+                            }
                             // Tail call: swap self.cur_module without
                             // pushing a frame. The top return frame
                             // returns to THIS function's caller in the
@@ -13923,11 +14101,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // because `ctx` holds a `&mut self.proc_ctx`
                             // borrow here; the disjoint-field rule lets
                             // the `call_stack` + `cur_module` field
-                            // borrows coexist with it.
+                            // borrows coexist with it. Done BEFORE the
+                            // (optional) tail-trace frame push so the stamp
+                            // repairs the REAL caller frame, not the
+                            // synthetic trace frame.
                             if let Some(frame) = self.process.call_stack.last_mut()
                                 && frame.return_module.is_none()
                             {
                                 frame.return_module = Some(Arc::clone(&self.cur_module));
+                            }
+                            // `{return_trace}` on a tail call: insert the
+                            // synthetic trace return frame (same mechanism as the
+                            // local `op_call_only` path). `return_module` is set
+                            // non-`None` so it is never re-stamped; the sentinel
+                            // path re-returns without consuming it.
+                            if let Some(mark) = return_trace_mark {
+                                let cur_mod = Arc::clone(&self.cur_module);
+                                self.process.call_stack.push(ReturnFrame {
+                                    return_ip: TAIL_TRACE_RETURN_SENTINEL,
+                                    return_module: Some(cur_mod),
+                                    caller_y_top: self.process.y_top,
+                                    return_trace: Some(mark),
+                                });
                             }
                             self.cur_module = Arc::clone(target_mod);
                             self.process.ip = entry_ip;
