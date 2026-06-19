@@ -392,17 +392,14 @@ remaining work items.
   the C4 "long tail CLOSED" claim was over-optimistic. Only the *signal*
   boundary is guarded by construction (`push_signal` auto-`detach_terms`);
   every other boundary is per-call-site `copy_into` that regresses silently.
-  Do: (1) re-run the escape audit over EVERY boundary (mailbox/`deliver_send`,
-  cross-sched signal, ETS read+write, dist send, exception raise, spawn intent,
-  apply-fun/HO-BIF continuation, monitor/link reason); (2) converge boundaries
-  onto single choke-point guards like `push_signal` (e.g. auto-`copy_into` at
-  the mailbox push); (3) add a debug-build invariant checker (like
-  `check_wedge_invariant` / `DREAMVM_GC_VERIFY`) that flags a cross-boundary
-  shared-arena pointer, turning the next regression deterministic. See
-  `docs/process/design-review-2026-06-15.md` #1. **The systematic guard (2) +
-  the debug checker (3) are STILL OWED** -- the 2026-06-18 ETS-write fix was
-  found by ASan after it shipped a crash, exactly the silent-regression mode (3)
-  would have caught.
+  **EXHAUSTIVE AUDIT 2026-06-19: NO open missing-detach instance remains.** All
+  29 cross-boundary escape sites are GUARDED (detach-at-store via
+  `copy_into(off_heap)`) or ROOT-ACROSS-GC (the 4 Term-carrying `Pending*`
+  queues folded into the slot-boundary rootset); the dist_spawn_request-args bug
+  was the last of the class and is fixed. The correctness class is at ZERO open
+  instances -- so the remaining leverage is ENFORCEMENT (make a regression
+  impossible to ship silently), the 3 items below, NOT bug-hunting. See
+  `docs/process/design-review-2026-06-15.md` #1 + the 2026-06-19 audit.
   - **Audit pass 2026-06-18 (the retention boundaries -- terms kept beyond the
     producing process's GC).** VERIFIED-SAFE by reading every store site:
     - **ETS write -- FULLY SWEPT.** `insert_one` + the now-fixed
@@ -489,6 +486,37 @@ remaining work items.
     runtime guard, mirroring the ETS key; a key-side newtype would need a
     `Borrow<Term>` impl for lookups -- deferred as the keys are overwhelmingly
     immediates/atoms.)
+- **ARENA-CHECKER-LIVE (P1 -- the enforcement gap; IMPLEMENTATION IN FLIGHT).**
+  `Term::debug_assert_off_heap` is DORMANT in normal CI: it gates on
+  `arena::leak_poison_enabled()` (`DREAMVM_GC_LEAK_POISON`), which no
+  just/xtask/CI path sets -- so `cargo test --features unsafe-arena` never
+  exercises it and a future missed detach ships as ASan-only UB. Fix: gate on
+  `cfg!(debug_assertions) || leak_poison_enabled()` so every existing
+  `debug_assert_off_heap` call (ETS `Stored`, persistent_term `OffHeap`,
+  monitor-tag, spawn-args) becomes a live tripwire in the default debug/test
+  sweep (O(term) walk, debug-only, off the cons hot path; zero-cost in release
+  + under flip-OFF). Add the missing `debug_assert_off_heap` to
+  `detach_timer_terms` (the one sibling lacking it). The 2026-06-19 audit
+  predicts a CLEAN run (no open instance) -- this is a permanent regression
+  guard, not a bug fix.
+- **ARENA-OFFHEAP-NEWTYPE (P2 -- converge per-site copy_into onto choke-points).**
+  Introduce `dreamvm_term::OffHeapTerm` (private field, sole ctor `detach` =
+  `copy_into(off_heap)` + `debug_assert_off_heap`), generalising the proven
+  `ets::Stored` / `persistent_term::OffHeap` newtypes. Re-base both onto it;
+  convert `dreamvm-timer::TimerEntry.{dest,msg}` to `OffHeapTerm` so the timer
+  detach is UNSKIPPABLE at compile time (closes the gap that `detach_timer_terms`
+  is hand-called at 4 sites). Per-site `copy_into` into LIVE arenas (mailbox
+  send, trap-result resume, ETS read copy-out) stays raw -- destination is a
+  live arena, not off-heap; ARENA-CHECKER-LIVE covers those.
+- **ARENA-PENDING-ROOTSET-EXHAUSTIVE (P2 -- self-enforcing rootset).** The
+  `pending_dist_*` queues use root-across-GC (`ProcessTable::pending_dist_term_roots_mut`,
+  `table.rs:1237`), a HAND-MAINTAINED list with no compile guard -- a new
+  `Pending*` struct that adds a `Term` field and is forgotten silently UAFs.
+  Refactor the rootset builder to destructure each `Pending*` with an EXHAUSTIVE
+  field pattern (no `..`), mirroring `Signal::detach_terms`' exhaustive match, so
+  a new Term-carrying field fails to COMPILE until rooted. Term-free `Pending*`
+  (Monitor/Demonitor/Link/Unlink/SpawnReply) stay out of the rootset by
+  construction.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
@@ -1465,20 +1493,39 @@ direction already settled.
   `system_version`, the CLI boot/daemon banners, and the CBOR crashdump
   header. Bump `Cargo.toml workspace.package.version` when v0.6
   versioning is decided; the strings self-heal.
-- **Dynamic-apply intercept residuals (Gate-1).** The runtime-state, pdict,
-  ProcessBifTable, and synchronous non-runtime families now reach the ordinary
-  dynamic sites (`Apply`, `ApplyLast`, `call_fun`, and `erlang:apply/2,3`), so
-  `code:is_loaded/1` through each shape dispatches like direct `CallExt`
-  (`code_intercept_reaches_dynamic_apply_sites`). `apply_fun_inner` also
-  threads pdict, runtime-state, ProcessBifTable, `persistent_term`, sync
-  `file:*`, and sync `code:*` for native HO callbacks
-  (`interp_intercepts_via_higher_order_bif_apply_fun`,
-  `pdict_via_higher_order_bif_apply_fun`). REMAINING: trapping or otherwise
-  step-shaped intercepts are still not uniformly modeled through every dynamic
-  site, especially port/send, `code:{purge,soft_purge}`, async
-  `file:{pread,pwrite}`, hibernate, and cross-process `process_info` /
-  `check_process_code`. Finish those as a trap-capable dynamic-intercept helper
-  instead of adding more term-only one-offs.
+- **Consolidate dynamic-apply intercept dispatch (Gate-1; DESIGNED 2026-06-19,
+  spans `dreamvm-interp` only).** The direct-call path
+  (`op_call_ext`/`op_call_ext_only`) routes every intercept family -- term-only
+  AND trapping/step-shaped (port, `erlang:send` to a port, `check_process_code`,
+  cross-process `process_info`, `hibernate`, async `file:pread/pwrite`,
+  `code:{purge,soft_purge}`) plus the HO tables (lists/maps/ets/ssl) -- through
+  one ordered chain of `try_intercept_*(... is_tail)` helpers returning
+  `DispatchStep`. The dynamic sites (`Apply`/`ApplyLast` opcodes, external-fun
+  `call_fun`, `erlang:apply/2,3`) hand-roll a SHORTER chain over term-only
+  `*_for_apply` shadows, so the trapping families + HO tables are unreachable via
+  apply. **Real divergences (narrow):** `apply(erlang, hibernate, [M,F,A])` and
+  `apply(code, {purge,soft_purge}, [...])` fall through to a doomed
+  autoload/`undef` (shell/`erpc`/`release_handler` route through apply); the rest
+  (port ops, async file, cross-process `process_info`, `maps:iterator/2`
+  fun-order via apply) are latent (no current consumer) but close for free.
+  **Fix = ONE consolidation, not N one-offs:** extract the direct-path chain into
+  `dispatch_resolved_mfa(module, func, arity, site) -> MfaDispatchOutcome`; have
+  the dynamic sites splat args into x_regs (`install_dynamic_apply_args`) + call
+  it; delete `dispatch_sync_intercept_for_apply`/`dispatch_runtime_bif_for_apply`/
+  `dispatch_pdict_bif_for_apply`. Land as: Step 1 pure refactor (NO behaviour
+  change, full 6245-test suite + flip-OFF reference green -- the risk-bearing
+  step, do in isolation), Step 2 route dynamic sites, Step 3 close the HO-BIF
+  top-level-tail-call `UnsupportedInstruction` arm (the `APPLY_FUN_TAIL_RETURN`
+  frame already exists), Step 4 harden the `apply_fun_interp_fault` cold path to
+  a typed `system_limit` (the fabricated `apply_fun_interp_fault:*` atom is a
+  silent-divergence smell). Differential `.beam` oracles vs C BEAM (hibernate,
+  code:purge, maps:iterator via apply). NOTE the design CORRECTED two stale
+  framings: `maps:iterator/2` fun-order is ALREADY correct (the
+  `is_maps_iterator_fun_order` skip-guard + the `maps_iterator_fun` oracle), and
+  the HO-BIF trap-resume substrate is DONE (all 7 lists HO BIFs + maps combiners
+  + `ets:foldl/foldr` already trap-resume across all items via
+  `ApplyFunContinuation`; `dreamvm-bif-lists/src/lib.rs:30-33` + `plan.md:336` say
+  otherwise and are stale -- fix in Step 5).
 - **ETS compiled match-spec must be a magic ref -- GOVERNED BY ADR 0013
   (chunk N5).** `ets:match_spec_compile/1` returns `{'$dream_ms', Spec}`
   (a tuple); OTP returns a MAGIC REF (`erts_db_make_match_prog_ref`), and
@@ -1509,12 +1556,6 @@ direction already settled.
   crashes `undef` async. The real gap was the missing local
   `erts_internal:spawn_request/4` BIF (a local `spawn_request` faulted
   `undef` at the call site); now landed in `dreamvm-bif-erlang`.
-- **interp HO-BIF trap-resume substrate.** A `.beam` fun passed to a
-  native HO BIF (`lists:sort/2`, `filtermap/2`) parking on `receive`
-  trips the `apply_fun` fault instead of trap-resuming. The substrate
-  half (`setup_closure_entry`/`ApplyFunCall`, interp lib.rs ~4604-4660)
-  is still deferred. (Related: the `apply_fun` substrate smell in the
-  cross-cutting observations.)
 - **Self-mailbox sweep -- pg `demonitor/2` flush (the last consumer; primitive
   + inet leg SHIPPED).** The `Process::sweep_mailbox`/`ProcessTable::sweep_self_mailbox`
   primitive + `ProcessBifCtx::flush_mailbox_matching` shipped, and the inet
