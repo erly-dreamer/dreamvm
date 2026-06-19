@@ -423,6 +423,31 @@ pub fn bif_abs(a: Term) -> Result<Term, Exception> {
 /// non-numbers raise badarg.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_misc.c::ceil_1`.
+/// Convert an already-rounded finite float to an integer `Term`, promoting to
+/// a bignum when the value does not fit in an `i64`.
+///
+/// The upper-bound test is STRICT against 2^63: `i64::MAX` (2^63 - 1) is not
+/// representable as `f64`, so `i64::MAX as f64` rounds UP to 2^63. A `v <=
+/// i64::MAX as f64` check therefore wrongly accepts the float 2^63 and then
+/// saturates `2^63 as i64` back to i64::MAX (2^63 - 1) -- the exact value
+/// `round(9223372036854775807.0)` returned before this helper. `i64::MIN`
+/// (-2^63) IS exactly representable, so the lower bound is a non-strict `>=`.
+/// Within `[i64::MIN as f64, 2^63)` the `v as i64` cast is exact.
+///
+/// Shared by `ceil/1`, `floor/1`, `trunc/1`, and `round/1`; callers compute
+/// the rounded value and must rule out non-finite floats first.
+fn float_to_integer_term(v: f64) -> Result<Term, Exception> {
+    // 2^63, exactly representable as f64; equals -(i64::MIN as f64).
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if v >= i64::MIN as f64 && v < TWO_POW_63 {
+        Ok(Term::from(v as i64))
+    } else {
+        let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(v)
+            .ok_or_else(Exception::badarg_no_interner)?;
+        Ok(Term::bigint_or_int(big))
+    }
+}
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "ceil", arity = 1, cost = 2)]
 pub fn bif_ceil(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -431,14 +456,7 @@ pub fn bif_ceil(a: Term) -> Result<Term, Exception> {
             if !f.is_finite() {
                 return Err(Exception::badarg_no_interner());
             }
-            let v = f.ceil();
-            if v >= i64::MIN as f64 && v <= i64::MAX as f64 {
-                Ok(Term::from(v as i64))
-            } else {
-                let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(v)
-                    .ok_or_else(Exception::badarg_no_interner)?;
-                Ok(Term::bigint_or_int(big))
-            }
+            float_to_integer_term(f.ceil())
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -458,14 +476,7 @@ pub fn bif_floor(a: Term) -> Result<Term, Exception> {
             if !f.is_finite() {
                 return Err(Exception::badarg_no_interner());
             }
-            let v = f.floor();
-            if v >= i64::MIN as f64 && v <= i64::MAX as f64 {
-                Ok(Term::from(v as i64))
-            } else {
-                let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(v)
-                    .ok_or_else(Exception::badarg_no_interner)?;
-                Ok(Term::bigint_or_int(big))
-            }
+            float_to_integer_term(f.floor())
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -510,21 +521,10 @@ pub fn bif_trunc(a: Term) -> Result<Term, Exception> {
                 // overflow.
                 return Err(Exception::badarg_no_interner());
             }
-            let truncated = f.trunc();
             // Stay in i64 if it fits; otherwise promote via BigInt so we
-            // never silently saturate on an `as i64` cast of an out-of-
-            // range float (which is undefined in older Rust and clamps
-            // in newer versions -- either way wrong).
-            if truncated >= i64::MIN as f64 && truncated <= i64::MAX as f64 {
-                Ok(Term::from(truncated as i64))
-            } else {
-                // `from_f64` returns None for NaN / Infinity; we already
-                // ruled those out via the is_finite check above, so a None
-                // here is a contract violation.
-                let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(truncated)
-                    .ok_or_else(Exception::badarg_no_interner)?;
-                Ok(Term::bigint_or_int(big))
-            }
+            // never silently saturate on an `as i64` cast of an out-of-range
+            // float. See `float_to_integer_term` for the strict 2^63 bound.
+            float_to_integer_term(f.trunc())
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -559,14 +559,7 @@ pub fn bif_round(a: Term) -> Result<Term, Exception> {
             if !f.is_finite() {
                 return Err(Exception::badarg_no_interner());
             }
-            let rounded = f.round();
-            if rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64 {
-                Ok(Term::from(rounded as i64))
-            } else {
-                let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(rounded)
-                    .ok_or_else(Exception::badarg_no_interner)?;
-                Ok(Term::bigint_or_int(big))
-            }
+            float_to_integer_term(f.round())
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -590,6 +583,42 @@ mod tests {
             "expected badarith, got {:?}",
             err.value
         );
+    }
+
+    #[test]
+    fn round_at_two_pow_63_promotes_to_bignum() {
+        // 9223372036854775807.0 parses to the f64 2^63 (i64::MAX is not
+        // representable as f64; nearest is 2^63). round/trunc/ceil/floor must
+        // promote to the bignum 9223372036854775808, NOT saturate to i64::MAX.
+        // OTP 29.0.1: round(9223372036854775807.0) -> 9223372036854775808.
+        let two_pow_63 = Term::from(9_223_372_036_854_775_808.0_f64);
+        let expected = "9223372036854775808";
+        for f in [
+            bif_round_inner(two_pow_63.clone()),
+            bif_trunc_inner(two_pow_63.clone()),
+            bif_ceil_inner(two_pow_63.clone()),
+            bif_floor_inner(two_pow_63.clone()),
+        ] {
+            let got = f.expect("must not raise");
+            assert!(
+                matches!(got.view(), ReprView::BigInt(b) if b.to_string() == expected),
+                "expected bignum {expected}, got {:?}",
+                got.view()
+            );
+        }
+    }
+
+    #[test]
+    fn round_within_i64_range_stays_small() {
+        // A mid-range value rounds half-away-from-zero and stays a small int.
+        let got = bif_round_inner(Term::from(2.5_f64)).expect("must not raise");
+        assert!(matches!(got.view(), ReprView::Int(3)));
+        // A large-but-in-range value (< 2^63) is exact via the i64 path -- no
+        // saturation. (Representation may be Int or BigInt depending on the
+        // immediate-int width; assert the VALUE, not the repr.)
+        let big_in_range = 9_000_000_000_000_000_000.0_f64; // < 2^63
+        let got = bif_round_inner(Term::from(big_in_range)).expect("must not raise");
+        assert_eq!(got, Term::from(9_000_000_000_000_000_000_i64));
     }
 
     #[test]
