@@ -5333,6 +5333,12 @@ fn dispatch_erlang_runtime_bif(
                 None => Some(Err(Exception::badarg_no_interner())),
             }
         }
+        // erlang:match_spec_test/3 -- validate + run a match spec (ets:select /
+        // trace:function dialects). Backs dbg:lint_tp/1 and ets:test_ms/2; the
+        // et_collector trace_global path crashed without it. Reuses the
+        // dreamvm-ets match-spec engine (the same engine ETS select + live
+        // tracing share, mirroring OTP's db_prog_match reuse).
+        ("match_spec_test", 3) => dispatch::runtime_match_spec::dispatch_match_spec_test(args),
         // erlang:halt/{0,1,2} -- flush=true integer-status path.
         //
         // OTP's `halt_2` defaults to `flush=true` (halt/0, halt/1-integer,

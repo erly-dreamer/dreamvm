@@ -1196,6 +1196,23 @@ Items the design deliberately does NOT own (kept here):
   non-tail position (erlang_runtime_bifs.rs already uses arithmetic
   pins; the rest of the tree is unaudited).
 
+- **`local` call-trace delivery (`dbg:tpl` / `[local]` flag).** Found in
+  the scheduler-monitoring/runtime_tools sweep: `erlang:trace_pattern({M,F,'_'},
+  true, [local])` + `erlang:trace(Pid, true, [call])` does NOT deliver a
+  `{trace, Pid, call, {M,F,Args}}` message to the tracer in DREAM (differential:
+  OTP delivers 1, DREAM 0 on the minimal repro). This is the mechanism behind
+  `dbg:tpl/2,3` and `et_collector:start_link([{trace_global, true}, ...])`: the
+  et backend now *starts* and validates patterns (the `match_spec_test/3` crash
+  is fixed -- see below), but `et:trace_me/5` calls are not collected because the
+  `local` call trace on `et:trace_me` never fires. DREAM's trace registry serves
+  `global`/`meta`/call-count/call-time patterns; the per-process `local`
+  call-trace-message delivery path to a process tracer is the gap. OTP source:
+  `erts/emulator/beam/erl_bif_trace.c::trace_pattern_3` (`local` flag) +
+  `erl_trace.c` call-trace message emit. Owner: interp + dreamvm-trace. Note:
+  `erlang:match_spec_test/3` (the `dbg:lint_tp` / `ets:test_ms` validation BIF,
+  and the prior et `trace_global` crash) is now IMPLEMENTED (interp
+  `runtime_match_spec`, reusing the dreamvm-ets match-spec engine, byte-exact vs
+  OTP 29.0.1 for table/trace/error/return_trace/message shapes).
 - **Dispatch-trace residuals.** `trace_send_bif` is sprinkled at six
   dispatch sites because no shared interp-side wrapper exists around
   `ctx.process_bif_table.dispatch` (different borrow/arg shapes per

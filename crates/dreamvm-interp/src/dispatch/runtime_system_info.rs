@@ -691,6 +691,116 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //   `system_cpudata == NULL`.
         "cpu_topology" => Some(atom("undefined")),
 
+        // `{cpu_topology, defined}` / `{cpu_topology, detected}` -- flattened
+        // by the lib.rs tuple-key dispatch to these string keys. OTP returns
+        // the user-`defined` topology (or `undefined`) and the `detected`
+        // physical topology (or `undefined` in containers/VMs). DREAM has no
+        // hwloc integration and cannot detect topology, so both are
+        // `undefined` -- the same honest answer as the bare `cpu_topology`
+        // arm above. OTP source: erl_cpu_topology.c:1564-1566.
+        "cpu_topology_defined" | "cpu_topology_detected" => Some(atom("undefined")),
+
+        // The `system_information:report/0` diagnostic keys.
+        //
+        // `system_information:erlang_system_info/0` (runtime_tools) folds a
+        // fixed list of `system_info/1` keys into its report. A `badarg` on
+        // any one crashes the whole report -- and `system_information` is a
+        // production diagnostic (`report/0`, `to_file/1`, used by the
+        // crashdump tooling). OTP never raises on these. DREAM has no ERTS
+        // allocator, no dirty schedulers, and no native poll set, so each
+        // returns a tolerable OTP-typed shape (the "emulated value for tool
+        // parity" pattern, same as `alloc_util_allocators` and `version`).
+
+        // `allocator` -- OTP shape `{Allocator, Version, Features, Settings}`
+        // (erl_bif_info.c::system_info_1 `am_allocator`). DREAM's allocator is
+        // not ERTS alloc_util, so we report an honest 4-tuple: a `dream`
+        // allocator name, an empty version, and no features/settings. The
+        // alloc-name list lives separately in `alloc_util_allocators`.
+        "allocator" => Some(tuple(vec![
+            atom("dream"),
+            Term::nil(),
+            Term::nil(),
+            Term::nil(),
+        ])),
+
+        // `check_io` -- OTP returns a list of per-poll-set proplists describing
+        // the `erts_poll` state. DREAM drives IO through the tokio reactor, not
+        // `erts_poll`, so there is no poll-set to describe: an empty list is the
+        // honest, OTP-typed (list) answer.
+        "check_io" => Some(Term::nil()),
+
+        // `scheduler_bind_type` -- the atom describing how schedulers are bound
+        // to logical CPUs. DREAM does not bind schedulers, matching OTP's
+        // default `unbound`. OTP source: erl_bif_info.c `am_scheduler_bind_type`.
+        "scheduler_bind_type" => Some(atom("unbound")),
+
+        // `scheduler_bindings` -- a tuple with one binding atom per scheduler.
+        // DREAM binds no schedulers, so every entry is `unbound`. The tuple
+        // arity tracks the scheduler count (1 by default).
+        "scheduler_bindings" => {
+            let n = ctx
+                .scheduler_info
+                .map(|s| s.scheduler_count as usize)
+                .unwrap_or(1);
+            Some(tuple(vec![atom("unbound"); n.max(1)]))
+        }
+
+        // `compat_rel` -- the OTP compatibility release as an integer (the
+        // `+R<N>` flag, default = current OTP major). DREAM tracks the pinned
+        // OTP major. OTP source: erl_bif_info.c `am_compat_rel`.
+        "compat_rel" => Some(Term::from(
+            PINNED_OTP_MAJOR
+                .parse::<i64>()
+                .expect("OTP major is numeric"),
+        )),
+
+        // `schedulers_state` -- `{Configured, Online, Available}` (all the
+        // normal-scheduler count). DREAM runs N normal schedulers, all online
+        // and available. OTP source: erl_bif_info.c `am_schedulers_state`.
+        "schedulers_state" => {
+            let n = ctx
+                .scheduler_info
+                .map(|s| s.scheduler_count as i64)
+                .unwrap_or(1);
+            Some(tuple(vec![Term::from(n), Term::from(n), Term::from(n)]))
+        }
+
+        // `emu_args` -- OTP returns the raw emulator argv as a list of
+        // charlists. DREAM's CLI does not thread the original argv down to the
+        // VM, and `system_information` only embeds this verbatim, so an empty
+        // list is the tolerable OTP-typed answer.
+        "emu_args" => Some(Term::nil()),
+
+        // `ethread_info` -- OTP reports the ethread (native threading) library
+        // build info. DREAM does not use ethread; an empty list is the
+        // tolerable OTP-typed answer.
+        "ethread_info" => Some(Term::nil()),
+
+        // `beam_jump_table` -- whether the emulator was built with a threaded /
+        // jump-table dispatch. DREAM's interpreter dispatches via a match that
+        // the compiler lowers to a jump table, so `true` is the faithful
+        // answer. OTP source: erl_bif_info.c `am_beam_jump_table`.
+        "beam_jump_table" => Some(atom("true")),
+
+        // `taints` -- the list of NIF/driver names that have "tainted" the VM
+        // (loaded native code). DREAM loads no ERTS NIFs/drivers, so the list
+        // is empty. OTP source: erl_bif_info.c `am_taints`.
+        "taints" => Some(Term::nil()),
+
+        // `compile_info` -- OTP shape `[{ldflags, _}, {cflags, _}, {config_h, _}]`,
+        // the C-build flags the emulator was compiled with (erl_bif_info.c
+        // `am_compile_info`). DREAM is a Rust VM with no C build, so the three
+        // keys carry empty charlists -- present so `system_information:to_fd/1`
+        // (system_information.erl:540) can embed it without crashing.
+        "compile_info" => {
+            let pair = |k: &str| tuple(vec![atom(k), Term::nil()]);
+            let mut list = Term::nil();
+            for k in ["config_h", "cflags", "ldflags"] {
+                list = Term::cons(pair(k), list);
+            }
+            Some(list)
+        }
+
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
         // empirical Phase 3 loop will surface specific keys to add.)
@@ -1366,6 +1476,157 @@ mod tests {
             Some(super::NIF_VERSION),
             "system_info(nif_version) must be the charlist \"2.18\""
         );
+    }
+
+    // ----------------------------------------------------------------------
+    // system_information:report/0 diagnostic keys
+    //
+    // `system_information:erlang_system_info/0` (runtime_tools) folds a fixed
+    // list of `erlang:system_info/1` keys into its report. Any key that raises
+    // `badarg` crashes the whole report -- a production diagnostic
+    // (`system_information:report/0`, `to_file/1`) must not crash. OTP 29.0.1
+    // differential: every key below returns a value, never badarg. DREAM has
+    // no ERTS allocator / dirty schedulers / native poll set, so these are
+    // tolerable OTP-typed shapes (the same "emulated name for tool parity"
+    // pattern as `alloc_util_allocators` and `version`).
+    //
+    // These tests are failing-first: before the matching arms existed,
+    // `system_info_value` returned `None` (caller raises badarg) for each.
+    // ----------------------------------------------------------------------
+
+    #[test]
+    fn report_diagnostic_keys_never_badarg() {
+        // The exact key list system_information:erlang_system_info/0 folds
+        // (runtime_tools/src/system_information.erl). Each must be Some(_) so
+        // the report does not crash mid-fold.
+        for key in [
+            "allocator",
+            "check_io",
+            "scheduler_bind_type",
+            "scheduler_bindings",
+            "compat_rel",
+            "schedulers_state",
+            "emu_args",
+            "ethread_info",
+            "beam_jump_table",
+            "taints",
+            // `system_information:to_fd/1` also folds compile_info into the
+            // report (system_information.erl:540).
+            "compile_info",
+        ] {
+            assert!(
+                si(key).is_some(),
+                "system_info({key}) must be Some(_) -- system_information:report/0 folds it"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_topology_defined_and_detected_are_some() {
+        // Tuple keys flatten to "cpu_topology_defined" / "cpu_topology_detected"
+        // in the lib.rs dispatch. OTP returns `undefined` / a topology term;
+        // DREAM has no hwloc so both are `undefined` -- but never badarg.
+        assert!(si("cpu_topology_defined").is_some());
+        assert!(si("cpu_topology_detected").is_some());
+    }
+
+    #[test]
+    fn compat_rel_is_otp_major_integer() {
+        // OTP 29.0.1: erlang:system_info(compat_rel) = 29 (an integer).
+        let t = si("compat_rel").expect("compat_rel must be Some");
+        assert_eq!(
+            t,
+            Term::from(29_i64),
+            "compat_rel must be the OTP major int"
+        );
+    }
+
+    #[test]
+    fn schedulers_state_is_configured_online_available_tuple() {
+        // OTP shape: {Configured, Online, Available}. DREAM's test ctx has no
+        // scheduler_info, so it defaults to 1 scheduler -> {1,1,1}.
+        let t = si("schedulers_state").expect("schedulers_state must be Some");
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!("schedulers_state must be a 3-tuple, got {t:?}");
+        };
+        assert_eq!(elems.len(), 3, "schedulers_state must be a 3-tuple");
+        for e in elems.iter() {
+            assert!(e.is_integer(), "schedulers_state elements must be integers");
+        }
+    }
+
+    #[test]
+    fn scheduler_bind_type_is_unbound() {
+        let t = si("scheduler_bind_type").expect("scheduler_bind_type must be Some");
+        let ReprView::Atom(a) = t.view() else {
+            panic!("scheduler_bind_type must be an atom, got {t:?}");
+        };
+        assert_eq!(a.atom().as_str(), "unbound");
+    }
+
+    #[test]
+    fn scheduler_bindings_is_tuple_of_unbound() {
+        // OTP shape: a tuple with one `unbound` atom per scheduler. DREAM's
+        // test ctx defaults to 1 scheduler -> {unbound}.
+        let t = si("scheduler_bindings").expect("scheduler_bindings must be Some");
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!("scheduler_bindings must be a tuple, got {t:?}");
+        };
+        assert!(!elems.is_empty(), "scheduler_bindings must be non-empty");
+        for e in elems.iter() {
+            let ReprView::Atom(a) = e.view() else {
+                panic!("scheduler_bindings elements must be atoms");
+            };
+            assert_eq!(a.atom().as_str(), "unbound");
+        }
+    }
+
+    #[test]
+    fn beam_jump_table_is_true() {
+        let t = si("beam_jump_table").expect("beam_jump_table must be Some");
+        let ReprView::Atom(a) = t.view() else {
+            panic!("beam_jump_table must be an atom, got {t:?}");
+        };
+        assert_eq!(a.atom().as_str(), "true");
+    }
+
+    #[test]
+    fn taints_and_list_keys_are_proper_lists() {
+        // taints / check_io / emu_args / ethread_info are lists in OTP.
+        // DREAM returns tolerable (possibly empty) proper lists.
+        for key in ["taints", "check_io", "emu_args", "ethread_info"] {
+            let t = si(key).unwrap_or_else(|| panic!("{key} must be Some"));
+            assert!(
+                matches!(t.view(), ReprView::Nil | ReprView::Cons(_, _)),
+                "system_info({key}) must be a proper list, got {t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_info_is_proplist_with_otp_keys() {
+        // OTP shape: [{ldflags, CharList}, {cflags, CharList}, {config_h, CharList}].
+        // DREAM has no C build flags; the values are empty charlists but the
+        // keys must be present (system_information embeds it verbatim).
+        let t = si("compile_info").expect("compile_info must be Some");
+        for key in ["ldflags", "cflags", "config_h"] {
+            assert!(
+                proplist_find(&t, key).is_some(),
+                "compile_info must carry the {key} key"
+            );
+        }
+    }
+
+    #[test]
+    fn allocator_is_otp_shaped_4_tuple() {
+        // OTP shape: {Allocator, Version, Features, Settings}. DREAM has no
+        // ERTS allocator; a minimal honest 4-tuple keeps system_information
+        // from crashing while not faking ERTS internals.
+        let t = si("allocator").expect("allocator must be Some");
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!("allocator must be a tuple, got {t:?}");
+        };
+        assert_eq!(elems.len(), 4, "allocator must be a 4-tuple");
     }
 
     /// Scan a proplist (cons-list of 2-tuples) for a key atom; return its value.
