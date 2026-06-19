@@ -190,22 +190,14 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // Each tuple is `{pos_integer(), non_neg_integer(), non_neg_integer()}`:
         // scheduler-id (1-based), active microseconds, total microseconds.
         //
-        // DREAM has one scheduler; returns a single-element list.
+        // Delegates to the per-scheduler accessor (faithful at +S>1; the
+        // single-scheduler N=1 default is the one-element list it returns).
         //
         // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` ->
         // `gather_sched_wall_time_result`; underlying data from
         // `erts/emulator/beam/erl_process.c::erts_get_sched_wall_time`.
         "scheduler_wall_time" | "scheduler_wall_time_all" => {
-            use std::sync::atomic::Ordering;
-            let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
-            if !vm.wall_time_enabled.load(Ordering::Relaxed) {
-                return Some(atom("undefined"));
-            }
-            let active = vm.active_us.load(Ordering::Relaxed) as i64;
-            let total = vm.total_us.load(Ordering::Relaxed) as i64;
-            // `{1, ActiveUs, TotalUs}` -- scheduler-id 1, single scheduler.
-            let entry = tuple(vec![int(1), int(active), int(total)]);
-            Some(Term::cons(entry, Term::nil()))
+            Some(dreamvm_bif_erlang::scheduler_wall_time::statistics_result())
         }
         // microstate accounting: per-scheduler thread-state timing.
         //
