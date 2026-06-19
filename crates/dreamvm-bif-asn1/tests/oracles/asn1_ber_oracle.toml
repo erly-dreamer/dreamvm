@@ -241,6 +241,51 @@ expected_value_hex = "07"
 expected_rest_hex = "dead"
 
 [[entries]]
+name = "indefinite_constructed"
+bif = "decode_ber_tlv"
+input_hex = "a08002012a0000"
+expected_tag = 131072
+expected_value_kind = "constructed"
+expected_child_count = 1
+expected_rest_hex = ""
+
+[[entries]]
+name = "indefinite_nested"
+bif = "decode_ber_tlv"
+input_hex = "a080a18002010100000000"
+expected_tag = 131072
+expected_value_kind = "constructed"
+expected_child_count = 1
+expected_rest_hex = ""
+
+[[entries]]
+name = "long_form_length_200"
+bif = "decode_ber_tlv"
+input_hex = "0481c8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+expected_tag = 4
+expected_value_kind = "primitive"
+expected_value_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+expected_rest_hex = ""
+
+[[entries]]
+name = "long_form_tag_app100"
+bif = "decode_ber_tlv"
+input_hex = "5f6401aa"
+expected_tag = 65636
+expected_value_kind = "primitive"
+expected_value_hex = "aa"
+expected_rest_hex = ""
+
+[[entries]]
+name = "noncanonical_long_length"
+bif = "decode_ber_tlv"
+input_hex = "048400000003aabbcc"
+expected_tag = 4
+expected_value_kind = "primitive"
+expected_value_hex = "aabbcc"
+expected_rest_hex = ""
+
+[[entries]]
 name = "roundtrip_sequence_large_int"
 bif = "roundtrip"
 input_hex = "3005020300ffe1"
@@ -251,6 +296,18 @@ name = "roundtrip_private_constructed"
 bif = "roundtrip"
 input_hex = "e1040402aabb"
 expected_roundtrip_hex = "e1040402aabb"
+
+[[entries]]
+name = "roundtrip_indefinite_to_definite"
+bif = "roundtrip"
+input_hex = "a08002012a0000"
+expected_roundtrip_hex = "a00302012a"
+
+[[entries]]
+name = "roundtrip_rsa_private_key_der"
+bif = "roundtrip"
+input_hex = "3082013a020100024100c8cdf7a882fc30752204176e20c5854aabf1a438958b1c67a480c887a59167eba6fefbee596efa0a07f82fe79c7ecf06bf3421ba279102f3aac74b193f591efd0203010001024060706318004884314d33efd8c94e73b4a81db68422761c1f3ea74727b681be0959bd0697a197515b68f59e98629fa3cd3e7d3757f167b76610236c0c8633a4e1022100f5d3385d29afdb0d28f3cf95ee954e1fafd381d21b21049997a6a1cfe39b5195022100d11db4e7c3f66fde70feee32e050997b972f94d3d08bac5a313de42e64db8dc902210090c65dca98538659c0c59e7af9b11afa946da7665b2dddecab20aae9a96d7ee50220290705093bbf4bef7e87e5c001968ea65ae130f7e5c0a18e087f36178c1e2f5102206ed2946a59923756935cbc8822c687b86504dd28ceb8ec7d7e3d53ce002bb9b1"
+expected_roundtrip_hex = "3082013a020100024100c8cdf7a882fc30752204176e20c5854aabf1a438958b1c67a480c887a59167eba6fefbee596efa0a07f82fe79c7ecf06bf3421ba279102f3aac74b193f591efd0203010001024060706318004884314d33efd8c94e73b4a81db68422761c1f3ea74727b681be0959bd0697a197515b68f59e98629fa3cd3e7d3757f167b76610236c0c8633a4e1022100f5d3385d29afdb0d28f3cf95ee954e1fafd381d21b21049997a6a1cfe39b5195022100d11db4e7c3f66fde70feee32e050997b972f94d3d08bac5a313de42e64db8dc902210090c65dca98538659c0c59e7af9b11afa946da7665b2dddecab20aae9a96d7ee50220290705093bbf4bef7e87e5c001968ea65ae130f7e5c0a18e087f36178c1e2f5102206ed2946a59923756935cbc8822c687b86504dd28ceb8ec7d7e3d53ce002bb9b1"
 
 [[entries]]
 name = "decode_err_truncated_tag"
@@ -286,6 +343,20 @@ bif = "decode_error"
 input_hex = "0288ffffffffffffffff"
 expected_decode_error_reason = "invalid_length"
 expected_decode_error_pos = 6
+
+[[entries]]
+name = "decode_err_long_tag_short_body"
+bif = "decode_error"
+input_hex = "bf876801aa"
+expected_decode_error_reason = "invalid_value"
+expected_decode_error_pos = 4
+
+[[entries]]
+name = "decode_err_indefinite_truncated"
+bif = "decode_error"
+input_hex = "a08002012a"
+expected_decode_error_reason = "invalid_length"
+expected_decode_error_pos = 5
 
 [[entries]]
 name = "encode_primitive_int"
