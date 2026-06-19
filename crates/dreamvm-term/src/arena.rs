@@ -430,6 +430,31 @@ pub fn addr_in_registered_region(addr: usize) -> bool {
     foreign_registry::owner_of(addr).is_some()
 }
 
+/// `true` if `addr` is a cons cell owned by the young `Region` currently installed
+/// as this thread's process arena ([`current_arena_ptr`]).
+///
+/// This is the registry-free arm of the off-heap store checker
+/// ([`Term::first_arena_resident`]): the `foreign_registry` is populated only
+/// under `DREAMVM_GC_LEAK_POISON` (the scheduler calls `record_region_ranges`
+/// only then), so a plain `cargo test --features unsafe-arena` run leaves it
+/// empty. Reading the installed arena directly arms the boundary guard in EVERY
+/// debug/test build without scheduler/GC cooperation, and it is live (no
+/// captured-range staleness as slabs grow mid-slot). It answers exactly the
+/// escape the guard forbids: a cell built in the running slot's young region that
+/// a store site shared into long-lived state without `copy_into(off_heap())`.
+///
+/// `false` when no arena is installed (outside a process slot -- loader literals,
+/// BIF setup, the test harness) or inside a `copy_into` scope (the dangling
+/// sentinel): the cons is off-heap there, which is the invariant.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub fn addr_in_current_arena(addr: usize) -> bool {
+    let arena = current_arena_ptr();
+    if arena.is_null() || arena == copy_into_sentinel() {
+        return false;
+    }
+    crate::arena_kernel::region_owns_addr_via_ptr(arena, addr)
+}
+
 /// Cached `DREAMVM_GC_LEAK_POISON` gate. The store-site off-heap checker
 /// ([`Term::first_arena_resident`] callers) reads this once so it is a single
 /// relaxed load on the hot path when the diagnostic is off -- the registry it

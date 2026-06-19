@@ -519,13 +519,17 @@ impl Term {
 
     /// Store-site off-heap invariant checker (the ownership-boundary escape audit's
     /// debug guard). The address of the first cell in this term's closure that is
-    /// resident in a registered young `Region` (a process-collectable arena cell),
-    /// or `None` when the term is fully off-heap (`Box`-RAII / literal). Every
-    /// ETS / `persistent_term` write must store an off-heap term (via
+    /// resident in a collectable young `Region` (a process-GC'd arena cell), or
+    /// `None` when the term is fully off-heap (`Box`-RAII / literal). Every ETS /
+    /// `persistent_term` write must store an off-heap term (via
     /// `copy_into(Arena::off_heap())`); a `Some` here at a store site names a path
     /// that shared a collectable cell into long-lived storage -- the
-    /// use-after-free class. Meaningful only under `DREAMVM_GC_LEAK_POISON`
-    /// (callers gate on [`crate::arena::leak_poison_enabled`]).
+    /// use-after-free class.
+    ///
+    /// A cell counts as resident if the currently-installed process arena owns it
+    /// (the registry-free signal that arms the guard in every debug/test build) OR
+    /// it falls in a `DREAMVM_GC_LEAK_POISON` cross-process registry range (the
+    /// diagnostic's foreign / freed-region signal). See `tagged::cell_is_arena_resident`.
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     pub fn first_arena_resident(&self) -> Option<usize> {
         tagged::first_arena_resident(self)
@@ -540,13 +544,20 @@ impl Term {
     /// that process GCs (the use-after-free class the ETS object-writer and
     /// heir-data bugs were). This turns a forgotten `copy_into(Arena::off_heap())`
     /// into a deterministic, pinpointed failure AT THE STORE -- instead of a later
-    /// use-after-free far from the cause -- under the same diagnostic flag the
-    /// poison tooling already uses. A no-op when the flag is off or under flip-OFF
-    /// (`copy_into == clone`, no collectable arena), so zero hot-path cost.
+    /// use-after-free far from the cause.
+    ///
+    /// Armed whenever `debug_assertions` are on (every debug / test build), so a
+    /// forgotten detach trips the whole suite -- a permanent regression guard for
+    /// the recurring flip-ON ownership-boundary escape class -- and additionally
+    /// whenever `DREAMVM_GC_LEAK_POISON` is set (the diagnostic the poison tooling
+    /// already uses), so a release-mode poison run still exercises it. Compiles to
+    /// nothing in release builds with the flag unset, and is a no-op under flip-OFF
+    /// (`copy_into == clone`, no collectable arena so the walk is vacuous), so zero
+    /// hot-path cost on the shipped default build.
     #[inline]
     pub fn debug_assert_off_heap(&self, ctx: &str) {
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
-        if crate::arena::leak_poison_enabled()
+        if (cfg!(debug_assertions) || crate::arena::leak_poison_enabled())
             && let Some(addr) = self.first_arena_resident()
         {
             panic!(

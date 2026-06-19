@@ -1063,9 +1063,20 @@ pub(crate) fn first_foreign_cons(t: &Term, self_id: u64) -> Option<(u64, bool, u
 /// term is fully off-heap (`Box`-RAII / literal), which is the invariant every
 /// ETS / `persistent_term` write must uphold (via `copy_into(off_heap)`).
 ///
-/// Meaningful only when the owner ranges are populated (`DREAMVM_GC_LEAK_POISON`);
-/// callers gate on [`crate::arena::leak_poison_enabled`] so this never walks on
-/// the hot path when the diagnostic is off.
+/// Two signals make a cell collectable: it is owned by the currently-installed
+/// process arena ([`crate::arena::addr_in_current_arena`] -- the registry-free
+/// signal that arms the checker in every debug/test build), or it falls in a
+/// range the `DREAMVM_GC_LEAK_POISON` cross-process registry recorded
+/// ([`crate::arena::addr_in_registered_region`] -- which also catches a foreign /
+/// already-freed region under the diagnostic). The walk never runs on the cons
+/// hot path: callers gate on `cfg!(debug_assertions) || leak_poison_enabled()`.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+fn cell_is_arena_resident(addr: usize) -> bool {
+    crate::arena::addr_in_current_arena(addr) || crate::arena::addr_in_registered_region(addr)
+}
+
+/// See [`cell_is_arena_resident`] for the two collectable-cell signals consulted.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub(crate) fn first_arena_resident(t: &Term) -> Option<usize> {
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -1077,7 +1088,7 @@ pub(crate) fn first_arena_resident(t: &Term) -> Option<usize> {
                 if !seen.insert(addr) {
                     continue;
                 }
-                if crate::arena::addr_in_registered_region(addr) {
+                if cell_is_arena_resident(addr) {
                     return Some(addr);
                 }
                 // SAFETY: `w` is a cons-tagged word; borrow its cell read-only.
@@ -1090,7 +1101,7 @@ pub(crate) fn first_arena_resident(t: &Term) -> Option<usize> {
                 if !seen.insert(addr) {
                     continue;
                 }
-                if crate::arena::addr_in_registered_region(addr) {
+                if cell_is_arena_resident(addr) {
                     return Some(addr);
                 }
                 // SAFETY: `w` is a boxed-tagged word; borrow its payload.
@@ -1218,6 +1229,76 @@ mod tests {
         // Clear the range so the global registry does not leak into other tests.
         crate::arena::record_owner_ranges(99, &[]);
         assert!(list.first_arena_resident().is_none());
+    }
+
+    /// The boundary checker must be ARMED with no `DREAMVM_GC_LEAK_POISON` and an
+    /// empty cross-process registry -- the state of a plain
+    /// `cargo test --features unsafe-arena` run. With a real process `Region`
+    /// installed as the current arena (exactly what the scheduler does at
+    /// context-IN), a cons built in that arena reads as resident WITHOUT any
+    /// `record_owner_ranges` call. This is the proof that the debug-build arming
+    /// is a working guard, not a walk that always returns `None`.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn current_arena_arms_the_checker_without_the_registry() {
+        use crate::Term;
+        use crate::arena_kernel::Region;
+
+        // Registry empty (no poison): the poison-gated path cannot flag anything.
+        let mut region = Box::new(Region::new());
+        crate::arena::set_current_arena((&raw mut *region) as *mut ());
+
+        // Built in-arena -> its cells live in `region`'s young slabs.
+        let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
+        let resident = list.first_arena_resident();
+        assert!(
+            resident.is_some(),
+            "an in-arena cons must read as resident via the current-arena arm, \
+             with no registry populated"
+        );
+
+        // An off-heap copy must satisfy the invariant (this is what every store
+        // site detaches to): `Arena::off_heap()` forces `copy_into`'s `Box`
+        // fallback even with a process arena installed.
+        let off = list.copy_into(&mut crate::Arena::off_heap());
+        assert!(
+            off.first_arena_resident().is_none(),
+            "an off-heap detached copy must satisfy the store invariant"
+        );
+        // And the guard itself must accept it without panicking.
+        off.debug_assert_off_heap("test off-heap copy");
+
+        // Cleanup: clear the arena and reclaim before the region drops so the
+        // global thread-local does not leak a dangling pointer into other tests.
+        crate::arena::clear_current_arena();
+        std::mem::forget(list);
+        std::mem::forget(off);
+        region.bulk_reclaim();
+    }
+
+    /// The same in-arena cell must make `debug_assert_off_heap` PANIC -- the
+    /// tripwire firing on a forgotten detach, armed by `cfg!(debug_assertions)`
+    /// alone (tests build with debug assertions on), no poison env.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    #[should_panic(expected = "off-heap store invariant violated")]
+    fn debug_assert_off_heap_panics_on_an_in_arena_cell() {
+        use crate::Term;
+        use crate::arena_kernel::Region;
+
+        let mut region = Box::new(Region::new());
+        crate::arena::set_current_arena((&raw mut *region) as *mut ());
+        let list = Term::cons(Term::int(1), Term::nil());
+        // This is the forgotten-detach shape: storing an in-arena term without
+        // copy_into(off_heap). The guard must panic here in a debug build.
+        list.debug_assert_off_heap("forgotten detach repro");
+        // Unreachable; if it somehow returns, clean up so we fail on the assert
+        // rather than leaking the thread-local.
+        crate::arena::clear_current_arena();
+        std::mem::forget(list);
+        region.bulk_reclaim();
     }
 
     #[test]

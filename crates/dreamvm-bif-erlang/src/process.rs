@@ -5293,10 +5293,16 @@ fn validate_timer_dest(dest: &Term, table: &ProcessTable) -> Result<(), Exceptio
 fn detach_timer_terms(dest: Term, msg: Term) -> (Term, Term) {
     #[cfg(feature = "unsafe-arena")]
     {
-        (
-            dest.copy_into(&mut Arena::off_heap()),
-            msg.copy_into(&mut Arena::off_heap()),
-        )
+        let dest_off = dest.copy_into(&mut Arena::off_heap());
+        let msg_off = msg.copy_into(&mut Arena::off_heap());
+        // Same store-site tripwire the monitor-tag (process.rs:3052) and
+        // dist-spawn-args (process.rs:6369) detaches carry: in a debug/test build
+        // this panics loudly AT the timer boundary if either term still shares a
+        // collectable young-Region cell (a forgotten `copy_into(off_heap())`),
+        // instead of dangling as an ASan-only UAF when the timer later fires.
+        dest_off.debug_assert_off_heap("erlang:start_timer dest");
+        msg_off.debug_assert_off_heap("erlang:start_timer msg");
+        (dest_off, msg_off)
     }
     #[cfg(not(feature = "unsafe-arena"))]
     {

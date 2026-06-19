@@ -860,6 +860,27 @@ pub fn region_is_empty_via_ptr(ptr: *mut ()) -> bool {
     region.is_empty()
 }
 
+/// Whether the `Region` behind the type-erased arena pointer `ptr` currently owns
+/// a cons cell at `addr` (any of its live slabs). The deref side of the off-heap
+/// store checker (`Term::debug_assert_off_heap`): it asks "is this stored cell in
+/// the running slot's young `Region`?" -- the precise escape the boundary guard
+/// forbids, read live (no captured-range staleness) against the same arena pointer
+/// the scheduler installed at context-IN.
+///
+/// # Safety / contract
+///
+/// `ptr` MUST be a live arena pointer from `ProcessHeap::young_region_ptr` (the
+/// same contract as [`region_is_empty_via_ptr`] / [`region_bump`]): a move-stable
+/// boxed `Region` whose process is alive, with the running scheduler thread
+/// holding the only `&mut`. The shared borrow taken here is read-only and not
+/// retained past the call.
+pub fn region_owns_addr_via_ptr(ptr: *mut (), addr: usize) -> bool {
+    debug_assert!(!ptr.is_null(), "arena pointer must be non-null");
+    // SAFETY: contract as documented above; read-only borrow not retained.
+    let region: &Region = unsafe { &*(ptr as *const Region) };
+    region.owns_addr(addr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
