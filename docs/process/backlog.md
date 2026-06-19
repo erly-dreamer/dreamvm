@@ -500,7 +500,10 @@ remaining work items.
   time-opt + list_dir surface against the mise-pinned OTP 29.0.1, added
   the missing `prim_file:list_dir_all/1`, and documented the swept-clean
   status in `docs/crates/dreamvm-bif-file.md` (the `list_dir/1`
-  undecodable-name skip is an ERLY-OWNED `fs_ops` gap deferred there).
+  undecodable-name skip was VERIFIED already OTP-faithful 2026-06-19 -- the
+  skip-vs-keep-as-binary decision lives in `erly`'s encoding layer
+  `encode_list_dir_ok`/`encode_list_dir_all_ok`, confirmed differentially vs
+  C BEAM `+fnu`; the original "gap" was an `fs_ops`-in-isolation misread).
   The surviving erts_internal divergence (`prim_tty:wcswidth/1`
   arg-shape) is deferred under *NIF-surface sweep residuals* below.
 - `phash2` for Resources (DREAM-additive extension; stable zero
@@ -1443,8 +1446,8 @@ direction already settled.
   (The `+fnl`/`+fnu`/`+fna` filename-encoding flag is wired through
   `file:native_name_encoding/0`; **residual:** the `w|i|e` warning-mode suffix
   is parsed but discarded -- it selects wrongly-coded-name reporting, a channel
-  DREAM does not yet surface; tied to the `list_dir/1` undecodable-name
-  SkipInvalid residual in `docs/crates/dreamvm-bif-file.md`.)
+  DREAM does not yet surface. (The `list_dir/1` undecodable-name skip it once
+  referenced is NOT a gap -- already OTP-faithful, verified 2026-06-19.))
 ### Resilience / infra
 
 
@@ -1853,9 +1856,6 @@ to `~/projects/erly` -- a broken erly main breaks every DREAM build.
 
 **ACTIONABLE erly frontier (scoped 2026-06-19, all verified-open in erly source):**
 - **Wave 1 (self-contained leaves, no DREAM change):**
-  - **`list_dir/1` undecodable-name skip** -- `erly-file-host-core::fs_ops`
-    (the fn returns raw bytes for every entry; OTP `prim_file:list_dir/1` drops
-    undecodable names under `+fnu`, `list_dir_all` keeps them). S, LOW risk.
   - **`.boot` `$ROOT`/`$<Var>` placeholder resolution** -- `erly-boot-script`
     (stores raw placeholder strings, no resolver; add a sans-io
     `resolve_paths(env_lookup)`). S-M, LOW risk.
