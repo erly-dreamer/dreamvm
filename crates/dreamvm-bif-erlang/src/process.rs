@@ -1105,6 +1105,69 @@ fn maybe_emit_spawn_trace(
     );
 }
 
+/// Emit the child-side `{trace, ChildPid, spawned, ParentPid, {M, F, Args}}`
+/// event (and, when `link`, the `{trace, ChildPid, getting_linked, ParentPid}`
+/// event) if the CHILD now carries `TRACE_PROCS` -- i.e. it inherited tracing
+/// from a `set_on_spawn` / `set_on_first_spawn` parent.
+///
+/// Must be called AFTER [`inherit_spawn_trace`] (so the child's flags + tracer
+/// are set) and AFTER [`maybe_emit_spawn_trace`] (so the parent's `spawn` /
+/// `link` events precede the child's `spawned` / `getting_linked`, matching the
+/// OTP ordering in `erl_create_process`).
+///
+/// OTP: `erl_process.c:12889-12901` -- the `ERTS_IS_P_TRACED_FL(p,
+/// F_TRACE_PROCS)` branch emits `trace_proc_spawn(p, am_spawned, parent_id, ...)`
+/// then, when linked, `trace_proc(p, ..., am_getting_linked, parent_id)`.
+fn maybe_emit_spawned_trace(
+    table: &mut ProcessTable,
+    parent: &ErlPid,
+    child: &ErlPid,
+    module: &Term,
+    function: &Term,
+    args: Term,
+    link: bool,
+) {
+    use crate::trace::{emit_proc_event, emit_spawned_event, process_trace_pair};
+    use dreamvm_trace::flags::TRACE_PROCS;
+
+    let (tf, tracer) = process_trace_pair(table, child);
+    if tf & TRACE_PROCS == 0 {
+        return;
+    }
+    let Some(tracer_pid) = tracer else { return };
+
+    let mod_name = match module.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        _ => return,
+    };
+    let fun_name = match function.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        _ => return,
+    };
+    emit_spawned_event(
+        table,
+        child,
+        &tracer_pid,
+        parent,
+        &mod_name,
+        &fun_name,
+        args,
+    );
+
+    // A linked spawn also delivers `getting_linked` on the child (paired with
+    // the parent's `link`). OTP: `trace_proc(p, ..., am_getting_linked,
+    // parent_id)` in the same branch.
+    if link {
+        emit_proc_event(
+            table,
+            child,
+            &tracer_pid,
+            "getting_linked",
+            Term::pid(Pid::new(parent.clone())),
+        );
+    }
+}
+
 /// Propagate `set_on_spawn` / `set_on_first_spawn` (and, when `link`, the
 /// `set_on_link` / `set_on_first_link`) trace flags + tracer from a parent to a
 /// freshly-spawned child.
@@ -1341,6 +1404,16 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
             &fun_term_atom,
             Term::nil(),
         );
+        // Child-side `spawned` event when the child inherited TRACE_PROCS.
+        maybe_emit_spawned_trace(
+            table,
+            &caller_erl,
+            &child_erl,
+            &mod_term,
+            &fun_term_atom,
+            Term::nil(),
+            false,
+        );
     }
 
     Ok(child_pid_term)
@@ -1467,6 +1540,13 @@ fn bif_spawn_link_1(
 
     // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link, the
     // spawn links): propagate parent trace flags + tracer to the child.
+    //
+    // NOTE: this path does not emit the parent-side `spawn` / `link` procs
+    // events (a pre-existing gap shared with the other linked spawn paths --
+    // DREAM emits `spawn` but not the paired `link` on a linked spawn). That
+    // parent `link`-on-spawn gap is tracked separately; this lane only adds the
+    // missing child-side `spawned` event, which depends on the parent `spawn`
+    // being emitted, so it is not wired here.
     inherit_spawn_trace(table, &caller_erl, &child_erl, true);
 
     Ok(child_pid_term)
@@ -1549,6 +1629,17 @@ fn spawn_mfa(
         &module,
         &function,
         args_term.clone(),
+    );
+    // Child-side `spawned` (+ `getting_linked` when linked) when the child
+    // inherited TRACE_PROCS via set_on_spawn.
+    maybe_emit_spawned_trace(
+        table,
+        parent_pid,
+        &erl_pid,
+        &module,
+        &function,
+        args_term.clone(),
+        link,
     );
 
     let term_pid = Pid::new(erl_pid);
@@ -1810,6 +1901,17 @@ fn bif_spawn_opt_4(
         &function,
         args_term.clone(),
     );
+    // Child-side `spawned` (+ `getting_linked` when linked) when the child
+    // inherited TRACE_PROCS via set_on_spawn.
+    maybe_emit_spawned_trace(
+        table,
+        &caller_erl,
+        &child_erl,
+        &module,
+        &function,
+        args_term.clone(),
+        do_link,
+    );
 
     if do_monitor {
         // Place a monitor from caller onto the child.
@@ -2023,6 +2125,17 @@ fn bif_spawn_opt_2(
             &mod_term,
             &fun_term_atom,
             Term::nil(),
+        );
+        // Child-side `spawned` (+ `getting_linked` when linked) when the child
+        // inherited TRACE_PROCS via set_on_spawn.
+        maybe_emit_spawned_trace(
+            table,
+            &caller_erl,
+            &child_erl,
+            &mod_term,
+            &fun_term_atom,
+            Term::nil(),
+            do_link,
         );
     }
 
@@ -6817,6 +6930,17 @@ fn bif_erts_internal_spawn_request_4(
         &module,
         &function,
         args_term.clone(),
+    );
+    // Child-side `spawned` (+ `getting_linked` when linked) when the child
+    // inherited TRACE_PROCS via set_on_spawn.
+    maybe_emit_spawned_trace(
+        table,
+        &caller_erl,
+        &child_erl,
+        &module,
+        &function,
+        args_term.clone(),
+        do_link,
     );
 
     let child_pid_term = Term::pid(Pid::new(child_erl.clone()));

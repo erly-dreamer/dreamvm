@@ -2120,6 +2120,42 @@ pub fn emit_spawn_event(
     route_trace_event(table, parent, tracer, msg);
 }
 
+/// Emit a `{trace, ChildPid, spawned, ParentPid, {M, F, Args}}` event.
+///
+/// The child-side counterpart to [`emit_spawn_event`]: when a freshly-spawned
+/// child INHERITS tracing via `set_on_spawn` / `set_on_first_spawn` (so it now
+/// carries `TRACE_PROCS` + a tracer), OTP delivers a `spawned` event ON THE
+/// CHILD, paired right after the parent's `spawn`. The `tracee` is the child;
+/// the data carries the parent pid + the spawn MFA.
+///
+/// OTP: `trace_proc_spawn(p, am_spawned, parent_id, mod, func, args)` in
+/// `erl_process.c:12899` (the `ERTS_IS_P_TRACED_FL(p, F_TRACE_PROCS)` branch of
+/// `erl_create_process`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_spawned_event(
+    table: &mut ProcessTable,
+    child: &ErlPid,
+    tracer: &ErlPid,
+    parent: &ErlPid,
+    module: &str,
+    function: &str,
+    args: Term,
+) {
+    let mfa = Term::tuple(vec![atom_named(module), atom_named(function), args]);
+    let ts = tracee_ts_type(table, child);
+    let msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term::pid(DreamPid::new(child.clone())),
+            atom_named("spawned"),
+            Term::pid(DreamPid::new(parent.clone())),
+            mfa,
+        ],
+        ts,
+    );
+    route_trace_event(table, child, tracer, msg);
+}
+
 // ---------------------------------------------------------------------------
 // emit_exit_event -- called by the scheduler before exit_process
 // ---------------------------------------------------------------------------

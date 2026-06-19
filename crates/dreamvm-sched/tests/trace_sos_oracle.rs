@@ -230,6 +230,107 @@ fn inheriting_tracee_count(msgs: &[Term]) -> usize {
         .len()
 }
 
+/// Extract `(child_pid, mfa_render)` for every `spawned` event in the tracer
+/// mailbox.
+///
+/// A child traced via `set_on_spawn` inheritance emits a
+/// `{trace, Child, spawned, ParentPid, {M, F, Args}}` event ON ITSELF -- the
+/// child-side counterpart to the parent's `spawn` event. The tracee (child) pid
+/// is element 1, the spawn MFA is element 4.
+///
+/// OTP source: `erts/emulator/beam/erl_process.c:12899`
+/// (`trace_proc_spawn(p, am_spawned, parent_id, mod, func, args)`).
+fn spawned_events(msgs: &[Term]) -> Vec<((u32, u32), String)> {
+    let mut out = Vec::new();
+    for t in msgs {
+        let ReprView::Tuple(e) = t.view() else {
+            continue;
+        };
+        if e.len() != 5 {
+            continue;
+        }
+        let is_spawned = matches!(e[2].view(), ReprView::Atom(a) if a.atom().as_str() == "spawned");
+        if !is_spawned {
+            continue;
+        }
+        let ReprView::Pid(p) = e[1].view() else {
+            continue;
+        };
+        let pid = p.inner();
+        out.push(((pid.id(), pid.serial()), render_term(&e[4])));
+    }
+    out
+}
+
+/// Render a term into a compact canonical string for assertion (atoms bare,
+/// ints decimal, pids `$pid`, tuples `{..}`, lists `[..]`).
+fn render_term(t: &Term) -> String {
+    match t.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        ReprView::Int(n) => n.to_string(),
+        ReprView::Pid(_) => "$pid".to_string(),
+        ReprView::Ref(_) => "$ref".to_string(),
+        ReprView::Nil => "[]".to_string(),
+        ReprView::Tuple(elems) => {
+            let inner: Vec<String> = elems.iter().map(render_term).collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        _ => {
+            // Cons / list: walk the proper-list spine.
+            let mut items = Vec::new();
+            let mut cur = t.clone();
+            loop {
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(head, tail) => {
+                        items.push(render_term(head));
+                        cur = tail.clone();
+                    }
+                    _ => {
+                        items.push(render_term(&cur));
+                        break;
+                    }
+                }
+            }
+            format!("[{}]", items.join(","))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// set_on_spawn: the inheriting child emits its own `spawned` event.
+//
+// OTP delivers BOTH a parent `spawn` event AND a child `spawned` event when a
+// child inherits tracing via set_on_spawn. The child-side `spawned` event was
+// missing in DREAM (only the parent `spawn` was emitted). Probed against OTP
+// 29.0.1:
+//   {trace, Child, spawned, ParentPid, {trace_sos_events, child, [Name]}}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_on_spawn_emits_spawned_event_on_each_child() {
+    let msgs = run_scenario("trace_sos_events", trace_flags::TRACE_SOS);
+    let mut spawned: Vec<String> = spawned_events(&msgs).into_iter().map(|(_, m)| m).collect();
+    spawned.sort();
+    assert_eq!(
+        spawned,
+        vec![
+            "{trace_sos_events,child,[sos_child_a]}".to_string(),
+            "{trace_sos_events,child,[sos_child_b]}".to_string(),
+        ],
+        "each inheriting child must emit a `spawned` event carrying its spawn MFA: {spawned:?}"
+    );
+    // The `spawned` tracee is the CHILD itself, and there must be two distinct
+    // children -- exactly mirroring the `register` inheritance count.
+    let distinct: BTreeSet<(u32, u32)> =
+        spawned_events(&msgs).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(
+        distinct.len(),
+        2,
+        "set_on_spawn: two distinct children must each emit a spawned event"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // set_on_spawn: BOTH children inherit.
 // ---------------------------------------------------------------------------
