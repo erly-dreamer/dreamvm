@@ -32,9 +32,26 @@ end-to-end). v0.5 measured a baseline (~1030ms cold start; no
 throughput measurement yet) and explicitly re-baselined the
 production-grade perf bars to v0.6.
 
-**v0.6 is the production-grade perf gate.** Three workload classes,
-each measured against C BEAM on the pinned OTP. No workload more
-than 1.5x slower than C BEAM. Ideally all comparable or better.
+**v0.6 is the production-grade perf gate.** Four workload classes,
+each measured against C BEAM on the pinned OTP. The bar is
+**per-workload-class** (ADR 0019): the realistic-application aggregate
+is the production commitment (within ~1.5x), while the dispatch-dominated
+classes (fib + message-saturation) are gated at best-achievable-by-the-
+in-scope-interpreter, because the oracle is BeamAsm-JIT-compiled and a
+safe-Rust switch interpreter cannot reach 1.5x against a JIT on
+pure-dispatch work. The structural deviation is documented loud, never
+hidden behind a softened number. Ideally all comparable or better.
+
+**The aggregate application gate (Phase 0.5, ADR 0019).** The actual
+production-grade commitment is a realistic mixed-workload Phoenix/OTP app
+(compute + IO + messaging + GC) under parallel load on a quiesced host,
+measured against OTP 29.0.1 BeamAsm with per-workload flamegraph
+attribution, landing within ~1.5x aggregate. This Phase-0.5 measurement
+is a hard v0.6 release-readiness gate. It has not yet been run; standing
+up the rig is the owed step (its functional prerequisites -- the
+Phoenix.Tracker map-comp crash and the multi-scheduler N>1 WS-serving
+defect -- are fixed). The dispatch-isolating synthetic proxies
+(saturation, fan-out) are diagnostic, not the gate.
 
 ### Workload class 1 -- Phoenix LiveView under load
 
@@ -61,28 +78,30 @@ The reproducible synthetic benchmarks:
 - `gen_server` ping-pong (behaviour-call hot path).
 - `ets` lookup / insert at depth.
 
-Bar: within 1.5x of C BEAM on each. JIT Tier 2 is the lever if
-Tier 1 + LatencyPolicy + multi-scheduler does not meet it.
+Bar: the dispatch-dominated members of this class (`fibonacci` and, on
+the messaging side, message-saturation throughput) are gated at
+**best-achievable-by-the-in-scope-interpreter**, not 1.5x (ADR 0019). The
+remaining members (sieve, gen_server, ets) ride the GC/messaging/
+scheduling substrate levers and the aggregate application gate.
 
-**fib pure-dispatch microbench floor (ADR 0018).** One exception is
-named explicitly rather than left silent: `fibonacci` is a near-pure
-*dispatch* microbench (plain call/recursion, no lists, no spawn, no
-bignum). After the narrow-`Term` flip and the A4/A5 dispatch audits, its
-residual is genuine per-instruction dispatch cost -- the structural cost
-a safe-Rust *switch* interpreter pays that C BEAM's threaded-code
-interpreter (feeding a copy-patch JIT) does not. ADR 0018 establishes
-that **~1.5x on fib specifically is not reachable by any v0.6-scoped
-lever**: the remaining interpreter dispatch levers (instruction encoding
-/ superinstructions, IR instruction-count reduction, switch->threaded
-dispatch) plausibly take it from ~61x toward ~15x-30x, and a
-BeamAsm-class JIT (~2x-4x) cannot close the remainder either. So fib is
-gated at **best-achievable-by-the-interpreter**, with the residual
-documented as the switch-interpreter structural cost -- not at 1.5x. The
-aggregate 1.5x commitment across the application workloads and the
-realistic compute mix is unchanged; fib is a microbench artifact, not a
-representative production path, and the perf bar's real risk lives in the
-GC/messaging/scheduling substrate levers (which dominate the
-sieve/ring/gen_server residuals), not the JIT.
+**Dispatch-dominated floor (ADR 0018 + ADR 0019).** This is named
+explicitly rather than left silent. `fibonacci` is a near-pure *dispatch*
+microbench (plain call/recursion, no lists, no spawn, no bignum); after
+the narrow-`Term` flip and the A4/A5 dispatch audits its residual is
+genuine per-instruction dispatch cost -- the structural cost a safe-Rust
+*switch* interpreter pays that C BEAM's threaded-code interpreter (itself
+feeding a copy-patch BeamAsm JIT, `emu_flavor=jit` on the pinned `erl`)
+does not. ADR 0018 established that ~1.5x on fib is not reachable by any
+v0.6-scoped lever; ADR 0019 generalizes the floor to the
+dispatch-dominated class and records WHY: the oracle is a JIT, so the
+comparison is interpreter-vs-JIT, and the closing levers are either a
+measured regression (switch->threaded dispatch) or a multi-quarter
+post-v0.6 effort (DREAM's own JIT, whose ~2x-4x ceiling cannot close
+~26x-46x anyway). These workloads are documented at the structural floor;
+the deviation is flagged loud, never hidden. The production-grade
+commitment lives in the **aggregate application gate** (Phase 0.5, ADR
+0019) -- a realistic mixed app within ~1.5x -- not on the dispatch
+microbenches, which are not representative production paths.
 
 ### Workload class 3 -- distribution throughput
 

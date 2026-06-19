@@ -5,6 +5,8 @@ Date: 2026-06-13
 
 Amends ADR 0017 (still in effect; both apply).
 
+Further adjudicated by ADR 0019 (bar-level reframe + Phase-0.5 aggregate gate).
+
 ## Context
 
 ADR 0017 DEFERRED JIT Tier 2 out of the v0.6 critical path with a

@@ -72,18 +72,26 @@ call ABI, GC stack maps, deopt, reduction accounting, tiering). It is a
 1.x milestone, NOT v0.6. A BeamAsm-class template JIT buys ~2x; an
 optimizing cranelift JIT can do better on compute-bound code.
 
-**The reframed bar (per ADR 0018).** v0.6 perf is gated on the
-*application* workloads + the compute mix under realistic parallel load,
-NOT pure-dispatch microbenches. fib-class microbenches are documented at
-"best-achievable by the in-scope interpreter," the structural cost of a
-safe-Rust switch interpreter vs a threaded-code-interpreter-plus-copy-patch-JIT
-reference. The honest validation still owed (Phase 0.5 in the design
-review): benchmark a *realistic* application (mixed compute+IO+messaging)
-under parallel load -- most production BEAM workloads are message/IO/GC-bound
-(where C4 + the scheduler + the mailbox are already competitive and the
-dispatch cliff barely shows). Parallelism itself (`dreamvm-sched` R6) is
-scaling-hygiene -- it stops DREAM getting *worse* with cores but does not
-close a per-thread gap.
+**The reframed bar (authoritative: ADR 0019; see also ADR 0018).** v0.6
+perf is gated on the *application* aggregate under realistic parallel load,
+NOT pure-dispatch microbenches. ADR 0019 makes the bar per-workload-class:
+the dispatch-dominated classes (fib + message-saturation) are documented at
+"best-achievable by the in-scope interpreter" -- the structural cost of a
+safe-Rust switch interpreter measured against a copy-patch-JIT C BEAM whose
+own interpreter is already computed-goto threaded code (the pinned `erl`
+reports `emu_flavor=jit`, so the comparison is interpreter-vs-JIT and the
+1.5x target is structurally unreachable by any v0.6-scoped interpreter
+lever). The production commitment is the **aggregate application gate**
+(Phase 0.5, a hard v0.6 release-readiness gate): benchmark a *realistic*
+mixed app (compute+IO+messaging+GC) under parallel load within ~1.5x of the
+BeamAsm oracle, with flamegraph attribution. Most production BEAM is
+message/IO/GC-bound (where C4 + the scheduler + the mailbox are already
+competitive and the dispatch cliff barely shows); Phase 0.5 measures it
+rather than asserting it. The DREAM Cranelift JIT is the named 1.x
+ceiling-raiser, not a v0.6 lever (its ~2x-4x ceiling cannot close ~26x-46x);
+interpreter IR/dispatch-encoding rework is closed as a v0.6 lever (measured
+exhausted). Parallelism (`dreamvm-sched` R6) is scaling-hygiene -- it stops
+DREAM getting *worse* with cores but does not close a per-thread gap.
 
 ## v0.5 K1 -- blocking-I/O BIF trapping + reduction charging
 

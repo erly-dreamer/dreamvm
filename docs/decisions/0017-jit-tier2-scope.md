@@ -1,6 +1,6 @@
 # 0017: JIT Tier 2 scope -- go/no-go for v0.6
 
-Status: Accepted (amended by ADR 0018)
+Status: Accepted (amended by ADR 0018; bar-reframed by ADR 0019)
 Date: 2026-06-12
 
 > **Amended by ADR 0018 (2026-06-13).** After the post-N3 re-measurement
