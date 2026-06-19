@@ -1863,9 +1863,14 @@ to `~/projects/erly` -- a broken erly main breaks every DREAM build.
   `dreamvm-code-server/src/boot.rs::path_dirs`); not dead-code-wired until a live
   consumer exists. (The `list_dir` leaf was a non-issue -- already OTP-faithful.)
 - **Wave 2 (additive erly API + trivial DREAM consume; erly-first ordering):**
-  - **`+pc unicode` `~p` printable-range entry point** -- `erly-io-lib`
-    (`format`/`write` are latin1-hardwired; add a `PrintableRange`-aware entry
-    point, keep the latin1 default). Then DREAM wires the `+pc` flag. M/S.
+  - **`+pc unicode` `~p` printable-range wiring** -- the erly-io-lib latin1
+    default is DONE on main (`as_printable_codepoints` + `is_printable_latin1`,
+    oracle-backed; `[256]`->`[256]`, `[233]`->`"e-acute"` confirmed vs OTP). The
+    unicode-range path exists but is unreached: write.rs notes "No consumer wires
+    `+pc unicode`." RESIDUAL = thread a `PrintableRange::Unicode` selector from a
+    DREAM `+pc unicode` flag into `print_single_line`. M/S, erly API tweak +
+    DREAM flag consume. (A prior `fix-printable-latin1-range` branch was discarded
+    2026-06-19 -- superseded by main's split.)
   - **Obsolete `Atom`-chunk signal** -- `erly-beam-format::iff::decode_atom_table`
     (silently falls back to the legacy latin-1 `Atom` chunk; surface it as a
     `BeamError`/enum-flag so the DREAM loader can reject like C BEAM
