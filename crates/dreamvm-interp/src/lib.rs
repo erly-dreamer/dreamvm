@@ -12615,6 +12615,178 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Reroute a call into an interpreted module to
+    /// `error_handler:breakpoint(Mod, Func, Args)` -- the OTP `int`/`debugger`
+    /// interpret path.
+    ///
+    /// When the `int` debugger interprets a module (via
+    /// `erts_debug:breakpoint({Mod,'_','_'}, true)`), the C BEAM reroutes every
+    /// call into that module to `error_handler:breakpoint/3`, which forwards to
+    /// `int:eval/3` -> `dbg_debugged:eval/3` -> `dbg_ieval:eval/3`, the
+    /// pure-Erlang meta-interpreter. The meta-interpreter reads the module's
+    /// abstract code from `dbg_iserver` and never calls the native bytecode, so
+    /// this reroute does not recurse through the interpreted module.
+    ///
+    /// Returns `Some(...)` when the call was rerouted (the target module is
+    /// interpreted and `error_handler` is loaded with a `breakpoint/3` entry);
+    /// `None` to fall through to ordinary native dispatch. The caller has
+    /// already gated this on
+    /// [`dreamvm_bif_erlang::breakpoint::any_breakpoint_active`].
+    ///
+    /// OTP source: `lib/kernel/src/erts_debug.erl:50` (reroute semantics),
+    /// `lib/kernel/src/error_handler.erl:133` (`breakpoint(M,F,A) ->
+    /// (int()):eval(M,F,A)`), `lib/debugger/src/dbg_ieval.erl`.
+    fn try_reroute_breakpoint(
+        &mut self,
+        module_name: &str,
+        _func_name: &str,
+        dest_arity: u32,
+    ) -> Option<MfaDispatchOutcome> {
+        // Only the module-keyed registry matters here; building the Atom is
+        // paid only when a debug session is active (the caller's gate).
+        let module_atom = erly_symbols::Atom::from_utf8(module_name.as_bytes()).ok()?;
+        if !dreamvm_bif_erlang::breakpoint::is_interpreted(&module_atom) {
+            return None;
+        }
+
+        // Resolve `error_handler:breakpoint/3`. `error_handler` is never itself
+        // interpreted, so the forwarded call runs natively -- no reroute loop.
+        let ctx = self.proc_ctx.as_ref()?;
+        let mt = ctx.module_table.as_ref()?;
+        let eh_idx = error_handler_atom_index();
+        let bp_idx = breakpoint_func_atom_index();
+        let handler_mod = mt.get(&eh_idx).cloned()?;
+        let entry_ip = find_function_entry_ip(&handler_mod, &bp_idx, 3)?;
+
+        // Snapshot the original target MFA + args before clobbering x_regs.
+        let target_module =
+            erly_symbols::Atom::from_utf8(module_name.as_bytes()).expect("checked above");
+        let target_function =
+            erly_symbols::Atom::from_utf8(_func_name.as_bytes()).expect("valid atom");
+        let args_list = self.args_list_for_undef(dest_arity);
+
+        // Reroute exactly like the `error_handler:undefined_function/3` trap:
+        // push a cross-module return frame, switch `cur_module` to
+        // `error_handler`, and lay out
+        // breakpoint(Module, Func, Args) = X0..X2.
+        self.process.call_stack.push(ReturnFrame {
+            return_ip: self.process.ip + 1,
+            return_module: Some(Arc::clone(&self.cur_module)),
+            caller_y_top: self.process.y_top,
+            return_trace: None,
+        });
+        self.cur_module = handler_mod;
+        self.process.ip = entry_ip;
+        self.process.x_regs[0] = Term::atom(target_module);
+        self.process.x_regs[1] = Term::atom(target_function);
+        self.process.x_regs[2] = args_list;
+        Some(MfaDispatchOutcome::Handled(Ok(DispatchStep::Continue)))
+    }
+
+    /// `erts_debug:breakpoint(MFASpec, Flag)` -- populate / clear the debugger
+    /// reroute registry, returning the count of matched functions.
+    ///
+    /// `MFASpec` is `{Module, Function, Arity}` where `Function` may be `'_'`
+    /// (all functions) and `Arity` may be `'_'`. `Flag` is `true` (install the
+    /// reroute) or `false` (clear it). The return value is the number of
+    /// functions the spec matched -- `int:i/1` asserts this is `> 0`
+    /// (`int.erl:891`). The count includes the compiler-generated
+    /// `module_info/0` and `module_info/1` (OTP counts every loaded function),
+    /// so a whole-module wildcard on a module with N source functions returns
+    /// N + 2.
+    ///
+    /// Implemented as an intercept (not a `#[bif]`) because it needs the loaded
+    /// module's function list from the interpreter's module table.
+    ///
+    /// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_breakpoint_2`,
+    /// `lib/kernel/src/erts_debug.erl:50-66`.
+    fn try_intercept_erts_debug_breakpoint(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erts_debug" || func_name != "breakpoint" || arity != 2 {
+            return None;
+        }
+
+        let badarg = || InterpError::Exception(dreamvm_error::Exception::badarg_no_interner());
+
+        let spec = &self.process.x_regs[0];
+        let flag = &self.process.x_regs[1];
+
+        // Decode {Module, Function, Arity}.
+        let (mod_idx, want_func, want_arity) = match spec.view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
+                let m = match elems[0].view() {
+                    ReprView::Atom(a) => a.clone(),
+                    _ => return Some(Err(badarg())),
+                };
+                // Function: an atom name, or '_' wildcard.
+                let f: Option<dreamvm_term::AtomIndex> = match elems[1].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "_" => None,
+                    ReprView::Atom(a) => Some(a.clone()),
+                    _ => return Some(Err(badarg())),
+                };
+                // Arity: a small integer, or '_' wildcard.
+                let ar: Option<u32> = match elems[2].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "_" => None,
+                    ReprView::Int(n) if n >= 0 => Some(n as u32),
+                    _ => return Some(Err(badarg())),
+                };
+                (m, f, ar)
+            }
+            _ => return Some(Err(badarg())),
+        };
+
+        // Decode the boolean flag (install / clear).
+        let install = match flag.view() {
+            ReprView::Atom(a) if a.atom().as_str() == "true" => true,
+            ReprView::Atom(a) if a.atom().as_str() == "false" => false,
+            _ => return Some(Err(badarg())),
+        };
+
+        // Count the functions the spec matches against the loaded module. OTP
+        // counts every loaded function (including the auto-generated
+        // module_info/{0,1}); DREAM's module table carries exactly those
+        // entries, so a count over `functions` matches.
+        let count: u64 = {
+            let ctx = self.proc_ctx.as_ref();
+            let module = ctx
+                .and_then(|c| c.module_table.as_ref())
+                .and_then(|mt| mt.get(&mod_idx));
+            match module {
+                Some(m) => m
+                    .functions
+                    .iter()
+                    .filter(|f| {
+                        want_func.as_ref().is_none_or(|wf| &f.name == wf)
+                            && want_arity.is_none_or(|wa| f.arity == wa)
+                    })
+                    .count() as u64,
+                // Module not loaded -> nothing matched (OTP returns 0). `int:i/1`
+                // does `code:load_binary` before the `true` call, so the module
+                // is always present by then.
+                None => 0,
+            }
+        };
+
+        // Update the module-keyed reroute registry. Per the granularity note in
+        // `dreamvm_bif_erlang::breakpoint`, any matched function marks the whole
+        // module interpreted (the debugger never interprets a strict subset).
+        if count > 0 {
+            if install {
+                dreamvm_bif_erlang::breakpoint::set_interpreted(mod_idx.atom().clone());
+            } else {
+                dreamvm_bif_erlang::breakpoint::clear_interpreted(mod_idx.atom());
+            }
+        }
+
+        self.process.x_regs[0] = Term::int(count as i64);
+        Some(self.advance_after_intercept(is_tail))
+    }
+
     /// Resolve an MFA through the one shared dispatch chain: the ordered
     /// intercept families (`hibernate`, pdict, `get_stacktrace`,
     /// `process_info`, `apply/{2,3}`, `check_process_code`, `code` / `init` /
@@ -12657,6 +12829,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let arg_count = arity as usize;
         let trace_label = site.trace_label();
         use MfaDispatchOutcome::{FallThrough, Handled};
+
+        // --- Debugger breakpoint reroute (int/debugger interpret path) ---
+        // When a module is marked interpreted via
+        // `erts_debug:breakpoint({Mod,'_','_'}, true)`, every call into it is
+        // rerouted to `error_handler:breakpoint(Mod, Func, Args)` -> the
+        // pure-Erlang meta-interpreter (`dbg_ieval`), exactly as the C BEAM
+        // does. The check is gated on a single relaxed atomic load
+        // (`any_breakpoint_active`), so it is near-free when no debug session
+        // is active (the overwhelmingly common case). See OTP
+        // `lib/kernel/src/erts_debug.erl:50` + `error_handler.erl:133`.
+        if dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+            && let Some(res) = self.try_reroute_breakpoint(module_name, func_name, arity)
+        {
+            return res;
+        }
+        // `erts_debug:breakpoint/2` itself -- populate the reroute registry.
+        // Needs the module table to enumerate matching functions, so it is an
+        // intercept (not a plain `#[bif]`). Returns the count of matched
+        // functions (`int:i/1` asserts `> 0` at int.erl:891).
+        if let Some(res) =
+            self.try_intercept_erts_debug_breakpoint(module_name, func_name, arity, is_tail)
+        {
+            return Handled(res);
+        }
 
         // --- Ordered intercept chain (shared with the direct CallExt path) ---
         // erlang:hibernate/{0,3}: /0 parks + resumes, /3 discards the stack and
@@ -18707,6 +18903,31 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
 /// by every external-fun dispatch path (`apply_fun_inner`,
 /// `prepare_apply2_dispatch`, `dispatch_call_fun_term`'s external-fun arm)
 /// so the by-name lookup lives in exactly one place.
+/// Cached `AtomIndex` for the `error_handler` module name (the breakpoint
+/// reroute target). `AtomIndex` equality + hashing key on the canonical atom
+/// only (ADR 0004), so a `pack(atom, 0, 0)` value is a valid module-table key.
+fn error_handler_atom_index() -> dreamvm_term::AtomIndex {
+    use std::sync::OnceLock;
+    static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let atom = erly_symbols::Atom::from_utf8(b"error_handler").expect("static atom");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
+    })
+    .clone()
+}
+
+/// Cached `AtomIndex` for the `breakpoint` function name -- the
+/// `error_handler:breakpoint/3` reroute entry.
+fn breakpoint_func_atom_index() -> dreamvm_term::AtomIndex {
+    use std::sync::OnceLock;
+    static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let atom = erly_symbols::Atom::from_utf8(b"breakpoint").expect("static atom");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
+    })
+    .clone()
+}
+
 fn find_function_entry_ip(
     module: &DreamModule,
     function: &dreamvm_term::AtomIndex,

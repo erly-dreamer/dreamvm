@@ -1821,7 +1821,36 @@ makes no inter-process trace-event ordering guarantee).
 ### Landed: `erl_debugger` stubs (OTP 28+)
 
 `erts_internal:breakpoint/4` and `erts_internal:notify_breakpoint_hit/3`
-return `ok`. Full debugger is its own chunk.
+return `ok`. (These are the OTP 28+ line-breakpoint NIFs, distinct from the
+`int`/`debugger` reroute below.)
+
+### Landed: `erts_debug:breakpoint/2` reroute (the `int`/`debugger` interpret path)
+
+The OTP `int` debugger makes a module "interpreted" by calling
+`erts_debug:breakpoint({Mod,'_','_'}, true)`, which reroutes every call into
+the matched module to `error_handler:breakpoint(M,F,A)` ->
+`dbg_ieval` (the pure-Erlang meta-interpreter). DREAM supplies that reroute;
+the meta-interpreter is pure Erlang and runs natively on DREAM.
+
+- The reroute set is the module-keyed `breakpoint` registry
+  (`src/breakpoint.rs`), gated by a single relaxed atomic
+  (`any_breakpoint_active`) so the per-call check is free when no module is
+  interpreted.
+- The interp's call-dispatch choke-point
+  (`dreamvm_interp::Interp::dispatch_resolved_mfa`) owns both halves: the
+  `try_intercept_erts_debug_breakpoint` intercept populates the registry and
+  returns the match count (`int:i/1` asserts `> 0` at `int.erl:891`), and
+  `try_reroute_breakpoint` redirects calls into an interpreted module to
+  `error_handler:breakpoint/3`. The `#[bif]` body in `erts_debug.rs` is the
+  canonical-table entry only (the intercept fires before the BIF lookup).
+- The meta-interpreter reads the module's abstract code from `dbg_iserver`
+  (loaded by `int:i/1` via `code:load_binary`) and never re-enters the native
+  bytecode, so the reroute does not loop.
+
+End-to-end (`int:i` -> interpreted call -> `int:n`) is pinned against the
+mise-pinned OTP in `dreamvm/tests/int_interpret_probe.rs`. OTP source:
+`lib/kernel/src/erts_debug.erl:50`, `lib/kernel/src/error_handler.erl:133`,
+`lib/debugger/src/{int,dbg_ieval,dbg_debugged}.erl`.
 
 ### Landed: match-context iterator stubs
 

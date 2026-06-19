@@ -329,16 +329,28 @@ pub fn bif_erts_debug_disassemble_1(_what: Term) -> Result<Term, Exception> {
 /// is pure Erlang but is *only reached* via this reroute -- there is no
 /// "meta-interpreter-only" path that bypasses the breakpoint mechanism.
 ///
-/// DREAM has no per-call MFA-reroute hook, so this raises `error:undef`. That
-/// blocks `int:i/1` / `int:break/2` / a live debug session. The full
-/// implementation scope (an interpreter-level reroute installed at the call
-/// dispatch site, mirroring DREAM's existing `maybe_emit_call_trace` /
-/// `error_handler:undefined_function/3` trap) is a dedicated lane, NOT a stub
-/// fix: making `breakpoint/2` return a positive count without actually
-/// rerouting calls would make `int:i/1` *believe* the module is interpreted
-/// while every call runs natively -- a silent BEAM divergence. The honest
-/// stub (undef) keeps `int:i/1` failing loudly. The verdict is pinned
-/// executable in `dreamvm/tests/int_interpret_probe.rs`.
+/// # DREAM implementation
+///
+/// The real reroute lives in the interpreter's call-dispatch choke-point, not
+/// here: `erts_debug:breakpoint/2` needs the loaded module's function list to
+/// count matches, which only the interp's module table exposes, so it is
+/// handled as a dispatch **intercept**
+/// (`dreamvm_interp::Interp::try_intercept_erts_debug_breakpoint`). That
+/// intercept populates [`crate::breakpoint`] (the module-keyed reroute
+/// registry) and returns the match count. A separate dispatch hook
+/// (`try_reroute_breakpoint`, gated on
+/// [`crate::breakpoint::any_breakpoint_active`]) redirects every call into an
+/// interpreted module to `error_handler:breakpoint(Mod, Func, Args)` -> the
+/// pure-Erlang meta-interpreter, mirroring the C BEAM. The meta-interpreter
+/// reads the module's abstract code from `dbg_iserver` and never re-enters the
+/// native bytecode, so the reroute does not loop.
+///
+/// This `#[bif]` body remains only as the canonical-BIF-table entry (for
+/// `is_builtin/3` + IR-lowering bookkeeping); the intercept fires before the
+/// BIF table is consulted, so this body is unreachable on the normal dispatch
+/// path. It keeps the honest `undef` for the degenerate no-module-table path
+/// (a recursive dispatch loop with no `proc_ctx`), where the intercept cannot
+/// count matches.
 ///
 /// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_breakpoint_2`,
 /// `lib/kernel/src/erts_debug.erl:50-66`.
