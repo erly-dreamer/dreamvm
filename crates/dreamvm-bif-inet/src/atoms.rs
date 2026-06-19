@@ -32,6 +32,8 @@ cached_atom!(atom_false, "false");
 cached_atom!(atom_einval, "einval");
 cached_atom!(atom_nxdomain, "nxdomain");
 cached_atom!(atom_once, "once");
+cached_atom!(atom_binary, "binary");
+cached_atom!(atom_list, "list");
 cached_atom!(atom_eafnosupport, "eafnosupport");
 cached_atom!(atom_emfile, "emfile");
 cached_atom!(atom_etimedout, "etimedout");

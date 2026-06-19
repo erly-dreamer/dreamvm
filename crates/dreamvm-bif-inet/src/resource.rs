@@ -310,6 +310,75 @@ pub(crate) struct SocketInner {
     pub(crate) exit_on_close: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Packet-framing mode for the `packet` inet option.
+///
+/// DREAM does not frame on the read path (active-mode delivery and `recv` hand
+/// back raw bytes), so this is a parse-and-store value: `getopts` round-trips it,
+/// but it has no observable effect. ranch/cowboy listen with `{packet, raw}` and
+/// do their own framing, so `raw`/`0` (the only values they pass) is correct as a
+/// no-op. Other values are stored faithfully for round-trip.
+///
+/// OTP: `prim_inet:type_opt_1(packet)` enum (`prim_inet.erl:1746`). DREAM stores
+/// the named atom (`raw`, `line`, `http`, ...) or the integer length-prefix
+/// width (`0`/`1`/`2`/`4`) verbatim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PacketMode {
+    /// `{packet, N}` -- N-byte length prefix (N in {0,1,2,4}); 0 == raw.
+    Size(u8),
+    /// `{packet, Atom}` -- a named framing mode (`raw`, `line`, `http`, ...).
+    Named(String),
+}
+
+/// Soft inet-driver options stored on a [`SocketState`].
+///
+/// These are the `INET_LOPT_*` driver-local flags. DREAM stores them so
+/// `getopts` round-trips what a consumer set, even where the option has no
+/// behavioural effect on a tokio stream. Defaults match OTP's inet driver
+/// initial state for a `gen_tcp` socket.
+#[derive(Clone, Debug)]
+pub struct SoftOpts {
+    /// `{mode, binary | list}` (and the bare `binary` / `list` aliases).
+    /// `true` == binary. Default binary for `gen_tcp` (`inet:translate` adds
+    /// `{mode, binary}` from a bare `binary`, `inet.erl:3130`). DREAM always
+    /// delivers binaries, so `list` is stored but not honoured on the read path.
+    ///
+    /// OTP: `prim_inet:type_opt_1(mode)` enum (`prim_inet.erl:1765`).
+    pub binary_mode: bool,
+    /// `{packet, _}` framing mode. Default `Size(0)` (raw).
+    ///
+    /// OTP: `prim_inet:type_opt_1(packet)` (`prim_inet.erl:1746`).
+    pub packet: PacketMode,
+    /// `{buffer, N}` -- the inet driver's userspace read-buffer size. cowboy's
+    /// dynamic-buffer logic resizes this at runtime via `setopts`. DREAM reads
+    /// into tokio's own buffers, so this is store-only. Default 1460 matches the
+    /// inet driver's `INET_LOPT_BUFFER` default (`inet_drv.c`).
+    ///
+    /// OTP: `prim_inet:type_opt_1(buffer)` -> `int` (`prim_inet.erl:1740`).
+    pub buffer: u32,
+    /// `{delay_send, Bool}` -- queue-then-send hint. A driver-local flag with no
+    /// kernel syscall; store-only against a tokio stream. Default false.
+    ///
+    /// OTP: `prim_inet:type_opt_1(delay_send)` -> `bool` (`prim_inet.erl:1778`).
+    pub delay_send: bool,
+    /// `{packet_size, N}` -- max packet size for framed modes. Store-only since
+    /// DREAM does not frame. Default 0 (unlimited), matching the driver.
+    ///
+    /// OTP: `prim_inet:type_opt_1(packet_size)` -> `uint` (`prim_inet.erl:1779`).
+    pub packet_size: u32,
+}
+
+impl Default for SoftOpts {
+    fn default() -> Self {
+        SoftOpts {
+            binary_mode: true,
+            packet: PacketMode::Size(0),
+            buffer: 1460,
+            delay_send: false,
+            packet_size: 0,
+        }
+    }
+}
+
 /// Resource state for a connected TCP socket.
 ///
 /// The inner halves are wrapped in an `Arc<Mutex<...>>` for the same reason as
@@ -365,6 +434,16 @@ pub struct SocketState {
     ///
     /// OTP: `inet_drv.c` `inet_descriptor.active_count` (Sint16).
     pub(crate) active_count: std::sync::Mutex<i32>,
+    /// Soft inet-driver options that DREAM stores but does not act on against
+    /// its tokio-backed socket. These are the `INET_LOPT_*` flags (`buffer`,
+    /// `packet`, `mode`, `header`, `packet_size`, `delay_send`) that live in the
+    /// inet driver's userspace state rather than as a kernel `setsockopt`. Real
+    /// consumers (ranch/cowboy/Thousand Island) pass them and then read them back
+    /// via `getopts`; DREAM honours the store/round-trip contract even where the
+    /// option has no observable effect on a tokio stream.
+    ///
+    /// See [`SoftOpts`] for per-field OTP citations.
+    pub(crate) soft_opts: std::sync::Mutex<SoftOpts>,
     // NOTE: `exit_on_close` lives in `SocketInner` (an `Arc<AtomicBool>`)
     // because `spawn_socket_reader` and `socket_recv` only receive a
     // `SocketInner` clone and need to check it at EOF time without a
@@ -414,6 +493,7 @@ impl SocketState {
             send_timeout_ms: std::sync::Mutex::new(None),
             send_timeout_close: std::sync::Mutex::new(false),
             active_count: std::sync::Mutex::new(0),
+            soft_opts: std::sync::Mutex::new(SoftOpts::default()),
         }
     }
 
@@ -492,6 +572,19 @@ impl SocketState {
             .active_count
             .lock()
             .expect("active_count mutex poisoned") = n;
+    }
+
+    /// Return a clone of the current soft inet-driver options.
+    pub(crate) fn soft_opts(&self) -> SoftOpts {
+        self.soft_opts
+            .lock()
+            .expect("soft_opts mutex poisoned")
+            .clone()
+    }
+
+    /// Apply a mutation to the stored soft inet-driver options.
+    pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut SoftOpts)) {
+        f(&mut self.soft_opts.lock().expect("soft_opts mutex poisoned"));
     }
 
     /// Return the current `exit_on_close` value.
@@ -840,4 +933,47 @@ pub fn socket_get_sndbuf(fd: &OwnedFd) -> usize {
     socket2::SockRef::from(fd)
         .send_buffer_size()
         .unwrap_or(4096)
+}
+
+/// Apply `SO_REUSEADDR` to the underlying socket.
+///
+/// OTP: `prim_inet:setopts` option `reuseaddr` -> `?INET_OPT_REUSEADDR`
+/// (`prim_inet.erl:1542`), which the driver maps to `SOL_SOCKET / SO_REUSEADDR`
+/// (`inet_drv.c` `INET_OPT_REUSEADDR`). ranch / cowboy / Thousand Island all
+/// pass `{reuseaddr, true}` in their listen option lists.
+///
+/// On an already-bound/connected fd `SO_REUSEADDR` no longer affects the bind,
+/// but the syscall still succeeds and `getsockopt` round-trips the value -- which
+/// matches OTP, where `setopts` on a live socket likewise just stores the flag.
+pub fn socket_set_reuseaddr(fd: &OwnedFd, val: bool) {
+    let _ = socket2::SockRef::from(fd).set_reuse_address(val);
+}
+
+/// Read `SO_REUSEADDR` from the underlying socket.
+pub fn socket_get_reuseaddr(fd: &OwnedFd) -> bool {
+    socket2::SockRef::from(fd).reuse_address().unwrap_or(false)
+}
+
+/// Apply `SO_LINGER` to the underlying socket.
+///
+/// OTP: `prim_inet:setopts` option `linger` has type `{bool,int}`
+/// (`prim_inet.erl:1717`) -> `?INET_OPT_LINGER` (`prim_inet.erl:1548`), which the
+/// driver maps to `SOL_SOCKET / SO_LINGER`. `onoff` is the boolean; `seconds` is
+/// the linger time. ranch lists `{linger, {boolean(), N}}` among its accepted
+/// transport options.
+pub fn socket_set_linger(fd: &OwnedFd, onoff: bool, seconds: u32) {
+    let dur = if onoff {
+        Some(std::time::Duration::from_secs(seconds as u64))
+    } else {
+        None
+    };
+    let _ = socket2::SockRef::from(fd).set_linger(dur);
+}
+
+/// Read `SO_LINGER` from the underlying socket as `(onoff, seconds)`.
+pub fn socket_get_linger(fd: &OwnedFd) -> (bool, u32) {
+    match socket2::SockRef::from(fd).linger() {
+        Ok(Some(dur)) => (true, dur.as_secs() as u32),
+        _ => (false, 0),
+    }
 }

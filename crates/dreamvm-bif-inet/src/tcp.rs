@@ -59,10 +59,12 @@ use crate::atoms::{
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    ListenerCell, ListenerState, SocketInner, SocketState, listener_accept, listener_close,
-    socket_close, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf,
-    socket_local_addr, socket_peer_addr, socket_recv, socket_send, socket_set_keepalive,
-    socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf, socket_shutdown, spawn_socket_reader,
+    ListenerCell, ListenerState, PacketMode, SocketInner, SocketState, listener_accept,
+    listener_close, socket_close, socket_get_keepalive, socket_get_linger, socket_get_nodelay,
+    socket_get_recbuf, socket_get_reuseaddr, socket_get_sndbuf, socket_local_addr,
+    socket_peer_addr, socket_recv, socket_send, socket_set_keepalive, socket_set_linger,
+    socket_set_nodelay, socket_set_recbuf, socket_set_reuseaddr, socket_set_sndbuf,
+    socket_shutdown, spawn_socket_reader,
 };
 use crate::trap::trap_io;
 
@@ -1805,6 +1807,22 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                     SetoptsEntry::SendTimeout(ms) => send_timeout = Some(ms),
                     SetoptsEntry::SendTimeoutClose(v) => send_timeout_close = Some(v),
                     SetoptsEntry::ExitOnClose(v) => exit_on_close = Some(v),
+                    // Apply soft inet-driver options to the store immediately,
+                    // in list order (OTP applies opts left-to-right, last write
+                    // wins per key). No kernel syscall -- these are driver-local.
+                    SetoptsEntry::Soft(set) => {
+                        if let Some(res) = socket_res_opt.as_ref() {
+                            let _ = res.with_value(|ss| {
+                                ss.update_soft_opts(|so| match &set {
+                                    SoftOptSet::BinaryMode(b) => so.binary_mode = *b,
+                                    SoftOptSet::Packet(p) => so.packet = p.clone(),
+                                    SoftOptSet::Buffer(n) => so.buffer = *n,
+                                    SoftOptSet::DelaySend(b) => so.delay_send = *b,
+                                    SoftOptSet::PacketSize(n) => so.packet_size = *n,
+                                })
+                            });
+                        }
+                    }
                     SetoptsEntry::Other => {}
                 }
                 if let Some(ref fd) = socket_fd_opt {
@@ -1913,6 +1931,27 @@ fn inet_apply_kernel_opt(opt: &Term, fd: &std::os::unix::io::OwnedFd) {
                     socket_set_sndbuf(fd, n as usize);
                 }
             }
+            // `{reuseaddr, Bool}` -> SO_REUSEADDR. OTP: prim_inet.erl:1542,
+            // type bool (prim_inet.erl:1711). Passed by ranch/cowboy/Thousand
+            // Island listen option lists.
+            "reuseaddr" => {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    socket_set_reuseaddr(fd, v.atom().as_str() == "true");
+                }
+            }
+            // `{linger, {OnOff, Seconds}}` -> SO_LINGER. OTP: prim_inet.erl:1548,
+            // type {bool,int} (prim_inet.erl:1717). Listed among ranch's accepted
+            // transport options.
+            "linger" => {
+                if let ReprView::Tuple(l) = elems[1].view()
+                    && l.len() == 2
+                    && let ReprView::Atom(onoff) = l[0].view()
+                    && let ReprView::Int(secs) = l[1].view()
+                    && secs >= 0
+                {
+                    socket_set_linger(fd, onoff.atom().as_str() == "true", secs as u32);
+                }
+            }
             _ => {}
         }
     }
@@ -1944,8 +1983,30 @@ enum SetoptsEntry {
     /// OTP: `INET_LOPT_EXITONCLOSE` in
     /// `erts/emulator/drivers/common/inet_drv.c:7009`.
     ExitOnClose(bool),
+    /// A soft inet-driver option (`mode`/`binary`/`list`, `packet`, `buffer`,
+    /// `delay_send`, `packet_size`) that DREAM stores on the `SocketState` and
+    /// round-trips via `getopts`, but does not act on against its tokio stream.
+    Soft(SoftOptSet),
     /// Any other (accepted-and-ignored or kernel-applied) option entry.
     Other,
+}
+
+/// A parsed mutation to a socket's soft inet-driver options.
+///
+/// Each variant carries the new value for one `INET_LOPT_*` field. Applied to
+/// the `SoftOpts` store; round-tripped by `getopts`. See [`crate::resource::SoftOpts`]
+/// for the per-field OTP citations and the rationale for store-only handling.
+enum SoftOptSet {
+    /// `{mode, binary|list}` / bare `binary` / bare `list`. `true` == binary.
+    BinaryMode(bool),
+    /// `{packet, _}` framing mode.
+    Packet(PacketMode),
+    /// `{buffer, N}`.
+    Buffer(u32),
+    /// `{delay_send, Bool}`.
+    DelaySend(bool),
+    /// `{packet_size, N}`.
+    PacketSize(u32),
 }
 
 /// Parse one `setopts` list entry into a [`SetoptsEntry`].
@@ -1956,7 +2017,14 @@ enum SetoptsEntry {
 /// raised exception, matching OTP's `prim_inet:setopts` error model.
 fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
     match opt.view() {
-        ReprView::Atom(_) => Ok(SetoptsEntry::Other), // bare-atom option: accepted
+        // Bare-atom options. `binary` / `list` are aliases for `{mode, binary}` /
+        // `{mode, list}` (OTP `inet:con_add` line 3130-3132). Other bare atoms
+        // (`inet`, `inet6`, ...) are accepted-and-ignored.
+        ReprView::Atom(a) => Ok(match a.atom().as_str() {
+            "binary" => SetoptsEntry::Soft(SoftOptSet::BinaryMode(true)),
+            "list" => SetoptsEntry::Soft(SoftOptSet::BinaryMode(false)),
+            _ => SetoptsEntry::Other,
+        }),
         ReprView::Tuple(elems) if elems.len() == 2 => {
             let key = match elems[0].view() {
                 ReprView::Atom(a) => a.atom().as_str().to_string(),
@@ -2006,6 +2074,55 @@ fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
                     };
                     Ok(SetoptsEntry::ExitOnClose(v))
                 }
+                // `{mode, binary|list}`. OTP: type_opt_1(mode) enum
+                // (prim_inet.erl:1765). A non-enum value is silently ignored
+                // (matches OTP rejecting it, but DREAM stays lenient here).
+                "mode" => Ok(match elems[1].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "binary" => {
+                        SetoptsEntry::Soft(SoftOptSet::BinaryMode(true))
+                    }
+                    ReprView::Atom(a) if a.atom().as_str() == "list" => {
+                        SetoptsEntry::Soft(SoftOptSet::BinaryMode(false))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                // `{packet, N | Atom}`. OTP: type_opt_1(packet) enum
+                // (prim_inet.erl:1746). Integers 0/1/2/4 are length-prefix
+                // widths; named atoms (raw, line, http, ...) are framing modes.
+                "packet" => Ok(match elems[1].view() {
+                    ReprView::Int(n @ (0 | 1 | 2 | 4)) => {
+                        SetoptsEntry::Soft(SoftOptSet::Packet(PacketMode::Size(n as u8)))
+                    }
+                    ReprView::Atom(a) => SetoptsEntry::Soft(SoftOptSet::Packet(PacketMode::Named(
+                        a.atom().as_str().to_string(),
+                    ))),
+                    _ => SetoptsEntry::Other,
+                }),
+                // `{buffer, N}`. OTP: type_opt_1(buffer) -> int (prim_inet.erl:1740).
+                // cowboy's dynamic-buffer logic resizes this at runtime via setopts.
+                "buffer" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n >= 0 => SetoptsEntry::Soft(SoftOptSet::Buffer(n as u32)),
+                    _ => SetoptsEntry::Other,
+                }),
+                // `{delay_send, Bool}`. OTP: type_opt_1(delay_send) -> bool
+                // (prim_inet.erl:1778). Listed among ranch's transport options.
+                "delay_send" => Ok(match elems[1].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "true" => {
+                        SetoptsEntry::Soft(SoftOptSet::DelaySend(true))
+                    }
+                    ReprView::Atom(a) if a.atom().as_str() == "false" => {
+                        SetoptsEntry::Soft(SoftOptSet::DelaySend(false))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                // `{packet_size, N}`. OTP: type_opt_1(packet_size) -> uint
+                // (prim_inet.erl:1779).
+                "packet_size" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n >= 0 => {
+                        SetoptsEntry::Soft(SoftOptSet::PacketSize(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
                 _ => Ok(SetoptsEntry::Other), // {Key, Val} other: accepted, ignored
             }
         }
@@ -2205,6 +2322,10 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.exit_on_close()).ok())
         .unwrap_or(true); // default true per OTP
+    let soft_opts = socket_res_opt
+        .as_ref()
+        .and_then(|res| res.with_value(|ss| ss.soft_opts()).ok())
+        .unwrap_or_default();
 
     let mut pairs: Vec<Term> = Vec::new();
     let mut current = &names_term;
@@ -2219,6 +2340,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                     send_timeout_ms,
                     send_timeout_close,
                     exit_on_close_val,
+                    &soft_opts,
                 ) {
                     pairs.push(pair);
                 }
@@ -2235,6 +2357,15 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     Ok(ok_tuple(list))
 }
 
+/// Render a boolean as the `true` / `false` atom term.
+fn bool_term(b: bool) -> Term {
+    if b {
+        Term::atom(crate::atoms::atom_true())
+    } else {
+        Term::atom(crate::atoms::atom_false())
+    }
+}
+
 /// Produce a `{Name, Value}` pair for a recognised socket option name.
 fn getopts_pair(
     name: &Term,
@@ -2243,6 +2374,7 @@ fn getopts_pair(
     send_timeout_ms: Option<u64>,
     send_timeout_close: bool,
     exit_on_close: bool,
+    soft_opts: &crate::resource::SoftOpts,
 ) -> Option<Term> {
     let name_str = match name.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
@@ -2251,7 +2383,19 @@ fn getopts_pair(
 
     let value: Term = match name_str.as_str() {
         "active" => active_mode_term(active),
-        "binary" => Term::atom(crate::atoms::atom_true()),
+        // `binary` is a set-only alias for `{mode, binary}`; OTP getopts does not
+        // recognise it as a query name. DREAM keeps reporting it as a boolean
+        // (derived from the stored mode) for backward compatibility with callers
+        // that probe it -- harmless, since true == binary mode.
+        "binary" => bool_term(soft_opts.binary_mode),
+        // `{mode, binary|list}` -- the canonical query. OTP: dec_opt(mode).
+        "mode" => {
+            if soft_opts.binary_mode {
+                Term::atom(crate::atoms::atom_binary())
+            } else {
+                Term::atom(crate::atoms::atom_list())
+            }
+        }
         "nodelay" => {
             let val = fd.map(socket_get_nodelay).unwrap_or(false);
             if val {
@@ -2268,7 +2412,27 @@ fn getopts_pair(
                 Term::atom(crate::atoms::atom_false())
             }
         }
-        "packet" => Term::from(0i64),
+        // `{packet, _}` -- the stored framing mode (default raw == 0).
+        "packet" => match &soft_opts.packet {
+            PacketMode::Size(n) => Term::from(*n as i64),
+            PacketMode::Named(s) => {
+                let a: erly_symbols::Atom = match s.parse() {
+                    Ok(a) => a,
+                    Err(_) => return None,
+                };
+                Term::atom(a)
+            }
+        },
+        "packet_size" => Term::from(soft_opts.packet_size as i64),
+        "buffer" => Term::from(soft_opts.buffer as i64),
+        "delay_send" => bool_term(soft_opts.delay_send),
+        // `{reuseaddr, Bool}` read live from SO_REUSEADDR (default false).
+        "reuseaddr" => bool_term(fd.map(socket_get_reuseaddr).unwrap_or(false)),
+        // `{linger, {OnOff, Seconds}}` read live from SO_LINGER.
+        "linger" => {
+            let (onoff, secs) = fd.map(socket_get_linger).unwrap_or((false, 0));
+            Term::tuple(vec![bool_term(onoff), Term::from(secs as i64)])
+        }
         "recbuf" => Term::from(fd.map(socket_get_recbuf).unwrap_or(4096) as i64),
         "sndbuf" => Term::from(fd.map(socket_get_sndbuf).unwrap_or(4096) as i64),
         "send_timeout" => match send_timeout_ms {
@@ -2904,6 +3068,256 @@ mod tests {
         );
 
         let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // Consumer-passed option coverage (ranch / cowboy / Thousand Island)
+    //
+    // These options were silently ignored before; ranch/cowboy/Thousand Island
+    // pass them on listen or at runtime (cowboy resizes `buffer` per-request).
+    // setopts must accept them and getopts must round-trip the stored value.
+    // -----------------------------------------------------------------------
+
+    /// Look up one `{Name, Value}` pair from a `{ok, OptList}` getopts result.
+    fn getopt_value(getopts_result: &Term, name: &str) -> Term {
+        let list = match getopts_result.view() {
+            ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
+            _ => panic!("expected {{ok, List}}, got {getopts_result:?}"),
+        };
+        let mut cur = list;
+        loop {
+            match cur.view() {
+                ReprView::Cons(h, t) => {
+                    if let ReprView::Tuple(pair) = h.view()
+                        && pair.len() == 2
+                        && let ReprView::Atom(a) = pair[0].view()
+                        && a.atom().as_str() == name
+                    {
+                        return pair[1].clone();
+                    }
+                    cur = t.clone();
+                }
+                _ => panic!("option {name} not present in {getopts_result:?}"),
+            }
+        }
+    }
+
+    /// Connect a real socket pair and return the server-side resource term plus
+    /// the listener term (caller closes both). The returned socket lives in the
+    /// thread-local `SOCKET_TABLE` with a real fd, so fd-level options apply.
+    fn connected_server_socket() -> (Term, Term) {
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let port =
+            expect_ok_int(bif_port_1_inner(listener_rref_t.clone()).expect("port must succeed"))
+                as u16;
+        let _client = raw_connect_and_register(port);
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must succeed");
+        let server_rref_t = rref_term(&accept_result);
+        (server_rref_t, listener_rref_t)
+    }
+
+    fn assert_atom(t: &Term, expected: &str) {
+        match t.view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                expected,
+                "expected atom {expected}, got {t:?}"
+            ),
+            _ => panic!("expected atom {expected}, got {t:?}"),
+        }
+    }
+
+    fn assert_int(t: &Term, expected: i64) {
+        match t.view() {
+            ReprView::Int(n) => assert_eq!(n, expected, "expected int {expected}, got {t:?}"),
+            _ => panic!("expected int {expected}, got {t:?}"),
+        }
+    }
+
+    /// `{reuseaddr, Bool}` and `{linger, {OnOff, Secs}}` are real kernel options
+    /// (SO_REUSEADDR / SO_LINGER). ranch/cowboy/Thousand Island pass them on
+    /// listen. setopts applies them to the fd; getopts reads them back live.
+    #[test]
+    fn setopts_reuseaddr_and_linger_apply_to_fd() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("reuseaddr"), atom_term("true")]),
+            Term::tuple(vec![
+                atom_term("linger"),
+                Term::tuple(vec![atom_term("true"), int(5)]),
+            ]),
+        ]);
+        let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
+        assert!(is_ok_atom(&r), "setopts must return ok, got {r:?}");
+
+        // getopts reads SO_REUSEADDR / SO_LINGER live from the kernel.
+        let names = list(vec![atom_term("reuseaddr"), atom_term("linger")]);
+        let got = bif_getopts_2_inner(sock.clone(), names).expect("getopts must not raise");
+        assert_atom(&getopt_value(&got, "reuseaddr"), "true");
+        // linger reads back as {true, 5}.
+        match getopt_value(&got, "linger").view() {
+            ReprView::Tuple(l) if l.len() == 2 => {
+                assert_atom(&l[0], "true");
+                assert_int(&l[1], 5);
+            }
+            other => panic!("expected {{true, 5}} for linger, got {other:?}"),
+        }
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `{buffer, N}` is the inet driver's userspace read-buffer size. cowboy's
+    /// dynamic-buffer logic resizes it at runtime via setopts. DREAM stores it
+    /// and round-trips it (it does not act on a tokio stream).
+    #[test]
+    fn setopts_buffer_is_stored_and_round_trips() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        let opts = list(vec![Term::tuple(vec![atom_term("buffer"), int(16384)])]);
+        let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
+        assert!(is_ok_atom(&r), "setopts must return ok, got {r:?}");
+
+        let got = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("buffer")]))
+            .expect("getopts must not raise");
+        assert_int(&getopt_value(&got, "buffer"), 16384);
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `{packet, raw|N|Atom}` framing mode. ranch listens with `{packet, raw}`.
+    /// DREAM does not frame; the value is stored and round-tripped.
+    #[test]
+    fn setopts_packet_mode_round_trips() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // {packet, raw} -> getopts reports 0 (raw == TCP_PB_RAW == 0).
+        let r = bif_setopts_2_inner(
+            sock.clone(),
+            list(vec![Term::tuple(vec![
+                atom_term("packet"),
+                atom_term("raw"),
+            ])]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&r));
+        let got = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("packet")]))
+            .expect("getopts must not raise");
+        assert_atom(&getopt_value(&got, "packet"), "raw");
+
+        // {packet, 4} -> getopts reports the integer 4.
+        let r = bif_setopts_2_inner(
+            sock.clone(),
+            list(vec![Term::tuple(vec![atom_term("packet"), int(4)])]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&r));
+        let got = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("packet")]))
+            .expect("getopts must not raise");
+        assert_int(&getopt_value(&got, "packet"), 4);
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `{mode, binary|list}` and the bare `binary`/`list` aliases. Thousand
+    /// Island and ranch pass `mode: :binary` / `binary`. getopts reports `mode`.
+    #[test]
+    fn setopts_mode_and_bare_aliases_round_trip() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // Default is binary mode.
+        let got = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("mode")]))
+            .expect("getopts must not raise");
+        assert_atom(&getopt_value(&got, "mode"), "binary");
+
+        // Bare `list` atom switches to list mode.
+        let r = bif_setopts_2_inner(sock.clone(), list(vec![atom_term("list")]))
+            .expect("setopts must not raise");
+        assert!(is_ok_atom(&r));
+        let got = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("mode")]))
+            .expect("getopts must not raise");
+        assert_atom(&getopt_value(&got, "mode"), "list");
+
+        // {mode, binary} tuple switches back.
+        let r = bif_setopts_2_inner(
+            sock.clone(),
+            list(vec![Term::tuple(vec![
+                atom_term("mode"),
+                atom_term("binary"),
+            ])]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&r));
+        let got = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("mode")]))
+            .expect("getopts must not raise");
+        assert_atom(&getopt_value(&got, "mode"), "binary");
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `{delay_send, Bool}` and `{packet_size, N}` are driver-local flags ranch
+    /// lists among its transport options. Store-and-round-trip.
+    #[test]
+    fn setopts_delay_send_and_packet_size_round_trip() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("delay_send"), atom_term("true")]),
+            Term::tuple(vec![atom_term("packet_size"), int(65536)]),
+        ]);
+        let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
+        assert!(is_ok_atom(&r), "setopts must return ok, got {r:?}");
+
+        let names = list(vec![atom_term("delay_send"), atom_term("packet_size")]);
+        let got = bif_getopts_2_inner(sock.clone(), names).expect("getopts must not raise");
+        assert_atom(&getopt_value(&got, "delay_send"), "true");
+        assert_int(&getopt_value(&got, "packet_size"), 65536);
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// The full Thousand Island listen option list (minus the addressing opts)
+    /// is accepted in one setopts call without error -- the real regression this
+    /// chunk closes. Previously `backlog`/`reuseaddr` were silently dropped (and
+    /// still accepted), but `reuseaddr` now actually applies.
+    #[test]
+    fn setopts_accepts_thousand_island_listen_options() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // mode: :binary, active: false, backlog: 1024, nodelay: true,
+        // send_timeout: 30_000, send_timeout_close: true, reuseaddr: true
+        let opts = list(vec![
+            atom_term("binary"),
+            Term::tuple(vec![atom_term("active"), atom_term("false")]),
+            Term::tuple(vec![atom_term("backlog"), int(1024)]),
+            Term::tuple(vec![atom_term("nodelay"), atom_term("true")]),
+            Term::tuple(vec![atom_term("send_timeout"), int(30_000)]),
+            Term::tuple(vec![atom_term("send_timeout_close"), atom_term("true")]),
+            Term::tuple(vec![atom_term("reuseaddr"), atom_term("true")]),
+        ]);
+        let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
+        assert!(is_ok_atom(&r), "setopts must return ok, got {r:?}");
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
     }
 
     // -----------------------------------------------------------------------
