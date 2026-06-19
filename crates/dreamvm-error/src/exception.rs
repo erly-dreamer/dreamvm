@@ -500,6 +500,21 @@ impl Exception {
         Self::undef_no_interner().with_synthetic_top_frame(m, f, args_or_arity)
     }
 
+    /// Attach an EEP-54 `error_info` map for the top stacktrace frame.
+    ///
+    /// When set, `build_stacktrace` renders the top frame's Extra proplist as
+    /// `[{error_info, Map}]` instead of `[]`. Used by the interpreter's central
+    /// native-BIF fault path to stamp `#{module => erl_erts_errors}` onto a
+    /// faulting `erlang`-module BIF, mirroring OTP `save_stacktrace`
+    /// (`beam_common.c:993-1003`), so `erl_error:format_exception/3` can print
+    /// the `*** argument N: ...` hint. `erlang:error/3` populates
+    /// [`Self::top_frame_error_info`] directly via [`Self::error_3`]; this
+    /// builder is for the runtime-stamped case.
+    pub fn with_top_frame_error_info(mut self, error_info_map: Term) -> Self {
+        self.top_frame_error_info = Some(Box::new(error_info_map));
+        self
+    }
+
     /// Attach a caller-supplied innermost stack frame.
     ///
     /// `m`/`f`/`args_or_arity` become `{m, f, args_or_arity, []}` before the

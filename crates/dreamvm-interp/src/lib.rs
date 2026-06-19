@@ -8302,6 +8302,71 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .unwrap_or(0)
     }
 
+    /// Stamp a faulting native `erlang`-module BIF's MFA + EEP-54 `error_info`
+    /// onto its exception, so the materialised stacktrace's top frame names the
+    /// BIF itself (`{erlang, F, Args, [{error_info, #{module => erl_erts_errors}}]}`)
+    /// rather than the caller.
+    ///
+    /// This is DREAM's analog of OTP `save_stacktrace`
+    /// (`erts/emulator/beam/beam_common.c:880-1003`): when a BIF other than
+    /// `error/1,2,3` / `exit/1` / `throw/1` faults, OTP sets `s->current` to the
+    /// BIF's MFA, conses the actual argument registers into the top frame, and
+    /// -- for the `erlang` module -- attaches `#{module => erl_erts_errors}` as
+    /// the frame's `error_info`. The `error_info` map is what
+    /// `erl_error:format_exception/3` reads to print the `*** argument N: ...`
+    /// hint in shell errors and crash reports.
+    ///
+    /// Scope: `erlang`-module BIFs only (the highest-frequency case --
+    /// `div`/`rem`/`element`/`atom_to_list`/`binary_to_*`/...). OTP also stamps
+    /// `erl_stdlib_errors` for `binary`/`ets`/`lists`/`maps`/`math`/`re`/
+    /// `unicode` and `erl_kernel_errors` for `code`/`os` (beam_common.c:957-986);
+    /// those stdlib/kernel modules are a follow-up (their BIFs reach this
+    /// dispatch path the same way, but the per-module `format_module` mapping is
+    /// not yet wired). A BIF that already carries a synthetic top frame or its
+    /// own `error_info` (e.g. `erlang:error/3` EEP-54, or `term_to_binary/2`'s
+    /// hand-rolled map) is left untouched -- those paths are already OTP-faithful.
+    ///
+    /// Only `Error`-class exceptions get a frame; an `exit`/`throw` raised by a
+    /// BIF (e.g. `erlang:exit/1`) carries no stacktrace frame, matching OTP's
+    /// `goto non_bif_stacktrace` skip for `error`/`exit`/`throw`.
+    fn inject_erlang_bif_fault(&self, bif: BifRef, args: &[Term], exc: Exception) -> Exception {
+        // Never overwrite a frame a deeper path already synthesised.
+        if exc.synthetic_top_frame.is_some() {
+            return exc;
+        }
+        if exc.class != dreamvm_error::Class::Error {
+            return exc;
+        }
+        let Some(view) = self.bif_table.entry_view(bif) else {
+            return exc;
+        };
+        if view.module != "erlang" {
+            return exc;
+        }
+        // error/1,2,3, exit/1, throw/1 raise their own reason directly; OTP's
+        // save_stacktrace skips the BIF frame for them (beam_common.c:907-924).
+        if matches!(view.function, "error" | "exit" | "throw") {
+            return exc;
+        }
+        let atom =
+            |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+        let exc = exc.with_synthetic_top_frame(
+            atom(view.module),
+            atom(view.function),
+            args_list_from_slice(args),
+        );
+        // Reuse the BIF's own error_info (e.g. `term_to_binary/2`) if it set
+        // one; otherwise stamp the `erl_erts_errors` default.
+        if exc.top_frame_error_info.is_some() {
+            exc
+        } else {
+            exc.with_top_frame_error_info(Term::map_from_pairs(vec![(
+                atom("module"),
+                atom("erl_erts_errors"),
+            )]))
+        }
+    }
+
     /// Opcode helper for [`Instruction::NifStartBifIntercept`].
     ///
     /// Emitted by `dreamvm-ir::lower` at the head of a function declared in
@@ -8393,7 +8458,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // is sync I/O, not HO), but threading it keeps the arm honest.
                 self.ho_tail_apply_fun_call(cont)
             }
-            Err(exc) => Err(InterpError::Exception(exc)),
+            Err(exc) => Err(InterpError::Exception(
+                self.inject_erlang_bif_fault(bif, &args, exc),
+            )),
         }
     }
 
@@ -11517,14 +11584,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Wrap a BIF / process-BIF exception with the dynamic-apply `{M, F, Args}`
-    /// synthetic top frame when the resolving site is a dynamic-apply site;
-    /// pass it through verbatim for the direct `CallExt*` pair.
+    /// Stamp a faulting BIF / process-BIF exception's top stacktrace frame.
     ///
-    /// The direct path's interpreted frame already supplies the top stack
-    /// entry, so it never wraps. The apply boundary has no interpreted frame
-    /// of its own, so it synthesises one from the resolved MFA + the live args
-    /// (OTP `EXF_ARGLIST`).
+    /// Two effects, both single-sourced here for the `CallExt*` and dynamic-
+    /// apply paths that share `dispatch_resolved_mfa`:
+    ///
+    /// 1. **`erlang`-module BIF fault** (Finding 1 / OTP `save_stacktrace`,
+    ///    `beam_common.c:880-1003`): OTP's top frame for a faulting BIF is the
+    ///    BIF itself -- `{erlang, F, Args, [{error_info, #{module =>
+    ///    erl_erts_errors}}]}` -- *prepended* before the caller's frame. The
+    ///    `error_info` map is what `erl_error:format_exception/3` reads to print
+    ///    the `*** argument N: ...` hint. The direct `CallExt` path used to pass
+    ///    the exception through verbatim (the interpreted caller frame stood in
+    ///    as the top), which dropped both the BIF frame and the hint; this
+    ///    stamps them. Scoped to `erlang`-module BIFs (the high-frequency case);
+    ///    stdlib/kernel modules (`erl_stdlib_errors` / `erl_kernel_errors`) are a
+    ///    follow-up, see [`Self::inject_erlang_bif_fault`].
+    /// 2. **Dynamic-apply site** (the original behaviour): the apply boundary has
+    ///    no interpreted frame of its own, so a *non-erlang* BIF fault reached
+    ///    via apply still synthesises a `{M, F, Args}` frame so the trace names
+    ///    the resolved MFA. A direct `CallExt` of a non-erlang BIF keeps its
+    ///    interpreted caller frame as the top (no synthetic frame).
+    ///
+    /// `error/1,2,3` / `exit/1` / `throw/1` are skipped (they carry their own
+    /// reason; OTP's `save_stacktrace` does `goto non_bif_stacktrace` for them).
+    /// An exception that already carries a frame or its own `error_info`
+    /// (`error/3` EEP-54, `term_to_binary/2`'s hand-rolled map) is never
+    /// overwritten.
     fn maybe_wrap_apply_top_frame(
         site: DispatchSite,
         exc: Exception,
@@ -11532,6 +11618,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         args: &[Term],
     ) -> Exception {
+        // Never overwrite a frame the BIF (or a deeper dispatch) already
+        // synthesised -- it knows its own MFA + args better than this site.
+        if exc.synthetic_top_frame.is_some() {
+            return exc;
+        }
+        let is_error_class = exc.class == dreamvm_error::Class::Error;
+        // error/1,2,3, exit/1, throw/1 carry their own reason; OTP's
+        // save_stacktrace skips the BIF frame for them (beam_common.c:907-924).
+        let is_reason_bif = matches!(func_name, "error" | "exit" | "throw");
+
+        // erlang-module BIF fault (Finding 1): OTP names the BIF as the top
+        // frame -- `{erlang, F, Args, [{error_info, #{module => erl_erts_errors}}]}`
+        // -- whether reached by a direct call or via apply. Synthesise it, and
+        // stamp `erl_erts_errors` unless the BIF already supplied its own
+        // error_info (e.g. `term_to_binary/2`).
+        if module_name == "erlang" && is_error_class && !is_reason_bif {
+            let atom = |s: &str| {
+                Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
+            };
+            let exc = exc.with_synthetic_top_frame(
+                atom(module_name),
+                atom(func_name),
+                args_list_from_slice(args),
+            );
+            return if exc.top_frame_error_info.is_some() {
+                exc
+            } else {
+                exc.with_top_frame_error_info(Term::map_from_pairs(vec![(
+                    atom("module"),
+                    atom("erl_erts_errors"),
+                )]))
+            };
+        }
+
+        // Non-erlang BIF reached via a dynamic-apply site: synthesise the MFA
+        // frame so the apply boundary still names the resolved function (the
+        // direct CallExt path keeps its interpreted caller frame as the top).
         if site.wraps_apply_top_frame() {
             let atom = |s: &str| {
                 Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
@@ -12912,7 +13035,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.ip = resolve_label(&self.cur_module, *fail)?;
                 }
                 Err(exc) => {
-                    return Err(InterpError::Exception(exc));
+                    // `1 div 0` etc. fault here; OTP names the BIF as the top
+                    // frame, so stamp it with the real int args (Finding 1).
+                    let bif_args = [Term::int(x), Term::int(y)];
+                    return Err(InterpError::Exception(
+                        self.inject_erlang_bif_fault(*bif, &bif_args, exc),
+                    ));
                 }
             }
             return Ok(DispatchStep::Continue);
@@ -12990,7 +13118,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
             Err(exc) => {
-                return Err(InterpError::Exception(exc));
+                return Err(InterpError::Exception(
+                    self.inject_erlang_bif_fault(*bif, &bif_args, exc),
+                ));
             }
         }
         Ok(DispatchStep::Continue)
@@ -13075,7 +13205,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
             Err(exc) => {
-                return Err(InterpError::Exception(exc));
+                return Err(InterpError::Exception(
+                    self.inject_erlang_bif_fault(*bif, &bif_args, exc),
+                ));
             }
         }
         Ok(DispatchStep::Continue)
@@ -13112,7 +13244,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let av = eval_operand(a, self.process)?;
         let bv = eval_operand(b, self.process)?;
         let cv = eval_operand(c, self.process)?;
-        match self.bif_table.dispatch(*bif, &[av, bv, cv]) {
+        let bif_args = [av, bv, cv];
+        match self.bif_table.dispatch(*bif, &bif_args) {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -13134,7 +13267,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
             Err(exc) => {
-                return Err(InterpError::Exception(exc));
+                return Err(InterpError::Exception(
+                    self.inject_erlang_bif_fault(*bif, &bif_args, exc),
+                ));
             }
         }
         Ok(DispatchStep::Continue)
@@ -13171,7 +13306,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.ip = resolve_label(&self.cur_module, *fail)?;
                 }
                 Err(exc) => {
-                    return Err(InterpError::Exception(exc));
+                    // `1 div 0` etc. fault here; OTP names the BIF as the top
+                    // frame, so stamp it with the real int args (Finding 1).
+                    let bif_args = [Term::int(x), Term::int(y)];
+                    return Err(InterpError::Exception(
+                        self.inject_erlang_bif_fault(*bif, &bif_args, exc),
+                    ));
                 }
             }
             return Ok(DispatchStep::Continue);
@@ -13209,7 +13349,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             return Ok(DispatchStep::Continue);
         }
-        match self.bif_table.dispatch(*bif, &[av, bv]) {
+        let bif_args = [av, bv];
+        match self.bif_table.dispatch(*bif, &bif_args) {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -13231,7 +13372,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
             Err(exc) => {
-                return Err(InterpError::Exception(exc));
+                return Err(InterpError::Exception(
+                    self.inject_erlang_bif_fault(*bif, &bif_args, exc),
+                ));
             }
         }
         Ok(DispatchStep::Continue)
@@ -13273,7 +13416,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             return Ok(DispatchStep::Continue);
         }
-        match self.bif_table.dispatch(*bif, &[av]) {
+        let bif_args = [av];
+        match self.bif_table.dispatch(*bif, &bif_args) {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -13295,7 +13439,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
             Err(exc) => {
-                return Err(InterpError::Exception(exc));
+                return Err(InterpError::Exception(
+                    self.inject_erlang_bif_fault(*bif, &bif_args, exc),
+                ));
             }
         }
         Ok(DispatchStep::Continue)
@@ -13320,7 +13466,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let av = eval_operand(a, self.process)?;
         let bv = eval_operand(b, self.process)?;
         let cv = eval_operand(c, self.process)?;
-        match self.bif_table.dispatch(*bif, &[av, bv, cv]) {
+        let bif_args = [av, bv, cv];
+        match self.bif_table.dispatch(*bif, &bif_args) {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -13342,7 +13489,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
             Err(exc) => {
-                return Err(InterpError::Exception(exc));
+                return Err(InterpError::Exception(
+                    self.inject_erlang_bif_fault(*bif, &bif_args, exc),
+                ));
             }
         }
         Ok(DispatchStep::Continue)
@@ -17706,7 +17855,6 @@ fn build_stacktrace_term(
     call_stack: &[ReturnFrame],
     top_frame_args: Option<&Term>,
     synthetic_top_frame: Option<&(Term, Term, Term)>,
-    with_ip_diagnostic: bool,
     top_frame_error_info: Option<&Term>,
 ) -> Term {
     // Read the backtrace depth cap from the VM-wide SpawnDefaults so that
@@ -17761,40 +17909,24 @@ fn build_stacktrace_term(
 
     // Build the Extra proplist for the top (raise-site) frame.
     //
-    // Priority: error_info > ip-diagnostic.  OTP only ever has one; the
-    // ip-diagnostic is DREAM-internal and only appears on the uncaught path.
-    // When both apply, error_info wins so the EEP-54 structure is correct
-    // in the propagated exit reason.
+    // Only `error_info` (EEP-54, from `erlang:error/3` or a faulting
+    // `erlang`-module BIF) ever populates it; every other frame carries `[]`
+    // (plus a `{file, Line}` prefix where the module has line info). DREAM
+    // emits no `ip`-tagged diagnostic into a value-visible stacktrace -- the
+    // propagated exit reason `{Reason, Stack}` and the caught
+    // `try ... catch C:R:S` trace must both stay OTP-faithful.
     //
     // OTP: save_stacktrace (beam_common.c:1046) wraps the error/3 map as
     // `[{error_info, Map}]` and stores it in c_p->ftrace.  build_stacktrace
     // (beam_common.c:1285) passes it as the `loc` arg for the top frame.
-    let top_extra: Option<Term> = if let Some(map) = top_frame_error_info {
+    let top_extra: Option<Term> = top_frame_error_info.map(|map| {
         static EI_ATOM: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
         let ei_atom = EI_ATOM.get_or_init(|| {
             erly_symbols::Atom::from_utf8(b"error_info").expect("error_info is a valid ASCII atom")
         });
         let ei_term = Term::atom(ei_atom.clone());
-        Some(Term::cons(
-            Term::tuple(vec![ei_term, map.clone()]),
-            Term::nil(),
-        ))
-    } else if with_ip_diagnostic {
-        // OTP-compat location: `[{ip, N}]` for the uncaught-error capture
-        // path only; live BEAM code reading the stacktrace sees OTP-faithful
-        // `[]`. Used by the panic-snapshot mailbox preview + wedge grep.
-        static IP_ATOM: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-        let ip_atom = IP_ATOM.get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"ip").expect("ip is a valid ASCII atom")
-        });
-        let ip_term = Term::atom(ip_atom.clone());
-        Some(Term::cons(
-            Term::tuple(vec![ip_term, Term::from(cur_ip as i64)]),
-            Term::nil(),
-        ))
-    } else {
-        None
-    };
+        Term::cons(Term::tuple(vec![ei_term, map.clone()]), Term::nil())
+    });
 
     let top_extra_targets_synthetic =
         synthetic_top_frame.is_some() && top_frame_error_info.is_some();
@@ -17991,8 +18123,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
             // process_info reads the live trace as a BEAM term -- callers
             // pattern-match `[{M, F, A, []} | _]` per OTP -- so the location
             // slot stays empty (no `with_ip_diagnostic`).
-            let trace =
-                build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, false, None);
+            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, None);
             Some(Term::tuple(vec![key.clone(), trace]))
         }
         "current_function" | "current_location" => {
@@ -18462,7 +18593,6 @@ fn raise_exception<P: SchedulingPolicy>(
                 &process.call_stack,
                 exc.top_frame_args.as_deref(),
                 exc.synthetic_top_frame.as_deref(),
-                false,
                 exc.top_frame_error_info.as_deref(),
             ),
         };
@@ -18553,12 +18683,18 @@ fn raise_exception<P: SchedulingPolicy>(
         // OTP: throw / exit reasons are user-controlled and not augmented
         // with the call site.
         if exc.class == dreamvm_error::Class::Error && exc.captured_stack.is_none() {
-            // UNCAUGHT path: the trace is for the propagated exit reason and
-            // the panic-snapshot mailbox preview. Embed the relative IP into
-            // the location slot (`[{ip, N}]`) so a wedge can be grep'd
-            // against the module disasm to name the failing opcode. This is
-            // the only call site that opts in -- BEAM code that reads a
-            // stack trace as a value continues to see OTP-faithful `[]`.
+            // UNCAUGHT path: this trace becomes the value-visible propagated
+            // exit reason `{Reason, Stack}` that the scheduler hands to linked
+            // / monitoring processes (`{'EXIT', P, R}` / `{'DOWN', ...}`). It
+            // MUST stay OTP-faithful, so the DREAM-internal `[{ip, N}]`
+            // diagnostic is NOT emitted here -- `with_ip_diagnostic = false`.
+            // OTP's top frame location is `[{file, File}, {line, Line}]` (or
+            // `[]` for `+slim` modules), never an `ip` tag; a stray `{ip, N}`
+            // leaking into the propagated reason was a real divergence
+            // (Finding 2). The `{ip, N}` aid has no separate consumer -- the
+            // only readers of `captured_stack` are this propagated reason and
+            // the `dreamvm_sched::exceptions` trace log, which reads the same
+            // (now OTP-faithful) frame.
             //
             // `erlang:raise(error, R, Trace)` that escapes all catch frames
             // propagates the caller-supplied trace VERBATIM (capped), the
@@ -18572,7 +18708,6 @@ fn raise_exception<P: SchedulingPolicy>(
                     &process.call_stack,
                     exc.top_frame_args.as_deref(),
                     exc.synthetic_top_frame.as_deref(),
-                    true,
                     exc.top_frame_error_info.as_deref(),
                 ),
             };
@@ -21871,7 +22006,7 @@ mod tests {
             })
             .collect();
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, false, None);
+        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, None);
 
         // Count list elements.
         let mut count = 0usize;
@@ -21941,8 +22076,7 @@ mod tests {
         // error(my_reason, [1, 2]) -- the Args list for the top frame.
         let args_list = Term::cons(Term::from(1i64), Term::cons(Term::from(2i64), Term::nil()));
 
-        let trace =
-            build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, false, None);
+        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, None);
 
         // Innermost (head) frame must carry the Args LIST as its 3rd element,
         // not the integer arity 2.
@@ -22034,7 +22168,7 @@ mod tests {
         // The error_info map: an empty map #{} is a valid EEP-54 map term.
         let map = Term::map_from_sorted_map(SortedMap::new(vec![]));
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, false, Some(&map));
+        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, Some(&map));
 
         // Top (head) frame: Extra must be `[{error_info, #{}}]`.
         let head = match trace.view() {
@@ -22124,15 +22258,8 @@ mod tests {
             Term::nil(),
         );
 
-        let trace = build_stacktrace_term(
-            &module,
-            0,
-            &[],
-            Some(&args),
-            Some(&synthetic),
-            false,
-            Some(&map),
-        );
+        let trace =
+            build_stacktrace_term(&module, 0, &[], Some(&args), Some(&synthetic), Some(&map));
 
         let ReprView::Cons(head, tail) = trace.view() else {
             panic!("expected non-empty stacktrace, got {trace:?}");
@@ -22494,6 +22621,245 @@ mod tests {
         assert_eq!(extra[1], expected_info);
     }
 
+    /// Finding 1 (differential vs OTP 29.0.1): a native `erlang`-module BIF
+    /// fault names the BIF itself as the stacktrace top frame, with the actual
+    /// args and an `erl_erts_errors` `error_info` tag -- NOT the caller.
+    ///
+    /// OTP 29.0.1 oracle (`try 1 div 0 catch C:_:S -> {C, S} end`):
+    /// ```erlang
+    /// {error, [{erlang, 'div', [1, 0],
+    ///           [{error_info, #{module => erl_erts_errors}}]},
+    ///          {caller_mod, ...}, ...]}
+    /// ```
+    /// Before the fix, DREAM's top frame was the caller (no BIF frame, no
+    /// `error_info`), which dropped the `*** argument N: ...` hint that
+    /// `erl_error:format_exception/3` prints from the `error_info` map.
+    #[test]
+    fn native_bif_div_zero_fault_names_bif_top_frame_with_error_info() {
+        use dreamvm_ir::FunctionIr;
+
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module_name = atom_table.intern("div0_caller_mod").unwrap();
+        let run_name = atom_table.intern("run").unwrap();
+        let atom = |name: &[u8]| {
+            Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
+        };
+        let div_bif = bif_table
+            .lookup("erlang", "div", 2)
+            .expect("erlang:div/2 must be registered");
+        // run/0:  catch (1 div 0)  -- the GcBif2 int-fast path raises badarith.
+        let instructions = vec![
+            Instruction::Label { n: 10 },
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 0,
+            },
+            Instruction::Catch {
+                y: 0,
+                fail: Label(20),
+            },
+            Instruction::GcBif2 {
+                fail: Label::NO_FAIL,
+                live: 0,
+                bif: div_bif,
+                a: Operand::Literal(Term::int(1)),
+                b: Operand::Literal(Term::int(0)),
+                dst: Register::X(0),
+            },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+            Instruction::Label { n: 20 },
+            Instruction::CatchEnd { y: 0 },
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: run_name,
+                arity: 0,
+                entry: Label(10),
+            }],
+            instructions,
+            label_offsets,
+        );
+
+        let mut process = make_process();
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+
+        // `catch` yields `{'EXIT', {badarith, Stack}}` for an error class.
+        let ReprView::Tuple(exit) = result.view() else {
+            panic!("expected {{'EXIT', {{badarith, Stack}}}}, got {result:?}");
+        };
+        let ReprView::Tuple(inner) = exit[1].view() else {
+            panic!("expected {{badarith, Stack}}, got {:?}", exit[1]);
+        };
+        match inner[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "badarith"),
+            other => panic!("expected badarith reason atom, got {other:?}"),
+        }
+        let stack = &inner[1];
+        let ReprView::Cons(frame, _) = stack.view() else {
+            panic!("expected non-empty stacktrace, got {stack:?}");
+        };
+        let ReprView::Tuple(frame_elems) = frame.view() else {
+            panic!("expected stack frame tuple, got {frame:?}");
+        };
+        // Top frame: {erlang, 'div', [1, 0], [{error_info, #{module => erl_erts_errors}}]}.
+        assert!(
+            matches!(frame_elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "erlang"),
+            "top frame module must be erlang, got {:?}",
+            frame_elems[0]
+        );
+        assert!(
+            matches!(frame_elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "div"),
+            "top frame function must be 'div', got {:?}",
+            frame_elems[1]
+        );
+        let expected_args = Term::cons(Term::int(1), Term::cons(Term::int(0), Term::nil()));
+        assert_eq!(
+            frame_elems[2], expected_args,
+            "top frame args must be the BIF's actual args [1, 0]"
+        );
+        let ReprView::Cons(extra_head, extra_tail) = frame_elems[3].view() else {
+            panic!(
+                "top frame Extra must carry error_info, got {:?}",
+                frame_elems[3]
+            );
+        };
+        assert_eq!(*extra_tail, Term::nil());
+        let ReprView::Tuple(extra) = extra_head.view() else {
+            panic!("expected {{error_info, Map}}, got {extra_head:?}");
+        };
+        match extra[0].view() {
+            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "error_info"),
+            other => panic!("expected error_info atom, got {other:?}"),
+        }
+        let expected_info = Term::map_from_pairs(vec![(atom(b"module"), atom(b"erl_erts_errors"))]);
+        assert_eq!(extra[1], expected_info);
+
+        // The SECOND frame is the caller -- NOT the top (the regression was the
+        // caller appearing as the top frame, swallowing the BIF frame).
+        let ReprView::Cons(_, rest) = stack.view() else {
+            unreachable!("checked Cons above");
+        };
+        let ReprView::Cons(caller, _) = rest.view() else {
+            panic!("expected a caller frame below the BIF frame, got {rest:?}");
+        };
+        let ReprView::Tuple(caller_elems) = caller.view() else {
+            panic!("expected caller frame tuple, got {caller:?}");
+        };
+        assert!(
+            matches!(caller_elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "div0_caller_mod"),
+            "second frame must be the caller module, got {:?}",
+            caller_elems[0]
+        );
+    }
+
+    /// Finding 2 (differential vs OTP 29.0.1): the PROPAGATED exit reason a
+    /// linker/monitor sees must NOT carry DREAM's internal `{ip, N}` diagnostic
+    /// in any frame's location list.
+    ///
+    /// OTP 29.0.1 oracle (`spawn_link(fun() -> erlang:error(badarith) end)`,
+    /// `trap_exit`, `receive {'EXIT', _, Reason}`):
+    /// ```erlang
+    /// {badarith, [{caller_mod, '-fun-0-', 0,
+    ///              [{file, "..."}, {line, N}]}]}
+    /// ```
+    /// OTP's frame location is `[{file, File}, {line, Line}]` (or `[]` for
+    /// `+slim`), never an `ip` tag. The uncaught-raise path used to embed
+    /// `[{ip, N}]` into `captured_stack`, which the scheduler turns verbatim
+    /// into the propagated `{Reason, Stack}` -- so the diagnostic leaked into a
+    /// value-visible reason. This asserts `captured_stack` (the propagated
+    /// stack) carries no `{ip, _}` in any frame.
+    #[test]
+    fn uncaught_error_propagated_stack_strips_ip_diagnostic() {
+        use dreamvm_ir::FunctionIr;
+
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let module_name = atom_table.intern("ip_strip_mod").unwrap();
+        let run_name = atom_table.intern("run").unwrap();
+        let div_bif = bif_table
+            .lookup("erlang", "div", 2)
+            .expect("erlang:div/2 must be registered");
+        // run/0: 1 div 0, UNCAUGHT -- raise_exception captures the propagated
+        // stacktrace onto exc.captured_stack.
+        let instructions = vec![
+            Instruction::Label { n: 10 },
+            Instruction::GcBif2 {
+                fail: Label::NO_FAIL,
+                live: 0,
+                bif: div_bif,
+                a: Operand::Literal(Term::int(1)),
+                b: Operand::Literal(Term::int(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: run_name,
+                arity: 0,
+                entry: Label(10),
+            }],
+            instructions,
+            label_offsets,
+        );
+
+        let mut process = make_process();
+        let err = run(&mut process, &module, &bif_table, None)
+            .expect_err("uncaught 1 div 0 must surface as Err(Exception)");
+        let InterpError::Exception(exc) = err else {
+            panic!("expected Err(InterpError::Exception), got {err:?}");
+        };
+        let stack = exc
+            .captured_stack
+            .as_deref()
+            .expect("Class::Error uncaught raise must capture the propagated stack");
+
+        // Walk every frame; assert no frame's location list contains {ip, _}.
+        let mut cursor = stack.clone();
+        let mut saw_frame = false;
+        while let ReprView::Cons(frame, tail) = cursor.view() {
+            saw_frame = true;
+            let ReprView::Tuple(frame_elems) = frame.view() else {
+                panic!("expected {{M, F, A, Loc}} frame tuple, got {frame:?}");
+            };
+            // 4th element is the location proplist -- scan it for {ip, _}.
+            let mut loc = frame_elems[3].clone();
+            while let ReprView::Cons(item, loc_tail) = loc.view() {
+                if let ReprView::Tuple(kv) = item.view()
+                    && kv.len() == 2
+                    && let ReprView::Atom(a) = kv[0].view()
+                {
+                    assert_ne!(
+                        a.atom().as_str(),
+                        "ip",
+                        "propagated stacktrace frame must NOT carry {{ip, N}} (OTP-faithful), \
+                         frame = {frame:?}"
+                    );
+                }
+                loc = (*loc_tail).clone();
+            }
+            cursor = (*tail).clone();
+        }
+        assert!(saw_frame, "captured_stack must be a non-empty frame list");
+    }
+
     /// Without error_info (None), the top frame's Extra is `[]`.
     #[test]
     fn build_stacktrace_term_no_error_info_top_frame_extra_is_nil() {
@@ -22516,7 +22882,7 @@ mod tests {
             label_offsets,
         );
 
-        let trace = build_stacktrace_term(&module, 0, &[], None, None, false, None);
+        let trace = build_stacktrace_term(&module, 0, &[], None, None, None);
 
         let head = match trace.view() {
             ReprView::Cons(pair_h, _pair_t) => pair_h,
