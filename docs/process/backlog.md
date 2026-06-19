@@ -1637,13 +1637,24 @@ direction already settled.
   auditor's OTP-29 result (`function_exported(factorial,fact,99) -> false`) before
   acting -- it suggests OTP WOULD register the corrupted arity. Spans ir/sched/
   bif-erlang/interp.
-- **inet option strictness (residual: unknown-option strictness only).**
-  The closed-socket `setopts/getopts -> {error,einval}` leg is DONE (shipped
-  with OTP citations + 4 tests in `dreamvm-bif-inet/src/tcp.rs`). Remaining:
-  `setopts` unknown-option strictness -- the leniency masks UNIMPLEMENTED
-  options, not truly-unknown ones, so the chunk is "audit which options
-  Phoenix/Cowboy pass that DREAM ignores -> IMPLEMENT those -> then make
-  truly-unknown strict (einval)", gated on a `just acceptance` run.
+- **inet option strictness (residual: the strict-unknown flip + `{packet,N>0}`
+  framing).** The closed-socket `setopts/getopts -> {error,einval}` leg and the
+  consumer-option audit+implement chunk are both DONE
+  (`dreamvm-bif-inet/src/tcp.rs` + `resource.rs`, OTP-cited, 6 tests). The
+  acceptance stack is Thousand Island/Bandit (not cowboy/ranch); the options it
+  + ranch/cowboy pass that DREAM silently dropped now apply or round-trip:
+  `reuseaddr`/`linger` (real `SO_REUSEADDR`/`SO_LINGER` via `socket2`),
+  `mode`/`binary`/`list`, `packet`, `buffer`, `delay_send`, `packet_size` (soft
+  store + getopts round-trip). Residuals: (a) flip truly-unknown options from
+  lenient accept-and-ignore to strict `{error,einval}` (OTP `prim_inet:enc_opt`
+  -> throw), gated on a `just acceptance` run since any leftover consumer-passed
+  option would become a hard error; (b) the soft-stored framing options
+  (`{packet,N>0}`, `{mode,list}`) round-trip through getopts but are NOT honored
+  on the recv path -- DREAM delivers raw binaries and the real consumers frame
+  in userspace with `{packet,raw}`/binary, so this is correct for them, but a
+  `{packet,4}`/`{mode,list}` consumer would see getopts report a value the
+  delivery does not implement. Implementing recv-path framing is the separate,
+  larger follow-on.
   (The `+fnl`/`+fnu`/`+fna` filename-encoding flag is wired through
   `file:native_name_encoding/0`; **residual:** the `w|i|e` warning-mode suffix
   is parsed but discarded -- it selects wrongly-coded-name reporting, a channel
