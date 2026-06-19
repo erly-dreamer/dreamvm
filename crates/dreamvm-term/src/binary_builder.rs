@@ -386,7 +386,15 @@ impl BinaryBuilder {
         let f = match value.view() {
             ReprView::Float(v) => v,
             ReprView::Int(n) => n as f64,
-            ReprView::BigInt(n) => bigint_to_f64(n),
+            // A bignum whose magnitude exceeds the f64 range converts to a
+            // non-finite double. OTP's `big_to_double` returns -1 in that case
+            // (`am_no_float` -> `error:badarg`), so `<<(1 bsl 1024):64/float>>`
+            // is a badarg, NOT an infinity. Mirror that here. A bignum that
+            // converts to a FINITE f64 and then overflows a narrower 32/16-bit
+            // field is NOT a badarg (OTP saturates to f32/f16 +/-inf, e.g.
+            // `<<(1 bsl 1023):32/float>>` = <<127,128,0,0>>); that narrowing is
+            // handled below by `as f32` / `f64_to_f16_bits`, which saturate.
+            ReprView::BigInt(n) => bigint_to_f64(n).ok_or(BuildError::Badarg)?,
             _ => return Err(BuildError::Badarg),
         };
         let little = flags.resolved_little();
@@ -489,10 +497,15 @@ fn codepoint(value: &Term) -> Result<char, BuildError> {
 }
 
 /// Lossy conversion of a `BigInt` to `f64` for integer-in-float-segment.
-fn bigint_to_f64(n: &NumBigInt) -> f64 {
-    // f64 has 53 bits of mantissa; very large bignums lose precision, which
-    // matches BEAM coercing an integer into a float field.
-    n.to_string().parse::<f64>().unwrap_or(f64::INFINITY)
+///
+/// Returns `None` when the magnitude overflows the f64 range (the conversion
+/// would be non-finite), mirroring OTP's `big_to_double` returning -1 ->
+/// `error:badarg` (`erts/emulator/beam/big.c:1925`, `erl_bits.c` put_float
+/// `is_big` arm). A finite result preserves f64's 53-bit mantissa precision,
+/// matching BEAM coercing an integer into a float field.
+fn bigint_to_f64(n: &NumBigInt) -> Option<f64> {
+    let f = n.to_string().parse::<f64>().unwrap_or(f64::INFINITY);
+    f.is_finite().then_some(f)
 }
 
 /// Convert an `f64` to its IEEE-754 binary16 (half-precision) bit pattern,
@@ -844,6 +857,78 @@ mod tests {
         b.push_float(&Term::float(1.0), 64, BuildFlags::default())
             .unwrap();
         assert_eq!(b.finish(), Term::binary(1.0f64.to_be_bytes().to_vec()));
+    }
+
+    /// A bignum that overflows the f64 range is `badarg` in a float segment,
+    /// NOT a silent infinity. Verified against OTP 29.0.1:
+    ///   `<<(1 bsl 1024):64/float>>` -> `error:badarg`
+    ///   `<<(1 bsl 1024):32/float>>` -> `error:badarg`
+    /// while the largest finite-double bignum still encodes:
+    ///   `<<(1 bsl 1023):64/float>>` -> `<<127,224,0,0,0,0,0,0>>`
+    ///   `<<(1 bsl 1023):32/float>>` -> `<<127,128,0,0>>` (saturates to f32 inf)
+    ///
+    /// OTP source: `erts/emulator/beam/big.c:1925` (`big_to_double` returns -1
+    /// when the running double goes non-finite) -> `erl_bits.c`
+    /// `erts_bs_put_float` `is_big` arm sets `am_no_float` -> `error:badarg`.
+    #[test]
+    fn float_bignum_f64_overflow_is_badarg() {
+        // 1 bsl 1024 overflows the f64 range -> badarg in every float width.
+        let overflow = NumBigInt::from(1u8) << 1024u32;
+        for &width in &[64usize, 32, 16] {
+            let mut b = BinaryBuilder::new();
+            assert_eq!(
+                b.push_float(
+                    &Term::bigint_or_int(overflow.clone()),
+                    width,
+                    BuildFlags::default()
+                ),
+                Err(BuildError::Badarg),
+                "<<(1 bsl 1024):{width}/float>> must be badarg, not infinity"
+            );
+        }
+        // Negative overflow is symmetric.
+        let neg_overflow = -(NumBigInt::from(1u8) << 1024u32);
+        let mut bn = BinaryBuilder::new();
+        assert_eq!(
+            bn.push_float(
+                &Term::bigint_or_int(neg_overflow),
+                64,
+                BuildFlags::default()
+            ),
+            Err(BuildError::Badarg),
+            "<<-(1 bsl 1024):64/float>> must be badarg"
+        );
+    }
+
+    /// The boundary case: `1 bsl 1023` converts to a FINITE f64, so it encodes
+    /// in :64 (the exact bytes) and saturates to f32 +inf in :32 -- neither is a
+    /// badarg. This pins that the overflow guard does not over-reach past the
+    /// f64 boundary into the narrower-field saturation path.
+    #[test]
+    fn float_bignum_max_finite_double_encodes() {
+        let max_finite = NumBigInt::from(1u8) << 1023u32;
+        // :64 -> the OTP-verified big-endian bytes of 2^1023.
+        let mut b64 = BinaryBuilder::new();
+        b64.push_float(
+            &Term::bigint_or_int(max_finite.clone()),
+            64,
+            BuildFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            b64.finish(),
+            Term::binary(vec![127, 224, 0, 0, 0, 0, 0, 0]),
+            "<<(1 bsl 1023):64/float>> matches OTP 29.0.1"
+        );
+        // :32 -> f32 saturates to +inf (OTP returns <<127,128,0,0>>), no badarg.
+        let mut b32 = BinaryBuilder::new();
+        b32.push_float(&Term::bigint_or_int(max_finite), 32, BuildFlags::default())
+            .unwrap();
+        assert_eq!(
+            b32.finish(),
+            Term::binary(vec![127, 128, 0, 0]),
+            "<<(1 bsl 1023):32/float>> saturates to f32 +inf (OTP 29.0.1)"
+        );
     }
 
     #[test]
