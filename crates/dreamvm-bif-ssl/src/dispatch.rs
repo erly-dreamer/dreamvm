@@ -19,13 +19,16 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::tls::{
-    bif_accept_1_shim, bif_accept_2_shim, bif_cipher_suites_2_shim, bif_cipher_suites_3_shim,
-    bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim, bif_connection_information_1_shim,
-    bif_connection_information_2_shim, bif_controlling_process_2_shim, bif_getopts_2_shim,
-    bif_getstat_1_shim, bif_getstat_2_shim, bif_handshake_1_shim, bif_handshake_2_shim,
-    bif_listen_2_shim, bif_negotiated_protocol_1_shim, bif_peercert_1_shim, bif_peername_1_shim,
-    bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_sockname_1_shim,
-    bif_transport_accept_1_shim, ssl_filter_cipher_suites_2_ho,
+    bif_accept_1_shim, bif_accept_2_shim, bif_append_cipher_suites_2_shim,
+    bif_cipher_suites_2_shim, bif_cipher_suites_3_shim, bif_close_1_shim, bif_connect_3_shim,
+    bif_connect_4_shim, bif_connection_information_1_shim, bif_connection_information_2_shim,
+    bif_controlling_process_2_shim, bif_eccs_0_shim, bif_eccs_1_shim, bif_getopts_2_shim,
+    bif_getstat_1_shim, bif_getstat_2_shim, bif_groups_0_shim, bif_groups_1_shim,
+    bif_handshake_1_shim, bif_handshake_2_shim, bif_listen_2_shim, bif_negotiated_protocol_1_shim,
+    bif_peercert_1_shim, bif_peername_1_shim, bif_prepend_cipher_suites_2_shim, bif_recv_2_shim,
+    bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_sockname_1_shim,
+    bif_str_to_suite_1_shim, bif_suite_to_openssl_str_1_shim, bif_suite_to_str_1_shim,
+    bif_transport_accept_1_shim, bif_versions_0_shim, ssl_filter_cipher_suites_2_ho,
 };
 
 // ---------------------------------------------------------------------------
@@ -92,6 +95,17 @@ const CONNECTION_INFORMATION_COST: u32 = 3;
 
 /// `ssl:cipher_suites/{2,3}` -- build list from static cipher suite table.
 const CIPHER_SUITES_COST: u32 = 10;
+
+/// `ssl:suite_to_str/1`, `suite_to_openssl_str/1`, `str_to_suite/1` --
+/// pure suite-name codecs; a small table lookup + term build.
+const SUITE_STR_COST: u32 = 5;
+
+/// `ssl:prepend_cipher_suites/2`, `append_cipher_suites/2` -- list ops over
+/// the suite list (subtraction + concat).
+const CIPHER_LIST_OP_COST: u32 = 10;
+
+/// `ssl:versions/0`, `groups/0,1`, `eccs/0,1` -- static capability lists.
+const INTROSPECT_COST: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -345,6 +359,80 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: CIPHER_SUITES_COST,
         func: bif_cipher_suites_3_shim,
+    },
+    // ssl:suite_to_str/1, suite_to_openssl_str/1, str_to_suite/1 -- pure
+    // suite-name codecs over the AEAD cipher-suite namespace.
+    BifEntry {
+        module: "ssl",
+        function: "suite_to_str",
+        arity: 1,
+        cost: SUITE_STR_COST,
+        func: bif_suite_to_str_1_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "suite_to_openssl_str",
+        arity: 1,
+        cost: SUITE_STR_COST,
+        func: bif_suite_to_openssl_str_1_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "str_to_suite",
+        arity: 1,
+        cost: SUITE_STR_COST,
+        func: bif_str_to_suite_1_shim,
+    },
+    // ssl:prepend_cipher_suites/2, append_cipher_suites/2 -- map-list reorder.
+    BifEntry {
+        module: "ssl",
+        function: "prepend_cipher_suites",
+        arity: 2,
+        cost: CIPHER_LIST_OP_COST,
+        func: bif_prepend_cipher_suites_2_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "append_cipher_suites",
+        arity: 2,
+        cost: CIPHER_LIST_OP_COST,
+        func: bif_append_cipher_suites_2_shim,
+    },
+    // ssl:versions/0, groups/0,1, eccs/0,1 -- capability introspection.
+    BifEntry {
+        module: "ssl",
+        function: "versions",
+        arity: 0,
+        cost: INTROSPECT_COST,
+        func: bif_versions_0_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "groups",
+        arity: 0,
+        cost: INTROSPECT_COST,
+        func: bif_groups_0_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "groups",
+        arity: 1,
+        cost: INTROSPECT_COST,
+        func: bif_groups_1_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "eccs",
+        arity: 0,
+        cost: INTROSPECT_COST,
+        func: bif_eccs_0_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "eccs",
+        arity: 1,
+        cost: INTROSPECT_COST,
+        func: bif_eccs_1_shim,
     },
 ];
 

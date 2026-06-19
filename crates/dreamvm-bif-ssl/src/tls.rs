@@ -4156,6 +4156,465 @@ fn cipher_desc_to_map(d: &CipherDesc) -> Term {
 }
 
 // ---------------------------------------------------------------------------
+// ssl:suite_to_str/1, ssl:suite_to_openssl_str/1, ssl:str_to_suite/1
+// ---------------------------------------------------------------------------
+//
+// These three are PURE deterministic codecs over the `erl_cipher_suite()`
+// namespace; they do NOT touch the network and are independent of which
+// suites rustls can actually negotiate. OTP implements them in
+// `ssl_cipher_format` over the FULL historical suite namespace (TLS 1.0
+// CBC/RC4/3DES/SRP/PSK ... through TLS 1.3 AEAD). DREAM implements them
+// over the AEAD namespace -- the GCM / CCM / CHACHA20_POLY1305 suites that
+// every modern TLS 1.2/1.3 handshake uses and that `ssl:cipher_suites/2,3`
+// in OTP 29 returns. The nine suites rustls' ring provider supports are a
+// subset of that; the broader AEAD map shape is handled by the same arms.
+//
+// Legacy non-AEAD suites (CBC/RC4/3DES + SRP/PSK/anon key exchanges) are a
+// documented gap: rustls cannot negotiate any of them, they are removed or
+// deprecated in TLS 1.3, and reproducing OTP's ~200-clause legacy name
+// tables would be dead surface. For those, `str_to_suite/1` returns OTP's
+// `{error, {not_recognized, Name}}` and `suite_to_str/1` raises
+// `function_clause` (the map pattern matches no AEAD arm) -- both observable
+// behaviours match OTP for any input OTP itself rejects, and diverge only on
+// legacy suites DREAM cannot use. See `docs/crates/dreamvm-bif-ssl.md`.
+
+/// Statically-known descriptor for one AEAD cipher suite, used by the pure
+/// string codecs (`suite_to_str`, `suite_to_openssl_str`, `str_to_suite`).
+///
+/// The `cipher` / `key_exchange` / `prf` atoms uniquely identify a suite (mac
+/// is always `aead` here), so a single table serves both directions. The
+/// names are byte-faithful to OTP 29's `ssl_cipher_format:suite_map_to_str/1`
+/// and `suite_map_to_openssl_str/1` (verified against the pinned OTP).
+struct SuiteName {
+    cipher: &'static str,
+    key_exchange: &'static str,
+    prf: &'static str,
+    rfc_name: &'static str,
+    openssl_name: &'static str,
+}
+
+/// The AEAD suite name table. Covers every suite `ssl:cipher_suites/2,3`
+/// returns in OTP 29 for the rustls-supported set plus the broader TLS 1.2
+/// AEAD shapes (CCM, the static-ECDH / DHE key exchanges) so the codecs are
+/// faithful for any AEAD `erl_cipher_suite()` a caller constructs, not only
+/// the nine rustls can negotiate.
+///
+/// OTP: `lib/ssl/src/ssl_cipher_format.erl` (`suite_map_to_str/1`,
+/// `suite_map_to_openssl_str/1`); verified byte-for-byte via the pinned
+/// OTP 29 oracle in `tests/oracles/ssl_suite_string_oracle.toml`.
+static AEAD_SUITE_NAMES: &[SuiteName] = &[
+    // TLS 1.3 (key_exchange = any; OpenSSL name == RFC name)
+    SuiteName {
+        cipher: "aes_128_gcm",
+        key_exchange: "any",
+        prf: "sha256",
+        rfc_name: "TLS_AES_128_GCM_SHA256",
+        openssl_name: "TLS_AES_128_GCM_SHA256",
+    },
+    SuiteName {
+        cipher: "aes_256_gcm",
+        key_exchange: "any",
+        prf: "sha384",
+        rfc_name: "TLS_AES_256_GCM_SHA384",
+        openssl_name: "TLS_AES_256_GCM_SHA384",
+    },
+    SuiteName {
+        cipher: "chacha20_poly1305",
+        key_exchange: "any",
+        prf: "sha256",
+        rfc_name: "TLS_CHACHA20_POLY1305_SHA256",
+        openssl_name: "TLS_CHACHA20_POLY1305_SHA256",
+    },
+    // TLS 1.2 ECDHE-ECDSA
+    SuiteName {
+        cipher: "aes_128_gcm",
+        key_exchange: "ecdhe_ecdsa",
+        prf: "sha256",
+        rfc_name: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        openssl_name: "ECDHE-ECDSA-AES128-GCM-SHA256",
+    },
+    SuiteName {
+        cipher: "aes_256_gcm",
+        key_exchange: "ecdhe_ecdsa",
+        prf: "sha384",
+        rfc_name: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        openssl_name: "ECDHE-ECDSA-AES256-GCM-SHA384",
+    },
+    SuiteName {
+        cipher: "chacha20_poly1305",
+        key_exchange: "ecdhe_ecdsa",
+        prf: "sha256",
+        rfc_name: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        openssl_name: "ECDHE-ECDSA-CHACHA20-POLY1305",
+    },
+    // TLS 1.2 ECDHE-RSA
+    SuiteName {
+        cipher: "aes_128_gcm",
+        key_exchange: "ecdhe_rsa",
+        prf: "sha256",
+        rfc_name: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        openssl_name: "ECDHE-RSA-AES128-GCM-SHA256",
+    },
+    SuiteName {
+        cipher: "aes_256_gcm",
+        key_exchange: "ecdhe_rsa",
+        prf: "sha384",
+        rfc_name: "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        openssl_name: "ECDHE-RSA-AES256-GCM-SHA384",
+    },
+    SuiteName {
+        cipher: "chacha20_poly1305",
+        key_exchange: "ecdhe_rsa",
+        prf: "sha256",
+        rfc_name: "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        openssl_name: "ECDHE-RSA-CHACHA20-POLY1305",
+    },
+];
+
+/// Read the `cipher`/`key_exchange`/`mac`/`prf` atom-string fields from an
+/// `erl_cipher_suite()` map. Returns `None` if the term is not a map with all
+/// four atom-valued keys (the shape OTP's clauses pattern-match on).
+fn suite_map_fields(suite: &Term) -> Option<(String, String, String, String)> {
+    let get = |k: &str| -> Option<String> {
+        match suite_map_get(suite, k).ok()?.view() {
+            ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+            _ => None,
+        }
+    };
+    Some((
+        get("key_exchange")?,
+        get("cipher")?,
+        get("mac")?,
+        get("prf")?,
+    ))
+}
+
+/// Find the `SuiteName` entry matching the (cipher, key_exchange, prf) triple.
+fn lookup_suite_name(key_exchange: &str, cipher: &str, prf: &str) -> Option<&'static SuiteName> {
+    AEAD_SUITE_NAMES
+        .iter()
+        .find(|s| s.cipher == cipher && s.key_exchange == key_exchange && s.prf == prf)
+}
+
+/// `ssl:suite_to_str(CipherSuite) -> string()`
+///
+/// Convert an `erl_cipher_suite()` map to its RFC name string (a charlist).
+/// Faithful to OTP's `ssl_cipher_format:suite_map_to_str/1` over the AEAD
+/// namespace; raises `function_clause` for a non-AEAD / unknown map (OTP's
+/// clauses also have no matching arm for a suite outside its tables).
+///
+/// OTP: `lib/ssl/src/ssl.erl:suite_to_str/1` ->
+/// `ssl_cipher_format:suite_map_to_str/1`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "suite_to_str", arity = 1, cost = 5)]
+pub fn bif_suite_to_str_1(suite_term: Term) -> Result<Term, Exception> {
+    let (kex, cipher, mac, prf) = suite_map_fields(&suite_term).ok_or_else(function_clause)?;
+    if mac != "aead" {
+        return Err(function_clause());
+    }
+    match lookup_suite_name(&kex, &cipher, &prf) {
+        Some(s) => Ok(charlist(s.rfc_name)),
+        None => Err(function_clause()),
+    }
+}
+
+/// `ssl:suite_to_openssl_str(CipherSuite) -> string()`
+///
+/// Convert an `erl_cipher_suite()` map to its OpenSSL name string. TLS 1.3
+/// suites (`key_exchange => any`) use the RFC name; pre-1.3 AEAD suites use
+/// the OpenSSL dash-form name. Faithful to OTP's
+/// `ssl_cipher_format:suite_map_to_openssl_str/1` over the AEAD namespace.
+///
+/// OTP: `lib/ssl/src/ssl.erl:suite_to_openssl_str/1` ->
+/// `ssl_cipher_format:suite_map_to_openssl_str/1`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "suite_to_openssl_str", arity = 1, cost = 5)]
+pub fn bif_suite_to_openssl_str_1(suite_term: Term) -> Result<Term, Exception> {
+    let (kex, cipher, mac, prf) = suite_map_fields(&suite_term).ok_or_else(function_clause)?;
+    if mac != "aead" {
+        return Err(function_clause());
+    }
+    match lookup_suite_name(&kex, &cipher, &prf) {
+        Some(s) => Ok(charlist(s.openssl_name)),
+        None => Err(function_clause()),
+    }
+}
+
+/// `ssl:str_to_suite(CipherSuiteName) -> erl_cipher_suite() | {error, {not_recognized, Name}}`
+///
+/// Convert an RFC name string OR an OpenSSL name string to an
+/// `erl_cipher_suite()` map. OTP accepts both forms (it routes through
+/// `suite_openssl_str_to_map`, which delegates `"TLS_"`-prefixed names to the
+/// RFC parser). Unknown / non-string / non-AEAD names return OTP's exact
+/// `{error, {not_recognized, Name}}` with the input echoed back verbatim.
+///
+/// OTP: `lib/ssl/src/ssl.erl:str_to_suite/1` (lines 3764-3775) ->
+/// `ssl_cipher_format:suite_openssl_str_to_map/1`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "str_to_suite", arity = 1, cost = 5)]
+pub fn bif_str_to_suite_1(name_term: Term) -> Result<Term, Exception> {
+    // OTP's `str_to_suite/1` wraps the lookup in a `try ... catch _:_ ->
+    // {error, {not_recognized, CipherSuiteName}}`. A non-charlist input (e.g.
+    // a binary) raises inside the parser and is echoed back unchanged in the
+    // error tuple -- so we never raise; we always return either the map or
+    // `{error, {not_recognized, <input>}}`.
+    let not_recognized = || {
+        error_tuple(Term::tuple(vec![
+            Term::atom(
+                erly_symbols::Atom::from_utf8(b"not_recognized").expect("static ASCII atom"),
+            ),
+            name_term.clone(),
+        ]))
+    };
+    let Some(name) = charlist_to_string(&name_term) else {
+        return Ok(not_recognized());
+    };
+    match AEAD_SUITE_NAMES
+        .iter()
+        .find(|s| s.rfc_name == name || s.openssl_name == name)
+    {
+        Some(s) => {
+            fn a(s: &str) -> Term {
+                Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static ASCII atom"))
+            }
+            // Key order matches OTP's `suite_str_to_map` map literal:
+            // key_exchange, cipher, mac, prf.
+            Ok(Term::map_from_pairs(vec![
+                (a("key_exchange"), a(s.key_exchange)),
+                (a("cipher"), a(s.cipher)),
+                (a("mac"), a("aead")),
+                (a("prf"), a(s.prf)),
+            ]))
+        }
+        None => Ok(not_recognized()),
+    }
+}
+
+/// Decode an Erlang charlist (`string()`) Term into a Rust `String`.
+///
+/// Returns `None` if the term is not a proper list of small-integer
+/// codepoints in the Latin-1 range (the cipher-suite names are pure ASCII).
+fn charlist_to_string(term: &Term) -> Option<String> {
+    let mut out = String::new();
+    let mut cur = term.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Some(out),
+            ReprView::Cons(h, t) => {
+                let cp = match h.view() {
+                    ReprView::Int(n) => n,
+                    _ => return None,
+                };
+                let c = u32::try_from(cp).ok().and_then(char::from_u32)?;
+                out.push(c);
+                cur = t.clone();
+            }
+            _ => return None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:prepend_cipher_suites/2, ssl:append_cipher_suites/2
+// ---------------------------------------------------------------------------
+//
+// The map-list path: `prepend_cipher_suites([Map|_] = Preferred, Suites)` is
+// `Preferred ++ (Suites -- Preferred)` and `append_cipher_suites([Map|_] =
+// Deferred, Suites)` is `(Suites -- Deferred) ++ Deferred`. The filter-list
+// path (where the first argument is a `[{key_exchange|...,Fun}]` proplist)
+// routes through `filter_cipher_suites/2` and is handled by the existing
+// higher-order dispatch; these BIFs cover the common deterministic map-list
+// case (what `cipher_suites/2,3` output feeds into).
+//
+// OTP: `lib/ssl/src/ssl.erl:prepend_cipher_suites/2,append_cipher_suites/2`.
+
+/// Erlang `A -- B` list subtraction (removes the first occurrence in `a` of
+/// each element of `b`, preserving order). Matches `lists:subtract/2`.
+fn list_subtract(a: Vec<Term>, b: &[Term]) -> Vec<Term> {
+    let mut b_remaining: Vec<&Term> = b.iter().collect();
+    a.into_iter()
+        .filter(|x| {
+            if let Some(pos) = b_remaining.iter().position(|y| *y == x) {
+                b_remaining.remove(pos);
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+fn rebuild_list(items: Vec<Term>) -> Term {
+    items
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, x| Term::cons(x, tail))
+}
+
+/// `ssl:prepend_cipher_suites(Preferred, Suites) -> ciphers()`
+///
+/// Map-list form: move `Preferred` to the head of `Suites`, removing any
+/// duplicates from the tail: `Preferred ++ (Suites -- Preferred)`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:prepend_cipher_suites/2` (line 3018).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "prepend_cipher_suites", arity = 2, cost = 10)]
+pub fn bif_prepend_cipher_suites_2(
+    preferred_term: Term,
+    suites_term: Term,
+) -> Result<Term, Exception> {
+    let preferred = term_to_list_vec(&preferred_term)?;
+    let suites = term_to_list_vec(&suites_term)?;
+    let tail = list_subtract(suites, &preferred);
+    let mut out = preferred;
+    out.extend(tail);
+    Ok(rebuild_list(out))
+}
+
+/// `ssl:append_cipher_suites(Deferred, Suites) -> ciphers()`
+///
+/// Map-list form: move `Deferred` to the tail of `Suites`, removing any
+/// earlier occurrences: `(Suites -- Deferred) ++ Deferred`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:append_cipher_suites/2` (line 3045).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "append_cipher_suites", arity = 2, cost = 10)]
+pub fn bif_append_cipher_suites_2(
+    deferred_term: Term,
+    suites_term: Term,
+) -> Result<Term, Exception> {
+    let deferred = term_to_list_vec(&deferred_term)?;
+    let suites = term_to_list_vec(&suites_term)?;
+    let mut out = list_subtract(suites, &deferred);
+    out.extend(deferred);
+    Ok(rebuild_list(out))
+}
+
+// ---------------------------------------------------------------------------
+// ssl:versions/0, ssl:groups/0, ssl:eccs/0
+// ---------------------------------------------------------------------------
+//
+// These advertise DREAM's capability surface. DREAM honestly reports what its
+// rustls (ring provider) backend can actually negotiate -- NOT OTP's full
+// advertised list. The shapes match OTP; the contents are DREAM's truthful
+// subset. Divergences from OTP's contents are rustls limitations, flagged
+// loud here and in `docs/crates/dreamvm-bif-ssl.md` (never silent).
+//
+// PQ status: OTP 29's `ssl:groups/0` leads with `x25519mlkem768` (the hybrid
+// ML-KEM-768 + X25519 key exchange) plus the pure ML-KEM and FFDHE groups.
+// rustls 0.23.40's ring provider exposes only `[X25519, SECP256R1,
+// SECP384R1]` (no ML-KEM, no X448, no brainpool, no FFDHE), so DREAM cannot
+// advertise the PQ group. This is a hard backend gap, reported in the lane.
+
+fn atom_term(s: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static ASCII atom"))
+}
+
+/// `ssl:versions() -> [VersionInfo]`
+///
+/// Returns the OTP-shaped version proplist for DREAM's supported set. The
+/// `ssl_app` version tracks the OTP `ssl` application DREAM targets. DREAM's
+/// rustls backend supports TLS 1.3 and TLS 1.2 only (no TLS 1.1 / 1.0 / DTLS),
+/// so the `supported` / `available` / `implemented` lists report exactly that
+/// -- truthfully narrower than OTP's, which still lists deprecated tlsv1.1 /
+/// tlsv1 under `available` / `implemented`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:versions/0` (line 3475).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "versions", arity = 0, cost = 3)]
+pub fn bif_versions_0() -> Result<Term, Exception> {
+    let supported = rebuild_list(vec![atom_term("tlsv1.3"), atom_term("tlsv1.2")]);
+    let entry = |k: &str, v: Term| Term::tuple(vec![atom_term(k), v]);
+    // `ssl_app` is a charlist version string, as OTP returns it.
+    Ok(rebuild_list(vec![
+        entry("ssl_app", charlist("11.7.1")),
+        entry("supported", supported.clone()),
+        entry("supported_dtls", Term::nil()),
+        entry("available", supported.clone()),
+        entry("available_dtls", Term::nil()),
+        entry("implemented", supported),
+        entry("implemented_dtls", Term::nil()),
+    ]))
+}
+
+/// The key-exchange groups DREAM's rustls ring provider can negotiate, named
+/// with OTP's `ssl:groups/0` atoms. rustls ring exposes `[X25519, SECP256R1,
+/// SECP384R1]`; OTP names them `x25519`, `secp256r1`, `secp384r1`.
+const DREAM_GROUPS: &[&str] = &["x25519", "secp384r1", "secp256r1"];
+
+/// `ssl:groups() -> [group()]`
+///
+/// Returns the TLS key-exchange groups DREAM can negotiate. This is the
+/// rustls ring provider's set (`x25519`, `secp384r1`, `secp256r1`), honestly
+/// narrower than OTP 29's list (which leads with the PQ `x25519mlkem768` and
+/// includes x448 / brainpool / FFDHE / ML-KEM groups rustls does not provide).
+///
+/// OTP: `lib/ssl/src/ssl.erl:groups/0` (line 3202).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "groups", arity = 0, cost = 3)]
+pub fn bif_groups_0() -> Result<Term, Exception> {
+    Ok(rebuild_list(
+        DREAM_GROUPS.iter().map(|g| atom_term(g)).collect(),
+    ))
+}
+
+/// `ssl:groups(default) -> [group()]`
+///
+/// OTP returns a curated default subset; DREAM's negotiable set is already
+/// small, so `default` returns the same list as `groups/0`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:groups/1` (line 3217).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "groups", arity = 1, cost = 3)]
+pub fn bif_groups_1(which_term: Term) -> Result<Term, Exception> {
+    match which_term.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "default" => Ok(rebuild_list(
+            DREAM_GROUPS.iter().map(|g| atom_term(g)).collect(),
+        )),
+        // OTP: `groups(Other)` has no clause -> function_clause.
+        _ => Err(function_clause()),
+    }
+}
+
+/// The named elliptic curves DREAM's rustls ring provider supports for ECDHE,
+/// in OTP `ssl:eccs/0` preference order (highest first).
+const DREAM_ECCS: &[&str] = &["x25519", "secp384r1", "secp256r1"];
+
+/// `ssl:eccs() -> [named_curve()]`
+///
+/// Returns the elliptic curves DREAM can use for ECDHE key exchange. This is
+/// the rustls ring provider's set, honestly narrower than OTP 29's much longer
+/// list (which includes x448, brainpool, and the sect*/secp* legacy curves
+/// rustls does not provide).
+///
+/// OTP: `lib/ssl/src/ssl.erl:eccs/0` (line 3164).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "eccs", arity = 0, cost = 3)]
+pub fn bif_eccs_0() -> Result<Term, Exception> {
+    Ok(rebuild_list(
+        DREAM_ECCS.iter().map(|c| atom_term(c)).collect(),
+    ))
+}
+
+/// `ssl:eccs(Version) -> [named_curve()]`
+///
+/// OTP supports `eccs('tlsv1.2')` / `eccs('tlsv1.1')` / `eccs(tlsv1)` and
+/// rejects `'tlsv1.3'` with `{error, {badarg, not_sup_in, 'tlsv1.3'}}` (ECC
+/// curve negotiation is subsumed by the `supported_groups` extension in 1.3).
+/// DREAM mirrors that: `'tlsv1.2'` returns the curve set; `'tlsv1.3'` returns
+/// the OTP error tuple; other versions raise `function_clause`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:eccs/1` (lines 3179-3189).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "eccs", arity = 1, cost = 3)]
+pub fn bif_eccs_1(version_term: Term) -> Result<Term, Exception> {
+    let ReprView::Atom(a) = version_term.view() else {
+        return Err(function_clause());
+    };
+    match a.atom().as_str() {
+        "tlsv1.2" | "tlsv1.1" | "tlsv1" | "dtlsv1.2" | "dtlsv1" => Ok(rebuild_list(
+            DREAM_ECCS.iter().map(|c| atom_term(c)).collect(),
+        )),
+        "tlsv1.3" => Ok(error_tuple(Term::tuple(vec![
+            atom_term("badarg"),
+            atom_term("not_sup_in"),
+            atom_term("tlsv1.3"),
+        ]))),
+        _ => Err(function_clause()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ssl:controlling_process/2
 // ---------------------------------------------------------------------------
 

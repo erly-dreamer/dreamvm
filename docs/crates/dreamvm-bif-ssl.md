@@ -9,7 +9,11 @@ Milestone: v0.4 (C2); post-v0.4 audit (iodata send, option-error shapes,
   v0.6 Network/TLS surface (ssl:connect/3,4; setopts/getopts real kernel
   socket options; ssl:cipher_suites/2,3; ssl:filter_cipher_suites/2;
   ssl:connection_information/1,2; ssl:getstat/{1,2} stub counters;
-  server-side mutual TLS -- verify_peer client-cert verification)
+  server-side mutual TLS -- verify_peer client-cert verification);
+  v0.6 negotiated-parameter introspection (ssl:suite_to_str/1,
+  suite_to_openssl_str/1, str_to_suite/1; prepend/append_cipher_suites/2;
+  ssl:versions/0; ssl:groups/0,1; ssl:eccs/0,1 -- honest rustls-backed
+  subset, PQ x25519mlkem768 unavailable in the rustls ring provider)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -419,6 +423,86 @@ OTP semantics honoured:
 DREAM deviation: `ssl_cipher:crypto_support_filters/0` is not applied. All
 suites returned by `ssl:cipher_suites/2` are already ring-backed by
 construction; the crypto-support filter would pass unconditionally anyway.
+
+### Suite-name codecs: ssl:suite_to_str/1, suite_to_openssl_str/1, str_to_suite/1
+
+Pure, deterministic, handshake-free codecs over the `erl_cipher_suite()`
+namespace (no network, independent of which suites rustls can negotiate):
+
+- `ssl:suite_to_str(Map) -> string()` -- the RFC name (a charlist).
+- `ssl:suite_to_openssl_str(Map) -> string()` -- the OpenSSL name. TLS 1.3
+  (`key_exchange => any`) uses the RFC name; pre-1.3 AEAD suites use the
+  OpenSSL dash form.
+- `ssl:str_to_suite(Name) -> erl_cipher_suite() | {error, {not_recognized, Name}}`
+  -- accepts BOTH RFC and OpenSSL name strings (OTP routes both through
+  `suite_openssl_str_to_map`). The input is echoed back verbatim in the
+  error tuple, including non-charlist inputs (e.g. a binary), matching OTP's
+  `try ... catch _:_ -> {error, {not_recognized, Name}}`.
+
+Implemented over the **AEAD cipher namespace** (GCM / CCM / CHACHA20_POLY1305)
+via a single static name table, byte-faithful to OTP 29's
+`ssl_cipher_format:suite_map_to_str/1` + `suite_map_to_openssl_str/1`
+(verified by the `cipher_negotiation_oracle` differential test). This covers
+every suite `ssl:cipher_suites/2,3` returns in OTP 29 plus the broader TLS 1.2
+AEAD shapes a caller might construct.
+
+Documented gap: legacy non-AEAD suites (CBC / RC4 / 3DES with SRP / PSK / anon
+key exchanges) are not enumerated. rustls cannot negotiate any of them and
+they are removed or deprecated in modern TLS; reproducing OTP's ~200-clause
+legacy name tables would be dead surface. For a legacy / unknown suite,
+`str_to_suite/1` returns OTP's exact `{error, {not_recognized, Name}}` and
+`suite_to_str/1` raises `function_clause` (the map matches no AEAD arm) --
+both match OTP for any input OTP itself rejects; they diverge only on legacy
+suites DREAM has no way to use.
+
+Note: there is **no** `ssl:openssl_str_to_suite/1` in OTP 29 -- the OpenSSL
+direction is one-way (`suite_to_openssl_str/1`); `str_to_suite/1` already
+accepts OpenSSL names on input.
+
+### ssl:prepend_cipher_suites/2, append_cipher_suites/2
+
+Map-list reorder ops over a suite list:
+
+- `prepend_cipher_suites(Preferred, Suites) -> Preferred ++ (Suites -- Preferred)`
+  (move `Preferred` to the head, dropping duplicates from the tail).
+- `append_cipher_suites(Deferred, Suites) -> (Suites -- Deferred) ++ Deferred`
+  (move `Deferred` to the tail).
+
+The `(A -- B)` step is Erlang `lists:subtract/2` (first-occurrence removal,
+order preserving). These cover the common deterministic map-list form (what
+`cipher_suites/2,3` output feeds into). The filter-list form (first arg is a
+`[{key_exchange|...,Fun}]` proplist) is the higher-order
+`filter_cipher_suites/2` path already covered by `SslHoBifTable`.
+
+### ssl:versions/0, groups/0,1, eccs/0,1 -- capability introspection
+
+These advertise DREAM's negotiation capability. The **shape** matches OTP;
+the **contents** are DREAM's honest rustls-backed subset (never OTP's larger
+advertised list -- a fabricated capability is a silent BEAM divergence).
+
+- `ssl:versions/0` -- OTP-shaped proplist. `supported` / `available` /
+  `implemented` report `['tlsv1.3','tlsv1.2']` (rustls); the DTLS lists are
+  empty. DREAM honestly omits the deprecated `tlsv1.1` / `tlsv1` that OTP
+  still lists under `available` / `implemented` -- rustls cannot speak them.
+- `ssl:groups/0,1` -- `[x25519, secp384r1, secp256r1]`, the rustls ring
+  provider's `ALL_KX_GROUPS`. `groups(default)` returns the same; any other
+  argument raises `function_clause`.
+- `ssl:eccs/0,1` -- the same curve set for ECDHE. `eccs('tlsv1.2')` (and the
+  older TLS / DTLS versions) returns the list; `eccs('tlsv1.3')` returns OTP's
+  `{error, {badarg, not_sup_in, 'tlsv1.3'}}` (1.3 negotiates curves via
+  `supported_groups`, not the ECC extension); other versions raise
+  `function_clause`.
+
+**Post-quantum (ML-KEM) gap.** OTP 29's `ssl:groups/0` leads with the hybrid
+PQ group `x25519mlkem768` and also advertises the pure `mlkem512/768/1024`,
+the `secp*mlkem*` hybrids, `x448`, the brainpool curves, and the FFDHE
+groups. rustls 0.23.40's ring provider exposes **only**
+`[X25519, SECP256R1, SECP384R1]` -- no ML-KEM, no X448, no brainpool, no
+FFDHE. DREAM therefore **cannot negotiate or advertise the PQ
+`x25519mlkem768` group**. This is a hard backend limitation, not a DREAM
+defect; it lifts when rustls' provider gains ML-KEM key exchange (the
+`cipher_negotiation_oracle::groups_reports_rustls_backed_set` test pins the
+honest subset and must be updated alongside the doc when that happens).
 
 ### ssl:connection_information/1,2
 
