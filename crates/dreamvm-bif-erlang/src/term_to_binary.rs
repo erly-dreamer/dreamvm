@@ -56,7 +56,7 @@
 use dreamvm_error::Exception;
 use dreamvm_etf::DecodeLimits;
 use dreamvm_process::ProcessTable;
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_term::{FunKind, Pid, ReprView, Term};
 
 /// Walk a proper Erlang list into a `Vec` of its elements.
 ///
@@ -449,16 +449,44 @@ fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
 // binary_to_term [safe] enforcement + limits
 // ---------------------------------------------------------------------------
 //
-// OTP's `safe` option (`am_safe` in `external.c`) restricts decoding to terms
-// that do not create new atoms (all atom references must be to atoms already
-// in the atom table) and forbids Fun deserialization (NEW_FUN_EXT / EXPORT_EXT
-// routes to an error if the flag is set).
+// OTP's `safe` option (`am_safe` in `external.c`) restricts decoding along two
+// independent axes (NOT a blanket "no funs" rule -- modern OTP `[safe]` decodes
+// funs fine as long as these two constraints hold):
 //
-// DREAM's approach: dreamvm-etf exposes `binary_to_term_with_opts` which runs
-// a byte-level prescan BEFORE the full decode. The prescan walks all atom tags
-// in the raw ETF bytes and rejects any atom name not already in the node atom
-// table (via `ProcessTable::atom_table()`). This mirrors OTP's
-// `erts_atom_get` (lookup-only) vs `erts_atom_put` (create-or-lookup).
+//   1. **No new atoms.** Every atom reference must resolve to an atom already in
+//      the atom table. `dec_atom` under `ERTS_DIST_EXT_BTT_SAFE` uses
+//      `erts_atom_get` (lookup-only) instead of `erts_atom_put`
+//      (create-or-lookup), so a novel atom aborts the decode
+//      (`external.c` `dec_atom`). This applies to every tag that carries an
+//      atom, including the module/function atoms of NEW_FUN_EXT and EXPORT_EXT.
+//
+//   2. **EXPORT_EXT active-export liveness.** An `fun M:F/A` external reference
+//      (EXPORT_EXT, tag 113) is rejected unless `M:F/A` is a *currently-loaded*
+//      export, EVEN WHEN all three atoms already exist. OTP's EXPORT_EXT decode
+//      arm calls `erts_active_export_entry(mod, name, arity)` and aborts if it
+//      returns NULL (`external.c:5011-5014`). This liveness check is gated on
+//      `ERTS_DIST_EXT_BTT_SAFE` and applies ONLY to EXPORT_EXT -- NEW_FUN_EXT
+//      (a local closure) carries no module-loaded requirement and is decoded
+//      without any `erts_active_export_entry` call (`external.c:5081-5155`).
+//
+// DREAM's approach:
+//
+//   - Axis 1 lives in dreamvm-etf: `binary_to_term_with_opts` runs a byte-level
+//     prescan BEFORE the full decode, walking all atom tags in the raw ETF bytes
+//     and rejecting any atom name not already in the node atom table (via
+//     `ProcessTable::atom_table()`). This mirrors `erts_atom_get` vs
+//     `erts_atom_put`.
+//
+//   - Axis 2 lives HERE, in the BIF tier: dreamvm-etf has no code table, so it
+//     cannot answer "is M:F/A a loaded export". After the term decodes (the
+//     atom-gate already ran, so no novel atoms were created), this module walks
+//     the decoded term for external-fun (`FunKind::External`) values and rejects
+//     with `badarg` if any of their MFAs is not a currently-loaded export.
+//     A post-decode walk-then-reject is observably identical to OTP's
+//     reject-during-decode for `[safe]`: the only observable difference would be
+//     a value-vs-`badarg`, and there is no intervening side effect OTP lacks
+//     (the atom-gate already blocked novel-atom creation; no atoms are interned
+//     on the safe path).
 //
 // `max_term_depth` and `max_term_size` are DREAM-specific extensions: they cap
 // the raw payload size and the nesting depth before decode begins. OTP's
@@ -511,11 +539,16 @@ pub fn bif_binary_to_term_1(
 ///
 /// Recognised options:
 ///
-/// - `safe`: pre-scan the ETF bytes and reject any atom not already present in
-///   the node atom table. Mirrors OTP's `ERTS_DIST_EXT_BTT_SAFE` guard which
-///   uses `erts_atom_get` (lookup-only) instead of `erts_atom_put`
-///   (create-or-lookup). Also rejects Fun terms.
-///   OTP source: `external.c` `binary_to_term_2`.
+/// - `safe`: restrict decoding to (1) atoms already present in the node atom
+///   table -- pre-scanned via `erts_atom_get`-equivalent lookup in dreamvm-etf,
+///   no new atoms created -- and (2) external `fun M:F/A` references
+///   (EXPORT_EXT) whose MFA is a currently-loaded export. Modern OTP `[safe]`
+///   does NOT blanket-reject funs: a NEW_FUN_EXT or an EXPORT_EXT for a loaded
+///   MFA decodes fine. The EXPORT_EXT liveness check mirrors OTP's
+///   `erts_active_export_entry` call under `ERTS_DIST_EXT_BTT_SAFE` and is
+///   enforced here by a post-decode walk (dreamvm-etf has no code table).
+///   OTP source: `external.c` `binary_to_term_2`; the EXPORT_EXT liveness gate
+///   at `external.c:5011-5014`.
 ///
 /// - `{max_term_depth, N}`: reject the payload if its nesting depth exceeds `N`.
 ///   DREAM-specific extension; OTP's bound is the C-stack depth.
@@ -585,8 +618,69 @@ pub fn bif_binary_to_term_2(
     if !safe && bytes.len() > 1 {
         let _ = dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table());
     }
-    dreamvm_etf::binary_to_term_with_opts(bytes, safe, table.atom_table(), limits)
-        .map_err(|_| Exception::badarg_no_interner())
+    let decoded = dreamvm_etf::binary_to_term_with_opts(bytes, safe, table.atom_table(), limits)
+        .map_err(|_| Exception::badarg_no_interner())?;
+
+    // EXPORT_EXT active-export liveness (OTP `external.c:5011-5014`): under
+    // `[safe]`, an external `fun M:F/A` reference must name a currently-loaded
+    // export, even when all three atoms already exist. dreamvm-etf has no code
+    // table, so the gate runs here as a post-decode walk. The atom-gate above
+    // already rejected novel atoms, so no observable side effect (atom creation)
+    // happens between decode and this check that OTP would not have.
+    if safe && !all_external_funs_loaded(&decoded, table) {
+        return Err(Exception::badarg_no_interner());
+    }
+    Ok(decoded)
+}
+
+/// Walk `term` and return `false` if any external `fun M:F/A` value
+/// (`FunKind::External`, produced by an EXPORT_EXT tag) names an MFA that is not
+/// a currently-loaded export.
+///
+/// "Loaded export" is the same two-source test `erlang:function_exported/3`
+/// uses: a builtin (in `BIF_REGISTRY` / `PROCESS_BIF_REGISTRY`, DREAM's
+/// `erts_is_builtin` equivalent) or an entry in the per-Scheduler
+/// `ExportRegistry` reached through `ProcessTable::export_lookup`. This mirrors
+/// OTP's `erts_active_export_entry`, which resolves BIF stub exports and loaded
+/// user-module exports alike against the active code index.
+///
+/// Local closures (`FunKind::External` false, i.e. NEW_FUN_EXT) carry no
+/// module-loaded requirement and are never liveness-checked, matching OTP
+/// (`external.c:5081-5155` has no `erts_active_export_entry` call). The walk
+/// still recurses into a local fun's captured environment so a loaded-export
+/// gate nested inside one is not missed.
+fn all_external_funs_loaded(term: &Term, table: &ProcessTable) -> bool {
+    match term.view() {
+        ReprView::Fun(closure) => {
+            if closure.kind == FunKind::External {
+                let module = &closure.module;
+                let function = &closure.function;
+                let arity = closure.arity;
+                let is_loaded = crate::process::is_builtin_by_idx(module, function, arity)
+                    || table.export_lookup().is_some_and(|lookup| {
+                        lookup.is_exported(module.atom(), function.atom(), arity)
+                    });
+                if !is_loaded {
+                    return false;
+                }
+            }
+            closure
+                .env
+                .iter()
+                .all(|t| all_external_funs_loaded(t, table))
+        }
+        ReprView::Tuple(elems) => elems.iter().all(|t| all_external_funs_loaded(t, table)),
+        ReprView::Cons(head, tail) => {
+            all_external_funs_loaded(head, table) && all_external_funs_loaded(tail, table)
+        }
+        ReprView::Map(map) => map
+            .iter()
+            .all(|(k, v)| all_external_funs_loaded(k, table) && all_external_funs_loaded(v, table)),
+        ReprView::HamtMap(map) => map
+            .iter()
+            .all(|(k, v)| all_external_funs_loaded(k, table) && all_external_funs_loaded(v, table)),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -877,6 +971,98 @@ mod tests {
             result.is_err(),
             "safe must reject novel atom, got: {result:?}"
         );
+    }
+
+    // --- binary_to_term/2 [safe] EXPORT_EXT active-export liveness ---
+    //
+    // OTP `external.c:5011-5014`: under `[safe]`, an external `fun M:F/A`
+    // (EXPORT_EXT, tag 113) is rejected unless `M:F/A` is a currently-loaded
+    // export, even when all three atoms already exist. The golden bytes below
+    // were captured from OTP 29.0.1 via `mise exec -- erl`; they are hand-built
+    // EXPORT_EXT encodings (131, 113, atom M, atom F, small_int A) so that the
+    // function atom can be a pre-existing atom whose MFA is NOT an export:
+    //
+    //   `lists:reverse/1`     -- a loaded export.        `[safe]` -> decodes.
+    //   `lists:module_info/3` -- atoms exist, NOT an     `[safe]` -> badarg;
+    //                            export (only /0, /1).   no-`[safe]` -> decodes.
+
+    /// EXPORT_EXT for `fun lists:reverse/1` -- a loaded export. OTP 29.0.1:
+    /// `term_to_binary(fun lists:reverse/1)`.
+    const EXPORT_EXT_LISTS_REVERSE_1: &[u8] = &[
+        131, 113, 119, 5, 108, 105, 115, 116, 115, 119, 7, 114, 101, 118, 101, 114, 115, 101, 97, 1,
+    ];
+
+    /// EXPORT_EXT for `fun lists:module_info/3` -- both atoms exist but the MFA
+    /// is NOT an export of `lists` (only `module_info/0` and `/1` are). Built by
+    /// hand in OTP 29.0.1 so no export stub is created; `[safe]` -> badarg.
+    const EXPORT_EXT_LISTS_MODULE_INFO_3: &[u8] = &[
+        131, 113, 119, 5, 108, 105, 115, 116, 115, 119, 11, 109, 111, 100, 117, 108, 101, 95, 105,
+        110, 102, 111, 97, 3,
+    ];
+
+    /// Build a process table whose atom set covers `lists`, `reverse`,
+    /// `module_info`, and whose export registry knows the genuinely-loaded
+    /// `lists:reverse/1`. The atoms exist for ALL three test MFAs, so the
+    /// `[safe]` atom-gate passes and the EXPORT_EXT liveness gate is the only
+    /// thing that can reject.
+    fn proc_table_with_lists_exports() -> ProcessTable {
+        let mut pt = make_proc_table();
+        for name in ["lists", "reverse", "module_info"] {
+            pt.atom_table().intern(name).unwrap();
+        }
+        let registry = Arc::new(crate::export_registry::ExportRegistry::new());
+        registry.register_module_exports("lists", &[("reverse", 1)]);
+        pt.set_export_lookup(registry);
+        pt
+    }
+
+    /// `[safe]` decodes an EXPORT_EXT whose MFA IS a loaded export.
+    #[test]
+    fn b2t_2_safe_accepts_loaded_export_ext_fun() {
+        let pid = dummy_pid();
+        let mut pt = proc_table_with_lists_exports();
+        let bin = Term::binary(EXPORT_EXT_LISTS_REVERSE_1.to_vec());
+        let out = bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt)
+            .expect("[safe] must accept fun lists:reverse/1 -- a loaded export");
+        let ReprView::Fun(closure) = out.view() else {
+            panic!("expected an external fun, got {out:?}");
+        };
+        assert_eq!(closure.kind, FunKind::External);
+        assert_eq!(closure.arity, 1);
+    }
+
+    /// `[safe]` rejects an EXPORT_EXT whose atoms all exist but whose MFA is NOT
+    /// a currently-loaded export. This is the crux divergence from a pure
+    /// atom-gate: `lists` and `module_info` are both interned, so the atom-gate
+    /// passes; only the active-export liveness check can reject. OTP 29.0.1
+    /// `binary_to_term(<<...>>, [safe])` -> badarg.
+    #[test]
+    fn b2t_2_safe_rejects_unloaded_export_ext_fun() {
+        let pid = dummy_pid();
+        let mut pt = proc_table_with_lists_exports();
+        let bin = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
+        let result = bif_binary_to_term_2_inner(&pid, bin, list(vec![atom("safe")]), &mut pt);
+        assert!(
+            result.is_err(),
+            "[safe] must reject fun lists:module_info/3 (atoms exist but MFA is not a loaded export), got: {result:?}"
+        );
+    }
+
+    /// WITHOUT `[safe]`, the same unloaded-export EXPORT_EXT decodes to the fun
+    /// -- the liveness gate is `[safe]`-only, matching OTP (the
+    /// `erts_active_export_entry` check is behind `ERTS_DIST_EXT_BTT_SAFE`).
+    #[test]
+    fn b2t_2_non_safe_decodes_unloaded_export_ext_fun() {
+        let pid = dummy_pid();
+        let mut pt = proc_table_with_lists_exports();
+        let bin = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
+        let out = bif_binary_to_term_2_inner(&pid, bin, list(vec![]), &mut pt)
+            .expect("non-[safe] must decode fun lists:module_info/3 unchanged");
+        let ReprView::Fun(closure) = out.view() else {
+            panic!("expected an external fun, got {out:?}");
+        };
+        assert_eq!(closure.kind, FunKind::External);
+        assert_eq!(closure.arity, 3);
     }
 
     /// A non-safe `binary_to_term` interns its decoded atoms into the node
