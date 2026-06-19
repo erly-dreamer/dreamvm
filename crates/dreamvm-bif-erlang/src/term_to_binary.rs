@@ -42,33 +42,23 @@
 //! DREAM-specific extensions. Any other option is `badarg`.
 //! OTP source: `external.c` `binary_to_term_2` (`am_safe` handling).
 //!
-//! ## KNOWN BOUNDED DIVERGENCE: `minor_version` is ignored on encode
+//! ## `minor_version` tag selection
 //!
-//! Flagged loud per the BEAM-compat discipline. OTP's `minor_version` selects
-//! the distribution flags that gate atom and float tag selection
-//! (`external.c::parse_t2b_opts`, mapping `TERM_TO_BINARY_DFLAGS =
-//! DFLAG_NEW_FLOATS | DFLAG_UTF8_ATOMS`):
+//! OTP's `minor_version` selects the distribution flags that gate atom and
+//! float tag selection (`external.c::term_to_binary_2`, mapping
+//! `TERM_TO_BINARY_DFLAGS = DFLAG_NEW_FLOATS | DFLAG_UTF8_ATOMS`):
 //!
 //! - `0`: `& ~(NEW_FLOATS | UTF8_ATOMS)` -> legacy `FLOAT_EXT` (tag 99, ASCII)
 //!   for floats AND latin1 `ATOM_EXT` (tag 100) for atoms.
 //! - `1`: `& ~UTF8_ATOMS` -> `NEW_FLOAT_EXT` (tag 70) but still latin1
 //!   `ATOM_EXT` (tag 100) for atoms.
-//! - `2`: full flags -> `NEW_FLOAT_EXT` + `SMALL_ATOM_UTF8_EXT` / `ATOM_UTF8_EXT`
-//!   (tags 119 / 118).
+//! - `2` (OTP's modern default): full flags -> `NEW_FLOAT_EXT` +
+//!   `SMALL_ATOM_UTF8_EXT` / `ATOM_UTF8_EXT` (tags 119 / 118).
 //!
-//! OTP 29.0.1's effective default is `2` (verified empirically:
-//! `term_to_binary(ok)` -> tag 119). DREAM always emits the modern tags, so its
-//! default output matches OTP byte-for-byte and distribution (which always uses
-//! the modern flags) is unaffected. The divergence is confined to a user
-//! *explicitly* passing `{minor_version, 0}` or `{minor_version, 1}`: OTP emits
-//! the legacy atom/float tags while DREAM emits the modern tags. Both forms
-//! decode identically (erly-etf decodes `FLOAT_EXT` / `ATOM_EXT`), so the
-//! OTP->DREAM interop direction is unaffected; only the DREAM-encode bytes for
-//! an explicit legacy `minor_version` differ. Emitting the legacy tags requires
-//! an options-aware encode path in erly-etf (foundation crate); tracked as a
-//! follow-on. See `t2b_minor_version_divergence_is_pinned` and
-//! `b2t_decodes_otp_legacy_atom_and_float` in `tests/phash2_oracle.rs` for the
-//! pinned current-vs-OTP behaviour.
+//! DREAM threads the parsed `minor_version` through
+//! [`dreamvm_etf::term_to_binary_opts`] (erly-etf's options-aware encoder), so
+//! an explicit `{minor_version, 0|1}` emits the legacy tags byte-for-byte with
+//! OTP. The default path (`minor_version 2`) is unchanged.
 //!
 //! ## `term_to_binary(self())` node-atom fix
 //!
@@ -161,6 +151,11 @@ pub(crate) struct T2bOptions {
     /// does not implement local encoding (single-node terms encode identically
     /// to the portable form), so the flag is accepted-and-validated only.
     pub(crate) local: bool,
+    /// `{minor_version, V}` with `V` in `0..=2`. Selects the ETF atom/float
+    /// tag set: `V2` (default) emits modern UTF-8 atoms + `NEW_FLOAT_EXT`;
+    /// `V1`/`V0` emit legacy latin-1 `ATOM_EXT` (and, for `V0`, ASCII
+    /// `FLOAT_EXT`). Threaded to `dreamvm_etf::term_to_binary_opts`.
+    pub(crate) minor_version: dreamvm_etf::MinorVersion,
 }
 
 /// Parse a `term_to_binary/2` option. Returns `Err(badarg)` on anything
@@ -193,7 +188,18 @@ fn parse_t2b_option(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
         // {minor_version, V} with V in 0..=2.
         if atom_is(&elems[0], "minor_version") {
             return match as_int(&elems[1]) {
-                Some(0..=2) => Ok(()),
+                Some(0) => {
+                    out.minor_version = dreamvm_etf::MinorVersion::V0;
+                    Ok(())
+                }
+                Some(1) => {
+                    out.minor_version = dreamvm_etf::MinorVersion::V1;
+                    Ok(())
+                }
+                Some(2) => {
+                    out.minor_version = dreamvm_etf::MinorVersion::V2;
+                    Ok(())
+                }
                 _ => Err(Exception::badarg_no_interner()),
             };
         }
@@ -307,8 +313,8 @@ fn rewrite_pids_inner(term: &Term, nonode: &erly_symbols::Atom, live: &erly_symb
 /// OTP source: `external.c` `erts_term_to_binary_simple`.
 pub(crate) fn encode_term(term: &Term, opts: &T2bOptions) -> Result<Vec<u8>, Exception> {
     let rewritten = rewrite_nonode_pids(term);
-    let bytes =
-        dreamvm_etf::term_to_binary(&rewritten).map_err(|_| Exception::badarg_no_interner())?;
+    let bytes = dreamvm_etf::term_to_binary_opts(&rewritten, opts.minor_version)
+        .map_err(|_| Exception::badarg_no_interner())?;
     let level = match opts.compression {
         None | Some(0) => return Ok(bytes),
         Some(l) => l,

@@ -21,7 +21,9 @@ use std::io::Read as _;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::Term;
-use erly_etf::{decode_term, encode_with_prefix};
+use erly_etf::{
+    EncodeOpts, MinorVersion, decode_term, encode_with_prefix, encode_with_prefix_opts,
+};
 
 use crate::conv::{dream_to_etf_unindexed, etf_to_dream_unindexed};
 use crate::error::EtfError;
@@ -674,6 +676,22 @@ fn inflate_compressed_payload(
 pub fn term_to_binary(term: &Term) -> Result<Vec<u8>, EtfError> {
     let etf = dream_to_etf_unindexed(term)?;
     Ok(encode_with_prefix(&etf))
+}
+
+/// Serialise a DREAM term to the 131-prefixed external term format under an
+/// explicit ETF `minor_version`.
+///
+/// The building block for `erlang:term_to_binary/2`'s `{minor_version, V}`
+/// option. `V2` is OTP's modern default (UTF-8 atoms, `NEW_FLOAT_EXT` floats)
+/// and is identical to [`term_to_binary`]. `V1`/`V0` select the legacy
+/// latin-1 `ATOM_EXT` (and, for `V0`, ASCII `FLOAT_EXT`) tags -- see
+/// [`MinorVersion`].
+///
+/// OTP source: `external.c` `term_to_binary_2` maps `minor_version` to the
+/// encode `dflags` (`DFLAG_UTF8_ATOMS` / `DFLAG_NEW_FLOATS`).
+pub fn term_to_binary_opts(term: &Term, minor_version: MinorVersion) -> Result<Vec<u8>, EtfError> {
+    let etf = dream_to_etf_unindexed(term)?;
+    Ok(encode_with_prefix_opts(&etf, EncodeOpts { minor_version }))
 }
 
 /// Decode one 131-prefixed ETF term from `bytes`, allowing trailing bytes.

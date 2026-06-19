@@ -1003,15 +1003,11 @@ fn dreamvm_etf_t2b_compressed(t: &Term) -> Vec<u8> {
 }
 
 #[test]
-fn t2b_minor_version_divergence_is_pinned() {
-    // KNOWN BOUNDED DIVERGENCE (documented in term_to_binary.rs): DREAM ignores
-    // the minor_version value and always emits the modern (UTF-8 atom +
-    // NEW_FLOAT_EXT) tags. OTP-29.0.1 emits LEGACY tags for minor_version 0/1.
-    //
-    // This test pins DREAM's CURRENT behaviour and records the OTP-correct
-    // bytes so the divergence is tracked loudly, never silent. When erly-etf
-    // grows an options-aware encoder, update the legacy_* expectations to the
-    // OTP values and flip these assert_ne! to assert_eq!.
+fn t2b_minor_version_matches_otp() {
+    // term_to_binary/2 now honours {minor_version, V} byte-for-byte with
+    // OTP-29.0.1 (threaded through dreamvm_etf::term_to_binary_opts ->
+    // erly-etf's options-aware encoder). All golden bytes below were emitted by
+    // OTP-29.0.1.
     let mk_opts = |v: i64| list_of(&[tuple(vec![atom_term("minor_version"), int(v)])]);
     let encode = |t: &Term, v: i64| -> Vec<u8> {
         let br = (find_bif("term_to_binary", 2).func)(&[t.clone(), mk_opts(v)]).expect("t2b/2 ok");
@@ -1024,30 +1020,46 @@ fn t2b_minor_version_divergence_is_pinned() {
         }
     };
 
-    // minor_version 2 == DREAM default == OTP default: atoms as SMALL_ATOM_UTF8
-    // (tag 119), floats as NEW_FLOAT_EXT (tag 70). DREAM matches OTP here.
+    // minor_version 2 == OTP default: atoms as SMALL_ATOM_UTF8 (tag 119),
+    // floats as NEW_FLOAT_EXT (tag 70).
     assert_eq!(encode(&atom_term("ok"), 2), vec![131, 119, 2, 111, 107]);
     assert_eq!(
         encode(&float(3.14), 2),
         vec![131, 70, 64, 9, 30, 184, 81, 235, 133, 31],
     );
 
-    // minor_version 0/1: DREAM (incorrectly, but bounded) still emits the
-    // modern tags. OTP emits ATOM_EXT (tag 100, latin1) and -- for v0 --
-    // FLOAT_EXT (tag 99). Pin DREAM's current output and the OTP delta.
-    let otp_mv0_ok = [131, 100, 0, 2, 111, 107]; // what OTP-29.0.1 emits
+    // minor_version 1: latin1 ATOM_EXT (tag 100) but NEW_FLOAT_EXT (tag 70).
+    assert_eq!(encode(&atom_term("ok"), 1), vec![131, 100, 0, 2, 111, 107]);
     assert_eq!(
-        encode(&atom_term("ok"), 0),
-        vec![131, 119, 2, 111, 107],
-        "DREAM currently emits the modern UTF-8 atom tag regardless of minor_version",
+        encode(&float(3.14), 1),
+        vec![131, 70, 64, 9, 30, 184, 81, 235, 133, 31],
     );
-    assert_ne!(
-        encode(&atom_term("ok"), 0),
-        otp_mv0_ok,
-        "documents the bounded divergence vs OTP minor_version 0 (latin1 ATOM_EXT)",
+
+    // minor_version 0: latin1 ATOM_EXT (tag 100) AND ASCII FLOAT_EXT (tag 99).
+    assert_eq!(encode(&atom_term("ok"), 0), vec![131, 100, 0, 2, 111, 107]);
+    // 'café' under mv0: latin1 ATOM_EXT, [c, a, f, 0xE9].
+    assert_eq!(
+        encode(&atom_term("café"), 0),
+        vec![131, 100, 0, 4, 99, 97, 102, 233],
     );
-    // minor_version 1 also emits latin1 ATOM_EXT in OTP, modern in DREAM.
-    assert_eq!(encode(&atom_term("ok"), 1), vec![131, 119, 2, 111, 107]);
+    // 3.14 under mv0: FLOAT_EXT, the fixed 31-byte ASCII field (33 bytes total).
+    let otp_mv0_float = vec![
+        131, 99, // version + FLOAT_EXT tag
+        51, 46, 49, 52, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49, 50, 52, 51, 52,
+        101, 43, 48, 48, // "3.14000000000000012434e+00"
+        0, 0, 0, 0, 0, // NUL padding to 31 bytes
+    ];
+    assert_eq!(encode(&float(3.14), 0), otp_mv0_float);
+
+    // Round-trip: the legacy bytes DREAM now emits decode back to the original.
+    assert_eq!(
+        binary_to_term(&encode(&float(3.14), 0)).expect("mv0 float round-trips"),
+        float(3.14),
+    );
+    assert_eq!(
+        binary_to_term(&encode(&atom_term("café"), 0)).expect("mv0 atom round-trips"),
+        atom_term("café"),
+    );
 }
 
 #[test]
