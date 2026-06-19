@@ -85,6 +85,21 @@ pub struct TraceRegistry {
     /// on the BEAM code pointer's `ErtsCodeInfo`. DREAM stores a registry-level
     /// set to avoid embedding counters in the code layout.
     pub call_count_enabled: HashSet<MfaKey>,
+    /// MFAs whose call-count breakpoint is installed but *paused*.
+    ///
+    /// Set by `trace_pattern(MFA, pause, [call_count])`. A paused counter stops
+    /// incrementing (so the key leaves `call_count_enabled`) but its accumulator
+    /// stays readable -- `trace_info({M,F,A}, call_count)` still returns the
+    /// preserved count, mirroring OTP. `false` (clear) removes the key from both
+    /// sets and drops the counter; `restart`/`true` re-arms it.
+    ///
+    /// OTP: `pause` clears `ERTS_BPF_COUNT_ACTIVE` but keeps `ERTS_BPF_COUNT`
+    /// (`erts/emulator/beam/beam_bp.c:2224`); `erts_is_count_break` reads the
+    /// count off `ERTS_BPF_COUNT`, so a paused count is still observable.
+    /// `cprof:pause/0` (`tr({'_','_','_'}, pause)`) relies on exactly this --
+    /// it pauses the wildcard breakpoint, then `cprof:analyse/1` reads the
+    /// per-MFA counts back.
+    pub call_count_paused: HashSet<MfaKey>,
     /// Per-MFA call-count accumulators.
     ///
     /// Incremented in `emit_call_event` when the MFA is in `call_count_enabled`.

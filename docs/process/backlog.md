@@ -566,7 +566,25 @@ remaining work items.
   hash preserved for now; promote when a consumer observes a
   collision gap).
 - **Tracer side, still open**: IP-tracer port wiring; `call_time`
-  per-MFA accumulator (`:eprof` substrate). DEFERRED.
+  per-MFA accumulator. DEFERRED. Now has a concrete consumer:
+  `eprof` runs as the real OTP module on DREAM but `analyze` reports
+  an empty profile because `trace_info(_, call_time)` returns `false`
+  (`eprof.erl::collect_bpdf` skips every MFA on `{call_time, false}`).
+  Promote = implement `call_time` (interpreter call enter/exit
+  timestamping + the `[{Pid, Count, Sec, Usec}]` read-back shape).
+- **`fprof` trace-event surface**: `fprof` runs as the real OTP module
+  but needs `return_to` events + the `{cp, CP}` caller annotation on
+  `call` events (the `{trace_ts, Pid, call, {M,F,Arity}, {cp, CP}, TS}`
+  shape) + the file-writing tracer path. DREAM emits `call` / `procs`
+  / `running` / timestamp today; `return_to` + `{cp, CP}` are the gap.
+  DEFERRED -- a separate trace-completeness increment.
+- **`cprof` -- DONE (2026-06-19).** Runs as the real OTP module on
+  DREAM; `cprof:analyse/1` call counts match C BEAM exactly
+  (`crates/dreamvm/tests/cprof_differential_probe.rs`). Required two
+  `dreamvm-trace` fixes: wildcard `[call_count]` patterns now
+  accumulate per-concrete-MFA (was a single unreadable `$all$`
+  bucket), and `pause` preserves the counter as readable (was
+  conflated with `false`).
 - **OTP 28+ `kernel:erl_debugger` full attach** (live breakpoint
   suspension + resume) on top of the existing
   `erts_internal:breakpoint/4` / `notify_breakpoint_hit/3` stubs.

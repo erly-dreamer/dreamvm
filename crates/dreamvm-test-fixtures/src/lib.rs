@@ -79,6 +79,12 @@ use std::path::PathBuf;
 
 static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
+// cprof differential driver: runs the OTP `cprof` profiler (call-count
+// breakpoints via erlang:trace_pattern(_, true, [call_count]) +
+// erlang:trace_info(_, call_count)) over its own go/1 + helper/1 and returns
+// the cprof:analyse/1 structure for a deterministic call-count differential
+// against C BEAM. Source: sources/cprof_driver.erl.
+static CPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/cprof_driver.beam");
 // Conversion-BIF differential oracle: drives pid/ref/port <-> charlist
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
 // and round-trip identity against OTP 29.0.1.
@@ -1224,6 +1230,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
     match name {
         "arith" => ARITH_BEAM,
         "compare" => COMPARE_BEAM,
+        "cprof_driver" => CPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "stacktrace_fidelity" => STACKTRACE_FIDELITY_BEAM,
@@ -1640,6 +1647,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "compare",
         "cons_ops_test",
         "conv_bif_oracle",
+        "cprof_driver",
         "cross_module_ho_fun_callee",
         "cross_module_ho_fun_caller",
         "cross_module_try_callee",

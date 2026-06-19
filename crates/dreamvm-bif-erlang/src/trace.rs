@@ -930,12 +930,27 @@ fn apply_trace_pattern_body(
     // Maintain `SESSIONS_WITH_CALL_COUNT` so `maybe_increment_call_count` can
     // use a fast-path atomic check.  Track the 0->1 (session gains first
     // call_count entry) and 1->0 (session loses last call_count entry) transitions.
+    // `pause` and `false` both parse to `MatchSpecValue::Disable` for the
+    // pattern table (neither traces), but they differ for call_count:
+    //   - `false` clears the breakpoint and drops the counter.
+    //   - `pause` stops incrementing but PRESERVES the counter as readable.
+    // OTP: `pause` clears `ERTS_BPF_COUNT_ACTIVE` only; `false` clears
+    // `ERTS_BPF_COUNT` too (beam_bp.c:2224 vs erts_clear_count_break).
+    // `cprof:pause/0` relies on the preserved-and-readable semantics.
+    let is_pause = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "pause");
     let had_call_count = !reg.call_count_enabled.is_empty();
     if call_count_flag {
         match &msv {
+            MatchSpecValue::Disable if is_pause => {
+                // pause + call_count: stop counting, keep the counter readable.
+                reg.call_count_enabled.remove(&key);
+                reg.call_count_paused.insert(key.clone());
+                // counter intentionally retained.
+            }
             MatchSpecValue::Disable => {
                 // false + call_count: disable and clear.
                 reg.call_count_enabled.remove(&key);
+                reg.call_count_paused.remove(&key);
                 reg.call_counts.remove(&key);
             }
             MatchSpecValue::Enable => {
@@ -943,16 +958,19 @@ fn apply_trace_pattern_body(
                     // restart + call_count: reset counter and re-enable.
                     reg.call_counts.insert(key.clone(), 0);
                 }
+                reg.call_count_paused.remove(&key);
                 reg.call_count_enabled.insert(key.clone());
             }
             MatchSpecValue::MatchSpec(_) => {
                 // A real match-spec with call_count: enable counting.
+                reg.call_count_paused.remove(&key);
                 reg.call_count_enabled.insert(key.clone());
             }
         }
-    } else if matches!(msv, MatchSpecValue::Disable) {
+    } else if matches!(msv, MatchSpecValue::Disable) && !is_pause {
         // trace_pattern(MFA, false, []) also clears call_count state.
         reg.call_count_enabled.remove(&key);
+        reg.call_count_paused.remove(&key);
         reg.call_counts.remove(&key);
     }
     let has_call_count = !reg.call_count_enabled.is_empty();
@@ -1224,10 +1242,25 @@ fn trace_info_mfa_item_with_key(
             //
             // OTP source: `erl_bif_trace.c::trace_info_func` case
             // `am_call_count` -- reads `erts_smp_atomic_read_nob(&ci->call_count)`.
+            // A concrete MFA is "counted" if its exact key OR any covering
+            // wildcard key (`M:_/_`, `M:F/_` would never reach here as a read
+            // target, but `{'_','_','_'}` and `M:'_'/'_'` patterns must) is in
+            // `call_count_enabled`. cprof installs the `{'_','_','_'}` wildcard
+            // and then reads back per-MFA with `trace_info({M,F,A}, call_count)`,
+            // so the read must consult the wildcard coverage, not just the exact
+            // key. The accumulator always lives on the concrete key (see
+            // `maybe_increment_call_count`).
+            // A paused breakpoint (`cprof:pause/0`) is still readable, so the
+            // coverage check spans both the active and the paused key sets.
+            let covering = covering_call_count_keys(key);
             let vm = trace_vm();
             let map = vm.trace.read().unwrap();
             match map.get(session_id) {
-                Some(reg) if reg.call_count_enabled.contains(key) => {
+                Some(reg)
+                    if covering.iter().any(|k| {
+                        reg.call_count_enabled.contains(k) || reg.call_count_paused.contains(k)
+                    }) =>
+                {
                     let count = reg.call_counts.get(key).copied().unwrap_or(0);
                     Term::int(count as i64)
                 }
@@ -1633,6 +1666,35 @@ fn tracee_ts_type(table: &ProcessTable, tracee: &ErlPid) -> u32 {
 // emit_call_event -- called by the interpreter's call hook
 // ---------------------------------------------------------------------------
 
+/// The set of registry keys whose presence in `call_count_enabled` means a
+/// call to the concrete `(module, function, arity)` is being counted:
+/// the exact key, the func+arity-wildcard, the module-wildcard, and the
+/// global catch-all (`{'_','_','_'}`). Used by both the increment path
+/// ([`maybe_increment_call_count`]) and the per-MFA read-back
+/// (`trace_info({M,F,A}, call_count)`) so a wildcard pattern (what
+/// `cprof:start/0` installs) is observable per-MFA, mirroring OTP's
+/// per-code-info `call_count` word.
+fn covering_call_count_keys(concrete: &MfaKey) -> [MfaKey; 4] {
+    [
+        concrete.clone(),
+        MfaKey {
+            module: concrete.module.clone(),
+            function: concrete.function.clone(),
+            arity: u32::MAX,
+        },
+        MfaKey {
+            module: concrete.module.clone(),
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+        MfaKey {
+            module: "$all$".to_string(),
+            function: "$all$".to_string(),
+            arity: u32::MAX,
+        },
+    ]
+}
+
 /// Whether any session has `call_count` tracking active right now.
 ///
 /// The interpreter's local-`call` arm builds the callee MFA name strings and
@@ -1675,30 +1737,24 @@ pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
         return;
     }
 
-    // Probe keys in the same order as emit_call_event: exact -> arity-wildcard
-    // -> func-wildcard -> catch-all.
-    let keys: [MfaKey; 4] = [
-        MfaKey {
-            module: module.to_string(),
-            function: function.to_string(),
-            arity,
-        },
-        MfaKey {
-            module: module.to_string(),
-            function: function.to_string(),
-            arity: u32::MAX,
-        },
-        MfaKey {
-            module: module.to_string(),
-            function: "$all$".to_string(),
-            arity: u32::MAX,
-        },
-        MfaKey {
-            module: "$all$".to_string(),
-            function: "$all$".to_string(),
-            arity: u32::MAX,
-        },
-    ];
+    // Covering keys: exact -> func+arity-wildcard -> module-wildcard ->
+    // catch-all. The concrete call site is counted if any is enabled.
+    let concrete_key = MfaKey {
+        module: module.to_string(),
+        function: function.to_string(),
+        arity,
+    };
+    let keys = covering_call_count_keys(&concrete_key);
+
+    // The concrete call-site key. OTP keeps a per-code-info `call_count` word
+    // for every function the breakpoint covers, so the count for a wildcard
+    // pattern (`{'_','_','_'}` -- what `cprof:start/0` installs) still lands on
+    // the *specific* MFA's counter, and `trace_info({M,F,A}, call_count)` reads
+    // that specific counter back. DREAM mirrors this by always accumulating on
+    // the concrete MFA key whenever *any* covering pattern (exact or wildcard)
+    // is enabled -- never on the wildcard bucket itself -- so per-MFA read-back
+    // works for cprof's module-wide profile.
+    let concrete = &keys[0];
 
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
@@ -1706,11 +1762,9 @@ pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
         if reg.call_count_enabled.is_empty() {
             continue;
         }
-        for key in &keys {
-            if reg.call_count_enabled.contains(key) {
-                *reg.call_counts.entry(key.clone()).or_insert(0) += 1;
-                break; // Only the most-specific matching key counts per session.
-            }
+        // A covering pattern is the exact MFA or any of the wildcard keys.
+        if keys.iter().any(|k| reg.call_count_enabled.contains(k)) {
+            *reg.call_counts.entry(concrete.clone()).or_insert(0) += 1;
         }
     }
 }
@@ -3044,6 +3098,109 @@ mod tests {
         assert!(
             matches!(val.view(), ReprView::Int(5)),
             "call_count must be 5 after 5 increments from different processes; got {val:?}"
+        );
+    }
+
+    /// A wildcard call_count pattern (`{'_','_','_'}` -- what `cprof:start/0`
+    /// installs) must make a concrete MFA's count observable per-MFA through
+    /// `trace_info({M,F,A}, call_count)`.
+    ///
+    /// Regression: previously the wildcard accumulated into a single `$all$`
+    /// bucket and `trace_info` on the concrete MFA returned `false`, so
+    /// `cprof:analyse/1` saw zero counts for every function.
+    ///
+    /// OTP: the wildcard breakpoint installs a per-code-info `call_count` word on
+    /// every matching function; `trace_info` reads that specific counter back
+    /// (`erl_bif_trace.c::function_is_traced`, `am_call_count`).
+    #[test]
+    fn call_count_wildcard_is_observable_per_mfa() {
+        let _vm = VmGuard::new();
+        // trace_pattern({'_','_','_'}, true, [call_count]) -- the cprof wildcard.
+        let wildcard = Term::tuple(vec![atom("_"), atom("_"), atom("_")]);
+        apply_trace_pattern_body(
+            &wildcard,
+            &atom("true"),
+            &call_count_list(),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+
+        // Two distinct concrete MFAs called a different number of times.
+        for _ in 0..7 {
+            maybe_increment_call_count("cc_wild_mod", "go", 1);
+        }
+        for _ in 0..3 {
+            maybe_increment_call_count("cc_wild_mod", "helper", 1);
+        }
+
+        let go_info = trace_info_body(
+            None,
+            &mfa_tuple("cc_wild_mod", "go", 1),
+            &atom("call_count"),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        assert!(
+            matches!(tuple_value(&go_info).view(), ReprView::Int(7)),
+            "wildcard pattern must make go/1 readable as 7; got {:?}",
+            tuple_value(&go_info)
+        );
+
+        let helper_info = trace_info_body(
+            None,
+            &mfa_tuple("cc_wild_mod", "helper", 1),
+            &atom("call_count"),
+            SESSION_DEFAULT,
+        )
+        .unwrap();
+        assert!(
+            matches!(tuple_value(&helper_info).view(), ReprView::Int(3)),
+            "wildcard pattern must make helper/1 readable as 3; got {:?}",
+            tuple_value(&helper_info)
+        );
+    }
+
+    /// `trace_pattern(MFA, pause, [call_count])` (what `cprof:pause/0` installs)
+    /// stops counting but PRESERVES the accumulator as readable. `false` clears
+    /// it. This is the distinction `cprof:analyse/1` depends on: it pauses, then
+    /// reads the per-MFA counts.
+    ///
+    /// OTP: `pause` clears `ERTS_BPF_COUNT_ACTIVE` only; `false`
+    /// (`erts_clear_count_break`) clears `ERTS_BPF_COUNT` too
+    /// (`erts/emulator/beam/beam_bp.c:2224`).
+    #[test]
+    fn call_count_pause_preserves_counter_false_clears_it() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("cc_pause_mod", "fun_pause", 0);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
+
+        for _ in 0..4 {
+            maybe_increment_call_count("cc_pause_mod", "fun_pause", 0);
+        }
+
+        // pause: counting stops, but the count of 4 stays readable.
+        apply_trace_pattern_body(&mfa, &atom("pause"), &call_count_list(), SESSION_DEFAULT)
+            .unwrap();
+        // Further increments are inert while paused (not in call_count_enabled).
+        for _ in 0..10 {
+            maybe_increment_call_count("cc_pause_mod", "fun_pause", 0);
+        }
+
+        let paused = trace_info_body(None, &mfa, &atom("call_count"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&paused).view(), ReprView::Int(4)),
+            "paused counter must still read 4 (counting stopped, value preserved); got {:?}",
+            tuple_value(&paused)
+        );
+
+        // false: now the breakpoint and counter are cleared -> false.
+        apply_trace_pattern_body(&mfa, &atom("false"), &call_count_list(), SESSION_DEFAULT)
+            .unwrap();
+        let cleared = trace_info_body(None, &mfa, &atom("call_count"), SESSION_DEFAULT).unwrap();
+        assert!(
+            matches!(tuple_value(&cleared).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+            "false must clear the counter -> false; got {:?}",
+            tuple_value(&cleared)
         );
     }
 

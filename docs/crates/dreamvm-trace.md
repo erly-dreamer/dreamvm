@@ -45,7 +45,11 @@ Three modules, all pure (no per-VM container, no I/O):
     u32::MAX` is the wildcard).
   - `TraceRegistry` -- a session's pattern table + new-process flags +
     session-level tracer + `call_count` accumulators (`call_count_enabled` +
-    `call_counts`) + the per-process tracee membership map.
+    `call_count_paused` + `call_counts`) + the per-process tracee membership map.
+    `call_count_paused` mirrors OTP's `ERTS_BPF_COUNT` without
+    `ERTS_BPF_COUNT_ACTIVE`: a `pause`d breakpoint stops incrementing but its
+    counter stays readable via `trace_info({M,F,A}, call_count)` (what
+    `cprof:pause/0` relies on); `false` clears all three.
   - `SessionMap` -- the per-VM `HashMap<u64, TraceRegistry>`; session 0
     (`SESSION_DEFAULT`) is the legacy `erlang:trace/3` path, IDs >= 1 are
     created/destroyed by `erts_internal:trace_session_create/destroy`.
