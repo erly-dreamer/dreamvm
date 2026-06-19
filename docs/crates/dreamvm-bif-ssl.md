@@ -83,9 +83,11 @@ configured -- see *Server-side mutual TLS* below.
   single-tenant; deferred as a performance concern.~~ LANDED (v0.6): the
   automatic modes (`{session_tickets, auto}`, `{reuse_sessions, true}`,
   server-side ticket issuance) plus the OTP-observable
-  `{session_resumption, _}` `connection_information` item. `manual` mode
-  scoped out (scheduler boundary). See *v0.6 Network/TLS surface -- landed
-  (client mTLS + session resumption)* below.
+  `{session_resumption, _}` `connection_information` item. `{session_tickets,
+  manual}`'s no-auto-resume policy is also wired; the `{use_ticket, _}` opt-in
+  resume + `{ssl, session_ticket, _}` receive message are scoped out (rustls
+  0.23 makes the opaque ticket + PSK unreachable). See *v0.6 Network/TLS
+  surface -- landed (client mTLS + session resumption)* below.
 - **Trap-resume for blocking BIFs** -- **landed at v0.5 K1.**
   `transport_accept/1`, `accept/1,2`, `recv/2,3`, and `send/2` now trap via the
   shared `dreamvm_bif_inet::trap_io` (the TLS handshake + reads/writes are driven
@@ -699,17 +701,55 @@ Covered by `tls13_client_session_tickets_auto_resumes_second_connection`
 `verify_peer` shared-verifier path), `connection_information_reports_session_resumption_false_on_fresh_conn`,
 and the option-parse matrix tests.
 
-**Scoped out (honest):**
+**`{session_tickets, manual}` (client) -- the no-auto-resume policy is wired:**
 
-- **`{session_tickets, manual}`** -- OTP sends the ticket to the user process
-  as `{ssl, session_ticket, Ticket}` and the user passes it back via
-  `{use_ticket, [Ticket]}` on the next connect. This requires bridging the
-  rustls handshake task to the BEAM mailbox + a `use_ticket` retrieval round
-  trip -- the same tokio/scheduler-boundary constraint that defers `sni_fun`
-  and `verify_fun`. `auto` covers the transparent-resumption use case.
-- **Explicit `{reuse_session, Ref}` / `{use_ticket, _}` reference forms** --
-  same boundary; the automatic store-backed path is implemented instead.
-- **`early_data` (0-RTT)** -- not wired; separate post-v0.6 item.
+`manual` mode is now distinct from `auto`. It installs the shared store wrapped
+by `ManualTicketStore`, which *receives* TLS 1.3 tickets (`insert_tls13_ticket`
+delegates to the inner cache) but **never auto-takes** them
+(`take_tls13_ticket` returns `None`). So a second `manual` connect *without*
+`{use_ticket, _}` does NOT silently resume -- matching OTP.
+
+This closes a real BEAM divergence: before `ManualTicketStore`, `manual` shared
+the same auto-taking store as `auto`, so a second `manual` connect resumed
+silently. Proven against OTP 29.0.1 loopback (`manual` second connect reports
+`{session_resumption, false}`; `auto` reports `true`). Covered by
+`tls13_client_session_tickets_manual_does_not_auto_resume` (failing-first
+regression guard) and `parse_connect_opts_session_tickets_manual`.
+
+**Scoped out (honest) -- the precise rustls 0.23 limitation:**
+
+- **The `{ssl, session_ticket, Ticket}` receive message + functional
+  `{use_ticket, [Ticket]}` resume.** OTP's `Ticket` is a map
+  (`#{sni, cipher_suite, psk, ticket, timestamp}`, verified empirically against
+  OTP 29.0.1) carrying the **derived PSK** (resumption secret) and the **opaque
+  ticket bytes**; `{use_ticket, _}` consumes those to reconstruct a PSK offer.
+  rustls 0.23's `Tls13ClientSessionValue` exposes **neither** the opaque ticket
+  (`ticket()` is `pub(crate)`) nor the PSK (`secret()` is `pub(crate)`) nor a
+  constructor (`new()` is `pub(crate)`), and offers no serialization API. The
+  resumption secret is therefore **structurally unreachable** through rustls's
+  public surface: a ticket cannot be exported to the user process, nor
+  reconstructed from user-supplied bytes to drive `{use_ticket, _}`. Emitting an
+  `sni`-only ticket map the user cannot resume with would be a misleading
+  half-implementation (OTP itself does NOT resume from an `sni`-only ticket --
+  verified), so the receive message is deliberately not emitted. There is also
+  no in-crate path to push a one-shot control message into the controlling
+  process's mailbox: `BifReturn` has no side-message variant, and the only
+  cross-task->mailbox channel (`socket_delivery::SocketMessage`) lives in
+  `dreamvm-resources` and only carries socket *data* (`{ssl, S, Data}`), not the
+  `{ssl, session_ticket, _}` control shape.
+- **Explicit `{reuse_session, Ref}` reference form (TLS 1.2 by reference)** --
+  same rustls-opacity boundary; the automatic store-backed path is implemented
+  instead.
+- **`early_data` (0-RTT)** -- scoped out. rustls *does* support client 0-RTT
+  (`ClientConfig::enable_early_data` + `tokio-rustls`'s `TlsConnector::early_data`)
+  and server acceptance (`ServerConfig::max_early_data_size`), but (a) client
+  0-RTT requires a captured/offered ticket, which is gated on the unreachable
+  PSK above, and (b) DREAM's `ssl:connect` collapses the handshake into a single
+  trap returning a finished stream, with no place to write 0-RTT data
+  mid-handshake or surface OTP's `{ssl, SslSocket, {early_data, accepted|rejected}}`
+  event. Wiring only the server `max_early_data_size` flag (without a working,
+  testable client 0-RTT path and without the accept/reject event) would be a
+  dead config toggle -- avoided per "do not half-implement 0-RTT."
 
 OTP: `client_option_tls13()` `{session_tickets, disabled | manual | auto}`
 (`lib/ssl/src/ssl.erl:1631`); `client_option_pre_tls13()`

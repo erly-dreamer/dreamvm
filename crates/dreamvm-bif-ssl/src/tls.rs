@@ -124,6 +124,124 @@ fn client_session_store() -> Arc<dyn rustls::client::ClientSessionStore> {
         .clone()
 }
 
+/// A `ClientSessionStore` wrapper implementing OTP's `{session_tickets, manual}`
+/// *receive-but-never-auto-resume* policy.
+///
+/// In OTP, `manual` mode differs from `auto` in one observable way: the client
+/// does **not** transparently reuse received tickets on a later connect. The
+/// user is meant to capture the ticket out of band (OTP delivers it as
+/// `{ssl, session_ticket, Ticket}`) and opt in to resumption per-connect via
+/// `{use_ticket, [Ticket]}`. Empirically (OTP 29.0.1 loopback): a second
+/// `manual` connect *without* `use_ticket` reports
+/// `{session_resumption, false}` -- i.e. tickets received under `manual` are
+/// never silently offered.
+///
+/// rustls has no built-in "store but don't take" mode: the `Resumption::store`
+/// policy always consults `take_tls13_ticket` on the next connect. We model
+/// `manual` by wrapping the shared cache so:
+///
+/// - `insert_tls13_ticket` delegates to the inner cache (the ticket is received
+///   and recorded -- the observable receipt event), and
+/// - `take_tls13_ticket` returns `None` unconditionally, so the per-connect
+///   handshake never auto-offers a stored TLS 1.3 PSK.
+///
+/// All other methods delegate to the inner cache. TLS 1.2 session reuse is
+/// orthogonal (`{reuse_sessions, _}`) and left to the inner cache: `manual` is
+/// a TLS 1.3-only `session_tickets` mode in OTP.
+///
+/// ## Scoped out (rustls limitation)
+///
+/// The OTP `{ssl, session_ticket, Ticket}` mailbox message and the functional
+/// `{use_ticket, [Ticket]}` resume are *not* implemented. OTP's `Ticket` is a
+/// map carrying the opaque `ticket` bytes, the derived `psk` (resumption
+/// secret), and `cipher_suite`; `{use_ticket, _}` consumes those to reconstruct
+/// a PSK offer. rustls 0.23's `Tls13ClientSessionValue` exposes **neither** the
+/// opaque ticket (`ticket()` is `pub(crate)`) nor the PSK (`secret()` is
+/// `pub(crate)`) nor a constructor (`new()` is `pub(crate)`), and offers no
+/// serialization API. The resumption secret is therefore structurally
+/// unreachable: a ticket cannot be exported to the user, nor reconstructed from
+/// user-supplied bytes to drive `{use_ticket, _}`. See
+/// `docs/crates/dreamvm-bif-ssl.md`.
+///
+/// OTP: `client_option_tls13()` `{session_tickets, manual}`
+/// (`lib/ssl/src/ssl.erl:1631`); manual no-auto-resume (`tls_client_ticket_store`).
+#[derive(Debug)]
+struct ManualTicketStore {
+    inner: Arc<dyn rustls::client::ClientSessionStore>,
+}
+
+impl rustls::client::ClientSessionStore for ManualTicketStore {
+    fn set_kx_hint(
+        &self,
+        server_name: rustls::pki_types::ServerName<'static>,
+        group: rustls::NamedGroup,
+    ) {
+        self.inner.set_kx_hint(server_name, group);
+    }
+
+    fn kx_hint(
+        &self,
+        server_name: &rustls::pki_types::ServerName<'_>,
+    ) -> Option<rustls::NamedGroup> {
+        self.inner.kx_hint(server_name)
+    }
+
+    fn set_tls12_session(
+        &self,
+        server_name: rustls::pki_types::ServerName<'static>,
+        value: rustls::client::Tls12ClientSessionValue,
+    ) {
+        self.inner.set_tls12_session(server_name, value);
+    }
+
+    fn tls12_session(
+        &self,
+        server_name: &rustls::pki_types::ServerName<'_>,
+    ) -> Option<rustls::client::Tls12ClientSessionValue> {
+        self.inner.tls12_session(server_name)
+    }
+
+    fn remove_tls12_session(&self, server_name: &rustls::pki_types::ServerName<'static>) {
+        self.inner.remove_tls12_session(server_name);
+    }
+
+    fn insert_tls13_ticket(
+        &self,
+        server_name: rustls::pki_types::ServerName<'static>,
+        value: rustls::client::Tls13ClientSessionValue,
+    ) {
+        // Receive the ticket (delegate to the inner cache) -- the observable
+        // receipt event. It is stored but, per OTP `manual`, never auto-taken.
+        self.inner.insert_tls13_ticket(server_name, value);
+    }
+
+    fn take_tls13_ticket(
+        &self,
+        _server_name: &rustls::pki_types::ServerName<'static>,
+    ) -> Option<rustls::client::Tls13ClientSessionValue> {
+        // OTP `manual`: never silently offer a stored ticket. The user must opt
+        // in per-connect via `{use_ticket, _}` (scoped out -- see the type doc).
+        None
+    }
+}
+
+/// Process-global `{session_tickets, manual}` store -- the shared cache wrapped
+/// so received tickets are stored but never auto-taken (see `ManualTicketStore`).
+static MANUAL_TICKET_STORE: OnceLock<Arc<dyn rustls::client::ClientSessionStore>> = OnceLock::new();
+
+/// Return the shared process-global *manual-mode* client session store. Wraps
+/// the same inner cache `client_session_store()` returns, so the `auto` and
+/// `manual` paths share storage but differ in take policy.
+fn manual_ticket_store() -> Arc<dyn rustls::client::ClientSessionStore> {
+    MANUAL_TICKET_STORE
+        .get_or_init(|| {
+            Arc::new(ManualTicketStore {
+                inner: client_session_store(),
+            })
+        })
+        .clone()
+}
+
 /// A `ServerCertVerifier` that accepts any server certificate.
 ///
 /// Backs the client-side `{verify, verify_none}` option (dev/test). Lifted to
@@ -2571,16 +2689,22 @@ struct TlsConnectOpts {
 /// - `{session_tickets, auto}` (TLS 1.3) and `{reuse_sessions, true}`
 ///   (TLS 1.2) enable resumption: the store is installed so a later connect
 ///   reuses an earlier connection's ticket / session id.
+/// - `{session_tickets, manual}` (TLS 1.3) installs the shared store wrapped by
+///   `ManualTicketStore`: received tickets are stored but **never auto-taken**,
+///   so a later `manual` connect does *not* silently resume (matching OTP --
+///   empirically, OTP 29.0.1 reports `{session_resumption, false}` on a second
+///   `manual` connect without `{use_ticket, _}`). The functional
+///   `{use_ticket, _}` opt-in resume and the `{ssl, session_ticket, _}` receive
+///   message are scoped out -- see the rustls limitation on `ManualTicketStore`.
 /// - `{session_tickets, disabled}` (the OTP default) and
 ///   `{reuse_sessions, false}` disable resumption for their respective TLS
 ///   versions.
 ///
-/// `{session_tickets, manual}` (the `{ssl, session_ticket, _}` mailbox round
-/// trip with an explicit `{use_ticket, _}` reply) and the explicit
-/// `{reuse_session, Ref}` form are *not* implemented: both require bridging
-/// the rustls handshake task back to the BEAM scheduler/mailbox, the same
-/// tokio/scheduler-boundary constraint that defers `sni_fun` and `verify_fun`.
-/// Scoped to backlog; see `docs/crates/dreamvm-bif-ssl.md`.
+/// The explicit `{reuse_session, Ref}` form (TLS 1.2 session by reference) is
+/// not implemented: it requires bridging the rustls handshake task back to the
+/// BEAM scheduler/mailbox, the same tokio/scheduler-boundary constraint that
+/// defers `sni_fun` and `verify_fun`. Scoped to backlog; see
+/// `docs/crates/dreamvm-bif-ssl.md`.
 ///
 /// OTP: `client_option_tls13()` `{session_tickets, disabled | manual | auto}`
 /// (`lib/ssl/src/ssl.erl:1631`) and `client_option_pre_tls13()`
@@ -2589,6 +2713,9 @@ struct TlsConnectOpts {
 struct ResumptionPolicy {
     /// `{session_tickets, auto}` was requested -> resume TLS 1.3 sessions.
     tls13_auto: bool,
+    /// `{session_tickets, manual}` was requested -> install the store so
+    /// tickets are received, but suppress auto-resume (`ManualTicketStore`).
+    tls13_manual: bool,
     /// Whether `{session_tickets, _}` appeared at all (so an explicit
     /// `disabled` can override the rustls default for clarity / forward
     /// compatibility; functionally `disabled` and absent are identical for
@@ -2620,7 +2747,16 @@ impl ResumptionPolicy {
         // shared store (rustls always stores 1.3 tickets when the store is
         // present), matching OTP where `reuse_sessions` does not suppress
         // TLS 1.3 PSK resumption.
-        let store = client_session_store();
+        //
+        // `manual` mode installs the `ManualTicketStore` wrapper, which shares
+        // the inner cache (so TLS 1.2 reuse via delegation is unaffected) but
+        // never auto-takes a TLS 1.3 ticket -- matching OTP `manual`, where the
+        // user must opt in per-connect via `{use_ticket, _}` (scoped out).
+        let store = if self.tls13_manual {
+            manual_ticket_store()
+        } else {
+            client_session_store()
+        };
         let resumption = Resumption::store(store);
         let resumption = if self.tls12_reuse {
             resumption.tls12_resumption(Tls12Resumption::SessionIdOrTickets)
@@ -2781,16 +2917,20 @@ fn parse_connect_opts(opts: &Term) -> TlsConnectOpts {
                         // `{session_tickets, auto | disabled | manual}` -- TLS 1.3
                         // session-ticket resumption policy (client side). `auto`
                         // resumes transparently via the shared store; `disabled`
-                        // (OTP default) does not; `manual` is not implemented
-                        // (mailbox round trip; see ResumptionPolicy doc). Any
-                        // other value is treated as `disabled`.
+                        // (OTP default) does not; `manual` installs the store so
+                        // tickets are received but suppresses auto-resume (the
+                        // `{use_ticket, _}` opt-in + `{ssl, session_ticket, _}`
+                        // message are scoped out -- see ResumptionPolicy /
+                        // ManualTicketStore docs). Any other value is `disabled`.
                         // OTP: `client_option_tls13()`, `lib/ssl/src/ssl.erl:1631`.
                         "session_tickets" => {
                             result.resumption.tls13_seen = true;
-                            if let ReprView::Atom(a) = elems[1].view()
-                                && a.atom().as_str() == "auto"
-                            {
-                                result.resumption.tls13_auto = true;
+                            if let ReprView::Atom(a) = elems[1].view() {
+                                match a.atom().as_str() {
+                                    "auto" => result.resumption.tls13_auto = true,
+                                    "manual" => result.resumption.tls13_manual = true,
+                                    _ => {}
+                                }
                             }
                         }
                         // `{reuse_sessions, true | save | false}` -- TLS 1.2
@@ -8465,6 +8605,33 @@ mod tests {
         let parsed = parse_connect_opts(&opts);
         assert!(parsed.resumption.tls13_seen);
         assert!(!parsed.resumption.tls13_auto);
+        assert!(!parsed.resumption.tls13_manual);
+    }
+
+    /// `{session_tickets, manual}` sets the manual knob (not the auto knob) and
+    /// installs a resumption policy (the store is needed to *receive* tickets,
+    /// even though manual never auto-takes them). OTP: `client_option_tls13()`
+    /// `{session_tickets, manual}` (`lib/ssl/src/ssl.erl:1631`).
+    #[test]
+    fn parse_connect_opts_session_tickets_manual() {
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("session_tickets"),
+            atom_term("manual"),
+        ])]);
+        let parsed = parse_connect_opts(&opts);
+        assert!(parsed.resumption.tls13_seen, "session_tickets must be seen");
+        assert!(
+            parsed.resumption.tls13_manual,
+            "manual must set the manual knob"
+        );
+        assert!(
+            !parsed.resumption.tls13_auto,
+            "manual must NOT set the auto knob"
+        );
+        assert!(
+            parsed.resumption.to_rustls().is_some(),
+            "manual must install a (receive-only) resumption policy"
+        );
     }
 
     /// `{reuse_sessions, true}` enables TLS 1.2 session reuse.
@@ -8739,6 +8906,102 @@ mod tests {
         assert!(
             read_session_resumption(&second_sock),
             "second verify_peer connection must resume via the shared root verifier"
+        );
+        let _ = t_close_1(second_sock);
+
+        let _ = stop_tx.send(());
+    }
+
+    /// End-to-end TLS 1.3 `{session_tickets, manual}`: a second `manual`
+    /// connect WITHOUT `{use_ticket, _}` must NOT resume.
+    ///
+    /// This is the OTP-faithful distinction between `manual` and `auto`:
+    /// `manual` mode receives tickets but never silently offers them on a later
+    /// connect. Empirically, OTP 29.0.1 reports `{session_resumption, false}`
+    /// on a second `manual` connect without `{use_ticket, _}` (whereas `auto`
+    /// reports `true` -- see `..._auto_resumes_second_connection`).
+    ///
+    /// This is a failing-first regression guard: before `ManualTicketStore`,
+    /// `manual` installed the same auto-taking store as `auto`, so a second
+    /// `manual` connect would silently resume -- a BEAM divergence. The wrapper
+    /// suppresses the auto-take, matching OTP.
+    ///
+    /// The functional `{use_ticket, _}` opt-in resume and the
+    /// `{ssl, session_ticket, _}` receive message are scoped out (rustls 0.23
+    /// makes the opaque ticket + PSK unreachable -- see `ManualTicketStore`).
+    ///
+    /// OTP: `{session_tickets, manual}` (`ssl.erl:1631`); no-auto-resume proven
+    /// against OTP 29.0.1 loopback.
+    #[test]
+    fn tls13_client_session_tickets_manual_does_not_auto_resume() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (server_port, stop_tx) = spawn_resumption_tls13_server();
+
+        // A manual-specific SNI keys this distinctly from the `auto` tests so a
+        // takeable auto-ticket can never be confused for a manual one (the
+        // ManualTicketStore would refuse it regardless, but isolation is clean).
+        let connect_opts = || {
+            list(vec![
+                Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+                Term::tuple(vec![
+                    atom_term("server_name_indication"),
+                    binary(b"manual-no-resume.test"),
+                ]),
+                Term::tuple(vec![atom_term("session_tickets"), atom_term("manual")]),
+                Term::tuple(vec![
+                    atom_term("versions"),
+                    list(vec![atom_term("tlsv1.3")]),
+                ]),
+            ])
+        };
+
+        // First connect: full handshake. Drive a recv so the client reads and
+        // (via ManualTicketStore::insert_tls13_ticket) *receives* the ticket.
+        let first = term_of(
+            bif_connect_3_inner(
+                binary(b"localhost"),
+                int(server_port as i64),
+                connect_opts(),
+            )
+            .expect("first manual connect must not raise"),
+        );
+        assert!(
+            is_ok_tuple(&first),
+            "first manual connect must succeed: {first:?}"
+        );
+        let first_sock = rref_term(&first);
+        assert!(
+            !read_session_resumption(&first_sock),
+            "first manual connection must be a full handshake"
+        );
+        let payload = t_recv_2(first_sock.clone(), int(5)).expect("recv must not raise");
+        assert_eq!(
+            expect_ok_binary(payload),
+            b"hello".to_vec(),
+            "first manual connection must read the server payload"
+        );
+        let _ = t_close_1(first_sock);
+
+        // Second manual connect, same SNI + shared store, WITHOUT use_ticket:
+        // must NOT resume (OTP `manual` semantics).
+        let second = term_of(
+            bif_connect_3_inner(
+                binary(b"localhost"),
+                int(server_port as i64),
+                connect_opts(),
+            )
+            .expect("second manual connect must not raise"),
+        );
+        assert!(
+            is_ok_tuple(&second),
+            "second manual connect must succeed: {second:?}"
+        );
+        let second_sock = rref_term(&second);
+        assert!(
+            !read_session_resumption(&second_sock),
+            "second {{session_tickets, manual}} connection must NOT auto-resume"
         );
         let _ = t_close_1(second_sock);
 
