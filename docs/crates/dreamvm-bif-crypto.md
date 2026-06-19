@@ -298,6 +298,28 @@ integration tests, not by this crate's unit tests. Residual chain gaps (e.g.
 DSS/EdDSA/ML-DSA leaf algorithms, RSASSA-PSS certs with distinct MGF1 md) are
 routed to the backlog.
 
+`tests/pkix_chain_validation.rs` pins the multi-link leaf against a real OTP
+29.0.1 three-cert chain (root -> intermediate -> leaf, ECDSA P-256/SHA-256,
+fixture `tests/fixtures/pkix_chain.pem`): each link verifies `true` against its
+real issuer's key, the leaf verifies **`false`** against the *root's* key (the
+wrong-issuer discrimination `pkix_path_validation` builds on -- the
+`{bad_cert, invalid_signature}` foundation), and a tampered TBS fails closed.
+The per-link `(TBS, Sig, IssuerPoint)` triples are captured by replicating
+`pubkey_cert:verify_data/1` on the OTP node.
+
+**Scope note on the cert *decode* leg.** `pkix_path_validation` / `pkix_verify`
+/ `pkix_is_issuer` / `pkix_subject_id` / `pkix_dist_points` / `pkix_normalize_name`
+also need each cert ASN.1-decoded (`pkix_decode_cert(Der, otp)`). That does **not**
+go through this crate's native `public_key:der_decode/2` -- it runs OTP's
+generated ASN.1 module (`'OTP-PKIX':decode('OTPCertificate', Der)` ->
+`pubkey_cert_records:transform`, including the deep extension decode via
+`'PKIX1Implicit-2009':getdec_CertExtensions/...`) as ordinary bytecode on the
+interpreter, bottoming out on `asn1rt_nif:decode_ber_tlv/1` in
+`dreamvm-bif-asn1`. So the pkix chain's only native leaf in *this* crate is
+`crypto:verify/{5,6}`; the cert-decode native leaf lives in `dreamvm-bif-asn1`
+(B3). The native `public_key:der_decode('CRLDistributionPoints', _)` type is
+unsupported here, but it is *not* on the pkix path -- pkix never calls it.
+
 ### EdDSA (Ed25519) sign/verify
 
 `crypto:sign(eddsa, none, Msg, [Priv, ed25519])` and

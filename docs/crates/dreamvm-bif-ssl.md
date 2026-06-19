@@ -105,7 +105,17 @@ configured -- see *Server-side mutual TLS* below.
 - DER certificate parsing. Lives in `dreamvm-bif-asn1` (B3).
 - TCP socket operations. Lives in `dreamvm-bif-inet` (A6).
 - Public key cryptography. Lives in `dreamvm-bif-crypto` (A2).
-- DTLS. Not required for HTTP/HTTPS transport.
+- DTLS (`ssl`/`dtls` with `{protocol, dtls}`). Scoped gap, not just
+  "not required". OTP 29.0.1 supports it: `ssl:listen(0, [{protocol, dtls}])`
+  opens a UDP datagram socket and runs the DTLS state machine. DREAM cannot,
+  for two structural reasons: (1) the TLS engine is `rustls`/`tokio-rustls`,
+  which has **no DTLS implementation** at any version; and (2) DTLS rides on
+  UDP datagrams (`gen_udp`), whereas DREAM's `ssl` shim wires only TCP byte
+  streams (`tokio::net::TcpStream` under `tokio_rustls`). The `{protocol, _}`
+  option is not parsed by `tls.rs` at all -- a `{protocol, dtls}` connect/listen
+  on DREAM does not become a UDP DTLS endpoint. Closing this gap would require
+  a separate DTLS engine (rustls upstream has none) plus a UDP transport path;
+  it is out of v0.6 scope. Pure-TLS-over-TCP is unaffected.
 
 ## Performance budget
 
