@@ -87,10 +87,27 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
         // Term). Render the OTP-shaped wrapper so the output is recognisable;
         // these are excluded from the differential oracle for that reason.
         Term::Pid(p) => {
-            // OTP renders `<Node.Id.Serial>` with a runtime-assigned node
-            // index; the index is not in the wire Term, so this cannot be
-            // byte-faithful. Render the available fields in the OTP shape.
+            // OTP renders a pid as `<NodeIdx.Id.Serial>`, where `NodeIdx` is
+            // the runtime's index for the originating node in the local node's
+            // dist table -- always `0` for a pid that belongs to the local
+            // node, and a non-zero, insertion-ordered value for a remote node.
+            //
+            // The dist index is not in the wire Term, but the local case (the
+            // overwhelming majority of shell output: `io:format(standard_error,
+            // "~p", [Pid])`, `c:i/0`, error reports) is fully reproducible: a
+            // local pid carries `creation == 0` (the local-encoding fast path,
+            // ADR 0012), and OTP prints `0` for every such pid. Emitting only
+            // `<Id.Serial>` here was a real divergence -- OTP always prints
+            // three fields (e.g. `<0.42.0>`, never `<42.0>`).
+            //
+            // For a remote pid (`creation != 0`) the true dist index cannot be
+            // recovered sans-io; we fall back to the creation value as a stable,
+            // non-zero marker. Remote pids stay excluded from the differential
+            // oracle for that reason; the local case is now byte-faithful.
+            let node_idx = if p.creation() == 0 { 0 } else { p.creation() };
             out.push('<');
+            push_i64(out, i64::from(node_idx));
+            out.push('.');
             push_i64(out, i64::from(p.id()));
             out.push('.');
             push_i64(out, i64::from(p.serial()));
@@ -468,4 +485,46 @@ fn write_quoted_string(out: &mut String, cps: &[u32]) {
 
 fn push_i64(out: &mut String, v: i64) {
     let _ = write!(out, "{v}");
+}
+
+#[cfg(test)]
+mod tests {
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+
+    use super::{print_single_line, write};
+
+    fn node() -> Atom {
+        Atom::from_utf8(b"nonode@nohost").unwrap()
+    }
+
+    // A local pid (creation 0) must render as OTP's three-field form
+    // `<0.Id.Serial>`. The old renderer dropped the leading node-index field,
+    // producing `<Id.Serial>` -- a real divergence from C BEAM, which always
+    // prints three fields. Differential against
+    // `io:format(standard_error, "~p", [c:pid(0,42,0)])` -> `<0.42.0>`.
+    #[test]
+    fn local_pid_renders_three_field_otp_form() {
+        let pid = Term::Pid(Pid::new(node(), 42, 0, 0));
+        assert_eq!(write(&pid), "<0.42.0>");
+        assert_eq!(print_single_line(&pid, -1, true, false), "<0.42.0>");
+    }
+
+    #[test]
+    fn local_pid_serial_field_preserved() {
+        let pid = Term::Pid(Pid::new(node(), 999, 7, 0));
+        assert_eq!(write(&pid), "<0.999.7>");
+    }
+
+    // A remote pid (creation != 0) cannot recover its true dist index sans-io;
+    // it stays three-field shaped with a stable non-zero node marker, never the
+    // old two-field form. Excluded from the differential oracle.
+    #[test]
+    fn remote_pid_renders_three_fields_non_zero_idx() {
+        let pid = Term::Pid(Pid::new(node(), 5, 1, 2));
+        let s = write(&pid);
+        assert!(s.starts_with('<') && s.ends_with('>'), "{s}");
+        assert_eq!(s.matches('.').count(), 2, "three fields: {s}");
+        assert!(!s.starts_with("<5."), "node-idx field must precede id: {s}");
+    }
 }
