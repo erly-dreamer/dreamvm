@@ -316,7 +316,21 @@ fn walk_atoms(
             }
             TAG_EXPORT_EXT => {
                 // Module atom + function atom + arity (SMALL_INTEGER_EXT).
-                // Three children.
+                // Three children -- the safe atom check applies to the module
+                // and function atoms (OTP `dec_atom(... flags)`, external.c
+                // EXPORT_EXT arm ~4993-4997).
+                //
+                // KNOWN DIVERGENCE (export-liveness): OTP's safe flag does MORE
+                // than gate the atoms here. After decoding mod/name/arity it
+                // runs `if (!erts_active_export_entry(mod, name, arity)) goto
+                // error;` (external.c ~5011), so under [safe] OTP rejects an
+                // `fun M:F/A` whose MFA is not a currently-loaded export -- even
+                // when all three atoms already exist. That liveness check needs
+                // the loaded-code table, which is NOT in scope at this format
+                // tier (the prescan only has an `AtomTable`). The codec admits
+                // an export whose atoms exist; the active-export gate belongs in
+                // the `binary_to_term/2` BIF (dreamvm-bif-erlang), which has the
+                // code server. Tracked as a BIF-tier follow-up.
                 push_sequential(&mut stack, rest, 3, payload, limits)?;
             }
             TAG_FUN_EXT => {
@@ -1200,6 +1214,167 @@ mod tests {
         assert!(
             result.is_ok(),
             "safe must accept pre-interned atom, got: {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // binary_to_term/2 [safe] -- DIFFERENTIAL against OTP 29.0.1
+    //
+    // The byte vectors below are captured verbatim from the mise.toml-pinned
+    // `erl` (29.0.1) via `term_to_binary/1`, and the [safe] accept/reject
+    // expectation for each is what that same OTP returns from
+    // `binary_to_term(Bin, [safe])`. This pins DREAM's safe-prescan contract to
+    // the real C BEAM oracle, not to a DREAM-encode/DREAM-decode round-trip.
+    //
+    // OTP semantics confirmed empirically (NOT the legacy "funs always badarg"
+    // behaviour): under [safe], OTP gates ATOMS only. A fun (NEW_FUN_EXT) or an
+    // export (EXPORT_EXT) whose atoms already exist decodes fine; a payload
+    // carrying any atom not already in the table raises badarg.
+    //
+    //   OTP> term_to_binary({ok,[1,2,3]})           -> see PLAIN_OK_LIST
+    //   OTP> term_to_binary(some_known_atom_qqq)     -> see ATOM_ONLY
+    //   OTP> mymod_safe_test:mk(99) |> term_to_binary -> see COMPILED_FUN
+    //        (fun() -> 99 end from a compiled module; atoms: mymod_safe_test,
+    //         nonode@nohost; env = [99], a plain integer)
+    //   OTP> binary_to_term(<fun bytes>, [safe])     -> #Fun<...>  (NOT badarg)
+    //
+    // OTP source: `erts/emulator/beam/external.c` `binary_to_term_2`
+    // (`ERTS_DIST_EXT_BTT_SAFE`); atom gate at the `dec_atom_common` /
+    // `dec_term_atom_common` arms (~3057, ~4514); the NEW_FUN_EXT arm (~5081)
+    // has NO unconditional safe-reject -- it only `dec_atom(... flags)`s the
+    // module and `dec_term(... flags)`s the env.
+    // -----------------------------------------------------------------------
+
+    /// `{ok, [1,2,3]}` -- a plain safe term carrying only the atom `ok`.
+    /// OTP 29.0.1: `term_to_binary({ok,[1,2,3]})`.
+    const PLAIN_OK_LIST: &[u8] = &[131, 104, 2, 119, 2, 111, 107, 107, 0, 3, 1, 2, 3];
+
+    /// `some_known_atom_qqq` -- a single-atom payload (SMALL_ATOM_UTF8 / ATOM).
+    /// OTP 29.0.1: `term_to_binary(some_known_atom_qqq)`.
+    const ATOM_ONLY: &[u8] = &[
+        131, 119, 19, 115, 111, 109, 101, 95, 107, 110, 111, 119, 110, 95, 97, 116, 111, 109, 95,
+        113, 113, 113,
+    ];
+
+    /// `fun() -> 99 end` from a compiled module -- NEW_FUN_EXT (tag 112).
+    /// Atoms carried: `mymod_safe_test` (module), `nonode@nohost` (creator pid
+    /// node). The captured env is `[99]`, a plain integer (no extra atoms).
+    /// OTP 29.0.1: `term_to_binary(mymod_safe_test:mk(99))`.
+    /// OTP 29.0.1: `binary_to_term(<this>, [safe])` -> `#Fun<...>` (NOT badarg).
+    const COMPILED_FUN: &[u8] = &[
+        131, 112, 0, 0, 0, 83, 0, 9, 147, 67, 152, 166, 222, 199, 7, 254, 53, 67, 210, 25, 220,
+        113, 251, 0, 0, 0, 0, 0, 0, 0, 1, 119, 15, 109, 121, 109, 111, 100, 95, 115, 97, 102, 101,
+        95, 116, 101, 115, 116, 97, 0, 98, 0, 76, 154, 28, 88, 119, 13, 110, 111, 110, 111, 100,
+        101, 64, 110, 111, 104, 111, 115, 116, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 97, 99,
+    ];
+
+    /// `fun erlang:length/1` -- EXPORT_EXT (tag 113). Atoms: `erlang`, `length`.
+    /// OTP 29.0.1: `term_to_binary(fun erlang:length/1)`; both atoms always
+    /// exist (erlang is the prelude), so OTP `binary_to_term(<this>, [safe])`
+    /// decodes fine -- the loaded `erlang:length/1` export is active.
+    const EXPORT_KNOWN: &[u8] = &[
+        131, 113, 119, 6, b'e', b'r', b'l', b'a', b'n', b'g', 119, 6, b'l', b'e', b'n', b'g', b't',
+        b'h', 97, 1,
+    ];
+
+    /// A plain safe term (`{ok,[1,2,3]}`) decodes under [safe] once `ok` is
+    /// known, and decodes regardless without [safe]. OTP differential.
+    #[test]
+    fn diff_safe_accepts_plain_term() {
+        let at = make_atom_table();
+        at.intern("ok").unwrap();
+        let safe = binary_to_term_with_opts(PLAIN_OK_LIST, true, &at, DecodeLimits::default());
+        assert!(
+            safe.is_ok(),
+            "[safe] must accept a plain term whose atoms are known, got: {safe:?}"
+        );
+        // Without [safe], the same OTP bytes always decode.
+        assert!(
+            binary_to_term(PLAIN_OK_LIST).is_ok(),
+            "non-safe decode of a plain OTP term must succeed"
+        );
+    }
+
+    /// A never-seen atom is rejected under [safe] but decodes without it.
+    /// OTP differential: `binary_to_term(<atom>, [safe])` raises badarg when the
+    /// atom is not already in the table; `binary_to_term(<atom>)` interns it.
+    #[test]
+    fn diff_safe_rejects_unknown_atom() {
+        let at = make_atom_table();
+        // some_known_atom_qqq has NOT been interned in this fresh table.
+        let rejected = binary_to_term_with_opts(ATOM_ONLY, true, &at, DecodeLimits::default());
+        assert!(
+            matches!(rejected, Err(EtfError::SafeAtomRejected { .. })),
+            "[safe] must reject a novel atom (OTP badarg), got: {rejected:?}"
+        );
+        // Without [safe], the same OTP bytes decode (the atom is created).
+        assert!(
+            binary_to_term(ATOM_ONLY).is_ok(),
+            "non-safe decode must accept (and intern) the novel atom"
+        );
+        // Once interned, [safe] accepts it -- matching OTP's erts_atom_get path.
+        at.intern("some_known_atom_qqq").unwrap();
+        assert!(
+            binary_to_term_with_opts(ATOM_ONLY, true, &at, DecodeLimits::default()).is_ok(),
+            "[safe] must accept the atom once it is in the table"
+        );
+    }
+
+    /// A compiled-module fun (NEW_FUN_EXT) decodes under [safe] once its atoms
+    /// are known -- OTP does NOT reject funs per se, it only gates the atoms.
+    /// OTP 29.0.1 differential: `binary_to_term(<fun>, [safe])` -> `#Fun<...>`.
+    #[test]
+    fn diff_safe_accepts_fun_when_atoms_known() {
+        let at = make_atom_table();
+        // Before interning the fun's atoms, [safe] rejects (matches OTP, which
+        // would badarg on the novel module atom under safe).
+        let rejected = binary_to_term_with_opts(COMPILED_FUN, true, &at, DecodeLimits::default());
+        assert!(
+            matches!(rejected, Err(EtfError::SafeAtomRejected { .. })),
+            "[safe] must reject a fun whose module atom is novel, got: {rejected:?}"
+        );
+        // OTP carries the module atom and the creator-pid node atom; intern both.
+        at.intern("mymod_safe_test").unwrap();
+        at.intern("nonode@nohost").unwrap();
+        let accepted = binary_to_term_with_opts(COMPILED_FUN, true, &at, DecodeLimits::default());
+        assert!(
+            accepted.is_ok(),
+            "[safe] must accept the fun once its atoms are known (OTP decodes it), got: {accepted:?}"
+        );
+        // And the non-safe path always decodes the OTP fun bytes.
+        assert!(
+            binary_to_term(COMPILED_FUN).is_ok(),
+            "non-safe decode of the OTP fun bytes must succeed"
+        );
+    }
+
+    /// An EXPORT_EXT (`fun erlang:length/1`) decodes under [safe] once its atoms
+    /// are known. OTP gates the mod/fun atoms AND requires the MFA be a live
+    /// export (`erts_active_export_entry`, external.c ~5011); for `erlang` (the
+    /// prelude) that always holds. DREAM's codec tier has no loaded-code table,
+    /// so it gates only the atoms -- the active-export liveness check belongs in
+    /// the `binary_to_term/2` BIF and is tracked as a follow-up (see the
+    /// EXPORT_EXT arm comment in `walk_atoms`).
+    #[test]
+    fn diff_safe_export_gates_atoms() {
+        let at = make_atom_table();
+        // Novel module/function atoms -> rejected (the atom gate alone).
+        let rejected = binary_to_term_with_opts(EXPORT_KNOWN, true, &at, DecodeLimits::default());
+        assert!(
+            matches!(rejected, Err(EtfError::SafeAtomRejected { .. })),
+            "[safe] must reject an export with novel atoms, got: {rejected:?}"
+        );
+        // With the atoms known, the codec admits the export. (OTP additionally
+        // requires the export be loaded-active; here erlang:length/1 is, so the
+        // accept matches OTP -- the divergence only surfaces for an export whose
+        // atoms exist but whose MFA is not a live export, which the BIF tier
+        // must gate.)
+        at.intern("erlang").unwrap();
+        at.intern("length").unwrap();
+        let accepted = binary_to_term_with_opts(EXPORT_KNOWN, true, &at, DecodeLimits::default());
+        assert!(
+            accepted.is_ok(),
+            "[safe] must accept an export once its atoms are known, got: {accepted:?}"
         );
     }
 
