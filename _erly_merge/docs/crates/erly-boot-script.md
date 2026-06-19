@@ -75,6 +75,20 @@ pub fn encode_bytes(script: &BootScript) -> Vec<u8>;
 pub fn from_term(term: Term) -> Result<BootScript, BootScriptError>;
 pub fn to_term(script: &BootScript) -> Term;
 
+// `$ROOT` / `$Var` path-placeholder resolution -- sans-io; the caller
+// supplies the bindings via a lookup closure. Mirrors
+// init.erl::fix_path/2 -> add_var/2.
+pub fn resolve_path<'a>(
+    path: &str,
+    lookup: impl Fn(&str) -> Option<&'a str>,
+) -> Result<String, ResolveError>;
+impl BootScript {
+    pub fn resolve_paths<'a>(
+        &self,
+        lookup: impl Fn(&str) -> Option<&'a str>,
+    ) -> Result<BootScript, ResolveError>;
+}
+
 pub struct BootScript {
     pub name: String,
     pub vsn: String,
@@ -243,17 +257,16 @@ as `erly-supervisor` and the rest of the phase-9.5 codecs.
   `systools` actually emits across OTP versions. Earns its
   place when a consumer wants typed walks over the application-
   startup section of the script.
-- **Path-variable resolution.** `path` entries contain
-  `$ROOT` and `$<Var>` placeholders that `init.erl::patch_path`
-  resolves at boot time using the running emulator's environment.
-  A typed `Path` enum (`Literal(String)`, `RootRelative(String)`,
-  `VarSubst { var: String, suffix: String }`) would let
-  consumers pattern-match without string parsing. *Engineering
-  reason:* the OTP-side resolution rules are subtle and
-  emulator-version-sensitive; modelling them without a consumer
-  who needs the variable form is premature. Earns its place
-  when an embedded-system / install-prefix-variant tool builder
-  surfaces.
+- **Typed `Path` enum.** Instead of resolving placeholders to
+  owned strings (see `resolve_path` / `resolve_paths` below), a
+  typed `Path` enum (`Literal(String)`, `VarSubst { var: String,
+  suffix: String }`) would let consumers pattern-match on the
+  *unresolved* structure without string parsing. *Engineering
+  reason:* the shipped `resolve_*` API covers the actual consumer
+  need (dreamvm's boot driver wants resolved strings to hand to
+  the code path). A typed unresolved view earns its place when a
+  consumer wants to inspect or rewrite placeholders before
+  resolution.
 - **`preLoaded` cross-check against ERTS-side known list.**
   The set of preloaded modules is determined by ERTS at build
   time; comparing the `preLoaded` instruction's payload against

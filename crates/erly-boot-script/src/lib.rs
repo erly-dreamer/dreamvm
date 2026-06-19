@@ -12,6 +12,9 @@
 //! - [`from_term`]: parse a pre-decoded `erly_etf::Term`.
 //! - [`encode_bytes`]: encode a [`BootScript`] back to `.boot` bytes.
 //! - [`to_term`]: encode a [`BootScript`] to a `erly_etf::Term`.
+//! - [`BootScript::resolve_paths`] / [`resolve_path`]: expand `$ROOT`
+//!   and `$Var` placeholders in `path` instructions (sans-io; the
+//!   caller supplies the bindings).
 //!
 //! # Design notes
 //!
@@ -45,10 +48,12 @@ pub(crate) mod decoding;
 pub(crate) mod encoding;
 pub mod error;
 mod probe;
+pub mod resolve;
 mod types;
 
 pub use error::{BootScriptError, TermDescription};
 pub use probe::probe;
+pub use resolve::{ResolveError, resolve_path};
 pub use types::{ApplyMfa, BootScript, Instruction};
 
 /// Parse raw `.boot` bytes into a typed [`BootScript`].
