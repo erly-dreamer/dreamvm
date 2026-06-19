@@ -753,7 +753,18 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   prim_tty/utf8 path for a real interactive tty (`isatty=true`), where it
   is CORRECT and matches C BEAM. NOT in `dreamvm_user_io` (dead path), NOT
   in the DREAM `io_format`/`put_chars` BIFs (shadowed by OTP io.erl), NOT
-  in `prim_tty:write_nif` (writes correctly), NOT in erly. **Note:** for a
+  in `prim_tty:write_nif` (writes correctly), NOT in erly. **Further ruled
+  out (deeper trace): every individual `prim_tty` NIF DREAM exposes already
+  MATCHES C BEAM** -- `setlocale/1` returns `primitive` (defers to
+  `prim_tty.erl`'s own `LANG`/`LC_CTYPE` inspection), `tty_init/2` returns
+  `ok` for `cooked`/`disabled` on a non-tty (matching `prim_tty_nif.c:1091`),
+  `isatty`+`tty_encoding` already shown equal. So the last divergence is NOT
+  a single mismatched NIF value; it is the prim_tty/`user_drv` encoding
+  NEGOTIATION for the non-tty/cooked path (OTP forces latin1 when not a real
+  tty even under a UTF-8 locale -- C BEAM `-noshell` writes `0xE9` despite
+  `LANG=en_US.UTF-8`). The clean structural fix (don't run OTP `user_drv`
+  for `-noshell`; use the dumb latin1 path / `dreamvm_user_io` as GL) is
+  preferable to chasing the OTP-internal negotiation. **Note:** for a
   real interactive terminal both VMs use prim_tty/utf8 and MATCH -- the
   divergence only manifests for `-noshell`/piped output, so it is narrower
   than first thought. Data is correct everywhere; only the `-noshell`
