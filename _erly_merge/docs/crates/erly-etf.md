@@ -29,7 +29,9 @@ covering the OTP-29 tag set we need:
   consumers that need it convert at the boundary.
 - **Floats.** `NEW_FLOAT_EXT` (70). Legacy `FLOAT_EXT` (99,
   ASCII-string-encoded float) accepted on decode and widened to
-  `f64`; never emitted by our encoder. The `f64` is wrapped in an
+  `f64`; emitted by the encoder only under `minor_version` 0 (see
+  the `EncodeOpts` note below), the modern `NEW_FLOAT_EXT` otherwise.
+  The `f64` is wrapped in an
   `EtfFloat` newtype that provides bit-equal `PartialEq` / `Eq` /
   `Hash` so two `Term`s that encode to identical wire bytes compare
   equal (IEEE `==` would make `NaN != NaN` and break wire-level
@@ -40,7 +42,24 @@ covering the OTP-29 tag set we need:
 - **Atoms.** `ATOM_UTF8_EXT` (118), `SMALL_ATOM_UTF8_EXT` (119)
   decoded via `Atom::from_utf8`. Legacy `ATOM_EXT` (100) and
   `SMALL_ATOM_EXT` (115) accepted on decode and widened via
-  `Atom::from_latin1`. Encoder always emits UTF-8 forms.
+  `Atom::from_latin1`. Encoder emits UTF-8 forms by default; under
+  `minor_version` 0 / 1 it emits latin-1 `ATOM_EXT` (100) for
+  latin-1-representable atoms, falling back to the UTF-8 tags for
+  atoms with codepoints above U+00FF (matching OTP's `enc_atom`).
+  `SMALL_ATOM_EXT` (115) is never emitted -- `term_to_binary`'s
+  flags omit `DFLAG_SMALL_ATOM_TAGS`.
+
+- **Encode options (`minor_version`).** `encode_with_prefix` /
+  `encode_term` default to OTP's `minor_version` 2. The
+  `_with_opts` variants take an `EncodeOpts { minor_version }`
+  (`MinorVersion::{V0, V1, V2}`) and mirror
+  `erlang:term_to_binary/2`'s `{minor_version, 0 | 1 | 2}`: mv0
+  clears both `DFLAG_NEW_FLOATS` and `DFLAG_UTF8_ATOMS` (legacy
+  `FLOAT_EXT` floats + latin-1 atoms); mv1 clears only
+  `DFLAG_UTF8_ATOMS` (modern floats, latin-1 atoms); mv2 is the full
+  modern shape. Only atom and float tag selection changes; every
+  other tag is version-invariant. Verified byte-for-byte against
+  OTP via `tests/encode_minor_version.rs`.
 - **Tuples.** `SMALL_TUPLE_EXT` (104), `LARGE_TUPLE_EXT` (105).
   `Term::Tuple(Vec<Term>)`. Encoder picks tag based on arity.
 - **Lists.** `LIST_EXT` (108) with explicit tail (proper or

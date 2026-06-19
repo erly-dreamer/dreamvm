@@ -3,11 +3,37 @@
 //! Two entry points per the scope doc: [`encode_with_prefix`]
 //! prepends the leading 131 version byte; [`encode_term`] appends a
 //! term with no prefix to a caller-owned buffer (used by chained
-//! encoders and the distribution layer).
+//! encoders and the distribution layer). Both default to OTP's
+//! `minor_version` 2. The `_with_opts` variants
+//! ([`encode_with_prefix_opts`], [`encode_term_opts`]) take an
+//! [`EncodeOpts`] carrying a [`MinorVersion`], mirroring
+//! `erlang:term_to_binary/2`'s `{minor_version, 0 | 1 | 2}`.
 //!
-//! The encoder always emits canonical OTP-26+ shapes
-//! (`NEW_PID_EXT`, `V4_PORT_EXT`, `NEWER_REFERENCE_EXT`,
-//! `ATOM_UTF8_EXT` / `SMALL_ATOM_UTF8_EXT`).
+//! By default (`minor_version` 2) the encoder emits canonical
+//! OTP-26+ shapes (`NEW_PID_EXT`, `V4_PORT_EXT`,
+//! `NEWER_REFERENCE_EXT`, `ATOM_UTF8_EXT` / `SMALL_ATOM_UTF8_EXT`,
+//! `NEW_FLOAT_EXT`).
+//!
+//! Under the legacy minor versions only the *atom* and *float* tag
+//! selection changes; every other shape is identical. This mirrors
+//! OTP, where `term_to_binary/2`'s `minor_version` clears exactly
+//! `DFLAG_UTF8_ATOMS` (mv1) or both `DFLAG_UTF8_ATOMS` and
+//! `DFLAG_NEW_FLOATS` (mv0) from `TERM_TO_BINARY_DFLAGS`
+//! (`erts/emulator/beam/external.c`, `term_to_binary_2` and
+//! `dist.h:TERM_TO_BINARY_DFLAGS`):
+//!
+//! | minor | atoms (latin-1-representable) | atoms (codepoint > 255) | floats           |
+//! |-------|-------------------------------|-------------------------|------------------|
+//! | 0     | `ATOM_EXT` (100), latin-1     | UTF-8 (`118` / `119`)   | `FLOAT_EXT` (99) |
+//! | 1     | `ATOM_EXT` (100), latin-1     | UTF-8 (`118` / `119`)   | `NEW_FLOAT_EXT`  |
+//! | 2     | UTF-8 (`118` / `119`)         | UTF-8 (`118` / `119`)   | `NEW_FLOAT_EXT`  |
+//!
+//! Note `SMALL_ATOM_EXT` (115) is never emitted: `term_to_binary`'s
+//! flags do not include `DFLAG_SMALL_ATOM_TAGS`, so OTP's `enc_atom`
+//! latin-1 branch always picks `ATOM_EXT` (verified against
+//! `external.c:enc_atom`). Atoms whose codepoints exceed U+00FF have
+//! no latin-1 form, so OTP falls back to the UTF-8 tags even under
+//! mv0/mv1 (`enc_atom`'s `a->latin1_chars < 0` branch).
 //!
 //! Encoding is infallible for well-formed [`Term`] values. "Well-
 //! formed" means: all `Term` variants were constructed via the smart
@@ -35,6 +61,8 @@ const VERSION_BYTE: u8 = 131;
 // intentional (avoids coupling the two modules' internals).
 const TAG_RECORD_EXT: u8 = 67;
 const TAG_NEW_FLOAT_EXT: u8 = 70;
+const TAG_FLOAT_EXT: u8 = 99;
+const TAG_ATOM_EXT: u8 = 100;
 const TAG_BIT_BINARY_EXT: u8 = 77;
 const TAG_NEW_PID_EXT: u8 = 88;
 const TAG_NEWER_REFERENCE_EXT: u8 = 90;
@@ -55,20 +83,61 @@ const TAG_ATOM_UTF8_EXT: u8 = 118;
 const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
 const TAG_V4_PORT_EXT: u8 = 120;
 
-/// Encode a term with the leading 131 version byte. The standalone
-/// form `binary_to_term/1` accepts.
+/// The `minor_version` of the external term format, as accepted by
+/// `erlang:term_to_binary/2`'s `{minor_version, 0 | 1 | 2}` option.
+///
+/// Only atom and float tag selection differs between versions; see
+/// the module docs for the full matrix. [`MinorVersion::V2`] is
+/// OTP's default and the canonical modern shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MinorVersion {
+    /// Legacy: latin-1 `ATOM_EXT` atoms and ASCII `FLOAT_EXT` floats.
+    V0,
+    /// Legacy: latin-1 `ATOM_EXT` atoms, IEEE-754 `NEW_FLOAT_EXT`
+    /// floats (the R11B-4-era float upgrade, atoms still latin-1).
+    V1,
+    /// Modern default: UTF-8 atoms (`ATOM_UTF8_EXT` /
+    /// `SMALL_ATOM_UTF8_EXT`) and `NEW_FLOAT_EXT` floats.
+    #[default]
+    V2,
+}
+
+/// Options controlling ETF encoding. Additive: the no-options entry
+/// points ([`encode_with_prefix`], [`encode_term`]) encode with
+/// `EncodeOpts::default()` (`minor_version` 2).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EncodeOpts {
+    /// The ETF `minor_version` to emit. See [`MinorVersion`].
+    pub minor_version: MinorVersion,
+}
+
+/// Encode a term with the leading 131 version byte, using OTP's
+/// default `minor_version` 2. The standalone form `binary_to_term/1`
+/// accepts.
 pub fn encode_with_prefix(term: &Term) -> Vec<u8> {
+    encode_with_prefix_opts(term, EncodeOpts::default())
+}
+
+/// Encode a term with the leading 131 version byte under the given
+/// [`EncodeOpts`] (mirrors `erlang:term_to_binary/2`).
+pub fn encode_with_prefix_opts(term: &Term, opts: EncodeOpts) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(VERSION_BYTE);
-    encode_term(term, &mut out);
+    encode_term_opts(term, &mut out, opts);
     out
 }
 
 /// Append a term's encoded bytes to `out` with no version-byte
-/// prefix. Used by the distribution layer and for chained payload
-/// emission.
+/// prefix, using OTP's default `minor_version` 2. Used by the
+/// distribution layer and for chained payload emission.
 pub fn encode_term(term: &Term, out: &mut Vec<u8>) {
-    let mut enc = Encoder { out };
+    encode_term_opts(term, out, EncodeOpts::default());
+}
+
+/// Append a term's encoded bytes to `out` with no version-byte
+/// prefix, under the given [`EncodeOpts`].
+pub fn encode_term_opts(term: &Term, out: &mut Vec<u8>, opts: EncodeOpts) {
+    let mut enc = Encoder { out, opts };
     enc.write_term(term);
 }
 
@@ -78,6 +147,7 @@ pub fn encode_term(term: &Term, out: &mut Vec<u8>) {
 
 struct Encoder<'a> {
     out: &'a mut Vec<u8>,
+    opts: EncodeOpts,
 }
 
 impl Encoder<'_> {
@@ -111,11 +181,50 @@ impl Encoder<'_> {
         self.out.extend_from_slice(v);
     }
 
+    /// Emit an atom, picking the tag per the active `minor_version`.
+    ///
+    /// Under `minor_version` 2 (default) every atom uses the UTF-8
+    /// tags: `SMALL_ATOM_UTF8_EXT` (119) when the UTF-8 byte length
+    /// is <= 255, `ATOM_UTF8_EXT` (118) for the rare longer case.
+    ///
+    /// Under `minor_version` 0 / 1 OTP clears `DFLAG_UTF8_ATOMS`, so
+    /// a latin-1-representable atom (every codepoint <= U+00FF) is
+    /// emitted as latin-1 `ATOM_EXT` (100). `term_to_binary`'s flags
+    /// never include `DFLAG_SMALL_ATOM_TAGS`, so `SMALL_ATOM_EXT`
+    /// (115) is never used. An atom with any codepoint above U+00FF
+    /// has no latin-1 form; OTP's `enc_atom` falls back to the UTF-8
+    /// tags even under mv0/mv1 (`a->latin1_chars < 0`), which we
+    /// mirror.
+    fn write_atom(&mut self, atom: &Atom) {
+        if self.opts.minor_version == MinorVersion::V2 {
+            self.write_atom_utf8(atom);
+            return;
+        }
+        // mv0 / mv1: latin-1 ATOM_EXT when representable, else UTF-8.
+        let s = atom.as_str();
+        let latin1_len = s.chars().count();
+        let is_latin1 = s.chars().all(|c| (c as u32) <= 0xFF);
+        // OTP's latin-1 cap is 255 *characters*; a latin-1 atom has
+        // at most 255 chars by construction (`Atom::from_latin1`),
+        // but UTF-8 atoms can carry up to 255 codepoints that are all
+        // <= U+00FF, which still fits. Guard defensively all the same.
+        if is_latin1 && latin1_len <= 255 {
+            self.push_u8(TAG_ATOM_EXT);
+            self.push_u16_be(latin1_len as u16);
+            // Each codepoint <= U+00FF maps to exactly one latin-1 byte.
+            for c in s.chars() {
+                self.push_u8(c as u8);
+            }
+        } else {
+            self.write_atom_utf8(atom);
+        }
+    }
+
     /// Emit an atom in the canonical OTP-26+ UTF-8 form.
     ///
     /// `SMALL_ATOM_UTF8_EXT` (119) when the UTF-8 byte length is <= 255;
     /// `ATOM_UTF8_EXT` (118) for the rare longer case.
-    fn write_atom(&mut self, atom: &Atom) {
+    fn write_atom_utf8(&mut self, atom: &Atom) {
         let bytes = atom.as_bytes();
         let len = bytes.len();
         if len <= 255 {
@@ -145,8 +254,12 @@ impl Encoder<'_> {
             }
             Term::BigInt(b) => self.write_bigint(b),
             Term::Float(f) => {
-                self.push_u8(TAG_NEW_FLOAT_EXT);
-                self.push_u64_be(f.0.to_bits());
+                if self.opts.minor_version == MinorVersion::V0 {
+                    self.write_float_ext(f.0);
+                } else {
+                    self.push_u8(TAG_NEW_FLOAT_EXT);
+                    self.push_u64_be(f.0.to_bits());
+                }
             }
             Term::Atom(a) => self.write_atom(a),
             Term::Tuple(elements) => self.write_tuple(elements),
@@ -191,6 +304,26 @@ impl Encoder<'_> {
             Term::Export(e) => self.write_export(e),
             Term::NewFun(f) => self.write_new_fun(f),
         }
+    }
+
+    /// Emit a `FLOAT_EXT` (99): a fixed 31-byte field holding the
+    /// float formatted as a C `"%.20e"` string, zero-padded.
+    ///
+    /// OTP (`external.c`, `enc_term` FLOAT case) calls
+    /// `sys_double_to_chars(f, ep, 31)`, which on Unix is
+    /// `erts_snprintf(ep, 31, "%.20e", f)` (`sys/unix/sys_float.c`),
+    /// then zeroes the remainder of the 31-byte field. The format is
+    /// one leading digit, a decimal point, exactly 20 fractional
+    /// digits, `e`, a sign, and at least two exponent digits -- e.g.
+    /// `3.14` -> `"3.14000000000000012434e+00"`.
+    fn write_float_ext(&mut self, f: f64) {
+        let s = format_c_double_e20(f);
+        debug_assert!(s.len() <= 31, "FLOAT_EXT field overflow: {s:?}");
+        let start = self.out.len();
+        self.push_u8(TAG_FLOAT_EXT);
+        self.push_bytes(s.as_bytes());
+        // Zero-pad to the fixed 31-byte payload (OTP's sys_memset).
+        self.out.resize(start + 1 + 31, 0);
     }
 
     fn write_bigint(&mut self, b: &BigInt) {
@@ -357,4 +490,31 @@ impl Encoder<'_> {
             self.out.extend_from_slice(&v.to_be_bytes());
         }
     }
+}
+
+/// Format a finite `f64` the way C's `printf("%.20e", f)` does, which
+/// is what OTP writes into a `FLOAT_EXT` field.
+///
+/// Rust's `{:.20e}` produces the same mantissa (one leading digit,
+/// `.`, 20 fractional digits, rounded half-to-even on the IEEE
+/// value) but a bare exponent (`e0`, `e-1`, `e300`). C's `%e`
+/// formats the exponent with an explicit sign and at least two
+/// digits (`e+00`, `e-01`, `e+300`). This rewrites only the exponent
+/// to match.
+///
+/// `EtfFloat` rejects non-finite values at construction, so the
+/// input is always finite; no NaN/Infinity handling is needed.
+fn format_c_double_e20(f: f64) -> String {
+    let rust = format!("{f:.20e}");
+    // Split on the 'e'. The mantissa is byte-identical to C's; only
+    // the exponent representation differs.
+    let (mantissa, exp) = rust
+        .split_once('e')
+        .expect("{:e} formatting always contains an 'e'");
+    let (sign, digits) = match exp.strip_prefix('-') {
+        Some(rest) => ('-', rest),
+        None => ('+', exp.strip_prefix('+').unwrap_or(exp)),
+    };
+    // C pads the exponent to a minimum of two digits.
+    format!("{mantissa}e{sign}{digits:0>2}")
 }

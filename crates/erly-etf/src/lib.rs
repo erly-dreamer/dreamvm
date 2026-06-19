@@ -21,7 +21,10 @@ mod term;
 mod term_shape;
 
 pub use decode::{decode_term, decode_term_resolving_cache_refs, decode_with_prefix};
-pub use encode::{encode_term, encode_with_prefix};
+pub use encode::{
+    EncodeOpts, MinorVersion, encode_term, encode_term_opts, encode_with_prefix,
+    encode_with_prefix_opts,
+};
 pub use error::DecodeError;
 pub use probe::probe;
 pub use term::{
