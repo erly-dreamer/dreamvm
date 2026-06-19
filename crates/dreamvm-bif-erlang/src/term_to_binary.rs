@@ -12,10 +12,10 @@
 //! OTP source: `erts/emulator/beam/external.c` `term_to_binary_1`.
 //!
 //! `term_to_binary/2` accepts an option list:
-//!   - `{minor_version, V}` with `V` in `0..=2` (default 1). DREAM accepts and
-//!     validates the value but always emits the current wire shape; the
-//!     `minor_version` knob only affects float/atom tag selection, which
-//!     erly-etf already emits in the canonical OTP-26+ form.
+//!   - `{minor_version, V}` with `V` in `0..=2`. DREAM accepts and validates
+//!     the value but always emits the current (UTF-8 atoms + `NEW_FLOAT_EXT`)
+//!     wire shape, regardless of `V`. See the KNOWN BOUNDED DIVERGENCE note
+//!     below.
 //!   - `compressed` (level 6) and `{compressed, L}` with `L` in `0..=9`.
 //!     Level 0 disables compression (emits uncompressed). Levels 1-9 apply
 //!     zlib deflate to the raw ETF bytes and wrap with the COMPRESSED_EXT
@@ -41,6 +41,34 @@
 //! always rejected in safe mode. `max_term_depth` and `max_term_size` are
 //! DREAM-specific extensions. Any other option is `badarg`.
 //! OTP source: `external.c` `binary_to_term_2` (`am_safe` handling).
+//!
+//! ## KNOWN BOUNDED DIVERGENCE: `minor_version` is ignored on encode
+//!
+//! Flagged loud per the BEAM-compat discipline. OTP's `minor_version` selects
+//! the distribution flags that gate atom and float tag selection
+//! (`external.c::parse_t2b_opts`, mapping `TERM_TO_BINARY_DFLAGS =
+//! DFLAG_NEW_FLOATS | DFLAG_UTF8_ATOMS`):
+//!
+//! - `0`: `& ~(NEW_FLOATS | UTF8_ATOMS)` -> legacy `FLOAT_EXT` (tag 99, ASCII)
+//!   for floats AND latin1 `ATOM_EXT` (tag 100) for atoms.
+//! - `1`: `& ~UTF8_ATOMS` -> `NEW_FLOAT_EXT` (tag 70) but still latin1
+//!   `ATOM_EXT` (tag 100) for atoms.
+//! - `2`: full flags -> `NEW_FLOAT_EXT` + `SMALL_ATOM_UTF8_EXT` / `ATOM_UTF8_EXT`
+//!   (tags 119 / 118).
+//!
+//! OTP 29.0.1's effective default is `2` (verified empirically:
+//! `term_to_binary(ok)` -> tag 119). DREAM always emits the modern tags, so its
+//! default output matches OTP byte-for-byte and distribution (which always uses
+//! the modern flags) is unaffected. The divergence is confined to a user
+//! *explicitly* passing `{minor_version, 0}` or `{minor_version, 1}`: OTP emits
+//! the legacy atom/float tags while DREAM emits the modern tags. Both forms
+//! decode identically (erly-etf decodes `FLOAT_EXT` / `ATOM_EXT`), so the
+//! OTP->DREAM interop direction is unaffected; only the DREAM-encode bytes for
+//! an explicit legacy `minor_version` differ. Emitting the legacy tags requires
+//! an options-aware encode path in erly-etf (foundation crate); tracked as a
+//! follow-on. See `t2b_minor_version_divergence_is_pinned` and
+//! `b2t_decodes_otp_legacy_atom_and_float` in `tests/phash2_oracle.rs` for the
+//! pinned current-vs-OTP behaviour.
 //!
 //! ## `term_to_binary(self())` node-atom fix
 //!
