@@ -2397,25 +2397,25 @@ pub fn bif_fun_info_mfa_1(fun_term: Term) -> Result<Term, Exception> {
     }
 }
 
-/// Intern a name into an atom `Term` via a temporary table.
+/// Build a `Term` for a FIXED, compiler-known result atom (e.g. `undefined`,
+/// `local`, `external`) without an injected interner.
 ///
 /// Atoms are globally interned in `erly-symbols`, so a name resolved through a
 /// throwaway `AtomTable` carries the same canonical `AtomId` as the same name
 /// resolved anywhere else. `AtomIndex` equality (`crates/dreamvm-term/src/
 /// atom_index.rs:121-128`) compares canonical atoms, NOT the per-table packed
-/// index bits, so a `Term` produced here compares equal to one produced by
-/// the scheduler's own atom table for the same name. This is the standard
-/// idiom for BIFs that need to produce a fixed result atom without an
-/// injected interner.
+/// index bits, so a `Term` produced here compares equal to one produced by the
+/// node atom table for the same name. This is the right idiom for a BIF whose
+/// result is a constant atom the program already knows about.
 ///
-/// **Caveat:** the throwaway table itself is dropped on return; the atom name
-/// is globally canonical but is not guaranteed to have been inserted into any
-/// specific scheduler's local `AtomTable`. Scheduler-side lookups that
-/// `intern` the same name will succeed (intern is insert-or-return); a strict
-/// `by_name` lookup that expects pre-existing entry could miss it. The
-/// scheduler-facing lookup paths (`whereis_name`, `register`, process-dict)
-/// all use `intern`, so this caveat is presently theoretical -- but worth
-/// knowing if a future path uses `by_name` directly.
+/// **Not for user-supplied atom creation.** `list_to_atom`/`binary_to_atom`
+/// and their `*_existing_atom` counterparts must instead feed/observe the
+/// node-global atom table (DREAM's `erts_atom_table` analogue) so the
+/// observed-set is complete and `*_existing_atom` can raise `badarg` for an
+/// absent atom; they are handled in the interp runtime intercept
+/// (`dreamvm-interp::dispatch::runtime_atom`), NOT here. The throwaway table
+/// this helper mints into is dropped on return -- fine for a fixed result atom
+/// the runtime already references elsewhere, wrong for recording membership.
 fn atom_term(name: &str) -> Term {
     let tmp = dreamvm_atom_table::AtomTable::default();
     Term::atom_indexed(tmp.intern(name).expect("static atom intern"))
@@ -2784,128 +2784,61 @@ pub fn bif_atom_to_list(atom: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// erlang:list_to_atom/1
+// erlang:list_to_atom/1 + erlang:list_to_existing_atom/1
 // ---------------------------------------------------------------------------
+//
+// These need the node-global atom table (DREAM's `erts_atom_table` analogue)
+// to intern into / read-back -- the prerequisite for `list_to_existing_atom`
+// raising `badarg` on an absent atom. A pure `#[bif]` body cannot reach
+// `ProcessBifCtx::atom_table`, so the real work lives in the interp dispatch
+// (`dreamvm-interp::dispatch::runtime_atom`), served at every call site
+// (`op_bif1`, `CallExt`/`call_fun`, and the dynamic-apply sites). The
+// registrations below are kept as misroute STUBS for the same two reasons the
+// pdict BIFs keep theirs (see `atom_misroute` / the pdict section): the BEAM
+// compiler emits a `bif1`/`bif2` opcode for these (they are BIFs in OTP's
+// `bif.tab`), and the IR lowerer resolves that opcode to a `BifRef` at load
+// time -- without a registration, every module that calls `list_to_atom`
+// (e.g. `erl_scan`) fails to load with `UnknownBif`. The stub also keeps
+// `erlang:is_builtin/3` + `function_exported/3` BEAM-correct. If a stub body
+// is ever reached it is a dispatch bug; it raises `error:dream_atom_misroute`,
+// loud and greppable, never the throwaway-table mint that masked the original
+// `*_existing_atom` divergence.
 
-/// `erlang:list_to_atom/1` -- convert a charlist to an atom.
-///
-/// Walks a proper list of Unicode codepoints (small integers), collects them
-/// into a UTF-8 string, and interns it as an atom. Raises `error:badarg` on:
-///   - an improper list or non-list argument,
-///   - a list element that is not a small integer,
-///   - a codepoint outside the Unicode scalar value range,
-///   - a name whose char count exceeds 255 (OTP's `MAX_ATOM_CHARACTERS`).
-///
-/// Atom interning uses a temporary `AtomTable` (the same idiom as the
-/// existing `atom_term()` helper): atoms are globally interned in
-/// `erly-symbols`, so a name resolved through a throwaway table carries
-/// the same canonical `AtomId` as the same name resolved anywhere else.
-///
-/// OTP source: `erts/emulator/beam/bif.c:3207` (`list_to_atom_1`): calls
-/// `erts_unicode_list_to_buf` to collect the UTF-8 bytes then interns via
-/// `erts_atom_put`. DREAM mirrors this with a Rust `String::push` loop.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_atom", arity = 1, cost = 1)]
-pub fn bif_list_to_atom(list: Term) -> Result<Term, Exception> {
-    // ATOM_MAX_CHARS: OTP `MAX_ATOM_CHARACTERS` (atom.h); 255 Unicode chars.
-    const ATOM_MAX_CHARS: usize = 255;
-
-    let mut name = String::new();
-    let mut cur = list;
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                let cp = match head.view() {
-                    ReprView::Int(n) => n,
-                    _ => return Err(Exception::badarg_no_interner()),
-                };
-                // Codepoints must be valid Unicode scalar values (0..=0x10FFFF,
-                // excluding surrogates). OTP rejects out-of-range values via
-                // `erts_unicode_list_to_buf` returning -1.
-                let ch = char::from_u32(cp as u32).ok_or_else(Exception::badarg_no_interner)?;
-                name.push(ch);
-                // Early length guard: OTP raises badarg (or system_limit for
-                // exactly-too-long), DREAM maps both to badarg here.
-                if name.chars().count() > ATOM_MAX_CHARS {
-                    return Err(Exception::badarg_no_interner());
-                }
-                cur = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    Ok(atom_term(&name))
+/// The typed error an atom-conversion BIF stub raises when a dispatch path
+/// misroutes the call into the BIF table instead of the interp intercept that
+/// reaches the node atom table. Mirrors `pdict_misroute`: any error here is a
+/// VM dispatch bug, not a user error, so the reason atom is DREAM-specific.
+fn atom_misroute(mfa: &str) -> Exception {
+    static MISROUTE: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    tracing::error!(
+        mfa,
+        "atom-conversion BIF body reached through the BIF table -- the \
+         dreamvm-interp `dispatch::runtime_atom` intercept serves every \
+         compiled-code call site (op_bif1/op_bif2, CallExt, call_fun, and the \
+         dynamic-apply sites), so a dispatch path skipped it; raising \
+         error:dream_atom_misroute"
+    );
+    let a = MISROUTE
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"dream_atom_misroute")
+                .expect("dream_atom_misroute is a valid atom")
+        })
+        .clone();
+    Exception::error(Term::atom(a))
 }
 
-// ---------------------------------------------------------------------------
-// erlang:list_to_existing_atom/1
-// ---------------------------------------------------------------------------
+/// `erlang:list_to_atom/1` -- misroute stub; served by
+/// `dreamvm-interp::dispatch::runtime_atom`. See the section comment.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_atom", arity = 1, cost = 1)]
+pub fn bif_list_to_atom(_list: Term) -> Result<Term, Exception> {
+    Err(atom_misroute("erlang:list_to_atom/1"))
+}
 
-/// `erlang:list_to_existing_atom/1` -- convert a charlist to an atom that
-/// already exists in the atom table.
-///
-/// ## OTP semantics
-///
-/// OTP's global atom table is a fixed-size hash table; `list_to_existing_atom`
-/// checks whether the name was previously interned (by any module or BIF).
-/// If not, it raises `badarg`. This guards against atom exhaustion attacks.
-///
-/// ## DREAM semantics -- KNOWN BEAM-compat divergence (not additive)
-///
-/// DREAM has no single authoritative atom registry to answer "was this string
-/// previously seen as an atom?". Atoms are `erly_symbols::Atom` values (bare
-/// `Arc<str>`, no global table, no atom GC); the per-scheduler
-/// `dreamvm-atom-table`s are not authoritative (atoms exist as terms via
-/// throwaway-table interning + content-based `AtomIndex` equality). So this
-/// BIF succeeds for every valid charlist input and never raises `badarg`.
-///
-/// This IS a real divergence on pure-BEAM input -- C BEAM raises
-/// `error:badarg` for an absent atom. It is NOT an additive extension:
-/// `list_to_existing_atom` is the idiomatic safe converter for untrusted
-/// strings (the reason it exists vs `list_to_atom`), so code that catches the
-/// `badarg` is correct OTP, not an anti-pattern. A faithful fix needs a
-/// node-global observed-atom registry -- identity-architecture territory
-/// (`erly-symbols`, ADR 0004), erly-first. See `docs/process/backlog.md`
-/// "BEAM-compat divergences (v0.6-IN)".
-///
-/// The primary boot-path caller is `proc_lib:dict_find_info/3`, which strips
-/// the leading `$` from a process dictionary key atom name (e.g.
-/// `$initial_call` -> `initial_call`). The resulting atom was already interned
-/// before the call, so in OTP it succeeds -- DREAM matches.
-///
-/// OTP source: `erts/emulator/beam/bif.c:3229` (`list_to_existing_atom_1`):
-/// `erts_unicode_list_to_buf` + `erts_atom_get` (fails if not in table).
-/// DREAM: same charlist parsing as `list_to_atom/1`, no existence check.
+/// `erlang:list_to_existing_atom/1` -- misroute stub; served by
+/// `dreamvm-interp::dispatch::runtime_atom`. See the section comment.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_existing_atom", arity = 1, cost = 1)]
-pub fn bif_list_to_existing_atom(list: Term) -> Result<Term, Exception> {
-    // Same charlist -> atom parsing as list_to_atom/1. DREAM does not maintain
-    // a global "existing atoms" predicate, so the existence check is skipped.
-    // See module-level comment above for the rationale.
-    const ATOM_MAX_CHARS: usize = 255;
-
-    let mut name = String::new();
-    let mut cur = list;
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                let cp = match head.view() {
-                    ReprView::Int(n) => n,
-                    _ => return Err(Exception::badarg_no_interner()),
-                };
-                let ch = char::from_u32(cp as u32).ok_or_else(Exception::badarg_no_interner)?;
-                name.push(ch);
-                if name.chars().count() > ATOM_MAX_CHARS {
-                    return Err(Exception::badarg_no_interner());
-                }
-                cur = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    Ok(atom_term(&name))
+pub fn bif_list_to_existing_atom(_list: Term) -> Result<Term, Exception> {
+    Err(atom_misroute("erlang:list_to_existing_atom/1"))
 }
 
 // ---------------------------------------------------------------------------
@@ -5217,61 +5150,33 @@ pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
 // erlang:binary_to_atom/{1,2} / erlang:binary_to_existing_atom/{1,2}
 // ---------------------------------------------------------------------------
 
-/// `erlang:binary_to_atom(Binary, Encoding) -> atom()`.
-///
-/// Encoding is `utf8 | unicode | latin1`. Surrogates and out-of-range
-/// codepoints raise `error:badarg`. Maximum atom name is 255 codepoints
-/// (OTP `MAX_ATOM_CHARACTERS`).
-///
-/// OTP source: `erts/emulator/beam/bif.c::binary_to_atom_2`.
+// `binary_to_atom/{1,2}` and `binary_to_existing_atom/{1,2}` -- misroute stubs;
+// served by the interp intercept (`dreamvm-interp::dispatch::runtime_atom`),
+// which reaches the node atom table. Same rationale as `list_to_atom` above
+// (the BEAM compiler emits a `bif1`/`bif2` opcode; the IR lowerer needs the
+// registration to resolve the `BifRef` at load time; `is_builtin/3` parity).
+// The `*_existing_atom` variants raise `error:badarg` for an absent atom via
+// `AtomTable::existing` / `existing_latin1` (OTP `erts_atom_get`); the create
+// variants map over-length to `system_limit` (OTP `ATOM_MAX_CHARS_ERROR`).
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 2, cost = 1)]
-pub fn bif_binary_to_atom_2(binary: Term, encoding: Term) -> Result<Term, Exception> {
-    let bytes = match binary.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let name = match encoding.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "utf8" | "unicode" => match std::str::from_utf8(&bytes) {
-                Ok(s) => s.to_owned(),
-                Err(_) => return Err(Exception::badarg_no_interner()),
-            },
-            "latin1" => bytes.iter().map(|&b| b as char).collect(),
-            _ => return Err(Exception::badarg_no_interner()),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    if name.chars().count() > 255 {
-        return Err(Exception::badarg_no_interner());
-    }
-    Ok(atom_term(&name))
+pub fn bif_binary_to_atom_2(_binary: Term, _encoding: Term) -> Result<Term, Exception> {
+    Err(atom_misroute("erlang:binary_to_atom/2"))
 }
 
-/// `erlang:binary_to_atom(Binary) -> atom()` -- defaults to `utf8` encoding.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 1, cost = 1)]
-pub fn bif_binary_to_atom_1(binary: Term) -> Result<Term, Exception> {
-    let utf8 = Term::atom(erly_symbols::Atom::from_utf8(b"utf8").expect("utf8 atom"));
-    bif_binary_to_atom_2_inner(binary, utf8)
+pub fn bif_binary_to_atom_1(_binary: Term) -> Result<Term, Exception> {
+    Err(atom_misroute("erlang:binary_to_atom/1"))
 }
 
-/// `erlang:binary_to_existing_atom(Binary, Encoding) -> atom()`.
-///
-/// Same as `binary_to_atom/2` except OTP raises `error:badarg` if the atom
-/// does not already exist. KNOWN BEAM-compat divergence: DREAM has no
-/// authoritative atom registry to check existence (`erly_symbols::Atom` is
-/// bare `Arc<str>`, no global table), so this BIF delegates to
-/// `binary_to_atom/2` and never raises for an absent atom. A faithful fix is
-/// identity-architecture territory (`erly-symbols`, ADR 0004), erly-first.
-/// See the `list_to_existing_atom/1` doc above and `docs/process/backlog.md`
-/// "BEAM-compat divergences (v0.6-IN)".
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_existing_atom",
     arity = 2,
     cost = 1
 )]
-pub fn bif_binary_to_existing_atom_2(binary: Term, encoding: Term) -> Result<Term, Exception> {
-    bif_binary_to_atom_2_inner(binary, encoding)
+pub fn bif_binary_to_existing_atom_2(_binary: Term, _encoding: Term) -> Result<Term, Exception> {
+    Err(atom_misroute("erlang:binary_to_existing_atom/2"))
 }
 
 #[dreamvm_bif_macro::bif(
@@ -5280,8 +5185,8 @@ pub fn bif_binary_to_existing_atom_2(binary: Term, encoding: Term) -> Result<Ter
     arity = 1,
     cost = 1
 )]
-pub fn bif_binary_to_existing_atom_1(binary: Term) -> Result<Term, Exception> {
-    bif_binary_to_atom_1_inner(binary)
+pub fn bif_binary_to_existing_atom_1(_binary: Term) -> Result<Term, Exception> {
+    Err(atom_misroute("erlang:binary_to_existing_atom/1"))
 }
 
 /// `erlang:atom_to_binary(Atom, Encoding) -> binary()`.
@@ -5900,19 +5805,11 @@ mod phase4_iter_tests {
         assert_eq!(r, bin("abc"));
     }
 
-    // ---- binary_to_atom / atom_to_binary ----
-
-    #[test]
-    fn binary_to_atom_2_utf8_roundtrips() {
-        let r = bif_binary_to_atom_2_inner(bin("hello"), atom("utf8")).unwrap();
-        assert_eq!(r, atom("hello"));
-    }
-
-    #[test]
-    fn binary_to_atom_2_invalid_utf8_raises_badarg() {
-        let r = bif_binary_to_atom_2_inner(Term::binary(vec![0xFFu8]), atom("utf8"));
-        assert!(r.is_err());
-    }
+    // ---- atom_to_binary ----
+    //
+    // `binary_to_atom`/`binary_to_existing_atom` moved to the interp runtime
+    // intercept (`dreamvm-interp`, `dispatch::runtime_atom`) so they observe
+    // the node-global atom table; their tests live with that dispatch.
 
     #[test]
     fn atom_to_binary_2_utf8_roundtrips() {

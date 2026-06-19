@@ -351,6 +351,49 @@ impl AtomTable {
         Ok(pack_index(shard_id, local_idx, generation, name))
     }
 
+    /// OTP `erts_atom_get` -- the existence predicate behind
+    /// `list_to_existing_atom/1` and `binary_to_existing_atom/{1,2}`.
+    ///
+    /// Returns the `AtomIndex` for `name` if it was previously interned into
+    /// this node table, `None` otherwise. Read-only: never inserts, so an
+    /// absent name stays absent (unlike [`intern`](Self::intern), which is
+    /// insert-or-return).
+    ///
+    /// OTP's `list_to_existing_atom_1` early-outs on over-length names before
+    /// the table lookup (`erts_atom_get` is never called for them); a name
+    /// longer than `MAX_ATOM_CHARACTERS` (255 codepoints) could never have
+    /// been interned, so the answer is `None` regardless. This early-out
+    /// mirrors that and avoids hashing a pathologically long string.
+    ///
+    /// OTP source: `erts/emulator/beam/atom.c:381` (`erts_atom_get`) reached
+    /// from `bif.c::list_to_existing_atom_1`.
+    pub fn existing(&self, name: &str) -> Option<AtomIndex> {
+        // An over-length name cannot have been interned (intern rejects it),
+        // so skip the hash and report absent directly. Matches OTP's order:
+        // the length is implied by the buffer the BIF built before calling
+        // erts_atom_get.
+        if name.chars().count() > 255 {
+            return None;
+        }
+        self.by_name(name)
+    }
+
+    /// Latin-1 existence predicate -- the [`existing`](Self::existing)
+    /// counterpart to [`intern_latin1`](Self::intern_latin1).
+    ///
+    /// Decodes `bytes` as Latin-1 to the SAME canonical UTF-8 form
+    /// `intern_latin1` would store, then looks the name up read-only. So a
+    /// Latin-1-encoded `binary_to_existing_atom(<<C/utf8>>, latin1)` finds the
+    /// UTF-8-canonical atom that an earlier `intern`/`intern_latin1` stored,
+    /// matching OTP, where both encodings resolve to one table entry.
+    ///
+    /// Returns `None` for an over-length name (mirroring `existing`) and for a
+    /// name that was never interned. Never inserts.
+    pub fn existing_latin1(&self, bytes: &[u8]) -> Option<AtomIndex> {
+        let name = decode_latin1(bytes)?;
+        self.existing(&name)
+    }
+
     /// Looks up the `AtomIndex` for an existing atom name.
     ///
     /// Returns `None` if the atom has not been interned.
@@ -456,23 +499,17 @@ impl AtomTable {
     /// atom length limit). Returns `Err(CapExceeded)` if the table is at its
     /// cap and the decoded name is new.
     pub fn intern_latin1(&self, bytes: &[u8]) -> Result<AtomIndex, AtomTableError> {
-        // `Atom::from_latin1` handles the Latin-1 -> UTF-8 decoding and the
-        // 255-character cap validation. For Latin-1 input each byte is exactly
-        // one codepoint, so `bytes.len()` is the codepoint count -- the same
-        // unit `NameTooLong.max` is expressed in. Map the distinct error
-        // categories: TooLong -> NameTooLong (per-atom invariant); other
-        // errors cannot arise for from_latin1 (no InvalidUtf8 path there).
-        let atom = Atom::from_latin1(bytes).map_err(|e| match e {
-            erly_symbols::AtomError::TooLong => AtomTableError::NameTooLong {
-                len: bytes.len(),
-                max: 255,
-            },
-            _ => AtomTableError::NameTooLong {
-                len: bytes.len(),
-                max: 255,
-            },
+        // `decode_latin1` handles the Latin-1 -> UTF-8 decoding and the
+        // 255-character cap validation; for over-length input it yields the
+        // `NameTooLong` error (intern's own guard would catch it too, but the
+        // dedicated error carries the byte-accurate codepoint count). The
+        // decode is factored out so `existing_latin1` can reuse it WITHOUT
+        // inserting -- a strict existence check must never mint the atom.
+        let name = decode_latin1(bytes).ok_or(AtomTableError::NameTooLong {
+            len: bytes.len(),
+            max: 255,
         })?;
-        self.intern(atom.as_str())
+        self.intern(&name)
     }
 
     /// GC root walker.
@@ -549,6 +586,20 @@ impl Default for AtomTable {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Decode Latin-1 (ISO 8859-1) bytes to the canonical UTF-8 atom name.
+///
+/// Returns `None` when the name exceeds OTP's 255-character cap (for Latin-1
+/// each byte is exactly one codepoint, so `bytes.len()` is the codepoint
+/// count). Delegates to `erly_symbols::Atom::from_latin1` so the decode and
+/// the cap check stay identical to the canonical interning path; the only
+/// difference is that this returns the bare `String` so callers can either
+/// `intern` it (mint) or `existing`-look-it-up (read-only) without forking
+/// the decode logic. The only `from_latin1` error is `TooLong`, which maps to
+/// `None` here.
+fn decode_latin1(bytes: &[u8]) -> Option<String> {
+    Atom::from_latin1(bytes).ok().map(|a| a.as_str().to_owned())
+}
 
 /// Compute the shard id for a name using DefaultHasher.
 ///
@@ -727,6 +778,86 @@ mod tests {
                 Err(AtomTableError::NameTooLong { len: 256, max: 255 })
             ),
             "expected NameTooLong(256, 255), got {result:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // existing / existing_latin1 -- the erts_atom_get predicate
+    // (list_to_existing_atom / binary_to_existing_atom)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn existing_returns_none_before_intern_and_some_after() {
+        let table = AtomTable::default();
+        assert!(
+            table.existing("not_yet_seen").is_none(),
+            "existing must report absent for a never-interned name"
+        );
+        let interned = table.intern("not_yet_seen").unwrap();
+        let found = table
+            .existing("not_yet_seen")
+            .expect("existing must find the name once interned");
+        assert_eq!(interned, found, "existing must return the interned index");
+    }
+
+    #[test]
+    fn existing_never_inserts() {
+        // A failed existence check must not mint the atom: a subsequent
+        // `existing` is still absent, and the table count stays at zero.
+        let table = AtomTable::default();
+        assert!(table.existing("ghost").is_none());
+        assert!(
+            table.existing("ghost").is_none(),
+            "existing must be read-only -- a prior call must not have inserted"
+        );
+        assert_eq!(table.len(), 0, "existing must not grow the table");
+    }
+
+    #[test]
+    fn existing_over_255_returns_none_without_hashing() {
+        // 256 chars: one over the cap. Such a name could never have been
+        // interned, so `existing` reports absent (the early-out path).
+        let table = AtomTable::default();
+        let too_long = "a".repeat(256);
+        assert!(
+            table.existing(&too_long).is_none(),
+            "existing must report absent for an over-length name"
+        );
+    }
+
+    #[test]
+    fn existing_latin1_finds_utf8_canonical_atom() {
+        // Intern via the UTF-8 path, then look it up via the Latin-1
+        // existence predicate: both encodings must resolve to one entry.
+        // 0xE9 is Latin-1 'e with acute' (U+00E9).
+        let table = AtomTable::default();
+        let interned = table.intern("\u{00e9}").unwrap();
+        let found = table
+            .existing_latin1(&[0xe9u8])
+            .expect("existing_latin1 must find the UTF-8-canonical atom");
+        assert_eq!(
+            interned, found,
+            "latin-1 existence lookup must agree with the UTF-8 intern"
+        );
+    }
+
+    #[test]
+    fn existing_latin1_absent_returns_none() {
+        let table = AtomTable::default();
+        assert!(
+            table.existing_latin1(b"never_interned").is_none(),
+            "existing_latin1 must report absent for an unseen name"
+        );
+    }
+
+    #[test]
+    fn existing_latin1_over_255_returns_none() {
+        // 256 latin-1 bytes = 256 codepoints, one over the cap.
+        let table = AtomTable::default();
+        let too_long = vec![b'a'; 256];
+        assert!(
+            table.existing_latin1(&too_long).is_none(),
+            "existing_latin1 must report absent for an over-length name"
         );
     }
 

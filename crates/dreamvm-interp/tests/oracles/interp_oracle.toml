@@ -2374,6 +2374,13 @@ fixture = "bitstring_badarg"
 function = "binary_to_atom_badarg"
 args = ["<<160>>"]
 expected_value = "badarg"
+# `scheduled = true`: binary_to_atom/2 now routes through the node atom table
+# via the interp intercept (`dispatch::runtime_atom`); the registered `#[bif]`
+# body is a misroute stub. The intercept (at `op_bif2`/`op_gc_bif2`) is only
+# wired when a `ProcessBifCtx` is present -- i.e. on the scheduled path, not the
+# bare `Vm::call` path. Sub-byte input still `badarg`s; the fixture just needs
+# the scheduler so the dispatch reaches the atom table.
+scheduled = true
 
 [[entries]]
 name = "bitstring_badarg_binary_part"

@@ -134,67 +134,32 @@ fn atom_to_list_cost_is_1() {
 }
 
 // ---------------------------------------------------------------------------
-// erlang:list_to_atom/1
+// erlang:list_to_atom/1 -- registration contract only
 // ---------------------------------------------------------------------------
+//
+// `list_to_atom/1`'s real work moved to the interp intercept
+// (`dreamvm-interp::dispatch::runtime_atom`) so it interns into the node-global
+// atom table (DREAM's `erts_atom_table` analogue) -- the prerequisite for
+// `list_to_existing_atom/1` raising `badarg` on an absent atom. The `#[bif]`
+// registration is KEPT as a misroute stub: the BEAM compiler emits a `bif1`
+// opcode for `list_to_atom`, and the IR lowerer resolves that opcode to a
+// `BifRef` at LOAD time -- without the registration, every module that calls
+// `list_to_atom` (e.g. `erl_scan`) fails to load with `UnknownBif`. We assert
+// the registration exists here (the load-time contract); the conversion
+// BEHAVIOUR is covered by `dispatch::runtime_atom`'s unit tests against a real
+// node `AtomTable`. Calling the stub body directly would raise
+// `dream_atom_misroute`, by design -- so this file no longer exercises results.
 
 #[test]
-fn list_to_atom_roundtrip_with_atom_to_list() {
-    // list_to_atom and atom_to_list are inverses.
-    let original = atom_term("hello");
-    let as_list = call("atom_to_list", 1, std::slice::from_ref(&original)).unwrap();
-    let back = call("list_to_atom", 1, &[as_list]).unwrap();
-    assert_eq!(back, original);
-}
-
-#[test]
-fn list_to_atom_empty_list_gives_empty_atom() {
-    // OTP: list_to_atom([]) -> ''
-    let result = call("list_to_atom", 1, &[nil()]).unwrap();
-    assert_eq!(result, atom_term(""));
-}
-
-#[test]
-fn list_to_atom_ok_atom() {
-    // OTP: list_to_atom([111,107]) -> ok
-    let result = call("list_to_atom", 1, &[charlist("ok")]).unwrap();
-    assert_eq!(result, atom_term("ok"));
-}
-
-#[test]
-fn list_to_atom_badarg_on_improper_list() {
-    // OTP: list_to_atom([97|98]) -> badarg  (non-Nil tail)
-    let improper = cons(int(97), int(98));
-    let err = call("list_to_atom", 1, &[improper]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn list_to_atom_badarg_on_non_integer_element() {
-    // OTP: list_to_atom([a]) -> badarg  (atom is not a codepoint)
-    let l = cons(atom_term("a"), nil());
-    let err = call("list_to_atom", 1, &[l]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn list_to_atom_badarg_on_integer_input() {
-    let err = call("list_to_atom", 1, &[int(42)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn list_to_atom_badarg_when_name_too_long() {
-    // OTP: list_to_atom(lists:duplicate(256, $a)) -> badarg
-    // A name of 256 chars exceeds the 255-character ATOM_MAX_CHARS limit.
-    let long: Vec<Term> = std::iter::repeat_n(int(97), 256).collect();
-    let list = list_of(&long);
-    let err = call("list_to_atom", 1, &[list]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn list_to_atom_cost_is_1() {
+fn list_to_atom_registration_exists() {
+    // The load-time BifRef-resolution contract: a `bif1 list_to_atom` opcode
+    // must resolve, or modules like erl_scan fail to load.
     assert_eq!(find_bif("list_to_atom", 1).cost, 1);
+    assert_eq!(find_bif("list_to_existing_atom", 1).cost, 1);
+    assert_eq!(find_bif("binary_to_atom", 1).cost, 1);
+    assert_eq!(find_bif("binary_to_atom", 2).cost, 1);
+    assert_eq!(find_bif("binary_to_existing_atom", 1).cost, 1);
+    assert_eq!(find_bif("binary_to_existing_atom", 2).cost, 1);
 }
 
 // ---------------------------------------------------------------------------

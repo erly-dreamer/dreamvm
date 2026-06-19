@@ -4745,8 +4745,37 @@ fn dispatch_erlang_runtime_bif(
         return Some(r);
     }
 
-    // Remaining arms: system_info, memory, statistics.
+    // Remaining arms: atom conversion, system_info, memory, statistics.
     match (func_name, arity) {
+        // Atom create/exists conversions. Routed here -- not via the `#[bif]`
+        // surface -- because they must feed and observe the node-global atom
+        // table (`ctx.atom_table`, DREAM's `erts_atom_table` analogue), which a
+        // pure `#[bif]` body cannot reach. The `*_existing_atom` variants raise
+        // `badarg` for an absent atom by consulting that table's
+        // existence-predicate (`AtomTable::existing` = OTP `erts_atom_get`);
+        // the create variants intern into it (OTP `erts_atom_put`). See
+        // `dispatch::runtime_atom`.
+        ("list_to_atom", 1) => Some(dispatch::runtime_atom::dispatch_list_to_atom(
+            args,
+            ctx.atom_table,
+        )),
+        ("list_to_existing_atom", 1) => Some(
+            dispatch::runtime_atom::dispatch_list_to_existing_atom(args, ctx.atom_table),
+        ),
+        ("binary_to_atom", 1) => Some(dispatch::runtime_atom::dispatch_binary_to_atom_1(
+            args,
+            ctx.atom_table,
+        )),
+        ("binary_to_atom", 2) => Some(dispatch::runtime_atom::dispatch_binary_to_atom_2(
+            args,
+            ctx.atom_table,
+        )),
+        ("binary_to_existing_atom", 1) => Some(
+            dispatch::runtime_atom::dispatch_binary_to_existing_atom_1(args, ctx.atom_table),
+        ),
+        ("binary_to_existing_atom", 2) => Some(
+            dispatch::runtime_atom::dispatch_binary_to_existing_atom_2(args, ctx.atom_table),
+        ),
         ("system_info", 1) => {
             // Atom-form key: e.g. erlang:system_info(otp_release).
             // Tuple-form key: e.g. erlang:system_info({wordsize, internal}).
@@ -10091,6 +10120,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     _ => None,
                 }
             }
+            // Atom create/exists conversions must reach the node atom table on
+            // the dynamic-apply sites too (erl_eval routes shell calls through
+            // apply). These MFAs ARE registered (misroute stubs), so the static
+            // BIF arm further down would dispatch the stub; intercept here --
+            // before that arm -- via the same runtime dispatcher CallExt uses.
+            // Only the atom MFAs match; every other `erlang:*` returns `None` so
+            // it dispatches normally.
+            "erlang"
+                if matches!(
+                    (func_name, arity),
+                    ("list_to_atom", 1)
+                        | ("list_to_existing_atom", 1)
+                        | ("binary_to_atom", 1)
+                        | ("binary_to_atom", 2)
+                        | ("binary_to_existing_atom", 1)
+                        | ("binary_to_existing_atom", 2)
+                ) =>
+            {
+                self.dispatch_runtime_bif_for_apply(module_name, func_name, arity, args)
+            }
             "standard_error" if func_name == "start_link" && arity == 0 => Some(Ok(Term::atom(
                 erly_symbols::Atom::from_utf8(b"ignore").expect("atom"),
             ))),
@@ -13964,6 +14013,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         );
         let av = eval_operand(a, self.process)?;
         let bv = eval_operand(b, self.process)?;
+        // Atom-conversion ubifs (`binary_to_atom/2`, `binary_to_existing_atom/2`)
+        // allocate, so the compiler may emit `gc_bif2`. Route through the node
+        // atom table like `op_bif2`; the BifTable body is a misroute stub.
+        if let Some(result) = self.try_atom_bif_2(*bif, &av, &bv) {
+            match result {
+                Ok(t) => {
+                    store_register(*dst, t, self.process)?;
+                    self.process.ip += 1;
+                }
+                Err(_) if *fail != Label::NO_FAIL => {
+                    self.process.ip = resolve_label(&self.cur_module, *fail)?;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
+            return Ok(DispatchStep::Continue);
+        }
         let bif_args = [av, bv];
         // K3 Gap B: a size-proportional gc_bif2 charges via its `cost_fn` over
         // the live args; flat-cost gc_bifs charge their static cost. The common
@@ -14034,6 +14099,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             "GcBif1 dispatched a non-1-arity BIF"
         );
         let av = eval_operand(a, self.process)?;
+        // Atom-conversion ubifs (`list_to_atom/1`, `list_to_existing_atom/1`,
+        // `binary_to_atom/1`, `binary_to_existing_atom/1`) allocate, so the
+        // compiler may emit `gc_bif1` for them in guard/heap-tracked context.
+        // Route them through the node atom table like the `op_bif1` path; the
+        // BifTable body is a misroute stub.
+        if let Some(result) = self.try_atom_bif_1(*bif, &av) {
+            match result {
+                Ok(t) => {
+                    store_register(*dst, t, self.process)?;
+                    self.process.ip += 1;
+                }
+                Err(_) if *fail != Label::NO_FAIL => {
+                    self.process.ip = resolve_label(&self.cur_module, *fail)?;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
+            return Ok(DispatchStep::Continue);
+        }
         let bif_args = [av];
         // K3 Gap B: a size-proportional gc_bif (e.g. `length/1`, which erlc
         // emits as a `gc_bif1` guard BIF) charges via its `cost_fn` over the
@@ -14185,6 +14268,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip += 1;
             return Ok(DispatchStep::Continue);
         }
+        // Atom-conversion BIFs (`binary_to_atom/2`, `binary_to_existing_atom/2`)
+        // need the node atom table; the BifTable body is a misroute stub. Same
+        // `fail`-label handling as the generic arm below.
+        if let Some(result) = self.try_atom_bif_2(*bif, &av, &bv) {
+            match result {
+                Ok(t) => {
+                    store_register(*dst, t, self.process)?;
+                    self.process.ip += 1;
+                }
+                Err(_) if *fail != Label::NO_FAIL => {
+                    self.process.ip = resolve_label(&self.cur_module, *fail)?;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
+            return Ok(DispatchStep::Continue);
+        }
         match self.bif_table.dispatch(*bif, &[av, bv]) {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
@@ -14231,6 +14330,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(result) = self.try_pdict_bif_1(*bif, &av) {
             store_register(*dst, result, self.process)?;
             self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
+        // Atom-conversion BIFs need the node atom table (`ProcessBifCtx::
+        // atom_table`); the BifTable body is a misroute stub. Apply the same
+        // `fail`-label semantics the generic BifTable arm below uses.
+        if let Some(result) = self.try_atom_bif_1(*bif, &av) {
+            match result {
+                Ok(t) => {
+                    store_register(*dst, t, self.process)?;
+                    self.process.ip += 1;
+                }
+                Err(_) if *fail != Label::NO_FAIL => {
+                    self.process.ip = resolve_label(&self.cur_module, *fail)?;
+                }
+                Err(exc) => return Err(InterpError::Exception(exc)),
+            }
             return Ok(DispatchStep::Continue);
         }
         match self.bif_table.dispatch(*bif, &[av]) {
@@ -14340,6 +14455,68 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             "get" => Some(self.process.pdict_get(arg)),
             "erase" => Some(self.process.pdict_erase(arg)),
             "get_keys" => Some(self.process.pdict_keys_for_value(arg)),
+            _ => None,
+        }
+    }
+
+    /// Route a 1-arg atom-conversion BIF (`list_to_atom/1`,
+    /// `list_to_existing_atom/1`, `binary_to_atom/1`,
+    /// `binary_to_existing_atom/1`) through the node atom table.
+    ///
+    /// The BEAM compiler emits `bif1` for these, so `op_bif1` resolves a static
+    /// `BifRef` and would otherwise dispatch the misroute STUB body. Like the
+    /// pdict short-circuit, the real work needs runtime state the BifTable
+    /// cannot reach -- here `ProcessBifCtx::atom_table`, the node-global atom
+    /// registry these BIFs must feed/observe. `None` falls through to the
+    /// BifTable so a non-atom `bif1` dispatches unchanged. Returns the dispatch
+    /// result (a possible `badarg`/`system_limit` from the conversion) so the
+    /// caller applies the opcode's `fail`-label semantics uniformly.
+    fn try_atom_bif_1(&mut self, bif: BifRef, arg: &Term) -> Option<Result<Term, Exception>> {
+        let entry = self.bif_table.entry_view(bif)?;
+        if entry.module != "erlang" {
+            return None;
+        }
+        let atom_table = self.proc_ctx.as_deref()?.atom_table;
+        let args = std::slice::from_ref(arg);
+        match entry.function {
+            "list_to_atom" => Some(dispatch::runtime_atom::dispatch_list_to_atom(
+                args, atom_table,
+            )),
+            "list_to_existing_atom" => Some(
+                dispatch::runtime_atom::dispatch_list_to_existing_atom(args, atom_table),
+            ),
+            "binary_to_atom" => Some(dispatch::runtime_atom::dispatch_binary_to_atom_1(
+                args, atom_table,
+            )),
+            "binary_to_existing_atom" => Some(
+                dispatch::runtime_atom::dispatch_binary_to_existing_atom_1(args, atom_table),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Route a 2-arg atom-conversion BIF (`binary_to_atom/2`,
+    /// `binary_to_existing_atom/2`) through the node atom table. The `op_bif2`
+    /// sibling of [`Self::try_atom_bif_1`]; same rationale.
+    fn try_atom_bif_2(
+        &mut self,
+        bif: BifRef,
+        a: &Term,
+        b: &Term,
+    ) -> Option<Result<Term, Exception>> {
+        let entry = self.bif_table.entry_view(bif)?;
+        if entry.module != "erlang" {
+            return None;
+        }
+        let atom_table = self.proc_ctx.as_deref()?.atom_table;
+        let args = [a.clone(), b.clone()];
+        match entry.function {
+            "binary_to_atom" => Some(dispatch::runtime_atom::dispatch_binary_to_atom_2(
+                &args, atom_table,
+            )),
+            "binary_to_existing_atom" => Some(
+                dispatch::runtime_atom::dispatch_binary_to_existing_atom_2(&args, atom_table),
+            ),
             _ => None,
         }
     }
