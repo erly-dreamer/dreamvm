@@ -4132,6 +4132,22 @@ fn bif_process_info(
     // treating `Exiting(_)` as not-alive. Same approximation as
     // `bif_is_process_alive_inner`; see `ProcessTable::is_alive` for the
     // OTP citation.
+    //
+    // This is correct for SELF-introspection during a process's own
+    // termination code (`terminate`/`proc_lib:exit_p` crash report), because
+    // DREAM only sets `Exiting` at the exit COMMIT -- never while bytecode is
+    // still running. A crashing `proc_lib`-wrapped process is caught by
+    // `proc_lib:init_p_do_apply`'s `try/catch` and runs its crash report
+    // (`proc_lib:my_info_1/3` -> `process_info(self(), [registered_name,
+    // dictionary, messages, ...])`) while still `Running`; only the subsequent
+    // `erlang:raise` propagates the exit, and only then does `exit_process`
+    // flip the status to `Exiting`. So a dying process reads its own LIVE state
+    // here, matching OTP's `process_info_aux` self-path. The `Exiting -> not
+    // alive` projection is thus observed only by EXTERNAL callers / after the
+    // commit -- never by `self()` mid-termination. Regression guards:
+    // `dreamvm-interp/tests/process_info_self_my_info.rs` (the my_info_1 key
+    // list read from inside a process's own termination handler) and the G6
+    // self-crash supervisor-intensity end-to-end test in `dreamvm/src/lib.rs`.
     if !table.is_alive(&target_erl) {
         return Ok(cached_atom!("undefined"));
     }

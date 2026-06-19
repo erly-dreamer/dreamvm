@@ -2766,6 +2766,82 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // G6: supervisor max-restart-intensity via a SELF-crashing child.
+    //
+    // C4 (above) kills the child with an EXTERNAL `exit(Pid, kill)`: a `kill`
+    // is untrappable and bypasses proc_lib's crash-report builder entirely, so
+    // C4 never exercises `proc_lib:my_info_1/3` ->
+    // `process_info(self(), [registered_name, dictionary, ...])` /
+    // `process_info(self(), messages)` while the dying child runs its OWN
+    // termination code.
+    //
+    // G6 makes the child crash ITSELF (`error(deliberate)` inside its
+    // gen_server callback). Each crash drives the proc_lib crash report, which
+    // self-introspects during the child's termination. If that self-info
+    // returns `undefined` (the supervisor-correctness bug -- a dying process
+    // marked not-alive to ITSELF too early), the crash report crashes, the
+    // restart is NOT counted toward intensity, and the supervisor never
+    // reaches `reached_max_restart_intensity`: it stays ALIVE and the driver
+    // times out instead of seeing the `shutdown` DOWN.
+    //
+    // OTP 29.0.1 oracle (verified live, escript): the driver returns `pass`
+    // (supervisor terminates with `shutdown` on the 3rd self-crash).
+    //
+    // OTP citations:
+    //   lib/stdlib/src/proc_lib.erl   my_info_1/3 -- process_info(self(), Keys)
+    //   lib/stdlib/src/supervisor.erl add_restart/1, restart/2
+    // -----------------------------------------------------------------------
+
+    /// Helper: extend the supervisor VM with the G6 self-crashing fixtures.
+    fn build_crash_intensity_vm() -> Vm {
+        let mut vm = build_supervisor_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g6_crash_intensity_sup",
+        ))
+        .expect("g6_crash_intensity_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g6_self_crasher"))
+            .expect("g6_self_crasher.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g6_crash_intensity_driver",
+        ))
+        .expect("g6_crash_intensity_driver.beam must load");
+        vm
+    }
+
+    #[test]
+    fn g6_self_crash_intensity_fixtures_lower_to_ir() {
+        // Structural sanity: the G6 fixtures must parse + lower to DREAM IR.
+        let _vm = build_crash_intensity_vm();
+    }
+
+    #[test]
+    fn g6_self_crash_supervisor_reaches_max_intensity() {
+        // A supervisor whose child crashes ITSELF (proc_lib crash-report path)
+        // must reach max restart intensity and terminate with `shutdown` --
+        // exactly as it does for an externally-killed child (C4). This fails
+        // when a dying process reports `process_info(self(), _)` as `undefined`
+        // too early, crashing the crash report and dropping the restart count.
+        let vm = build_crash_intensity_vm();
+        let result = vm
+            .run_scheduled("g6_crash_intensity_driver", "run", &[])
+            .expect("g6_crash_intensity_driver:run/0 must complete without error");
+
+        if let ReprView::Atom(idx) = result.view() {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "g6_crash_intensity_driver:run/0 must return `pass` (supervisor \
+                 reaches max restart intensity and exits `shutdown`)"
+            );
+        } else {
+            panic!(
+                "g6_crash_intensity_driver:run/0 must return atom `pass`, got: {:?}",
+                result
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // G5: supervisor strategy probes.
     //
     // G1d covers one_for_one (single-child restart); G4 covers one_for_one

@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-19T09:04:35Z"
-git_commit   = "230a9d7c9fc61857e7c0fa284bc34d4001f60779"
+generated_at = "2026-06-19T09:36:31Z"
+git_commit   = "e3901d105530952733f6b4491a3c6c225a32350e"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -92,6 +92,9 @@ g5_rest_for_one_driver = "69dd0b7b84af2a681fb91220840f5b7777b373164162ea19d83eca
 g5_rest_for_one_sup = "f99a9dc70c13e9e776bd0b36698cd2ce913523bf7296f4d6a7e9d36b896b1904"
 g5_simple_one_for_one_driver = "a69e372283beb7a0874ecc6d8bf80d5ae198f0b63b933c91893d5ea4018de6bd"
 g5_simple_one_for_one_sup = "3d1ff5339e87f8b7cb17d66c41cc0d37e1d39f21490a0af3f16cec4b5413f680"
+g6_crash_intensity_driver = "4ec7b82b64cdd85deca9adca731920863f65f600fd0065c736773a287f51cda4"
+g6_crash_intensity_sup = "6d9b7f896313640bad0d54aa0f069ea1cb57b99b440f09aac0d0f54dde022bf2"
+g6_self_crasher = "99c696df7378aca89402f4e14ed15d7a5f3ca840a95eac708bc2d81c35ef3266"
 g6_statem_hef = "4ef0fe6c0885b3d818e1456f0397a54f643df7bdd6e880a3ffd4d27acc7726e6"
 g6_statem_next_event = "53f842cb09d838857180b635fd600ecdd90bcd144475d3b1ee38e8c7c036ec25"
 g6_statem_postpone = "9cc04d6edf69678c86e6c7ad54ea6c4448e81d30f0c6ceb5f4a632ca5f15ce13"
@@ -129,6 +132,7 @@ on_load_ok = "e6967f55890daf5273f43fb5635ba2d268282662ee2d356a1de24a1c9b176865"
 os_mon_callback_probe = "5a837d51bb4ec03efe00f3281cb657dfa1eefb05a945cc472fcb88cec7366bef"
 parallel_pool_apply_test = "760e04b5b2ea3ecc0d32dcaa2a371ff5941d26a0d3f939ac636087342ccbc52b"
 ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9cd8"
+proc_info_self_my_info = "1c37b576a37e67d5554721c9bde5e82e630307530245e1d3f5f7ce229e993087"
 process_info_cross_o4b = "ddd142f6e2faefb1c2fc5aeed5b4376fc5d31470836d71e1324bde7f01606004"
 process_info_cross_o4c = "6b3eea4ed74993526f84f68321c25e5b55671e5398962994f9a1d5456a7eca25"
 process_info_cross_stacktrace = "3867663dc60be71e48faf8a00b03e27715ee9c7e39bfe4a95f81e1d3d5c98248"

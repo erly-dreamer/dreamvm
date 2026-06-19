@@ -1061,6 +1061,19 @@ static R4_RELEASES_FALLBACK_DATA: &[u8] = include_bytes!("../fixtures/r4/RELEASE
 
 static G4_MAX_RESTART_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_restart_sup.beam");
 static G4_MAX_RESTART_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_restart_driver.beam");
+// proc_lib:my_info_1/3-shaped self-introspection during a process's OWN
+// termination code: `process_info(self(), [registered_name, dictionary,
+// messages, ...])` must read live state, not `undefined`.
+static PROC_INFO_SELF_MY_INFO_BEAM: &[u8] =
+    include_bytes!("../fixtures/proc_info_self_my_info.beam");
+// G6 max-restart-intensity via a SELF-crashing child (proc_lib crash-report
+// path), distinct from g4's external `exit(Pid, kill)` (which bypasses the
+// crash report). Exercises `process_info(self(), ...)`-during-own-termination.
+static G6_CRASH_INTENSITY_SUP_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_crash_intensity_sup.beam");
+static G6_SELF_CRASHER_BEAM: &[u8] = include_bytes!("../fixtures/g6_self_crasher.beam");
+static G6_CRASH_INTENSITY_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_crash_intensity_driver.beam");
 
 // ---------------------------------------------------------------------------
 // G5 supervisor strategy probes: one_for_all, rest_for_one, simple_one_for_one.
@@ -1347,6 +1360,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // C.4 supervisor max_restarts exceeded.
         "g4_max_restart_sup" => G4_MAX_RESTART_SUP_BEAM,
         "g4_max_restart_driver" => G4_MAX_RESTART_DRIVER_BEAM,
+        "proc_info_self_my_info" => PROC_INFO_SELF_MY_INFO_BEAM,
+        "g6_crash_intensity_sup" => G6_CRASH_INTENSITY_SUP_BEAM,
+        "g6_self_crasher" => G6_SELF_CRASHER_BEAM,
+        "g6_crash_intensity_driver" => G6_CRASH_INTENSITY_DRIVER_BEAM,
         // G5 supervisor strategy probes: one_for_all, rest_for_one, simple_one_for_one.
         "g5_one_for_all_sup" => G5_ONE_FOR_ALL_SUP_BEAM,
         "g5_one_for_all_driver" => G5_ONE_FOR_ALL_DRIVER_BEAM,
@@ -1603,6 +1620,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g5_rest_for_one_sup",
         "g5_simple_one_for_one_driver",
         "g5_simple_one_for_one_sup",
+        "g6_crash_intensity_driver",
+        "g6_crash_intensity_sup",
+        "g6_self_crasher",
         "g6_statem_hef",
         "g6_statem_next_event",
         "g6_statem_postpone",
@@ -1669,6 +1689,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/uri_string",
         "parallel_pool_apply_test",
         "ping_pong_bench",
+        "proc_info_self_my_info",
         "process_info_cross_o4b",
         "process_info_cross_o4c",
         "process_info_cross_stacktrace",

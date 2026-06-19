@@ -458,22 +458,29 @@ remaining work items.
 
 ## Process model + signals
 
-- **Dying process reports `process_info(self(), messages)` as `undefined`
-  too early (supervisor restart-intensity bug).** Root-caused 2026-06-19
-  (behaviors differential sweep): DREAM marks a process `Exiting` (-> not-alive
-  -> `process_info` returns `undefined`) BEFORE the process runs its own
-  `terminate`/`proc_lib:exit_p` crash-report code. OTP only flips to `undefined`
-  once the exit fully completes / for an *external* observer (see the comment at
-  `dreamvm-bif-erlang/src/process.rs:4128`). Consequence: `proc_lib`'s
-  `get_process_messages/1` crashes inside every child crash report, the corrupted
-  reports cascade, restarts are NOT counted toward `MaxRestarts/MaxTime`, and a
-  supervisor that should hit `reached_max_restart_intensity` and shut down stays
-  alive -- a real supervisor-correctness bug. Fix requires a process-state-
-  transition change in the exit lifecycle (sched/process tier): keep the dying
-  process self-observable (alive-to-itself) through its own terminate code, flip
-  to `undefined` only at final exit or for external observers. HIGH value,
-  higher-risk (exit lifecycle); deferred from the 2026-06-19 sweep with the two
-  lower-risk fixes (try/after class, process_info list-form pdict) landed.
+- **Dying process self-observability during termination (supervisor restart-
+  intensity).** RESOLVED -- the premise (DREAM marks a process `Exiting` BEFORE
+  it runs its own `terminate`/`proc_lib:exit_p` crash-report code) does NOT hold
+  in the current tree: DREAM sets `Exiting` only at the exit COMMIT
+  (`ProcessTable::exit_process` / the external exit-signal handlers in
+  `dreamvm-process/src/signals.rs`), never while bytecode is still running. A
+  crashing `proc_lib`-wrapped process is caught by `proc_lib:init_p_do_apply`'s
+  `try/catch` and runs its crash report (`my_info_1/3` ->
+  `process_info(self(), [registered_name, dictionary, messages, ...])`) while
+  still `Running`; only the subsequent `erlang:raise` flips it to `Exiting`. So
+  `self()` reads live state mid-termination, matching OTP's `process_info_aux`
+  self-path, and the `Exiting -> undefined` projection is observed only by
+  EXTERNAL callers / post-commit. The two `0c340409` fixes (try/after class +
+  `process_info` list-form live pdict) closed the actual observable consequence
+  (the crash report itself crashing). Regression guards added:
+  `dreamvm-interp/tests/process_info_self_my_info.rs` (the my_info_1 key list
+  read from inside a process's own termination handler; proven to fail under the
+  pre-`0c340409` list-form fall-through) + the G6 self-crash supervisor-intensity
+  end-to-end test (`g6_self_crash_supervisor_reaches_max_intensity` in
+  `dreamvm/src/lib.rs`, distinct from G4's external `exit(Pid, kill)` which
+  bypasses the crash report). Differential vs OTP 29.0.1: both oracles verified
+  live. See the expanded comment at the `is_alive` gate in
+  `dreamvm-bif-erlang/src/process.rs::bif_process_info`.
 - **`spawn(M, F, A)` into a BIF entry point (residual).** `spawn(erlang, send,
   [Pid, Msg])` / `spawn(erlang, display, [X])` -- spawning a process whose entry
   MFA is a BIF rather than a bytecode function -- still does not run the child:
