@@ -30,8 +30,9 @@ use crate::pki::{
     bif_pem_entry_decode_2_shim, bif_pk_verify_4_shim,
 };
 use crate::pubkey::{
-    bif_mod_pow_3_shim, bif_private_decrypt_4_shim, bif_public_encrypt_4_shim, bif_sign_4_shim,
-    bif_sign_5_shim, bif_verify_5_shim, bif_verify_6_shim,
+    bif_mod_pow_3_shim, bif_private_decrypt_4_shim, bif_private_encrypt_4_shim,
+    bif_public_decrypt_4_shim, bif_public_encrypt_4_shim, bif_sign_4_shim, bif_sign_5_shim,
+    bif_verify_5_shim, bif_verify_6_shim,
 };
 use crate::rand::bif_strong_rand_bytes_1_shim;
 use crate::streaming::{
@@ -330,6 +331,23 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: CRYPTO_RSA_CRYPT_COST,
         func: bif_private_decrypt_4_shim,
+    },
+    // crypto:private_encrypt/4 + public_decrypt/4 -- the RSA legacy pair
+    // (sign-with-private-key / recover-with-public-key, PKCS#1 v1.5 block type 1).
+    // OTP source: lib/crypto/src/crypto.erl:private_encrypt/4, public_decrypt/4.
+    BifEntry {
+        module: "crypto",
+        function: "private_encrypt",
+        arity: 4,
+        cost: CRYPTO_RSA_CRYPT_COST,
+        func: bif_private_encrypt_4_shim,
+    },
+    BifEntry {
+        module: "crypto",
+        function: "public_decrypt",
+        arity: 4,
+        cost: CRYPTO_RSA_CRYPT_COST,
+        func: bif_public_decrypt_4_shim,
     },
     BifEntry {
         module: "crypto",

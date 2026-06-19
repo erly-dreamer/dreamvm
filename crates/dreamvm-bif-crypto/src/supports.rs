@@ -191,8 +191,9 @@ fn mac_atoms() -> Vec<Term> {
 
 fn public_key_atoms() -> Vec<Term> {
     // `ecdsa` and `rsa`: backed directly by `crypto:sign/{4,5}` +
-    // `crypto:verify/{5,6}` and `crypto:public_encrypt/4` +
-    // `crypto:private_decrypt/4` in pubkey.rs.
+    // `crypto:verify/{5,6}`, the encryption pair `crypto:public_encrypt/4` +
+    // `crypto:private_decrypt/4`, and the legacy pair `crypto:private_encrypt/4`
+    // + `crypto:public_decrypt/4` in pubkey.rs.
     //
     // `ecdh`: genuinely backed by `crypto:generate_key(ecdh, ...)` +
     // `crypto:compute_key(ecdh, ...)` in generate_key.rs (x25519 via x25519-dalek,

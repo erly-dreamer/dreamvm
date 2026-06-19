@@ -258,6 +258,171 @@ pub fn bif_private_decrypt_4(
 }
 
 // ---------------------------------------------------------------------------
+// BIF: private_encrypt/4
+// ---------------------------------------------------------------------------
+
+/// `crypto:private_encrypt(rsa, PlainText, PrivateKey, Options) -> CipherText`
+///
+/// The legacy RSA "sign with the private key" primitive: pad `PlainText` with
+/// PKCS#1 v1.5 block type 1 (`0x00 0x01 0xFF..0xFF 0x00 || M`) then apply the
+/// raw RSA private operation (`M^d mod n`). This is distinct from `sign/4`:
+/// `sign/4` hashes first and prepends a DigestInfo prefix, whereas
+/// `private_encrypt/4` signs the message bytes directly with no prefix.
+///
+/// Backend: `RsaPrivateKey::sign(Pkcs1v15Sign::new_unprefixed(), M)` -- the
+/// `rsa` crate's unprefixed PKCS#1 v1.5 signer pads with block type 1 over the
+/// raw bytes (empty prefix) and runs `M^d mod n`, byte-for-byte matching
+/// OpenSSL's `RSA_private_encrypt(..., RSA_PKCS1_PADDING)` that OTP reaches via
+/// `EVP_PKEY_sign` with no signature digest.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:private_encrypt/4`,
+///             `lib/crypto/c_src/pkey.c:pkey_crypt_nif` (is_private + is_encrypt
+///             -> `EVP_PKEY_sign` -> `RSA_private_encrypt`, `RSA_PKCS1_PADDING`).
+#[dreamvm_bif_macro::bif(module = "crypto", name = "private_encrypt", arity = 4, cost = 100)]
+pub fn bif_private_encrypt_4(
+    alg: Term,
+    plaintext: Term,
+    private_key: Term,
+    options: Term,
+) -> Result<Term, Exception> {
+    require_rsa_alg(&alg)?;
+    let pt = flatten_iodata(&plaintext)?;
+    let priv_key = parse_rsa_private_key(&private_key)?;
+    // The sign/verify_recover direction only supports PKCS#1 v1.5 here (see
+    // parse_rsa_legacy_padding); OAEP is meaningless for it (OTP errors too).
+    parse_rsa_legacy_padding(&options)?;
+
+    use rsa::Pkcs1v15Sign;
+    // Unprefixed PKCS#1 v1.5: block type 1 over the raw message bytes, then
+    // M^d mod n. No DigestInfo prefix (that is `sign/4`'s job).
+    let ct = priv_key
+        .sign(Pkcs1v15Sign::new_unprefixed(), &pt)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+    Ok(Term::binary(ct))
+}
+
+// ---------------------------------------------------------------------------
+// BIF: public_decrypt/4
+// ---------------------------------------------------------------------------
+
+/// `crypto:public_decrypt(rsa, CipherText, PublicKey, Options) -> PlainText`
+///
+/// Inverts `private_encrypt/4`: apply the raw RSA public operation
+/// (`C^e mod n`) to recover the PKCS#1 v1.5 block-type-1 padded message, then
+/// strip the padding (`0x00 0x01 0xFF..0xFF 0x00 || M`) and return `M`.
+///
+/// The `rsa` crate's public PKCS#1 v1.5 surface only *verifies* (compares to a
+/// known message) and never returns the recovered bytes, so this performs the
+/// modular exponentiation directly via `BigUint::modpow` -- the same primitive
+/// the PSS auto-salt verifier (`rsa_pss_verify_auto_salt`) already uses -- and
+/// unpads block type 1 by hand.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:public_decrypt/4`,
+///             `lib/crypto/c_src/pkey.c:pkey_crypt_nif` (!is_private +
+///             !is_encrypt -> `EVP_PKEY_verify_recover` -> `RSA_public_decrypt`,
+///             `RSA_PKCS1_PADDING`).
+#[dreamvm_bif_macro::bif(module = "crypto", name = "public_decrypt", arity = 4, cost = 100)]
+pub fn bif_public_decrypt_4(
+    alg: Term,
+    ciphertext: Term,
+    public_key: Term,
+    options: Term,
+) -> Result<Term, Exception> {
+    require_rsa_alg(&alg)?;
+    let ct = flatten_iodata(&ciphertext)?;
+    let pub_key = parse_rsa_public_key(&public_key)?;
+    parse_rsa_legacy_padding(&options)?;
+
+    let pt = rsa_public_decrypt_type1(&pub_key, &ct)?;
+    Ok(Term::binary(pt))
+}
+
+/// Recover the message from an RSA PKCS#1 v1.5 block-type-1 signature block
+/// using the public key: `EM = C^e mod n`, then strip `0x00 0x01 PS 0x00 || M`.
+///
+/// `PS` is a run of `0xFF` octets at least 8 bytes long (RFC 8017 sec 9.2).
+/// Any structural deviation is `badarg`, matching OpenSSL's
+/// `RSA_public_decrypt` rejecting a malformed block.
+fn rsa_public_decrypt_type1(
+    pub_key: &rsa::RsaPublicKey,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, Exception> {
+    use rsa::traits::PublicKeyParts;
+
+    let k = pub_key.size(); // modulus length in bytes
+    if ciphertext.len() != k {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+
+    // RSA public operation: m = C^e mod n. Reject C >= n (out of range).
+    let c_int = rsa::BigUint::from_bytes_be(ciphertext);
+    if &c_int >= pub_key.n() {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let m_int = c_int.modpow(pub_key.e(), pub_key.n());
+
+    // Left-pad the recovered integer to exactly k bytes (big-endian).
+    let m_bytes = m_int.to_bytes_be();
+    if m_bytes.len() > k {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let mut em = vec![0u8; k];
+    em[k - m_bytes.len()..].copy_from_slice(&m_bytes);
+
+    // EM = 0x00 || 0x01 || PS (0xFF*, >= 8) || 0x00 || M.
+    if k < 11 || em[0] != 0x00 || em[1] != 0x01 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    // Scan the 0xFF padding string; it must terminate at a 0x00 separator.
+    let mut i = 2;
+    while i < k && em[i] == 0xFF {
+        i += 1;
+    }
+    // Require at least 8 padding bytes and a 0x00 terminator at em[i].
+    if i < 2 + 8 || i >= k || em[i] != 0x00 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    Ok(em[i + 1..].to_vec())
+}
+
+/// Parse the `Options` proplist for the legacy `private_encrypt/4` /
+/// `public_decrypt/4` pair (the sign / verify_recover direction).
+///
+/// Only `{rsa_padding, rsa_pkcs1_padding}` (the default) is wired. Unlike the
+/// `public_encrypt` / `private_decrypt` encryption direction, OAEP is not a
+/// valid padding for sign / verify_recover (OpenSSL errors), so it is rejected
+/// here as `notsup` rather than silently mis-padded. Any other padding atom is
+/// likewise `notsup`; a malformed option list is `badarg` -- mirroring the
+/// shapes `parse_rsa_padding` uses for the encryption pair.
+///
+/// OTP source: `lib/crypto/c_src/pkey.c:get_pkey_crypt_options`.
+fn parse_rsa_legacy_padding(options: &Term) -> Result<(), Exception> {
+    let mut cursor = options;
+    loop {
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let (head, tail) = (cell_h, cell_t);
+                if let ReprView::Tuple(pair) = head.view()
+                    && pair.len() == 2
+                    && let (ReprView::Atom(k), ReprView::Atom(v)) = (pair[0].view(), pair[1].view())
+                    && matches!(k.atom().as_str(), "rsa_padding" | "rsa_pad")
+                    && v.atom().as_str() != "rsa_pkcs1_padding"
+                {
+                    // OAEP / no_padding / x931 etc. are not wired for the
+                    // sign/verify_recover direction; reject loudly.
+                    return Err(Exception::error(Term::atom(atom_notsup().clone())));
+                }
+                cursor = tail;
+            }
+            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // RSA helpers
 // ---------------------------------------------------------------------------
 
