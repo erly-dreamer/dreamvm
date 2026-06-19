@@ -13,6 +13,10 @@ use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
+use crate::cacerts::{
+    bif_cacerts_clear_0_shim, bif_cacerts_get_0_shim, bif_cacerts_load_0_shim,
+    bif_cacerts_load_1_shim,
+};
 use crate::cipher::{
     bif_crypto_final_1_shim, bif_crypto_init_3_shim, bif_crypto_init_4_shim,
     bif_crypto_one_time_4_shim, bif_crypto_one_time_5_shim, bif_crypto_one_time_aead_6_shim,
@@ -145,6 +149,13 @@ const PK_PEM_ENCODE_COST: u32 = 80;
 
 /// public_key:sign/3,4: thin wrapper over crypto:sign/4,5; signing cost class.
 const PK_SIGN_COST: u32 = 100;
+
+/// public_key:cacerts_get/0 + cacerts_load/0,1: read + PEM-decode the OS trust
+/// store (~100+ certs). Fixed baseline; the load itself is one-shot and cached.
+const PK_CACERTS_COST: u32 = 50;
+
+/// public_key:cacerts_clear/0: cache drop only; trivial.
+const PK_CACERTS_CLEAR_COST: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -497,6 +508,39 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: PK_PEM_ENCODE_COST,
         func: bif_pem_encode_1_shim,
+    },
+    // ---------------------------------------------------------------------------
+    // public_key:cacerts_get/0 + cacerts_load/0,1 + cacerts_clear/0 --
+    // the OS trust store. Backs `ssl`'s `{cacerts, public_key:cacerts_get()}`.
+    // OTP: lib/public_key/src/pubkey_os_cacerts.erl.
+    // ---------------------------------------------------------------------------
+    BifEntry {
+        module: "public_key",
+        function: "cacerts_get",
+        arity: 0,
+        cost: PK_CACERTS_COST,
+        func: bif_cacerts_get_0_shim,
+    },
+    BifEntry {
+        module: "public_key",
+        function: "cacerts_load",
+        arity: 0,
+        cost: PK_CACERTS_COST,
+        func: bif_cacerts_load_0_shim,
+    },
+    BifEntry {
+        module: "public_key",
+        function: "cacerts_load",
+        arity: 1,
+        cost: PK_CACERTS_COST,
+        func: bif_cacerts_load_1_shim,
+    },
+    BifEntry {
+        module: "public_key",
+        function: "cacerts_clear",
+        arity: 0,
+        cost: PK_CACERTS_CLEAR_COST,
+        func: bif_cacerts_clear_0_shim,
     },
     // ---------------------------------------------------------------------------
     // public_key:sign/3,4 -- digest-and-delegate over crypto:sign/4,5.

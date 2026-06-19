@@ -326,6 +326,17 @@ options:
   accepts any server cert, matching OTP's `{verify, verify_none}` stance.
 - `{verify, verify_peer}` (default) + `{cacertfile, Path}` -- verify
   server cert chain against a PEM CA bundle.
+- `{verify, verify_peer}` + `{cacerts, List}` -- inline CA trust anchors.
+  Each list element is a bare DER binary, an OTP `{der, Der}` wrapper, or a
+  `combined_cert()` record `#cert{der=Der, otp=_}` = `{cert, Der, _}`. The
+  record form is exactly what `public_key:cacerts_get()` returns, so
+  `{cacerts, public_key:cacerts_get()}` (the OTP HTTPS-client idiom and the
+  OTP-25 `verify_peer` default) works as-is; DREAM reads each element's `der`
+  field into the rustls root store. OTP: `ssl.erl` `client_option_cert/0`
+  accepts `{cacerts, [der_encoded()] | [combined_cert()]}`;
+  `ssl_config:init_cacerts/2`. Both `cacertfile` and `cacerts` roots are
+  combined when both are given. The shared `extract_der_cert` helper also reads
+  the `#cert{}` shape on the `ssl:listen/2` mTLS path.
 - `{server_name_indication, HostString}` -- SNI override.
 - `{alpn_advertised_protocols, [Binary]}` -- client-side ALPN protocol list
   (the server-side counterpart is `{alpn_preferred_protocols, _}` on

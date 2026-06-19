@@ -747,6 +747,29 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
   (RSA PSS padding).
   OTP reference: `public_key:sign/3,4`, `format_sign_key/1`.
 
+- **`public_key:cacerts_get/0` + `cacerts_load/0,1` + `cacerts_clear/0`** (OS
+  trust store, OTP 25.1+). `cacerts_get/0 -> [#cert{}]` returns the OS CA bundle
+  as a list of `combined_cert()` records (`{cert, Der, OtpCert}` where `Der` is
+  the raw DER binary and `OtpCert` is the `'OTPCertificate'` record, reusing
+  `decode_cert`). Loads lazily on first call and caches the raw DERs
+  process-wide; the record list is rebuilt per call (no cross-call in-VM heap
+  reference). `cacerts_load/0` reloads from the platform default paths;
+  `cacerts_load/1` from an explicit `[file:filename_all()]` list (the testable
+  seam); both return `ok | {error, Reason}` and refresh the cache.
+  `cacerts_clear/0 -> boolean()` drops the cache (`true` if one existed). On
+  Linux the search order mirrors `pubkey_os_cacerts:linux_paths/0`
+  (`/etc/ssl/certs/ca-certificates.crt` first, then the RHEL/SUSE/Alpine
+  variants, then the `/etc/ssl/certs` directory). The order matches OTP's
+  `decode_result/1` foldl-prepend (reverse-of-bundle). Verified differentially
+  vs OTP 29.0.1: same count (120 on the dev host's real store; 2 on the
+  committed fixture), same `#cert{}` shape, same reverse ordering. This is the
+  surface `ssl`'s `{cacerts, public_key:cacerts_get()}` (and the OTP-25
+  `verify_peer` default) depends on; the `dreamvm-bif-ssl` client/listen paths
+  read the `#cert{}` record's `der` field directly. Non-Linux OS stores
+  (Windows cert store, macOS keychain) are an honest `{error, {enotsup, _}}`
+  from `cacerts_load/0` -- promote per consumer. OTP reference:
+  `lib/public_key/src/pubkey_os_cacerts.erl`, `lib/public_key/src/public_key.erl`.
+
 ### OTP record shapes
 
 Shapes match OTP's ASN.1-generated records:

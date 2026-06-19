@@ -620,13 +620,34 @@ fn parse_server_verify_opts(opts: &Term) -> Result<ServerVerifyOpts, Term> {
 
 /// Extract a DER-encoded certificate from a `{cacerts, [...]}` element.
 ///
-/// Accepts a bare binary (`Der`) or OTP's `{der, Der}` wrapper.
+/// Accepts the three element shapes OTP's `opt_cacerts/3` tolerates in a
+/// `{cacerts, List}` option:
+/// - a bare DER binary (`Der`),
+/// - OTP's `{der, Der}` wrapper,
+/// - a `combined_cert()` record `#cert{der=Der, otp=_}` = `{cert, Der, OtpCert}`,
+///   which is exactly what `public_key:cacerts_get()` returns. OTP's
+///   `ssl_config:cacerts/1` accepts `[#cert{}]` directly (and `cacerts_get/0`
+///   is the canonical producer), so DREAM must read the record's `der` field.
+///   OTP source: `lib/ssl/src/ssl_config.erl` `handle_option(cacerts, ...)`
+///   pulls `Cert#cert.der`.
 fn extract_der_cert(t: &Term) -> Option<Vec<u8>> {
     match t.view() {
         ReprView::Binary(b) => Some(b.to_vec()),
+        // `{der, Der}` wrapper.
         ReprView::Tuple(elems)
             if elems.len() == 2
                 && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "der") =>
+        {
+            if let ReprView::Binary(b) = elems[1].view() {
+                Some(b.to_vec())
+            } else {
+                None
+            }
+        }
+        // `#cert{der=Der, otp=_}` record = `{cert, Der, OtpCert}`.
+        ReprView::Tuple(elems)
+            if elems.len() == 3
+                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "cert") =>
         {
             if let ReprView::Binary(b) = elems[1].view() {
                 Some(b.to_vec())
@@ -2278,6 +2299,14 @@ enum ClientCert {
 struct TlsConnectOpts {
     verify_none: bool,
     cacertfile: Option<String>,
+    /// CA trust anchors from `{cacerts, List}` -- DER bytes per element.
+    ///
+    /// Each list element may be a bare DER binary, an OTP `{der, Der}` wrapper,
+    /// or a `combined_cert()` record `#cert{der=Der, otp=_}` = `{cert, Der, _}`.
+    /// The record form is what `public_key:cacerts_get()` returns; OTP accepts
+    /// `{cacerts, [combined_cert()]}` for a client (`ssl.erl` `client_option_cert/0`).
+    /// Added to the client root store alongside any `cacertfile` certs.
+    cacerts: Vec<Vec<u8>>,
     sni_override: Option<String>,
     alpn_protocols: Vec<Vec<u8>>,
     /// Client certificate credential for mTLS.  `None` = no client auth.
@@ -2346,6 +2375,26 @@ fn parse_connect_opts(opts: &Term) -> TlsConnectOpts {
                             if let Ok(path) = extract_path_bytes(&elems[1]) {
                                 result.cacertfile =
                                     Some(String::from_utf8(path).unwrap_or_default());
+                            }
+                        }
+                        // `{cacerts, [Der | {der, Der} | #cert{}]}` -- inline CA
+                        // trust anchors. The `#cert{}` record form is what
+                        // `public_key:cacerts_get()` returns. OTP: `ssl.erl`
+                        // `client_option_cert/0` accepts
+                        // `[der_encoded()] | [combined_cert()]`.
+                        "cacerts" => {
+                            let mut cur = &elems[1];
+                            loop {
+                                match cur.view() {
+                                    ReprView::Nil => break,
+                                    ReprView::Cons(c_h, c_t) => {
+                                        if let Some(der) = extract_der_cert(c_h) {
+                                            result.cacerts.push(der);
+                                        }
+                                        cur = c_t;
+                                    }
+                                    _ => break,
+                                }
                             }
                         }
                         "server_name_indication" => {
@@ -2740,6 +2789,13 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
                 Err(_) => return Err(error_tuple(Term::atom(atom_einval()))),
             }
         }
+    }
+    // `{cacerts, List}` trust anchors -- the `public_key:cacerts_get()` path.
+    // OTP: `ssl_config:init_cacerts/2` adds these to the connection's root set.
+    for der in &opts.cacerts {
+        root_store
+            .add(rustls::pki_types::CertificateDer::from(der.clone()))
+            .ok();
     }
     // Apply optional `{versions, [...]}` constraint.
     let version_filter_vp = opts

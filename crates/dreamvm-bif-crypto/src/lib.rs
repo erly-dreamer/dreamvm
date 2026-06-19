@@ -46,6 +46,7 @@
 //! `dreamvm-term` (layer 4), `dreamvm-error` (layer 5). No async, no I/O beyond
 //! `ring::rand::SystemRandom`. Per ADR 0002.
 
+mod cacerts;
 mod cipher;
 mod dispatch;
 mod exor;

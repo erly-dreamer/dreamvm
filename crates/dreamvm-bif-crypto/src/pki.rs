@@ -241,6 +241,50 @@ pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
     Ok(t_list(entries))
 }
 
+/// Extract every `Certificate` entry's raw DER from a PEM bundle, in order.
+///
+/// Mirrors the `Certificate`-entry path of `pubkey_os_cacerts:decode_result/1`
+/// / `load_from_files/1` (`lib/public_key/src/pubkey_os_cacerts.erl`), which
+/// folds `pem_decode/1` keeping `{'Certificate', Der, not_encrypted}` entries.
+///
+/// Certificate entries only (keys, CRLs, CSRs are skipped). Stops at the first
+/// malformed remainder, like `pem_decode/1`. The OS trust store is the canonical
+/// consumer (`cacerts_load`).
+pub(crate) fn cert_ders_from_pem(pem: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut remaining: &[u8] = pem;
+
+    loop {
+        match read_one_from_slice(remaining) {
+            Ok(None) => break,
+            Err(_) => break,
+            Ok(Some((item, rest))) => {
+                remaining = rest;
+                if let Item::X509Certificate(cert) = item {
+                    out.push(cert.as_ref().to_vec());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Build a single OTP `combined_cert()` record (`{cert, Der, OtpCert}`) from one
+/// certificate DER. `None` if the DER fails to decode (OTP drops it).
+///
+/// Used by the cacerts cache, which stores raw DERs and rebuilds the record
+/// list per `cacerts_get/0` call. See `combined_certs_from_pem` for the bundle
+/// form and the OTP citation.
+pub(crate) fn combined_cert_from_der(der: &[u8]) -> Option<Term> {
+    let otp = decode_cert(der).ok()?;
+    Some(Term::tuple(vec![
+        Term::atom(Atom::from_utf8(b"cert").expect("ascii")),
+        Term::binary(der.to_vec()),
+        otp,
+    ]))
+}
+
 // ---------------------------------------------------------------------------
 // Raw PEM scanner for ENCRYPTED PRIVATE KEY sections
 // ---------------------------------------------------------------------------
