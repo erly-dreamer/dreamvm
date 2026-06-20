@@ -203,14 +203,28 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
         }
         ReprView::HamtMap(hamt) => {
             // Large map: HAMT -- each insert is O(log n); no sort or rebuild
-            // required. Clone the persistent map once and apply mutations.
+            // required. Clone the persistent map once (structural share of the
+            // source's already-off-heap interiors) and apply mutations.
+            //
+            // Off-heap ONLY the freshly-inserted key/value (`copy_into` into an
+            // off-heap arena), not the whole map. A HamtMap is structurally
+            // shared, so every interior must be the heap-independent `Box`-RAII
+            // form (C1.6, design 9.9.2) -- but the cloned source entries already
+            // are, so re-off-heaping the whole map per update (the old
+            // `Term::hamt_map`) was an O(n) deep copy on every O(log n) insert:
+            // quadratic time + an O(n)-per-update allocation flood on a map
+            // updated in a loop (an `erl_eval` bindings map threaded through a
+            // long body balloons to GBs). `hamt_map_offheap` wraps the result
+            // without recopying; the new pairs are off-heaped here.
             let mut new_hamt = hamt.clone();
             for (k_op, v_op) in pairs {
-                let k = eval_operand(k_op, process)?;
-                let v = eval_operand(v_op, process)?;
+                let k =
+                    eval_operand(k_op, process)?.copy_into(&mut dreamvm_term::Arena::off_heap());
+                let v =
+                    eval_operand(v_op, process)?.copy_into(&mut dreamvm_term::Arena::off_heap());
                 new_hamt.insert(k, v);
             }
-            let new_map = Term::hamt_map(new_hamt);
+            let new_map = Term::hamt_map_offheap(new_hamt);
             store_register(dst, new_map, process)?;
             process.ip += 1;
         }
@@ -312,11 +326,18 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 }
                 process.ip = resolve_label(module, fail)?;
             } else {
+                // Off-heap ONLY the freshly-inserted pairs, not the whole map
+                // (the cloned source's interiors are already off-heap). See
+                // `put_map_assoc`'s HAMT arm: re-off-heaping the whole map per
+                // update was an O(n) deep copy on every O(log n) insert --
+                // quadratic time + an allocation flood on a loop-updated map.
                 let mut new_hamt = hamt.clone();
                 for (k, v) in resolved {
+                    let k = k.copy_into(&mut dreamvm_term::Arena::off_heap());
+                    let v = v.copy_into(&mut dreamvm_term::Arena::off_heap());
                     new_hamt.insert(k, v);
                 }
-                let new_map = Term::hamt_map(new_hamt);
+                let new_map = Term::hamt_map_offheap(new_hamt);
                 store_register(dst, new_map, process)?;
                 process.ip += 1;
             }
