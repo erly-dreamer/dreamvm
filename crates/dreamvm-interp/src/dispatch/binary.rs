@@ -240,8 +240,8 @@ fn run_command(
                 Err(BitExtractError::InvalidUtf8) => {
                     unreachable!("get_integer never returns InvalidUtf8")
                 }
-                Err(BitExtractError::InvalidFloatSize) => {
-                    unreachable!("get_integer never returns InvalidFloatSize")
+                Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
+                    unreachable!("get_integer never returns a float-only error")
                 }
             }
         }
@@ -265,8 +265,8 @@ fn run_command(
                 Err(BitExtractError::InvalidUtf8) => {
                     unreachable!("get_binary never returns InvalidUtf8")
                 }
-                Err(BitExtractError::InvalidFloatSize) => {
-                    unreachable!("get_binary never returns InvalidFloatSize")
+                Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
+                    unreachable!("get_binary never returns a float-only error")
                 }
             }
         }
@@ -295,8 +295,8 @@ fn run_command(
             Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
                 Ok(CommandOutcome::Fail)
             }
-            Err(BitExtractError::InvalidFloatSize) => {
-                unreachable!("get_utf8 never returns InvalidFloatSize")
+            Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
+                unreachable!("get_utf8 never returns a float-only error")
             }
         },
         // utf16: decode one UTF-16 code point.
@@ -308,8 +308,8 @@ fn run_command(
             Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
                 Ok(CommandOutcome::Fail)
             }
-            Err(BitExtractError::InvalidFloatSize) => {
-                unreachable!("get_utf16 never returns InvalidFloatSize")
+            Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
+                unreachable!("get_utf16 never returns a float-only error")
             }
         },
         // utf32: read 32 bits and validate as a Unicode scalar value.
@@ -321,8 +321,8 @@ fn run_command(
             Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
                 Ok(CommandOutcome::Fail)
             }
-            Err(BitExtractError::InvalidFloatSize) => {
-                unreachable!("get_utf32 never returns InvalidFloatSize")
+            Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
+                unreachable!("get_utf32 never returns a float-only error")
             }
         },
         // get_tail: bind the remaining bits as a sub-binary into dst.
@@ -341,8 +341,8 @@ fn run_command(
                 Err(BitExtractError::InvalidUtf8) => {
                     unreachable!("get_tail never returns InvalidUtf8")
                 }
-                Err(BitExtractError::InvalidFloatSize) => {
-                    unreachable!("get_tail never returns InvalidFloatSize")
+                Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
+                    unreachable!("get_tail never returns a float-only error")
                 }
             }
         }
@@ -402,7 +402,7 @@ pub(crate) fn get_tail<P: SchedulingPolicy>(
             Ok(t) => t,
             Err(BitExtractError::NotEnoughBits) => unreachable!("get_tail consumes all remaining"),
             Err(BitExtractError::InvalidUtf8) => unreachable!("get_tail never returns InvalidUtf8"),
-            Err(BitExtractError::InvalidFloatSize) => {
+            Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
                 unreachable!("get_tail never returns InvalidFloatSize")
             }
         }
@@ -603,7 +603,7 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
         Err(BitExtractError::InvalidUtf8) => {
             unreachable!("get_binary/get_tail never return InvalidUtf8")
         }
-        Err(BitExtractError::InvalidFloatSize) => {
+        Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
             unreachable!("get_binary/get_tail never return InvalidFloatSize")
         }
     }
@@ -656,7 +656,7 @@ pub(crate) fn get_integer2<P: SchedulingPolicy>(
         }
         Err(BitExtractError::NotEnoughBits) => branch_fail(process, module, fail),
         Err(BitExtractError::InvalidUtf8) => unreachable!("get_integer never returns InvalidUtf8"),
-        Err(BitExtractError::InvalidFloatSize) => {
+        Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
             unreachable!("get_integer never returns InvalidFloatSize")
         }
     }
@@ -704,9 +704,12 @@ pub(crate) fn get_float2<P: SchedulingPolicy>(
             process.ip += 1;
             Ok(())
         }
-        Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidFloatSize) => {
-            branch_fail(process, module, fail)
-        }
+        // NonFiniteFloat: OTP rejects a decoded NaN / +/-inf as a match
+        // failure (erts_bs_get_float_2's ERTS_FP_ERROR_THOROUGH path), so it
+        // branches to `fail` like a length shortfall, not an exception.
+        Err(BitExtractError::NotEnoughBits)
+        | Err(BitExtractError::InvalidFloatSize)
+        | Err(BitExtractError::NonFiniteFloat) => branch_fail(process, module, fail),
         Err(BitExtractError::InvalidUtf8) => unreachable!("get_float never returns InvalidUtf8"),
     }
 }
@@ -869,7 +872,7 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::InvalidFloatSize) => {
+        Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
             unreachable!("get_utf8 never returns InvalidFloatSize")
         }
     }
@@ -909,7 +912,7 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::InvalidFloatSize) => {
+        Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
             unreachable!("skip_utf8 never returns InvalidFloatSize")
         }
     }
@@ -951,7 +954,7 @@ pub(crate) fn skip_utf16<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::InvalidFloatSize) => {
+        Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
             unreachable!("skip_utf16 never returns InvalidFloatSize")
         }
     }
@@ -995,7 +998,7 @@ pub(crate) fn skip_utf32<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::InvalidFloatSize) => {
+        Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
             unreachable!("skip_utf32 never returns InvalidFloatSize")
         }
     }
@@ -1036,7 +1039,7 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::InvalidFloatSize) => {
+        Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
             unreachable!("get_utf16 never returns InvalidFloatSize")
         }
     }
@@ -1077,7 +1080,7 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
         Err(BitExtractError::NotEnoughBits) | Err(BitExtractError::InvalidUtf8) => {
             branch_fail(process, module, fail)
         }
-        Err(BitExtractError::InvalidFloatSize) => {
+        Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
             unreachable!("get_utf32 never returns InvalidFloatSize")
         }
     }

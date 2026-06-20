@@ -1301,6 +1301,162 @@ args = ["<<9,1,2,3>>"]
 expected_value = "<<1,2,3>>"
 
 # ---------------------------------------------------------------------------
+# bs_float_match fixture: float SEGMENT MATCHING rejects NaN / +/-inf.
+#
+# Matching `<<F:N/float>>` (16/32/64) against bytes that decode to NaN or
+# +/-infinity must FAIL the match clause -- OTP's erts_bs_get_float_2 runs
+# `ERTS_FP_ERROR_THOROUGH(p, f.fd, return THE_NON_VALUE)` after decoding
+# (erts/emulator/beam/erl_bits.c:574-592); THE_NON_VALUE is observed as a
+# branch to the fail label, not an exception. A finite value binds normally.
+# Construction of a non-finite float is ALLOWED (only the match side rejects),
+# proven by roundtrip_f32_overflow: <<1.0e40:32/float>> stores +inf bytes, then
+# matching them back fails.
+#
+# This was a silent BEAM-compat divergence: DREAM's get_float decoded the bits
+# and bound the NaN/inf, taking the wrong clause. Fixed by returning
+# BitExtractError::NonFiniteFloat (mapped to the fail branch) for a non-finite
+# decode.
+#
+# Verified against OTP 29.0.1 (the pinned toolchain), running the committed
+# bs_float_match.beam:
+#   bs_float_match:finite_or_nonfinite_64(<<63,240,0,0,0,0,0,0>>) = {finite,1.0}
+#   bs_float_match:finite_or_nonfinite_64(<<127,248,0,0,0,0,0,0>>) = nonfinite
+#   bs_float_match:finite_or_nonfinite_64(<<127,240,0,0,0,0,0,0>>) = nonfinite
+#   bs_float_match:finite_or_nonfinite_32(<<63,128,0,0>>) = {finite,1.0}
+#   bs_float_match:finite_or_nonfinite_32(<<127,128,0,0>>) = nonfinite
+#   bs_float_match:finite_or_nonfinite_16(<<60,0>>) = {finite,1.0}
+#   bs_float_match:finite_or_nonfinite_16(<<126,0>>) = nonfinite
+#   bs_float_match:finite_or_nonfinite_16(<<124,0>>) = nonfinite
+#   bs_float_match:roundtrip_f32_overflow(1.5) = {finite,1.5}
+#   bs_float_match:roundtrip_f32_overflow(1.0e40) = nonfinite
+#   bs_float_match:match_f64(<<63,240,0,0,0,0,0,0>>) = 1.0
+#   bs_float_match:match_f64(<<127,248,0,0,0,0,0,0>>) = function_clause
+#   bs_float_match:match_f32(<<127,128,0,0>>) = function_clause
+#   bs_float_match:match_f16(<<126,0>>) = function_clause
+# ---------------------------------------------------------------------------
+[[entries]]
+name = "bs_float_match_fon64_finite"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_64"
+args = ["<<63,240,0,0,0,0,0,0>>"]
+expected_value = "{finite,1.0}"
+
+[[entries]]
+name = "bs_float_match_fon64_nan"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_64"
+args = ["<<127,248,0,0,0,0,0,0>>"]
+expected_value = "nonfinite"
+
+[[entries]]
+name = "bs_float_match_fon64_pos_inf"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_64"
+args = ["<<127,240,0,0,0,0,0,0>>"]
+expected_value = "nonfinite"
+
+[[entries]]
+name = "bs_float_match_fon64_neg_inf"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_64"
+args = ["<<255,240,0,0,0,0,0,0>>"]
+expected_value = "nonfinite"
+
+[[entries]]
+name = "bs_float_match_fon32_finite"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_32"
+args = ["<<63,128,0,0>>"]
+expected_value = "{finite,1.0}"
+
+[[entries]]
+name = "bs_float_match_fon32_nan"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_32"
+args = ["<<127,192,0,0>>"]
+expected_value = "nonfinite"
+
+[[entries]]
+name = "bs_float_match_fon32_pos_inf"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_32"
+args = ["<<127,128,0,0>>"]
+expected_value = "nonfinite"
+
+[[entries]]
+name = "bs_float_match_fon16_finite"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_16"
+args = ["<<60,0>>"]
+expected_value = "{finite,1.0}"
+
+[[entries]]
+name = "bs_float_match_fon16_nan"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_16"
+args = ["<<126,0>>"]
+expected_value = "nonfinite"
+
+[[entries]]
+name = "bs_float_match_fon16_pos_inf"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_16"
+args = ["<<124,0>>"]
+expected_value = "nonfinite"
+
+[[entries]]
+name = "bs_float_match_fon16_neg_inf"
+fixture = "bs_float_match"
+function = "finite_or_nonfinite_16"
+args = ["<<252,0>>"]
+expected_value = "nonfinite"
+
+[[entries]]
+name = "bs_float_match_roundtrip_finite"
+fixture = "bs_float_match"
+function = "roundtrip_f32_overflow"
+args = ["1.5"]
+expected_value = "{finite,1.5}"
+
+[[entries]]
+name = "bs_float_match_roundtrip_overflow_to_inf"
+fixture = "bs_float_match"
+function = "roundtrip_f32_overflow"
+args = ["1.0e40"]
+expected_value = "nonfinite"
+
+[[entries]]
+name = "bs_float_match_bare_f64_finite"
+fixture = "bs_float_match"
+function = "match_f64"
+args = ["<<63,240,0,0,0,0,0,0>>"]
+expected_value = "1.0"
+
+[[entries]]
+name = "bs_float_match_bare_f64_nan_function_clause"
+fixture = "bs_float_match"
+function = "match_f64"
+args = ["<<127,248,0,0,0,0,0,0>>"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "bs_float_match_bare_f32_inf_function_clause"
+fixture = "bs_float_match"
+function = "match_f32"
+args = ["<<127,128,0,0>>"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "bs_float_match_bare_f16_nan_function_clause"
+fixture = "bs_float_match"
+function = "match_f16"
+args = ["<<126,0>>"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+# ---------------------------------------------------------------------------
 # bin_match_bits fixture: bit-binary chunk 2 -- the MATCH side returns sub-byte
 # BitBinary tails.
 #

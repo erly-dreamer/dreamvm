@@ -118,6 +118,14 @@ pub enum BitExtractError {
     /// `erts_bs_get_float_2` (`erl_bits.c:578`), which is observed as a
     /// match failure at the call site.
     InvalidFloatSize,
+    /// `bs_get_float2` decoded a non-finite value (NaN or +/-infinity). OTP's
+    /// `erts_bs_get_float_2` runs `ERTS_FP_ERROR_THOROUGH(p, f.fd, return
+    /// THE_NON_VALUE)` after decoding (`erl_bits.c:574-592`): a non-finite
+    /// result returns `THE_NON_VALUE`, observed as a match failure (branch to
+    /// the fail label) at the call site -- NOT an exception. So matching
+    /// `<<F:N/float>>` against NaN / inf bytes fails the clause rather than
+    /// binding the non-finite float.
+    NonFiniteFloat,
 }
 
 impl BinaryMatchContext {
@@ -293,6 +301,18 @@ impl BinaryMatchContext {
             64 => f64::from_bits(bits),
             _ => unreachable!(),
         };
+
+        // OTP's erts_bs_get_float_2 rejects a non-finite decoded value:
+        // `ERTS_FP_ERROR_THOROUGH(p, f.fd, return THE_NON_VALUE)` (erl_bits.c
+        // :574-592). THE_NON_VALUE is observed as a match failure at the call
+        // site -- NOT an exception -- so matching `<<F:N/float>>` against NaN
+        // or +/-inf bytes fails the clause. The position was already advanced
+        // above; reverting keeps the commit-on-success discipline (a failed
+        // match must leave the context untouched for an alternative clause).
+        if !value.is_finite() {
+            self.bit_pos -= num_bits;
+            return Err(BitExtractError::NonFiniteFloat);
+        }
 
         Ok(Term::from(value))
     }
@@ -1314,5 +1334,53 @@ mod tests {
             c.get_float(64, FieldFlags::default()),
             Err(BitExtractError::NotEnoughBits)
         );
+    }
+
+    /// A non-finite decode (NaN / +/-inf) is rejected as a match failure, not
+    /// bound. OTP's `erts_bs_get_float_2` runs `ERTS_FP_ERROR_THOROUGH` after
+    /// decoding and returns `THE_NON_VALUE` for a non-finite result
+    /// (`erl_bits.c:574-592`), so `<<F:N/float>>` fails the clause on NaN/inf.
+    /// The position must be left unchanged so an alternative clause can match.
+    #[test]
+    fn get_float_non_finite_is_match_failure() {
+        // f64 NaN (0x7FF8...), +inf (0x7FF0...), -inf (0xFFF0...).
+        for bytes in [
+            [0x7F, 0xF8, 0, 0, 0, 0, 0, 0], // NaN
+            [0x7F, 0xF0, 0, 0, 0, 0, 0, 0], // +inf
+            [0xFF, 0xF0, 0, 0, 0, 0, 0, 0], // -inf
+        ] {
+            let mut c = ctx(&bytes);
+            assert_eq!(
+                c.get_float(64, FieldFlags::default()),
+                Err(BitExtractError::NonFiniteFloat),
+                "f64 non-finite {bytes:?} must fail the match"
+            );
+            assert_eq!(c.bit_pos(), 0, "a failed float match leaves the position");
+        }
+        // f32 +inf = 0x7F800000.
+        let mut c = ctx(&[0x7F, 0x80, 0, 0]);
+        assert_eq!(
+            c.get_float(32, FieldFlags::default()),
+            Err(BitExtractError::NonFiniteFloat)
+        );
+        assert_eq!(c.bit_pos(), 0);
+        // f16 NaN = 0x7E00, +inf = 0x7C00.
+        for bytes in [[0x7E, 0x00], [0x7C, 0x00]] {
+            let mut c = ctx(&bytes);
+            assert_eq!(
+                c.get_float(16, FieldFlags::default()),
+                Err(BitExtractError::NonFiniteFloat),
+                "f16 non-finite {bytes:?} must fail the match"
+            );
+            assert_eq!(c.bit_pos(), 0);
+        }
+        // A finite value still binds (regression guard for the happy path).
+        let mut c = ctx(&[0x3C, 0x00]); // f16 1.0
+        let t = c
+            .get_float(16, FieldFlags::default())
+            .expect("finite binds");
+        let v: f64 = t.try_into().expect("float");
+        assert_eq!(v, 1.0);
+        assert_eq!(c.bit_pos(), 16);
     }
 }

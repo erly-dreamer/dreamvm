@@ -437,6 +437,16 @@ static BIN_MATCH_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_match_bits.b
 // sub-byte clause -- notably hpax/HPACK HTTP/2 header decoding. Oracle values
 // pinned against OTP 29.0.1 in interp_oracle.toml.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Bit-syntax differential sweep: float SEGMENT MATCHING, NaN/inf rejection.
+// Matching `<<F:N/float>>` (16/32/64) against NaN or +/-inf bytes must FAIL the
+// clause (OTP's erts_bs_get_float_2 ERTS_FP_ERROR_THOROUGH -> THE_NON_VALUE,
+// erl_bits.c:574-592), not bind the non-finite float. Construction of a
+// non-finite float is allowed; only the match side rejects it. Pinned against
+// OTP 29.0.1 in interp_oracle.toml.
+// ---------------------------------------------------------------------------
+static BS_FLOAT_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bs_float_match.beam");
+
 static BS_MATCH_FAIL_RESTORE_BEAM: &[u8] = include_bytes!("../fixtures/bs_match_fail_restore.beam");
 
 // ---------------------------------------------------------------------------
@@ -1428,6 +1438,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bin_match" => BIN_MATCH_BEAM,
         // v0.6 bit-binary chunk 2: sub-byte BitBinary match tails.
         "bin_match_bits" => BIN_MATCH_BITS_BEAM,
+        // Bit-syntax sweep: float-segment match rejects NaN / +/-inf.
+        "bs_float_match" => BS_FLOAT_MATCH_BEAM,
         // P0 HTTP/2: failed sub-byte bs_match must restore the source binary.
         "bs_match_fail_restore" => BS_MATCH_FAIL_RESTORE_BEAM,
         // v0.6 bit-binary chunk 4: type-test + size BIFs on BitBinary.
@@ -1754,6 +1766,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bin_match_bits",
         "bitstring_badarg",
         "bitstring_predicates",
+        "bs_float_match",
         "bs_match_fail_restore",
         "bs_skip_utf_test",
         "bs_test_tail2_fixture",
