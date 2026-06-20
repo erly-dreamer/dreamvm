@@ -1238,6 +1238,29 @@ Items the design deliberately does NOT own (kept here):
   real tty), which the responder does NOT implement -- it intentionally
   answers `{error, enotsup}` for any non-`noshell` initial shell rather
   than half-starting a driver it cannot bring up.
+  **PRIORITIZED 2026-06-20 (Daniel): an interactive `iex` is UNUSABLE on DREAM
+  -- two concrete blockers in this stack:**
+  - **TAB auto-completion FREEZES the VM.** Pressing TAB in `iex` to trigger
+    completion locks DREAM up (a hang/deadlock, not a wrong result). TAB drives
+    the shell's expand path: the tty line-editor (`edlin`/`prim_tty`) sends an
+    expand request to the group's `expand_fun` (Elixir's `IEx.Autocomplete`),
+    which queries the running system. The freeze is almost certainly a
+    deadlock in the interactive io_server / group-leader expand request/response
+    cycle (same CLASS as the etop/eunit GL wedges -- a GL not servicing an
+    `io_request`, or the expand reply never delivered so the reader parks
+    forever). Repro: launch `iex` on DREAM, type a partial name, press TAB.
+    Root-cause the deadlock point (the expand `io_request` op, the
+    `prim_tty:read`/`edlin_expand` round-trip, the reader-park-vs-reply seam).
+  - **Output formatting (whitespace / newlines) is broken** -- iex renders
+    weird whitespace + newlines, making it unusable even without completion.
+    Likely the tty line-editor's cursor/redraw + `\r\n` handling (the
+    `prim_tty` put_chars/move/insert ops, the prompt redraw, multi-line result
+    rendering) or the io_request `put_chars` formatting through the interactive
+    group. Differential the exact byte stream `iex` writes to the tty on DREAM
+    vs OTP for a simple expression + prompt.
+  These two make `iex` (the primary Elixir developer REPL) unusable, so this is
+  the top user-facing interactive-stack priority. Investigate the deadlock +
+  the tty rendering together (they share the `prim_tty`/io_server/group seam).
 - **LiveDashboard OS-data page full web-boot acceptance smoke.** The
   `os_mon` native backend + the `:os_mon` application no-op are closed
   (O-1..O-6; the `os_mon_callback/0` MFA sequence returns real data
