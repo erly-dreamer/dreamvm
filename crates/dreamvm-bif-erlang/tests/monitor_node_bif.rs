@@ -96,7 +96,11 @@ fn dispatch(
 
 /// Assert an `Exception` is `error:notalive`.
 fn assert_notalive(err: dreamvm_error::Exception) {
-    assert_eq!(err.class, dreamvm_error::Class::Error, "class must be error");
+    assert_eq!(
+        err.class,
+        dreamvm_error::Class::Error,
+        "class must be error"
+    );
     match err.value.view() {
         ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),

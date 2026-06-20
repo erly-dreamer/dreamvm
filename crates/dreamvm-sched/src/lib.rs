@@ -4212,6 +4212,7 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::NodeUp {
+            is_hidden: false,
             node: "peer@host".to_string(),
             connection_id: None,
         }]);
@@ -4262,7 +4263,7 @@ mod tests {
     /// `lib/kernel/src/global.erl:1433`.
     #[test]
     fn apply_node_up_map_subscriber_gets_map_info() {
-        use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
+        use dreamvm_process::{MonitorNodesOpts, NodeTypeOpt, SpawnOpts};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -4283,7 +4284,7 @@ mod tests {
             .push(MonitorNodesOpts {
                 info_map: true,
                 conn_id: true,
-                node_type: false,
+                node_type: NodeTypeOpt::None,
                 reason: false,
             });
 
@@ -4299,7 +4300,7 @@ mod tests {
             .push(MonitorNodesOpts {
                 info_map: true,
                 conn_id: false,
-                node_type: true,
+                node_type: NodeTypeOpt::All,
                 reason: false,
             });
 
@@ -4315,7 +4316,7 @@ mod tests {
             .push(MonitorNodesOpts {
                 info_map: false,
                 conn_id: true,
-                node_type: false,
+                node_type: NodeTypeOpt::None,
                 reason: false,
             });
 
@@ -4331,13 +4332,14 @@ mod tests {
             .push(MonitorNodesOpts {
                 info_map: true,
                 conn_id: false,
-                node_type: false,
+                node_type: NodeTypeOpt::None,
                 reason: false,
             });
 
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::NodeUp {
+            is_hidden: false,
             node: "peer@host".to_string(),
             connection_id: Some(42),
         }]);
@@ -4449,6 +4451,202 @@ mod tests {
         }
     }
 
+    /// `monitor_nodes` `node_type` filtering + reporting for a HIDDEN peer.
+    ///
+    /// OTP's `send_nodes_mon_msgs` (`dist.c:6961-6979`) filters each
+    /// subscription by the peer's actual visibility:
+    ///   * a `node_type => visible` (or default-no-option) subscriber is NOT
+    ///     notified for a hidden node;
+    ///   * a `node_type => hidden` subscriber IS, and its Info reports
+    ///     `node_type => hidden`;
+    ///   * a `node_type => all` subscriber IS, and its Info reports the node's
+    ///     ACTUAL type (`hidden`), not a hardcoded `visible`.
+    ///
+    /// Before this fix DREAM ignored the peer's visibility: every subscriber was
+    /// notified and the reported `node_type` was always `visible`. A real
+    /// divergence -- a `visible`-only subscriber would wrongly receive
+    /// `{nodeup, HiddenNode, #{node_type => visible}}`.
+    ///
+    /// Differential oracle (OTP 29.0.1): a controller subscribes with
+    /// `#{node_type => all, nodedown_reason => true}` and a HIDDEN peer joins
+    /// (`erl -hidden` / a `peer` with no `?DFLAG_PUBLISHED`):
+    ///   `{nodeup, Peer, #{node_type => hidden}}`
+    ///   `{nodedown, Peer, #{node_type => hidden, nodedown_reason => connection_closed}}`
+    ///
+    /// OTP source: `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
+    /// (6961-6979 filter, 7021-7026 reported `type`).
+    #[test]
+    fn apply_node_up_down_hidden_peer_node_type_filter_and_report() {
+        use dreamvm_process::{MonitorNodesOpts, NodeTypeOpt, SpawnOpts};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // visible-only (the DEFAULT, no node_type option) -- must NOT see a
+        // hidden node up/down.
+        let visible_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        sched
+            .process_table_mut()
+            .get_mut(&visible_sub)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts {
+                info_map: true,
+                conn_id: false,
+                node_type: NodeTypeOpt::Visible,
+                reason: false,
+            });
+
+        // hidden-only -- must see the hidden node, Info reports `hidden`.
+        let hidden_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        sched
+            .process_table_mut()
+            .get_mut(&hidden_sub)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts {
+                info_map: true,
+                conn_id: false,
+                node_type: NodeTypeOpt::Hidden,
+                reason: false,
+            });
+
+        // all -- must see the hidden node, Info reports the ACTUAL type `hidden`.
+        let all_sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        sched
+            .process_table_mut()
+            .get_mut(&all_sub)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts {
+                info_map: true,
+                conn_id: false,
+                node_type: NodeTypeOpt::All,
+                reason: false,
+            });
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        // A HIDDEN peer joins.
+        sched.apply_dist_events(vec![DistEvent::NodeUp {
+            is_hidden: true,
+            node: "hidden@host".to_string(),
+            connection_id: Some(7),
+        }]);
+
+        let node_type_idx = sched.env.atom_table().intern("node_type").unwrap();
+        let hidden_idx = sched.env.atom_table().intern("hidden").unwrap();
+
+        // visible-only subscriber: NO message for a hidden node.
+        assert_eq!(
+            sched
+                .process_table()
+                .get(&visible_sub)
+                .unwrap()
+                .mailbox
+                .len(),
+            0,
+            "a visible-only monitor_nodes subscriber must NOT see a hidden node's nodeup"
+        );
+
+        // Helper: read the single message's node_type Info value (a 3-tuple with
+        // a flat-map Info).
+        let read_node_type = |sched: &Scheduler, pid: &ErlPid| -> Term {
+            let proc = sched.process_table().get(pid).unwrap();
+            assert_eq!(proc.mailbox.len(), 1, "subscriber gets exactly one message");
+            match proc.mailbox.peek_all()[0].view() {
+                ReprView::Tuple(elems) if elems.len() == 3 => {
+                    let pairs: Vec<(Term, Term)> = match elems[2].view() {
+                        ReprView::Map(sm) => sm.iter().cloned().collect(),
+                        ReprView::HamtMap(hm) => {
+                            hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        }
+                        other => panic!("Info must be a MAP; got {other:?}"),
+                    };
+                    pairs
+                        .iter()
+                        .find(|(k, _)| {
+                            matches!(k.view(), ReprView::Atom(idx) if *idx == node_type_idx)
+                        })
+                        .map(|(_, v)| v.clone())
+                        .expect("Info map must carry the node_type key")
+                }
+                other => panic!("subscriber must get a 3-tuple; got {other:?}"),
+            }
+        };
+
+        // hidden-only + all subscribers: get the nodeup, node_type => hidden.
+        let hidden_nt = read_node_type(&sched, &hidden_sub);
+        assert!(
+            matches!(hidden_nt.view(), ReprView::Atom(idx) if *idx == hidden_idx),
+            "hidden-only subscriber must report node_type => hidden; got {hidden_nt:?}"
+        );
+        let all_nt = read_node_type(&sched, &all_sub);
+        assert!(
+            matches!(all_nt.view(), ReprView::Atom(idx) if *idx == hidden_idx),
+            "all subscriber must report the ACTUAL node_type => hidden (not visible); got {all_nt:?}"
+        );
+
+        // Now the hidden peer goes down. Same filtering applies.
+        sched.apply_dist_events(vec![DistEvent::NodeDown {
+            is_hidden: true,
+            node: "hidden@host".to_string(),
+            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            link_pairs: vec![],
+            local_monitors: vec![],
+        }]);
+
+        // visible-only: STILL no message (neither nodeup nor nodedown).
+        assert_eq!(
+            sched
+                .process_table()
+                .get(&visible_sub)
+                .unwrap()
+                .mailbox
+                .len(),
+            0,
+            "a visible-only subscriber must NOT see a hidden node's nodedown either"
+        );
+
+        let nodedown_idx = sched.env.atom_table().intern("nodedown").unwrap();
+        // hidden-only subscriber: now has 2 messages (nodeup + nodedown); the
+        // second is the nodedown reporting node_type => hidden.
+        let hidden_proc = sched.process_table().get(&hidden_sub).unwrap();
+        assert_eq!(
+            hidden_proc.mailbox.len(),
+            2,
+            "hidden-only subscriber sees both the nodeup and the nodedown"
+        );
+        match hidden_proc.mailbox.peek_all()[1].view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodedown_idx),
+                    "second message must be a nodedown"
+                );
+                let pairs: Vec<(Term, Term)> = match elems[2].view() {
+                    ReprView::Map(sm) => sm.iter().cloned().collect(),
+                    ReprView::HamtMap(hm) => {
+                        hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                    }
+                    other => panic!("nodedown Info must be a MAP; got {other:?}"),
+                };
+                let nt = pairs
+                    .iter()
+                    .find(|(k, _)| matches!(k.view(), ReprView::Atom(idx) if *idx == node_type_idx))
+                    .map(|(_, v)| v.clone())
+                    .expect("nodedown Info must carry node_type");
+                assert!(
+                    matches!(nt.view(), ReprView::Atom(idx) if *idx == hidden_idx),
+                    "nodedown node_type must report hidden; got {nt:?}"
+                );
+            }
+            other => panic!("hidden subscriber nodedown must be a 3-tuple; got {other:?}"),
+        }
+    }
+
     /// A SINGLE process holding TWO DISTINCT `monitor_nodes` subscriptions must
     /// receive TWO distinct nodeup messages -- one per subscription -- on a
     /// single nodeup event. This is the case the prior aggregate-counter model
@@ -4468,7 +4666,7 @@ mod tests {
     /// per-monitor `erts_monitor_list_foreach` emit loop).
     #[test]
     fn apply_node_up_one_process_two_distinct_subscriptions_gets_two_messages() {
-        use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
+        use dreamvm_process::{MonitorNodesOpts, NodeTypeOpt, SpawnOpts};
 
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
@@ -4481,19 +4679,20 @@ mod tests {
             flags.monitor_nodes.push(MonitorNodesOpts {
                 info_map: true,
                 conn_id: true,
-                node_type: false,
+                node_type: NodeTypeOpt::None,
                 reason: false,
             });
             flags.monitor_nodes.push(MonitorNodesOpts {
                 info_map: true,
                 conn_id: false,
-                node_type: true,
+                node_type: NodeTypeOpt::All,
                 reason: false,
             });
         }
 
         sched.process_table_mut().take_pending_wakeups();
         sched.apply_dist_events(vec![DistEvent::NodeUp {
+            is_hidden: false,
             node: "peer@host".to_string(),
             connection_id: Some(42),
         }]);
@@ -4602,6 +4801,7 @@ mod tests {
         // Apply NodeDown: link (linker, remote), local-origin monitor (watcher
         // -> remote via monitor_ref).
         sched.apply_dist_events(vec![DistEvent::NodeDown {
+            is_hidden: false,
             node: "gone@host".to_string(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             link_pairs: vec![(DreamPid::new(linker.clone()), DreamPid::new(remote.clone()))],
