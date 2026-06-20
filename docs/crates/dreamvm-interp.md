@@ -93,6 +93,19 @@ interpreter IR/dispatch-encoding rework is closed as a v0.6 lever (measured
 exhausted). Parallelism (`dreamvm-sched` R6) is scaling-hygiene -- it stops
 DREAM getting *worse* with cores but does not close a per-thread gap.
 
+**Data point -- compile-time dispatch cost (qlc parse transform, 2026-06-20).**
+The cliff shows at *compile* time too, not just at runtime: `dream escript`
+source-compiling a module with several `qlc:q` join-comprehensions runs the qlc
+parse transform on DREAM's interpreter at ~6s per join-query (vs milliseconds on
+C BEAM), so a multi-join driver overruns a normal test timeout. The qlc *runtime*
+answers are byte-identical to OTP (the `dream_qlc_engine_diff` differential lock
+proves it); only the source-compile latency differs. This is the same dispatch
+residual measured at the compiler -- the qlc transform is dispatch-heavy stdlib
+bytecode -- NOT a qlc-engine bug and NOT a new lever. The fixture compiles with
+`erlc` (the real-world qlc usage: apps ship compiled `.beam`) to isolate the
+engine; closing the source-compile latency is the same JIT/dispatch work tracked
+above. No separate action item.
+
 ## v0.5 K1 -- blocking-I/O BIF trapping + reduction charging
 
 - **`InterpError::Trapped { resume_ip }`.** A new dispatch outcome alongside
