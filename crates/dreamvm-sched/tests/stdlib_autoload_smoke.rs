@@ -1020,3 +1020,421 @@ fn kernel_trace_session_smoke() {
     assert_ok(outcome, "kernel:trace session API");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Part A: pure-Erlang container modules -- deep differential vs C BEAM
+// ---------------------------------------------------------------------------
+
+/// Shared exercise body for the container deep-differential. Both the OTP
+/// oracle (run via `escript`) and the DREAM smoke module embed THIS EXACT
+/// logic, so the only variable is the VM. It walks the edge-heavy surface of
+/// `array`, `sets` (v1 + v2), `dict`, `orddict`, `gb_trees`, `gb_sets`,
+/// `queue`, and `proplists` -- including the badarg paths (`gb_trees:insert`
+/// on an existing key, `delete` vs `delete_any`, fixed-array out-of-range,
+/// `dict:fetch` on a missing key, `queue:split` past the end) captured with
+/// `catch` so the *exact* error tuple shape participates in the ETF.
+///
+/// `payload/0` returns `term_to_binary(Result)` where `Result` is a nested
+/// list of `{Label, Value}` pairs. Byte-equality of the two ETF blobs proves
+/// DREAM's interpreter -- and the term / list / map BIFs these pure-Erlang
+/// modules sit on -- reproduces C BEAM down to every field and every error
+/// reason. Any single divergence flips the blob.
+///
+/// `catch` is used deliberately for the badarg paths; the stacktrace tail is
+/// NOT part of the captured value (we capture `{'EXIT', {Reason, _Stack}}`
+/// via `err_reason/1`, which strips the trace) so the harness-specific call
+/// stack does not leak into the oracle.
+const CONTAINERS_BODY: &str = "\
+    err_reason(F) ->\n\
+        try F() of V -> {ok, V}\n\
+        catch C:R -> {err, C, R} end.\n\
+    \n\
+    array_part() ->\n\
+        A0 = array:new(),\n\
+        A1 = array:set(5, x, A0),\n\
+        S0 = array:set(4, v4, array:set(1, v1, array:new())),\n\
+        SD = array:set(2, special, array:new(5, {default, special})),\n\
+        Big = lists:foldl(fun(I,A)->array:set(I, I*I, A) end, array:new(), lists:seq(0,99)),\n\
+        Sparse = array:set(1000, top, array:set(10, ten, array:new())),\n\
+        [{new0_size, array:size(A0)},\n\
+         {new0_fixed, array:is_fix(A0)},\n\
+         {new_n10_fixed, array:is_fix(array:new(10))},\n\
+         {new_default, array:default(array:new(10, {default,foo}))},\n\
+         {opts_size, array:size(array:new([{size,5},{default,0}]))},\n\
+         {get_unset, array:get(0, A0)},\n\
+         {set_ext_size, array:size(A1)},\n\
+         {get_after_set, array:get(5, A1)},\n\
+         {get_gap, array:get(3, A1)},\n\
+         {fixed_set_oob, err_reason(fun() -> array:set(10, x, array:new(3)) end)},\n\
+         {fixed_get_oob, err_reason(fun() -> array:get(10, array:new(3)) end)},\n\
+         {get_neg, err_reason(fun() -> array:get(-1, A0) end)},\n\
+         {bad_index_atom, err_reason(fun() -> array:get(foo, array:new(3)) end)},\n\
+         {bad_opt, err_reason(fun() -> array:new([{bad,opt}]) end)},\n\
+         {resize_neg, err_reason(fun() -> array:resize(-1, array:new()) end)},\n\
+         {resize_size, array:size(array:resize(8, A1))},\n\
+         {from_list, array:to_list(array:from_list([a,b,c]))},\n\
+         {to_orddict, array:to_orddict(array:from_list([a,b,c]))},\n\
+         {from_list_default, array:default(array:from_list([a,b,c], default0))},\n\
+         {sparse_to_list, array:sparse_to_list(S0)},\n\
+         {to_list_full, array:to_list(S0)},\n\
+         {sparse_size, array:sparse_size(S0)},\n\
+         {sparse_foldl, array:sparse_foldl(fun(I,V,Acc)->[{I,V}|Acc] end, [], S0)},\n\
+         {sparse_foldr, array:sparse_foldr(fun(I,V,Acc)->[{I,V}|Acc] end, [], S0)},\n\
+         {foldl_full, array:foldl(fun(I,V,Acc)->[{I,V}|Acc] end, [], S0)},\n\
+         {map, array:to_list(array:map(fun(_I,V)->V*10 end, array:from_list([1,2,3])))},\n\
+         {foldr, array:foldr(fun(I,V,Acc)->[{I,V}|Acc] end, [], array:from_list([1,2,3]))},\n\
+         {sparse_skips_explicit_default, array:sparse_to_list(SD)},\n\
+         {relax_fixed, array:is_fix(array:relax(array:new(3)))},\n\
+         {is_array_true, array:is_array(array:new())},\n\
+         {is_array_false, array:is_array([1,2,3])},\n\
+         {is_array_tuple, array:is_array({a,b})},\n\
+         {reset_to_default, array:get(0, array:reset(0, array:from_list([10,20,30])))},\n\
+         {reset_sparse, array:sparse_to_list(array:reset(0, array:from_list([10,20,30])))},\n\
+         {big_get_99, array:get(99, Big)},\n\
+         {big_get_100, array:get(100, Big)},\n\
+         {sparse_big, array:sparse_to_list(Sparse)},\n\
+         {sparse_big_size, array:size(Sparse)},\n\
+         {sparse_big_count, array:sparse_foldl(fun(_,_,N)->N+1 end, 0, Sparse)}].\n\
+    \n\
+    sets_part() ->\n\
+        A = sets:from_list([1,2,3,4]),\n\
+        B = sets:from_list([3,4,5,6]),\n\
+        SS = sets:from_list(lists:seq(1,100) ++ lists:seq(50,150)),\n\
+        [{new_is_map, is_map(sets:new())},\n\
+         {new_is_set, sets:is_set(sets:new())},\n\
+         {v2_is_map, is_map(sets:new([{version,2}]))},\n\
+         {v1_is_map, is_map(sets:new([{version,1}]))},\n\
+         {size_add, sets:size(sets:add_element(a, sets:add_element(b, sets:add_element(a, sets:new()))))},\n\
+         {del_then_member, sets:is_element(a, sets:del_element(a, sets:from_list([a,b])))},\n\
+         {del_missing_size, sets:size(sets:del_element(zzz, sets:from_list([a,b])))},\n\
+         {to_list_sorted, lists:sort(sets:to_list(sets:from_list([3,1,2,1,3])))},\n\
+         {union, lists:sort(sets:to_list(sets:union(A,B)))},\n\
+         {intersection, lists:sort(sets:to_list(sets:intersection(A,B)))},\n\
+         {subtract, lists:sort(sets:to_list(sets:subtract(A,B)))},\n\
+         {is_subset_t, sets:is_subset(sets:from_list([1,2]), A)},\n\
+         {is_subset_f, sets:is_subset(B, A)},\n\
+         {is_disjoint_t, sets:is_disjoint(sets:from_list([9,10]), A)},\n\
+         {is_disjoint_f, sets:is_disjoint(B, A)},\n\
+         {union_list, lists:sort(sets:to_list(sets:union([A,B,sets:from_list([7])])))},\n\
+         {fold_sum, sets:fold(fun(E,Acc)->E+Acc end, 0, A)},\n\
+         {filter, lists:sort(sets:to_list(sets:filter(fun(E)->E rem 2 =:= 0 end, A)))},\n\
+         {map27, lists:sort(sets:to_list(sets:map(fun(E)->E*2 end, A)))},\n\
+         {filtermap27, lists:sort(sets:to_list(sets:filtermap(fun(E)-> case E rem 2 of 0 -> {true,E*100}; _ -> false end end, A)))},\n\
+         {v1_to_list_sorted, lists:sort(sets:to_list(sets:from_list([5,3,1], [{version,1}])))},\n\
+         {v1_union_v2, lists:sort(sets:to_list(sets:union(sets:from_list([5,3,1], [{version,1}]), sets:from_list([1,2]))))},\n\
+         {is_set_list, sets:is_set([1,2,3])},\n\
+         {card, sets:size(SS)}].\n\
+    \n\
+    dict_part(M) ->\n\
+        D1 = M:store(b, 2, M:store(a, 1, M:new())),\n\
+        DM = M:from_list([{x,1},{y,2},{z,3}]),\n\
+        D7 = M:append(lst, 2, M:append(lst, 1, D1)),\n\
+        DT = M:from_list([{{k,I}, I} || I <- lists:seq(1,30)]),\n\
+        [{empty_size, M:size(M:new())},\n\
+         {size, M:size(D1)},\n\
+         {fetch, M:fetch(a, D1)},\n\
+         {find_ok, M:find(a, D1)},\n\
+         {find_err, M:find(zzz, D1)},\n\
+         {fetch_missing, err_reason(fun() -> M:fetch(zzz, D1) end)},\n\
+         {is_key_t, M:is_key(a, D1)},\n\
+         {is_key_f, M:is_key(z, D1)},\n\
+         {store_overwrite, M:fetch(a, M:store(a, 100, D1))},\n\
+         {erase, lists:sort(M:to_list(M:erase(a, D1)))},\n\
+         {erase_missing, lists:sort(M:to_list(M:erase(zzz, D1)))},\n\
+         {update, M:fetch(a, M:update(a, fun(V) -> V + 10 end, D1))},\n\
+         {update_missing, err_reason(fun() -> M:update(zzz, fun(V)->V end, D1) end)},\n\
+         {update_default, M:fetch(zzz, M:update(zzz, fun(V) -> V + 1 end, 99, D1))},\n\
+         {update_default_exist, M:fetch(a, M:update(a, fun(V) -> V + 1 end, 99, D1))},\n\
+         {update_counter, M:fetch(cnt, M:update_counter(cnt, 5, M:update_counter(cnt, 3, D1)))},\n\
+         {append, M:fetch(lst, D7)},\n\
+         {append_list, M:fetch(lst, M:append_list(lst, [3,4], D7))},\n\
+         {append_list_new, M:fetch(new, M:append_list(new, [a,b], D1))},\n\
+         {fold, lists:sort(M:fold(fun(K,V,Acc)->[{K,V}|Acc] end, [], DM))},\n\
+         {map, lists:sort(M:to_list(M:map(fun(_K,V)->V*10 end, DM)))},\n\
+         {filter, lists:sort(M:to_list(M:filter(fun(_K,V)->V>1 end, DM)))},\n\
+         {from_list_dup, M:fetch(k, M:from_list([{k,1},{k,2},{k,3}]))},\n\
+         {merge, lists:sort(M:to_list(M:merge(fun(_K,V1,V2)->V1+V2 end, M:from_list([{a,1},{b,2}]), M:from_list([{b,20},{c,30}]))))},\n\
+         {fetch_keys, lists:sort(M:fetch_keys(DM))},\n\
+         {tuple_key, M:fetch({k,15}, DT)},\n\
+         {tuple_size, M:size(DT)},\n\
+         {merge_collide, M:fetch({k,15}, M:merge(fun(_,V1,V2)->V1+V2 end, DT, M:from_list([{{k,15}, 1000}])))}].\n\
+    \n\
+    gbt_part() ->\n\
+        T0 = gb_trees:empty(),\n\
+        T1 = gb_trees:insert(2, b, gb_trees:insert(1, a, T0)),\n\
+        Big = gb_trees:from_orddict([{K,K*10} || K <- [1,2,3,4,5]]),\n\
+        Wide = gb_trees:from_orddict([{I, I} || I <- lists:seq(1,50)]),\n\
+        MK = gb_trees:from_orddict(lists:sort([{3.0,a},{1,b},{atom,c},{<<\"bin\">>,d},{[1],e},{{t},f}])),\n\
+        {SK,SV,_} = gb_trees:take_smallest(Big),\n\
+        {LK,LV,_} = gb_trees:take_largest(Big),\n\
+        [{empty_size, gb_trees:size(T0)},\n\
+         {is_empty, gb_trees:is_empty(T0)},\n\
+         {size, gb_trees:size(T1)},\n\
+         {lookup_ok, gb_trees:lookup(1, T1)},\n\
+         {lookup_none, gb_trees:lookup(99, T1)},\n\
+         {get, gb_trees:get(2, T1)},\n\
+         {get_missing, err_reason(fun() -> gb_trees:get(99, T1) end)},\n\
+         {is_defined_t, gb_trees:is_defined(1, T1)},\n\
+         {insert_dup, err_reason(fun() -> gb_trees:insert(1, z, T1) end)},\n\
+         {enter_upsert, gb_trees:get(1, gb_trees:enter(1, updated, T1))},\n\
+         {enter_new, gb_trees:get(5, gb_trees:enter(5, e, T1))},\n\
+         {update, gb_trees:get(1, gb_trees:update(1, upd, T1))},\n\
+         {update_missing, err_reason(fun() -> gb_trees:update(99, x, T1) end)},\n\
+         {from_orddict, gb_trees:to_list(Big)},\n\
+         {delete, gb_trees:to_list(gb_trees:delete(3, Big))},\n\
+         {delete_missing, err_reason(fun() -> gb_trees:delete(99, Big) end)},\n\
+         {delete_any_missing, gb_trees:to_list(gb_trees:delete_any(99, Big))},\n\
+         {smallest, gb_trees:smallest(Big)},\n\
+         {largest, gb_trees:largest(Big)},\n\
+         {take_smallest, {SK,SV}},\n\
+         {take_largest, {LK,LV}},\n\
+         {take_missing, err_reason(fun() -> gb_trees:take(99, Big) end)},\n\
+         {take_any_missing, gb_trees:take_any(99, Big)},\n\
+         {keys, gb_trees:keys(Big)},\n\
+         {values, gb_trees:values(Big)},\n\
+         {balance, gb_trees:to_list(gb_trees:balance(Big))},\n\
+         {map, gb_trees:to_list(gb_trees:map(fun(K,V)->K+V end, Big))},\n\
+         {iter, gbt_iter(gb_trees:iterator(Big), [])},\n\
+         {iter_from, gbt_iter(gb_trees:iterator_from(3, Big), [])},\n\
+         {smallest_empty, err_reason(fun() -> gb_trees:smallest(T0) end)},\n\
+         {balance_eq, gb_trees:to_list(Wide) =:= gb_trees:to_list(gb_trees:balance(Wide))},\n\
+         {mixed_keys, gb_trees:keys(MK)}].\n\
+    \n\
+    gbs_part() ->\n\
+        G1 = gb_sets:from_list([3,1,2,1,3]),\n\
+        GMixed = gb_sets:from_list([3, 1.0, atom, <<\"b\">>, [x], {t}, 2]),\n\
+        {TS,_} = gb_sets:take_smallest(G1),\n\
+        [{empty_size, gb_sets:size(gb_sets:empty())},\n\
+         {from_list, gb_sets:to_list(G1)},\n\
+         {size, gb_sets:size(G1)},\n\
+         {is_member_t, gb_sets:is_member(2, G1)},\n\
+         {is_member_f, gb_sets:is_member(9, G1)},\n\
+         {insert_dup, err_reason(fun() -> gb_sets:insert(2, G1) end)},\n\
+         {add_dup, gb_sets:to_list(gb_sets:add(2, G1))},\n\
+         {add_element, gb_sets:to_list(gb_sets:add_element(9, G1))},\n\
+         {delete_missing, err_reason(fun() -> gb_sets:delete(99, G1) end)},\n\
+         {delete_any_missing, gb_sets:to_list(gb_sets:delete_any(99, G1))},\n\
+         {delete, gb_sets:to_list(gb_sets:delete(2, G1))},\n\
+         {smallest, gb_sets:smallest(G1)},\n\
+         {largest, gb_sets:largest(G1)},\n\
+         {take_smallest, TS},\n\
+         {smallest_empty, err_reason(fun() -> gb_sets:smallest(gb_sets:empty()) end)},\n\
+         {union, gb_sets:to_list(gb_sets:union(G1, gb_sets:from_list([3,4,5])))},\n\
+         {intersection, gb_sets:to_list(gb_sets:intersection(G1, gb_sets:from_list([2,3,9])))},\n\
+         {subtract, gb_sets:to_list(gb_sets:subtract(G1, gb_sets:from_list([2])))},\n\
+         {is_subset_t, gb_sets:is_subset(gb_sets:from_list([1,2]), G1)},\n\
+         {is_disjoint_t, gb_sets:is_disjoint(gb_sets:from_list([7,8]), G1)},\n\
+         {filter, gb_sets:to_list(gb_sets:filter(fun(E)->E>1 end, G1))},\n\
+         {fold, gb_sets:fold(fun(E,A)->E+A end, 0, G1)},\n\
+         {iter, gbs_iter(gb_sets:iterator(G1), [])},\n\
+         {iter_from, gbs_iter(gb_sets:iterator_from(2, G1), [])},\n\
+         {mixed_order, gb_sets:to_list(GMixed)},\n\
+         {iter_mixed, gbs_iter(gb_sets:iterator(GMixed), [])}].\n\
+    \n\
+    queue_part() ->\n\
+        Q0 = queue:new(),\n\
+        Q1 = queue:in(3, queue:in(2, queue:in(1, Q0))),\n\
+        QL = queue:from_list([a,b,c,d,e]),\n\
+        {O1, Q2} = queue:out(Q1),\n\
+        {O2, Q3} = queue:out_r(Q1),\n\
+        {SA, SB} = queue:split(2, QL),\n\
+        Q5 = lists:foldl(fun(X,Q)->queue:in(X,Q) end, queue:new(), lists:seq(1,20)),\n\
+        SplitMatch = lists:all(fun(N) ->\n\
+            {A,B} = queue:split(N, Q5),\n\
+            {LA,LB} = lists:split(N, lists:seq(1,20)),\n\
+            queue:to_list(A) =:= LA andalso queue:to_list(B) =:= LB\n\
+          end, lists:seq(0,20)),\n\
+        [{is_empty, queue:is_empty(Q0)},\n\
+         {is_queue_no, queue:is_queue([1,2])},\n\
+         {to_list, queue:to_list(Q1)},\n\
+         {len, queue:len(Q1)},\n\
+         {peek, queue:peek(Q1)},\n\
+         {peek_r, queue:peek_r(Q1)},\n\
+         {get, queue:get(Q1)},\n\
+         {get_r, queue:get_r(Q1)},\n\
+         {out, O1},\n\
+         {out_rest, queue:to_list(Q2)},\n\
+         {out_r, O2},\n\
+         {out_r_rest, queue:to_list(Q3)},\n\
+         {out_empty, element(1, queue:out(Q0))},\n\
+         {peek_empty, queue:peek(Q0)},\n\
+         {in_r, queue:to_list(queue:in_r(0, Q1))},\n\
+         {reverse, queue:to_list(queue:reverse(QL))},\n\
+         {head, queue:head(QL)},\n\
+         {tail, queue:to_list(queue:tail(QL))},\n\
+         {daeh, queue:daeh(QL)},\n\
+         {liat, queue:to_list(queue:liat(QL))},\n\
+         {head_empty, err_reason(fun() -> queue:head(Q0) end)},\n\
+         {split_a, queue:to_list(SA)},\n\
+         {split_b, queue:to_list(SB)},\n\
+         {split0_a, queue:to_list(element(1, queue:split(0, QL)))},\n\
+         {split_all_b, queue:to_list(element(2, queue:split(5, QL)))},\n\
+         {split_oob, err_reason(fun() -> queue:split(99, QL) end)},\n\
+         {join, queue:to_list(queue:join(queue:from_list([1,2]), queue:from_list([3,4])))},\n\
+         {join_empty_l, queue:to_list(queue:join(Q0, QL))},\n\
+         {filter, queue:to_list(queue:filter(fun(X)->X rem 2 =:= 0 end, queue:from_list([1,2,3,4,5,6])))},\n\
+         {filter_expand, queue:to_list(queue:filter(fun(X)->[X,X] end, queue:from_list([1,2])))},\n\
+         {filtermap, queue:to_list(queue:filtermap(fun(X)-> case X rem 2 of 0 -> {true, X*10}; _ -> false end end, queue:from_list([1,2,3,4])))},\n\
+         {member_t, queue:member(c, QL)},\n\
+         {member_f, queue:member(z, QL)},\n\
+         {all, queue:all(fun(X)->X>0 end, queue:from_list([1,2,3]))},\n\
+         {any, queue:any(fun(X)->X>2 end, queue:from_list([1,2,3]))},\n\
+         {delete, queue:to_list(queue:delete(c, QL))},\n\
+         {delete_r, queue:to_list(queue:delete_r(c, QL))},\n\
+         {fold, queue:fold(fun(X,A)->X+A end, 0, queue:from_list([1,2,3,4]))},\n\
+         {split_match, SplitMatch},\n\
+         {join3, queue:to_list(queue:join(queue:join(queue:from_list([1,2]),queue:from_list([3])),queue:from_list([4,5])))}].\n\
+    \n\
+    proplists_part() ->\n\
+        PL = [{a,1},{b,2},a,{c,3},{a,99},b,{d,[x]}],\n\
+        [{get_value, proplists:get_value(a, PL)},\n\
+         {get_value_atom, proplists:get_value(a, [a,{b,2}])},\n\
+         {get_value_missing, proplists:get_value(zzz, PL)},\n\
+         {get_value_default, proplists:get_value(zzz, PL, dflt)},\n\
+         {get_value_first_wins, proplists:get_value(a, [{a,1},{a,2}])},\n\
+         {get_all_values, proplists:get_all_values(a, PL)},\n\
+         {lookup, proplists:lookup(a, PL)},\n\
+         {lookup_atom, proplists:lookup(b, PL)},\n\
+         {lookup_missing, proplists:lookup(zzz, PL)},\n\
+         {lookup_all, proplists:lookup_all(a, PL)},\n\
+         {is_defined_t, proplists:is_defined(a, PL)},\n\
+         {is_defined_atom, proplists:is_defined(b, PL)},\n\
+         {is_defined_f, proplists:is_defined(zzz, PL)},\n\
+         {delete, proplists:delete(a, PL)},\n\
+         {get_bool_atom, proplists:get_bool(b, [a,b,c])},\n\
+         {get_bool_true, proplists:get_bool(x, [{x,true}])},\n\
+         {get_bool_false, proplists:get_bool(x, [{x,false}])},\n\
+         {get_bool_nonbool, proplists:get_bool(x, [{x,5}])},\n\
+         {get_bool_missing, proplists:get_bool(zzz, PL)},\n\
+         {get_keys, lists:sort(proplists:get_keys(PL))},\n\
+         {append_values, proplists:append_values(a, [{a,[1,2]},{a,[3]},{a,4}])},\n\
+         {unfold, proplists:unfold([a,{b,2},{c,true}])},\n\
+         {compact, proplists:compact([{a,true},{b,2},{c,true}])},\n\
+         {normalize_alias, proplists:normalize([{foo,1},bar], [{aliases,[{foo,baz}]},{negations,[{no_bar,bar}]}])},\n\
+         {substitute_aliases, proplists:substitute_aliases([{a,alpha},{b,beta}], PL)},\n\
+         {subst_chain, proplists:substitute_aliases([{a,b},{b,c}], [{a,1},{b,2}])},\n\
+         {substitute_negations, proplists:substitute_negations([{no_a,a}], [no_a,{b,2}])},\n\
+         {expand, proplists:expand([{{enable,true},[{a,1},{b,2}]}], [enable,{c,3}])},\n\
+         {expand_noexpand, proplists:expand([{{enable,true},[{a,1}]}], [{c,3}])},\n\
+         {expand_multi, proplists:expand([{{v,1},[{x,a}]},{{v,2},[{x,b}]}], [{v,2},{y,9}])},\n\
+         {split, proplists:split([{a,1},b,{c,3},{a,2},d], [a,c])},\n\
+         {property_kv, proplists:property(foo, 1)},\n\
+         {to_map, lists:sort(maps:to_list(proplists:to_map([{a,1},a,{b,2},{a,99}])))},\n\
+         {from_map, lists:sort(proplists:from_map(#{a=>1, b=>2}))}].\n\
+    \n\
+    payload() ->\n\
+        term_to_binary(\n\
+          [{array, array_part()},\n\
+           {sets, sets_part()},\n\
+           {dict, dict_part(dict)},\n\
+           {orddict, dict_part(orddict)},\n\
+           {gb_trees, gbt_part()},\n\
+           {gb_sets, gbs_part()},\n\
+           {queue, queue_part()},\n\
+           {proplists, proplists_part()}]).\n\
+    \n\
+    gbt_iter(It, Acc) ->\n\
+        case gb_trees:next(It) of\n\
+            {K, V, It2} -> gbt_iter(It2, [{K,V}|Acc]);\n\
+            none -> lists:reverse(Acc)\n\
+        end.\n\
+    \n\
+    gbs_iter(It, Acc) ->\n\
+        case gb_sets:next(It) of\n\
+            {E, It2} -> gbs_iter(It2, [E|Acc]);\n\
+            none -> lists:reverse(Acc)\n\
+        end.\n";
+
+/// Drive the OTP oracle for the container body: run it under `escript`, write
+/// the raw ETF to a file, and return those bytes.
+fn containers_oracle_etf(escript: &Path, dir: &Path) -> Vec<u8> {
+    let etf_path = dir.join("containers_oracle.etf");
+    let src = format!(
+        "-module(containers_oracle).\n\
+         -export([main/1]).\n\
+         main([Out]) -> ok = file:write_file(Out, payload()).\n\
+         {CONTAINERS_BODY}"
+    );
+    let erl = dir.join("containers_oracle.erl");
+    std::fs::write(&erl, src).expect("write oracle .erl");
+    let out = Command::new(escript)
+        .arg(&erl)
+        .arg(&etf_path)
+        .output()
+        .expect("spawn escript oracle");
+    assert!(
+        out.status.success(),
+        "escript container oracle failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(&etf_path).expect("read container oracle ETF")
+}
+
+/// Deep differential for the pure-Erlang container modules: run the edge-heavy
+/// `array` / `sets` / `dict` / `orddict` / `gb_trees` / `gb_sets` / `queue` /
+/// `proplists` exercise through DREAM's interpreter and assert the
+/// `term_to_binary` of the full result -- values *and* error-tuple shapes -- is
+/// byte-identical to OTP 29.0.1's. These modules are pure Erlang sitting on the
+/// term / list / map BIFs, so any divergence is a VM (or BIF) bug, not a
+/// wrapper gap.
+///
+/// This probe found NO divergence: DREAM reproduces OTP exactly across the full
+/// edge surface, including the badarg paths (`gb_trees:insert` on an existing
+/// key, `delete` vs `delete_any`, fixed-array out-of-range, `dict:fetch` on a
+/// missing key, `queue:split` past the end) and the subtle `array` sparse /
+/// default semantics. It guards against a future regression in the term BIFs
+/// these modules lean on.
+#[test]
+fn containers_deep_differential() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
+        return;
+    };
+    let Some(escript) = escript_path() else {
+        eprintln!("SKIP: mise OTP 29.0.1 escript not installed");
+        return;
+    };
+    let dir = unique_tmpdir("containers-diff");
+
+    // OTP oracle ETF.
+    let oracle = containers_oracle_etf(&escript, &dir);
+    assert!(!oracle.is_empty(), "oracle ETF must be non-empty");
+
+    // DREAM: same body, but run/0 RETURNS the binary so the harness can read it.
+    let src = format!(
+        "-module(containers_diff).\n\
+         -export([run/0]).\n\
+         run() -> payload().\n\
+         {CONTAINERS_BODY}"
+    );
+    let erl = dir.join("containers_diff.erl");
+    std::fs::write(&erl, &src).expect("write dream .erl");
+    let out = Command::new(&erlc)
+        .arg("-o")
+        .arg(&dir)
+        .arg(&erl)
+        .output()
+        .expect("spawn erlc");
+    assert!(
+        out.status.success(),
+        "erlc failed for containers_diff:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let outcome = drive_smoke(&dir, "containers_diff", &[kernel_ebin()], 200_000);
+    let dream = expect_binary(outcome, "containers_deep_differential");
+
+    assert_eq!(
+        dream,
+        oracle,
+        "container ETF diverged: DREAM produced different results / error shapes \
+         than C BEAM across array/sets/dict/orddict/gb_trees/gb_sets/queue/proplists. \
+         DREAM={} bytes, OTP={} bytes.",
+        dream.len(),
+        oracle.len()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
