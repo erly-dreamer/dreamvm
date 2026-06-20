@@ -133,6 +133,48 @@ implements an algorithm.
   `aes_192_cbc`, `aes_256_cbc`, `aes_cbc` (key-length-dispatch). Backend: `cmac` 0.7.
 - **`crypto:mac/4` with `poly1305`**: Poly1305 MAC (RFC 8439). SubType: `undefined`.
   Key: 32 bytes. Backend: `poly1305` 0.9.
+- **`crypto:mac(hmac, ...)` covers the FULL `crypto:hash/2` digest set**
+  (excluding the SHAKE XOFs), including `blake2b`, `blake2s`, and `md4` -- the
+  algorithms `crypto:supports(hashs)` advertises. OTP 29.0.1 accepts all three
+  as HMAC hash sub-types (probed live); an earlier DREAM version raised `notsup`
+  for blake2b/blake2s/md4 -- a claimed-but-broken divergence, since a caller
+  using `supports(hashs)` as a capability gate would crash where OTP succeeds.
+  Now fixed and KAT-pinned (`tests/mac_oracle.rs::hmac_blake2_and_md4_match_otp`).
+  The blake2 digests use a lazy-buffered RustCrypto core the `hmac` crate cannot
+  wrap, so HMAC-BLAKE2 is computed via a direct RFC 2104 construction
+  (`mac.rs::hmac_rfc2104`) over the EVP block sizes (128 for blake2b, 64 for
+  blake2s) -- byte-for-byte with OpenSSL/OTP. `pbkdf2_hmac/5` does NOT share this
+  digest set -- see its eligibility note below.
+
+### `crypto:pbkdf2_hmac/5` digest eligibility + binary-only args
+
+PBKDF2 output is byte-defined (PKCS#5 v2.1 / RFC 8018), and DREAM's derivation
+is byte-for-byte with OTP for the eligible digests -- KAT-pinned across the SHA-1
++ SHA-2 family plus the RFC 6070 / RFC 7914 vectors in `tests/pbkdf2_oracle.rs`.
+Two BEAM-compat contracts that differ from the rest of the crypto surface:
+
+- **Digest eligibility is narrower than `hash/2`/`mac/4`.** OTP's
+  `pbkdf2_hmac` NIF gates the digest on the `PBKDF2_ELIGIBLE_DIGEST` flag
+  (`c_src/digest.c`), set on EXACTLY `sha, sha224, sha256, sha384, sha512,
+  sha512_224, sha512_256` -- the SHA-1 + SHA-2 family. Every other digest
+  (`sha3_*`, `md5`, `md4`, `ripemd160`, `sm3`, `blake2b`, `blake2s`, the SHAKE
+  XOFs) raises `error:badarg` "Not eligible digest type", and the `sha1` *alias*
+  ALSO raises `badarg` (the C digest decoder registers only the atom `sha`).
+  Probed live against OTP 29.0.1. An earlier DREAM version derived a key for the
+  full HMAC digest set -- a claimed-but-wrong KDF (a `Plug.Crypto.KeyGenerator`
+  caller would get a key from DREAM where OTP crashes); the cross-VM contract
+  demands DREAM reject the same inputs. Now restricted to OTP's eligible set,
+  raising `badarg` (NOT `notsup` -- `pbkdf2_hmac` has no `notsup` path).
+  The internal PBES2 caller (`pki.rs`) is unaffected: its PRF set is the SHA-1 +
+  SHA-2 family, and it calls the lower-level helper which still accepts the
+  `sha1` RFC-8018 default-PRF alias (the public BIF body is the only place that
+  enforces OTP's external eligibility contract).
+- **Pass and Salt must be actual `binary()`.** Unlike `mac/4` (whose Erlang
+  wrapper `iolist_to_binary`s the key), the `pbkdf2_hmac/5` Erlang wrapper passes
+  Pass/Salt straight to the NIF, which `enif_inspect_binary`s them -- so a
+  charlist / iolist raises `error:badarg` "Not binary" (empty binary is fine).
+  DREAM previously flattened iodata here; now it requires a binary, matching OTP.
+  Validation order matches OTP: digest -> Pass -> Salt -> Iter (>0) -> KeyLen (>0).
 
 ### Constant-time compare
 

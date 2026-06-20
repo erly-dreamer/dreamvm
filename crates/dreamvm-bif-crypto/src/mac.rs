@@ -36,8 +36,10 @@
 //! `lib/crypto/src/crypto.erl:1167`.
 
 use aes::{Aes128, Aes192, Aes256};
+use blake2::{Blake2b512, Blake2s256};
 use cmac::{Cmac, Mac as CmacTrait};
 use hmac::Hmac;
+use md4::Md4;
 use md5::Md5;
 use poly1305::Poly1305;
 use ripemd::Ripemd160;
@@ -189,6 +191,31 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
                 mac.update(data_bytes);
                 mac.finalize().into_bytes().to_vec()
             }
+            // md4: OTP's compatibility_only_hash() includes md4 (deprecated,
+            // RFC 1320). lib/crypto/src/crypto.erl:1164 hmac_hash_algorithm().
+            "md4" => {
+                type HmacMd4 = Hmac<Md4>;
+                let mut mac = HmacMd4::new_from_slice(key_bytes)
+                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+                mac.update(data_bytes);
+                mac.finalize().into_bytes().to_vec()
+            }
+            // BLAKE2b-512 / BLAKE2s-256. OTP 22+ accepts blake2b/blake2s as
+            // HMAC hash sub-types (probed live against OTP 29.0.1). DREAM
+            // advertises both in crypto:supports(hashs), so they MUST work as
+            // HMAC sub-types -- an earlier version raised notsup here, a
+            // claimed-but-broken divergence (a `supports`-gated caller would
+            // crash where OTP succeeds), now fixed. KAT-pinned in
+            // tests/mac_oracle.rs.
+            //
+            // The `hmac` crate's `Hmac<D>` requires an EAGER-buffered digest
+            // core; blake2's Blake2b512/Blake2s256 are LAZY-buffered
+            // (variable-output cores), so `Hmac<Blake2*>` does not type-check.
+            // OTP/OpenSSL compute HMAC-BLAKE2 as plain RFC 2104 over EVP_blake2*
+            // with the digest's native block size (128 for blake2b, 64 for
+            // blake2s), so apply RFC 2104 directly via `hmac_rfc2104`.
+            "blake2b" => hmac_rfc2104::<Blake2b512>(key_bytes, data_bytes, 128),
+            "blake2s" => hmac_rfc2104::<Blake2s256>(key_bytes, data_bytes, 64),
             // SHAKE128/256 are XOF algorithms and are not valid HMAC hash types.
             // OTP: `hmac_hash_algorithm()` does not include `sha3_xof()`.
             "shake128" | "shake256" => {
@@ -221,6 +248,52 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
 fn hmac_ring_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
     ring::hmac::sign(&key, data).as_ref().to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Generic RFC 2104 HMAC for digests the `hmac` crate cannot wrap directly
+// ---------------------------------------------------------------------------
+
+/// Compute HMAC per RFC 2104 over a fixed-output `Digest`, parameterised by the
+/// digest's block size `B` in bytes.
+///
+/// The `hmac` crate's `Hmac<D>` only accepts eager-buffered cores, which
+/// excludes blake2's variable-output cores (`Blake2b512` / `Blake2s256`). This
+/// applies the textbook construction directly:
+///
+/// ```text
+/// HMAC(K, m) = H((K' xor opad) || H((K' xor ipad) || m))
+/// K' = H(K)        if len(K) > B
+/// K' = K           otherwise   (zero-padded to B)
+/// ```
+///
+/// with `ipad = 0x36 * B`, `opad = 0x5c * B`. For blake2b `B = 128`, for
+/// blake2s `B = 64` (the EVP block sizes OpenSSL uses, which OTP's HMAC-BLAKE2
+/// matches). Cross-checked byte-for-byte against OTP 29.0.1 in
+/// `tests/mac_oracle.rs`.
+fn hmac_rfc2104<D: digest::Digest>(key: &[u8], data: &[u8], block_size: usize) -> Vec<u8> {
+    // Step 1: derive the block-sized key K'.
+    let mut k = vec![0u8; block_size];
+    if key.len() > block_size {
+        let hashed = D::digest(key);
+        k[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+
+    // Step 2: inner hash H((K' xor ipad) || data).
+    let mut inner = D::new();
+    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    inner.update(&ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    // Step 3: outer hash H((K' xor opad) || inner_digest).
+    let mut outer = D::new();
+    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize().to_vec()
 }
 
 // ---------------------------------------------------------------------------

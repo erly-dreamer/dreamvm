@@ -146,3 +146,41 @@ fn poly1305_short_key_errors() {
     .expect_err("16-byte Poly1305 key must error");
     let _ = err;
 }
+
+// ---------------------------------------------------------------------------
+// HMAC over BLAKE2b/BLAKE2s/MD4, KAT vs OTP 29.0.1.
+//
+// OTP 29's `crypto:mac(hmac, blake2b|blake2s|md4, ...)` produces a MAC (probed
+// live), and DREAM advertises all three in `crypto:supports(hashs)`. An earlier
+// DREAM version raised `notsup` for these HMAC sub-types -- a claimed-but-broken
+// divergence (a `supports`-gated caller would crash where OTP succeeds), now
+// fixed. The expected bytes are captured from OTP 29.0.1 with key `K16` over
+// `DATA` (the same shape the CMAC vectors use).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hmac_blake2_and_md4_match_otp() {
+    let table = BifTable::new();
+    let cases: &[(&str, &str)] = &[
+        (
+            "blake2b",
+            "3463848ad969a1f05b850f4bcb653916a31205797764d4d669cbaa744ff2fa1d\
+             79af0d1c014a0715b38158ab6a40f7edc942639f54ab3c05c194647ee262c79b",
+        ),
+        (
+            "blake2s",
+            "d092bb045afca873a43a16502f723a2d0ac2e6d431d689417a4af6571fa6a4c8",
+        ),
+        ("md4", "5d08e1483bb3877424176307c64dfa85"),
+    ];
+    for (hash, expected) in cases {
+        let out = call(&table, &[atom("hmac"), atom(hash), bin(K16), bin(DATA)])
+            .unwrap_or_else(|e| panic!("hmac {hash} raised {:?}", e.value));
+        let expected_clean: String = expected.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(
+            hex(&term_bytes(&out)),
+            expected_clean,
+            "crypto:mac(hmac, {hash}, ...) must match OTP 29.0.1"
+        );
+    }
+}
