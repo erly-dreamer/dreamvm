@@ -1817,6 +1817,165 @@ mod tests {
         assert_eq!(t.prev(&key(3)).unwrap(), key(2));
     }
 
+    // -----------------------------------------------------------------------
+    // ordered_set canonical-term-order differential battery (vs OTP 29.0.1)
+    //
+    // ordered_set iteration follows the BEAM canonical term order EXACTLY.
+    // Each assertion below was probed live against the pinned OTP 29.0.1
+    // (via `escript`); the expected key ordering is OTP's actual output, not
+    // a guess. These exercise the corners the numeric-tie tests do not: the
+    // cross-type rank ladder, tuple-arity-first ordering, map-size-first
+    // ordering, and big/small integer sign ordering.
+    // OTP source: `erts/emulator/beam/utils.c::erts_cmp` (the term order)
+    // driving `erl_db_tree.c::cmp_key`.
+    // -----------------------------------------------------------------------
+
+    /// Build a single-key object `{Key, val}` so the table sorts by `Key`.
+    fn keyed_obj(k: Term, val: i64) -> Term {
+        Term::tuple(vec![k, Term::int(val)])
+    }
+
+    /// Build a proper list `[e0, e1, ...]` from a Vec of terms.
+    fn list_term(elems: Vec<Term>) -> Term {
+        elems
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |acc, e| Term::cons(e, acc))
+    }
+
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    /// Collect the ordered_set keys in ascending iteration order.
+    fn ordered_keys(t: &Table) -> Vec<Term> {
+        t.tab2list()
+            .into_iter()
+            .map(|obj| match obj.view() {
+                ReprView::Tuple(elems) => elems[0].clone(),
+                _ => panic!("object is not a tuple"),
+            })
+            .collect()
+    }
+
+    // The cross-type rank ladder. Live OTP 29.0.1:
+    //   number < atom < tuple < map < nil < list < bitstring
+    // (reference/fun/port/pid sit between atom and tuple but need identity
+    // terms a unit Table cannot mint deterministically, so they are covered
+    // by the numeric/atom/tuple/map/list/binary anchors here).
+    #[test]
+    fn ordered_set_cross_type_term_order_matches_otp() {
+        let t = make_table(TableType::OrderedSet);
+        let bin = |s: &str| Term::binary(s.as_bytes().to_vec());
+        // Insert deliberately out of order.
+        let inserts = vec![
+            bin("aaa"),
+            list_term(vec![Term::int(1)]),
+            Term::nil(),
+            Term::map_from_pairs(vec![(atom("a"), Term::int(1))]),
+            Term::tuple(vec![Term::int(1)]),
+            atom("abc"),
+            Term::int(42),
+            Term::float(1.5),
+        ];
+        for (i, k) in inserts.into_iter().enumerate() {
+            t.insert_one(keyed_obj(k, i as i64)).unwrap();
+        }
+        let keys = ordered_keys(&t);
+        let expected = vec![
+            Term::float(1.5),
+            Term::int(42),
+            atom("abc"),
+            Term::tuple(vec![Term::int(1)]),
+            Term::map_from_pairs(vec![(atom("a"), Term::int(1))]),
+            Term::nil(),
+            list_term(vec![Term::int(1)]),
+            bin("aaa"),
+        ];
+        assert_eq!(
+            keys, expected,
+            "ordered_set must follow OTP canonical term order across types"
+        );
+    }
+
+    // Tuples sort by ARITY first, then element-wise. Live OTP 29.0.1 over
+    // keys [{2},{1,1},{1},{1,0},{3}] -> [{1},{2},{3},{1,0},{1,1}].
+    #[test]
+    fn ordered_set_tuple_arity_first_order_matches_otp() {
+        let t = make_table(TableType::OrderedSet);
+        let tup = |elems: Vec<i64>| Term::tuple(elems.into_iter().map(Term::int).collect());
+        for (i, k) in [vec![2], vec![1, 1], vec![1], vec![1, 0], vec![3]]
+            .into_iter()
+            .enumerate()
+        {
+            t.insert_one(keyed_obj(tup(k), i as i64)).unwrap();
+        }
+        let keys = ordered_keys(&t);
+        let expected = vec![
+            tup(vec![1]),
+            tup(vec![2]),
+            tup(vec![3]),
+            tup(vec![1, 0]),
+            tup(vec![1, 1]),
+        ];
+        assert_eq!(keys, expected, "tuples sort by arity first, then elements");
+    }
+
+    // Maps sort by SIZE first, then by keys, then by values. Live OTP 29.0.1
+    // over [#{a=>2},#{a=>1},#{a=>1,b=>1},#{}] ->
+    //   [#{}, #{a=>1}, #{a=>2}, #{a=>1,b=>1}].
+    #[test]
+    fn ordered_set_map_size_first_order_matches_otp() {
+        let t = make_table(TableType::OrderedSet);
+        let m0 = Term::map_from_pairs(vec![]);
+        let m_a1 = Term::map_from_pairs(vec![(atom("a"), Term::int(1))]);
+        let m_a2 = Term::map_from_pairs(vec![(atom("a"), Term::int(2))]);
+        let m_a1b1 =
+            Term::map_from_pairs(vec![(atom("a"), Term::int(1)), (atom("b"), Term::int(1))]);
+        for (i, k) in [m_a2.clone(), m_a1.clone(), m_a1b1.clone(), m0.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            t.insert_one(keyed_obj(k, i as i64)).unwrap();
+        }
+        let keys = ordered_keys(&t);
+        assert_eq!(
+            keys,
+            vec![m0, m_a1, m_a2, m_a1b1],
+            "maps sort by size first, then keys, then values"
+        );
+    }
+
+    // Big and small integers, including negative, sort by numeric value with
+    // no type split. Live OTP 29.0.1 over [-(1 bsl 70), 1 bsl 70, 0, -1, 1] ->
+    //   [-1180591620717411303424, -1, 0, 1, 1180591620717411303424].
+    #[test]
+    fn ordered_set_bignum_sign_order_matches_otp() {
+        use num_bigint::BigInt as NumBigInt;
+        let t = make_table(TableType::OrderedSet);
+        let big: NumBigInt = NumBigInt::from(1u8) << 70u32;
+        let neg_big = -big.clone();
+        let keys_in = vec![
+            Term::bigint(neg_big.clone()),
+            Term::bigint(big.clone()),
+            Term::int(0),
+            Term::int(-1),
+            Term::int(1),
+        ];
+        for (i, k) in keys_in.into_iter().enumerate() {
+            t.insert_one(keyed_obj(k, i as i64)).unwrap();
+        }
+        let keys = ordered_keys(&t);
+        let expected = vec![
+            Term::bigint(neg_big),
+            Term::int(-1),
+            Term::int(0),
+            Term::int(1),
+            Term::bigint(big),
+        ];
+        assert_eq!(keys, expected, "integers sort by numeric value, sign-aware");
+    }
+
     fn float_obj(key: f64, val: i64) -> Term {
         Term::tuple(vec![Term::float(key), Term::int(val)])
     }

@@ -3967,6 +3967,173 @@ mod tests {
         assert_eq!(result, int(0));
     }
 
+    // -----------------------------------------------------------------------
+    // update_counter wrap-around differential battery (vs OTP 29.0.1)
+    //
+    // The threshold/SetValue wrap uses the strict OTP comparison: a positive
+    // (or zero) increment wraps only when `result > threshold`; a negative
+    // increment wraps only when `result < threshold`. A result that lands
+    // EXACTLY on the threshold does NOT wrap. Each expected value below was
+    // probed live against the pinned OTP 29.0.1 via `escript`.
+    // OTP source: `erl_db.c::do_update_counter` (the
+    // `(CMP(incr,0)<0) ? (newcnt<thr) : (newcnt>thr)` warp test, line ~1645).
+    // -----------------------------------------------------------------------
+
+    /// Run `ets:update_counter(T, key, Op)` against a freshly-created `set`
+    /// table seeded with `seed` (a tuple object), returning the BIF result.
+    fn run_update_counter(seed: Term, key: Term, op: Term) -> Result<Term, EtsError> {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, seed).unwrap();
+        reg.update_counter(&tid, &owner, key, &op, None)
+    }
+
+    // Positive increment landing EXACTLY on the threshold must NOT wrap.
+    // Live OTP 29.0.1: ets:update_counter(T,k,{2,5,100,0}) with {k,95} -> 100.
+    #[test]
+    fn update_counter_positive_at_threshold_does_not_wrap() {
+        let r = run_update_counter(
+            tuple(vec![atom("k"), int(95)]),
+            atom("k"),
+            tuple(vec![int(2), int(5), int(100), int(0)]),
+        )
+        .unwrap();
+        assert_eq!(r, int(100), "result == threshold must not wrap");
+    }
+
+    // Negative increment: wraps only when result < threshold. Live OTP 29.0.1:
+    //   {k,5} + {2,-10,0,100} -> 100 (since -5 < 0).
+    #[test]
+    fn update_counter_negative_below_threshold_wraps() {
+        let r = run_update_counter(
+            tuple(vec![atom("k"), int(5)]),
+            atom("k"),
+            tuple(vec![int(2), int(-10), int(0), int(100)]),
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            int(100),
+            "negative incr below threshold wraps to SetValue"
+        );
+    }
+
+    // Negative increment landing EXACTLY on the threshold must NOT wrap.
+    // Live OTP 29.0.1: {k,5} + {2,-5,0,100} -> 0.
+    #[test]
+    fn update_counter_negative_at_threshold_does_not_wrap() {
+        let r = run_update_counter(
+            tuple(vec![atom("k"), int(5)]),
+            atom("k"),
+            tuple(vec![int(2), int(-5), int(0), int(100)]),
+        )
+        .unwrap();
+        assert_eq!(r, int(0), "negative incr result == threshold must not wrap");
+    }
+
+    // A ZERO increment is treated as non-negative: it uses the `result > thr`
+    // wrap test, not `result < thr`. Live OTP 29.0.1:
+    //   {k,50} + {2,0,40,999} -> 999 (50 > 40, wraps).
+    #[test]
+    fn update_counter_zero_increment_uses_positive_wrap_direction() {
+        let r = run_update_counter(
+            tuple(vec![atom("k"), int(50)]),
+            atom("k"),
+            tuple(vec![int(2), int(0), int(40), int(999)]),
+        )
+        .unwrap();
+        assert_eq!(r, int(999), "zero incr uses the positive (>) wrap test");
+    }
+
+    // Multiple ops on the SAME position accumulate sequentially: each op reads
+    // the field after the previous op wrote it. Live OTP 29.0.1:
+    //   {k,0} + [{2,5},{2,5},{2,5}] -> [5,10,15].
+    #[test]
+    fn update_counter_multiple_ops_same_position_accumulate() {
+        let r = run_update_counter(
+            tuple(vec![atom("k"), int(0)]),
+            atom("k"),
+            list_term(vec![
+                tuple(vec![int(2), int(5)]),
+                tuple(vec![int(2), int(5)]),
+                tuple(vec![int(2), int(5)]),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(term_to_list(&r).unwrap(), vec![int(5), int(10), int(15)]);
+    }
+
+    // A position out of range raises badarg (cause `position`). Live OTP
+    // 29.0.1: ets:update_counter(T,k,{5,1}) with {k,1} -> badarg.
+    #[test]
+    fn update_counter_position_out_of_range_is_badarg() {
+        let r = run_update_counter(
+            tuple(vec![atom("k"), int(1)]),
+            atom("k"),
+            tuple(vec![int(5), int(1)]),
+        );
+        assert_eq!(r, Err(EtsError::BadPosition));
+    }
+
+    // A position equal to the keypos raises badarg (cause `keypos`). Live OTP
+    // 29.0.1: ets:update_counter(T,k,{1,1}) with {k,1} -> badarg.
+    #[test]
+    fn update_counter_position_is_keypos_is_badarg() {
+        let r = run_update_counter(
+            tuple(vec![atom("k"), int(1)]),
+            atom("k"),
+            tuple(vec![int(1), int(1)]),
+        );
+        assert_eq!(r, Err(EtsError::KeyPos));
+    }
+
+    // A non-integer counter field raises a plain badarg (no cause). Live OTP
+    // 29.0.1: ets:update_counter(T,k,{2,1}) with {k,foo} -> badarg.
+    #[test]
+    fn update_counter_non_integer_field_is_badarg() {
+        let r = run_update_counter(
+            tuple(vec![atom("k"), atom("foo")]),
+            atom("k"),
+            tuple(vec![int(2), int(1)]),
+        );
+        assert_eq!(r, Err(EtsError::BadArg));
+    }
+
+    // update_counter/4 OVERRIDES the default object's key element with the
+    // lookup key: a default `{other, 0}` inserted for key `k` becomes `{k, 0}`,
+    // then increments. Live OTP 29.0.1:
+    //   ets:update_counter(T,k,{2,10},{other,0}) -> 10, table holds {k,10}.
+    #[test]
+    fn update_counter_default_object_key_is_overridden_by_lookup_key() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let default_obj = tuple(vec![atom("other"), int(0)]);
+        let r = reg
+            .update_counter(
+                &tid,
+                &owner,
+                atom("k"),
+                &tuple(vec![int(2), int(10)]),
+                Some(default_obj),
+            )
+            .unwrap();
+        assert_eq!(r, int(10));
+        // The stored object's key follows the lookup key, not the default's.
+        let stored = reg.lookup(&tid, &owner, atom("k")).unwrap();
+        assert_eq!(
+            term_to_list(&stored).unwrap(),
+            vec![tuple(vec![atom("k"), int(10)])]
+        );
+    }
+
     #[test]
     fn update_counter_list_of_ops_returns_list() {
         // OTP: when a list of ops is supplied, returns a list of new values.

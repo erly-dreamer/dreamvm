@@ -4090,6 +4090,37 @@ fn oracle_select_replace_key_change_badarg_on_empty_table() {
 }
 
 #[test]
+fn oracle_select_replace_key_change_by_float_representation_raises_badarg() {
+    // OTP 29.0.1: select_replace's key-preservation check (db_match_keeps_key)
+    // compares the body key against the head key EXACTLY (=:=, no numeric
+    // coercion). A body that re-emits the key as a float literal `1.0` where
+    // the head bound the integer `1` is therefore a key CHANGE (1 =/= 1.0),
+    // even though `1 == 1.0` arithmetically -- so it raises badarg, and on a
+    // set table too. Probed live on OTP 29.0.1:
+    //   T=ets:new(t,[set]), ets:insert(T,{1,a}),
+    //   catch ets:select_replace(T,[{{'$1','$2'},[],[{{1.0,'$2'}}]}]) -> badarg,
+    //   ets:tab2list(T) -> [{1,a}].
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let tid = set_pub_table(&mut reg, &owner, "srf");
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    let head = tuple(vec![atom_term("$1"), atom_term("$2")]);
+    // Body builds {1.0, '$2'} -- a float key where the head bound int 1.
+    let body_tuple = tuple(vec![tuple(vec![Term::float(1.0), atom_term("$2")])]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![body_tuple])])]);
+    assert!(
+        reg.select_replace(&tid, &owner, &spec).is_err(),
+        "a float-vs-int key representation change is badarg (exact key compare)"
+    );
+    // Table is left untouched.
+    assert_eq!(
+        term_to_list_vec(&reg.tab2list(&tid, &owner).unwrap()),
+        vec![tuple(vec![int(1), atom_term("a")])]
+    );
+}
+
+#[test]
 fn oracle_select_replace_key_preserving_empty_table_returns_zero() {
     // OTP 29.0.1: a key-preserving spec on an empty table returns 0.
     let mut reg = EtsRegistry::new();

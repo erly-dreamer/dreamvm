@@ -722,6 +722,24 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   `is_integer`/`is_number` BigInt coverage tests (the #57 regression guards)
   plus guard/BIF agreement tests for all type-test guard forms, on top of the
   match-spec correctness vectors.
+  The advanced-ops differential sweep added two batteries, every expected
+  value probed live against OTP 29.0.1 via `escript`: (1) an ordered_set
+  canonical-term-order battery in `src/table.rs`
+  (`ordered_set_cross_type_term_order_matches_otp`,
+  `..._tuple_arity_first_order...`, `..._map_size_first_order...`,
+  `..._bignum_sign_order...`) pinning the cross-type rank ladder, tuple
+  arity-first ordering, map size-first ordering, and sign-aware big/small
+  integer ordering; and (2) an `update_counter` wrap-around battery in
+  `src/registry.rs` pinning the strict at-threshold-no-wrap boundary
+  (positive AND negative), the zero-increment positive-direction wrap,
+  sequential same-position accumulation, `position`/`keypos`/non-integer
+  badarg, and the `/4` default-object key override. The sweep also added a
+  `select_replace` oracle entry
+  (`oracle_select_replace_key_change_by_float_representation_raises_badarg`)
+  proving the key-preservation check compares EXACTLY (`=:=`): a body that
+  re-emits a `'$1'`-bound integer key as a `1.0` float literal is a key
+  change and raises badarg. No divergence was found -- the sweep is pure
+  regression-pinning.
 - **Real fixtures**: OTP-behaviour and Phoenix.PubSub `.beam` files that use ETS
   (deferred to G1 acceptance chunk).
 - **EEP-54 `error_info` cause**: `EtsError::into_exception` stamps the
