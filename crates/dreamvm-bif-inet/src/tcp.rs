@@ -558,6 +558,125 @@ fn binary_mode_from_opts(opts: &Term) -> bool {
     mode
 }
 
+/// Resolve the active-mode a `gen_tcp:connect/3,4` opt list arms the connected
+/// socket with. OTP's `inet:connect_options/2` (`inet.erl:3087`) seeds the
+/// base connect opts with `[{active, true}]`, so a socket connected WITHOUT an
+/// explicit `{active, _}` is `{active, true}` -- it delivers `{tcp, S, Data}` /
+/// `{tcp_closed, S}` to the connecting process without any `setopts` or
+/// `controlling_process` hop. An explicit `{active, _}` in the user opts
+/// overrides the default (the last one wins, matching the `inet_drv` apply
+/// order). A bare `{active, N}` integer is an absolute count on a freshly
+/// connected socket (no prior count to accumulate onto), so it maps directly to
+/// `Multi(N)` / `Passive` for `N <= 0`. An unrecognised value falls back to the
+/// `true` default rather than erroring -- `connect` does not validate options
+/// here (OTP would have rejected it in `con_opt` before reaching the driver),
+/// and the worst case is a spuriously-armed reader the next `setopts` re-arms.
+fn active_mode_from_connect_opts(opts: &Term) -> ActiveMode {
+    let mut mode = ActiveMode::True; // OTP connect default: {active, true}.
+    let mut current = opts;
+    while let ReprView::Cons(cell_h, cell_t) = current.view() {
+        if let ReprView::Tuple(elems) = cell_h.view()
+            && elems.len() == 2
+            && let ReprView::Atom(a) = elems[0].view()
+            && a.atom().as_str() == "active"
+        {
+            mode = match parse_active_value_ext(&elems[1]) {
+                Some(ActiveSetValue::Mode(m)) => m,
+                Some(ActiveSetValue::Delta(n)) if n > 0 => ActiveMode::Multi(n as u32),
+                Some(ActiveSetValue::Delta(_)) => ActiveMode::Passive,
+                None => ActiveMode::True,
+            };
+        }
+        current = cell_t;
+    }
+    mode
+}
+
+/// Register a freshly connected `SocketState` and record its connect-time
+/// active mode as a *pending arm* when active. Returns the `{ok, Socket}` term.
+///
+/// This runs in the connect trap driver task (a tokio worker thread, off any
+/// scheduler slot). The active-mode reader CANNOT be armed here: arming
+/// registers with `dreamvm_resources::socket_delivery`, whose per-VM registry is
+/// installed only on the scheduler thread, so a registration made from the
+/// worker thread lands on an unrelated per-thread fallback registry the
+/// scheduler never drains. Instead the desired mode is parked on the
+/// `SocketState`; the scheduler arms it on-slot when the trap resumes (see
+/// `dreamvm_bif_inet::arm_pending_connect_active`, called from
+/// `resume_completed_traps`).
+///
+/// Without this a `gen_tcp:connect` socket that defaults to `{active, true}`
+/// (OTP `connect_options/2`) was owned but never armed: a `receive {tcp, S, _}`
+/// on the connecting process blocked forever (e.g. `erl_epmd:names/1`'s NAMES
+/// round-trip). The pending-arm record is only set for active modes; a passive
+/// connect leaves it `None`.
+fn register_and_arm_connected_socket(
+    state: SocketState,
+    _owner: Option<dreamvm_term::Pid>,
+    mode: ActiveMode,
+) -> Term {
+    if mode.is_active() {
+        state.set_pending_active(mode);
+    }
+    let (_key, rref) = register_socket(Resource::new(state));
+    ok_tuple(Term::resource(rref))
+}
+
+/// Arm the pending connect-time active-mode reader for `socket_term`, if it
+/// carries one. Called by the scheduler on the slot thread (where the per-VM
+/// `socket_delivery` registry is installed) right after a `gen_tcp:connect`
+/// trap resumes with `{ok, Socket}`.
+///
+/// A `gen_tcp:connect` socket defaults to `{active, true}` (OTP
+/// `connect_options/2`), which DREAM cannot arm inside the connect trap future
+/// (it runs on a tokio worker thread with no installed registry). The connect
+/// future parks the desired mode on the `SocketState` via
+/// `set_pending_active`; this consumes it and performs the same arm-first-time
+/// sequence `apply_active_mode` uses (register + spawn reader). A socket with no
+/// pending arm (a passive connect, or any non-connect resource term) is a
+/// no-op. The owner is the connecting process recorded at `SocketState::new`.
+///
+/// Returns `true` if a reader was armed (for the scheduler's trace), `false`
+/// otherwise.
+pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
+    let Some(res) = lookup_active_socket(socket_term) else {
+        return false;
+    };
+    let Ok((pending, owner, existing_id, inner)) = res.with_value(|ss| {
+        (
+            ss.take_pending_active(),
+            ss.owner(),
+            ss.delivery_id(),
+            ss.clone_inner(),
+        )
+    }) else {
+        return false;
+    };
+    let Some(mode) = pending else {
+        return false;
+    };
+    // Already armed (e.g. a setopts beat us to it): just re-arm by id.
+    if let Some(id) = existing_id {
+        if let Some(owner) = owner {
+            socket_delivery::arm(id, mode, owner, None);
+            return true;
+        }
+        return false;
+    }
+    let Some(owner) = owner else {
+        return false;
+    };
+    let Ok(handle) = tokio_handle() else {
+        return false;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Tcp);
+    socket_delivery::arm(id, mode, owner, Some(rx));
+    spawn_socket_reader(inner, tx, socket_delivery::waker(), &handle);
+    let _ = res.with_value(|ss| ss.set_delivery_id(id));
+    true
+}
+
 /// Bind a TCP listener on `Port` (0 = OS-assigned). Returns an opaque
 /// `Repr::Resource(ListenerState)` as the listen socket handle.
 ///
@@ -977,6 +1096,13 @@ pub fn bif_connect_3(host_term: Term, port_term: Term, opts: Term) -> Result<Bif
     // never re-sets mode (`http_transport:connect`), so this must apply here.
     let binary_mode = binary_mode_from_opts(&opts);
 
+    // OTP's `inet:connect_options/2` defaults a connected socket to
+    // `{active, true}` (`inet.erl:3087`), so the connecting process receives
+    // `{tcp, S, _}` without any `setopts`/`controlling_process` hop. Parse the
+    // effective mode here (an explicit `{active, _}` overrides the default) and
+    // arm the reader at connect time -- see `register_and_arm_connected_socket`.
+    let active_mode = active_mode_from_connect_opts(&opts);
+
     // Capture the connecting pid on the scheduler slot (see accept/1).
     let owner = async_bif::owning_pid_attribution();
 
@@ -1030,10 +1156,9 @@ pub fn bif_connect_3(host_term: Term, port_term: Term, opts: Term) -> Result<Bif
 
         match result {
             Ok(stream) => {
-                let state = SocketState::new(stream, owner);
+                let state = SocketState::new(stream, owner.clone());
                 state.set_binary_mode(binary_mode);
-                let (_key, rref) = register_socket(Resource::new(state));
-                ok_tuple(Term::resource(rref))
+                register_and_arm_connected_socket(state, owner, active_mode)
             }
             Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
             // connect/3 has no timeout: this arm is unreachable but required for exhaustiveness.
@@ -1086,6 +1211,11 @@ pub fn bif_connect_4(
     // is the 4-arg form httpc_handler uses (`http_transport:connect/4`, which
     // prepends `binary`); the mode is set once here and never re-set.
     let binary_mode = binary_mode_from_opts(&opts);
+
+    // Connect default `{active, true}` (OTP `connect_options/2`); explicit
+    // `{active, _}` overrides. See `connect/3` and
+    // `register_and_arm_connected_socket`.
+    let active_mode = active_mode_from_connect_opts(&opts);
 
     let owner = async_bif::owning_pid_attribution();
 
@@ -1140,10 +1270,9 @@ pub fn bif_connect_4(
 
         match result {
             Ok(stream) => {
-                let state = SocketState::new(stream, owner);
+                let state = SocketState::new(stream, owner.clone());
                 state.set_binary_mode(binary_mode);
-                let (_key, rref) = register_socket(Resource::new(state));
-                ok_tuple(Term::resource(rref))
+                register_and_arm_connected_socket(state, owner, active_mode)
             }
             Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
             Err(ConnectError::Timeout) => error_tuple(Term::atom(atom_timeout())),

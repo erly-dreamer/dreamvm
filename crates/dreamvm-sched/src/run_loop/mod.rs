@@ -256,7 +256,19 @@ impl Scheduler {
         // process. Same contract as the drains above -- runs before pool.dequeue
         // so a freshly-resumed process is on the run queue before the Drained
         // check. This is the resume half of the BIF trapping convention.
+        //
+        // Install this VM's socket-delivery registry for the trap-completion
+        // poll: a connect trap that arms its socket's default `{active, true}`
+        // delivery (`gen_tcp:connect` with no explicit `{active, _}`) calls
+        // `socket_delivery::register`/`arm` from inside the trap future, which is
+        // polled HERE, off any per-process slot. Without the install those calls
+        // would land on the per-thread fallback registry the scheduler never
+        // drains, so the connecting process's `{tcp, S, _}` messages were lost
+        // (e.g. `erl_epmd:names/1`'s NAMES round-trip hung forever). Paired with
+        // the clear immediately after.
+        socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
         self.resume_completed_traps();
+        socket_delivery::clear_current_registry();
 
         // Drain the persistent DistInbox and apply every queued event to the
         // ProcessTable (task #5 chunk 3). Non-blocking: the inbox uses

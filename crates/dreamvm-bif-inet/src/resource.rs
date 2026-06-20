@@ -551,6 +551,17 @@ pub struct SocketState {
     /// `controlling_process/2` re-targets the owner by id. A `std::sync::Mutex`
     /// so it is mutable from inside a `Resource::with_value` closure.
     delivery_id: std::sync::Mutex<Option<u64>>,
+    /// A connect-time active-mode arm parked for the scheduler to apply on-slot.
+    ///
+    /// `gen_tcp:connect` defaults a connected socket to `{active, true}` (OTP
+    /// `connect_options/2`), but the connect trap future runs on a tokio worker
+    /// thread where the per-VM `socket_delivery` registry is not installed, so it
+    /// cannot arm the reader itself. It records the desired mode here; the
+    /// scheduler consumes it via `take_pending_active` on the slot thread (where
+    /// the registry IS installed) right after the connect trap resumes. `None`
+    /// for a passive connect, for accepted sockets (armed via setopts on-slot),
+    /// and once consumed.
+    pending_active: std::sync::Mutex<Option<dreamvm_resources::socket_delivery::ActiveMode>>,
     /// Write timeout for `gen_tcp:send/2`, set by `inet:setopts({send_timeout, N})`.
     ///
     /// `None` means no timeout (indefinite, the default). `Some(ms)` races the
@@ -641,6 +652,7 @@ impl SocketState {
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
+            pending_active: std::sync::Mutex::new(None),
             send_timeout_ms: std::sync::Mutex::new(None),
             send_timeout_close: std::sync::Mutex::new(false),
             active_count: std::sync::Mutex::new(0),
@@ -694,6 +706,29 @@ impl SocketState {
     /// Record the active-mode delivery registration id (first arming only).
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
+    }
+
+    /// Park a connect-time active mode for the scheduler to arm on-slot.
+    ///
+    /// Set by the `gen_tcp:connect` trap future (which runs off any scheduler
+    /// slot and so cannot register active-mode delivery itself). See the
+    /// `pending_active` field and `tcp::arm_pending_connect_active`.
+    pub(crate) fn set_pending_active(&self, mode: dreamvm_resources::socket_delivery::ActiveMode) {
+        *self
+            .pending_active
+            .lock()
+            .expect("pending_active mutex poisoned") = Some(mode);
+    }
+
+    /// Take (and clear) the parked connect-time active mode, if any. The
+    /// scheduler calls this once, on-slot, when the connect trap resumes.
+    pub(crate) fn take_pending_active(
+        &self,
+    ) -> Option<dreamvm_resources::socket_delivery::ActiveMode> {
+        self.pending_active
+            .lock()
+            .expect("pending_active mutex poisoned")
+            .take()
     }
 
     /// Return the send timeout in milliseconds, if set.

@@ -177,12 +177,13 @@ the `"nohost.nodomain"` fallback (confirmed differentially against OTP 29.0.1).
 - `inet:gethostname/1` -- the socket-arg form (`inet.erl:2460` ->
   `prim_inet:gethostname/1`). Ignores the socket and returns the *full*
   (un-shortened) OS hostname. `inet_config:set_hostname/0`
-  (`inet_config.erl:226`) calls it at boot; without the intercept it raised
-  `function_clause` on a DREAM UDP resource. NOTE: at boot the prior hop
-  `inet_udp:open(0,[])` still fails via the `prim_inet:open` stub, so
-  `set_hostname/0` never reaches this BIF and the resolver domain default
-  remains `"nodomain"` -- see the residual note under
-  `inet_gethost_native resolver port` below.
+  (`inet_config.erl:224`) calls it at boot; without the intercept it raised
+  `function_clause` on a DREAM UDP resource. The prior hop
+  `inet_udp:open(0,[])` is now also intercepted (routing the boot probe to a
+  real in-VM UDP socket), so `set_hostname/0` reaches this BIF and the resolver
+  domain default is OTP-correct (`[]` on a dotless hostname, not `"nodomain"`)
+  -- see the two CLOSED residuals under `inet_gethost_native resolver port`
+  below.
 
 `is_ipv4_address/1`, `is_ipv6_address/1`, and `ipv4_mapped_ipv6_address/1` are
 pure Erlang guards in `inet.erl` and run correctly as DREAM bytecode (verified
@@ -244,25 +245,71 @@ BIF directly (mirrors `gethostbyname_tm/3`); also intercept `inet:gethostname/1`
 against OTP 29.0.1 and asserts `names/0` does NOT crash
 `inet_gethost_native`); unit guards in `udp.rs` / `resolve.rs`.
 
-Two genuine residuals remain (documented, not fabricated -- see the backlog
-`net_adm:names` entry):
+Both of the prior residuals are now CLOSED (root-caused + fixed against OTP
+29.0.1; both were tractable in-VM, neither needed the port-driver host):
 
-1. **Resolver domain default is `"nodomain"`.** At boot `inet_config:set_hostname/0`
-   (`inet_config.erl:226`) opens a probe UDP socket via `inet_udp:open(0,[])`,
-   which fails through the permanent `prim_inet:open` stub, so the boot path
-   takes the `set_hostname({ok,[]})` clause -> `set_search_dom("nodomain")`.
-   `inet_db:res_option(domain)` then returns `"nodomain"` (OTP returns `[]` on a
-   dotless hostname), and `net_adm:localhost/0` appends a spurious `.nodomain`
-   suffix that no longer resolves. The `inet:gethostname/1` intercept makes the
-   gethostname hop itself correct, but the failing `inet_udp:open` short-circuits
-   before it. Root cause is the port-driver stub (out of v0.6 scope); a faithful
-   fix needs either the port-driver host or an `inet_udp:open` boot intercept.
-2. **`epmd` NAMES TCP round-trip.** Even with the domain fixed, `net_adm:names/0`
-   would connect to a live `epmd` and run the NAMES query. DREAM's
-   `gen_tcp:connect` to a *successfully listening* remote port hangs in the
-   single-shot escript runtime (a `connect` to a *non*-listening port returns
-   `econnrefused` correctly), so the round-trip does not complete. This is a TCP
-   / active-mode scheduler defect, distinct from the resolver gap.
+1. **Resolver domain default `"nodomain"` -- CLOSED via an `inet_udp:open` boot
+   intercept.** At boot `inet_config:set_hostname/0` (`inet_config.erl:224`)
+   opens a probe UDP socket via `inet_udp:open(0,[])`, reads the OS hostname, and
+   -- on a dotless hostname -- leaves the resolver domain `[]`
+   (`set_search_dom([])` is a no-op). Previously the probe fell through the
+   permanent `prim_inet:open` stub and failed, so DREAM took the
+   `_ -> set_hostname({ok,[]})` fallback -> `set_search_dom("nodomain")`, leaving
+   `inet_db:res_option(domain)` as `"nodomain"` (OTP: `[]`) and
+   `net_adm:localhost/0` appending a spurious `.nodomain`. Fix:
+   `inet_udp:open/1,2` + `inet_udp:close/1` are now intercepted (`udp.rs`) and
+   route the boot probe to DREAM's real in-VM UDP resource (the same path
+   `gen_udp:open` uses), so the boot takes the OTP-correct `{ok, U}` clause,
+   `inet:gethostname(U)` (already intercepted) reads the real OS hostname, and a
+   dotless hostname keeps `Domain = []`. The intercept is safe and narrow: the
+   ONLY OTP callers of `inet_udp:open`/`close` are `inet.erl` (the `gen_udp`
+   backend, which DREAM shadows wholesale via its `gen_udp:open` BIF, so this is
+   never reached for normal UDP) and this boot probe. **No-runtime degradation:**
+   `inet_udp:open` always returns `{ok, _} | {error, _}` as a VALUE (OTP never
+   raises here, and the `set_hostname/0` fallback depends on a value), so the
+   intercept (`boot_probe_udp_open`) catches the in-process-boot `no_runtime`
+   case -- the kernel-boot fixture / unit harness with no tokio runtime -- and
+   returns `{error, eafnosupport}` (the same value the old `prim_inet:open` stub
+   surfaced), falling through to the OTP `{ok, []}` fallback exactly as before;
+   it succeeds only when a runtime is present (the daemon / `dream escript`). OTP
+   source: `lib/kernel/src/inet_udp.erl` `open/1,2` / `close/1`;
+   `inet_config.erl:224` `set_hostname/0`.
+2. **`gen_tcp:connect` default-`{active, true}` delivery never armed -- CLOSED.**
+   The prior note framed this as a generic "connect to a listening port hangs"
+   defect; the actual root cause is narrower and is NOT a connect-resume bug
+   (the connect trap resumes correctly with `{ok, Socket}` -- the gen-tcp
+   lifecycle sweep, Phoenix/Bandit accept, and ssh connect all prove that).
+   OTP's `inet:connect_options/2` (`inet.erl`) seeds a connected socket with
+   `[{active, true}]` when the caller passes no explicit `{active, _}`, so a
+   `gen_tcp:connect(_, _, [binary])` socket delivers `{tcp, S, Data}` /
+   `{tcp_closed, S}` to the connecting process WITHOUT any `setopts` /
+   `controlling_process` hop. DREAM recorded the owner at connect but never armed
+   the active-mode reader, so a `receive {tcp, S, _}` on the connecting process
+   blocked forever -- which is exactly what wedged `erl_epmd:names/1`'s NAMES
+   round-trip (it connects to epmd with the default active mode and `receive`s
+   the reply). Fix: `gen_tcp:connect/3,4` now parses the effective active mode
+   (`active_mode_from_connect_opts`, an explicit `{active, _}` overrides the
+   `true` default) and, because the connect trap future runs on a tokio worker
+   thread where the per-VM `socket_delivery` registry is not installed, it PARKS
+   the desired mode on the `SocketState` (`set_pending_active`). The scheduler
+   arms the reader on-slot in `resume_completed_traps` -- which now installs this
+   VM's `socket_delivery` registry around the trap-completion poll and calls
+   `dreamvm_bif_inet::arm_pending_connect_active` on each `{ok, Socket}` result
+   (`dreamvm-sched/src/run_loop/{mod,drain}.rs`). A passive connect / accept /
+   recv result carries no parked mode, so the arm is a cheap no-op. OTP source:
+   `lib/kernel/src/inet.erl` `connect_options/2`; `erl_epmd.erl` `names/1` ->
+   `get_names/1`.
+
+Guard: `dreamvm-cli`'s `dream_inet_connect_active_boot_diff.rs` drives the real
+bytecode dispatch path and byte-compares both residuals against OTP 29.0.1 --
+`connect_default_active_delivers_like_otp` (a same-VM loopback round-trip:
+`connect` with no explicit `{active,_}` must deliver `{tcp,S,<<1,2,3,4>>}`,
+where a regression prints `no_active_data`) and `boot_udp_probe_sets_otp_correct_domain`
+(`inet_udp:open(0,[])` succeeds + `inet_db:res_option(domain)` is `[]`, not
+`"nodomain"`). The `gen_tcp:connect` change is regression-guarded by the full
+TCP active-mode probe family (`tcp_active_*`, `tcp_client_active_probe`,
+`tcp_two_active_sockets_probe`) and the httpc/inets/ssh/sftp + phase6_3 LiveView
+fixtures, all of which ride the connect/accept trap path.
 
 **Forward-resolution duplicate nuance**: tokio requests a single socktype, so
 it collapses the per-socktype duplicates OTP's hint-less `getaddrinfo`
@@ -538,11 +585,16 @@ maps its rejected shapes to the OTP-correct outcome) with the
 `prim_inet:open` in OTP calls `erlang:open_port({spawn_driver, Driver}, _)` --
 the port-driver primitive that DREAM does not implement. All actual socket
 creation in DREAM bypasses `prim_inet:open` via native BIFs (`gen_tcp:listen`,
-`gen_tcp:connect`, `gen_udp:open`). No DREAM consumer calls `prim_inet:open`
-directly. The `{error, eafnosupport}` stub lets `inet_config:set_hostname/0`
-fall through to "nohost" at boot (the correct path for DREAM). A real
-implementation would require the full port-driver host -- a distinct,
-multi-crate infrastructure piece with no incremental version.
+`gen_tcp:connect`, `gen_udp:open`). No DREAM consumer reaches `prim_inet:open`
+on the happy path: the one boot caller, `inet_config:set_hostname/0`'s
+`inet_udp:open(0,[])` probe, is now intercepted upstream (routing to a real
+in-VM UDP socket so the resolver domain default is OTP-correct -- see the
+`inet_udp:open` boot intercept above), so it no longer falls through to this
+stub when a runtime is present. The `{error, eafnosupport}` stub remains the
+last-resort value (and the no-runtime boot fallback the `inet_udp:open`
+intercept itself returns), keeping `set_hostname/0` from crashing if the probe
+ever does fail. A real implementation would require the full port-driver host
+-- a distinct, multi-crate infrastructure piece with no incremental version.
 
 OTP source: `erts/preloaded/src/prim_inet.erl` `open/6:99-123`.
 

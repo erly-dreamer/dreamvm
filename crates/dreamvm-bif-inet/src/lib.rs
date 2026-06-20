@@ -82,6 +82,10 @@ pub use resource::{ListenerState, SocketState};
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tcp::close_owned_sockets_for_owner;
+// Arm a `gen_tcp:connect` socket's default `{active, true}` reader on-slot.
+// Called by the scheduler right after a connect trap resumes (the connect trap
+// future runs off-slot and parks the mode for the scheduler to apply here).
+pub use tcp::arm_pending_connect_active;
 // Cross-crate socket-fd extraction for prim_file:sendfile/8.
 pub use tcp::extract_socket_fd;
 // controlling_process/2 flush leg: the pure shape-match predicate the

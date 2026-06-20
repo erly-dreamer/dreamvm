@@ -2475,6 +2475,17 @@ impl Scheduler {
                     // escapes (design section 3); flip-OFF this is `clone`, so the
                     // default build is byte-identical.
                     let result = result.copy_into(&mut dreamvm_term::Arena::off_heap());
+                    // A `gen_tcp:connect` socket defaults to `{active, true}`
+                    // (OTP `connect_options/2`). The connect trap future runs on
+                    // a tokio worker thread where the per-VM socket-delivery
+                    // registry is not installed, so it parks the active mode on
+                    // the socket instead of arming. Arm it here, on the slot
+                    // thread (the registry was installed around this drain), so
+                    // the connecting process receives `{tcp, S, _}` without any
+                    // `setopts`/`controlling_process` hop. A `{ok, Socket}` whose
+                    // Socket carries no parked mode (a passive connect, accept,
+                    // recv/send/etc.) is a cheap no-op.
+                    arm_connect_active_if_pending(&result);
                     if let Some(task) = self.pool.get_task_mut(&pid) {
                         task.interp.x_regs[0] = result;
                     }
@@ -3151,6 +3162,35 @@ impl Scheduler {
             }
         }
     }
+}
+
+/// Arm a freshly-connected socket's parked active-mode reader, if the trap
+/// result is a `{ok, Socket}` whose `Socket` carries one.
+///
+/// A `gen_tcp:connect` socket defaults to `{active, true}` (OTP
+/// `connect_options/2`), but the connect trap future runs on a tokio worker
+/// thread with no installed socket-delivery registry, so it parks the desired
+/// mode on the `SocketState` (`set_pending_active`) instead of arming. This runs
+/// on the slot thread inside `resume_completed_traps` (where the per-VM registry
+/// is installed) and hands the result term to
+/// `dreamvm_bif_inet::arm_pending_connect_active`, which arms the reader iff a
+/// mode was parked. Any other trap result (`{error, _}`, an accept/recv/send
+/// result, a non-tuple) carries no parked mode, so this is a cheap no-op.
+fn arm_connect_active_if_pending(result: &Term) {
+    // Match `{ok, Socket}`; the Socket is the connected-socket resource term.
+    let ReprView::Tuple(elems) = result.view() else {
+        return;
+    };
+    if elems.len() != 2 {
+        return;
+    }
+    let ReprView::Atom(tag) = elems[0].view() else {
+        return;
+    };
+    if tag.atom().as_str() != "ok" {
+        return;
+    }
+    dreamvm_bif_inet::arm_pending_connect_active(&elems[1]);
 }
 
 /// Build the `Reply` term for a `ram_file_drv` `{Port, {data, Reply}}` message.

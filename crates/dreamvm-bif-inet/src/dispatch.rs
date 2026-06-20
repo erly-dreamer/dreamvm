@@ -31,7 +31,8 @@ use crate::tcp::{
 };
 use crate::udp::{
     bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_gethostbyname_3_shim,
-    bif_gethostbyname_tm_3_shim, bif_udp_close_1_shim, bif_udp_connect_3_shim,
+    bif_gethostbyname_tm_3_shim, bif_inet_udp_close_1_shim, bif_inet_udp_open_1_shim,
+    bif_inet_udp_open_2_shim, bif_udp_close_1_shim, bif_udp_connect_3_shim,
     bif_udp_controlling_process_2_shim, bif_udp_open_1_shim, bif_udp_open_2_shim,
     bif_udp_recv_2_shim, bif_udp_recv_3_shim, bif_udp_send_2_shim, bif_udp_send_3_shim,
     bif_udp_send_4_shim, bif_udp_send_5_shim,
@@ -342,6 +343,31 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 5,
         func: bif_udp_close_1_shim,
+    },
+    // inet_udp:open/close -- boot-probe intercept for inet_config:set_hostname/0
+    // (the only non-gen_udp caller; see udp.rs). Routes to the native UDP path
+    // so the boot UDP probe succeeds and the resolver domain default is OTP-
+    // correct (`[]` on a dotless hostname, not `"nodomain"`).
+    BifEntry {
+        module: "inet_udp",
+        function: "open",
+        arity: 1,
+        cost: 15,
+        func: bif_inet_udp_open_1_shim,
+    },
+    BifEntry {
+        module: "inet_udp",
+        function: "open",
+        arity: 2,
+        cost: 15,
+        func: bif_inet_udp_open_2_shim,
+    },
+    BifEntry {
+        module: "inet_udp",
+        function: "close",
+        arity: 1,
+        cost: 5,
+        func: bif_inet_udp_close_1_shim,
     },
     BifEntry {
         module: "gen_udp",

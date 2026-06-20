@@ -58,8 +58,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_einval, atom_error, atom_no_runtime, atom_nxdomain, atom_ok,
-    atom_timeout,
+    atom_badarg, atom_closed, atom_eafnosupport, atom_einval, atom_error, atom_no_runtime,
+    atom_nxdomain, atom_ok, atom_timeout,
 };
 use crate::trap::trap_io;
 
@@ -686,6 +686,91 @@ fn bind_and_register_udp_socket(
     }
 
     Ok(ok_tuple(socket_term))
+}
+
+// ---------------------------------------------------------------------------
+// inet_udp:open/1,2 + inet_udp:close/1 -- boot-probe intercept
+// ---------------------------------------------------------------------------
+//
+// `inet_config:set_hostname/0` (`inet_config.erl:226`) opens a throwaway UDP
+// probe socket at boot to read the OS hostname:
+//
+//   case inet_udp:open(0, []) of
+//       {ok, U} -> Res = inet:gethostname(U), inet_udp:close(U), set_hostname(Res);
+//       _       -> set_hostname({ok, []})
+//   end.
+//
+// `inet_udp:open/2` resolves options via `inet:udp_options/2` then calls
+// `inet:open_bind/8` -> `prim_inet:open`, the permanent port-driver stub
+// (`{error, eafnosupport}`). So the probe failed and DREAM took the `{ok,[]}`
+// clause -> `set_hostname("nohost")` -> `set_search_dom("nodomain")`, leaving
+// `inet_db:res_option(domain)` as `"nodomain"` where OTP returns `[]` on a
+// dotless hostname. `net_adm:localhost/0` then appended a spurious `.nodomain`
+// that never resolved.
+//
+// DREAM owns a real in-VM UDP socket (`gen_udp:open`), so the probe can succeed:
+// `inet_udp:open` routes to the same UDP open path, the boot takes the
+// `{ok, U}` clause, `inet:gethostname(U)` (already intercepted, ignores the
+// socket) reads the real OS hostname, and on a dotless hostname `set_hostname`
+// takes the `{ok, Name}` clause with `Domain = []` -> domain stays `[]`.
+//
+// Routing is safe and narrow: the ONLY callers of `inet_udp:open`/`close` in
+// OTP are `inet.erl` (the `gen_udp` backend, which DREAM shadows wholesale via
+// its `gen_udp:open` BIF, so this path is never reached for normal UDP) and
+// `inet_config.erl` (this boot probe). `inet_udp:close/1` -> `inet:udp_close/1`
+// guards on `is_port(S)`, which a DREAM UDP resource is not, so `close` must be
+// intercepted too or the probe's `inet_udp:close(U)` `function_clause`s.
+//
+// OTP source: `lib/kernel/src/inet_udp.erl` `open/1,2`, `close/1`;
+// `lib/kernel/src/inet_config.erl:226` `set_hostname/0`.
+
+/// Open the boot-probe UDP socket, degrading ANY failure to an `{error, _}`
+/// VALUE rather than a raised exception.
+///
+/// `inet_udp:open/1,2` in OTP always returns `{ok, Socket} | {error, Reason}` --
+/// it never raises -- and its boot-probe caller `inet_config:set_hostname/0`
+/// relies on that: the `_ -> set_hostname({ok, []})` fallback clause expects a
+/// value, and a raised exception would crash the `inet_db` start-up instead of
+/// falling through. The native UDP open path raises `no_runtime` when invoked
+/// during the in-process kernel boot with no tokio runtime installed (the
+/// boot-fixture / unit harness). Catch that (and any other open exception) and
+/// return `{error, eafnosupport}` -- the same value the permanent
+/// `prim_inet:open` stub used to surface, so the no-runtime boot path falls
+/// through to the OTP `{ok, []}` fallback exactly as before this intercept. When
+/// a runtime IS present (the daemon / `dream escript`) the probe succeeds and
+/// the resolver domain default is OTP-correct.
+fn boot_probe_udp_open(port: u16, opts: Term) -> Term {
+    match bif_udp_open_impl(port, opts) {
+        Ok(t) => t,
+        Err(_) => error_tuple(Term::atom(atom_eafnosupport())),
+    }
+}
+
+/// `inet_udp:open(Port) -> {ok, Socket} | {error, Reason}` -- boot-probe
+/// intercept routing to DREAM's native UDP open.
+#[dreamvm_bif_macro::bif(module = "inet_udp", name = "open", arity = 1, cost = 15)]
+pub fn bif_inet_udp_open_1(port_term: Term) -> Result<Term, Exception> {
+    let port = parse_port(&port_term)?;
+    Ok(boot_probe_udp_open(port, Term::nil()))
+}
+
+/// `inet_udp:open(Port, Opts) -> {ok, Socket} | {error, Reason}` -- boot-probe
+/// intercept routing to DREAM's native UDP open.
+#[dreamvm_bif_macro::bif(module = "inet_udp", name = "open", arity = 2, cost = 15)]
+pub fn bif_inet_udp_open_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
+    let port = parse_port(&port_term)?;
+    Ok(boot_probe_udp_open(port, opts))
+}
+
+/// `inet_udp:close(Socket) -> ok` -- boot-probe intercept routing to DREAM's
+/// native UDP close (the OTP path `inet:udp_close/1` guards `is_port/1`, which
+/// a DREAM UDP resource is not).
+#[dreamvm_bif_macro::bif(module = "inet_udp", name = "close", arity = 1, cost = 5)]
+pub fn bif_inet_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
+    // Reuse the unified close walk; a non-UDP term is `ok` (OTP `udp_close` is
+    // lenient -- it never raises on an already-gone socket).
+    let _ = try_udp_close(&socket_term);
+    Ok(Term::atom(atom_ok()))
 }
 
 // ---------------------------------------------------------------------------

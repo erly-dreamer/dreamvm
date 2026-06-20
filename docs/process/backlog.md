@@ -675,25 +675,28 @@ remaining work items.
   crashed `{could_not_start_server,inet_gethost_native}` under the default
   `[native]` lookup despite the `_tm/3` intercept. Fixed by intercepting
   `inet:gethostbyname/3` (+ `inet:gethostname/1`, was `function_clause`).
-  Guard: `dreamvm-cli`'s `dream_net_adm_names_diff.rs`. Two GENUINE
-  residuals remain (NOT the resolver-port crash; do not re-file as such):
-  - **Resolver domain default `"nodomain"`.** At boot
-    `inet_config:set_hostname/0` opens a probe UDP socket via
-    `inet_udp:open(0,[])`, which fails through the permanent
-    `prim_inet:open` port-driver stub, so the boot path sets the resolver
-    domain to `"nodomain"` (OTP leaves it `[]` on a dotless hostname).
-    `net_adm:localhost/0` then appends a spurious `.nodomain` that no
-    longer resolves, so `names/0` returns `{error,nxdomain}` where OTP
-    returns `{ok,[]}`. Root cause is the port-driver stub (v0.6-OUT); a
-    faithful fix needs the port-driver host or an `inet_udp:open` boot
-    intercept. Scope: `dreamvm-bif-inet` + boot substrate.
-  - **`gen_tcp:connect` success-path trap resume.** A `connect` to a
-    *successfully listening* socket completes the accept side but the
-    connecting process's `connect` call never resumes with `{ok, Socket}`
-    (a `connect` to a non-listening port returns `econnrefused`
-    correctly). This wedges the `epmd` NAMES round-trip `names/0` would
-    run after resolution. A TCP / scheduler trap-resume defect, distinct
-    from the resolver gap. Scope: `dreamvm-bif-inet` + `dreamvm-sched`.
+  Guard: `dreamvm-cli`'s `dream_net_adm_names_diff.rs`. Both of the prior
+  GENUINE residuals are now CLOSED (2026-06-20 connect-resume/boot-probe
+  lane; both tractable in-VM, NEITHER needed the port-driver host):
+  - **Resolver domain default `"nodomain"` -- CLOSED** via an
+    `inet_udp:open/1,2` + `inet_udp:close/1` boot intercept (`udp.rs`):
+    `inet_config:set_hostname/0`'s probe `inet_udp:open(0,[])` now routes
+    to DREAM's real in-VM UDP resource, so the boot takes the OTP-correct
+    `{ok, U}` clause and a dotless hostname keeps domain `[]` (not
+    `"nodomain"`). The intercept degrades to `{error, eafnosupport}` as a
+    VALUE (never raises) in the no-runtime kernel-boot harness, falling
+    through to the OTP `{ok, []}` fallback exactly as the old stub did.
+  - **`gen_tcp:connect` default-`{active, true}` delivery -- CLOSED**
+    (NOT a connect-resume defect: the trap resumes correctly; the prior
+    "connect hangs" framing was wrong). OTP `connect_options/2` defaults a
+    connected socket to `{active, true}`, but DREAM never armed the
+    active-mode reader, so `erl_epmd:names/1`'s active-mode `receive` of
+    the NAMES reply blocked forever. Fixed by parsing the connect-opt
+    active mode and arming the reader on-slot in the scheduler's
+    `resume_completed_traps` (the connect trap future runs off-slot where
+    the `socket_delivery` registry is not installed, so it parks the mode
+    for the scheduler to arm). Guard:
+    `dream_inet_connect_active_boot_diff.rs`.
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in

@@ -86,10 +86,11 @@ Status key:
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `gen_tcp` | faithful | `gen_tcp:listen/2`, `accept/1,2`, `connect/3,4`, `send/2`, `recv/2,3`, `close/1`, `controlling_process/2`, `setopts/2`, `getopts/2`, `sockname/1`, `peername/1`, `port/1` implemented natively over Tokio + `std::net`. Trap-and-resume for recv/send/accept. |
+| `gen_tcp` | faithful | `gen_tcp:listen/2`, `accept/1,2`, `connect/3,4`, `send/2`, `recv/2,3`, `close/1`, `controlling_process/2`, `setopts/2`, `getopts/2`, `sockname/1`, `peername/1`, `port/1` implemented natively over Tokio + `std::net`. Trap-and-resume for recv/send/accept. A `connect` with no explicit `{active, _}` defaults to `{active, true}` (OTP `inet:connect_options/2`) and arms the active-mode reader at trap-resume, so the connecting process receives `{tcp, S, Data}` without any `setopts`/`controlling_process` hop (the `erl_epmd:names/1` NAMES round-trip path). |
 | `inet` | faithful | `inet:setopts/2`, `getopts/2`, `sockname/1`, `peername/1`, `close/1`, `controlling_process/2` implemented natively. |
 | `prim_inet` | partial | Some functions delegated from `inet` and `gen_tcp` internals. (verify: full prim_inet surface) |
 | `gen_udp` | partial | `gen_udp:open/1,2`, `close/1`, `send/3,4`, `recv/2,3`, `controlling_process/2` implemented natively in `dreamvm-bif-inet`. Not exercised by the v0.5 Phoenix acceptance path; Phoenix Channels over UDP are not required. |
+| `inet_udp` | partial | `inet_udp:open/1,2` and `close/1` intercepted to route to DREAM's native UDP socket. The only non-`gen_udp` caller is `inet_config:set_hostname/0`'s boot probe (`inet_udp:open(0, [])`); the intercept lets it succeed so the resolver domain default is OTP-correct (`[]` on a dotless hostname, not `"nodomain"`). The `gen_udp` backend path (`inet.erl` -> `inet_udp:open`) is shadowed wholesale by DREAM's `gen_udp:open` BIF, so this intercept fires only for the boot probe. |
 | `net_kernel` | partial | `monitor_nodes/1,2`, `connect_node/1`, `disconnect_node/1`, `node/0`, `nodes/0` implemented (via erlang module BIFs + dist substrate). The `net_kernel` gen_server itself is not hosted; calls route through DREAM's native dist layer. |
 | `net_adm` | unimplemented | No native BIFs. Use `dreamvm-cli cluster ping` for reachability probing. |
 
