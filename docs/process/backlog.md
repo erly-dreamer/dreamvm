@@ -367,23 +367,13 @@ remaining work items.
 
 ## Arena (C4 copying-collector)
 
-- **Off-heap boundary enforcement -- COMPLETE (3 layers, the discipline to
-  follow for any new long-lived Term store).** The recurring flip-ON
-  ownership-boundary UB class (a `Term` escaping its young arena into a
-  destination that outlives the slot without an off-heap `copy_into`) is now
-  closed AND structurally hard to regress: (1) the runtime `Term::debug_assert_off_heap`
-  checker is ARMED in debug builds (`cfg!(debug_assertions)`, registry-free live
-  `Region` walk) so a missed detach PANICS deterministically in any debug/test
-  run instead of shipping as ASan-only UB; (2) `dreamvm_term::OffHeapTerm` (the
-  detach-only newtype) backs `ets::Stored`/`persistent_term::OffHeap` and
-  `dreamvm-timer::TimerEntry`, making those detaches compile-enforced; (3) the
-  `pending_dist_*` GC rootset is an EXHAUSTIVE destructure (a new Term-carrying
-  `Pending*` field fails to compile until rooted). The 2026-06-19 audit found
-  ZERO open instances; the full `--features unsafe-arena` suite (3146 tests) +
-  the dist-churn and VM-core soaks all ran with the checker live and SILENT.
-  New rule for any new retention store: detach via `OffHeapTerm`/`copy_into(off_heap)`
-  at the boundary; a live-arena destination (mailbox send, trap-resume, ETS
-  read copy-out) stays raw and is covered by the runtime checker.
+- **Off-heap retention-store rule (discipline, not a task).** Any new
+  long-lived `Term` store must detach at the boundary via
+  `OffHeapTerm`/`copy_into(off_heap)`; a live-arena destination (mailbox send,
+  trap-resume, ETS read copy-out) stays raw and is covered by the debug-build
+  `Term::debug_assert_off_heap` checker. The 3-layer enforcement (armed runtime
+  checker, `OffHeapTerm` newtype on ets/persistent_term/timer, exhaustive
+  `pending_dist_*` GC-rootset destructure) is in place.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
@@ -419,6 +409,25 @@ remaining work items.
   criterion benchmark.
 
 ## Distribution
+
+- **Re-land the dist BIF gate + monitor_nodes node_type filter as ONE
+  cohesive lane (reverted 2026-06-20, `f307ded6`/`3754f66b`).** Two
+  OTP-correct fixes were swept but reverted because they were entangled with
+  each other and the test harness: (a) the NOT_ALIVE/NOT_CONNECTED gate makes
+  `monitor(process, RemotePid)` / cross-node `spawn_request` raise `badarg` on
+  a non-distributed VM (correct per OTP `erts/.../dist.c`), but it broke
+  `bif_monitor_2_round_trip_delivers_remote_down` (the test never marked its VM
+  distributed); (b) `monitor_nodes` `node_type` filtering for hidden peers
+  (OTP `send_nodes_mon_msgs`, dist.c:6961) -- DREAM was delivering nodeup/down
+  to every subscriber regardless of visibility and always reporting `visible`.
+  The filter broke `dist_app_failover` because the test harness
+  `initiator_dflags()` (`dreamvm-test-epmd`) omits `DFLAG_Published`, so a
+  "normal" node negotiates as HIDDEN and a plain `monitor_nodes(true)`
+  subscriber is correctly filtered out. Re-do landing ALL of: the gate, the
+  `MonitorNodesOpts.node_type` enum + `admits()` filter at the four fan-out
+  sites, the `bif_monitor_2` distributed-VM seed, AND the harness fix (both
+  initiator AND acceptor must negotiate `Published`, kept in sync with canonical
+  `dreamvm_distribution::client::default_dflags`). Full-workspace-validated.
 
 > **Two-node harness LANDED (`ClusterLab`).** The 2-daemon /
 > 2-node-differential residuals below are no longer blocked on test
@@ -491,29 +500,6 @@ remaining work items.
 
 ## Process model + signals
 
-- **Dying process self-observability during termination (supervisor restart-
-  intensity).** RESOLVED -- the premise (DREAM marks a process `Exiting` BEFORE
-  it runs its own `terminate`/`proc_lib:exit_p` crash-report code) does NOT hold
-  in the current tree: DREAM sets `Exiting` only at the exit COMMIT
-  (`ProcessTable::exit_process` / the external exit-signal handlers in
-  `dreamvm-process/src/signals.rs`), never while bytecode is still running. A
-  crashing `proc_lib`-wrapped process is caught by `proc_lib:init_p_do_apply`'s
-  `try/catch` and runs its crash report (`my_info_1/3` ->
-  `process_info(self(), [registered_name, dictionary, messages, ...])`) while
-  still `Running`; only the subsequent `erlang:raise` flips it to `Exiting`. So
-  `self()` reads live state mid-termination, matching OTP's `process_info_aux`
-  self-path, and the `Exiting -> undefined` projection is observed only by
-  EXTERNAL callers / post-commit. The two `0c340409` fixes (try/after class +
-  `process_info` list-form live pdict) closed the actual observable consequence
-  (the crash report itself crashing). Regression guards added:
-  `dreamvm-interp/tests/process_info_self_my_info.rs` (the my_info_1 key list
-  read from inside a process's own termination handler; proven to fail under the
-  pre-`0c340409` list-form fall-through) + the G6 self-crash supervisor-intensity
-  end-to-end test (`g6_self_crash_supervisor_reaches_max_intensity` in
-  `dreamvm/src/lib.rs`, distinct from G4's external `exit(Pid, kill)` which
-  bypasses the crash report). Differential vs OTP 29.0.1: both oracles verified
-  live. See the expanded comment at the `is_alive` gate in
-  `dreamvm-bif-erlang/src/process.rs::bif_process_info`.
 - **`spawn(M, F, A)` into a BIF entry point (residual).** `spawn(erlang, send,
   [Pid, Msg])` / `spawn(erlang, display, [X])` -- spawning a process whose entry
   MFA is a BIF rather than a bytecode function -- still does not run the child:
@@ -578,13 +564,6 @@ remaining work items.
   shape) + the file-writing tracer path. DREAM emits `call` / `procs`
   / `running` / timestamp today; `return_to` + `{cp, CP}` are the gap.
   DEFERRED -- a separate trace-completeness increment.
-- **`cprof` -- DONE (2026-06-19).** Runs as the real OTP module on
-  DREAM; `cprof:analyse/1` call counts match C BEAM exactly
-  (`crates/dreamvm/tests/cprof_differential_probe.rs`). Required two
-  `dreamvm-trace` fixes: wildcard `[call_count]` patterns now
-  accumulate per-concrete-MFA (was a single unreadable `$all$`
-  bucket), and `pause` preserves the counter as readable (was
-  conflated with `false`).
 - **OTP 28+ `kernel:erl_debugger` full attach** (live breakpoint
   suspension + resume) on top of the existing
   `erts_internal:breakpoint/4` / `notify_breakpoint_hit/3` stubs.
@@ -749,8 +728,9 @@ Modules confirmed gap-free / pure-Erlang-auto-load: `math`, `lists`,
 `sets`, `ordsets`, `gb_trees`, `gb_sets`, `queue`, `io_lib`, `filename`,
 `string` (unicode API). NOT-YET-SWEPT at per-BIF resolution (research
 thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
-`observer`, `runtime_tools`, `inet_db`, `mnesia`, `dets`, `logger`,
-`dialyzer`/`typer`.
+`observer`, `runtime_tools`, `inet_db`, `dets`, `logger`. (`mnesia` swept
+2026-06-20 single-node + 2-node; `dialyzer`/`typer` drop-in verified;
+`file`/`re`/`zlib`/`unicode`/`net_kernel` swept this campaign.)
 
 ### Stdlib data-structure differential sweep (2026-06-14)
 
@@ -852,47 +832,10 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
 
 ## Network / TLS
 
-- **`gen_tcp` default `{mode, _}` is `binary`; OTP defaults to `list`** (found
-  2026-06-19, ssh probe). A real divergence: OTP `gen_tcp:connect`/`listen`
-  without an explicit `binary`/`{mode,binary}` deliver charlists; DREAM delivers
-  binaries. The OTP-correct flip is HIGH-BLAST-RADIUS -- it broke `httpc_surface`
-  (an in-process gen_tcp responder that relied on the binary default) and would
-  break any DREAM consumer/fixture/test that assumed binary. Needs a DEDICATED
-  lane: flip the default to `list` (OTP-correct), then audit EVERY gen_tcp
-  consumer + fixture to pass `binary` where it assumed it (real web stacks --
-  ranch/cowboy/Bandit -- already pass `binary` explicitly, so they are safe).
-  The implementation exists on branch `probe/ssh-handshake-blockers` commit
-  `10b3858e` (bif-inet) -- cherry-pick + validate the FULL workspace, do not land
-  without it green. **EXACT breakage characterized 2026-06-19** (`cargo test
-  --workspace --no-fail-fast` with the flip applied: 7151 pass, 10 fail, ALL in
-  `crates/dreamvm/tests/` gen_tcp probes that assumed the binary default):
-  `httpc_surface`, `inets_probe`, `inets_with_active_check`, `tcp_active_once_probe`,
-  `tcp_active_controlling_process_probe`, `tcp_active_wait_infinity_probe`,
-  `tcp_active_with_otp_path`, `tcp_active_with_trap_waiting`, `tcp_client_active_probe`,
-  `tcp_two_active_sockets_probe`. Fix per probe: add `binary` to its
-  `gen_tcp:connect`/`listen` opts (the OTP-faithful real-consumer pattern -- the
-  probes test binary delivery, so they should ask for it), recompile the fixture,
-  re-validate. Mechanical + contained = a clean focused lane; deferred from the
-  ssh batch because a behavioral default-mode change deserves a dedicated unrushed
-  pass (the marathon tail is where a sloppy fixture edit slips through).
-- **Listen-socket `controlling_process/2` owner re-home** (found 2026-06-19, ssh
-  probe; bundled in the same dropped `10b3858e`). A `gen_tcp:controlling_process`
-  on a LISTEN socket was a no-op, so when a short-lived control-provider process
-  (e.g. ssh's `ssh_lsocket`) transferred control and exited, DREAM's owner-EOL
-  sweep reaped the live listener (every `accept` -> `{error, closed}`). The fix
-  re-homes the listener owner. Re-apply cleanly with its own test (independent of
-  the list-mode flip).
-- **ssh handshake -- DREAM<->DREAM COMPLETES end-to-end (2026-06-19).** A full
-  hermetic ssh daemon+client handshake (aes256-ctr + hmac-sha2-256, password auth,
-  exec channel) now runs end-to-end on DREAM with a byte-identical outcome to OTP
-  29.0.1. The chain of fixes that got here (all LANDED): `crypto:info_fips/0`,
-  `crypto:bytes_to_integer/1`, ed25519 sign/verify routing, gen_tcp list-mode +
-  opts-honoring + listen-socket controlling_process re-home, and -- the final wall
-  -- **`crypto:hash_equals/2`** (the constant-time MAC comparator
-  `ssh_transport:is_valid_mac/3` uses; its absence raised `undef` -> caught as
-  `false` -> "bad mac" on the first encrypted packet; the earlier "strict-kex
-  sequence desync" was a downstream symptom the gen_tcp fix had already moved past).
-  REMAINING (foreign-peer ssh-client lane): DREAM's ssh **client** raises
+- **ssh DREAM-client <-> FOREIGN (OTP/OpenSSH) daemon: KEXINIT-parse residual.**
+  ssh handshake + SFTP DREAM<->DREAM run end-to-end byte-identical to OTP 29.0.1
+  (LANDED). Foreign-peer ssh-client lane is the residual: DREAM's ssh **client**
+  raises
   `error:badarg` parsing a FOREIGN (OTP/OpenSSH) daemon's KEXINIT, then
   DISCONNECTs instead of sending ECDH_INIT -- only against a non-DREAM peer
   (DREAM<->DREAM agrees). **The "KEXINIT binary-decode divergence" hypothesis is
@@ -951,28 +894,15 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   (`park_for_io` 10ms notify-select) -- a buffered read landing while the handler
   is parked in `receive {tcp,S,_}` and the scheduler has gone idle, or two reads
   coalescing across the active-once boundary.
-  **FIXED 2026-06-19 (the socket-delivery wakeup seam).** The reactor-push ->
-  scheduler-drain seam now has a deterministic notify, mirroring the dist-inbox /
-  cross-sched poke: `SocketDeliveryRegistry` (layer 5) gained a type-erased
-  wakeup fan-out (`register_waker`/`waker()` -> `SocketDeliveryWaker`, an
-  `Arc<dyn Fn()>` so the crate stays sans-IO per ADR 0002); each `Scheduler`
-  installs a closure poking a new `SchedulerIo::socket_delivery_notify`
-  (`Arc<tokio::sync::Notify>`) at construction; the active-mode readers
-  (`spawn_socket_reader` / `spawn_udp_reader` in `dreamvm-bif-inet`) fire the
-  fan-out after each `SocketMessage` push; and both park sites
-  (`Scheduler::do_park_for_io` + the daemon idle-select in `daemon_cmd.rs`) now
-  `select!` on that notify. A parked scheduler thus drains a buffered active-mode
-  read within one loop trip instead of waiting out the bounded re-poll. At N>1
-  every sibling registers its own poke (fan-out wakes all; each drains only its
-  owned deliveries via `drain_where`), a spurious non-owner wake costing one idle
-  trip, never a hang. Failing-first tests: `dreamvm-sched`
-  `park_for_io_wakes_when_registry_waker_fires` (the seam, socket-free, 2000ms
-  cap) + `dreamvm-bif-inet` `active_once_reader_fires_delivery_waker_on_buffered_read`
-  (a real loopback `{active, once}` reader driving the waker end-to-end). NOTE:
-  the same seam exists for TLS (`dreamvm-bif-ssl::spawn_tls_socket_reader`); ssh
-  DREAM<->OTP is plain gen_tcp so this lane is covered, but wiring the TLS reader
-  to the same waker is a clean follow-on. **SEPARATE defect found en route (NOT
-  the ssh blocker, file it):** the single-process `Vm::call` path
+  **FIXED 2026-06-19 for DREAM<->DREAM** (the socket-delivery wakeup seam: a
+  `SocketDeliveryWaker` fan-out poking `SchedulerIo::socket_delivery_notify` at
+  both park sites, so a parked scheduler drains a buffered active-mode read in one
+  loop trip instead of waiting out the bounded re-poll). The
+  DREAM-client<->OTP-server case UNDER LOAD is the escalated reader-starvation /
+  Gate-2 dispatch cliff. Clean follow-on: wire the TLS reader
+  (`dreamvm-bif-ssl::spawn_tls_socket_reader`) to the same waker. **SEPARATE
+  defect found en route (NOT the ssh blocker, file it):** the single-process
+  `Vm::call` path
   (`call_function`/`call_function_with_policy`) never seeds `process.module_table`,
   so applying a CROSS-MODULE closure (e.g. any `lists:foldr/foldl/map(F, ..)`
   where `F` is a closure from the caller's module) raises `undef` -- OTP runs it.
@@ -980,30 +910,6 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   no-scheduler convenience entry not having an `Arc<DreamModule>` table to resolve
   the closure's defining module. Fix is more invasive (Vm stores `DreamModule`
   by value, would need an Arc-table) -- separate ticket, hot-path-sensitive.
-- **SFTP -- DREAM<->DREAM transfers end-to-end + byte-identical to OTP
-  (2026-06-19).** Building on the completed ssh handshake above, the full SFTP
-  stack works: `ssh:daemon` with `ssh_sftpd:subsystem_spec` (the SFTP server),
-  `ssh_sftp:start_channel` (the client), and the `ssh_xfer` `SSH_FXP_*` protocol
-  over the ssh channel, all over loopback in one DREAM VM. Differentially
-  verified vs OTP 29.0.1 across the full surface -- `write_file`/`read_file`,
-  `read_file_info` (the `#file_info{}` over SFTP), `make_dir`/`list_dir`
-  (`SSH_FXP_NAME`), handle-based `open`/`write`/`read`/`position`/`close`,
-  `rename`, `delete`, `del_dir`, the error cases (`no_such_file`, `failure`,
-  `file_already_exists`), and a 256 KiB multi-packet transfer (md5-exact). Gate:
-  `crates/dreamvm-cli/tests/dream_sftp_differential.rs` (deterministic, hermetic,
-  self-skips without mise OTP). Two blockers were cleared en route -- one LANDED,
-  one FILED below:
-  - **LANDED: `inet:parse_strict_address/1` (+ the five sibling parsers) returned
-    `error:badarg` on every non-`string()` argument and wrongly accepted
-    binaries.** OTP's contract is shape-determined and NOT uniform: a non-list
-    (binary/tuple/atom/int) -> `{error,einval}` (strict/address/ipv6strict) or
-    `error:function_clause` (ipv4/ipv6/ipv4strict); an improper list ->
-    function_clause (einval for ipv6strict); a proper non-byte list -> einval
-    everywhere. The `badarg` crashed `ssh:daemon_info/1` (it calls
-    `inet:parse_strict_address({0,0,0,0})` on the daemon listen-address tuple and
-    expects einval). Fixed in `dreamvm-bif-inet` `address.rs` (a `classify_arg`
-    shape classifier) with the full 6x9 `non_address_argument_matches_otp_per_
-    function_and_shape` differential unit test; see the crate scope doc.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and
@@ -1039,6 +945,21 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
 - Cover-compiled module support.
+- **`erl_prim_loader` interactive `get_cwd`/`get_loader_config` boot path
+  (blocks the `init:get_argument(mode)` interactive fix; reverted 2026-06-20
+  `c31a7e9c`).** DREAM defaults `init:get_argument(mode)` to `embedded`; OTP's
+  default is interactive (absent flag -> `error`). The embedded default has
+  been MASKING a latent bug: on the *interactive* `code_server` boot path
+  (`code_server:create_namedb -> insert_dir -> absname ->
+  erl_prim_loader:get_cwd -> get_loader_config`), `erl_prim_loader` raises
+  `badarg`, crashing kernel boot for every in-process `dreamvm_boot_driver`
+  test (e.g. `beam_lib_chunks_probe`). The OTP-correct interactive default also
+  fixes `crypto:on_load/0` (which raises the embedded-mode error on
+  `{embedded, ok}` -> spurious `undef` on first crypto autoload) and
+  `code:get_mode()`/`init:get_arguments()`. Fix `erl_prim_loader`'s interactive
+  `get_cwd`/`get_loader_config` FIRST, THEN flip the mode default, validated
+  against the FULL workspace (not just daemon-boot smoke tests, which the first
+  attempt passed while breaking in-process boot).
 
 ## Application / OTP
 
@@ -2335,10 +2256,12 @@ Enumerate every module + exported function in OTP 29.0.1 stdlib
 against DREAM's coverage. Surface unmet entries.
 Trigger: anytime; cumulative.
 First sweep landed 2026-06-12: findings in `## Stdlib BIFs / Stdlib
-coverage gaps (2026-06-12)` above. Modules not yet swept at per-BIF
-resolution: `file`, `filename`, `unicode` (sub-fn level), `re`,
-`zlib`, `sasl`, `observer`, `runtime_tools`, `inet_db`, `net_kernel`,
-`mnesia`, `dets`, `logger`.
+coverage gaps (2026-06-12)` above. The 2026-06-20 campaign swept
+`file`/`unicode`/`re`/`zlib`/`net_kernel`/`mnesia` (+ binary, string,
+math, ETF, integer/bitop, term-ordering, ets, bit-syntax, lists, maps,
+crypto, ssl, timer, decode_packet, etc.). Modules not yet swept at
+per-BIF resolution: `filename`, `sasl`, `observer`, `runtime_tools`,
+`inet_db`, `dets`, `logger`.
 
 ## 2. Tooling persona empirical loop
 Install DREAM via mise. Run a BEAM developer's first-day flow:
