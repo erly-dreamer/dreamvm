@@ -31796,6 +31796,202 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // dispatch_file_bif -- path-op error-atom parity vs OTP 29.0.1.
+    //
+    // The `file:*` module intercept delegates path ops straight to the
+    // `prim_file:*` BIFs. These cases pin the posix error atom each op returns
+    // against a direct OTP 29.0.1 probe over a real temp dir, so a future
+    // change to the erly posix mapping (or the intercept wiring) that drifts
+    // off C BEAM is caught here, not in a downstream Phoenix boot.
+    //
+    // OTP oracle (escript, OTP 29.0.1, real /tmp dir):
+    //   file:read_file(Missing)      -> {error, enoent}
+    //   file:read_file(Dir)          -> {error, eisdir}
+    //   file:read_file_info(Missing) -> {error, enoent}
+    //   file:list_dir(RegularFile)   -> {error, enotdir}
+    //   file:make_dir(Existing)      -> {error, eexist}
+    //   file:make_dir("a/b/c")       -> {error, enoent}  (parent missing)
+    //   file:del_dir(NonEmptyDir)    -> {error, eexist}
+    //   file:del_dir(RegularFile)    -> {error, enotdir}
+    //   file:delete(Missing)         -> {error, enoent}
+    //   file:rename(Missing, X)      -> {error, enoent}
+    //   file:write_file(F,B,[exclusive]) over existing -> {error, eexist}
+    // -----------------------------------------------------------------------
+    #[test]
+    fn dispatch_file_bif_path_op_error_atoms_match_otp() {
+        let bt = BifTable::new();
+        let d = std::env::temp_dir().join(format!(
+            "dream_file_diff_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let subdir = d.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let bp = |p: &std::path::Path| Term::binary(p.to_str().unwrap().as_bytes().to_vec());
+
+        // Assert `dispatch_file_bif(args, fname, arity)` -> `{error, Atom}`.
+        let assert_err = |fname: &str, arity: u32, args: &[Term], want: &str| {
+            let r = dispatch_file_bif(args, &bt, fname, arity);
+            let Some(Ok(term)) = r else {
+                panic!("file:{fname}/{arity}: expected Some(Ok({{error,_}})), got {r:?}");
+            };
+            let ReprView::Tuple(elems) = term.view() else {
+                panic!("file:{fname}/{arity}: expected 2-tuple, got {term:?}");
+            };
+            assert_eq!(elems.len(), 2, "file:{fname}/{arity}: expected 2-tuple");
+            assert!(
+                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+                "file:{fname}/{arity}: first element must be `error`, got {:?}",
+                elems[0]
+            );
+            assert!(
+                matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == want),
+                "file:{fname}/{arity}: error atom must be `{want}` (OTP 29.0.1), got {:?}",
+                elems[1]
+            );
+        };
+
+        assert_err("read_file", 1, &[bp(&d.join("nope"))], "enoent");
+        assert_err("read_file", 1, &[bp(&d)], "eisdir");
+        assert_err("read_file_info", 1, &[bp(&d.join("nope"))], "enoent");
+        assert_err("list_dir", 1, &[bp(&file)], "enotdir");
+        assert_err("make_dir", 1, &[bp(&d)], "eexist");
+        assert_err("make_dir", 1, &[bp(&d.join("x/y/z"))], "enoent");
+        assert_err("del_dir", 1, &[bp(&d)], "eexist");
+        assert_err("del_dir", 1, &[bp(&file)], "enotdir");
+        assert_err("delete", 1, &[bp(&d.join("nope"))], "enoent");
+        assert_err(
+            "rename",
+            2,
+            &[bp(&d.join("nope")), bp(&d.join("dst"))],
+            "enoent",
+        );
+
+        let exclusive = Term::cons(
+            Term::atom(erly_symbols::Atom::from_utf8(b"exclusive").unwrap()),
+            Term::nil(),
+        );
+        assert_err(
+            "write_file",
+            3,
+            &[bp(&file), Term::binary(b"x".to_vec()), exclusive],
+            "eexist",
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // -----------------------------------------------------------------------
+    // dispatch_file_bif -- copy/2 + copy/3 directory + byte-cap edge cases vs
+    // OTP 29.0.1. The path-to-path fast path reads the source then writes the
+    // dest; these pin the error atoms and the {ok, ByteCount} contract.
+    //
+    // OTP oracle (escript, OTP 29.0.1):
+    //   file:copy(Dir, Out)          -> {error, eisdir}  (source is a dir)
+    //   file:copy(File, Dir)         -> {error, eisdir}  (dest is a dir)
+    //   file:copy(Missing, Out)      -> {error, enoent}
+    //   file:copy(File, Out, 0)      -> {ok, 0}
+    //   file:copy(File, Out, -5)     -> {error, badarg}
+    // -----------------------------------------------------------------------
+    #[test]
+    fn dispatch_file_bif_copy_dir_and_cap_match_otp() {
+        let bt = BifTable::new();
+        let d = std::env::temp_dir().join(format!(
+            "dream_file_copy_diff_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("a.txt");
+        std::fs::write(&file, b"abcdefgh").unwrap();
+        let subdir = d.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let bp = |p: &std::path::Path| Term::binary(p.to_str().unwrap().as_bytes().to_vec());
+
+        let err_atom = |fname: &str, arity: u32, args: &[Term]| -> String {
+            let r = dispatch_file_bif(args, &bt, fname, arity);
+            let Some(Ok(term)) = r else {
+                panic!("file:{fname}/{arity}: expected Some(Ok(_)), got {r:?}");
+            };
+            let ReprView::Tuple(elems) = term.view() else {
+                panic!("file:{fname}/{arity}: expected 2-tuple, got {term:?}");
+            };
+            match (elems[0].view(), elems[1].view()) {
+                (ReprView::Atom(a), ReprView::Atom(b)) if a.atom().as_str() == "error" => {
+                    b.atom().as_str().to_string()
+                }
+                _ => panic!("file:{fname}/{arity}: expected {{error, Atom}}, got {term:?}"),
+            }
+        };
+
+        assert_eq!(
+            err_atom("copy", 2, &[bp(&subdir), bp(&d.join("o1"))]),
+            "eisdir",
+            "copy/2 with a directory source must be {{error, eisdir}}"
+        );
+        assert_eq!(
+            err_atom("copy", 2, &[bp(&file), bp(&subdir)]),
+            "eisdir",
+            "copy/2 with a directory dest must be {{error, eisdir}}"
+        );
+        assert_eq!(
+            err_atom("copy", 2, &[bp(&d.join("nope")), bp(&d.join("o2"))]),
+            "enoent",
+            "copy/2 with a missing source must be {{error, enoent}}"
+        );
+
+        // copy/3 with a 0 byte cap -> {ok, 0}.
+        let r = dispatch_file_bif(
+            &[bp(&file), bp(&d.join("o3")), Term::from(0i64)],
+            &bt,
+            "copy",
+            3,
+        );
+        let Some(Ok(term)) = r else {
+            panic!("copy/3 with 0 cap: expected Some(Ok(_)), got {r:?}");
+        };
+        let ReprView::Tuple(elems) = term.view() else {
+            panic!("copy/3: expected tuple, got {term:?}");
+        };
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
+                && matches!(elems[1].view(), ReprView::Int(0)),
+            "copy/3 with byte cap 0 must be {{ok, 0}} (OTP 29.0.1), got {term:?}"
+        );
+        assert_eq!(
+            std::fs::read(d.join("o3")).unwrap(),
+            b"",
+            "copy/3 with cap 0 writes an empty dest"
+        );
+
+        // copy/3 with a negative byte cap -> {error, badarg}.
+        assert_eq!(
+            err_atom(
+                "copy",
+                3,
+                &[bp(&file), bp(&d.join("o4")), Term::from(-5i64)]
+            ),
+            "badarg",
+            "copy/3 with a negative byte cap must be {{error, badarg}}"
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // -----------------------------------------------------------------------
     // dispatch_erl_prim_loader -- set_primary_archive/4 (v4 F9)
     //
     // When ctx.code_path is None the registration would be silently discarded;
