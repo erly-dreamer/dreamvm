@@ -682,6 +682,24 @@ static G3_STATEM_CC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_statem_cc_
 //                             shorthand), state_timeout, generic_timeout;
 //                             all use Time=0 for deterministic immediate firing.
 //
+// The g6_statem_adv_* probes drive the ADVANCED callback semantics against
+// the REAL timer wheel and pin the exact callback / timeout ordering that
+// routes into DREAM's timer + selective-receive BIFs (gen_statem itself runs
+// as OTP stdlib bytecode, so any divergence is in the underlying substrate):
+//   g6_statem_adv_postpone_order  -- postpone re-delivery is FIFO and ahead
+//                                    of events queued after the transition.
+//   g6_statem_adv_state_timeout   -- state_timeout survives unrelated events,
+//                                    {state_timeout, cancel}, and
+//                                    {state_timeout, update, _}.
+//   g6_statem_adv_event_timeout   -- event_timeout cancelled by any event.
+//   g6_statem_adv_named_timeouts  -- two named timeouts are independent and
+//                                    fire in deadline order.
+//   g6_statem_adv_next_event_order-- injected internals process in list order
+//                                    after the already-queued external event.
+//   g6_statem_adv_state_enter     -- enter fires on init + state change only,
+//                                    not on keep_state.
+//   g6_statem_adv_repeat_state    -- repeat_state re-fires the enter callback.
+//
 // Each probe exports run/0 -> pass | <crash>.
 //
 // OTP citations:
@@ -697,6 +715,20 @@ static G6_STATEM_STATE_ENTER_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem
 static G6_STATEM_POSTPONE_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_postpone.beam");
 static G6_STATEM_NEXT_EVENT_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_next_event.beam");
 static G6_STATEM_TIMEOUTS_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_timeouts.beam");
+static G6_STATEM_ADV_POSTPONE_ORDER_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_postpone_order.beam");
+static G6_STATEM_ADV_STATE_TIMEOUT_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_state_timeout.beam");
+static G6_STATEM_ADV_EVENT_TIMEOUT_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_event_timeout.beam");
+static G6_STATEM_ADV_NAMED_TIMEOUTS_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_named_timeouts.beam");
+static G6_STATEM_ADV_NEXT_EVENT_ORDER_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_next_event_order.beam");
+static G6_STATEM_ADV_STATE_ENTER_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_state_enter.beam");
+static G6_STATEM_ADV_REPEAT_STATE_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_repeat_state.beam");
 
 // ---------------------------------------------------------------------------
 // v0.6 process-model fixtures: async unlink protocol, error_handler flag,
@@ -1557,6 +1589,14 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g6_statem_postpone" => G6_STATEM_POSTPONE_BEAM,
         "g6_statem_next_event" => G6_STATEM_NEXT_EVENT_BEAM,
         "g6_statem_timeouts" => G6_STATEM_TIMEOUTS_BEAM,
+        // G6 advanced gen_statem probes (real timer wheel + ordering).
+        "g6_statem_adv_postpone_order" => G6_STATEM_ADV_POSTPONE_ORDER_BEAM,
+        "g6_statem_adv_state_timeout" => G6_STATEM_ADV_STATE_TIMEOUT_BEAM,
+        "g6_statem_adv_event_timeout" => G6_STATEM_ADV_EVENT_TIMEOUT_BEAM,
+        "g6_statem_adv_named_timeouts" => G6_STATEM_ADV_NAMED_TIMEOUTS_BEAM,
+        "g6_statem_adv_next_event_order" => G6_STATEM_ADV_NEXT_EVENT_ORDER_BEAM,
+        "g6_statem_adv_state_enter" => G6_STATEM_ADV_STATE_ENTER_BEAM,
+        "g6_statem_adv_repeat_state" => G6_STATEM_ADV_REPEAT_STATE_BEAM,
         // Scenario 1 (DREAM 2PC) rolling-upgrade sentinel.
         // v1: `which/0 -> v1`. v2: same module name, `which/0 -> v2`.
         "dreamvm_rolling_sentinel" => DREAMVM_ROLLING_SENTINEL_BEAM,
@@ -1862,6 +1902,13 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g6_crash_intensity_driver",
         "g6_crash_intensity_sup",
         "g6_self_crasher",
+        "g6_statem_adv_event_timeout",
+        "g6_statem_adv_named_timeouts",
+        "g6_statem_adv_next_event_order",
+        "g6_statem_adv_postpone_order",
+        "g6_statem_adv_repeat_state",
+        "g6_statem_adv_state_enter",
+        "g6_statem_adv_state_timeout",
         "g6_statem_hef",
         "g6_statem_next_event",
         "g6_statem_postpone",

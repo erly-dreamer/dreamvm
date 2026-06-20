@@ -2654,6 +2654,77 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // G6 advanced gen_statem semantics: differential sweep vs OTP 29.0.1.
+    //
+    // gen_statem runs as real OTP stdlib bytecode on DREAM, so any divergence
+    // in these probes routes into the underlying DREAM BIFs (timer start /
+    // cancel, message ordering, selective receive) -- NOT gen_statem.beam.
+    // Each probe self-asserts the exact OTP-29 callback / timeout trace inside
+    // its run/0 and returns `pass` only when the order matches; the trace is
+    // pinned in each fixture's source header from an escript oracle.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn g6_statem_adv_postpone_order_fifo_before_later_events() {
+        // Two events postponed in s1 are re-delivered FIFO (a then b) on
+        // entering s2, ahead of an event `c` queued after the transition.
+        // OTP-29: [{s1_recv,a},{s1_recv,b},{s2_recv,a},{s2_recv,b},{s2_recv,c}].
+        let vm = build_g6_statem_vm("g6_statem_adv_postpone_order");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_postpone_order");
+    }
+
+    #[test]
+    fn g6_statem_adv_state_timeout_lifecycle() {
+        // state_timeout against the real timer wheel: survives an unrelated
+        // keep_state event, honours {state_timeout, cancel}, and honours
+        // {state_timeout, update, NewContent} (content swap, deadline kept).
+        let vm = build_g6_statem_vm("g6_statem_adv_state_timeout");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_state_timeout");
+    }
+
+    #[test]
+    fn g6_statem_adv_event_timeout_cancelled_by_event() {
+        // An event_timeout armed for 40ms is cancelled by a poke at ~10ms and
+        // never fires -- the cancel-on-any-event contrast vs state_timeout.
+        // OTP-29: [poke].
+        let vm = build_g6_statem_vm("g6_statem_adv_event_timeout");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_event_timeout");
+    }
+
+    #[test]
+    fn g6_statem_adv_named_timeouts_independent_deadline_order() {
+        // Two named timeouts t1=50 / t2=20 are independent and fire in deadline
+        // order. OTP-29: [{named_fired,t2,t2c},{named_fired,t1,t1c}].
+        let vm = build_g6_statem_vm("g6_statem_adv_named_timeouts");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_named_timeouts");
+    }
+
+    #[test]
+    fn g6_statem_adv_next_event_order() {
+        // Injected internals [a,b] process in list order after the already
+        // queued external event. OTP-29:
+        // [{ext_recv,ext},{internal_recv,a},{internal_recv,b}].
+        let vm = build_g6_statem_vm("g6_statem_adv_next_event_order");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_next_event_order");
+    }
+
+    #[test]
+    fn g6_statem_adv_state_enter_only_on_change() {
+        // enter fires on init + state change only, not on keep_state. OTP-29:
+        // [{enter,s1},{handled,s1,keep},{enter,s2},{handled,s2,keep}].
+        let vm = build_g6_statem_vm("g6_statem_adv_state_enter");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_state_enter");
+    }
+
+    #[test]
+    fn g6_statem_adv_repeat_state_reenters() {
+        // repeat_state re-fires the enter callback. OTP-29:
+        // [{enter,s1},{handled,s1,repeat},{enter,s1}].
+        let vm = build_g6_statem_vm("g6_statem_adv_repeat_state");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_repeat_state");
+    }
+
+    // -----------------------------------------------------------------------
     // A.4: receive-after timeout fires through the idle scheduler.
     //
     // `wait_timeout_test:block/0` enters `receive _Any -> got_message after 10
