@@ -61,6 +61,7 @@ pub mod lifecycle;
 mod math_mod;
 pub mod msacc;
 mod numeric;
+pub mod os_info;
 mod phash2;
 mod prim_buffer;
 mod prim_tty;

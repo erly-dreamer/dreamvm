@@ -5153,6 +5153,30 @@ pub fn bif_os_type_0() -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// os:version/0 -- host OS kernel version {Major, Minor, Release}
+// ---------------------------------------------------------------------------
+
+/// `os:version/0` -- the host OS version as `{Major, Minor, Release}`.
+///
+/// OTP defines `os:version/0` as `erlang:system_info(os_version)`
+/// (`lib/kernel/src/os.erl::version/0`), which on unix parses the three
+/// leading numbers of `uname`'s release string. DREAM intercepts the whole
+/// `os` module natively, so this BIF returns the same triple the
+/// `system_info(os_version)` key does, sharing [`crate::os_info`].
+///
+/// OTP source: `lib/kernel/src/os.erl::version/0`;
+/// `erts/emulator/sys/unix/sys.c::os_version`.
+#[dreamvm_bif_macro::bif(module = "os", name = "version", arity = 0, cost = 1)]
+pub fn bif_os_version_0() -> Result<Term, Exception> {
+    let (major, minor, release) = crate::os_info::os_version_triple();
+    Ok(Term::tuple(vec![
+        Term::int(major),
+        Term::int(minor),
+        Term::int(release),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
 // os:timestamp/0 -- wall-clock {MegaSecs, Secs, MicroSecs}
 // ---------------------------------------------------------------------------
 

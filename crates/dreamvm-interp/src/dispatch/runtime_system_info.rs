@@ -141,6 +141,55 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             };
             Some(tuple(vec![atom("unix"), family]))
         }
+
+        // `os_version` -- the host OS kernel version as `{Major, Minor, Release}`.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_os_version` ->
+        //   `os_version(&major, &minor, &build)` (`sys/unix/sys.c`), which
+        //   parses the three leading numbers of `uname`'s release string.
+        // `os:version/0` is just `erlang:system_info(os_version)`
+        //   (`lib/kernel/src/os.erl`). The triple is authored once in
+        //   `dreamvm_bif_erlang::os_info` and shared by both surfaces.
+        // Was previously unhandled (raised `badarg`); OTP always answers it.
+        "os_version" => {
+            let (major, minor, release) = dreamvm_bif_erlang::os_info::os_version_triple();
+            Some(tuple(vec![
+                Term::from(major),
+                Term::from(minor),
+                Term::from(release),
+            ]))
+        }
+
+        // `c_compiler_used` -- `{CompilerName, Version}` for the C toolchain
+        // that built the emulator.
+        //
+        // OTP source: `erl_bif_info.c::c_compiler_used` -- a 2-tuple
+        //   `{gnuc, {Maj, Min, Patch}}` (gcc), `{msc, Vsn}` (MSVC), or
+        //   `{undefined, undefined}` for an unknown compiler.
+        //
+        // DREAM is a Rust VM with no C build. The shape contract is
+        // `{atom(), term()}`; the honest answer names the actual toolchain
+        // (`rustc`) with an `undefined` version (DREAM does not pin the rustc
+        // version at runtime). `system_information:report/0` folds this key, so
+        // it must return the 2-tuple rather than raise `badarg`. Same
+        // "emulated value for tool parity" posture as `version`.
+        // Was previously unhandled (raised `badarg`).
+        "c_compiler_used" => Some(tuple(vec![atom("rustc"), atom("undefined")])),
+
+        // `outstanding_system_requests_limit` -- the cap on in-flight async
+        // system requests (`+zosrl`).
+        //
+        // OTP source: `erl_bif_info.c::system_info_1`
+        //   `am_outstanding_system_requests_limit` ->
+        //   `erts_get_outstanding_system_requests_limit()`.
+        // OTP default: `ERTS_DEFAULT_OUTSTANDING_SYSTEM_REQUESTS_LIMIT = 64`
+        //   (`erl_init.c`). OTP 29.0.1 probe: 64.
+        // DREAM has no separate system-request queue, but reports the OTP
+        // default so tools that read the limit (and the
+        // `system_information` report) see an OTP-shaped integer rather than
+        // `badarg`. Was previously unhandled.
+        "outstanding_system_requests_limit" => Some(Term::from(64_i64)),
+
         // `thread_pool_size` -- async thread pool worker count (+A flag).
         // OTP 29.0.1 probe: erlang:system_info(thread_pool_size) -> 1
         // OTP source: erl_bif_info.c:3032; default +A = 1 on OTP 29.
@@ -1802,6 +1851,120 @@ mod tests {
                     cur = next;
                 }
                 _ => return None,
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime-introspection differential battery (vs OTP 29.0.1).
+    //
+    // Values are runtime/host-dependent, so these assert SHAPES, key sets,
+    // types, and invariants -- never exact numbers. Each test names the OTP
+    // 29.0.1 oracle shape it mirrors.
+    // -----------------------------------------------------------------------
+
+    /// `os_version` was a `badarg` divergence: OTP always returns the host
+    /// kernel version as `{Major, Minor, Release}` (e.g. `{7,0,12}`). Assert
+    /// the 3-tuple-of-non-negative-integers shape, not the host's numbers.
+    #[test]
+    fn os_version_is_three_non_negative_integers() {
+        let t = si("os_version").expect("os_version must be Some, not badarg");
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!("os_version must be a 3-tuple, got {t:?}");
+        };
+        assert_eq!(elems.len(), 3, "os_version must have arity 3");
+        for (i, e) in elems.iter().enumerate() {
+            match e.view() {
+                ReprView::Int(n) => assert!(n >= 0, "os_version[{i}] must be >= 0, got {n}"),
+                other => panic!("os_version[{i}] must be an integer, got {other:?}"),
+            }
+        }
+    }
+
+    /// `os_type` -- `{unix, Family}` (e.g. `{unix, linux}`). Both elements are
+    /// atoms; the family tracks the host.
+    #[test]
+    fn os_type_is_family_name_atom_pair() {
+        let t = si("os_type").expect("os_type must be Some");
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!("os_type must be a 2-tuple, got {t:?}");
+        };
+        assert_eq!(elems.len(), 2, "os_type must have arity 2");
+        for (i, e) in elems.iter().enumerate() {
+            assert!(
+                matches!(e.view(), ReprView::Atom(_)),
+                "os_type[{i}] must be an atom, got {:?}",
+                e.view()
+            );
+        }
+    }
+
+    /// `c_compiler_used` was a `badarg` divergence. OTP returns the 2-tuple
+    /// `{CompilerName, Version}` (e.g. `{gnuc, {15,2,1}}` or
+    /// `{undefined, undefined}`). Assert the `{atom(), term()}` shape so
+    /// `system_information:report/0` does not crash folding it.
+    #[test]
+    fn c_compiler_used_is_atom_keyed_pair() {
+        let t = si("c_compiler_used").expect("c_compiler_used must be Some, not badarg");
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!("c_compiler_used must be a 2-tuple, got {t:?}");
+        };
+        assert_eq!(elems.len(), 2, "c_compiler_used must have arity 2");
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(_)),
+            "c_compiler_used compiler name must be an atom, got {:?}",
+            elems[0].view()
+        );
+    }
+
+    /// `outstanding_system_requests_limit` was a `badarg` divergence. OTP
+    /// returns a positive integer (default 64). Assert positivity, not the
+    /// exact configured value.
+    #[test]
+    fn outstanding_system_requests_limit_is_positive_integer() {
+        let t = si("outstanding_system_requests_limit")
+            .expect("outstanding_system_requests_limit must be Some, not badarg");
+        match t.view() {
+            ReprView::Int(n) => assert!(n > 0, "limit must be positive, got {n}"),
+            other => panic!("limit must be an integer, got {other:?}"),
+        }
+    }
+
+    /// `os:version/0` is `erlang:system_info(os_version)` in OTP. The native
+    /// BIF and the `system_info` key must therefore agree exactly.
+    #[test]
+    fn os_version_bif_matches_system_info_key() {
+        let key = si("os_version").expect("os_version key must be Some");
+        let bif = {
+            let (a, b, c) = dreamvm_bif_erlang::os_info::os_version_triple();
+            Term::tuple(vec![Term::from(a), Term::from(b), Term::from(c)])
+        };
+        assert_eq!(key, bif, "os:version/0 must match system_info(os_version)");
+    }
+
+    /// Charlist-shaped string keys must be proper lists of code points, not
+    /// atoms or binaries. OTP returns these as `string()` (charlists).
+    #[test]
+    fn version_keys_are_charlists() {
+        for key in ["version", "otp_release", "system_architecture", "machine"] {
+            let t = si(key).unwrap_or_else(|| panic!("{key} must be Some"));
+            assert!(is_charlist(&t), "{key} must be a charlist, got {t:?}");
+        }
+    }
+
+    fn is_charlist(t: &Term) -> bool {
+        let mut cur = t.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => return true,
+                ReprView::Cons(h, tail) => {
+                    if !matches!(h.view(), ReprView::Int(n) if (0..=0x10FFFF).contains(&n)) {
+                        return false;
+                    }
+                    let next = tail.clone();
+                    cur = next;
+                }
+                _ => return false,
             }
         }
     }
