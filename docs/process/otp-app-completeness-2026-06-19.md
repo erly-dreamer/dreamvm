@@ -59,12 +59,12 @@ stub (not a regression, not a silent gap).
 | `syntax_tools` | WORKS | `erl_scan`/`erl_parse` exercised, match |
 | `dialyzer` | WORKS | prior session: `--build_plt` writes valid PLT, byte-exact |
 | `typer` | WORKS | prior session: cross-VM-portable PLT analysis |
-| `eldap` | WORKS | `equalityMatch`/`'and'`/`present` filter encoding match; `eldap:open` against unreachable host gives identical `{error,"connect failed"}` |
+| `eldap` | WORKS (deep-verified) | request PDUs (bind / `equalityMatch` / `'and'` / `present` / `substrings` filters) BER-encode + decode-roundtrip byte-identical; `eldap:open`/`simple_bind` over gen_tcp match. See deep-verification note below |
 | `ftp` | WORKS | `ftp:open` against dead host -> identical `{noproc,...}` (app not started); module loads |
 | `tftp` | WORKS | `tftp:start([{port,0}])` -> `{ok,Pid}` on both; start/stop match |
-| `snmp` (agent+manager) | WORKS | `snmp_pdus` enc/dec roundtrip (v1 PDU, v2c message, v3 scoped PDU) all byte-match; `application:ensure_all_started(snmp)` boots the supervision tree identically |
-| `megaco` | WORKS | start/stop; pretty-text + BER encoder paths execute identically (incl. identical errors on malformed probe input) |
-| `diameter` | WORKS | start/start_service/services/stop match; `diameter_gen_base_rfc6733:name()/id()` dict lookup match |
+| `snmp` (agent+manager) | WORKS (deep-verified) | `snmp_pdus` enc/dec roundtrip (v1 GET, v2c GETBULK, v2c trap with TimeTicks/OID/Counter32/OctetString varbinds, v3 scoped PDU, v3 USM params) byte-match; **`snmpc:compile` (leex+yecc+MIB serializer) emits a byte-identical compiled `.bin`**; `application:ensure_all_started(snmp)` boots the supervision tree identically. See deep-verification note below |
+| `megaco` | WORKS (deep-verified) | a full ServiceChange transaction encodes byte-identical through all three encoders (`megaco_pretty_text_encoder` / `megaco_compact_text_encoder` / `megaco_ber_encoder`) and decode-roundtrips on the text + BER decoders. See deep-verification note below |
+| `diameter` | WORKS (deep-verified) | `diameter_codec:encode/decode` for Base messages (CER with Host-IP-Address / Vendor-Id / Product-Name AVPs, DWR, DPR) byte-match end-to-end; start/start_service/services/stop match; `diameter_gen_base_rfc6733` dict lookup match. See deep-verification note below |
 | `et` (event tracer) | WORKS (non-GUI core) | `et_selector:make_pattern`, pattern encoding match; `et_collector:start_link` default-opts crashes headless on **both** VMs (pulls wx viewer) -- equivalent behaviour |
 | `reltool` | WORKS (server core) | `start_server`/`get_config` match (`config_tag => sys`); `get_target_spec` gives identical error in the escript probe context |
 | `edoc` | WORKS | `edoc:get_doc/1` + `edoc:files/2` full HTML generation (`edm.html` written) match |
@@ -77,6 +77,56 @@ stub (not a regression, not a silent gap).
 | `erl_interface` / `ei` | N/A | C-node library; not callable from Erlang |
 | `jinterface` | N/A | Java library; out of scope |
 | `erl_docgen` | N/A (this build) | no `ebin/` in the pinned 29.0.1 tree -- nothing to load |
+
+## Deep-verification pass: protocol-codec apps (2026-06-20)
+
+The four protocol applications that the original map listed as WORKS on a
+*boot-shaped* probe -- `eldap`, `snmp`, `diameter`, `megaco` -- were
+re-examined at their **codec** surface (the deep operation a real deployment
+exercises, not just app start). Each app's real encode/decode `.beam` was run
+*on DREAM* and diffed byte-for-byte against OTP 29.0.1. All four are
+byte-identical at this depth; the verdicts are upgraded to WORKS
+(deep-verified) and locked in by committed differential tests:
+
+- **`eldap`** -- `'ELDAPv3':encode/decode('LDAPMessage', _)`: bind,
+  `equalityMatch`/`'and'`/`present`/`substrings` search filters, and the
+  decode roundtrip all byte-match. (`crates/dreamvm/tests/eldap_ber_encode_probe.rs`,
+  pre-existing; reconfirmed this pass.)
+- **`snmp`** -- two surfaces. (1) `snmp_pdus` wire codec: v1 GET, v2c GETBULK,
+  v2c trap (TimeTicks / OBJECT IDENTIFIER / a 4e9 Counter32 / OCTET STRING
+  varbinds), v3 scoped PDU, v3 USM security parameters -- encode + decode
+  roundtrip byte-identical (`crates/dreamvm/tests/snmp_pdus_codec_diff.rs`).
+  (2) the **`snmpc` MIB compiler** -- `snmpc:compile/2` on a real standard MIB
+  (`SNMP-FRAMEWORK-MIB`, imports resolved off `priv/mibs`) emits a
+  byte-identical compiled `.bin` (same size + SHA-256), exercising the
+  leex tokenizer, yecc grammar, and MIB serializer
+  (`crates/dreamvm-cli/tests/dream_snmpc_mib_compile_diff.rs`).
+- **`diameter`** -- `diameter_codec:encode/decode/2` over the RFC 6733 Base
+  dictionary: CER (Origin-Host/Realm, Host-IP-Address with the IPv4 family
+  prefix, Vendor-Id, Product-Name, Auth-Application-Id), DWR (Origin-State-Id),
+  DPR (Disconnect-Cause enum) -- wire bytes byte-identical, decode reproduces
+  the input record (`crates/dreamvm/tests/diameter_codec_diff.rs`). Note this
+  is Diameter's own binary AVP framing, *not* ASN.1.
+- **`megaco`** -- a full ServiceChange("cold boot") transaction encoded
+  through all three production encoders: `megaco_pretty_text_encoder`,
+  `megaco_compact_text_encoder`, and `megaco_ber_encoder` (ASN.1/BER) -- all
+  byte-identical, with text + BER decode roundtrips
+  (`crates/dreamvm/tests/megaco_codec_diff.rs`).
+
+**Method footnote (avoids two re-discoverable probe traps):** `snmp_pdus`
+encoders return a byte *list* and the decoders pattern-match a byte list
+(`dec_message([48|_])`) -- a binary `function_clause`s on **both** VMs, so the
+list/binary boundary is a probe contract, not a DREAM gap. `megaco`'s public
+codec entry is `EncodingMod:encode_message/2` on the encoder module, not a
+`megaco:encode_message/2` (the latter does not exist). Both were verified
+against OTP before locking the references.
+
+What is *not* claimed: these probes cover the codec spine (the deep operation),
+not a live multi-node SNMP agent MIB walk, a Diameter transport peer
+state-machine, or a megaco MG/MGC session over a transport. Those are
+integration surfaces above the codec; the codec being byte-faithful is the
+load-bearing BEAM-compat result and the part a `.beam`-loading VM must get
+exactly right.
 
 ## Blocker detail: `debugger` (`int:i/1`)
 
