@@ -62,18 +62,39 @@ pub fn lower(
     let mut functions: Vec<FunctionIr> = Vec::new();
     let mut line_map = LineMap::default();
 
-    // The source-file basename for the module's own (`LineFile::Source`)
-    // entries. OTP names a frame's `{file, _}` slot with the *basename* of the
-    // compiled source, never the full path (`erts_build_mfa_item` reads the
-    // line-table fname literal, which OTP stores basename-only). For a
-    // `+deterministic` build the `CInf` `source` key is stripped, so
-    // `erly-beam-disasm` resolves a `LineFile::Source` line to an EMPTY file
-    // string; OTP derives `<module>.erl` at load time in that case. We mirror
-    // both: use the basename of the resolved source when present, else
-    // `<module>.erl`. (Header / `-include`d lines carry their own
-    // `LineFile::Named` file string from the `Line` chunk and are used
-    // verbatim.)
+    // How OTP names a stack frame's `{file, _}` slot, replicated:
+    //
+    //   * The module's own source -- the `Line` chunk's `LineFile::Source`
+    //     entry (wire fname index 0) -- is ALWAYS rendered as the implicit
+    //     `<module>.erl`. The C loader builds this name from the module atom
+    //     plus a `.erl` suffix (`beam_file.c::beamfile_read_line` -> the
+    //     `names[0] = erts_atom_to_string(module, ".erl")` literal) and the
+    //     `CInf` `source` path is NEVER consulted for the frame file -- so a
+    //     module compiled from `/buildroot/otp/lib/stdlib/src/lists.erl` still
+    //     reports `{file, "lists.erl"}`.
+    //
+    //   * Any OTHER source file -- a `-include`d header or the explicit script
+    //     path an escript / absolute-path `erlc` build records as a NAMED entry
+    //     (`LineFile::Named`, wire fname index >= 1) -- is rendered VERBATIM
+    //     from the `Line` chunk's fname literal (`erts_build_mfa_item` emits
+    //     `fname_ptr[file]` unchanged, `utils.c:3435`). So an escript whose
+    //     header line carries `/tmp/foo.escript` reports
+    //     `{file, "/tmp/foo.escript"}`, directory component intact.
+    //
+    // `erly-beam-disasm` flattens both into `instr.location.file`: a
+    // `LineFile::Source` resolves to the `CInf` `source` string (empty for a
+    // `+deterministic` build whose `source` key was stripped), a
+    // `LineFile::Named` to the verbatim `Line`-chunk file string. The verbatim
+    // named strings are exactly `line_table.files`; any resolved file NOT in
+    // that set is the module's own source and must collapse to `<module>.erl`
+    // (regardless of whether the `CInf` source was a full path, a basename, or
+    // empty). [`resolve_frame_file`] applies that rule.
     let module_source_default = format!("{}.erl", module.name.as_str());
+    let named_files: std::collections::HashSet<&str> = module
+        .line_table
+        .as_ref()
+        .map(|lt| lt.files.iter().map(String::as_str).collect())
+        .unwrap_or_default();
 
     for func in &module.functions {
         // Record per-function metadata. The entry label matches the
@@ -123,11 +144,11 @@ pub fn lower(
             // location in effect (matching OTP, where index 0 means "no
             // location update").
             if let Some(loc) = &instr.location {
-                // Resolve the file string: the basename of the disasm-resolved
-                // file (OTP stores basename-only), falling back to
-                // `<module>.erl` for a `+deterministic` build whose stripped
-                // `source` key left the file empty.
-                let file = file_basename(&loc.file, &module_source_default);
+                // Resolve the file string the way OTP names a frame's
+                // `{file, _}` slot: a `LineFile::Named` (in `named_files`) is
+                // used verbatim, anything else (the module's own source, or an
+                // empty `+deterministic` source) collapses to `<module>.erl`.
+                let file = resolve_frame_file(&loc.file, &named_files, &module_source_default);
                 for (i, ir) in instructions.iter().enumerate().skip(before) {
                     if matches!(ir, Instruction::Line { .. }) {
                         line_map.push(i, &file, loc.line);
@@ -239,30 +260,44 @@ pub fn lower(
     })
 }
 
-/// Resolve a line-table file string to the value OTP would name in a
-/// stacktrace `{file, _}` slot: the basename of `resolved`, or `default` when
-/// `resolved` is empty.
+/// Resolve a line-table file string to the value OTP names in a stacktrace
+/// `{file, _}` slot.
 ///
 /// `resolved` is what `erly-beam-disasm` produced for the line: the `CInf`
 /// `source` for a `LineFile::Source` entry (empty for a `+deterministic`
 /// build), or the `Line` chunk's own file string for a `LineFile::Named`
-/// (header / `-include`d) entry. OTP stores basenames in the line-table fname
-/// literals (`erts_build_mfa_item` emits them verbatim), so we strip any
-/// directory component. `default` is the module's `<module>.erl` fallback for
-/// the stripped-source case.
-fn file_basename(resolved: &str, default: &str) -> String {
-    if resolved.is_empty() {
-        return default.to_string();
+/// (header / `-include`d / escript) entry. `named_files` is the verbatim set of
+/// `LineFile::Named` strings (`LineTable::files`); `default` is the implicit
+/// `<module>.erl`.
+///
+/// The OTP rule (`beam_file.c::beamfile_read_line` +
+/// `utils.c::erts_build_mfa_item`):
+///
+///   * A NAMED entry's fname literal is emitted VERBATIM -- directory component
+///     intact. An escript header carrying `/tmp/foo.escript`, or an
+///     absolute-path `erlc` build, reports `{file, "/tmp/foo.escript"}`.
+///
+///   * The module's own source (the `LineFile::Source` entry, wire fname index
+///     0) is ALWAYS the implicit `<module>.erl`; the `CInf` `source` path is
+///     never consulted for the frame file. A `lists` module compiled from
+///     `/buildroot/.../lists.erl` still reports `{file, "lists.erl"}`.
+///
+/// We distinguish the two by membership in `named_files`: a resolved file that
+/// is one of the named strings is verbatim, anything else is the module's own
+/// source and collapses to `<module>.erl`.
+fn resolve_frame_file(
+    resolved: &str,
+    named_files: &std::collections::HashSet<&str>,
+    default: &str,
+) -> String {
+    if named_files.contains(resolved) {
+        // A `LineFile::Named` fname literal: emitted verbatim.
+        resolved.to_string()
+    } else {
+        // The module's own source (`LineFile::Source`), or an empty
+        // `+deterministic` source: the implicit `<module>.erl`.
+        default.to_string()
     }
-    // Strip the directory: take the segment after the last '/' (or '\\' on
-    // Windows-compiled sources). OTP's deterministic line table is
-    // basename-only, so a path here came from a non-deterministic build; mirror
-    // OTP by reducing it to the basename.
-    resolved
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(resolved)
-        .to_string()
 }
 
 /// Walk all label references in the lowered instruction stream and verify

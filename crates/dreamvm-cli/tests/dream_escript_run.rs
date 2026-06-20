@@ -338,6 +338,53 @@ fn dream_escript_script_name_resolves_like_otp() {
     assert_escript_matches(&otp_root, "script_name", &script, &[]);
 }
 
+/// A stacktrace raised from the interpreted `main/1` carries the script's
+/// `{file, _}` slot VERBATIM -- the absolute path the script was launched with,
+/// directory component intact -- matching OTP.
+///
+/// erl_eval-interpreted escript `main/1` runs as an OTP-bytecode interpreter
+/// over the parsed forms; the form annotations name a `LineFile::Named` entry
+/// whose fname literal is the full script path. OTP emits that literal verbatim
+/// (`erts_build_mfa_item`, `utils.c:3435`), so a `try ... catch _:_:St`
+/// captures `St`'s head frame with `{file, "/abs/path/raise.escript"}`.
+///
+/// Regression guard: DREAM's IR lowering used to basename EVERY frame file
+/// (`file_basename`), collapsing the absolute script path to its basename
+/// (`raise.escript`) and diverging from OTP. The fix (`resolve_frame_file`)
+/// keeps `LineFile::Named` literals verbatim and only collapses the module's
+/// own `LineFile::Source` entry to `<module>.erl`. The tempdir is absolute, so
+/// a basename-stripping regression makes DREAM's stdout drop the directory and
+/// this differential check reds.
+#[test]
+fn dream_escript_stacktrace_file_is_verbatim_absolute_path_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_escript_stacktrace_file_is_verbatim_absolute_path_like_otp \
+             requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("raise.escript");
+    // Raise from `main/1`, catch with a 3-arg class:reason:stacktrace clause,
+    // and print the head frame's `{file, _}` value. That frame is the
+    // interpreted `main` fun -- its file annotation is the script path.
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         main(_) ->\n\
+         \x20   St = try erlang:error(boom) catch error:boom:T -> T end,\n\
+         \x20   [{_, _, _, Loc} | _] = St,\n\
+         \x20   io:format(\"file=~p~n\", [proplists:get_value(file, Loc)]),\n\
+         \x20   halt(0).\n",
+    )
+    .expect("write raise escript");
+    // The script lives at an absolute tempdir path; OTP reports that full path
+    // in the frame, so DREAM's stdout must carry the same directory-qualified
+    // string byte-for-byte.
+    assert_escript_matches(&otp_root, "stacktrace-file", &script, &[]);
+}
+
 /// Regression: the interactive-boot + crypto:start surface.
 ///
 /// This pins the lane that re-applied `init:get_argument(mode) -> error`
