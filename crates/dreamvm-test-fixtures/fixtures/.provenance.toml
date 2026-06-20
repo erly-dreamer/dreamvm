@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-20T03:26:53Z"
-git_commit   = "49452d4565fe1aa30a85654654c6c74f627f3713"
+generated_at = "2026-06-20T04:27:14Z"
+git_commit   = "367b3d3a8a7588a8a3a16f4b72345161c3930edf"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -114,6 +114,18 @@ g6_statem_next_event = "53f842cb09d838857180b635fd600ecdd90bcd144475d3b1ee38e8c7
 g6_statem_postpone = "9cc04d6edf69678c86e6c7ad54ea6c4448e81d30f0c6ceb5f4a632ca5f15ce13"
 g6_statem_state_enter = "1ab9e519bfc7b759ebafa93df4a160b71d346a9eea5d378136816abae67ada63"
 g6_statem_timeouts = "41980c7207c5f555c579f30794950e076da22bf17a19d53fd7cb2cd7b041b200"
+g7_auto_shutdown_driver = "700aa651d11aa4b76a240c651ab87bb1b96dfc53d28015c5c8ec4e26f59f9f59"
+g7_auto_shutdown_sup = "55511f98be1efe39792a372f6488337804ba2e0cbbf3b08934bf8a6b80190259"
+g7_brutal_sup = "873b26ffae575f268153310e98806cf6c58c564095b831e18d70c693ef7591c5"
+g7_exit_worker = "70565ffd99673c279d0ba01195b360a7fd07c11550478de0a6c0b7f1aa01ee54"
+g7_introspect_driver = "adff0bc65cf159981f93521d5ac82e7ab55c0f3902cc679bbb2bc3495d0f8cf7"
+g7_order_sup = "9b60ff495ccfa2560d579d419ff015639582e7bd3bde2fb1ae4f5d7f59c8f82d"
+g7_order_worker = "8c2fa06e49054546b586f15861f77e115bfbb17de7c22c8e37bb115dadacbdea"
+g7_shutdown_order_driver = "003030dc51081a41825f42557b55834b42715f9deb3ab4bf94276a6bf99f1919"
+g7_temporary_driver = "aa2a7cafa763aca907445306f882226fdc05eecb83a1f372e2e5de5a7b11f7aa"
+g7_temporary_sup = "304dc096c25515b0498973b6f5b850834766fa48b7a4d9856ac9abf38a617b76"
+g7_transient_driver = "71ce5be7405665882fb9b6bef5c2378d7114df3e0e107d89077558724c12cbff"
+g7_transient_sup = "62ef127dbae5bd0dadaea2a7f5d3f1c79ea9d780df3179e40d98072fe9d7067d"
 gc_stats_probe = "f625d5c3d0a9108d7ba326cddeaac66a0885ddbed05405b592c2f977605e61eb"
 gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
 gen_event_probe = "2b84b48b0e60fe976d3bb8cb8bba5cbbbc7a9daad9f9baa4f3f502b6aba08218"

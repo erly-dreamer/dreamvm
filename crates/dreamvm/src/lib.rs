@@ -3140,6 +3140,146 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // G7: supervisor ADVANCED semantics, differential against OTP 29.0.1.
+    //
+    // These probes drive the parts of supervisor.erl that depend most
+    // heavily on DREAM's exit-signal classification, monitor, and
+    // trap_exit BIFs: the restart-type matrix (transient/temporary),
+    // auto_shutdown, and the introspection-API result shapes. Each driver
+    // returns `pass` only when DREAM's observable behaviour matches the
+    // OTP oracle; otherwise it crashes inside the fixture with a tagged
+    // error naming the divergent step, surfacing as a `run_scheduled`
+    // error here.
+    //
+    // OTP citations:
+    //   supervisor.erl restart/2     -- transient/temporary classification
+    //   supervisor.erl which_children/1, count_children/1
+    //   supervisor.erl auto_shutdown / significant child / maybe_shutdown
+    //   supervisor.erl get_childspec/2, check_childspecs/1
+    // -----------------------------------------------------------------------
+
+    /// Supervisor VM extended with the shared g7 exit-on-command worker.
+    fn build_g7_vm() -> Vm {
+        let mut vm = build_supervisor_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_exit_worker"))
+            .expect("g7_exit_worker.beam must load");
+        vm
+    }
+
+    /// Assert a `run_scheduled` result is the atom `pass`, else panic with
+    /// the fixture/divergence detail.
+    fn assert_pass(vm: &Vm, driver: &str) {
+        let result = vm
+            .run_scheduled(driver, "run", &[])
+            .unwrap_or_else(|e| panic!("{driver}:run/0 must complete without error: {e:?}"));
+        if let ReprView::Atom(idx) = result.view() {
+            assert_eq!(
+                idx.atom().as_str(),
+                "pass",
+                "{driver}:run/0 must return `pass`"
+            );
+        } else {
+            panic!("{driver}:run/0 must return atom `pass`, got: {result:?}");
+        }
+    }
+
+    #[test]
+    fn g7_transient_restart_matrix() {
+        // transient child: normal and shutdown exits leave an `undefined`
+        // placeholder (spec retained, count active=0, workers=1); an
+        // abnormal exit restarts with a fresh pid (active=1). restart_child/2
+        // revives a stopped placeholder.
+        //
+        // OTP 29.0.1 oracle (erl -eval): g7_transient_driver:run/0 -> pass.
+        // The likeliest DREAM divergence point: misclassifying `shutdown`
+        // as abnormal (would restart instead of leaving a placeholder) or
+        // `normal` as abnormal.
+        let mut vm = build_g7_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_transient_sup"))
+            .expect("g7_transient_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_transient_driver"))
+            .expect("g7_transient_driver.beam must load");
+        assert_pass(&vm, "g7_transient_driver");
+    }
+
+    #[test]
+    fn g7_temporary_never_restarts_and_removes_spec() {
+        // temporary child: abnormal exit is never restarted AND the spec is
+        // removed entirely (which_children=[], count specs=0). Distinguishes
+        // temporary from transient/permanent, which retain an `undefined`
+        // placeholder.
+        //
+        // OTP 29.0.1 oracle (erl -eval): g7_temporary_driver:run/0 -> pass.
+        let mut vm = build_g7_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_temporary_sup"))
+            .expect("g7_temporary_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_temporary_driver"))
+            .expect("g7_temporary_driver.beam must load");
+        assert_pass(&vm, "g7_temporary_driver");
+    }
+
+    #[test]
+    fn g7_auto_shutdown_any_significant() {
+        // auto_shutdown=any_significant: a significant transient child that
+        // exits normally (and so is not restarted) trips the supervisor's
+        // self-shutdown with reason `shutdown`, taking siblings down too.
+        // (OTP 24+ feature.)
+        //
+        // OTP 29.0.1 oracle (erl -eval): g7_auto_shutdown_driver:run/0 -> pass.
+        let mut vm = build_g7_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_auto_shutdown_sup"))
+            .expect("g7_auto_shutdown_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g7_auto_shutdown_driver",
+        ))
+        .expect("g7_auto_shutdown_driver.beam must load");
+        assert_pass(&vm, "g7_auto_shutdown_driver");
+    }
+
+    #[test]
+    fn g7_introspection_api_shapes() {
+        // get_childspec/2 returns a normalized spec map with filled defaults
+        // (modules => [CallbackModule], significant => false) on a present
+        // id, and {error, not_found} on a missing one. check_childspecs/1
+        // returns `ok` for a valid spec list and
+        // {error, {invalid_child_spec, Bad}} for an invalid entry.
+        //
+        // OTP 29.0.1 oracle (erl -eval): g7_introspect_driver:run/0 -> pass.
+        let mut vm = build_g7_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_transient_sup"))
+            .expect("g7_transient_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_introspect_driver"))
+            .expect("g7_introspect_driver.beam must load");
+        assert_pass(&vm, "g7_introspect_driver");
+    }
+
+    #[test]
+    fn g7_shutdown_order_and_brutal_kill() {
+        // On supervisor shutdown, graceful (timeout) children run
+        // terminate/2 in REVERSE start order: with children a, b, c the
+        // terminate reports arrive [c, b, a]. brutal_kill children are
+        // killed with an untrappable exit(kill) and never run terminate/2.
+        //
+        // This exercises the graceful-shutdown exit-signal path (monitor +
+        // exit(shutdown), trapped by the child, terminate/2 runs) versus the
+        // untrappable kill path -- both DREAM BIF surfaces.
+        //
+        // OTP 29.0.1 oracle (erl -eval): g7_shutdown_order_driver:run/0 -> pass.
+        let mut vm = build_g7_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_order_worker"))
+            .expect("g7_order_worker.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_order_sup"))
+            .expect("g7_order_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_brutal_sup"))
+            .expect("g7_brutal_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "g7_shutdown_order_driver",
+        ))
+        .expect("g7_shutdown_order_driver.beam must load");
+        assert_pass(&vm, "g7_shutdown_order_driver");
+    }
+
+    // -----------------------------------------------------------------------
     // configure_code_path: lazy cross-module resolution via D1b auto-load.
     //
     // Verifies that `Vm::run_scheduled` with a configured code path resolves

@@ -60,6 +60,32 @@
 //!   worker pool; start_child/2 spawns workers, crash one, assert the supervisor
 //!   restarts it with a new pid.
 //!
+//! ## v0.6 G7 fixtures: supervisor ADVANCED semantics
+//!
+//! Differential probes (vs OTP 29.0.1) for restart-type classification,
+//! auto_shutdown, and the introspection-API result shapes. The shared
+//! `g7_exit_worker` is a gen_server that exits on `cast` with a
+//! caller-chosen reason class (normal / shutdown / abnormal), letting a
+//! driver drive the supervisor's exit-reason classification exactly.
+//! - `g7_transient_sup` / `g7_transient_driver` -- transient child:
+//!   normal and shutdown exits leave an `undefined` placeholder (spec
+//!   retained, count active=0); an abnormal exit restarts. Also asserts
+//!   the `count_children/1` shape and `restart_child/2` revival.
+//! - `g7_temporary_sup` / `g7_temporary_driver` -- temporary child:
+//!   abnormal exit is never restarted AND the spec is removed entirely
+//!   (which_children=[], specs=0).
+//! - `g7_auto_shutdown_sup` / `g7_auto_shutdown_driver` -- a significant
+//!   transient child exiting normally trips auto_shutdown=any_significant,
+//!   shutting the supervisor down with reason `shutdown`.
+//! - `g7_introspect_driver` -- get_childspec/2 (normalized map +
+//!   `{error, not_found}`) and check_childspecs/1 (`ok` +
+//!   `{error, {invalid_child_spec, _}}`) result shapes.
+//! - `g7_order_worker` / `g7_order_sup` / `g7_brutal_sup` /
+//!   `g7_shutdown_order_driver` -- on supervisor shutdown, graceful
+//!   (timeout) children run terminate/2 in REVERSE start order
+//!   ([c, b, a]); `brutal_kill` children are killed untrappably and
+//!   never run terminate/2.
+//!
 //! ## v0.6 perf-bar benchmark fixtures
 //!
 //! - `sieve` -- Sieve of Eratosthenes over a list; compute-bound list-
@@ -1316,6 +1342,25 @@ static G5_SIMPLE_ONE_FOR_ONE_SUP_BEAM: &[u8] =
 static G5_SIMPLE_ONE_FOR_ONE_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/g5_simple_one_for_one_driver.beam");
 
+// G7 supervisor ADVANCED-semantics probes: restart-type matrix
+// (transient/temporary), auto_shutdown, and introspection-API shapes.
+// All four drivers are differential against OTP 29.0.1 (each returns
+// `pass` only when DREAM's observable behaviour matches the OTP oracle).
+static G7_EXIT_WORKER_BEAM: &[u8] = include_bytes!("../fixtures/g7_exit_worker.beam");
+static G7_TRANSIENT_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g7_transient_sup.beam");
+static G7_TRANSIENT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g7_transient_driver.beam");
+static G7_TEMPORARY_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g7_temporary_sup.beam");
+static G7_TEMPORARY_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g7_temporary_driver.beam");
+static G7_AUTO_SHUTDOWN_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g7_auto_shutdown_sup.beam");
+static G7_AUTO_SHUTDOWN_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/g7_auto_shutdown_driver.beam");
+static G7_INTROSPECT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g7_introspect_driver.beam");
+static G7_ORDER_WORKER_BEAM: &[u8] = include_bytes!("../fixtures/g7_order_worker.beam");
+static G7_ORDER_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g7_order_sup.beam");
+static G7_BRUTAL_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g7_brutal_sup.beam");
+static G7_SHUTDOWN_ORDER_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/g7_shutdown_order_driver.beam");
+
 // ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
 // Source: OTP 29.0.1, stdlib-8.0, kernel-11.0.1.
@@ -1615,6 +1660,18 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g5_rest_for_one_driver" => G5_REST_FOR_ONE_DRIVER_BEAM,
         "g5_simple_one_for_one_sup" => G5_SIMPLE_ONE_FOR_ONE_SUP_BEAM,
         "g5_simple_one_for_one_driver" => G5_SIMPLE_ONE_FOR_ONE_DRIVER_BEAM,
+        "g7_exit_worker" => G7_EXIT_WORKER_BEAM,
+        "g7_transient_sup" => G7_TRANSIENT_SUP_BEAM,
+        "g7_transient_driver" => G7_TRANSIENT_DRIVER_BEAM,
+        "g7_temporary_sup" => G7_TEMPORARY_SUP_BEAM,
+        "g7_temporary_driver" => G7_TEMPORARY_DRIVER_BEAM,
+        "g7_auto_shutdown_sup" => G7_AUTO_SHUTDOWN_SUP_BEAM,
+        "g7_auto_shutdown_driver" => G7_AUTO_SHUTDOWN_DRIVER_BEAM,
+        "g7_introspect_driver" => G7_INTROSPECT_DRIVER_BEAM,
+        "g7_order_worker" => G7_ORDER_WORKER_BEAM,
+        "g7_order_sup" => G7_ORDER_SUP_BEAM,
+        "g7_brutal_sup" => G7_BRUTAL_SUP_BEAM,
+        "g7_shutdown_order_driver" => G7_SHUTDOWN_ORDER_DRIVER_BEAM,
         "select_arity_test" => SELECT_ARITY_TEST_BEAM,
         "trim_test" => TRIM_TEST_BEAM,
         "try_catch_test" => TRY_CATCH_TEST_BEAM,
