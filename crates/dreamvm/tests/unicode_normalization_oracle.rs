@@ -616,3 +616,285 @@ fn equal_plain_precomposed_differs_from_decomposed() {
         expect_atom("false"),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Composition exclusions -- decompose but must NOT recompose under NFC
+// ---------------------------------------------------------------------------
+//
+// These codepoints have a canonical decomposition yet appear in the Unicode
+// CompositionExclusions list (or are non-starter / script-specific exclusions),
+// so the NFC of the precomposed form is the *decomposed* sequence, not the
+// original. A composer that recomposes them is wrong. All golden values were
+// captured from OTP 29.0.1 (Unicode 17.0) via the oracle escript.
+
+/// U+0958 DEVANAGARI LETTER QA is a composition exclusion: its NFC is QA's
+/// decomposition (U+0915 KA + U+093C NUKTA), it does NOT recompose to U+0958.
+/// OTP 29.0.1: `characters_to_nfc_list([16#958])` -> `[2325,2364]`.
+#[test]
+fn nfc_composition_exclusion_devanagari_qa_stays_decomposed() {
+    let vm = build_vm();
+    assert_norm(
+        &vm,
+        "excl_qa",
+        "unicode",
+        "characters_to_nfc_list",
+        &[cps(&[0x958])],
+        list(&[2325, 2364]),
+    );
+}
+
+/// U+09DC BENGALI LETTER RRA is a composition exclusion; NFC stays decomposed
+/// to U+09A1 + U+09BC.
+/// OTP 29.0.1: `characters_to_nfc_list([16#9DC])` -> `[2465,2492]`.
+#[test]
+fn nfc_composition_exclusion_bengali_rra_stays_decomposed() {
+    let vm = build_vm();
+    assert_norm(
+        &vm,
+        "excl_rra",
+        "unicode",
+        "characters_to_nfc_list",
+        &[cps(&[0x9DC])],
+        list(&[2465, 2492]),
+    );
+}
+
+/// U+2ADC FORKING is a SINGLETON composition exclusion: it decomposes to
+/// U+2ADD + U+0338 (combining long solidus overlay) and must not recompose.
+/// OTP 29.0.1: `characters_to_nfc_list([16#2ADC])` -> `[10973,824]`.
+#[test]
+fn nfc_singleton_exclusion_forking_stays_decomposed() {
+    let vm = build_vm();
+    assert_norm(
+        &vm,
+        "excl_forking",
+        "unicode",
+        "characters_to_nfc_list",
+        &[cps(&[0x2ADC])],
+        list(&[10973, 824]),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Canonical ordering -- multi-mark reordering and same-class stability
+// ---------------------------------------------------------------------------
+
+/// Multiple combining marks on one base reorder by canonical combining class
+/// (UAX#15 D109). Source `a`, comma-above-right (ccc=232), grave (ccc=230),
+/// Hebrew zinor (ccc=220), grave (ccc=230), `b`: NFD sorts the marks ascending
+/// by ccc (zinor first), keeping equal-ccc marks in their input order.
+/// OTP 29.0.1: `characters_to_nfd_list([16#61,16#315,16#300,16#5AE,16#300,16#62])`
+/// is `[97,1454,768,768,789,98]`.
+#[test]
+fn nfd_multi_mark_canonical_reorder_mixed_classes() {
+    let vm = build_vm();
+    assert_norm(
+        &vm,
+        "reorder_mixed",
+        "unicode",
+        "characters_to_nfd_list",
+        &[cps(&[0x61, 0x315, 0x300, 0x5AE, 0x300, 0x62])],
+        list(&[97, 1454, 768, 768, 789, 98]),
+    );
+}
+
+/// Stability of equal-class marks: three marks all ccc=230 (grave, acute,
+/// circumflex) must NOT be reordered -- canonical ordering is stable for equal
+/// classes. NFC composes a+grave to a-grave (U+00E0) and leaves the rest.
+/// OTP 29.0.1: `characters_to_nfc_list([16#61,16#300,16#301,16#302])`
+///   -> `[224,769,770]`.
+#[test]
+fn nfc_equal_class_marks_keep_input_order() {
+    let vm = build_vm();
+    assert_norm(
+        &vm,
+        "reorder_stable",
+        "unicode",
+        "characters_to_nfc_list",
+        &[cps(&[0x61, 0x300, 0x301, 0x302])],
+        list(&[224, 769, 770]),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// unicode_util direct surface -- gc / cp / is_whitespace / case mapping
+// ---------------------------------------------------------------------------
+
+/// Drive an iterator-style `unicode_util` function (`gc`/`cp`) to exhaustion.
+/// Each step returns `[]`, `{Elem, Rest}`, or `[Elem | Rest]`; flatten every
+/// `Elem` into a codepoint group.
+fn drive_iter(vm: &Vm, func: &str, mut s: Term) -> Vec<Vec<i64>> {
+    let mut clusters = Vec::new();
+    loop {
+        let r = vm
+            .run_scheduled("unicode_util", func, &[s.clone()])
+            .unwrap_or_else(|e| panic!("unicode_util:{func} raised: {e:?}"));
+        match r.view() {
+            ReprView::Nil => return clusters,
+            ReprView::Cons(elem, rest) => {
+                clusters.push(flatten_cps(elem));
+                s = (*rest).clone();
+            }
+            ReprView::Tuple(e) if e.len() == 2 => {
+                clusters.push(flatten_cps(&e[0]));
+                s = e[1].clone();
+            }
+            other => panic!("unicode_util:{func} unexpected iter shape: {other:?}"),
+        }
+    }
+}
+
+/// Flatten chardata (int cons / nested lists / utf-8 binaries) into codepoints.
+fn flatten_cps(t: &Term) -> Vec<i64> {
+    fn go(t: &Term, out: &mut Vec<i64>) {
+        match t.view() {
+            ReprView::Nil => {}
+            ReprView::Int(n) => out.push(n),
+            ReprView::Binary(b) => {
+                let s = std::str::from_utf8(b).expect("utf-8 chardata");
+                out.extend(s.chars().map(|c| c as i64));
+            }
+            ReprView::Cons(h, tl) => {
+                go(h, out);
+                go(tl, out);
+            }
+            other => panic!("flatten: unexpected term {other:?}"),
+        }
+    }
+    let mut out = Vec::new();
+    go(t, &mut out);
+    out
+}
+
+/// Build a UTF-8 binary from codepoints.
+fn utf8_bin(slice: &[i64]) -> Term {
+    let mut v = Vec::new();
+    for &c in slice {
+        let ch = char::from_u32(c as u32).expect("valid codepoint");
+        let mut buf = [0u8; 4];
+        v.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+    Term::binary(v)
+}
+
+/// `unicode_util:gc/1` extended grapheme clustering. CRLF is one cluster; a
+/// trailing 'A' is its own. Combining marks attach to their base.
+/// OTP 29.0.1: stepping `gc` over `[13,10,65,768,768,66]` yields clusters
+///   `[[13,10],[65,768,768],[66]]`.
+#[test]
+fn gc_clusters_crlf_and_combining_marks() {
+    let vm = build_vm();
+    let got = drive_iter(&vm, "gc", cps(&[0x0D, 0x0A, 0x41, 0x300, 0x300, 0x42]));
+    assert_eq!(
+        got,
+        vec![vec![13, 10], vec![65, 768, 768], vec![66]],
+        "gc clustering diverged from OTP 29.0.1"
+    );
+}
+
+/// `unicode_util:cp/1` codepoint iterator over a UTF-8 binary returns the
+/// codepoints one at a time, recombining multi-byte sequences.
+/// OTP 29.0.1: stepping `cp` over the UTF-8 of `[65,233,128105,20013]`
+///   recovers `[65,233,128105,20013]`.
+#[test]
+fn cp_iterates_utf8_binary_codepoints() {
+    let vm = build_vm();
+    let got: Vec<i64> = drive_iter(&vm, "cp", utf8_bin(&[0x41, 0xE9, 0x1F469, 0x4E2D]))
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(
+        got,
+        vec![65, 233, 128105, 20013],
+        "cp diverged from OTP 29.0.1"
+    );
+}
+
+/// `unicode_util:is_whitespace/1` on a bare codepoint. Pins the UAX boundary:
+/// the various Unicode space separators are whitespace; ZERO WIDTH SPACE
+/// (U+200B) and a letter are not.
+/// OTP 29.0.1: `is_whitespace(32|160|5760|12288)` -> `true`;
+///   `is_whitespace(65|16#200B)` -> `false`.
+#[test]
+fn is_whitespace_codepoint_boundary() {
+    let vm = build_vm();
+    for (cp, expect) in [
+        (0x20, true),
+        (0xA0, true),
+        (0x1680, true),
+        (0x3000, true),
+        (0x41, false),
+        (0x200B, false),
+    ] {
+        let got = vm
+            .run_scheduled("unicode_util", "is_whitespace", &[Term::int(cp)])
+            .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
+        let got = to_expect(&got);
+        assert_eq!(
+            got,
+            Expect::Atom(if expect { "true" } else { "false" }.to_owned()),
+            "is_whitespace({cp:#x}) diverged from OTP 29.0.1"
+        );
+    }
+}
+
+/// `unicode_util:uppercase/1` full case mapping: U+00DF sharp s uppercases to
+/// "SS" (a one-to-two expansion), and the fi ligature U+FB01 to "FI".
+/// OTP 29.0.1: `uppercase([16#DF])` -> `"SS"`; `uppercase([16#FB01])` -> `"FI"`.
+#[test]
+fn uppercase_full_mapping_expansions() {
+    let vm = build_vm();
+    let got = flatten_cps(
+        &vm.run_scheduled("unicode_util", "uppercase", &[cps(&[0xDF])])
+            .expect("uppercase sharp-s"),
+    );
+    assert_eq!(got, vec![83, 83], "uppercase(sharp-s) diverged from OTP");
+
+    let got = flatten_cps(
+        &vm.run_scheduled("unicode_util", "uppercase", &[cps(&[0xFB01])])
+            .expect("uppercase fi"),
+    );
+    assert_eq!(
+        got,
+        vec![70, 73],
+        "uppercase(fi-ligature) diverged from OTP"
+    );
+}
+
+/// `unicode_util:titlecase/1` of the Greek small letter with PROSGEGRAMMENI
+/// (U+1F88) titlecases to U+1F88 (its own titlecase, distinct from the
+/// uppercase U+1F08 U+0399), exercising the titlecase-specific table.
+/// OTP 29.0.1: `titlecase([16#1F88])` -> `[8072]`.
+#[test]
+fn titlecase_uses_title_specific_mapping() {
+    let vm = build_vm();
+    let got = flatten_cps(
+        &vm.run_scheduled("unicode_util", "titlecase", &[cps(&[0x1F88])])
+            .expect("titlecase prosgegrammeni"),
+    );
+    assert_eq!(got, vec![8072], "titlecase diverged from OTP 29.0.1");
+}
+
+/// `unicode_util:casefold/1` of the fi ligature folds to "fi" and the
+/// capital sharp s (U+1E9E) folds to "ss" -- caseless matching normalization.
+/// OTP 29.0.1: `casefold([16#FB01])` -> `[102,105]`;
+///   `casefold([16#1E9E])` -> `[115,115]`.
+#[test]
+fn casefold_folds_ligature_and_capital_sharp_s() {
+    let vm = build_vm();
+    let got = flatten_cps(
+        &vm.run_scheduled("unicode_util", "casefold", &[cps(&[0xFB01])])
+            .expect("casefold fi"),
+    );
+    assert_eq!(got, vec![102, 105], "casefold(fi) diverged from OTP");
+
+    let got = flatten_cps(
+        &vm.run_scheduled("unicode_util", "casefold", &[cps(&[0x1E9E])])
+            .expect("casefold capital sharp-s"),
+    );
+    assert_eq!(
+        got,
+        vec![115, 115],
+        "casefold(capital-sharp-s) diverged from OTP"
+    );
+}
