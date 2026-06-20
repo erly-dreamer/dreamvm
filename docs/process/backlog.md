@@ -666,7 +666,14 @@ remaining work items.
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
 - `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
-  ERLY-OWNED cluster).
+  ERLY-OWNED cluster). NOTE (2026-06-20 global/net_kernel sweep):
+  `net_adm:names/0` crashes on a headless host with
+  `{could_not_start_server, inet_gethost_native}` where OTP returns
+  `{ok, []}` -- same `inet_gethost_native` resolver-port gap as the
+  literal-IP `ssh:connect` path (a prior lane fixed the `_tm`
+  literal-IP short-circuit; `names/0` needs the native resolver itself
+  or an OTP-faithful `{error, address}`/`{ok,[]}` fallback). Single-node
+  `net_adm:ping/1` -> `pang` is already correct.
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in
