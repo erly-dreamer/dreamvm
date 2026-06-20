@@ -506,6 +506,27 @@ response types and `CRLDistributionPoints` (none on a CRL-validation path; the
 `DistributionPoint` records used by `pkix_crls_validate` come from the cert's own
 decoded extensions, not a separate `der_decode`). Promote per consumer.
 
+### SSH ECDSA signatures (`der_decode/encode('ECDSA-Sig-Value', _)`)
+
+`public_key:der_decode/2` and `der_encode/2` both handle `'ECDSA-Sig-Value'`
+(`ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`,
+`PKIXAlgs-2009.asn1:515`), the DER envelope an ECDSA signature's `(r, s)` pair
+rides in. SSH's ecdsa host-key/user-key flow round-trips through it on both
+directions: the verify path decodes the peer's signature blob
+(`ssh_transport.erl:1691`, `der_decode('ECDSA-Sig-Value', Sig) -> #'ECDSA-Sig-Value'{r,s}`)
+and the sign path encodes its own (`ssh_transport.erl:1719`). Before it was
+wired, `ecdsa-sha2-nistp256` publickey auth failed on DREAM with
+`error:{badarg, {unknown_type, 'ECDSA-Sig-Value'}}` -> an Internal-error
+disconnect (the daemon could not verify the client's ecdsa signature);
+`ssh-ed25519` and `ssh-rsa` were unaffected (their SSH signatures are raw blobs,
+not DER). `r`/`s` are full-width curve scalars, so they decode to bignum-capable
+integer Terms; a leading negative (`0x80`+) byte is `badarg` (the SSH path never
+produces a negative scalar). Codec pinned byte-exact vs OTP 29.0.1 in
+`pki.rs::der_{encode,decode}_ecdsa_sig_value_*`; the full publickey handshake
+(all of ed25519/rsa/ecdsa) is differential-pinned end to end in
+`crates/dreamvm-cli/tests/dream_ssh_pubkey_auth_diff.rs` (DREAM<->DREAM
+loopback).
+
 ### EdDSA (Ed25519) sign/verify
 
 `crypto:sign(eddsa, none, Msg, [Priv, ed25519])` and

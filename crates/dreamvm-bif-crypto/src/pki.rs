@@ -2532,6 +2532,11 @@ pub fn bif_der_encode_2(asn1_type: Term, record: Term) -> Result<Term, Exception
         "RSAPrivateKey" => encode_rsa_priv_key(&record)?,
         "ECPrivateKey" => encode_ec_priv_key(&record)?,
         "SubjectPublicKeyInfo" => encode_spki_raw(&record)?,
+        // `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` -- the DER
+        // signature blob the SSH ecdsa sign flow produces
+        // (`ssh_transport:sign/.../der_encode('ECDSA-Sig-Value', Sval)`,
+        // ssh_transport.erl:1719). Inverse of the decode above.
+        "ECDSA-Sig-Value" => encode_ecdsa_sig_value(&record)?,
         _ => {
             return Err(Exception::error(Term::tuple(vec![
                 Term::atom(atom_badarg().clone()),
@@ -3437,6 +3442,72 @@ fn format_sign_key(key: &Term) -> Result<(String, Term), Exception> {
     }
 }
 
+/// Read one DER INTEGER as a non-negative `BigUint` Term, returning the value
+/// and the bytes consumed. The SSH ECDSA `r`/`s` components are always
+/// non-negative (a signature scalar mod the curve order); OTP's ASN.1 INTEGER
+/// reader would accept a negative two's-complement value, but the SSH path
+/// never produces one, so a leading-`0x80` (negative) byte is treated as
+/// `badarg` rather than silently decoded as negative.
+fn der_uint_term(buf: &[u8]) -> Result<(Term, usize), DerErr> {
+    if buf.first() != Some(&0x02) {
+        return Err(DerErr);
+    }
+    let (len, lb) = der_len(&buf[1..])?;
+    let start = 1 + lb;
+    if len == 0 || buf.len() < start + len {
+        return Err(DerErr);
+    }
+    let content = &buf[start..start + len];
+    // A leading 0x00 is the DER non-negative sign byte; a leading 0x80+ byte
+    // (without the 0x00 prefix) is a negative two's-complement value, which the
+    // SSH ECDSA path never produces -- reject it.
+    if content[0] & 0x80 != 0 {
+        return Err(DerErr);
+    }
+    let n = BigUint::from_bytes_be(content);
+    Ok((biguint_to_int(&n), start + len))
+}
+
+/// `der_decode('ECDSA-Sig-Value', Der)` -> `{'ECDSA-Sig-Value', R, S}`.
+///
+/// `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`
+/// (PKIXAlgs-2009.asn1:515). The SSH ecdsa verify path bottoms out here
+/// (`ssh_transport.erl:1691`); `r`/`s` are full-width curve scalars, so they
+/// are decoded as bignum-capable integer Terms.
+fn decode_ecdsa_sig_value(der: &[u8]) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let body = der_seq(der).map_err(|_| bad())?;
+    let (r, consumed_r) = der_uint_term(body).map_err(|_| bad())?;
+    let (s, consumed_s) = der_uint_term(&body[consumed_r..]).map_err(|_| bad())?;
+    // Reject trailing garbage after the two integers (strict DER).
+    if consumed_r + consumed_s != body.len() {
+        return Err(bad());
+    }
+    Ok(record("ECDSA-Sig-Value", vec![r, s]))
+}
+
+/// `der_encode('ECDSA-Sig-Value', {'ECDSA-Sig-Value', R, S})` -> DER.
+///
+/// Inverse of `decode_ecdsa_sig_value`. The SSH ecdsa sign path produces this
+/// blob (`ssh_transport.erl:1719`).
+fn encode_ecdsa_sig_value(rec: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = rec.view() else {
+        return Err(bad());
+    };
+    if f.len() != 3
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECDSA-Sig-Value")
+    {
+        return Err(bad());
+    }
+    let mut body = Vec::new();
+    enc_int_term(&f[1], &mut body)?;
+    enc_int_term(&f[2], &mut body)?;
+    let mut out = Vec::new();
+    enc_tlv(0x30, &body, &mut out);
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // BIF: public_key:der_decode/2 (#pk-2)
 // ---------------------------------------------------------------------------
@@ -3476,6 +3547,11 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
         "EcpkParameters" => decode_ecpk_parameters(&der),
         "DHParameter" => decode_dh_parameter(&der),
         "PrivateKeyInfo" => decode_private_key_info(&der),
+        // `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` -- the DER
+        // signature blob the SSH ecdsa host-key/user-key flow decodes
+        // (`ssh_transport:verify/.../der_decode('ECDSA-Sig-Value', Sig)`,
+        // ssh_transport.erl:1691). Returns `{'ECDSA-Sig-Value', R, S}`.
+        "ECDSA-Sig-Value" => decode_ecdsa_sig_value(&der),
         _ => Err(Exception::error(Term::tuple(vec![
             Term::atom(atom_badarg().clone()),
             Term::tuple(vec![
@@ -5246,6 +5322,20 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
         Term::atom(Atom::from_utf8(s.as_bytes()).unwrap())
     }
 
+    /// Lowercase-hex render of a byte slice (for golden-DER assertions).
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Parse a decimal integer string into a non-negative integer Term,
+    /// preferring a fixnum and falling back to a bignum for full-width scalars.
+    fn parse_int(s: &str) -> Term {
+        match s.parse::<i64>() {
+            Ok(n) => Term::int(n),
+            Err(_) => Term::bigint(s.parse::<num_bigint::BigInt>().expect("decimal integer")),
+        }
+    }
+
     /// Decode the inner RSAPrivateKey DER from the RSA PKCS#8 fixture PEM (via
     /// the pkcs8 crate), so encode tests start from the exact OTP-shaped record.
     fn fixture_rsa_priv_der() -> Vec<u8> {
@@ -5385,6 +5475,89 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     fn der_encode_unknown_type_errors() {
         bif_der_encode_2_inner(t_atom("NoSuchType"), Term::tuple(vec![t_atom("X")]))
             .expect_err("unknown type must error");
+    }
+
+    /// `der_encode('ECDSA-Sig-Value', {'ECDSA-Sig-Value', R, S})` -- the DER
+    /// signature blob the SSH ecdsa sign path produces (ssh_transport.erl:1719).
+    /// Golden DER captured from OTP 29.0.1 `public_key:der_encode/2` for several
+    /// `{R, S}` pairs, including the sign-byte boundary (`0xFF`/`0x80` top byte
+    /// forces a `0x00` prefix) and a full-width bignum scalar.
+    #[test]
+    fn der_encode_ecdsa_sig_value_matches_otp() {
+        // Each entry: (R, S, golden DER hex from OTP).
+        let cases: &[(&str, &str, &str)] = &[
+            ("1", "1", "3006020101020101"),
+            ("255", "256", "3008020200ff02020100"),
+            ("127", "128", "300702017f02020080"),
+            (
+                "123456789012345678901234567890",
+                "987654321098765432109876543210",
+                "301e020d018ee90ff6c373e0ee4e3f0ad2020d0c7748819dffb62438d1c67eea",
+            ),
+        ];
+        for (r, s, golden) in cases {
+            let r_t = parse_int(r);
+            let s_t = parse_int(s);
+            let rec = Term::tuple(vec![t_atom("ECDSA-Sig-Value"), r_t, s_t]);
+            let out = bif_der_encode_2_inner(t_atom("ECDSA-Sig-Value"), rec).unwrap();
+            let ReprView::Binary(b) = out.view() else {
+                panic!("encode must return a binary")
+            };
+            assert_eq!(
+                hex(b),
+                *golden,
+                "ECDSA-Sig-Value DER for {{R={r}, S={s}}} must match OTP byte-for-byte"
+            );
+        }
+    }
+
+    /// `der_decode('ECDSA-Sig-Value', Der)` -> `{'ECDSA-Sig-Value', R, S}` --
+    /// the SSH ecdsa verify path (ssh_transport.erl:1691). Round-trips the
+    /// golden OTP DER back to the original `{R, S}`.
+    #[test]
+    fn der_decode_ecdsa_sig_value_round_trips_otp() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("1", "1", "3006020101020101"),
+            ("255", "256", "3008020200ff02020100"),
+            ("127", "128", "300702017f02020080"),
+            (
+                "123456789012345678901234567890",
+                "987654321098765432109876543210",
+                "301e020d018ee90ff6c373e0ee4e3f0ad2020d0c7748819dffb62438d1c67eea",
+            ),
+        ];
+        for (r, s, golden) in cases {
+            let der = hex_to_bytes(golden);
+            let rec = bif_der_decode_2_inner(t_atom("ECDSA-Sig-Value"), Term::binary(der)).unwrap();
+            let ReprView::Tuple(f) = rec.view() else {
+                panic!("decode must return a tuple")
+            };
+            assert_eq!(f.len(), 3);
+            assert!(
+                matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECDSA-Sig-Value"),
+                "decoded record tag must be 'ECDSA-Sig-Value'"
+            );
+            assert_eq!(f[1], parse_int(r), "R must round-trip");
+            assert_eq!(f[2], parse_int(s), "S must round-trip");
+        }
+    }
+
+    /// A truncated / trailing-garbage `ECDSA-Sig-Value` DER is `badarg`, not a
+    /// silent partial decode.
+    #[test]
+    fn der_decode_ecdsa_sig_value_rejects_malformed() {
+        // Missing the second INTEGER.
+        bif_der_decode_2_inner(
+            t_atom("ECDSA-Sig-Value"),
+            Term::binary(hex_to_bytes("3003020101")),
+        )
+        .expect_err("one-integer SEQUENCE must be badarg");
+        // Trailing byte after the two integers.
+        bif_der_decode_2_inner(
+            t_atom("ECDSA-Sig-Value"),
+            Term::binary(hex_to_bytes("300702010102010100")),
+        )
+        .expect_err("trailing garbage must be badarg");
     }
 
     /// `pem_entry_encode('SubjectPublicKeyInfo', {'RSAPublicKey', N, E})`

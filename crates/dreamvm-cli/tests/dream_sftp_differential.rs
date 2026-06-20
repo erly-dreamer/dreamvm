@@ -43,13 +43,22 @@
 //!   (size, type, access, mode), so the differential is deterministic across
 //!   runs and machines.
 //!
+//! The probe walks the SFTP protocol depth: `write_file`/`read_file`,
+//! `read_file_info` (the `#file_info{}` over SFTP), `make_dir`/`list_dir`,
+//! handle-based `open`/`write`/`read`/`position`/`close`, `pread`/`pwrite` at
+//! explicit offsets, `position(eof)` + `append` mode, the `opendir`/`readdir`
+//! loop (`SSH_FXP_OPENDIR`/`SSH_FXP_READDIR`), `make_symlink`/`read_link`,
+//! `rename`/`delete`/`del_dir`, the error cases (missing file/dir, non-empty
+//! dir removal), and a 256 KiB multi-packet transfer.
+//!
 //! OTP source authority (OTP 29.0.1 / ssh-6.0):
 //! `lib/ssh/src/ssh_sftp.erl` (`start_channel/1,2`, `write_file/3`,
-//! `read_file/2`, `open/3`, `read/3`, `write/3`, `position/3`, `close/2`,
-//! `list_dir/2`, `make_dir/2`, `del_dir/2`, `rename/3`, `delete/2`,
-//! `read_file_info/2`), `lib/ssh/src/ssh_sftpd.erl` (`subsystem_spec/1`, the
-//! server request handlers), `lib/ssh/src/ssh_xfer.erl` (the `SSH_FXP_*` packet
-//! encode/decode).
+//! `read_file/2`, `open/3`, `read/3`, `write/3`, `pread/4`, `pwrite/4`,
+//! `position/3`, `close/2`, `list_dir/2`, `opendir/2`, `readdir/2`,
+//! `make_dir/2`, `del_dir/2`, `rename/3`, `delete/2`, `make_symlink/3`,
+//! `read_link/2`, `read_file_info/2`), `lib/ssh/src/ssh_sftpd.erl`
+//! (`subsystem_spec/1`, the server request handlers), `lib/ssh/src/ssh_xfer.erl`
+//! (the `SSH_FXP_*` packet encode/decode).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -153,6 +162,33 @@ main([WorkDir]) ->
     pr("h_read_eof", ssh_sftp:read(Ch, H2, 100)),
     pr("h_close_r", ssh_sftp:close(Ch, H2)),
 
+    %% pread / pwrite at explicit offsets (SSH_FXP_READ/WRITE with an offset),
+    %% position eof, and append mode -- the SFTP open-flag + offset surface
+    %% beyond plain sequential read/write.
+    {ok, Hp} = ssh_sftp:open(Ch, "p.txt", [write, creat, trunc]),
+    pr("pwrite0", ssh_sftp:pwrite(Ch, Hp, 0, <<"ABCDEFGHIJ">>)),
+    pr("pos_eof", ssh_sftp:position(Ch, Hp, eof)),
+    pr("pos_bof2", ssh_sftp:position(Ch, Hp, {bof, 2})),
+    pr("pwrite_off", ssh_sftp:pwrite(Ch, Hp, 4, <<"xy">>)),
+    pr("pclose_w", ssh_sftp:close(Ch, Hp)),
+    {ok, Hp2} = ssh_sftp:open(Ch, "p.txt", [read]),
+    pr("pread_mid", ssh_sftp:pread(Ch, Hp2, 2, 4)),
+    pr("pclose_r", ssh_sftp:close(Ch, Hp2)),
+    {ok, Ha} = ssh_sftp:open(Ch, "p.txt", [append]),
+    pr("append_w", ssh_sftp:write(Ch, Ha, <<"_END">>)),
+    pr("aclose", ssh_sftp:close(Ch, Ha)),
+    pr("read_appended", ssh_sftp:read_file(Ch, "p.txt")),
+
+    %% opendir / readdir -- the SSH_FXP_OPENDIR + SSH_FXP_READDIR loop
+    %% (SSH_FXP_NAME entries: name + long-name + attrs). Report only the sorted
+    %% names so the line is deterministic (long-name/attrs are host-specific).
+    pr("opendir_names", opendir_names(Ch, ".")),
+
+    %% symlink: make_symlink + read_link (SSH_FXP_SYMLINK / SSH_FXP_READLINK).
+    %% The link target is reported relative to keep it host-independent.
+    pr("make_symlink", ssh_sftp:make_symlink(Ch, "lnk.txt", "h.txt")),
+    pr("read_link", link_basename(ssh_sftp:read_link(Ch, "lnk.txt"))),
+
     %% rename + delete
     pr("rename", ssh_sftp:rename(Ch, "a.txt", "a2.txt")),
     pr("read_renamed", ssh_sftp:read_file(Ch, "a2.txt")),
@@ -180,6 +216,30 @@ main([WorkDir]) ->
 pr(Tag, Val) -> io:format("~s=~p~n", [Tag, Val]).
 srt({ok, L}) -> {ok, lists:sort(L)};
 srt(X) -> X.
+
+%% Sorted directory entry names via the opendir/readdir loop. readdir yields
+%% `{ok, [{Name, FileInfo}]}` batches until `eof`; keep only the names so the
+%% line is deterministic across hosts (the per-entry attrs are volatile).
+opendir_names(Ch, Path) ->
+    case ssh_sftp:opendir(Ch, Path) of
+        {ok, H} ->
+            Names = readdir_loop(Ch, H, []),
+            ssh_sftp:close(Ch, H),
+            {ok, lists:sort(Names)};
+        E -> E
+    end.
+
+readdir_loop(Ch, H, Acc) ->
+    case ssh_sftp:readdir(Ch, H) of
+        eof -> Acc;
+        {ok, Entries} -> readdir_loop(Ch, H, [N || {N, _FI} <- Entries] ++ Acc);
+        Other -> [{error, Other} | Acc]
+    end.
+
+%% read_link returns an absolute path containing the host-specific work dir;
+%% reduce it to the basename so the differential stays host-independent.
+link_basename({ok, Target}) -> {ok, filename:basename(Target)};
+link_basename(E) -> E.
 
 %% Mask volatile/host-specific #file_info fields (times, inode, uid/gid, links,
 %% device) keeping the portable, protocol-meaningful ones: size, type, access,
