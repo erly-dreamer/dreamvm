@@ -220,15 +220,33 @@ implements an algorithm.
     See `tests/key_agreement_oracle.rs`.
   OTP source: `lib/crypto/src/crypto.erl:compute_key/4`,
   `lib/crypto/c_src/{ec.c,dh.c}`.
-- **`crypto:public_encrypt/4`** -- RSA PKCS1v1.5 (default) or OAEP encryption.
-  Key = `[E, N]` (big-endian key_integer list). Backend: `rsa` 0.9. The OAEP
-  digest is SHA-1, matching OTP's default (`rsa_oaep_md = NULL` -> OpenSSL
-  SHA-1); only `{rsa_oaep_md, sha}` / `{rsa_mgf1_md, sha}` are accepted (any
-  other digest atom is `badarg`, as in OTP). The wider RSA option surface
-  (`rsa_x931_padding`, `rsa_no_padding`, `sslv23`, `rsa_oaep_label`,
-  `signature_md`) is not wired -- unrecognised padding atoms return `notsup`.
-- **`crypto:private_decrypt/4`** -- RSA PKCS1v1.5 or OAEP (SHA-1) decryption.
-  Key = `[E, N, D]` or CRT form. Backend: `rsa` 0.9.
+- **`crypto:public_encrypt/4`** -- RSA encryption. Key = `[E, N]` (big-endian
+  key_integer list). Backend: `rsa` 0.9. Padding (from the `Options` proplist):
+  - `rsa_pkcs1_padding` (default) -- PKCS#1 v1.5.
+  - `rsa_pkcs1_oaep_padding` -- OAEP. The OAEP digest defaults to SHA-1 (OTP's
+    default: `rsa_oaep_md = NULL` -> OpenSSL SHA-1) and is overridable via
+    `{rsa_oaep_md, Md}` to **any built digest** (sha, sha224, sha256, sha384,
+    sha512, sha3_*, blake2b/s, md5, ripemd160, sm3); `{rsa_mgf1_md, Md}`
+    overrides the MGF1 digest **independently** of the OAEP digest (defaulting to
+    it); `{rsa_oaep_label, Bin}` sets the OAEP label. All cross-verified
+    byte-for-byte against OTP 29.0.1 (OTP 29 links OpenSSL 3 with
+    `HAVE_RSA_OAEP_MD` / `HAVE_RSA_MGF1_MD`, so it accepts any digest -- DREAM
+    matches; an earlier version accepted only `sha` and silently ignored the
+    label, both BEAM-compat divergences now fixed and KAT-pinned in
+    `tests/oaep_padding.rs`). A **non-UTF-8** label binary raises `notsup` (the
+    `rsa` crate stores the label as a `String`; ASCII labels -- the common case
+    -- are exact); an **unknown** digest atom is `badarg` "Bad digest type", as
+    in OTP.
+  - `rsa_no_padding` -- the raw RSA primitive (`PlainText^e mod n`), no padding.
+    Input must be exactly the modulus-octet length and numerically below the
+    modulus (OpenSSL `RSA_NO_PADDING`); a wrong-size / out-of-range input is
+    `badarg`.
+  - `rsa_x931_padding` / `rsa_sslv23_padding` are not wired -- `notsup` (loud,
+    never a silently mis-padded ciphertext). No DREAM consumer drives them.
+- **`crypto:private_decrypt/4`** -- the inverse of `public_encrypt/4`; the same
+  padding surface (PKCS#1 v1.5, OAEP with `{rsa_oaep_md, _}` / `{rsa_mgf1_md, _}`
+  / `{rsa_oaep_label, _}`, and `rsa_no_padding`). Key = `[E, N, D]` or CRT form.
+  Backend: `rsa` 0.9. A wrong OAEP label / digest fails closed (`badarg`).
 - **`crypto:sign/4`** -- RSA PKCS1v1.5 sign (sha/sha256/sha384/sha512) and ECDSA
   sign (secp256r1+sha256, secp384r1+sha384, secp521r1+sha512; the digest is
   independent of the curve -- those are the canonical pairings). Returns

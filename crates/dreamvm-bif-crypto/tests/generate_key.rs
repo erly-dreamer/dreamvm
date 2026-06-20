@@ -320,8 +320,59 @@ fn generate_key_rsa_2048_round_trip() {
         "RSA OAEP (SHA-1 default) round-trip must recover the plaintext"
     );
 
-    // OTP only supports `sha` for rsa_oaep_md; any other digest atom is badarg.
-    let bad_md_opts = cons(tuple2(atom_term("rsa_oaep_md"), atom_term("sha256")), nil());
+    // OAEP with a non-default digest: OTP 29.0.1 accepts any built digest for
+    // rsa_oaep_md (probed live -- sha/sha224/sha256/sha384/sha512 all round-trip).
+    // The full cross-VM KAT for the digest sweep lives in tests/oaep_padding.rs;
+    // here we assert the self round-trip succeeds (was previously a wrong
+    // badarg-claim from when DREAM only accepted `sha`).
+    let oaep256_opts = cons(
+        tuple2(
+            atom_term("rsa_padding"),
+            atom_term("rsa_pkcs1_oaep_padding"),
+        ),
+        cons(tuple2(atom_term("rsa_oaep_md"), atom_term("sha256")), nil()),
+    );
+    let oaep256_ct = unwrap_or_panic(
+        bif_table.dispatch(
+            enc_ref,
+            &[
+                atom_term("rsa"),
+                bin_term(plaintext.clone()),
+                pub_list_term.clone(),
+                oaep256_opts.clone(),
+            ],
+        ),
+        "public_encrypt OAEP-sha256",
+    );
+    let oaep256_pt = unwrap_or_panic(
+        bif_table.dispatch(
+            dec_ref,
+            &[
+                atom_term("rsa"),
+                oaep256_ct,
+                priv_list_term.clone(),
+                oaep256_opts,
+            ],
+        ),
+        "private_decrypt OAEP-sha256",
+    );
+    assert_eq!(
+        binary_bytes(oaep256_pt, "OAEP-sha256 decrypted"),
+        plaintext,
+        "RSA OAEP (sha256) round-trip must recover the plaintext"
+    );
+
+    // An *unknown* digest atom for rsa_oaep_md is "Bad digest type" badarg in OTP.
+    let bad_md_opts = cons(
+        tuple2(
+            atom_term("rsa_padding"),
+            atom_term("rsa_pkcs1_oaep_padding"),
+        ),
+        cons(
+            tuple2(atom_term("rsa_oaep_md"), atom_term("not_a_digest")),
+            nil(),
+        ),
+    );
     let bad_md = bif_table.dispatch(
         enc_ref,
         &[
@@ -336,11 +387,11 @@ fn generate_key_rsa_2048_round_trip() {
             ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "badarg",
-                "an unsupported rsa_oaep_md must raise error:badarg"
+                "an unknown rsa_oaep_md must raise error:badarg"
             ),
             other => panic!("expected badarg atom, got {other:?}"),
         },
-        Ok(_) => panic!("unsupported rsa_oaep_md must raise badarg, not succeed"),
+        Ok(_) => panic!("unknown rsa_oaep_md must raise badarg, not succeed"),
     }
 
     // --- PKCS1v1.5 round-trip (Options = [], the default padding) ---

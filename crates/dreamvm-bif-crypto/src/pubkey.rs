@@ -259,9 +259,19 @@ fn term_to_biguint(t: &Term) -> Result<BigUint, Exception> {
 
 /// `crypto:public_encrypt(rsa, PlainText, PublicKey, Options) -> CipherText`
 ///
-/// RSA PKCS1v1.5 (default) or OAEP (SHA-1, matching OTP's default) encryption.
+/// RSA encryption with the public key. Padding (from `Options`):
+/// - `rsa_pkcs1_padding` (default) -- PKCS#1 v1.5.
+/// - `rsa_pkcs1_oaep_padding` -- OAEP. The OAEP digest defaults to SHA-1
+///   (OTP/OpenSSL `rsa_oaep_md = NULL`) and is overridable via `{rsa_oaep_md,
+///   Md}` to any built digest; `{rsa_mgf1_md, Md}` overrides the MGF1 digest
+///   (defaulting to the OAEP digest), and `{rsa_oaep_label, Bin}` sets the OAEP
+///   label. All cross-verified against OTP 29.0.1.
+/// - `rsa_no_padding` -- the raw RSA primitive (`PlainText^e mod n`), no
+///   padding. `PlainText` must be exactly the modulus-octet length and numerically
+///   below the modulus, matching OpenSSL `RSA_NO_PADDING`.
 ///
-/// OTP source: `lib/crypto/src/crypto.erl:public_encrypt/4`
+/// OTP source: `lib/crypto/src/crypto.erl:public_encrypt/4`,
+///             `lib/crypto/c_src/pkey.c:get_pkey_crypt_options`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "public_encrypt", arity = 4, cost = 100)]
 pub fn bif_public_encrypt_4(
     alg: Term,
@@ -275,22 +285,22 @@ pub fn bif_public_encrypt_4(
     let padding = parse_rsa_padding(&options)?;
 
     use rand::rngs::OsRng;
-    use rsa::traits::RandomizedEncryptor;
 
     let ct = match padding {
         RsaPadding::Pkcs1 => {
             use rsa::pkcs1v15::EncryptingKey;
+            use rsa::traits::RandomizedEncryptor;
             EncryptingKey::new(pub_key)
                 .encrypt_with_rng(&mut OsRng, &pt)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
         }
-        RsaPadding::Oaep => {
-            // OTP/OpenSSL default OAEP digest is SHA-1 (rsa_oaep_md = NULL).
-            use rsa::oaep::EncryptingKey;
-            EncryptingKey::<sha1::Sha1>::new(pub_key)
-                .encrypt_with_rng(&mut OsRng, &pt)
+        RsaPadding::Oaep(params) => {
+            let oaep = params.build()?;
+            pub_key
+                .encrypt(&mut OsRng, oaep, &pt)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
         }
+        RsaPadding::NoPadding => rsa_no_padding_public_op(&pub_key, &pt)?,
     };
 
     Ok(Term::binary(ct))
@@ -302,7 +312,11 @@ pub fn bif_public_encrypt_4(
 
 /// `crypto:private_decrypt(rsa, CipherText, PrivateKey, Options) -> PlainText`
 ///
-/// OTP source: `lib/crypto/src/crypto.erl:private_decrypt/4`
+/// The inverse of `public_encrypt/4`; the `Options` padding surface is the same
+/// (`rsa_pkcs1_padding`, `rsa_pkcs1_oaep_padding` with `{rsa_oaep_md, _}` /
+/// `{rsa_mgf1_md, _}` / `{rsa_oaep_label, _}`, and `rsa_no_padding`).
+///
+/// OTP source: `lib/crypto/src/crypto.erl:private_decrypt/4`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "private_decrypt", arity = 4, cost = 100)]
 pub fn bif_private_decrypt_4(
     alg: Term,
@@ -315,23 +329,22 @@ pub fn bif_private_decrypt_4(
     let priv_key = parse_rsa_private_key(&private_key)?;
     let padding = parse_rsa_padding(&options)?;
 
-    use rand::rngs::OsRng;
-    use rsa::traits::RandomizedDecryptor;
-
     let pt = match padding {
         RsaPadding::Pkcs1 => {
+            use rand::rngs::OsRng;
             use rsa::pkcs1v15::DecryptingKey;
+            use rsa::traits::RandomizedDecryptor;
             DecryptingKey::new(priv_key)
                 .decrypt_with_rng(&mut OsRng, &ct)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
         }
-        RsaPadding::Oaep => {
-            // OTP/OpenSSL default OAEP digest is SHA-1 (rsa_oaep_md = NULL).
-            use rsa::oaep::DecryptingKey;
-            DecryptingKey::<sha1::Sha1>::new(priv_key)
-                .decrypt_with_rng(&mut OsRng, &ct)
+        RsaPadding::Oaep(params) => {
+            let oaep = params.build()?;
+            priv_key
+                .decrypt(oaep, &ct)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
         }
+        RsaPadding::NoPadding => rsa_no_padding_private_op(&priv_key, &ct)?,
     };
 
     Ok(Term::binary(pt))
@@ -368,16 +381,21 @@ pub fn bif_private_encrypt_4(
     require_rsa_alg(&alg)?;
     let pt = flatten_iodata(&plaintext)?;
     let priv_key = parse_rsa_private_key(&private_key)?;
-    // The sign/verify_recover direction only supports PKCS#1 v1.5 here (see
-    // parse_rsa_legacy_padding); OAEP is meaningless for it (OTP errors too).
-    parse_rsa_legacy_padding(&options)?;
 
-    use rsa::Pkcs1v15Sign;
-    // Unprefixed PKCS#1 v1.5: block type 1 over the raw message bytes, then
-    // M^d mod n. No DigestInfo prefix (that is `sign/4`'s job).
-    let ct = priv_key
-        .sign(Pkcs1v15Sign::new_unprefixed(), &pt)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let ct = match parse_rsa_legacy_padding(&options)? {
+        LegacyPadding::Pkcs1 => {
+            use rsa::Pkcs1v15Sign;
+            // Unprefixed PKCS#1 v1.5: block type 1 over the raw message bytes,
+            // then M^d mod n. No DigestInfo prefix (that is `sign/4`'s job).
+            priv_key
+                .sign(Pkcs1v15Sign::new_unprefixed(), &pt)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+        }
+        // Raw RSA private op (`M^d mod n`), no padding. OTP: probed live against
+        // OTP 29.0.1, `private_encrypt(rsa, Block256, Key, [{rsa_padding,
+        // rsa_no_padding}])` returns the 256-byte raw block.
+        LegacyPadding::NoPadding => rsa_no_padding_private_op(&priv_key, &pt)?,
+    };
 
     Ok(Term::binary(ct))
 }
@@ -412,9 +430,13 @@ pub fn bif_public_decrypt_4(
     require_rsa_alg(&alg)?;
     let ct = flatten_iodata(&ciphertext)?;
     let pub_key = parse_rsa_public_key(&public_key)?;
-    parse_rsa_legacy_padding(&options)?;
 
-    let pt = rsa_public_decrypt_type1(&pub_key, &ct)?;
+    let pt = match parse_rsa_legacy_padding(&options)? {
+        LegacyPadding::Pkcs1 => rsa_public_decrypt_type1(&pub_key, &ct)?,
+        // Raw RSA public op (`C^e mod n`), no padding -- the inverse of
+        // `private_encrypt/4` with `rsa_no_padding`.
+        LegacyPadding::NoPadding => rsa_no_padding_public_op(&pub_key, &ct)?,
+    };
     Ok(Term::binary(pt))
 }
 
@@ -466,40 +488,65 @@ fn rsa_public_decrypt_type1(
     Ok(em[i + 1..].to_vec())
 }
 
+/// Padding for the legacy `private_encrypt/4` / `public_decrypt/4` pair (the
+/// RSA sign / verify_recover direction).
+enum LegacyPadding {
+    /// PKCS#1 v1.5 block type 1 (the default).
+    Pkcs1,
+    /// Raw RSA primitive, no padding (`rsa_no_padding`).
+    NoPadding,
+}
+
 /// Parse the `Options` proplist for the legacy `private_encrypt/4` /
 /// `public_decrypt/4` pair (the sign / verify_recover direction).
 ///
-/// Only `{rsa_padding, rsa_pkcs1_padding}` (the default) is wired. Unlike the
-/// `public_encrypt` / `private_decrypt` encryption direction, OAEP is not a
+/// `{rsa_padding, rsa_pkcs1_padding}` (the default) and `{rsa_padding,
+/// rsa_no_padding}` are wired. Unlike the encryption direction, OAEP is not a
 /// valid padding for sign / verify_recover (OpenSSL errors), so it is rejected
-/// here as `notsup` rather than silently mis-padded. Any other padding atom is
-/// likewise `notsup`; a malformed option list is `badarg` -- mirroring the
-/// shapes `parse_rsa_padding` uses for the encryption pair.
+/// as `notsup` rather than silently mis-padded; the OAEP md / mgf1 / label
+/// options likewise have no meaning here and raise `badarg` (an unknown option
+/// for this direction). A malformed option list is `badarg`.
 ///
 /// OTP source: `lib/crypto/c_src/pkey.c:get_pkey_crypt_options`.
-fn parse_rsa_legacy_padding(options: &Term) -> Result<(), Exception> {
+fn parse_rsa_legacy_padding(options: &Term) -> Result<LegacyPadding, Exception> {
+    let mut padding = LegacyPadding::Pkcs1;
     let mut cursor = options;
     loop {
         match cursor.view() {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
                 let (head, tail) = (cell_h, cell_t);
-                if let ReprView::Tuple(pair) = head.view()
-                    && pair.len() == 2
-                    && let (ReprView::Atom(k), ReprView::Atom(v)) = (pair[0].view(), pair[1].view())
-                    && matches!(k.atom().as_str(), "rsa_padding" | "rsa_pad")
-                    && v.atom().as_str() != "rsa_pkcs1_padding"
-                {
-                    // OAEP / no_padding / x931 etc. are not wired for the
-                    // sign/verify_recover direction; reject loudly.
-                    return Err(Exception::error(Term::atom(atom_notsup().clone())));
+                let ReprView::Tuple(pair) = head.view() else {
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                };
+                if pair.len() != 2 {
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                }
+                let ReprView::Atom(k) = pair[0].view() else {
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                };
+                match k.atom().as_str() {
+                    "rsa_padding" | "rsa_pad" => {
+                        let ReprView::Atom(v) = pair[1].view() else {
+                            return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                        };
+                        match v.atom().as_str() {
+                            "rsa_pkcs1_padding" => padding = LegacyPadding::Pkcs1,
+                            "rsa_no_padding" => padding = LegacyPadding::NoPadding,
+                            // OAEP / x931 / sslv23 are not valid for the
+                            // sign/verify_recover direction; reject loudly.
+                            _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+                        }
+                    }
+                    // No other option key is meaningful for this direction.
+                    _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
                 }
                 cursor = tail;
             }
             _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
         }
     }
-    Ok(())
+    Ok(padding)
 }
 
 // ---------------------------------------------------------------------------
@@ -516,60 +563,241 @@ fn require_rsa_alg(alg: &Term) -> Result<(), Exception> {
 
 enum RsaPadding {
     Pkcs1,
-    Oaep,
+    Oaep(OaepParams),
+    NoPadding,
+}
+
+/// The resolved OAEP parameters from the `Options` proplist.
+///
+/// `oaep_md` defaults to SHA-1 (OTP/OpenSSL `rsa_oaep_md = NULL`); `mgf1_md`
+/// defaults to `oaep_md` (OpenSSL: the MGF1 hash defaults to the OAEP hash);
+/// `label` defaults to the empty label.
+struct OaepParams {
+    /// The OAEP digest atom name (e.g. `"sha"`, `"sha256"`).
+    oaep_md: String,
+    /// The MGF1 digest atom name; equals `oaep_md` unless overridden.
+    mgf1_md: String,
+    /// The OAEP label bytes (empty by default).
+    label: Vec<u8>,
+}
+
+impl OaepParams {
+    /// Build the `rsa::Oaep` padding scheme for the resolved digests + label.
+    ///
+    /// The `rsa` crate's `Oaep` struct carries the OAEP digest, the MGF1 digest,
+    /// and an optional label as type-erased `DynDigest` / `Option<String>`. OTP
+    /// accepts an arbitrary *binary* label; the `rsa` crate stores it as a
+    /// `String` and consumes it as `label.as_bytes()`, so any UTF-8-representable
+    /// label round-trips byte-for-byte. A non-UTF-8 label cannot be represented
+    /// by this backend and raises `notsup` (a loud backend gap, never a silent
+    /// wrong answer); ASCII labels -- the overwhelming common case -- are exact.
+    fn build(&self) -> Result<rsa::Oaep, Exception> {
+        let label = if self.label.is_empty() {
+            None
+        } else {
+            match String::from_utf8(self.label.clone()) {
+                Ok(s) => Some(s),
+                // The rsa crate's label is `Option<String>`; a non-UTF-8 binary
+                // label cannot be represented. Honest notsup, not a wrong answer.
+                Err(_) => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+            }
+        };
+        Ok(rsa::Oaep {
+            digest: oaep_dyn_digest(&self.oaep_md)?,
+            mgf_digest: oaep_dyn_digest(&self.mgf1_md)?,
+            label,
+        })
+    }
+}
+
+/// Build a boxed `DynDigest` for a named OTP digest atom, for OAEP's OAEP-hash
+/// and MGF1-hash slots.
+///
+/// OTP 29.0.1 (OpenSSL 3, `HAVE_RSA_OAEP_MD` / `HAVE_RSA_MGF1_MD` defined)
+/// accepts any built digest for `rsa_oaep_md` / `rsa_mgf1_md` -- probed live:
+/// `sha`, `sha224`, `sha256`, `sha384`, `sha512`, `sha3_*`, `blake2b/s`, `md5`,
+/// `ripemd160` all round-trip. We back the full set DREAM already depends on. An
+/// unrecognised digest atom raises `badarg` "Bad digest type"
+/// (`lib/crypto/c_src/pkey.c:278`, via `get_pkey_digest_type`), matching OTP.
+fn oaep_dyn_digest(name: &str) -> Result<Box<dyn digest::DynDigest + Send + Sync>, Exception> {
+    use digest::Digest;
+    Ok(match name {
+        "sha" | "sha1" => Box::new(sha1::Sha1::new()),
+        "sha224" => Box::new(sha2::Sha224::new()),
+        "sha256" => Box::new(sha2::Sha256::new()),
+        "sha384" => Box::new(sha2::Sha384::new()),
+        "sha512" => Box::new(sha2::Sha512::new()),
+        "sha512_224" => Box::new(sha2::Sha512_224::new()),
+        "sha512_256" => Box::new(sha2::Sha512_256::new()),
+        "sha3_224" => Box::new(sha3::Sha3_224::new()),
+        "sha3_256" => Box::new(sha3::Sha3_256::new()),
+        "sha3_384" => Box::new(sha3::Sha3_384::new()),
+        "sha3_512" => Box::new(sha3::Sha3_512::new()),
+        "blake2b" => Box::new(blake2::Blake2b512::new()),
+        "blake2s" => Box::new(blake2::Blake2s256::new()),
+        "md5" => Box::new(md5::Md5::new()),
+        "md4" => Box::new(md4::Md4::new()),
+        "ripemd160" => Box::new(ripemd::Ripemd160::new()),
+        "sm3" => Box::new(sm3::Sm3::new()),
+        // Unknown digest atom -> "Bad digest type" badarg, as in OTP.
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    })
 }
 
 /// Parse the RSA `Options` proplist for `public_encrypt/4` / `private_decrypt/4`.
 ///
-/// OTP defaults `rsa_padding` to `rsa_pkcs1_padding`. For OAEP the OTP NIF
-/// leaves `rsa_oaep_md = NULL`, which OpenSSL resolves to **SHA-1** (not
-/// SHA-256), and it only accepts `sha` for the `rsa_oaep_md` / `rsa_mgf1_md`
-/// options -- any other digest atom raises `badarg`. We mirror that: OAEP uses
-/// SHA-1 and the only accepted explicit OAEP/MGF1 md is `sha`.
+/// OTP defaults `rsa_padding` to `rsa_pkcs1_padding`. Supported paddings
+/// (cross-verified against OTP 29.0.1):
+/// - `rsa_pkcs1_padding` (default) -> PKCS#1 v1.5.
+/// - `rsa_pkcs1_oaep_padding` -> OAEP. `rsa_oaep_md` defaults to SHA-1
+///   (`rsa_oaep_md = NULL` -> OpenSSL SHA-1) and accepts any built digest;
+///   `rsa_mgf1_md` defaults to the OAEP digest and accepts any built digest;
+///   `rsa_oaep_label` sets the label binary.
+/// - `rsa_no_padding` -> raw RSA primitive.
 ///
-/// OTP source: `lib/crypto/c_src/pkey.c:1180-1285` (`get_pkey_crypt_options`).
+/// Not wired (honest `notsup`): `rsa_x931_padding`, `rsa_sslv23_padding`. OTP
+/// itself errors on x931 for the crypt direction in the pinned build; sslv23 is
+/// a legacy SSLv2 rollback padding with no DREAM consumer.
+///
+/// OTP source: `lib/crypto/c_src/pkey.c:1173-1290` (`get_pkey_crypt_options`).
 fn parse_rsa_padding(options: &Term) -> Result<RsaPadding, Exception> {
-    let mut padding = RsaPadding::Pkcs1;
+    let mut is_oaep = false;
+    let mut is_no_padding = false;
+    let mut oaep_md: Option<String> = None;
+    let mut mgf1_md: Option<String> = None;
+    let mut label: Vec<u8> = Vec::new();
+
     let mut cursor = options;
     loop {
         match cursor.view() {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
                 let (head, tail) = (cell_h, cell_t);
-                if let ReprView::Tuple(pair) = head.view()
-                    && pair.len() == 2
-                    && let (ReprView::Atom(k), ReprView::Atom(v)) = (pair[0].view(), pair[1].view())
-                {
-                    match k.atom().as_str() {
-                        "rsa_padding" | "rsa_pad" => {
-                            padding = match v.atom().as_str() {
-                                "rsa_pkcs1_padding" => RsaPadding::Pkcs1,
-                                "rsa_pkcs1_oaep_padding" => RsaPadding::Oaep,
-                                // x931 / sslv23 / no_padding etc. are not wired
-                                // (and partly notsup in OTP itself); reject as
-                                // notsup rather than silently mis-padding.
-                                _ => {
-                                    return Err(Exception::error(Term::atom(
-                                        atom_notsup().clone(),
-                                    )));
-                                }
-                            };
-                        }
-                        // OTP only supports `sha` for these; anything else is badarg.
-                        "rsa_oaep_md" | "rsa_mgf1_md" => {
-                            if v.atom().as_str() != "sha" {
-                                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                let ReprView::Tuple(pair) = head.view() else {
+                    // OTP requires every option to be a 2-tuple ("Expect only
+                    // two-tuples in the list").
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                };
+                if pair.len() != 2 {
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                }
+                let ReprView::Atom(k) = pair[0].view() else {
+                    return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                };
+                match k.atom().as_str() {
+                    "rsa_padding" | "rsa_pad" => {
+                        let ReprView::Atom(v) = pair[1].view() else {
+                            return Err(Exception::error(Term::atom(atom_badarg().clone())));
+                        };
+                        match v.atom().as_str() {
+                            "rsa_pkcs1_padding" => {}
+                            "rsa_pkcs1_oaep_padding" => is_oaep = true,
+                            "rsa_no_padding" => is_no_padding = true,
+                            // x931 / sslv23 not wired; notsup rather than a
+                            // silently mis-padded ciphertext.
+                            "rsa_x931_padding" | "rsa_sslv23_padding" => {
+                                return Err(Exception::error(Term::atom(atom_notsup().clone())));
                             }
+                            // Any other atom is a bad padding type (OTP badarg).
+                            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
                         }
-                        _ => {}
                     }
+                    "rsa_oaep_md" => oaep_md = Some(parse_md_atom(&pair[1])?),
+                    "rsa_mgf1_md" => mgf1_md = Some(parse_md_atom(&pair[1])?),
+                    "rsa_oaep_label" => match pair[1].view() {
+                        ReprView::Binary(b) => label = b.to_vec(),
+                        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+                    },
+                    // Unknown option key -> OTP badarg "Unknown option".
+                    _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
                 }
                 cursor = tail;
             }
             _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
         }
     }
-    Ok(padding)
+
+    if is_no_padding {
+        return Ok(RsaPadding::NoPadding);
+    }
+    if is_oaep {
+        // oaep_md defaults to SHA-1; mgf1_md defaults to oaep_md.
+        let oaep_md = oaep_md.unwrap_or_else(|| "sha".to_string());
+        let mgf1_md = mgf1_md.unwrap_or_else(|| oaep_md.clone());
+        return Ok(RsaPadding::Oaep(OaepParams {
+            oaep_md,
+            mgf1_md,
+            label,
+        }));
+    }
+    // No padding option => PKCS#1 v1.5 (OTP default). A stray oaep_md/label
+    // without OAEP padding is ignored, matching OTP (the option is recorded but
+    // only consulted when rsa_padding selects OAEP).
+    Ok(RsaPadding::Pkcs1)
+}
+
+/// Parse a digest-type atom argument to an `{rsa_oaep_md, _}` / `{rsa_mgf1_md, _}`
+/// option, returning the atom name. A non-atom value is `badarg` (OTP: "Atom
+/// expected as argument").
+fn parse_md_atom(t: &Term) -> Result<String, Exception> {
+    match t.view() {
+        ReprView::Atom(a) => Ok(a.atom().as_str().to_string()),
+        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    }
+}
+
+/// Raw RSA public-key primitive (`m^e mod n`) for `rsa_no_padding`.
+///
+/// OpenSSL `RSA_NO_PADDING` requires the input to be exactly the modulus-octet
+/// length (`k = RSA_size`) and numerically below the modulus; OTP surfaces a
+/// violation as an error from `pkey_crypt_nif`. We reject an over-length or
+/// out-of-range input with `badarg` (DREAM's crypto convention for a bad input
+/// the backend cannot process), the same shape `rsa_public_decrypt_type1` uses.
+fn rsa_no_padding_public_op(
+    pub_key: &rsa::RsaPublicKey,
+    input: &[u8],
+) -> Result<Vec<u8>, Exception> {
+    use rsa::traits::PublicKeyParts;
+    let k = pub_key.size();
+    if input.len() != k {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let m = rsa::BigUint::from_bytes_be(input);
+    if &m >= pub_key.n() {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let c = m.modpow(pub_key.e(), pub_key.n());
+    Ok(left_pad_be(&c.to_bytes_be(), k))
+}
+
+/// Raw RSA private-key primitive (`c^d mod n`) for `rsa_no_padding`.
+fn rsa_no_padding_private_op(
+    priv_key: &rsa::RsaPrivateKey,
+    input: &[u8],
+) -> Result<Vec<u8>, Exception> {
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+    let k = priv_key.size();
+    if input.len() != k {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let c = rsa::BigUint::from_bytes_be(input);
+    if &c >= priv_key.n() {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let m = c.modpow(priv_key.d(), priv_key.n());
+    Ok(left_pad_be(&m.to_bytes_be(), k))
+}
+
+/// Left-pad a big-endian byte string to exactly `width` bytes with leading zeros.
+/// `RSA_NO_PADDING` always returns a full modulus-octet-length block (OpenSSL
+/// zero-pads the result), so a result with high zero bytes keeps its width.
+fn left_pad_be(bytes: &[u8], width: usize) -> Vec<u8> {
+    if bytes.len() >= width {
+        return bytes.to_vec();
+    }
+    let mut out = vec![0u8; width - bytes.len()];
+    out.extend_from_slice(bytes);
+    out
 }
 
 // ---------------------------------------------------------------------------
