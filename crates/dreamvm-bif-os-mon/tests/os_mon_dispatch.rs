@@ -271,6 +271,60 @@ fn cpu_sup_util_detailed_state_atoms_are_the_documented_set() {
 }
 
 #[test]
+fn cpu_sup_util_detailed_aggregate_cpus_is_the_index_list_not_all() {
+    // The detailed *aggregate* util_desc carries the list of every CPU's index
+    // in its Cpus slot (OTP's cpu_util_rel_det folds `cpu = [Cpu|CpuAcc]`), NOT
+    // the atom `all`. Verified against the live OTP 29.0.1 oracle:
+    // `cpu_sup:util([detailed]) => {[0,1,...,N-1], Busy, NonBusy, []}`. The atom
+    // `all` is reserved for the bare (non-detailed) aggregate -- see
+    // `cpu_sup_util_bare_aggregate_cpus_is_all`.
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let table = BifTable::new();
+    let opts = string_or_atom_list(&["detailed"]);
+    let _ = call(&table, "cpu_sup", "util", std::slice::from_ref(&opts)); // prime
+    let desc = call(&table, "cpu_sup", "util", &[opts]);
+    let ReprView::Tuple(elems) = desc.view() else {
+        panic!("detailed desc is a 4-tuple");
+    };
+    // Cpus (elems[0]) is the ascending list of every logical CPU index.
+    let cpu_ids: Vec<i64> = list_elems(&elems[0]).iter().map(as_int).collect();
+    let n_cpus = dreamvm_bif_os_mon::read_proc_stat()
+        .expect("/proc/stat readable")
+        .len();
+    assert_eq!(
+        cpu_ids.len(),
+        n_cpus,
+        "detailed-aggregate Cpus lists one index per logical processor"
+    );
+    let expected: Vec<i64> = (0..n_cpus as i64).collect();
+    assert_eq!(
+        cpu_ids, expected,
+        "detailed-aggregate Cpus is the ascending CPU-index list [0,1,...]"
+    );
+}
+
+#[test]
+fn cpu_sup_util_bare_aggregate_cpus_is_all() {
+    // Contrast: the bare (no options) aggregate's Cpus slot is the atom `all`
+    // (OTP `cpu_util_rel(_, false, false) -> {all, BRel, 100-BRel, []}`).
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let table = BifTable::new();
+    let _ = call(&table, "cpu_sup", "util", &[Term::nil()]); // prime
+    let desc = call(&table, "cpu_sup", "util", &[Term::nil()]);
+    let ReprView::Tuple(elems) = desc.view() else {
+        panic!("bare desc is a 4-tuple");
+    };
+    match elems[0].view() {
+        ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "all"),
+        o => panic!("bare-aggregate Cpus must be the atom `all`, got {o:?}"),
+    }
+}
+
+#[test]
 fn cpu_sup_util_per_cpu_returns_one_desc_per_processor() {
     if !cfg!(target_os = "linux") {
         return;
@@ -459,6 +513,30 @@ fn disksup_config_getters_return_otp_defaults() {
         as_int(&call0(&table, "disksup", "get_almost_full_threshold")),
         80
     );
+}
+
+#[test]
+fn memsup_watermark_and_helper_getters_return_otp_defaults() {
+    // These three memsup getters route through os_mon:call(memsup, ...) in OTP;
+    // with the default start_memsup=true the noproc handler re-raises rather
+    // than answering from dummy_reply, so DREAM must intercept them and serve
+    // the OTP default-config integers. Verified against the live OTP 29.0.1
+    // oracle: get_sysmem_high_watermark => 80, get_procmem_high_watermark => 5,
+    // get_helper_timeout => 30. Without the intercept DREAM would crash with
+    // {noproc, {gen_server, call, [memsup, ...]}}.
+    let table = BifTable::new();
+    // system_memory_high_watermark default 0.80 -> trunc(80.0) = 80.
+    assert_eq!(
+        as_int(&call0(&table, "memsup", "get_sysmem_high_watermark")),
+        80
+    );
+    // process_memory_high_watermark default 0.05 -> trunc(5.0) = 5.
+    assert_eq!(
+        as_int(&call0(&table, "memsup", "get_procmem_high_watermark")),
+        5
+    );
+    // memsup_helper_timeout default 30 seconds.
+    assert_eq!(as_int(&call0(&table, "memsup", "get_helper_timeout")), 30);
 }
 
 #[test]

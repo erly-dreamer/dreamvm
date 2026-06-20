@@ -22,8 +22,10 @@ use crate::nif::{
     bif_disksup_get_almost_full_threshold_0_shim, bif_disksup_get_check_interval_0_shim,
     bif_disksup_get_disk_data_0_shim, bif_disksup_get_disk_info_0_shim,
     bif_disksup_get_disk_info_1_shim, bif_memsup_get_check_interval_0_shim,
-    bif_memsup_get_memory_data_0_shim, bif_memsup_get_os_wordsize_0_shim,
-    bif_memsup_get_system_memory_data_0_shim, bif_os_mon_init_1_shim,
+    bif_memsup_get_helper_timeout_0_shim, bif_memsup_get_memory_data_0_shim,
+    bif_memsup_get_os_wordsize_0_shim, bif_memsup_get_procmem_high_watermark_0_shim,
+    bif_memsup_get_sysmem_high_watermark_0_shim, bif_memsup_get_system_memory_data_0_shim,
+    bif_os_mon_init_1_shim,
 };
 
 /// A single BIF registration entry (mirrors `dreamvm-bif-crypto::BifEntry`).
@@ -125,6 +127,32 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 0,
         cost: 1,
         func: bif_memsup_get_check_interval_0_shim,
+    },
+    // memsup's watermark / helper-timeout getters route through the same
+    // os_mon:call(memsup, ...) path as get_check_interval; with the default
+    // start_memsup=true the noproc handler re-raises rather than falling to
+    // dummy_reply, so each must be intercepted to return the OTP default-config
+    // integer (see the per-function divergence notes in crate::nif).
+    BifEntry {
+        module: "memsup",
+        function: "get_sysmem_high_watermark",
+        arity: 0,
+        cost: 1,
+        func: bif_memsup_get_sysmem_high_watermark_0_shim,
+    },
+    BifEntry {
+        module: "memsup",
+        function: "get_procmem_high_watermark",
+        arity: 0,
+        cost: 1,
+        func: bif_memsup_get_procmem_high_watermark_0_shim,
+    },
+    BifEntry {
+        module: "memsup",
+        function: "get_helper_timeout",
+        arity: 0,
+        cost: 1,
+        func: bif_memsup_get_helper_timeout_0_shim,
     },
     // disksup -- local disk usage via /proc/mounts + statvfs(2) (disksup.erl
     // get_disk_data/get_disk_info; native equivalent of `df -lk -x squashfs`).

@@ -260,6 +260,61 @@ pub fn bif_memsup_get_check_interval_0() -> Result<Term, Exception> {
     Ok(Term::int(60_000))
 }
 
+/// `memsup:get_sysmem_high_watermark() -> integer()` -- the system-memory high
+/// watermark as an integer percent. OTP routes this through `os_mon:call(memsup,
+/// ...)` and the memsup gen_server's `handle_call(get_sysmem_high_watermark,...)`
+/// returns `trunc(100 * system_memory_high_watermark)`; the default config
+/// `system_memory_high_watermark = 0.80` -> `trunc(80.0)` = `80`
+/// (`memsup.erl::param_default/1` + `dummy_reply(get_sysmem_high_watermark)`).
+/// Verified against the live OTP 29.0.1 oracle
+/// (`memsup:get_sysmem_high_watermark => 80`).
+///
+/// Intercepted for the same reason as `get_check_interval/0`: os_mon's default
+/// app env sets `start_memsup = true`, so when the (never-started) memsup
+/// gen_server is absent, `os_mon:call/3`'s `noproc` handler **re-raises**
+/// `exit({noproc, ...})` rather than falling to `dummy_reply` (the `startp ->
+/// true` branch in `os_mon.erl::call/3`). Without this intercept DREAM crashes
+/// where OTP returns `80`. Serving the default config value natively (what the
+/// booted memsup gen_server would have returned under the default config)
+/// restores BEAM fidelity.
+#[dreamvm_bif_macro::bif(
+    module = "memsup",
+    name = "get_sysmem_high_watermark",
+    arity = 0,
+    cost = 1
+)]
+pub fn bif_memsup_get_sysmem_high_watermark_0() -> Result<Term, Exception> {
+    Ok(Term::int(80))
+}
+
+/// `memsup:get_procmem_high_watermark() -> integer()` -- the per-process memory
+/// high watermark as an integer percent. The memsup gen_server returns
+/// `trunc(100 * process_memory_high_watermark)`; the default
+/// `process_memory_high_watermark = 0.05` -> `trunc(5.0)` = `5`
+/// (`memsup.erl::param_default/1`). Verified against the live OTP 29.0.1 oracle
+/// (`memsup:get_procmem_high_watermark => 5`). Intercepted for the same
+/// `start_memsup = true` re-raise reason as `get_sysmem_high_watermark/0`.
+#[dreamvm_bif_macro::bif(
+    module = "memsup",
+    name = "get_procmem_high_watermark",
+    arity = 0,
+    cost = 1
+)]
+pub fn bif_memsup_get_procmem_high_watermark_0() -> Result<Term, Exception> {
+    Ok(Term::int(5))
+}
+
+/// `memsup:get_helper_timeout() -> integer()` -- the memsup helper timeout in
+/// seconds. The memsup gen_server returns `memsup_helper_timeout`; the default
+/// is `30` (`memsup.erl::param_default(memsup_helper_timeout) -> 30`). Verified
+/// against the live OTP 29.0.1 oracle (`memsup:get_helper_timeout => 30`).
+/// Intercepted for the same `start_memsup = true` re-raise reason as
+/// `get_sysmem_high_watermark/0`.
+#[dreamvm_bif_macro::bif(module = "memsup", name = "get_helper_timeout", arity = 0, cost = 1)]
+pub fn bif_memsup_get_helper_timeout_0() -> Result<Term, Exception> {
+    Ok(Term::int(30))
+}
+
 // ===========================================================================
 // os_mon -- application no-op supervisor (O-6)
 // ===========================================================================
@@ -336,9 +391,10 @@ fn util_value_term(v: &UtilValue) -> Term {
 /// Build a `util_desc() = {Cpus, Busy, NonBusy, []}` term
 /// (`cpu_sup.erl`, `util_desc/0` type). `Cpus` is `all` or the CPU index.
 fn util_desc_term(d: &UtilDesc) -> Term {
-    let cpus = match d.cpu {
+    let cpus = match &d.cpu {
         UtilCpus::All => atom("all"),
-        UtilCpus::One(id) => Term::int(id as i64),
+        UtilCpus::Many(ids) => list_of(ids.iter().map(|id| Term::int(*id as i64)).collect()),
+        UtilCpus::One(id) => Term::int(*id as i64),
     };
     Term::tuple(vec![
         cpus,

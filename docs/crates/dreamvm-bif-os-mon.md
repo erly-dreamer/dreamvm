@@ -101,6 +101,13 @@ Landed (O-2..O-5):
   detailed state-list order matches OTP's prepend order exactly:
   busy `[soft_irq, hard_irq, kernel, nice_user, user]`, non_busy
   `[steal, idle, wait]` (`cpu_sup.erl::port_receive_cpu_util_entries`).
+  The `Cpus` field follows `util_cpus() :: 'all' | integer() |
+  [integer()]` (`cpu_sup.erl`): the bare aggregate (`util/0`, `util([])`)
+  is the atom `all`; the **detailed aggregate** (`util([detailed])`) is
+  the ascending **list of every CPU index** (`[0,1,...,N-1]`, from OTP's
+  `cpu_util_rel_det` folding `cpu = [Cpu|CpuAcc]`), NOT `all`; the
+  per-cpu forms carry the integer index. Verified against the live OTP
+  29.0.1 oracle.
 - `memsup:get_system_memory_data/0` -> the `[{atom(), bytes}]` proplist
   per the `?EXT_MEM_MAP` mapping (`memsup.erl::init/1` +
   `memsup.c::extended_show_mem`). Keys: `total_memory`, `free_memory`,
@@ -124,6 +131,17 @@ Landed (O-2..O-5):
   to `dummy_reply` when the (never-started) memsup gen_server is absent.
   Without the intercept DREAM crashes where OTP returns `60_000`; the
   `os_mon_callback_probe` end-to-end test pins that divergence.
+- `memsup:get_sysmem_high_watermark/0` -> `80`,
+  `memsup:get_procmem_high_watermark/0` -> `5`, and
+  `memsup:get_helper_timeout/0` -> `30` -- the memsup default-config
+  integers (`memsup.erl::param_default/1`: `system_memory_high_watermark
+  = 0.80` -> `trunc(80.0)`; `process_memory_high_watermark = 0.05` ->
+  `trunc(5.0)`; `memsup_helper_timeout = 30`). Each routes through
+  `os_mon:call(memsup, ...)` exactly like `get_check_interval/0`, so the
+  same `start_memsup = true` re-raise applies: without the intercept
+  DREAM crashes with `{noproc, {gen_server, call, [memsup, ...]}}` where
+  OTP returns the integer. Verified against the live OTP 29.0.1 oracle
+  (80 / 5 / 30) and pinned by the `os_mon_callback_probe` end-to-end test.
 - `disksup:get_disk_data/0` -> `[{Id::string(), KiBTotal, Capacity}]`
   per local mount (`disksup.erl::check_disks_solaris/2`).
   `disksup:get_disk_info/0,1` (OTP 26+) ->

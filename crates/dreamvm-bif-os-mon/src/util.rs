@@ -128,11 +128,19 @@ pub struct UtilDesc {
     pub non_busy: UtilValue,
 }
 
-/// The `Cpus` element of a `util_desc()`.
+/// The `Cpus` element of a `util_desc()` (`util_cpus() :: 'all' | integer() |
+/// [integer()]`, `cpu_sup.erl`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum UtilCpus {
-    /// The aggregate over all CPUs (`all`).
+    /// The bare aggregate over all CPUs -- the atom `all`. Only the
+    /// non-detailed aggregate (`util([])` / `util/0`) uses this; OTP's
+    /// `cpu_util_rel(_, false, false)` returns `{all, BRel, 100-BRel, []}`.
     All,
+    /// The detailed aggregate over all CPUs -- the **list of CPU indices**
+    /// folded together. OTP's `cpu_util_rel(_, true, false)` accumulates
+    /// `cpu = [Cpu|CpuAcc]` in `cpu_util_rel_det`, so the `Cpus` field is the
+    /// ascending list of every CPU's index (e.g. `[0,1,...,31]`), NOT `all`.
+    Many(Vec<u64>),
     /// A single CPU index (`per_cpu`).
     One(u64),
 }
@@ -206,8 +214,12 @@ fn rel_aggregate_detailed(deltas: &[CpuDelta]) -> UtilDesc {
     let busy = sum_state(&busy_order, &|d| &d.busy);
     let non_busy = sum_state(&non_busy_order, &|d| &d.non_busy);
     let total = state_sum(&busy) + state_sum(&non_busy);
+    // The detailed aggregate's `Cpus` field is the list of every CPU's index
+    // (OTP's `cpu_util_rel_det` folds `cpu = [Cpu|CpuAcc]`), ascending. Not
+    // `all` -- that shape is reserved for the bare (non-detailed) aggregate.
+    let cpu_ids = deltas.iter().map(|d| d.cpu).collect();
     UtilDesc {
-        cpu: UtilCpus::All,
+        cpu: UtilCpus::Many(cpu_ids),
         busy: UtilValue::Detailed(detailed_shares(&busy, total)),
         non_busy: UtilValue::Detailed(detailed_shares(&non_busy, total)),
     }
@@ -349,6 +361,39 @@ mod tests {
         // user = 50/1000 = 5%, kernel = 30/1000 = 3%, idle = 920/1000 = 92%.
         let user = busy.iter().find(|s| s.state == "user").unwrap().share;
         assert!((user - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn detailed_aggregate_cpus_field_is_the_index_list_not_all() {
+        // OTP's cpu_util_rel(_, true, false) folds `cpu = [Cpu|CpuAcc]`, so the
+        // detailed *aggregate* util_desc carries the ascending list of every
+        // CPU's index ([0,1,...]) in the Cpus slot -- NOT the atom `all`. The
+        // atom `all` is reserved for the bare (non-detailed) aggregate.
+        // Verified against the live OTP 29.0.1 oracle (util([detailed]) =>
+        // {[0,1,...,31], ...}).
+        let old = vec![cpu(0, 0, 0, 0), cpu(1, 0, 0, 0), cpu(2, 0, 0, 0)];
+        let new = vec![cpu(0, 10, 0, 90), cpu(1, 10, 0, 90), cpu(2, 10, 0, 90)];
+        let UtilResult::One(d) = util_rel(&new, &old, true, false) else {
+            panic!("detailed aggregate is a single desc");
+        };
+        assert_eq!(
+            d.cpu,
+            UtilCpus::Many(vec![0, 1, 2]),
+            "detailed aggregate Cpus is the ascending CPU-index list, got {:?}",
+            d.cpu
+        );
+    }
+
+    #[test]
+    fn bare_aggregate_cpus_field_is_the_atom_all() {
+        // Contrast: the bare (false,false) aggregate's Cpus slot is `all`
+        // (OTP's cpu_util_rel(_, false, false) -> {all, BRel, 100-BRel, []}).
+        let old = vec![cpu(0, 0, 0, 0), cpu(1, 0, 0, 0)];
+        let new = vec![cpu(0, 10, 0, 90), cpu(1, 10, 0, 90)];
+        let UtilResult::One(d) = util_rel(&new, &old, false, false) else {
+            panic!("bare aggregate is a single desc");
+        };
+        assert_eq!(d.cpu, UtilCpus::All, "bare aggregate Cpus is `all`");
     }
 
     #[test]

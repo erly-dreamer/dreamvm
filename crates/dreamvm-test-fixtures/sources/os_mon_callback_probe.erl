@@ -131,6 +131,20 @@ run() ->
     true = is_list(RootInfo),
     ok = check_disk_info(RootInfo),
 
+    %% memsup watermark + helper-timeout getters. These route through OTP's
+    %% os_mon:call(memsup, ...). Unlike disksup's config getters, os_mon's
+    %% default env has start_memsup=true, so a missing memsup gen_server makes
+    %% os_mon:call/3 RE-RAISE {noproc,...} (the `startp -> true` branch) instead
+    %% of falling to dummy_reply. DREAM therefore intercepts each natively and
+    %% serves the OTP default-config integer (the value the booted gen_server
+    %% would have returned). Pinned exactly against the live OTP 29.0.1 oracle:
+    %%   get_sysmem_high_watermark  => 80  (trunc(100 * 0.80))
+    %%   get_procmem_high_watermark => 5   (trunc(100 * 0.05))
+    %%   get_helper_timeout         => 30  (memsup_helper_timeout default)
+    80 = memsup:get_sysmem_high_watermark(),
+    5 = memsup:get_procmem_high_watermark(),
+    30 = memsup:get_helper_timeout(),
+
     %% Assemble the exact map LiveDashboard's os_mon_callback/0 returns, so a
     %% shape regression in any field fails the build map construction.
     _Result = #{
