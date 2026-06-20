@@ -733,11 +733,25 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
 ### BIF surface
 
 - **`public_key:pem_decode/1`** (#pk-1): parse PEM binary into
-  `[{Tag, DerBin, not_encrypted}]`. Tags: `Certificate`, `RSAPrivateKey`,
-  `SubjectPublicKeyInfo`, `PrivateKeyInfo`, `ECPrivateKey`,
-  `CertificateList`, `CertificationRequest`. Backend: `rustls-pemfile`
-  `read_one_from_slice` (no-std slice API). Skips unknown section kinds.
-  OTP reference: `pubkey_pem:decode/1`.
+  `[{Tag, DerBin, not_encrypted | {Cipher, Salt}}]`. The main pass is a
+  generic `BEGIN <label>`/`END` section scanner (`extract_plain_pem_sections`)
+  that keeps the raw base64-decoded DER for EVERY OTP-recognised label, exactly
+  like `pubkey_pem:decode/1` (OTP does NOT validate the inner ASN.1 at
+  `pem_decode/1` time). The label set mirrors `pubkey_pem:asn1_type/1`:
+  `Certificate`, `RSAPrivateKey`, `RSAPublicKey`, `SubjectPublicKeyInfo`,
+  `PrivateKeyInfo`, `ECPrivateKey`, `EcpkParameters` (`EC PARAMETERS`),
+  `DSAPrivateKey`, `DHParameter` (`DH PARAMETERS`), `CertificateList`,
+  `CertificationRequest`, `ContentInfo` (`PKCS7`). Encrypted sections are
+  handled by dedicated pre-passes (`EncryptedPrivateKeyInfo` PKCS#8 and the
+  legacy `Proc-Type: 4,ENCRYPTED` DEK-Info form). Entries come out in PEM
+  appearance order. Earlier this pass used `rustls-pemfile`
+  `read_one_from_slice`, which silently DROPPED every label it had no typed
+  `Item` variant for (`EC PARAMETERS`, `DH PARAMETERS`, `RSA PUBLIC KEY`,
+  `PKCS7`, `DSA PRIVATE KEY`) -- a divergence from OTP, now fixed and
+  differential-tested (`pem_decode_keeps_ec_parameters_entry`). (The
+  cert-only `cacerts` path still uses `rustls-pemfile` for `Certificate`
+  extraction, which it models.) OTP reference: `pubkey_pem:decode/1`,
+  `pubkey_pem:asn1_type/1`.
 
 - **`public_key:pem_entry_decode/1,2`** (#pk-1/#pk-2): decode a single
   PEM entry tuple to an OTP record shape. Handles `not_encrypted` entries
@@ -786,7 +800,18 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
     parameters that OTP's generated decoder preserves). TBSCertificate fields:
     version, serialNumber, signature `{Tag, AlgOid, Params}`, issuer
     (rdnSequence with typed string values e.g. `{printableString, Charlist}` /
-    `{utf8String, <<Bytes>>}`), validity `{utcTime|generalTime, TimeStr-charlist}`,
+    `{utf8String, <<Bytes>>}`). The bare-string attribute OIDs render WITHOUT a
+    CHOICE wrapper, matching OTP's generated `OTP-PUB-KEY` decoder: `countryName`
+    (2.5.4.6) and `serialNumber` (2.5.4.5) are `PrintableString`, `domainComponent`
+    (0.9.2342.19200300.100.1.25) and `emailAddress` (1.2.840.113549.1.9.1) are
+    `IA5String` -- all four decode to a BARE charlist (e.g. `{2,5,4,6},"US"`),
+    while the `DirectoryString` attributes (CN/O/OU/L/ST/...) keep
+    `{utf8String, _}` / `{printableString, _}`. (An earlier version wrapped
+    every value in a `{Type, _}` CHOICE -- a silent divergence from OTP for the
+    four bare attributes, now fixed: `der_decode_certificate_country_name_is_bare_charlist`.)
+    validity `{utcTime|generalTime, TimeStr-charlist}` (the ORIGINAL ASN.1 time
+    string as a charlist, e.g. `"260620014915Z"` -- byte-exact with OTP, NOT a
+    normalised timestamp),
     subject, subjectPublicKeyInfo (RAW BIT STRING key, NOT deep-decoded),
     issuerUniqueID / subjectUniqueID / extensions (`asn1_NOVALUE` when absent,
     else `[{'Extension', Oid, Critical, <<RawValue>>}]`). AlgorithmIdentifier
@@ -812,6 +837,19 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
     OTP ASN.1: `lib/public_key/asn1/ECPrivateKey.asn1`; record: `lib/public_key/include/public_key.hrl:ECPrivateKey`.
     Backend: hand-coded minimal SEC1 DER parser (neither x509-parser nor rsa
     expose SEC1 private key parsing).
+  - `'EcpkParameters'`: the `EC PARAMETERS` PEM body (an `ECParameters` CHOICE).
+    For a named curve (the common case) it is a bare OID -> `{namedCurve, OidTuple}`
+    (OTP 29.0.1: `{namedCurve, {1,2,840,10045,3,1,7}}` for prime256v1). Explicit
+    (`specifiedCurve`) params are exotic, have no v0.6 consumer, and raise honest
+    `badarg`. OTP ASN.1: `lib/public_key/asn1/ECPrivateKey.asn1` (`ECParameters`).
+  - `'DHParameter'`: the `DH PARAMETERS` PEM body. Returns
+    `{'DHParameter', Prime, Base, PrivateValueLength}` with the optional
+    `privateValueLength` rendered as `asn1_NOVALUE` when absent (byte-exact vs
+    OTP 29.0.1). OTP ASN.1: `lib/public_key/asn1/PKCS-3.asn1`. (Both `EcpkParameters`
+    and `DHParameter` became reachable once `pem_decode/1` stopped dropping their
+    entries; previously `der_decode` raised the generic `badarg` for them -- a
+    divergence from OTP, now fixed: `der_decode_ecpk_parameters_named_curve`,
+    `der_decode_dh_parameter_shape`.)
   - Unknown types: `error:{badarg, {unknown_type, Asn1Type}}`.
   OTP reference: `public_key:der_decode/2`.
 
@@ -929,33 +967,46 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
 Shapes match OTP's ASN.1-generated records:
 - `public_key.hrl`: RSAPublicKey, RSAPrivateKey record field names.
 - `OTP-PKIX.asn1`: OTPCertificate / OTPTBSCertificate structure.
-- Validity times use POSIX timestamp decimal strings in `{'generalTime', Binary}`
-  form (deviation from OTP's UTCTime/GeneralizedTime DER string format;
-  consumers should parse the decimal integer for comparison).
+- Validity times render as the ORIGINAL ASN.1 time string in
+  `{utcTime | generalTime, TimeStr-charlist}` form (e.g.
+  `{utcTime, "260620014915Z"}`), byte-exact with OTP's plain
+  `der_decode('Certificate', _)` -- NOT a normalised timestamp. (An earlier
+  `decode_cert` produced a POSIX-decimal `{generalTime, Binary}`; that path was
+  replaced by the byte-faithful `time_choice_term` and the note here is no
+  longer applicable.)
 
 ### Known deviations from OTP for the `:public_key` surface
 
-- **Validity time format.** OTP's OTPTBSCertificate encodes `NotBefore`/`NotAfter`
-  as `{'utcTime', <<"YYMMDDHHMMSSZ">>}` or `{'generalTime', <<"YYYYMMDDHHMMSSZ">>}`
-  strings. DREAM uses `{'generalTime', <<"<POSIX_DECIMAL>">>}` for simplicity.
-  Applications that rely on the string format for display must adapt;
-  applications that compare timestamps numerically should parse the decimal.
-- **Extension value encoding.** OTP decodes extension values into typed records
-  (SAN, KeyUsage, etc.). DREAM returns raw DER bytes in `{'Extension', OidTuple,
-  Critical, DerBytes}`. This is sufficient for cert-pinning and SAN inspection
-  but not for full extension decoding. Promote when a consumer requires typed
-  extension records.
+- **Extension value encoding.** The plain `der_decode('Certificate' |
+  'OTPCertificate', _)` returns extension values as raw DER bytes in
+  `{'Extension', OidTuple, Critical, <<DerBytes>>}` -- byte-exact with OTP's bare
+  ASN.1 decode, which does NOT deep-decode extension values either. The
+  typed-record form (`#'BasicConstraints'{}`, `[dNSName, ...]`, ...) is produced
+  only by `pkix_decode_cert(_, otp)`, a separate deep-transform surface (see
+  Deferred). The earlier wording implied DREAM diverged from OTP on plain
+  `der_decode`; it does not.
 - **Encrypted PEM entries.** PBES2-encrypted PKCS#8 entries are implemented for
   AES-128-CBC and AES-256-CBC (PBKDF2-HMAC). `pem_entry_decode/2` with the
   correct password decrypts to the inner RSA/EC key record, byte-for-byte
   matching OTP 29.0.1; a wrong password fails the PKCS#7 unpad and errors (no
   silent garbage). AES-192-CBC and legacy PBES1/DES-EDE3 raise honest `notsup`
   until a consumer drives them.
-- **PKCS#7 / OCSP / CRL / cert-chain validation.** Not in v0.6 scope.
-  Engineering reason: no acceptance test consumer; cert verification for TLS
-  runs in rustls, not OTP's `public_key:pkix_path_validation`.
+- **PKCS#7 / OCSP / CRL.** Not in v0.6 scope. Engineering reason: no acceptance
+  test consumer; TLS cert verification runs in rustls.
   (PKCS#8 `PrivateKeyInfo` is now implemented; RSA and EC keys unwrap to their
   inner `RSAPrivateKey` / `ECPrivateKey` record shapes.)
+- **`pkix_path_validation/3` + the rest of the pkix surface run end-to-end on
+  DREAM** as pure-BEAM `public_key.beam` bytecode over this crate's native leaves
+  (`crypto:verify/{5,6}`) and `dreamvm-bif-asn1`'s cert decode. Verified
+  differentially against OTP 29.0.1 this session on a real ECDSA P-256 chain
+  (root -> intermediate -> leaf): `pkix_path_validation` returns `{ok, _}` for a
+  valid chain and the exact OTP `{error, {bad_cert, Reason}}` reason atoms
+  (`cert_expired`, `invalid_issuer`); `pkix_is_self_signed/1`,
+  `pkix_verify/2`, `pkix_issuer_id/2`, `pkix_normalize_name/1`, and
+  `pkix_verify_hostname/2` (exact, wildcard, and no-match) all match OTP
+  byte-for-byte. The only native leaf gaps that would break a non-standard
+  chain remain DSS / ed448 / ML-DSA leaf algorithms (see "The `crypto:verify/5`
+  -> `pkix_path_validation/3` chain").
 
 ### Tests
 
@@ -972,6 +1023,17 @@ the `:public_key` surface:
 - `der_decode_private_key_info_rsa_returns_rsa_private_key_record`
 - `der_decode_private_key_info_ecdsa_returns_ec_private_key_record`
 - `der_decode_ec_private_key_sec1_has_otp_shape`
+- `der_decode_certificate_country_name_is_bare_charlist`
+  (differential: `countryName` 2.5.4.6 decodes to the bare charlist `"US"` while
+  `O`/`CN` keep the `{utf8String, _}` CHOICE -- matching OTP 29.0.1's generated
+  decoder for the bare-string attribute OIDs)
+- `pem_decode_keeps_ec_parameters_entry`
+  (differential: a multi-entry `cert + EC PARAMETERS` PEM yields BOTH entries,
+  including `{'EcpkParameters', <<6,8,42,134,72,206,61,3,1,7>>, not_encrypted}`
+  -- the rustls-pemfile pass dropped it)
+- `der_decode_ecpk_parameters_named_curve` (`{namedCurve, OidTuple}`)
+- `der_decode_dh_parameter_shape`
+  (`{'DHParameter', Prime, Base, asn1_NOVALUE}` when `privateValueLength` absent)
 - `pem_entry_decode_private_key_info_rsa_round_trips`
 - `der_decode_private_key_info_malformed_is_badarg`
 - `pem_entry_decode_2_no_matching_clause_is_function_clause`

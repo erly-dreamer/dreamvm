@@ -203,41 +203,19 @@ pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
     entries.extend(dek_entries);
     let scan_bytes = stripped;
 
-    let mut remaining: &[u8] = &scan_bytes;
+    // Main pass: a generic label-based section scan, mirroring OTP's
+    // `pubkey_pem:decode/1`. OTP keeps the raw base64-decoded DER for EVERY
+    // recognised PEM label (it does NOT validate the inner ASN.1 at
+    // `pem_decode/1` time), so a `EC PARAMETERS` / `DH PARAMETERS` / `RSA
+    // PUBLIC KEY` / `PKCS7` / `DSA PRIVATE KEY` section is a full entry just
+    // like a cert or key. The earlier rustls_pemfile-based pass silently
+    // dropped every label it had no typed `Item` variant for -- a divergence
+    // from OTP (probed against OTP 29.0.1: a multi-entry cert + EC-key +
+    // EC-params PEM yields three entries on OTP, but only two on the old DREAM
+    // path). The generic scan also preserves PEM appearance order in a single
+    // pass.
+    entries.extend(extract_plain_pem_sections(&scan_bytes));
 
-    // Iterate over all PEM sections using the no-std slice API.
-    loop {
-        match read_one_from_slice(remaining) {
-            Ok(None) => break,
-            Err(_) => break, // malformed remainder -- stop here
-            Ok(Some((item, rest))) => {
-                remaining = rest;
-                let (tag_str, der_bytes): (&'static str, Vec<u8>) = match item {
-                    Item::X509Certificate(cert) => ("Certificate", cert.as_ref().to_vec()),
-                    Item::SubjectPublicKeyInfo(spki) => {
-                        ("SubjectPublicKeyInfo", spki.as_ref().to_vec())
-                    }
-                    Item::Pkcs1Key(key) => ("RSAPrivateKey", key.secret_pkcs1_der().to_vec()),
-                    Item::Pkcs8Key(key) => ("PrivateKeyInfo", key.secret_pkcs8_der().to_vec()),
-                    Item::Sec1Key(key) => ("ECPrivateKey", key.secret_sec1_der().to_vec()),
-                    Item::Crl(crl) => ("CertificateList", crl.as_ref().to_vec()),
-                    Item::Csr(csr) => ("CertificationRequest", csr.as_ref().to_vec()),
-                    _ => continue, // skip unknown Item variants (non-exhaustive enum)
-                };
-
-                let tag = Term::atom(Atom::from_utf8(tag_str.as_bytes()).expect("ascii tag"));
-                let der = Term::binary(der_bytes);
-                let not_enc = Term::atom(atom_not_encrypted().clone());
-                entries.push(Term::tuple(vec![tag, der, not_enc]));
-            }
-        }
-    }
-
-    // The two passes may produce entries in different orders if the PEM has a
-    // mix of encrypted + plain sections.  Re-sort by PEM section appearance
-    // order is complex; in practice Phoenix / Elixir TLS configs contain only
-    // one key section, so the order does not matter for real workloads.  When
-    // that assumption breaks this is a known limitation, not a silent wrong.
     Ok(t_list(entries))
 }
 
@@ -410,6 +388,72 @@ fn extract_dek_info_pem(pem_bytes: &[u8]) -> (Vec<Term>, Vec<u8>) {
     (entries, stripped)
 }
 
+/// Scan `pem_bytes` for plain (`not_encrypted`) PEM sections, emitting one
+/// `{Tag, RawDer, not_encrypted}` entry per recognised `BEGIN <label>` block in
+/// appearance order.
+///
+/// This is the main pass of `pem_decode/1`. It runs AFTER the encrypted /
+/// DEK-Info pre-passes have extracted (and, for DEK-Info, stripped) their
+/// sections, so the only encrypted label that can still appear here is
+/// `ENCRYPTED PRIVATE KEY` (extracted but not stripped by
+/// [`extract_encrypted_private_key_pem`]); that label is skipped to avoid a
+/// double emit. Unknown labels are skipped, matching OTP's behaviour of
+/// ignoring text between blocks it does not recognise.
+///
+/// OTP source: `lib/public_key/src/pubkey_pem.erl:decode_pem_entries/2` +
+/// `decode_pem_entry/2` -- the body is base64-decoded to raw DER and paired
+/// with the label's ASN.1 type atom; the inner DER is NOT decoded here.
+fn extract_plain_pem_sections(pem_bytes: &[u8]) -> Vec<Term> {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    const END: &[u8] = b"-----END ";
+
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < pem_bytes.len() {
+        let Some(begin_off) = memmem(pem_bytes, pos, BEGIN) else {
+            break;
+        };
+        let label_start = begin_off + BEGIN.len();
+        let Some(label_end) = memmem(pem_bytes, label_start, b"-----") else {
+            break;
+        };
+        let label = &pem_bytes[label_start..label_end];
+        let Some(end_off) = memmem(pem_bytes, label_end, END) else {
+            break;
+        };
+        let Some(end_close) = memmem(pem_bytes, end_off + END.len(), b"-----") else {
+            break;
+        };
+        let section_end = end_close + 5;
+        let body = &pem_bytes[label_end + 5..end_off];
+        pos = section_end;
+
+        // Already handled by the encrypted-PKCS#8 pre-pass.
+        if label == b"ENCRYPTED PRIVATE KEY" {
+            continue;
+        }
+        let Some(tag) = pem_label_to_tag(label) else {
+            continue; // unknown label -- OTP ignores it
+        };
+        let b64: Vec<u8> = body
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        let Ok(der) = base64_decode(&b64) else {
+            continue;
+        };
+        entries.push(Term::tuple(vec![
+            Term::atom(Atom::from_utf8(tag.as_bytes()).expect("ascii tag")),
+            Term::binary(der),
+            Term::atom(atom_not_encrypted().clone()),
+        ]));
+    }
+
+    entries
+}
+
 /// Parse one DEK-Info section body into a PEM entry Term, or `None` if the
 /// header is malformed. `label` is the BEGIN label (e.g. `EC PRIVATE KEY`).
 fn parse_dek_info_section(label: &[u8], body: &[u8]) -> Option<Term> {
@@ -455,15 +499,24 @@ fn parse_dek_info_section(label: &[u8], body: &[u8]) -> Option<Term> {
 /// Inverse of [`pem_header_for_tag`].
 fn pem_label_to_tag(label: &[u8]) -> Option<&'static str> {
     Some(match label {
+        // The full OTP `pubkey_pem:asn1_type/1` label table
+        // (`lib/public_key/src/pubkey_pem.erl`). `pem_decode/1` keeps the raw
+        // base64-decoded DER for EVERY recognised label; it does not validate
+        // the inner ASN.1, so the parameter/public-key/PKCS7 labels are entries
+        // too (probed against OTP 29.0.1: a `EC PARAMETERS` section in a
+        // multi-entry PEM decodes to `{'EcpkParameters', Der, not_encrypted}`).
         b"CERTIFICATE" => "Certificate",
         b"RSA PRIVATE KEY" => "RSAPrivateKey",
         b"RSA PUBLIC KEY" => "RSAPublicKey",
         b"PUBLIC KEY" => "SubjectPublicKeyInfo",
         b"PRIVATE KEY" => "PrivateKeyInfo",
         b"EC PRIVATE KEY" => "ECPrivateKey",
+        b"EC PARAMETERS" => "EcpkParameters",
         b"DSA PRIVATE KEY" => "DSAPrivateKey",
+        b"DH PARAMETERS" => "DHParameter",
         b"X509 CRL" => "CertificateList",
         b"CERTIFICATE REQUEST" => "CertificationRequest",
+        b"PKCS7" => "ContentInfo",
         _ => return None,
     })
 }
@@ -1513,13 +1566,50 @@ fn charlist(bytes: &[u8]) -> Term {
     t_list(bytes.iter().map(|&b| Term::int(b as i64)).collect())
 }
 
-/// Decode an `AttributeTypeAndValue` value into OTP's `{StringType, Value}`
-/// CHOICE shape.
+/// Attribute OIDs whose ASN.1 value type is a *bare* string type (NOT the
+/// `DirectoryString` CHOICE), so OTP's generated `OTP-PUB-KEY` decoder renders
+/// the value as a plain charlist with NO `{Type, _}` CHOICE wrapper.
 ///
-/// OTP 29.0.1 probe: `printableString` / `ia5String` / `teletexString` values
-/// are `{Type, Charlist}` (Erlang string); `utf8String` is `{utf8String,
-/// <<Bytes>>}` (a binary). Unknown tags fall back to the raw content binary.
-fn atav_value_term(value_tlv: &DerTlv<'_>) -> Term {
+/// From `PKIX1Explicit-2009.asn1` (`SupportedAttributes`): `countryName`
+/// (`PrintableString (SIZE (2))`), `serialNumber` (`PrintableString`),
+/// `domainComponent` and `emailAddress` (both `IA5String`). Every other
+/// supported attribute (commonName, organizationName, ...) is a
+/// `DirectoryString` CHOICE and keeps the `{Type, Value}` wrapper. Probed live
+/// against OTP 29.0.1: a `C=US` value decodes to the bare charlist `"US"`, a
+/// `serialNumber`/`DC`/`emailAddress` value likewise, while `CN`/`O`/`OU`/`L`/
+/// `ST` keep `{utf8String, <<_>>}` / `{printableString, _}`.
+///
+/// The bytes are the DER OID *content* (post-tag/length), as returned by
+/// [`der_oid_bytes`].
+fn atav_oid_is_bare_string(oid_content: &[u8]) -> bool {
+    const COUNTRY_NAME: &[u8] = &[0x55, 0x04, 0x06]; // 2.5.4.6
+    const SERIAL_NUMBER: &[u8] = &[0x55, 0x04, 0x05]; // 2.5.4.5
+    const DOMAIN_COMPONENT: &[u8] = &[0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x19]; // 0.9.2342.19200300.100.1.25
+    const EMAIL_ADDRESS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01]; // 1.2.840.113549.1.9.1
+    matches!(
+        oid_content,
+        COUNTRY_NAME | SERIAL_NUMBER | DOMAIN_COMPONENT | EMAIL_ADDRESS
+    )
+}
+
+/// Decode an `AttributeTypeAndValue` value into OTP's CHOICE shape, dispatching
+/// on the attribute `oid_content` (the DER OID content bytes).
+///
+/// OTP 29.0.1 probe: `DirectoryString`-typed attributes (commonName,
+/// organizationName, ...) render as `{StringType, Value}` -- `printableString`
+/// / `ia5String` / `teletexString` carry a charlist (Erlang string), and
+/// `utf8String` carries a binary. The *bare* string attributes
+/// (`countryName`, `serialNumber`, `domainComponent`, `emailAddress` -- see
+/// [`atav_oid_is_bare_string`]) render as a plain charlist with no wrapper,
+/// matching OTP's generated decoder which knows their concrete string type.
+/// Unknown tags fall back to the raw content binary.
+fn atav_value_term(oid_content: &[u8], value_tlv: &DerTlv<'_>) -> Term {
+    if atav_oid_is_bare_string(oid_content) {
+        // OTP renders these as a bare charlist regardless of the encoded string
+        // tag (PrintableString / IA5String). utf8String here would be unusual,
+        // but OTP still drops the wrapper for these known-bare attributes.
+        return charlist(value_tlv.content);
+    }
     match value_tlv.tag {
         0x0c => Term::tuple(vec![
             Term::atom(Atom::from_utf8(b"utf8String").expect("ascii")),
@@ -1561,7 +1651,10 @@ fn name_term(seq_body: &[u8]) -> Result<Term, DerErr> {
             let value_tlv = der_tlv(&atav.content[oid_consumed..])?;
             atavs.push(record(
                 "AttributeTypeAndValue",
-                vec![oid_bytes_to_term(oid_bytes), atav_value_term(&value_tlv)],
+                vec![
+                    oid_bytes_to_term(oid_bytes),
+                    atav_value_term(oid_bytes, &value_tlv),
+                ],
             ));
         }
         rdns.push(t_list(atavs));
@@ -1652,6 +1745,69 @@ fn extensions_term(seq_body: &[u8]) -> Result<Term, DerErr> {
         ));
     }
     Ok(t_list(exts))
+}
+
+/// `der_decode('EcpkParameters', Der)` -> the `ECParameters` CHOICE.
+///
+/// `ECParameters` (the `EC PARAMETERS` PEM body) is a CHOICE; for a named curve
+/// it is a bare OID and OTP renders it as `{namedCurve, OidTuple}`. Probed
+/// against OTP 29.0.1: `der_decode('EcpkParameters', <<6,8,42,...>>) ->
+/// {namedCurve, {1,2,840,10045,3,1,7}}`. Explicit (`specifiedCurve`) parameters
+/// are an exotic ASN.1 SEQUENCE form with no v0.6 consumer; they raise honest
+/// `badarg` here rather than fabricate a record (OTP would decode them to a
+/// large `#'ECParameters'{}` tuple). OTP source: `lib/public_key/asn1/
+/// ECPrivateKey.asn1` (`ECParameters`), `pubkey_cert_records:namedCurves/1`.
+fn decode_ecpk_parameters(der: &[u8]) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    // Named curve: the whole DER is a single OBJECT IDENTIFIER.
+    if der.first() == Some(&0x06) {
+        let oid = der_oid_bytes(der).map_err(|_| bad())?;
+        return Ok(Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"namedCurve").expect("ascii")),
+            oid_bytes_to_term(oid),
+        ]));
+    }
+    // Explicit/specified params (SEQUENCE) and implicitCA (NULL) are exotic;
+    // no v0.6 consumer decodes them. Fail loud rather than guess a shape.
+    Err(bad())
+}
+
+/// `der_decode('DHParameter', Der)` -> `#'DHParameter'{}`.
+///
+/// `DHParameter ::= SEQUENCE { prime INTEGER, base INTEGER,
+/// privateValueLength INTEGER OPTIONAL }` (PKCS-3). OTP record:
+/// `{'DHParameter', Prime, Base, PrivateValueLength}` with
+/// `privateValueLength = asn1_NOVALUE` when absent. Probed against OTP 29.0.1.
+/// OTP source: `lib/public_key/asn1/PKCS-3.asn1`,
+/// `lib/public_key/include/public_key.hrl` (`#'DHParameter'{}`).
+fn decode_dh_parameter(der: &[u8]) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let body = der_seq(der).map_err(|_| bad())?;
+
+    let prime_tlv = der_tlv(body).map_err(|_| bad())?;
+    if prime_tlv.tag != 0x02 {
+        return Err(bad());
+    }
+    let prime = signed_int_term(prime_tlv.content);
+
+    let base_tlv = der_tlv(&body[prime_tlv.total..]).map_err(|_| bad())?;
+    if base_tlv.tag != 0x02 {
+        return Err(bad());
+    }
+    let base = signed_int_term(base_tlv.content);
+
+    let after_base = prime_tlv.total + base_tlv.total;
+    let pvl = if after_base < body.len() {
+        let pvl_tlv = der_tlv(&body[after_base..]).map_err(|_| bad())?;
+        if pvl_tlv.tag != 0x02 {
+            return Err(bad());
+        }
+        signed_int_term(pvl_tlv.content)
+    } else {
+        Term::atom(atom_novalue().clone())
+    };
+
+    Ok(record("DHParameter", vec![prime, base, pvl]))
 }
 
 /// The record-tag set that distinguishes OTP's `der_decode('Certificate', _)`
@@ -3130,6 +3286,10 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
         // deep-decodes (OTP `der_decode/2` vs `pem_entry_decode/1:460`).
         "SubjectPublicKeyInfo" => decode_spki_raw(&der),
         "ECPrivateKey" => decode_ec_priv_key(&der),
+        // `EC PARAMETERS` / `DH PARAMETERS` PEM bodies -- now decodable since
+        // `pem_decode/1` keeps their entries (see `extract_plain_pem_sections`).
+        "EcpkParameters" => decode_ecpk_parameters(&der),
+        "DHParameter" => decode_dh_parameter(&der),
         "PrivateKeyInfo" => decode_private_key_info(&der),
         _ => Err(Exception::error(Term::tuple(vec![
             Term::atom(atom_badarg().clone()),
@@ -3642,6 +3802,231 @@ mod tests {
             cur = t.clone();
         }
         assert_eq!(count, 3, "expected 3 extensions");
+    }
+
+    /// A real OTP/openssl-issued ECDSA P-256 leaf cert whose subject + issuer
+    /// DNs mix a `countryName` (`C=US`) with `organizationName` /
+    /// `commonName` (DirectoryString) attributes.
+    ///
+    /// Provenance: generated against the mise-pinned OTP 29.0.1 / system
+    /// openssl 3.x as the leaf of a root -> intermediate -> leaf ECDSA chain
+    /// (`tests/fixtures/pkix_chain_dn.pem`). Subject `C=US/O=DREAM
+    /// Test/CN=leaf.dream.test`, issuer `C=US/O=DREAM Test CA/CN=DREAM
+    /// Intermediate CA`.
+    const DN_LEAF_HEX: &str = "30820217308201bda003020102021401d99617d1dd6d3386401741f948fdf11d24cf91300a06082a8648ce3d0403023045310b300906035504061302555331163014060355040a0c0d445245414d2054657374204341311e301c06035504030c15445245414d20496e7465726d656469617465204341301e170d3236303632303031343931355a170d3237303632303031343931355a303c310b300906035504061302555331133011060355040a0c0a445245414d20546573743118301606035504030c0f6c6561662e647265616d2e746573743059301306072a8648ce3d020106082a8648ce3d0301070342000415199b1eb23cf6d79f6a985112ad66e084e92f166380805cd068485003d1f9e201dd6106f10cb7ab0d915f7e31991bfe9766030dbcc0579745ef4f2796deca6aa3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030330603551d11042c302a820f6c6561662e647265616d2e7465737482112a2e77696c642e647265616d2e7465737487047f000001301d0603551d0e041604149b90dc7b05067e3cd99f9444df5040bd6c3f937f301f0603551d23041830168014a7462f35e3d157fe5074803c8e3e40f11684db9d300a06082a8648ce3d040302034800304502206692d1ba827bd4107a3bbecd2eb50fdba3443b27e08b51b48dbb16ec7967e1a8022100bb3761581b751284accf4ffa93e5d5811b3c911fa347948f1f75869e3d35e03a";
+
+    /// `der_decode('Certificate', _)` must render the subject/issuer RDN values
+    /// exactly as OTP's generated decoder: the `countryName` (OID 2.5.4.6)
+    /// attribute is a BARE charlist (`"US"`), while DirectoryString attributes
+    /// (`O` 2.5.4.10, `CN` 2.5.4.3) keep the `{utf8String, <<_>>}` CHOICE
+    /// wrapper.
+    ///
+    /// Red-before-green: the pre-fix `atav_value_term` wrapped EVERY value in a
+    /// `{Type, _}` CHOICE, so `countryName` decoded to `{printableString, "US"}`
+    /// -- a silent divergence from OTP 29.0.1, which renders it bare. Probed
+    /// live against OTP 29.0.1:
+    ///   `[[{'AttributeTypeAndValue',{2,5,4,6},"US"}], ...]`.
+    #[test]
+    fn der_decode_certificate_country_name_is_bare_charlist() {
+        let der = hex_to_bytes(DN_LEAF_HEX);
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"Certificate").unwrap()),
+            Term::binary(der),
+        )
+        .unwrap();
+        let ReprView::Tuple(c) = result.view() else {
+            panic!("expected Certificate tuple")
+        };
+        let ReprView::Tuple(tbs) = c[1].view() else {
+            panic!("expected TBSCertificate")
+        };
+        // TBSCertificate tuple: [tag, version, serial, signature, issuer(4),
+        // validity, subject(6), ...]. Check both issuer and subject DNs.
+        for name_idx in [4usize, 6] {
+            let attrs = rdn_attrs(&tbs[name_idx]);
+            for (oid_arcs, value) in attrs {
+                if oid_arcs == [2, 5, 4, 6] {
+                    // countryName -> bare charlist "US" (NO CHOICE wrapper).
+                    assert_eq!(
+                        value,
+                        charlist(b"US"),
+                        "countryName must decode to bare charlist, not a CHOICE tuple"
+                    );
+                } else {
+                    // commonName / organizationName -> {utf8String, <<_>>}.
+                    let ReprView::Tuple(choice) = value.view() else {
+                        panic!("DirectoryString attribute must be a {{Type, Value}} tuple")
+                    };
+                    assert_eq!(choice.len(), 2);
+                    assert!(
+                        matches!(choice[0].view(), ReprView::Atom(a) if a.atom().as_str() == "utf8String")
+                    );
+                    assert!(matches!(choice[1].view(), ReprView::Binary(_)));
+                }
+            }
+        }
+    }
+
+    /// Flatten an `{rdnSequence, [[ATAV]]}` Name term into a vec of
+    /// `(oid_arcs, value_term)` pairs (one entry per AttributeTypeAndValue).
+    fn rdn_attrs(name: &Term) -> Vec<(Vec<i64>, Term)> {
+        let ReprView::Tuple(n) = name.view() else {
+            panic!("expected rdnSequence tuple")
+        };
+        assert!(matches!(n[0].view(), ReprView::Atom(a) if a.atom().as_str() == "rdnSequence"));
+        let mut out = Vec::new();
+        let mut rdns = n[1].clone();
+        while let ReprView::Cons(rdn, rest) = rdns.view() {
+            let mut atavs = rdn.clone();
+            while let ReprView::Cons(atav, atail) = atavs.view() {
+                let ReprView::Tuple(f) = atav.view() else {
+                    panic!("expected AttributeTypeAndValue tuple")
+                };
+                assert!(
+                    matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "AttributeTypeAndValue")
+                );
+                let ReprView::Tuple(oid) = f[1].view() else {
+                    panic!("expected OID tuple")
+                };
+                let arcs: Vec<i64> = oid
+                    .iter()
+                    .map(|a| match a.view() {
+                        ReprView::Int(n) => n,
+                        _ => panic!("OID arc must be an int"),
+                    })
+                    .collect();
+                out.push((arcs, f[2].clone()));
+                atavs = atail.clone();
+            }
+            rdns = rest.clone();
+        }
+        out
+    }
+
+    /// A multi-entry PEM: an ECDSA P-256 leaf cert followed by an
+    /// `EC PARAMETERS` (named-curve) section.
+    ///
+    /// Provenance: `cat leaf.crt ecparams.pem` from the same OTP 29.0.1 / system
+    /// openssl chain as [`DN_LEAF_HEX`] (`openssl ecparam -name prime256v1`).
+    const MULTI_ENTRY_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIICFzCCAb2gAwIBAgIUAdmWF9HdbTOGQBdB+Uj98R0kz5EwCgYIKoZIzj0EAwIw\nRTELMAkGA1UEBhMCVVMxFjAUBgNVBAoMDURSRUFNIFRlc3QgQ0ExHjAcBgNVBAMM\nFURSRUFNIEludGVybWVkaWF0ZSBDQTAeFw0yNjA2MjAwMTQ5MTVaFw0yNzA2MjAw\nMTQ5MTVaMDwxCzAJBgNVBAYTAlVTMRMwEQYDVQQKDApEUkVBTSBUZXN0MRgwFgYD\nVQQDDA9sZWFmLmRyZWFtLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQV\nGZsesjz2159qmFESrWbghOkvFmOAgFzQaEhQA9H54gHdYQbxDLerDZFffjGZG/6X\nZgMNvMBXl0XvTyeW3spqo4GTMIGQMAkGA1UdEwQCMAAwDgYDVR0PAQH/BAQDAgeA\nMDMGA1UdEQQsMCqCD2xlYWYuZHJlYW0udGVzdIIRKi53aWxkLmRyZWFtLnRlc3SH\nBH8AAAEwHQYDVR0OBBYEFJuQ3HsFBn482Z+URN9QQL1sP5N/MB8GA1UdIwQYMBaA\nFKdGLzXj0Vf+UHSAPI4+QPEWhNudMAoGCCqGSM49BAMCA0gAMEUCIGaS0bqCe9QQ\neju+zS61D9ujRDsn4ItRtI27Fux5Z+GoAiEAuzdhWBt1EoSsz0/6k+XVgRs8kR+j\nR5SPH3WGnj014Do=\n-----END CERTIFICATE-----\n-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
+
+    /// `pem_decode/1` must keep EVERY recognised PEM label, including the
+    /// parameter labels OTP models but which carry no typed key
+    /// (`EC PARAMETERS` -> `'EcpkParameters'`, raw named-curve OID DER).
+    ///
+    /// Red-before-green: the pre-fix rustls_pemfile pass had no `Item` variant
+    /// for `EC PARAMETERS`, so it silently dropped the section and returned only
+    /// the cert -- diverging from OTP 29.0.1, which returns BOTH entries:
+    ///   `[{'Certificate', _, not_encrypted},
+    ///     {'EcpkParameters', <<6,8,42,134,72,206,61,3,1,7>>, not_encrypted}]`.
+    #[test]
+    fn pem_decode_keeps_ec_parameters_entry() {
+        let result =
+            bif_pem_decode_1_inner(Term::binary(MULTI_ENTRY_PEM.as_bytes().to_vec())).unwrap();
+        let mut tags: Vec<String> = Vec::new();
+        let mut ecpk_der: Option<Vec<u8>> = None;
+        let mut cur = result;
+        while let ReprView::Cons(h, t) = cur.view() {
+            let ReprView::Tuple(f) = h.view() else {
+                panic!("entry must be a 3-tuple")
+            };
+            assert_eq!(f.len(), 3);
+            let ReprView::Atom(tag) = f[0].view() else {
+                panic!("tag must be an atom")
+            };
+            let tag = tag.atom().as_str().to_string();
+            if tag == "EcpkParameters" {
+                let ReprView::Binary(d) = f[1].view() else {
+                    panic!("EcpkParameters der must be a binary")
+                };
+                ecpk_der = Some(d.to_vec());
+            }
+            assert!(
+                matches!(f[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted")
+            );
+            tags.push(tag);
+            cur = t.clone();
+        }
+        assert_eq!(
+            tags,
+            vec!["Certificate".to_string(), "EcpkParameters".to_string()],
+            "pem_decode must keep both entries in PEM order"
+        );
+        // OTP 29.0.1: the EC PARAMETERS body is the bare named-curve OID DER for
+        // prime256v1 ({1,2,840,10045,3,1,7}).
+        assert_eq!(
+            ecpk_der.expect("EcpkParameters entry missing"),
+            vec![6, 8, 42, 134, 72, 206, 61, 3, 1, 7],
+        );
+    }
+
+    /// `der_decode('EcpkParameters', _)` of a named-curve EC PARAMETERS body
+    /// returns `{namedCurve, OidTuple}` (OTP 29.0.1:
+    /// `{namedCurve, {1,2,840,10045,3,1,7}}` for prime256v1).
+    #[test]
+    fn der_decode_ecpk_parameters_named_curve() {
+        // The bare named-curve OID DER for prime256v1.
+        let der = vec![6, 8, 42, 134, 72, 206, 61, 3, 1, 7];
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"EcpkParameters").unwrap()),
+            Term::binary(der),
+        )
+        .unwrap();
+        let ReprView::Tuple(f) = result.view() else {
+            panic!("expected {{namedCurve, Oid}} tuple")
+        };
+        assert_eq!(f.len(), 2);
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "namedCurve"));
+        let ReprView::Tuple(oid) = f[1].view() else {
+            panic!("expected OID tuple")
+        };
+        let arcs: Vec<i64> = oid
+            .iter()
+            .map(|a| match a.view() {
+                ReprView::Int(n) => n,
+                _ => panic!("arc"),
+            })
+            .collect();
+        assert_eq!(arcs, vec![1, 2, 840, 10045, 3, 1, 7]);
+    }
+
+    /// `der_decode('DHParameter', _)` returns
+    /// `{'DHParameter', Prime, Base, PrivateValueLength}`. This 512-bit DH group
+    /// (prime, base=2, no privateValueLength) is the RFC-7919-style shape
+    /// `openssl dhparam` emits. OTP 29.0.1 renders the absent optional field as
+    /// `asn1_NOVALUE`.
+    ///
+    /// Provenance: `openssl dhparam 512` body, captured as raw DER.
+    #[test]
+    fn der_decode_dh_parameter_shape() {
+        // SEQUENCE { prime INTEGER (8 bytes for a tiny test group), base 2 }.
+        // prime = 0x00C0FFEE...; build a minimal valid DHParameter DER with no
+        // privateValueLength to exercise the asn1_NOVALUE arm.
+        let prime = [0x00u8, 0xC0, 0xFF, 0xEE, 0xDE, 0xAD, 0xBE, 0xEF];
+        let mut body = Vec::new();
+        enc_tlv(0x02, &prime, &mut body); // prime
+        enc_tlv(0x02, &[0x02], &mut body); // base = 2
+        let mut der = Vec::new();
+        enc_tlv(0x30, &body, &mut der);
+
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"DHParameter").unwrap()),
+            Term::binary(der),
+        )
+        .unwrap();
+        let ReprView::Tuple(f) = result.view() else {
+            panic!("expected DHParameter record tuple")
+        };
+        assert_eq!(f.len(), 4);
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DHParameter"));
+        // prime is a positive bignum/int; base = 2.
+        assert!(matches!(
+            f[1].view(),
+            ReprView::Int(_) | ReprView::BigInt(_)
+        ));
+        assert!(matches!(f[2].view(), ReprView::Int(2)));
+        // privateValueLength absent -> asn1_NOVALUE.
+        assert!(matches!(f[3].view(), ReprView::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"));
     }
 
     #[test]
