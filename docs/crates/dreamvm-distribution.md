@@ -755,6 +755,44 @@ boundary:
 - [x] Stays at layer 8 (`dreamvm-distribution`); the identity threads from
       `dreamvm-node` L9. `check-layers` green. All workspace gates green.
 
+### Real C-BEAM interop differential (done)
+
+Every other distribution integration test uses the *erly* initiator/acceptor as
+the far end -- erly is the same codebase DREAM ships, so those tests prove
+DREAM <-> DREAM interop, not DREAM <-> C-BEAM. `tests/cbeam_peer.rs` closes that
+gap: it stands up a *real* `erl -name` node (the pinned mise OTP 29.0.1 `erl`,
+registered against a real private C `epmd`) and drives the actual Erlang
+Distribution Protocol between DREAM and C BEAM in BOTH directions. Self-skips
+(prints a notice, returns `Ok`) when the mise OTP toolchain is absent; the
+`EpmdProc` / `ErlNode` RAII guards kill the spawned `epmd` + `erl` on drop.
+
+- [x] **DREAM as initiator** (`dream_connects_to_real_cbeam_and_round_trips`):
+      `DistClient::connect_peer` dials the real node (EPMD `port_please` against
+      the private C epmd + the full initiator handshake; the C BEAM emitter
+      validates DREAM's reply digest with the real `gen_digest`,
+      `dist_util.erl:546`). Asserts the negotiated DFLAGS include
+      `DistHdrAtomCache` + `Fragments` and the peer's EPMD creation is non-zero
+      on the wire. Then exercises, on the one connection (a C node accepts only
+      one connection per remote node name): a small REG_SEND echo round-trip
+      (DREAM's `NEW_PID_EXT` pid decoded + routed back by C BEAM); a
+      whoami/deliver round-trip that decodes the echo proc's *C-BEAM-minted* pid
+      (asserting its node atom + non-zero EPMD creation) and re-encodes a pid in
+      a nested payload position C BEAM routes to; three atom-cache-reuse rounds
+      (`DFLAG_DIST_HDR_ATOM_CACHE`); and a 256 KiB binary round-trip exceeding
+      the 64 KiB fragment threshold (`DFLAG_FRAGMENTS`, both directions).
+- [x] **DREAM as acceptor** (`real_cbeam_initiates_to_dream_acceptor`): a real
+      `erl` node runs *its* initiator handshake against `DistServer::accept_one`
+      (DREAM validates the C node's reply digest), then `{Name, Node} ! Msg`
+      drives a `DOP_REG_SEND` DREAM decodes into a local mailbox -- asserting the
+      payload `{ping, Node}` carries the C node's `node()` atom (proves DREAM
+      decodes C BEAM's REG_SEND ETF + the sender pid the C node minted).
+- [x] Result: DREAM's distribution wire format interops with a real OTP-29 node
+      across handshake / DFLAGS negotiation / ETF-over-dist / pid encoding (both
+      directions, with creation) / atom cache / fragmentation. No divergence
+      found; the surfaces flagged as the likeliest real divergences are pinned
+      against a real C BEAM oracle, not just erly. Stays at layer 8;
+      `check-layers` green; all workspace gates green.
+
 ### C1 ships (done)
 
 - [x] Outbound EPMD client: resolve remote node port via `erly-epmd-tokio`.

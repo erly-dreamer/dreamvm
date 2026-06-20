@@ -428,8 +428,22 @@ remaining work items.
 > boots N DREAM daemons on a shared embedded EPMD with the generic
 > `cluster rpc <node> <M> <F>` control plane; r5b/r6/global_converge run on
 > it. Remaining harness increment: the `NodeKind::CBeam` differential-peer
-> path (a real `erl -name` peer on a private EPMD) for the consumers that
-> need a C BEAM oracle peer rather than two DREAM daemons.
+> path (a real `erl -name` peer on a private EPMD) for the daemon-level
+> ClusterLab consumers that need a C BEAM oracle peer rather than two DREAM
+> daemons.
+>
+> **Wire-format C-BEAM differential LANDED (`dreamvm-distribution`).** The
+> wire-layer half of the C-BEAM-peer increment is done:
+> `crates/dreamvm-distribution/tests/cbeam_peer.rs` stands up a real `erl
+> -name` node on a private real C `epmd` (pinned mise OTP 29.0.1) and drives
+> the actual dist protocol DREAM <-> C BEAM in both directions -- handshake +
+> DFLAGS negotiation, ETF-over-dist, pid encode/decode (with creation, both
+> directions), atom cache (`DFLAG_DIST_HDR_ATOM_CACHE`), and 256 KiB
+> fragmentation (`DFLAG_FRAGMENTS`). No wire divergence found; the surfaces
+> flagged as the likeliest real divergences are now pinned against a real C
+> BEAM oracle, not just erly. The ClusterLab `NodeKind::CBeam` increment above
+> is still open for the daemon-level / OTP-application consumers (mnesia,
+> user-`alias/1` 2-node differential).
 
 - **Dist `spawn_request` custom-tag + reply-mode options (PROMOTED -- blocks
   distributed mnesia, `erpc:multicall`, `rpc:multicall`).** `erts_internal:
