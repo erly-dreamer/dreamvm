@@ -70,10 +70,10 @@ use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
     SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState,
-    socket_get_keepalive, socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf,
-    socket_set_keepalive, socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf,
-    spawn_tls_socket_reader, tls_listener_accept, tls_listener_close, tls_socket_close,
-    tls_socket_recv, tls_socket_send,
+    bytes_to_charlist, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf,
+    socket_get_sndbuf, socket_set_keepalive, socket_set_nodelay, socket_set_recbuf,
+    socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_accept, tls_listener_close,
+    tls_socket_close, tls_socket_recv, tls_socket_send,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::trap_io;
@@ -1601,7 +1601,15 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     // Record the owning pid (the `listen/2` caller, from the scheduler
     // slot) for the owner-EOL sweep.
     let owner = async_bif::owning_pid_attribution();
-    let state = Resource::new(TlsListenerState::new(listener, acceptor, owner));
+    // Payload mode the accepted sockets inherit. OTP's default is `list`;
+    // `binary` / `{mode, binary}` flips it. Phoenix/Bandit pass `binary`.
+    let binary_mode = parse_mode_opt(&opts_term).unwrap_or(false);
+    let state = Resource::new(TlsListenerState::new(
+        listener,
+        acceptor,
+        owner,
+        binary_mode,
+    ));
     let (_key, rref) = register_tls_listener(state);
     Ok(ok_tuple(Term::resource(rref)))
 }
@@ -1914,8 +1922,11 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<BifReturn, Exceptio
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor) = listener_res
-        .with_value(|ls| ls.clone_inner())
+    let (cell, acceptor, listener_binary_mode) = listener_res
+        .with_value(|ls| {
+            let (cell, acceptor) = ls.clone_inner();
+            (cell, acceptor, ls.binary_mode())
+        })
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot before the trap task runs
@@ -1942,6 +1953,7 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<BifReturn, Exceptio
                     peer_addr,
                     peer_cert_der,
                     owner,
+                    listener_binary_mode,
                 ));
                 let (_key, rref) = register_tls_socket(state);
                 ok_tuple(Term::resource(rref))
@@ -1975,23 +1987,90 @@ pub fn bif_handshake_1(socket_term: Term) -> Result<Term, Exception> {
     }
 }
 
-/// `ssl:handshake(Socket, Timeout) -> {ok, SslSocket} | {error, Reason}`
+/// `ssl:handshake(Socket, OptionsOrTimeout) -> {ok, SslSocket} | {error, Reason}`
 ///
-/// Same as `handshake/1` at v0.4; timeout parameter is validated but ignored.
+/// OTP's `handshake/2` second argument is either a `timeout()` (the
+/// already-handshaked `#sslsocket{}` form) or a list of server options (the
+/// `handshake(ListenSocket, SslOptions)` form, equivalent to
+/// `handshake(HsSocket, Options, infinity)`). DREAM completes the TLS handshake
+/// inside `transport_accept/1`, so this BIF only validates the argument, applies
+/// any post-handshake socket options (`active`, `{mode, _}` / `binary` / `list`)
+/// from an options list, and returns `{ok, Socket}`.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:handshake/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "handshake", arity = 2, cost = 5)]
-pub fn bif_handshake_2(socket_term: Term, timeout_term: Term) -> Result<Term, Exception> {
+pub fn bif_handshake_2(socket_term: Term, opts_or_timeout: Term) -> Result<Term, Exception> {
+    if !matches!(socket_term.view(), ReprView::Resource(_)) {
+        return Err(function_clause());
+    }
+    match opts_or_timeout.view() {
+        // Timeout form: validated, ignored (handshake already done).
+        ReprView::Int(n) if n >= 0 => Ok(ok_tuple(socket_term)),
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => Ok(ok_tuple(socket_term)),
+        // Options-list form (incl. `[]`).
+        ReprView::Nil | ReprView::Cons(_, _) => {
+            apply_handshake_opts(&socket_term, &opts_or_timeout)?;
+            Ok(ok_tuple(socket_term))
+        }
+        _ => Err(function_clause()),
+    }
+}
+
+/// `ssl:handshake(Socket, Options, Timeout) -> {ok, SslSocket} | {error, Reason}`
+///
+/// The OTP 21+ server-side accept idiom: `transport_accept/1` then
+/// `handshake(HsSocket, Options, Timeout)`. DREAM completes the handshake in
+/// `transport_accept/1`, so this validates the args, applies any `active` /
+/// `{mode, _}` socket options from `Options`, and returns `{ok, Socket}`.
+///
+/// (The `{handshake, hello}` `{ok, Socket, Ext}` paused-handshake form is not
+/// supported -- DREAM has no paused-handshake state machine; absent that
+/// option OTP returns the 2-tuple `{ok, Socket}`, which DREAM matches.)
+///
+/// OTP: `lib/ssl/src/ssl.erl:handshake/3`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "handshake", arity = 3, cost = 5)]
+pub fn bif_handshake_3(
+    socket_term: Term,
+    opts_term: Term,
+    timeout_term: Term,
+) -> Result<Term, Exception> {
+    if !matches!(socket_term.view(), ReprView::Resource(_)) {
+        return Err(function_clause());
+    }
     // Validate the timeout shape.
     match timeout_term.view() {
         ReprView::Int(n) if n >= 0 => {}
         ReprView::Atom(a) if a.atom().as_str() == "infinity" => {}
         _ => return Err(function_clause()),
     }
-    match socket_term.view() {
-        ReprView::Resource(_) => Ok(ok_tuple(socket_term)),
-        _ => Err(function_clause()),
+    // The options argument must be a proper list (`[]` is valid).
+    if !matches!(opts_term.view(), ReprView::Nil | ReprView::Cons(_, _)) {
+        return Err(function_clause());
     }
+    apply_handshake_opts(&socket_term, &opts_term)?;
+    Ok(ok_tuple(socket_term))
+}
+
+/// Apply the post-handshake socket options OTP honours from a
+/// `handshake/2,3` options list: the payload `{mode, _}` / `binary` / `list`
+/// directive and any `{active, _}` arming. Other options (config-time TLS
+/// parameters) are no-ops post-handshake, matching OTP's behaviour for a
+/// `#sslsocket{}` whose connection is already established.
+fn apply_handshake_opts(socket_term: &Term, opts_term: &Term) -> Result<(), Exception> {
+    apply_mode_opt(socket_term, opts_term)?;
+    // Arm active-mode delivery if the options carry a recognised `{active, _}`.
+    let mut cur = opts_term;
+    let mut active: Option<ActiveMode> = None;
+    while let ReprView::Cons(head, tail) = cur.view() {
+        if let Ok(Some(mode)) = parse_active_entry(head) {
+            active = Some(mode);
+        }
+        cur = tail;
+    }
+    if let Some(mode) = active {
+        apply_active_mode(socket_term, mode)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2030,8 +2109,11 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor) = listener_res
-        .with_value(|ls| ls.clone_inner())
+    let (cell, acceptor, listener_binary_mode) = listener_res
+        .with_value(|ls| {
+            let (cell, acceptor) = ls.clone_inner();
+            (cell, acceptor, ls.binary_mode())
+        })
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot (see transport_accept/1).
@@ -2062,6 +2144,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
                     peer_addr,
                     peer_cert_der,
                     owner,
+                    listener_binary_mode,
                 ));
                 let (_key, rref) = register_tls_socket(state);
                 ok_tuple(Term::resource(rref))
@@ -2135,17 +2218,28 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc = socket_res
-        .with_value(|ss| ss.clone_inner())
+    let (inner_arc, binary_mode) = socket_res
+        .with_value(|ss| (ss.clone_inner(), ss.binary_mode()))
         .map_err(|_| badarg())?;
 
     // K1: trap (the HTTPS request leg).
     trap_io(async move {
         match tls_socket_recv(&inner_arc, length).await {
-            Ok(data) => ok_tuple(Term::binary(data)),
+            Ok(data) => ok_tuple(recv_payload_term(data, binary_mode)),
             Err(e) => error_tuple(io_error_term(&e)),
         }
     })
+}
+
+/// Render the bytes a passive `ssl:recv/2,3` produced as the OTP-shaped payload:
+/// a binary in `{mode, binary}`, an Erlang charlist in `{mode, list}` (OTP's
+/// `ssl` / `gen_tcp` default). Mirrors `dreamvm_bif_inet`'s passive `recv`.
+fn recv_payload_term(data: Vec<u8>, binary_mode: bool) -> Term {
+    if binary_mode {
+        Term::binary(data)
+    } else {
+        bytes_to_charlist(&data)
+    }
 }
 
 /// `ssl:recv(Socket, Length, Timeout) -> {ok, Data} | {error, Reason}`
@@ -2176,8 +2270,8 @@ pub fn bif_recv_3(
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
-    let inner_arc = socket_res
-        .with_value(|ss| ss.clone_inner())
+    let (inner_arc, binary_mode) = socket_res
+        .with_value(|ss| (ss.clone_inner(), ss.binary_mode()))
         .map_err(|_| badarg())?;
 
     // K1: trap (timeout applied inside the driver future).
@@ -2193,7 +2287,7 @@ pub fn bif_recv_3(
             }
         };
         match result {
-            Ok(data) => ok_tuple(Term::binary(data)),
+            Ok(data) => ok_tuple(recv_payload_term(data, binary_mode)),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 error_tuple(Term::atom(atom_timeout()))
             }
@@ -2520,6 +2614,9 @@ fn bif_connect_inner(
     };
     let host_str = extract_host_string(&host_term)?;
     let connect_opts = parse_connect_opts(&opts_term);
+    // Payload mode: OTP's `ssl` default is `list`; `binary` / `{mode, binary}`
+    // flips it to binary (the OTP HTTPS-client idiom passes `binary`).
+    let binary_mode = parse_mode_opt(&opts_term).unwrap_or(false);
 
     // Warn once if the operator requested OCSP stapling. The knob is parsed
     // (TlsConnectOpts::stapling) but the rustls integration is deferred.
@@ -2606,6 +2703,7 @@ fn bif_connect_inner(
             peer_addr,
             owner,
             Some(sni_hostname),
+            binary_mode,
         ));
         let (_key, rref) = register_tls_socket(state);
         ok_tuple(Term::resource(rref))
@@ -3470,10 +3568,13 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
             let a = erly_symbols::Atom::from_utf8(info.protocol.as_bytes()).ok()?;
             Term::atom(a)
         }
-        // `cipher_suite` is the legacy OTP name (removed in OTP 23); we map it
-        // to the same value as `selected_cipher_suite` for callers that still
-        // use the old key. OTP: `lib/ssl/src/ssl.erl:2769`.
-        "cipher_suite" | "selected_cipher_suite" => {
+        // OTP removed the legacy `cipher_suite` item in OTP 23: a
+        // `connection_information(S, [cipher_suite])` now returns `{ok, []}`
+        // (the item is unrecognised and filtered out), and it never appears in
+        // `connection_information/1`. DREAM matches that -- only the current
+        // `selected_cipher_suite` key resolves to the cipher map.
+        // OTP: `lib/ssl/src/ssl.erl:2769`.
+        "selected_cipher_suite" => {
             // Use `cipher_desc()` to produce OTP-canonical field values.
             // Falls back to a best-effort map using `undefined` for the cipher
             // if the suite is not in the known table (future rustls expansion).
@@ -4912,6 +5013,9 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
         }
     }
 
+    // Apply a `{mode, _}` / `binary` / `list` directive if present.
+    apply_mode_opt(&socket_term, &opts_term)?;
+
     if let Some(mode) = active {
         apply_active_mode(&socket_term, mode)?;
     }
@@ -5013,6 +5117,63 @@ fn parse_active_value(val: &Term) -> Option<ActiveMode> {
         }
         _ => None,
     }
+}
+
+/// Scan an options list for the last payload-mode directive and return the
+/// resulting `binary_mode` (`true` = binary, `false` = list), or `None` if the
+/// list specifies no mode.
+///
+/// Recognises OTP's three spellings, last-wins (later entries override earlier,
+/// matching OTP's `proplists`-style "last setting wins" for `mode`):
+/// - `binary` / `{mode, binary}` -> `Some(true)`
+/// - `list`   / `{mode, list}`   -> `Some(false)`
+///
+/// OTP: `inet:mod_options/2` folds `binary` / `list` / `{mode, _}` into the
+/// `mode` field (`lib/kernel/src/inet.erl`); `ssl` threads the same option set.
+fn parse_mode_opt(opts_term: &Term) -> Option<bool> {
+    let mut result = None;
+    let mut cur = opts_term;
+    while let ReprView::Cons(head, tail) = cur.view() {
+        match head.view() {
+            ReprView::Atom(a) => match a.atom().as_str() {
+                "binary" => result = Some(true),
+                "list" => result = Some(false),
+                _ => {}
+            },
+            ReprView::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(elems[0].view(), ReprView::Atom(k) if k.atom().as_str() == "mode") =>
+            {
+                if let ReprView::Atom(v) = elems[1].view() {
+                    match v.atom().as_str() {
+                        "binary" => result = Some(true),
+                        "list" => result = Some(false),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        cur = tail;
+    }
+    result
+}
+
+/// Apply a payload-mode directive (`binary` / `list` / `{mode, _}`) from the
+/// option list to a live TLS socket, if one is present. A no-op when the list
+/// carries no mode directive (the socket keeps its current mode).
+fn apply_mode_opt(socket_term: &Term, opts_term: &Term) -> Result<(), Exception> {
+    let Some(binary) = parse_mode_opt(opts_term) else {
+        return Ok(());
+    };
+    let ReprView::Resource(rref) = socket_term.view() else {
+        return Ok(());
+    };
+    if let Some(res) = lookup_tls_socket(rref) {
+        res.with_value(|ss| ss.set_binary_mode(binary))
+            .map_err(|_| badarg())?;
+    }
+    Ok(())
 }
 
 /// Arm (or disarm) active-mode delivery for a TLS socket. Mirrors
@@ -5377,7 +5538,13 @@ mod tests {
     fn listen_opts(cert_path: &str, key_path: &str) -> Term {
         let certfile_opt = Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]);
         let keyfile_opt = Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]);
-        list(vec![certfile_opt, keyfile_opt])
+        // These round-trip tests assert on binary payloads (`<<"hello">>`),
+        // so build the listener in `binary` mode -- the mode the accepted
+        // server sockets inherit. OTP's default is `list`; a real binary-mode
+        // caller (Phoenix/Bandit) passes `binary`, which is what this mirrors.
+        // The list-mode default is covered separately by the mode tests.
+        let binary_opt = atom_term("binary");
+        list(vec![certfile_opt, keyfile_opt, binary_opt])
     }
 
     /// Build a `rustls::ClientConfig` that skips server cert verification.
@@ -5677,6 +5844,255 @@ mod tests {
         assert!(is_ok_atom(&close_server), "close server must return ok");
         let close_listener = t_close_1(listener_rref_t).expect("close listener must not raise");
         assert!(is_ok_atom(&close_listener), "close listener must return ok");
+    }
+
+    // -----------------------------------------------------------------------
+    // Payload mode: `{mode, list | binary}` / `binary` / `list`
+    //
+    // Differential against OTP 29.0.1 (real-TLS loopback): OTP's `ssl` (and
+    // `gen_tcp`) deliver received bytes as an Erlang *charlist* by default
+    // (`{ssl, S, "hello"}` / `ssl:recv` -> `{ok, "hello"}`); `binary` /
+    // `{mode, binary}` switches them to binaries. Probed empirically:
+    //   default       -> {ok, "xyz"}     (list)
+    //   {mode,binary} -> {ok, <<"xyz">>} (binary)
+    // -----------------------------------------------------------------------
+
+    /// Build `ssl:listen/2` opts with cert/key but NO `binary` (OTP's `list`
+    /// default mode). The accepted server socket inherits list mode.
+    fn listen_opts_list_mode(cert_path: &str, key_path: &str) -> Term {
+        let certfile_opt = Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]);
+        let keyfile_opt = Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]);
+        list(vec![certfile_opt, keyfile_opt])
+    }
+
+    /// Assert an `{ok, Charlist}` tuple and return the decoded bytes.
+    fn expect_ok_charlist(t: Term) -> Vec<u8> {
+        match t.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                let mut out = Vec::new();
+                let mut cur = elems[1].clone();
+                loop {
+                    match cur.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(h, tl) => {
+                            match h.view() {
+                                ReprView::Int(n) => out.push(n as u8),
+                                _ => panic!("charlist element not an integer: {t:?}"),
+                            }
+                            cur = tl.clone();
+                        }
+                        _ => panic!("expected a proper charlist, got {t:?}"),
+                    }
+                }
+                out
+            }
+            _ => panic!("expected {{ok, Charlist}}, got {t:?}"),
+        }
+    }
+
+    /// Drive a server-side accept against a `spawn_tls_client`, returning the
+    /// accepted server socket term plus the client's data sender. Shared by the
+    /// list/binary mode tests so they only differ in the listen opts.
+    fn accept_with_client(listener_rref_t: &Term) -> (Term, std::sync::mpsc::SyncSender<Vec<u8>>) {
+        let port = listener_port(listener_rref_t);
+        assert!(port > 0, "OS-assigned port must be > 0");
+        let (ready_rx, data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
+        assert!(is_ok_tuple(&accept_result), "accept: {accept_result:?}");
+        let server_rref_t = rref_term(&accept_result);
+        ready_rx.recv().expect("client must signal ready");
+        (server_rref_t, data_tx)
+    }
+
+    /// OTP default mode is `list`: a server socket from a listener created
+    /// WITHOUT `binary` returns `ssl:recv` payloads as a charlist.
+    ///
+    /// Failing-first: before the fix, `recv` always returned a binary, so
+    /// `expect_ok_charlist` would reject the `<<...>>` payload.
+    #[test]
+    fn recv_default_list_mode_returns_charlist() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-listmode", &cert_pem);
+        let key_path = write_temp_pem("key-listmode", &key_pem);
+        let opts = listen_opts_list_mode(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+
+        let (server_rref_t, data_tx) = accept_with_client(&listener_rref_t);
+        data_tx.send(b"abc".to_vec()).expect("data send");
+        let recv_result = t_recv_2(server_rref_t.clone(), int(3)).expect("recv must not raise");
+        assert_eq!(
+            expect_ok_charlist(recv_result),
+            b"abc".to_vec(),
+            "default (list) mode recv must return a charlist of the sent bytes"
+        );
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    /// `binary` mode (the `listen_opts` helper passes `binary`) returns `recv`
+    /// payloads as a binary -- the Phoenix/Bandit path.
+    #[test]
+    fn recv_binary_mode_returns_binary() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-binmode", &cert_pem);
+        let key_path = write_temp_pem("key-binmode", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path); // includes `binary`
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+
+        let (server_rref_t, data_tx) = accept_with_client(&listener_rref_t);
+        data_tx.send(b"abc".to_vec()).expect("data send");
+        let recv_result = t_recv_2(server_rref_t.clone(), int(3)).expect("recv must not raise");
+        assert_eq!(
+            expect_ok_binary(recv_result),
+            b"abc".to_vec(),
+            "binary mode recv must return a binary of the sent bytes"
+        );
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    /// `ssl:setopts(Socket, [{mode, list}])` flips a binary-mode socket to list
+    /// mode mid-stream; the next `recv` returns a charlist. Mirrors OTP's live
+    /// `setopts({mode, _})`.
+    #[test]
+    fn setopts_mode_list_flips_to_charlist() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-setmode", &cert_pem);
+        let key_path = write_temp_pem("key-setmode", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path); // binary mode
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+
+        let (server_rref_t, data_tx) = accept_with_client(&listener_rref_t);
+        // Flip to list mode.
+        let set = bif_setopts_2_inner(
+            server_rref_t.clone(),
+            list(vec![Term::tuple(vec![
+                atom_term("mode"),
+                atom_term("list"),
+            ])]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&set), "setopts ok: {set:?}");
+
+        data_tx.send(b"q".to_vec()).expect("data send");
+        let recv_result = t_recv_2(server_rref_t.clone(), int(1)).expect("recv must not raise");
+        assert_eq!(
+            expect_ok_charlist(recv_result),
+            b"q".to_vec(),
+            "after setopts({{mode, list}}) recv must return a charlist"
+        );
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    // -----------------------------------------------------------------------
+    // ssl:handshake/2 (options-list form) + ssl:handshake/3
+    //
+    // OTP 21+ server accept idiom: transport_accept then
+    // handshake(HsSocket, Options, Timeout). DREAM completes the handshake in
+    // transport_accept, so handshake/2,3 validate + apply post-handshake opts
+    // (active, mode) and return {ok, Socket}. Differential probe confirmed
+    // handshake(HsSocket, [], T) returns a 2-tuple {ok, Socket}.
+    // -----------------------------------------------------------------------
+
+    /// `ssl:handshake/3` with an empty options list passes the socket through as
+    /// `{ok, Socket}` (the 2-tuple, matching OTP for the no-`{handshake,hello}`
+    /// case). Before this lane there was no `handshake/3` clause at all.
+    #[test]
+    fn handshake_3_empty_opts_passes_through() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-hs3", &cert_pem);
+        let key_path = write_temp_pem("key-hs3", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+
+        let (server_rref_t, _data_tx) = accept_with_client(&listener_rref_t);
+        let hs = bif_handshake_3_inner(server_rref_t.clone(), nil(), int(5000))
+            .expect("handshake/3 must not raise");
+        assert!(
+            is_ok_tuple(&hs),
+            "handshake/3 must return {{ok, Socket}}: {hs:?}"
+        );
+        assert_eq!(
+            rref_term(&hs),
+            server_rref_t,
+            "handshake/3 returns the same socket handle"
+        );
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    /// `ssl:handshake/3` honours `{mode, list}` from its options list: the
+    /// post-handshake socket delivers list-mode payloads even though the
+    /// listener inherited `binary`.
+    #[test]
+    fn handshake_3_applies_mode_opt() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-hs3mode", &cert_pem);
+        let key_path = write_temp_pem("key-hs3mode", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path); // binary
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+
+        let (server_rref_t, data_tx) = accept_with_client(&listener_rref_t);
+        let hs = bif_handshake_3_inner(
+            server_rref_t.clone(),
+            list(vec![Term::tuple(vec![
+                atom_term("mode"),
+                atom_term("list"),
+            ])]),
+            int(5000),
+        )
+        .expect("handshake/3 must not raise");
+        assert!(is_ok_tuple(&hs), "handshake/3 ok: {hs:?}");
+
+        data_tx.send(b"z".to_vec()).expect("data send");
+        let recv_result = t_recv_2(server_rref_t.clone(), int(1)).expect("recv must not raise");
+        assert_eq!(
+            expect_ok_charlist(recv_result),
+            b"z".to_vec(),
+            "handshake/3 {{mode, list}} must put the socket in list mode"
+        );
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    /// `ssl:handshake/2` accepts an options list (not only a timeout) -- the
+    /// `handshake(ListenSocket, SslOptions)` form. Returns `{ok, Socket}`.
+    #[test]
+    fn handshake_2_accepts_options_list() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-hs2opts", &cert_pem);
+        let key_path = write_temp_pem("key-hs2opts", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+
+        let (server_rref_t, _data_tx) = accept_with_client(&listener_rref_t);
+        let hs = bif_handshake_2_inner(server_rref_t.clone(), nil())
+            .expect("handshake/2 with [] must not raise");
+        assert!(
+            is_ok_tuple(&hs),
+            "handshake/2 with an options list must return {{ok, Socket}}: {hs:?}"
+        );
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
     }
 
     // -----------------------------------------------------------------------
@@ -6176,6 +6592,51 @@ mod tests {
             parse_active_value(&int(-32769)),
             None,
             "{{active, -32769}} is below the signed-16-bit floor OTP rejects"
+        );
+    }
+
+    /// `parse_mode_opt` recognises OTP's three spellings with last-wins, and
+    /// returns `None` when no mode directive is present.
+    #[test]
+    fn parse_mode_opt_recognises_all_spellings() {
+        // No mode directive -> None (caller defaults to OTP's `list`).
+        assert_eq!(parse_mode_opt(&nil()), None);
+        assert_eq!(
+            parse_mode_opt(&list(vec![Term::tuple(vec![
+                atom_term("verify"),
+                atom_term("verify_none"),
+            ])])),
+            None
+        );
+        // Bare atoms.
+        assert_eq!(parse_mode_opt(&list(vec![atom_term("binary")])), Some(true));
+        assert_eq!(parse_mode_opt(&list(vec![atom_term("list")])), Some(false));
+        // `{mode, _}` tuples.
+        assert_eq!(
+            parse_mode_opt(&list(vec![Term::tuple(vec![
+                atom_term("mode"),
+                atom_term("binary"),
+            ])])),
+            Some(true)
+        );
+        assert_eq!(
+            parse_mode_opt(&list(vec![Term::tuple(vec![
+                atom_term("mode"),
+                atom_term("list"),
+            ])])),
+            Some(false)
+        );
+        // Last-wins: a later directive overrides an earlier one.
+        assert_eq!(
+            parse_mode_opt(&list(vec![
+                atom_term("binary"),
+                Term::tuple(vec![atom_term("mode"), atom_term("list")]),
+            ])),
+            Some(false)
+        );
+        assert_eq!(
+            parse_mode_opt(&list(vec![atom_term("list"), atom_term("binary"),])),
+            Some(true)
         );
     }
 
@@ -7438,7 +7899,7 @@ mod tests {
             })
             .expect("bind ephemeral listener");
         let port = listener.local_addr().expect("local_addr").port();
-        let state = Resource::new(TlsListenerState::new(listener, acceptor, Some(owner)));
+        let state = Resource::new(TlsListenerState::new(listener, acceptor, Some(owner), true));
         let (_key, rref) = register_tls_listener(state);
         (Term::resource(rref), port)
     }
@@ -8460,6 +8921,55 @@ mod tests {
         let _ = t_close_1(listener_rref);
     }
 
+    /// `ssl:connection_information/2` with the legacy `[cipher_suite]` item
+    /// returns `{ok, []}` -- OTP removed that item in OTP 23
+    /// (`lib/ssl/src/ssl.erl:2769`); a request for it is unrecognised and
+    /// filtered out. Probed against OTP 29.0.1:
+    /// `connection_information(S, [cipher_suite]) -> {ok, []}`.
+    ///
+    /// Failing-first: before the fix, DREAM mapped `cipher_suite` to the
+    /// `selected_cipher_suite` map and returned `{ok, [{cipher_suite, Map}]}`.
+    #[test]
+    fn connection_information_2_legacy_cipher_suite_returns_empty() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("ci-legacy-cert", &cert_pem);
+        let key_path = write_temp_pem("ci-legacy-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listener_rref = rref_term(&listen_result);
+        let port = listener_port(&listener_rref);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept");
+        let server_socket = rref_term(&accept_result);
+        ready_rx.recv().expect("client ready");
+
+        let items = list(vec![atom_term("cipher_suite")]);
+        let ci_result = bif_connection_information_2_inner(server_socket.clone(), items)
+            .expect("connection_information/2");
+        // Expect {ok, []}.
+        match ci_result.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "must be an ok tuple: {ci_result:?}"
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Nil),
+                    "legacy `cipher_suite` item must filter to []: {ci_result:?}"
+                );
+            }
+            _ => panic!("expected {{ok, []}}, got {ci_result:?}"),
+        }
+
+        let _ = t_close_1(server_socket);
+        let _ = t_close_1(listener_rref);
+    }
+
     /// `ssl:connection_information/2` with `[selected_cipher_suite]` returns
     /// only the cipher suite map (same shape verification as /1 above).
     #[test]
@@ -9309,6 +9819,9 @@ mod tests {
                     atom_term("server_name_indication"),
                     binary(b"resume-verify-none.test"),
                 ]),
+                // Binary payload mode (the round-trip assertions expect a
+                // binary); OTP's default is list.
+                atom_term("binary"),
                 Term::tuple(vec![atom_term("session_tickets"), atom_term("auto")]),
                 // TLS 1.3 only so resumption uses the ticket/PSK path.
                 Term::tuple(vec![
@@ -9392,6 +9905,8 @@ mod tests {
             list(vec![
                 Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
                 Term::tuple(vec![atom_term("cacerts"), list(vec![binary(&ca_der)])]),
+                // Binary payload mode (round-trip assertions expect a binary).
+                atom_term("binary"),
                 Term::tuple(vec![atom_term("session_tickets"), atom_term("auto")]),
                 Term::tuple(vec![
                     atom_term("versions"),
@@ -9477,6 +9992,8 @@ mod tests {
                     atom_term("server_name_indication"),
                     binary(b"manual-no-resume.test"),
                 ]),
+                // Binary payload mode (round-trip assertions expect a binary).
+                atom_term("binary"),
                 Term::tuple(vec![atom_term("session_tickets"), atom_term("manual")]),
                 Term::tuple(vec![
                     atom_term("versions"),

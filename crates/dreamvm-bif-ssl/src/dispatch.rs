@@ -24,11 +24,12 @@ use crate::tls::{
     bif_connect_4_shim, bif_connection_information_1_shim, bif_connection_information_2_shim,
     bif_controlling_process_2_shim, bif_eccs_0_shim, bif_eccs_1_shim, bif_getopts_2_shim,
     bif_getstat_1_shim, bif_getstat_2_shim, bif_groups_0_shim, bif_groups_1_shim,
-    bif_handshake_1_shim, bif_handshake_2_shim, bif_listen_2_shim, bif_negotiated_protocol_1_shim,
-    bif_peercert_1_shim, bif_peername_1_shim, bif_prepend_cipher_suites_2_shim, bif_recv_2_shim,
-    bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_sockname_1_shim,
-    bif_str_to_suite_1_shim, bif_suite_to_openssl_str_1_shim, bif_suite_to_str_1_shim,
-    bif_transport_accept_1_shim, bif_versions_0_shim, ssl_filter_cipher_suites_2_ho,
+    bif_handshake_1_shim, bif_handshake_2_shim, bif_handshake_3_shim, bif_listen_2_shim,
+    bif_negotiated_protocol_1_shim, bif_peercert_1_shim, bif_peername_1_shim,
+    bif_prepend_cipher_suites_2_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim,
+    bif_setopts_2_shim, bif_sockname_1_shim, bif_str_to_suite_1_shim,
+    bif_suite_to_openssl_str_1_shim, bif_suite_to_str_1_shim, bif_transport_accept_1_shim,
+    bif_versions_0_shim, ssl_filter_cipher_suites_2_ho,
 };
 
 // ---------------------------------------------------------------------------
@@ -191,6 +192,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: HANDSHAKE_COST,
         func: bif_handshake_2_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "handshake",
+        arity: 3,
+        cost: HANDSHAKE_COST,
+        func: bif_handshake_3_shim,
     },
     BifEntry {
         module: "ssl",

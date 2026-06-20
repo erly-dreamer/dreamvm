@@ -55,9 +55,9 @@
 use std::net::SocketAddr;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use dreamvm_term::Pid;
+use dreamvm_term::{Pid, Term};
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as TokioMutex;
@@ -247,6 +247,12 @@ pub struct TlsListenerState {
     /// created off a scheduler slot (unit tests), which the sweep never runs
     /// against.
     owner: Option<Pid>,
+    /// The `binary` / `list` payload mode the listener was created with
+    /// (`ssl:listen/2` opts). Inherited by each accepted socket so a passive
+    /// `recv` / active-mode delivery on the server side honours the listener's
+    /// configured mode -- OTP propagates the listen-socket options to the
+    /// accepted connection. Default `false` (OTP's `list` default).
+    binary_mode: bool,
 }
 
 impl TlsListenerState {
@@ -255,7 +261,12 @@ impl TlsListenerState {
     ///
     /// `owner` is the process that called `ssl:listen/2` (captured from the
     /// scheduler slot). `None` for off-slot construction (unit tests).
-    pub fn new(listener: TcpListener, acceptor: TlsAcceptor, owner: Option<Pid>) -> Self {
+    pub fn new(
+        listener: TcpListener,
+        acceptor: TlsAcceptor,
+        owner: Option<Pid>,
+        binary_mode: bool,
+    ) -> Self {
         let local_addr = listener
             .local_addr()
             .expect("TcpListener::local_addr must succeed on a bound listener");
@@ -264,12 +275,19 @@ impl TlsListenerState {
             acceptor,
             local_addr,
             owner,
+            binary_mode,
         }
     }
 
     /// Return the local address (bound address) of this listener.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Whether the listener was created in `binary` mode (`true`) or `list`
+    /// mode (`false`). Inherited by accepted sockets.
+    pub(crate) fn binary_mode(&self) -> bool {
+        self.binary_mode
     }
 
     /// Return the owning process pid, if one was recorded at creation.
@@ -436,6 +454,14 @@ pub(crate) struct TlsSocketInner {
     /// Byte/packet counters for `ssl:getstat/1,2`. Shared with
     /// `TlsSocketState::counters` via the same `Arc`.
     pub(crate) counters: Arc<SocketCounters>,
+    /// Delivery/recv payload shape: `true` renders received bytes as a binary
+    /// (`{mode, binary}` / `binary`), `false` as an Erlang charlist
+    /// (`{mode, list}` / `list`). OTP's `ssl` (and `gen_tcp`) default is `list`
+    /// (`lib/ssl/src/ssl.erl` `?DEFAULT_OPTIONS`, mirroring `inet_drv.c`).
+    /// Read live by the active-mode reader and by passive `recv` so a mid-stream
+    /// `setopts({mode, _})` takes effect on the next read -- the same convention
+    /// as `dreamvm_bif_inet`'s `SocketInner::binary_mode`.
+    pub(crate) binary_mode: Arc<AtomicBool>,
 }
 
 /// Per-socket byte and packet counters for `ssl:getstat/1,2`.
@@ -574,6 +600,7 @@ impl TlsSocketState {
         peer_addr: SocketAddr,
         peer_cert_der: Option<Vec<u8>>,
         owner: Option<Pid>,
+        binary_mode: bool,
     ) -> Self {
         use std::os::unix::io::AsFd;
         let local_addr = stream
@@ -609,6 +636,7 @@ impl TlsSocketState {
                 socket_fd,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 counters: Arc::clone(&counters),
+                binary_mode: Arc::new(AtomicBool::new(binary_mode)),
             },
             peer_addr,
             local_addr,
@@ -633,6 +661,7 @@ impl TlsSocketState {
         peer_addr: SocketAddr,
         owner: Option<Pid>,
         sni_hostname: Option<String>,
+        binary_mode: bool,
     ) -> Self {
         use std::os::unix::io::AsFd;
         let local_addr = stream
@@ -669,6 +698,7 @@ impl TlsSocketState {
                 socket_fd,
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 counters: Arc::clone(&counters),
+                binary_mode: Arc::new(AtomicBool::new(binary_mode)),
             },
             peer_addr,
             local_addr,
@@ -733,6 +763,36 @@ impl TlsSocketState {
     pub(crate) fn counters(&self) -> Arc<SocketCounters> {
         Arc::clone(&self.counters)
     }
+
+    /// Whether received bytes render as a binary (`true`) or a charlist
+    /// (`false`). Set from the `{mode, _}` / `binary` / `list` socket option.
+    pub(crate) fn binary_mode(&self) -> bool {
+        self.inner
+            .binary_mode
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the `binary` / `list` payload mode. Called from `ssl:connect`,
+    /// `ssl:handshake/2,3`, and `ssl:setopts/2` on a `{mode, _}` / `binary` /
+    /// `list` entry. The active-mode reader and passive `recv` read it live, so
+    /// a mid-stream change takes effect on the next read.
+    pub(crate) fn set_binary_mode(&self, binary: bool) {
+        self.inner
+            .binary_mode
+            .store(binary, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Build an Erlang charlist (list of byte integers) from `bytes`.
+///
+/// The `{mode, list}` payload shape for active-mode delivery and passive
+/// `recv` -- mirrors `dreamvm_bif_inet::resource::bytes_to_charlist`.
+pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
+    let mut list = Term::nil();
+    for &b in bytes.iter().rev() {
+        list = Term::cons(Term::int(b as i64), list);
+    }
+    list
 }
 
 /// Spawn a tokio reader task pumping the TLS socket's read half into the
@@ -760,6 +820,7 @@ pub fn spawn_tls_socket_reader(
 
     let shutdown = Arc::clone(&inner.shutdown);
     let counters = Arc::clone(&inner.counters);
+    let binary_mode = Arc::clone(&inner.binary_mode);
     handle.spawn(async move {
         // Take the read half out of the Option under a single lock acquisition.
         // After this the mutex is released and the loop runs lock-free.
@@ -791,7 +852,20 @@ pub fn spawn_tls_socket_reader(
                 }
                 Ok(n) => {
                     counters.record_recv(n as u64);
-                    if tx.send(SocketMessage::Data(buf[..n].to_vec())).is_err() {
+                    // Render the payload per the live socket mode: a binary in
+                    // `{mode, binary}`, an Erlang charlist in `{mode, list}`
+                    // (OTP's `ssl` default). The charlist payload is pre-built
+                    // here and shipped via `Framed { http: false }`, exactly as
+                    // `dreamvm_bif_inet`'s reader does for list-mode `gen_tcp`.
+                    let msg = if binary_mode.load(std::sync::atomic::Ordering::Relaxed) {
+                        SocketMessage::Data(buf[..n].to_vec())
+                    } else {
+                        SocketMessage::Framed {
+                            payload: bytes_to_charlist(&buf[..n]),
+                            http: false,
+                        }
+                    };
+                    if tx.send(msg).is_err() {
                         break;
                     }
                     // Wake a parked scheduler so it drains the freshly-decrypted

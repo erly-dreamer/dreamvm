@@ -13,7 +13,10 @@ Milestone: v0.4 (C2); post-v0.4 audit (iodata send, option-error shapes,
   v0.6 negotiated-parameter introspection (ssl:suite_to_str/1,
   suite_to_openssl_str/1, str_to_suite/1; prepend/append_cipher_suites/2;
   ssl:versions/0; ssl:groups/0,1; ssl:eccs/0,1 -- honest rustls-backed
-  subset, PQ x25519mlkem768 unavailable in the rustls ring provider)
+  subset, PQ x25519mlkem768 unavailable in the rustls ring provider);
+  v0.6 options-sweep (list-vs-binary payload mode default; ssl:handshake/3 +
+  handshake/2 options-list form; connection_information legacy cipher_suite
+  item -> {ok, []})
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -33,7 +36,17 @@ BIF list (all in module `ssl`):
 - `ssl:listen/2` -- bind a TLS listening socket (cert + key from file).
 - `ssl:transport_accept/1` -- accept TCP connection and drive TLS handshake.
 - `ssl:handshake/1` -- no-op passthrough; handshake done inside transport_accept.
-- `ssl:handshake/2` -- as above with timeout (validated, ignored at v0.4).
+- `ssl:handshake/2` -- accepts either a `timeout()` (validated, ignored --
+  handshake done in `transport_accept`) or a server-options list (the
+  `handshake(ListenSocket, SslOptions)` form). An options list applies the
+  post-handshake `active` and `{mode, _}` / `binary` / `list` socket options.
+  Returns `{ok, SslSocket}`.
+- `ssl:handshake/3` -- the OTP 21+ server accept idiom
+  (`handshake(HsSocket, Options, Timeout)`). Validates the args, applies the
+  `active` / `{mode, _}` socket options from `Options`, returns `{ok, Socket}`.
+  (The `{handshake, hello}` paused-handshake `{ok, Socket, Ext}` form is not
+  supported -- DREAM has no paused-handshake state machine; absent that option
+  OTP returns the 2-tuple, which DREAM matches.)
 - `ssl:accept/1` -- OTP compatibility alias for transport_accept/1.
 - `ssl:accept/2` -- accept with timeout.
 - `ssl:send/2` -- write bytes over a TLS connection.
@@ -44,7 +57,9 @@ BIF list (all in module `ssl`):
 - `ssl:controlling_process/2` -- ownership transfer (records the new
   controlling pid on the socket; see the A6 follow-up section).
 - `ssl:setopts/2` -- accept-and-ignore for most options; `{active, _}` arms
-  active-mode delivery (A7, see below). `{active, N}` accepts the full signed
+  active-mode delivery (A7, see below); `{mode, list | binary}` / `binary` /
+  `list` flips the live payload mode (see *Payload mode* below). `{active, N}`
+  accepts the full signed
   16-bit range OTP allows (`-32768..=32767`); a non-positive `N` resolves to
   passive (OTP's fresh-socket `Active1 =< 0 -> false`,
   `ssl_gen_statem.erl:2055-2079`), a positive `N` arms `N` deliveries.
@@ -336,6 +351,42 @@ listeners); the tables are keyed by `Arc`-pointer, not by owner pid.
 
 ## v0.6 Network/TLS surface -- landed
 
+### Payload mode: `{mode, list | binary}` / `binary` / `list`
+
+OTP's `ssl` (like `gen_tcp`) delivers received bytes as an Erlang **charlist**
+by default; `binary` / `{mode, binary}` switches them to binaries. Probed
+against an OTP 29.0.1 real-TLS loopback:
+
+```
+ssl:connect(..., [{active, false}])           -> recv => {ok, "xyz"}    (list)
+ssl:connect(..., [{active, false}, binary])   -> recv => {ok, <<"xyz">>}
+active once, default mode                      -> {ssl, S, "xyz"}        (list)
+active once, {mode, binary}                    -> {ssl, S, <<"xyz">>}
+```
+
+**Bug fixed (BEAM divergence):** DREAM previously hard-coded binary delivery for
+both passive `recv` and active-mode messages and silently ignored the
+`{mode, _}` / `binary` / `list` options. A plain `ssl:connect` / `ssl:listen`
+relying on the OTP `list` default observed a binary where OTP gives a charlist.
+Now a `binary_mode` flag (`Arc<AtomicBool>`, default `false` = list) lives on
+`TlsSocketInner`, set from the `{mode, _}` / `binary` / `list` option on
+`ssl:connect/3,4`, `ssl:handshake/2,3`, and `ssl:setopts/2`; the server side
+inherits the listener's mode (`TlsListenerState::binary_mode`, parsed from the
+`ssl:listen/2` opts) on each `transport_accept` / `accept`. The active-mode
+reader renders the list-mode payload as a charlist via
+`SocketMessage::Framed { http: false }` (the same path `dreamvm_bif_inet`'s
+list-mode `gen_tcp` reader uses); passive `recv/2,3` renders via
+`recv_payload_term`. Both read the flag live, so a mid-stream
+`setopts({mode, _})` takes effect on the next read.
+
+Phoenix/Bandit pass `binary` explicitly (and the server-side HTTP framing path
+goes through `{packet, http_bin}` -> `Framed`, independent of this flag), so the
+HTTPS acceptance path is unaffected. Covered by `recv_default_list_mode_returns_charlist`,
+`recv_binary_mode_returns_binary`, `setopts_mode_list_flips_to_charlist`,
+`handshake_3_applies_mode_opt`, and the `parse_mode_opt_recognises_all_spellings`
+unit test. OTP: `inet:mod_options/2` folds `binary` / `list` / `{mode, _}` into
+the `mode` field (`lib/kernel/src/inet.erl`); `ssl` threads the same set.
+
 ### ssl:connect/3,4 -- client-side TLS
 
 `ssl:connect/3,4` opens an outbound TLS connection. The rustls
@@ -509,8 +560,13 @@ honest subset and must be updated alongside the doc when that happens).
 Returns a proplist of negotiated TLS session metadata:
 
 - `{protocol, Atom}` -- e.g. `tlsv1.3`, `tlsv1.2`
-- `{selected_cipher_suite, Map}` -- OTP `erl_cipher_suite()` map shape;
-  the `cipher` key holds the rustls debug name (e.g. `TLS13_AES_256_GCM_SHA384`)
+- `{selected_cipher_suite, Map}` -- OTP `erl_cipher_suite()` map shape
+  (`#{cipher := aes_256_gcm, key_exchange := any, mac := aead, prf := sha384}`),
+  built via `cipher_desc_to_map` from the negotiated suite -- OTP-canonical
+  atoms, NOT the rustls debug string. The legacy `cipher_suite` item (removed in
+  OTP 23, `ssl.erl:2769`) is NOT a recognised key: a
+  `connection_information(S, [cipher_suite])` returns `{ok, []}`, matching OTP
+  29.0.1.
 - `{sni_hostname, undefined}` -- SNI not captured from ClientHello post-handshake
   in rustls's server-side API; returns `undefined`
 - `{session_id, <<>>}` -- TLS 1.3 dropped session IDs; TLS 1.2 session IDs
@@ -855,7 +911,8 @@ OTP: `client_option_tls13()` `{session_tickets, disabled | manual | auto}`
 
 - `ssl:listen/2`:                       `lib/ssl/src/ssl.erl:listen/2`
 - `ssl:transport_accept/1`:             `lib/ssl/src/ssl.erl:transport_accept/1`
-- `ssl:handshake/1,2`:                  `lib/ssl/src/ssl.erl:handshake/1,2`
+- `ssl:handshake/1,2,3`:                `lib/ssl/src/ssl.erl:handshake/1,2,3`
+- `ssl` / `gen_tcp` payload `{mode, _}`: `lib/kernel/src/inet.erl:mod_options/2`
 - `ssl:accept/1,2`:                     `lib/ssl/src/ssl.erl:accept/1,2`
 - `ssl:connect/3,4`:                    `lib/ssl/src/ssl.erl:connect/3,4`
 - `ssl:send/2`:                         `lib/ssl/src/ssl.erl:send/2`
