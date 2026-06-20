@@ -305,8 +305,14 @@ fn parse_modes(modes: &Term) -> Result<Modes, Exception> {
                         "append" => m.append = true,
                         "read" => m.read = true,
                         "exclusive" => m.exclusive = true,
-                        // binary, raw, compressed, delayed_write, read_ahead,
-                        // sync -- inert at this layer.
+                        // binary, raw, delayed_write, read_ahead, sync -- inert
+                        // at this layer. `compressed` / `compressed_one` are also
+                        // inert HERE by design: transparent gzip is a layer ABOVE
+                        // the prim_file handle, served by OTP's auto-loaded
+                        // `raw_file_io_inflate` / `raw_file_io_deflate` bytecode,
+                        // which wraps this raw device in a streaming `zlib` stream
+                        // (`dreamvm-bif-erlang::zlib_mod`). See
+                        // `dreamvm-cli/tests/dream_file_compressed_diff.rs`.
                         _ => {}
                     },
                     // {read_ahead, N}, {delayed_write, ...} -- inert.

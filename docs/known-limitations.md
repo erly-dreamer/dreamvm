@@ -140,16 +140,16 @@ surface).
 Backlog: "file_server_2 registered process" and "file_io_server" in
 File I/O.
 
-**PARTIAL: `zlib` module.**
-`compress/1`, `uncompress/1`, `zip/1`, `unzip/1`, `gzip/1`,
-`gunzip/1`, `deflate/2,3`, `inflate/2` are implemented natively.
-The streaming / port-based interface (`zlib:open/0`,
-`deflateInit/2`, `deflate/3`, `deflateEnd/1`, etc.) and `.ez`
-archive loading are not.
-Workaround: use the bulk functions listed above; avoid the
-streaming port API.
-Backlog: "`zlib:*` native NIF surface (open/close/deflateInit...)" in
-Stdlib BIFs.
+**IMPLEMENTED: `zlib` module (bulk + streaming).**
+The bulk functions (`compress/1`, `uncompress/1`, `zip/1`, `unzip/1`,
+`gzip/1`, `gunzip/1`) and the streaming / port-based interface
+(`zlib:open/0`, `deflateInit/1,2,6`, `deflate/2,3`, `deflateEnd/1`,
+`inflateInit/1,2,3`, `inflate/2,3`, `safeInflate/2`, `inflateReset/1`,
+`inflateEnd/1`, `deflateSetDictionary/2`) are all implemented natively
+in `dreamvm-bif-erlang::zlib_mod` (canonical zlib via `libz-sys`, so
+output is byte-identical to C BEAM). The transparent-gzip
+`file:open([compressed])` path (OTP's `raw_file_io_inflate` /
+`raw_file_io_deflate`) runs on top of this surface.
 
 **MISSING: `ets:tab2file/2` + `ets:file2tab/1` OTP-compatible format.**
 DREAM writes ETS tables in a DREAM-native ETF format that
@@ -303,21 +303,21 @@ invocations that are not pre-loaded as `.beam` files will fail.
 Workaround: compile scripts to `.beam` and use `dreamvm-cli run`.
 Backlog: Compat-binary tree cluster in the v0.6 backlog.
 
-**PARTIAL: `systools:make_tar` writes a correct tarball, but reading a
-gzip file via `file:open(F, [compressed])` is not wired.**
+**IMPLEMENTED: `systools:make_tar` + transparent gzip via
+`file:open(F, [compressed])`.**
 `systools:make_tar/2` runs OTP's `systools.beam` on DREAM and produces
 a byte-size-identical `.tar.gz` that C BEAM's `erl_tar` reads cleanly
-(differential-verified). The gap is on the *read* side:
-`file:open(File, [read, compressed])` -> `file:read/2` returns
-`{error, eio}` on DREAM where C BEAM transparently gunzips the stream.
-Root cause: the file device accepts and *ignores* the `compressed`
-open mode (erly `erly-file-host-core` device, documented deferral), so
-`erl_tar:table(F, [compressed])` / `erl_tar:extract(F, [compressed])`
-cannot read a gzip tar. `zlib:gunzip/1` on the whole-file bytes works,
-so the workaround is `{ok,B} = file:read_file(F), erl_tar:table({binary,
-zlib:gunzip(B)})` (uncompressed table over the decompressed bytes).
-Backlog: "`file:open` compressed-mode read (transparent gunzip)" --
-ERLY-OWNED (`erly-file-host-core`).
+(differential-verified). The transparent read/write side is now wired:
+`file:open(File, [read, compressed])` transparently gunzips and
+`[write, compressed]` transparently gzips, so
+`erl_tar:table(F, [compressed])` and `erl_tar:extract(F, [compressed])`
+read a gzip tar end to end (differential-verified against OTP 29.0.1,
+`crates/dreamvm-cli/tests/dream_file_compressed_diff.rs`). This is not
+a DREAM-native intercept: DREAM auto-loads OTP's own `raw_file_io_inflate`
+/ `raw_file_io_deflate` bytecode, which wraps the `prim_file` handle in
+a streaming `zlib` stream -- the `prim_file:*` handle BIFs plus DREAM's
+native streaming `zlib:*` port surface (see the `zlib` entry above) make
+it work without any efile-driver or erly-device change.
 
 **MISSING: `dialyzer` / `typer`.**
 Not yet scoped for v0.6. These are pure Erlang toolchain tools;

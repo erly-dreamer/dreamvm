@@ -118,7 +118,7 @@ Status key:
 | `persistent_term` | faithful | `persistent_term:put/2`, `get/1,2`, `erase/1`, `info/0,1` implemented natively. Used by Phoenix router and telemetry. |
 | `re` | partial | `re:run/2,3`, `re:compile/1,2`, `re:match/2,3`, `re:split/2,3` implemented natively (regex crate backing). Not all OTP regex options are mapped. |
 | `rand` | partial | `rand:seed/1,2`, `uniform/0,1`, `seed_s/1,2`, `uniform_s/1,2` implemented natively in `dreamvm-bif-erlang::rand_mod` (Xoshiro256++ PRNG). `rand.beam` uses opcode `bs_get_float2` (unimplemented), so native BIFs are required to bypass the Erlang body. Note: DREAM's generator does not produce bit-identical sequences to OTP's `exsss` default; see crate doc for contract details. |
-| `zlib` | partial | `zlib:compress/1`, `uncompress/1`, `zip/1`, `unzip/1`, `gzip/1`, `gunzip/1`, `deflate/2,3`, `inflate/2` implemented natively in `dreamvm-bif-erlang::zlib_mod` (flate2/miniz_oxide backing). Not all OTP zlib options are mapped (e.g. streaming/port-based interface). |
+| `zlib` | yes | Bulk (`compress/1`, `uncompress/1`, `zip/1`, `unzip/1`, `gzip/1`, `gunzip/1`) and streaming/port-based interface (`open/0`, `deflateInit/1,2,6`, `deflate/2,3`, `deflateEnd/1`, `inflateInit/1,2,3`, `inflate/2,3`, `safeInflate/2`, `inflateReset/1`, `inflateEnd/1`, `deflateSetDictionary/2`) implemented natively in `dreamvm-bif-erlang::zlib_mod` (canonical zlib via `libz-sys`; byte-identical to C BEAM). Drives the transparent-gzip `file:open([compressed])` path through OTP's `raw_file_io_inflate`/`deflate`. |
 | `timer` | auto-loaded | Real OTP `timer.beam`. Uses `erlang:send_after` internals which are wired. |
 | `calendar` | auto-loaded | Real OTP `calendar.beam`. |
 | `proplists` | auto-loaded | Real OTP `proplists.beam`. |
