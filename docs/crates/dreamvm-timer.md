@@ -171,8 +171,24 @@ Source of truth: `erts/emulator/beam/erl_hl_timer.c` (pinned OTP per
   local-only delivery in `expire_timers` is correct (no cross-node send path
   on the timer surface; see below).
 - **`start_timer/4` with `{abs, true}`** (`parse_timeout_pos`): `Time` is an
-  absolute monotonic deadline; a past deadline fires on the next sweep.
-  `{abs, false}` / absent behaves as `/3`.
+  absolute monotonic deadline *in the same epoch `erlang:monotonic_time`
+  reads*; a deadline within the valid range that is already in the past fires
+  on the next sweep. `{abs, false}` / absent behaves as `/3`. A deadline
+  outside `[BEGIN, END]` raises `badarg` -- OTP does **not** clamp. DREAM's
+  shared monotonic epoch (`now_ms`/`now_ns`) starts at 0, so `BEGIN` is 0 and a
+  *negative* absolute deadline is below `BEGIN` -> `badarg` (the differential
+  sweep fixed a prior clamp-to-0 that armed a fires-immediately timer instead;
+  verified live against OTP 29.0.1). The `END` upper bound is unchanged
+  (`TIMER_MONOTONIC_END_MS`).
+- **Shared monotonic epoch for `{abs, true}` correctness.** The wheel's
+  `now_ms()` and the `now_ns()` that backs `erlang:monotonic_time` read **one**
+  `Instant` epoch (`dreamvm_timer::mono_epoch`), mirroring OTP's single
+  `erts_get_monotonic_time` source. Before the sweep these were two independent
+  `OnceLock<Instant>`s, so a deadline a program computed from
+  `monotonic_time(millisecond)` was compared against a *different* epoch in the
+  expiry sweep -- skewed by the inter-epoch gap. `dreamvm-bif-erlang`'s
+  `TimeEpoch` now captures only the system-time `offset_ns` relative to this
+  shared monotonic clock; its monotonic anchor is `dreamvm_timer::now_ns()`.
 - **`cancel_timer(Ref)`** (`return_info`, `:1975`): remaining ms if active,
   else `false` (`time_left < 0 -> am_false`).
 - **`cancel_timer(Ref, Opts)`** / **`read_timer(Ref, Opts)`**
@@ -321,6 +337,18 @@ scheduler and process table that consume this crate.
 - BIF tests (`dreamvm-bif-erlang`): start registers a live timer, negative
   time badarg, read-then-cancel round-trip, async+info delivers the info
   message, async+`{info,false}` suppresses it, unknown option badarg.
+- BIF contract battery (`dreamvm-bif-erlang` `process_bifs.rs`, the timer
+  differential-sweep tests): drives the real BIFs through `ProcessBifTable` +
+  the real wheel + `ProcessTable::expire_timers` (explicit `now`, so expiry is
+  deterministic) and asserts the OTP-29.0.1-verified *contracts*, never an
+  exact elapsed time -- `start_timer` delivers `{timeout, Ref, Msg}` carrying
+  the returned ref vs `send_after`'s bare `Msg`; cancel/read return
+  remaining-ms-then-`false`; read is non-destructive; an unknown ref is
+  `false`; `{async, true}` + `{info, true}` returns `ok` and delivers the
+  `{cancel_timer, Ref, Result}` info message; `{info, false}` suppresses it;
+  bad options badarg; `{abs, true}` future/zero deadlines fire, a *negative*
+  abs deadline is badarg (the clamp-to-0 fix); fire-time registered-name
+  resolution.
 - Process-table tests (`dreamvm-process`, A4): `arm_receive_timer` expiry wakes
   the parked process + records the after-clause resume IP without delivering a
   message; `cancel_receive_timer` prevents a later sweep from waking it;

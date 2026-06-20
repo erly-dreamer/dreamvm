@@ -417,13 +417,27 @@ impl TimerWheel {
     }
 }
 
+/// The single node-wide monotonic epoch instant.
+///
+/// Both the millisecond timer clock ([`now_ms`]) and the nanosecond clock that
+/// backs `erlang:monotonic_time` ([`now_ns`]) read from this one `Instant`, so
+/// a deadline computed in `erlang:monotonic_time` units and an `{abs, true}`
+/// timer's expiry sweep share the exact same epoch -- the invariant OTP's
+/// single `erts_get_monotonic_time` source provides. A second, independent
+/// epoch would leave the two clocks offset by the gap between their first
+/// reads, silently skewing every `{abs, true}` deadline.
+fn mono_epoch() -> std::time::Instant {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
 /// Node-wide monotonic clock in milliseconds.
 ///
 /// The wheel itself is time-source-agnostic (every method takes `now`), but
 /// the timer BIFs and the scheduler need a *shared, consistent* clock so a
 /// `start_timer` registered in one slot expires at the right wall-clock moment
 /// in a later slot. This is that shared source: milliseconds since a fixed
-/// process-global epoch (`Instant`), which is monotonic and never goes
+/// process-global epoch ([`mono_epoch`]), which is monotonic and never goes
 /// backwards.
 ///
 /// OTP analogue: `erts_get_monotonic_time` (`erl_time_sup.c`) -- a monotonic
@@ -433,9 +447,25 @@ impl TimerWheel {
 /// in whole milliseconds (BEAM timer resolution), so `now_ms` truncates to
 /// ms rather than matching OTP's unit.
 pub fn now_ms() -> u64 {
-    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-    let epoch = EPOCH.get_or_init(std::time::Instant::now);
-    epoch.elapsed().as_millis() as u64
+    mono_epoch().elapsed().as_millis() as u64
+}
+
+/// Node-wide monotonic clock in nanoseconds, anchored on the *same* epoch as
+/// [`now_ms`].
+///
+/// This is the value `erlang:monotonic_time/0,1` reads (truncated to the
+/// requested unit). Sharing [`mono_epoch`] with [`now_ms`] is the load-bearing
+/// part: `erlang:start_timer(monotonic_time(millisecond) + T, _, _, [{abs,
+/// true}])` computes its deadline against this clock, and the timer wheel's
+/// expiry sweep compares it against [`now_ms`]. If the two read different
+/// epochs the absolute deadline is off by the inter-epoch gap. OTP avoids this
+/// because both the BIF-arg conversion and the timer service read the one
+/// `erts_get_monotonic_time` clock; DREAM mirrors that by routing both through
+/// this crate's single epoch.
+pub fn now_ns() -> i64 {
+    // `Instant::elapsed` is a non-negative `Duration`; the cast is safe for any
+    // realistic uptime (i64 ns overflows after ~292 years).
+    mono_epoch().elapsed().as_nanos() as i64
 }
 
 #[cfg(test)]

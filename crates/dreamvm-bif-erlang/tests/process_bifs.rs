@@ -1699,3 +1699,829 @@ fn start_timer_3_small_time_still_succeeds() {
     let _ = dispatch(&table, "erlang", "cancel_timer", 1, &caller, &[r], &mut pt)
         .expect("cancel must not raise");
 }
+
+// ---------------------------------------------------------------------------
+// Timer BIF contract battery (differential vs OTP 29.0.1)
+//
+// These assert the OBSERVABLE CONTRACTS -- message SHAPES, return-value forms,
+// cancel/read remaining-ms-or-false, and the `{abs, true}` option -- never an
+// exact elapsed time. The real timer wheel + `ProcessTable::expire_timers` are
+// driven with an explicit `now` so expiry is deterministic (no sleep, no
+// flakiness), matching the wheel's time-source-agnostic design. Contracts were
+// captured live from `mise exec erlang -- escript` on OTP 29.0.1; each test
+// names the verified shape.
+// ---------------------------------------------------------------------------
+
+/// Extract the `(node, creation, ids)` identity of a ref term, for asserting a
+/// delivered `{timeout, Ref, Msg}` carries the SAME ref the BIF returned.
+fn ref_identity(t: &Term) -> (String, u32, Vec<u32>) {
+    match t.view() {
+        ReprView::Ref(r) => {
+            let r = r.inner();
+            (
+                r.node().as_str().to_string(),
+                r.creation(),
+                r.ids().to_vec(),
+            )
+        }
+        other => panic!("expected a ref term, got {other:?}"),
+    }
+}
+
+/// Drain a process's mailbox into a Vec of message terms (FIFO order).
+fn mailbox_msgs(pt: &ProcessTable, pid: &Pid) -> Vec<Term> {
+    pt.get(pid.inner())
+        .expect("process must still be live")
+        .mailbox
+        .peek_all()
+}
+
+/// OTP: `erlang:start_timer(T, Self, Msg)` delivers `{timeout, Ref, Msg}` --
+/// the wrapped shape -- where `Ref` is the ref the BIF returned. Verified:
+///   start_timer delivered: {timeout,#Ref<...>,hello}
+#[test]
+fn start_timer_delivers_wrapped_timeout_tuple() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let r = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(10_i64), dest, atom_term("hello")],
+        &mut pt,
+    )
+    .expect("start_timer/3 must return a ref");
+    let returned = ref_identity(&r);
+
+    // Fire deterministically: sweep with a `now` well past the deadline.
+    let now = dreamvm_timer::now_ms() + 10_000;
+    let fired = pt.expire_timers(now);
+    assert_eq!(fired, 1, "exactly one timer must fire");
+
+    let msgs = mailbox_msgs(&pt, &caller);
+    assert_eq!(msgs.len(), 1, "exactly one message must be delivered");
+    let ReprView::Tuple(elems) = msgs[0].view() else {
+        panic!(
+            "start_timer must deliver a 3-tuple, got {:?}",
+            msgs[0].view()
+        );
+    };
+    assert_eq!(elems.len(), 3, "the wrapped shape is a 3-tuple");
+    assert!(
+        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "timeout"),
+        "element 1 must be the atom `timeout`"
+    );
+    assert_eq!(
+        ref_identity(&elems[1]),
+        returned,
+        "element 2 must be the SAME ref the BIF returned"
+    );
+    assert!(
+        matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "hello"),
+        "element 3 must be the original Msg"
+    );
+}
+
+/// OTP: `erlang:send_after(T, Self, Msg)` delivers the BARE `Msg` -- no
+/// `{timeout, ...}` wrapper. Verified:
+///   send_after delivered: bare_msg
+#[test]
+fn send_after_delivers_bare_message() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    dispatch(
+        &table,
+        "erlang",
+        "send_after",
+        3,
+        &caller,
+        &[Term::from(10_i64), dest, atom_term("bare_msg")],
+        &mut pt,
+    )
+    .expect("send_after/3 must return a ref");
+
+    let now = dreamvm_timer::now_ms() + 10_000;
+    assert_eq!(pt.expire_timers(now), 1, "one timer must fire");
+
+    let msgs = mailbox_msgs(&pt, &caller);
+    assert_eq!(msgs.len(), 1, "exactly one message must be delivered");
+    assert!(
+        matches!(msgs[0].view(), ReprView::Atom(a) if a.atom().as_str() == "bare_msg"),
+        "send_after delivers the bare Msg, not a {{timeout, Ref, Msg}} wrapper; got {:?}",
+        msgs[0].view()
+    );
+}
+
+/// OTP `cancel_timer/1` on a LIVE timer returns the remaining ms (a
+/// non-negative integer <= the original delay); a second cancel returns
+/// `false`. Verified:
+///   cancel active integer? true inrange true
+///   cancel already-cancelled -> false
+#[test]
+fn cancel_timer_returns_remaining_ms_then_false() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let r = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(10_000_i64), dest, atom_term("x")],
+        &mut pt,
+    )
+    .expect("start_timer/3 must return a ref");
+
+    let first = dispatch(
+        &table,
+        "erlang",
+        "cancel_timer",
+        1,
+        &caller,
+        std::slice::from_ref(&r),
+        &mut pt,
+    )
+    .expect("cancel_timer/1 must not raise");
+    match first.view() {
+        ReprView::Int(ms) => {
+            assert!(
+                (0..=10_000).contains(&ms),
+                "remaining ms must be in [0, 10000], got {ms}"
+            );
+        }
+        other => panic!("cancel of a live timer must return remaining ms, got {other:?}"),
+    }
+
+    let second = dispatch(&table, "erlang", "cancel_timer", 1, &caller, &[r], &mut pt)
+        .expect("second cancel must not raise");
+    assert!(
+        matches!(second.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+        "cancel of an already-cancelled timer must return `false`, got {:?}",
+        second.view()
+    );
+}
+
+/// OTP `read_timer/1` is a non-destructive peek: returns remaining ms on a
+/// live timer, then `false` after the timer is cancelled. Verified:
+///   read active integer? true
+///   read after cancel -> false
+#[test]
+fn read_timer_peeks_remaining_then_false_after_cancel() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let r = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(10_000_i64), dest, atom_term("y")],
+        &mut pt,
+    )
+    .expect("start_timer/3 must return a ref");
+
+    // read does NOT remove: two reads in a row both see remaining ms.
+    let read1 = dispatch(
+        &table,
+        "erlang",
+        "read_timer",
+        1,
+        &caller,
+        std::slice::from_ref(&r),
+        &mut pt,
+    )
+    .expect("read_timer/1 must not raise");
+    assert!(
+        matches!(read1.view(), ReprView::Int(_)),
+        "read of a live timer returns remaining ms, got {:?}",
+        read1.view()
+    );
+    let read2 = dispatch(
+        &table,
+        "erlang",
+        "read_timer",
+        1,
+        &caller,
+        std::slice::from_ref(&r),
+        &mut pt,
+    )
+    .expect("second read_timer/1 must not raise");
+    assert!(
+        matches!(read2.view(), ReprView::Int(_)),
+        "read is non-destructive: a second read still sees the live timer"
+    );
+
+    dispatch(
+        &table,
+        "erlang",
+        "cancel_timer",
+        1,
+        &caller,
+        std::slice::from_ref(&r),
+        &mut pt,
+    )
+    .expect("cancel must not raise");
+    let read3 = dispatch(&table, "erlang", "read_timer", 1, &caller, &[r], &mut pt)
+        .expect("read after cancel must not raise");
+    assert!(
+        matches!(read3.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+        "read after cancel must return `false`, got {:?}",
+        read3.view()
+    );
+}
+
+/// OTP: `cancel_timer` / `read_timer` on a ref that names no timer (a fresh
+/// `make_ref()` that was never a timer) returns `false`. Verified:
+///   cancel fake ref -> false
+///   read fake ref -> false
+#[test]
+fn cancel_and_read_unknown_ref_return_false() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    // A fresh make_ref-shaped ref (creation 0, high id words) that was never a
+    // timer -- the wheel has no entry under it.
+    let fake = make_ref_term(987654, 321);
+
+    let c = dispatch(
+        &table,
+        "erlang",
+        "cancel_timer",
+        1,
+        &caller,
+        std::slice::from_ref(&fake),
+        &mut pt,
+    )
+    .expect("cancel of an unknown ref must not raise");
+    assert!(
+        matches!(c.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+        "cancel of an unknown ref returns `false`, got {:?}",
+        c.view()
+    );
+    let rd = dispatch(&table, "erlang", "read_timer", 1, &caller, &[fake], &mut pt)
+        .expect("read of an unknown ref must not raise");
+    assert!(
+        matches!(rd.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+        "read of an unknown ref returns `false`, got {:?}",
+        rd.view()
+    );
+}
+
+/// OTP `cancel_timer(Ref, [{async, true}, {info, true}])`: returns `ok`
+/// synchronously AND delivers a `{cancel_timer, Ref, Result}` info message to
+/// the caller. Verified:
+///   cancel async+info sync-return -> ok
+///   cancel async info msg: {cancel_timer,#Ref<...>,10000} (tuple_size 3)
+#[test]
+fn cancel_timer_async_info_returns_ok_and_delivers_info_message() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let r = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(10_000_i64), dest, atom_term("z")],
+        &mut pt,
+    )
+    .expect("start_timer/3 must return a ref");
+    let r_id = ref_identity(&r);
+
+    let opts = Term::cons(
+        Term::tuple(vec![atom_term("async"), atom_term("true")]),
+        Term::cons(
+            Term::tuple(vec![atom_term("info"), atom_term("true")]),
+            Term::nil(),
+        ),
+    );
+    let sync = dispatch(
+        &table,
+        "erlang",
+        "cancel_timer",
+        2,
+        &caller,
+        &[r, opts],
+        &mut pt,
+    )
+    .expect("cancel_timer/2 async+info must not raise");
+    assert!(
+        matches!(sync.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "async cancel returns `ok` synchronously, got {:?}",
+        sync.view()
+    );
+
+    let msgs = mailbox_msgs(&pt, &caller);
+    assert_eq!(
+        msgs.len(),
+        1,
+        "async+info must deliver exactly one info message"
+    );
+    let ReprView::Tuple(elems) = msgs[0].view() else {
+        panic!("info message must be a 3-tuple, got {:?}", msgs[0].view());
+    };
+    assert_eq!(
+        elems.len(),
+        3,
+        "the info message is `{{cancel_timer, Ref, Result}}`"
+    );
+    assert!(
+        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "cancel_timer"),
+        "tag must be the atom `cancel_timer`"
+    );
+    assert_eq!(
+        ref_identity(&elems[1]),
+        r_id,
+        "the info message carries the same ref"
+    );
+    assert!(
+        matches!(elems[2].view(), ReprView::Int(_)),
+        "Result is the remaining ms (the timer was live), got {:?}",
+        elems[2].view()
+    );
+}
+
+/// OTP `cancel_timer(Ref, [{async, true}, {info, false}])`: returns `ok`
+/// synchronously and delivers NO message. Verified:
+///   cancel async+noinfo -> ok
+///   async noinfo no message (correct)
+#[test]
+fn cancel_timer_async_no_info_returns_ok_with_no_message() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let r = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(10_000_i64), dest, atom_term("q")],
+        &mut pt,
+    )
+    .expect("start_timer/3 must return a ref");
+
+    let opts = Term::cons(
+        Term::tuple(vec![atom_term("async"), atom_term("true")]),
+        Term::cons(
+            Term::tuple(vec![atom_term("info"), atom_term("false")]),
+            Term::nil(),
+        ),
+    );
+    let sync = dispatch(
+        &table,
+        "erlang",
+        "cancel_timer",
+        2,
+        &caller,
+        &[r, opts],
+        &mut pt,
+    )
+    .expect("cancel_timer/2 async+noinfo must not raise");
+    assert!(
+        matches!(sync.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "async+noinfo returns `ok`, got {:?}",
+        sync.view()
+    );
+    assert!(
+        mailbox_msgs(&pt, &caller).is_empty(),
+        "async+{{info, false}} must deliver no message"
+    );
+}
+
+/// OTP `cancel_timer(Ref, [{info, false}])` (synchronous): returns `ok`, no
+/// remaining-ms value. Verified:
+///   cancel sync+info=false -> ok
+#[test]
+fn cancel_timer_sync_no_info_returns_ok() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let r = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(10_000_i64), dest, atom_term("w")],
+        &mut pt,
+    )
+    .expect("start_timer/3 must return a ref");
+
+    let opts = Term::cons(
+        Term::tuple(vec![atom_term("info"), atom_term("false")]),
+        Term::nil(),
+    );
+    let res = dispatch(
+        &table,
+        "erlang",
+        "cancel_timer",
+        2,
+        &caller,
+        &[r, opts],
+        &mut pt,
+    )
+    .expect("cancel_timer/2 sync+noinfo must not raise");
+    assert!(
+        matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "sync `{{info, false}}` returns `ok`, not the remaining ms, got {:?}",
+        res.view()
+    );
+}
+
+/// OTP: a malformed option list (`{info, notbool}`, an improper list, or an
+/// unknown option) raises `badarg`. Verified:
+///   cancel bad opt {info,notbool} -> {error,badarg}
+///   cancel unknown opt -> {error,badarg}
+#[test]
+fn cancel_timer_bad_options_raise_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let r = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(10_000_i64), dest, atom_term("opt")],
+        &mut pt,
+    )
+    .expect("start_timer/3 must return a ref");
+
+    // {info, notbool} -- non-bool value.
+    let bad_val = Term::cons(
+        Term::tuple(vec![atom_term("info"), atom_term("notbool")]),
+        Term::nil(),
+    );
+    assert_badarg(
+        &dispatch(
+            &table,
+            "erlang",
+            "cancel_timer",
+            2,
+            &caller,
+            &[r.clone(), bad_val],
+            &mut pt,
+        )
+        .expect_err("non-bool option value must raise badarg"),
+        "cancel_timer {info, notbool}",
+    );
+
+    // Unknown option.
+    let unknown = Term::cons(
+        Term::tuple(vec![atom_term("bogus"), atom_term("true")]),
+        Term::nil(),
+    );
+    assert_badarg(
+        &dispatch(
+            &table,
+            "erlang",
+            "cancel_timer",
+            2,
+            &caller,
+            &[r.clone(), unknown],
+            &mut pt,
+        )
+        .expect_err("unknown option must raise badarg"),
+        "cancel_timer {bogus, true}",
+    );
+
+    // Improper list `[{async, true} | bad]`.
+    let improper = Term::cons(
+        Term::tuple(vec![atom_term("async"), atom_term("true")]),
+        atom_term("bad"),
+    );
+    assert_badarg(
+        &dispatch(
+            &table,
+            "erlang",
+            "cancel_timer",
+            2,
+            &caller,
+            &[r, improper],
+            &mut pt,
+        )
+        .expect_err("improper option list must raise badarg"),
+        "cancel_timer improper list",
+    );
+}
+
+/// OTP: `start_timer/4` with `{abs, true}` arms an ABSOLUTE monotonic
+/// deadline. Because DREAM's `dreamvm_timer::now_ms` and `erlang:monotonic_time`
+/// now share ONE epoch, a deadline computed from `monotonic_time(millisecond)`
+/// expires correctly against the wheel's sweep. A near-future absolute deadline
+/// fires `{timeout, Ref, Msg}`. Verified:
+///   abs future delivered: {timeout,#Ref<...>,abs_hi}
+#[test]
+fn start_timer_abs_true_future_deadline_fires() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    // Deadline = now (monotonic ms, shared epoch) + 10. Drive the sweep past it.
+    let now_ms = dreamvm_timer::now_ms();
+    let deadline = (now_ms + 10) as i64;
+    dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        4,
+        &caller,
+        &[
+            Term::from(deadline),
+            dest,
+            atom_term("abs_hi"),
+            abs_true_opts(),
+        ],
+        &mut pt,
+    )
+    .expect("start_timer/4 {abs, true} future deadline must return a ref");
+
+    assert_eq!(
+        pt.expire_timers(now_ms + 10_000),
+        1,
+        "an absolute deadline in the (near) future must fire on a later sweep"
+    );
+    let msgs = mailbox_msgs(&pt, &caller);
+    assert_eq!(msgs.len(), 1, "exactly one message delivered");
+    let ReprView::Tuple(elems) = msgs[0].view() else {
+        panic!(
+            "abs start_timer delivers {{timeout, Ref, Msg}}, got {:?}",
+            msgs[0].view()
+        );
+    };
+    assert!(
+        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "timeout")
+            && matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "abs_hi"),
+        "the wrapped shape and original Msg must survive the abs path"
+    );
+}
+
+/// OTP: an `{abs, true}` deadline at or just past `now` fires on the next
+/// sweep (a non-negative deadline within `[BEGIN, END]` is valid). DREAM's
+/// BEGIN is 0, so deadline 0 is the boundary and is accepted.
+#[test]
+fn start_timer_abs_true_zero_deadline_fires_immediately() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    // Deadline 0 == BEGIN: already in the past, fires on the next sweep.
+    dispatch(
+        &table,
+        "erlang",
+        "send_after",
+        4,
+        &caller,
+        &[
+            Term::from(0_i64),
+            dest,
+            atom_term("abs_now"),
+            abs_true_opts(),
+        ],
+        &mut pt,
+    )
+    .expect("send_after/4 {abs, true} deadline 0 must return a ref");
+
+    assert_eq!(
+        pt.expire_timers(dreamvm_timer::now_ms() + 1),
+        1,
+        "a past absolute deadline fires on the next sweep"
+    );
+    let msgs = mailbox_msgs(&pt, &caller);
+    assert_eq!(msgs.len(), 1);
+    assert!(
+        matches!(msgs[0].view(), ReprView::Atom(a) if a.atom().as_str() == "abs_now"),
+        "send_after delivers the bare Msg even on the abs path"
+    );
+}
+
+/// DIVERGENCE FIX: OTP rejects an `{abs, true}` deadline BELOW
+/// `ERTS_MONOTONIC_BEGIN` with `badarg` -- it does NOT clamp. DREAM's monotonic
+/// epoch starts at 0, so a NEGATIVE absolute deadline is below BEGIN and must
+/// raise `badarg`. Verified live against OTP 29.0.1:
+///   erlang:start_timer(NegBelowBegin, self(), m, [{abs, true}]) -> {error, badarg}
+/// (the pre-fix DREAM clamped a negative abs deadline to 0 and armed a
+/// fires-immediately timer -- a silent divergence).
+#[test]
+fn start_timer_abs_true_negative_deadline_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let err = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        4,
+        &caller,
+        &[
+            Term::from(-1_i64),
+            dest.clone(),
+            atom_term("m"),
+            abs_true_opts(),
+        ],
+        &mut pt,
+    )
+    .expect_err("a negative abs deadline (below BEGIN) must raise badarg");
+    assert_badarg(&err, "start_timer/4 abs negative deadline");
+
+    // send_after/4 shares the same arm-time guard.
+    let err2 = dispatch(
+        &table,
+        "erlang",
+        "send_after",
+        4,
+        &caller,
+        &[Term::from(-1_i64), dest, atom_term("m"), abs_true_opts()],
+        &mut pt,
+    )
+    .expect_err("send_after/4 abs negative deadline must raise badarg");
+    assert_badarg(&err2, "send_after/4 abs negative deadline");
+}
+
+/// OTP: `send_after(0, Self, Msg)` (relative, zero delay) is valid and fires
+/// the bare Msg on the next sweep. Verified:
+///   zero-delay: zero
+#[test]
+fn send_after_zero_relative_delay_fires() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    dispatch(
+        &table,
+        "erlang",
+        "send_after",
+        3,
+        &caller,
+        &[Term::from(0_i64), dest, atom_term("zero")],
+        &mut pt,
+    )
+    .expect("send_after/3 with a 0ms delay must return a ref");
+
+    assert_eq!(
+        pt.expire_timers(dreamvm_timer::now_ms() + 1),
+        1,
+        "zero-delay fires"
+    );
+    let msgs = mailbox_msgs(&pt, &caller);
+    assert_eq!(msgs.len(), 1);
+    assert!(
+        matches!(msgs[0].view(), ReprView::Atom(a) if a.atom().as_str() == "zero"),
+        "zero-delay send_after delivers the bare Msg"
+    );
+}
+
+/// OTP: a negative relative `Time` raises `badarg`. Verified:
+///   start_timer neg -> {'EXIT', {badarg, ...}}
+#[test]
+fn start_timer_negative_relative_time_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let err = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(-1_i64), dest, atom_term("m")],
+        &mut pt,
+    )
+    .expect_err("a negative relative Time must raise badarg");
+    assert_badarg(&err, "start_timer/3 negative time");
+}
+
+/// OTP: `start_timer/4` with an unknown option raises `badarg`. Verified:
+///   start_timer unknown opt -> {'EXIT', {badarg, ...}}
+#[test]
+fn start_timer_unknown_option_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let dest = Term::pid(caller.clone());
+
+    let opts = Term::cons(
+        Term::tuple(vec![atom_term("bogus"), atom_term("true")]),
+        Term::nil(),
+    );
+    let err = dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        4,
+        &caller,
+        &[Term::from(10_i64), dest, atom_term("m"), opts],
+        &mut pt,
+    )
+    .expect_err("an unknown start_timer option must raise badarg");
+    assert_badarg(&err, "start_timer/4 unknown option");
+}
+
+/// OTP: `cancel_timer/1` on a non-ref argument raises `badarg`. Verified:
+///   cancel_timer non-ref -> {'EXIT', {badarg, ...}}
+#[test]
+fn cancel_timer_non_ref_raises_badarg() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let err = dispatch(
+        &table,
+        "erlang",
+        "cancel_timer",
+        1,
+        &caller,
+        &[atom_term("foo")],
+        &mut pt,
+    )
+    .expect_err("cancel_timer/1 on a non-ref must raise badarg");
+    assert_badarg(&err, "cancel_timer/1 non-ref");
+}
+
+/// `start_timer` resolves a REGISTERED-NAME dest at FIRE time (OTP defers
+/// `erts_whereis_name_to_id` to expiry). Arm to a name registered AFTER the
+/// timer is set; it still delivers. This pins the wheel's "store the atom, do
+/// not resolve at arm time" contract.
+#[test]
+fn start_timer_to_registered_name_resolves_at_fire_time() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let target = spawn_in(&mut pt);
+
+    // Arm a timer to a name that is NOT YET registered.
+    dispatch(
+        &table,
+        "erlang",
+        "start_timer",
+        3,
+        &caller,
+        &[Term::from(10_i64), atom_term("late_name"), atom_term("hi")],
+        &mut pt,
+    )
+    .expect("start_timer to an unregistered name must still arm (no arm-time badarg)");
+
+    // Register the name only now, after the timer was set.
+    dispatch(
+        &table,
+        "erlang",
+        "register",
+        2,
+        &caller,
+        &[atom_term("late_name"), Term::pid(target.clone())],
+        &mut pt,
+    )
+    .expect("register/2 must succeed");
+
+    assert_eq!(
+        pt.expire_timers(dreamvm_timer::now_ms() + 10_000),
+        1,
+        "the timer fires"
+    );
+    let msgs = mailbox_msgs(&pt, &target);
+    assert_eq!(
+        msgs.len(),
+        1,
+        "the message reaches the late-registered target"
+    );
+    let ReprView::Tuple(elems) = msgs[0].view() else {
+        panic!("must be {{timeout, Ref, Msg}}, got {:?}", msgs[0].view());
+    };
+    assert!(
+        matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "hi"),
+        "fire-time name resolution delivers the original Msg"
+    );
+}

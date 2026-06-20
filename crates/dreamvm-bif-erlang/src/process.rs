@@ -5704,11 +5704,14 @@ fn bif_start_timer_3(
 /// `erlang:start_timer/4` -- start a timer with options
 /// (`{abs, Bool}` is the only documented option).
 ///
-/// At v0.4 we validate args, accept the options list (only `{abs, _}`
-/// is recognised; unknown options raise badarg per OTP), return a
-/// fresh `Ref`, and let the timer never fire. Same v0.4 semantics as
-/// `start_timer/3` -- gen_server uses this in the `Abs == true` branch
-/// of `handle_timer`.
+/// Only `{abs, _}` is recognised; unknown options, a non-bool value, or an
+/// improper list raise `badarg` per OTP. With `{abs, true}` `Time` is an
+/// absolute monotonic-ms deadline (in the shared `dreamvm_timer` epoch, the
+/// same clock `erlang:monotonic_time` reads); with `{abs, false}` / absent it
+/// is a non-negative relative delay, identical to `start_timer/3`. A deadline
+/// outside the valid monotonic range `[BEGIN=0, END]` raises `badarg` (OTP does
+/// not clamp). Delivers `{timeout, Ref, Msg}` on expiry. gen_server uses this
+/// in the `Abs == true` branch of `handle_timer`.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_timer.c` `start_timer_4`.
 #[bif(
@@ -5920,26 +5923,36 @@ fn non_neg_delay_ms(time: &Term) -> Option<u64> {
 
 /// Resolve an absolute-deadline `Time` term (the `{abs, true}` form) to a
 /// monotonic-ms deadline, or `None` (caller raises badarg) for a non-integer
-/// value or a deadline past [`TIMER_MONOTONIC_END_MS`].
+/// value or a deadline outside the valid monotonic range `[BEGIN, END]`.
 ///
-/// A negative absolute deadline is clamped to 0 (already in the past -> fires
-/// next sweep): OTP accepts any deadline within `[BEGIN, END]`, and DREAM's
-/// monotonic epoch starts at 0, so a negative deadline is simply "past" and
-/// fires immediately -- behaviourally equivalent to OTP delivering it on the
-/// next timer-service tick. DREAM's `BEGIN` is 0, so the OTP `t < BEGIN ->
-/// badarg` lower bound folds into this clamp.
+/// OTP rejects an absolute deadline below `ERTS_MONOTONIC_BEGIN` or above
+/// `ERTS_MONOTONIC_END` with `badarg` -- it does NOT clamp. DREAM's shared
+/// monotonic epoch (`dreamvm_timer::now_ms` / `now_ns`, the same clock
+/// `erlang:monotonic_time` reads) starts at 0, so DREAM's `BEGIN` is 0: a
+/// negative absolute deadline is below `BEGIN` and is `badarg`, matching OTP's
+/// out-of-range rejection (verified live against OTP 29.0.1:
+/// `erlang:start_timer(NegBelowBegin, self(), m, [{abs, true}])` raises
+/// `{error, badarg}`). A deadline of exactly 0 equals `BEGIN` and is accepted
+/// (fires on the next sweep). This is the lower-bound complement to the
+/// existing upper-bound (`> END -> badarg`) check.
 ///
 /// OTP source: `erl_hl_timer.c::parse_timeout_pos` (the `abs` arm: `t < BEGIN
 /// -> badarg`, `t > MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END) -> badarg`).
 fn abs_deadline_ms(time: &Term) -> Option<u64> {
     let deadline = match time.view() {
-        ReprView::Int(n) => n.max(0) as u64,
+        ReprView::Int(n) => {
+            if n < 0 {
+                // Below DREAM's monotonic BEGIN (0): OTP out-of-range badarg.
+                return None;
+            }
+            n as u64
+        }
         ReprView::BigInt(b) => {
             if b.sign() == num_bigint::Sign::Minus {
-                0
-            } else {
-                bigint_to_u64_saturating(b)
+                // Below BEGIN: badarg, not a clamp.
+                return None;
             }
+            bigint_to_u64_saturating(b)
         }
         _ => return None,
     };

@@ -1805,32 +1805,39 @@ pub fn bif_fun_to_list_1(fun_term: Term) -> Result<Term, Exception> {
 /// so the invariant `system_time == monotonic_time + time_offset` holds for the
 /// life of a no-time-warp node. DREAM mirrors that single-offset model.
 ///
-/// `mono` is a [`std::time::Instant`] -- truly monotonic, never moving backward
-/// across an NTP step or wall-clock adjustment (POSIX `CLOCK_MONOTONIC`). The
-/// previous implementation derived monotonic time from `SystemTime::now()`,
-/// which an NTP step can move backward, making elapsed-time math (LiveView
-/// intervals, `gen_server` timeouts, `proc_lib:stop/3`) compute negative
-/// durations. Anchoring on `Instant` removes that hazard.
+/// The monotonic anchor lives in `dreamvm-timer` ([`dreamvm_timer::now_ns`]),
+/// backed by a [`std::time::Instant`] -- truly monotonic, never moving backward
+/// across an NTP step or wall-clock adjustment (POSIX `CLOCK_MONOTONIC`). It is
+/// the *same* epoch the timer wheel's `now_ms` reads, so `erlang:monotonic_time`
+/// and an `{abs, true}` timer deadline share one clock (OTP's single
+/// `erts_get_monotonic_time` source). The pre-share implementation derived
+/// monotonic time from `SystemTime::now()`, which an NTP step can move backward,
+/// making elapsed-time math (LiveView intervals, `gen_server` timeouts,
+/// `proc_lib:stop/3`) compute negative durations; anchoring on `Instant` removes
+/// that hazard.
 ///
-/// `offset_ns` is the wall-clock nanoseconds captured at the same instant.
-/// Since monotonic time is measured as nanoseconds elapsed since `mono`
-/// (i.e. it reads 0 at the epoch), `offset_ns` is exactly the difference
-/// `system_time - monotonic_time` at the epoch, so
-/// `monotonic_time_ns() + offset_ns ~= os_system_time_ns()` thereafter.
+/// `offset_ns` is `system_time - monotonic_time` captured at first read. Since
+/// the shared monotonic clock reads ~0 at its epoch, `offset_ns` is the fixed
+/// boot offset, so `monotonic_time_ns() + offset_ns ~= os_system_time_ns()`
+/// thereafter.
 struct TimeEpoch {
-    mono: std::time::Instant,
     offset_ns: i64,
 }
 
 fn time_epoch() -> &'static TimeEpoch {
     static EPOCH: OnceLock<TimeEpoch> = OnceLock::new();
     EPOCH.get_or_init(|| {
-        // Capture the monotonic anchor and the wall clock at the same point.
-        // Order is immaterial: any skew between the two reads is sub-microsecond
-        // and folds into the fixed offset, exactly as OTP's boot capture does.
-        let mono = std::time::Instant::now();
-        let offset_ns = os_system_time_ns();
-        TimeEpoch { mono, offset_ns }
+        // Capture the wall clock and the *shared* monotonic clock at the same
+        // point, so the offset is `system_time - monotonic` at this instant.
+        // The monotonic anchor lives in `dreamvm-timer` (`now_ns`), shared with
+        // the timer wheel's `now_ms`, so `erlang:monotonic_time` and an
+        // `{abs, true}` timer deadline read one epoch (OTP's single
+        // `erts_get_monotonic_time` source). Order is immaterial: any skew
+        // between the two reads is sub-microsecond and folds into the fixed
+        // offset, exactly as OTP's boot capture does.
+        let mono_ns = dreamvm_timer::now_ns();
+        let offset_ns = os_system_time_ns() - mono_ns;
+        TimeEpoch { offset_ns }
     })
 }
 
@@ -1838,9 +1845,10 @@ fn time_epoch() -> &'static TimeEpoch {
 /// time epoch. Strictly non-decreasing across calls because it is backed by
 /// [`std::time::Instant`].
 fn monotonic_time_ns() -> i64 {
-    // `Instant::elapsed` returns a non-negative `Duration`; cast to i64 is
-    // safe for any realistic uptime (i64 ns overflows after ~292 years).
-    time_epoch().mono.elapsed().as_nanos() as i64
+    // The shared node-wide monotonic clock (anchored on `dreamvm-timer`'s single
+    // epoch, the same one `now_ms` reads), so a deadline a program computes from
+    // `erlang:monotonic_time` and an `{abs, true}` timer's expiry sweep agree.
+    dreamvm_timer::now_ns()
 }
 
 /// `erlang:monotonic_time/1` -- monotonic clock in the given time unit.
