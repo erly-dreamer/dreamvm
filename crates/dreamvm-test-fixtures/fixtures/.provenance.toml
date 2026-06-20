@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-20T01:09:06Z"
-git_commit   = "d8abe5725f75a8db2dc5e06812ba52b645f3ec76"
+generated_at = "2026-06-20T01:17:26Z"
+git_commit   = "2e472a1a6744158e6398f82dd2d250ca53604dc8"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -130,6 +130,7 @@ map_compare = "fda18af0e5cad22871ee5b31ffb72bba75b452bd0c678b24cd864134b0e30d31"
 map_enum_tuplekey = "571208893f0610c4512929a6c0c7effc1d13911deae184195d14eaf03e889f59"
 map_large_iteration = "63c0d31431b63fb0623175974f9c89fb99938e7d73fc443797854b8ef9f8f754"
 map_ops_test = "fc98a2306dc580545ff68168bd6f813b848863dc9997839e42794a340f8b58bb"
+maps_advanced_diff = "3dab1dc0fb9b7cdf9aa43e7d494211b30171e441c32ee0be8b159f2e621262e7"
 maps_fold_throw_probe = "810b306608ed4157765dcd6c808f70e8947d2d12285a26ec78afb7567e33a7de"
 maps_iterator_fun = "8ad0e7b2e66a9c32121cdedb1659e767dadd5a681cfb9366c1e9a027480cb3c5"
 max_heap_size_flag = "70867e4be721c45c53cb55341567b113845a97bd4edd00aad40483d2fb4a8d82"

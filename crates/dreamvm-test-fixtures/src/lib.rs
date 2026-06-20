@@ -570,6 +570,16 @@ static BS_SKIP_UTF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/bs_skip_utf_te
 static MAPS_ITERATOR_FUN_BEAM: &[u8] = include_bytes!("../fixtures/maps_iterator_fun.beam");
 
 // ---------------------------------------------------------------------------
+// maps_advanced_diff -- differential battery for advanced maps:* functions
+// (groups_from_list/2,3, intersect/2, intersect_with/3, merge_with/3,
+// update_with/3,4, filter/2, filtermap/2, map/2, fold/3, foreach/2, with/2,
+// without/2, take/2, keys/values/to_list mutual-order consistency,
+// iterator/2 ordered/reversed) vs OTP 29.0.1. Driven by the harness in
+// crates/dreamvm-bif-maps/tests/maps_advanced_diff.rs.
+// ---------------------------------------------------------------------------
+static MAPS_ADVANCED_DIFF_BEAM: &[u8] = include_bytes!("../fixtures/maps_advanced_diff.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 opcode-coverage: put_record (opcode 189) -- OTP-29 native-record
 // construction and update.
 //
@@ -1456,6 +1466,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bs_skip_utf_test" => BS_SKIP_UTF_TEST_BEAM,
         // v0.6 maps:iterator/2 fun-comparator Order (HO routing).
         "maps_iterator_fun" => MAPS_ITERATOR_FUN_BEAM,
+        "maps_advanced_diff" => MAPS_ADVANCED_DIFF_BEAM,
+        // (registration order is dispatch-only; see ALL_FIXTURES for the
+        // sorted public list.)
         // v0.6 opcode 189: put_record -- OTP-29 native-record construction/update stub.
         "put_record_test" => PUT_RECORD_TEST_BEAM,
         // bs_init_writable + private_append fast path.
@@ -1868,6 +1881,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "map_enum_tuplekey",
         "map_large_iteration",
         "map_ops_test",
+        "maps_advanced_diff",
         "maps_fold_throw_probe",
         "maps_iterator_fun",
         "max_heap_size_flag",
