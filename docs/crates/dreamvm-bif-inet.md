@@ -598,6 +598,77 @@ ever does fail. A real implementation would require the full port-driver host
 
 OTP source: `erts/preloaded/src/prim_inet.erl` `open/6:99-123`.
 
+## The modern `socket` module (`socket` / `prim_socket`) -- esock-disabled, not implemented
+
+OTP's modern `socket` module (the NIF-based socket API, distinct from
+`gen_tcp`/`gen_udp`/`inet`) is backed by `prim_socket` + `socket_registry`
+(preloaded in ERTS) over the `socket_nif.c` C NIF (~30k lines). DREAM ships
+**no** `socket_nif`; the C NIF host is a distinct, multi-crate infrastructure
+piece, out of v0.6 scope (the same boundary as the `prim_inet:open`
+port-driver stub above). DREAM does not register any `socket`/`prim_socket`
+BIFs -- it loads the real `socket.beam`/`prim_socket.beam` bytecode from the
+OTP code path and lets every `prim_socket:nif_*` call fall back to its
+`erlang:nif_error(notsup)` body. This is *exactly* an "esock support disabled"
+OTP build, which OTP supports as a first-class degraded mode
+(`prim_socket.erl` `on_load/0`: "This will fail if the user has disabled esock
+support, making all NIFs fall back to their Erlang implementation which throws
+`notsup`").
+
+**The boot init this requires.** In real ERTS `prim_socket` is *preloaded*, so
+`erl_init:start/2` runs the static-NIF block
+(`prim_socket:on_load/0`, `prim_net:on_load/0`) before the boot script, which
+populates the `persistent_term` tables (`{prim_socket, protocols}`,
+`{prim_socket, options}`, ...) the `socket` encoders consult and spawns the
+`socket_registry` process. DREAM ships its own `dreamvm_boot_driver` and
+lazy-loads `prim_socket`, so that block never ran: the tables stayed empty and
+`socket:open(inet, stream, tcp)` bottomed out in a raw `persistent_term:get/1`
+`badarg` (missing key), `socket:which_sockets/0` raised `badarg` (no registry),
+and `socket:info/0` returned a silent `load_nif_result => undefined`. None of
+those is what an esock-disabled OTP node does. Fix: `dreamvm_boot_driver:run/1`
+now runs the `erl_init` static-NIF analogue up front
+(`crates/dreamvm-sched/sources/dreamvm_boot_driver.erl` `init_static_nifs/0` ->
+`code:ensure_loaded` then `Mod:on_load()` for `prim_socket` + `prim_net`,
+best-effort: a missing module or raising `on_load` is swallowed so boot never
+aborts). With the tables populated the surface degrades like esock-disabled
+OTP:
+
+- `socket:open(inet, stream, tcp)` -> `{error, {invalid, {protocol, tcp}}}`
+  (the empty NIF-supports table cannot encode the named protocol;
+  `prim_socket:open/4` `throw`s `{invalid, {protocol, _}}` -> caught ->
+  `{error, ...}`). Same for `socket:open(inet, dgram, udp)`.
+- `socket:open(inet, stream, default)` -> raised `error:notsup` (the default
+  protocol skips the supports table and reaches `nif_open/4` directly).
+- `socket:which_sockets/0,1` -> `[]` (registry running, no NIF sockets).
+- `socket:info/0` -> `#{load_nif_result => {error, {load, not_supported}}}`
+  (honest "NIF not loaded").
+- `socket:supports/0` / `socket:is_supported/_` -> raised `error:notsup`
+  (`socket:supports/0` unconditionally appends `prim_socket:supports()` ->
+  `nif_supports()` -> `notsup`).
+- `socket:monitor/1` argument validation (pure `socket.erl` guard, no NIF) is
+  unaffected -- `socket:monitor(not_a_socket)` raises `badarg` as in OTP.
+
+A genuine `socket:*` round-trip (`open`/`bind`/`listen`/`accept`/`connect`/
+`send`/`recv`) is NOT supported and is a permanent gap until a `socket_nif`
+host exists; an app that uses `socket:*` directly gets the esock-disabled
+errors above, never a silent wrong answer.
+
+**`gen_tcp` / `gen_udp` `{inet_backend, socket}` -- works.** The
+socket-backed `gen_tcp` path is unaffected by the missing NIF: DREAM's
+`gen_tcp:*` / `gen_udp:*` BIFs shadow the whole module, so the
+`{inet_backend, socket}` option is a no-op and the connect/accept/send/recv
+round-trip rides the same native inet path as the default `inet` backend
+(byte-identical to OTP -- verified).
+
+Guard: `dreamvm-cli`'s `dream_socket_module_diff.rs` -- one test asserts the
+esock-disabled contract above (drives the real bytecode dispatch path under
+`dream escript`; failing-first verified by reverting the boot-driver `.beam`),
+and one byte-compares the `gen_tcp {inet_backend, socket}` loopback round-trip
+against OTP 29.0.1. OTP source: `lib/kernel/src/socket.erl`,
+`erts/preloaded/src/prim_socket.erl` (`on_load/0`, `nif_*` stubs,
+`enc_protocol/1`, `p_get`/`p_put` over `persistent_term`),
+`erts/preloaded/src/socket_registry.erl`, `erts/preloaded/src/erl_init.erl`
+`start/2` (the static-NIF on_load block).
+
 ## Out of scope
 
 ### Out of domain

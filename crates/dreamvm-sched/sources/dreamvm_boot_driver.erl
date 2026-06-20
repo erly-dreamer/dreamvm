@@ -59,7 +59,54 @@
 
 run(Script) ->
     process_flag(trap_exit, true),
+    init_static_nifs(),
     eval_script(Script).
+
+%% Mirror `erl_init:start/2`'s static-NIF on_load block, which runs the
+%% `prim_socket`/`prim_net` `on_load/0` initialisers *before* the boot
+%% script proper. In real ERTS those modules are preloaded, so
+%% `erl_init`'s `if_loaded(prim_socket, ...)` guard always fires and
+%% `prim_socket:on_load/0` populates the `persistent_term` tables
+%% (`{prim_socket, protocols}`, `{prim_socket, options}`, ...) that the
+%% `socket` module's encoders consult. DREAM ships its own boot driver and
+%% does NOT preload `prim_socket`, so that block never ran: the tables
+%% stayed empty and `socket:open(inet, stream, tcp)` bottomed out in a raw
+%% `persistent_term:get/1` `badarg` (missing key) instead of the
+%% OTP-faithful esock-disabled value.
+%%
+%% DREAM does not ship the `socket_nif` C NIF, so `erlang:load_nif/2`
+%% reports it is unavailable and every `prim_socket:nif_*` falls back to
+%% its `erlang:nif_error(notsup)` body -- exactly the OTP "esock support
+%% disabled" build. With the tables populated, `socket:open/3` then returns
+%% `{error, {invalid, {protocol, _}}}` for a named protocol and `notsup`
+%% for the default, matching an esock-disabled OTP node rather than
+%% crashing with a bare `badarg`.
+%%
+%% Unlike `prim_socket`, these are lazy-loaded from the code path in DREAM,
+%% so we `code:ensure_loaded/1` first (the analogue of ERTS preloading
+%% them) before running `on_load/0`. The whole block is best-effort: a code
+%% path without the `socket`/`prim_socket` modules, or an `on_load` that
+%% raises, must not abort the boot -- so each step is wrapped and its
+%% failure swallowed (the `socket` surface then stays at its
+%% pre-initialisation behaviour, which is no worse than before).
+init_static_nifs() ->
+    init_static_nif(prim_socket),
+    init_static_nif(prim_net),
+    ok.
+
+init_static_nif(Mod) ->
+    try
+        case code:ensure_loaded(Mod) of
+            {module, Mod} ->
+                _ = Mod:on_load(),
+                ok;
+            {error, _} ->
+                ok
+        end
+    catch
+        _:_ ->
+            ok
+    end.
 
 eval_script([]) ->
     ok;
