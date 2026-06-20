@@ -1029,6 +1029,18 @@ static INETS_WITH_ACTIVE_CHECK_BEAM: &[u8] =
 static HTTPC_SURFACE_BEAM: &[u8] = include_bytes!("../fixtures/httpc_surface.beam");
 
 // ---------------------------------------------------------------------------
+// httpc_client_deep: DEEP differential probe of the httpc HTTP client. Layers
+// on top of httpc_surface: autoredirect (301/302/303/307/308 method+body
+// rules, autoredirect=false, the no-error redirect cap), the cookie store +
+// resend, the {stream,self} and {stream,{self,once}} async message shapes,
+// async cancel_request, keep-alive connection reuse, named profiles,
+// get_options defaults, and gzip-is-not-decompressed. Every assertion matches
+// C BEAM (OTP 29.0.1 / inets-9.7, verified by running the fixture under real
+// `erl`). Source: sources/httpc_client_deep.erl.
+// ---------------------------------------------------------------------------
+static HTTPC_CLIENT_DEEP_BEAM: &[u8] = include_bytes!("../fixtures/httpc_client_deep.beam");
+
+// ---------------------------------------------------------------------------
 // httpd_serve_probe: differential probe of the inets `httpd` HTTP SERVER.
 // Boots httpd on a loopback port serving a hermetic tempdir, then drives raw
 // gen_tcp HTTP/1.1 requests (GET file/200, missing/404, HEAD, dir/403) at its
@@ -1745,6 +1757,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "inets_with_active_check" => INETS_WITH_ACTIVE_CHECK_BEAM,
         // Deep differential probe of the httpc HTTP client surface.
         "httpc_surface" => HTTPC_SURFACE_BEAM,
+        // Deep differential probe of httpc behaviours: redirects, cookies,
+        // streaming, async cancel, keep-alive, profiles, gzip.
+        "httpc_client_deep" => HTTPC_CLIENT_DEEP_BEAM,
         // Differential probe of the inets httpd HTTP SERVER (file serving).
         "httpd_serve_probe" => HTTPD_SERVE_PROBE_BEAM,
         "httpd_modchain_probe" => HTTPD_MODCHAIN_PROBE_BEAM,
@@ -2017,6 +2032,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ho_bif_oracle",
         "ho_bif_oracle_ext",
         "ho_bif_preempt",
+        "httpc_client_deep",
         "httpc_surface",
         "httpd_esi_callbacks",
         "httpd_modchain_probe",
