@@ -61,9 +61,21 @@ concurrent phases.
   `arena_minor_gc_escalates_to_major_after_fullsweep_after_minors` and
   the `*_zero_makes_every_gc_a_fullsweep` pair). A full sweep is also
   triggered when the old generation is full *at the start of a minor-GC
-  call*. Promotion that pushes old past its limit mid-minor-GC grows the
-  limit instead of escalating (single-pass minor is simpler and correct
-  at v0.2 scale).
+  call*. A minor sizes `old_limit` to the SURVIVORS it promotes in that
+  one collection, never to the cumulative old occupancy: a genuinely large
+  single-slot live set grows the limit to fit it (the oversized-live-set
+  `need` case), but a long-running garbage allocator that re-promotes a
+  trickle of soon-dead garbage leaves the limit at its floor, so the
+  accumulating cumulative old eventually crosses it and `old_full()` trips
+  on the next minor-GC call, forcing the reclaiming fullsweep. Sizing
+  `old_limit` to the cumulative occupancy instead was a latent runaway:
+  `old_full()` never tripped, no fullsweep ever fired, and promoted dead
+  terms accumulated in old forever (heap grew monotonically though the live
+  set was bounded). The single-pass minor never escalates *mid-call*; the
+  overflow it leaves is bounded by one collection's promotion and reclaimed
+  on the next call. Guarded by
+  `long_running_garbage_allocator_has_bounded_old_gen` (snapshot) /
+  `arena_long_running_garbage_allocator_has_bounded_old_gen` (arena).
 - **Post-fullsweep heap resize (grow + shrink).** After a major GC
   compacts survivors, `old_limit` (DREAM's analogue of OTP's post-sweep
   `HEAP_SIZE`) is recalibrated to occupancy, mirroring

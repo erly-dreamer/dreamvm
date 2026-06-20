@@ -625,18 +625,16 @@ impl ProcessHeap {
         dead.bulk_reclaim();
         self.install_arena();
 
-        // Grow limits on the SAME triggers as the snapshot model (lockstep).
-        // When the pre-GC young gen overflowed, snap the limit to fit that
-        // `need` in one shot (OTP `next_heap_size(MAX(size_before, need), 0)`,
-        // `erl_gc.c:1462`) rather than stepping a single table entry -- a
-        // `lists:seq(1, 100000)` burst jumps several entries at once.
-        if young_before >= self.young_limit {
-            self.young_limit = grow_to_fit(self.young_limit, young_before);
-        }
-        let old_now = self.old_region.len();
-        if old_now >= self.old_limit {
-            self.old_limit = grow_to_fit(self.old_limit, old_now);
-        }
+        // Shared OTP-faithful sizing (see `size_limits_after_minor`): young to
+        // the survivors, old fixed between fullsweeps. `survivors` is the arena
+        // analogue of the snapshot path's `kept`.
+        size_limits_after_minor(
+            &mut self.young_limit,
+            &mut self.old_limit,
+            survivors,
+            old_before,
+            old_after,
+        );
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
 
         GcStats {
@@ -660,6 +658,7 @@ impl ProcessHeap {
         }
 
         let young_before = self.young.len();
+        let old_before = self.old.len();
         let drained: Vec<Term> = self.young.drain(..).collect();
         let mut kept = 0usize;
         let mut dropped = 0usize;
@@ -684,19 +683,13 @@ impl ProcessHeap {
             }
         }
 
-        // Grow young limit if the pre-GC young gen had hit the limit
-        // (prepare for next allocation burst). Snap to fit the overflow `need`
-        // in one shot (OTP `next_heap_size(MAX(size_before, need), 0)`,
-        // `erl_gc.c:1462`) rather than stepping a single table entry.
-        if young_before >= self.young_limit {
-            self.young_limit = grow_to_fit(self.young_limit, young_before);
-        }
-
-        // Grow old limit if it is now under pressure -- snap to fit the
-        // survivors that just landed there in one shot.
-        if self.old.len() >= self.old_limit {
-            self.old_limit = grow_to_fit(self.old_limit, self.old.len());
-        }
+        size_limits_after_minor(
+            &mut self.young_limit,
+            &mut self.old_limit,
+            kept,
+            old_before,
+            self.old.len(),
+        );
 
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
 
@@ -813,23 +806,8 @@ impl ProcessHeap {
         dead_old.bulk_reclaim();
         self.install_arena();
 
-        // adjust_after_fullsweep sizing (the retained old_limit shrink/grow).
-        // The grow branch snaps to fit `need_after` in one shot, mirroring OTP's
-        // `next_heap_size(p, need_after, 0)` (`erl_gc.c:2042`).
-        let need_after = self.old_region.len();
-        if need_after >= self.old_limit {
-            self.old_limit = grow_to_fit(self.old_limit, need_after);
-        } else if 4 * need_after < self.old_limit && self.old_limit > INITIAL_HEAP_SIZE {
-            let wanted = 2 * need_after;
-            let shrunk = if wanted < INITIAL_HEAP_SIZE {
-                INITIAL_HEAP_SIZE
-            } else {
-                next_heap_size(wanted, 0)
-            };
-            if shrunk < self.old_limit {
-                self.old_limit = shrunk;
-            }
-        }
+        // adjust_after_fullsweep sizing -- shared with the snapshot major path.
+        self.old_limit = adjust_old_after_fullsweep(self.old_limit, self.old_region.len());
         self.minor_gc_count = 0;
 
         GcStats {
@@ -892,29 +870,7 @@ impl ProcessHeap {
         // the analogue of `need_after`. The grow and shrink branches are
         // mutually exclusive (occupancy is either at/over the limit, or well
         // under it, never both).
-        let need_after = self.old.len();
-        if need_after >= self.old_limit {
-            // Too small: snap to fit `need_after` in one shot, mirroring OTP's
-            // `next_heap_size(p, need_after, 0)` (`erl_gc.c:2042`).
-            self.old_limit = grow_to_fit(self.old_limit, need_after);
-        } else if 4 * need_after < self.old_limit && self.old_limit > INITIAL_HEAP_SIZE {
-            // Survivors need under 25% of capacity: shrink toward `2 *
-            // need_after`, snapped to an OTP table entry, floored at the
-            // minimum heap size. Mirrors the shrink branch:
-            //   wanted = 2 * need_after;
-            //   sz = wanted < min_heap_size ? min_heap_size
-            //                               : next_heap_size(wanted, 0);
-            // OTP only commits the shrink when `sz < HEAP_SIZE(p)`.
-            let wanted = 2 * need_after;
-            let shrunk = if wanted < INITIAL_HEAP_SIZE {
-                INITIAL_HEAP_SIZE
-            } else {
-                next_heap_size(wanted, 0)
-            };
-            if shrunk < self.old_limit {
-                self.old_limit = shrunk;
-            }
-        }
+        self.old_limit = adjust_old_after_fullsweep(self.old_limit, self.old.len());
 
         // Reset minor GC counter.
         self.minor_gc_count = 0;
@@ -1063,6 +1019,111 @@ fn grow_to_fit(current: usize, need: usize) -> usize {
         snapped
     };
     fit.max(current)
+}
+
+/// Resize the young and old generation limits after a minor collection, sharing
+/// the OTP-faithful sizing policy across the snapshot (`gc_minor_refs`) and arena
+/// (`gc_minor_arena`) collectors.
+///
+/// # The young limit -- size to survivors
+///
+/// `kept` is this collection's promotion count (the survivors). OTP sizes the
+/// post-minor young heap to the live set after the sweep (`need_after`,
+/// `erl_gc.c:1481`) and shrinks it when survivors collapse below a quarter of it,
+/// so a slot that allocates a burst of short-lived garbage and keeps almost
+/// nothing must NOT inflate the young limit to fit the garbage. In DREAM every
+/// survivor tenures straight to old, so `kept` is the live count to size to.
+/// `grow_to_fit` is monotonic, so a slot whose survivors fit the current limit
+/// leaves it untouched.
+///
+/// # The old limit -- fixed between fullsweeps (the runaway-bug fix)
+///
+/// C BEAM's old generation is a FIXED-size region between fullsweeps: it is sized
+/// once when first allocated (to `erts_next_heap_size(size_before, 1)`, the young
+/// occupancy being promoted -- `erl_gc.c:1414`/`1440`), then tenuring bumps
+/// `OLD_HTOP` toward the fixed `OLD_HEND` until the next minor's mature set will
+/// not fit, which forces a fullsweep (`erl_gc.c:1455` guard / `:1543`
+/// fallthrough). The fullsweep, and only the fullsweep, resizes old via
+/// `adjust_after_fullsweep` (`erl_gc.c:2030`).
+///
+/// So a minor grows `old_limit` ONLY when old was empty before this collection --
+/// the OTP "allocate the old heap" case -- sizing it to fit the promotion. After
+/// that the limit stays fixed: subsequent minors tenure into the headroom, and
+/// when cumulative old reaches the limit, `old_full()` trips on the next
+/// `gc_minor` call, escalating to a fullsweep that reclaims any dead promoted
+/// terms and (via `adjust_after_fullsweep`) re-sizes old to the true survivors.
+///
+/// The previous code grew `old_limit` to fit the CUMULATIVE old occupancy on
+/// every minor. For a long-running garbage allocator that re-promotes a trickle
+/// of soon-dead garbage each slot, cumulative old grew without bound and
+/// `old_limit` chased it, so `old_full()` never tripped, no fullsweep ever fired,
+/// and the dead promoted terms accumulated in old forever -- the heap grew
+/// monotonically though the live set was bounded. Keeping the limit fixed between
+/// fullsweeps is what bounds it.
+fn size_limits_after_minor(
+    young_limit: &mut usize,
+    old_limit: &mut usize,
+    kept: usize,
+    old_before: usize,
+    old_after: usize,
+) {
+    if kept >= *young_limit {
+        *young_limit = grow_to_fit(*young_limit, kept);
+    }
+    // First tenure into a previously-empty old generation: size old to fit the
+    // promotion (OTP's old-heap allocation sizing). Otherwise leave old_limit
+    // fixed so cumulative tenuring fills it and the next minor escalates.
+    if old_before == 0 && old_after >= *old_limit {
+        *old_limit = grow_to_fit(*old_limit, old_after);
+    }
+}
+
+/// Resize `old_limit` after a major (fullsweep) collection, mirroring OTP's
+/// `adjust_after_fullsweep` (`erl_gc.c:2031-2066`). Shared by the snapshot and
+/// arena major paths.
+///
+/// `need_after` is the post-sweep old occupancy (the true live survivors). A
+/// major is the only place `old_limit` is resized; between fullsweeps it stays
+/// fixed so the old-full trigger fires (see `size_limits_after_minor`).
+///
+/// - **Grow** when survivors meet or exceed the limit: snap to a table entry that
+///   leaves ~2x headroom (`next_heap_size(2 * need_after, 0)`). OTP sizes its
+///   post-fullsweep heap generously (`wanted = 3 * need_after` on the shrink
+///   side, and the old heap in practice runs several times the live set) so a
+///   process whose live old generation is still growing runs a span of minor GCs
+///   into the headroom before the next fullsweep, rather than escalating to a
+///   major on nearly every slot. A tight one-table-step grow made a
+///   monotonically-growing live structure thrash majors.
+/// - **Shrink** when survivors need under 25% of the limit, toward `2 *
+///   need_after` snapped to a table entry, floored at `INITIAL_HEAP_SIZE` -- the
+///   `adjust_after_fullsweep` shrink branch (only commit when it actually
+///   reduces the limit). This is what collapses the limit back after a
+///   long-running garbage allocator's fullsweep reclaims its promoted garbage.
+fn adjust_old_after_fullsweep(old_limit: usize, need_after: usize) -> usize {
+    if need_after >= old_limit {
+        // Grow with ~2x headroom so a still-growing live old generation runs
+        // minor GCs between fullsweeps instead of escalating to a major almost
+        // every slot. `grow_to_fit` guarantees the result strictly exceeds the
+        // occupancy and never drops below the current limit.
+        grow_to_fit(old_limit, 2 * need_after)
+    } else if 4 * need_after < old_limit && old_limit > INITIAL_HEAP_SIZE {
+        // Survivors need under 25% of capacity: shrink toward `2 * need_after`,
+        // snapped to a table entry, floored at the minimum heap size. OTP only
+        // commits the shrink when it actually reduces the limit.
+        let wanted = 2 * need_after;
+        let shrunk = if wanted < INITIAL_HEAP_SIZE {
+            INITIAL_HEAP_SIZE
+        } else {
+            next_heap_size(wanted, 0)
+        };
+        if shrunk < old_limit {
+            shrunk
+        } else {
+            old_limit
+        }
+    } else {
+        old_limit
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1406,6 +1467,146 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // Long-running garbage-allocating process: bounded heap (regression)
+    // ------------------------------------------------------------------
+    //
+    // The latent runaway bug (backlog "## GC + reduction model"): a process
+    // that allocates a lot of short-lived garbage over a long run, while its
+    // live set stays bounded, must have a BOUNDED heap -- it must stabilise,
+    // not grow monotonically. C BEAM achieves this because the old generation
+    // is a FIXED-size region during minor GC: once tenuring fills it, the next
+    // collection escalates to a fullsweep that reclaims dead promoted terms and
+    // resizes old to fit the actual survivors (`adjust_after_fullsweep`).
+    //
+    // Before the fix, DREAM grew `old_limit` lockstep with `old.len()` on every
+    // minor GC, so `old_full()` never tripped, a major never fired, and every
+    // re-promoted copy of the bounded live set accumulated in old FOREVER.
+
+    #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; arena build has its own below
+    fn long_running_garbage_allocator_has_bounded_old_gen() {
+        // The runaway shape: short-lived garbage that survives EXACTLY ONE minor
+        // GC (it is transiently reachable when the GC that tenures it runs, then
+        // dies) gets promoted to old and then accumulates there forever, because
+        // a major sweep never fires to reclaim it. A bounded live set is held
+        // across the whole run; the old gen must stabilise, not grow with the
+        // run length.
+        //
+        // Each slot:
+        //   1. allocate this slot's garbage AND root it -> the minor GC promotes
+        //      it to old (it is "live" this instant);
+        //   2. next slot, that garbage is no longer rooted -> it is dead in old,
+        //      reclaimable only by a fullsweep.
+        // Before the fix `old_limit` grew lockstep with the promoted garbage, so
+        // `old_full()` never tripped, no fullsweep ran, and old grew ~unbounded.
+        fn run(slots: usize) -> usize {
+            let mut heap = ProcessHeap::new();
+            // A bounded live set: allocate the keeper ONCE (a single physical
+            // term, as a live register would hold) and keep it rooted forever.
+            // Re-allocating it every slot would make the snapshot model's
+            // `=:=` liveness accumulate physical duplicates -- an artifact of the
+            // value model, not the bug under test -- so we stage it just once.
+            let keep = int(7_000_001);
+            heap.alloc(keep.clone());
+
+            let mut max_old_seen = 0usize;
+            for slot in 0..slots {
+                // This slot's garbage: a distinct value that is rooted only NOW
+                // (so this minor tenures it to old) and never again (so it is
+                // dead in old from the next slot on -- reclaimable only by a
+                // fullsweep).
+                let garbage = int(slot as i64);
+                heap.alloc(garbage.clone());
+
+                let roots = [garbage.clone(), keep.clone()];
+                heap.gc_minor(&roots, None);
+                max_old_seen = max_old_seen.max(heap.old_len());
+            }
+            // The keeper must survive every fullsweep.
+            assert!(heap.old.iter().any(|t| t == &keep), "live keeper survived");
+            max_old_seen
+        }
+
+        // The steady-state peak is governed by the old-gen size policy band, NOT
+        // the run length. A 10x-longer run must peak in the same bounded band.
+        let short = run(200);
+        let long = run(2_000);
+        assert!(
+            long < 1_024,
+            "old gen must stay bounded over a long run, peaked at {long} cells"
+        );
+        assert!(
+            long <= short + 512,
+            "old-gen peak must not scale with run length: short={short}, long={long}"
+        );
+    }
+
+    /// Arena-collector counterpart of `long_running_garbage_allocator_has_
+    /// bounded_old_gen`: the SHIPPED (`unsafe-arena`) minor/major path must also
+    /// keep the old region bounded for a long-running garbage allocator. Each
+    /// slot builds a short-lived cons spine into the young region that is rooted
+    /// only for the GC that tenures it, then dies; a single long-lived keeper
+    /// spine is held across the whole run. The old region must stabilise in the
+    /// old-gen size-policy band, not grow with the run length -- the fullsweep
+    /// triggered by `old_full()` reclaims the dead promoted cells.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn arena_long_running_garbage_allocator_has_bounded_old_gen() {
+        fn run(slots: usize) -> usize {
+            let mut heap = ProcessHeap::new();
+            heap.install_arena();
+
+            // The long-lived keeper: a small spine, rooted across every slot.
+            let mut keep = Term::cons(int(7_000_001), Term::cons(int(7_000_002), Term::nil()));
+
+            let mut max_old_seen = 0usize;
+            for slot in 0..slots {
+                // This slot's garbage: a fresh spine, rooted only for THIS minor
+                // (so it tenures), dead from the next slot on.
+                let mut garbage = Term::cons(
+                    int(slot as i64),
+                    Term::cons(int(slot as i64 + 1), Term::nil()),
+                );
+
+                crate::exit_arena();
+                {
+                    let mut roots = Rootset::with_capacity(2);
+                    roots.push(&mut keep);
+                    roots.push(&mut garbage);
+                    heap.gc_minor_roots(&mut roots, None);
+                }
+                max_old_seen = max_old_seen.max(heap.old_len());
+
+                // `garbage` is no longer rooted after this slot; its cells are
+                // dead in old, reclaimable only by a fullsweep. Forget the term
+                // (its cons cells are arena-owned; Drop is a no-op under the flip).
+                std::mem::forget(garbage);
+            }
+
+            // The keeper spine must still be intact after every fullsweep.
+            let (h, tl) = keep.as_cons().expect("keeper spine intact");
+            assert_eq!(h.as_int(), Some(7_000_001), "keeper head survived");
+            let (h2, _) = tl.as_cons().expect("keeper spine intact");
+            assert_eq!(h2.as_int(), Some(7_000_002), "keeper tail survived");
+
+            crate::exit_arena();
+            std::mem::forget(keep);
+            max_old_seen
+        }
+
+        let short = run(200);
+        let long = run(2_000);
+        assert!(
+            long < 4_096,
+            "arena old region must stay bounded over a long run, peaked at {long} cells"
+        );
+        assert!(
+            long <= short + 2_048,
+            "arena old-gen peak must not scale with run length: short={short}, long={long}"
+        );
+    }
+
+    // ------------------------------------------------------------------
     // Escalation: minor -> major on counter saturation
     // ------------------------------------------------------------------
 
@@ -1701,6 +1902,79 @@ mod tests {
             size = grow_to_fit(size, size);
             assert_eq!(size, expected, "growth sequence diverges from OTP table");
         }
+    }
+
+    #[test]
+    fn size_limits_after_minor_sizes_young_to_survivors_and_fixes_old() {
+        // The runaway-bug fix at unit level: `old_limit` grows ONLY on a first
+        // tenure into an empty old generation; once old is non-empty it stays
+        // fixed so cumulative tenuring fills it and a fullsweep is forced.
+
+        // Garbage burst, near-zero survivors: neither limit inflates.
+        let mut young = INITIAL_HEAP_SIZE;
+        let mut old = INITIAL_HEAP_SIZE * 2;
+        size_limits_after_minor(
+            &mut young, &mut old, /*kept*/ 2, /*old_before*/ 50, /*old_after*/ 52,
+        );
+        assert_eq!(
+            young, INITIAL_HEAP_SIZE,
+            "a 2-survivor burst must not grow young"
+        );
+        assert_eq!(
+            old,
+            INITIAL_HEAP_SIZE * 2,
+            "old stays fixed while old was non-empty"
+        );
+
+        // First tenure of a large live set into an empty old: old sizes to fit.
+        let mut young = INITIAL_HEAP_SIZE;
+        let mut old = INITIAL_HEAP_SIZE * 2; // 466
+        size_limits_after_minor(
+            &mut young, &mut old, /*kept*/ 1000, /*old_before*/ 0,
+            /*old_after*/ 1000,
+        );
+        assert!(
+            young > 1000,
+            "young grows to fit a 1000-survivor live set, got {young}"
+        );
+        assert!(
+            old > 1000,
+            "first tenure sizes old to fit the 1000-cell promotion, got {old}"
+        );
+
+        // A large promotion into an ALREADY-non-empty old does NOT grow old --
+        // the overflow is left for `old_full()` to catch on the next call.
+        let mut young = INITIAL_HEAP_SIZE;
+        let mut old = 466;
+        size_limits_after_minor(
+            &mut young, &mut old, /*kept*/ 800, /*old_before*/ 100,
+            /*old_after*/ 900,
+        );
+        assert_eq!(
+            old, 466,
+            "old stays fixed (will trip old_full next call), got {old}"
+        );
+    }
+
+    #[test]
+    fn adjust_old_after_fullsweep_grows_with_headroom_and_shrinks_on_collapse() {
+        // Grow branch: a full old generation gets ~2x headroom so a still-growing
+        // live structure runs minors between fullsweeps instead of thrashing
+        // majors. 1000 survivors at a 987 limit -> snap above 2*1000 = 2000.
+        let grown = adjust_old_after_fullsweep(987, 1000);
+        assert!(grown >= 2000, "grow must leave ~2x headroom, got {grown}");
+        assert_eq!(grown, next_heap_size(2000, 0));
+
+        // Shrink branch: survivors collapse to 1 from a large limit -> floor.
+        let shrunk = adjust_old_after_fullsweep(2586, 1);
+        assert_eq!(shrunk, INITIAL_HEAP_SIZE, "collapse shrinks to the floor");
+
+        // Healthy occupancy (above 25%, below the limit): no change.
+        let same = adjust_old_after_fullsweep(987, 400);
+        assert_eq!(
+            same, 987,
+            "occupancy in the healthy band leaves the limit alone"
+        );
     }
 
     // ------------------------------------------------------------------
