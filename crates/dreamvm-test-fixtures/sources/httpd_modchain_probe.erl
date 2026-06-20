@@ -54,6 +54,19 @@ run([Root, OutFile]) when is_list(Root), is_list(OutFile) ->
         filename:join(ProtectedDir, "classified.txt"),
         <<"top secret payload\n">>
     ),
+    %% A directory with NO index file -> mod_dir emits an HTML listing.
+    ListDir = filename:join(Root, "listme"),
+    ok = file:make_dir(ListDir),
+    ok = file:write_file(filename:join(ListDir, "a.txt"), <<"aaa\n">>),
+    ok = file:write_file(filename:join(ListDir, "b.txt"), <<"bbb\n">>),
+    %% A directory protected by `require_group` rather than `require_user`:
+    %% bob is a member of the "admins" group in the on-disk group file.
+    GroupDir = filename:join(Root, "grp"),
+    ok = file:make_dir(GroupDir),
+    ok = file:write_file(
+        filename:join(GroupDir, "g.txt"),
+        <<"group only payload\n">>
+    ),
 
     {ok, Pid} = inets:start(httpd, [
         {port, 0},
@@ -77,18 +90,29 @@ run([Root, OutFile]) when is_list(Root), is_list(OutFile) ->
             {auth_group_file, GroupFile},
             {require_user, ["alice"]}
         ]}},
+        %% A second protected directory gated by group membership.
+        {directory, {GroupDir, [
+            {auth_type, plain},
+            {auth_name, "DreamGroup"},
+            {auth_user_file, PasswdFile},
+            {auth_group_file, GroupFile},
+            {require_group, ["admins"]}
+        ]}},
         %% Order matters: mod_alias resolves the path, mod_auth gates it,
         %% mod_responsecontrol/mod_range act on conditional GETs, then
-        %% mod_get/mod_head serve. mod_esi short-circuits via the script alias.
+        %% mod_dir lists index-less directories, then mod_get/mod_head serve
+        %% files. mod_esi short-circuits via the script alias. mod_dir is placed
+        %% BEFORE mod_get so a directory request renders the HTML index listing
+        %% (mod_get would otherwise return 403 from file:open/2 -> eisdir).
         {modules, [
             mod_alias,
             mod_auth,
             mod_esi,
             mod_responsecontrol,
             mod_range,
+            mod_dir,
             mod_get,
-            mod_head,
-            mod_dir
+            mod_head
         ]}
     ]),
     [{port, Port}] = httpd:info(Pid, [port]),
@@ -102,6 +126,9 @@ run([Root, OutFile]) when is_list(Root), is_list(OutFile) ->
     %% Basic auth: base64("alice:wonderland") and a bad one.
     GoodCreds = base64:encode_to_string("alice:wonderland"),
     BadCreds = base64:encode_to_string("alice:wrongpass"),
+    %% Group-auth: bob is a member of "admins"; alice is not.
+    GroupCreds = base64:encode_to_string("bob:builder"),
+    NonGroupCreds = base64:encode_to_string("alice:wonderland"),
 
     Blocks = [
         scenario("ALIAS_REWRITE", Port,
@@ -121,6 +148,32 @@ run([Root, OutFile]) when is_list(Root), is_list(OutFile) ->
         scenario("RANGE_206", Port,
             "GET /data.txt HTTP/1.1\r\nHost: localhost\r\n"
             "Range: bytes=0-4\r\nConnection: close\r\n\r\n"),
+        %% mod_range: a SUFFIX range (last N bytes). Content-Range bytes=16-20/21.
+        scenario("RANGE_SUFFIX_206", Port,
+            "GET /ranges.txt HTTP/1.1\r\nHost: localhost\r\n"
+            "Range: bytes=-5\r\nConnection: close\r\n\r\n"),
+        %% mod_range: an OPEN range (offset to end). Content-Range bytes=15-20/21.
+        scenario("RANGE_OPEN_206", Port,
+            "GET /ranges.txt HTTP/1.1\r\nHost: localhost\r\n"
+            "Range: bytes=15-\r\nConnection: close\r\n\r\n"),
+        %% mod_range: a MULTI range -> multipart/byteranges with boundary parts.
+        scenario("RANGE_MULTI_206", Port,
+            "GET /ranges.txt HTTP/1.1\r\nHost: localhost\r\n"
+            "Range: bytes=0-3,8-11\r\nConnection: close\r\n\r\n"),
+        %% mod_range: an UNSATISFIABLE range -> 416 + error page (no body bytes).
+        scenario("RANGE_UNSAT_416", Port,
+            "GET /ranges.txt HTTP/1.1\r\nHost: localhost\r\n"
+            "Range: bytes=999-1099\r\nConnection: close\r\n\r\n"),
+        %% mod_esi: dump the STABLE ESI Env keys (script-environment contract).
+        scenario("ESI_ENV", Port,
+            "GET /cgi-bin/erl/httpd_esi_callbacks:dump_env?a=1&b=2 HTTP/1.1\r\n"
+            "Host: localhost\r\nConnection: close\r\n\r\n"),
+        %% mod_esi: a POST whose entity body becomes the handler Input.
+        scenario("ESI_POST", Port,
+            "POST /cgi-bin/erl/httpd_esi_callbacks:post_input HTTP/1.1\r\n"
+            "Host: localhost\r\nContent-Length: 9\r\n"
+            "Content-Type: application/x-www-form-urlencoded\r\n"
+            "Connection: close\r\n\r\nkey=value"),
         scenario("IF_MODIFIED_304", Port,
             "GET /index.html HTTP/1.1\r\nHost: localhost\r\n"
             "If-Modified-Since: " ++ LastMod ++ "\r\nConnection: close\r\n\r\n"),
@@ -131,7 +184,21 @@ run([Root, OutFile]) when is_list(Root), is_list(OutFile) ->
             "Authorization: Basic " ++ GoodCreds ++ "\r\nConnection: close\r\n\r\n"),
         scenario("AUTH_BAD_401", Port,
             "GET /secret/classified.txt HTTP/1.1\r\nHost: localhost\r\n"
-            "Authorization: Basic " ++ BadCreds ++ "\r\nConnection: close\r\n\r\n")
+            "Authorization: Basic " ++ BadCreds ++ "\r\nConnection: close\r\n\r\n"),
+        %% mod_auth require_group: bob (a member of "admins") is admitted.
+        scenario("AUTH_GROUP_200", Port,
+            "GET /grp/g.txt HTTP/1.1\r\nHost: localhost\r\n"
+            "Authorization: Basic " ++ GroupCreds ++ "\r\nConnection: close\r\n\r\n"),
+        %% mod_auth require_group: alice authenticates but is NOT in "admins" ->
+        %% 401 (valid password, failed group authorization).
+        scenario("AUTH_GROUP_DENIED_401", Port,
+            "GET /grp/g.txt HTTP/1.1\r\nHost: localhost\r\n"
+            "Authorization: Basic " ++ NonGroupCreds ++ "\r\nConnection: close\r\n\r\n"),
+        %% mod_dir: a directory with no index file -> HTML index listing. The
+        %% volatile per-entry Last-modified date + Size columns are folded by the
+        %% normalizer; the structure, links, and MIME column are the contract.
+        scenario("DIR_LISTING", Port,
+            "GET /listme/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
     ],
 
     ok = file:write_file(OutFile, iolist_to_binary(Blocks)),
@@ -149,14 +216,20 @@ seed_files(Root) ->
         filename:join(Root, "data.txt"),
         <<"plain text payload\n">>
     ),
+    %% A 21-byte file (0-20) with distinct bytes per offset so multi-range,
+    %% suffix, open, and unsatisfiable-range responses are byte-checkable.
+    ok = file:write_file(
+        filename:join(Root, "ranges.txt"),
+        <<"0123456789abcdefghij\n">>
+    ),
     ok.
 
 %% Plain on-disk passwd/group files in the mod_auth_plain format:
 %% passwd lines are "User:Password"; group lines are "GroupName: user1 user2".
 %% (See mod_auth_plain:parse_passwd/3 and parse_group/3.)
 seed_auth(PasswdFile, GroupFile) ->
-    ok = file:write_file(PasswdFile, <<"alice:wonderland\n">>),
-    ok = file:write_file(GroupFile, <<"users: alice\n">>),
+    ok = file:write_file(PasswdFile, <<"alice:wonderland\nbob:builder\n">>),
+    ok = file:write_file(GroupFile, <<"users: alice\nadmins: bob\n">>),
     ok.
 
 %% Issue a GET and pull the raw (un-normalized) Last-Modified header value so it
@@ -216,5 +289,19 @@ norm_line(Line) ->
         "etag:" ++ _ -> "ETag: <NORM>";
         "last-modified:" ++ _ -> "Last-Modified: <NORM>";
         "server:" ++ _ -> "Server: <NORM>";
-        _ -> Line
+        _ -> fold_body_dates(Line)
     end.
+
+%% The mod_dir HTML listing embeds a per-entry "Last modified" timestamp in the
+%% body (format `DD-Mon-YYYY HH:MM`, fixed width). The value reflects each file's
+%% on-disk mtime, which differs between the DREAM and C BEAM runs (separate temp
+%% dirs created microseconds apart) -- but the byte LENGTH is constant, so
+%% Content-Length stays stable. Fold the date value (not its width) to a fixed
+%% token so the listing's structure, links, and MIME column remain the contract.
+fold_body_dates(Line) ->
+    re:replace(
+        Line,
+        "\\d{2}-[A-Z][a-z]{2}-\\d{4} \\d{2}:\\d{2}",
+        "<MTIME-NORM>",
+        [global, {return, list}]
+    ).

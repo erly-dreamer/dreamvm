@@ -13,10 +13,19 @@
 //! | ESI_STATUS_201    | `mod_esi`            | `status:` pseudo-header -> 201     |
 //! | ESI_CRASH_500     | `mod_esi`/`httpd_response` | handler raises -> 500 page   |
 //! | RANGE_206         | `mod_range`          | `Range:` -> 206 + Content-Range   |
+//! | RANGE_SUFFIX_206  | `mod_range`          | `bytes=-N` suffix range -> 206    |
+//! | RANGE_OPEN_206    | `mod_range`          | `bytes=N-` open range -> 206      |
+//! | RANGE_MULTI_206   | `mod_range`          | multi-range -> multipart/byteranges |
+//! | RANGE_UNSAT_416   | `mod_range`          | unsatisfiable range -> 416        |
+//! | ESI_ENV           | `mod_esi`/`httpd_script_env` | stable ESI Env keys       |
+//! | ESI_POST          | `mod_esi`            | POST entity body -> handler Input |
 //! | IF_MODIFIED_304   | `mod_responsecontrol`| `If-Modified-Since:` -> 304        |
 //! | AUTH_NO_CREDS_401 | `mod_auth`           | 401 + `WWW-Authenticate: Basic`   |
 //! | AUTH_GOOD_200     | `mod_auth`           | valid Basic creds -> 200 + body   |
 //! | AUTH_BAD_401      | `mod_auth`           | bad Basic creds -> 401            |
+//! | AUTH_GROUP_200    | `mod_auth`           | `require_group` member -> 200     |
+//! | AUTH_GROUP_DENIED_401 | `mod_auth`       | authed non-member -> 401          |
+//! | DIR_LISTING       | `mod_dir`            | HTML index listing (dates folded) |
 //!
 //! ## Why this is a strong result
 //!
@@ -264,12 +273,27 @@ fn httpd_mod_chain_matches_c_beam() {
 
     // C BEAM oracle (live, from the identical fixtures).
     let oracle = otp_oracle(&otp_root, &fixtures_dir);
-    assert!(
-        oracle.contains("===BEGIN ALIAS_REWRITE===")
-            && oracle.contains("===BEGIN ESI_HELLO===")
-            && oracle.contains("===BEGIN AUTH_GOOD_200==="),
-        "oracle output malformed:\n{oracle}"
-    );
+    // Every scenario block must be present, so a future regression that drops a
+    // scenario (rather than diverging within one) still fails this test loudly.
+    for marker in [
+        "===BEGIN ALIAS_REWRITE===",
+        "===BEGIN ESI_HELLO===",
+        "===BEGIN AUTH_GOOD_200===",
+        "===BEGIN RANGE_SUFFIX_206===",
+        "===BEGIN RANGE_OPEN_206===",
+        "===BEGIN RANGE_MULTI_206===",
+        "===BEGIN RANGE_UNSAT_416===",
+        "===BEGIN ESI_ENV===",
+        "===BEGIN ESI_POST===",
+        "===BEGIN AUTH_GROUP_200===",
+        "===BEGIN AUTH_GROUP_DENIED_401===",
+        "===BEGIN DIR_LISTING===",
+    ] {
+        assert!(
+            oracle.contains(marker),
+            "oracle missing scenario block {marker}:\n{oracle}"
+        );
+    }
 
     // DREAM run.
     let dream = dream_run(&otp_ebins, &fixtures_dir);
