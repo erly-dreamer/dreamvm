@@ -1492,6 +1492,15 @@ static G7_BRUTAL_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g7_brutal_sup.bea
 static G7_SHUTDOWN_ORDER_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/g7_shutdown_order_driver.beam");
 
+// gss: the COMPOSED gen_server / sys / proc_lib stress battery. A feature-rich
+// worker (gss_worker), its supervised+registered variant (gss_worker_named),
+// a one_for_one supervisor (gss_sup), and the interleaved-sequence driver
+// (gss_composed_driver) that self-checks every leg against OTP 29.0.1.
+static GSS_WORKER_BEAM: &[u8] = include_bytes!("../fixtures/gss_worker.beam");
+static GSS_WORKER_NAMED_BEAM: &[u8] = include_bytes!("../fixtures/gss_worker_named.beam");
+static GSS_SUP_BEAM: &[u8] = include_bytes!("../fixtures/gss_sup.beam");
+static GSS_COMPOSED_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/gss_composed_driver.beam");
+
 // ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
 // Source: OTP 29.0.1, stdlib-8.0, kernel-11.0.1.
@@ -1813,6 +1822,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g7_order_sup" => G7_ORDER_SUP_BEAM,
         "g7_brutal_sup" => G7_BRUTAL_SUP_BEAM,
         "g7_shutdown_order_driver" => G7_SHUTDOWN_ORDER_DRIVER_BEAM,
+        "gss_worker" => GSS_WORKER_BEAM,
+        "gss_worker_named" => GSS_WORKER_NAMED_BEAM,
+        "gss_sup" => GSS_SUP_BEAM,
+        "gss_composed_driver" => GSS_COMPOSED_DRIVER_BEAM,
         "select_arity_test" => SELECT_ARITY_TEST_BEAM,
         "trim_test" => TRIM_TEST_BEAM,
         "try_catch_test" => TRY_CATCH_TEST_BEAM,
