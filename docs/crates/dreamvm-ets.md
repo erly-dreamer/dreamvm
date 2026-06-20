@@ -90,7 +90,15 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
 
 - Four table types: `set`, `ordered_set`, `bag`, `duplicate_bag`.
 - Backends: `HashMap<Term, Vec<Term>>` for set/bag/duplicate_bag; `BTreeMap`
-  for `ordered_set`.
+  for `ordered_set`. The set/bag `HashMap` uses a fixed-seed hasher
+  (`table::DetHasher`, `BuildHasherDefault<DefaultHasher>`) rather than the
+  std `RandomState`. OTP's `set`/`bag` traversal order is documented as
+  unspecified, so DREAM does not reproduce C BEAM's exact `erl_db_hash.c`
+  bucket order, but C BEAM's order is *deterministic* for a given insertion
+  sequence -- a re-run backup or an `mnesia:restore` table list must not
+  shuffle per VM start. `RandomState` seeds from the OS per process, which
+  broke that determinism; the fixed seed restores it. (Cross-VM-portable
+  tests still sort set results.)
 - Table-level `RwLock` for concurrent read access.
 - Core BIFs shipped (51 registry entries: 49 regular `ets:*/N` MFAs in
   `ETS_BIF_REGISTRY` + 2 higher-order MFAs, `foldl/3` / `foldr/3`, in

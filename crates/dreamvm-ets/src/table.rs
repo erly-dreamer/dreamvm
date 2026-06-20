@@ -48,7 +48,9 @@
 //! implementation requires per-key sharding + lock-free reads; deferred to
 //! v0.4 alongside the concurrent scheduler.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasherDefault;
 use std::sync::RwLock;
 
 use num_bigint::BigInt as NumBigInt;
@@ -426,6 +428,15 @@ impl PartialEq<Term> for Stored {
     }
 }
 
+/// Fixed-seed `BuildHasher` for the `set` / `bag` hash backend.
+///
+/// `BuildHasherDefault<DefaultHasher>` constructs a `DefaultHasher` seeded with
+/// fixed constants (SipHash-1-3 with zero keys) rather than the per-process
+/// random seed `RandomState` uses. That makes `HashMap` iteration order a pure
+/// function of the insertion sequence -- deterministic across VM starts, the way
+/// C BEAM's `set` order is. See the `TableBackend::Hash` doc comment.
+pub(crate) type DetHasher = BuildHasherDefault<DefaultHasher>;
+
 /// # Storage shape
 ///
 /// All variants store `Vec<Stored>` as the value, even for `set` and
@@ -437,7 +448,21 @@ pub(crate) enum TableBackend {
     /// `set` and `bag` / `duplicate_bag` backed by `HashMap`.
     ///
     /// OTP: `DbTableHash` in `erl_db_hash.h`.
-    Hash(HashMap<Term, Vec<Stored>>),
+    ///
+    /// The map uses a *fixed-seed* hasher (`DetHasher`) rather than the
+    /// standard-library default. OTP's `set` / `bag` traversal order is
+    /// documented as unspecified, so DREAM cannot (and need not) reproduce C
+    /// BEAM's exact `erl_db_hash.c` bucket order without replicating its linear-
+    /// hash split sequence. But C BEAM's order is at least *deterministic* for a
+    /// given insertion sequence: the same data backed up twice yields a byte-
+    /// identical file, the same `ets:tab2list` twice yields the same list. Rust's
+    /// default `HashMap` seeds `RandomState` from the OS RNG per process, so its
+    /// iteration order changes every VM start -- a real, observable divergence
+    /// (e.g. `mnesia:restore`'s returned table list, or a re-run backup, would
+    /// differ run-to-run on DREAM while staying stable on C BEAM). A fixed seed
+    /// removes that nondeterminism without paying for a full db_hash port; tests
+    /// that need a portable order across the two VMs still sort.
+    Hash(HashMap<Term, Vec<Stored>, DetHasher>),
     /// `ordered_set` backed by `BTreeMap`.
     ///
     /// OTP: `DbTableTree` in `erl_db_tree.h` (AVL backend). At v0.3 DREAM
@@ -554,7 +579,7 @@ impl Table {
     pub(crate) fn new(id: u64, name: Option<Term>, owner: ErlPid, opts: TableOptions) -> Self {
         let backend = match opts.table_type {
             TableType::Set | TableType::Bag | TableType::DuplicateBag => {
-                TableBackend::Hash(HashMap::new())
+                TableBackend::Hash(HashMap::default())
             }
             TableType::OrderedSet => TableBackend::BTree(BTreeMap::new()),
         };
@@ -2165,6 +2190,34 @@ mod tests {
         t.insert_one(tuple_obj(2, 20)).unwrap();
         let all = t.tab2list();
         assert_eq!(all.len(), 2);
+    }
+
+    /// The `set` / `bag` hash backend iterates in a *deterministic* order for a
+    /// given insertion sequence. C BEAM's `erl_db_hash.c` order is unspecified
+    /// but stable run-to-run; DREAM must be stable too (a re-run backup, or
+    /// `mnesia:restore`'s returned table list, must not shuffle every VM start).
+    /// The default `HashMap` (`RandomState`) seeds from the OS per map, so two
+    /// equally-built tables would iterate differently; the fixed-seed `DetHasher`
+    /// makes them identical. This test fails if the backend reverts to
+    /// `RandomState`.
+    #[test]
+    fn set_iteration_order_is_deterministic() {
+        let build = || {
+            let t = make_table(TableType::Set);
+            // A spread of keys so the hash distributes across buckets.
+            for k in [7, 3, 11, 1, 19, 5, 13, 2, 17, 23] {
+                t.insert_one(tuple_obj(k, k * 10)).unwrap();
+            }
+            t.tab2list()
+        };
+        let a = build();
+        let b = build();
+        assert_eq!(a.len(), 10);
+        assert_eq!(
+            a, b,
+            "set hash iteration order must be stable across identically-built \
+             tables (fixed-seed hasher); a RandomState backend shuffles it"
+        );
     }
 
     // -----------------------------------------------------------------------
