@@ -318,6 +318,47 @@ vs OTP's `[{127,0,0,1},{127,0,0,1}]`. The resolved address *set* is identical;
 only OTP's incidental multiplicity differs. Consistent with the pre-existing
 `gethostbyname/1,2` BIF.
 
+### `inet_res` / `inet_dns` DNS codec + resolver (verified differentially)
+
+DREAM ships **no** native intercept for `inet_dns` (the DNS wire codec) or
+`inet_res` (the DNS resolver) -- it loads the real OTP `.beam` bytecode and runs
+it on its own interpreter. The DNS message codec (`inet_dns:encode/1` +
+`decode/1`) is therefore a byte-comparable, fully deterministic surface and was
+swept against OTP 29.0.1: encode of A / MX / AAAA queries (incl. two-question
+name compression), an A-record answer, and the EDNS0 OPT pseudo-record produce
+byte-identical wire output; decode of every RR type DREAM's consumers see (a /
+aaaa / cname / mx / ns / soa / txt / srv / ptr / caa / naptr / ds / dnskey /
+rrsig / uri / loc), name-compression pointer following (incl.
+pointer-to-pointer and a self-referential loop -> `{error, formerr}`), the EDNS0
+OPT additional record, the mDNS unicast/cache-flush class bit (`decode/2`
+Mdns true strips it + parses, false preserves the raw `class` integer),
+multi-string + empty TXT, and malformed inputs (truncated RDATA / empty buffer)
+all parse to OTP-identical shapes -- including OTP's quirk of returning the
+RDATA verbatim binary (with a numeric `type`) for DS/DNSKEY/RRSIG, which OTP's
+`inet_dns` does *not* structure-parse. Round-trip (decode then re-encode) is
+byte-stable. Guard: `dreamvm-cli`'s `dream_inet_dns_codec_diff.rs`
+(`dns_codec_matches_otp`, 39 records).
+
+**`gen_udp:open(-1, _)` bind sentinel -- CLOSED** (surfaced by this sweep).
+`inet_res:udp_connect_fam/4` (`inet_res.erl:1147`) opens its query socket via
+`gen_udp:open(-1, [{active,false},binary,Fam])`. Port `-1` is OTP's internal
+sentinel for a bound port with stronger source-port randomization than a plain
+ephemeral bind -- a kernel-side hardening detail with no BEAM-observable
+difference. DREAM's `gen_udp:open` BIF rejected `-1` with `badarg`, so *every*
+`inet_res:resolve` / `lookup` crashed `{caught, error, badarg}` in
+`udp_connect_fam/4` before sending a single packet (OTP returns
+`{error, econnrefused}` / `[]` against a dead server). Fix: a dedicated
+`parse_bind_port` (`udp.rs`) accepts `-1` and maps it onto port `0` (OS-assigned
+ephemeral) at the four open entry points (`gen_udp:open/1,2`,
+`inet_udp:open/1,2`); the strict `parse_port` used by `send`/`connect`/dest-tuple
+parsing is unchanged (`-1` still `badarg` there). After the fix
+`inet_res:resolve` reaches the wire and a live in-process canned-answer round-trip
+decodes the A record byte-identically to OTP. Guard:
+`dream_inet_dns_codec_diff.rs` (`resolver_query_path_matches_otp`) +
+`udp.rs` unit tests (`udp_open_bind_sentinel_minus_one_returns_socket`,
+`parse_bind_port_only_relaxes_minus_one`). OTP source:
+`lib/kernel/src/inet_res.erl:1141-1147`.
+
 ### inet IP-address parsers (`address.rs`, v0.6)
 
 Pure value transforms (no socket, no I/O) -- OTP's `inet_parse` family:

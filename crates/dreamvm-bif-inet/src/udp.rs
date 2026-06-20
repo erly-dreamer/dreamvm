@@ -380,6 +380,23 @@ fn parse_port(t: &Term) -> Result<u16, Exception> {
     }
 }
 
+/// Parse a *bind* port for `gen_udp:open` / `inet_udp:open`. Accepts the same
+/// `0..=65535` range as [`parse_port`] plus the internal sentinel `-1`, which
+/// OTP's `inet_res:udp_connect_fam/4` passes to `gen_udp:open(-1, ...)` to
+/// request a bound port with stronger source-port randomization than a plain
+/// ephemeral bind. The randomization is a kernel-side hardening detail with no
+/// BEAM-observable difference, so DREAM maps `-1` onto port `0` (OS-assigned
+/// ephemeral); the resulting socket is behaviourally identical. Before this,
+/// `gen_udp:open(-1, _)` raised `badarg`, which crashed every `inet_res:resolve`
+/// / `lookup` query (the resolver could never open its query socket).
+/// OTP source: `lib/kernel/src/inet_res.erl:1141-1147`.
+fn parse_bind_port(t: &Term) -> Result<u16, Exception> {
+    match t.view() {
+        ReprView::Int(-1) => Ok(0),
+        _ => parse_port(t),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Open-options parser
 // ---------------------------------------------------------------------------
@@ -599,7 +616,7 @@ fn spawn_udp_reader(
 /// OTP: `lib/kernel/src/gen_udp.erl:open/1`
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "open", arity = 1, cost = 15)]
 pub fn bif_udp_open_1(port_term: Term) -> Result<Term, Exception> {
-    let port = parse_port(&port_term)?;
+    let port = parse_bind_port(&port_term)?;
     bif_udp_open_impl(port, Term::nil())
 }
 
@@ -617,7 +634,7 @@ pub fn bif_udp_open_1(port_term: Term) -> Result<Term, Exception> {
 /// OTP: `lib/kernel/src/gen_udp.erl:open/2`
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "open", arity = 2, cost = 15)]
 pub fn bif_udp_open_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
-    let port = parse_port(&port_term)?;
+    let port = parse_bind_port(&port_term)?;
     bif_udp_open_impl(port, opts)
 }
 
@@ -758,7 +775,7 @@ fn boot_probe_udp_open(port: u16, opts: Term) -> Term {
 /// intercept routing to DREAM's native UDP open.
 #[dreamvm_bif_macro::bif(module = "inet_udp", name = "open", arity = 1, cost = 15)]
 pub fn bif_inet_udp_open_1(port_term: Term) -> Result<Term, Exception> {
-    let port = parse_port(&port_term)?;
+    let port = parse_bind_port(&port_term)?;
     Ok(boot_probe_udp_open(port, Term::nil()))
 }
 
@@ -766,7 +783,7 @@ pub fn bif_inet_udp_open_1(port_term: Term) -> Result<Term, Exception> {
 /// intercept routing to DREAM's native UDP open.
 #[dreamvm_bif_macro::bif(module = "inet_udp", name = "open", arity = 2, cost = 15)]
 pub fn bif_inet_udp_open_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
-    let port = parse_port(&port_term)?;
+    let port = parse_bind_port(&port_term)?;
     Ok(boot_probe_udp_open(port, opts))
 }
 
@@ -2123,6 +2140,48 @@ mod tests {
             bif_udp_open_1_inner(int(70000)).is_err(),
             "port 70000 must badarg"
         );
+    }
+
+    /// `gen_udp:open(-1, _)` is OTP's internal "randomized bind port" sentinel,
+    /// used by `inet_res:udp_connect_fam/4` for every resolver query socket.
+    /// DREAM must accept it (mapping to an ephemeral bind), not raise `badarg`.
+    /// Before the `parse_bind_port` fix this crashed every `inet_res:resolve`.
+    /// OTP source: `lib/kernel/src/inet_res.erl:1141-1147`.
+    #[test]
+    fn udp_open_bind_sentinel_minus_one_returns_socket() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let r1 = bif_udp_open_1_inner(int(-1)).expect("open(-1) must not raise");
+        assert!(is_ok(&r1), "open(-1) must return {{ok, Socket}}: {r1:?}");
+        let _ = bif_udp_close_1_inner(rref_of(&r1));
+
+        // The arity-2 path inet_res actually uses: [{active,false}, binary, inet].
+        let opts = list(vec![
+            tuple(vec![atom_term("active"), atom_term("false")]),
+            atom_term("binary"),
+            atom_term("inet"),
+        ]);
+        let r2 = bif_udp_open_2_inner(int(-1), opts).expect("open(-1, _) must not raise");
+        assert!(
+            is_ok(&r2),
+            "open(-1, Opts) must return {{ok, Socket}}: {r2:?}"
+        );
+        let _ = bif_udp_close_1_inner(rref_of(&r2));
+    }
+
+    /// `parse_bind_port` accepts `-1` (-> ephemeral 0) only for the open path;
+    /// any other negative or out-of-range value still rejects, and the strict
+    /// `parse_port` used by send/connect never accepts `-1`.
+    #[test]
+    fn parse_bind_port_only_relaxes_minus_one() {
+        assert_eq!(parse_bind_port(&int(-1)).expect("-1 maps to 0"), 0);
+        assert_eq!(parse_bind_port(&int(0)).expect("0 stays 0"), 0);
+        assert_eq!(parse_bind_port(&int(53)).expect("53 stays 53"), 53);
+        assert!(parse_bind_port(&int(-2)).is_err(), "-2 still badarg");
+        assert!(parse_bind_port(&int(70000)).is_err(), "70000 still badarg");
+        // The strict send/connect parser never accepts the sentinel.
+        assert!(parse_port(&int(-1)).is_err(), "parse_port rejects -1");
     }
 
     /// OTP's option encoder (`prim_inet:enc_opt_val`) throws `einval` for a
