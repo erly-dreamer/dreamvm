@@ -192,6 +192,105 @@ fn crypto_one_time_matches_otp() {
 }
 
 // ---------------------------------------------------------------------------
+// des_ede3_cbc -- 3-key Triple DES, the cipher beam_lib uses to encrypt and
+// decrypt debug_info (`crypto:crypto_one_time(des_ede3_cbc, Key, IVec, Bin, _)`,
+// lib/stdlib/src/beam_lib.erl:1412 + compile.erl's encrypt path). 24-byte key,
+// 8-byte IV, 8-byte block. KAT captured from OTP 29.0.1 via escript.
+// ---------------------------------------------------------------------------
+
+const DES3_KEY: &[u8] = &[
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01,
+    0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23,
+];
+const DES3_IV: &[u8] = &[0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef];
+
+#[test]
+fn des_ede3_cbc_matches_otp() {
+    let table = BifTable::new();
+    // (plaintext, expected_ciphertext_hex) captured from OTP 29.0.1.
+    let vectors: &[(&[u8], &str)] = &[
+        (b"ABCDEFGH01234567", "a5f872e615b629958172fe33122468b9"),
+        (b"12345678", "0ef4c6ee956e0863"),
+    ];
+    for (pt, expected) in vectors {
+        let ct = call(
+            &table,
+            "crypto_one_time",
+            &[
+                atom("des_ede3_cbc"),
+                bin(DES3_KEY),
+                bin(DES3_IV),
+                bin(pt),
+                atom("true"),
+            ],
+        )
+        .unwrap_or_else(|e| panic!("des_ede3_cbc encrypt raised {}", error_reason(&e)));
+        assert_eq!(
+            hex(&term_bytes(&ct)),
+            *expected,
+            "des_ede3_cbc ciphertext must match OTP 29.0.1"
+        );
+
+        // Decrypt must round-trip.
+        let dec = call(
+            &table,
+            "crypto_one_time",
+            &[
+                atom("des_ede3_cbc"),
+                bin(DES3_KEY),
+                bin(DES3_IV),
+                bin(&from_hex(expected)),
+                atom("false"),
+            ],
+        )
+        .unwrap_or_else(|e| panic!("des_ede3_cbc decrypt raised {}", error_reason(&e)));
+        assert_eq!(
+            term_bytes(&dec),
+            *pt,
+            "des_ede3_cbc decrypt must round-trip to the plaintext"
+        );
+    }
+}
+
+#[test]
+fn des_ede3_cbc_bad_key_len_is_badarg() {
+    let table = BifTable::new();
+    // des_ede3_cbc demands a 24-byte key; a 16-byte key is rejected by OTP.
+    let err = call(
+        &table,
+        "crypto_one_time",
+        &[
+            atom("des_ede3_cbc"),
+            bin(K16),
+            bin(DES3_IV),
+            bin(b"12345678"),
+            atom("true"),
+        ],
+    )
+    .expect_err("16-byte key for des_ede3_cbc must fail");
+    assert_eq!(error_reason(&err), "badarg");
+}
+
+#[test]
+fn des_ede3_cbc_short_iv_is_badarg() {
+    let table = BifTable::new();
+    // 8-byte IV is correct; a 16-byte IV is wrong for an 8-byte-block cipher.
+    let err = call(
+        &table,
+        "crypto_one_time",
+        &[
+            atom("des_ede3_cbc"),
+            bin(DES3_KEY),
+            bin(IV16),
+            bin(b"12345678"),
+            atom("true"),
+        ],
+    )
+    .expect_err("16-byte IV for des_ede3_cbc must fail");
+    assert_eq!(error_reason(&err), "badarg");
+}
+
+// ---------------------------------------------------------------------------
 // Streaming init/update/final must equal the one-shot ciphertext
 // ---------------------------------------------------------------------------
 

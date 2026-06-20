@@ -201,8 +201,22 @@ Two BEAM-compat contracts that differ from the rest of the crypto surface:
 
   Supported ciphers: `aes_128_cbc`, `aes_192_cbc`, `aes_256_cbc` (and alias `aes_cbc`);
   `aes_128_ctr`, `aes_192_ctr`, `aes_256_ctr` (and alias `aes_ctr`);
-  `aes_128_ecb`, `aes_192_ecb`, `aes_256_ecb` (and alias `aes_ecb`); and
-  `chacha20`.
+  `aes_128_ecb`, `aes_192_ecb`, `aes_256_ecb` (and alias `aes_ecb`);
+  `chacha20`; and `des_ede3_cbc` (alias `des3_cbc`).
+
+  - **`des_ede3_cbc`** is 3-key Triple-DES in CBC mode (24-byte key, 8-byte IV,
+    8-byte block). It is wired specifically because `beam_lib` encrypts and
+    decrypts `debug_info` with it: `compile:file(_, [{debug_info_key, {des3_cbc,
+    Key}}])` encrypts via `crypto:crypto_one_time(des_ede3_cbc, ...)` and
+    `beam_lib:chunks(_, [debug_info])` decrypts via the same MFA
+    (`lib/stdlib/src/beam_lib.erl` `decrypt_chunk/5`, `lib/compiler/src/compile.erl`
+    `encrypt_debug_info/3`). Without it the encrypted-debug-info path returned
+    `notsup`/`error` instead of OTP's `{ok, Mod, Bin}`. Backend: `des` 0.8
+    (cipher 0.4 ecosystem); the CBC chaining is a hand-rolled 8-byte loop
+    mirroring AES-CBC (the `cbc` mode crate is on cipher 0.5, incompatible with
+    the 0.4 aes/ctr/des stack). KAT-pinned against OTP 29.0.1 in
+    `tests/cipher_oracle.rs`; the end-to-end beam_lib round trip is covered by
+    `crates/dreamvm/tests/beam_lib_encrypted_debug_info_probe.rs`.
 
   - **ECB** (`aes_*_ecb`) is the /4 form (no IV): each 16-byte block is
     enciphered independently, no chaining, no padding (block-aligned input

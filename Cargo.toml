@@ -281,6 +281,13 @@ chacha20 = "0.9"
 # NOTE: aes 0.9+ uses cipher 0.5 which is incompatible with cmac/ctr/aes-gcm stable.
 aes = "0.8"
 ctr = "0.9"
+# des 0.8: the 3-key Triple-DES block cipher (cipher 0.4 ecosystem, same as
+# aes 0.8 / ctr 0.9 -- des 0.9 jumps to cipher 0.5 and would split the
+# ecosystem). Backs `crypto:crypto_one_time(des_ede3_cbc, ...)`, the cipher
+# beam_lib uses to encrypt/decrypt debug_info (lib/stdlib beam_lib.erl,
+# lib/compiler compile.erl encrypt path). CBC chaining is hand-rolled over its
+# 8-byte block, mirroring the AES-CBC loop.
+des = "0.8"
 poly1305 = "0.9"
 cmac = "0.7"
 rsa = { version = "0.9", features = [] }

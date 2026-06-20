@@ -45,6 +45,9 @@ chacha20poly1305 = { workspace = true }
 chacha20 = { workspace = true }
 aes = { workspace = true }
 ctr = { workspace = true }
+# 3-key Triple-DES: backs crypto:crypto_one_time(des_ede3_cbc, ...), the cipher
+# beam_lib uses for encrypted debug_info (CBC chaining hand-rolled in cipher.rs).
+des = { workspace = true }
 poly1305 = { workspace = true }
 cmac = { workspace = true }
 rsa = { workspace = true }

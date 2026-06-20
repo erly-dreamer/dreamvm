@@ -132,6 +132,59 @@ impl CtrState {
     }
 }
 
+/// 3-key Triple-DES CBC state (8-byte block, 24-byte key, 8-byte IV).
+///
+/// Backs `crypto:crypto_one_time(des_ede3_cbc, ...)` -- the only non-AES block
+/// cipher DREAM wires, present because `beam_lib` encrypts/decrypts `debug_info`
+/// with it (`lib/stdlib/src/beam_lib.erl` `decrypt_chunk/5`, the compiler's
+/// `encrypt_debug_info/3`). Triple-DES has an 8-byte block, so the CBC chaining
+/// is a dedicated 8-byte loop mirroring the 16-byte AES-CBC path below.
+#[derive(Clone)]
+struct Des3CbcState {
+    key: [u8; 24],
+    iv: [u8; 8],
+    encrypt: bool,
+}
+
+impl Des3CbcState {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
+        // Hand-rolled 8-byte CBC over the cipher-0.4 `des::TdesEde3` block
+        // cipher, mirroring the AES-CBC loop below (the `cbc` mode crate is on
+        // cipher 0.5, incompatible with the 0.4 ecosystem aes/ctr/des use).
+        use des::cipher::generic_array::GenericArray;
+        use des::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+        if !data.len().is_multiple_of(8) {
+            return Err(Exception::error(Term::atom(atom_badarg().clone())));
+        }
+        let badarg = || Exception::error(Term::atom(atom_badarg().clone()));
+        let cipher = des::TdesEde3::new_from_slice(&self.key).map_err(|_| badarg())?;
+        let mut out = vec![0u8; data.len()];
+        if self.encrypt {
+            for (block_in, block_out) in data.chunks(8).zip(out.chunks_mut(8)) {
+                let mut xored = [0u8; 8];
+                for i in 0..8 {
+                    xored[i] = block_in[i] ^ self.iv[i];
+                }
+                let mut ga = GenericArray::clone_from_slice(&xored);
+                cipher.encrypt_block(&mut ga);
+                block_out.copy_from_slice(ga.as_slice());
+                self.iv.copy_from_slice(ga.as_slice());
+            }
+        } else {
+            for (block_in, block_out) in data.chunks(8).zip(out.chunks_mut(8)) {
+                let next_iv: [u8; 8] = block_in.try_into().expect("8-byte chunk");
+                let mut ga = GenericArray::clone_from_slice(block_in);
+                cipher.decrypt_block(&mut ga);
+                for i in 0..8 {
+                    block_out[i] = ga[i] ^ self.iv[i];
+                }
+                self.iv = next_iv;
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// ECB state: key only, encrypt direction. No IV, no chaining -- each block is
 /// enciphered independently (OpenSSL EVP_aes_*_ecb, no padding).
 #[derive(Clone)]
@@ -221,6 +274,7 @@ impl Clone for ChaCha20State {
 #[derive(Clone)]
 enum CipherStateInner {
     Cbc(CbcState),
+    Des3Cbc(Des3CbcState),
     Ctr(CtrState),
     Ecb(EcbState),
     ChaCha20(ChaCha20State),
@@ -230,6 +284,7 @@ impl CipherStateInner {
     fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
         match self {
             Self::Cbc(s) => s.update(data),
+            Self::Des3Cbc(s) => s.update(data),
             Self::Ctr(s) => Ok(s.update(data)),
             Self::Ecb(s) => s.update(data),
             Self::ChaCha20(s) => Ok(s.update(data)),
@@ -396,6 +451,9 @@ enum CipherKind {
     Aes128Ecb,
     Aes192Ecb,
     Aes256Ecb,
+    /// 3-key Triple-DES CBC (8-byte block, 24-byte key, 8-byte IV). Wired
+    /// because `beam_lib` encrypts/decrypts `debug_info` with it.
+    DesEde3Cbc,
     /// Standalone ChaCha20 stream cipher (RFC 8439 / OpenSSL EVP_chacha20).
     /// 32-byte key, 16-byte IV = `[32-bit counter LE][96-bit nonce]`.
     ChaCha20,
@@ -436,6 +494,10 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
             _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         },
         "chacha20" => Ok(CipherKind::ChaCha20),
+        // 3-key Triple-DES CBC. The `des3_cbc` alias is OTP's `alias/2`
+        // shorthand (`lib/crypto/src/crypto.erl`); both resolve to the same
+        // 24-byte-key 3DES-CBC primitive `beam_lib` uses.
+        "des_ede3_cbc" | "des3_cbc" => Ok(CipherKind::DesEde3Cbc),
         "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "chacha20_poly1305" => {
             Ok(CipherKind::Aead)
         }
@@ -488,6 +550,22 @@ fn build_cipher_state(
                 key.into(),
                 iv.into(),
             ))))
+        }
+        // 3-key Triple-DES CBC: 24-byte key, 8-byte IV, 8-byte block. OTP
+        // rejects any other key/IV length with badarg.
+        CipherKind::DesEde3Cbc => {
+            if key.len() != 24 || iv.len() != 8 {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            let mut key_arr = [0u8; 24];
+            key_arr.copy_from_slice(key);
+            let mut iv_arr = [0u8; 8];
+            iv_arr.copy_from_slice(iv);
+            Ok(CipherStateInner::Des3Cbc(Des3CbcState {
+                key: key_arr,
+                iv: iv_arr,
+                encrypt,
+            }))
         }
         // ECB: key only (no IV chaining). OpenSSL accepts an IV argument but
         // ignores it for ECB; OTP's `crypto_one_time(aes_128_ecb, Key, Data,

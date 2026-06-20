@@ -140,12 +140,17 @@ fn cipher_atoms() -> Vec<Term> {
     //   aes_128_gcm / aes_192_gcm / aes_256_gcm / aes_gcm / chacha20_poly1305
     // The generic aliases (aes_cbc, aes_ctr, aes_ecb, aes_gcm) are also accepted
     // by cipher.rs and thus advertised here.
+    // `des_ede3_cbc` is the 3-key Triple-DES CBC cipher `beam_lib` uses for
+    // encrypted debug_info; it is genuinely backed by cipher.rs (the `des3_cbc`
+    // alias resolves to the same primitive but is not separately advertised --
+    // OTP advertises the canonical `des_ede3_cbc` name).
     // TLS-1.3 gate atom: `aes_gcm` (required by tls_record:sufficient_crypto_support).
-    // 18 wired ciphers (no CCM -- not implemented in cipher.rs). Every atom is
+    // 19 wired ciphers (no CCM -- not implemented in cipher.rs). Every atom is
     // backed by a real crypto_one_time / crypto_one_time_aead path -- a
     // capability-gated caller that calls the advertised cipher gets a result,
     // not a notsup.
-    static SLOTS: [OnceLock<Atom>; 18] = [
+    static SLOTS: [OnceLock<Atom>; 19] = [
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -184,6 +189,7 @@ fn cipher_atoms() -> Vec<Term> {
         "aes_cbc",
         "aes_ctr",
         "aes_ecb",
+        "des_ede3_cbc",
     ];
     names
         .iter()
