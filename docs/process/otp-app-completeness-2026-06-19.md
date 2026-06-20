@@ -64,7 +64,7 @@ stub (not a regression, not a silent gap).
 | `tftp` | WORKS | `tftp:start([{port,0}])` -> `{ok,Pid}` on both; start/stop match |
 | `snmp` (agent+manager) | WORKS (deep-verified: codec + live agent runtime) | `snmp_pdus` enc/dec roundtrip (v1 GET, v2c GETBULK, v2c trap with TimeTicks/OID/Counter32/OctetString varbinds, v3 scoped PDU, v3 USM params) byte-match; **`snmpc:compile` (leex+yecc+MIB serializer) emits a byte-identical compiled `.bin`**; **a live single-VM `snmpa` agent + `snmpm` manager over loopback UDP is byte-faithful across GET/GETNEXT/GETBULK/SET, MIB-walk ordering, and the v1/v2c error_status mapping** (fixed `inet:monitor`/`info`/`cancel_monitor` for socket resources to boot the agent net_if). v3-USM-live + agent trap-sending deferred. See the two deep-verification notes below |
 | `megaco` | WORKS (deep-verified: codec + live MG<->MGC session) | a full ServiceChange transaction encodes byte-identical through all three encoders (`megaco_pretty_text_encoder` / `megaco_compact_text_encoder` / `megaco_ber_encoder`) and decode-roundtrips on the text + BER decoders; **a live single-VM MGC + MG over loopback `megaco_udp` runs a real ServiceChange + Notify transaction exchange byte-faithfully** -- the `megaco:connect` control connection, the request/reply round-trip, and the `handle_connect`/`handle_trans_request`/`handle_disconnect` callback contract all match C BEAM (fixed the missing `"."` cwd entry in DREAM's default code path so the user callback module auto-loads). See the two deep-verification notes below |
-| `diameter` | WORKS (deep-verified) | `diameter_codec:encode/decode` for Base messages (CER with Host-IP-Address / Vendor-Id / Product-Name AVPs, DWR, DPR) byte-match end-to-end; start/start_service/services/stop match; `diameter_gen_base_rfc6733` dict lookup match. See deep-verification note below |
+| `diameter` | WORKS (deep-verified: codec + live peer session) | `diameter_codec:encode/decode` for Base messages (CER / DWR / DPR) byte-match end-to-end; **a live single-VM two-peer session over loopback `diameter_tcp` runs a full CER/CEA capabilities-exchange handshake (`peer_up`), a Base ACR/ACA request/answer round-trip via `diameter:call`, and a DPR/DPA teardown (`peer_down`) byte-faithfully** -- the `pick_peer`/`prepare_request`/`handle_request`/`handle_answer`/`peer_up`/`peer_down` callback contract all match C BEAM (fixed `erlang:monitor/2` spuriously waking a hibernating target, which killed the diameter keepalive proc and timed out every call). See the two deep-verification notes below |
 | `et` (event tracer) | WORKS (non-GUI core) | `et_selector:make_pattern`, pattern encoding match; `et_collector:start_link` default-opts crashes headless on **both** VMs (pulls wx viewer) -- equivalent behaviour |
 | `reltool` | WORKS (server core) | `start_server`/`get_config` match (`config_tag => sys`); `get_target_spec` gives identical error in the escript probe context |
 | `edoc` | WORKS | `edoc:get_doc/1` + `edoc:files/2` full HTML generation (`edm.html` written) match |
@@ -125,12 +125,13 @@ codec entry is `EncodingMod:encode_message/2` on the encoder module, not a
 `megaco:encode_message/2` (the latter does not exist). Both were verified
 against OTP before locking the references.
 
-What is *not* claimed (for diameter): a Diameter transport peer state-machine.
-That is an integration surface above the codec; the codec being byte-faithful
-is the load-bearing BEAM-compat result and the part a `.beam`-loading VM must
-get exactly right. (For SNMP the live single-VM agent runtime *is* now swept --
-see the SNMP section; for megaco the live single-VM MG<->MGC session *is* now
-swept -- see the megaco-session section.)
+The live single-VM peer runtime for all three transport apps is now swept: for
+SNMP the agent/manager runtime (see the SNMP section), for megaco the MG<->MGC
+session (see the megaco-session section), and for **diameter the two-peer
+CER/CEA + request/answer session** (see the diameter-peer-session section
+below, 2026-06-20). The codec being byte-faithful remains the load-bearing
+BEAM-compat result and the part a `.beam`-loading VM must get exactly right; the
+peer session sits above it and is now pinned too.
 
 ## Deep-verification pass: SNMP agent runtime (2026-06-20)
 
@@ -243,6 +244,90 @@ additional session-runtime depths above the connect + request/reply spine the
 test now pins; they are deferred, not claimed. The `megaco_pretty_text_encoder`
 on the live socket *is* swept here, and the compact/BER encoders are byte-proven
 by the codec section.
+
+## Deep-verification pass: diameter peer session runtime (2026-06-20)
+
+The diameter verdict was upgraded a second time, from codec-only to **live peer
+session runtime**. Two real diameter services -- a `server` with a
+`diameter_tcp` listener and a `client` with a `diameter_tcp` connector -- are
+booted in **one VM** over loopback (single-VM, no distribution), each with the
+RFC 6733 Base capabilities (`Origin-Host`/`Origin-Realm`, `Vendor-Id`,
+`Product-Name`, `Auth-Application-Id`) and the built-in
+`diameter_gen_base_rfc6733` dictionary, plus a user `diameter_app` callback
+module. The full peer lifecycle runs on DREAM and is diffed byte-for-byte
+against OTP 29.0.1:
+
+- **CER/CEA handshake**: `diameter:add_transport/2` on both peers brings the TCP
+  connection up; the `diameter_peer_fsm` runs the capabilities exchange and both
+  sides' `peer_up/3` fires, each reporting the *peer's* decoded `Origin-Host`
+  (`client.example.com` / `server.example.com`) -- proving the exchanged CER/CEA
+  capabilities decoded correctly.
+- **request/answer**: the client issues a Base **ACR** (Accounting-Request) via
+  `diameter:call/4`; the `pick_peer/4` -> `prepare_request/3` -> (server)
+  `handle_request/3` -> (client) `handle_answer/4` callback chain runs and the
+  **ACA** with `Result-Code` 2001 (SUCCESS) round-trips back. The callback
+  ordering + the answer record match exactly.
+- **teardown**: `diameter:remove_transport/2` runs the DPR/DPA disconnect and
+  `peer_down/3` fires with the peer's `Origin-Host`.
+
+This drives the whole diameter peer stack on DREAM: the `gen_tcp` loopback
+transport (`diameter_tcp`, a `gen_server` over `{active, once}` framing), the
+`diameter_peer_fsm` capabilities-exchange state machine, the
+`diameter_watchdog` keepalive, the `diameter_traffic` request/answer
+correlation, and the user callback `apply` dispatch -- all as OTP bytecode on
+the DREAM VM. Locked in by
+`crates/dreamvm-cli/tests/dream_diameter_peer_session_diff.rs`.
+
+**Fixed to get the request/answer to round-trip at all** (owning crate
+`dreamvm-bif-erlang`, `src/process.rs::monitor_setup`): `erlang:monitor(process,
+Pid)` on a **hibernating** local target spuriously **woke it**. DREAM folds
+`erlang:hibernate/3` into the `Waiting` run state (OTP reports `waiting` for a
+hibernating process too) so that the existing message-wake machinery resumes it;
+the local-pid monitor path then redundantly pushed a `Signal::Monitor` and
+flipped any `Waiting` target `Waiting -> Runnable`. For a hibernating target
+that flip resumed its hibernation MFA and ran it to completion. diameter's
+keepalive process (`diameter_traffic:peer_up/1` -> `init/1`,
+`proc_lib:hibernate(erlang, exit, [{shutdown, TPid}])`) was therefore killed the
+instant a `diameter:call` request handler `erlang:monitor`ed it (via
+`diameter_traffic:peer_monitor/2`); the monitor fired an immediate spurious DOWN,
+`diameter_traffic:recv_answer/4` took the failover branch, `pick_peer` ran a
+second time, and the call collapsed into a ~3 ms `{error,timeout}` even though
+the server's `handle_request` had built the reply.
+
+The fix drops the redundant push: the pid-keyed monitor is **already** recorded
+on both sides' tables synchronously by the `table.monitor(...)` call in the
+guard above (`SignalDispatch::monitor` inserts `monitors_out` + `monitors_in`),
+and `exit_process` fires the DOWN by walking the target's `monitors_in` field --
+not the signal queue -- so no queued `Signal::Monitor` is needed for correctness.
+Setting up a monitor now does not wake the target, exactly as OTP
+`erts_proc_sig_send_monitor` (a monitor signal adds no message a `receive` could
+match, so it does not make a `waiting` process runnable). Verified failing-first:
+with the push restored the session test goes red (`call_answer: {error,timeout}`
++ doubled `pick_peer` + `handle_error`); with it removed DREAM's full
+handshake + ACR/ACA + teardown transcript is byte-identical to C BEAM, and the
+DOWN still fires on the target's real exit (positive-control escript: monitor a
+receive-blocked proc that exits -> `DOWN reason=boom`; monitor a hibernated proc
+-> stays alive; wake it -> `DOWN reason=graceful`, all matching OTP).
+
+**Bounded / not swept (documented-deep):** the diameter **watchdog state
+machine** edge cases (the DWR/DWA keepalive timing, the OKAY/SUSPECT/DOWN
+transitions, reopen), **failover/failback** across multiple transports,
+**retransmission** (`prepare_retransmit`) under real packet loss, the
+**`diameter_sctp`** transport (this pass uses `diameter_tcp`), and applications
+beyond the Base RFC 6733 dictionary were not exercised. The connect + CER/CEA +
+request/answer + DPR teardown spine the test now pins is the load-bearing peer
+runtime; the watchdog/failover depths are deferred, not claimed.
+
+**Separate, orthogonal nuance (NOT a peer-state-machine divergence):** after the
+diameter supervision tree tears down, DREAM's `escript` `halt(0)` currently
+races the run-queue drain and the process exits non-zero (`run queue drained
+while boot driver still alive`) where OTP exits 0. This is a `dream escript`
+shutdown-ordering item independent of the peer runtime (a trivial escript that
+`application:ensure_all_started(diameter)` + spawns a lingering proc + `halt(0)`
+exits 0 cleanly; only the full multi-service teardown trips it). The session
+test therefore asserts on the operational transcript (byte-identical), not the
+exit code. Filed as a `dream escript`/`halt`-with-lingering-supervision-tree
+follow-on, not a diameter gap.
 
 ## Blocker detail: `debugger` (`int:i/1`)
 

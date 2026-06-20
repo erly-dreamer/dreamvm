@@ -3356,20 +3356,29 @@ fn monitor_setup(
                         .name_monitors_in
                         .insert(mref.clone(), name_idx.clone());
                 }
-                // Push Signal::Monitor into the target's signal queue.
-                let needs_wake = if let Some(target_proc) = table.get_mut(&target_erl) {
-                    target_proc.push_signal(Signal::Monitor {
-                        ref_id: mref,
-                        by: caller.clone(),
-                    });
-                    target_proc.status == ProcessStatus::Waiting
-                } else {
-                    false
-                };
-                // Wake a parked target so it drains the Monitor signal.
-                if needs_wake {
-                    table.pending_wakeups.push(target_erl.clone());
-                }
+                // The pid-keyed monitor is ALREADY recorded on the target's
+                // `monitors_in` by the `table.monitor(...)` call in the guard
+                // above (`SignalDispatch::monitor` inserts both sides' tables
+                // synchronously). Setting up a monitor therefore needs no
+                // further signal delivery to the target and -- critically --
+                // must NOT wake it.
+                //
+                // OTP `erts_proc_sig_send_monitor` routes the monitor signal
+                // into the target's signal queue, but a monitor signal does not
+                // make a `waiting` process runnable: it adds no message its
+                // `receive` could match. A previously-redundant
+                // `Signal::Monitor` push here flipped the target `Waiting ->
+                // Runnable`, which for a *hibernating* target (DREAM folds
+                // hibernate into `Waiting`) resumed its hibernation MFA and ran
+                // it to completion. The diameter peer keepalive process
+                // (`diameter_traffic:init/1`, which `proc_lib:hibernate`s on
+                // `erlang:exit({shutdown, TPid})`) was killed the instant a
+                // request handler monitored it, collapsing every
+                // `diameter:call` into a ~3 ms "timeout" + failover. Dropping
+                // the redundant push keeps the target hibernated, exactly as C
+                // BEAM does, and the already-recorded `monitors_in` entry still
+                // fires the DOWN on the target's real exit.
+                let _ = &mref;
             }
         }
         Err(name_target) => {
