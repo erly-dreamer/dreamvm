@@ -695,6 +695,52 @@ fn is_otp_shim_invocation() -> bool {
     OTP_SHIM_NAMES.contains(&base)
 }
 
+/// Return `true` when DREAM was spawned as a child node by its own progname --
+/// the `peer` / `slave` self-spawn case.
+///
+/// `peer:start/1` (and `ct_slave`) resolve the emulator to spawn from
+/// `init:get_argument(progname)`. DREAM injects `-progname <own-binary-path>`
+/// at boot (`daemon_cmd::configure_init_args`), so a `peer` parent execs the
+/// *DREAM binary itself* via `open_port({spawn_executable, <path>}, ...)` with
+/// bare OTP node flags (`-sname Name -user peer ...`). The argv[0] of that
+/// child is the DREAM binary's own name -- not one of the symlink shim names in
+/// `OTP_SHIM_NAMES` -- so it would otherwise fall through to clap and die on
+/// `-sname` (`error: unexpected argument '-s' found`). A real `erl` binary at
+/// that progname path would consume those flags and boot a node; DREAM must do
+/// the same.
+///
+/// The detection is deliberately narrow so it never shadows a normal operator
+/// invocation (`dreamvm-cli --help`, `dreamvm-cli run ...`):
+///
+/// 1. argv[0] must be the *absolute, canonical path* to this very executable.
+///    `peer` execs the child via `open_port({spawn_executable, Exec}, ...)`
+///    where `Exec = os:find_executable(progname)` is always an absolute path,
+///    so tokio's `Command` sets argv[0] to that absolute path. A user shelling
+///    `dreamvm-cli ...` from `$PATH` gets a bare or relative argv[0], so the
+///    absolute-path-equals-current_exe test excludes them -- including
+///    `dreamvm-cli --help`, which must keep its clap dispatch.
+/// 2. The args must contain a node-naming flag (`-sname` / `-name`): the
+///    signature of a node boot. `peer:command_line/2` always emits one. No clap
+///    subcommand or `--help`/`--version` long-flag carries it, so this is the
+///    second independent guard against a false positive.
+fn is_peer_self_spawn() -> bool {
+    let argv: Vec<String> = std::env::args().collect();
+    let Some(argv0) = argv.first() else {
+        return false;
+    };
+    // argv[0] must be the canonical absolute path to this executable.
+    let argv0_path = std::path::Path::new(argv0);
+    if !argv0_path.is_absolute() {
+        return false;
+    }
+    match (argv0_path.canonicalize(), std::env::current_exe()) {
+        (Ok(a), Ok(exe)) if a == exe => {}
+        _ => return false,
+    }
+    // A node-naming flag must be present (the peer / slave boot signature).
+    argv[1..].iter().any(|a| a == "-sname" || a == "-name")
+}
+
 // The `crashdump` subcommand (v0.5 Z2). Self-contained so the Z1 CLI-growth
 // chunk can absorb it; see `crashdump_cmd` for the one-line wiring seam.
 mod crashdump_cmd;
@@ -1059,6 +1105,15 @@ fn main() -> ExitCode {
     {
         let user_args: Vec<String> = std::env::args().skip(1).collect();
         return daemon_cmd::run_as_erl_tool("mix", mix_erl_flags(user_args));
+    }
+
+    // `peer` / `slave` self-spawn: DREAM was execd as a child node from its own
+    // progname with bare OTP flags (`-sname Name -user peer ...`). Route those
+    // flags through the same `run_as_erl` path the `erl` shim uses so the child
+    // boots a node instead of dying in clap on `-sname`. See `is_peer_self_spawn`.
+    if !is_otp_shim_invocation() && is_peer_self_spawn() {
+        let erl_flags: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl(erl_flags);
     }
 
     if is_otp_shim_invocation() {

@@ -676,9 +676,38 @@ remaining work items.
 - `prim_tty:isatty/1`: intercept in place; real check deferred.
 - `zlib:*` -- verify full OTP `zlib.beam` coverage on the next
   consumer touch (the common surface is implemented via flate2).
-- **`peer` module substrate.** Remaining:
-  - The `peer:start_link/1` end-to-end test (child node spawns,
-    connects back, `Node.list()` includes it) requires a full DREAM
+- **`peer` module substrate.** The `standard_io` connection self-spawn
+  routing is CLOSED (2026-06-20 peer lane): `peer:start` resolves the
+  child emulator from `init:get_argument(progname)` -- the DREAM binary
+  itself -- and execs it via `open_port({spawn_executable, <dream>},
+  {args, ["-sname", N, "-user", "peer"]})`. The spawned child's argv[0]
+  is the DREAM binary's own name (not an `erl` shim symlink), so it used
+  to fall through to clap and die with `unexpected argument '-s'`
+  (exit 2 -> `peer:start` `{boot_failed,{exit_status,2}}`).
+  `main::is_peer_self_spawn` now routes a self-spawn (argv[0] == the
+  canonical `current_exe()` absolute path AND a `-sname`/`-name` node
+  flag present) through `run_as_erl`, so the child boots a node. Pinned
+  by `crates/dreamvm-cli/tests/dream_peer_standard_io.rs` (`#[ignore]`,
+  spawns a child). Remaining:
+  - **THE `standard_io` blocker: `open_port({fd, In, Out}, ...)` is
+    unsupported (`{error, badarg}`).** The booted peer child runs
+    `peer:io_server/0`, whose control channel is `open_port({fd, 0, 1},
+    [eof, binary])` -- a port backed by the running VM's *own* inherited
+    stdin (fd 0) / stdout (fd 1), NOT a spawned subprocess.
+    `dreamvm-port/src/ops.rs::parse_port_name` only models `{spawn, _}`
+    and `{spawn_executable, _}`, so the child never writes `{started,
+    node()}` back and `peer:start` ends in `timeout`. Closing this
+    (a non-spawning inherited-fd port wired into the reader-task /
+    channel machinery, with `eof`/`binary` opts) makes the
+    `standard_io` peer round-trip complete; flip the assertions in
+    `dream_fd_port_unsupported_is_the_open_blocker` +
+    `dream_peer_self_spawn_clears_clap_usage_death` to a full
+    `{ok, Pid, Node}` when it lands.
+  - `prim_inet:async_accept/2` for the TCP alternative connection path
+    (only `prim_inet:open/{3,4}` stubs exist) -- the `{Port, _}` socket
+    connection mode, distinct from `standard_io`.
+  - The default-dist `peer:start_link/1` end-to-end (child node spawns,
+    connects back via epmd, `nodes()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
 - `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from

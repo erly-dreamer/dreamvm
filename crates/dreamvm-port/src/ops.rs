@@ -389,6 +389,15 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>, String, PortNameTag)
                 PortNameTag::SpawnExecutable,
             ))
         }
+        // Not yet supported: `{fd, In, Out}` -- a non-spawning port backed by
+        // the running VM's own inherited file descriptors (`In` for read, `Out`
+        // for write), NOT a subprocess. `peer:io_server/0` opens
+        // `{fd, 0, 1}` (stdin/stdout) as the parent control channel for a
+        // `standard_io` peer node; until DREAM models an inherited-fd port the
+        // `standard_io` peer child cannot signal `{started, node()}` back and
+        // `peer:start` ends in `timeout`. See `docs/process/backlog.md` (the
+        // `peer` module substrate entry) and
+        // `dreamvm-cli/tests/dream_peer_standard_io.rs`.
         _ => Err(badarg()),
     }
 }
