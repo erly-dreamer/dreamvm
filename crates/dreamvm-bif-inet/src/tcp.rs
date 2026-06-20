@@ -8680,4 +8680,358 @@ mod tests {
         let _ = bif_close_1_inner(server);
         let _ = bif_close_1_inner(lref);
     }
+
+    // =======================================================================
+    // gen_tcp connection-lifecycle + error-semantics battery.
+    //
+    // Real loopback sockets, differential against OTP 29.0.1 (the
+    // `gen_tcp_oracle.escript` probe run on the mise-pinned erl). Each
+    // assertion below pins the exact term OTP produced on the same path:
+    //
+    //   connect_refused                    {error,econnrefused}
+    //   connect_timeout (connect/4)        {error,timeout}
+    //   accept_timeout                     {error,timeout}
+    //   accept_on_closed_listener          {error,closed}
+    //   send_on_closed                     {error,closed}
+    //   recv_passive_timeout               {error,timeout}
+    //   recv_on_closed                     {error,closed}
+    //   recv_after_peer_closed             {error,closed}
+    //   shutdown_write_peer_sees_eof       peer recv -> {error,closed}
+    //   shutdown_read_then_recv            recv -> {error,closed}
+    //   shutdown_on_closed                 {error,closed}
+    //   recv_n_bytes_raw                   {ok,<<5 bytes>>} then {ok,<<rest>>}
+    //   send_on_listener                   {error,enotconn}
+    //   recv_on_listener                   {error,enotconn}
+    //   close_idempotent                   ok, ok
+    //
+    // The connect/4 timeout, accept timeout/closed, shutdown EOF delivery, and
+    // the peer-closed send/recv paths were the likeliest divergence points; all
+    // matched OTP, so this battery is the regression spine that keeps them so.
+    // =======================================================================
+
+    /// Off-slot wrapper for the trapping `gen_tcp:accept/2`.
+    fn t_accept_2(l: Term, timeout: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_accept_2_inner(l, timeout).map(term_of)
+    }
+
+    /// Off-slot wrapper for the trapping `gen_tcp:connect/4`.
+    fn t_connect_4(
+        host: Term,
+        port: Term,
+        opts: Term,
+        timeout: Term,
+    ) -> Result<Term, dreamvm_error::Exception> {
+        bif_connect_4_inner(host, port, opts, timeout).map(term_of)
+    }
+
+    /// Build a `{A,B,C,D}` IPv4 host tuple term.
+    fn ip_tuple(a: u8, b: u8, c: u8, d: u8) -> Term {
+        Term::tuple(vec![
+            int(a as i64),
+            int(b as i64),
+            int(c as i64),
+            int(d as i64),
+        ])
+    }
+
+    /// Bind+listen, capture the OS-assigned port, then close: the port is now
+    /// (almost certainly) refused. The reuseaddr lets a later connect probe the
+    /// just-vacated number. Mirrors the oracle's `refused_port/0`.
+    fn refused_port() -> u16 {
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("reuseaddr"),
+            atom_term("true"),
+        ])]);
+        let lref = rref_term(&bif_listen_2_inner(int(0), opts).expect("listen must succeed"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port must succeed")) as u16;
+        let _ = bif_close_1_inner(lref);
+        port
+    }
+
+    /// `gen_tcp:connect/4` to a refused port returns `{error, econnrefused}`,
+    /// the POSIX `ECONNREFUSED` atom OTP surfaces (oracle: `{error,econnrefused}`).
+    #[test]
+    fn connect_to_closed_port_returns_econnrefused() {
+        let rt = rt();
+        let _g = rt.enter();
+        let port = refused_port();
+
+        let r = t_connect_4(
+            ip_tuple(127, 0, 0, 1),
+            int(port as i64),
+            list(vec![atom_term("binary")]),
+            int(2000),
+        )
+        .expect("connect must not raise");
+        assert_eq!(expect_error_atom(r), "econnrefused");
+    }
+
+    /// `gen_tcp:connect/4` whose deadline elapses returns `{error, timeout}` --
+    /// the bare `timeout` atom, NOT `etimedout` (oracle: `{error,timeout}`).
+    /// 10.255.255.1 is non-routable, so the SYN is dropped and the timeout fires.
+    #[test]
+    fn connect_timeout_returns_timeout_atom() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let r = t_connect_4(
+            ip_tuple(10, 255, 255, 1),
+            int(80),
+            list(vec![atom_term("binary")]),
+            int(300),
+        )
+        .expect("connect must not raise");
+        // On a host that somehow routes 10.255.255.1, OTP would give
+        // ehostunreach/enetunreach instead; pin `timeout` and let the rare
+        // routed-host case surface loudly if it ever happens.
+        assert_eq!(
+            expect_error_atom(r),
+            "timeout",
+            "connect/4 deadline must surface bare `timeout`, not `etimedout`"
+        );
+    }
+
+    /// `gen_tcp:accept/2` with a timeout and no pending connection returns
+    /// `{error, timeout}` (oracle: `{error,timeout}`).
+    #[test]
+    fn accept_timeout_returns_timeout() {
+        let rt = rt();
+        let _g = rt.enter();
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen must succeed"));
+
+        let r = t_accept_2(lref.clone(), int(100)).expect("accept must not raise");
+        assert_eq!(expect_error_atom(r), "timeout");
+
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// `gen_tcp:accept/2` on a listener that has been closed returns
+    /// `{error, closed}` (oracle: `{error,closed}`).
+    #[test]
+    fn accept_on_closed_listener_returns_closed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen must succeed"));
+        let _ = bif_close_1_inner(lref.clone());
+
+        let r = t_accept_2(lref, int(100)).expect("accept must not raise");
+        assert_eq!(expect_error_atom(r), "closed");
+    }
+
+    /// `gen_tcp:send/2` on a socket the caller already closed returns
+    /// `{error, closed}` (oracle: `{error,closed}`).
+    #[test]
+    fn send_on_closed_socket_returns_closed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+
+        let _ = bif_close_1_inner(client.clone());
+        let r = t_send_2(client, binary(b"data")).expect("send must not raise");
+        assert_eq!(expect_error_atom(r), "closed");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `gen_tcp:recv/3` on a passive socket with nothing to read returns
+    /// `{error, timeout}` once the deadline elapses (oracle: `{error,timeout}`).
+    #[test]
+    fn recv_passive_timeout_returns_timeout() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+
+        let r = t_recv_3(server.clone(), int(0), int(100)).expect("recv must not raise");
+        assert_eq!(expect_error_atom(r), "timeout");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `gen_tcp:recv/3` on a socket the caller already closed returns
+    /// `{error, closed}` (oracle: `{error,closed}`).
+    #[test]
+    fn recv_on_closed_socket_returns_closed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+
+        let _ = bif_close_1_inner(client.clone());
+        let r = t_recv_3(client, int(0), int(100)).expect("recv must not raise");
+        assert_eq!(expect_error_atom(r), "closed");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// After the peer closes its end, a `recv` on the surviving socket observes
+    /// EOF as `{error, closed}` (oracle: `{error,closed}`).
+    #[test]
+    fn recv_after_peer_closed_returns_closed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+
+        // Close the server (peer); the client then reads EOF.
+        let _ = bif_close_1_inner(server);
+        let r = t_recv_3(client.clone(), int(0), int(1000)).expect("recv must not raise");
+        assert_eq!(expect_error_atom(r), "closed");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `gen_tcp:shutdown(C, write)` half-closes the write direction; the peer's
+    /// next `recv` observes EOF as `{error, closed}` (oracle: peer recv ->
+    /// `{error,closed}`). This is the half-close EOF-delivery contract.
+    #[test]
+    fn shutdown_write_makes_peer_see_eof() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+
+        let sd = bif_shutdown_2_inner(client.clone(), atom_term("write"))
+            .expect("shutdown must not raise");
+        assert!(
+            is_ok_atom(&sd),
+            "shutdown(write) must return ok, got {sd:?}"
+        );
+
+        // The server reads EOF now that the client write half is shut.
+        let r = t_recv_3(server.clone(), int(0), int(1000)).expect("recv must not raise");
+        assert_eq!(expect_error_atom(r), "closed");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `gen_tcp:shutdown(C, read)` half-closes the read direction; a subsequent
+    /// `recv` on that same socket returns `{error, closed}` (oracle:
+    /// shutdown -> `ok`, recv -> `{error,closed}`).
+    #[test]
+    fn shutdown_read_then_recv_returns_closed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+
+        let sd = bif_shutdown_2_inner(client.clone(), atom_term("read"))
+            .expect("shutdown must not raise");
+        assert!(is_ok_atom(&sd), "shutdown(read) must return ok, got {sd:?}");
+
+        let r = t_recv_3(client.clone(), int(0), int(500)).expect("recv must not raise");
+        assert_eq!(expect_error_atom(r), "closed");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `gen_tcp:shutdown/2` on a socket the caller already closed returns
+    /// `{error, closed}` (oracle: `{error,closed}`).
+    #[test]
+    fn shutdown_on_closed_socket_returns_closed() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+
+        let _ = bif_close_1_inner(client.clone());
+        let r = bif_shutdown_2_inner(client, atom_term("write")).expect("shutdown must not raise");
+        assert_eq!(expect_error_atom(r), "closed");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `gen_tcp:recv(S, N)` in raw mode with a positive `N` returns exactly `N`
+    /// bytes, then a follow-up `recv(S, 0)` drains the remainder (oracle:
+    /// `{ok,<<"hello">>}` then `{ok,<<" world">>}`).
+    #[test]
+    fn recv_exact_n_bytes_in_raw_mode() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_binary_mode(&server);
+
+        t_send_2(client.clone(), binary(b"hello world")).expect("send must not raise");
+
+        let five = t_recv_3(server.clone(), int(5), int(500)).expect("recv must not raise");
+        assert_eq!(expect_ok_binary(five), b"hello");
+        let rest = t_recv_3(server.clone(), int(0), int(500)).expect("recv must not raise");
+        assert_eq!(expect_ok_binary(rest), b" world");
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `gen_tcp:send/2` on a listen socket (no peer) returns `{error, enotconn}`
+    /// (oracle: `{error,enotconn}`).
+    #[test]
+    fn send_on_listener_returns_enotconn() {
+        let rt = rt();
+        let _g = rt.enter();
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen must succeed"));
+
+        let r = t_send_2(lref.clone(), binary(b"x")).expect("send must not raise");
+        assert_eq!(expect_error_atom(r), "enotconn");
+
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// `gen_tcp:recv/3` on a listen socket (no peer) returns `{error, enotconn}`
+    /// (oracle: `{error,enotconn}`).
+    #[test]
+    fn recv_on_listener_returns_enotconn() {
+        let rt = rt();
+        let _g = rt.enter();
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen must succeed"));
+
+        let r = t_recv_3(lref.clone(), int(0), int(100)).expect("recv must not raise");
+        assert_eq!(expect_error_atom(r), "enotconn");
+
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// `gen_tcp:close/1` is idempotent: a second close of the same handle still
+    /// returns the bare `ok` atom (oracle: `ok`, `ok`).
+    #[test]
+    fn close_is_idempotent() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+
+        let first = bif_close_1_inner(client.clone()).expect("first close must not raise");
+        assert!(
+            is_ok_atom(&first),
+            "first close must return ok, got {first:?}"
+        );
+        let second = bif_close_1_inner(client).expect("second close must not raise");
+        assert!(
+            is_ok_atom(&second),
+            "second close must return ok, got {second:?}"
+        );
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `inet:port/1` on a `listen(0, ...)` socket reports the actual OS-assigned
+    /// bound port (nonzero), not 0 (oracle: bound port is nonzero).
+    #[test]
+    fn inet_port_on_listen_zero_reports_bound_port() {
+        let rt = rt();
+        let _g = rt.enter();
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen must succeed"));
+
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port must succeed"));
+        assert!(
+            port > 0 && port <= 65535,
+            "listen(0) must bind a real OS port, got {port}"
+        );
+
+        let _ = bif_close_1_inner(lref);
+    }
 }
