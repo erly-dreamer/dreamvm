@@ -335,6 +335,44 @@ impl CodePath {
         self.dirs.push(new_dir);
     }
 
+    /// Remove a path entry by application name OR by exact directory.
+    ///
+    /// OTP `code:del_path/1` (`code_server.erl::del_path1/5`) accepts either:
+    ///   - an atom (or charlist that is an app name): the first entry whose
+    ///     `get_name/1` matches is removed (the app-name heuristic of
+    ///     [`Self::replace_path`]);
+    ///   - a charlist that is a directory: the entry equal to that directory
+    ///     is removed.
+    ///
+    /// Returns `true` if an entry was removed, `false` if no entry matched (the
+    /// directory / app was not on the path) -- matching OTP's `true | false`
+    /// return. OTP's `{error, bad_name}` (the `filename:join` failing on a
+    /// malformed `Name`) is unreachable here: the caller has already validated
+    /// the argument shape.
+    ///
+    /// `by_name` selects the form the caller parsed: an atom argument matches on
+    /// app name (`by_name = true`); a charlist argument matches the entry path
+    /// itself (`by_name = false`). This mirrors how OTP's `del_path/1` guard
+    /// (`is_atom(Name); is_list(Name)`) routes, with OTP additionally trying an
+    /// exact-path match for an app-name form -- DREAM keeps the two forms
+    /// distinct since that is how the `code:del_path/1` argument arrives.
+    ///
+    /// OTP source: `lib/kernel/src/code_server.erl::del_path1/5`.
+    pub fn del_path(&mut self, target: &str, by_name: bool) -> bool {
+        if let Some(pos) = self.dirs.iter().position(|entry| {
+            if by_name {
+                entry_app_name(entry) == target
+            } else {
+                entry.as_os_str() == std::ffi::OsStr::new(target)
+            }
+        }) {
+            self.dirs.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Resolve a module name to the `.beam` file that would be loaded.
     ///
     /// Walks the path front-to-back; returns the first `<dir>/<module>.beam`
@@ -752,6 +790,45 @@ mod tests {
                 PathBuf::from("/lib/newapp-1.0/ebin"),
             ]
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // del_path: remove by app name (atom form) or exact dir (charlist form)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn del_path_by_app_name_removes_first_matching_entry() {
+        let mut path = CodePath::from_dirs([
+            PathBuf::from("/lib/stdlib-6.2/ebin"),
+            PathBuf::from("/lib/kernel-9.2/ebin"),
+        ]);
+        assert!(path.del_path("kernel", true), "kernel must be removed");
+        assert_eq!(path.get_path(), &[PathBuf::from("/lib/stdlib-6.2/ebin")]);
+    }
+
+    #[test]
+    fn del_path_by_exact_dir_removes_matching_entry() {
+        let mut path = CodePath::from_dirs([
+            PathBuf::from("/lib/stdlib-6.2/ebin"),
+            PathBuf::from("/opt/myapp/ebin"),
+        ]);
+        assert!(
+            path.del_path("/opt/myapp/ebin", false),
+            "exact dir must be removed"
+        );
+        assert_eq!(path.get_path(), &[PathBuf::from("/lib/stdlib-6.2/ebin")]);
+    }
+
+    #[test]
+    fn del_path_returns_false_when_no_entry_matches() {
+        let mut path = CodePath::from_dirs([PathBuf::from("/lib/stdlib-6.2/ebin")]);
+        assert!(!path.del_path("nosuchapp", true), "missing app -> false");
+        assert!(
+            !path.del_path("/no/such/dir", false),
+            "missing dir -> false"
+        );
+        // The path is unchanged.
+        assert_eq!(path.get_path(), &[PathBuf::from("/lib/stdlib-6.2/ebin")]);
     }
 
     // -----------------------------------------------------------------------

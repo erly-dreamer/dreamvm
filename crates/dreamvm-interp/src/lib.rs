@@ -4946,6 +4946,196 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             Some(Ok(acc))
         }
 
+        // code:is_sticky(Module) -> boolean()
+        //
+        // OTP: `code.erl:1015` guards `is_atom(Mod)` (a non-atom raises
+        // function_clause), then `code_server:is_sticky/2` answers
+        // `erlang:module_loaded(Mod) andalso ({sticky, Mod} record present)`.
+        // A module flagged sticky but NOT loaded is `false`; a loaded module in
+        // a non-stuck directory is `false`.
+        //
+        // OTP source: `lib/kernel/src/code.erl:1015` +
+        // `lib/kernel/src/code_server.erl::is_sticky/2`.
+        ("is_sticky", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                // OTP's `is_sticky/1` head guards `is_atom(Mod)`; a non-atom
+                // is `function_clause`, not `badarg`.
+                return Some(Err(Exception::function_clause_no_interner()));
+            };
+            let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref().unwrap();
+            Some(Ok(if server.is_sticky(&m) {
+                atom("true")
+            } else {
+                atom("false")
+            }))
+        }
+
+        // code:stick_dir(Dir) / code:unstick_dir(Dir) -> ok | error | {error, _}
+        //
+        // OTP: `code.erl` guards `is_list(Dir)`, then `code_server:stick_dir/3`
+        // lists the directory's `.beam` files (`erl_prim_loader:list_dir/1`) and
+        // inserts (`stick_dir`) or deletes (`unstick_dir`) a `{sticky, M}` record
+        // per module. On a `list_dir` failure (e.g. the dir does not exist) it
+        // returns the raw `erl_prim_loader:list_dir/1` error, which for a missing
+        // dir is the bare atom `error` (differential-verified on OTP 29.0.1:
+        // `code:stick_dir("/nonexist") => error`).
+        //
+        // OTP source: `lib/kernel/src/code_server.erl::stick_dir/3` +
+        // `get_mods/2`.
+        ("stick_dir", 1) | ("unstick_dir", 1) => {
+            let Some(dir_str) = term_to_path_string(&args[0]) else {
+                // `is_list(Dir)` guard in `code.erl` -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
+            };
+            // List the directory's `.beam` files. A `read_dir` failure (missing
+            // dir, not a dir, permission) maps to OTP's bare `error` atom.
+            let dir = std::path::PathBuf::from(&dir_str);
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(it) => it,
+                Err(_) => return Some(Ok(atom("error"))),
+            };
+            let mods: Vec<erly_symbols::Atom> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) != Some("beam") {
+                        return None;
+                    }
+                    let stem = p.file_stem()?.to_string_lossy().into_owned();
+                    erly_symbols::Atom::from_utf8(stem.as_bytes()).ok()
+                })
+                .collect();
+            let stick = func_name == "stick_dir";
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref_mut().unwrap();
+            for m in mods {
+                if stick {
+                    server.stick_module(m);
+                } else {
+                    server.unstick_module(&m);
+                }
+            }
+            Some(Ok(atom("ok")))
+        }
+
+        // code:del_path(NameOrDir) -> boolean() | {error, bad_name}
+        //
+        // OTP: `code.erl` guards `is_list(Name); is_atom(Name)`. An atom matches
+        // a path entry by app name (`get_name/1`); a charlist matches the entry
+        // path directly. Returns `true` if an entry was removed, `false` if none
+        // matched.
+        //
+        // OTP source: `lib/kernel/src/code.erl::del_path/1` +
+        // `lib/kernel/src/code_server.erl::del_path1/5`.
+        ("del_path", 1) => {
+            // Atom form -> app-name match; charlist form -> exact-path match.
+            let (target, by_name) = match args[0].view() {
+                ReprView::Atom(a) => (a.atom().as_str().to_owned(), true),
+                _ => match term_to_path_string(&args[0]) {
+                    Some(s) => (s, false),
+                    // Neither atom nor charlist: OTP's guard fails (the call
+                    // never reaches code_server). Surface badarg.
+                    None => return Some(Err(Exception::badarg_no_interner())),
+                },
+            };
+            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
+            let mut path_guard = path_guard;
+            let removed = path_guard
+                .as_deref_mut()
+                .unwrap()
+                .del_path(&target, by_name);
+            Some(Ok(if removed { atom("true") } else { atom("false") }))
+        }
+
+        // code:set_path(PathList[, Cache]) -> true | {error, bad_directory}
+        //
+        // OTP: `code.erl:1040` guards `is_list(PathList)` (a non-list raises
+        // function_clause), then `normalize_paths/3` accepts atom or charlist
+        // elements and rejects anything else with `{error, bad_directory}`.
+        // The OTP 26 2-arity form carries a cache flag, ignored here.
+        //
+        // OTP source: `lib/kernel/src/code.erl:1022-1060` (`set_path/1,2` +
+        // `normalize_paths/3`).
+        ("set_path", 1) | ("set_path", 2) => {
+            // OTP's `is_list(PathList)` guard: a non-list is function_clause.
+            if !matches!(args[0].view(), ReprView::Cons(_, _) | ReprView::Nil) {
+                return Some(Err(Exception::function_clause_no_interner()));
+            }
+            // Normalize each element: atom -> atom_to_list, charlist -> path.
+            // Any element that is neither yields `{error, bad_directory}`.
+            let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+            let mut bad = false;
+            for elem in proper_list_iter(&args[0]) {
+                match elem.view() {
+                    ReprView::Atom(a) => {
+                        dirs.push(std::path::PathBuf::from(a.atom().as_str()));
+                    }
+                    _ => match term_to_path_string(&elem) {
+                        Some(s) => dirs.push(std::path::PathBuf::from(s)),
+                        None => {
+                            bad = true;
+                            break;
+                        }
+                    },
+                }
+            }
+            if bad {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            }
+            let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
+            let mut path_guard = path_guard;
+            path_guard.as_deref_mut().unwrap().set_path(dirs);
+            Some(Ok(atom("true")))
+        }
+
+        // code:modified_modules/0 -> [Module]
+        //
+        // OTP: `code.erl:modified_modules/0` is
+        // `[M || {M, modified} <- module_status()]` -- every loaded module whose
+        // on-disk `.beam` differs (by MD5) from the loaded generation.
+        //
+        // OTP source: `lib/kernel/src/code.erl::modified_modules/0`.
+        ("modified_modules", 0) => {
+            let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref().unwrap();
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
+            let modified: Vec<erly_symbols::Atom> = server
+                .iter()
+                .filter(|(_, entry)| entry.curr.is_some())
+                .filter(|(name, _)| code_module_status(name, server, path) == "modified")
+                .map(|(name, _)| name.clone())
+                .collect();
+            let mut acc = Term::nil();
+            for m in modified.into_iter().rev() {
+                acc = Term::cons(Term::atom(m), acc);
+            }
+            Some(Ok(acc))
+        }
+
+        // code:compiler_dir/0 -> Filename (charlist)
+        //
+        // OTP: `code_server.erl::do_dir(_, compiler_dir, NameDb)` looks up the
+        // `compiler` application's directory on the path; if absent it returns
+        // the empty list `""`. DREAM resolves the `compiler` app on the code
+        // path the same way `code:lib_dir(compiler)` does, falling back to `""`.
+        //
+        // OTP source: `lib/kernel/src/code.erl:967` +
+        // `lib/kernel/src/code_server.erl:1031-1035`.
+        ("compiler_dir", 0) => {
+            let compiler = atom("compiler");
+            let outcome = lib_dir_outcome(ctx, &compiler, None);
+            // lib_dir_outcome returns `{error, bad_name}` when the app is not on
+            // the path; OTP's compiler_dir uses `""` (an empty charlist) there.
+            match outcome.view() {
+                ReprView::Tuple(_) => Some(Ok(Term::nil())),
+                _ => Some(Ok(outcome)),
+            }
+        }
+
         // code:objfile_extension/0 -> ".beam"  (charlist)
         //
         // OTP: `lib/kernel/src/code.erl:541-542` delegates to

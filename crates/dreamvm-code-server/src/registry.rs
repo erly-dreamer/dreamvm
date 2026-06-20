@@ -46,7 +46,7 @@
 //! `erts_code_purger.erl::check_proc_code/4` (`:186-245`) + the CPC system task
 //! (`erl_process.c` / `beam_bif_load.c::check_process_code`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -362,6 +362,18 @@ pub struct CodeServer {
     ///
     /// O(1) lookup per the performance budget in the scope doc.
     modules: HashMap<Atom, ModuleEntry>,
+
+    /// The set of modules flagged sticky.
+    ///
+    /// OTP tracks stickiness per-module in `?moddb` as `{{sticky, M}, true}`
+    /// records inserted by `code:stick_dir/1` (one per `.beam` in the directory)
+    /// and removed by `code:unstick_dir/1` (`code_server.erl::stick_dir/3`).
+    /// A loaded module in a sticky directory cannot be reloaded by an ordinary
+    /// `code:load_*` without an explicit unstick (the OTP kernel ships the
+    /// preloaded + kernel/stdlib dirs sticky). DREAM mirrors the per-module flag
+    /// here; `is_sticky/1` is `module_loaded(M) andalso flag_set(M)`
+    /// (`code_server.erl::is_sticky/2`).
+    sticky_modules: HashSet<Atom>,
 }
 
 impl CodeServer {
@@ -369,6 +381,7 @@ impl CodeServer {
     pub fn new() -> Self {
         Self {
             modules: HashMap::new(),
+            sticky_modules: HashSet::new(),
         }
     }
 
@@ -629,6 +642,33 @@ impl CodeServer {
             .get(name)
             .map(|e| e.old.is_some())
             .unwrap_or(false)
+    }
+
+    /// Whether `name` is a sticky module.
+    ///
+    /// OTP: `code:is_sticky/1` (`code_server.erl::is_sticky/2`):
+    /// `erlang:module_loaded(M) andalso (the {sticky, M} record exists)`. A
+    /// module that is flagged sticky but NOT loaded reports `false` -- the flag
+    /// alone is not enough.
+    pub fn is_sticky(&self, name: &Atom) -> bool {
+        self.is_loaded(name) && self.sticky_modules.contains(name)
+    }
+
+    /// Flag `name` as sticky.
+    ///
+    /// OTP: `code:stick_dir/1` inserts one `{{sticky, M}, true}` record per
+    /// `.beam` in the directory (`code_server.erl::stick_dir/3` with `Stick =
+    /// true`). The per-module flag is the unit of stickiness, not the directory.
+    pub fn stick_module(&mut self, name: Atom) {
+        self.sticky_modules.insert(name);
+    }
+
+    /// Clear the sticky flag on `name`.
+    ///
+    /// OTP: `code:unstick_dir/1` deletes the `{sticky, M}` record per `.beam`
+    /// (`code_server.erl::stick_dir/3` with `Stick = false`).
+    pub fn unstick_module(&mut self, name: &Atom) {
+        self.sticky_modules.remove(name);
     }
 
     /// Return the recorded loaded-from filename for the current generation of
@@ -923,6 +963,51 @@ mod tests {
         let (dm3, repr3) = make_module("mymod");
         let result = cs.load_module(dm3, repr3);
         assert_eq!(result, LoadResult::NotPurged);
+    }
+
+    // -----------------------------------------------------------------------
+    // Sticky-module tracking (code:is_sticky/1, stick_dir/1, unstick_dir/1)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn is_sticky_is_false_for_unloaded_module_even_when_flagged() {
+        // OTP: `is_sticky/2` is `module_loaded(M) andalso flag_set`. A module
+        // flagged sticky but NOT loaded is `false` -- the flag alone is not
+        // enough.
+        let mut cs = CodeServer::new();
+        cs.stick_module(make_atom("ghost"));
+        assert!(
+            !cs.is_sticky(&make_atom("ghost")),
+            "a flagged-but-unloaded module must not be sticky"
+        );
+    }
+
+    #[test]
+    fn is_sticky_is_false_for_loaded_unflagged_module() {
+        let mut cs = CodeServer::new();
+        let (dm, repr) = make_module("mymod");
+        cs.load_module(dm, repr);
+        assert!(
+            !cs.is_sticky(&make_atom("mymod")),
+            "a loaded module without the sticky flag must not be sticky"
+        );
+    }
+
+    #[test]
+    fn is_sticky_is_true_only_when_loaded_and_flagged() {
+        let mut cs = CodeServer::new();
+        let (dm, repr) = make_module("mymod");
+        cs.load_module(dm, repr);
+        cs.stick_module(make_atom("mymod"));
+        assert!(
+            cs.is_sticky(&make_atom("mymod")),
+            "a loaded + flagged module must be sticky"
+        );
+        cs.unstick_module(&make_atom("mymod"));
+        assert!(
+            !cs.is_sticky(&make_atom("mymod")),
+            "unstick clears the flag"
+        );
     }
 
     // -----------------------------------------------------------------------

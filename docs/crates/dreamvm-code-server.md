@@ -164,6 +164,27 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `code:soft_purge/1`, `code:ensure_loaded/1`, `code:is_loaded/1`,
   `code:module_info/1-2`, `code:which/1`, `code:root_dir/0`, `code:lib_dir/0`,
   `code:delete/1`, `code:atomic_load/1`, `erlang:check_old_code/1`.
+- Module-management surface (DREAM-native `dispatch_code_bif` intercept --
+  the answer when no OTP `code_server` gen_server is running, e.g. `dream run`
+  / a bare `Scheduler`): `code:is_sticky/1`, `code:stick_dir/1`,
+  `code:unstick_dir/1`, `code:del_path/1`, `code:set_path/1,2`,
+  `code:modified_modules/0`, `code:compiler_dir/0`. Each mirrors the OTP 29.0.1
+  contract: `is_sticky/1` is `module_loaded(M) andalso sticky-flag-set`
+  (sticky tracked per-module in `CodeServer::sticky_modules`, OTP's `?moddb`
+  `{sticky, M}` records); `stick_dir/1` / `unstick_dir/1` list the dir's
+  `.beam` files and set/clear the per-module flag, returning `ok` or the bare
+  atom `error` on a missing dir (OTP's raw `erl_prim_loader:list_dir/1`
+  failure); `del_path/1` removes a path entry by app-name (atom) or exact dir
+  (charlist), returning `true | false`; `set_path/1,2` replaces the path,
+  returning `true` or `{error, bad_directory}` for a bad element (non-list arg
+  -> `function_clause`); `modified_modules/0` is
+  `[M || {M, modified} <- module_status()]`; `compiler_dir/0` resolves the
+  `compiler` app's dir on the path (OTP's `""` when absent). Bound: sticky
+  flags are NOT enforced at *load* time (a `code:load_*` of a module in a
+  sticky directory is not refused with `sticky_directory`); the kernel boot
+  path loads kernel/stdlib modules that OTP ships sticky, so enforcing it would
+  need the boot path to unstick first. The observable query + stick/unstick
+  surface is faithful; load-time enforcement is deferred with that reason.
 - Differential oracle entries for each BIF (ADR 0008).
 
 ## Out of scope
@@ -506,6 +527,22 @@ swaps (the old-version-retention property). The single-threaded
     `on_load_not_allowed` (OTP raises this when a module in the batch has an
     `on_load` function, since atomic_load cannot satisfy the on_load protocol
     atomically). The on_load dispatch path is deferred to Phase G1.
+  - **`code:which/1` / `is_loaded/1` / `module_status/1` on preloaded modules
+    in the FULL boot path return the on-disk path, not `preloaded`.** Under
+    `dream escript` / the OTP application-controller boot, the real OTP
+    `code_server` gen_server answers these (DREAM's intercept does not fire when
+    that process is up), and DREAM does not seed `init`'s loaded-module list
+    with `{Module, preloaded}` for the ERTS preloaded set (`erlang`, `init`,
+    `erl_prim_loader`, `erts_internal`, `prim_*`, ...). So
+    `code:which(erlang)` returns the disk path where OTP returns the atom
+    `preloaded`, and `code:is_loaded(erlang)` reports `false` where OTP reports
+    `{file, preloaded}`. Root cause is the boot-substrate `init` -> `code_server`
+    moddb handoff (`erts/preloaded/src/init.erl::fetch_loaded/0` ->
+    `code_server` seed), which lives in `dreamvm-sched::boot_executor`, NOT this
+    L7 registry. The DREAM-native `dispatch_code_bif` intercept (the `dream run`
+    / bare-`Scheduler` path) is correct for loaded-from-disk modules; the gap is
+    the preloaded-set seeding under the full controller boot. Tracked as a
+    boot-substrate follow-on.
   - ~~`code:purge/1` / `code:soft_purge/1` use a known-incorrect
     `spawn_intent` proxy.~~ CLOSED (observability O4d): both now route
     through the interpreter-layer purge orchestrator over a REAL
