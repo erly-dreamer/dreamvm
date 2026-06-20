@@ -59,8 +59,8 @@
 //! | `erts_internal:get_dflags/0` | WIRED | Returns the dist flags record |
 //! | `erts_internal:get_creation/0` | WIRED | Returns node creation (1) |
 //! | `erts_internal:is_system_process/1` | WIRED | `crate::process` (reads `ProcessFlags::system_process`; PROCESS_BIF_REGISTRY) |
-//! | `erts_internal:trace_session_create/3` | STUB | Returns a dummy session handle |
-//! | `erts_internal:trace_session_destroy/1` | STUB | Returns true |
+//! | `erts_internal:trace_session_create/3` | WIRED | `crate::trace` -- allocates a `SessionMap` entry keyed by a `TraceSessionHandle`, seeding the session name + session tracer |
+//! | `erts_internal:trace_session_destroy/1` | WIRED | `crate::trace` -- removes the session's registry; `true`/`false` per the OTP handle-validity contract |
 //! | `erts_internal:trace/4` | WIRED | `crate::trace` (Chain B keystone) |
 //! | `erts_internal:trace_pattern/4` | WIRED | `crate::trace` (Chain B keystone) |
 //! | `erts_internal:trace/3` | WIRED | `crate::trace` (Chain B keystone) |
@@ -1377,7 +1377,7 @@ pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erts_internal_trace_session_create(
-    _name: Term,
+    name: Term,
     tracer: Term,
     _opts: Term,
 ) -> Result<Term, Exception> {
@@ -1390,7 +1390,16 @@ pub fn bif_erts_internal_trace_session_create(
         ReprView::Pid(p) => Some(p.inner().clone()),
         _ => None,
     };
-    Ok(crate::trace::trace_session_allocate(tracer_pid))
+    // The session name (an atom in OTP) is preserved so `trace:session_info/1`
+    // can report the session as `{Name, Index}`.
+    let session_name = match name.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+        _ => None,
+    };
+    Ok(crate::trace::trace_session_allocate(
+        tracer_pid,
+        session_name,
+    ))
 }
 
 /// `erts_internal:trace_session_destroy(Session) -> true | false`.
@@ -1425,9 +1434,10 @@ pub fn bif_erts_internal_trace_session_destroy(session: Term) -> Result<Term, Ex
 ///
 /// Per-session (OTP 27+) read-back.  Routes to the per-session registry
 /// identified by the `TraceSessionHandle` resource carried in `session`.
-/// The `any` atom as `session` is the `session_info/1` probe path and falls
-/// back to a special-cased `{session, []}` response (no active sessions to
-/// list in the v0.6 stub).
+/// The `session` item is the `trace:session_info/1` enumeration probe --
+/// "which sessions trace this target?" -- and is handled by
+/// `crate::trace::trace_info_session_list` (returns `{session, [{Name,Index} |
+/// ...]}`).
 ///
 /// Promoted from stub to real implementation (task #119).
 ///
@@ -1447,14 +1457,13 @@ pub fn bif_erts_internal_trace_info_3(
     item: Term,
     table: &mut dreamvm_process::ProcessTable,
 ) -> Result<Term, Exception> {
-    // Special case: `erts_internal:trace_info(any, any, session)` is called
-    // by `trace:session_info/1` to enumerate active sessions.  The v0.6 stub
-    // returns `{session, []}` (empty list); full session enumeration is a
-    // follow-on chunk.
+    // Special case: `erts_internal:trace_info(any, PidPortFuncEvent, session)`
+    // is the `trace:session_info/1` enumeration probe -- "which sessions trace
+    // this target?". Returns `{session, [{Name, Index} | ...]}`.
     if let ReprView::Atom(a) = item.view()
         && a.atom().as_str() == "session"
     {
-        return Ok(Term::tuple(vec![atom_named("session"), Term::nil()]));
+        return Ok(crate::trace::trace_info_session_list(&target));
     }
 
     // Resolve the session ID.  `any` is the session_info probe; treat it as

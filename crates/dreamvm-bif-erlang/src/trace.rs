@@ -202,14 +202,19 @@ pub fn session_pattern_count_delta(delta: i64) {
 /// that later `trace:process(Session, Pid, true, Flags)` calls (which carry no
 /// `{tracer,_}` in `Flags`) route events to it. Pass `None` for the legacy
 /// default-session path where the tracer defaults to the calling process.
-pub fn trace_session_allocate(tracer: Option<ErlPid>) -> Term {
+///
+/// `name` is the session name (an atom in OTP) preserved so
+/// `trace:session_info/1` can report the session as `{Name, Index}`.
+pub fn trace_session_allocate(tracer: Option<ErlPid>, name: Option<String>) -> Term {
     let id = next_session_id();
     // Pre-insert an empty registry so the session is visible immediately,
-    // seeding the session-level tracer.
+    // seeding the session-level tracer and name.
     {
         let vm = trace_vm();
         let mut map = vm.trace.write().unwrap();
-        map.0.entry(id).or_default().session_tracer = tracer;
+        let reg = map.0.entry(id).or_default();
+        reg.session_tracer = tracer;
+        reg.name = name;
     }
     let handle = Arc::new(TraceSessionHandle { id });
     let erased: Arc<dyn ErasedResource> = handle;
@@ -1422,6 +1427,69 @@ pub(crate) fn trace_info_body(
 
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// `erts_internal:trace_info(any, PidPortFuncEvent, session)` -- the
+/// `trace:session_info/1` enumeration probe (OTP 27+).
+///
+/// Returns `{session, List}` where `List` is the set of sessions matching the
+/// target, each as `{Name, Index}`:
+///   - `any`         -> every custom session, then `{legacy, default}` (the
+///     default session always exists).
+///   - a `Pid`       -> every custom session that traces that pid.
+///   - an `{M,F,A}`  -> every custom session with an active call pattern on it.
+///   - anything else (or an untraced target) -> `[]`.
+///
+/// The legacy default session is reported as `{legacy, default}` only for the
+/// `any` (enumerate-all) form, matching OTP -- a pid/MFA probe lists only the
+/// custom sessions that actually trace it.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_trace.c::erts_internal_trace_info_3`
+/// (`am_session` item) -> `build_trace_sessions_term`.
+pub(crate) fn trace_info_session_list(target: &Term) -> Term {
+    let vm = trace_vm();
+    let map = vm.trace.read().unwrap();
+
+    let pairs: Vec<(String, u64)> = match target.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "any" => {
+            let mut list = map.all_custom_sessions();
+            // The default session always exists; OTP appends it as the
+            // distinguished `{legacy, default}` entry on the enumerate-all path.
+            list.push(("legacy".to_string(), u64::MAX));
+            list
+        }
+        ReprView::Pid(p) => map.custom_sessions_tracing(p.inner()),
+        ReprView::Tuple(elems) if elems.len() == 3 => match parse_mfa_spec(target) {
+            Ok((Some(m), Some(f), Some(a))) => {
+                let key = MfaKey {
+                    module: m,
+                    function: f,
+                    arity: a,
+                };
+                map.custom_sessions_with_pattern(&key)
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+
+    // Build the proper list, preserving ascending-session order (fold over the
+    // reversed vec so the first pair ends up at the head).
+    let list = pairs
+        .into_iter()
+        .rev()
+        .map(|(name, index)| {
+            // The default session's sentinel index (`u64::MAX`) maps to the
+            // `{legacy, default}` shape; every custom session is `{Name, Index}`.
+            if index == u64::MAX {
+                Term::tuple(vec![atom_named("legacy"), atom_named("default")])
+            } else {
+                Term::tuple(vec![atom_named(&name), Term::int(index as i64)])
+            }
+        })
+        .fold(Term::nil(), |tail, e| Term::cons(e, tail));
+
+    Term::tuple(vec![atom_named("session"), list])
 }
 
 fn trace_info_pid_item(item: &str, flags: u32, tracer: Option<ErlPid>) -> Result<Term, Exception> {
@@ -4439,7 +4507,7 @@ mod tests {
     fn session_patterns_are_independent() {
         let _vm = VmGuard::new();
         // Session A: trace lists:map/2
-        let session_a = trace_session_allocate(None);
+        let session_a = trace_session_allocate(None, None);
         let sid_a = session_id_from_term(&session_a).expect("valid handle");
         apply_trace_pattern_body(
             &mfa_tuple("lists", "map_session_a", 2),
@@ -4450,7 +4518,7 @@ mod tests {
         .unwrap();
 
         // Session B: trace lists:filter/2
-        let session_b = trace_session_allocate(None);
+        let session_b = trace_session_allocate(None, None);
         let sid_b = session_id_from_term(&session_b).expect("valid handle");
         apply_trace_pattern_body(
             &mfa_tuple("lists", "filter_session_b", 2),
@@ -4523,7 +4591,7 @@ mod tests {
         .unwrap();
 
         // Create a custom session and verify it doesn't see the legacy pattern.
-        let session = trace_session_allocate(None);
+        let session = trace_session_allocate(None, None);
         let sid = session_id_from_term(&session).expect("valid handle");
 
         let vm = trace_vm();
@@ -4549,7 +4617,7 @@ mod tests {
     #[test]
     fn session_destroy_removes_registry() {
         let _vm = VmGuard::new();
-        let session = trace_session_allocate(None);
+        let session = trace_session_allocate(None, None);
         let sid = session_id_from_term(&session).expect("valid handle");
 
         // Write something into the session.
@@ -4569,6 +4637,98 @@ mod tests {
             let map = vm.trace.read().unwrap();
             assert!(map.get(sid).is_none(), "session must be gone after destroy");
         }
+    }
+
+    /// `trace_info_session_list` (the `trace:session_info/1` enumeration probe)
+    /// reports each matching session as `{Name, Index}`, where `Index` is the
+    /// 0-based rank of the session in the live custom-session list (not the
+    /// allocation id, which the global allocator never resets). Pins the three
+    /// target forms against the OTP 29.0.1 contract captured in
+    /// `trace_session_smoke.erl::session_info_probe/0`.
+    #[test]
+    fn session_info_enumerates_matching_sessions() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_process::SpawnOpts;
+        use std::sync::Arc;
+
+        let _vm = VmGuard::new();
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let worker = table.spawn(SpawnOpts::default());
+        let other = table.spawn(SpawnOpts::default());
+        let tracer = table.spawn(SpawnOpts::default());
+
+        // Two named sessions; A traces `worker` + patterns compute/1, B is idle.
+        let session_a = trace_session_allocate(Some(tracer.clone()), Some("sess_a".into()));
+        let sid_a = session_id_from_term(&session_a).expect("handle A");
+        let session_b = trace_session_allocate(Some(tracer.clone()), Some("sess_b".into()));
+        let _sid_b = session_id_from_term(&session_b).expect("handle B");
+
+        register_tracee_in_session(&mut table, &worker, sid_a, &tracer);
+        apply_trace_pattern_body(&mfa_tuple("m", "compute", 1), &atom("true"), &nil(), sid_a)
+            .unwrap();
+
+        // Helper: pull the {session, List} body's element pairs as (name, idx).
+        let pairs = |target: &Term| -> Vec<(String, i64)> {
+            let body = trace_info_session_list(target);
+            let elems = match body.view() {
+                ReprView::Tuple(e) => e,
+                other => panic!("expected {{session, List}}, got {other:?}"),
+            };
+            assert_eq!(elems.len(), 2);
+            assert!(matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "session"));
+            list_to_vec(&elems[1])
+                .iter()
+                .map(|t| {
+                    let p = match t.view() {
+                        ReprView::Tuple(e) => e,
+                        other => panic!("expected {{Name, Index}}, got {other:?}"),
+                    };
+                    let name = match p[0].view() {
+                        ReprView::Atom(a) => a.atom().as_str().to_string(),
+                        other => panic!("name atom, got {other:?}"),
+                    };
+                    let idx = match p[1].view() {
+                        ReprView::Int(n) => n,
+                        ReprView::Atom(a) if a.atom().as_str() == "default" => -1,
+                        other => panic!("index int, got {other:?}"),
+                    };
+                    (name, idx)
+                })
+                .collect()
+        };
+
+        // by-pid: only session A traces the worker, at rank 0.
+        assert_eq!(
+            pairs(&Term::pid(DreamPid::new(worker.clone()))),
+            vec![("sess_a".to_string(), 0)],
+            "session_info(Worker)"
+        );
+        // by-MFA: only session A patterns compute/1.
+        assert_eq!(
+            pairs(&mfa_tuple("m", "compute", 1)),
+            vec![("sess_a".to_string(), 0)],
+            "session_info({{m, compute, 1}})"
+        );
+        // all: both custom sessions (ranks 0, 1) + the legacy default sentinel.
+        assert_eq!(
+            pairs(&atom("any")),
+            vec![
+                ("sess_a".to_string(), 0),
+                ("sess_b".to_string(), 1),
+                ("legacy".to_string(), -1),
+            ],
+            "session_info(all)"
+        );
+        // untraced: a process no session traces -> [].
+        assert_eq!(
+            pairs(&Term::pid(DreamPid::new(other.clone()))),
+            Vec::<(String, i64)>::new(),
+            "session_info(Untraced)"
+        );
+
+        trace_session_free(&session_a);
+        trace_session_free(&session_b);
     }
 
     // ---------------------------------------------------------------------------
@@ -4626,9 +4786,9 @@ mod tests {
         let tracer_a = table.spawn(SpawnOpts::default());
         let tracer_b = table.spawn(SpawnOpts::default());
 
-        let session_a = trace_session_allocate(None);
+        let session_a = trace_session_allocate(None, None);
         let sid_a = session_id_from_term(&session_a).expect("valid handle A");
-        let session_b = trace_session_allocate(None);
+        let session_b = trace_session_allocate(None, None);
         let sid_b = session_id_from_term(&session_b).expect("valid handle B");
 
         // Session A: pattern for fn_a/1; Session B: pattern for fn_b/1.
@@ -4713,7 +4873,7 @@ mod tests {
         let tracer_default = table.spawn(SpawnOpts::default());
         let tracer_custom = table.spawn(SpawnOpts::default());
 
-        let session_custom = trace_session_allocate(None);
+        let session_custom = trace_session_allocate(None, None);
         let sid_custom = session_id_from_term(&session_custom).expect("valid handle");
 
         // Both sessions trace the same MFA `dual_s:shared_fn/0`.
@@ -4780,7 +4940,7 @@ mod tests {
     fn call_trace_active_fires_for_custom_session_pattern() {
         let _vm = VmGuard::new();
         // Register a pattern only on a fresh custom session.
-        let session = trace_session_allocate(None);
+        let session = trace_session_allocate(None, None);
         let sid = session_id_from_term(&session).expect("valid handle");
         apply_trace_pattern_body(
             &mfa_tuple("cta_custom", "fn_cta", 1),
@@ -4831,7 +4991,7 @@ mod tests {
         let tracer = table.spawn(SpawnOpts::default());
 
         // Allocate a custom session and register the tracee with TRACE_CALLS.
-        let session = trace_session_allocate(None);
+        let session = trace_session_allocate(None, None);
         let sid = session_id_from_term(&session).expect("valid handle");
         register_tracee_in_session(&mut table, &tracee, sid, &tracer);
 
@@ -4857,7 +5017,7 @@ mod tests {
 
         // A *different* session must see empty flags for the same pid (it has
         // no tracees entry for it).
-        let session_b = trace_session_allocate(None);
+        let session_b = trace_session_allocate(None, None);
         let sid_b = session_id_from_term(&session_b).expect("valid handle B");
         let result_b = trace_info_body(Some(&mut table), &target, &atom("flags"), sid_b).unwrap();
         if let ReprView::Tuple(elems) = result_b.view() {
@@ -4884,7 +5044,7 @@ mod tests {
     fn trace_info_3_mfa_call_count_returns_session_count() {
         let _vm = VmGuard::new();
         // Allocate a fresh session and register a call_count pattern on it.
-        let session = trace_session_allocate(None);
+        let session = trace_session_allocate(None, None);
         let sid = session_id_from_term(&session).expect("valid handle");
 
         let mfa = mfa_tuple("ti3_mod", "ti3_fn", 2);
@@ -4942,7 +5102,7 @@ mod tests {
         let mut table = dreamvm_process::ProcessTable::new(atom_table);
         let tracee = table.spawn(SpawnOpts::default());
 
-        let session = trace_session_allocate(None);
+        let session = trace_session_allocate(None, None);
         let sid = session_id_from_term(&session).expect("valid handle");
 
         // Destroy the session.

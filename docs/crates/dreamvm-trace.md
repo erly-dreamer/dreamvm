@@ -43,7 +43,8 @@ Three modules, all pure (no per-VM container, no I/O):
     dialect (O1).
   - `MfaKey` -- the `{module, function, arity}` pattern-table key (`arity =
     u32::MAX` is the wildcard).
-  - `TraceRegistry` -- a session's pattern table + new-process flags +
+  - `TraceRegistry` -- a session's name (for the `trace:session_info/1`
+    `{Name, Index}` read-back) + pattern table + new-process flags +
     session-level tracer + `call_count` accumulators (`call_count_enabled` +
     `call_count_paused` + `call_counts`) + the per-process tracee membership map.
     `call_count_paused` mirrors OTP's `ERTS_BPF_COUNT` without

@@ -135,6 +135,17 @@ pub struct MfaKey {
 /// The global per-VM trace registry.
 #[derive(Debug, Default)]
 pub struct TraceRegistry {
+    /// The session name passed to `trace:session_create(Name, Tracer, Opts)`
+    /// (OTP 27+), stored as its atom-name string. `None` for the default
+    /// session (the legacy `erlang:trace/3` path, which has no user name) and
+    /// for sessions created before a name was seeded.
+    ///
+    /// `trace:session_info/1` reports the session as `{Name, Index}`, so the
+    /// name must survive from `session_create` to the read-back.
+    ///
+    /// OTP analog: the `name` field on `ErtsTraceSession`
+    /// (`erts/emulator/beam/erl_trace.h`).
+    pub name: Option<String>,
     /// Per-MFA call trace patterns.
     pub patterns: HashMap<MfaKey, MatchSpecValue>,
     /// New-process trace flags (for `trace(new, true, FlagList)`).
@@ -445,5 +456,93 @@ impl SessionMap {
         self.0
             .get(&session_id)
             .and_then(|r| r.session_tracer.clone())
+    }
+
+    /// The session name for `id`, falling back to the atom `session` when a
+    /// session was created without a name (the placeholder OTP uses for an
+    /// unnamed session).
+    fn session_name(&self, id: u64) -> String {
+        self.0
+            .get(&id)
+            .and_then(|r| r.name.clone())
+            .unwrap_or_else(|| "session".to_string())
+    }
+
+    /// The OTP `Index` for a custom session: its 0-based RANK in the ascending-
+    /// sorted list of all live custom session ids.
+    ///
+    /// OTP's `trace:session_info/1` reports each session as `{Name, Index}`,
+    /// where `Index` is the session's slot in the (compacted) live session
+    /// array -- NOT its allocation counter. DREAM's session ids come from a
+    /// monotonic allocator that is not reset between sessions, so the rank, not
+    /// the id, is the stable OTP-equivalent index. Returns `None` if `id` is not
+    /// a live custom session.
+    fn custom_session_index(&self, id: u64) -> Option<u64> {
+        if id == SESSION_DEFAULT || !self.0.contains_key(&id) {
+            return None;
+        }
+        let rank = self
+            .0
+            .keys()
+            .filter(|&&k| k != SESSION_DEFAULT && k < id)
+            .count();
+        Some(rank as u64)
+    }
+
+    /// Enumerate the custom sessions matching `pred`, sorted by ascending
+    /// session id, as `(Name, Index)` pairs (`Index` = rank per
+    /// [`Self::custom_session_index`]).
+    ///
+    /// The default session ([`SESSION_DEFAULT`]) is never included here; callers
+    /// that need it (the `any`-target `session_info(all)` probe) append
+    /// `{legacy, default}` themselves, matching OTP's
+    /// `erts_internal:trace_info(any, any, session)` shape.
+    fn custom_sessions_where<F>(&self, pred: F) -> Vec<(String, u64)>
+    where
+        F: Fn(u64, &TraceRegistry) -> bool,
+    {
+        let mut ids: Vec<u64> = self
+            .0
+            .iter()
+            .filter(|(id, reg)| **id != SESSION_DEFAULT && pred(**id, reg))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .map(|id| {
+                (
+                    self.session_name(id),
+                    self.custom_session_index(id).unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    /// `(Name, Index)` for every custom session that has any trace state at
+    /// all -- the `session_info(all)` probe (excluding `{legacy, default}`,
+    /// which the caller appends). A session created via `session_create` is
+    /// included even before any `process/4` or `function/4` call, matching OTP
+    /// (the session exists from create until destroy).
+    pub fn all_custom_sessions(&self) -> Vec<(String, u64)> {
+        self.custom_sessions_where(|_, _| true)
+    }
+
+    /// `(Name, Index)` for every custom session tracing `pid` -- the
+    /// `session_info(Pid)` probe. A session traces `pid` when `pid` is in its
+    /// `tracees` membership map.
+    pub fn custom_sessions_tracing(&self, pid: &ErlPid) -> Vec<(String, u64)> {
+        self.custom_sessions_where(|_, reg| reg.tracees.contains_key(pid))
+    }
+
+    /// `(Name, Index)` for every custom session with an active call pattern on
+    /// `mfa` -- the `session_info(MFA)` probe. A session covers `mfa` when its
+    /// pattern table holds a non-`Disable` entry for the exact key.
+    pub fn custom_sessions_with_pattern(&self, mfa: &MfaKey) -> Vec<(String, u64)> {
+        self.custom_sessions_where(|_, reg| {
+            matches!(
+                reg.patterns.get(mfa),
+                Some(MatchSpecValue::Enable | MatchSpecValue::MatchSpec(_))
+            )
+        })
     }
 }
