@@ -4993,12 +4993,21 @@ fn bif_process_info(
         Ok(Term::tuple(vec![key, Term::nil()]))
     } else if is_atom_named(&key, "catchlevel") {
         // OTP: `{catchlevel, N}` -- depth of active `catch` expressions on the
-        // process stack.  OTP source: `erl_bif_info.c:2168`
+        // process stack.  OTP source: `erl_bif_info.c`
         // `ERTS_PI_IX_CATCHLEVEL` -- `make_small(catchlevel(rp))`.
-        // DREAM's catch depth is a stack frame attribute inside `ProcessImpl`
-        // (layer 7), not accessible from this layer.
-        // Honest-error: return `not_implemented`.
-        Ok(Term::tuple(vec![key, cached_atom!("not_implemented")]))
+        //
+        // This arm is reached only for a CROSS-process target (the `self()`
+        // case is served by the interpreter intercept). The target's catch
+        // depth is a `ProcessImpl` stack attribute (layer 7), not reachable
+        // here, so the value is bounded to `0` -- the OTP-correct depth for a
+        // process not currently inside a `catch`/`try` (verified against OTP
+        // 29.0.1: a freshly-spawned `receive` loop reports `{catchlevel, 0}`).
+        //
+        // The SHAPE is the real fix: OTP always returns an INTEGER second
+        // element. The prior `not_implemented` atom was a BEAM-compat
+        // divergence -- `recon`/`observer` formatters that read this key
+        // expect an integer and would mis-render an atom.
+        Ok(Term::tuple(vec![key, Term::int(0)]))
     } else if is_atom_named(&key, "min_heap_size") {
         // OTP: `{min_heap_size, N}` -- minimum heap size in words.
         // OTP source: `erl_bif_info.c:1998` `ERTS_PI_IX_MIN_HEAP_SIZE`.
@@ -5034,14 +5043,79 @@ fn bif_process_info(
         };
         Ok(Term::tuple(vec![key, mode]))
     } else if is_atom_named(&key, "garbage_collection_info") {
-        // OTP: `{garbage_collection_info, [{atom(), non_neg_integer()}]}` --
-        // detailed GC counters (heap_block_size, old_heap_block_size,
-        // mbuf_size, recent_size, ...).  OTP source: `erl_bif_info.c:2096`
-        // `ERTS_PI_IX_GARBAGE_COLLECTION_INFO` -- calls `erts_process_gc_info`.
-        // DREAM's `ProcessHeap` does not track the full set of OTP GC counters.
-        // Honest-error: return `not_implemented`.  Callers are crash-dump
-        // tooling and observer; neither crashes on a non-list value.
-        Ok(Term::tuple(vec![key, cached_atom!("not_implemented")]))
+        // OTP: `{garbage_collection_info, [{atom(), non_neg_integer()}, ...]}` --
+        // the detailed per-process GC counters that `recon:info/2`,
+        // `observer_cli`, and crashdump formatters read.
+        //
+        // OTP builds this in `erl_gc.c::erts_process_gc_info` with a fixed
+        // 11-key tag array, emitted HEAD-first in declaration order:
+        //   old_heap_block_size, heap_block_size, mbuf_size, recent_size,
+        //   stack_size, old_heap_size, heap_size, bin_vheap_size,
+        //   bin_vheap_block_size, bin_old_vheap_size, bin_old_vheap_block_size.
+        // (Verified against OTP 29.0.1: see the differential battery.)
+        //
+        // DREAM mapping (the heap counters reachable from layer 6):
+        //   old_heap_block_size <- ProcessHeap::old_limit  (OLD_HEND - OLD_HEAP capacity)
+        //   heap_block_size     <- ProcessHeap::young_limit (HEAP_SIZE(rp))
+        //   old_heap_size       <- ProcessHeap::old_len     (OLD_HTOP - OLD_HEAP, live words)
+        //   heap_size           <- ProcessHeap::young_len   (HEAP_TOP - HEAP_START, live words)
+        //   recent_size         <- ProcessHeap::young_len   (HIGH_WATER - HEAP_START; DREAM has
+        //                          no separate high-water mark, so the live young count is the
+        //                          tightest analogue -- both bound the post-minor-GC survivors)
+        //
+        // Bounded, with reason (no exact DREAM analogue; documented on
+        // `dreamvm_process::GcInfoSnapshot`, the SAME mapping the interpreter's
+        // self()-path uses so self and cross-process reads agree):
+        //   mbuf_size                <- 0 (DREAM mailboxes are a Rust Vec, not heap-attached
+        //                                message fragments; there is no MBUF chain to size)
+        //   stack_size               <- 0 (the BEAM E-region lives in ProcessImpl at layer 7,
+        //                                not reachable cross-process -- same bound as the
+        //                                `stack_size` key; the self()-path threads `y_top`)
+        //   bin_vheap_block_size     <- min_bin_vheap_size (the configured floor is the closest
+        //                                faithful "block size" DREAM reports; mirrors the interp)
+        //   bin_vheap_size           <- 0 \  DREAM stores binaries inline in `Repr::Binary`;
+        //   bin_old_vheap_size       <- 0  | there is no separate binary virtual heap split
+        //   bin_old_vheap_block_size <- 0 /  into vheap generations.
+        //
+        // OTP source: `erts/emulator/beam/erl_gc.c::erts_process_gc_info`
+        // (the `tags[]` / `values[]` arrays), reached via `erl_bif_info.c`
+        // `ERTS_PI_IX_GARBAGE_COLLECTION_INFO`.
+        let old_heap_block_size = proc.heap.old_limit() as i64;
+        let heap_block_size = proc.heap.young_limit() as i64;
+        let old_heap_size = proc.heap.old_len() as i64;
+        let heap_size = proc.heap.young_len() as i64;
+        // `recent_size` <- young live count: DREAM has no HIGH_WATER mark, so the
+        // young generation IS the recently-allocated set (per GcInfoSnapshot).
+        let recent_size = heap_size;
+        let bin_vheap_block_size = proc.flags.min_bin_vheap_size as i64;
+
+        let items = vec![
+            Term::tuple(vec![
+                cached_atom!("old_heap_block_size"),
+                Term::int(old_heap_block_size),
+            ]),
+            Term::tuple(vec![
+                cached_atom!("heap_block_size"),
+                Term::int(heap_block_size),
+            ]),
+            Term::tuple(vec![cached_atom!("mbuf_size"), Term::int(0)]),
+            Term::tuple(vec![cached_atom!("recent_size"), Term::int(recent_size)]),
+            Term::tuple(vec![cached_atom!("stack_size"), Term::int(0)]),
+            Term::tuple(vec![
+                cached_atom!("old_heap_size"),
+                Term::int(old_heap_size),
+            ]),
+            Term::tuple(vec![cached_atom!("heap_size"), Term::int(heap_size)]),
+            Term::tuple(vec![cached_atom!("bin_vheap_size"), Term::int(0)]),
+            Term::tuple(vec![
+                cached_atom!("bin_vheap_block_size"),
+                Term::int(bin_vheap_block_size),
+            ]),
+            Term::tuple(vec![cached_atom!("bin_old_vheap_size"), Term::int(0)]),
+            Term::tuple(vec![cached_atom!("bin_old_vheap_block_size"), Term::int(0)]),
+        ];
+        let gci_list = terms_to_list(items);
+        Ok(Term::tuple(vec![key, gci_list]))
     } else if is_atom_named(&key, "magic_ref") {
         // OTP: `{magic_ref, [Ref]}` -- list of NIF magic reference binaries held
         // by this process.  OTP source: `erl_bif_info.c:2274`
@@ -5078,14 +5152,25 @@ fn bif_process_info(
     } else if is_atom_named(&key, "label") {
         // OTP: `{label, Term | undefined}` -- the process label set by
         // `proc_lib:set_label/1`, stored as `'$process_label'` in the process
-        // dictionary.  OTP source: `erl_bif_info.c:2304`
-        // `ERTS_PI_IX_LABEL` -- `erts_pd_hash_get(rp, am_DollarProcessLabel)`.
-        // DREAM's process dictionary is part of `ProcessImpl` (layer 7) and is
-        // not accessible from this layer.
-        // Honest-error: return `not_implemented`.  `proc_lib:get_label/1` wraps
-        // the call in a `catch` and returns `undefined` for any non-matching
-        // result, so this will not crash callers.
-        Ok(Term::tuple(vec![key, cached_atom!("not_implemented")]))
+        // dictionary.  OTP source: `erl_bif_info.c`
+        // `ERTS_PI_IX_LABEL` -- `erts_pd_hash_get(rp, am_DollarProcessLabel)`,
+        // returning the stored term or `am_undefined` when the key is absent.
+        //
+        // This arm is reached only for a CROSS-process target (the `self()`
+        // case is served by the interpreter intercept, which can read the
+        // live pdict). The cross-process pdict is not reachable from layer 6
+        // (it lives in `ProcessImpl`, layer 7) -- the same bound under which
+        // the `dictionary` key returns `[]`. With no readable
+        // `'$process_label'` entry, the OTP-correct value is the atom
+        // `undefined` (verified against OTP 29.0.1: an unlabelled process
+        // reports `{label, undefined}`).
+        //
+        // The SHAPE is the real fix: the prior `not_implemented` atom was a
+        // BEAM-compat divergence. `proc_lib:get_label/1` pattern-matches
+        // `undefined` to fall back to the pid; `not_implemented` is neither
+        // `undefined` nor a user label, so it leaked an internal sentinel
+        // into observer/recon process listings.
+        Ok(Term::tuple(vec![key, cached_atom!("undefined")]))
     } else if is_atom_named(&key, "priority_messages") {
         // OTP: `{priority_messages, Bool}` -- whether the process has a
         // priority message queue enabled (OTP 28+).
@@ -12345,37 +12430,53 @@ mod tests {
     }
 
     #[test]
-    fn process_info_otp_parity_honest_error_keys_return_not_implemented() {
-        // catchlevel, garbage_collection_info, label all return
-        // `{Key, not_implemented}` rather than raising badarg.
-        // This pins the "honest-error, not silent badarg" contract.
-        //
-        // Note: `sequential_trace_token` was removed from this list in the
-        // key-shape sweep (2026-06): OTP 29.0.1 probe returns `[]` for the
-        // absent-token case, not `not_implemented`. DREAM now returns `[]` to
-        // match OTP. See the `process_info_sequential_trace_token_returns_empty_list`
-        // test below for the pinned correct shape.
+    fn process_info_otp_parity_catchlevel_and_label_match_otp_shapes() {
+        // `catchlevel` and `label` previously returned `{Key, not_implemented}`
+        // -- a BEAM-compat divergence. The OTP 29.0.1 probe (cross-process,
+        // freshly-spawned receive loop) returns:
+        //   {catchlevel, 0}        -- integer depth, 0 when not in a `catch`
+        //   {label, undefined}     -- the atom, when no `'$process_label'` set
+        // Neither value is reachable from layer 6 (catch depth + pdict live in
+        // ProcessImpl, layer 7), so these are bounded to the OTP-correct
+        // not-in-catch / unlabelled defaults. The fix is the SHAPE: an integer
+        // and the `undefined` atom, never the `not_implemented` sentinel.
         let mut pt = make_table();
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
         let target = Term::pid(Pid::new(target_erl.clone()));
 
-        for key_name in &["catchlevel", "garbage_collection_info", "label"] {
-            let key = cached_atom_dyn(key_name);
-            let result = bif_process_info_inner(&caller, target.clone(), key.clone(), &mut pt)
-                .unwrap_or_else(|e| {
-                    panic!("honest-error key `{key_name}` must not raise badarg: {e:?}")
-                });
-            if let ReprView::Tuple(elems) = result.view() {
-                assert_eq!(elems.len(), 2);
+        let cl = bif_process_info_inner(
+            &caller,
+            target.clone(),
+            cached_atom_dyn("catchlevel"),
+            &mut pt,
+        )
+        .expect("catchlevel must not raise badarg");
+        match cl.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(is_atom_named(&elems[0], "catchlevel"));
                 assert!(
-                    is_atom_named(&elems[1], "not_implemented"),
-                    "key `{key_name}` must return `not_implemented`, got: {:?}",
+                    matches!(elems[1].view(), ReprView::Int(0)),
+                    "catchlevel value must be integer 0 (OTP: 0 when not in a catch), got: {:?}",
                     elems[1]
                 );
-            } else {
-                panic!("process_info `{key_name}` must return a tuple, got: {result:?}");
             }
+            other => panic!("catchlevel must return a 2-tuple, got: {other:?}"),
+        }
+
+        let lbl =
+            bif_process_info_inner(&caller, target.clone(), cached_atom_dyn("label"), &mut pt)
+                .expect("label must not raise badarg");
+        match lbl.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert!(is_atom_named(&elems[0], "label"));
+                assert!(
+                    is_atom_named(&elems[1], "undefined"),
+                    "unlabelled process must report `{{label, undefined}}`, got: {:?}",
+                    elems[1]
+                );
+            }
+            other => panic!("label must return a 2-tuple, got: {other:?}"),
         }
     }
 

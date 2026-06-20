@@ -786,3 +786,215 @@ fn process_info_garbage_collection_key_order() {
         "max_heap_size value is the 4-key map"
     );
 }
+
+// ---------------------------------------------------------------------------
+// erlang:process_info(Pid, garbage_collection_info) -- the recon/observer key
+// ---------------------------------------------------------------------------
+
+/// `process_info(Pid, garbage_collection_info)` must return the OTP 11-key
+/// proplist (not the old `not_implemented` sentinel). `recon:info/2` and
+/// `observer_cli` read this key; an atom value would mis-render every process
+/// row in those tools.
+///
+/// OTP 29.0.1 probe (`erl -noshell -eval 'process_info(self(),
+/// garbage_collection_info)'`):
+///
+/// ```text
+/// {garbage_collection_info,[{old_heap_block_size,0},
+///                          {heap_block_size,6772},
+///                          {mbuf_size,0},
+///                          {recent_size,3998},
+///                          {stack_size,61},
+///                          {old_heap_size,0},
+///                          {heap_size,6708},
+///                          {bin_vheap_size,92},
+///                          {bin_vheap_block_size,98315},
+///                          {bin_old_vheap_size,0},
+///                          {bin_old_vheap_block_size,196630}]}
+/// ```
+///
+/// The values are runtime-dependent; this pins the OTP key SET + ORDER (which
+/// OTP fixes via the `tags[]` array in `erl_gc.c::erts_process_gc_info`) and
+/// the non-negative-integer invariant on each value.
+#[test]
+fn process_info_garbage_collection_info_otp_key_order() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("garbage_collection_info")],
+        &mut pt,
+    )
+    .expect("process_info garbage_collection_info");
+
+    let inner = match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("garbage_collection_info"));
+            elems[1].clone()
+        }
+        other => panic!("expected {{garbage_collection_info, List}}, got {other:?}"),
+    };
+
+    let pairs = proplist_pairs(&inner);
+    assert_eq!(
+        keys(&pairs),
+        vec![
+            "old_heap_block_size",
+            "heap_block_size",
+            "mbuf_size",
+            "recent_size",
+            "stack_size",
+            "old_heap_size",
+            "heap_size",
+            "bin_vheap_size",
+            "bin_vheap_block_size",
+            "bin_old_vheap_size",
+            "bin_old_vheap_block_size",
+        ],
+        "OTP fixes this order via the tags[] array in erl_gc.c"
+    );
+
+    // Every value is a non-negative integer (the invariant recon relies on).
+    for (k, v) in &pairs {
+        match v.view() {
+            ReprView::Int(n) => assert!(n >= 0, "gc_info `{k}` must be >= 0, got {n}"),
+            other => panic!("gc_info `{k}` must be an integer, got {other:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// recon-style sweep: process_info on every deep key must never hang or badarg
+// ---------------------------------------------------------------------------
+
+/// The `recon`/`observer_cli` pattern is `[process_info(P, K) || P <-
+/// processes(), K <- DeepKeys]`. A prior lane fixed a HANG on a task-less
+/// process; this battery proves the full deep-key sweep returns an OTP-shaped
+/// `{Key, Value}` tuple (or the documented bare-sentinel for `registered_name`)
+/// for every key -- never a badarg, never a hang.
+///
+/// The keys are the union of the OTP `ERTS_PI_IX_*` set that production
+/// debugging tools read. Values are runtime-dependent; this asserts the
+/// SHAPE contract (always a 2-tuple whose head echoes the key, except
+/// `registered_name` which OTP returns as bare `[]` when unregistered).
+#[test]
+fn process_info_deep_key_sweep_never_badargs_or_hangs() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    // The deep introspection key set recon/observer_cli/the shell's i() read.
+    let deep_keys = [
+        "binary",
+        "monitors",
+        "monitored_by",
+        "links",
+        "group_leader",
+        "dictionary",
+        "last_calls",
+        "memory",
+        "total_heap_size",
+        "heap_size",
+        "stack_size",
+        "min_heap_size",
+        "min_bin_vheap_size",
+        "garbage_collection",
+        "garbage_collection_info",
+        "message_queue_len",
+        "messages",
+        "current_function",
+        "current_location",
+        "current_stacktrace",
+        "initial_call",
+        "status",
+        "priority",
+        "reductions",
+        "trap_exit",
+        "error_handler",
+        "catchlevel",
+        "backtrace",
+        "magic_ref",
+        "async_dist",
+        "parent",
+        "label",
+        "max_heap_size",
+        "message_queue_data",
+        "fullsweep_after",
+        "sequential_trace_token",
+        "suspending",
+        "trace",
+        "priority_messages",
+    ];
+
+    for key_name in deep_keys {
+        let res = call_proc(
+            &bt,
+            "process_info",
+            2,
+            &p,
+            &[p_term.clone(), atom_term(key_name)],
+            &mut pt,
+        )
+        .unwrap_or_else(|e| panic!("deep key `{key_name}` raised an exception: {e:?}"));
+
+        match res.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                assert_eq!(
+                    elems[0],
+                    atom_term(key_name),
+                    "deep key `{key_name}` tuple head must echo the key"
+                );
+            }
+            // `registered_name` on an unregistered process is OTP-bare `[]`;
+            // not in this list, but keep the arm honest for future additions.
+            ReprView::Nil => {}
+            other => panic!("deep key `{key_name}` must return a 2-tuple, got {other:?}"),
+        }
+    }
+
+    // The `{dictionary, Key}` single-entry tuple-key form must also be safe.
+    let dict_lookup = Term::tuple(vec![atom_term("dictionary"), atom_term("missing")]);
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term.clone(), dict_lookup.clone()],
+        &mut pt,
+    )
+    .expect("`{dictionary, Key}` form must not raise");
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], dict_lookup);
+            assert_eq!(
+                elems[1],
+                atom_term("undefined"),
+                "absent dictionary key is OTP `undefined`"
+            );
+        }
+        other => panic!("expected {{{{dictionary, Key}}, undefined}}, got {other:?}"),
+    }
+
+    // The list-of-keys form (proc_lib crash-report path) over every deep key
+    // must return a proper list of {Key, Value} tuples (ALWAYS_WRAP) -- and
+    // not hang or badarg.
+    let mut key_list = Term::nil();
+    for key_name in deep_keys.iter().rev() {
+        key_list = Term::cons(atom_term(key_name), key_list);
+    }
+    let list_res = call_proc(&bt, "process_info", 2, &p, &[p_term, key_list], &mut pt)
+        .expect("list-of-keys form must not raise");
+    let pairs = proplist_pairs(&list_res);
+    assert_eq!(
+        pairs.len(),
+        deep_keys.len(),
+        "list form returns one {{Key, Value}} per requested key (ALWAYS_WRAP)"
+    );
+}

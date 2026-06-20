@@ -423,16 +423,31 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         }
 
         // `garbage_collection` -- proplist of VM-wide GC defaults.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_garbage_collection`:
-        //   `[{fullsweep_after,N},{min_heap_size,N},{min_bin_vheap_size,N},{max_heap_size,N}]`
+        //
+        // The observable ORDER is load-bearing for BEAM-compat. OTP builds the
+        // list with a CONS chain (`erl_bif_info.c::system_info_1`
+        // `am_garbage_collection`) that CONS-es `fullsweep_after` FIRST (so it
+        // lands at the TAIL) and `max_heap_size` LAST (so it lands at the HEAD):
+        //   tup = {fullsweep_after, N};    res = [tup];
+        //   tup = {min_heap_size, N};      res = [tup | res];
+        //   tup = {min_bin_vheap_size, N}; res = [tup | res];
+        //   tup = {max_heap_size, N};      res = [tup | res];
+        // so the observable order is
+        //   `[{max_heap_size,N},{min_bin_vheap_size,N},{min_heap_size,N},{fullsweep_after,N}]`.
+        // Verified against OTP 29.0.1; the earlier reversed (fullsweep-first)
+        // order was a BEAM-compat divergence -- same CONS-order trap already
+        // fixed for the per-process `process_info(Pid, garbage_collection)`.
+        //
+        // `max_heap_size` here is the BARE integer system default (0 = unlimited),
+        // NOT the per-process 4-key map. OTP uses `make_small(H_MAX_SIZE)`.
         "garbage_collection" => {
             let d = dreamvm_process::SpawnDefaults::get();
             let pair = |k: &str, v: i64| tuple(vec![atom(k), Term::from(v)]);
             let pairs = vec![
-                pair("fullsweep_after", d.fullsweep_after as i64),
-                pair("min_heap_size", d.min_heap_size as i64),
-                pair("min_bin_vheap_size", d.min_bin_vheap_size as i64),
                 pair("max_heap_size", 0_i64),
+                pair("min_bin_vheap_size", d.min_bin_vheap_size as i64),
+                pair("min_heap_size", d.min_heap_size as i64),
+                pair("fullsweep_after", d.fullsweep_after as i64),
             ];
             let mut list = Term::nil();
             for p in pairs.into_iter().rev() {
@@ -1369,6 +1384,41 @@ mod tests {
             "garbage_collection max_heap_size must be integer 0 (OTP erl_bif_info.c:2905), \
              not a map; got {:?}",
             val
+        );
+    }
+
+    // `system_info(garbage_collection)` key ORDER must match OTP's CONS chain.
+    //
+    // OTP 29.0.1 probe:
+    //   erlang:system_info(garbage_collection) ->
+    //   [{max_heap_size,0},{min_bin_vheap_size,46422},{min_heap_size,233},{fullsweep_after,65535}]
+    // OTP source: erl_bif_info.c `am_garbage_collection` CONS-es fullsweep_after
+    // FIRST (tail) and max_heap_size LAST (head). The earlier DREAM order was the
+    // exact reverse -- a BEAM-compat divergence recon/observer would observe when
+    // reading the VM-wide GC defaults.
+    #[test]
+    fn garbage_collection_key_order_matches_otp_cons_chain() {
+        let t = si("garbage_collection").expect("garbage_collection must be Some");
+        let mut order = Vec::new();
+        let mut cur = t.clone();
+        while let ReprView::Cons(h, tl) = cur.view() {
+            if let ReprView::Tuple(elems) = h.view()
+                && elems.len() == 2
+                && let ReprView::Atom(a) = elems[0].view()
+            {
+                order.push(a.atom().as_str().to_owned());
+            }
+            cur = tl.clone();
+        }
+        assert_eq!(
+            order,
+            vec![
+                "max_heap_size",
+                "min_bin_vheap_size",
+                "min_heap_size",
+                "fullsweep_after",
+            ],
+            "system_info(garbage_collection) key order must match OTP's CONS chain"
         );
     }
 
