@@ -30642,14 +30642,14 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             for i in 0..SKIPPED {
                 let token = SeqTraceToken {
-                    label: SKIPPED_LABEL_BASE + i,
+                    label: Term::int(SKIPPED_LABEL_BASE + i),
                     recv: true,
                     ..Default::default()
                 };
                 proc.push_with_token(Term::from(i), Some(token));
             }
             let go_token = SeqTraceToken {
-                label: GO_LABEL,
+                label: Term::int(GO_LABEL),
                 recv: true,
                 ..Default::default()
             };
@@ -30684,7 +30684,8 @@ mod tests {
             .as_ref()
             .expect("receiver must have a seq_trace token after the receive");
         assert_eq!(
-            installed.label, GO_LABEL,
+            installed.label,
+            Term::int(GO_LABEL),
             "op_remove_message must install the MATCHED message's token (label {GO_LABEL}), \
              not the front message's token (label {SKIPPED_LABEL_BASE}). A mismatch means the \
              token queue desynced from the message queue: the message was consumed at the save \
@@ -30707,14 +30708,19 @@ mod tests {
             SKIPPED as usize,
             "token queue must stay the same length as the mailbox after consume"
         );
-        let remaining_labels: Vec<i64> = proc
+        let remaining_labels: Vec<Term> = proc
             .mailbox_tokens
             .iter()
-            .map(|t| t.as_ref().expect("each skipped msg kept its token").label)
+            .map(|t| {
+                t.as_ref()
+                    .expect("each skipped msg kept its token")
+                    .label
+                    .clone()
+            })
             .collect();
         assert_eq!(
             remaining_labels,
-            vec![10, 11, 12],
+            vec![Term::int(10), Term::int(11), Term::int(12)],
             "the surviving tokens must stay positionally aligned with the surviving messages"
         );
     }

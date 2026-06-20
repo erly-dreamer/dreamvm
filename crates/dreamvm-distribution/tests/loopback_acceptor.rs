@@ -253,7 +253,11 @@ async fn dop_send_sender_tt_token_installed_on_receiver() {
         .as_ref()
         .expect("trace_token for DOP_SEND_SENDER_TT must be Some");
 
-    assert_eq!(tok.label, 42, "token label must match wire value");
+    assert_eq!(
+        tok.label,
+        dreamvm_term::Term::int(42),
+        "token label must match wire value"
+    );
     assert_eq!(
         tok.serial_curr, 7,
         "token serial_curr must match Serial field"
@@ -400,7 +404,11 @@ async fn dop_reg_send_tt_token_installed_on_receiver() {
         .as_ref()
         .expect("trace_token for DOP_REG_SEND_TT must be Some");
 
-    assert_eq!(tok.label, 99, "token label must match wire value");
+    assert_eq!(
+        tok.label,
+        dreamvm_term::Term::int(99),
+        "token label must match wire value"
+    );
     assert_eq!(
         tok.serial_curr, 5,
         "token serial_curr must match Serial field"
@@ -736,7 +744,11 @@ async fn dop_exit_tt_token_installed_on_receiver() {
     let tok = decoded_token
         .as_ref()
         .expect("trace_token on Signal::Exit must be Some for DOP_EXIT_TT");
-    assert_eq!(tok.label, 55, "token label must match wire value");
+    assert_eq!(
+        tok.label,
+        dreamvm_term::Term::int(55),
+        "token label must match wire value"
+    );
     assert_eq!(
         tok.serial_curr, 3,
         "token serial_curr must match Serial field"
@@ -783,7 +795,11 @@ async fn dop_exit_tt_token_installed_on_receiver() {
         .as_ref()
         .expect("trace_token must be Some after drain for trap_exit process");
 
-    assert_eq!(tok2.label, 55, "drained token label must match");
+    assert_eq!(
+        tok2.label,
+        dreamvm_term::Term::int(55),
+        "drained token label must match"
+    );
     assert_eq!(tok2.serial_curr, 3, "drained token serial_curr must match");
     assert_eq!(tok2.serial_prev, 2, "drained token serial_prev must match");
 
@@ -876,7 +892,7 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
     // Start at serial_curr = 4; after `update_serial_for_send` the wire token
     // carries serial_curr = 5 (current) and serial_prev = 4 (lastcnt).
     let mut token = SeqTraceToken {
-        label: 77,
+        label: dreamvm_term::Term::int(77),
         serial_prev: 0,
         serial_curr: 4,
         send: true,

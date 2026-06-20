@@ -793,13 +793,19 @@ pub struct ProcessFlags {
 ///
 /// OTP source: `erts/emulator/beam/erl_process.h::SEQ_TRACE_TOKEN_*` macros,
 /// `bif.c::seq_trace_2` and `seq_trace_info_1`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeqTraceToken {
-    /// `label` -- arbitrary term stored as serialised bytes-on-heap is heavy;
-    /// at v0.6 we store an integer label (the OTP default shape that
-    /// `seq_trace.erl` constructs is an integer). Setting a non-integer label
-    /// is accepted and stored as 0 with a deferred-shape note.
-    pub label: i64,
+    /// `label` -- an arbitrary term (OTP 21+ allows any term, not just an
+    /// integer). OTP stores `SEQ_TRACE_TOKEN_LABEL(p) = arg2` verbatim
+    /// (`erl_bif_trace.c::erts_seq_trace`), so the label rides the events and
+    /// the dist wire as whatever term the caller set. The default token's label
+    /// is the small integer `0` (`new_seq_trace_token` seeds `make_small(0)`).
+    ///
+    /// Flip note: when this token is embedded in a message and crosses into a
+    /// receiver's arena (or to the system seq tracer), the label term is
+    /// detached off-heap alongside the message in `Process::push_with_token`,
+    /// so a heap-resident label never dangles after the sender GCs.
+    pub label: Term,
 
     /// Previous serial value in the `{Previous, Current}` pair.
     ///
@@ -835,6 +841,25 @@ pub struct SeqTraceToken {
     /// Receiver, Msg}}` event. `None` until the token's first send -- a freshly
     /// `seq_trace(label, ...)`-set token has no sender until something is sent.
     pub sender: Option<Pid>,
+}
+
+impl Default for SeqTraceToken {
+    /// The fresh-token defaults OTP's `new_seq_trace_token` seeds: a small
+    /// integer `0` label, zero serial pair, all flags clear, no sender.
+    fn default() -> Self {
+        Self {
+            label: Term::int(0),
+            serial_prev: 0,
+            serial_curr: 0,
+            send: false,
+            recv: false,
+            print: false,
+            timestamp: false,
+            monotonic_timestamp: false,
+            strict_monotonic_timestamp: false,
+            sender: None,
+        }
+    }
 }
 
 impl SeqTraceToken {
@@ -906,7 +931,7 @@ impl SeqTraceToken {
         let sender = self.sender.clone().unwrap_or_else(|| sender_pid.clone());
         dreamvm_term::Term::tuple(vec![
             dreamvm_term::Term::int(flags),
-            dreamvm_term::Term::int(self.label),
+            self.label.clone(),
             dreamvm_term::Term::int(self.serial_curr),
             dreamvm_term::Term::pid(sender),
             dreamvm_term::Term::int(self.serial_prev),
@@ -943,10 +968,9 @@ impl SeqTraceToken {
             ReprView::Int(v) => v,
             _ => return None,
         };
-        let label = match fields[1].view() {
-            ReprView::Int(v) => v,
-            _ => return None,
-        };
+        // The label is any term (OTP 21+). Carry it through verbatim; the
+        // caller detaches it off the wire-decode arena alongside the message.
+        let label = fields[1].clone();
         let serial_curr = match fields[2].view() {
             ReprView::Int(v) => v,
             _ => return None,
@@ -2187,6 +2211,16 @@ impl Process {
         let mut dest = dreamvm_term::Arena::current();
         let msg = msg.copy_into(&mut dest);
         self.mailbox.push(msg);
+        // The seq_trace token's `label` is an arbitrary term (OTP 21+); when it
+        // is a heap term it lives in the SENDER's arena, so it must be copied
+        // into the same `dest` as the message or it would dangle once the sender
+        // GCs (the C4 escape every other cross-process term takes). The serial /
+        // flag / sender fields are immediates and need no copy. Under flip-OFF
+        // `copy_into` is `clone`, so this is inert there.
+        let token = token.map(|mut t| {
+            t.label = t.label.copy_into(&mut dest);
+            t
+        });
         // Box the token so the (overwhelmingly common) `None` slot is a single
         // null pointer rather than a full 64-byte inline `SeqTraceToken`. See
         // the `mailbox_tokens` field doc for the fan-out rationale.

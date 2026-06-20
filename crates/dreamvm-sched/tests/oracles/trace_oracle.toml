@@ -50,7 +50,7 @@
 
 [provenance]
 otp_version = "29.0.1"
-generated_at = "2026-06-12T00:00:00Z"
+generated_at = "2026-06-20T00:00:00Z"
 xtask_command = "cargo xtask gen-trace-oracle"
 
 # ---------------------------------------------------------------------------
@@ -222,4 +222,31 @@ events = [
     "{seq_trace,17,{send,{0,1},$pid,$pid,hello}}",
     "{seq_trace,17,{receive,{0,1},$pid,$pid,hello}}",
     "{seq_trace,17,{print,{1,2},$pid,[],done}}",
+]
+
+# ---------------------------------------------------------------------------
+# seq_trace_term_label -- the same single-process send/receive/print sequence,
+# but with a NON-INTEGER seq_trace label (the tuple {tag,7}). OTP 21+ stores
+# the label verbatim (erts_seq_trace: SEQ_TRACE_TOKEN_LABEL(p) = arg2), so the
+# `Label` slot of every event is {tag,7}, not a coerced integer. The fixture
+# also calls seq_trace_print/2 with a NON-matching label ({tag,8}) first --
+# proving the EQ label match suppresses it -- then the matching {tag,7} print
+# fires. The {Lastcnt, Serial} pairs are the same lamport clock as
+# seq_trace_send_recv (send 0->1, receive reads {0,1}, print 1->2).
+#
+# Captured in isolation (one escript process, fresh tracee) so the serials are
+# deterministic: a multi-scenario escript run pollutes the parent's
+# seq_trace_clock via spawn-request token inheritance.
+#
+# Fixture: seq_trace_events.beam (run_term_label/0).
+# OTP source: erl_bif_trace.c::erts_seq_trace (label-as-any-term store);
+#   seq_trace_print_2 (EQ label match accepts any term).
+# ---------------------------------------------------------------------------
+[[scenarios]]
+name = "seq_trace_term_label"
+fixture = "seq_trace_events"
+events = [
+    "{seq_trace,{tag,7},{send,{0,1},$pid,$pid,hello}}",
+    "{seq_trace,{tag,7},{receive,{0,1},$pid,$pid,hello}}",
+    "{seq_trace,{tag,7},{print,{1,2},$pid,[],done}}",
 ]

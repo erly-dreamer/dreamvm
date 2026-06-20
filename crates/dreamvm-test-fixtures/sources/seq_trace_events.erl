@@ -32,7 +32,7 @@
 %%   - erts/emulator/beam/bif.c::seq_trace_2 / seq_trace_print_1 (the BIFs)
 %%   - lib/kernel/src/seq_trace.erl::set_system_tracer/1 (the tracer registry)
 -module(seq_trace_events).
--export([run/0]).
+-export([run/0, run_term_label/0]).
 
 run() ->
     erlang:seq_trace(label, 17),
@@ -50,6 +50,35 @@ run() ->
     %% send/receive on this process would fire an event. Resetting the three
     %% event flags bounds the captured sequence to exactly the three events
     %% above.
+    erlang:seq_trace(send, false),
+    erlang:seq_trace('receive', false),
+    erlang:seq_trace(print, false),
+    ok.
+
+%% Same single-process send/receive/print sequence, but with a NON-INTEGER
+%% label (a tuple). OTP 21+ allows any term as the seq_trace label; the label
+%% rides every event's `Label` slot verbatim:
+%%
+%%   {seq_trace, {tag,7}, {send,    {0, 1}, Self, Self, hello}}
+%%   {seq_trace, {tag,7}, {receive, {1, 1}, Self, Self, hello}}
+%%   {seq_trace, {tag,7}, {print,   {1, 2}, Self, [],   done}}
+%%
+%% This is the differential that catches an integer-only label store: a VM that
+%% coerces the label to 0 (or badargs on a non-integer label) renders a wrong
+%% `Label` slot here. `seq_trace:print/2` is also exercised with the tuple label
+%% to prove the `=:=` label match accepts a non-integer Label arg.
+run_term_label() ->
+    erlang:seq_trace(label, {tag, 7}),
+    erlang:seq_trace(send, true),
+    erlang:seq_trace('receive', true),
+    erlang:seq_trace(print, true),
+    self() ! hello,
+    receive
+        hello -> ok
+    end,
+    %% print/2 with a matching tuple label fires; a non-matching label does not.
+    false = erlang:seq_trace_print({tag, 8}, skipped),
+    true = erlang:seq_trace_print({tag, 7}, done),
     erlang:seq_trace(send, false),
     erlang:seq_trace('receive', false),
     erlang:seq_trace(print, false),

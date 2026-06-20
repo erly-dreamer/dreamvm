@@ -428,7 +428,7 @@ fn run_dbg_smoke() -> Vec<String> {
 ///
 /// Mirrors the xtask escript's `seq_trace_scenario/0`: set the system seq
 /// tracer to a parked collector, run the fixture's `run/0`, drain the tracer.
-fn run_seq_trace() -> Vec<String> {
+fn run_seq_trace(entry_fn: &str) -> Vec<String> {
     let (mut sched, module) = build_sched("seq_trace_events");
     let tracer = spawn_parked(&mut sched);
 
@@ -441,7 +441,7 @@ fn run_seq_trace() -> Vec<String> {
         *vm.system_seq_tracer.write().unwrap() = Some(tracer.clone());
     }
 
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let run_fn = sched.atom_table().intern(entry_fn).expect("intern run");
     let tracee = sched.spawn(
         module,
         EntryPoint {
@@ -521,7 +521,8 @@ fn replay(name: &str) -> Vec<String> {
         "procs_monotonic_ts" => run_procs(trace_flags::TRACE_TS_MONOTONIC),
         "procs_strict_monotonic_ts" => run_procs(trace_flags::TRACE_TS_STRICT_MONOTONIC),
         "dbg_smoke" => run_dbg_smoke(),
-        "seq_trace_send_recv" => run_seq_trace(),
+        "seq_trace_send_recv" => run_seq_trace("run"),
+        "seq_trace_term_label" => run_seq_trace("run_term_label"),
         other => panic!(
             "trace_oracle.toml has scenario `{other}` with no DREAM replay; \
              add a `replay` arm (and an xtask escript clause) for it"

@@ -13,6 +13,12 @@
 //! BEAM-faithfully, and `seq_trace_print/{1,2}` returns `false` when no
 //! token is set (matching OTP's behaviour for an inactive print flag).
 //!
+//! The token's `label` is an arbitrary term (OTP 21+), not just an integer:
+//! `erts_seq_trace` stores `arg2` verbatim and the label rides the events and
+//! the dist wire as whatever the caller set. `seq_trace/2` materializes a
+//! default token before reading the prior value, so it answers the default
+//! (`0` / `false` / `{0,0}`) -- never `[]` -- when no token existed.
+//!
 //! Cross-node propagation is wired (observability O6): a remote send carries
 //! the token as the trailing 5-tuple `{Flags, Label, Serial, Sender, LastCnt}`
 //! on the dist `_TT` opcodes (`DOP_SEND_TT` / `DOP_REG_SEND_TT` /
@@ -20,9 +26,10 @@
 //! `SeqTraceToken::to_dist_term` and decoded via
 //! `SeqTraceToken::try_from_dist_term` (see `dreamvm-distribution`). OTP's
 //! standalone `DOP_SEQ_TRACE_TOKEN` op 6 is unused in the modern protocol; the
-//! `_TT`-opcode carrier is the BEAM-faithful mechanism. What remains unbuilt is
-//! the `seq_trace` *event* surface (`{seq_trace, Label, {send|receive|print,
-//! ...}}` messages to a system seq tracer) -- absent local and cross-node alike.
+//! `_TT`-opcode carrier is the BEAM-faithful mechanism. The `seq_trace` *event*
+//! surface (`{seq_trace, Label, {send|receive|print, {Lastcnt, Serial}, Sender,
+//! Receiver, Msg} [, Timestamp]}` messages to the node-global system seq tracer)
+//! is wired below.
 //!
 //! OTP source:
 //! - `erts/preloaded/src/erlang.erl::seq_trace/2`, `seq_trace_print/1,2`,
@@ -63,16 +70,6 @@ fn term_to_bool(t: &Term) -> Option<bool> {
     }
 }
 
-/// Read integer label from a Term: accepts `Int`. Non-integer labels are
-/// accepted by OTP but stored as the canonical-shape default 0 here so the
-/// internal field can stay `i64` (v0.6 simplification noted in scope doc).
-fn term_to_label(t: &Term) -> i64 {
-    match t.view() {
-        ReprView::Int(n) => n,
-        _ => 0,
-    }
-}
-
 /// Encode a `serial` value as `{Prev, Curr}` tuple.
 fn serial_tuple(prev: i64, curr: i64) -> Term {
     Term::tuple(vec![Term::int(prev), Term::int(curr)])
@@ -86,9 +83,14 @@ fn serial_tuple(prev: i64, curr: i64) -> Term {
 ///     monotonic_timestamp/strict_monotonic_timestamp).
 ///   * `term()` (the prior label) for `label`.
 ///   * `{NonNegInt, NonNegInt}` for `serial`.
-///   * `[]` when the component was previously unset (no token at all).
 ///
-/// OTP source: `bif.c::seq_trace_2`.
+/// OTP materializes a default token before reading the prior value, so a
+/// previously-unset component returns the DEFAULT (label `0`, flags `false`,
+/// serial `{0,0}`) -- `seq_trace/2` never returns `[]`. An invalid value
+/// (non-bool flag, malformed `serial`, unknown component) is badarg and does
+/// NOT leave a token behind.
+///
+/// OTP source: `erl_bif_trace.c::erts_seq_trace` / `new_seq_trace_token`.
 #[bif(
     module = "erlang",
     name = "seq_trace",
@@ -106,119 +108,99 @@ fn bif_seq_trace_2(
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+
+    // OTP `erts_seq_trace` validates the VALUE before materializing a token:
+    // an invalid flag value or a malformed `serial` tuple returns BADARG
+    // WITHOUT leaving a fresh token on the process (proved against OTP 29:
+    // `seq_trace(serial, notuple)` -> badarg, then `seq_trace_info(serial)` is
+    // still `[]`). So we decode + validate the component/value pair up front,
+    // and only then create-or-fetch the token. The token defaults match
+    // `new_seq_trace_token` (label `0`, serial `{0,0}`, flags `false`), so the
+    // returned PRIOR value is that default when no token existed -- never `[]`.
+    enum Set {
+        Label(Term),
+        Serial(i64, i64),
+        Flag(SeqFlag, bool),
+    }
+    enum SeqFlag {
+        Send,
+        Recv,
+        Print,
+        Timestamp,
+        Monotonic,
+        StrictMonotonic,
+    }
+
+    let validated = match comp_str.as_str() {
+        // The label is any term (OTP 21+): store it verbatim.
+        "label" => Set::Label(value),
+        "serial" => match value.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Int(p), ReprView::Int(c)) => Set::Serial(p, c),
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        "send"
+        | "receive"
+        | "print"
+        | "timestamp"
+        | "monotonic_timestamp"
+        | "strict_monotonic_timestamp" => {
+            let Some(v) = term_to_bool(&value) else {
+                return Err(Exception::badarg_no_interner());
+            };
+            let flag = match comp_str.as_str() {
+                "send" => SeqFlag::Send,
+                "receive" => SeqFlag::Recv,
+                "print" => SeqFlag::Print,
+                "timestamp" => SeqFlag::Timestamp,
+                "monotonic_timestamp" => SeqFlag::Monotonic,
+                _ => SeqFlag::StrictMonotonic,
+            };
+            Set::Flag(flag, v)
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+
     let pid = caller.inner().clone();
     let Some(proc) = table.get_mut(&pid) else {
         return Err(Exception::badarg_no_interner());
     };
-    let had_token = proc.flags.seq_trace_token.is_some();
     let token = proc
         .flags
         .seq_trace_token
         .get_or_insert_with(SeqTraceToken::default);
 
-    let prior: Term = match comp_str.as_str() {
-        "label" => {
-            let prev = if had_token {
-                Term::int(token.label)
-            } else {
-                nil()
-            };
-            token.label = term_to_label(&value);
+    // Read the PRIOR value (from the now-materialized token -- default when it
+    // was just created) then apply the new value.
+    let prior: Term = match validated {
+        Set::Label(v) => {
+            let prev = token.label.clone();
+            token.label = v;
             prev
         }
-        "serial" => {
-            let prev = if had_token {
-                serial_tuple(token.serial_prev, token.serial_curr)
-            } else {
-                nil()
-            };
-            match value.view() {
-                ReprView::Tuple(elems) if elems.len() == 2 => {
-                    if let (ReprView::Int(p), ReprView::Int(c)) = (elems[0].view(), elems[1].view())
-                    {
-                        token.serial_prev = p;
-                        token.serial_curr = c;
-                    } else {
-                        return Err(Exception::badarg_no_interner());
-                    }
-                }
-                _ => return Err(Exception::badarg_no_interner()),
-            }
+        Set::Serial(p, c) => {
+            let prev = serial_tuple(token.serial_prev, token.serial_curr);
+            token.serial_prev = p;
+            token.serial_curr = c;
             prev
         }
-        "send" => {
-            let Some(v) = term_to_bool(&value) else {
-                return Err(Exception::badarg_no_interner());
+        Set::Flag(flag, v) => {
+            let slot = match flag {
+                SeqFlag::Send => &mut token.send,
+                SeqFlag::Recv => &mut token.recv,
+                SeqFlag::Print => &mut token.print,
+                SeqFlag::Timestamp => &mut token.timestamp,
+                SeqFlag::Monotonic => &mut token.monotonic_timestamp,
+                SeqFlag::StrictMonotonic => &mut token.strict_monotonic_timestamp,
             };
-            let prev = if had_token {
-                bool_term(token.send)
-            } else {
-                nil()
-            };
-            token.send = v;
+            let prev = bool_term(*slot);
+            *slot = v;
             prev
         }
-        "receive" => {
-            let Some(v) = term_to_bool(&value) else {
-                return Err(Exception::badarg_no_interner());
-            };
-            let prev = if had_token {
-                bool_term(token.recv)
-            } else {
-                nil()
-            };
-            token.recv = v;
-            prev
-        }
-        "print" => {
-            let Some(v) = term_to_bool(&value) else {
-                return Err(Exception::badarg_no_interner());
-            };
-            let prev = if had_token {
-                bool_term(token.print)
-            } else {
-                nil()
-            };
-            token.print = v;
-            prev
-        }
-        "timestamp" => {
-            let Some(v) = term_to_bool(&value) else {
-                return Err(Exception::badarg_no_interner());
-            };
-            let prev = if had_token {
-                bool_term(token.timestamp)
-            } else {
-                nil()
-            };
-            token.timestamp = v;
-            prev
-        }
-        "monotonic_timestamp" => {
-            let Some(v) = term_to_bool(&value) else {
-                return Err(Exception::badarg_no_interner());
-            };
-            let prev = if had_token {
-                bool_term(token.monotonic_timestamp)
-            } else {
-                nil()
-            };
-            token.monotonic_timestamp = v;
-            prev
-        }
-        "strict_monotonic_timestamp" => {
-            let Some(v) = term_to_bool(&value) else {
-                return Err(Exception::badarg_no_interner());
-            };
-            let prev = if had_token {
-                bool_term(token.strict_monotonic_timestamp)
-            } else {
-                nil()
-            };
-            token.strict_monotonic_timestamp = v;
-            prev
-        }
-        _ => return Err(Exception::badarg_no_interner()),
     };
 
     Ok(prior)
@@ -251,12 +233,30 @@ fn bif_seq_trace_info_1(
     };
 
     let Some(token) = proc.flags.seq_trace_token.as_ref() else {
-        // No token set -- return [] per OTP.
-        return Ok(nil());
+        // No token set. OTP's `erl_seq_trace_info` (the `have_no_seqtrace`
+        // branch): the flag components -- including `spawn` -- answer
+        // `{What, false}`; `label` and `serial` answer `[]`; anything else is
+        // badarg. The `spawn` atom is ONLY accepted on this no-token path
+        // (proved against OTP 29: `seq_trace_info(spawn)` with a token is
+        // badarg).
+        return match what_str.as_str() {
+            "send"
+            | "spawn"
+            | "receive"
+            | "print"
+            | "timestamp"
+            | "monotonic_timestamp"
+            | "strict_monotonic_timestamp" => Ok(Term::tuple(vec![what, bool_term(false)])),
+            "label" | "serial" => Ok(nil()),
+            _ => Err(Exception::badarg_no_interner()),
+        };
     };
 
+    // Token present. `spawn` is NOT a stored flag, so it is badarg here even
+    // though the no-token path answers `{spawn, false}` (OTP `erl_seq_trace_info`
+    // lists `spawn` only in the `have_no_seqtrace` branch).
     let value: Term = match what_str.as_str() {
-        "label" => Term::int(token.label),
+        "label" => token.label.clone(),
         "serial" => serial_tuple(token.serial_prev, token.serial_curr),
         "send" => bool_term(token.send),
         "receive" => bool_term(token.recv),
@@ -312,15 +312,15 @@ fn bif_seq_trace_print_2(
     term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let label_val = match label.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
+    // OTP `seq_trace_print_2` does NOT type-check the Label arg: it checks
+    // `have_no_seqtrace` first (-> false), then `EQ(Label, token_label)`. Any
+    // term is a valid Label and a mismatch is `false`, never badarg. The label
+    // is compared with `=:=`, which is exactly DREAM's `Term: Eq`.
     let pid = caller.inner().clone();
     Ok(bool_term(do_seq_trace_print(
         table,
         &pid,
-        Some(label_val),
+        Some(label),
         term,
     )))
 }
@@ -339,7 +339,7 @@ fn bif_seq_trace_print_2(
 fn do_seq_trace_print(
     table: &mut ProcessTable,
     pid: &ErlPid,
-    match_label: Option<i64>,
+    match_label: Option<Term>,
     msg: Term,
 ) -> bool {
     // Snapshot whether the print would fire and advance the serial in one
@@ -355,8 +355,10 @@ fn do_seq_trace_print(
         if !token.print {
             return false;
         }
-        if let Some(want) = match_label
-            && token.label != want
+        // `/2`: fire only when the token's label is `=:=` the requested label
+        // (OTP's `EQ`); `Term: Eq` is `=:=`.
+        if let Some(want) = &match_label
+            && token.label != *want
         {
             return false;
         }
@@ -502,7 +504,7 @@ fn build_seq_trace_event(
         receiver,
         msg,
     ]);
-    let mut elems = vec![atom("seq_trace"), Term::int(token.label), info];
+    let mut elems = vec![atom("seq_trace"), token.label.clone(), info];
     if let Some(ts) = dreamvm_trace::message::timestamp_term(token_ts_type(token)) {
         elems.push(ts);
     }
@@ -616,11 +618,60 @@ mod tests {
         (table, pid)
     }
 
+    /// `seq_trace_info/1` with NO token: OTP's `have_no_seqtrace` branch
+    /// answers `{What, false}` for the flag components (including `spawn`, which
+    /// is ONLY valid on this path), `[]` for `label` / `serial`, and badarg for
+    /// anything else. Proved against OTP 29.0.1.
     #[test]
-    fn seq_trace_info_returns_nil_when_no_token() {
+    fn seq_trace_info_no_token_matches_otp() {
         let (mut table, pid) = setup();
-        let res = bif_seq_trace_info_1_inner(&Pid::new(pid), atom("send"), &mut table).unwrap();
-        assert!(matches!(res.view(), ReprView::Nil));
+        let caller = Pid::new(pid);
+
+        // Flags -> {What, false}, even with no token.
+        for flag in [
+            "send",
+            "spawn",
+            "receive",
+            "print",
+            "timestamp",
+            "monotonic_timestamp",
+            "strict_monotonic_timestamp",
+        ] {
+            let res = bif_seq_trace_info_1_inner(&caller, atom(flag), &mut table).unwrap();
+            match res.view() {
+                ReprView::Tuple(e) => {
+                    assert_eq!(e.len(), 2);
+                    assert!(
+                        matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == flag),
+                        "tag is {flag}"
+                    );
+                    assert!(
+                        matches!(e[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+                        "{flag} is false with no token"
+                    );
+                }
+                other => panic!("{flag}: expected {{{flag}, false}}, got {other:?}"),
+            }
+        }
+
+        // label / serial -> [].
+        for comp in ["label", "serial"] {
+            let res = bif_seq_trace_info_1_inner(&caller, atom(comp), &mut table).unwrap();
+            assert!(
+                matches!(res.view(), ReprView::Nil),
+                "{comp} is [] with no token"
+            );
+        }
+
+        // Unknown component -> badarg.
+        assert!(bif_seq_trace_info_1_inner(&caller, atom("bogus"), &mut table).is_err());
+
+        // `spawn` WITH a token -> badarg (only valid on the no-token path).
+        bif_seq_trace_2_inner(&caller, atom("label"), Term::int(1), &mut table).unwrap();
+        assert!(
+            bif_seq_trace_info_1_inner(&caller, atom("spawn"), &mut table).is_err(),
+            "spawn is badarg once a token exists"
+        );
     }
 
     #[test]
@@ -629,8 +680,9 @@ mod tests {
         let caller = Pid::new(pid);
         let prev =
             bif_seq_trace_2_inner(&caller, atom("label"), Term::int(42), &mut table).unwrap();
-        // Previously no token, so [] is returned.
-        assert!(matches!(prev.view(), ReprView::Nil));
+        // OTP materializes a default token first, so the prior label is the
+        // default `0` -- NOT `[]`. (`seq_trace/2` never returns `[]`.)
+        assert!(matches!(prev.view(), ReprView::Int(0)), "prior label is 0");
         let info = bif_seq_trace_info_1_inner(&caller, atom("label"), &mut table).unwrap();
         match info.view() {
             ReprView::Tuple(elems) => {
@@ -684,6 +736,125 @@ mod tests {
         assert!(res.is_err());
     }
 
+    /// `seq_trace/2` materializes a default token before reading the prior
+    /// value, so a SET on a process with no token returns the DEFAULT prior --
+    /// label `0`, flags `false`, serial `{0,0}` -- never `[]`. Proved against
+    /// OTP 29.0.1 (`set_token(label, 99)` -> `0`, `set_token(send, true)` ->
+    /// `false`, `set_token(serial, {3,9})` -> `{0,0}`).
+    #[test]
+    fn seq_trace_set_no_token_returns_default_prior_not_nil() {
+        let (mut table, pid) = setup();
+        let caller = Pid::new(pid);
+
+        // label on a fresh process -> prior is 0, NOT [].
+        let prev =
+            bif_seq_trace_2_inner(&caller, atom("label"), Term::int(99), &mut table).unwrap();
+        assert!(
+            matches!(prev.view(), ReprView::Int(0)),
+            "fresh label prior is 0"
+        );
+
+        // Each flag on a fresh process -> prior is false, NOT [].
+        for flag in [
+            "send",
+            "receive",
+            "print",
+            "timestamp",
+            "monotonic_timestamp",
+            "strict_monotonic_timestamp",
+        ] {
+            let (mut t, p) = setup();
+            let c = Pid::new(p);
+            let prev = bif_seq_trace_2_inner(&c, atom(flag), atom("true"), &mut t).unwrap();
+            assert!(
+                matches!(prev.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+                "{flag} fresh prior is false, not []"
+            );
+        }
+
+        // serial on a fresh process -> prior is {0,0}, NOT [].
+        let (mut t, p) = setup();
+        let c = Pid::new(p);
+        let prev = bif_seq_trace_2_inner(&c, atom("serial"), serial_tuple(3, 9), &mut t).unwrap();
+        match prev.view() {
+            ReprView::Tuple(e) => {
+                assert_eq!(e.len(), 2);
+                assert!(matches!(e[0].view(), ReprView::Int(0)));
+                assert!(matches!(e[1].view(), ReprView::Int(0)));
+            }
+            other => panic!("fresh serial prior is {{0,0}}, got {other:?}"),
+        }
+    }
+
+    /// A badarg `seq_trace/2` (malformed `serial`, non-bool flag, unknown
+    /// component) must NOT leave a fresh token on the process -- OTP validates
+    /// the value before `new_seq_trace_token`. Proved against OTP 29.0.1:
+    /// `set_token(serial, notuple)` -> badarg, then `seq_trace_info(serial)` is
+    /// still `[]`.
+    #[test]
+    fn seq_trace_badarg_set_leaves_no_token() {
+        // Malformed serial.
+        let (mut table, pid) = setup();
+        let caller = Pid::new(pid);
+        assert!(
+            bif_seq_trace_2_inner(&caller, atom("serial"), atom("notuple"), &mut table).is_err()
+        );
+        let info = bif_seq_trace_info_1_inner(&caller, atom("serial"), &mut table).unwrap();
+        assert!(
+            matches!(info.view(), ReprView::Nil),
+            "no token after bad serial set"
+        );
+
+        // Non-bool flag value.
+        let (mut t, p) = setup();
+        let c = Pid::new(p);
+        assert!(bif_seq_trace_2_inner(&c, atom("send"), atom("notabool"), &mut t).is_err());
+        let info = bif_seq_trace_info_1_inner(&c, atom("label"), &mut t).unwrap();
+        assert!(
+            matches!(info.view(), ReprView::Nil),
+            "no token after bad flag set"
+        );
+    }
+
+    /// The label is an arbitrary term (OTP 21+), not just an integer. A tuple /
+    /// atom label round-trips through `seq_trace/2` + `seq_trace_info/1` intact,
+    /// and rides the emitted event as the `Label` slot. Proved against OTP
+    /// 29.0.1 (`set_token(label, {complex,...})` -> `get_token(label)` returns
+    /// it verbatim; events carry `{seq_trace, {my,label}, ...}`).
+    #[test]
+    fn seq_trace_label_is_any_term() {
+        let _g = SEQ_EVENT_GUARD.lock().unwrap();
+        let _clear = ClearTracerOnDrop;
+
+        let (mut table, pid) = setup();
+        let caller = Pid::new(pid);
+        let label = Term::tuple(vec![atom("my"), Term::int(7)]);
+
+        bif_seq_trace_2_inner(&caller, atom("label"), label.clone(), &mut table).unwrap();
+        let info = bif_seq_trace_info_1_inner(&caller, atom("label"), &mut table).unwrap();
+        match info.view() {
+            ReprView::Tuple(e) => {
+                assert_eq!(e.len(), 2);
+                assert_eq!(e[1], label, "tuple label round-trips verbatim");
+            }
+            other => panic!("expected {{label, {{my,7}}}}, got {other:?}"),
+        }
+
+        // The event carries the tuple label in the `Label` slot.
+        let tracer_pid = table.spawn(SpawnOpts::default());
+        set_system_seq_tracer(Some(tracer_pid.clone()));
+        bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
+        let fired = bif_seq_trace_print_1_inner(&caller, atom("hi"), &mut table).unwrap();
+        assert!(matches!(fired.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
+
+        let events = table.get(&tracer_pid).unwrap().mailbox.peek_all();
+        assert_eq!(events.len(), 1);
+        let ReprView::Tuple(top) = events[0].view() else {
+            panic!("event not a tuple");
+        };
+        assert_eq!(top[1], label, "event Label slot carries the tuple label");
+    }
+
     #[test]
     fn seq_trace_print_2_requires_matching_label() {
         let (mut table, pid) = setup();
@@ -695,6 +866,34 @@ mod tests {
         assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
         // Matching label -> true.
         let res = bif_seq_trace_print_2_inner(&caller, Term::int(7), nil(), &mut table).unwrap();
+        assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
+    }
+
+    /// `seq_trace_print/2`'s Label arg is any term, compared with `=:=`, and is
+    /// NOT type-checked: `have_no_seqtrace` is the first gate so a non-integer
+    /// label never badargs (OTP `seq_trace_print_2`). Proved against OTP 29.0.1
+    /// (`print({a,b}, msg)` with label `{a,b}` -> fires; `print(99, ...)` with
+    /// label `{a,b}` -> false, not badarg).
+    #[test]
+    fn seq_trace_print_2_term_label() {
+        let (mut table, pid) = setup();
+        let caller = Pid::new(pid);
+        let label = Term::tuple(vec![atom("a"), atom("b")]);
+        bif_seq_trace_2_inner(&caller, atom("label"), label.clone(), &mut table).unwrap();
+        bif_seq_trace_2_inner(&caller, atom("print"), atom("true"), &mut table).unwrap();
+
+        // A non-matching term label -> false (no badarg).
+        let mismatch = Term::tuple(vec![atom("x"), atom("y")]);
+        let res = bif_seq_trace_print_2_inner(&caller, mismatch, nil(), &mut table).unwrap();
+        assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
+
+        // A non-matching INTEGER label against a tuple token label -> false,
+        // not badarg (the divergence: DREAM used to require an integer arg).
+        let res = bif_seq_trace_print_2_inner(&caller, Term::int(99), nil(), &mut table).unwrap();
+        assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
+
+        // The matching tuple label fires.
+        let res = bif_seq_trace_print_2_inner(&caller, label, nil(), &mut table).unwrap();
         assert!(matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
     }
 
@@ -741,7 +940,11 @@ mod tests {
             .cloned()
             .flatten()
             .expect("token must be Some");
-        assert_eq!(token.label, 42, "embedded token must carry sender's label");
+        assert_eq!(
+            token.label,
+            Term::int(42),
+            "embedded token must carry sender's label"
+        );
         // OTP: serial_prev = old serial_curr (0), serial_curr = 1 (incremented).
         assert_eq!(
             token.serial_prev, 0,
@@ -828,7 +1031,11 @@ mod tests {
             .as_ref()
             .expect("receiver must have a token after receive");
 
-        assert_eq!(tok.label, 55, "receiver token carries sender label");
+        assert_eq!(
+            tok.label,
+            Term::int(55),
+            "receiver token carries sender label"
+        );
         // OTP msg_instrs.tab:195: lastcnt <- serial_curr of the arriving token
         // (which was 1 after the sender's first send).
         // In DREAM: serial_prev = arriving_serial (1), serial_curr stays >= 1.
@@ -883,7 +1090,11 @@ mod tests {
             .cloned()
             .flatten()
             .expect("C has token");
-        assert_eq!(c_tok.label, 99, "token label propagates through the chain");
+        assert_eq!(
+            c_tok.label,
+            Term::int(99),
+            "token label propagates through the chain"
+        );
         assert_eq!(c_tok.serial_curr, 2, "C's message has serial=2");
         assert_eq!(
             c_tok.serial_prev, 1,

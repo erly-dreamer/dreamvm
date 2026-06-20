@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-20T03:21:30Z"
-git_commit   = "7ad8c08aa16bfbcb279b323f248eef4af327e57b"
+generated_at = "2026-06-20T03:26:53Z"
+git_commit   = "49452d4565fe1aa30a85654654c6c74f627f3713"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -172,7 +172,7 @@ rand_pdict_drain = "257f085cc98e7fb2f77731d7128b4338f4b243c4485fd3b065e32472dba4
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 select_arity_test = "761991ac806c14805fef8a977ff4faa722d0f34e257afd6746b81233a78cc6c9"
-seq_trace_events = "66e064dcb9efc1609908c041544fd1e34bf56e2fb8d9a0e53aff2090719a8a78"
+seq_trace_events = "17f7e445e02037f1f045b70dde6786ec3f3038b0b46c153abf399868a86d40c7"
 sieve = "01c794eaed276c8d5ed5e6b2c1c0167ad80aeaf049a2d3210e6c163ed9f1fc95"
 soak_closure_churn = "4af66cf3d1dddb91fee39b4a413fb732ac4a08a43283048f9633f4a4643158ff"
 soak_ets_churn = "3d61a343981636da6cd90459ace6add74fdf8cc13628aaaabcfc1e71bec64ddb"

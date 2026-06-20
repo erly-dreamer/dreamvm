@@ -425,16 +425,24 @@ scenarios() ->
      {{"procs_monotonic_ts", fun() -> procs_scenario([monotonic_timestamp]) end}},
      {{"procs_strict_monotonic_ts", fun() -> procs_scenario([strict_monotonic_timestamp]) end}},
      {{"dbg_smoke", fun() -> dbg_scenario() end}},
-     {{"seq_trace_send_recv", fun() -> seq_trace_scenario() end}}
+     {{"seq_trace_send_recv", fun() -> seq_trace_scenario(run) end}},
+     {{"seq_trace_term_label", fun() -> seq_trace_scenario(run_term_label) end}}
     ].
 
-seq_trace_scenario() ->
+seq_trace_scenario(Fun) ->
     code:ensure_loaded(seq_trace_events),
+    %% Reset the GENERATOR process's own token before spawning the tracee. A
+    %% prior seq_trace scenario leaves this process with a non-zero
+    %% seq_trace_clock, and `spawn` propagates the parent's token to the child
+    %% via the spawn-request -- which would seed the tracee's serial with a
+    %% polluted, run-order-dependent value. Resetting keeps each scenario's
+    %% serials deterministic and run-order independent.
+    seq_trace:reset_trace(),
     Collector = self(),
     Tracer = spawn(fun() -> collect([], Collector) end),
     seq_trace:set_system_tracer(Tracer),
     Done = make_ref(), Parent = self(),
-    spawn(fun() -> seq_trace_events:run(), Parent ! {{done, Done}} end),
+    spawn(fun() -> seq_trace_events:Fun(), Parent ! {{done, Done}} end),
     receive {{done, Done}} -> ok after 2000 -> ok end,
     Events = drain(Tracer),
     seq_trace:set_system_tracer(false),
