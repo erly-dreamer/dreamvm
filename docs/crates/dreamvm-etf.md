@@ -71,8 +71,32 @@ permits.
 - `binary_to_term_with_opts(&[u8], safe, &AtomTable, DecodeLimits) ->
   Result<Term, EtfError>` -- the `binary_to_term/2` form: safe-mode atom
   prescan plus depth / size limits.
+- `binary_to_term_used(&[u8]) -> Result<(Term, usize), EtfError>` -- the
+  `binary_to_term/2` `used` form: returns the decoded term and the count of
+  input bytes consumed (version byte + term body, excluding trailing bytes).
+  For a COMPRESSED_EXT payload the count is the *compressed* outer length, not
+  the decompressed size, matching OTP's `ERTS_DIST_EXT_BTT_USED`.
 - `prescan_atoms_safe(&[u8], &AtomTable)` and `DecodeLimits` -- the safe-mode
   prescan and the limit knobs, re-exported for the BIF layer.
+
+## Map key ordering (BEAM-compat boundary)
+
+OTP's NON-deterministic map encoding emits keys in *internal hash order*
+(atom-id order for atom keys, HAMT-hash order for >32-entry maps) -- not term
+order, not insertion order, and not reproducible across node restarts. Under
+`term_to_binary(M, [deterministic])` OTP emits canonical *term order* instead
+(`external.c` `enc_term` MAP_DEF sorts under `DFLAG_DETERMINISTIC`).
+
+DREAM always emits term-sorted map keys (the `dreamvm-term` map invariant), so
+its `term_to_binary` output is byte-identical to OTP's `[deterministic]` form
+for every map, and DREAM's `deterministic` option is a validated no-op. DREAM
+does NOT replicate OTP's non-deterministic hash order: byte-matching it would
+require forking OTP's atom-id and HAMT hash functions, whose output is
+runtime-dependent and unspecified. This is a permanent, principled boundary, not
+a deferred gap -- the term-sorted form is the only portable/specified ordering
+and round-trips through any decoder. Pinned by
+`tests/term_to_binary_otp_golden.rs` and `tests/term_to_binary_map_order.rs`
+against OTP-29.0.1 golden bytes.
 - `EtfError` -- six variants: `UnsupportedTermShape { reason }` (shapes with no
   analogue), `Decode(erly_etf::DecodeError)` (malformed bytes),
   `AtomTableCapExceeded` (intern cap hit on the dist path), `SafeAtomRejected

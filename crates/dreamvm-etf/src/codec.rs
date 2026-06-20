@@ -723,6 +723,38 @@ fn decode_one_term_from_prefix(bytes: &[u8]) -> Result<Term, EtfError> {
     etf_to_dream_unindexed(&etf)
 }
 
+/// Decode one 131-prefixed ETF term and report how many input bytes it
+/// consumed (the leading version byte plus the term body, but not any trailing
+/// bytes).
+///
+/// This backs `binary_to_term/2`'s `used` option, which returns
+/// `{Term, BytesUsed}`.  For a COMPRESSED_EXT payload the count is the
+/// *compressed* outer length (version byte + COMPRESSED framing + deflate
+/// stream), NOT the decompressed size -- matching OTP, which reports the bytes
+/// physically read from the input binary.  erly-etf's `decode_term` advances its
+/// cursor past the whole compressed term, so `len - remaining` is exact for both
+/// the plain and the compressed forms.
+///
+/// OTP source: `erts/emulator/beam/external.c` `binary_to_term_int` -- with
+/// `ERTS_DIST_EXT_BTT_USED`, returns `{Term, size}` where `size` is the byte
+/// offset of the decode cursor relative to the start of the input binary.
+fn decode_one_term_used_from_prefix(bytes: &[u8]) -> Result<(Term, usize), EtfError> {
+    const VERSION_BYTE: u8 = 131;
+    if bytes.is_empty() {
+        return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
+    }
+    if bytes[0] != VERSION_BYTE {
+        return Err(EtfError::Decode(erly_etf::DecodeError::BadVersionByte(
+            bytes[0],
+        )));
+    }
+    let body = &bytes[1..];
+    let (etf, trailing) = decode_term(body).map_err(EtfError::Decode)?;
+    // Bytes consumed from the body, plus the 1-byte version prefix.
+    let used = 1 + (body.len() - trailing.len());
+    Ok((etf_to_dream_unindexed(&etf)?, used))
+}
+
 /// Decode 131-prefixed external-format bytes into a DREAM term.
 ///
 /// Trailing bytes after the first complete term are silently ignored, matching
@@ -733,6 +765,20 @@ fn decode_one_term_from_prefix(bytes: &[u8]) -> Result<Term, EtfError> {
 /// `dec_term`; OTP ignores the remaining bytes after a successful decode.
 pub fn binary_to_term(bytes: &[u8]) -> Result<Term, EtfError> {
     decode_one_term_from_prefix(bytes)
+}
+
+/// Decode 131-prefixed external-format bytes, returning the decoded term and
+/// the number of input bytes consumed (`binary_to_term/2`'s `used` option).
+///
+/// See [`decode_one_term_used_from_prefix`] for the compressed-payload byte-count
+/// rule.  This is the non-safe form (atoms are decoded from their canonical
+/// identity, as in [`binary_to_term`]); the BIF tier handles atom interning and
+/// the `safe` prescan separately.
+///
+/// OTP source: `erts/emulator/beam/external.c` `binary_to_term_2` with
+/// `ERTS_DIST_EXT_BTT_USED`.
+pub fn binary_to_term_used(bytes: &[u8]) -> Result<(Term, usize), EtfError> {
+    decode_one_term_used_from_prefix(bytes)
 }
 
 /// Decode 131-prefixed ETF bytes into a DREAM term, with optional limits and

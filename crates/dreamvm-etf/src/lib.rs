@@ -35,8 +35,8 @@ mod conv;
 mod error;
 
 pub use codec::{
-    DecodeLimits, binary_to_term, binary_to_term_with_opts, intern_atoms, prescan_atoms_safe,
-    term_to_binary, term_to_binary_opts,
+    DecodeLimits, binary_to_term, binary_to_term_used, binary_to_term_with_opts, intern_atoms,
+    prescan_atoms_safe, term_to_binary, term_to_binary_opts,
 };
 pub use conv::{dream_to_etf, dream_to_etf_unindexed, etf_to_dream, etf_to_dream_unindexed};
 /// Re-exported from `erly-etf`: the ETF `minor_version` selector for

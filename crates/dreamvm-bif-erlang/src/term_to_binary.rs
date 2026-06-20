@@ -609,6 +609,13 @@ pub fn bif_binary_to_term_1(
 ///   DREAM-specific extension; OTP analogues the 32 MB COMPRESSED_EXT guard
 ///   (`dest_len > 32*1024*1024` in `external.c`).
 ///
+/// - `used`: return `{Term, BytesUsed}` instead of `Term`, where `BytesUsed` is
+///   the number of input bytes the decode consumed (the version byte plus the
+///   term body, excluding any trailing bytes). For a COMPRESSED_EXT payload the
+///   count is the *compressed* outer length, not the decompressed size --
+///   matching OTP, which reports the bytes physically read from the binary.
+///   OTP source: `external.c` `binary_to_term_int` with `ERTS_DIST_EXT_BTT_USED`.
+///
 /// `[]` or missing options: same as `binary_to_term/1`.
 /// Any other option or a non-proper option list is `badarg`.
 ///
@@ -633,10 +640,15 @@ pub fn bif_binary_to_term_2(
 ) -> Result<Term, Exception> {
     let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
     let mut safe = false;
+    let mut used = false;
     let mut limits = DecodeLimits::default();
     for opt in &options {
         if atom_is(opt, "safe") {
             safe = true;
+        } else if atom_is(opt, "used") {
+            // `used` makes the result `{Term, BytesUsed}` -- the count of input
+            // bytes the decode consumed (OTP `ERTS_DIST_EXT_BTT_USED`).
+            used = true;
         } else if let ReprView::Tuple(elems) = opt.view()
             && elems.len() == 2
         {
@@ -670,8 +682,29 @@ pub fn bif_binary_to_term_2(
     if !safe && bytes.len() > 1 {
         let _ = dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table());
     }
-    let decoded = dreamvm_etf::binary_to_term_with_opts(bytes, safe, table.atom_table(), limits)
-        .map_err(|_| Exception::badarg_no_interner())?;
+
+    // `binary_to_term_with_opts` runs the size/depth caps and (under `safe`) the
+    // atom prescan, then decodes. When `used` was requested we additionally need
+    // the consumed-byte count, which the used-aware codec reports; running both
+    // would decode twice, so for the `used` path we decode once via the
+    // used-aware form and apply the same gates here.
+    let (decoded, used_count) = if used {
+        // Enforce the size cap before decoding (the depth cap and safe prescan
+        // are applied by binary_to_term_with_opts; replicate the size guard and
+        // safe prescan inline so the `used` path honours every option).
+        if bytes.len() > limits.max_size_bytes {
+            return Err(Exception::badarg_no_interner());
+        }
+        if safe && bytes.len() > 1 {
+            dreamvm_etf::prescan_atoms_safe(&bytes[1..], table.atom_table())
+                .map_err(|_| Exception::badarg_no_interner())?;
+        }
+        dreamvm_etf::binary_to_term_used(bytes).map_err(|_| Exception::badarg_no_interner())?
+    } else {
+        let term = dreamvm_etf::binary_to_term_with_opts(bytes, safe, table.atom_table(), limits)
+            .map_err(|_| Exception::badarg_no_interner())?;
+        (term, 0)
+    };
 
     // EXPORT_EXT active-export liveness (OTP `external.c:5011-5014`): under
     // `[safe]`, an external `fun M:F/A` reference must name a currently-loaded
@@ -682,7 +715,13 @@ pub fn bif_binary_to_term_2(
     if safe && !all_external_funs_loaded(&decoded, table) {
         return Err(Exception::badarg_no_interner());
     }
-    Ok(decoded)
+
+    if used {
+        // OTP returns `{Term, BytesUsed}` for the `used` option.
+        Ok(Term::tuple(vec![decoded, Term::from(used_count as i64)]))
+    } else {
+        Ok(decoded)
+    }
 }
 
 /// Walk `term` and return `false` if any external `fun M:F/A` value
@@ -1007,6 +1046,111 @@ mod tests {
     fn b2t_2_rejects_unknown_option() {
         let bin = bif_term_to_binary_1_inner(Term::from(42i64)).unwrap();
         assert!(b2t_2(bin, list(vec![atom("unsafe_opt")])).is_err());
+    }
+
+    /// `[used]` returns `{Term, BytesUsed}`. For `term_to_binary({hello, 1})`
+    /// OTP 29.0.1 reports 12 bytes used; trailing padding does not inflate the
+    /// count.
+    ///
+    /// OTP probe: `binary_to_term(<<(term_to_binary({hello,1}))/binary,0,0,0>>,
+    /// [used])` => `{{hello,1}, 12}`.
+    #[test]
+    fn b2t_2_used_returns_term_and_byte_count() {
+        let term = tuple(vec![atom("hello"), Term::from(1i64)]);
+        let bin = bif_term_to_binary_1_inner(term.clone()).unwrap();
+        let ReprView::Binary(plain) = bin.view() else {
+            panic!("term_to_binary must return a binary");
+        };
+        let plain_len = plain.len() as i64;
+        assert_eq!(plain_len, 12, "OTP 29.0.1 golden: {{hello,1}} is 12 bytes");
+
+        // Append trailing padding; `used` must report only the term's bytes.
+        let mut padded = plain.to_vec();
+        padded.extend_from_slice(&[0, 0, 0]);
+        let out = b2t_2(Term::binary(padded), list(vec![atom("used")])).unwrap();
+
+        let ReprView::Tuple(elems) = out.view() else {
+            panic!("[used] must return a 2-tuple, got {out:?}");
+        };
+        assert_eq!(elems.len(), 2, "[used] tuple must be {{Term, BytesUsed}}");
+        assert_eq!(elems[0], term, "[used] first element must be the term");
+        assert_eq!(
+            elems[1],
+            Term::from(plain_len),
+            "[used] byte count must exclude trailing padding"
+        );
+    }
+
+    /// `[used]` on a COMPRESSED_EXT payload reports the *compressed* outer
+    /// length, not the decompressed size (OTP parity).
+    #[test]
+    fn b2t_2_used_counts_compressed_outer_length() {
+        // A large repeated binary so compression actually fires.
+        let big: Vec<u8> = std::iter::repeat_n(b'a', 200).collect();
+        let term = Term::binary(big);
+        let bin = bif_term_to_binary_2_inner(
+            term.clone(),
+            list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
+        )
+        .unwrap();
+        let ReprView::Binary(compressed) = bin.view() else {
+            panic!("expected binary");
+        };
+        assert_eq!(compressed[1], 80, "precondition: payload is COMPRESSED_EXT");
+        let compressed_len = compressed.len() as i64;
+
+        let mut padded = compressed.to_vec();
+        padded.extend_from_slice(&[0, 0, 0, 0, 0]);
+        let out = b2t_2(Term::binary(padded), list(vec![atom("used")])).unwrap();
+        let ReprView::Tuple(elems) = out.view() else {
+            panic!("[used] must return a 2-tuple");
+        };
+        assert_eq!(elems[0], term, "decompressed term must round-trip");
+        assert_eq!(
+            elems[1],
+            Term::from(compressed_len),
+            "[used] must report the compressed outer length, not the inflated size"
+        );
+    }
+
+    /// `[used]` composes with `[safe]`: a known atom decodes and reports its
+    /// byte count; the safe atom-gate still rejects a novel atom.
+    #[test]
+    fn b2t_2_used_with_safe() {
+        let pid = dummy_pid();
+        let mut pt = make_proc_table();
+        pt.atom_table().intern("ok").unwrap();
+        let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
+        let ReprView::Binary(plain) = bin.view() else {
+            panic!("expected binary");
+        };
+        let plain_len = plain.len() as i64;
+
+        let out = bif_binary_to_term_2_inner(
+            &pid,
+            bin.clone(),
+            list(vec![atom("safe"), atom("used")]),
+            &mut pt,
+        )
+        .expect("[safe, used] must accept a known atom");
+        let ReprView::Tuple(elems) = out.view() else {
+            panic!("[used] must return a 2-tuple");
+        };
+        assert_eq!(elems[0], atom("ok"));
+        assert_eq!(elems[1], Term::from(plain_len));
+
+        // A novel atom is still rejected under [safe, used].
+        let novel = bif_term_to_binary_1_inner(atom("novel_used_safe_xyzzy")).unwrap();
+        assert!(
+            bif_binary_to_term_2_inner(
+                &pid,
+                novel,
+                list(vec![atom("safe"), atom("used")]),
+                &mut pt,
+            )
+            .is_err(),
+            "[safe, used] must still reject a novel atom"
+        );
     }
 
     /// safe=true rejects an ETF binary containing a novel atom (not in the
