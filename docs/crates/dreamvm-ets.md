@@ -240,6 +240,12 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
     wrapper unforgeable (an opaque/magic-ref `Term` variant) is the N5
     magic-ref-repr residual and is deliberately out of this BIF's scope.
     OTP: `ets.erl::is_compiled_ms/1` + `erl_db.c::ets_is_compiled_ms_1`.
+    The N5 wrapper also surfaces through `dets`: a chunked `dets:select/3` /
+    `dets:match/3` continuation embeds the compiled match-spec, so OTP's
+    continuation carries `{match_spec, #Ref<>}` where DREAM carries
+    `{match_spec, {'$dream_ms', SourceSpec}}`. The continuation still
+    round-trips correctly within DREAM; only its printed form differs. Closing
+    N5 closes the dets-continuation cosmetic gap with it.
   - `ets:match_spec_run/2` -- apply a compiled match-spec to each element of a
     list; returns the results of matching elements. Decodes the compiled form
     and recompiles for each call. OTP: `ets.erl::match_spec_run/2` +
