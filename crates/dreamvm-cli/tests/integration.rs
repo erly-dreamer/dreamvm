@@ -2156,6 +2156,215 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
     );
 }
 
+/// Shared driver for the ct/eunit framework-feature suites: write the prebuilt
+/// suite `.beam` (plus any extra fixtures) into a tempdir, run `dream ct_run`,
+/// and return the combined stdout+stderr plus the exit code. Keeps the three
+/// framework-feature suite tests below to their distinctive assertions.
+#[cfg(unix)]
+fn run_ct_suite(
+    otp_root: &std::path::Path,
+    suite: &str,
+    extra_fixtures: &[(&str, &[u8])],
+    node_prefix: &str,
+) -> (Option<i32>, String) {
+    let suite_dir = tempfile::TempDir::new().expect("create CT suite tempdir");
+    let log_dir = tempfile::TempDir::new().expect("create CT log tempdir");
+    std::fs::write(
+        suite_dir.path().join(format!("{suite}.beam")),
+        dreamvm_test_fixtures::fixture_bytes(suite),
+    )
+    .unwrap_or_else(|e| panic!("write {suite}.beam: {e}"));
+    for (name, bytes) in extra_fixtures {
+        std::fs::write(suite_dir.path().join(format!("{name}.beam")), bytes)
+            .unwrap_or_else(|e| panic!("write {name}.beam: {e}"));
+    }
+
+    let node = format!(
+        "{node_prefix}{}{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut command = std::process::Command::new(&bin);
+    command
+        .arg("ct_run")
+        .arg("-sname")
+        .arg(&node)
+        .arg("-no_auto_compile")
+        .arg("-dir")
+        .arg(suite_dir.path())
+        .arg("-suite")
+        .arg(suite)
+        .arg("-logdir")
+        .arg(log_dir.path())
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_LOG", "warn")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERLC_EMULATOR");
+
+    let out = command_output_with_timeout_drained(
+        command,
+        std::time::Duration::from_secs(240),
+        node_prefix,
+    );
+    let combined = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        !combined.contains("exceeded slot budget"),
+        "ct_run must not regress to the boot-driver budget spin\n{combined}"
+    );
+    assert!(
+        combined.contains("TEST COMPLETE"),
+        "ct_run must reach the final Common Test summary\n{combined}"
+    );
+    (out.status.code(), combined)
+}
+
+/// ct/eunit framework sweep -- CT hooks (`ct_hooks`): `hooks_SUITE` declares a
+/// `{ct_hooks, [ct_hooks_cth]}` in `suite/0`. The CTH records its callback
+/// sequence (init -> pre/post_init_per_suite -> per-testcase pre/post around a
+/// flat case and a grouped case -> on_tc_fail for the crashing case ->
+/// pre/post_end_per_suite -> terminate). The OTP 29.0.1 oracle is the 23-step
+/// callback order printed to stdout (`CTH <callback> <arg>`) and the result
+/// `{2, 1, {0, 0}}` -- 2 ok, 1 failed of 3 cases -> exit 1.
+#[cfg(unix)]
+#[test]
+fn ct_run_hooks_suite_callback_sequence_matches_c_beam_oracle() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skipping ct hooks acceptance: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let cth = dreamvm_test_fixtures::fixture_bytes("ct_hooks_cth");
+    let (code, combined) = run_ct_suite(
+        &otp_root,
+        "hooks_SUITE",
+        &[("ct_hooks_cth", cth)],
+        "cthooks",
+    );
+
+    assert_eq!(
+        code,
+        Some(1),
+        "ct_run hooks suite must exit 1 (one failed case)\n{combined}"
+    );
+    assert!(
+        combined.contains("2 ok, 1 failed of 3 test cases"),
+        "ct_run hooks summary must match the C BEAM oracle {{2,1,{{0,0}}}}\n{combined}"
+    );
+
+    // The CTH callback sequence must match OTP exactly, in order. We assert the
+    // ordered subsequence rather than the raw text so interleaved CT log lines
+    // do not make the test brittle.
+    let expected_sequence = [
+        "CTH init ct_hooks_cth",
+        "CTH pre_init_per_suite hooks_SUITE",
+        "CTH post_init_per_suite hooks_SUITE",
+        "CTH pre_init_per_testcase tc_one",
+        "CTH post_init_per_testcase tc_one",
+        "CTH pre_end_per_testcase tc_one",
+        "CTH post_end_per_testcase tc_one",
+        "CTH pre_init_per_group g1",
+        "CTH post_init_per_group g1",
+        "CTH pre_init_per_testcase tc_two",
+        "CTH post_init_per_testcase tc_two",
+        "CTH pre_end_per_testcase tc_two",
+        "CTH post_end_per_testcase tc_two",
+        "CTH pre_end_per_group g1",
+        "CTH post_end_per_group g1",
+        "CTH pre_init_per_testcase tc_fail",
+        "CTH post_init_per_testcase tc_fail",
+        "CTH pre_end_per_testcase tc_fail",
+        "CTH post_end_per_testcase tc_fail",
+        "CTH on_tc_fail tc_fail",
+        "CTH pre_end_per_suite hooks_SUITE",
+        "CTH post_end_per_suite hooks_SUITE",
+        "CTH terminate",
+    ];
+    let mut search_from = 0usize;
+    for step in expected_sequence {
+        match combined[search_from..].find(step) {
+            Some(rel) => search_from += rel + step.len(),
+            None => panic!(
+                "CT hook callback sequence diverges from OTP: expected {step:?} \
+                 after position {search_from}.\nFull output:\n{combined}"
+            ),
+        }
+    }
+}
+
+/// ct/eunit framework sweep -- nested groups, a `[parallel]` inner group, and
+/// `{save_config, _}`/`saved_config` Config threading. `groups_SUITE` nests an
+/// `inner` `[parallel]` group inside `outer`, and a `sv` case saves a token
+/// that a following `consume` case reads back from `saved_config`. The OTP
+/// 29.0.1 oracle is `{7, 0, {0, 0}}` -- all 7 cases pass -> exit 0.
+#[cfg(unix)]
+#[test]
+fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skipping ct groups acceptance: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let (code, combined) = run_ct_suite(&otp_root, "groups_SUITE", &[], "ctgroups");
+
+    assert_eq!(
+        code,
+        Some(0),
+        "ct_run groups suite must exit 0 (all cases pass)\n{combined}"
+    );
+    assert!(
+        combined.contains("7 ok, 0 failed of 7 test cases"),
+        "ct_run groups summary must match the C BEAM oracle {{7,0,{{0,0}}}}\n{combined}"
+    );
+}
+
+/// ct/eunit framework sweep -- the UserSkip-vs-AutoSkip split in the
+/// `{Ok, Failed, {UserSkip, AutoSkip}}` result tuple, and its effect on the
+/// `ct_run` exit code. `skip_split_SUITE` runs a passing case, a group whose
+/// `init_per_group` crashes (every case in it auto-skips), and a group whose
+/// `init_per_group` returns `{skip, _}` (every case user-skips). The OTP
+/// 29.0.1 oracle is `{1, 0, {1, 1}}` -- 1 ok, 1 user-skip, 1 auto-skip; the
+/// summary line collapses both skip kinds into "2 skipped".
+///
+/// Exit code: OTP's own `ct_run:analyze_test_result/2`
+/// (`lib/common_test/src/ct_run.erl:177-193`) maps `{_,0,{_,AutoSkip}}` with
+/// `AutoSkip > 0` and no `-exit_status ignore_config` flag to
+/// `?EXIT_STATUS_TEST_CASE_FAILED` (1) -- an auto-skip is treated as a failure
+/// for the exit contract unless explicitly told to ignore it. DREAM forwards to
+/// OTP's `ct_run.beam`, so it must reproduce that exit-code derivation: a
+/// nonzero auto-skip with no override yields exit 1 even though zero cases
+/// "failed". (The race-prone manual `ct_run` binary halts before the async run
+/// completes, so it is NOT a valid oracle here; `analyze_test_result/2` is.)
+///
+/// The CLI summary does not surface the `{UserSkip, AutoSkip}` split itself; the
+/// in-process `eunit_framework_probe`/`ct_util_probe` siblings cover the exact
+/// tuple shapes.
+#[cfg(unix)]
+#[test]
+fn ct_run_skip_split_suite_auto_vs_user_skip_matches_c_beam_oracle() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skipping ct skip-split acceptance: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let (code, combined) = run_ct_suite(&otp_root, "skip_split_SUITE", &[], "ctskip");
+
+    // AutoSkipped > 0 with no `-exit_status ignore_config` -> exit 1 per OTP's
+    // analyze_test_result/2.
+    assert_eq!(
+        code,
+        Some(1),
+        "ct_run skip-split suite must exit 1 (nonzero auto-skip, no exit_status \
+         override) per OTP analyze_test_result/2\n{combined}"
+    );
+    assert!(
+        combined.contains("1 ok, 0 failed, 2 skipped of 3 test cases"),
+        "ct_run skip-split summary must match the C BEAM oracle {{1,0,{{1,1}}}} \
+         (1 user-skip + 1 auto-skip collapse to \"2 skipped\")\n{combined}"
+    );
+}
+
 /// CB-4c: with DREAM's `elixir`, `iex`, and `mix` symlinks first on PATH, the
 /// launchers still find the real Elixir install behind those compat entries.
 #[cfg(unix)]

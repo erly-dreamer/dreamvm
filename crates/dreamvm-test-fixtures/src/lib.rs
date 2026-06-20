@@ -994,6 +994,25 @@ static DEEP_SUITE_CFG: &[u8] = include_bytes!("../fixtures/deep_SUITE.cfg");
 // watchdog (B-CT-TSSPIN regression guard) and counted Failed. OTP 29.0.1
 // oracle: `ct:run_test/1 -> {1,1,{0,0}}`. Source: sources/timetrap_SUITE.erl.
 static TIMETRAP_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/timetrap_SUITE.beam");
+// Common Test framework-feature suites (ct/eunit differential sweep).
+// `hooks_SUITE` exercises the full ct_hooks (CTH) callback sequence via a
+// `{ct_hooks, [ct_hooks_cth]}` in suite/0; the 23-callback order + the
+// `{2,1,{0,0}}` result tuple are the OTP 29.0.1 oracle. `groups_SUITE`
+// exercises nested groups, a `[parallel]` inner group, and
+// `{save_config,_}`/`saved_config` threading (oracle `{7,0,{0,0}}`).
+// `skip_split_SUITE` exercises the UserSkip-vs-AutoSkip split in the
+// `{Ok,Failed,{UserSkip,AutoSkip}}` tuple: init_per_group crash -> auto_skip,
+// init_per_group `{skip,_}` -> user_skip (oracle `{1,0,{1,1}}`).
+static HOOKS_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/hooks_SUITE.beam");
+static CT_HOOKS_CTH_BEAM: &[u8] = include_bytes!("../fixtures/ct_hooks_cth.beam");
+static GROUPS_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/groups_SUITE.beam");
+static SKIP_SPLIT_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/skip_split_SUITE.beam");
+// eunit framework-feature driver: runs eunit:test/2 over generators + setup/
+// foreach fixtures and self-asserts the ok|error result contract plus the
+// ?assert* macro failure-term shapes ({assertEqual,[...]}, {assert,[...]},
+// {assertMatch,[...]}, {assertException,[...]}) against the OTP 29.0.1 oracle.
+static EUNIT_FRAMEWORK_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/eunit_framework_driver.beam");
 
 // ---------------------------------------------------------------------------
 // inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
@@ -1740,6 +1759,13 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "deep_SUITE" => DEEP_SUITE_BEAM,
         // Common Test timetrap suite (B-CT-TSSPIN regression guard).
         "timetrap_SUITE" => TIMETRAP_SUITE_BEAM,
+        // Common Test framework-feature suites (ct/eunit differential sweep).
+        "hooks_SUITE" => HOOKS_SUITE_BEAM,
+        "ct_hooks_cth" => CT_HOOKS_CTH_BEAM,
+        "groups_SUITE" => GROUPS_SUITE_BEAM,
+        "skip_split_SUITE" => SKIP_SPLIT_SUITE_BEAM,
+        // eunit framework-feature driver (generators/fixtures/assert shapes).
+        "eunit_framework_driver" => EUNIT_FRAMEWORK_DRIVER_BEAM,
         // :dbg / recon-style end-to-end trace smoke (observability O5).
         "dbg_trace_smoke" => DBG_TRACE_SMOKE_BEAM,
         // erlang:trace/3 flag validation + trace_info/2 MFA read-back.
@@ -1957,6 +1983,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_ho_fun_caller",
         "cross_module_try_callee",
         "cross_module_try_caller",
+        "ct_hooks_cth",
         "ct_util_probe",
         "dbg_trace_smoke",
         "deep_SUITE",
@@ -1973,6 +2000,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ets_foldl_deep_acc_test",
         "ets_foldl_receive_park_test",
         "ets_foldl_tail_call_resume_test",
+        "eunit_framework_driver",
         "exc_sweep",
         "exceptions",
         "factorial",
@@ -2028,10 +2056,12 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "gc_stats_probe",
         "gc_stress",
         "gen_event_probe",
+        "groups_SUITE",
         "guards",
         "ho_bif_oracle",
         "ho_bif_oracle_ext",
         "ho_bif_preempt",
+        "hooks_SUITE",
         "httpc_client_deep",
         "httpc_surface",
         "httpd_esi_callbacks",
@@ -2122,6 +2152,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "select_arity_test",
         "seq_trace_events",
         "sieve",
+        "skip_split_SUITE",
         "ssh_kexinit_decode",
         "statistics_profile_probe",
         "string_differential",
