@@ -1359,7 +1359,8 @@ fn parse_sni_hosts(opts: &Term) -> Result<Vec<(String, String, String)>, Term> {
 /// than silent loss of the SNI routing configuration.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:1855`, `lib/ssl/src/ssl_gen_statem.erl:1352`.
-fn parse_sni_fun_present(opts: &Term) -> bool {
+/// Whether the options list carries a `{Key, _}` tuple for the given key.
+fn opt_key_present(opts: &Term, key: &str) -> bool {
     let mut current = opts;
     loop {
         match current.view() {
@@ -1368,7 +1369,7 @@ fn parse_sni_fun_present(opts: &Term) -> bool {
                 if let ReprView::Tuple(elems) = cell_h.view()
                     && elems.len() == 2
                     && let ReprView::Atom(k) = elems[0].view()
-                    && k.atom().as_str() == "sni_fun"
+                    && k.atom().as_str() == key
                 {
                     return true;
                 }
@@ -1377,6 +1378,10 @@ fn parse_sni_fun_present(opts: &Term) -> bool {
             _ => return false,
         }
     }
+}
+
+fn parse_sni_fun_present(opts: &Term) -> bool {
+    opt_key_present(opts, "sni_fun")
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,6 +1523,24 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         }
         // sni_fun alone: per-connection dispatch not yet supported.
         return Ok(options_error(Term::atom(atom_sni_fun())));
+    }
+
+    // Reject a server-side `{verify_fun, _}`. OTP calls this fun per cert in the
+    // client's chain to OVERRIDE the default chain-verification decision (e.g.
+    // accept an otherwise-untrusted client cert, or reject a WebPki-valid one on
+    // a custom policy). rustls's `WebPkiClientVerifier` has no equivalent hook,
+    // and the rustls handshake runs on a tokio worker with no path back to the
+    // Erlang scheduler to call the fun. Silently ignoring it would run the
+    // server with DEFAULT WebPki client-cert validation while the operator
+    // believes their custom predicate is in force -- a silent security-relevant
+    // divergence (it can both wrongly accept and wrongly reject). An honest
+    // option error is required, matching the `sni_fun` precedent.
+    // OTP: `{verify_fun, {Fun, State}}`, `lib/ssl/src/ssl.erl` `verify_fun`
+    // option; callback contract `ssl_handshake:path_validation_cb/...`.
+    if opt_key_present(&opts_term, "verify_fun") {
+        return Ok(options_error(Term::atom(
+            erly_symbols::Atom::from_utf8(b"verify_fun").expect("static atom"),
+        )));
     }
 
     // Warn once if the operator requested OCSP stapling. The knob is accepted
@@ -3439,22 +3462,26 @@ fn extract_host_string(host: &Term) -> Result<String, Exception> {
 
 /// `ssl:connection_information(SslSocket) -> {ok, PropList} | {error, Reason}`
 ///
-/// Return information about the negotiated TLS session.  Items returned:
+/// Return information about the negotiated TLS session.  Items returned by `/1`
+/// (matching OTP 29.0.1's `connection_info/1`, verified against a loopback
+/// probe):
 ///
 /// - `{protocol, Atom}` -- TLS version: `tlsv1.2` or `tlsv1.3`.
+/// - `{session_resumption, boolean()}` -- abbreviated (resumed) handshake.
 /// - `{selected_cipher_suite, Map}` -- OTP `erl_cipher_suite()` map with
 ///   OTP-canonical atom values (`cipher`, `key_exchange`, `mac`, `prf`).
 ///   Derived via the same `cipher_desc` table used by `ssl:cipher_suites/2`.
-/// - `{sni_hostname, Binary | undefined}` -- SNI hostname from the TLS
-///   ClientHello (server-side) or the host sent during `ssl:connect/3,4`
-///   (client-side). `undefined` when SNI was not negotiated.
-/// - `{session_id, <<>>}` -- TLS 1.3 dropped session IDs; TLS 1.2 session IDs
-///   are not captured from rustls post-handshake. Always `<<>>`.
-/// - `{peer_cert, Binary | undefined}` -- DER-encoded peer certificate, if the
-///   peer presented one. DREAM extension: not in OTP's `connection_information`;
-///   equivalent to what `ssl:peercert/1` returns.
-/// - `{client_random, undefined}` -- not exposed by rustls public API.
-/// - `{server_random, undefined}` -- not exposed by rustls public API.
+/// - `{sni_hostname, Charlist}` (server-side only) -- SNI host the client sent
+///   in its ClientHello, as a charlist. Omitted client-side.
+/// - `{server_name_indication, Charlist}` (client-side only) -- the SNI host
+///   DREAM sent, echoed as a charlist. Omitted server-side. (OTP's per-role
+///   SNI key split.)
+/// - `{session_id, <<>>}` -- rustls does not expose the session id via its
+///   public API; OTP returns the real id. Bounded rustls limit.
+///
+/// Not returned by `/1` (OTP omits them too): `peer_cert` (reached via
+/// `ssl:peercert/1`), `client_random` / `server_random` (OTP's `security_info`
+/// set, `/2`-only -- and `undefined` here, unavailable from rustls).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:connection_information/1`;
 /// `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`.
@@ -3532,15 +3559,23 @@ fn build_conn_info_list(info: &crate::resource::TlsSessionInfo) -> Term {
     //
     // OTP: `lib/ssl/src/ssl_gen_statem.erl:connection_info/1`,
     // `connection_info()` type `lib/ssl/src/ssl.erl:2124-2130`.
+    // Default `/1` key set, matching OTP 29.0.1's `connection_info/1` (verified
+    // against a loopback probe). `conn_info_item` filters the SNI keys by role:
+    // the server side keeps `sni_hostname`, the client side keeps
+    // `server_name_indication` (OTP's per-role split).
+    //
+    // Deliberately ABSENT (OTP's `/1` omits them too): `peer_cert` (reached via
+    // `ssl:peercert/1`, never a `connection_information` key) and
+    // `client_random` / `server_random` (OTP's `security_info/1` set, returned
+    // only by `/2` with an explicit key list -- and unavailable from rustls, so
+    // DREAM resolves them to `undefined` there).
     let keys = [
         "protocol",
         "session_resumption",
         "selected_cipher_suite",
         "sni_hostname",
+        "server_name_indication",
         "session_id",
-        "peer_cert",
-        "client_random",
-        "server_random",
     ];
     keys.iter()
         .filter_map(|k| conn_info_item(k, info))
@@ -3620,25 +3655,40 @@ fn conn_info_item(name: &str, info: &crate::resource::TlsSessionInfo) -> Option<
             };
             Term::atom(a)
         }
-        "sni_hostname" => match &info.sni_hostname {
-            Some(sni) => Term::binary(sni.as_bytes().to_vec()),
+        // OTP's `connection_information/1,2` reports the SNI value as a
+        // *charlist* (the option's `inet:hostname()` form), not a binary, and
+        // the key is role-specific: the server side carries `sni_hostname`, the
+        // client side echoes it as `server_name_indication` and omits
+        // `sni_hostname`. Verified against an OTP 29.0.1 loopback probe.
+        // OTP: `lib/ssl/src/ssl_gen_statem.erl:connection_info/1` (server-side
+        // `{sni_hostname, SNIHostname}`); the client `server_name_indication`
+        // echo comes from `ssl_options_list/1`.
+        "sni_hostname" if !info.is_client => match &info.sni_hostname {
+            Some(sni) => charlist(sni),
             None => undef(),
         },
+        // Client-side: `sni_hostname` is not a recognised key (OTP omits it on
+        // the client). Filtered out so `connection_information(S, [sni_hostname])`
+        // on a client returns `{ok, []}`, matching OTP.
+        "sni_hostname" => return None,
+        // Client-side SNI echo. OTP returns the `server_name_indication` option
+        // verbatim as a charlist. Server-side this key is not present.
+        "server_name_indication" if info.is_client => match &info.sni_hostname {
+            Some(sni) => charlist(sni),
+            None => undef(),
+        },
+        "server_name_indication" => return None,
         // TLS 1.3 dropped session IDs (RFC 8446 appendix C.4); TLS 1.2 session
         // IDs are not captured from rustls post-handshake (rustls does not
         // expose them via the public API). Return `<<>>` matching OTP's
         // post-TLS-1.3 behaviour.
         // OTP: `{session_id, SessionId}` from `ssl_gen_statem:connection_info/1`.
         "session_id" => Term::binary(Vec::new()),
-        // Peer certificate DER bytes -- the same value returned by
-        // `ssl:peercert/1`, included here as a convenience item.
-        // OTP does not include `peer_cert` in `connection_information`; this
-        // is a DREAM extension for callers that want one-stop connection
-        // metadata. The value matches `ssl:peercert/1` exactly.
-        "peer_cert" => match &info.peer_cert_der {
-            Some(der) => Term::binary(der.clone()),
-            None => undef(),
-        },
+        // OTP does NOT include `peer_cert` in `connection_information/1,2` --
+        // the peer cert is reached only via `ssl:peercert/1`. A
+        // `connection_information(S, [peer_cert])` therefore returns `{ok, []}`
+        // (the item is unrecognised and filtered out), matching OTP 29.0.1.
+        // Verified against a loopback probe. Use `ssl:peercert/1` instead.
         // `client_random` / `server_random` are in OTP's `security_info/1` set
         // (returned when `ssl:connection_information/2` is called with those
         // keys). rustls does not expose the TLS handshake randoms via its
@@ -9018,6 +9068,187 @@ mod tests {
         let _ = t_close_1(listener_rref);
     }
 
+    /// Decode an Erlang charlist term (`[Int]`) into a `String`. Test-only.
+    fn charlist_string(term: &Term) -> Option<String> {
+        let mut out = String::new();
+        let mut cur = term;
+        loop {
+            match cur.view() {
+                ReprView::Nil => return Some(out),
+                ReprView::Cons(h, t) => {
+                    let ReprView::Int(c) = h.view() else {
+                        return None;
+                    };
+                    out.push(char::from_u32(c as u32)?);
+                    cur = t;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// A plain (no client-auth) rustls TLS server that accepts one connection.
+    /// Returns the bound port and a oneshot channel that fires once the
+    /// handshake completes. Used to drive the DREAM *client* path.
+    fn spawn_plain_tls_server(
+        server_cert_pem: &[u8],
+        server_key_pem: &[u8],
+    ) -> (u16, std::sync::mpsc::Receiver<bool>) {
+        use tokio::io::AsyncReadExt;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(server_cert_pem))
+                .map(|r| r.expect("valid server cert PEM"))
+                .collect();
+        let key = rustls_pemfile::private_key(&mut BufReader::new(server_key_pem))
+            .expect("valid server key PEM")
+            .expect("server key present");
+        let config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("plain server config"),
+        );
+        let acceptor = TlsAcceptor::from(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("plain server rt");
+            rt.block_on(async move {
+                let tok = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+                match tok.accept().await {
+                    Ok((stream, _)) => match acceptor.accept(stream).await {
+                        Ok(mut tls) => {
+                            tx.send(true).ok();
+                            let mut buf = vec![0u8; 64];
+                            let _ = tls.read(&mut buf).await;
+                        }
+                        Err(_) => {
+                            tx.send(false).ok();
+                        }
+                    },
+                    Err(_) => {
+                        tx.send(false).ok();
+                    }
+                }
+            });
+        });
+        (port, rx)
+    }
+
+    /// Differential vs OTP 29.0.1: the *server* side of `connection_information`
+    /// reports the SNI the client sent as `{sni_hostname, Charlist}` -- a
+    /// charlist, NOT a binary, and under the `sni_hostname` key (not
+    /// `server_name_indication`, which is client-only). Verified against an
+    /// OTP loopback probe: `{sni_hostname, "localhost"}`.
+    #[test]
+    fn connection_information_server_sni_hostname_is_charlist() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("sni-srv-cert", &cert_pem);
+        let key_path = write_temp_pem("sni-srv-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen");
+        let listener_rref = rref_term(&listen_result);
+        let port = listener_port(&listener_rref);
+
+        // spawn_tls_client sends SNI "localhost" in its ClientHello.
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+        let accept_result = t_accept_1(listener_rref.clone()).expect("accept");
+        let server_socket = rref_term(&accept_result);
+        ready_rx.recv().expect("client ready");
+
+        let ci = bif_connection_information_1_inner(server_socket.clone())
+            .expect("connection_information must not raise");
+        let proplist = match ci.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected {{ok, _}}: {ci:?}"),
+        };
+
+        let sni = find_proplist_value(&proplist, "sni_hostname")
+            .expect("server connection_information must carry {sni_hostname, _}");
+        assert_eq!(
+            charlist_string(&sni).as_deref(),
+            Some("localhost"),
+            "sni_hostname must be the charlist \"localhost\" like OTP (not a binary): {sni:?}"
+        );
+        assert!(
+            find_proplist_value(&proplist, "server_name_indication").is_none(),
+            "server side must NOT carry server_name_indication (client-only key)"
+        );
+
+        let _ = t_close_1(server_socket);
+        let _ = t_close_1(listener_rref);
+    }
+
+    /// Differential vs OTP 29.0.1: the *client* side of `connection_information`
+    /// echoes the SNI it sent as `{server_name_indication, Charlist}` and does
+    /// NOT carry `sni_hostname` (that key is server-only). Verified against an
+    /// OTP loopback probe.
+    #[test]
+    fn connection_information_client_uses_server_name_indication_charlist() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let (port, handshake_rx) = spawn_plain_tls_server(&cert_pem, &key_pem);
+
+        // DREAM client connects with verify_none + explicit SNI override.
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            Term::tuple(vec![
+                atom_term("server_name_indication"),
+                binary(b"localhost"),
+            ]),
+        ]);
+        let result = term_of(
+            bif_connect_3_inner(binary(b"127.0.0.1"), int(port as i64), opts)
+                .expect("connect must not raise"),
+        );
+        assert!(
+            is_ok_tuple(&result),
+            "ssl:connect/3 must return {{ok, Socket}}: {result:?}"
+        );
+        let client_socket = rref_term(&result);
+        assert!(
+            handshake_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("server handshake result"),
+            "plain TLS server must accept the DREAM client handshake"
+        );
+
+        let ci = bif_connection_information_1_inner(client_socket.clone())
+            .expect("connection_information must not raise");
+        let proplist = match ci.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("expected {{ok, _}}: {ci:?}"),
+        };
+
+        let sni = find_proplist_value(&proplist, "server_name_indication")
+            .expect("client connection_information must carry {server_name_indication, _}");
+        assert_eq!(
+            charlist_string(&sni).as_deref(),
+            Some("localhost"),
+            "server_name_indication must be the charlist \"localhost\" like OTP: {sni:?}"
+        );
+        assert!(
+            find_proplist_value(&proplist, "sni_hostname").is_none(),
+            "client side must NOT carry sni_hostname (server-only key)"
+        );
+
+        let _ = t_close_1(client_socket);
+    }
+
     // -----------------------------------------------------------------------
     // ssl:setopts/2 -- kernel option application
     // -----------------------------------------------------------------------
@@ -9399,6 +9630,44 @@ mod tests {
         );
     }
 
+    /// `ssl:listen/2` with `{verify_fun, {Fun, State}}` returns
+    /// `{error, {options, verify_fun}}` rather than silently running with
+    /// default WebPki client-cert validation.
+    ///
+    /// Differential finding (mutual-TLS/SNI sweep): OTP's server-side
+    /// `verify_fun` OVERRIDES the chain-verification decision per cert. rustls
+    /// has no equivalent hook on `WebPkiClientVerifier` and the handshake task
+    /// cannot call back into the scheduler, so honouring it is unreachable.
+    /// Silently ignoring it is a security-relevant divergence (the operator's
+    /// custom accept/reject predicate would be dropped while default validation
+    /// runs); an honest option error is required, matching the `sni_fun`
+    /// precedent. OTP: `{verify_fun, {Fun, State}}` `lib/ssl/src/ssl.erl`.
+    #[test]
+    fn listen_with_verify_fun_returns_options_error() {
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-vfun", &cert_pem);
+        let key_path = write_temp_pem("key-vfun", &key_pem);
+
+        // The fun value is a dummy 2-tuple `{some_fun, []}` -- only key presence
+        // is checked, matching the boundary treatment of `sni_fun`.
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]),
+            Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
+            Term::tuple(vec![
+                atom_term("verify_fun"),
+                Term::tuple(vec![atom_term("some_fun"), nil()]),
+            ]),
+        ]);
+
+        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert_eq!(
+            result,
+            options_error(atom_term("verify_fun")),
+            "listen with verify_fun must return {{error, {{options, verify_fun}}}}, got: {result:?}"
+        );
+    }
+
     /// `parse_sni_fun_present` finds `{sni_fun, _}` in a proplist.
     #[test]
     fn parse_sni_fun_present_finds_key() {
@@ -9589,22 +9858,31 @@ mod tests {
             "ssl:peercert/1 on the server must return the client's presented cert DER"
         );
 
-        // connection_information/1 must also surface the same peer cert.
+        // OTP 29.0.1 does NOT carry `peer_cert` in `connection_information/1,2`
+        // (verified against a loopback probe -- the peer cert is reached only
+        // via `ssl:peercert/1`). DREAM must match: `peer_cert` is absent from
+        // the proplist, and `connection_information(S, [peer_cert])` returns
+        // `{ok, []}`.
         let ci = bif_connection_information_1_inner(server_socket.clone())
             .expect("connection_information must not raise");
-        if let ReprView::Tuple(elems) = ci.view()
-            && elems.len() == 2
-            && let Some(peer_cert_val) = find_proplist_value(&elems[1], "peer_cert")
-            && let ReprView::Binary(b) = peer_cert_val.view()
-        {
-            assert_eq!(
-                b.to_vec(),
-                expected_client_der,
-                "connection_information peer_cert must match the client cert"
-            );
-        } else {
-            panic!("connection_information must carry {{peer_cert, Der}}: {ci:?}");
-        }
+        let ci_proplist = match ci.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+            _ => panic!("connection_information must return {{ok, _}}: {ci:?}"),
+        };
+        assert!(
+            find_proplist_value(&ci_proplist, "peer_cert").is_none(),
+            "OTP omits peer_cert from connection_information; use ssl:peercert/1: {ci:?}"
+        );
+        let ci2 = bif_connection_information_2_inner(
+            server_socket.clone(),
+            list(vec![atom_term("peer_cert")]),
+        )
+        .expect("connection_information/2 must not raise");
+        assert_eq!(
+            ci2,
+            ok_tuple(Term::nil()),
+            "connection_information(S, [peer_cert]) must be {{ok, []}} like OTP: {ci2:?}"
+        );
 
         let _ = t_close_1(server_socket);
         let _ = t_close_1(lref);

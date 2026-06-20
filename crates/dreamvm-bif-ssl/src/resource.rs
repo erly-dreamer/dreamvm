@@ -107,6 +107,15 @@ pub(crate) struct TlsSessionInfo {
     /// of `ssl:connection_information/1,2`.
     /// OTP: `connection_info()` type, `lib/ssl/src/ssl.erl:2125`.
     pub(crate) session_resumption: bool,
+    /// `true` for a client-side socket (`ssl:connect/3,4`), `false` for a
+    /// server-side socket (`ssl:transport_accept/1` + `ssl:handshake/_`).
+    ///
+    /// The role selects the SNI key in `ssl:connection_information/1,2`: OTP's
+    /// server-side `connection_info/1` carries `{sni_hostname, SNIHostname}`,
+    /// while the client side echoes the option as `{server_name_indication,
+    /// SNI}` instead (and omits `sni_hostname` entirely). Verified against an
+    /// OTP 29.0.1 loopback probe.
+    pub(crate) is_client: bool,
 }
 
 /// Extract negotiated TLS session metadata from a `rustls::CommonState`.
@@ -123,6 +132,7 @@ pub(crate) fn extract_session_info(
     state: &rustls::CommonState,
     peer_cert_der: Option<Vec<u8>>,
     sni_hostname: Option<String>,
+    is_client: bool,
 ) -> TlsSessionInfo {
     let protocol = match state.protocol_version() {
         Some(rustls::ProtocolVersion::TLSv1_3) => "tlsv1.3",
@@ -143,6 +153,7 @@ pub(crate) fn extract_session_info(
         peer_cert_der,
         sni_hostname,
         session_resumption,
+        is_client,
     }
 }
 
@@ -618,7 +629,8 @@ impl TlsSocketState {
         // ClientHello, if any. Absent for raw-IP or no-SNI connections.
         // OTP: `sni_hostname` field from `ssl_gen_statem:connection_info/1`.
         let sni_hostname = stream.get_ref().1.server_name().map(|s| s.to_string());
-        let session_info = extract_session_info(stream.get_ref().1, peer_cert_der, sni_hostname);
+        let session_info =
+            extract_session_info(stream.get_ref().1, peer_cert_der, sni_hostname, false);
         let socket_fd = Arc::new(
             stream
                 .get_ref()
@@ -680,7 +692,8 @@ impl TlsSocketState {
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|cert| cert.to_vec());
-        let session_info = extract_session_info(stream.get_ref().1, peer_cert_der, sni_hostname);
+        let session_info =
+            extract_session_info(stream.get_ref().1, peer_cert_der, sni_hostname, true);
         let socket_fd = Arc::new(
             stream
                 .get_ref()

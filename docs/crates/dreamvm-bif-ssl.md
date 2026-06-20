@@ -560,6 +560,7 @@ honest subset and must be updated alongside the doc when that happens).
 Returns a proplist of negotiated TLS session metadata:
 
 - `{protocol, Atom}` -- e.g. `tlsv1.3`, `tlsv1.2`
+- `{session_resumption, boolean()}` -- abbreviated (resumed) handshake.
 - `{selected_cipher_suite, Map}` -- OTP `erl_cipher_suite()` map shape
   (`#{cipher := aes_256_gcm, key_exchange := any, mac := aead, prf := sha384}`),
   built via `cipher_desc_to_map` from the negotiated suite -- OTP-canonical
@@ -567,12 +568,34 @@ Returns a proplist of negotiated TLS session metadata:
   OTP 23, `ssl.erl:2769`) is NOT a recognised key: a
   `connection_information(S, [cipher_suite])` returns `{ok, []}`, matching OTP
   29.0.1.
-- `{sni_hostname, undefined}` -- SNI not captured from ClientHello post-handshake
-  in rustls's server-side API; returns `undefined`
-- `{session_id, <<>>}` -- TLS 1.3 dropped session IDs; TLS 1.2 session IDs
-  not captured from rustls
+- SNI, role-split + charlist (mutual-TLS/SNI sweep fix). The SNI value is a
+  **charlist** (OTP's `inet:hostname()` form), NOT a binary, and the key is
+  role-specific (verified against an OTP 29.0.1 loopback probe):
+  - server side: `{sni_hostname, Charlist}` -- the SNI the client sent in its
+    ClientHello, captured via `ServerConnection::server_name()`.
+  - client side: `{server_name_indication, Charlist}` -- the SNI DREAM sent,
+    echoed as a charlist; `sni_hostname` is omitted client-side.
+  The previous code returned the SNI as a binary under `sni_hostname` on both
+  roles -- a BEAM divergence on both the value type and the client key name.
+- `{session_id, <<>>}` -- bounded rustls limit: rustls does not expose the
+  session id via its public API; OTP returns the real 32-byte id (TLS 1.3) /
+  session id (TLS 1.2). Documented gap.
 
-`connection_information/2` accepts an item name list and filters to those keys.
+Deliberately NOT returned by `/1` (OTP 29.0.1 omits them too -- the sweep
+removed them as silent extra-key divergences):
+
+- `peer_cert` -- reached only via `ssl:peercert/1`; never a
+  `connection_information` key in OTP. `connection_information(S, [peer_cert])`
+  now returns `{ok, []}` matching OTP (was a DREAM-only extra key).
+- `client_random` / `server_random` -- OTP's `security_info/1` set, returned
+  only by `/2` with an explicit key list. OTP gives the real 32-byte ClientHello
+  / ServerHello randoms; rustls does not expose them via its public API
+  (`dangerous_extract_secrets` yields traffic secrets, not the handshake
+  randoms), so DREAM's `/2` resolves them to `undefined` (bounded rustls limit)
+  and `/1` omits them.
+
+`connection_information/2` accepts an item name list and filters to those keys
+(unknown keys silently dropped, matching OTP).
 
 ### Design: TlsStreamWrapper + session info capture
 
@@ -740,13 +763,27 @@ OTP: `lib/ssl/src/ssl.erl:listen/2`, `lib/ssl/src/ssl_config.erl`
 
 **Deferred (routed to backlog):**
 
-- **Custom `{verify_fun, {Fun, State}}`.** OTP lets callers override the
-  default chain-verification predicate with an Erlang fun called per cert
-  in the chain. rustls has no equivalent hook on `WebPkiClientVerifier`,
-  and (like `sni_fun`) calling an Erlang fun from inside the rustls
-  handshake task would require crossing the tokio/scheduler boundary.
-  This chunk scopes to the standard `verify_peer` + CA-roots +
-  `fail_if_no_peer_cert` path; `verify_fun` is a separate backlog item.
+- **Custom `{verify_fun, {Fun, State}}` -- now an HONEST ERROR (mutual-TLS/SNI
+  sweep).** OTP lets callers override the default chain-verification predicate
+  with an Erlang fun called per cert in the chain (it can both accept an
+  otherwise-untrusted cert and reject a WebPki-valid one). rustls has no
+  equivalent hook on `WebPkiClientVerifier`, and (like `sni_fun`) calling an
+  Erlang fun from inside the rustls handshake task would require crossing the
+  tokio/scheduler boundary. **`ssl:listen/2` now rejects `{verify_fun, _}` with
+  `{error, {options, verify_fun}}`** rather than silently running default
+  WebPki client-cert validation -- silently dropping the operator's custom
+  verification predicate is a security-relevant divergence (it can both wrongly
+  accept and wrongly reject). This matches the `sni_fun` precedent. Full
+  per-cert dispatch (Option B, the async bridge back to the scheduler) stays a
+  backlog item. Covered by `listen_with_verify_fun_returns_options_error`.
+  Verified against an OTP 29.0.1 loopback probe (a client `verify_fun`
+  overriding `{bad_cert, unknown_ca} -> {valid, St}` connects to an untrusted
+  server). The client-side `ssl:connect/3,4` `verify_fun` is not yet rejected
+  (it would risk breaking HTTP-client code mid-sweep); it remains a documented
+  bounded gap -- a client passing `verify_fun` gets DREAM's default WebPki
+  server-cert validation. `{customize_hostname_check, [{match_fun, _}]}` is
+  likewise not honoured (rustls uses its built-in RFC 6125 hostname matching);
+  bounded gap.
 - **Server-side mTLS differential oracle entry.** The handshake oracle
   (`tests/tls_handshake_oracle.rs`) currently drives only the *client*
   side (`ssl:connect` against a rustls server). Adding a server-driving
@@ -770,9 +807,13 @@ OTP: `lib/ssl/src/ssl.erl:listen/2`, `lib/ssl/src/ssl_config.erl`
   handshake task back to the BEAM scheduler (Option B). Deferred post-v0.6.
   Callers should use `{sni_hosts, [...]}` with a static cert map.
 
-- **`ssl:connection_information` `sni_hostname` field.** rustls server-side
-  does not expose the SNI value post-handshake without additional config. A
-  `{sni_fun, F}` callback could capture it during the handshake. Deferred.
+- ~~**`ssl:connection_information` `sni_hostname` field.**~~ LANDED. rustls
+  server-side DOES expose the SNI post-handshake via
+  `ServerConnection::server_name()`; the accept path captures it into
+  `TlsSessionInfo`. The mutual-TLS/SNI sweep additionally fixed the value type
+  (charlist, not binary) and the per-role key split (`sni_hostname` server-side,
+  `server_name_indication` client-side). See the
+  *ssl:connection_information/1,2* section above.
 
 - **OCSP stapling.** `{ocsp_stapling, true}` in `ssl:listen/2` opts. Not
   required for Phoenix. Deferred.
