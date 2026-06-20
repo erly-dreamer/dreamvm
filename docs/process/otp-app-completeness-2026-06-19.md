@@ -63,7 +63,7 @@ stub (not a regression, not a silent gap).
 | `ftp` | WORKS | `ftp:open` against dead host -> identical `{noproc,...}` (app not started); module loads |
 | `tftp` | WORKS | `tftp:start([{port,0}])` -> `{ok,Pid}` on both; start/stop match |
 | `snmp` (agent+manager) | WORKS (deep-verified: codec + live agent runtime) | `snmp_pdus` enc/dec roundtrip (v1 GET, v2c GETBULK, v2c trap with TimeTicks/OID/Counter32/OctetString varbinds, v3 scoped PDU, v3 USM params) byte-match; **`snmpc:compile` (leex+yecc+MIB serializer) emits a byte-identical compiled `.bin`**; **a live single-VM `snmpa` agent + `snmpm` manager over loopback UDP is byte-faithful across GET/GETNEXT/GETBULK/SET, MIB-walk ordering, and the v1/v2c error_status mapping** (fixed `inet:monitor`/`info`/`cancel_monitor` for socket resources to boot the agent net_if). v3-USM-live + agent trap-sending deferred. See the two deep-verification notes below |
-| `megaco` | WORKS (deep-verified) | a full ServiceChange transaction encodes byte-identical through all three encoders (`megaco_pretty_text_encoder` / `megaco_compact_text_encoder` / `megaco_ber_encoder`) and decode-roundtrips on the text + BER decoders. See deep-verification note below |
+| `megaco` | WORKS (deep-verified: codec + live MG<->MGC session) | a full ServiceChange transaction encodes byte-identical through all three encoders (`megaco_pretty_text_encoder` / `megaco_compact_text_encoder` / `megaco_ber_encoder`) and decode-roundtrips on the text + BER decoders; **a live single-VM MGC + MG over loopback `megaco_udp` runs a real ServiceChange + Notify transaction exchange byte-faithfully** -- the `megaco:connect` control connection, the request/reply round-trip, and the `handle_connect`/`handle_trans_request`/`handle_disconnect` callback contract all match C BEAM (fixed the missing `"."` cwd entry in DREAM's default code path so the user callback module auto-loads). See the two deep-verification notes below |
 | `diameter` | WORKS (deep-verified) | `diameter_codec:encode/decode` for Base messages (CER with Host-IP-Address / Vendor-Id / Product-Name AVPs, DWR, DPR) byte-match end-to-end; start/start_service/services/stop match; `diameter_gen_base_rfc6733` dict lookup match. See deep-verification note below |
 | `et` (event tracer) | WORKS (non-GUI core) | `et_selector:make_pattern`, pattern encoding match; `et_collector:start_link` default-opts crashes headless on **both** VMs (pulls wx viewer) -- equivalent behaviour |
 | `reltool` | WORKS (server core) | `start_server`/`get_config` match (`config_tag => sys`); `get_target_spec` gives identical error in the escript probe context |
@@ -125,12 +125,12 @@ codec entry is `EncodingMod:encode_message/2` on the encoder module, not a
 `megaco:encode_message/2` (the latter does not exist). Both were verified
 against OTP before locking the references.
 
-What is *not* claimed (for diameter/megaco): a Diameter transport peer
-state-machine, or a megaco MG/MGC session over a transport. Those are
-integration surfaces above the codec; the codec being byte-faithful is the
-load-bearing BEAM-compat result and the part a `.beam`-loading VM must get
-exactly right. (For SNMP the live single-VM agent runtime *is* now swept --
-see the next section.)
+What is *not* claimed (for diameter): a Diameter transport peer state-machine.
+That is an integration surface above the codec; the codec being byte-faithful
+is the load-bearing BEAM-compat result and the part a `.beam`-loading VM must
+get exactly right. (For SNMP the live single-VM agent runtime *is* now swept --
+see the SNMP section; for megaco the live single-VM MG<->MGC session *is* now
+swept -- see the megaco-session section.)
 
 ## Deep-verification pass: SNMP agent runtime (2026-06-20)
 
@@ -182,6 +182,67 @@ spine. The codec section above already proves the v3 scoped-PDU + USM-params
 *wire* bytes are byte-faithful; a live v3 USM handshake and the trap/inform
 target-addr delivery path are the next agent-runtime depth and are deferred,
 not claimed.
+
+## Deep-verification pass: megaco MG<->MGC session runtime (2026-06-20)
+
+The megaco verdict was upgraded a second time, from codec-only to **live
+session runtime**. A real MGC + MG -- two megaco users with a callback module
+(`megaco_session_cb`) -- are booted in **one VM** over loopback `megaco_udp`
+(single-VM, no distribution). The MG `megaco:connect/4`s to the MGC (the control
+connection), then a real H.248 transaction exchange runs on DREAM and is diffed
+byte-for-byte against OTP 29.0.1:
+
+- the MG sends a **ServiceChange** ("cold boot", `restart`/`901`) transaction
+  with `megaco:call/3`; the MGC auto-connects on first receipt, its
+  `handle_trans_request/N` callback builds the `ServiceChangeReply`
+  (`serviceChangeMgcId`), and the reply round-trips back to the MG -- the reply
+  record (`'ActionReply'` -> `serviceChangeReply` -> `'ServiceChangeReply'`)
+  matches byte-for-byte.
+- the MG then sends a **Notify** transaction (an `ObservedEvent` with a
+  `TimeNotation`); the MGC replies with a `NotifyReply` -- matches.
+- the **callback contract** is verified by an ordered callback log:
+  `handle_connect` (both the MG's explicit connect and the MGC's auto-connect,
+  with the correct `remote_mid`), two `handle_trans_request` (ServiceChange +
+  Notify), and `handle_disconnect` (`{user_disconnect, shutdown}`) -- the
+  sequence, the args, and the return shapes all match.
+- `user_info(_, connections)` (1 each), `conn_info(_, protocol_version)` (1),
+  and `megaco:disconnect/2` (`ok`) match.
+
+This drives the whole megaco session stack on DREAM: the `gen_udp` loopback
+transport, the pretty-text message codec on the live socket, the
+`megaco_messenger` transaction state machine (request/reply correlation,
+transaction-id management), and the user callback `apply` dispatch -- all as OTP
+bytecode on the DREAM VM. Locked in by
+`crates/dreamvm-cli/tests/dream_megaco_session_diff.rs`.
+
+**Fixed to get the session to establish at all** (owning crate `dreamvm-cli`,
+`daemon_cmd.rs::configure_code_path`): DREAM's default code path **omitted the
+cwd entry `"."`** that OTP's `code_server` seeds at init
+(`code_server.erl:111`: `UserLibPaths ++ Paths ++ ["."]`). Consequence: a
+`.beam` sitting in the launch directory (here the megaco user callback module,
+which is not on any `-pa` ebin) never resolved -- `code:which/1` returned
+`non_existing` and the **dynamic** `apply(UserMod, handle_connect, Args)`
+dispatch `megaco_messenger` uses raised `error:undef`, so the connection was
+refused (`{connection_refused, ConnData, {'EXIT', undef}}`) before a single
+transaction could flow. This was a **Gate-1 value-level divergence** reachable
+from any `dream erl` / `escript` / `erlc` run, not just megaco: OTP auto-loads a
+cwd module on first reference (static *or* dynamic), DREAM did not. The fix
+appends the relative string `"."` verbatim as the final default-path entry (so
+`code:which/1` yields `"./mod.beam"`, matching OTP), resolved against the live
+cwd at lookup time. Verified failing-first: with the entry removed the session
+test goes red (`undef` at the first `handle_connect`); with it present DREAM's
+full transaction exchange + callback log is byte-identical to C BEAM.
+
+**Bounded / not swept (documented-deep):** the 3-way request/reply/**ack**
+handshake with a non-`discard_ack` reply mode (this pass uses `discard_ack`, the
+common 2-way case), the **pending-limit** + **reply-timer** retransmission
+paths, **segmentation** of large transactions, and the `megaco_tcp` transport
+(this pass uses `megaco_udp`) were not exercised. The full **H.248 package set**
+(beyond ServiceChange + Notify) is likewise out of this pass. These are
+additional session-runtime depths above the connect + request/reply spine the
+test now pins; they are deferred, not claimed. The `megaco_pretty_text_encoder`
+on the live socket *is* swept here, and the compact/BER encoders are byte-proven
+by the codec section.
 
 ## Blocker detail: `debugger` (`int:i/1`)
 

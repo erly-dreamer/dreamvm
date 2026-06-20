@@ -2858,6 +2858,21 @@ fn configure_code_path(
         }
     }
 
+    // The current working directory `"."` is the final entry of OTP's default
+    // code path: `code_server.erl:111` seeds `UserLibPaths ++ Paths ++ ["."]`.
+    // It is what lets an `erl`/`escript`/`erlc` invocation load a `.beam` that
+    // sits next to the script (or in the launch directory) on first reference,
+    // *including the dynamic `apply(Mod, Fun, Args)` / `Mod:Fun(...)` paths*
+    // that auto-load through the code server. Without it `code:which/1` returns
+    // `non_existing` for a cwd module and the call raises `undef` -- a Gate-1
+    // divergence from C BEAM (surfaced by a megaco MG<->MGC session whose user
+    // callback module lives in the launch dir). It is the relative string `"."`
+    // verbatim (so `code:which/1` yields `"./mod.beam"`, matching OTP); it is
+    // resolved against the live cwd at lookup time, never canonicalized.
+    if !entries.iter().any(|p| p.as_os_str() == ".") {
+        entries.push(PathBuf::from("."));
+    }
+
     if !entries.is_empty() {
         scheduler.code_path_mut().set_path(entries);
         daemon_note!(
