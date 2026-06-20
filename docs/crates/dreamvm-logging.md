@@ -494,3 +494,47 @@ log path.
   `'$logger_metadata$'`. DREAM's process dictionary surface is at
   `dreamvm-process`; wiring it into `logger.beam`'s `proc_meta/0` call path
   is deferred until the `wants_process` BIF surface lands.
+
+## Handler runtime differential (vs OTP 29.0.1)
+
+Beyond the `dream_ring_buffer` co-handler and the formatter/filter/level
+surface (`dream_logger_surface_diff`), the *built-in* handler runtime is OTP's
+own bytecode (`logger_std_h`, `logger_h_common`, `logger_olp`,
+`logger_disk_log_h`, `disk_log`) executing on DREAM's process / file /
+persistent_term primitives. The handler-runtime sweep pinned it byte-faithful
+to OTP 29.0.1 -- standing proof in
+`crates/dreamvm-cli/tests/dream_logger_handler_runtime_diff.rs`:
+
+- **Custom `logger_handler` callback contract.** A user handler added via
+  `logger:add_handler/3` receives `adding_handler/1` / `removing_handler/1`
+  with the full handler-config key set
+  (`[config,filter_default,filters,formatter,id,level,module]`), `log/2` with
+  the `#{level, msg, meta}` `LogEvent` (correct level, msg-shape, and sorted
+  meta keys -- `[custom_meta,gl,pid,time]` for a format msg, `[gl,pid,time]`
+  for a report) plus a `Config` carrying `id` + `module`, and
+  `changing_config/3` with `{update, OldLevel, NewLevel}` -- all matching OTP.
+- **`logger_std_h` file output + size rotation.** `{type, {file, _}}` writes
+  the expected bytes; `max_no_bytes` / `max_no_files` rotation produces a
+  file set (`rot.log` + `rot.log.0..N`) and per-file byte sizes identical to
+  OTP's `logger_h_common` wrap-log algorithm.
+- **`logger_disk_log_h` wrap log.** A `type => wrap` disk_log handler produces
+  the `dl.1` / `dl.idx` / `dl.siz` file set with byte-identical sizes; OTP's
+  `disk_log` runs unchanged on DREAM.
+
+**Overload protection (`logger_olp`) is functionally correct but perf-bound.**
+Under a burst the handler survives, never crashes, renders every event, and
+the sync/drop/flush primitives are present (the `logger_olp_smoke` probe pins
+each BIF). What differs from OTP is the *drop accounting under a fixed-time
+flood*: OTP's handler drains a burst near-instantly, so concurrent senders
+overrun it into drop mode (e.g. ~1188/20000 dropped); on DREAM the full OTP
+`logger.beam` -> `logger_olp` cast -> `logger_std_h` -> file path is ~300x
+slower per event (~4.7ms vs OTP's ~0.015ms; measured single-sender 1000
+events: 4690ms vs 15ms), so the `sync_mode_qlen` backpressure throttles every
+sender and the queue rarely reaches `drop_mode_qlen` relative to drain -- the
+burst takes tens of seconds instead of dropping. This is the documented
+interpreted-dispatch substrate ceiling (ADR 0017/0018, the dispatch cliff),
+not a handler-runtime defect: the mode machinery is correct, the per-event
+cost is the VM-wide perf gap already tracked for the JIT/substrate work. The
+handler-runtime diff therefore asserts the correctness observables (callbacks,
+file/rotation/disk_log bytes) and deliberately does not pin a drop count,
+which would pin the perf cliff rather than a BEAM-compat contract.
