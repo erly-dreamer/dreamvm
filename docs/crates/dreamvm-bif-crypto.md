@@ -527,6 +527,30 @@ produces a negative scalar). Codec pinned byte-exact vs OTP 29.0.1 in
 `crates/dreamvm-cli/tests/dream_ssh_pubkey_auth_diff.rs` (DREAM<->DREAM
 loopback).
 
+### SSH ed25519 host keys (Edwards PKCS#8 `PrivateKeyInfo`)
+
+`der_decode/encode('PrivateKeyInfo', _)` (and the `'OneAsymmetricKey'` alias)
+handle the Edwards-curve PKCS#8 envelope (ed25519 OID 1.3.101.112, ed448
+1.3.101.113) on top of the existing rsaEncryption / id-ecPublicKey paths. For an
+Edwards key the algorithm OID *is* the curve and `privateKey` is a
+`CurvePrivateKey ::= OCTET STRING` wrapping the raw scalar; decode unwraps it to
+`#'ECPrivateKey'{version=1, privateKey=<<raw>>, parameters={namedCurve, OID},
+publicKey=asn1_NOVALUE, attributes=asn1_NOVALUE}` -- note the version is the
+INTEGER `1` (OTP's `der_priv_key_decode/1` CurvePrivateKey clause), NOT the
+`ecPrivkeyVer1` atom the SEC1 path yields. Encode is the exact inverse
+(`OneAsymmetricKey` version 0). Before it was wired, an `ssh:daemon` given an
+`ssh_host_ed25519_key` failed with `{error, "No host key available"}` (decode
+raised `{badarg, {unsupported_type, 'CurvePrivateKey'}}`) and
+`pem_entry_encode('PrivateKeyInfo', EdKey)` raised
+`{unsupported_type, 'PrivateKeyInfo'}` -- so a node could neither load nor write
+an ed25519 host key; RSA host keys were unaffected. Codec pinned byte-exact vs
+OTP 29.0.1 in `pki.rs::der_{encode,decode}_private_key_info_ed25519_*`; the full
+ssh forwarding + host-key surface (with an in-process-generated ed25519 host
+key) is differential-pinned end to end in
+`crates/dreamvm-cli/tests/dream_ssh_tunnel_hostkey_diff.rs` (DREAM<->DREAM
+loopback). The generic RSA/EC `der_encode('PrivateKeyInfo', _)` record wrap is
+still unimplemented (no consumer); a non-Edwards `namedCurve` is `badarg`.
+
 ### EdDSA (Ed25519) sign/verify
 
 `crypto:sign(eddsa, none, Msg, [Priv, ed25519])` and
@@ -843,7 +867,11 @@ with the crate (ADR 0005).
   AES-256-CBC, AES-128-CBC is the other common choice, and both are covered.
 - **`public_key:der_decode/2` for PKCS#7/OCSP types.** Engineering reason:
   no acceptance consumer; TLS cert chain validation runs in rustls.
-  (`PrivateKeyInfo`/PKCS#8 is now implemented: RSA and EC unwrap to their inner record shapes.)
+  (`PrivateKeyInfo`/PKCS#8 is now implemented: RSA and EC unwrap to their
+  inner record shapes, and the Edwards curves (ed25519 / ed448, OIDs
+  1.3.101.112 / 1.3.101.113) unwrap their `CurvePrivateKey` to an
+  `#'ECPrivateKey'{version=1, ...}` -- both encode AND decode directions,
+  byte-exact with OTP, so an `ssh_host_ed25519_key` host key loads and writes.)
   **`CertificateList` (CRL) is now implemented** -- see the CRL note below.
 - **Typed extension records in the certificate decode.** The plain
   `der_decode('Certificate', _)` returns extensions as
@@ -1169,7 +1197,9 @@ Shapes match OTP's ASN.1-generated records:
 - **PKCS#7 / OCSP / CRL.** Not in v0.6 scope. Engineering reason: no acceptance
   test consumer; TLS cert verification runs in rustls.
   (PKCS#8 `PrivateKeyInfo` is now implemented; RSA and EC keys unwrap to their
-  inner `RSAPrivateKey` / `ECPrivateKey` record shapes.)
+  inner `RSAPrivateKey` / `ECPrivateKey` record shapes, and the Edwards curves
+  (ed25519 / ed448) round-trip their `CurvePrivateKey` envelope in both encode
+  and decode directions -- the path an `ssh-ed25519` host key relies on.)
 - **`pkix_path_validation/3` + the rest of the pkix surface run end-to-end on
   DREAM** as pure-BEAM `public_key.beam` bytecode over this crate's native leaves
   (`crypto:verify/{5,6}`) and `dreamvm-bif-asn1`'s cert decode. Verified

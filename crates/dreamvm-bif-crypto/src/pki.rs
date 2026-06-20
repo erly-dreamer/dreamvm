@@ -1319,6 +1319,38 @@ fn decode_private_key_info(der: &[u8]) -> Result<Term, Exception> {
         return Ok(ec_key);
     }
 
+    // id-Ed25519 (1.3.101.112) / id-Ed448 (1.3.101.113): the Edwards-curve
+    // PKCS#8 / OneAsymmetricKey envelope. The algorithm OID IS the curve (no
+    // separate parameters), and `pki.private_key` is a `CurvePrivateKey ::=
+    // OCTET STRING` -- i.e. an inner OCTET STRING wrapping the raw scalar.
+    // OTP's `der_priv_key_decode/1` returns this as an `#'ECPrivateKey'{}` with
+    // `version = 1` (the integer, NOT the `ecPrivkeyVer1` atom the SEC1 path
+    // yields), `parameters = {namedCurve, OID}`, and both `publicKey` and
+    // `attributes` = `asn1_NOVALUE`. Verified byte-exact against OTP 29.0.1:
+    //   der_decode('PrivateKeyInfo', <ed25519 pkcs8>) =>
+    //   {'ECPrivateKey',1,<<32 bytes>>,{namedCurve,{1,3,101,112}},
+    //    asn1_NOVALUE,asn1_NOVALUE}
+    // OTP source: public_key.erl:der_priv_key_decode/1 (the CurvePrivateKey
+    // clause) + ECPrivateKey.asn1.
+    let oid = alg_oid.as_bytes();
+    if oid == [0x2b, 0x65, 0x70] || oid == [0x2b, 0x65, 0x71] {
+        // Unwrap the inner CurvePrivateKey OCTET STRING -> raw scalar bytes.
+        let (raw, _) = der_oct_str(pki.private_key).map_err(|_| bad())?;
+        return Ok(record(
+            "ECPrivateKey",
+            vec![
+                Term::int(1), // version = 1 (integer), per OTP's CurvePrivateKey path
+                Term::binary(raw.to_vec()),
+                Term::tuple(vec![
+                    Term::atom(atom_named_curve().clone()),
+                    oid_bytes_to_term(oid),
+                ]),
+                Term::atom(atom_novalue().clone()), // publicKey
+                Term::atom(atom_novalue().clone()), // attributes
+            ],
+        ));
+    }
+
     // Unknown / unsupported algorithm: return badarg matching OTP's behaviour.
     Err(bad())
 }
@@ -2447,6 +2479,68 @@ fn encode_ec_priv_key(rec: &Term) -> Result<Vec<u8>, Exception> {
     Ok(out)
 }
 
+/// `der_encode('PrivateKeyInfo' | 'OneAsymmetricKey', #'ECPrivateKey'{})` for
+/// an Edwards-curve key (ed25519 / ed448) -> PKCS#8 DER.
+///
+/// Inverse of the Ed25519/Ed448 branch in [`decode_private_key_info`]. Produces
+/// the OneAsymmetricKey envelope:
+/// `SEQUENCE { version INTEGER(0), AlgorithmIdentifier { curveOID },
+///             privateKey OCTET STRING(CurvePrivateKey OCTET STRING(raw)) }`.
+/// Byte-exact with OTP 29.0.1's `der_encode('PrivateKeyInfo', EdKey)`
+/// (public_key.erl, the Edwards `der_encode('CurvePrivateKey', _)` +
+/// `der_encode('OneAsymmetricKey', _)` path). The version is always 0 here:
+/// OTP emits `OneAsymmetricKey` version 0 unless a publicKey field is present,
+/// and the ssh host-key write path carries no publicKey.
+fn encode_curve_private_key_info(rec: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = rec.view() else {
+        return Err(bad());
+    };
+    // {'ECPrivateKey', version, privKey, {namedCurve, OID}, pubKey, attributes}
+    if f.len() != 6
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPrivateKey")
+    {
+        return Err(bad());
+    }
+    let ReprView::Binary(raw) = f[2].view() else {
+        return Err(bad());
+    };
+    // parameters must be {namedCurve, OID} with OID = ed25519 (1.3.101.112) or
+    // ed448 (1.3.101.113). Any other curve is not an Edwards PKCS#8 wrap.
+    let ReprView::Tuple(params) = f[3].view() else {
+        return Err(bad());
+    };
+    if params.len() != 2
+        || !matches!(params[0].view(), ReprView::Atom(a) if a.atom().as_str() == "namedCurve")
+    {
+        return Err(bad());
+    }
+    let mut oid = Vec::new();
+    enc_oid_term(&params[1], &mut oid)?;
+    // oid now holds the full TLV (0x06 len content); the Edwards OIDs are 3-byte
+    // contents -> reject anything else so we never mis-wrap a non-Edwards key.
+    if oid != [0x06, 0x03, 0x2b, 0x65, 0x70] && oid != [0x06, 0x03, 0x2b, 0x65, 0x71] {
+        return Err(bad());
+    }
+
+    // CurvePrivateKey ::= OCTET STRING(raw scalar); then wrap THAT in the outer
+    // privateKey OCTET STRING.
+    let mut curve_priv = Vec::new();
+    enc_tlv(0x04, raw, &mut curve_priv);
+
+    let mut alg = Vec::new();
+    enc_tlv(0x30, &oid, &mut alg);
+
+    let mut body = Vec::new();
+    enc_tlv(0x02, &[0x00], &mut body); // version 0
+    body.extend_from_slice(&alg);
+    enc_tlv(0x04, &curve_priv, &mut body); // privateKey OCTET STRING
+
+    let mut out = Vec::new();
+    enc_tlv(0x30, &body, &mut out);
+    Ok(out)
+}
+
 /// Encode an `#'AlgorithmIdentifier'{}` record `{'AlgorithmIdentifier', Oid,
 /// Params}` as DER. `Params` is rendered the way `der_decode` produced it:
 /// `'NULL'` -> DER NULL, `asn1_NOVALUE` -> absent, `{namedCurve, Oid}` -> the
@@ -2531,6 +2625,16 @@ pub fn bif_der_encode_2(asn1_type: Term, record: Term) -> Result<Term, Exception
         "RSAPublicKey" => encode_rsa_pub_key(&record)?,
         "RSAPrivateKey" => encode_rsa_priv_key(&record)?,
         "ECPrivateKey" => encode_ec_priv_key(&record)?,
+        // `'PrivateKeyInfo'` / `'OneAsymmetricKey'` (PKCS#8) for an Edwards-curve
+        // (ed25519 / ed448) private key. OTP's `der_encode('PrivateKeyInfo',
+        // #'ECPrivateKey'{parameters={namedCurve, ?'id-Ed25519'}})` wraps the
+        // raw scalar in a CurvePrivateKey OCTET STRING inside the PKCS#8
+        // envelope (public_key.erl:der_encode/2, the Edwards clause). This is
+        // the inverse of the Ed25519 branch in `decode_private_key_info` and is
+        // what `pem_entry_encode('PrivateKeyInfo', EdKey)` needs to write an
+        // ssh ed25519 host key. Non-Edwards keys fall through to badarg (the
+        // generic PKCS#8 wrap for RSA/EC is not yet a DREAM consumer need).
+        "PrivateKeyInfo" | "OneAsymmetricKey" => encode_curve_private_key_info(&record)?,
         "SubjectPublicKeyInfo" => encode_spki_raw(&record)?,
         // `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` -- the DER
         // signature blob the SSH ecdsa sign flow produces
@@ -4609,6 +4713,146 @@ mod tests {
             matches!(f[5].view(), ReprView::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"),
             "attributes must be asn1_NOVALUE, got {:?}",
             f[5]
+        );
+    }
+
+    /// A golden ed25519 PKCS#8 / OneAsymmetricKey DER, captured from OTP 29.0.1:
+    ///   public_key:pem_decode of an `ssh_host_ed25519_key` PEM (or
+    ///   `public_key:der_encode('PrivateKeyInfo', EdKey)`) yields these bytes.
+    /// Structure: SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.112 },
+    ///   OCTET STRING { OCTET STRING(32 raw scalar bytes) } }.
+    fn ed25519_pkcs8_der() -> Vec<u8> {
+        // 302E020100300506032B65700422042014A8DBF2A2222D52FEDAEBFE5A54C04F5ADCD53FEC3A5EC05299821EF9082D9A
+        let scalar: [u8; 32] = [
+            0x14, 0xa8, 0xdb, 0xf2, 0xa2, 0x22, 0x2d, 0x52, 0xfe, 0xda, 0xeb, 0xfe, 0x5a, 0x54,
+            0xc0, 0x4f, 0x5a, 0xdc, 0xd5, 0x3f, 0xec, 0x3a, 0x5e, 0xc0, 0x52, 0x99, 0x82, 0x1e,
+            0xf9, 0x08, 0x2d, 0x9a,
+        ];
+        let mut der = vec![
+            0x30, 0x2e, // SEQUENCE
+            0x02, 0x01, 0x00, // version 0
+            0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, // AlgorithmIdentifier { ed25519 }
+            0x04, 0x22, 0x04, 0x20, // OCTET STRING(34) { OCTET STRING(32)
+        ];
+        der.extend_from_slice(&scalar);
+        der
+    }
+
+    #[test]
+    fn der_decode_private_key_info_ed25519_returns_curve_private_key_record() {
+        // OTP probe (OTP 29.0.1):
+        //   public_key:der_decode('PrivateKeyInfo', <ed25519 pkcs8>) returns
+        //   {'ECPrivateKey', 1, <<32 raw bytes>>, {namedCurve, {1,3,101,112}},
+        //    asn1_NOVALUE, asn1_NOVALUE}
+        //   -- note version is the INTEGER 1 (the CurvePrivateKey path), NOT the
+        //   `ecPrivkeyVer1` atom the SEC1 path yields.
+        let result =
+            bif_der_decode_2_inner(t_atom("PrivateKeyInfo"), Term::binary(ed25519_pkcs8_der()))
+                .unwrap();
+        let ReprView::Tuple(f) = result.view() else {
+            panic!("expected tuple, got {result:?}")
+        };
+        assert_eq!(f.len(), 6, "ECPrivateKey 6-tuple shape");
+        assert!(
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPrivateKey"),
+            "tag must be ECPrivateKey"
+        );
+        assert!(
+            matches!(f[1].view(), ReprView::Int(1)),
+            "version must be the integer 1 (CurvePrivateKey path), got {:?}",
+            f[1]
+        );
+        let ReprView::Binary(b) = f[2].view() else {
+            panic!("private key must be binary, got {:?}", f[2])
+        };
+        assert_eq!(b.len(), 32, "ed25519 scalar is 32 bytes");
+        let ReprView::Tuple(params) = f[3].view() else {
+            panic!("parameters must be a tuple, got {:?}", f[3])
+        };
+        assert!(
+            matches!(params[0].view(), ReprView::Atom(a) if a.atom().as_str() == "namedCurve"),
+            "parameters tag must be namedCurve"
+        );
+        let ReprView::Tuple(arcs) = params[1].view() else {
+            panic!("OID must be a tuple")
+        };
+        let arc_vals: Vec<i64> = arcs
+            .iter()
+            .map(|t| match t.view() {
+                ReprView::Int(n) => n,
+                _ => -1,
+            })
+            .collect();
+        assert_eq!(
+            arc_vals,
+            vec![1, 3, 101, 112],
+            "ed25519 curve OID arcs must be 1.3.101.112"
+        );
+        assert!(
+            matches!(f[4].view(), ReprView::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"),
+            "publicKey must be asn1_NOVALUE"
+        );
+        assert!(
+            matches!(f[5].view(), ReprView::Atom(a) if a.atom().as_str() == "asn1_NOVALUE"),
+            "attributes must be asn1_NOVALUE"
+        );
+    }
+
+    #[test]
+    fn der_encode_private_key_info_ed25519_is_byte_exact() {
+        // Round-trip: decode the golden DER, re-encode, and the bytes must match
+        // OTP's `der_encode('PrivateKeyInfo', Rec)` byte-for-byte (the inverse of
+        // the decode above). Pins the Edwards OneAsymmetricKey wrap exactly.
+        let golden = ed25519_pkcs8_der();
+        let rec =
+            bif_der_decode_2_inner(t_atom("PrivateKeyInfo"), Term::binary(golden.clone())).unwrap();
+        let out = bif_der_encode_2_inner(t_atom("PrivateKeyInfo"), rec.clone()).unwrap();
+        let ReprView::Binary(b) = out.view() else {
+            panic!("der_encode must return a binary, got {out:?}")
+        };
+        assert_eq!(
+            hex(b),
+            hex(&golden),
+            "ed25519 PrivateKeyInfo re-encode must be byte-exact with OTP"
+        );
+        // 'OneAsymmetricKey' is an accepted alias and must encode identically.
+        let out2 = bif_der_encode_2_inner(t_atom("OneAsymmetricKey"), rec).unwrap();
+        let ReprView::Binary(b2) = out2.view() else {
+            panic!("der_encode OneAsymmetricKey must return a binary")
+        };
+        assert_eq!(hex(b2), hex(&golden), "OneAsymmetricKey alias must match");
+    }
+
+    #[test]
+    fn der_encode_private_key_info_non_edwards_curve_is_badarg() {
+        // A non-Edwards namedCurve must NOT be silently mis-wrapped by the
+        // Edwards PKCS#8 encoder -- it falls through to badarg (DREAM has no
+        // consumer for the generic RSA/EC PKCS#8 wrap yet).
+        let rec = Term::tuple(vec![
+            t_atom("ECPrivateKey"),
+            Term::int(1),
+            Term::binary(vec![0u8; 32]),
+            Term::tuple(vec![
+                t_atom("namedCurve"),
+                // P-256 OID 1.2.840.10045.3.1.7 -- not an Edwards curve.
+                Term::tuple(vec![
+                    Term::int(1),
+                    Term::int(2),
+                    Term::int(840),
+                    Term::int(10045),
+                    Term::int(3),
+                    Term::int(1),
+                    Term::int(7),
+                ]),
+            ]),
+            t_atom("asn1_NOVALUE"),
+            t_atom("asn1_NOVALUE"),
+        ]);
+        let err = bif_der_encode_2_inner(t_atom("PrivateKeyInfo"), rec).unwrap_err();
+        assert!(
+            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "non-Edwards PrivateKeyInfo encode must be badarg, got {:?}",
+            err.value
         );
     }
 
