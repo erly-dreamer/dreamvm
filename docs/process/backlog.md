@@ -617,7 +617,14 @@ remaining work items.
   that exact-`~p`-byte differential comparisons of atom-keyed maps must
   normalise key order (or compare `maps:to_list` after a sort), which is a
   test-oracle-curation point, not a runtime fix. Verified against pinned OTP
-  29.0.1, 2026-06-18.
+  29.0.1, 2026-06-18. ALSO surfaces in `logger_formatter` `{report, Map}`
+  output: a multi-key atom-keyed report renders its `k: v, ...` pairs in
+  DREAM's term-sorted order vs OTP's atom-table order (confirmed 2026-06-20
+  during the logger/sasl sweep). The `logger` surface itself is byte-faithful
+  -- this is the same non-chaseable map-order divergence flowing through the
+  report formatter, not a logger bug. The
+  `dream_logger_surface_diff` battery keeps report probes single-key to stay
+  clear of it.
 - `maps:filter/2` iterator argument -- intercepts for `map/2`,
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
@@ -1629,6 +1636,20 @@ direction already settled.
   the boxed-ref payload gains a magic-payload slot + a `Ref -> program`
   side table, so these return real `is_reference/1`-true refs. Sequenced as
   N5, after the boxed-ref variant lands. See ADR 0013 §3.
+- **`ets:new/2` table id must be a reference, not an integer -- SAME N5
+  representation class.** DREAM returns an unnamed table's tid as a
+  `Repr::Int` (`ets_bif_table.rs` renders it `tid:{n}`), so
+  `is_reference(ets:new(t,[]))` is `false` and `is_integer(...)` is `true`.
+  OTP 26+ returns a REFERENCE: `is_reference(Tid) =:= true`
+  (`erl_db.c::ets_new_2` -> `make_tid`, the tid is a magic/ordinary ref since
+  the OTP-26 "ETS tid as reference" change). Verified differentially vs OTP
+  29.0.1, 2026-06-20 (surfaced while sweeping the `logger` surface: `logger`'s
+  internal `logger_config` ETS table id leaks into a `do_log_allowed/5`
+  clause-mismatch backtrace as `#Ref<...>` on OTP vs `1` on DREAM -- internal,
+  not a logger bug). Same boxed-ref/magic-payload machinery as the compiled
+  match-spec item above; fold into N5 (ADR 0013 §3). Until then, named tables
+  (the common case) still work because their id is the table *atom*; only the
+  unnamed-tid `is_reference/1` answer and the printed `#Ref<>` form differ.
 - **Distributed-spawn name/alias exit 2-node daemon differential**
   (residual; the live-path name/alias exit resolution + the monitor arm
   landed, covered by drain/collect-level unit tests only). Add a live
