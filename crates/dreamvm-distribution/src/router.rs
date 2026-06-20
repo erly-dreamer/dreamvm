@@ -1923,8 +1923,9 @@ pub fn apply_events_to_table(
             DistEvent::NodeUp {
                 node,
                 connection_id,
+                is_hidden,
             } => {
-                deliver_nodeup(node.as_str(), connection_id, table, atom_table);
+                deliver_nodeup(node.as_str(), connection_id, is_hidden, table, atom_table);
             }
 
             // NodeDown -- synthesize EXIT/DOWN signals and {nodedown, Node}.
@@ -1932,12 +1933,14 @@ pub fn apply_events_to_table(
             DistEvent::NodeDown {
                 node,
                 cause,
+                is_hidden,
                 link_pairs,
                 local_monitors,
             } => {
                 deliver_nodedown(
                     node.as_str(),
                     cause,
+                    is_hidden,
                     link_pairs,
                     local_monitors,
                     table,
@@ -2089,20 +2092,21 @@ fn term_to_exit_reason(reason: Term) -> ExitReason {
 fn deliver_nodeup(
     node: &str,
     connection_id: Option<u64>,
+    is_hidden: bool,
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) {
     let (
         Ok(nodeup_idx),
         Ok(node_type_idx),
-        Ok(visible_idx),
+        Ok(node_type_value_idx),
         Ok(connection_id_idx),
         Ok(undefined_idx),
         Ok(node_atom_idx),
     ) = (
         atom_table.intern("nodeup"),
         atom_table.intern("node_type"),
-        atom_table.intern("visible"),
+        atom_table.intern(if is_hidden { "hidden" } else { "visible" }),
         atom_table.intern("connection_id"),
         atom_table.intern("undefined"),
         atom_table.intern(node),
@@ -2135,6 +2139,12 @@ fn deliver_nodeup(
 
     for (pid, subs) in subscribers {
         for opts in subs {
+            // OTP per-subscription `node_type` filter (see `helpers.rs`
+            // `apply_nodeup_to_subscribers`): a `visible`-only/default
+            // subscriber does not see a hidden node's nodeup, and vice versa.
+            if !opts.node_type.admits(is_hidden) {
+                continue;
+            }
             let msg = if opts.is_bare() {
                 Term::tuple(vec![
                     Term::atom_indexed(nodeup_idx.clone()),
@@ -2149,10 +2159,10 @@ fn deliver_nodeup(
                         conn_id_term.clone(),
                     ));
                 }
-                if opts.node_type {
+                if opts.node_type.include_key() {
                     pairs.push((
                         Term::atom_indexed(node_type_idx.clone()),
-                        Term::atom_indexed(visible_idx.clone()),
+                        Term::atom_indexed(node_type_value_idx.clone()),
                     ));
                 }
                 Term::tuple(vec![
@@ -2163,13 +2173,13 @@ fn deliver_nodeup(
             } else {
                 // Legacy proplist Info. OTP conses node_type innermost then
                 // connection_id outermost, so the list reads
-                // `[{connection_id, CId}, {node_type, visible}]`.
+                // `[{connection_id, CId}, {node_type, visible|hidden}]`.
                 let mut info_list = Term::nil();
-                if opts.node_type {
+                if opts.node_type.include_key() {
                     info_list = Term::cons(
                         Term::tuple(vec![
                             Term::atom_indexed(node_type_idx.clone()),
-                            Term::atom_indexed(visible_idx.clone()),
+                            Term::atom_indexed(node_type_value_idx.clone()),
                         ]),
                         info_list,
                     );
@@ -2205,6 +2215,7 @@ fn deliver_nodeup(
 fn deliver_nodedown(
     node: &str,
     cause: DistInboxNodeDownCause,
+    is_hidden: bool,
     link_pairs: Vec<(DreamPid, DreamPid)>,
     local_monitors: Vec<(DreamPid, DreamRef, DreamPid)>,
     table: &mut ProcessTable,
@@ -2273,7 +2284,7 @@ fn deliver_nodedown(
     }
 
     // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}
-    deliver_nodedown_subscribers(node, cause, table, atom_table);
+    deliver_nodedown_subscribers(node, cause, is_hidden, table, atom_table);
 }
 
 /// Deliver `{nodedown, Node}` / `{nodedown, Node, Info}` to every
@@ -2283,6 +2294,7 @@ fn deliver_nodedown(
 fn deliver_nodedown_subscribers(
     node: &str,
     cause: DistInboxNodeDownCause,
+    is_hidden: bool,
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) {
@@ -2291,7 +2303,7 @@ fn deliver_nodedown_subscribers(
         Ok(node_atom_idx),
         Ok(nodedown_reason_idx),
         Ok(node_type_idx),
-        Ok(visible_idx),
+        Ok(node_type_value_idx),
         Ok(connection_id_idx),
         Ok(undefined_idx),
     ) = (
@@ -2299,7 +2311,7 @@ fn deliver_nodedown_subscribers(
         atom_table.intern(node),
         atom_table.intern("nodedown_reason"),
         atom_table.intern("node_type"),
-        atom_table.intern("visible"),
+        atom_table.intern(if is_hidden { "hidden" } else { "visible" }),
         atom_table.intern("connection_id"),
         atom_table.intern("undefined"),
     )
@@ -2340,7 +2352,7 @@ fn deliver_nodedown_subscribers(
             info = Term::cons(
                 Term::tuple(vec![
                     Term::atom_indexed(node_type_idx.clone()),
-                    Term::atom_indexed(visible_idx.clone()),
+                    Term::atom_indexed(node_type_value_idx.clone()),
                 ]),
                 info,
             );
@@ -2376,7 +2388,7 @@ fn deliver_nodedown_subscribers(
         if node_type {
             pairs.push((
                 Term::atom_indexed(node_type_idx.clone()),
-                Term::atom_indexed(visible_idx.clone()),
+                Term::atom_indexed(node_type_value_idx.clone()),
             ));
         }
         if reason {
@@ -2392,16 +2404,21 @@ fn deliver_nodedown_subscribers(
     // `dist.c::send_nodes_mon_msgs`.
     for (pid, subs) in subscribers {
         for opts in subs {
+            // OTP per-subscription `node_type` filter (see `helpers.rs`).
+            if !opts.node_type.admits(is_hidden) {
+                continue;
+            }
             let msg = if opts.is_bare() {
                 Term::tuple(vec![
                     Term::atom_indexed(nodedown_idx.clone()),
                     Term::atom_indexed(node_atom_idx.clone()),
                 ])
             } else {
+                let include_node_type = opts.node_type.include_key();
                 let info = if opts.info_map {
-                    build_map_info(opts.conn_id, opts.node_type, opts.reason)
+                    build_map_info(opts.conn_id, include_node_type, opts.reason)
                 } else {
-                    build_list_info(opts.conn_id, opts.node_type, opts.reason)
+                    build_list_info(opts.conn_id, include_node_type, opts.reason)
                 };
                 Term::tuple(vec![
                     Term::atom_indexed(nodedown_idx.clone()),

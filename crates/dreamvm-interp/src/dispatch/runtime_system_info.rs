@@ -680,6 +680,17 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::from(creation as i64))
         }
 
+        // `dist_ctrl` -- the list of `{Node, DistCtrlr}` pairs, one per connected
+        // node, where `DistCtrlr` is the distribution controller (port or pid).
+        // OTP returns `[]` when no nodes are connected (every non-distributed
+        // node, and a distributed node with no live peers). DREAM does not expose
+        // a per-peer distribution-controller handle to the BEAM layer (the pool
+        // lives in `dreamvm-node`), so `[]` is the faithful value on the common
+        // single-node / escript path; a richer list is a later dist-introspection
+        // item if a consumer needs it. OTP source:
+        // `erl_bif_info.c::system_info_1` `am_dist_ctrl` -> `distribution_info`.
+        "dist_ctrl" => Some(Term::nil()),
+
         // `sequential_tracer` -- the node-global seq_trace system tracer.
         //
         // `seq_trace:get_system_tracer/0` reads `element(2,

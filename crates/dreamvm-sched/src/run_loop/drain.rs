@@ -1910,10 +1910,12 @@ impl Scheduler {
                 DistEvent::NodeUp {
                     node,
                     connection_id,
+                    is_hidden,
                 } => {
                     apply_nodeup_to_subscribers(
                         &node,
                         connection_id,
+                        is_hidden,
                         &mut self.table,
                         &self.env.atom_table,
                     );
@@ -1944,12 +1946,14 @@ impl Scheduler {
                 DistEvent::NodeDown {
                     node,
                     cause,
+                    is_hidden,
                     link_pairs,
                     local_monitors,
                 } => {
                     apply_nodedown_to_table(
                         &node,
                         cause,
+                        is_hidden,
                         link_pairs,
                         local_monitors,
                         &mut self.table,

@@ -66,8 +66,14 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     let subscriber = proc_table.spawn(SpawnOpts::default());
 
     // DREAM hub: listening + EPMD-registered.
+    // The hub is a normal (VISIBLE) node: it must advertise DFLAG_PUBLISHED so
+    // that the peer (which publishes via `initiator_dflags()`) negotiates as
+    // visible. A plain `monitor_nodes(true)` subscriber is VISIBLE-only (OTP's
+    // `node_type` default, `dreamvm_process::NodeTypeOpt::admits`), so it only
+    // receives a visible peer's nodedown -- both sides must publish.
     let mut node = DreamNode::with_epmd(HUB, COOKIE, Arc::clone(&atom_table), epmd_addr)
-        .expect("valid node name");
+        .expect("valid node name")
+        .with_visibility(true);
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("DREAM hub must listen + register with EPMD");

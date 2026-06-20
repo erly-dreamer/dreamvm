@@ -46,17 +46,24 @@ use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "c3poolcookie";
 
-/// An initiator identity that *also* advertises `DFLAG_PUBLISHED`, so the
-/// negotiated flags include `Published` and the peer shows up in `nodes/0`.
+/// An initiator identity that advertises `DFLAG_PUBLISHED` (the normal/visible
+/// node default), so the negotiated flags include `Published` and the peer
+/// shows up in `nodes/0`. `initiator_dflags()` already publishes; this helper
+/// keeps the intent explicit at the call site.
 fn published_initiator_identity(node: &str) -> HandshakeIdentity {
     let name = NodeName::parse(node).expect("valid initiator node name");
     let dflags = DFlags::from_bits(initiator_dflags().bits() | DFlag::Published.bits());
     HandshakeIdentity::new(name, 1, HandshakeRole::Initiator, dflags)
 }
 
+/// An initiator identity that *clears* `DFLAG_PUBLISHED` to model a HIDDEN node
+/// (`erl -hidden`): the negotiated flags omit `Published`, so the peer appears
+/// only in `nodes(connected)`, not `nodes/0`. `initiator_dflags()` publishes by
+/// default (a normal node), so this masks the bit off explicitly.
 fn hidden_initiator_identity(node: &str) -> HandshakeIdentity {
     let name = NodeName::parse(node).expect("valid initiator node name");
-    HandshakeIdentity::new(name, 1, HandshakeRole::Initiator, initiator_dflags())
+    let dflags = DFlags::from_bits(initiator_dflags().bits() & !DFlag::Published.bits());
+    HandshakeIdentity::new(name, 1, HandshakeRole::Initiator, dflags)
 }
 
 #[tokio::test]

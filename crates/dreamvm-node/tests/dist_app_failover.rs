@@ -132,8 +132,15 @@ async fn distributed_app_failover_n2_starts_after_n1_goes_down() {
 
     let dist_ac_surrogate = proc_table2.spawn(SpawnOpts::default());
 
-    let mut n2 =
-        DreamNode::with_epmd(N2, COOKIE, Arc::clone(&at2), epmd_addr).expect("valid node name N2");
+    // N2 is a normal (VISIBLE) node: it advertises DFLAG_PUBLISHED on its
+    // acceptor handshake. Both peers must publish for the connection to
+    // negotiate as visible (`negotiated_flags` is the AND of both sides), and a
+    // plain `monitor_nodes(true)` subscriber -- which OTP filters to VISIBLE
+    // peers only (`dreamvm_process::NodeTypeOpt::admits`) -- only sees a visible
+    // peer's nodedown. N1 publishes via `initiator_dflags()`.
+    let mut n2 = DreamNode::with_epmd(N2, COOKIE, Arc::clone(&at2), epmd_addr)
+        .expect("valid node name N2")
+        .with_visibility(true);
     n2.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("N2 must listen + register with EPMD");

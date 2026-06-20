@@ -140,8 +140,9 @@ use crate::erts_internal::bif_erts_internal_trace_info_3_shim;
 // so the BIFs are reachable from BEAM bytecode.
 use crate::term_to_binary::{bif_binary_to_term_1_shim, bif_binary_to_term_2_shim};
 use dreamvm_process::{
-    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, ProcessPriority, ProcessStatus,
-    ProcessTable, RegName, Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
+    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, NodeTypeOpt, ProcessPriority,
+    ProcessStatus, ProcessTable, RegName, Signal, SignalDispatch, SpawnIntent, SpawnLimitError,
+    SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{Arena, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term};
@@ -1012,7 +1013,21 @@ fn bif_send_3(
     let _ = caller;
     // Parse options list: [noconnect] and/or [nosuspend] are valid.
     // Unknown options raise badarg per OTP semantics.
-    let (_noconnect, _nosuspend) = parse_send_opts(&opts)?;
+    let (noconnect, _nosuspend) = parse_send_opts(&opts)?;
+
+    // `noconnect`: when the destination is on a remote node that is NOT already
+    // connected, OTP does not auto-connect -- it returns the atom `noconnect`
+    // and delivers nothing (`erts_send_message` `ERTS_SND_FLG_NO_AUTO_CONNECT` ->
+    // `SEND_NOCONNECT` -> `am_noconnect`; `bif.c::do_send` returns it). On a
+    // non-distributed VM every non-local node is unconnected, so a
+    // `{Name, RemoteNode}` / remote-pid target with `noconnect` set short-
+    // circuits here. (A local target, or a connected remote, falls through to
+    // the normal send.) `noconnect` is checked before `nosuspend`, matching OTP.
+    // OTP source: `erts/emulator/beam/erl_message.c` `erts_send_message` +
+    // `erts/emulator/beam/bif.c:2526` `do_send` (`SEND_NOCONNECT` arm).
+    if noconnect && send_target_unconnected_remote(&to, table) {
+        return Ok(cached_atom!("noconnect"));
+    }
 
     // Perform the send via the shared resolver (mirrors bif_send/2 logic,
     // including remote-pid + {Name, Node} dist routing).
@@ -1020,6 +1035,32 @@ fn bif_send_3(
 
     // At v0.3 (single node, no distribution), always return ok.
     Ok(cached_atom!("ok"))
+}
+
+/// Whether `to` names a destination on a remote node that is not currently
+/// connected -- the condition under which `erlang:send/3`'s `noconnect` option
+/// returns the atom `noconnect` instead of delivering.
+///
+/// Recognises the dist-routable target shapes: a `{Name, Node}` 2-tuple, a Pid,
+/// and a Port. A node atom is "remote" when it is neither the local node nor the
+/// `nonode@nohost` boot sentinel; it is "unconnected" when it is absent from the
+/// connection pool snapshot (always the case on a non-distributed / escript VM).
+fn send_target_unconnected_remote(to: &Term, table: &ProcessTable) -> bool {
+    let node_atom = match to.view() {
+        // `{Name, Node}` registered-name-on-node form.
+        ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
+            ReprView::Atom(a) => a.atom().clone(),
+            _ => return false,
+        },
+        ReprView::Pid(p) => p.inner().node().clone(),
+        ReprView::Port(p) => p.inner().node().clone(),
+        _ => return false,
+    };
+    let node_str = node_atom.as_str();
+    if node_str == table.local_node().as_str() || node_str == "nonode@nohost" {
+        return false;
+    }
+    !crate::lifecycle::is_node_connected_bif(node_str)
 }
 
 /// Parse the `erlang:send/3` options list into `(noconnect, nosuspend)`.
@@ -3160,6 +3201,21 @@ fn monitor_setup(
             let is_local = node_idx.atom().as_str() == local_node_str
                 || node_idx.atom().as_str() == "nonode@nohost";
             if !is_local {
+                // Distribution must be started. OTP's `erts_monitor` ->
+                // `erts_dsig_prepare` returns `ERTS_DSIG_PREP_NOT_ALIVE` when the
+                // node is not distributed, which the BIF maps to `BIF_ERROR(...,
+                // BADARG)`. So `monitor(process, {Name, RemoteNode})` on a
+                // non-distributed node raises `error:badarg` -- it does NOT return
+                // a ref + a synchronous `noconnection` DOWN (that is the
+                // *distributed*-but-unreachable behaviour). Without this guard a
+                // non-distributed escript queued a `PendingDistMonitor` the
+                // (absent) daemon never flushes, leaking a monitor that never
+                // fires. OTP source: `erts/emulator/beam/bif.c` `monitor_2` ->
+                // `erts_dsig_prepare` NOT_ALIVE arm.
+                if !crate::lifecycle::is_alive_override() {
+                    table.monitor_tags.remove(&mref);
+                    return Err(Exception::badarg_no_interner());
+                }
                 // Cross-node name monitor: queue an outbound name-target
                 // `DOP_MONITOR_P` and record the watcher-side bookkeeping. The
                 // target pid is unknown locally (it lives on the remote node),
@@ -3231,6 +3287,16 @@ fn monitor_setup(
             // v0.5 scale; the cleanup gap is a known deferred item.
             let is_remote = target_erl.node() != table.local_node();
             if is_remote {
+                // Distribution must be started (same `erts_dsig_prepare`
+                // NOT_ALIVE -> BADARG gate as the `{Name, Node}` remote form):
+                // `monitor(process, RemotePid)` on a non-distributed node raises
+                // `error:badarg`. Without this a non-distributed VM that somehow
+                // holds a remote pid (e.g. via `binary_to_term`) would queue a
+                // `PendingDistMonitor` the absent daemon never flushes.
+                if !crate::lifecycle::is_alive_override() {
+                    table.monitor_tags.remove(&mref);
+                    return Err(Exception::badarg_no_interner());
+                }
                 // Remote pid: queue an outbound DOP_MONITOR_P. The daemon
                 // drains the queue between BEAM batches via
                 // `DreamNode::send_monitor_p`, which both emits the wire
@@ -3737,11 +3803,30 @@ fn monitor_node_impl(
 
     // OTP: monitoring the current node itself is a no-op (the dist entry for
     // erts_this_node is never external; `dep == erts_this_dist_entry` -> break,
-    // `dist.c:6561`).
-    if monitor_on && node_atom.as_str() != table.local_node().as_str() {
-        // Non-local node, not currently connected: deliver `{nodedown, Node}`
-        // immediately, mirroring OTP's `dmonitor_node(Node, Flag, [])` path
-        // (`erlang.erl:12546`): `erlang:self() ! {nodedown, Node}, true`.
+    // `dist.c:6561`) -- returns `true` and queues nothing, regardless of whether
+    // distribution is started. `nonode@nohost` is the local node on a
+    // non-distributed VM, so a self-monitor there is still the benign no-op.
+    let is_self =
+        node_atom.as_str() == table.local_node().as_str() || node_atom.as_str() == "nonode@nohost";
+    if is_self {
+        return Ok(cached_atom!("true"));
+    }
+
+    // A *remote* node requires distribution to be started: OTP's `monitor_node`
+    // runs `erts_dsig_prepare`, whose NOT_ALIVE arm raises `error:notalive`
+    // (`dist.c:6517` `goto done` with `ERTS_BIF_PREP_ERROR(..., am_notalive)`).
+    // So `monitor_node(RemoteNode, _)` on a non-distributed node is `notalive`
+    // for BOTH the `true` and `false` flag -- it does NOT return `true` + an
+    // immediate `{nodedown, Node}` (that is the *distributed*-but-unreachable
+    // behaviour, owned by the daemon's nodedown fan-out).
+    if !crate::lifecycle::is_alive_override() {
+        return Err(Exception::error(cached_atom!("notalive")));
+    }
+
+    // Distributed: a non-local node that is not currently connected delivers
+    // `{nodedown, Node}` immediately, mirroring OTP's `dmonitor_node(Node, Flag,
+    // [])` path (`erlang.erl:12546`): `erlang:self() ! {nodedown, Node}, true`.
+    if monitor_on {
         let nodedown_msg = Term::tuple(vec![cached_atom!("nodedown"), node.clone()]);
         let caller_erl = caller.inner().clone();
         table.send(&caller_erl, nodedown_msg);
@@ -4256,7 +4341,7 @@ fn bif_process_flag(
             let sub = MonitorNodesOpts {
                 info_map: !monitor_nodes_opt_present(opts, "list"),
                 conn_id: monitor_nodes_opt_present(opts, "connection_id"),
-                node_type: monitor_nodes_opt_present(opts, "node_type"),
+                node_type: monitor_nodes_node_type_opt(opts),
                 reason: monitor_nodes_opt_present(opts, "nodedown_reason"),
             };
             let result = match value.view() {
@@ -4317,6 +4402,49 @@ fn monitor_nodes_opt_present(opts: &Term, name: &str) -> bool {
             .iter()
             .any(|(k, v)| is_atom_named(k, name) && truthy(v)),
         _ => false,
+    }
+}
+
+/// Read the `node_type => visible|hidden|all` selection from the normalised
+/// `monitor_nodes` MapOpts, returning the matching [`NodeTypeOpt`].
+///
+/// `net_kernel:monitor_nodes/2` normalises both option forms into a map and
+/// stores the raw `node_type` atom value (`visible` / `hidden` / `all`). A
+/// missing key (or a value DREAM does not recognise) yields `NodeTypeOpt::None`
+/// -- OTP's visible-only default. The value is load-bearing: it both filters
+/// which node up/down events the subscriber receives (a `visible` subscriber
+/// must NOT see a hidden node) and selects the reported `node_type` Info value.
+///
+/// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2` (the MapOpts
+/// `node_type => Val` normalisation) + `dist.c::erts_monitor_nodes`
+/// (`am_visible|am_hidden|am_all` -> the `ERTS_NODES_MON_OPT_TYPE_*` bits).
+fn monitor_nodes_node_type_opt(opts: &Term) -> NodeTypeOpt {
+    let value_to_opt = |v: &Term| {
+        if is_atom_named(v, "visible") {
+            Some(NodeTypeOpt::Visible)
+        } else if is_atom_named(v, "hidden") {
+            Some(NodeTypeOpt::Hidden)
+        } else if is_atom_named(v, "all") {
+            Some(NodeTypeOpt::All)
+        } else {
+            // `node_type => false` (or any unrecognised value) is treated as
+            // absent, matching `monitor_nodes_opt_present`'s truthy gate.
+            None
+        }
+    };
+    let from_pairs = |v: Option<NodeTypeOpt>| v.unwrap_or(NodeTypeOpt::None);
+    match opts.view() {
+        ReprView::Map(map) => from_pairs(
+            map.iter()
+                .find(|(k, _)| is_atom_named(k, "node_type"))
+                .and_then(|(_, v)| value_to_opt(v)),
+        ),
+        ReprView::HamtMap(hamt) => from_pairs(
+            hamt.iter()
+                .find(|(k, _)| is_atom_named(k, "node_type"))
+                .and_then(|(_, v)| value_to_opt(v)),
+        ),
+        _ => NodeTypeOpt::None,
     }
 }
 
@@ -6915,6 +7043,54 @@ fn bif_erts_internal_dist_spawn_request_4(
                 }
             }
         }
+    }
+
+    // Resolve the no-connection case synchronously, mirroring OTP's
+    // `erts_internal_dist_spawn_request_4` `send_error:` path: when
+    // `erts_dsig_prepare` reports `NOT_ALIVE` / `NOT_CONNECTED` the emulator does
+    // NOT queue anything -- it delivers a LOCAL `{Tag, Ref, error, noconnection}`
+    // spawn-reply to the requester immediately (gated by `!SPAWN_NO_EMSG`) and
+    // creates no origin monitor. A target node that is not in this VM's
+    // connection pool (the daemon's eventually-consistent snapshot, which is
+    // always empty on a non-distributed / escript VM) can never produce a reply
+    // via the daemon flush, so without this the requesting process blocks forever
+    // in its `receive {spawn_reply, Ref, ...}`. The pool snapshot is the same
+    // store `erlang:nodes/1` and `disconnect_node/1` read. A node that IS in the
+    // pool is queued for the daemon, which owns the live send + its own
+    // unreachable-peer noconnection synthesis (covering the snapshot race).
+    //
+    // OTP source: `erts/emulator/beam/dist.c:6195` (`noconnection:` ->
+    // `send_error:`) + `erts/emulator/beam/erl_process.c:13146`
+    // (`erts_send_local_spawn_reply(..., tag, ref, am_noconnection, ...)`).
+    if !crate::lifecycle::is_node_connected_bif(&node_str) {
+        // Honour `{reply, success_only | no}` -> SPAWN_NO_EMSG: suppress the
+        // error reply entirely (the requester relies on the monitor DOWN / never
+        // expects an error message).
+        if !no_emsg {
+            let reply_msg = Term::tuple(vec![
+                reply_tag.clone(),
+                Term::reference(dreamvm_term::Ref::new(request_ref.clone())),
+                cached_atom!("error"),
+                cached_atom!("noconnection"),
+            ]);
+            let caller_pid_term = Term::pid(caller.clone());
+            deliver_send(caller, &caller_pid_term, reply_msg, table)?;
+        }
+        // The request resolved here: do NOT record reply state or queue a pending
+        // request (nothing would ever drain it).
+        let ref_term = Term::reference(dreamvm_term::Ref::new(request_ref));
+        let is_spawn_request_tag =
+            matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_request");
+        return if is_spawn_request_tag {
+            Ok(ref_term)
+        } else {
+            let mon_opt = if has_monitor {
+                cached_atom!("true")
+            } else {
+                cached_atom!("false")
+            };
+            Ok(Term::tuple(vec![ref_term, mon_opt]))
+        };
     }
 
     // Record the initiator-side reply state keyed by the spawn ref. The inbound
@@ -9992,6 +10168,38 @@ mod tests {
         ProcessTable::with_pid_gen(PidGenerator::new(atom), Arc::new(AtomTable::default()))
     }
 
+    /// RAII guard that puts the VM-global distribution state into a "distributed,
+    /// `peer` connected" posture for the duration of a test, then restores it.
+    ///
+    /// The cross-node `dist_spawn_request` / `monitor(process, {Name, Node})`
+    /// BIFs short-circuit to an immediate `noconnection` (or `badarg` when not
+    /// alive) unless the target node is in the connection pool snapshot and the
+    /// VM is alive -- the OTP `erts_dsig_prepare` NOT_ALIVE / NOT_CONNECTED gate.
+    /// Tests that assert the daemon-flush *queue* path therefore have to seed the
+    /// connected posture. Holds [`crate::lifecycle::test_global_lock`] so the
+    /// per-process global pool / alive-override stores cannot race a sibling test.
+    struct ConnectedPeerGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ConnectedPeerGuard {
+        fn new(peer: &str) -> Self {
+            let lock = crate::lifecycle::test_global_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::lifecycle::set_is_alive_override(true);
+            crate::lifecycle::update_node_pool(vec![(peer.to_owned(), 1)], Vec::new());
+            ConnectedPeerGuard { _lock: lock }
+        }
+    }
+
+    impl Drop for ConnectedPeerGuard {
+        fn drop(&mut self) {
+            crate::lifecycle::update_node_pool(Vec::new(), Vec::new());
+            crate::lifecycle::set_is_alive_override(false);
+        }
+    }
+
     #[test]
     fn ref_to_list_local_uses_zero_node_index() {
         // OTP prints ids high-to-low (erl_printf_term.c `for (i = n-1; i >= 0; i--)`)
@@ -11174,6 +11382,10 @@ mod tests {
     /// `{'DOWN', Ref, process, {n, Node}, noconnection}`.
     #[test]
     fn monitor_2_remote_name_tuple_queues_name_target_dist_monitor() {
+        // Distributed + the peer connected: the BIF only queues the wire monitor
+        // when distribution is alive (OTP's `erts_dsig_prepare` NOT_ALIVE -> BADARG
+        // gate); a non-distributed node raises `badarg` instead.
+        let _peer = ConnectedPeerGuard::new("n2@127.0.0.1");
         let mut pt = make_named_table("n1@127.0.0.1");
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
@@ -16220,6 +16432,11 @@ mod tests {
     /// the caller's process heap before it can cross into the async flush.
     #[test]
     fn dist_spawn_request_detaches_queued_args_off_heap() {
+        // The BIF queues a pending request only when the target node is a
+        // connected peer (else it resolves immediately to `noconnection`, the
+        // OTP `send_error` path). Seed the connected-peer posture so the
+        // daemon-flush queue path under test is exercised.
+        let _peer = ConnectedPeerGuard::new("n2@127.0.0.1");
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = Pid::new(pt.spawn(SpawnOpts::default()));
@@ -16278,6 +16495,9 @@ mod tests {
     /// monitor (`dist.c:6092`).
     #[test]
     fn dist_spawn_request_records_reply_state_for_erpc_multicall_shape() {
+        // Connected peer: exercises the daemon-flush queue path (an unconnected
+        // node short-circuits to an immediate `noconnection` reply instead).
+        let _peer = ConnectedPeerGuard::new("n2@127.0.0.1");
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = Pid::new(pt.spawn(SpawnOpts::default()));
@@ -16529,7 +16749,7 @@ mod tests {
             vec![MonitorNodesOpts {
                 info_map: true,
                 conn_id: true,
-                node_type: false,
+                node_type: NodeTypeOpt::None,
                 reason: false,
             }],
             "map-form #{{connection_id => true}} -> info_map+conn_id, no node_type"
@@ -16552,7 +16772,7 @@ mod tests {
             vec![MonitorNodesOpts {
                 info_map: false,
                 conn_id: true,
-                node_type: false,
+                node_type: NodeTypeOpt::None,
                 reason: false,
             }],
             "list-form [connection_id] -> conn_id, info_map cleared (proplist)"
@@ -16585,13 +16805,13 @@ mod tests {
                 MonitorNodesOpts {
                     info_map: true,
                     conn_id: true,
-                    node_type: false,
+                    node_type: NodeTypeOpt::None,
                     reason: false,
                 },
                 MonitorNodesOpts {
                     info_map: true,
                     conn_id: false,
-                    node_type: true,
+                    node_type: NodeTypeOpt::All,
                     reason: false,
                 },
             ],
@@ -16619,10 +16839,58 @@ mod tests {
             vec![MonitorNodesOpts {
                 info_map: true,
                 conn_id: false,
-                node_type: true,
+                node_type: NodeTypeOpt::All,
                 reason: false,
             }],
             "unsubscribe removes only the matching opts entry"
+        );
+    }
+
+    /// `monitor_nodes(true, #{node_type => visible|hidden|all})` must record the
+    /// EXACT variant, not a collapsed "present/absent" bool. The variant drives
+    /// the per-event delivery filter (a `visible` subscriber must not see a
+    /// hidden node), so losing it is a real BEAM divergence.
+    ///
+    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2` (the
+    /// `node_type => Val` normalisation); `dist.c::erts_monitor_nodes`
+    /// (`am_visible|am_hidden|am_all` -> the `ERTS_NODES_MON_OPT_TYPE_*` bits).
+    #[test]
+    fn monitor_nodes_records_exact_node_type_variant() {
+        let mut table = make_table();
+        let monitor_nodes = table.atom_table().intern("monitor_nodes").unwrap();
+        let node_type_key = table.atom_table().intern("node_type").unwrap();
+        let true_idx = table.atom_table().intern("true").unwrap();
+        let true_atom = Term::atom_indexed(true_idx);
+
+        let subscribe_node_type = |table: &mut ProcessTable, value: &str| -> NodeTypeOpt {
+            let val_idx = table.atom_table().intern(value).unwrap();
+            let pid = Pid::new(table.spawn(SpawnOpts::default()));
+            let opts = Term::map_from_pairs(vec![(
+                Term::atom_indexed(node_type_key.clone()),
+                Term::atom_indexed(val_idx),
+            )]);
+            let flag = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), opts]);
+            assert!(
+                bif_process_flag_inner(&pid, flag, true_atom.clone(), table).is_ok(),
+                "node_type => {value} subscription must succeed"
+            );
+            table.get(pid.inner()).unwrap().flags.monitor_nodes[0].node_type
+        };
+
+        assert_eq!(
+            subscribe_node_type(&mut table, "visible"),
+            NodeTypeOpt::Visible,
+            "node_type => visible must record NodeTypeOpt::Visible"
+        );
+        assert_eq!(
+            subscribe_node_type(&mut table, "hidden"),
+            NodeTypeOpt::Hidden,
+            "node_type => hidden must record NodeTypeOpt::Hidden"
+        );
+        assert_eq!(
+            subscribe_node_type(&mut table, "all"),
+            NodeTypeOpt::All,
+            "node_type => all must record NodeTypeOpt::All"
         );
     }
 }

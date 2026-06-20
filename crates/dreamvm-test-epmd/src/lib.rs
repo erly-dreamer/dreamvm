@@ -155,10 +155,19 @@ impl Drop for EpmdGuard {
     }
 }
 
-/// The OTP-26 mandatory dflag set an erly initiator advertises when dialing
-/// DREAM's advertised dist flags (mirrors `default_dflags(false)` in
-/// `dreamvm-distribution`). Kept in sync with that function; see
-/// `dreamvm_distribution::client::default_dflags` for the canonical set.
+/// The dflag set an erly initiator advertises when dialing DREAM's acceptor,
+/// modelling a normal (VISIBLE) OTP node. Mirrors the *visible* arm of
+/// `dreamvm_distribution::client::default_dflags(true)`; kept in sync with that
+/// function (see it for the canonical set).
+///
+/// `DFLAG_PUBLISHED` is load-bearing: a node negotiates as VISIBLE only when
+/// BOTH peers advertise it (`negotiated_flags` is the AND of both sides). A
+/// normal node must publish so that a plain `net_kernel:monitor_nodes(true)`
+/// subscriber -- which OTP filters to VISIBLE peers only -- receives this
+/// peer's nodeup/nodedown. Omitting it made a "normal" test node negotiate as
+/// HIDDEN, which the OTP-faithful `monitor_nodes` `node_type` filter correctly
+/// drops (see `dreamvm_process::NodeTypeOpt::admits`). Tests that specifically
+/// model a hidden node should construct their own flags without this bit.
 pub fn initiator_dflags() -> DFlags {
     DFlags::from_bits(
         DFlag::BigCreation.bits()
@@ -168,7 +177,8 @@ pub fn initiator_dflags() -> DFlags {
             | DFlag::ExitPayload.bits()
             | DFlag::UnlinkId.bits()
             | DFlag::SendSender.bits()
-            | DFlag::Spawn.bits(), // advertises DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY support
+            | DFlag::Spawn.bits() // advertises DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY support
+            | DFlag::Published.bits(), // a normal node is VISIBLE (negotiates DFLAG_PUBLISHED)
     )
 }
 
