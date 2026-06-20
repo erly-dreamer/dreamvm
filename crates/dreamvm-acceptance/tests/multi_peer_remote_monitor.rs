@@ -802,17 +802,6 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     // erly_symbols::Pid).
     let caller_dvm = DvmPid::new(watcher.clone());
 
-    // Mark the VM as distributed. `erlang:monitor(process, RemotePid)` runs the
-    // OTP `erts_dsig_prepare` NOT_ALIVE gate: on a non-distributed node it raises
-    // `error:badarg` rather than queuing a dist monitor (verified vs OTP 29.0.1;
-    // see `bif_monitor_2` in dreamvm-bif-erlang). This test drives a real 2-node
-    // cluster, so the watcher's VM IS alive -- seed the off-slot fallback
-    // registry the BIF consults via `current_or_fallback`.
-    dreamvm_bif_erlang::lifecycle::seed_node_alive(
-        dreamvm_bif_erlang::vm_registries::fallback_registries(),
-        true,
-    );
-
     // Build the two BIF arguments: `process` atom + remote-pid term.
     let process_atom =
         Term::atom(Atom::from_utf8(b"process").expect("'process' is a valid BEAM atom"));
@@ -1194,7 +1183,6 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
     // pending entry survives and would be forwarded to a reconnected n2.
     // -----------------------------------------------------------------------
     n1.dist_tx.push(DistEvent::NodeDown {
-        is_hidden: false,
         node: NODE_NAMES[1].to_owned(),
         cause: DistInboxNodeDownCause::ConnectionClosed,
         link_pairs: vec![],

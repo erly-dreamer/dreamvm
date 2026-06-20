@@ -952,7 +952,6 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     // (2) A peer joins. Drive the REAL scheduler's nodeup forwarding seam.
     let peer = "n2@127.0.0.1";
     subject.sched.apply_dist_events(vec![DistEvent::NodeUp {
-        is_hidden: false,
         node: peer.to_string(),
         connection_id: None,
     }]);
@@ -994,7 +993,6 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     // monitor_nodes), so the link/monitor vecs are empty -- the failover trigger
     // is the `{nodedown, Node}` subscriber message alone.
     subject.sched.apply_dist_events(vec![DistEvent::NodeDown {
-        is_hidden: false,
         node: peer.to_string(),
         cause: DistInboxNodeDownCause::ConnectionClosed,
         link_pairs: Vec::new(),

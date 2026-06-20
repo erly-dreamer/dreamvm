@@ -101,7 +101,7 @@ use dreamvm_distribution::{
 };
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
-use dreamvm_process::{ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable};
+use dreamvm_process::{ExitReason, MonitorNodesOpts, ProcessTable};
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Term};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
@@ -2325,7 +2325,7 @@ impl DreamNode {
             MonitorNodesOpts {
                 info_map: false,
                 conn_id: false,
-                node_type: NodeTypeOpt::None,
+                node_type: false,
                 reason: want_reason,
             }
         } else {
@@ -2570,24 +2570,9 @@ impl DreamNode {
             // CId}`). `None` if the peer already left the pool between
             // queue-time and drain-time -> the drain emits `undefined`.
             let connection_id = self.pool.get(&node_name).map(|p| p.connection_id);
-            // The peer's visibility: hidden iff it did NOT negotiate
-            // DFLAG_PUBLISHED. Drives the `monitor_nodes` `node_type` filter +
-            // reported Info value. Defaults to visible if the peer already left
-            // the pool (the nodeup is then for a node that is already gone, so
-            // the type is moot).
-            let is_hidden = self
-                .pool
-                .get(&node_name)
-                .map(|p| {
-                    !p.conn
-                        .negotiated_flags
-                        .contains(erly_erldist_tokio::DFlag::Published)
-                })
-                .unwrap_or(false);
             inbox.push(DistEvent::NodeUp {
                 node: node_name,
                 connection_id,
-                is_hidden,
             });
         }
 
@@ -2606,22 +2591,9 @@ impl DreamNode {
         // dying connection's link and origin-monitor sets, delivering
         // `noconnection` EXIT / DOWN to each affected local process.
         while let Some(fanout) = self.pending_restart_fanouts.pop_front() {
-            // Peer-restart cleanup: the node reconnected, so it is back in the
-            // pool. Read the reconnected incarnation's visibility (a restart
-            // rarely flips visible<->hidden); default visible if it already left.
-            let is_hidden = self
-                .pool
-                .get(&fanout.node)
-                .map(|p| {
-                    !p.conn
-                        .negotiated_flags
-                        .contains(erly_erldist_tokio::DFlag::Published)
-                })
-                .unwrap_or(false);
             inbox.push(DistEvent::NodeDown {
                 node: fanout.node,
                 cause: DistInboxNodeDownCause::ConnectionClosed,
-                is_hidden,
                 link_pairs: fanout
                     .link_pairs
                     .into_iter()
@@ -2747,21 +2719,6 @@ impl DreamNode {
             None => (Vec::new(), Vec::new()),
         };
 
-        // The dying peer's visibility: hidden iff it did NOT negotiate
-        // DFLAG_PUBLISHED. Read before the peer leaves the pool so the
-        // `monitor_nodes` `node_type` filter + reported Info match the peer's
-        // actual type (a `hidden`-only subscriber must see this nodedown, a
-        // `visible`-only one must not).
-        let is_hidden = self
-            .pool
-            .get(node)
-            .map(|p| {
-                !p.conn
-                    .negotiated_flags
-                    .contains(erly_erldist_tokio::DFlag::Published)
-            })
-            .unwrap_or(false);
-
         // Convert NodeDownCause (layer 8) to DistInboxNodeDownCause (layer 5)
         // so the scheduler can apply the exit/down reason without a layer-8 dep.
         let inbox_cause = match cause {
@@ -2786,7 +2743,6 @@ impl DreamNode {
         inbox.push(DistEvent::NodeDown {
             node: node.to_owned(),
             cause: inbox_cause,
-            is_hidden,
             link_pairs: link_pairs
                 .into_iter()
                 .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
@@ -2865,7 +2821,7 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::{
-        ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
+        ExitReason, MonitorNodesOpts, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
     use dreamvm_term::{Pid as DreamPid, ReprView};
     use erly_symbols::{Atom, Pid as ErlPid};
@@ -3289,7 +3245,7 @@ mod tests {
             MonitorNodesOpts {
                 info_map: false,
                 conn_id: false,
-                node_type: NodeTypeOpt::None,
+                node_type: false,
                 reason: true,
             },
             "with_info + want_reason -> list-form Info subscription carrying reason"
@@ -3335,7 +3291,6 @@ mod tests {
 
         let (tx, rx) = DistInbox::new();
         tx.push(DistEvent::NodeUp {
-            is_hidden: false,
             node: "dream2@localhost".to_string(),
             connection_id: None,
         });
@@ -3965,7 +3920,6 @@ mod tests {
             // Drain pending_restart_fanouts directly (the Phase-0 logic).
             while let Some(fanout) = node.pending_restart_fanouts.pop_front() {
                 tx.push(dreamvm_resources::DistEvent::NodeDown {
-                    is_hidden: false,
                     node: fanout.node,
                     cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                     link_pairs: fanout
@@ -4002,7 +3956,6 @@ mod tests {
             );
             match &events[0] {
                 dreamvm_resources::DistEvent::NodeDown {
-                    is_hidden: false,
                     node,
                     link_pairs,
                     local_monitors,

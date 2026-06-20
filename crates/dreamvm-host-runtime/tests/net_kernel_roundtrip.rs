@@ -217,7 +217,6 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
 
     // --- Leg 2: NodeUp forwards into net_kernel -> {nodeup, peer} to subscriber.
     sched.apply_dist_events(vec![DistEvent::NodeUp {
-        is_hidden: false,
         node: PEER.to_string(),
         connection_id: None,
     }]);
@@ -232,7 +231,6 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
 
     // --- Leg 3: NodeDown forwards into net_kernel -> {nodedown, peer}. ---
     sched.apply_dist_events(vec![DistEvent::NodeDown {
-        is_hidden: false,
         node: PEER.to_string(),
         cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
         link_pairs: Vec::new(),

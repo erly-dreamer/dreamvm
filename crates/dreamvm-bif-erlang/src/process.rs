@@ -140,9 +140,8 @@ use crate::erts_internal::bif_erts_internal_trace_info_3_shim;
 // so the BIFs are reachable from BEAM bytecode.
 use crate::term_to_binary::{bif_binary_to_term_1_shim, bif_binary_to_term_2_shim};
 use dreamvm_process::{
-    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, NodeTypeOpt, ProcessPriority,
-    ProcessStatus, ProcessTable, RegName, Signal, SignalDispatch, SpawnIntent, SpawnLimitError,
-    SpawnOpts,
+    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, ProcessPriority, ProcessStatus,
+    ProcessTable, RegName, Signal, SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{Arena, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term};
@@ -4341,7 +4340,7 @@ fn bif_process_flag(
             let sub = MonitorNodesOpts {
                 info_map: !monitor_nodes_opt_present(opts, "list"),
                 conn_id: monitor_nodes_opt_present(opts, "connection_id"),
-                node_type: monitor_nodes_node_type_opt(opts),
+                node_type: monitor_nodes_opt_present(opts, "node_type"),
                 reason: monitor_nodes_opt_present(opts, "nodedown_reason"),
             };
             let result = match value.view() {
@@ -4402,49 +4401,6 @@ fn monitor_nodes_opt_present(opts: &Term, name: &str) -> bool {
             .iter()
             .any(|(k, v)| is_atom_named(k, name) && truthy(v)),
         _ => false,
-    }
-}
-
-/// Read the `node_type => visible|hidden|all` selection from the normalised
-/// `monitor_nodes` MapOpts, returning the matching [`NodeTypeOpt`].
-///
-/// `net_kernel:monitor_nodes/2` normalises both option forms into a map and
-/// stores the raw `node_type` atom value (`visible` / `hidden` / `all`). A
-/// missing key (or a value DREAM does not recognise) yields `NodeTypeOpt::None`
-/// -- OTP's visible-only default. The value is load-bearing: it both filters
-/// which node up/down events the subscriber receives (a `visible` subscriber
-/// must NOT see a hidden node) and selects the reported `node_type` Info value.
-///
-/// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2` (the MapOpts
-/// `node_type => Val` normalisation) + `dist.c::erts_monitor_nodes`
-/// (`am_visible|am_hidden|am_all` -> the `ERTS_NODES_MON_OPT_TYPE_*` bits).
-fn monitor_nodes_node_type_opt(opts: &Term) -> NodeTypeOpt {
-    let value_to_opt = |v: &Term| {
-        if is_atom_named(v, "visible") {
-            Some(NodeTypeOpt::Visible)
-        } else if is_atom_named(v, "hidden") {
-            Some(NodeTypeOpt::Hidden)
-        } else if is_atom_named(v, "all") {
-            Some(NodeTypeOpt::All)
-        } else {
-            // `node_type => false` (or any unrecognised value) is treated as
-            // absent, matching `monitor_nodes_opt_present`'s truthy gate.
-            None
-        }
-    };
-    let from_pairs = |v: Option<NodeTypeOpt>| v.unwrap_or(NodeTypeOpt::None);
-    match opts.view() {
-        ReprView::Map(map) => from_pairs(
-            map.iter()
-                .find(|(k, _)| is_atom_named(k, "node_type"))
-                .and_then(|(_, v)| value_to_opt(v)),
-        ),
-        ReprView::HamtMap(hamt) => from_pairs(
-            hamt.iter()
-                .find(|(k, _)| is_atom_named(k, "node_type"))
-                .and_then(|(_, v)| value_to_opt(v)),
-        ),
-        _ => NodeTypeOpt::None,
     }
 }
 
@@ -16749,7 +16705,7 @@ mod tests {
             vec![MonitorNodesOpts {
                 info_map: true,
                 conn_id: true,
-                node_type: NodeTypeOpt::None,
+                node_type: false,
                 reason: false,
             }],
             "map-form #{{connection_id => true}} -> info_map+conn_id, no node_type"
@@ -16772,7 +16728,7 @@ mod tests {
             vec![MonitorNodesOpts {
                 info_map: false,
                 conn_id: true,
-                node_type: NodeTypeOpt::None,
+                node_type: false,
                 reason: false,
             }],
             "list-form [connection_id] -> conn_id, info_map cleared (proplist)"
@@ -16805,13 +16761,13 @@ mod tests {
                 MonitorNodesOpts {
                     info_map: true,
                     conn_id: true,
-                    node_type: NodeTypeOpt::None,
+                    node_type: false,
                     reason: false,
                 },
                 MonitorNodesOpts {
                     info_map: true,
                     conn_id: false,
-                    node_type: NodeTypeOpt::All,
+                    node_type: true,
                     reason: false,
                 },
             ],
@@ -16839,58 +16795,10 @@ mod tests {
             vec![MonitorNodesOpts {
                 info_map: true,
                 conn_id: false,
-                node_type: NodeTypeOpt::All,
+                node_type: true,
                 reason: false,
             }],
             "unsubscribe removes only the matching opts entry"
-        );
-    }
-
-    /// `monitor_nodes(true, #{node_type => visible|hidden|all})` must record the
-    /// EXACT variant, not a collapsed "present/absent" bool. The variant drives
-    /// the per-event delivery filter (a `visible` subscriber must not see a
-    /// hidden node), so losing it is a real BEAM divergence.
-    ///
-    /// OTP source: `lib/kernel/src/net_kernel.erl::monitor_nodes/2` (the
-    /// `node_type => Val` normalisation); `dist.c::erts_monitor_nodes`
-    /// (`am_visible|am_hidden|am_all` -> the `ERTS_NODES_MON_OPT_TYPE_*` bits).
-    #[test]
-    fn monitor_nodes_records_exact_node_type_variant() {
-        let mut table = make_table();
-        let monitor_nodes = table.atom_table().intern("monitor_nodes").unwrap();
-        let node_type_key = table.atom_table().intern("node_type").unwrap();
-        let true_idx = table.atom_table().intern("true").unwrap();
-        let true_atom = Term::atom_indexed(true_idx);
-
-        let subscribe_node_type = |table: &mut ProcessTable, value: &str| -> NodeTypeOpt {
-            let val_idx = table.atom_table().intern(value).unwrap();
-            let pid = Pid::new(table.spawn(SpawnOpts::default()));
-            let opts = Term::map_from_pairs(vec![(
-                Term::atom_indexed(node_type_key.clone()),
-                Term::atom_indexed(val_idx),
-            )]);
-            let flag = Term::tuple(vec![Term::atom_indexed(monitor_nodes.clone()), opts]);
-            assert!(
-                bif_process_flag_inner(&pid, flag, true_atom.clone(), table).is_ok(),
-                "node_type => {value} subscription must succeed"
-            );
-            table.get(pid.inner()).unwrap().flags.monitor_nodes[0].node_type
-        };
-
-        assert_eq!(
-            subscribe_node_type(&mut table, "visible"),
-            NodeTypeOpt::Visible,
-            "node_type => visible must record NodeTypeOpt::Visible"
-        );
-        assert_eq!(
-            subscribe_node_type(&mut table, "hidden"),
-            NodeTypeOpt::Hidden,
-            "node_type => hidden must record NodeTypeOpt::Hidden"
-        );
-        assert_eq!(
-            subscribe_node_type(&mut table, "all"),
-            NodeTypeOpt::All,
-            "node_type => all must record NodeTypeOpt::All"
         );
     }
 }

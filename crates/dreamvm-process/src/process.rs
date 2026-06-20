@@ -443,69 +443,12 @@ pub struct MonitorNodesOpts {
     /// `ERTS_NODES_MON_OPT_CONN_ID` (`connection_id => true`) -- include the
     /// `connection_id` association.
     pub conn_id: bool,
-    /// The `node_type => visible|hidden|all` selection -- one of the
-    /// `ERTS_NODES_MON_OPT_TYPE_*` bit combinations. Drives BOTH the
-    /// per-event delivery filter (a `Visible` subscriber must not see a hidden
-    /// node up/down, and vice versa) AND whether the `node_type` association is
-    /// included in the Info term (`None` => omit the key).
-    ///
-    /// OTP source: `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (the
-    /// per-subscription `type` filter, lines 6961-6979) +
-    /// `erts_monitor_nodes` option parse (`am_visible|am_hidden|am_all`).
-    pub node_type: NodeTypeOpt,
+    /// One of `ERTS_NODES_MON_OPT_TYPE_*` (`node_type => visible|hidden|all`) --
+    /// include the `node_type` association.
+    pub node_type: bool,
     /// `ERTS_NODES_MON_OPT_DOWN_REASON` (`nodedown_reason => true`) -- include
     /// `{nodedown_reason, Reason}` on nodedown only.
     pub reason: bool,
-}
-
-/// The `node_type` selection of a `monitor_nodes` subscription.
-///
-/// Mirrors OTP's `ERTS_NODES_MON_OPT_TYPE_VISIBLE` / `_HIDDEN` bit pair:
-/// `Visible` = visible only, `Hidden` = hidden only, `All` = both, and `None`
-/// = no `node_type` option at all (which OTP treats as visible-only for the
-/// delivery filter but omits the `node_type` key from the Info term).
-///
-/// OTP source: `erts/emulator/beam/dist.c` lines 6697-6704 (the bit defs) +
-/// 6961-6979 (the filter) + 7129-7135 (the reported `type` atom).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum NodeTypeOpt {
-    /// No `node_type` option -- OTP delivers to this subscription only for
-    /// VISIBLE nodes (the `if (!opts) { if (type != am_visible) continue; }`
-    /// and `am_visible` default arms), and omits the `node_type` Info key.
-    #[default]
-    None,
-    /// `node_type => visible` -- visible nodes only; Info key `visible`.
-    Visible,
-    /// `node_type => hidden` -- hidden nodes only; Info key `hidden`.
-    Hidden,
-    /// `node_type => all` -- both visible and hidden; Info key carries the
-    /// node's actual type.
-    All,
-}
-
-impl NodeTypeOpt {
-    /// Whether this subscription's `node_type` filter admits an event for a
-    /// node of the given visibility (`is_hidden`). Mirrors OTP's
-    /// `send_nodes_mon_msgs` per-subscription type switch.
-    ///
-    /// OTP source: `erts/emulator/beam/dist.c::send_nodes_mon_msgs` 6961-6979.
-    pub fn admits(self, is_hidden: bool) -> bool {
-        match self {
-            // No option -> visible nodes only (the `if (!opts)` arm requires
-            // `type == am_visible`; the `am_visible` switch arm with no TYPES
-            // bit set falls through to deliver).
-            NodeTypeOpt::None | NodeTypeOpt::Visible => !is_hidden,
-            NodeTypeOpt::Hidden => is_hidden,
-            NodeTypeOpt::All => true,
-        }
-    }
-
-    /// Whether the `node_type` association is included in the Info term. OTP
-    /// includes it iff a `TYPE_VISIBLE | TYPE_HIDDEN` bit is set, i.e. any
-    /// explicit `node_type` option (`visible`/`hidden`/`all`).
-    pub fn include_key(self) -> bool {
-        !matches!(self, NodeTypeOpt::None)
-    }
 }
 
 impl MonitorNodesOpts {
@@ -515,7 +458,7 @@ impl MonitorNodesOpts {
     pub const BARE: Self = Self {
         info_map: false,
         conn_id: false,
-        node_type: NodeTypeOpt::None,
+        node_type: false,
         reason: false,
     };
 
@@ -524,7 +467,7 @@ impl MonitorNodesOpts {
     ///
     /// OTP source: `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (`if (!opts)`).
     pub fn is_bare(&self) -> bool {
-        !self.info_map && !self.conn_id && self.node_type == NodeTypeOpt::None && !self.reason
+        !self.info_map && !self.conn_id && !self.node_type && !self.reason
     }
 }
 

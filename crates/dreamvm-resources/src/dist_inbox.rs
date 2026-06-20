@@ -274,14 +274,6 @@ pub enum DistEvent {
         /// connection id is available), which keeps the test producers and
         /// host-runtime synthetic events honest.
         connection_id: Option<u64>,
-        /// Whether the peer connected as a HIDDEN node (did not negotiate
-        /// `DFLAG_PUBLISHED`). Drives the `monitor_nodes` per-subscription
-        /// `node_type` filter + the reported `node_type` Info value: a
-        /// `visible`-only subscriber must not see a hidden node's nodeup, and
-        /// an `all` subscriber's Info reports `hidden` for it. OTP source:
-        /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (the `type` arg is
-        /// `am_visible` / `am_hidden` per the peer's dist entry).
-        is_hidden: bool,
     },
     /// A `DOP_GROUP_LEADER` control message: set a local process's group leader.
     ///
@@ -489,11 +481,6 @@ pub enum DistEvent {
         node: String,
         /// The disconnect cause; maps to the OTP `nodedown_reason` atom.
         cause: DistInboxNodeDownCause,
-        /// Whether the peer was a HIDDEN node (did not negotiate
-        /// `DFLAG_PUBLISHED`). Drives the `monitor_nodes` per-subscription
-        /// `node_type` filter + reported `node_type` Info on nodedown, mirroring
-        /// the `NodeUp` field. OTP source: `dist.c::send_nodes_mon_msgs`.
-        is_hidden: bool,
         /// `(local_pid, remote_pid)` pairs with a live link.
         link_pairs: Vec<(ErlPid, ErlPid)>,
         /// `(local_watcher_pid, ref, remote_watched_pid)` triples.
@@ -745,7 +732,6 @@ mod tests {
         router.route(DistEvent::NodeDown {
             node: "other@host".to_string(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
-            is_hidden: false,
             link_pairs: vec![],
             local_monitors: vec![],
         });
