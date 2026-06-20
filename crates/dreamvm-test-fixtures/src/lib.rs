@@ -114,6 +114,11 @@ static TPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tprof_driver.beam"
 // conversion BIFs end-to-end and asserts the dense local channel number (0)
 // and round-trip identity against OTP 29.0.1.
 static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle.beam");
+// Exception-surface differential sweep: every auto-generated exception class
+// caught with C:R:Stk, returning {Class, Reason, {M, F, ArgsOrArity}} so the
+// reason term and top stacktrace frame can be diffed against OTP 29.0.1.
+// Source: sources/exc_sweep.erl.
+static EXC_SWEEP_BEAM: &[u8] = include_bytes!("../fixtures/exc_sweep.beam");
 static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
 // Stacktrace fidelity: {file, line} location slots on caught frames + the
 // erlang:raise/3 verbatim-trace round-trip. Compiled WITH line info (erlc
@@ -1346,6 +1351,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fprof_driver" => FPROF_DRIVER_BEAM,
         "tprof_driver" => TPROF_DRIVER_BEAM,
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
+        "exc_sweep" => EXC_SWEEP_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
         "stacktrace_fidelity" => STACKTRACE_FIDELITY_BEAM,
         "ssh_kexinit_decode" => SSH_KEXINIT_DECODE_BEAM,
@@ -1813,6 +1819,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ets_foldl_deep_acc_test",
         "ets_foldl_receive_park_test",
         "ets_foldl_tail_call_resume_test",
+        "exc_sweep",
         "exceptions",
         "factorial",
         "fairness_balanced",

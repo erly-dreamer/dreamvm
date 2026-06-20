@@ -215,10 +215,12 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             process.ip += 1;
         }
         _ => {
-            // src is not a map.
+            // src is not a map: `Map#{K => V}` on a non-map raises
+            // `{badmap, Map}`, NOT badarg. OTP `erts_maps_put`/the map_assoc
+            // path sets `p->fvalue = map` then raises BADMAP (erl_map.c).
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(
-                    dreamvm_error::Exception::badarg_no_interner(),
+                    dreamvm_error::Exception::badmap_no_interner(src_val),
                 ));
             } else {
                 process.ip = resolve_label(module, fail)?;
@@ -250,18 +252,28 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
             // update in sorted-Vec order.
             let entries = sm.as_slice().to_vec();
             let mut resolved: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
-            let mut all_found = true;
+            let mut missing_key: Option<Term> = None;
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
                 let v = eval_operand(v_op, process)?;
                 if entries.binary_search_by(|(ek, _)| ek.cmp(&k)).is_ok() {
                     resolved.push((k, v));
                 } else {
-                    all_found = false;
+                    missing_key = Some(k);
                     break;
                 }
             }
-            if all_found {
+            if let Some(key) = missing_key {
+                if fail == Label::NO_FAIL {
+                    // badkey: the reason carries the MISSING KEY, not the map.
+                    // OTP `erts_maps_update` sets `p->fvalue = key` then raises
+                    // BADKEY (erl_map.c:2249-2250 / maps_update_3).
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badkey_no_interner(key),
+                    ));
+                }
+                process.ip = resolve_label(module, fail)?;
+            } else {
                 let mut merged: Vec<(Term, Term)> = entries;
                 for (k, v) in resolved {
                     if let Ok(idx) = merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
@@ -274,31 +286,32 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 let new_map = Term::map_from_sorted_unchecked(merged);
                 store_register(dst, new_map, process)?;
                 process.ip += 1;
-            } else if fail == Label::NO_FAIL {
-                // badkey: missing key in put_map_exact.
-                return Err(InterpError::Exception(
-                    dreamvm_error::Exception::badkey_no_interner(src_val),
-                ));
-            } else {
-                process.ip = resolve_label(module, fail)?;
             }
         }
         ReprView::HamtMap(hamt) => {
             // Large map: validate all keys exist first (all-or-nothing semantics),
             // then apply updates via O(log n) HAMT insert rather than sorting.
             let mut resolved: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
-            let mut all_found = true;
+            let mut missing_key: Option<Term> = None;
             for (k_op, v_op) in pairs {
                 let k = eval_operand(k_op, process)?;
                 let v = eval_operand(v_op, process)?;
                 if hamt.contains_key(&k) {
                     resolved.push((k, v));
                 } else {
-                    all_found = false;
+                    missing_key = Some(k);
                     break;
                 }
             }
-            if all_found {
+            if let Some(key) = missing_key {
+                if fail == Label::NO_FAIL {
+                    // badkey carries the missing KEY (OTP erts_maps_update).
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badkey_no_interner(key),
+                    ));
+                }
+                process.ip = resolve_label(module, fail)?;
+            } else {
                 let mut new_hamt = hamt.clone();
                 for (k, v) in resolved {
                     new_hamt.insert(k, v);
@@ -306,19 +319,16 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 let new_map = Term::hamt_map(new_hamt);
                 store_register(dst, new_map, process)?;
                 process.ip += 1;
-            } else if fail == Label::NO_FAIL {
-                return Err(InterpError::Exception(
-                    dreamvm_error::Exception::badkey_no_interner(src_val),
-                ));
-            } else {
-                process.ip = resolve_label(module, fail)?;
             }
         }
         _ => {
-            // src is not a map.
+            // src is not a map: `Map#{K := V}` on a non-map raises
+            // `{badmap, Map}`, NOT badarg. OTP `erts_maps_update`'s caller
+            // (`maps_update_3` / the put_map_exact op) sets `fvalue = map`
+            // then raises BADMAP for a non-map src (erl_map.c:2241-2243).
             if fail == Label::NO_FAIL {
                 return Err(InterpError::Exception(
-                    dreamvm_error::Exception::badarg_no_interner(),
+                    dreamvm_error::Exception::badmap_no_interner(src_val),
                 ));
             } else {
                 process.ip = resolve_label(module, fail)?;
@@ -548,9 +558,12 @@ mod tests {
         }
     }
 
-    /// Missing key via put_map_exact with NO_FAIL raises badkey.
+    /// Missing key via put_map_exact with NO_FAIL raises `{badkey, Key}` --
+    /// the reason carries the MISSING KEY, not the source map. OTP
+    /// `erts_maps_update` sets `p->fvalue = key` then raises BADKEY
+    /// (erl_map.c maps_update_3); a `:=` on an absent key must surface the key.
     #[test]
-    fn hamt_put_exact_missing_key_raises_badkey() {
+    fn hamt_put_exact_missing_key_raises_badkey_with_key() {
         let src = large_hamt(50);
         // Key 999 does not exist in a 50-entry map keyed 0..49.
         let pairs = vec![(
@@ -563,10 +576,98 @@ mod tests {
         let module = empty_module();
         let err = put_map_exact(&mut proc, &module, Label::NO_FAIL, &src_op, dst, &pairs)
             .expect_err("put_map_exact on missing key should fail");
-        assert!(
-            matches!(err, crate::InterpError::Exception(_)),
-            "expected InterpError::Exception, got {:?}",
-            err
-        );
+        let crate::InterpError::Exception(exc) = err else {
+            panic!("expected InterpError::Exception, got {err:?}");
+        };
+        // Reason must be `{badkey, 999}`, NOT `{badkey, <the whole map>}`.
+        match exc.value.view() {
+            ReprView::Tuple(elems) => {
+                assert_eq!(elems.len(), 2);
+                match elems[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "badkey"),
+                    other => panic!("expected badkey tag, got {other:?}"),
+                }
+                assert_eq!(
+                    elems[1],
+                    Term::int(999),
+                    "badkey must carry the missing KEY (999), not the map"
+                );
+            }
+            other => panic!("expected {{badkey, Key}} tuple, got {other:?}"),
+        }
+    }
+
+    /// `Map#{K := V}` on a non-map src raises `{badmap, Map}`, NOT badarg.
+    /// OTP `erts_maps_update`'s caller sets `fvalue = map` then raises BADMAP
+    /// for a non-map src (erl_map.c:2241-2243).
+    #[test]
+    fn put_exact_nonmap_src_raises_badmap() {
+        let src_op = Operand::Literal(Term::atom(
+            erly_symbols::Atom::from_utf8(b"not_a_map").unwrap(),
+        ));
+        let pairs = vec![(
+            Operand::Literal(Term::int(1)),
+            Operand::Literal(Term::int(2)),
+        )];
+        let mut proc = make_proc();
+        let module = empty_module();
+        let err = put_map_exact(
+            &mut proc,
+            &module,
+            Label::NO_FAIL,
+            &src_op,
+            Register::X(0),
+            &pairs,
+        )
+        .expect_err("put_map_exact on a non-map src should fail");
+        let crate::InterpError::Exception(exc) = err else {
+            panic!("expected InterpError::Exception, got {err:?}");
+        };
+        match exc.value.view() {
+            ReprView::Tuple(elems) => {
+                assert_eq!(elems.len(), 2);
+                match elems[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "badmap"),
+                    other => panic!("expected badmap tag, got {other:?}"),
+                }
+            }
+            other => panic!("expected {{badmap, Map}} tuple, got {other:?}"),
+        }
+    }
+
+    /// `Map#{K => V}` on a non-map src raises `{badmap, Map}`, NOT badarg.
+    #[test]
+    fn put_assoc_nonmap_src_raises_badmap() {
+        let src_op = Operand::Literal(Term::atom(
+            erly_symbols::Atom::from_utf8(b"not_a_map").unwrap(),
+        ));
+        let pairs = vec![(
+            Operand::Literal(Term::int(1)),
+            Operand::Literal(Term::int(2)),
+        )];
+        let mut proc = make_proc();
+        let module = empty_module();
+        let err = put_map_assoc(
+            &mut proc,
+            &module,
+            Label::NO_FAIL,
+            &src_op,
+            Register::X(0),
+            &pairs,
+        )
+        .expect_err("put_map_assoc on a non-map src should fail");
+        let crate::InterpError::Exception(exc) = err else {
+            panic!("expected InterpError::Exception, got {err:?}");
+        };
+        match exc.value.view() {
+            ReprView::Tuple(elems) => {
+                assert_eq!(elems.len(), 2);
+                match elems[0].view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "badmap"),
+                    other => panic!("expected badmap tag, got {other:?}"),
+                }
+            }
+            other => panic!("expected {{badmap, Map}} tuple, got {other:?}"),
+        }
     }
 }

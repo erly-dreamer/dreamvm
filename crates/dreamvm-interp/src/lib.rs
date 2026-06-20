@@ -10981,7 +10981,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(match rt_result {
             // GAP-12: `erlang:halt` sets `halt_caller` to stop the caller here.
             Ok(v) => self.finish_intercept_value_or_halt(v, is_tail),
-            Err(exc) => Err(InterpError::Exception(exc)),
+            // A faulting runtime-intercept BIF (e.g. `erlang:binary_to_atom`,
+            // `list_to_atom` -- routed here, not via the `#[bif]`/static-BIF
+            // path, because they need the node atom table) must still name the
+            // BIF as its top stacktrace frame: `{erlang, F, Args, [{error_info,
+            // #{module => erl_erts_errors}}]}`. The static-BIF path does this
+            // via `maybe_wrap_apply_top_frame`; the intercept path skipped it,
+            // so an atom-conversion badarg/system_limit surfaced with the
+            // *caller's* frame on top instead of the BIF's. Reuse the same
+            // helper so both paths produce identical OTP-faithful top frames.
+            Err(exc) => {
+                let site = if is_tail {
+                    DispatchSite::CallExtOnly
+                } else {
+                    DispatchSite::CallExt
+                };
+                Err(InterpError::Exception(Self::maybe_wrap_apply_top_frame(
+                    site,
+                    exc,
+                    module_name,
+                    func_name,
+                    &args,
+                )))
+            }
         })
     }
 
