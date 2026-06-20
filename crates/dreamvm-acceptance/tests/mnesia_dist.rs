@@ -89,15 +89,78 @@ fn await_mesh(lab: &ClusterLab, timeout: Duration) -> bool {
 /// Drive `mnesia_dist_driver:Fun(Args)` on `node` and return the printed reply,
 /// asserting the call succeeded (no hang / no dial failure). A timeout here is
 /// the recorded blocker surfacing -- the assertion message names it.
+///
+/// Each `rpc()` spawns a fresh transient hidden prober node that dials the
+/// daemon over the real dist wire (epmd resolve + dist handshake). Under
+/// full-workspace parallel load -- a dozen sibling daemon tests booting at once
+/// -- that one-shot dial can transiently stall or fail the handshake and return
+/// `Err`, aborting the whole single-shot sequence even though the cluster is
+/// healthy. That is the same load-induced boot-race class the iex/mix SIGTERM
+/// and file_streaming probes were de-flaked for, not a correctness bug: a fresh
+/// prober on the next attempt connects cleanly.
+///
+/// So a transport `Err` (failed dial / stalled handshake) is retried with a
+/// fresh prober on a scaled-up backoff, NOT masked: a genuinely hung daemon (the
+/// recorded `spawn_request`/`erpc:multicall` blocker) fails every attempt and
+/// still aborts loud after the budget. The returned reply is then asserted by
+/// the caller exactly as before -- a wrong/stale value is never retried away,
+/// only an unreachable peer is.
 fn drive(lab: &ClusterLab, node: &str, fun: &str, args: &[&str]) -> String {
-    lab.rpc(node, "mnesia_dist_driver", fun, args)
-        .unwrap_or_else(|e| {
-            panic!(
-                "mnesia_dist_driver:{fun} on {node} did not return (the distributed-\
-                 mnesia blocker: spawn_request/erpc:multicall hang, or a wrong-tag \
-                 reply). err: {e}"
-            )
-        })
+    // ~6 attempts over a scaled backoff (0.5s + 1s + ... = ~10.5s of retry
+    // headroom) absorbs a handshake stall under contention while still failing
+    // promptly when the daemon is genuinely wedged.
+    const MAX_ATTEMPTS: u32 = 6;
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        match lab.rpc(node, "mnesia_dist_driver", fun, args) {
+            Ok(reply) => return reply,
+            Err(e) => {
+                last_err = e;
+                if attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+                }
+            }
+        }
+    }
+    panic!(
+        "mnesia_dist_driver:{fun} on {node} did not return after {MAX_ATTEMPTS} prober \
+         attempts (the distributed-mnesia blocker: spawn_request/erpc:multicall hang, a \
+         wrong-tag reply, or a wedged daemon -- NOT a transient dial stall, which would \
+         have cleared on retry). last err: {last_err}"
+    )
+}
+
+/// Re-`drive` `Fun(Args)` on `node` until the reply satisfies `ok` or a deadline
+/// passes, returning the LAST reply either way (so the caller's assertion still
+/// renders a genuine mismatch).
+///
+/// This is for the ONE replication surface that is asynchronous in OTP itself:
+/// `mnesia:dirty_write` runs the `async_dirty` protocol, which waits for the
+/// LOCAL apply only and replicates to remote nodes asynchronously (OTP
+/// `mnesia_chap4`: "they are updated asynchronously. The functions wait for the
+/// operation to be performed on one node but not the others"). So an immediate
+/// remote `dirty_read` racing that replication can legitimately return
+/// `not_found` -- on C BEAM too (measured: 41/200 misses under load against OTP
+/// 29.0.1). The value, once it arrives, MUST still match; a poll absorbs only the
+/// async-replication window, never a wrong value. Transactional reads are NOT
+/// driven through this: `mnesia:transaction` / `sync_transaction` commit
+/// synchronously to every replica, so those single-shot reads stay single-shot.
+fn drive_until(
+    lab: &ClusterLab,
+    node: &str,
+    fun: &str,
+    args: &[&str],
+    ok: impl Fn(&str) -> bool,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let reply = drive(lab, node, fun, args);
+        if ok(&reply) || Instant::now() >= deadline {
+            return reply;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -130,7 +193,13 @@ fn two_node_mnesia_replicates_matching_otp() {
         return;
     };
 
-    let (n1_up, n2_up) = await_both_up(&lab, Duration::from_secs(60));
+    // Generous boot + mesh budgets. A healthy daemon answers `pong` in a second
+    // or two; the budget only needs to outlast scheduler starvation when a dozen
+    // sibling daemon tests boot at once under full-workspace parallel load (the
+    // boot-race class the iex/mix SIGTERM probe was hardened for). A large budget
+    // costs nothing on an idle box -- the polls break as soon as both are up --
+    // and only a daemon that NEVER comes up fails, which is a real boot bug.
+    let (n1_up, n2_up) = await_both_up(&lab, Duration::from_secs(120));
     if !n1_up && !n2_up {
         eprintln!(
             "SKIP mnesia_dist: neither daemon answered `cluster ping` \
@@ -142,7 +211,7 @@ fn two_node_mnesia_replicates_matching_otp() {
     assert!(n1_up, "n1 must answer `cluster ping` with pong");
     assert!(n2_up, "n2 must answer `cluster ping` with pong");
     assert!(
-        await_mesh(&lab, Duration::from_secs(30)),
+        await_mesh(&lab, Duration::from_secs(60)),
         "the dist mesh must form (each daemon's erlang:nodes() lists the other) \
          before driving mnesia"
     );
@@ -243,15 +312,26 @@ fn two_node_mnesia_replicates_matching_otp() {
         "n2 write must replicate to n1 -- OTP: {{ok, v_from_n2}}. got {r:?}"
     );
 
-    // dirty ops replicate.
+    // dirty ops replicate. `dirty_write` is `async_dirty`: it returns once the
+    // LOCAL apply is done and replicates to n2 asynchronously (OTP semantics --
+    // C BEAM misses an immediate remote read under load too), so poll the remote
+    // read for the async arrival rather than reading it once.
     assert!(
         drive(&lab, N1, "dwrite", &["t", "k3", "dirty_n1"]).contains("ok"),
         "n1 dirty_write"
     );
-    let r = drive(&lab, N2, "dread", &["t", "k3"]);
+    let r = drive_until(
+        &lab,
+        N2,
+        "dread",
+        &["t", "k3"],
+        |s| s.contains("ok") && s.contains("dirty_n1"),
+        Duration::from_secs(30),
+    );
     assert!(
         r.contains("ok") && r.contains("dirty_n1"),
-        "dirty_write on n1 must replicate to n2 -- OTP: {{ok, dirty_n1}}. got {r:?}"
+        "dirty_write on n1 must replicate to n2 (async_dirty) -- OTP: {{ok, dirty_n1}}. \
+         got {r:?}"
     );
 
     // sync_transaction.

@@ -157,9 +157,15 @@ dread(Tab, K) ->
 mkrec(t, K, V) -> #t{k = K, v = V};
 mkrec(d, K, V) -> #d{k = K, v = V}.
 
-wait_tables(ram) -> mnesia:wait_for_tables([t], 10000);
-wait_tables(disc) -> mnesia:wait_for_tables([d], 10000);
-wait_tables(all) -> mnesia:wait_for_tables([t, d], 10000).
+%% A generous load budget: a healthy replica loads in ms, but under
+%% full-workspace parallel load (a dozen sibling daemons starving the
+%% schedulers) the replica's table load can lag. A larger budget costs nothing
+%% on an idle box and only changes how long we wait, not the result -- OTP
+%% returns `ok` here too. A genuinely unloadable table still surfaces
+%% `{timeout, [_]}` and fails the caller's `ok` assertion.
+wait_tables(ram) -> mnesia:wait_for_tables([t], 60000);
+wait_tables(disc) -> mnesia:wait_for_tables([d], 60000);
+wait_tables(all) -> mnesia:wait_for_tables([t, d], 60000).
 
 tables() -> lists:sort(mnesia:system_info(tables)).
 
