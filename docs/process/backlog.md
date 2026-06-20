@@ -1875,10 +1875,20 @@ User-facing documentation gaps. These do not gate the v0.6 code
 work but block external evaluators and BEAM-user migration.
 
 - **`mix test` against DREAM -- complex-suite residuals.** The first-day flow
-  (`mix new` -> `mix compile` -> `mix test`) + a GenServer-using multi-module
-  project run GREEN matching C BEAM. Remaining UNVERIFIED for more complex
-  suites: `meck`/`code:load_binary/3` mocking, `telemetry`-instrumented tests,
-  and large multi-module ExUnit suites.
+  (`mix new` -> `mix compile` -> `mix test`), a GenServer-using multi-module
+  project, AND a multi-module OTP-behaviour suite (GenServer with the full
+  callback set owning `:ets` + Agent + Task/`Task.Supervisor` + Elixir
+  `Registry` with monitor-driven cleanup + `Supervisor` `:one_for_one`
+  crash-restart + `assert_receive`/`refute_receive` + `setup`/`on_exit` +
+  `@tag`-exclusion + doctest) all run GREEN matching C BEAM -- the last is the
+  committed `dream_elixir_mix_project_diff` differential over the
+  `tests/fixtures/otp_zoo` project. That sweep root-caused + fixed a real
+  divergence: `erlang:error/2,3` with `Args = none` (the shape Elixir `raise`
+  lowers to) put the literal atom `none` in the stacktrace top-frame arity slot
+  instead of the integer arity, which corrupted every Elixir crash report
+  (Logger fell back to the raw `** (stop)` dump). Remaining UNVERIFIED, both
+  needing hex deps: `meck`/`code:load_binary/3` mocking and
+  `telemetry`-instrumented tests.
 - **`tprof` end-to-end** -- gaps documented in the tprof probe;
   fold into `docs/profilers-guide.md` when closed.
 

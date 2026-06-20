@@ -19811,9 +19811,21 @@ fn build_stacktrace_term(
         if let Some(func) = m.function_at_ip(ip) {
             let mod_term = Term::atom_indexed(m.name.clone());
             let fun_term = Term::atom_indexed(func.name.clone());
+            // OTP `erts_build_mfa_item` (utils.c:3447) only substitutes the
+            // supplied `Args` for the arity slot when it is a proper list or
+            // nil; for any other term it falls back to the integer arity. This
+            // matters for `erlang:error/2,3` (and Elixir `raise`, which lowers
+            // to `:erlang.error(Exc, none, [error_info: ...])`), where `Args` is
+            // the atom `none` to mean "use the calling function's arity". A
+            // literal `none` in the arity slot also breaks downstream
+            // formatters: Elixir's `Logger.Translator`/`Exception.format_exit`
+            // treat a non-list arity as unformattable and fall back to the raw
+            // `** (stop)` crash dump.
+            // `Term::is_list` matches both nil and any cons cell, covering
+            // OTP's `is_list(args) || is_nil(args)` in one predicate.
             let arity_or_args = match args_override {
-                Some(args) => args.clone(),
-                None => Term::int(func.arity as i64),
+                Some(args) if args.is_list() => args.clone(),
+                _ => Term::int(func.arity as i64),
             };
             let base_loc = extra_proplist.unwrap_or(Term::nil());
             let info_term = prepend_file_line(m, ip, base_loc);
@@ -24182,6 +24194,63 @@ mod tests {
                     elems[2],
                     Term::int(2),
                     "deeper frames keep arity; only the top frame gets the arglist"
+                );
+            }
+            other => panic!("expected a 4-tuple frame; got {other:?}"),
+        }
+    }
+
+    /// `erlang:error/2,3` may pass the atom `none` for `Args` to mean "use the
+    /// calling function's arity in the top stacktrace frame". OTP's
+    /// `erts_build_mfa_item` (utils.c:3447) only substitutes `Args` when it is a
+    /// proper list or nil; any other term (including `none`) falls back to the
+    /// integer arity. Elixir's `raise` lowers to
+    /// `:erlang.error(Exc, none, [error_info: ...])`, so a literal `none` in the
+    /// arity slot would corrupt every Elixir crash report (Logger falls back to
+    /// the raw `** (stop)` dump). The top frame must report the integer arity.
+    #[test]
+    fn build_stacktrace_term_uses_arity_when_error_args_is_none() {
+        use dreamvm_ir::FunctionIr;
+        let atom_table = make_atom_table();
+        let mod_name = atom_table.intern("none_args_mod").unwrap();
+        let fn_name = atom_table.intern("boom").unwrap();
+
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        label_offsets.insert(Label(1), 0usize);
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: fn_name,
+                arity: 1,
+                entry: Label(1),
+            }],
+            vec![Instruction::Label { n: 1 }, Instruction::Return],
+            label_offsets,
+        );
+
+        // error(Exc, none, ...) -- the atom `none`, NOT a list.
+        let none_args =
+            Term::atom(erly_symbols::Atom::from_utf8(b"none").expect("none is a valid atom"));
+        let trace = build_stacktrace_term(&module, 0, &[], Some(&none_args), None, None);
+
+        let head = match trace.view() {
+            ReprView::Cons(pair_h, _) => pair_h,
+            other => panic!("stacktrace must be a non-empty list; got {other:?}"),
+        };
+        match head.view() {
+            ReprView::Tuple(elems) if elems.len() == 4 => {
+                assert_eq!(
+                    elems[2],
+                    Term::int(1),
+                    "top frame must report the integer arity when Args is the atom `none`, \
+                     matching OTP erts_build_mfa_item (utils.c:3447)"
+                );
+                assert_ne!(
+                    elems[2],
+                    Term::atom(
+                        erly_symbols::Atom::from_utf8(b"none").expect("none is a valid atom")
+                    ),
+                    "the atom `none` must never appear in the arity slot"
                 );
             }
             other => panic!("expected a 4-tuple frame; got {other:?}"),

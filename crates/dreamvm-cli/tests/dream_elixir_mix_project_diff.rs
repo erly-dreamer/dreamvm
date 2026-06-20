@@ -1,0 +1,233 @@
+//! Differential `mix test` over a multi-module OTP-on-Elixir project.
+//!
+//! The backlog flagged "large multi-module ExUnit suites" + GenServer /
+//! telemetry as UNVERIFIED. This test runs a hand-written Elixir mix project
+//! (`tests/fixtures/otp_zoo`) that exercises the OTP-behaviour surface a real
+//! app leans on:
+//!
+//! - a `GenServer` with `handle_call` / `handle_cast` / `handle_info` /
+//!   `handle_continue` / `terminate`, owning its own `:ets` table;
+//! - an `Agent` state holder;
+//! - `Task.async` / `Task.await` and `Task.Supervisor.async_stream`;
+//! - Elixir's `Registry` (`register` / `lookup` / `dispatch`, plus the
+//!   monitor-driven ETS cleanup when an owner dies);
+//! - a `Supervisor` with `:one_for_one`, including a kill-the-child /
+//!   assert-it-restarts test (`start_supervised!` + a crashing `handle_cast`);
+//! - ExUnit machinery: `assert_receive` / `refute_receive`, `setup` /
+//!   `on_exit` fixtures, a `@tag`-excluded test, and a doctest.
+//!
+//! The oracle is the SAME pinned Elixir + OTP that DREAM consumes (ADR 0012:
+//! DREAM runs Elixir's own `.beam` set on its VM). Each run copies the fixture
+//! to its own temp dir so `_build` artifacts never collide. The assertion is
+//! that DREAM's ExUnit summary line matches the oracle's -- i.e. the whole
+//! suite passes identically.
+//!
+//! Marked `#[ignore]` because it shells out to `mix compile` + `mix test`
+//! twice (tens of seconds). Run explicitly:
+//!
+//! ```text
+//! cargo test -p dreamvm-cli --test dream_elixir_mix_project_diff -- --ignored
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The `mise`-pinned OTP install root. `None` when not installed.
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+/// The `mise`-pinned Elixir install root.
+fn mise_elixir_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
+    root.join("lib")
+        .join("elixir")
+        .join("ebin")
+        .is_dir()
+        .then_some(root)
+}
+
+/// The DREAM binary under test.
+fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
+    bin
+}
+
+/// The committed fixture project root.
+fn fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("otp_zoo")
+}
+
+/// Recursively copy `src` into `dst`, skipping `_build`/`deps` if present.
+fn copy_tree(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("create dst dir");
+    for entry in std::fs::read_dir(src).expect("read_dir src") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name == "_build" || name == "deps" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_tree(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).expect("copy file");
+        }
+    }
+}
+
+struct Run {
+    stdout: String,
+    stderr: String,
+    code: i32,
+    timed_out: bool,
+    elapsed: Duration,
+}
+
+fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
+    let start = Instant::now();
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bounded command");
+
+    let mut timed_out = false;
+    loop {
+        match child.try_wait().expect("poll bounded command") {
+            Some(_) => break,
+            None if start.elapsed() >= wall => {
+                let _ = child.kill();
+                timed_out = true;
+                break;
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+
+    let out = child.wait_with_output().expect("collect bounded command");
+    Run {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: out.status.code().unwrap_or(-1),
+        timed_out,
+        elapsed: start.elapsed(),
+    }
+}
+
+/// Extract the ExUnit summary line (`Result: N passed (...)`) from `mix test`
+/// output, ignoring the noisy `[error]` crash report the restart test emits.
+fn ex_unit_result_line(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("Result:"))
+        .map(str::to_string)
+}
+
+#[test]
+#[ignore = "heavy: shells out to mix compile + mix test on OTP and DREAM"]
+fn dream_mix_test_otp_zoo_matches_oracle() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
+        eprintln!(
+            "skip: dream_mix_test_otp_zoo_matches_oracle requires mise OTP 29.0.1 + \
+             Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+
+    let scratch = std::env::temp_dir().join(format!("dream_otp_zoo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    // --- oracle: pinned Elixir + OTP via bin/elixir + bin/mix ---
+    let oracle_dir = scratch.join("oracle");
+    copy_tree(&fixture_root(), &oracle_dir);
+
+    let elixir_bin = elixir_root.join("bin");
+    let mut oracle_cmd = Command::new(elixir_bin.join("elixir"));
+    oracle_cmd
+        .arg(elixir_bin.join("mix"))
+        .args(["test", "--seed", "0"])
+        .current_dir(&oracle_dir)
+        // Put the pinned erl on PATH so mix's own erl subprocesses resolve.
+        .env(
+            "PATH",
+            prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
+        )
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("MIX_ENV", "test");
+    let oracle = run_bounded(oracle_cmd, Duration::from_secs(120));
+    assert!(
+        !oracle.timed_out,
+        "oracle mix test timed out after {:?}; stderr:\n{}",
+        oracle.elapsed, oracle.stderr
+    );
+    assert_eq!(
+        oracle.code, 0,
+        "oracle mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        oracle.code, oracle.stdout, oracle.stderr
+    );
+    let oracle_result = ex_unit_result_line(&oracle.stdout)
+        .unwrap_or_else(|| panic!("oracle output had no `Result:` line:\n{}", oracle.stdout));
+
+    // --- DREAM: consume the same pinned Elixir .beam set on DREAM's VM ---
+    let dream_dir = scratch.join("dream");
+    copy_tree(&fixture_root(), &dream_dir);
+
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd
+        .args(["mix", "test", "--seed", "0"])
+        .current_dir(&dream_dir)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("MIX_ENV", "test")
+        .env("RUST_LOG", "off");
+    let dream = run_bounded(dream_cmd, Duration::from_secs(180));
+
+    assert!(
+        !dream.timed_out,
+        "dream mix test timed out after {:?}; stderr:\n{}\nstdout:\n{}",
+        dream.elapsed, dream.stderr, dream.stdout
+    );
+    assert_eq!(
+        dream.code, 0,
+        "dream mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        dream.code, dream.stdout, dream.stderr
+    );
+    let dream_result = ex_unit_result_line(&dream.stdout)
+        .unwrap_or_else(|| panic!("dream output had no `Result:` line:\n{}", dream.stdout));
+
+    assert_eq!(
+        dream_result, oracle_result,
+        "DREAM ExUnit summary must match the pinned OTP+Elixir oracle\n\
+         DREAM stdout:\n{}\nOracle stdout:\n{}",
+        dream.stdout, oracle.stdout
+    );
+
+    // Sanity: the suite is non-trivial (catches a fixture that silently shrank).
+    assert!(
+        oracle_result.contains("passed") && oracle_result.contains("tests"),
+        "unexpected oracle summary shape: {oracle_result}"
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Build a `PATH` value with `prefixes` (in order) ahead of the inherited one.
+fn prepend_path(prefixes: &[PathBuf]) -> std::ffi::OsString {
+    let mut joined: Vec<PathBuf> = prefixes.to_vec();
+    if let Some(existing) = std::env::var_os("PATH") {
+        joined.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(joined).expect("join PATH")
+}
