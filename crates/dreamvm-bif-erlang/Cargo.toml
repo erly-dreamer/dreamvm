@@ -28,6 +28,7 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 inventory = { workspace = true }
+libm = { workspace = true }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }

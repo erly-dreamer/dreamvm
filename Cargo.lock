@@ -1250,6 +1250,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "inventory",
+ "libm",
  "md-5",
  "num-bigint",
  "num-traits",

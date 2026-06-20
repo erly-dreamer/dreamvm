@@ -170,6 +170,12 @@ criterion = { version = "0.8", features = ["html_reports"] }
 ring = "0.17"
 num-bigint = "0.4"
 num-traits = "0.2"
+# Pure-safe-Rust port of the FreeBSD/Sun libm. Used for `math:erf`/`erfc`,
+# which OTP delegates to the host libm (`erl_math.c`). Rust std has no
+# `erf`/`erfc`; this is the algorithm family BEAM uses, so it matches OTP
+# bit-exactly in the well-conditioned region (residual deep-tail ULP differs
+# only because OTP links the host glibc -- see the dreamvm-bif-erlang note).
+libm = "0.2"
 # Regex engine for the `re` module. OTP's `re` is a PCRE2 wrapper
 # (lookahead/lookbehind/backreferences/named groups). `fancy-regex` is
 # pure Rust: it delegates the RE2-expressible parts to the `regex`

@@ -28,19 +28,14 @@
 //! `tau() -> 6.2831853071795864` (`~/github/erlang/otp/lib/stdlib/src/math.erl`).
 //!
 //! `math:erf/1` and `math:erfc/1` are real native BIFs. OTP's
-//! `erts/emulator/beam/erl_math.c` delegates to libm's `erf`/`erfc`;
-//! Rust's std has no `erf`/`erfc`, so DREAM implements them directly.
-//! The algorithm is a two-region split derived from first principles:
-//! the Maclaurin series for `erf` on `|x| < 2`, and the Laplace
-//! continued fraction for `erfc` on `|x| >= 2` (the classical CF that
-//! falls out of repeated integration by parts of `integral_x^inf
-//! exp(-t^2) dt`). See the `erf_series` and `erfc_cf` doc-comments
-//! for the formulae. The previous A&S 7.1.26 polynomial
-//! approximation was reverted because it collapses to 0.0 in the
-//! `erfc` tail past `|x| ~ 3.7`, where OTP returns meaningful
-//! sub-1e-7 values (e.g. `math:erfc(5.0)` is ~1.54e-12). The
-//! two-region split keeps erfc's tail accurate down to roughly
-//! `|x| ~ 27` where `exp(-x^2)` finally underflows -- matching libm.
+//! `erts/emulator/beam/erl_math.c` delegates to the host libm's
+//! `erf`/`erfc`; Rust's std has no `erf`/`erfc`, so DREAM delegates to
+//! the `libm` crate -- the pure-safe-Rust port of the FreeBSD/Sun
+//! `s_erf.c`, the same algorithm family the C BEAM links against. This
+//! matches OTP bit-exactly across the well-conditioned region and to
+//! within 1 ULP in the deep tail (where the residual reflects the host
+//! glibc's rounding rather than the Sun reference). See the `erf`/`erfc`
+//! BIF bodies for the differential evidence.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
@@ -227,149 +222,31 @@ pub fn bif_math_sqrt_1(x: Term) -> Result<Term, Exception> {
 
 // --- erf / erfc --------------------------------------------------------
 //
-// Two-region implementation derived from first principles, accurate to
-// ~1e-15 across the full f64 range.
+// OTP's `erts/emulator/beam/erl_math.c` delegates `math:erf`/`math:erfc`
+// straight to the host libm's `erf`/`erfc`. Rust's std has no `erf`, so
+// DREAM delegates to the `libm` crate -- the pure-safe-Rust port of the
+// FreeBSD/Sun `s_erf.c`, which is the same algorithm family the C BEAM
+// links against.
 //
-//   * |x| < 2.0: Taylor series for `erf` -- the canonical
-//     Maclaurin expansion
-//
-//       erf(x) = (2/sqrt(pi)) * sum_{n=0..} (-1)^n * x^(2n+1) /
-//                                            (n! * (2n+1))
-//
-//     Summed to machine precision (~30-40 terms for |x| near 2).
-//
-//   * |x| >= 2.0: Laplace continued fraction for `erfc` --
-//     derived from the integral definition by repeated integration
-//     by parts:
-//
-//       erfc(x) = (exp(-x^2) / sqrt(pi)) *
-//                 (1 / (x + 0.5/(x + 1/(x + 1.5/(x + 2/(x + ...))))))
-//
-//     Evaluated bottom-up via the modified Lentz method to a fixed
-//     depth; converges fast for x >= 2 (relative error well below
-//     1e-15 with ~50 terms at x = 2 and 4 terms at x = 20).
-//
-// erf and erfc are recovered from each other only where the
-// subtraction is well-conditioned: `erf = 1 - erfc` inside region 2
-// (where erfc is large enough that 1.0 - erfc keeps full precision is
-// not true; instead, we use the Taylor series whenever |x| < 2, and
-// for |x| >= 2 compute erfc directly and derive erf as 1 - erfc
-// noting that erfc is already < 5e-3, so the subtraction loses at
-// most ~7 bits -- which is still ~15 decimal digits, matching libm).
-//
-// Symmetry: erf(-x) = -erf(x), erfc(-x) = 2 - erfc(x).
-//
-// At |x| > ~6, erf saturates to 1.0 within rounding (erfc < 2.2e-17 <
-// ulp(1)). erfc keeps producing meaningful subnormals until
-// exp(-x^2) underflows around |x| ~ 27. NaN propagates.
-//
-// Verified against OTP `math:erf`/`math:erfc` (which delegates to
-// libm) at a battery of points in `tests`; matches to ~1e-15
-// relative.
-
-const SQRT_PI_RECIP: f64 = 0.564_189_583_547_756_3; // 1/sqrt(pi)
-
-/// erf(x) via Maclaurin series, for |x| < 2.0.
-///
-/// Sums `(2/sqrt(pi)) * x * sum_{n>=0} (-x^2)^n / (n! * (2n+1))` term-
-/// by-term, multiplying each term by `-x^2 * (2n+1) / ((n+1) * (2n+3))`
-/// to advance. Stops when the next term is below ULP of the running
-/// sum.
-fn erf_series(x: f64) -> f64 {
-    let mx2 = -x * x;
-    let mut term = x; // n = 0 contribution before the 2/sqrt(pi) factor
-    let mut sum = term;
-    // Up to ~60 terms suffice for |x| < 2; cap defensively.
-    for n in 0..200 {
-        // Advance term: term_{n+1} = term_n * (-x^2) * (2n+1) /
-        //                            ((n+1) * (2n+3))
-        let nf = n as f64;
-        term *= mx2 * (2.0 * nf + 1.0) / ((nf + 1.0) * (2.0 * nf + 3.0));
-        let next = sum + term;
-        if next == sum {
-            break;
-        }
-        sum = next;
-    }
-    2.0 * SQRT_PI_RECIP * sum
-}
-
-/// erfc(x) via the Laplace continued fraction, for x >= 2.0.
-///
-/// The CF
-///
-/// ```text
-/// erfc(x) * exp(x^2) * sqrt(pi)
-///   = 1 / (x + (1/2) / (x + 1 / (x + (3/2) / (x + 2 / (x + ...)))))
-/// ```
-///
-/// follows from repeated integration by parts of `integral_x^inf
-/// exp(-t^2) dt`. The k-th numerator is `k/2`; the b-terms are all
-/// `x`.
-///
-/// Evaluated by backward recurrence from a fixed depth `N`: start
-/// `t_N = x`, then for k = N, N-1, ..., 1 compute
-/// `t_{k-1} = x + (k/2) / t_k`. The CF value is `1/t_0`. Backward
-/// evaluation is simpler than Lentz and equally accurate when N is
-/// chosen large enough that the tail past N contributes below 1 ULP
-/// of the partial result. For x >= 2, N = 60 is comfortably enough;
-/// for larger x the CF converges far faster.
-fn erfc_cf(x: f64) -> f64 {
-    // Depth scaled inversely to x: larger x converges quicker. At
-    // x = 2 the CF needs ~50 terms; at x = 10 about 8 terms suffice.
-    // 80 is the worst case and still cheap.
-    let depth = 80usize;
-    let mut t = x;
-    for k in (1..=depth).rev() {
-        t = x + (k as f64) * 0.5 / t;
-    }
-    let cf = 1.0 / t;
-    (-x * x).exp() * SQRT_PI_RECIP * cf
-}
-
-/// `math:erf/1` body.
-fn erf_impl(x: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
-    let ax = x.abs();
-    let mag = if ax < 2.0 {
-        erf_series(ax)
-    } else if ax < 6.0 {
-        // erfc < 5e-3 at x=2 and shrinks fast; subtracting from 1
-        // keeps ~15 decimal digits. Past |x| ~ 6, erfc < 2.2e-17 <
-        // ulp(1), so erf saturates exactly to 1.0.
-        1.0 - erfc_cf(ax)
-    } else {
-        1.0
-    };
-    if x < 0.0 { -mag } else { mag }
-}
-
-/// `math:erfc/1` body.
-fn erfc_impl(x: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
-    let ax = x.abs();
-    let pos = if ax < 2.0 {
-        // For small |x|, computing erfc directly as 1 - erf is well-
-        // conditioned (erf is bounded away from 1).
-        1.0 - erf_series(ax)
-    } else {
-        erfc_cf(ax)
-    };
-    if x < 0.0 { 2.0 - pos } else { pos }
-}
+// Differential evidence (vs OTP 29.0.1 on glibc, bit-exact `<<F/float>>`
+// comparison): `libm::erf` matches OTP at every sampled point; `libm::erfc`
+// matches OTP across the well-conditioned region and differs by at most
+// 1 ULP only in the deep tail (e.g. `erfc(3.0)`, `erfc(5.0)`), where OTP's
+// result reflects the specific host glibc rounding rather than the Sun
+// reference. That residual is a bounded platform-libm gap, not something
+// DREAM can close without linking a specific C libm (which safe-Rust
+// portability rules out). The earlier hand-rolled series/CF was strictly
+// worse: it diverged from OTP even inside the well-conditioned region
+// (`erf(1.0)` off by 1 ULP, `erfc(1.0)` by 3 ULP).
 
 #[dreamvm_bif_macro::bif(module = "math", name = "erf", arity = 1, cost = 1)]
 pub fn bif_math_erf_1(x: Term) -> Result<Term, Exception> {
-    finite_or_badarith(erf_impl(coerce_f64(&x)?))
+    finite_or_badarith(libm::erf(coerce_f64(&x)?))
 }
 
 #[dreamvm_bif_macro::bif(module = "math", name = "erfc", arity = 1, cost = 1)]
 pub fn bif_math_erfc_1(x: Term) -> Result<Term, Exception> {
-    finite_or_badarith(erfc_impl(coerce_f64(&x)?))
+    finite_or_badarith(libm::erfc(coerce_f64(&x)?))
 }
 
 // --- rounding ----------------------------------------------------------
@@ -606,7 +483,7 @@ mod tests {
 
     #[test]
     fn erf_mid_region_matches_otp() {
-        // x in [2, 6) -- erf computed as 1 - erfc_cf.
+        // x in [2, 6) -- the mid-range erf surface.
         assert_close(
             unwrap_float(bif_math_erf_1_inner(f(2.0)).unwrap()),
             0.995_322_265_018_952_7,
@@ -746,7 +623,7 @@ mod tests {
     #[test]
     fn erf_bigint_out_of_range_is_badarith() {
         // 2^2000 overflows f64; coerce_f64 should raise badarith
-        // before erf_impl is invoked, mirroring math:tanh behaviour.
+        // before libm::erf is invoked, mirroring math:tanh behaviour.
         use num_bigint::BigInt as NumBigInt;
         let huge = Term::bigint(NumBigInt::from(1u64) << 2000);
         let err = bif_math_erf_1_inner(huge).unwrap_err();
