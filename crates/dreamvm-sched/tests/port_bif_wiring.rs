@@ -312,6 +312,69 @@ fn send_2_to_port_command_reaches_port_like_bang() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A tail-position `port_command/2` that traps (async stdin write) resumes at
+/// the tail-caller's continuation, NOT into the apply-fun sentinel.
+///
+/// Regression for the `mod_cgi` fault: `mod_cgi:send_request_body_to_script/2`
+/// ends a clause with `port_command(Port, EntityBody)` -- the Erlang compiler
+/// emits this as a `call_ext_only` (tail call). When the write trapped, the
+/// port intercept parked with `resume_ip = APPLY_FUN_RETURN_SENTINEL` without
+/// arming the sentinel-return one-shot; on wake the dispatch loop ran straight
+/// into the out-of-range sentinel ip (`InstructionPointerOutOfRange { ip:
+/// u64::MAX }`). port_command is NOT a higher-order BIF, so there is no
+/// `pending_apply_fun` for the sentinel handler -- the correct resume is the
+/// tail-caller's frame, exactly as OTP's CP semantics dictate.
+///
+/// The fixture mirrors that shape: `write_body/2` tail-calls `port_command`,
+/// and `run/0` continues past it. Returning the `is_port(P)` boolean at all
+/// proves the trap resumed into run/0's continuation (the pre-fix path faulted
+/// with `InstructionPointerOutOfRange { ip: u64::MAX }` before run/0 resumed).
+#[test]
+fn tail_position_port_command_trap_resumes_into_caller() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    if !Path::new("/bin/cat").exists() {
+        eprintln!("skipping: /bin/cat not found");
+        return;
+    }
+
+    let dir = unique_tmpdir("tail-port-cmd-trap");
+    compile(
+        &erlc,
+        &dir,
+        "tail_port_cmd_test",
+        "-module(tail_port_cmd_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             P = erlang:open_port({spawn_executable, \"/bin/cat\"}, [binary, stream]),\n\
+             true = write_body(P, <<\"cgi-body\\n\">>),\n\
+             %% Reaching here proves run/0 resumed after the tail-position\n\
+             %% port_command trap returned into this continuation.\n\
+             is_port(P).\n\
+         %% Tail-position port_command: the LAST expression of the clause, so\n\
+         %% the compiler emits a call_ext_only (tail call). The async write\n\
+         %% traps; on resume the process must return into run/0's continuation,\n\
+         %% NOT into the apply-fun sentinel (port_command is not an HO BIF).\n\
+         write_body(P, Body) ->\n\
+             port_command(P, Body).\n",
+    );
+
+    let value = drive_with_tokio(&dir, "tail_port_cmd_test");
+    match value.view() {
+        ReprView::Atom(a) => assert_eq!(
+            a.atom().as_str(),
+            "true",
+            "a tail-position port_command/2 trap must resume into the caller; \
+             got {value:?}"
+        ),
+        _ => panic!("expected 'true' atom, got {value:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A malformed `erlang:send(Port, Msg)` surfaces a `badsig` exit signal to the
 /// port's owner -- `{'EXIT', Port, badsig}` for a trapping owner.
 ///

@@ -11698,12 +11698,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(dreamvm_error::BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
             Ok(dreamvm_error::BifReturn::Trap(future)) => {
                 // port_command traps on async write; park the process.
+                //
+                // A tail-called trapping BIF (`call_ext_only`) is NOT a
+                // higher-order closure: `port_command` is not an HO BIF, so the
+                // `APPLY_FUN_RETURN_SENTINEL` path is wrong here -- there is no
+                // `pending_apply_fun` for the sentinel handler to resume into,
+                // and parking with `resume_ip = sentinel` without arming the
+                // sentinel-return one-shot dispatches straight into the
+                // out-of-range sentinel ip (the mod_cgi `send_request_body_to_
+                // script` -> tail `port_command` fault). Mirror the file-async
+                // tail-trap path: pop the tail-caller's return frame and resume
+                // at its continuation once the write completes, matching OTP's
+                // CP semantics (a tail-called BIF that suspends returns into the
+                // tail-caller's saved CP on wake).
                 let resume_ip = if is_tail {
-                    // Tail call: there's no return frame to pop; when the
-                    // future completes the process returns to its caller.
-                    // Use the tail-return sentinel so the scheduler knows to
-                    // call tail_return_step on resume.
-                    APPLY_FUN_RETURN_SENTINEL
+                    match self.process.call_stack.pop() {
+                        Some(frame) => {
+                            self.process.y_top = frame.caller_y_top;
+                            if let Some(cm) = frame.return_module {
+                                self.cur_module = cm;
+                            }
+                            frame.return_ip
+                        }
+                        None => {
+                            // Empty call stack: a top-level tail `port_command`
+                            // (no caller). Arm the top-level terminate one-shot
+                            // so the resolved write result becomes the process
+                            // exit value, matching OTP's CP-into-process-exit.
+                            return Some(self.trap_terminating_top_level(future));
+                        }
+                    }
                 } else {
                     self.process.ip + 1
                 };

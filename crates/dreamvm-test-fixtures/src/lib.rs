@@ -1087,6 +1087,19 @@ static HTTPD_MODCHAIN_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_modc
 static HTTPD_ESI_CALLBACKS_BEAM: &[u8] = include_bytes!("../fixtures/httpd_esi_callbacks.beam");
 
 // ---------------------------------------------------------------------------
+// httpd_cgi_probe: differential probe of inets `mod_cgi`. Boots httpd with a
+// `{script_alias, {"/cgi-bin/", Dir}}` and mod_cgi in the chain, seeds an
+// on-disk executable `/bin/sh` CGI script, and drives raw gen_tcp HTTP
+// requests: GET (CGI env-var passing), POST (entity body on the script's
+// stdin), a `Status:` CGI header -> HTTP 201, and HEAD. The script is exec'd
+// via `open_port({spawn, Script}, [binary, stream, {cd, Dir}, {env, Env}])`.
+// Run on DREAM and C BEAM from the IDENTICAL fixture; the normalized
+// byte-streams are diffed. Used by crates/dreamvm/tests/httpd_cgi_diff.rs.
+// Source: sources/httpd_cgi_probe.erl.
+// ---------------------------------------------------------------------------
+static HTTPD_CGI_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_cgi_probe.beam");
+
+// ---------------------------------------------------------------------------
 // tcp_active_once_probe: isolated active-mode socket delivery probe.
 // Tests: listen + spawn-writer + connect + {active, once} + receive {tcp,...}.
 // Source: sources/tcp_active_once_probe.erl.
@@ -1793,6 +1806,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "httpd_serve_probe" => HTTPD_SERVE_PROBE_BEAM,
         "httpd_modchain_probe" => HTTPD_MODCHAIN_PROBE_BEAM,
         "httpd_esi_callbacks" => HTTPD_ESI_CALLBACKS_BEAM,
+        // Differential probe of inets mod_cgi (external executable CGI scripts).
+        "httpd_cgi_probe" => HTTPD_CGI_PROBE_BEAM,
         // Isolated active-mode socket delivery probe.
         "tcp_active_once_probe" => TCP_ACTIVE_ONCE_PROBE_BEAM,
         // controlling_process + active-mode probe.
@@ -2067,6 +2082,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "hooks_SUITE",
         "httpc_client_deep",
         "httpc_surface",
+        "httpd_cgi_probe",
         "httpd_esi_callbacks",
         "httpd_modchain_probe",
         "httpd_serve_probe",

@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-20T19:19:01Z"
-git_commit   = "5f4d47469bd3765ee1185804f560d1e3e5bebe29"
+generated_at = "2026-06-20T19:40:37Z"
+git_commit   = "32a37386d16730be31e48e39acfbf7756def66a9"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -140,6 +140,7 @@ ho_bif_preempt = "868595919b0c2258b44196d86d0e8e884a5cea72ba60abd9b027e163591e0e
 hooks_SUITE = "267f5c8d41b582d111392c5d7d3ae6f81c8960b1acd8783b47f5593a397fc329"
 httpc_client_deep = "b815473524c3ea8e2ed08286c4a9733e8615af31ea3f643cbc587712123fbf90"
 httpc_surface = "ebef80160a022b2d98f6070cf27c50c98cceb5be64e26ec428b08aa08e98d447"
+httpd_cgi_probe = "d37154f55c4a0f411adfaf0469a05fbe7753f3af0ac15fd66936a31dfa944cb3"
 httpd_esi_callbacks = "4820c764758fb0db189da33fbc93dd51b4a4482355736fc3152dc829eeb0d177"
 httpd_modchain_probe = "d52528bf8f6e946dd9b089553ddd461983515ba0620f45fa0f048ae8de5105f7"
 httpd_serve_probe = "a6ba93f9a342063112ff5ba24c3ecc0fd4bb382d9051fcc6bb08cae4fe2a753c"

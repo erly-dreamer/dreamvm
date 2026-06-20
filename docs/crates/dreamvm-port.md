@@ -67,6 +67,21 @@ tests), `trap_io` falls back to synchronous `block_on`. Matches OTP's
 `erts_port_command` which suspends the BEAM process until the port accepts the
 command.
 
+> Tail-position trap-resume (mod_cgi fix). `port_command/2` is NOT a
+> higher-order BIF. When it traps in *tail* position (a `call_ext_only`, e.g.
+> `mod_cgi:send_request_body_to_script/2` whose last expression is
+> `port_command(Port, EntityBody)`), the interp's port intercept
+> (`dreamvm-interp::try_intercept_port`) pops the tail-caller's return frame and
+> resumes at its continuation -- mirroring OTP's CP-into-tail-caller semantics
+> and the file-async tail-trap path. The earlier code parked with
+> `resume_ip = APPLY_FUN_RETURN_SENTINEL` without arming the sentinel-return
+> one-shot, so the resume dispatched straight into the out-of-range sentinel ip
+> (`InstructionPointerOutOfRange { ip: u64::MAX }`) -- the apply-fun barrier is
+> for HO-BIF closure bodies (`pending_apply_fun`), which a port BIF never has.
+> Pinned by `dreamvm-sched`'s
+> `tail_position_port_command_trap_resumes_into_caller` and end-to-end by
+> `dreamvm`'s `httpd_cgi_diff` (mod_cgi POST -> stdin body).
+
 ## Implemented (v0.6-IN items closed)
 
 - `open_port/2` for `{spawn, Cmd}` (via `/bin/sh -c Cmd`, matching C BEAM
