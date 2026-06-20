@@ -676,19 +676,9 @@ remaining work items.
 - `prim_tty:isatty/1`: intercept in place; real check deferred.
 - `zlib:*` -- verify full OTP `zlib.beam` coverage on the next
   consumer touch (the common surface is implemented via flate2).
-- **`peer` module substrate.** The `standard_io` connection self-spawn
-  routing is CLOSED (2026-06-20 peer lane): `peer:start` resolves the
-  child emulator from `init:get_argument(progname)` -- the DREAM binary
-  itself -- and execs it via `open_port({spawn_executable, <dream>},
-  {args, ["-sname", N, "-user", "peer"]})`. The spawned child's argv[0]
-  is the DREAM binary's own name (not an `erl` shim symlink), so it used
-  to fall through to clap and die with `unexpected argument '-s'`
-  (exit 2 -> `peer:start` `{boot_failed,{exit_status,2}}`).
-  `main::is_peer_self_spawn` now routes a self-spawn (argv[0] == the
-  canonical `current_exe()` absolute path AND a `-sname`/`-name` node
-  flag present) through `run_as_erl`, so the child boots a node. Pinned
-  by `crates/dreamvm-cli/tests/dream_peer_standard_io.rs` (`#[ignore]`,
-  spawns a child). Remaining:
+- **`peer` module substrate.** `peer:start(#{connection => standard_io})`
+  spawns + boots a child node on DREAM (the self-spawn argv[0] routing landed
+  2026-06-20), but `peer:call` does not yet round-trip. Remaining:
   - **THE `standard_io` blocker: `open_port({fd, In, Out}, ...)` is
     unsupported (`{error, badarg}`).** The booted peer child runs
     `peer:io_server/0`, whose control channel is `open_port({fd, 0, 1},
@@ -710,38 +700,10 @@ remaining work items.
     connects back via epmd, `nodes()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
-- `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
-  ERLY-OWNED cluster). Single-node `net_adm:ping/1` -> `pang` is
-  already correct. The `names/0` `inet_gethost_native` CRASH is CLOSED
-  (2026-06-20 resolver lane): the exported `inet:gethostbyname/3` (the
-  hop `erl_epmd:getepmdbyname/2` reaches at `erl_epmd.erl:152`) was not
-  intercepted -- its body's *local* call to `gethostbyname_tm/3` bypasses
-  the BIF dispatch (only `call_ext` fires it), so the public arity-3 path
-  crashed `{could_not_start_server,inet_gethost_native}` under the default
-  `[native]` lookup despite the `_tm/3` intercept. Fixed by intercepting
-  `inet:gethostbyname/3` (+ `inet:gethostname/1`, was `function_clause`).
-  Guard: `dreamvm-cli`'s `dream_net_adm_names_diff.rs`. Both of the prior
-  GENUINE residuals are now CLOSED (2026-06-20 connect-resume/boot-probe
-  lane; both tractable in-VM, NEITHER needed the port-driver host):
-  - **Resolver domain default `"nodomain"` -- CLOSED** via an
-    `inet_udp:open/1,2` + `inet_udp:close/1` boot intercept (`udp.rs`):
-    `inet_config:set_hostname/0`'s probe `inet_udp:open(0,[])` now routes
-    to DREAM's real in-VM UDP resource, so the boot takes the OTP-correct
-    `{ok, U}` clause and a dotless hostname keeps domain `[]` (not
-    `"nodomain"`). The intercept degrades to `{error, eafnosupport}` as a
-    VALUE (never raises) in the no-runtime kernel-boot harness, falling
-    through to the OTP `{ok, []}` fallback exactly as the old stub did.
-  - **`gen_tcp:connect` default-`{active, true}` delivery -- CLOSED**
-    (NOT a connect-resume defect: the trap resumes correctly; the prior
-    "connect hangs" framing was wrong). OTP `connect_options/2` defaults a
-    connected socket to `{active, true}`, but DREAM never armed the
-    active-mode reader, so `erl_epmd:names/1`'s active-mode `receive` of
-    the NAMES reply blocked forever. Fixed by parsing the connect-opt
-    active mode and arming the reader on-slot in the scheduler's
-    `resume_completed_traps` (the connect trap future runs off-slot where
-    the `socket_delivery` registry is not installed, so it parks the mode
-    for the scheduler to arm). Guard:
-    `dream_inet_connect_active_boot_diff.rs`.
+- `net_adm:names/0,1` over a real cluster (the multi-node NAMES round-trip,
+  gated on `rpc:call` from the ERLY-OWNED cluster). Single-node `net_adm:ping/1`
+  -> `pang`, the `inet_gethost_native` crash, the `"nodomain"` resolver default,
+  and the `gen_tcp:connect` default-`{active,true}` delivery are all closed (2026-06-20).
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in
@@ -794,9 +756,9 @@ Modules confirmed gap-free / pure-Erlang-auto-load: `math`, `lists`,
 `sets`, `ordsets`, `gb_trees`, `gb_sets`, `queue`, `io_lib`, `filename`,
 `string` (unicode API). NOT-YET-SWEPT at per-BIF resolution (research
 thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
-`observer`, `runtime_tools`, `inet_db`, `dets`, `logger`. (`mnesia` swept
-2026-06-20 single-node + 2-node; `dialyzer`/`typer` drop-in verified;
-`file`/`re`/`zlib`/`unicode`/`net_kernel` swept this campaign.)
+`observer`, `runtime_tools`. (`mnesia`/`inet_db`/`dets`/`logger`/`file`/`re`/
+`zlib`/`unicode`/`net_kernel` swept this campaign; `dialyzer`/`typer` drop-in
+verified.)
 
 ### Stdlib data-structure differential sweep (2026-06-14)
 
@@ -863,11 +825,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   `erl` / acceptance paths resolve it; only the bare `run` convenience
   default is affected. Low priority CLI default-codepath polish.
 
-The collection/data-structure stdlib surface is OTP-faithful; the
-remaining io-encoding residuals are above (the `dream escript` `~ts` UTF-8
-follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
-`-noshell` standard_io latin1 down-code shipped.
-
 - `rand:` native module (`dreamvm-bif-erlang::rand_mod`) residual surface.
   The core seeded-reproducibility spine is OTP-faithful (verified vs pinned
   OTP 29.0.1): `exsss`/`exrop`/`exsp` `uniform/0,1` + `uniform_s/1,2` (incl.
@@ -915,106 +872,28 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   Promote a real `socket_nif` host only if a consumer needs the `socket:*` API
   directly (gated `dream_socket_module_diff.rs`).
 
-- **ssh DREAM-client <-> FOREIGN (OTP/OpenSSH) daemon: handshake reaches the
-  escalated reader-starvation cliff (negotiation/crypto/badarg ALL CLOSED).**
-  **VERDICT 2026-06-20 (foreign-peer ssh-client lane re-verification, hermetic
-  DREAM-client -> mise OTP 29.0.1 `ssh:daemon` loopback):** the original
-  `error:badarg` / KEXINIT-parse / negotiation framing of this entry is RESOLVED.
-  There is no badarg, no decode gap, no negotiation gap, and no missing crypto
-  primitive. DREAM's ssh client now negotiates AND completes the full
-  POST-QUANTUM hybrid kex `mlkem768x25519-sha256` + `rsa-sha2-512` host key +
-  `AEAD_AES_256_GCM` against a foreign OTP daemon; on a landed connection
-  `ssh:connection_info/2` reports an algorithm proplist byte-identical to the OTP
-  baseline client, and the session-channel `exec` round-trip echoes correctly
-  (7/8 with a FRESH daemon per attempt on an idle box; clean DREAM stderr on
-  every run). The intervening fixes that closed it: ML-KEM-768 landed in
-  `dreamvm-bif-crypto` (so `crypto:supports(kems)` is now
-  `[mlkem512,mlkem768,mlkem1024]`, NOT `[]` -- DREAM now OFFERS and BACKS
-  `mlkem768x25519-sha256`, refuting the prior "mlkem pruned, negotiates
-  curve25519" note); the `crypto:on_load` -> `load_nif/2` -> `ok` commit fix
-  (dreamvm-interp); and the `SocketDeliveryWaker` fan-out at the scheduler park
-  sites (dreamvm-sched/inet/ssl). The SOLE remaining residual is the ESCALATED
-  single-scheduler reader-starvation / dispatch-cliff: an idle stall to
-  `{error,timeout}`, and -- only under heavy long-lived-daemon contention -- an
-  occasional `strict-kex send_sequence=1 recv_sequence=2` that is the SAME
-  delivery-timing race wearing a second mask (a buffered read straddling the
-  active-once re-arm), not a framing/crypto fault. Tracked with the escalated
-  Gate-2 dispatch-cliff item; do NOT re-open as a crypto/negotiation bug. Live
-  gate: `dream_ssh_client_handshakes_against_otp_daemon` (`#[ignore]` for the
-  cliff) + the deterministic `dream_ssh_client_offers_pq_hybrid_kex`
-  (dreamvm-cli). HISTORICAL detail (the 2026-06-19 root-cause arc) below.
-  **The "KEXINIT binary-decode divergence" hypothesis is
-  REFUTED (2026-06-19).** A real OTP 29.0.1 `ssh:daemon` first-KEXINIT payload
-  was captured off the wire (898 bytes: post-quantum `mlkem768x25519-sha256` +
-  `kex-strict-s` name-lists, empty trailing language lists, `Cookie:128` integer
-  segment) and replayed through OTP's `ssh_message:decode/1` ->
-  `decode_kex_init/3` (verbatim, macros expanded) on DREAM. **DREAM decodes
-  these exact bytes to the SAME 14-tuple OTP returns** -- the framing math
-  (`get_length`/`payload`), the `Cookie:128` segment, `binary:split(.., [global])`
-  with empty name-lists, and the trailing bool+uint32 all round-trip byte-exact.
-  The original `handle_packet_part` attribution is a misread of
-  ssh_connection_handler.erl:1166-1184, where one `try/catch` wraps BOTH
-  `handle_packet_part` AND the inner `ssh_message:decode` (also note
-  `set_kex_overload_prefix` is a no-op for KEXINIT/op=20). So the real `badarg`
-  is DOWNSTREAM of decode -- algorithm negotiation (`handle_kexinit_msg` ->
-  `select_algorithm`/`verify_algorithm`, the `mlkem768x25519` / strict-kex /
-  ext-info offer) or a missing kex primitive -- NOT a binary-decode bug. Regression
-  guard committed: `ssh_kexinit_decode` fixture + `dreamvm-interp` test (proves
-  the decode, run via the scheduler path the live client uses).
-  **ROOT-CAUSED 2026-06-19 (hermetic DREAM-client -> OTP-daemon loopback, mise
-  OTP 29.0.1): the blocker is NEITHER mlkem NOR negotiation NOR any crypto/decode
-  gap -- it is a SCHEDULER / SOCKET-DELIVERY TIMING RACE in
-  `dreamvm-sched`/`dreamvm-resources` (NOT crypto, NOT ssh-config).** Evidence:
-  (1) **mlkem hypothesis REFUTED.** DREAM's `crypto:supports()` returns
-  `kems => []`, so OTP's `ssh_transport:select_crypto_supported/1` PRUNES
-  `mlkem768x25519-sha256` (it requires `{kems,mlkem768}`) from DREAM's *own*
-  offer -- DREAM never offers it. The negotiated kex is `curve25519-sha256`
-  (verified on the wire), which DREAM fully backs via
-  `crypto:generate_key(ecdh,x25519)` + `compute_key(ecdh,_,_,x25519)`
-  (x25519-dalek, byte-identical to OTP). ML-KEM-768 (FIPS 203) is NOT needed for
-  DREAM<->OTP and should NOT be implemented for this lane.
-  (2) **All crypto primitives the curve25519 path uses verified byte-identical to
-  OTP on DREAM:** `generate_key(ecdh,x25519)`, `compute_key`, `hash(sha256)`,
-  `bytes_to_integer`, `mac(hmac,sha256)`, `hash_equals`, and the
-  `crypto_init`/`crypto_update` + `crypto_one_time` aes_256_ctr roundtrip
-  (cipher output matches OTP exactly; `crypto_init` returns an opaque non-`Ref`
-  handle but the context works).
-  (3) **The failure is timing-dependent, not deterministic.** A plain
-  DREAM-client->OTP-daemon `ssh:connect` deterministically `{error,timeout}`s OR
-  raises `error:badarg` ("Bad packet: Couldn't decrypt", state
-  `{kexinit,client,init}`, ssh_connection_handler.erl:1278 -- the OUTER
-  decrypt/unpack catch, BEFORE decode). But ANY perturbation that keeps the
-  scheduler hot makes it COMPLETE the full handshake `{ok,_}` (KEXINIT/ECDH_INIT
-  30 / ECDH_REPLY 31 / NEWKEYS 21 / encrypted auth+channel all flow): inserting a
-  re-chunking TCP MITM proxy = always `{ok,_}`; adding a raw debug-logger handler
-  = `{ok,_}`; a busy background `erlang:yield` loop = mixed `{ok}`/`timeout`/
-  `badarg` across runs. So the bytes are CORRECT (MITM relays them unchanged and
-  it works); the bug is WHEN/HOW the buffered socket bytes reach the ssh handler
-  process relative to its `{active,once}` re-arm. The active-mode reader
-  (`dreamvm-bif-inet::resource::spawn_socket_reader`) pushes `SocketMessage`s onto
-  an mpsc channel from a tokio reactor thread; the scheduler drains them at slot
-  boundaries (`socket_delivery::drain_where` in `dreamvm-sched`); the
-  `active`-credit gating (one credit per packet) is correct, so the suspect is the
-  wakeup/park interaction between the reactor push and a parked scheduler/handler
-  (`park_for_io` 10ms notify-select) -- a buffered read landing while the handler
-  is parked in `receive {tcp,S,_}` and the scheduler has gone idle, or two reads
-  coalescing across the active-once boundary.
-  **FIXED 2026-06-19 for DREAM<->DREAM** (the socket-delivery wakeup seam: a
-  `SocketDeliveryWaker` fan-out poking `SchedulerIo::socket_delivery_notify` at
-  both park sites, so a parked scheduler drains a buffered active-mode read in one
-  loop trip instead of waiting out the bounded re-poll). The
-  DREAM-client<->OTP-server case UNDER LOAD is the escalated reader-starvation /
-  Gate-2 dispatch cliff. Clean follow-on: wire the TLS reader
-  (`dreamvm-bif-ssl::spawn_tls_socket_reader`) to the same waker. **SEPARATE
-  defect found en route (NOT the ssh blocker, file it):** the single-process
-  `Vm::call` path
-  (`call_function`/`call_function_with_policy`) never seeds `process.module_table`,
-  so applying a CROSS-MODULE closure (e.g. any `lists:foldr/foldl/map(F, ..)`
-  where `F` is a closure from the caller's module) raises `undef` -- OTP runs it.
-  Same-module closure apply and the scheduler path both work; the gap is the
-  no-scheduler convenience entry not having an `Arc<DreamModule>` table to resolve
-  the closure's defining module. Fix is more invasive (Vm stores `DreamModule`
-  by value, would need an Arc-table) -- separate ticket, hot-path-sensitive.
+- **ssh DREAM-client <-> FOREIGN (OTP/OpenSSH) daemon under load: the escalated
+  reader-starvation cliff.** The handshake itself works (DREAM's client completes
+  the full PQ-hybrid kex `mlkem768x25519-sha256` against a foreign OTP daemon,
+  exec round-trip echoes); the SOLE residual is the escalated single-scheduler
+  reader-starvation / dispatch-cliff -- an idle stall to `{error,timeout}` and,
+  only under heavy long-lived-daemon contention, an occasional strict-kex
+  send/recv sequence desync that is the same delivery-timing race (a buffered
+  read straddling the active-once re-arm), not a framing/crypto fault. Tracked
+  with the escalated Gate-2 dispatch-cliff item; do NOT re-open as a
+  crypto/negotiation bug (`dream_ssh_client_handshakes_against_otp_daemon` stays
+  `#[ignore]`d on it). Clean follow-on: wire the TLS reader
+  (`dreamvm-bif-ssl::spawn_tls_socket_reader`) to the same `SocketDeliveryWaker`
+  the gen_tcp reader uses.
+- **`Vm::call` cross-module-closure `undef` (genuine open bug).** The
+  single-process `Vm::call` path (`call_function`/`call_function_with_policy`)
+  never seeds `process.module_table`, so applying a CROSS-MODULE closure (e.g.
+  `lists:foldr/foldl/map(F, ..)` where `F` is a closure from the caller's module)
+  raises `undef` where OTP runs it. Same-module closure apply and the scheduler
+  path both work; the gap is the no-scheduler convenience entry lacking an
+  `Arc<DreamModule>` table to resolve the closure's defining module. Fix is
+  invasive (Vm stores `DreamModule` by value, would need an Arc-table) -- hot-path
+  sensitive.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and
@@ -1948,23 +1827,11 @@ direction already settled.
 User-facing documentation gaps. These do not gate the v0.6 code
 work but block external evaluators and BEAM-user migration.
 
-- **`mix test` against DREAM** explicit empirical scenario entry.
-  **2026-06-18: the full first-day flow is GREEN end-to-end.** `mix new
-  myapp` -> `mix compile` -> `mix test` all succeed and match the C BEAM
-  oracle: `mix new` writes the full file set; `mix compile` emits
-  "Compiling 1 file (.ex)" + "Generated myapp app" and produces
-  `Elixir.Myapp.beam`; `mix test` runs ExUnit to `2 passed (1 doctest, 1
-  test)`, exit 0 (DREAM reports `max_cases: 2` = `schedulers_online * 2`
-  vs C BEAM's 64 -- single-scheduler, informational only). The
-  2026-06-17 `doctest`-not-loaded failure is RESOLVED (the spawn-autoload
-  / module-loading + `erlang:'!'/2` + apply/3 fixes landed 2026-06-18
-  closed it). A multi-module project whose test starts a GenServer using
-  `cast`/`handle_cast` (the realistic app shape) ALSO passes now: it
-  previously crashed the VM intermittently (SIGSEGV), root-caused by ASan to
-  the ETS write-side ownership-boundary escape (`ets:update_element` storing a
-  shared `clone`) and fixed 2026-06-18 (see `## Arena`). Remaining UNVERIFIED
-  for more complex suites: `meck`/`code:load_binary/3` mocking,
-  `telemetry`-instrumented tests, and large multi-module ExUnit suites.
+- **`mix test` against DREAM -- complex-suite residuals.** The first-day flow
+  (`mix new` -> `mix compile` -> `mix test`) + a GenServer-using multi-module
+  project run GREEN matching C BEAM. Remaining UNVERIFIED for more complex
+  suites: `meck`/`code:load_binary/3` mocking, `telemetry`-instrumented tests,
+  and large multi-module ExUnit suites.
 - **`tprof` end-to-end** -- gaps documented in the tprof probe;
   fold into `docs/profilers-guide.md` when closed.
 
@@ -2375,9 +2242,9 @@ First sweep landed 2026-06-12: findings in `## Stdlib BIFs / Stdlib
 coverage gaps (2026-06-12)` above. The 2026-06-20 campaign swept
 `file`/`unicode`/`re`/`zlib`/`net_kernel`/`mnesia` (+ binary, string,
 math, ETF, integer/bitop, term-ordering, ets, bit-syntax, lists, maps,
-crypto, ssl, timer, decode_packet, etc.). Modules not yet swept at
-per-BIF resolution: `filename`, `sasl`, `observer`, `runtime_tools`,
-`inet_db`, `dets`, `logger`.
+crypto, ssl, timer, decode_packet, inet_db, dets, logger, eldap, snmp,
+diameter, megaco, ftp, tftp, xref, dialyzer, json, etc.). Modules not yet
+swept at per-BIF resolution: `filename`, `sasl`, `observer`, `runtime_tools`.
 
 ## 2. Tooling persona empirical loop
 Install DREAM via mise. Run a BEAM developer's first-day flow:
