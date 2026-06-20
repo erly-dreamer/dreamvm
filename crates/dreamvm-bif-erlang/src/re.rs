@@ -464,6 +464,12 @@ struct CompileFlags {
     anchored: bool,        // prepend `\A`
     no_auto_capture: bool, // rewrite unnamed `(` to `(?:`
     firstline: bool,       // prepend `(?<![\s\S]*\n)` (start before first \n)
+    /// `export` -- return an exportable `{re_exported_pattern, ...}` tuple
+    /// instead of a plain `mp()` resource. Elixir's `Regex.__escape__/1`
+    /// (`lib/elixir/lib/regex.ex`) calls `:re.compile(source, [:export | opts])`
+    /// at AST-escape time on OTP 28.1+, then re-materialises the pattern via
+    /// `:re.import/1` at run time. See [`compile_inner`] for the export path.
+    export: bool,
 }
 
 /// Parse `re:compile/2` options into [`CompileFlags`].
@@ -529,6 +535,10 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
                         // Silently accepted at compile time (only meaningful
                         // at run/match time or as metadata).
                         "newline" => {}
+                        // `export` requests an exportable `{re_exported_pattern,
+                        // ...}` tuple (handled in `compile_inner`); not a builder
+                        // flag. Elixir's `Regex.__escape__/1` relies on this.
+                        "export" => f.export = true,
                         _ => return None,
                     },
                     ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -1235,6 +1245,26 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
     // ungreedy 503.
     match build_regex_with_flags(&pattern_str, &flags) {
         Ok(re) => {
+            if flags.export {
+                // OTP returns an exportable 5-tuple
+                // `{re_exported_pattern, HeaderBin, SourceBin, OrigOpts,
+                // EncodedBin}` (probed OTP 29.0.1). DREAM is not PCRE2-backed,
+                // so the header (idx 1) and encoded-blob (idx 4) binaries carry
+                // no engine state -- `:re.import/1` recompiles from `SourceBin`
+                // (idx 2) under `OrigOpts` (idx 3) regardless. OTP keeps the
+                // `export` atom in the recorded opts; so does DREAM, and
+                // `re:import/1` strips it before recompiling.
+                let source_bin =
+                    Term::binary(term_to_bytes(pattern, flags.unicode).unwrap_or_default());
+                let exported = Term::tuple(vec![
+                    atom_named("re_exported_pattern"),
+                    Term::binary(Vec::new()),
+                    source_bin,
+                    options.clone(),
+                    Term::binary(Vec::new()),
+                ]);
+                return Ok(ok_tuple(exported));
+            }
             let mp = Term::resource(CompiledRegex::new(re).into_resource_ref());
             Ok(ok_tuple(mp))
         }
@@ -3153,6 +3183,76 @@ mod tests {
             bin("blob"),
         ]);
         assert!(bif_re_import_1_inner(bad).is_err());
+    }
+
+    #[test]
+    fn re_compile_export_returns_re_exported_pattern_tuple() {
+        // Elixir's `Regex.__escape__/1` calls
+        // `:re.compile(source, [:export | opts])` at AST-escape time on
+        // OTP 28.1+. Without the `:export` arm this returned `{error, badopt}`,
+        // breaking EVERY `~r` sigil with a `MatchError` in `Regex.__escape__/1`.
+        // The exportable shape mirrors OTP 29.0.1's 5-tuple
+        // `{re_exported_pattern, HeaderBin, SourceBin, OrigOpts, EncodedBin}`.
+        let result = bif_re_compile_2_inner(bin(r"\d+"), list(vec![atom("export")])).unwrap();
+        let ReprView::Tuple(ok) = result.view() else {
+            panic!("expected {{ok, _}}, got {:?}", result);
+        };
+        assert_eq!(ok.len(), 2);
+        assert!(matches!(ok[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"));
+        let ReprView::Tuple(exp) = ok[1].view() else {
+            panic!("export payload must be a tuple, got {:?}", ok[1]);
+        };
+        assert_eq!(exp.len(), 5, "exported tuple is a 5-tuple");
+        assert!(
+            matches!(exp[0].view(), ReprView::Atom(a) if a.atom().as_str() == "re_exported_pattern")
+        );
+        // idx 2 carries the original source so `re:import/1` can recompile.
+        assert_eq!(exp[2], bin(r"\d+"));
+    }
+
+    #[test]
+    fn re_compile_export_round_trips_through_import() {
+        // The full Elixir path: compile with `:export`, then re-materialise the
+        // MP via `re:import/1`, then run. This is exactly what
+        // `Regex.__escape__/1` + `Regex.__import_pattern__/1` do at module-load
+        // and call time. The recompiled MP must be a usable matching regex.
+        let exported = bif_re_compile_2_inner(bin(r"(\d+)"), list(vec![atom("export")])).unwrap();
+        let ReprView::Tuple(ok) = exported.view() else {
+            panic!("expected {{ok, _}}");
+        };
+        let mp = bif_re_import_1_inner(ok[1].clone()).expect("import of exported pattern");
+        let r = bif_re_run_3_inner(
+            bin("ab123cd"),
+            mp,
+            list(vec![Term::tuple(vec![
+                atom("capture"),
+                atom("all"),
+                atom("list"),
+            ])]),
+        )
+        .unwrap();
+        let ReprView::Tuple(m) = r.view() else {
+            panic!("expected {{match, _}}, got {:?}", r);
+        };
+        assert!(matches!(m[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match"));
+    }
+
+    #[test]
+    fn re_compile_export_preserves_caseless_through_round_trip() {
+        // `:export` must not swallow the other compile options: the exported
+        // tuple records them in OrigOpts (idx 3) and `re:import/1` honours them.
+        let exported =
+            bif_re_compile_2_inner(bin("hello"), list(vec![atom("export"), atom("caseless")]))
+                .unwrap();
+        let ReprView::Tuple(ok) = exported.view() else {
+            panic!("expected {{ok, _}}");
+        };
+        let mp = bif_re_import_1_inner(ok[1].clone()).expect("import of exported pattern");
+        let r = bif_re_run_2_inner(bin("HELLO"), mp).unwrap();
+        let ReprView::Tuple(m) = r.view() else {
+            panic!("expected {{match, _}}, got {:?}", r);
+        };
+        assert!(matches!(m[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match"));
     }
 
     // -----------------------------------------------------------------------
