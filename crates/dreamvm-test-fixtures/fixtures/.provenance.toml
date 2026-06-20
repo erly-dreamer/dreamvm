@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-20T07:51:09Z"
-git_commit   = "2a149b0542547dbc67f0ce73b309fb752edc7921"
+generated_at = "2026-06-20T09:23:10Z"
+git_commit   = "893f6208a43ea05d71c272fbdff75acc390c7921"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -128,6 +128,7 @@ g7_transient_driver = "71ce5be7405665882fb9b6bef5c2378d7114df3e0e107d89077558724
 g7_transient_sup = "62ef127dbae5bd0dadaea2a7f5d3f1c79ea9d780df3179e40d98072fe9d7067d"
 gc_stats_probe = "f625d5c3d0a9108d7ba326cddeaac66a0885ddbed05405b592c2f977605e61eb"
 gc_stress = "0093ca377626ebe2ef4ff94fe17470a321b5640797939ac991f0aaaccac5d360"
+ge_sup_driver = "07d3003c017362392af8eaee37d85289b7cb9aea06eac59543c9ba9e00e092dd"
 gen_event_probe = "2b84b48b0e60fe976d3bb8cb8bba5cbbbc7a9daad9f9baa4f3f502b6aba08218"
 guards = "78930d2b025fa984430df35db3445ef01d8db987b7b106b24f4dd1acb88e563a"
 ho_bif_oracle = "526f0f5af76b36ac4b20f541153ec9dc08ac1dec4c670ac93451626d3a74242e"
@@ -164,6 +165,7 @@ os_mon_callback_probe = "85df6e79114307ee5e5e5733b5b6df05de527f21d3c5db81618f505
 parallel_pool_apply_test = "760e04b5b2ea3ecc0d32dcaa2a371ff5941d26a0d3f939ac636087342ccbc52b"
 ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9cd8"
 proc_info_self_my_info = "1c37b576a37e67d5554721c9bde5e82e630307530245e1d3f5f7ce229e993087"
+proc_lib_adv_driver = "abdd5359926e82a8882453e3b7af93ab57e036e783ddd86d5db8bc379fb7d29c"
 process_info_cross_list = "b8125bfe9a4b0f53977a063bfd41fea8ab51d7b843dad6bc545b4a5bd243f81d"
 process_info_cross_o4b = "ddd142f6e2faefb1c2fc5aeed5b4376fc5d31470836d71e1324bde7f01606004"
 process_info_cross_o4c = "6b3eea4ed74993526f84f68321c25e5b55671e5398962994f9a1d5456a7eca25"
@@ -204,6 +206,8 @@ ssh_kexinit_decode = "742e8a20d88346aeb9a0a22a69994273de5068102b99d2e4d299a73831
 stacktrace_fidelity = "3f4361464cd29e2575b0c92455914a7396d813955e52280ec62d408bae8bb4b2"
 statistics_profile_probe = "bc609d08d559c23424f4fa4c6c9746ea488a336db7c2caf71421366b44708d55"
 string_differential = "a11fc28d4c7801dd1bbb5e2a0205658b3de9a04270ad796ae25da5cf38eef513"
+sys_adv_driver = "cbc81a1ce9a3dca3881d8f9d59ceace6b5e220de1e7cda3ed54e48cb0dfe58a6"
+sys_adv_srv = "b41625b64c6dc51aaafbc0e7dca528024bfce3f972e2a9649852d3b531a43a85"
 system_monitor_large_heap = "3c7a6e8c32d86d74db553e88945a51a68c332f48f67389228f06c33145af6796"
 system_monitor_long_gc = "6342d52ada25fb2a5c16d68f8a7b77a6e9d347c8043d2dde8209d22e68097580"
 system_monitor_long_message_queue = "def9289d03a0abf9af19c3c1baf252c658d5fa2eeca68f69625b744fa1e9587b"

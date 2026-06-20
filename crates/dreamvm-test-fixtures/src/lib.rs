@@ -927,6 +927,15 @@ static SEQ_TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/seq_trace_even
 static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe.beam");
 
 // ---------------------------------------------------------------------------
+// gen_event ADVANCED differential driver: supervised-handler crash semantics.
+// Proves add_sup_handler delivers {gen_event_EXIT, Handler, Reason} on handler
+// crash, handler-crash isolation (a sibling plain handler survives + the
+// manager stays alive), and the remove_handler return form.
+// Source: sources/ge_sup_driver.erl. Compiled against OTP 29.0.1 (mise-pinned).
+// ---------------------------------------------------------------------------
+static GE_SUP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/ge_sup_driver.beam");
+
+// ---------------------------------------------------------------------------
 // os_mon application no-op + LiveDashboard callback probe (observability O-6).
 //
 // Proves application:ensure_all_started(os_mon) succeeds on DREAM (no C ports)
@@ -1199,6 +1208,23 @@ static R2_SYS_CHAIN_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_chai
 static R2_SYS_GEN_SERVER_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_gen_server.beam");
 static R2_SYS_GEN_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_gen_statem.beam");
 static R2_SYS_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_supervisor.beam");
+
+// ---------------------------------------------------------------------------
+// sys ADVANCED introspection differential: replace_state / statistics / log /
+// get_state-2 / get_status-2 / no_debug over a real gen_server (the surface the
+// R2 sys-chain does not exercise). Driver + callback module.
+// Compiled from sources/sys_adv_*.erl against OTP 29.0.1.
+// ---------------------------------------------------------------------------
+static SYS_ADV_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/sys_adv_driver.beam");
+static SYS_ADV_SRV_BEAM: &[u8] = include_bytes!("../fixtures/sys_adv_srv.beam");
+
+// ---------------------------------------------------------------------------
+// proc_lib ADVANCED differential: $ancestors / $initial_call seeding,
+// initial_call/1, translate_initial_call/1 (incl. gen_server -> user module),
+// the init_ack handshake, and proc_lib:format/1 on a crash report (the suspect
+// VM-crash path). Source: sources/proc_lib_adv_driver.erl, OTP 29.0.1.
+// ---------------------------------------------------------------------------
+static PROC_LIB_ADV_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/proc_lib_adv_driver.beam");
 
 // ---------------------------------------------------------------------------
 // R3 install_release end-to-end fixtures (release-handling design doc §4 R3).
@@ -1613,6 +1639,11 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "r2_sys_gen_server" => R2_SYS_GEN_SERVER_BEAM,
         "r2_sys_gen_statem" => R2_SYS_GEN_STATEM_BEAM,
         "r2_sys_supervisor" => R2_SYS_SUPERVISOR_BEAM,
+        // gen_event / proc_lib / sys ADVANCED differential drivers.
+        "ge_sup_driver" => GE_SUP_DRIVER_BEAM,
+        "proc_lib_adv_driver" => PROC_LIB_ADV_DRIVER_BEAM,
+        "sys_adv_driver" => SYS_ADV_DRIVER_BEAM,
+        "sys_adv_srv" => SYS_ADV_SRV_BEAM,
         // R3 install_release end-to-end fixtures.
         "r3_install_release_driver" => R3_INSTALL_RELEASE_DRIVER_BEAM,
         "r3_relup_server" => R3_RELUP_SERVER_BEAM,
