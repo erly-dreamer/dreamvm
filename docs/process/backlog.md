@@ -328,6 +328,26 @@ observable-vs-latitude split) is decided in
 `docs/design/reduction-cost-model.md`. The entries below are the
 remaining work items.
 
+- **Minor-GC `young_limit` / major-GC `old_limit` runaway in a long-running
+  allocating process (latent; found 2026-06-20 during the escript-memory
+  root-cause).** In `dreamvm-gc/src/heap.rs`: the minor-GC `young_limit` grows
+  to fit total slot CHURN (garbage included), not survivors, and `old_limit`
+  grows lockstep so a major sweep never fires -- so a process that allocates a
+  lot of short-lived garbage over a long run accumulates promotions in the old
+  region forever (heap monotonically grows even though live set is bounded).
+  Prototyped + reverted during the escript fix because (a) fixing it did NOT
+  reduce that blowup (the O(n^2) HAMT-copy in the map-update opcodes dominated,
+  now fixed) and (b) it carries GC-correctness regression risk. Real latent
+  bug; size `young_limit` to survivors + let `old_limit` decouple so a major
+  sweep fires. Needs the GC-stress + `garbage_collect` battery to stay green.
+- **`maps:put/3` BIF O(n^2)-in-a-loop perf (not memory).** `bif_maps_put`
+  does `as_map().into_owned()` -- sorts the whole HAMT to a Vec then rebuilds --
+  so repeated `maps:put` in a fold is O(n^2) time. Does NOT balloon memory (each
+  result replaces the accumulator and is GC'd; 486MB for 50k puts), so it is a
+  perf item, not the escript-memory bug (which was the map-update *opcodes*
+  deep-copying the whole HAMT, fixed 2026-06-20). Make `maps:put` a persistent
+  O(log n) HAMT insert like the opcode path now does.
+
 - **Allocation-pressure GC trigger -- per-BIF budget RESIDUAL.** The
   mid-slot allocation-pressure trigger landed (a per-slot soft cap armed at
   `young_limit`; the interpreter's reduction-boundary check forces an early
