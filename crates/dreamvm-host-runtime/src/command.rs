@@ -185,6 +185,24 @@ pub enum HostCommand {
         /// The decoded protocol term (`{discover, Peer, Version}` etc.).
         term: EtfTerm,
     },
+    /// A local member process exited: remove it from every group in every
+    /// scope and notify subscribers, exactly as OTP's scope `gen_server` does
+    /// on the member's `{'DOWN', ...}` (`pg.erl::handle_info({'DOWN', MRef,
+    /// process, Pid, _Info}, ...)`).
+    ///
+    /// Node-level (no scope): a member can belong to groups in any number of
+    /// scopes, so this fans out to every scope registry. On single-node DREAM
+    /// the host's own erly node never observes the DREAM process exit (the
+    /// member is a scheduler process, not an erly-node mailbox), so the
+    /// scheduler is the authority that drives this -- the
+    /// auto-removal-on-death the scope's member monitoring guarantees.
+    ///
+    /// Fire-and-forget: the removal + subscriber `leave` notifications happen
+    /// asynchronously (notifications are drained via [`HostEvent`]).
+    MemberDown {
+        /// The exited member pid to reap from every group in every scope.
+        pid: ErlPid,
+    },
     /// A cluster peer connected: probe it so the overlay syncs.
     ///
     /// Node-level (no scope): a node coming up affects every scope's overlay, so

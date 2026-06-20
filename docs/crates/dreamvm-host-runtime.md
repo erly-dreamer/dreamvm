@@ -67,6 +67,15 @@ wrapper) is the shape.
   (consuming ERLY-1's sync protocol in `erly-pg-host-tokio`).
 - Lifecycle integration with `dreamvm-node`'s peer pool (C3) and nodedown
   fan-out (C4) so peer connect/disconnect drives the host's remote-view sync.
+- Member auto-removal on death: `PgHostHandle::member_down(pid)` reaps a dead
+  local member from every group in every scope (one `PgHost::leave` per
+  occurrence, so the per-occurrence `leave` notifications and the broadcast
+  delta match OTP's `pg.erl::handle_info({'DOWN', ...})` -- verified against
+  OTP 29.0.1). The host's own erly node cannot observe a single-node DREAM
+  process exit (`Node::monitor` on a scheduler pid records but never fires), so
+  the scheduler is the authority that drives this command. The
+  scheduler-exit -> `member_down` wiring is the same deferred cross-layer seam
+  as the subscriber-cleanup hook (see `dreamvm-bif-pg`'s deferred list).
 
 ## Out of scope
 

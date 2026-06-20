@@ -382,6 +382,20 @@ impl PgHostHandle {
         self.peer_message_in(self.default_scope.clone(), term)
     }
 
+    /// Tell the host a local member process exited: reap it from every group
+    /// in every scope and fire the resulting `leave` notifications.
+    ///
+    /// Fire-and-forget. Driven by the scheduler when a process that joined a pg
+    /// group exits -- the auto-removal-on-death the scope guarantees. On
+    /// single-node DREAM the host's own erly node cannot observe the exit (the
+    /// member lives in the scheduler, not as an erly-node mailbox), so the
+    /// scheduler is the authority. Maps to `PgHost::leave` per group, which
+    /// removes the local occurrences and notifies subscribers, mirroring OTP's
+    /// `pg.erl::handle_info({'DOWN', ...})`.
+    pub fn member_down(&self, pid: ErlPid) -> Result<(), HostRuntimeError> {
+        self.send(HostCommand::MemberDown { pid })
+    }
+
     /// Tell the host a cluster peer connected: probe it so the overlay syncs.
     ///
     /// Fire-and-forget (the discover/local_data exchange completes

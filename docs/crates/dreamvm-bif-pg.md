@@ -234,6 +234,27 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
   by 4 new tests (`cleanup_dead_subscriber_removes_*`, `_is_idempotent`,
   `_does_not_touch_other_subscribers`).
 
+- **Member auto-removal on death (host-runtime mechanism complete; scheduler
+  exit-wiring deferred).** OTP's scope `gen_server` monitors every *member*
+  pid and removes it from all its groups on the member's `{'DOWN', ...}`
+  (`pg.erl::handle_info({'DOWN', ...})`). On single-node DREAM the host's own
+  erly node never observes a DREAM process exit -- a member is a scheduler
+  process, not an erly-node mailbox, so `Node::monitor` on its pid records but
+  never fires (`erly-node-tokio` `core.rs::monitor`, local-pid arm). The
+  mechanism is now in `dreamvm-host-runtime`: `PgHostHandle::member_down(pid)`
+  -> `HostCommand::MemberDown` reaps the pid from every group in every scope
+  (one `PgHost::leave` per occurrence, so the per-occurrence `leave`
+  notifications and the merged-overlay broadcast match OTP exactly -- verified
+  against OTP 29.0.1: a pid joined N times fires N `leave` notifications on
+  death). Covered by `dreamvm-host-runtime`'s `dead_member_*` and
+  `duplicate_join_is_observed_with_multiplicity` tests. The remaining open wire
+  is the scheduler driving `member_down` from a member process's exit -- the
+  same deferred cross-layer seam as the subscriber-cleanup `Signal::Down` hook
+  above, gated on the live `PgHostBifDispatch` interpreter wiring (the
+  single-node `pg:*` BIF path from bytecode is not yet plugged into the
+  interpreter; the host BIF dispatch is exercised directly by the wiring/oracle
+  tests).
+
 ## Dependencies
 
 - `dreamvm-term` (workspace, layer 4). `Term`, `Repr`, `AtomIndex`.

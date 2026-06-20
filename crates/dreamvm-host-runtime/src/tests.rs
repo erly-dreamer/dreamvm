@@ -355,6 +355,187 @@ fn demonitor_stops_notifications() {
 }
 
 // ---------------------------------------------------------------------------
+// Member liveness: auto-removal of a dead member + duplicate-join multiplicity
+// ---------------------------------------------------------------------------
+
+/// A pid joined twice to the same group is listed twice (`pg` allows duplicate
+/// joins -- the multiplicity is observable). A single `leave` removes exactly
+/// one occurrence, leaving the pid still a member. This is OTP's
+/// `pg:get_members` multiplicity contract: two `pg:join(S, G, P)` calls make
+/// `get_members(S, G) =:= [P, P]`, and one `pg:leave(S, G, P)` leaves `[P]`
+/// (verified against OTP 29.0.1).
+#[test]
+fn duplicate_join_is_observed_with_multiplicity() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+
+    let pid = local_pid(1);
+    handle.join(group("g"), vec![pid.clone()]).expect("join 1");
+    handle.join(group("g"), vec![pid.clone()]).expect("join 2");
+
+    assert_eq!(
+        handle.get_members(group("g")).unwrap(),
+        vec![pid.clone(), pid.clone()],
+        "two joins list the pid twice"
+    );
+
+    // One leave removes one occurrence; the pid is still a member.
+    assert!(handle.leave(group("g"), vec![pid.clone()]).expect("leave"));
+    assert_eq!(
+        handle.get_members(group("g")).unwrap(),
+        vec![pid],
+        "one leave removes exactly one occurrence"
+    );
+
+    handle.shutdown();
+}
+
+/// When a member process dies, the scope removes it from *every* group it
+/// belonged to -- the auto-removal-on-death the scope's member monitoring
+/// guarantees. On single-node DREAM the host's own erly node never sees the
+/// DREAM process exit, so the scheduler must tell the host the member died via
+/// [`PgHostHandle::member_down`]; the host then drops the pid from all groups
+/// in all scopes, exactly as OTP's scope `gen_server` does on the member's
+/// `{'DOWN', ...}` (`pg.erl::handle_info({'DOWN', ...})`).
+///
+/// Without the `member_down` wiring a dead Phoenix.PubSub subscriber lingers in
+/// its groups forever -- broadcasts keep targeting a dead mailbox. This is the
+/// load-bearing single-node membership-liveness invariant.
+#[test]
+fn dead_member_is_removed_from_all_its_groups() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+
+    let member = local_pid(1);
+    let bystander = local_pid(2);
+
+    // The member joins three groups (one with multiplicity 2); a bystander
+    // shares one group so we can prove only the dead pid is reaped.
+    handle.join(group("ga"), vec![member.clone()]).expect("ga");
+    handle.join(group("gb"), vec![member.clone()]).expect("gb1");
+    handle.join(group("gb"), vec![member.clone()]).expect("gb2");
+    handle
+        .join(group("gc"), vec![member.clone(), bystander.clone()])
+        .expect("gc");
+
+    // The member died (the scheduler observed its DREAM process exit).
+    handle.member_down(member.clone()).expect("member_down");
+
+    // It is gone from every group -- including the one it joined twice.
+    assert!(
+        handle.get_members(group("ga")).unwrap().is_empty(),
+        "ga emptied"
+    );
+    assert!(
+        handle.get_members(group("gb")).unwrap().is_empty(),
+        "gb emptied (both occurrences reaped)"
+    );
+    // The bystander survives in the shared group; only the dead pid left.
+    assert_eq!(
+        handle.get_members(group("gc")).unwrap(),
+        vec![bystander],
+        "gc keeps the live bystander, drops the dead member"
+    );
+    // which_groups reflects the now-empty groups being pruned.
+    assert_eq!(
+        handle.which_groups().unwrap(),
+        vec![group("gc")],
+        "ga/gb pruned, only gc remains"
+    );
+
+    handle.shutdown();
+}
+
+/// A `monitor_scope` subscriber sees a `{Ref, leave, Group, [Pid]}`
+/// notification for each group a dead member leaves -- the death must fire the
+/// same membership-change notification an explicit `pg:leave` would, so
+/// Phoenix.Tracker observers learn the member is gone. OTP fires one `leave`
+/// per group the pid was in (verified against OTP 29.0.1: a pid in two groups
+/// produces two `leave` notifications on death).
+#[test]
+fn dead_member_fires_leave_notifications_to_subscribers() {
+    let rt = runtime();
+    let (handle, events) = spawn_host(&rt);
+
+    let subscriber = local_pid(100);
+    let (ref_, _snap) = handle
+        .monitor_scope(subscriber.clone())
+        .expect("monitor_scope");
+
+    let member = local_pid(101);
+    handle.join(group("g1"), vec![member.clone()]).expect("g1");
+    handle.join(group("g2"), vec![member.clone()]).expect("g2");
+    // Drain the two join notifications so we observe only the death's leaves.
+    let joins = await_events(&events, 50);
+    assert_eq!(joins.len(), 2, "two join notifications first: {joins:?}");
+
+    handle.member_down(member.clone()).expect("member_down");
+
+    let mut drained = await_events(&events, 50);
+    // A second poll in case the two leaves arrive across service cycles.
+    drained.extend(await_events(&events, 10));
+    assert_eq!(
+        drained.len(),
+        2,
+        "two leave notifications (one per group): {drained:?}"
+    );
+    for ev in &drained {
+        assert_eq!(ev.subscriber, subscriber, "routed to the subscriber");
+        let (action, _g, pids) = decode(&ev.notification);
+        assert_eq!(action, "leave", "death fires a leave");
+        assert_eq!(pids, vec![member.clone()], "the dead pid left");
+        let EtfTerm::Tuple(elems) = &ev.notification else {
+            unreachable!()
+        };
+        assert_eq!(
+            elems[0],
+            EtfTerm::Reference(ref_.clone()),
+            "subscription ref"
+        );
+    }
+    let groups: Vec<EtfTerm> = drained
+        .iter()
+        .map(|ev| decode(&ev.notification).1)
+        .collect();
+    assert!(groups.contains(&group("g1")) && groups.contains(&group("g2")));
+
+    handle.shutdown();
+}
+
+/// A dead member is reaped independently in every scope it belonged to: the
+/// member-down fan-out is node-level, mirroring OTP where each scope's
+/// `gen_server` monitors its own members. A pid that joined `g` in two
+/// independent scopes is removed from both on death.
+#[test]
+fn dead_member_is_reaped_across_independent_scopes() {
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&rt);
+    let s1 = atom("s1");
+    let s2 = atom("s2");
+
+    let member = local_pid(1);
+    handle
+        .join_in(s1.clone(), group("g"), vec![member.clone()])
+        .expect("join s1");
+    handle
+        .join_in(s2.clone(), group("g"), vec![member.clone()])
+        .expect("join s2");
+
+    handle.member_down(member).expect("member_down");
+
+    assert!(
+        handle.get_members_in(s1, group("g")).unwrap().is_empty(),
+        "reaped from s1"
+    );
+    assert!(
+        handle.get_members_in(s2, group("g")).unwrap().is_empty(),
+        "reaped from s2"
+    );
+
+    handle.shutdown();
+}
+
+// ---------------------------------------------------------------------------
 // Peer connect / disconnect wiring (C3/C4 seam)
 // ---------------------------------------------------------------------------
 

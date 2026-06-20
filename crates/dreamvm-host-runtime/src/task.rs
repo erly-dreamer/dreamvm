@@ -433,6 +433,41 @@ async fn service_command(
             let pg = scope_mut(scopes, scope, &mut sub);
             let _ = pg.handle_peer_message(&mut sub, &term);
         }
+        HostCommand::MemberDown { pid } => {
+            // A local member process exited. OTP's scope gen_server monitors
+            // every member and, on its `{'DOWN', ...}`, removes the pid from
+            // every group it was in -- once per occurrence -- notifying
+            // subscribers with a `leave` and broadcasting the delta
+            // (`pg.erl::handle_info({'DOWN', ...})`). On single-node DREAM the
+            // host's own erly node never sees the exit (the member is a
+            // scheduler process), so the scheduler drives this command.
+            //
+            // Per-occurrence removal matters: a pid joined N times to a group
+            // is listed N times in `get_members`, and OTP fires N separate
+            // `leave` notifications on death (verified against OTP 29.0.1).
+            // `PgHost::leave` removes exactly one local occurrence and emits
+            // one notification, so we call it once per occurrence, which
+            // reproduces that shape exactly.
+            let mut sub = node.substrate().await;
+            for pg in scopes.values_mut() {
+                // Snapshot the groups first: `leave` mutates `groups` (it may
+                // prune an emptied group), so we cannot hold a borrow into it
+                // while leaving.
+                for group in pg.which_groups() {
+                    let occurrences = pg
+                        .get_local_members(&group)
+                        .iter()
+                        .filter(|p| **p == pid)
+                        .count();
+                    for _ in 0..occurrences {
+                        // Best-effort: a concurrent leave could race a count to
+                        // zero; `leave` then returns NotJoined, which is benign
+                        // here (the member is already gone from that group).
+                        let _ = pg.leave(&mut sub, &group, &pid);
+                    }
+                }
+            }
+        }
         HostCommand::PeerConnected { peer_node } => {
             // Node-level: a peer coming up affects every scope's overlay, so
             // every scope's data_publisher sends its own discover on nodeup
