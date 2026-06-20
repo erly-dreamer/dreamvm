@@ -42,16 +42,26 @@
 %% waits up to 10 seconds for `whereis(user)` to be non-undefined), and before
 %% any compat tool reads `whereis(standard_error)`.
 %%
+%% Alongside the io_server this module also installs a minimal `user_drv`
+%% responder (`start_user_drv/0`): a process registered as `user_drv` that
+%% answers `shell:start_interactive/1`'s raw-mode probe with OTP's exact value
+%% (`{error, enotsup}` for `{noshell, raw}` on a non-tty, `ok` for cooked)
+%% instead of the `noproc` crash a missing `user_drv` would cause. It does NOT
+%% implement the full tty / line-editor shell stack -- see `start_user_drv/0`.
+%%
 %% Boot wiring: started by DREAM's daemon boot (`daemon_cmd.rs::
 %% register_kernel_io_processes`) for the `-noinput`/`-noshell` compat modes,
 %% which spawns `dreamvm_user_io:start_standard_error/0` and (when no `user` is
-%% already registered) `dreamvm_user_io:start/0`.
+%% already registered) `dreamvm_user_io:start/0`. `ensure_kernel_io/0`
+%% additionally installs the `user_drv` responder when no `user_drv` is yet
+%% registered.
 -module(dreamvm_user_io).
 
 -export([start/0, start_link/0,
          start_standard_error/0, start_standard_error_link/0,
          ensure_kernel_io/0,
-         loop/2]).
+         start_user_drv/0,
+         loop/2, user_drv_loop/1]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
 %% server on a non-tty.
@@ -109,6 +119,10 @@ ensure_kernel_io() ->
         undefined -> _ = start(), ok;
         _UserPid -> ok
     end,
+    case whereis(user_drv) of
+        undefined -> _ = start_user_drv(), ok;
+        _DrvPid -> ok
+    end,
     ok.
 
 %% --- `user` (stdout) -------------------------------------------------------
@@ -146,6 +160,111 @@ start_standard_error_link() ->
     Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS, standard_error]),
     register(standard_error, Pid),
     {ok, Pid}.
+
+%% --- `user_drv` (raw-mode probe responder) ---------------------------------
+%%
+%% OTP's `shell:start_interactive/1` (lib/stdlib/src/shell.erl) is a thin
+%% wrapper over `user_drv:start_shell/1`, which is just
+%% `gen_statem:call(user_drv, {start_shell, Args})`. On a real OTP node the
+%% `user_drv` gen_statem is always running (started by `user_sup`), so the
+%% call resolves and the `server({call,_}, {start_shell, Args}, ...)` clause
+%% (lib/kernel/src/user_drv.erl) computes the answer:
+%%
+%%   * `{noshell, raw}`  on a NON-tty -> `{error, enotsup}`
+%%   * `{noshell, cooked}` (and bare `noshell`) -> `ok`
+%%   * a real interactive shell request on a non-tty -> falls back to the
+%%     `old` shell and answers `ok` (it would actually start a tty shell).
+%%
+%% DREAM is headless and installs `dreamvm_user_io` as `user` instead of the
+%% full `user_drv`/`group`/`prim_tty` tty stack, so `whereis(user_drv)` is
+%% `undefined` and `gen_statem:call(user_drv, ...)` exits `noproc`. That
+%% crashes every caller of `shell:start_interactive/1` -- notably
+%% `etop:start/1`, which does `shell:start_interactive({noshell, raw})` and
+%% expects `{error, _}` (not a crash) to fall back to its non-raw text report
+%% (lib/observer/src/etop.erl:237).
+%%
+%% This responder is the tractable, BEAM-faithful subset: a process registered
+%% as `user_drv` that speaks the `gen:call/3` wire protocol for the
+%% `{start_shell, Args}` request and replies with OTP's exact value for the
+%% headless case, computed with the same `prim_tty:isatty/1` primitive OTP's
+%% own `server` clause uses. It does NOT bring up a tty / line editor / job
+%% control -- that full `user_drv` gen_statem + `prim_tty` interactive stack is
+%% a separate, deep effort. Here we only answer the raw-mode probe so the
+%% common `{noshell, raw|cooked}` callers (etop and friends) stop crashing.
+%%
+%% Wire protocol (`lib/stdlib/src/gen.erl::do_call/4`, the `infinity` path that
+%% `gen_statem:call/2` uses by default): the caller monitors this process and
+%% sends `{'$gen_call', {From, Mref}, Request}`; we reply by sending
+%% `From ! {Mref, Reply}`. The monitor means the responder MUST stay alive
+%% (a transient process would surface as a `{'DOWN', _, _, _, Reason}` exit on
+%% the caller side instead of a reply).
+-spec start_user_drv() -> pid().
+start_user_drv() ->
+    Pid = spawn(?MODULE, user_drv_loop, [false]),
+    register(user_drv, Pid),
+    Pid.
+
+%% `ShellStarted` mirrors OTP's `#state.shell_started` field: `false` while no
+%% real shell has been started (the headless steady state -- repeated
+%% `{noshell, _}` probes keep re-evaluating), or `true` once a real interactive
+%% shell was requested (subsequent calls answer `{error, already_started}`,
+%% matching OTP's second `server({call,_}, {start_shell,_}, _State)` clause).
+-spec user_drv_loop(boolean()) -> no_return().
+user_drv_loop(ShellStarted) ->
+    receive
+        {'$gen_call', {From, Tag}, {start_shell, Args}} ->
+            {Reply, NewShellStarted} = handle_start_shell(Args, ShellStarted),
+            From ! {Tag, Reply},
+            user_drv_loop(NewShellStarted);
+        %% Any other gen_statem:call is not modelled by the headless responder;
+        %% answer the BEAM-shaped "unsupported here" rather than letting the
+        %% caller block forever on a reply that never comes.
+        {'$gen_call', {From, Tag}, _Other} ->
+            From ! {Tag, {error, enotsup}},
+            user_drv_loop(ShellStarted);
+        _Ignore ->
+            user_drv_loop(ShellStarted)
+    end.
+
+%% Compute OTP's `{start_shell, Args}` reply for DREAM's headless context.
+%%
+%% Faithful to `user_drv:server({call,_}, {start_shell, Args}, ...)`:
+%%   - A real shell already started -> `{error, already_started}`.
+%%   - `initial_shell => noshell`: `ok` iff the requested `input` mode is the
+%%     mode the (non-tty) terminal actually ends up in. On a non-tty `raw`
+%%     downgrades to `cooked`, so `raw` mismatches -> `{error, enotsup}` and
+%%     `cooked` matches -> `ok`. On a real tty `raw` is honoured -> `ok`.
+%%   - A non-`noshell` initial shell (a genuine interactive REPL) on a non-tty:
+%%     DREAM cannot bring up the tty stack, so we answer `{error, enotsup}`
+%%     (the deep `user_drv`/`prim_tty` shell is out of scope here). On a tty we
+%%     conservatively also answer `{error, enotsup}` rather than half-starting
+%%     a shell this responder does not implement.
+handle_start_shell(_Args, true) ->
+    {{error, already_started}, true};
+handle_start_shell(Args, false) ->
+    IsTTY = prim_tty:isatty(stdin) =:= true
+        andalso prim_tty:isatty(stdout) =:= true,
+    case maps:get(initial_shell, Args, undefined) of
+        noshell ->
+            Input = maps:get(input, Args, cooked),
+            EffectiveMode = effective_terminal_mode(Input, IsTTY),
+            Reply = case Input =:= EffectiveMode of
+                        true -> ok;
+                        false -> {error, enotsup}
+                    end,
+            {Reply, false};
+        _Other ->
+            %% A real interactive shell was requested. The headless responder
+            %% does not implement the tty shell stack; answer enotsup.
+            {{error, enotsup}, false}
+    end.
+
+%% The terminal mode a requested input mode actually resolves to. `raw` is only
+%% honoured on a real tty; on a non-tty it downgrades to `cooked` (OTP's
+%% `not IsTTY andalso Input =:= raw -> error(enotsup)` catch arm leaves the
+%% terminal in `cooked`). Any other mode is taken as-is.
+effective_terminal_mode(raw, false) -> cooked;
+effective_terminal_mode(Mode, _IsTTY) -> Mode.
 
 %% Main receive loop. Opts is a proplist of current io_server options; Device
 %% is the host sink (`standard_io` -> stdout, `standard_error` -> stderr) every

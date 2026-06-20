@@ -4555,7 +4555,11 @@ fn distributed_app_names(env_tuples: &[EnvTuple]) -> Vec<String> {
 /// Dispatches `dreamvm_user_io:ensure_kernel_io/0` through the boot executor.
 /// That function spawns + registers a lightweight io_server under
 /// `standard_error` (routing output to host stderr) and, when no `user` is yet
-/// registered, under `user` (routing to host stdout). Both are `whereis`
+/// registered, under `user` (routing to host stdout), plus a minimal
+/// `user_drv`-shaped responder (when no `user_drv` is yet registered) that
+/// answers `shell:start_interactive/1`'s raw-mode probe with OTP's
+/// `{error, enotsup}` / `ok` instead of the `noproc` crash a missing `user_drv`
+/// would cause (the path `etop:start/1` exercises). All three are `whereis`
 /// guarded so the call is idempotent.
 ///
 /// # Why this exists
@@ -4594,7 +4598,7 @@ fn register_kernel_io_processes(scheduler: &mut Scheduler) -> Result<(), DaemonE
         .run(&script)
         .map_err(|e| DaemonError::load(format!("kernel IO bring-up: {e}")))?;
 
-    daemon_note!("dreamvm daemon: kernel IO tree registered (standard_error + user)");
+    daemon_note!("dreamvm daemon: kernel IO tree registered (standard_error + user + user_drv)");
     Ok(())
 }
 
