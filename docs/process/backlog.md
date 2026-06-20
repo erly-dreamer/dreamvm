@@ -618,6 +618,29 @@ remaining work items.
   report formatter, not a logger bug. The
   `dream_logger_surface_diff` battery keeps report probes single-key to stay
   clear of it.
+- **ETS `set` / `bag` iteration order is NOT a BEAM-compat bug (do not
+  chase) -- same class as the map-order entry above.** A `set`-backed ETS
+  table iterates (`first`/`next`, `tab2list`, `select`, `match`, `foldl`) in
+  the order of its backing store: DREAM uses a Rust `HashMap`, C BEAM the
+  `erl_db_hash.c` linear-hash bucket layout. OTP documents `set` order as
+  *undefined* (`ets.erl`: "one key, one object, *no order* among objects";
+  `ets:foldl` "traversed in an *unspecified* order"), so no correct program
+  may depend on it. Unlike maps, C BEAM's `set` order *is* deterministic
+  within a build -- but matching it byte-for-byte would mean forking
+  `erl_db_hash.c`'s internal hash + bucket-split history, a costume with no
+  behavioural payoff. Surfaces most visibly through `digraph` (its vertex /
+  edge tables are ETS `set`s): `digraph:vertices/1` / `edges/1` and therefore
+  the *exact sequence* `digraph_utils:topsort/1` / `preorder/1` / `postorder/1`
+  return differ from C BEAM -- but `topsort/1` is documented to return "*a*
+  topological ordering" (only guarantee: no out-neighbour earlier), and
+  DREAM's order satisfies that contract (validated as a partial order, not an
+  exact list). Every `digraph` *algorithm* result (strong components,
+  condensation, reachability, BFS-shortest paths, acyclic cycle rejection) and
+  the entire `sofs` relational-algebra surface (its canonical forms are
+  `lists:sort`ed) are byte-identical. The `dream_digraph_sofs_diff` battery
+  normalises order-sensitive probes (sets sorted, topsort validated
+  structurally) for exactly this reason. Verified against pinned OTP 29.0.1,
+  2026-06-20 during the digraph/digraph_utils/sofs sweep.
 - `maps:filter/2` iterator argument -- intercepts for `map/2`,
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
