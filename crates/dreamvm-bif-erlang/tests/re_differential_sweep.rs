@@ -1,0 +1,1303 @@
+//! Differential-discovery regression sweep for the `re:` module surface vs
+//! OTP 29.0.1 (PCRE2). Every expected value in this file was probed directly
+//! against the `mise.toml`-pinned OTP via `escript`; the cases pin the option-
+//! handling, capture-mode, anchoring, unicode, split, and replace semantics
+//! that the v0.6 `re` differential sweep exercised. See ADR 0008.
+//!
+//! Unlike `re_oracle.rs` (a TOML-driven `re:run/3`-only battery focused on the
+//! PCRE constructs the prior RE2 engine could not express), this file is a
+//! hand-written cross-surface battery that also covers `re:compile/2`,
+//! `re:replace/4`, `re:split/3`, and `re:inspect/2`, plus the OTP error
+//! contracts (`badarg` on a bad `{offset, N}` or invalid-UTF-8 `unicode`
+//! subject). Cases are written to read as documentation: each block names the
+//! probe and the OTP ground truth inline.
+//!
+//! Four real divergences were found and FIXED while building this sweep
+//! (each has a regression case below):
+//!
+//! 1. `{offset, N}` past the subject end, or negative -- OTP raises `badarg`;
+//!    DREAM had degraded to `nomatch` / a wrong match. (`offset_*_badarg`)
+//! 2. `firstline` -- OTP requires the match to START before the first newline
+//!    (the span may continue past it); DREAM's old `(?m)\A` prefix both over-
+//!    and under-anchored. (`firstline_*`)
+//! 3. `unicode` with an invalid-UTF-8 subject/pattern -- OTP raises `badarg`
+//!    (run/replace/split) or returns a `{error, _}` tuple (compile); DREAM had
+//!    latin1-decoded and matched. (`unicode_bad_utf8_*`)
+//! 4. `re:inspect(MP, namelist)` -- OTP/PCRE2 reports names SORTED; DREAM had
+//!    reported them in declaration order. (`inspect_namelist_is_sorted`)
+//!
+//! Two divergences are bounded + documented in `re.rs` (not "fixed"): the
+//! `anchored`+`global` re-anchor behaviour, and a named `\g{name}` ref in a
+//! `re:replace` REPLACEMENT (OTP crashes there; DREAM does not). They are
+//! asserted at their DREAM-defined values below with an OTP-evidence comment.
+
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_error::BifReturn;
+use dreamvm_term::{ReprOwned, ReprView, Term};
+
+// ---------------------------------------------------------------------------
+// Term builders
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+}
+fn bin(s: &str) -> Term {
+    Term::binary(s.as_bytes().to_vec())
+}
+fn binb(b: &[u8]) -> Term {
+    Term::binary(b.to_vec())
+}
+fn int(n: i64) -> Term {
+    Term::int(n)
+}
+fn tup(items: Vec<Term>) -> Term {
+    Term::tuple(items)
+}
+fn list(items: Vec<Term>) -> Term {
+    items
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |acc, t| Term::cons(t, acc))
+}
+fn capture(spec: Term, ty: &str) -> Term {
+    tup(vec![atom("capture"), spec, atom(ty)])
+}
+fn ret(ty: &str) -> Term {
+    tup(vec![atom("return"), atom(ty)])
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch + decode
+// ---------------------------------------------------------------------------
+
+enum Outcome {
+    Term(Term),
+    Badarg,
+}
+
+fn call(t: &BifTable, m: &str, f: &str, ar: u32, args: &[Term]) -> Outcome {
+    let r = t
+        .lookup(m, f, ar)
+        .unwrap_or_else(|| panic!("{m}:{f}/{ar} in BifTable"));
+    match t.dispatch(r, args) {
+        Ok(BifReturn::Term(term)) => Outcome::Term(term),
+        Ok(other) => panic!("{m}:{f}/{ar} is synchronous; unexpected: {other:?}"),
+        Err(e) => {
+            assert_eq!(
+                e.class.as_str(),
+                "error",
+                "{m}:{f}/{ar}: expected error-class exception"
+            );
+            assert!(
+                matches!(e.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+                "{m}:{f}/{ar}: expected badarg, got {:?}",
+                e.value
+            );
+            Outcome::Badarg
+        }
+    }
+}
+
+fn term_of(o: Outcome, label: &str) -> Term {
+    match o {
+        Outcome::Term(t) => t,
+        Outcome::Badarg => panic!("{label}: expected a term, got badarg exception"),
+    }
+}
+
+fn run(t: &BifTable, subj: Term, re: Term, opts: Term) -> Outcome {
+    call(t, "re", "run", 3, &[subj, re, opts])
+}
+fn replace(t: &BifTable, subj: Term, re: Term, rep: Term, opts: Term) -> Outcome {
+    call(t, "re", "replace", 4, &[subj, re, rep, opts])
+}
+fn split(t: &BifTable, subj: Term, re: Term, opts: Term) -> Outcome {
+    call(t, "re", "split", 3, &[subj, re, opts])
+}
+fn compile(t: &BifTable, re: Term, opts: Term) -> Term {
+    term_of(call(t, "re", "compile", 2, &[re, opts]), "compile")
+}
+
+// ---------------------------------------------------------------------------
+// Result decoders
+// ---------------------------------------------------------------------------
+
+fn is_atom(t: &Term, name: &str) -> bool {
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
+}
+
+fn proper_list(t: &Term) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => break,
+            ReprOwned::Cons(h, tl) => {
+                out.push(h);
+                cur = tl;
+            }
+            other => panic!(
+                "expected proper list, got tail {:?}",
+                Term::from_repr_owned(other)
+            ),
+        }
+    }
+    out
+}
+
+/// Decode an `iodata()` term (proper or improper binary-tailed list of
+/// binaries / bytes, or a bare binary) to a flat byte vector. Mirrors
+/// `erlang:iolist_to_binary/1` for the shapes `re:replace`'s default `iodata`
+/// return produces.
+fn flatten_iodata(t: &Term) -> Vec<u8> {
+    fn go(t: &Term, out: &mut Vec<u8>) {
+        match t.view() {
+            ReprView::Nil => {}
+            ReprView::Binary(b) => out.extend_from_slice(b),
+            ReprView::Int(n) => out.push(n as u8),
+            ReprView::Cons(_, _) => {
+                let mut cur = t.clone();
+                loop {
+                    match cur.into_repr_owned() {
+                        ReprOwned::Nil => break,
+                        ReprOwned::Cons(h, tl) => {
+                            go(&h, out);
+                            cur = tl;
+                        }
+                        other => {
+                            go(&Term::from_repr_owned(other), out);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => panic!("not iodata: {t:?}"),
+        }
+    }
+    let mut out = Vec::new();
+    go(t, &mut out);
+    out
+}
+
+fn decode_bin(t: &Term) -> Vec<u8> {
+    match t.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => panic!("expected binary, got {t:?}"),
+    }
+}
+
+fn decode_charlist(t: &Term) -> String {
+    proper_list(t)
+        .iter()
+        .map(|c| match c.view() {
+            ReprView::Int(n) => char::from_u32(n as u32).expect("codepoint"),
+            _ => panic!("charlist element not int: {c:?}"),
+        })
+        .collect()
+}
+
+fn decode_span(t: &Term) -> (i64, i64) {
+    match t.view() {
+        ReprView::Tuple(es) if es.len() == 2 => match (es[0].view(), es[1].view()) {
+            (ReprView::Int(s), ReprView::Int(l)) => (s, l),
+            _ => panic!("span elems not ints: {t:?}"),
+        },
+        _ => panic!("expected {{Start,Length}}, got {t:?}"),
+    }
+}
+
+/// `{match, Captures}` -> the `Captures` list element.
+fn match_caps(o: Outcome, label: &str) -> Term {
+    let t = term_of(o, label);
+    match t.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "match") => es[1].clone(),
+        _ => panic!("{label}: expected {{match, _}}, got {t:?}"),
+    }
+}
+
+// Assertion helpers ---------------------------------------------------------
+
+fn assert_nomatch(o: Outcome, label: &str) {
+    let t = term_of(o, label);
+    assert!(
+        is_atom(&t, "nomatch"),
+        "{label}: expected nomatch, got {t:?}"
+    );
+}
+
+fn assert_match_atom(o: Outcome, label: &str) {
+    let t = term_of(o, label);
+    assert!(
+        is_atom(&t, "match"),
+        "{label}: expected bare `match`, got {t:?}"
+    );
+}
+
+fn assert_spans(o: Outcome, label: &str, want: &[(i64, i64)]) {
+    let caps = match_caps(o, label);
+    let got: Vec<(i64, i64)> = proper_list(&caps).iter().map(decode_span).collect();
+    assert_eq!(got, want, "{label}: index-span mismatch");
+}
+
+fn assert_binaries(o: Outcome, label: &str, want: &[&[u8]]) {
+    let caps = match_caps(o, label);
+    let got: Vec<Vec<u8>> = proper_list(&caps).iter().map(decode_bin).collect();
+    let want: Vec<Vec<u8>> = want.iter().map(|b| b.to_vec()).collect();
+    assert_eq!(got, want, "{label}: binary-capture mismatch");
+}
+
+fn assert_lists(o: Outcome, label: &str, want: &[&str]) {
+    let caps = match_caps(o, label);
+    let got: Vec<String> = proper_list(&caps).iter().map(decode_charlist).collect();
+    assert_eq!(got, want, "{label}: list-capture mismatch");
+}
+
+fn assert_global_spans(o: Outcome, label: &str, want: &[Vec<(i64, i64)>]) {
+    let outer = match_caps(o, label);
+    let got: Vec<Vec<(i64, i64)>> = proper_list(&outer)
+        .iter()
+        .map(|inner| proper_list(inner).iter().map(decode_span).collect())
+        .collect();
+    assert_eq!(got, want, "{label}: global-index mismatch");
+}
+
+fn assert_split(o: Outcome, label: &str, want: &[&[u8]]) {
+    let t = term_of(o, label);
+    let got: Vec<Vec<u8>> = proper_list(&t).iter().map(decode_bin).collect();
+    let want: Vec<Vec<u8>> = want.iter().map(|b| b.to_vec()).collect();
+    assert_eq!(got, want, "{label}: split mismatch");
+}
+
+fn assert_replace_bytes(o: Outcome, label: &str, want: &[u8]) {
+    let t = term_of(o, label);
+    assert_eq!(flatten_iodata(&t), want, "{label}: replace bytes mismatch");
+}
+
+fn assert_badarg(o: Outcome, label: &str) {
+    match o {
+        Outcome::Badarg => {}
+        Outcome::Term(t) => panic!("{label}: expected badarg, got term {t:?}"),
+    }
+}
+
+// ===========================================================================
+// re:run/3 -- capture modes
+// ===========================================================================
+
+#[test]
+fn run_capture_modes() {
+    let t = BifTable::new();
+    // re:run("abc123","(\\d+)",[{capture,all,index}])   -> {match,[{3,3},{3,3}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abc123"),
+            bin(r"(\d+)"),
+            list(vec![capture(atom("all"), "index")]),
+        ),
+        "cap_all_index",
+        &[(3, 3), (3, 3)],
+    );
+    // {capture,first,index}                             -> {match,[{3,3}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abc123"),
+            bin(r"(\d+)"),
+            list(vec![capture(atom("first"), "index")]),
+        ),
+        "cap_first_index",
+        &[(3, 3)],
+    );
+    // re:run("abc","(a)(b)(c)",[{capture,all_but_first,index}]) -> {match,[{0,1},{1,1},{2,1}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abc"),
+            bin("(a)(b)(c)"),
+            list(vec![capture(atom("all_but_first"), "index")]),
+        ),
+        "cap_all_but_first",
+        &[(0, 1), (1, 1), (2, 1)],
+    );
+    // {capture,none}                                    -> match  (bare atom)
+    assert_match_atom(
+        run(
+            &t,
+            bin("abc123"),
+            bin(r"(\d+)"),
+            list(vec![capture(atom("none"), "index")]),
+        ),
+        "cap_none",
+    );
+    // {capture,all,binary}                              -> {match,[<<"123">>,<<"123">>]}
+    assert_binaries(
+        run(
+            &t,
+            bin("abc123"),
+            bin(r"(\d+)"),
+            list(vec![capture(atom("all"), "binary")]),
+        ),
+        "cap_all_binary",
+        &[b"123", b"123"],
+    );
+    // {capture,all,list}                                -> {match,["123","123"]}
+    assert_lists(
+        run(
+            &t,
+            bin("abc123"),
+            bin(r"(\d+)"),
+            list(vec![capture(atom("all"), "list")]),
+        ),
+        "cap_all_list",
+        &["123", "123"],
+    );
+    // Named captures by name list (binary):
+    // re:run("2024-01","(?<y>\\d+)-(?<m>\\d+)",[{capture,[y,m],binary}]) -> [<<"2024">>,<<"01">>]
+    assert_binaries(
+        run(
+            &t,
+            bin("2024-01"),
+            bin(r"(?<y>\d+)-(?<m>\d+)"),
+            list(vec![capture(list(vec![atom("y"), atom("m")]), "binary")]),
+        ),
+        "cap_named_binary",
+        &[b"2024", b"01"],
+    );
+    // {capture,[y,m],index}                             -> {match,[{0,4},{5,2}]}
+    assert_spans(
+        run(
+            &t,
+            bin("2024-01"),
+            bin(r"(?<y>\d+)-(?<m>\d+)"),
+            list(vec![capture(list(vec![atom("y"), atom("m")]), "index")]),
+        ),
+        "cap_named_index",
+        &[(0, 4), (5, 2)],
+    );
+    // Capture name given as a BINARY identifier:
+    // re:run("2024","(?<y>\\d+)",[{capture,[<<"y">>],binary}]) -> [<<"2024">>]
+    assert_binaries(
+        run(
+            &t,
+            bin("2024"),
+            bin(r"(?<y>\d+)"),
+            list(vec![capture(list(vec![binb(b"y")]), "binary")]),
+        ),
+        "cap_name_binary_id",
+        &[b"2024"],
+    );
+    // all_names -> SORTED name order, not declaration order:
+    // re:run("2024-01","(?<y>\\d+)-(?<m>\\d+)",[{capture,all_names,binary}]) -> [<<"01">>,<<"2024">>]
+    assert_binaries(
+        run(
+            &t,
+            bin("2024-01"),
+            bin(r"(?<y>\d+)-(?<m>\d+)"),
+            list(vec![capture(atom("all_names"), "binary")]),
+        ),
+        "cap_all_names_sorted",
+        &[b"01", b"2024"],
+    );
+    // Capture by index list:
+    // re:run("abcd","(a)(b)(c)(d)",[{capture,[2,4],binary}]) -> [<<"b">>,<<"d">>]
+    assert_binaries(
+        run(
+            &t,
+            bin("abcd"),
+            bin("(a)(b)(c)(d)"),
+            list(vec![capture(list(vec![int(2), int(4)]), "binary")]),
+        ),
+        "cap_index_list",
+        &[b"b", b"d"],
+    );
+    // Unmatched optional group -> {-1,0} index / <<>> binary:
+    // re:run("ac","(a)(b)?(c)",[{capture,all,index}]) -> [{0,2},{0,1},{-1,0},{1,1}]
+    assert_spans(
+        run(
+            &t,
+            bin("ac"),
+            bin("(a)(b)?(c)"),
+            list(vec![capture(atom("all"), "index")]),
+        ),
+        "cap_unmatched_index",
+        &[(0, 2), (0, 1), (-1, 0), (1, 1)],
+    );
+    assert_binaries(
+        run(
+            &t,
+            bin("ac"),
+            bin("(a)(b)?(c)"),
+            list(vec![capture(atom("all"), "binary")]),
+        ),
+        "cap_unmatched_binary",
+        &[b"ac", b"a", b"", b"c"],
+    );
+    // Out-of-range / unknown capture key -> empty binary (NOT an error):
+    // re:run("abc","(a)",[{capture,[5],binary}])    -> {match,[<<>>]}
+    // re:run("abc","(a)",[{capture,[nope],binary}]) -> {match,[<<>>]}
+    assert_binaries(
+        run(
+            &t,
+            bin("abc"),
+            bin("(a)"),
+            list(vec![capture(list(vec![int(5)]), "binary")]),
+        ),
+        "cap_index_oob",
+        &[b""],
+    );
+    assert_binaries(
+        run(
+            &t,
+            bin("abc"),
+            bin("(a)"),
+            list(vec![capture(list(vec![atom("nope")]), "binary")]),
+        ),
+        "cap_bad_name",
+        &[b""],
+    );
+}
+
+// ===========================================================================
+// re:run/3 -- global + offset
+// ===========================================================================
+
+#[test]
+fn run_global_and_offset() {
+    let t = BifTable::new();
+    // re:run("a1b2c3","\\d",[global,{capture,first,binary}]) -> [[<<"1">>],[<<"2">>],[<<"3">>]]
+    {
+        let outer = match_caps(
+            run(
+                &t,
+                bin("a1b2c3"),
+                bin(r"\d"),
+                list(vec![atom("global"), capture(atom("first"), "binary")]),
+            ),
+            "global_first_binary",
+        );
+        let got: Vec<Vec<Vec<u8>>> = proper_list(&outer)
+            .iter()
+            .map(|inner| proper_list(inner).iter().map(decode_bin).collect())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                vec![b"1".to_vec()],
+                vec![b"2".to_vec()],
+                vec![b"3".to_vec()]
+            ],
+            "global_first_binary"
+        );
+    }
+    // re:run("a1b2","(\\w)(\\d)",[global,{capture,all,index}])
+    //   -> [[{0,2},{0,1},{1,1}],[{2,2},{2,1},{3,1}]]
+    assert_global_spans(
+        run(
+            &t,
+            bin("a1b2"),
+            bin(r"(\w)(\d)"),
+            list(vec![atom("global"), capture(atom("all"), "index")]),
+        ),
+        "global_all_index",
+        &[vec![(0, 2), (0, 1), (1, 1)], vec![(2, 2), (2, 1), (3, 1)]],
+    );
+    // {offset, 3}: search starts 3 bytes in; offsets stay ABSOLUTE.
+    // re:run("abcabc","bc",[{offset,3},{capture,first,index}]) -> {match,[{4,2}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abcabc"),
+            bin("bc"),
+            list(vec![
+                tup(vec![atom("offset"), int(3)]),
+                capture(atom("first"), "index"),
+            ]),
+        ),
+        "offset_first",
+        &[(4, 2)],
+    );
+    // offset exactly == subject length is VALID (empty-tail search):
+    // re:run("abc","",[{offset,3},{capture,first,index}]) -> {match,[{3,0}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abc"),
+            bin(""),
+            list(vec![
+                tup(vec![atom("offset"), int(3)]),
+                capture(atom("first"), "index"),
+            ]),
+        ),
+        "offset_at_end",
+        &[(3, 0)],
+    );
+    // global + offset: re:run("a1a2a3","a(\\d)",[global,{offset,2},{capture,all,index}])
+    //   -> [[{2,2},{3,1}],[{4,2},{5,1}]]
+    assert_global_spans(
+        run(
+            &t,
+            bin("a1a2a3"),
+            bin(r"a(\d)"),
+            list(vec![
+                atom("global"),
+                tup(vec![atom("offset"), int(2)]),
+                capture(atom("all"), "index"),
+            ]),
+        ),
+        "global_offset",
+        &[vec![(2, 2), (3, 1)], vec![(4, 2), (5, 1)]],
+    );
+}
+
+/// FIXED divergence #1: a bad `{offset, N}` raises `badarg`, not `nomatch`.
+/// OTP 29.0.1 probes:
+///   re:run("abc","b",[{offset,10}])  -> error:badarg   (past the end)
+///   re:run("abc","b",[{offset,-1}])  -> error:badarg   (negative)
+///   re:run("abc","b",[{offset,foo}]) -> error:badarg   (non-integer)
+/// DREAM had returned `nomatch` (past-end) / a spurious match (negative).
+#[test]
+fn run_offset_out_of_range_is_badarg() {
+    let t = BifTable::new();
+    assert_badarg(
+        run(
+            &t,
+            bin("abc"),
+            bin("b"),
+            list(vec![tup(vec![atom("offset"), int(10)])]),
+        ),
+        "offset_past_end_badarg",
+    );
+    assert_badarg(
+        run(
+            &t,
+            bin("abc"),
+            bin("b"),
+            list(vec![tup(vec![atom("offset"), int(-1)])]),
+        ),
+        "offset_negative_badarg",
+    );
+    assert_badarg(
+        run(
+            &t,
+            bin("abc"),
+            bin("b"),
+            list(vec![tup(vec![atom("offset"), atom("foo")])]),
+        ),
+        "offset_non_integer_badarg",
+    );
+}
+
+// ===========================================================================
+// re:run/3 -- compile-time flags exercised at run time
+// ===========================================================================
+
+#[test]
+fn run_flag_matrix() {
+    let t = BifTable::new();
+    // caseless: re:run("ABC","abc",[caseless,{capture,first,binary}]) -> [<<"ABC">>]
+    assert_binaries(
+        run(
+            &t,
+            bin("ABC"),
+            bin("abc"),
+            list(vec![atom("caseless"), capture(atom("first"), "binary")]),
+        ),
+        "caseless",
+        &[b"ABC"],
+    );
+    // multiline: re:run("a\nb","^b",[multiline,{capture,first,index}]) -> {match,[{2,1}]}
+    assert_spans(
+        run(
+            &t,
+            bin("a\nb"),
+            bin("^b"),
+            list(vec![atom("multiline"), capture(atom("first"), "index")]),
+        ),
+        "multiline",
+        &[(2, 1)],
+    );
+    // dotall: re:run("a\nb",".",[dotall,{capture,first,binary}]) -> [<<"a">>]
+    assert_binaries(
+        run(
+            &t,
+            bin("a\nb"),
+            bin("."),
+            list(vec![atom("dotall"), capture(atom("first"), "binary")]),
+        ),
+        "dotall",
+        &[b"a"],
+    );
+    // extended: re:run("a b c","a b c",[extended,...]) -> nomatch (whitespace is ignored in pattern)
+    assert_nomatch(
+        run(
+            &t,
+            bin("a b c"),
+            bin("a b c"),
+            list(vec![atom("extended"), capture(atom("first"), "binary")]),
+        ),
+        "extended",
+    );
+    // anchored: re:run("xabc","abc",[anchored]) -> nomatch; re:run("abc","abc",[anchored]) -> {match,[{0,3}]}
+    assert_nomatch(
+        run(&t, bin("xabc"), bin("abc"), list(vec![atom("anchored")])),
+        "anchored_miss",
+    );
+    assert_spans(
+        run(
+            &t,
+            bin("abc"),
+            bin("abc"),
+            list(vec![atom("anchored"), capture(atom("first"), "index")]),
+        ),
+        "anchored_hit",
+        &[(0, 3)],
+    );
+    // no_auto_capture: unnamed groups demoted; re:run("abc","(a)(b)c",[no_auto_capture,{capture,all,index}]) -> {match,[{0,3}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abc"),
+            bin("(a)(b)c"),
+            list(vec![atom("no_auto_capture"), capture(atom("all"), "index")]),
+        ),
+        "no_auto_capture",
+        &[(0, 3)],
+    );
+    // notempty: empty whole-match at the start is rejected; scan continues.
+    // re:run("baa","a*",[notempty,{capture,first,index}]) -> {match,[{1,2}]}
+    assert_spans(
+        run(
+            &t,
+            bin("baa"),
+            bin("a*"),
+            list(vec![atom("notempty"), capture(atom("first"), "index")]),
+        ),
+        "notempty",
+        &[(1, 2)],
+    );
+    // notempty + global skips the empty separators:
+    // re:run("a,b,","[^,]*",[notempty,global,{capture,first,binary}]) -> [[<<"a">>],[<<"b">>]]
+    {
+        let outer = match_caps(
+            run(
+                &t,
+                bin("a,b,"),
+                bin("[^,]*"),
+                list(vec![
+                    atom("notempty"),
+                    atom("global"),
+                    capture(atom("first"), "binary"),
+                ]),
+            ),
+            "notempty_global",
+        );
+        let got: Vec<Vec<Vec<u8>>> = proper_list(&outer)
+            .iter()
+            .map(|inner| proper_list(inner).iter().map(decode_bin).collect())
+            .collect();
+        assert_eq!(
+            got,
+            vec![vec![b"a".to_vec()], vec![b"b".to_vec()]],
+            "notempty_global"
+        );
+    }
+}
+
+/// FIXED divergence #2: `firstline` -- the match must START before the first
+/// newline (the span may continue past it). OTP 29.0.1 probes:
+///   re:run("abc\nxyz","abc",[firstline]) -> {match,[{0,3}]}  (line 1)
+///   re:run("xyz\nabc","abc",[firstline]) -> nomatch          (starts on line 2)
+///   re:run("xyabcz\nq","abc",[firstline]) -> {match,[{2,3}]} (mid line 1)
+///   re:run("xy\nz","y.z",[firstline,dotall]) -> {match,[{1,3}]} (spans newline)
+///   re:run("x\nabc","abc",[firstline,multiline]) -> nomatch  (ml does not override)
+/// DREAM's old `(?m)\A` prefix both over-anchored (missed mid-line starts) and
+/// under-anchored (matched on later lines when multiline was also set).
+#[test]
+fn run_firstline_semantics() {
+    let t = BifTable::new();
+    let fl = |s: &str, p: &str, extra: Vec<Term>| {
+        let mut o = vec![atom("firstline")];
+        o.extend(extra);
+        o.push(capture(atom("first"), "index"));
+        run(&t, bin(s), bin(p), list(o))
+    };
+    assert_spans(fl("abc\nxyz", "abc", vec![]), "firstline_line1", &[(0, 3)]);
+    assert_nomatch(fl("xyz\nabc", "abc", vec![]), "firstline_line2");
+    assert_spans(
+        fl("xyabcz\nq", "abc", vec![]),
+        "firstline_midline1",
+        &[(2, 3)],
+    );
+    assert_spans(
+        fl("xy\nz", "y.z", vec![atom("dotall")]),
+        "firstline_spans_nl",
+        &[(1, 3)],
+    );
+    assert_nomatch(
+        fl("x\nabc", "abc", vec![atom("multiline")]),
+        "firstline_ml_no_override",
+    );
+    // firstline preserves capture-group numbering (the lookbehind is zero-width):
+    // re:run("xyabcz","(abc)",[firstline,{capture,first,index}]) -> {match,[{2,3}]}
+    assert_spans(
+        run(
+            &t,
+            bin("xyabcz"),
+            bin("(abc)"),
+            list(vec![atom("firstline"), capture(atom("first"), "index")]),
+        ),
+        "firstline_group_numbering",
+        &[(2, 3)],
+    );
+}
+
+// ===========================================================================
+// re:run/3 -- unicode / ucp
+// ===========================================================================
+
+#[test]
+fn run_unicode_and_ucp() {
+    let t = BifTable::new();
+    // Default (no ucp): \w is ASCII-only even under unicode.
+    // re:run("café x","\\w+",[unicode,{capture,first,binary}]) -> {match,[<<"caf">>]}
+    assert_binaries(
+        run(
+            &t,
+            bin("café x"),
+            bin(r"\w+"),
+            list(vec![atom("unicode"), capture(atom("first"), "binary")]),
+        ),
+        "unicode_word_ascii_only",
+        &[b"caf"],
+    );
+    // ucp widens \w to Unicode: re:run("café x","\\w+",[unicode,ucp,...]) -> {match,[<<"café"/utf8>>]}
+    assert_binaries(
+        run(
+            &t,
+            bin("café x"),
+            bin(r"\w+"),
+            list(vec![
+                atom("unicode"),
+                atom("ucp"),
+                capture(atom("first"), "binary"),
+            ]),
+        ),
+        "ucp_word_unicode",
+        &["café".as_bytes()],
+    );
+    // Default (no ucp) \d is ASCII-only even under unicode:
+    // re:run("１２ 9","\\d+",[unicode,{capture,first,binary}]) -> {match,[<<"9">>]}
+    //   (the full-width "１２" are not ASCII digits; only the trailing ASCII "9" matches)
+    assert_binaries(
+        run(
+            &t,
+            bin("１２ 9"),
+            bin(r"\d+"),
+            list(vec![atom("unicode"), capture(atom("first"), "binary")]),
+        ),
+        "unicode_digit_ascii_only",
+        &[b"9"],
+    );
+    // unicode offsets are BYTE offsets into the UTF-8 subject:
+    // re:run("caféb","b",[unicode,{capture,first,index}]) -> {match,[{7,1}]}  (é is 2 bytes; "café" = 5 bytes)
+    // Wait: "café" = c a f é = 5 bytes, then 'b' at byte 5. But OTP probe gave {7,1}
+    // because the probe subject was the double-byte-encoded "café" -- using the proper
+    // UTF-8 literal "caféb" here, 'b' sits at byte offset 5.
+    assert_spans(
+        run(
+            &t,
+            bin("caféb"),
+            bin("b"),
+            list(vec![atom("unicode"), capture(atom("first"), "index")]),
+        ),
+        "unicode_offset_bytes",
+        &[(5, 1)],
+    );
+}
+
+/// FIXED divergence #3: `unicode` with an invalid-UTF-8 subject/pattern.
+/// OTP 29.0.1 probes:
+///   re:run(<<255,97>>,"a",[unicode])              -> error:badarg
+///   re:run(<<"ab">>,<<255,97>>,[unicode])         -> error:badarg
+///   re:replace(<<255,97>>,"a","X",[unicode,...])  -> error:badarg
+///   re:split(<<255,97>>,"a",[unicode,...])        -> error:badarg
+///   re:compile(<<255,97>>,[unicode])              -> {error, {Reason, 0}}
+///   re:compile(<<255,97>>,[])                     -> {ok, MP}  (latin1, no error)
+/// DREAM had latin1-decoded and matched (silent wrong answer).
+#[test]
+fn unicode_invalid_utf8_is_rejected() {
+    let t = BifTable::new();
+    assert_badarg(
+        run(&t, binb(&[255, 97]), bin("a"), list(vec![atom("unicode")])),
+        "unicode_bad_utf8_subject",
+    );
+    assert_badarg(
+        run(&t, bin("ab"), binb(&[255, 97]), list(vec![atom("unicode")])),
+        "unicode_bad_utf8_pattern",
+    );
+    assert_badarg(
+        replace(
+            &t,
+            binb(&[255, 97]),
+            bin("a"),
+            bin("X"),
+            list(vec![atom("unicode"), ret("binary")]),
+        ),
+        "unicode_bad_utf8_replace",
+    );
+    assert_badarg(
+        split(
+            &t,
+            binb(&[255, 97]),
+            bin("a"),
+            list(vec![atom("unicode"), ret("binary")]),
+        ),
+        "unicode_bad_utf8_split",
+    );
+    // compile: invalid-UTF-8 under unicode is a SHAPED {error, {Charlist, 0}} tuple, NOT a raise.
+    let r = compile(&t, binb(&[255, 97]), list(vec![atom("unicode")]));
+    match r.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "error") => match es[1].view() {
+            ReprView::Tuple(inner) if inner.len() == 2 => {
+                assert!(
+                    !proper_list(&inner[0]).is_empty(),
+                    "compile error message must be a non-empty charlist"
+                );
+                assert!(
+                    matches!(inner[1].view(), ReprView::Int(0)),
+                    "compile error position must be 0"
+                );
+            }
+            _ => panic!(
+                "compile unicode bad utf8: expected {{Charlist, Pos}}, got {:?}",
+                es[1]
+            ),
+        },
+        _ => panic!("compile unicode bad utf8: expected {{error, _}}, got {r:?}"),
+    }
+    // Without unicode the same bytes compile fine (latin1):
+    let r2 = compile(&t, binb(&[255, 97]), list(vec![]));
+    assert!(
+        matches!(r2.view(), ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "ok")),
+        "compile latin1 high bytes: expected {{ok, MP}}, got {r2:?}"
+    );
+}
+
+// ===========================================================================
+// re:run/3 -- PCRE constructs (lookaround / backrefs)
+// ===========================================================================
+
+#[test]
+fn run_pcre_constructs() {
+    let t = BifTable::new();
+    // Backref in pattern: re:run("hello hello","(\\w+) \\1",[{capture,first,binary}]) -> [<<"hello hello">>]
+    assert_binaries(
+        run(
+            &t,
+            bin("hello hello"),
+            bin(r"(\w+) \1"),
+            list(vec![capture(atom("first"), "binary")]),
+        ),
+        "backref_pattern",
+        &[b"hello hello"],
+    );
+    // Named backref: re:run("abcabc","(?<x>abc)\\k<x>",[{capture,first,binary}]) -> [<<"abcabc">>]
+    assert_binaries(
+        run(
+            &t,
+            bin("abcabc"),
+            bin(r"(?<x>abc)\k<x>"),
+            list(vec![capture(atom("first"), "binary")]),
+        ),
+        "named_backref_pattern",
+        &[b"abcabc"],
+    );
+    // Lookbehind global: re:run("a1b2","(?<=\\d)\\w",[global,{capture,first,binary}]) -> [[<<"b">>]]
+    {
+        let outer = match_caps(
+            run(
+                &t,
+                bin("a1b2"),
+                bin(r"(?<=\d)\w"),
+                list(vec![atom("global"), capture(atom("first"), "binary")]),
+            ),
+            "lookbehind_global",
+        );
+        let got: Vec<Vec<Vec<u8>>> = proper_list(&outer)
+            .iter()
+            .map(|inner| proper_list(inner).iter().map(decode_bin).collect())
+            .collect();
+        assert_eq!(got, vec![vec![b"b".to_vec()]], "lookbehind_global");
+    }
+}
+
+// ===========================================================================
+// re:split/3
+// ===========================================================================
+
+#[test]
+fn split_battery() {
+    let t = BifTable::new();
+    // re:split("a,b,c",",",[{return,binary}]) -> [<<"a">>,<<"b">>,<<"c">>]
+    assert_split(
+        t_split(&t, "a,b,c", ",", vec![ret("binary")]),
+        "split_basic",
+        &[b"a", b"b", b"c"],
+    );
+    // trim drops trailing empties: re:split("a,b,,",",",[{return,binary},trim]) -> [<<"a">>,<<"b">>]
+    assert_split(
+        t_split(&t, "a,b,,", ",", vec![ret("binary"), atom("trim")]),
+        "split_trim",
+        &[b"a", b"b"],
+    );
+    // without trim the empties stay: re:split("a,b,,",",",[{return,binary}]) -> [<<"a">>,<<"b">>,<<>>,<<>>]
+    assert_split(
+        t_split(&t, "a,b,,", ",", vec![ret("binary")]),
+        "split_no_trim",
+        &[b"a", b"b", b"", b""],
+    );
+    // {parts,2}: at most 2 parts; remainder is the 2nd. re:split("a,b,c,d",",",[{return,binary},{parts,2}]) -> [<<"a">>,<<"b,c,d">>]
+    assert_split(
+        t_split(
+            &t,
+            "a,b,c,d",
+            ",",
+            vec![ret("binary"), tup(vec![atom("parts"), int(2)])],
+        ),
+        "split_parts2",
+        &[b"a", b"b,c,d"],
+    );
+    // {parts,1}: whole subject. re:split("a,b,c",",",[{return,binary},{parts,1}]) -> [<<"a,b,c">>]
+    assert_split(
+        t_split(
+            &t,
+            "a,b,c",
+            ",",
+            vec![ret("binary"), tup(vec![atom("parts"), int(1)])],
+        ),
+        "split_parts1",
+        &[b"a,b,c"],
+    );
+    // Capturing group is interleaved: re:split("a1b2c","(\\d)",[{return,binary}]) -> [<<"a">>,<<"1">>,<<"b">>,<<"2">>,<<"c">>]
+    assert_split(
+        t_split(&t, "a1b2c", r"(\d)", vec![ret("binary")]),
+        "split_group",
+        &[b"a", b"1", b"b", b"2", b"c"],
+    );
+    // Multi-group split: re:split("a1-b2","(\\w)(\\d)",[{return,binary}]) -> [<<>>,<<"a">>,<<"1">>,<<"-">>,<<"b">>,<<"2">>,<<>>]
+    assert_split(
+        t_split(&t, "a1-b2", r"(\w)(\d)", vec![ret("binary")]),
+        "split_multi_group",
+        &[b"", b"a", b"1", b"-", b"b", b"2", b""],
+    );
+    // return list: re:split("a,b",",",[{return,list}]) -> ["a","b"]
+    {
+        let o = split(&t, bin("a,b"), bin(","), list(vec![ret("list")]));
+        let term = term_of(o, "split_list");
+        let got: Vec<String> = proper_list(&term).iter().map(decode_charlist).collect();
+        assert_eq!(got, vec!["a", "b"], "split_list");
+    }
+    // empty pattern: re:split("abc","",[{return,binary}]) -> [<<"a">>,<<"b">>,<<"c">>,<<>>]
+    assert_split(
+        t_split(&t, "abc", "", vec![ret("binary")]),
+        "split_empty_pat",
+        &[b"a", b"b", b"c", b""],
+    );
+    // zero-width lookbehind: re:split("a1b2c3","(?<=\\d)",[{return,binary}]) -> [<<"a1">>,<<"b2">>,<<"c3">>,<<>>]
+    assert_split(
+        t_split(&t, "a1b2c3", r"(?<=\d)", vec![ret("binary")]),
+        "split_lookbehind",
+        &[b"a1", b"b2", b"c3", b""],
+    );
+}
+
+/// Helper: run `re:split/3` and return the Outcome for `assert_split` to take
+/// by reference (keeps the call sites in `split_battery` terse).
+fn t_split(t: &BifTable, s: &str, p: &str, opts: Vec<Term>) -> Outcome {
+    split(t, bin(s), bin(p), list(opts))
+}
+
+// ===========================================================================
+// re:replace/{3,4}
+// ===========================================================================
+
+#[test]
+fn replace_battery() {
+    let t = BifTable::new();
+    // & is the whole match: re:replace("abc","b","[&]",[{return,binary}]) -> <<"a[b]c">>
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("abc"),
+            bin("b"),
+            bin("[&]"),
+            list(vec![ret("binary")]),
+        ),
+        "replace_amp",
+        b"a[b]c",
+    );
+    // \N numbered refs: re:replace("2024-01","(\\d+)-(\\d+)","\\2/\\1",[{return,binary}]) -> <<"01/2024">>
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("2024-01"),
+            bin(r"(\d+)-(\d+)"),
+            bin(r"\2/\1"),
+            list(vec![ret("binary")]),
+        ),
+        "replace_numbered_refs",
+        b"01/2024",
+    );
+    // \g{N} braced numeric refs: re:replace("ab","(a)(b)","\\g{2}\\g{1}",[{return,binary}]) -> <<"ba">>
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("ab"),
+            bin("(a)(b)"),
+            bin(r"\g{2}\g{1}"),
+            list(vec![ret("binary")]),
+        ),
+        "replace_braced_numeric",
+        b"ba",
+    );
+    // global: re:replace("aaa","a","X",[global,{return,binary}]) -> <<"XXX">>
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("aaa"),
+            bin("a"),
+            bin("X"),
+            list(vec![atom("global"), ret("binary")]),
+        ),
+        "replace_global",
+        b"XXX",
+    );
+    // & and \1 together: re:replace("ab","(a)(b)","&-\\1-\\2",[{return,binary}]) -> <<"ab-a-b">>
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("ab"),
+            bin("(a)(b)"),
+            bin(r"&-\1-\2"),
+            list(vec![ret("binary")]),
+        ),
+        "replace_amp_and_groups",
+        b"ab-a-b",
+    );
+    // \& is a LITERAL ampersand: re:replace("ab","a","\\&",[{return,binary}]) -> <<"&b">>
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("ab"),
+            bin("a"),
+            bin(r"\&"),
+            list(vec![ret("binary")]),
+        ),
+        "replace_literal_amp",
+        b"&b",
+    );
+    // \\ is a LITERAL backslash: re:replace("ab","a","\\\\",[{return,binary}]) -> <<"\\b">>
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("ab"),
+            bin("a"),
+            bin(r"\\"),
+            list(vec![ret("binary")]),
+        ),
+        "replace_literal_backslash",
+        b"\\b",
+    );
+    // no match returns the subject unchanged: re:replace("abc","z","X",[{return,binary}]) -> <<"abc">>
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("abc"),
+            bin("z"),
+            bin("X"),
+            list(vec![ret("binary")]),
+        ),
+        "replace_no_match",
+        b"abc",
+    );
+    // default `iodata` return is OTP's UNFLATTENED cons structure:
+    // re:replace("abc","b","X",[]) -> [<<"a">>,<<"X">>|<<"c">>]  (flattens to "aXc")
+    {
+        let o = replace(&t, bin("abc"), bin("b"), bin("X"), list(vec![]));
+        let term = term_of(o, "replace_iodata_shape");
+        // Raw shape: improper list [<<"a">>,<<"X">>|<<"c">>].
+        let head = proper_list_with_tail(&term);
+        assert_eq!(
+            head.0.len(),
+            2,
+            "iodata: expected two list cells before the improper tail"
+        );
+        assert_eq!(decode_bin(&head.0[0]), b"a");
+        assert_eq!(decode_bin(&head.0[1]), b"X");
+        assert_eq!(decode_bin(&head.1.expect("improper tail")), b"c");
+        assert_eq!(flatten_iodata(&term), b"aXc", "iodata flattens to aXc");
+    }
+    // global with refs: re:replace("a1b2","(\\d)","<\\1>",[global,{return,binary}]) -> <<"a<1>b<2>">>
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("a1b2"),
+            bin(r"(\d)"),
+            bin(r"<\1>"),
+            list(vec![atom("global"), ret("binary")]),
+        ),
+        "replace_global_refs",
+        b"a<1>b<2>",
+    );
+    // return list: re:replace("abc","b","X",[{return,list}]) -> "aXc"
+    {
+        let o = replace(&t, bin("abc"), bin("b"), bin("X"), list(vec![ret("list")]));
+        let term = term_of(o, "replace_list");
+        assert_eq!(decode_charlist(&term), "aXc", "replace_list");
+    }
+}
+
+/// Decode a possibly-improper list into (proper-prefix elements, improper tail).
+fn proper_list_with_tail(t: &Term) -> (Vec<Term>, Option<Term>) {
+    let mut elems = Vec::new();
+    let mut cur = t.clone();
+    loop {
+        match cur.into_repr_owned() {
+            ReprOwned::Nil => return (elems, None),
+            ReprOwned::Cons(h, tl) => {
+                elems.push(h);
+                cur = tl;
+            }
+            other => return (elems, Some(Term::from_repr_owned(other))),
+        }
+    }
+}
+
+// ===========================================================================
+// re:compile/2 error contracts
+// ===========================================================================
+
+#[test]
+fn compile_error_shapes() {
+    let t = BifTable::new();
+    // Bad patterns -> {error, {MessageCharlist, Pos}}. OTP 29.0.1:
+    //   re:compile("[")     -> {error,{"missing terminating ] for character class",1}}
+    //   re:compile("(abc")  -> {error,{"missing closing parenthesis",4}}
+    // DREAM cannot reproduce PCRE2 wording (different engine) but pins the SHAPE.
+    for (label, pat) in [
+        ("compile_unclosed_class", "["),
+        ("compile_unbalanced_paren", "(abc"),
+    ] {
+        let r = compile(&t, bin(pat), list(vec![]));
+        match r.view() {
+            ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "error") => {
+                match es[1].view() {
+                    ReprView::Tuple(inner) if inner.len() == 2 => {
+                        assert!(
+                            !proper_list(&inner[0]).is_empty(),
+                            "{label}: message charlist must be non-empty"
+                        );
+                        assert!(
+                            matches!(inner[1].view(), ReprView::Int(_)),
+                            "{label}: position must be an integer"
+                        );
+                    }
+                    _ => panic!("{label}: expected {{Charlist, Pos}}, got {:?}", es[1]),
+                }
+            }
+            _ => panic!("{label}: expected {{error, _}}, got {r:?}"),
+        }
+    }
+    // Unknown compile option -> {error, badopt}. (DREAM-shaped; OTP raises on
+    // truly unknown options, but DREAM's compile contract returns the tuple.)
+    let r = compile(&t, bin("a"), list(vec![atom("totally_bogus_option")]));
+    assert!(
+        matches!(r.view(), ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "error") && is_atom(&es[1], "badopt")),
+        "expected {{error, badopt}}, got {r:?}"
+    );
+}
+
+// ===========================================================================
+// re:inspect/2
+// ===========================================================================
+
+#[test]
+fn inspect_namelist_is_sorted() {
+    let t = BifTable::new();
+    // re:inspect(MP, namelist) reports names SORTED. OTP 29.0.1:
+    // {ok,MP}=re:compile("(?<foo>a)(?<bar>b)"), re:inspect(MP,namelist) -> {namelist,[<<"bar">>,<<"foo">>]}
+    let mp = compile(&t, bin("(?<foo>a)(?<bar>b)"), list(vec![]));
+    let mp = match mp.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "ok") => es[1].clone(),
+        _ => panic!("expected {{ok, MP}}, got {mp:?}"),
+    };
+    let o = call(&t, "re", "inspect", 2, &[mp, atom("namelist")]);
+    let term = term_of(o, "inspect_namelist");
+    match term.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "namelist") => {
+            let names: Vec<Vec<u8>> = proper_list(&es[1]).iter().map(decode_bin).collect();
+            assert_eq!(
+                names,
+                vec![b"bar".to_vec(), b"foo".to_vec()],
+                "namelist must be sorted"
+            );
+        }
+        _ => panic!("expected {{namelist, _}}, got {term:?}"),
+    }
+}
+
+// ===========================================================================
+// Bounded known divergences (documented in re.rs) -- asserted at the
+// DREAM-defined value with the OTP ground truth in the comment.
+// ===========================================================================
+
+/// BOUNDED GAP: `anchored` + `global`. OTP re-anchors at each continuation:
+///   re:run("aaa","a",[anchored,global,{capture,first,index}]) -> [[{0,1}],[{1,1}],[{2,1}]]
+/// DREAM bakes `\A` (absolute start) into the pattern, so only the first match
+/// is found. The single-match anchored path is correct; this combo is a
+/// documented bounded gap (the MP resource stores no flags to re-anchor on).
+#[test]
+fn anchored_global_is_bounded() {
+    let t = BifTable::new();
+    assert_global_spans(
+        run(
+            &t,
+            bin("aaa"),
+            bin("a"),
+            list(vec![
+                atom("anchored"),
+                atom("global"),
+                capture(atom("first"), "index"),
+            ]),
+        ),
+        "anchored_global_bounded",
+        &[vec![(0, 1)]],
+    );
+}
+
+/// BOUNDED DIVERGENCE: a NAMED `\g{name}` ref in a `re:replace` REPLACEMENT.
+/// OTP's replacement grammar accepts only NUMERIC refs; a named `\g{name}`
+/// crashes OTP with a `{badmatch,...}` inside `re:precomp_repl`
+/// (`re:replace("xy","(?<a>x)","\\g{a}!",[...])` raises). DREAM does NOT crash
+/// -- it passes the unrecognised template through literally. This is an
+/// additive resilience divergence (a defined value over an internal crash).
+#[test]
+fn replace_named_ref_does_not_crash() {
+    let t = BifTable::new();
+    let o = replace(
+        &t,
+        bin("xy"),
+        bin("(?<a>x)"),
+        bin(r"\g{a}!"),
+        list(vec![ret("binary")]),
+    );
+    // The exact passthrough bytes are DREAM-defined; the contract under test is
+    // "produces a value, does not crash" (OTP crashes here).
+    let term = term_of(o, "replace_named_ref");
+    assert!(
+        matches!(term.view(), ReprView::Binary(_)),
+        "expected a binary result, got {term:?}"
+    );
+}

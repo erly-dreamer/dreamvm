@@ -42,6 +42,26 @@
 //!   redundant-but-harmless `]`-after-`[` case) before the engine sees
 //!   the pattern. Needed for OTP's `prim_tty:ANSI_REGEXP`.
 //!
+//! ## Bounded known divergences (probed OTP 29.0.1, fixed where tractable)
+//!
+//! - **`anchored` + `global` (bounded gap).** DREAM implements `anchored` by
+//!   prepending `\A` (absolute string start). For a single match this is
+//!   correct (anchor at the search start / `{offset, N}`). PCRE2's anchored,
+//!   however, re-anchors at each `global` continuation position, so OTP's
+//!   `re:run("aaa","a",[anchored,global])` yields three matches
+//!   (`[[{0,1}],[{1,1}],[{2,1}]]`) whereas DREAM yields one (`[[{0,1}]]`). A
+//!   faithful fix needs the anchored flag at match time, but the compiled-MP
+//!   resource deliberately stores no flags (the `\A` is baked into the regex),
+//!   so this stays a documented gap. `anchored` without `global` is correct.
+//! - **Named backref in a `re:replace` REPLACEMENT (`\g{name}`).** OTP's
+//!   replacement grammar (`re.erl::precomp_repl`) accepts ONLY numeric group
+//!   references; a named `\g{name}` drives `pick_int` into a `badmatch` and
+//!   CRASHES (`re:replace("xy","(?<a>x)","\\g{a}",[...])` raises
+//!   `{badmatch,...}`). DREAM does not crash -- it passes the unrecognised
+//!   template through literally. This is an additive resilience divergence
+//!   (a defined value rather than an internal crash); numeric refs in
+//!   replacements behave identically to OTP.
+//!
 //! Compiled patterns are stored as a `Repr::Resource` wrapping a
 //! [`CompiledRegex`] (`Arc<Regex>`). OTP's MP shape is a 5-tuple
 //! `{re_pattern, _, _, _, BinaryBlob}`; DREAM uses a resource because the
@@ -63,7 +83,7 @@
 //! | `ungreedy`        | inline `(?U)` flag prefix (no builder setter)        |
 //! | `anchored`        | prepend `\A` to pattern (force start-of-string)      |
 //! | `no_auto_capture` | rewrite unnamed `(` to `(?:` non-capturing form      |
-//! | `firstline`       | prepend `(?m)\A` (match only in the first line)      |
+//! | `firstline`       | prepend `(?<![\s\S]*\n)` (start before first newline)|
 //! | `dupnames`        | PCRE2-only -- accepted, discarded, tracing warn      |
 //! | `dollar_endonly`  | PCRE2-only -- accepted, discarded, tracing warn      |
 //! | `bsr_anycrlf`     | PCRE2-only -- accepted, discarded, tracing warn      |
@@ -165,6 +185,20 @@ fn term_to_bytes(term: &Term, unicode: bool) -> Option<Vec<u8>> {
         crate::stdlib::collect_iolist(term, &mut buf).ok()?;
         Some(buf)
     }
+}
+
+/// Under the `unicode` option the flattened subject/pattern must be a valid
+/// UTF-8 string. `collect_charlist_utf8` always emits valid UTF-8 for integer
+/// codepoints, but an EMBEDDED BINARY in the iodata passes through raw, so a
+/// binary carrying non-UTF-8 bytes reaches the engine unvalidated. OTP rejects
+/// that: `re:run/replace/split` raise `badarg` and `re:compile` returns a
+/// UTF-8 `{error, {Reason, 0}}` tuple (probed OTP 29.0.1:
+/// `re:run(<<255,97>>,"a",[unicode])` -> `badarg`;
+/// `re:compile(<<255,97>>,[unicode])` -> `{error, {"UTF-8 error...", 0}}`).
+/// Without `unicode` the bytes are latin1 and never invalid, so this is a
+/// no-op there. Returns `true` when the bytes are acceptable for `unicode`.
+fn unicode_bytes_ok(bytes: &[u8], unicode: bool) -> bool {
+    !unicode || std::str::from_utf8(bytes).is_ok()
 }
 
 /// Flatten a `unicode:charlist()` to UTF-8 bytes (OTP `to_binary(_, true)` =
@@ -362,7 +396,8 @@ pub fn bif_re_compile_1(pattern: Term) -> Result<Term, Exception> {
 /// - `ungreedy` -- `RegexBuilder::swap_greed(true)`.
 /// - `anchored` -- prepend `\A` to force a start-of-string match.
 /// - `no_auto_capture` -- rewrite unnamed `(` groups to `(?:` non-capturing form.
-/// - `firstline` -- prepend `(?m)\A` to restrict to the first line.
+/// - `firstline` -- prepend `(?<![\s\S]*\n)` so the match must start before
+///   the first newline (the matched text may continue past it).
 ///
 /// PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_anycrlf`,
 /// `bsr_unicode`, `ucp`) are accepted and discarded with a `tracing::warn!`.
@@ -400,7 +435,7 @@ struct CompileFlags {
     // Pattern rewrites (applied before handing the string to RegexBuilder)
     anchored: bool,        // prepend `\A`
     no_auto_capture: bool, // rewrite unnamed `(` to `(?:`
-    firstline: bool,       // prepend `(?m)\A` (first-line-only anchor)
+    firstline: bool,       // prepend `(?<![\s\S]*\n)` (start before first \n)
 }
 
 /// Parse `re:compile/2` options into [`CompileFlags`].
@@ -903,7 +938,23 @@ fn build_regex_with_flags(
     if flags.anchored {
         pat = format!("\\A{pat}");
     } else if flags.firstline {
-        pat = format!("(?m)\\A{pat}");
+        // PCRE2 `firstline` (OTP re.erl:197): "an unanchored pattern is
+        // required to match before or at the first newline in the subject
+        // string, though the matched text may continue over the newline."
+        // i.e. the match START must precede the first `\n`; the span may run
+        // past it. Probed OTP 29.0.1:
+        //   re:run("xyabcz\nq","abc",[firstline]) -> {match,[{2,3}]} (starts in
+        //     the first line, mid-line is fine),
+        //   re:run("xyz\nabc","abc",[firstline]) -> nomatch (start is on line 2),
+        //   re:run("xy\nz","y.z",[firstline,dotall]) -> {match,[{1,3}]} (spans
+        //     the newline but starts in the first line).
+        // A start-anchored `\A` is WRONG (it forbids a mid-first-line start);
+        // a `(?m)\A` is also wrong (it lets the match start on any line). The
+        // faithful translation is a zero-width negative lookbehind asserting no
+        // newline precedes the match start. fancy-regex's backtracking VM
+        // supports variable-length lookbehind, and being zero-width it leaves
+        // capture-group numbering untouched.
+        pat = format!(r"(?<![\s\S]*\n){pat}");
     }
     if flags.swap_greed {
         pat = format!("(?U){pat}");
@@ -971,6 +1022,24 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
     // string/charlist: flatten + latin1-decode like the subject path. With
     // the `unicode` compile option the pattern is a `unicode:charlist()`
     // (UTF-8-encoded codepoints); otherwise it is latin1 bytes.
+    //
+    // A non-iodata pattern term (atom, oversized integer, tuple) raises
+    // `badarg` -- `re:compile(foo)` raises (probed OTP 29.0.1). But a valid
+    // iodata pattern that is invalid UTF-8 under `unicode` does NOT raise; OTP
+    // returns a `{error, {Reason, 0}}` tuple (`re:compile(<<255,97>>,[unicode])`
+    // -> `{error,{"UTF-8 error: illegal byte (0xfe or 0xff)",0}}`), so emit the
+    // shaped error tuple rather than raising.
+    if flags.unicode
+        && let Some(raw) = term_to_bytes(pattern, flags.unicode)
+        && !unicode_bytes_ok(&raw, flags.unicode)
+    {
+        let msg = "UTF-8 error in pattern";
+        let msg_charlist = msg
+            .chars()
+            .rev()
+            .fold(Term::nil(), |acc, c| Term::cons(Term::int(c as i64), acc));
+        return Ok(error_tuple(Term::tuple(vec![msg_charlist, Term::int(0)])));
+    }
     let pattern_str = match term_to_pattern_string(pattern, flags.unicode) {
         Some(s) => s,
         None => return Err(Exception::badarg_no_interner()),
@@ -1131,20 +1200,26 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
+    // Under `unicode` an invalid-UTF-8 subject raises `badarg` (OTP 29.0.1).
+    if !unicode_bytes_ok(&subject_bytes, unicode) {
+        return Err(Exception::badarg_no_interner());
+    }
     let opts = parse_run_options(options);
 
-    // `{offset, N}` -- start the search N bytes into the flattened subject.
+    // `{offset, N}` validation (OTP byte semantics, probed OTP 29.0.1):
+    // N must satisfy `0 <= N <= byte_len(flattened_subject)`. A negative or
+    // non-integer N (`bad_offset`), or N past the subject's end, raises
+    // `badarg` -- NOT `nomatch`. N exactly equal to the length is valid and
+    // searches the empty tail (`re:run("abc","",[{offset,3}])` -> `{3,0}`).
+    if opts.bad_offset || opts.offset > subject_bytes.len() {
+        return Err(Exception::badarg_no_interner());
+    }
+
     // Slicing the raw bytes (rather than threading a start-offset into the
     // engine) keeps the latin1 remap table aligned to the sliced subject;
-    // `Subject::base` folds N back into reported offsets so they stay
-    // absolute. Offset past the end -> empty subject -> `nomatch` (OTP:
-    // `re:run("abcabc","bc",[{offset,6}])` -> nomatch).
-    let search_bytes: &[u8] = if opts.offset <= subject_bytes.len() {
-        &subject_bytes[opts.offset..]
-    } else {
-        &[]
-    };
-    let subj = Subject::decode_at(search_bytes, opts.offset.min(subject_bytes.len()));
+    // `Subject::base` folds N back into reported offsets so they stay absolute.
+    let search_bytes: &[u8] = &subject_bytes[opts.offset..];
+    let subj = Subject::decode_at(search_bytes, opts.offset);
 
     // Path A: `re` is a compiled MP (Resource). Use the regex by borrow --
     // no Arc/Regex clone needed. This is the hot path (a pre-compiled MP
@@ -1156,7 +1231,15 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     // Path B: `re` is a raw pattern. OTP accepts `iodata()` here (re.erl:283),
     // so flatten + latin1-decode like the subject path -- not just a UTF-8
     // string/charlist. Compile on the fly (OTP supports this shape). A bad
-    // pattern degrades to `nomatch` per OTP's `re:run` contract.
+    // pattern degrades to `nomatch` per OTP's `re:run` contract; but an
+    // invalid-UTF-8 raw pattern under `unicode` raises `badarg`, matching the
+    // subject path (probed OTP 29.0.1: `re:run(<<"ab">>,<<255,97>>,[unicode])`
+    // -> `badarg`).
+    if let Some(raw) = term_to_bytes(re, unicode)
+        && !unicode_bytes_ok(&raw, unicode)
+    {
+        return Err(Exception::badarg_no_interner());
+    }
     let pattern_str = match term_to_pattern_string(re, unicode) {
         Some(s) => s,
         None => return Err(Exception::badarg_no_interner()),
@@ -1211,6 +1294,7 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
         capture_type: opts_in.capture_type,
         global: opts_in.global,
         offset: opts_in.offset,
+        bad_offset: opts_in.bad_offset,
         notempty: opts_in.notempty,
     };
     if opts.global {
@@ -1306,6 +1390,13 @@ struct RunOptions {
     /// loop drives continuations by passing `[{offset,X}|Opts]` to
     /// `internal_run/4`). Both the single-match and `global` paths honour it.
     offset: usize,
+    /// An `{offset, V}` option was present with a value OTP rejects (a non-
+    /// integer, or a negative integer). OTP raises `badarg` in that case
+    /// (probed OTP 29.0.1: `re:run("abc","b",[{offset,-1}])` and
+    /// `[{offset,foo}]` both `badarg`), so `run_inner` must raise rather than
+    /// degrade to offset 0. The upper-bound check (`offset > subject length`)
+    /// is done in `run_inner` where the flattened subject length is known.
+    bad_offset: bool,
     /// `notempty` -- a match whose whole-match (group 0) span is EMPTY is
     /// rejected; the engine keeps scanning forward for the first NON-empty
     /// match (OTP `erl_bif_re.c` maps it to `PCRE2_NOTEMPTY`). Probed against
@@ -1366,19 +1457,16 @@ fn parse_run_options(options: &Term) -> RunOptions {
                                 match a.atom().as_str() {
                                     "capture" => out.capture_spec = parse_capture_spec(v),
                                     // `{offset, N}` -- N is a non-negative byte
-                                    // offset into the flattened subject. A
-                                    // negative or non-integer value is ignored
-                                    // (OTP raises badarg; DREAM degrades to the
-                                    // default 0, matching the `re:run` "bad
-                                    // option -> best effort" posture elsewhere
-                                    // in this parser).
-                                    "offset" => {
-                                        if let ReprView::Int(n) = v.view()
-                                            && n >= 0
-                                        {
-                                            out.offset = n as usize;
-                                        }
-                                    }
+                                    // offset into the flattened subject. OTP
+                                    // raises `badarg` on a negative or non-
+                                    // integer value (probed OTP 29.0.1), so
+                                    // flag it for `run_inner` to raise rather
+                                    // than silently degrading to 0. The upper-
+                                    // bound check is in `run_inner`.
+                                    "offset" => match v.view() {
+                                        ReprView::Int(n) if n >= 0 => out.offset = n as usize,
+                                        _ => out.bad_offset = true,
+                                    },
                                     _ => {}
                                 }
                             }
@@ -1733,6 +1821,11 @@ fn replace_inner(
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
+    // Under `unicode` an invalid-UTF-8 subject raises `badarg` (OTP 29.0.1:
+    // `re:replace(<<255,97>>,"a","X",[unicode])` -> `badarg`).
+    if !unicode_bytes_ok(&subject_bytes, unicode) {
+        return Err(Exception::badarg_no_interner());
+    }
     let repl_bytes = match term_to_bytes(replacement, unicode) {
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
@@ -2007,10 +2100,16 @@ fn bytes_to_term(bytes: &[u8], rtype: ReturnType) -> Term {
 }
 
 fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exception> {
-    let subject_bytes = match term_to_bytes(subject, options_have_unicode(options)) {
+    let unicode = options_have_unicode(options);
+    let subject_bytes = match term_to_bytes(subject, unicode) {
         Some(b) => b,
         None => return Err(Exception::badarg_no_interner()),
     };
+    // Under `unicode` an invalid-UTF-8 subject raises `badarg` (OTP 29.0.1:
+    // `re:split(<<255,97>>,"a",[unicode])` -> `badarg`).
+    if !unicode_bytes_ok(&subject_bytes, unicode) {
+        return Err(Exception::badarg_no_interner());
+    }
     let opts = match parse_split_options(options) {
         Some(o) => o,
         None => return Err(Exception::badarg_no_interner()),
@@ -2206,10 +2305,15 @@ pub fn bif_re_inspect_2(mp: Term, key: Term) -> Result<Term, Exception> {
     };
     let result = with_regex(&mp, |rgx| {
         if key_str == "namelist" {
-            let names: Vec<Term> = rgx
-                .capture_names()
-                .flatten()
-                .map(|n| Term::binary(n.as_bytes().to_vec()))
+            // OTP/PCRE2 reports the namelist SORTED, not in declaration order
+            // (PCRE2 stores named groups in a sorted name table). Probed OTP
+            // 29.0.1: `re:compile("(?<foo>a)(?<bar>b)")` then
+            // `re:inspect(MP, namelist)` -> `{namelist, [<<"bar">>,<<"foo">>]}`.
+            // `sorted_group_names` is the same sort `{capture, all_names}` uses,
+            // keeping the two name-ordered surfaces consistent.
+            let names: Vec<Term> = sorted_group_names(rgx)
+                .into_iter()
+                .map(|n| Term::binary(n.into_bytes()))
                 .collect();
             let list = names
                 .into_iter()
