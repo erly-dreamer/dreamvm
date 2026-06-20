@@ -2311,9 +2311,9 @@ Semantics (from OTP `binary.c:binary_to_list_3` line 377):
 - Non-integer or negative `Start`/`Stop` -> `badarg`.
 - Valid range returns the bytes as a `[byte()]` list.
 
-Unblocks `binary:bin_to_list/2,3` (pure-Erlang wrappers that call
-`erlang:binary_to_list/3`). OTP source: `erts/emulator/beam/binary.c`
-`binary_to_list_3`.
+Backs `binary:bin_to_list/2,3` (now implemented natively in `binary_mod.rs`;
+see the binary differential sweep section below). OTP source:
+`erts/emulator/beam/binary.c` `binary_to_list_3`.
 
 ### `erlang:list_to_pid/1` (in `src/process.rs`)
 
@@ -2366,8 +2366,10 @@ delegating to the `erlang:list_to_binary` C path.
 
 Finds the length of the longest common suffix of all binaries in the list.
 Algorithm: compare bytes from the end of each binary backwards until a
-mismatch. `min_len` clamps the comparison range. Empty list -> `0`.
-Single-element list -> that binary's byte size.
+mismatch. `min_len` clamps the comparison range. Empty list `[]` -> `badarg`
+(same as `longest_common_prefix([])`; probed against OTP 29.0.1 -- an earlier
+note claiming both return `0` was wrong and is corrected in the binary
+differential sweep). Single-element list -> that binary's byte size.
 
 OTP source: `erts/emulator/beam/erl_bif_binary.c`
 `binary_longest_common_suffix_1` (~line 2282), calling
@@ -2391,6 +2393,45 @@ term.
 OTP source: `erts/emulator/beam/erl_bif_binary.c`
 `binary_referenced_byte_size_1` (~line 2508): `if (br != NULL)` (refc
 binary) -> `br->val->orig_size`; else -> `BYTE_SIZE(size)` (heap binary).
+
+### `binary:` differential sweep (in `src/binary_mod.rs` + `tests/binary_differential_sweep.rs`)
+
+Differential-discovery sweep of the whole `binary:` surface vs OTP 29.0.1.
+Ground truth probed via `escript`; the battery is committed as
+`tests/binary_differential_sweep.rs` (BifTable-driven, OTP values inline).
+
+Two real divergences found + fixed:
+
+- **`match`/`matches` tie-break was leftmost-FIRST, OTP is leftmost-LONGEST.**
+  The `CompiledPattern` Aho-Corasick automaton used
+  `MatchKind::LeftmostFirst`, which prefers the earliest-declared pattern at a
+  given start. OTP returns the LONGEST pattern there regardless of order
+  (POSIX leftmost-longest; OTP docs: "the first and longest" match). E.g.
+  `binary:matches(<<"xaby">>, [<<"a">>,<<"ab">>])` is `[{1,2}]` in OTP, was
+  `[{1,1}]` in DREAM. Fixed to `MatchKind::LeftmostLongest`; this flows through
+  `match`, `matches`, `split`, and `replace` (all share `find_matches`).
+- **`binary:longest_common_suffix([])` returned `0`, OTP raises `badarg`.**
+  Both `longest_common_prefix([])` and `longest_common_suffix([])` are
+  `badarg` in OTP; the suffix arm was wrong (and carried a wrong "returns 0"
+  source comment). Fixed.
+
+Three functions were missing from the native surface (pure-Erlang in OTP, but
+DREAM keeps the whole `binary:` surface native rather than autoload) and are
+now implemented + pinned:
+
+- **`binary:bin_to_list/2,3`** -- 0-based `Pos`, signed `Len` (negative counts
+  backwards like `binary:part`); `Len == 0` at an in-range `Pos` is `[]`;
+  out-of-range is `badarg`. The `/2` form takes a `{Pos, Len}` tuple.
+- **`binary:encode_hex/1,2`** -- `/1` defaults to **uppercase**
+  (`encode_hex(<<"foo">>) == <<"666F6F">>`); `/2` takes `uppercase | lowercase`
+  (bad case atom -> `badarg`).
+- **`binary:decode_hex/1`** -- accepts upper-, lower-, and mixed-case digits;
+  odd byte size or any non-hex character -> `badarg`.
+
+The rest of the surface (`part`/`binary_part` negative-length and scope
+direction, `split` trim/scope, `replace` `{insert_replaced, _}`,
+`encode/decode_unsigned` endianness + zero, `copy`/`first`/`last`/`at`) was
+verified already-correct against OTP and has regression coverage in the sweep.
 
 ### Deferred (small-BIF batch)
 

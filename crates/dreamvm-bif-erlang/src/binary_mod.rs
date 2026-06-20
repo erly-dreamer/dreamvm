@@ -55,8 +55,16 @@ fn atom_named(s: &str) -> Term {
 /// OTP reference: `erts/emulator/beam/erl_bif_binary.c` `create_bmdata`
 /// (~line 879) and `create_acdata` (~line 700).
 struct CompiledPattern {
-    /// Compiled automaton.  `MatchKind::LeftmostFirst` matches OTP's
-    /// left-to-right, earliest-start preference.
+    /// Compiled automaton.  `MatchKind::LeftmostLongest` matches OTP's
+    /// `binary:match`/`matches` tie-break: at a given start position the
+    /// LONGEST pattern wins, independent of declaration order (POSIX leftmost-
+    /// longest). `LeftmostFirst` instead prefers the earliest-declared pattern,
+    /// which diverges from OTP -- e.g. `matches(<<"xaby">>, [<<"a">>, <<"ab">>])`
+    /// is `[{1,2}]` in OTP (longest), not `[{1,1}]`.
+    ///
+    /// OTP docs (`binary:matches/2`): on overlapping matches "the first and
+    /// longest" match is returned. Both the C Boyer-Moore and Aho-Corasick
+    /// backends report the longest match starting at the leftmost position.
     ac: AhoCorasick,
     /// Pattern byte lengths indexed by AC pattern id.  Required to emit
     /// `{Start, Length}` pairs that match OTP's output shape.
@@ -71,7 +79,7 @@ impl CompiledPattern {
     fn build(patterns: &[&[u8]]) -> Option<Arc<Self>> {
         let pat_lens: Vec<usize> = patterns.iter().map(|p| p.len()).collect();
         let ac = AhoCorasickBuilder::new()
-            .match_kind(MatchKind::LeftmostFirst)
+            .match_kind(MatchKind::LeftmostLongest)
             .build(patterns)
             .ok()?;
         Some(Arc::new(Self { ac, pat_lens }))
@@ -566,6 +574,198 @@ pub fn bif_binary_bin_to_list_1(subject: Term) -> Result<Term, Exception> {
         })),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// binary:bin_to_list/{2,3}
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/binary.erl` `bin_to_list/{2,3}` (~line 153-197).
+// Pure Erlang over `binary_to_list/3` (a BIF) -- DREAM implements it natively
+// to keep the whole `binary:` surface off the autoload path.
+//
+// Semantics (verified against OTP 29.0.1):
+//   bin_to_list(Subject, {Pos, Len})    -> bin_to_list(Subject, Pos, Len).
+//   bin_to_list(Subject, Pos, 0)        -> [] when 0 =< Pos =< byte_size.
+//   bin_to_list(Subject, Pos, Len<0)    -> bin_to_list(Subject, Pos+Len, -Len).
+//   bin_to_list(Subject, Pos, Len>0)    -> binary_to_list(Subject, Pos+1,
+//                                                          Pos+Len) (1-based).
+//   Anything else (bad Pos/Len, out-of-range, non-binary, bad PosLen tuple)
+//                                       -> badarg.
+
+/// `binary:bin_to_list(Subject, PosLen) -> [byte()]`.
+///
+/// `PosLen` is a `{Pos, Len}` tuple (0-based `Pos`, signed `Len`). Delegates to
+/// the 3-arg form. A non-`{Pos, Len}` second argument is `badarg`.
+///
+/// OTP source: `lib/stdlib/src/binary.erl` `bin_to_list/2` (~line 153).
+#[dreamvm_bif_macro::bif(module = "binary", name = "bin_to_list", arity = 2, cost = 1)]
+pub fn bif_binary_bin_to_list_2(subject: Term, pos_len: Term) -> Result<Term, Exception> {
+    let (pos, len) = match pos_len.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            let (ReprView::Int(p), ReprView::Int(l)) = (elems[0].view(), elems[1].view()) else {
+                return Err(Exception::badarg_no_interner());
+            };
+            (p, l)
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    bin_to_list_range(&subject, pos, len)
+}
+
+/// `binary:bin_to_list(Subject, Pos, Len) -> [byte()]`.
+///
+/// `Pos` is a 0-based byte offset; `Len` is signed (a negative `Len` counts
+/// backwards from `Pos`, like `binary:part`). Out-of-range -> `badarg`.
+///
+/// OTP source: `lib/stdlib/src/binary.erl` `bin_to_list/3` (~line 169).
+#[dreamvm_bif_macro::bif(module = "binary", name = "bin_to_list", arity = 3, cost = 1)]
+pub fn bif_binary_bin_to_list_3(subject: Term, pos: Term, len: Term) -> Result<Term, Exception> {
+    let (ReprView::Int(p), ReprView::Int(l)) = (pos.view(), len.view()) else {
+        return Err(Exception::badarg_no_interner());
+    };
+    bin_to_list_range(&subject, p, l)
+}
+
+/// Shared `bin_to_list/{2,3}` byte-range extraction.
+///
+/// Mirrors OTP's `bin_to_list/3` clauses: `Len == 0` returns `[]` (after an
+/// in-range `Pos` check), `Len < 0` normalises to `(Pos+Len, -Len)`, and
+/// `Len > 0` extracts the 0-based half-open range `[Pos, Pos+Len)`.
+fn bin_to_list_range(subject: &Term, pos: i64, len: i64) -> Result<Term, Exception> {
+    let bytes = match subject.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let size = bytes.len() as i64;
+
+    // Len == 0: [] iff Pos is a valid (inclusive) offset; OTP guards
+    // `Pos >= 0, Pos =< byte_size(Subject)`.
+    if len == 0 {
+        if pos >= 0 && pos <= size {
+            return Ok(Term::nil());
+        }
+        return Err(Exception::badarg_no_interner());
+    }
+
+    // Negative Len counts backwards from Pos; normalise to a positive window.
+    let (start, length) = if len < 0 {
+        (pos + len, -len)
+    } else {
+        (pos, len)
+    };
+
+    // The window `[start, start+length)` must lie within the subject.
+    let end = match start.checked_add(length) {
+        Some(e) => e,
+        None => return Err(Exception::badarg_no_interner()),
+    };
+    if start < 0 || end > size {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    let slice = &bytes[start as usize..end as usize];
+    Ok(slice.iter().rev().fold(Term::nil(), |acc, &byte| {
+        Term::cons(Term::int(byte as i64), acc)
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// binary:encode_hex/{1,2}, binary:decode_hex/1
+// ---------------------------------------------------------------------------
+//
+// OTP source: `lib/stdlib/src/binary.erl` `encode_hex/{1,2}` (~line 939) and
+// `decode_hex/1` (~line 1073). Pure Erlang in OTP; DREAM implements them
+// natively to keep the `binary:` surface off the autoload path.
+//
+// Semantics (verified against OTP 29.0.1):
+//   encode_hex(Bin)              -> encode_hex(Bin, uppercase) (DEFAULT is
+//                                   uppercase: `encode_hex(<<"foo">>)` ==
+//                                   <<"666F6F">>).
+//   encode_hex(Bin, uppercase)   -> hex digits A-F.
+//   encode_hex(Bin, lowercase)   -> hex digits a-f.
+//   encode_hex(_, OtherCase)     -> badarg.
+//   encode_hex(NonBinary, _)     -> badarg.
+//   decode_hex(Bin)              -> the decoded bytes; accepts BOTH cases.
+//     byte_size(Bin) odd         -> badarg.
+//     any non-hex character      -> badarg.
+
+/// `binary:encode_hex(Bin) -> binary()`. Defaults to **uppercase**.
+///
+/// OTP source: `lib/stdlib/src/binary.erl` `encode_hex/1` (~line 939):
+/// `encode_hex(Bin) when is_binary(Bin) -> encode_hex(Bin, uppercase)`.
+#[dreamvm_bif_macro::bif(module = "binary", name = "encode_hex", arity = 1, cost = 1)]
+pub fn bif_binary_encode_hex_1(bin: Term) -> Result<Term, Exception> {
+    encode_hex_inner(&bin, true)
+}
+
+/// `binary:encode_hex(Bin, Case) -> binary()`, `Case :: uppercase | lowercase`.
+///
+/// OTP source: `lib/stdlib/src/binary.erl` `encode_hex/2` (~line 957).
+#[dreamvm_bif_macro::bif(module = "binary", name = "encode_hex", arity = 2, cost = 1)]
+pub fn bif_binary_encode_hex_2(bin: Term, case: Term) -> Result<Term, Exception> {
+    let uppercase = match case.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "uppercase" => true,
+            "lowercase" => false,
+            _ => return Err(Exception::badarg_no_interner()),
+        },
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    encode_hex_inner(&bin, uppercase)
+}
+
+fn encode_hex_inner(bin: &Term, uppercase: bool) -> Result<Term, Exception> {
+    let bytes = match bin.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    let digits: &[u8; 16] = if uppercase {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in &bytes {
+        out.push(digits[(b >> 4) as usize]);
+        out.push(digits[(b & 0x0f) as usize]);
+    }
+    Ok(Term::binary(out))
+}
+
+/// `binary:decode_hex(Bin) -> binary()`.
+///
+/// Decodes a hex-encoded binary. Accepts upper- and lower-case digits. An odd
+/// byte size or any non-hex character raises `badarg`.
+///
+/// OTP source: `lib/stdlib/src/binary.erl` `decode_hex/1` (~line 1073):
+/// `decode_hex(Data) when byte_size(Data) rem 2 =:= 0 -> ...; decode_hex(_) ->
+/// badarg`. The `unhex/1` table accepts `0-9`, `a-f`, `A-F` only.
+#[dreamvm_bif_macro::bif(module = "binary", name = "decode_hex", arity = 1, cost = 1)]
+pub fn bif_binary_decode_hex_1(bin: Term) -> Result<Term, Exception> {
+    let bytes = match bin.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    if !bytes.len().is_multiple_of(2) {
+        return Err(Exception::badarg_no_interner());
+    }
+    let unhex = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let (Some(hi), Some(lo)) = (unhex(pair[0]), unhex(pair[1])) else {
+            return Err(Exception::badarg_no_interner());
+        };
+        out.push((hi << 4) | lo);
+    }
+    Ok(Term::binary(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,13 +1356,11 @@ pub fn bif_binary_list_to_bin_1(iolist: Term) -> Result<Term, Exception> {
 // `start_longest_common` with `DIRECTION_SUFFIX` finds the longest common
 // suffix of all binaries in the list.
 //
-// Semantics (from OTP source and docs):
+// Semantics (verified against OTP 29.0.1, not the earlier mistaken note):
 // - Input must be a proper list of binaries (non-binary element -> badarg).
-// - Empty list is badarg (`start_longest_common` requires >= 2 binaries; but
-//   checking OTP empirically: `binary:longest_common_suffix([])` returns 0,
-//   while `binary:longest_common_prefix([])` also returns 0 -- both return 0
-//   for lists with < 2 elements. The C code checks `binary_count < 1` and
-//   returns 0 early.
+// - Empty list `[]` is BADARG (matches `longest_common_prefix([])`). Both
+//   raise `badarg`; neither returns 0. (Probed: both `binary:longest_common_
+//   suffix([])` and `binary:longest_common_prefix([])` -> `** badarg`.)
 // - Single-element list returns that binary's length (the entire binary is
 //   trivially its own suffix with itself).
 // - Empty binary in the list: suffix is 0.
@@ -1193,9 +1391,9 @@ pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<Term, Exception>
         }
     }
 
-    // OTP returns 0 for an empty list.
+    // OTP raises badarg for an empty list (same as longest_common_prefix).
     if bs.is_empty() {
-        return Ok(Term::int(0));
+        return Err(Exception::badarg_no_interner());
     }
 
     // For a single-element list, the common suffix equals that binary's length.
@@ -1367,19 +1565,22 @@ mod tests {
 
     /// Overlapping-prefix multi-pattern: `"ab"` and `"abc"` in `"xabcy"`.
     ///
-    /// Naive scan would find `"abc"` at position 1 (length 3) if it scans
-    /// patterns in declaration order.  Aho-Corasick with `LeftmostFirst`
-    /// returns `"ab"` (length 2) at position 1 because `"ab"` is the leftmost
-    /// non-overlapping match.  The next search position advances to 3 and
-    /// neither pattern matches again.
+    /// OTP returns the LONGEST match at the leftmost start position regardless
+    /// of declaration order (POSIX leftmost-longest). `"abc"` (length 3) starts
+    /// at position 1 and is longer than `"ab"`, so it wins. After consuming it
+    /// the next search position is 4; neither pattern matches again.
     ///
-    /// OTP: `binary:matches(<<"xabcy">>, [<<"ab">>, <<"abc">>])` -> `[{1,2}]`.
+    /// Probed against OTP 29.0.1:
+    /// `binary:matches(<<"xabcy">>, [<<"ab">>, <<"abc">>])` -> `[{1,3}]`.
+    /// (A `LeftmostFirst` automaton would instead return `[{1,2}]` -- the
+    /// earliest-declared pattern -- which is the divergence this regression
+    /// pins shut.)
     #[test]
     fn multi_overlapping_prefixes_ac() {
         let pat = list_of_bins(&[b"ab", b"abc"]);
         let cp = bif_binary_compile_pattern_1_inner(pat).unwrap();
         let result = bif_binary_matches_2_inner(bin(b"xabcy"), cp).unwrap();
-        let expected = build_list(vec![Term::tuple(vec![Term::int(1), Term::int(2)])]);
+        let expected = build_list(vec![Term::tuple(vec![Term::int(1), Term::int(3)])]);
         assert_eq!(result, expected);
     }
 
@@ -1994,13 +2195,14 @@ mod tests {
         assert_eq!(result, Term::int(0));
     }
 
-    /// Empty list returns 0.
+    /// Empty list is badarg (matches `longest_common_prefix([])`).
     ///
-    /// OTP: `start_longest_common` with `binary_count < 1` -> `make_small(0)`.
+    /// Probed against OTP 29.0.1: `binary:longest_common_suffix([])` raises
+    /// `** exception error: bad argument`. The earlier "returns 0" note was
+    /// wrong; this regression pins the corrected behaviour.
     #[test]
-    fn longest_common_suffix_empty_list_returns_zero() {
-        let result = bif_binary_longest_common_suffix_1_inner(Term::nil()).unwrap();
-        assert_eq!(result, Term::int(0));
+    fn longest_common_suffix_empty_list_is_badarg() {
+        assert!(bif_binary_longest_common_suffix_1_inner(Term::nil()).is_err());
     }
 
     /// Non-binary element in list is badarg.
