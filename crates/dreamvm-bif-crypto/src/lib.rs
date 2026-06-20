@@ -6,7 +6,8 @@
 //! BIF groups ship:
 //!
 //! - `crypto:hash/2` -- one-shot hash over a binary using a named algorithm.
-//!   Algorithms at v0.4: `sha`/`sha1`, `sha224`, `sha256`, `sha384`, `sha512`,
+//!   Algorithms at v0.4: `sha` (SHA-1; the atom `sha1` is rejected like OTP),
+//!   `sha224`, `sha256`, `sha384`, `sha512`,
 //!   `sha512_224`, `sha512_256`, `sha3_224`, `sha3_256`, `sha3_384`, `sha3_512`,
 //!   `ripemd160`, `sm3`, `md5`.
 //!   Uses `ring` (SHA-1/256/512), `sha2` (SHA-2 family), `sha3` (SHA-3 family),

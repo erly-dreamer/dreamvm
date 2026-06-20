@@ -93,13 +93,21 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
 
     let mac_bytes: Vec<u8> = match hash_algo.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            // SHA-1 (canonical OTP atom: `sha`; also accept `sha1`).
+            // SHA-1 (canonical -- and only -- OTP atom: `sha`).
             // OTP: lib/crypto/c_src/mac.c, HMAC-SHA1 path.
             // The `hmac` crate requires a RustCrypto digest::Mac implementor.
             // ring does not implement that trait for its SHA-1; use ring::hmac
             // directly. HMAC-SHA1 bytes are algorithm-defined (RFC 2104) and
             // identical regardless of backend.
-            "sha" | "sha1" => hmac_ring_sha1(key_bytes, data_bytes),
+            "sha" => hmac_ring_sha1(key_bytes, data_bytes),
+            // `sha1` is NOT an OTP HMAC hash type -- OTP raises error:badarg
+            // "Bad digest algorithm for HMAC" (`lib/crypto/c_src/mac.c:281`;
+            // probed live against OTP 29.0.1). Reject the former DREAM alias
+            // with badarg (the unknown-atom fallback below raises notsup, which
+            // would itself diverge from OTP).
+            "sha1" => {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
             "sha224" => {
                 type HmacSha224 = Hmac<Sha224>;
                 let mut mac = HmacSha224::new_from_slice(key_bytes)

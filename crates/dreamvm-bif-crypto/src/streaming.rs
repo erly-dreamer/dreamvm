@@ -374,10 +374,16 @@ fn downcast_hash_resource_ref(resource_ref: &ResourceRef) -> Result<&HashStateRe
 pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
     match algo.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "sha" | "sha1" => {
+            // SHA-1 (canonical -- and only -- OTP atom: `sha`).
+            "sha" => {
                 let arc = HashStateResource::new_fixed(HashStateInner::Sha1(RingSha1Ctx::new()));
                 Ok(Term::resource(arc.into_resource_ref()))
             }
+            // `sha1` is NOT an OTP digest atom -- OTP raises error:badarg
+            // "Bad digest type" (`lib/crypto/c_src/hash.c:175`; probed live
+            // against OTP 29.0.1). Reject the former DREAM alias with badarg
+            // (the unknown-atom fallback raises notsup, which would diverge).
+            "sha1" => Err(Exception::error(Term::atom(atom_badarg().clone()))),
             "sha224" => {
                 let arc = HashStateResource::new_fixed(HashStateInner::Sha224(Sha224::new()));
                 Ok(Term::resource(arc.into_resource_ref()))

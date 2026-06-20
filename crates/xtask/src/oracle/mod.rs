@@ -32,10 +32,9 @@
 //!     bytecode.
 //!   - `gen-crypto-oracle`    (crypto_oracle.toml) -- drives every
 //!     `crypto:hash/2`, `crypto:hash_xof/3`, `crypto:mac/4` entry through `erl
-//!     -noshell` and hex-encodes OTP's actual digest / MAC. Two curated
-//!     carve-outs: the `sha1` alias entries drive OTP with the canonical `sha`
-//!     atom (DREAM-additive alias), and `hash_notsup_unknown_atom` pins DREAM's
-//!     `error:notsup` (OTP raises `error:badarg`).
+//!     -noshell` and hex-encodes OTP's actual digest / MAC. One curated
+//!     carve-out: `hash_notsup_unknown_atom` pins DREAM's `error:notsup` for an
+//!     unknown algorithm atom (OTP raises `error:badarg`).
 //!   - `gen-lists-oracle`     (lists_oracle.toml) -- drives `apply(lists, 'F',
 //!     [Args])` per entry; authors every non-HO `expected_value` (via the
 //!     shared `dream_oracle_fmt:fmt/1`) and cross-checks each exception

@@ -19,9 +19,23 @@ maintained, no unsafe surface exposed by DREAM) and the RustCrypto ecosystem
 
 OTP's `crypto` module is a NIF (`lib/crypto/c_src/crypto.c`) that wraps
 OpenSSL. DREAM's equivalent wraps `ring` and the RustCrypto crates. The
-canonical SHA-1 atom in OTP is `sha` (`lib/crypto/src/crypto.erl:704`:
-`-type sha1() :: sha.`); DREAM accepts both `sha` and `sha1` and maps both
-to the same digest.
+canonical -- and only -- SHA-1 atom in OTP is `sha`
+(`lib/crypto/src/crypto.erl:704`: `-type sha1() :: sha.`). DREAM matches:
+the public crypto BIF surface accepts `sha` and **rejects the atom `sha1`
+with `error:badarg`** everywhere OTP does (`hash/2`, `hash_init/1`,
+`mac(hmac, ...)`, `sign/verify` DigestType, OAEP `rsa_oaep_md`), and
+`crypto:supports(hashs)` does not list `sha1`. DREAM formerly accepted
+`sha1` as an "intentional alias" -- that was a BEAM-compat divergence, not
+an additive extension (it changed the observable result on an input OTP
+rejects), and is now removed. Probed live against OTP 29.0.1:
+`crypto:hash(sha1, _)` => `error:{badarg,{"hash.c",111},...}`,
+`crypto:mac(hmac, sha1, _, _)` => `error:{badarg,{"mac.c",281},...}`,
+`crypto:hash_init(sha1)` => `error:{badarg,{"hash.c",175},...}`,
+`crypto:sign(rsa|ecdsa, sha1, _, _)` => `error:{badarg,{"pkey.c",278},...}`.
+The internal PBES2 PKCS#8 path (`pki.rs`) still uses the string `"sha1"`
+as the RFC-8018 default PRF, but it feeds only the lower-level
+`pbkdf2::pbkdf2_hmac` helper (which keeps that internal alias); it never
+reaches the public BIF surface.
 
 ### `crypto:on_load/0` must commit (the `load_nif/2` "already loaded" case)
 
@@ -71,12 +85,13 @@ base. The v0.6 extended surface (cipher, AEAD, public-key, `supports`,
 the sections below and supersedes the "deferred / notsup" notes here where it
 implements an algorithm.
 
-- `crypto:hash/2` -- one-shot hash. Algorithms: `sha`/`sha1`, `sha224`,
+- `crypto:hash/2` -- one-shot hash. Algorithms: `sha` (SHA-1; the atom
+  `sha1` is rejected with `badarg`, matching OTP), `sha224`,
   `sha256`, `sha384`, `sha512`, `sha512_224`, `sha512_256`, `sha3_224`,
   `sha3_256`, `sha3_384`, `sha3_512`, `ripemd160`, `sm3`, `md5`,
   `blake2b`, `blake2s` (the last two added in v0.6; see below).
   `shake128`/`shake256` return `notsup` (use `hash_xof/3`).
-  `badarg` on non-binary data; `notsup` on unknown algorithm.
+  `badarg` on non-binary data and on `sha1`; `notsup` on unknown algorithm.
 
 - `crypto:hash_xof/3` -- extendable-output function hash. Algorithms:
   `shake128`, `shake256`. `OutputLength` is in bits (OTP semantics; verified
@@ -1226,9 +1241,9 @@ New dev-dep in `dreamvm-bif-crypto/Cargo.toml`:
   generated known-answer set covering `hash/2`, `hash_xof/3`, and `mac/4`.
   `cargo xtask gen-crypto-oracle` is a full regenerator: it drives every entry
   through live `erl` (`crypto:hash/mac/hash_xof`) and authors each `expected_hex`
-  from OTP's actual digest / MAC, with two `curated` carve-outs (the `sha1`
-  alias entries drive OTP via the canonical `sha` atom; `hash_notsup_unknown_atom`
-  pins DREAM's `error:notsup` where OTP raises `error:badarg`). The aggregate
+  from OTP's actual digest / MAC, with one `curated` carve-out
+  (`hash_notsup_unknown_atom` pins DREAM's `error:notsup` for an unknown
+  algorithm atom where OTP raises `error:badarg`). The aggregate
   `gen-all-oracles` sweep runs it in verify-only mode (regenerate-in-memory +
   byte-compare, never write). `tests/oracle.rs` dispatches each entry through
   `BifTable` and asserts DREAM matches the OTP-verified bytes byte-for-byte.

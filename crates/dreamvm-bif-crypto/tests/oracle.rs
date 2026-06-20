@@ -936,6 +936,115 @@ fn hash_final_non_resource_raises_badarg() {
 }
 
 // ---------------------------------------------------------------------------
+// The `sha1` atom is rejected everywhere in the public crypto BIF surface,
+// matching OTP 29.0.1. The canonical SHA-1 algorithm name is `sha`; OTP's C
+// digest decoders register only the atom `sha`, so `sha1` raises
+// `error:badarg` "Bad digest type" in hash/2, hash_init/1, and HMAC mac/4
+// (probed live against OTP 29.0.1):
+//
+//   crypto:hash(sha1, <<>>)            => error:{badarg,{"hash.c",111},...}
+//   crypto:hash_init(sha1)             => error:{badarg,{"hash.c",175},...}
+//   crypto:mac(hmac, sha1, K, D)       => error:{badarg,{"mac.c",281},...}
+//   lists:member(sha1, crypto:supports(hashs)) => false
+//
+// Accepting `sha1` (DREAM's former "intentional alias") was a BEAM-compat
+// divergence, not an additive extension: it changes the observable result on
+// an input OTP rejects. The canonical `sha` atom still works.
+// ---------------------------------------------------------------------------
+
+/// `crypto:hash(sha1, <<>>)` raises `error:badarg`, matching OTP 29.0.1.
+#[test]
+fn hash_sha1_atom_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
+    let result = bif_table.dispatch(bif_ref, &[atom_term("sha1"), Term::binary(Vec::new())]);
+    assert_eq!(
+        error_reason(&result),
+        "badarg",
+        "crypto:hash(sha1, _) must raise badarg like OTP 29.0.1"
+    );
+}
+
+/// `crypto:hash(sha, <<>>)` (the canonical atom) still succeeds.
+#[test]
+fn hash_sha_atom_still_succeeds() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
+    let result = bif_table.dispatch(bif_ref, &[atom_term("sha"), Term::binary(Vec::new())]);
+    let term = unwrap_bif_return(result).expect("crypto:hash(sha, <<>>) must succeed");
+    // SHA-1("") = da39a3ee5e6b4b0d3255bfef95601890afd80709
+    assert_eq!(
+        hex_encode(match term.view() {
+            ReprView::Binary(v) => v,
+            other => panic!("expected binary, got {other:?}"),
+        }),
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    );
+}
+
+/// `crypto:hash_init(sha1)` raises `error:badarg`, matching OTP 29.0.1.
+#[test]
+fn hash_init_sha1_atom_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
+    let result = bif_table.dispatch(bif_ref, &[atom_term("sha1")]);
+    assert_eq!(
+        error_reason(&result),
+        "badarg",
+        "crypto:hash_init(sha1) must raise badarg like OTP 29.0.1"
+    );
+}
+
+/// `crypto:hash_init(sha)` (the canonical atom) still succeeds.
+#[test]
+fn hash_init_sha_atom_still_succeeds() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
+    let result = bif_table.dispatch(bif_ref, &[atom_term("sha")]);
+    let state = unwrap_bif_return(result).expect("crypto:hash_init(sha) must succeed");
+    assert!(matches!(state.view(), ReprView::Resource(_)));
+}
+
+/// `crypto:mac(hmac, sha1, K, D)` raises `error:badarg`, matching OTP 29.0.1.
+#[test]
+fn mac_hmac_sha1_atom_raises_badarg() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("hmac"),
+            atom_term("sha1"),
+            Term::binary(b"key".to_vec()),
+            Term::binary(b"data".to_vec()),
+        ],
+    );
+    assert_eq!(
+        error_reason(&result),
+        "badarg",
+        "crypto:mac(hmac, sha1, _, _) must raise badarg like OTP 29.0.1"
+    );
+}
+
+/// `crypto:mac(hmac, sha, K, D)` (the canonical atom) still succeeds.
+#[test]
+fn mac_hmac_sha_atom_still_succeeds() {
+    let bif_table = BifTable::new();
+    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
+    let result = bif_table.dispatch(
+        bif_ref,
+        &[
+            atom_term("hmac"),
+            atom_term("sha"),
+            Term::binary(b"key".to_vec()),
+            Term::binary(b"data".to_vec()),
+        ],
+    );
+    let term = unwrap_bif_return(result).expect("crypto:mac(hmac, sha, _, _) must succeed");
+    assert!(matches!(term.view(), ReprView::Binary(_)));
+}
+
+// ---------------------------------------------------------------------------
 // Streaming hash over all 14 algorithms (F-0006)
 // ---------------------------------------------------------------------------
 
@@ -953,7 +1062,6 @@ fn streaming_hash_equals_oneshot_all_algos() {
     // The 14 fixed-length algorithms backing hash_init/HashStateInner.
     let algos = [
         "sha",
-        "sha1",
         "sha224",
         "sha256",
         "sha384",
@@ -1010,7 +1118,6 @@ fn streaming_hash_copy_on_update_all_algos() {
 
     let algos = [
         "sha",
-        "sha1",
         "sha224",
         "sha256",
         "sha384",

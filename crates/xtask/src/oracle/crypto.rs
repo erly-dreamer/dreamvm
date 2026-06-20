@@ -18,15 +18,9 @@
 //!
 //! # Reproducibility vs the `curated` carve-out
 //!
-//! Three entries are NOT reproducible by driving OTP with their own algorithm
-//! atom, and use the carve-out mechanism:
+//! One entry is NOT reproducible by driving OTP with its own algorithm atom,
+//! and uses the carve-out mechanism:
 //!
-//!   - `hash_sha1_abc` / `hash_sha1_empty`: DREAM accepts `sha1` as an additive
-//!     alias of OTP's canonical `sha` atom; OTP itself rejects `sha1` with
-//!     `error:{badarg,...}`. These entries keep `algo = "sha1"` (the value the
-//!     DREAM-side test feeds the BIF) but the generator drives OTP with the
-//!     canonical `sha` atom via the `drive_algo` override -- so the committed
-//!     digest is still OTP's actual output, not a transcription.
 //!   - `hash_notsup_unknown_atom`: a pure DREAM divergence. OTP raises
 //!     `error:{badarg,...}` for an unknown algorithm atom; DREAM raises the
 //!     simpler `error:notsup`. The oracle pins DREAM's behaviour (which is what
@@ -75,11 +69,6 @@ struct Scenario {
     algo: &'static str,
     /// Hex-encoded input bytes (`""` = zero-length input).
     input_hex: &'static str,
-    /// When DREAM accepts an algorithm atom OTP rejects (the `sha1` alias),
-    /// drive OTP with this canonical atom instead of `algo`. The committed
-    /// `algo` field is unchanged; only the OTP driver substitutes. `None` means
-    /// drive OTP with `algo` directly (the common case).
-    drive_algo: Option<&'static str>,
     /// Human-readable doc lines for the entry's comment block. Each becomes a
     /// `# ...` line; an empty string becomes a bare `#` line.
     doc: &'static [&'static str],
@@ -113,7 +102,6 @@ impl Scenario {
             function: Function::Hash,
             algo,
             input_hex,
-            drive_algo: None,
             doc,
             curated: None,
         }
@@ -132,7 +120,6 @@ impl Scenario {
             function: Function::HashXof { output_bits },
             algo,
             input_hex,
-            drive_algo: None,
             doc,
             curated: None,
         }
@@ -145,7 +132,6 @@ impl Scenario {
             function: Function::Mac,
             algo,
             input_hex: MAC_DATA_HEX,
-            drive_algo: None,
             doc,
             curated: None,
         }
@@ -196,21 +182,11 @@ fn scenarios() -> Vec<Scenario> {
             "",
             &["crypto:hash(sha, <<>>) -- SHA-1."],
         ),
-        Scenario {
-            doc: &[
-                "crypto:hash(sha1, <<\"abc\">>) -- DREAM-additive 'sha1' alias.",
-                "",
-                "'sha1' is not an OTP-public atom (OTP raises error:{badarg,...}),",
-                "but DREAM accepts it as an alias for SHA-1. The generator drives",
-                "OTP with the canonical 'sha' atom, so the digest is OTP's actual",
-                "output; the entry keeps algo = \"sha1\" for the DREAM-side test.",
-            ],
-            ..Scenario::hash_sha1_alias("hash_sha1_abc", "616263")
-        },
-        Scenario {
-            doc: &["crypto:hash(sha1, <<>>) -- DREAM-additive 'sha1' alias (see above)."],
-            ..Scenario::hash_sha1_alias("hash_sha1_empty", "")
-        },
+        // NB: there is no `sha1` scenario. The atom `sha1` is NOT an OTP crypto
+        // algorithm name (OTP raises error:badarg "Bad digest type"); the
+        // canonical SHA-1 atom is `sha`, covered by `hash_sha_abc`/`hash_sha_empty`
+        // above. DREAM rejects `sha1` to match OTP -- see the `sha1`-rejection
+        // tests in `tests/oracle.rs`.
         Scenario::hash(
             "hash_md5_abc",
             "md5",
@@ -349,7 +325,6 @@ fn scenarios() -> Vec<Scenario> {
             function: Function::Hash,
             algo: "blake3",
             input_hex: "616263",
-            drive_algo: None,
             doc: &[
                 "crypto:hash(blake3, <<\"abc\">>) -- unknown algorithm.",
                 "",
@@ -442,7 +417,7 @@ fn scenarios() -> Vec<Scenario> {
             &["crypto:mac(hmac, sha512, ...)."],
         ),
         Scenario::mac(
-            "mac_hmac_sha1",
+            "mac_hmac_sha",
             "sha",
             &["crypto:mac(hmac, sha, ...) -- HMAC-SHA1 (OTP atom 'sha')."],
         ),
@@ -494,23 +469,6 @@ fn scenarios() -> Vec<Scenario> {
         ),
         Scenario::mac("mac_hmac_sm3", "sm3", &["crypto:mac(hmac, sm3, ...)."]),
     ]
-}
-
-impl Scenario {
-    /// Build a `sha1`-alias hash scenario: the entry keeps `algo = "sha1"` (fed
-    /// to DREAM) but OTP is driven with the canonical `sha` atom. The caller
-    /// overrides `doc` via struct-update syntax.
-    const fn hash_sha1_alias(name: &'static str, input_hex: &'static str) -> Self {
-        Scenario {
-            name,
-            function: Function::Hash,
-            algo: "sha1",
-            input_hex,
-            drive_algo: Some("sha"),
-            doc: &[],
-            curated: None,
-        }
-    }
 }
 
 /// Fully regenerate the crypto oracle TOML from the pinned OTP and write it.
@@ -631,10 +589,9 @@ fn build_crypto_oracle_toml() -> Result<(String, String, usize), String> {
 }
 
 /// Build the Erlang call expression for a reproducible scenario. The `Input`
-/// binary is built inline from the hex via `binary:decode_hex/1`; `drive_algo`
-/// substitutes OTP's canonical atom for the `sha1` alias entries.
+/// binary is built inline from the hex via `binary:decode_hex/1`.
 fn scenario_erlang_call(s: &Scenario) -> String {
-    let algo = s.drive_algo.unwrap_or(s.algo);
+    let algo = s.algo;
     let input = decode_hex_expr(s.input_hex);
     match &s.function {
         Function::Hash => format!("crypto:hash({algo}, {input})"),
@@ -693,10 +650,9 @@ fn render_toml(
          # and bump [provenance].generated_at deliberately. See ADR 0008.\n\
          #\n\
          # Hash digests / MACs are hex-encoded. The oracle test decodes them and\n\
-         # compares against DREAM's Binary output byte-for-byte. Two entries use\n\
-         # the curated carve-out: the 'sha1' alias entries drive OTP with the\n\
-         # canonical 'sha' atom (DREAM-additive alias), and hash_notsup_unknown_atom\n\
-         # pins DREAM's error:notsup (OTP raises error:badarg).\n\
+         # compares against DREAM's Binary output byte-for-byte. One entry uses\n\
+         # the curated carve-out: hash_notsup_unknown_atom pins DREAM's\n\
+         # error:notsup for an unknown algorithm atom (OTP raises error:badarg).\n\
          \n\
          [provenance]\n\
          otp_version = \"{otp}\"\n\

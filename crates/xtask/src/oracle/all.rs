@@ -106,9 +106,8 @@
 //!   dreamvm-bif-crypto     -- gen-crypto-oracle   (crypto_oracle.toml; full
 //!                             regenerator -- drives crypto:hash/2, hash_xof/3,
 //!                             mac/4 per entry and hex-encodes OTP's output. The
-//!                             aggregate sweep runs it in verify-only mode. Two
-//!                             curated carve-outs: the sha1 alias (driven via the
-//!                             canonical sha atom) + hash_notsup_unknown_atom
+//!                             aggregate sweep runs it in verify-only mode. One
+//!                             curated carve-out: hash_notsup_unknown_atom
 //!                             (DREAM error:notsup vs OTP error:badarg))
 //!   dreamvm-bif-asn1       -- gen-asn1-oracle     (asn1_ber_oracle.toml;
 //!                             `gen-asn1-oracle` fully regenerates, but the

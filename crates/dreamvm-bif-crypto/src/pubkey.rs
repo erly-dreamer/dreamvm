@@ -622,7 +622,7 @@ impl OaepParams {
 fn oaep_dyn_digest(name: &str) -> Result<Box<dyn digest::DynDigest + Send + Sync>, Exception> {
     use digest::Digest;
     Ok(match name {
-        "sha" | "sha1" => Box::new(sha1::Sha1::new()),
+        "sha" => Box::new(sha1::Sha1::new()),
         "sha224" => Box::new(sha2::Sha224::new()),
         "sha256" => Box::new(sha2::Sha256::new()),
         "sha384" => Box::new(sha2::Sha384::new()),
@@ -1012,13 +1012,29 @@ fn get_sign_input(data: &Term) -> Result<SignInput, Exception> {
 fn digest_len(digest_type: &str) -> Option<usize> {
     match digest_type {
         "md4" | "md5" => Some(16),
-        "ripemd160" | "sha" | "sha1" => Some(20),
+        "ripemd160" | "sha" => Some(20),
         "sha224" | "sha512_224" | "sha3_224" => Some(28),
         "sha256" | "sha512_256" | "sha3_256" | "blake2s" | "sm3" => Some(32),
         "sha384" | "sha3_384" => Some(48),
         "sha512" | "sha3_512" | "blake2b" => Some(64),
         _ => None,
     }
+}
+
+/// Reject the `sha1` atom as a digest type, matching OTP 29.0.1.
+///
+/// The canonical (and only) OTP SHA-1 digest atom is `sha`. OTP's
+/// `get_pkey_sign_digest` / `get_pkey_digest_type` (`lib/crypto/c_src/pkey.c`)
+/// validate the digest atom up front and raise `error:badarg` "Bad digest
+/// type" (`pkey.c:278`) for `sha1` -- it is not in the digest table. Probed
+/// live against OTP 29.0.1 (`crypto:sign(rsa, sha1, _, _)` => badarg). DREAM
+/// formerly accepted `sha1` as an alias here; that was a BEAM-compat
+/// divergence (it changed the observable result on an input OTP rejects).
+fn reject_sha1_digest(digest_type: &str) -> Result<(), Exception> {
+    if digest_type == "sha1" {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    Ok(())
 }
 
 /// Validate that a pre-hashed digest matches the named digest's output length,
@@ -1190,6 +1206,7 @@ fn rsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excepti
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
+    reject_sha1_digest(&dt)?;
     let input = get_sign_input(data)?;
     let priv_key = parse_rsa_private_key(key)?;
 
@@ -1219,7 +1236,7 @@ fn rsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excepti
     }
 
     let sig = match dt.as_str() {
-        "sha" | "sha1" => do_sign!(sha1::Sha1),
+        "sha" => do_sign!(sha1::Sha1),
         "sha256" => do_sign!(sha2::Sha256),
         "sha384" => do_sign!(sha2::Sha384),
         "sha512" => do_sign!(sha2::Sha512),
@@ -1239,6 +1256,7 @@ fn rsa_verify(
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
+    reject_sha1_digest(&dt)?;
     let input = get_sign_input(data)?;
     let sig_bytes = flatten_iodata(signature)?;
     let pub_key = parse_rsa_public_key(key)?;
@@ -1263,7 +1281,7 @@ fn rsa_verify(
     }
 
     let ok = match dt.as_str() {
-        "sha" | "sha1" => do_verify!(sha1::Sha1),
+        "sha" => do_verify!(sha1::Sha1),
         "sha256" => do_verify!(sha2::Sha256),
         "sha384" => do_verify!(sha2::Sha384),
         "sha512" => do_verify!(sha2::Sha512),
@@ -1305,7 +1323,7 @@ fn rsa_pss_sign(
     }
 
     let sig = match digest_type {
-        "sha" | "sha1" => do_sign!(sha1::Sha1),
+        "sha" => do_sign!(sha1::Sha1),
         "sha256" => do_sign!(sha2::Sha256),
         "sha384" => do_sign!(sha2::Sha384),
         "sha512" => do_sign!(sha2::Sha512),
@@ -1342,7 +1360,7 @@ fn rsa_pss_verify(
     }
 
     let ok = match digest_type {
-        "sha" | "sha1" => do_verify!(sha1::Sha1),
+        "sha" => do_verify!(sha1::Sha1),
         "sha256" => do_verify!(sha2::Sha256),
         "sha384" => do_verify!(sha2::Sha384),
         "sha512" => do_verify!(sha2::Sha512),
@@ -1466,7 +1484,7 @@ fn rsa_pss_verify_auto_salt(
     }
 
     match digest_type {
-        "sha" | "sha1" => unmask_db!(sha1::Sha1),
+        "sha" => unmask_db!(sha1::Sha1),
         "sha256" => unmask_db!(sha2::Sha256),
         "sha384" => unmask_db!(sha2::Sha384),
         "sha512" => unmask_db!(sha2::Sha512),
@@ -1513,6 +1531,7 @@ fn rsa_sign_with_options(
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
+    reject_sha1_digest(&dt)?;
     match parse_rsa_sig_options(options, &dt, false)? {
         RsaSigPadding::Pkcs1 => rsa_sign(digest_type, data, key),
         RsaSigPadding::Pss { salt_len } => {
@@ -1540,6 +1559,7 @@ fn rsa_verify_with_options(
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
+    reject_sha1_digest(&dt)?;
     match parse_rsa_sig_options(options, &dt, true)? {
         RsaSigPadding::Pkcs1 => rsa_verify(digest_type, data, signature, key),
         RsaSigPadding::Pss { salt_len } => {

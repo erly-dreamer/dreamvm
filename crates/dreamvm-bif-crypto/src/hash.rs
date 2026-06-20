@@ -22,8 +22,7 @@
 //!
 //! | OTP atom       | Backend      | Notes                                      |
 //! |----------------|--------------|--------------------------------------------|
-//! | `sha`          | `ring`       | SHA-1; OTP canonical atom (crypto.erl:704) |
-//! | `sha1`         | `ring`       | SHA-1 alias; DREAM extension               |
+//! | `sha`          | `ring`       | SHA-1; the only OTP atom (crypto.erl:704)  |
 //! | `sha224`       | `sha2`       | SHA-2 family; ring exposes 256/512 only    |
 //! | `sha256`       | `ring`       | SHA-2 family                               |
 //! | `sha384`       | `sha2`       | SHA-2 family                               |
@@ -42,7 +41,7 @@
 //! | `shake256`     | `sha3`       | XOF; hash_xof/3 only                       |
 //!
 //! OTP citations:
-//!   sha/sha1/sha256/sha512: `lib/crypto/c_src/hash.c` `engine_hash_nif`.
+//!   sha/sha256/sha512: `lib/crypto/c_src/hash.c` `engine_hash_nif`.
 //!   sha224/sha384/sha512_224/sha512_256: same file, EVP_sha224/EVP_sha384/
 //!     EVP_sha512_224/EVP_sha512_256 paths. OTP 24+.
 //!   sha3_*: OTP 26+, EVP_sha3_224/256/384/512.
@@ -188,6 +187,16 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
+    // The atom `sha1` is NOT a valid OTP crypto algorithm name -- the canonical
+    // SHA-1 atom is `sha`. OTP's C digest decoder registers only `sha`, so
+    // `crypto:hash(sha1, _)` raises `error:badarg` "Bad digest type"
+    // (`lib/crypto/c_src/hash.c:111`; probed live against OTP 29.0.1). DREAM
+    // formerly accepted `sha1` as an alias -- a BEAM-compat divergence (it
+    // changes the observable result on an input OTP rejects), now removed.
+    if algo_name == "sha1" {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+
     // SHAKE128/256 are XOF algorithms -- variable-length output. OTP uses
     // crypto:hash_xof/3 for these; crypto:hash/2 raises notsup. Any other
     // unknown atom is likewise notsup. `digest_fixed` returns None for both;
@@ -213,10 +222,12 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
 /// type", `lib/crypto/c_src/pkey.c:278`), matching OTP's behaviour for each.
 pub(crate) fn digest_fixed(algo: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     let out = match algo {
-        // ring-backed SHA-1 (canonical OTP atom: `sha`).
+        // ring-backed SHA-1. The canonical (and only) OTP atom is `sha`; OTP
+        // rejects the `sha1` atom with error:badarg "Bad digest type"
+        // (`lib/crypto/c_src/hash.c:111`). Callers that take a user-supplied
+        // digest atom reject `sha1` before reaching here.
         // OTP: lib/crypto/c_src/hash.c, EVP_sha1 path.
-        // `-type sha1() :: sha.` -- crypto.erl:704.
-        "sha" | "sha1" => {
+        "sha" => {
             let d = ring_digest::digest(&ring_digest::SHA1_FOR_LEGACY_USE_ONLY, bytes);
             d.as_ref().to_vec()
         }
