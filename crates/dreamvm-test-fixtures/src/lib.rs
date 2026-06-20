@@ -683,6 +683,13 @@ static G6_STATEM_TIMEOUTS_BEAM: &[u8] = include_bytes!("../fixtures/g6_statem_ti
 /// the "closure child actually runs" behaviour from the unlink machinery.
 static CLOSURE_SPAWN_RUNS_BEAM: &[u8] = include_bytes!("../fixtures/closure_spawn_runs.beam");
 
+/// Thin CallExt wrapper around the `unicode:characters_to_{binary,list}/{1,2,3}`
+/// chardata-conversion surface. Drives the conversions through the production
+/// dispatch path so DREAM's native BIFs shadow the loaded `unicode.beam` as they
+/// do in production (entering `unicode.beam` directly hits its `nif_error`
+/// stubs). Exercised by `crates/dreamvm/tests/unicode_conversion_oracle.rs`.
+static UNICODE_CONV_WRAPPER_BEAM: &[u8] = include_bytes!("../fixtures/unicode_conv_wrapper.beam");
+
 /// Async unlink protocol: link/unlink with concurrent exit; verifies ack semantics.
 /// OTP `bif.c::unlink_1` + `erl_proc_sig_queue.c` UNLINK / UNLINK_ACK drain.
 static UNLINK_ACK_PROTOCOL_BEAM: &[u8] = include_bytes!("../fixtures/unlink_ack_protocol.beam");
@@ -1453,6 +1460,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "telemetry_attach_many_probe" => TELEMETRY_ATTACH_MANY_PROBE_BEAM,
         // v0.6 process-model fixtures.
         "closure_spawn_runs" => CLOSURE_SPAWN_RUNS_BEAM,
+        "unicode_conv_wrapper" => UNICODE_CONV_WRAPPER_BEAM,
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
@@ -1956,6 +1964,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trivial_SUITE",
         "try_after_reraise_class",
         "try_catch_test",
+        "unicode_conv_wrapper",
         "unlink_ack_protocol",
         "unlink_kill_sever",
         "update_record_test",

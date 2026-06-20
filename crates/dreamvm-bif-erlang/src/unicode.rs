@@ -442,16 +442,16 @@ pub fn bif_characters_to_list_1(data: Term) -> Result<Term, Exception> {
 /// `unicode:characters_to_list/2` -- flatten chardata to a proper list of
 /// codepoints, with an explicit input encoding.
 ///
-/// The encoding argument is one of the atoms `unicode`, `utf8`, `latin1`,
-/// or an `{utf16, BigOrLittle}` / `{utf32, BigOrLittle}` tuple. The two
-/// codepoint-stream encodings (`unicode` and `utf8`) are aliases. For
-/// `latin1`, each byte in a binary leaf decodes 1-to-1 to a codepoint
-/// (Latin-1 is a single-byte subset of Unicode).
-///
-/// UTF-16 / UTF-32 binary inputs are not used on the v0.5 boot path
-/// (Elixir + Phoenix consume `unicode` / `utf8` exclusively); surfacing
-/// one would raise `error:badarg` via the catch-all arm below, prompting
-/// implementation when the probe names a real consumer.
+/// This native BIF handles the codepoint-stream encodings (`unicode` / `utf8`,
+/// which are aliases) and `latin1` (each binary byte decodes 1-to-1). A
+/// UTF-16 / UTF-32 encoding is handled by the loaded `unicode.beam`'s pure-
+/// Erlang `characters_to_list_int/2`: the interpreter dispatch redirects there
+/// before this BIF is consulted
+/// (`dreamvm_interp::...::try_intercept_unicode_encoding_trap`), mirroring the
+/// C BIF's `BIF_TRAP2` to the same `*_int/2` export (`erl_unicode.c:1142`). So
+/// this body never sees a UTF-16 / UTF-32 encoding; `parse_in_enc`'s catch-all
+/// `badarg` only fires for a genuinely-invalid encoding atom (matching the C
+/// BIF).
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_list", arity = 2, cost = 1)]
 pub fn bif_characters_to_list_2(data: Term, encoding: Term) -> Result<Term, Exception> {
     match data.view() {
@@ -540,6 +540,13 @@ pub fn bif_bin_is_7bit_1(data: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 /// `unicode:characters_to_binary/3` -- in + out encoding.
+///
+/// This native BIF covers the `utf8` / `unicode` / `latin1` in/out matrix. A
+/// UTF-16 / UTF-32 IN *or* OUT encoding is handled by the loaded `unicode.beam`
+/// `/3` body (pure Erlang in OTP -- `characters_to_binary_int/3`): the
+/// interpreter dispatch lets that case fall through to the bytecode before this
+/// BIF is consulted (`unicode_bif_defers_to_bytecode`). So this body only ever
+/// sees the `utf8` / `unicode` / `latin1` encodings.
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 3, cost = 1)]
 pub fn bif_characters_to_binary_3(
     data: Term,
@@ -583,10 +590,13 @@ fn codepoints_to_utf8(codepoints: &[i64]) -> Vec<u8> {
     out
 }
 
-/// Parse a `unicode:`-style input-encoding argument. Only the codepoint-stream
-/// aliases (`unicode` / `utf8`) and `latin1` are implemented; `{utf16,_}` /
-/// `{utf32,_}` are not yet supported and raise `badarg` (matching the prior
-/// behaviour -- no DREAM consumer exercises them on the boot path).
+/// Parse a `unicode:`-style input-encoding argument. This native BIF surface
+/// implements the codepoint-stream aliases (`unicode` / `utf8`) and `latin1`;
+/// `{utf16,_}` / `{utf32,_}` never reach here because the interpreter dispatch
+/// redirects them to the loaded `unicode.beam`'s pure-Erlang `*_int/2` before
+/// the BIF is consulted (the C-BIF `BIF_TRAP2` analogue,
+/// `dreamvm_interp::...::try_intercept_unicode_encoding_trap`). Any other atom
+/// is a genuinely-invalid encoding and raises `badarg` (matching the C BIF).
 fn parse_in_enc(encoding: &Term) -> Result<InEnc, Exception> {
     match encoding.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -739,9 +749,17 @@ mod tests {
         assert_eq!(r, list(&[0xC0, 0xC1, 0xC2]));
     }
 
+    /// A genuinely-invalid encoding atom is a `badarg` at the native BIF.
+    ///
+    /// Note: `{utf16,_}` / `{utf32,_}` are NOT invalid -- in production they are
+    /// redirected to the loaded `unicode.beam`'s pure-Erlang `*_int/2` by the
+    /// interpreter dispatch before this BIF is consulted (the C-BIF `BIF_TRAP2`
+    /// analogue), so they never reach `parse_in_enc`. This test pins the
+    /// remaining catch-all: an unrecognised encoding atom (`utf7`) raises
+    /// `badarg`, matching the C BIF.
     #[test]
     fn characters_to_list_2_invalid_encoding_raises_badarg() {
-        let r = bif_characters_to_list_2_inner(Term::binary(b"hi".to_vec()), atom("utf32"));
+        let r = bif_characters_to_list_2_inner(Term::binary(b"hi".to_vec()), atom("utf7"));
         assert!(r.is_err());
     }
 

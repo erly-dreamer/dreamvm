@@ -8256,6 +8256,118 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && matches!(self.process.x_regs[1].view(), ReprView::Fun(_))
     }
 
+    /// `true` when a `unicode:characters_to_binary/3` CallExt carries a UTF-16 /
+    /// UTF-32 IN or OUT encoding the native `/3` BIF cannot convert, so dispatch
+    /// must fall through to the loaded `unicode.beam` `/3` body.
+    ///
+    /// `characters_to_binary/3` is pure Erlang in OTP
+    /// (`lib/stdlib/src/unicode.erl:345` `characters_to_binary_int/3`, which
+    /// walks the UTF-16 / UTF-32 grammar via `cbv` / `i_trans`). DREAM's native
+    /// `/3` only re-encodes between `utf8` / `latin1`; a UTF-16 / UTF-32 IN *or*
+    /// OUT encoding skips the native BIF and falls through (the `FallThrough`
+    /// arm dispatches the loaded `unicode.beam` `/3` body, which IS the real
+    /// pure-Erlang conversion -- no trap-export plumbing needed).
+    ///
+    /// The `/2` cases are handled separately by
+    /// [`Self::try_intercept_unicode_encoding_trap`]: their loaded bodies are
+    /// `nif_error(undef)` stubs, so they need an explicit redirect to `*_int/2`
+    /// rather than a plain fall-through.
+    ///
+    /// A non-UTF-16/32 encoding (and a junk encoding -- a `badarg` the native
+    /// BIF raises identically to the C BIF) stays on the native fast path.
+    fn unicode_bif_defers_to_bytecode(&self, module: &str, func: &str, arity: u32) -> bool {
+        if module != "unicode" || func != "characters_to_binary" || arity != 3 {
+            return false;
+        }
+        // characters_to_binary/3: x[1] = InEncoding, x[2] = OutEncoding.
+        Self::is_utf16_or_utf32_encoding(&self.process.x_regs[1])
+            || Self::is_utf16_or_utf32_encoding(&self.process.x_regs[2])
+    }
+
+    /// `true` when `enc` is a UTF-16 / UTF-32 encoding term: the bare atoms
+    /// `utf16` / `utf32` (aliases for `{utf16,big}` / `{utf32,big}`) or a
+    /// `{utf16 | utf32, big | little}` tuple. Mirrors `unicode.erl`'s
+    /// `i_trans` / `o_trans` encoding clauses.
+    fn is_utf16_or_utf32_encoding(enc: &Term) -> bool {
+        match enc.view() {
+            ReprView::Atom(a) => matches!(a.atom().as_str(), "utf16" | "utf32"),
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                matches!(elems[0].view(), ReprView::Atom(a) if matches!(a.atom().as_str(), "utf16" | "utf32"))
+                    && matches!(elems[1].view(), ReprView::Atom(b) if matches!(b.atom().as_str(), "big" | "little"))
+            }
+            _ => false,
+        }
+    }
+
+    /// `unicode:characters_to_binary/2` / `characters_to_list/2` with a UTF-16 /
+    /// UTF-32 encoding: redirect the call to the pure-Erlang
+    /// `unicode:characters_to_binary_int/2` / `characters_to_list_int/2`.
+    ///
+    /// This is the DREAM analogue of the C BIF's `BIF_TRAP2`
+    /// (`erl_unicode.c:953,1142`): `unicode_characters_to_binary_2` /
+    /// `unicode_characters_to_list_2` handle only `latin1` / `unicode` / `utf8`
+    /// and trap every other encoding to the exported `*_int/2` helper. DREAM's
+    /// native `/2` BIFs are the C-BIF equivalents (same encoding gate), but DREAM
+    /// has no trap-export plumbing, and the loaded `unicode.beam`'s `/2` body is
+    /// a bare `erlang:nif_error(undef)` stub -- so a plain fall-through would
+    /// raise `undef`. Instead this redirects to the `*_int/2` export (real pure
+    /// Erlang, same two args: Data, Encoding) via the user-module dispatch path.
+    ///
+    /// Returns `None` for anything that is not this exact case, leaving the BIF
+    /// table / fall-through untouched. (`/3` needs no redirect: OTP's `/3` is
+    /// itself pure Erlang, so `unicode_bif_defers_to_bytecode` lets it fall
+    /// through to the loaded `unicode.beam` `/3` body directly.)
+    fn try_intercept_unicode_encoding_trap(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "unicode" || arity != 2 {
+            return None;
+        }
+        let int_func = match func_name {
+            "characters_to_binary" => "characters_to_binary_int",
+            "characters_to_list" => "characters_to_list_int",
+            _ => return None,
+        };
+        if !Self::is_utf16_or_utf32_encoding(&self.process.x_regs[1]) {
+            return None;
+        }
+        // Build the `unicode:<int_func>/2` target. The module atom is reused from
+        // the running call (`unicode`); the function atom is interned fresh.
+        // `AtomIndex` equality is by canonical string, so a freshly-built atom
+        // resolves against the loaded module's function table.
+        let unicode_mod =
+            match Term::atom(erly_symbols::Atom::from_utf8(b"unicode").expect("unicode atom"))
+                .as_atom()
+            {
+                Some(a) => a.clone(),
+                None => return None,
+            };
+        let int_fn_atom = match Term::atom(
+            erly_symbols::Atom::from_utf8(int_func.as_bytes()).expect("int func atom"),
+        )
+        .as_atom()
+        {
+            Some(a) => a.clone(),
+            None => return None,
+        };
+        let dest = ExtFunc {
+            module: unicode_mod,
+            function: int_fn_atom,
+            arity: 2,
+        };
+        // The two args (Data, Encoding) are already in x_regs[0..2] -- the trap
+        // forwards them unchanged, so no register shuffle is needed.
+        Some(if is_tail {
+            self.op_call_ext_only_user_module_fallback(&dest)
+        } else {
+            self.op_call_ext_user_module_fallback(&dest)
+        })
+    }
+
     /// Signal the D1b auto-load hook for a cross-module miss.
     fn signal_autoload(
         &mut self,
@@ -13086,6 +13198,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Handled(res);
         }
+        // unicode:characters_to_{binary,list}/2 with a UTF-16 / UTF-32 encoding:
+        // redirect to the pure-Erlang `*_int/2` (the C BIF's `BIF_TRAP2` target).
+        // Must fire BEFORE the static BIF table so the native `/2` BIF (which
+        // handles only utf8/latin1) does not shadow the conversion.
+        if let Some(res) =
+            self.try_intercept_unicode_encoding_trap(module_name, func_name, arity, is_tail)
+        {
+            return Handled(res);
+        }
 
         // --- Static BIF table ---
         // maps:iterator/2 with a fun Order is the higher-order form: skip the
@@ -13093,6 +13214,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // HO fallback (Fallback 2b).
         if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, dest_arity)
             && !self.is_maps_iterator_fun_order(module_name, func_name, arity)
+            && !self.unicode_bif_defers_to_bytecode(module_name, func_name, arity)
         {
             trace_dispatch(
                 trace_label,
