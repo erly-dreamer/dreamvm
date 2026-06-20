@@ -274,6 +274,9 @@ digest = "0.10"
 blake2 = "0.10"
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
+# chacha20 0.9: the standalone ChaCha20 stream cipher (cipher 0.4 ecosystem,
+# same as ctr 0.9 / aes 0.8). Backs `crypto:crypto_one_time(chacha20, ...)`.
+chacha20 = "0.9"
 # aes 0.8.x: cipher 0.4 ecosystem (compatible with cmac 0.7, ctr 0.9, aes-gcm 0.10).
 # NOTE: aes 0.9+ uses cipher 0.5 which is incompatible with cmac/ctr/aes-gcm stable.
 aes = "0.8"

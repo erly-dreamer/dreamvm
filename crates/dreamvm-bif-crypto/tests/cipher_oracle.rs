@@ -327,10 +327,12 @@ fn crypto_one_time_aead_matches_otp() {
             "aead({cipher}) decrypt must round-trip"
         );
 
-        // Bad tag must raise error:decrypt_error (AEAD verify failure).
+        // Bad tag returns the atom `error` as a *value*, not an exception.
+        // OTP 29.0.1 contract: `DecryptResult :: OutPlainText | error`
+        // (crypto.erl:1817). Verified live: a corrupted tag yields `error`.
         let mut bad_tag = from_hex(expected_tag);
         bad_tag[0] ^= 0xff;
-        let err = call(
+        let res = call(
             &table,
             "crypto_one_time_aead",
             &[
@@ -343,11 +345,15 @@ fn crypto_one_time_aead_matches_otp() {
                 atom("false"),
             ],
         )
-        .expect_err("aead decrypt with corrupted tag must fail");
-        assert_eq!(
-            error_reason(&err),
-            "decrypt_error",
-            "aead({cipher}) bad-tag failure must be error:decrypt_error"
+        .unwrap_or_else(|e| {
+            panic!(
+                "aead {cipher} bad-tag must not raise, got {}",
+                error_reason(&e)
+            )
+        });
+        assert!(
+            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+            "aead({cipher}) bad-tag failure must return the atom `error`, got {res:?}"
         );
     }
 }

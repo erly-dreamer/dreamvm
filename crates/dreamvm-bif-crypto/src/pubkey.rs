@@ -19,10 +19,11 @@
 //!
 //! ## mod_pow/3
 //!
-//! `crypto:mod_pow(Base, Exponent, Modulus) -> binary() | error`.
-//! All three arguments are `key_integer()`. Returns a big-endian binary or
-//! the atom `error` if the modulus is zero. OTP: `<<0>>` for zero result.
-//! Backend: `num-bigint::BigUint::modpow`.
+//! `crypto:mod_pow(Base, Exponent, Modulus) -> binary()`.
+//! All three arguments are `key_integer()`. Returns the result as a minimal
+//! big-endian binary; a zero result is `<<>>` (not `<<0>>`). A zero modulus
+//! raises `error:badarg` (OTP/OpenSSL reject it). Both behaviours probed live
+//! against OTP 29.0.1. Backend: `num-bigint::BigUint::modpow`.
 //!
 //! ## RSA padding
 //!
@@ -144,13 +145,23 @@ fn parse_rsa_private_key(key_list: &Term) -> Result<rsa::RsaPrivateKey, Exceptio
 // BIF: mod_pow/3
 // ---------------------------------------------------------------------------
 
-/// `crypto:mod_pow(Base, Exponent, Modulus) -> binary() | error`
+/// `crypto:mod_pow(Base, Exponent, Modulus) -> binary()`
 ///
-/// Computes `Base^Exponent mod Modulus`.
-/// Returns big-endian binary. Returns atom `error` if modulus is zero.
-/// OTP: `<<0>>` maps to `error` per OTP source `lib/crypto/src/crypto.erl:mod_pow/3`.
+/// Computes `Base^Exponent mod Modulus`, big-endian binary.
 ///
-/// OTP source: `lib/crypto/src/crypto.erl:mod_pow/3`.
+/// **Zero modulus raises `error:badarg`.** Probed live against OTP 29.0.1:
+/// `crypto:mod_pow(4, 13, 0)` raises `error:badarg` (OpenSSL `BN_mod_exp` rejects
+/// a zero modulus; the failure surfaces as the `mod_exp_nif` bad argument). An
+/// earlier DREAM version returned the atom `error` here -- a BEAM-compat
+/// divergence, now fixed.
+///
+/// **A zero result encodes as `<<>>`, not `<<0>>`.** OTP returns the minimal
+/// big-endian encoding of the result, and the empty binary is the encoding of
+/// zero (probed: `crypto:mod_pow(6, 2, 9) =:= <<>>` and `mod_pow(5, 3, 1) =:=
+/// <<>>`). `num_bigint::BigUint::to_bytes_be()` yields `[0]` for zero, so the
+/// zero case is special-cased to the empty binary to match OTP byte-for-byte.
+///
+/// OTP source: `lib/crypto/src/crypto.erl:mod_pow/3` -> `mod_exp_nif/4`.
 /// Backend: `num-bigint::BigUint::modpow`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "mod_pow", arity = 3, cost = 50)]
 pub fn bif_mod_pow_3(base: Term, exponent: Term, modulus: Term) -> Result<Term, Exception> {
@@ -158,14 +169,17 @@ pub fn bif_mod_pow_3(base: Term, exponent: Term, modulus: Term) -> Result<Term, 
     let e = term_to_biguint(&exponent)?;
     let m = term_to_biguint(&modulus)?;
 
+    // OTP/OpenSSL reject a zero modulus with badarg (mod_exp_nif bad argument).
     if m.is_zero() {
-        static ERR: OnceLock<erly_symbols::Atom> = OnceLock::new();
-        let a = ERR.get_or_init(|| erly_symbols::Atom::from_utf8(b"error").expect("ascii"));
-        return Ok(Term::atom(a.clone()));
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
 
     let result = b.modpow(&e, &m);
-    // OTP: zero result encodes as <<0>>, not as the `error` atom.
+    // OTP encodes the result as the minimal big-endian binary; zero is `<<>>`,
+    // not `<<0>>` (num-bigint would give `[0]` for zero).
+    if result.is_zero() {
+        return Ok(Term::binary(Vec::new()));
+    }
     Ok(biguint_to_term(&result))
 }
 

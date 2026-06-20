@@ -134,13 +134,23 @@ fn cipher_atoms() -> Vec<Term> {
     // Backed by dreamvm-bif-crypto cipher.rs (v0.6 streaming cipher):
     //   aes_128_cbc / aes_192_cbc / aes_256_cbc: CBC mode
     //   aes_128_ctr / aes_192_ctr / aes_256_ctr: CTR mode
+    //   aes_128_ecb / aes_192_ecb / aes_256_ecb: ECB mode (no IV)
+    //   chacha20: standalone ChaCha20 stream cipher
     // AEAD ciphers backed by aes-gcm + chacha20poly1305 crates:
     //   aes_128_gcm / aes_192_gcm / aes_256_gcm / aes_gcm / chacha20_poly1305
-    // The generic aliases (aes_cbc, aes_ctr, aes_gcm) are also accepted
+    // The generic aliases (aes_cbc, aes_ctr, aes_ecb, aes_gcm) are also accepted
     // by cipher.rs and thus advertised here.
     // TLS-1.3 gate atom: `aes_gcm` (required by tls_record:sufficient_crypto_support).
-    // 13 wired ciphers (no CCM -- not implemented in cipher.rs).
-    static SLOTS: [OnceLock<Atom>; 13] = [
+    // 18 wired ciphers (no CCM -- not implemented in cipher.rs). Every atom is
+    // backed by a real crypto_one_time / crypto_one_time_aead path -- a
+    // capability-gated caller that calls the advertised cipher gets a result,
+    // not a notsup.
+    static SLOTS: [OnceLock<Atom>; 18] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -162,6 +172,10 @@ fn cipher_atoms() -> Vec<Term> {
         "aes_128_ctr",
         "aes_192_ctr",
         "aes_256_ctr",
+        "aes_128_ecb",
+        "aes_192_ecb",
+        "aes_256_ecb",
+        "chacha20",
         "aes_128_gcm",
         "aes_192_gcm",
         "aes_256_gcm",
@@ -169,6 +183,7 @@ fn cipher_atoms() -> Vec<Term> {
         "chacha20_poly1305",
         "aes_cbc",
         "aes_ctr",
+        "aes_ecb",
     ];
     names
         .iter()

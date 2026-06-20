@@ -39,13 +39,21 @@
 //! | `aes_128_ctr`       | CTR      | streaming + one-shot          |
 //! | `aes_192_ctr`       | CTR      | streaming + one-shot          |
 //! | `aes_256_ctr`       | CTR      | streaming + one-shot          |
+//! | `aes_128_ecb`       | ECB      | streaming + one-shot (no IV)  |
+//! | `aes_192_ecb`       | ECB      | streaming + one-shot (no IV)  |
+//! | `aes_256_ecb`       | ECB      | streaming + one-shot (no IV)  |
+//! | `chacha20`          | stream   | streaming + one-shot          |
 //! | `aes_128_gcm`       | GCM AEAD | `crypto_one_time_aead` only   |
 //! | `aes_192_gcm`       | GCM AEAD | `crypto_one_time_aead` only   |
 //! | `aes_256_gcm`       | GCM AEAD | `crypto_one_time_aead` only   |
 //! | `chacha20_poly1305` | AEAD     | `crypto_one_time_aead` only   |
 //!
-//! Generic aliases `aes_cbc`, `aes_ctr`, `aes_gcm` are resolved by key length,
-//! matching OTP `alias/2` semantics.
+//! Generic aliases `aes_cbc`, `aes_ctr`, `aes_ecb`, `aes_gcm` are resolved by
+//! key length, matching OTP `alias/2` semantics.
+//!
+//! `chacha20` uses a 16-byte IV laid out as OpenSSL's EVP_chacha20 expects:
+//! the first 4 bytes are the initial block counter (little-endian) and the
+//! remaining 12 bytes are the nonce.
 //!
 //! ## Streaming state mutation
 //!
@@ -124,6 +132,88 @@ impl CtrState {
     }
 }
 
+/// ECB state: key only, encrypt direction. No IV, no chaining -- each block is
+/// enciphered independently (OpenSSL EVP_aes_*_ecb, no padding).
+#[derive(Clone)]
+struct EcbState {
+    key: Vec<u8>,
+    encrypt: bool,
+}
+
+impl EcbState {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
+        if !data.len().is_multiple_of(16) {
+            return Err(Exception::error(Term::atom(atom_badarg().clone())));
+        }
+        if self.encrypt {
+            ecb_encrypt(&self.key, data)
+        } else {
+            ecb_decrypt(&self.key, data)
+        }
+    }
+}
+
+/// Standalone ChaCha20 streaming state (RFC 8439 keystream).
+///
+/// `chacha20::ChaCha20` is not `Clone` (the cipher 0.4 stream core does not
+/// implement it), but `CipherStateInner` derives `Clone` for the resource
+/// machinery. The state is reconstructible from its key, nonce, and initial
+/// block counter plus the absolute keystream byte position, so `Clone` rebuilds
+/// the cipher and seeks. Normal operation mutates the state in place via the
+/// `Arc<Mutex<>>` resource and never actually clones, so this is correctness
+/// insurance, not a hot path.
+struct ChaCha20State {
+    key: [u8; 32],
+    nonce: [u8; 12],
+    /// Initial block counter from the IV's first 4 bytes.
+    init_counter: u32,
+    /// Absolute keystream byte position consumed so far.
+    pos: u64,
+    cipher: chacha20::ChaCha20,
+}
+
+impl ChaCha20State {
+    fn new(key: [u8; 32], nonce: [u8; 12], init_counter: u32) -> Self {
+        let cipher = Self::build(&key, &nonce, init_counter, 0);
+        Self {
+            key,
+            nonce,
+            init_counter,
+            pos: 0,
+            cipher,
+        }
+    }
+
+    fn build(key: &[u8; 32], nonce: &[u8; 12], init_counter: u32, pos: u64) -> chacha20::ChaCha20 {
+        use chacha20::cipher::{KeyIvInit, StreamCipherSeek};
+        let mut cipher = chacha20::ChaCha20::new(key.into(), nonce.into());
+        // The block counter starts at `init_counter`; ChaCha20 blocks are 64
+        // bytes, so the keystream origin is `init_counter * 64`.
+        cipher.seek((init_counter as u64) * 64 + pos);
+        cipher
+    }
+
+    fn update(&mut self, data: &[u8]) -> Vec<u8> {
+        use chacha20::cipher::StreamCipher;
+        let mut out = data.to_vec();
+        self.cipher.apply_keystream(&mut out);
+        self.pos += data.len() as u64;
+        out
+    }
+}
+
+impl Clone for ChaCha20State {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key,
+            nonce: self.nonce,
+            init_counter: self.init_counter,
+            pos: self.pos,
+            cipher: Self::build(&self.key, &self.nonce, self.init_counter, self.pos),
+        }
+    }
+}
+
 // `CtrState` carries the full AES key schedule, so the enum is large. It lives
 // behind an `Arc<Mutex<>>` resource and is allocated once per cipher state;
 // boxing the variant would add indirection without a real win.
@@ -132,6 +222,8 @@ impl CtrState {
 enum CipherStateInner {
     Cbc(CbcState),
     Ctr(CtrState),
+    Ecb(EcbState),
+    ChaCha20(ChaCha20State),
 }
 
 impl CipherStateInner {
@@ -139,6 +231,8 @@ impl CipherStateInner {
         match self {
             Self::Cbc(s) => s.update(data),
             Self::Ctr(s) => Ok(s.update(data)),
+            Self::Ecb(s) => s.update(data),
+            Self::ChaCha20(s) => Ok(s.update(data)),
         }
     }
 }
@@ -299,6 +393,12 @@ enum CipherKind {
     Aes128Ctr,
     Aes192Ctr,
     Aes256Ctr,
+    Aes128Ecb,
+    Aes192Ecb,
+    Aes256Ecb,
+    /// Standalone ChaCha20 stream cipher (RFC 8439 / OpenSSL EVP_chacha20).
+    /// 32-byte key, 16-byte IV = `[32-bit counter LE][96-bit nonce]`.
+    ChaCha20,
     /// AEAD ciphers (GCM / ChaCha20-Poly1305). Recognised only so the streaming
     /// (`crypto_init`) and one-shot (`crypto_one_time`) paths can reject them
     /// with `badarg`, matching OTP's `AEAD_CIPHER` guard. AEAD operations run
@@ -326,6 +426,16 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
             32 => Ok(CipherKind::Aes256Ctr),
             _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         },
+        "aes_128_ecb" => Ok(CipherKind::Aes128Ecb),
+        "aes_192_ecb" => Ok(CipherKind::Aes192Ecb),
+        "aes_256_ecb" => Ok(CipherKind::Aes256Ecb),
+        "aes_ecb" => match key_len {
+            16 => Ok(CipherKind::Aes128Ecb),
+            24 => Ok(CipherKind::Aes192Ecb),
+            32 => Ok(CipherKind::Aes256Ecb),
+            _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        },
+        "chacha20" => Ok(CipherKind::ChaCha20),
         "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "chacha20_poly1305" => {
             Ok(CipherKind::Aead)
         }
@@ -378,6 +488,42 @@ fn build_cipher_state(
                 key.into(),
                 iv.into(),
             ))))
+        }
+        // ECB: key only (no IV chaining). OpenSSL accepts an IV argument but
+        // ignores it for ECB; OTP's `crypto_one_time(aes_128_ecb, Key, Data,
+        // Flag)` is the /4 form (no IV). Reject any non-empty IV defensively --
+        // the one-shot /4 and streaming /3 paths pass an empty IV.
+        CipherKind::Aes128Ecb | CipherKind::Aes192Ecb | CipherKind::Aes256Ecb => {
+            let expected_key = match kind {
+                CipherKind::Aes128Ecb => 16,
+                CipherKind::Aes192Ecb => 24,
+                _ => 32,
+            };
+            if key.len() != expected_key || !iv.is_empty() {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            Ok(CipherStateInner::Ecb(EcbState {
+                key: key.to_vec(),
+                encrypt,
+            }))
+        }
+        // ChaCha20: 32-byte key, 16-byte IV = [32-bit counter LE][96-bit nonce]
+        // (OpenSSL EVP_chacha20). The RustCrypto `chacha20` crate takes a 12-byte
+        // nonce and a settable 32-bit block counter, so split the OTP IV here.
+        CipherKind::ChaCha20 => {
+            if key.len() != 32 || iv.len() != 16 {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            let init_counter = u32::from_le_bytes([iv[0], iv[1], iv[2], iv[3]]);
+            let mut key_arr = [0u8; 32];
+            key_arr.copy_from_slice(key);
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&iv[4..16]);
+            Ok(CipherStateInner::ChaCha20(ChaCha20State::new(
+                key_arr,
+                nonce,
+                init_counter,
+            )))
         }
         // AEAD ciphers never reach the streaming state machine: `crypto_init`
         // and `crypto_one_time` reject them with `badarg` (OTP's `AEAD_CIPHER`
@@ -481,7 +627,7 @@ pub fn bif_crypto_update_2(state: Term, data: Term) -> Result<Term, Exception> {
 ///
 /// Non-AEAD: returns an empty binary (no-padding path).
 /// AEAD encrypt: returns `{CipherText, Tag}` (16-byte tag).
-/// AEAD decrypt: returns `PlainText` or raises `error:decrypt_error`.
+/// AEAD decrypt: returns `PlainText`, or the atom `error` on tag mismatch.
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_final/1`
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_final", arity = 1, cost = 8)]
@@ -585,7 +731,8 @@ pub fn bif_crypto_one_time_aead_6(
 /// `crypto:crypto_one_time_aead(Cipher, Key, IV, InText, AAD, TagOrLen, EncFlag) -> Result`
 ///
 /// EncFlag=true: TagOrLen is tag length integer. Returns {CT, Tag}.
-/// EncFlag=false: TagOrLen is tag binary. Returns PT or raises error:decrypt_error.
+/// EncFlag=false: TagOrLen is tag binary. Returns PT, or the atom `error` on
+/// tag mismatch (OTP: `DecryptResult :: OutPlainText | error`).
 ///
 /// OTP source: `lib/crypto/src/crypto.erl:crypto_one_time_aead/7`
 #[dreamvm_bif_macro::bif(module = "crypto", name = "crypto_one_time_aead", arity = 7, cost = 30)]
@@ -694,15 +841,25 @@ fn aead_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Decrypt error helper
+// AEAD decrypt failure result
 // ---------------------------------------------------------------------------
 
-fn decrypt_error() -> Exception {
+/// The atom `error`, returned (as a *value*, not an exception) when an AEAD
+/// decrypt fails its authentication-tag check.
+///
+/// OTP 29.0.1 contract (`lib/crypto/src/crypto.erl:1817`): the spec for
+/// `crypto_one_time_aead/7` is `DecryptResult :: OutPlainText | error`. A tag
+/// mismatch returns the bare atom `error` -- it does NOT raise. Verified live
+/// against OTP 29.0.1: `crypto_one_time_aead(aes_128_gcm, ..., BadTag, false)`
+/// evaluates to `error` for GCM and ChaCha20-Poly1305 alike, for both a
+/// right-length-but-wrong tag and a short tag. Pure-BEAM code matches on this
+/// value (`case crypto_one_time_aead(...) of error -> ...`), so raising an
+/// exception here would be a BEAM-compat divergence.
+fn aead_decrypt_error_term() -> Term {
     use std::sync::OnceLock;
     static ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let a =
-        ATOM.get_or_init(|| erly_symbols::Atom::from_utf8(b"decrypt_error").expect("ascii atom"));
-    Exception::error(Term::atom(a.clone()))
+    let a = ATOM.get_or_init(|| erly_symbols::Atom::from_utf8(b"error").expect("ascii atom"));
+    Term::atom(a.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -786,10 +943,13 @@ where
         tag_arr[..copy_len].copy_from_slice(&tag_bytes[..copy_len]);
 
         let mut buf = data.to_vec();
-        cipher
-            .decrypt_in_place_detached(iv.into(), aad, &mut buf, tag_arr.as_slice().into())
-            .map_err(|_| decrypt_error())?;
-        Ok(Term::binary(buf))
+        match cipher.decrypt_in_place_detached(iv.into(), aad, &mut buf, tag_arr.as_slice().into())
+        {
+            Ok(()) => Ok(Term::binary(buf)),
+            // Tag mismatch: OTP returns the atom `error` as a value, not an
+            // exception (DecryptResult :: OutPlainText | error).
+            Err(_) => Ok(aead_decrypt_error_term()),
+        }
     }
 }
 
@@ -837,16 +997,17 @@ fn chacha20_poly1305_op(
         // Reconstruct ct+tag.
         let mut ct_with_tag = data.to_vec();
         ct_with_tag.extend_from_slice(&tag_bytes);
-        let pt = cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: &ct_with_tag,
-                    aad,
-                },
-            )
-            .map_err(|_| decrypt_error())?;
-        Ok(Term::binary(pt))
+        match cipher.decrypt(
+            nonce,
+            Payload {
+                msg: &ct_with_tag,
+                aad,
+            },
+        ) {
+            Ok(pt) => Ok(Term::binary(pt)),
+            // Tag mismatch: OTP returns the atom `error` as a value.
+            Err(_) => Ok(aead_decrypt_error_term()),
+        }
     }
 }
 
@@ -927,6 +1088,68 @@ fn cbc_dec_with<C: BlockDecrypt + KeyInit>(
             block_out[i] = ga[i] ^ iv[i];
         }
         *iv = next_iv;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ECB encrypt / decrypt (block-aligned, no padding, no chaining)
+// ---------------------------------------------------------------------------
+
+fn ecb_encrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
+    debug_assert_eq!(data.len() % 16, 0);
+    let mut out = vec![0u8; data.len()];
+    match key.len() {
+        16 => ecb_enc_with::<aes::Aes128>(key, data, &mut out)?,
+        24 => ecb_enc_with::<aes::Aes192>(key, data, &mut out)?,
+        32 => ecb_enc_with::<aes::Aes256>(key, data, &mut out)?,
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    }
+    Ok(out)
+}
+
+fn ecb_enc_with<C: BlockEncrypt + KeyInit>(
+    key: &[u8],
+    data: &[u8],
+    out: &mut [u8],
+) -> Result<(), Exception> {
+    use aes::cipher::generic_array::GenericArray;
+    let cipher =
+        C::new_from_slice(key).map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    for (block_in, block_out) in data.chunks(16).zip(out.chunks_mut(16)) {
+        let mut ga: GenericArray<u8, <C as aes::cipher::BlockSizeUser>::BlockSize> =
+            GenericArray::clone_from_slice(block_in);
+        cipher.encrypt_block(&mut ga);
+        block_out.copy_from_slice(ga.as_slice());
+    }
+    Ok(())
+}
+
+fn ecb_decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
+    debug_assert_eq!(data.len() % 16, 0);
+    let mut out = vec![0u8; data.len()];
+    match key.len() {
+        16 => ecb_dec_with::<aes::Aes128>(key, data, &mut out)?,
+        24 => ecb_dec_with::<aes::Aes192>(key, data, &mut out)?,
+        32 => ecb_dec_with::<aes::Aes256>(key, data, &mut out)?,
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    }
+    Ok(out)
+}
+
+fn ecb_dec_with<C: BlockDecrypt + KeyInit>(
+    key: &[u8],
+    data: &[u8],
+    out: &mut [u8],
+) -> Result<(), Exception> {
+    use aes::cipher::generic_array::GenericArray;
+    let cipher =
+        C::new_from_slice(key).map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    for (block_in, block_out) in data.chunks(16).zip(out.chunks_mut(16)) {
+        let mut ga: GenericArray<u8, <C as aes::cipher::BlockSizeUser>::BlockSize> =
+            GenericArray::clone_from_slice(block_in);
+        cipher.decrypt_block(&mut ga);
+        block_out.copy_from_slice(ga.as_slice());
     }
     Ok(())
 }

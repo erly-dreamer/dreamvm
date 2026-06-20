@@ -1398,13 +1398,14 @@ fn crypto_init_pkcs_padding_option_is_notsup() {
     eprintln!("crypto_init_pkcs_padding_option_is_notsup: passed");
 }
 
-/// One-shot AEAD decrypt with a tampered tag raises `error:decrypt_error`.
+/// One-shot AEAD decrypt with a tampered tag returns the atom `error`.
 ///
-/// OTP's `crypto_one_time_aead/7` returns `error:decrypt_error` when the AEAD
-/// authentication tag does not verify (`lib/crypto/src/crypto.erl`,
-/// `aead_cipher` decrypt path).
+/// OTP 29.0.1 contract: `crypto_one_time_aead/7`'s spec is
+/// `DecryptResult :: OutPlainText | error` (`lib/crypto/src/crypto.erl:1817`).
+/// A tag mismatch returns the bare atom `error` as a *value*, not an exception.
+/// Verified live against OTP 29.0.1.
 #[test]
-fn one_time_aead_tampered_tag_raises_decrypt_error() {
+fn one_time_aead_tampered_tag_returns_error_atom() {
     let bt = BifTable::new();
 
     let key = b"0123456789abcdef"; // 16 bytes
@@ -1439,7 +1440,7 @@ fn one_time_aead_tampered_tag_raises_decrypt_error() {
     let mut bad_tag = vec![0u8; 16];
     bad_tag[0] ^= 0xff;
 
-    let dec = bt.dispatch(
+    let dec = unwrap_bif_return(bt.dispatch(
         oneshot_ref,
         &[
             atom_term("aes_128_gcm"),
@@ -1450,11 +1451,11 @@ fn one_time_aead_tampered_tag_raises_decrypt_error() {
             Term::binary(bad_tag),
             atom_term("false"),
         ],
-    );
-    assert_eq!(
-        error_reason(&dec),
-        "decrypt_error",
-        "a tampered AEAD tag must raise error:decrypt_error"
+    ))
+    .expect("a tampered AEAD tag returns the atom `error`, it does not raise");
+    assert!(
+        matches!(dec.view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+        "a tampered AEAD tag must return the atom `error`, got {dec:?}"
     );
 }
 

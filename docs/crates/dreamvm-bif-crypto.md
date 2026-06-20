@@ -158,23 +158,51 @@ implements an algorithm.
 - **`crypto:crypto_one_time/5`** -- one-shot cipher with IV.
 
   Supported ciphers: `aes_128_cbc`, `aes_192_cbc`, `aes_256_cbc` (and alias `aes_cbc`);
-  `aes_128_ctr`, `aes_192_ctr`, `aes_256_ctr` (and alias `aes_ctr`).
+  `aes_128_ctr`, `aes_192_ctr`, `aes_256_ctr` (and alias `aes_ctr`);
+  `aes_128_ecb`, `aes_192_ecb`, `aes_256_ecb` (and alias `aes_ecb`); and
+  `chacha20`.
+
+  - **ECB** (`aes_*_ecb`) is the /4 form (no IV): each 16-byte block is
+    enciphered independently, no chaining, no padding (block-aligned input
+    required; an unaligned message raises `error:badarg`). KAT-pinned against
+    OTP 29.0.1 for all three key sizes plus the `aes_ecb` key-length alias.
+  - **`chacha20`** is the standalone ChaCha20 stream cipher (RFC 8439 / OpenSSL
+    `EVP_chacha20`). The 16-byte IV is laid out exactly as OpenSSL expects: the
+    first 4 bytes are the initial block counter (little-endian) and the
+    remaining 12 bytes are the nonce. Any-length input (stream cipher).
+    Backend: `chacha20` 0.9. KAT-pinned byte-for-byte against OTP 29.0.1,
+    including a non-zero initial counter and a multi-block (>64 byte) keystream.
 
 ### AEAD one-shot
 
 - **`crypto:crypto_one_time_aead/6`** -- `(Cipher, Key, IV, InText, AAD, EncFlag)`.
   EncFlag=true returns `{CipherText, Tag}`. EncFlag=false decrypts with default
-  tag length. Raises `error:decrypt_error` on AEAD auth failure.
+  tag length.
 - **`crypto:crypto_one_time_aead/7`** -- `(Cipher, Key, IV, InText, AAD, TagOrLen, EncFlag)`.
 
   Supported AEAD ciphers: `aes_128_gcm`, `aes_192_gcm`, `aes_256_gcm` (and `aes_gcm`),
   `chacha20_poly1305`. Backend: `aes-gcm` 0.10, `chacha20poly1305` 0.10.
 
+  **AEAD decrypt failure returns the atom `error` as a value, NOT an
+  exception.** OTP 29.0.1's `crypto_one_time_aead/7` spec is
+  `DecryptResult :: OutPlainText | error` (`lib/crypto/src/crypto.erl:1817`); a
+  tag mismatch evaluates to the bare atom `error`. Probed live against OTP
+  29.0.1 (GCM and ChaCha20-Poly1305, both right-length-wrong tag and short tag,
+  all -> `error`). An earlier DREAM version *raised* `error:decrypt_error` here
+  -- a BEAM-compat divergence (pure-BEAM code matches `case ... of error ->
+  ...`), now fixed. Pinned in `tests/cipher_oracle.rs` and `tests/oracle.rs`.
+
 ### Public-key BIFs
 
 - **`crypto:mod_pow/3`** -- bignum modular exponentiation. Args and result are
-  `key_integer()` (integer or big-endian binary). Returns `error` atom for zero
-  modulus. Backend: `num-bigint::BigUint::modpow`.
+  `key_integer()` (integer or big-endian binary). The result is the minimal
+  big-endian binary; a **zero result encodes as `<<>>`** (not `<<0>>`), and a
+  **zero modulus raises `error:badarg`** (OTP/OpenSSL reject it -- not the atom
+  `error`). Both probed live against OTP 29.0.1 (`mod_pow(6,2,9) =:= <<>>`,
+  `mod_pow(4,13,0)` raises); an earlier DREAM version returned `<<0>>` and the
+  atom `error` respectively -- both BEAM-compat divergences, now fixed and
+  KAT-pinned in `tests/oneshot_sweep_oracle.rs`. Backend:
+  `num-bigint::BigUint::modpow`.
 - **`crypto:compute_key/4`** -- shared-secret derivation:
   - `compute_key(ecdh, OthersPublicKey, MyPrivateKey, Curve)`: `Curve` =
     `x25519` (raw 32-byte secret, RFC 7748), `secp256r1`/`prime256v1` (32-byte
@@ -458,9 +486,16 @@ keygen / encapsulate / decapsulate path).
 
 `supports/0` and `supports/1` advertise only backed algorithms:
 - `hashs`: sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256, sha3_224,
-  sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, blake2b, blake2s. All backed.
+  sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, md4, blake2b, blake2s. All
+  backed (md4 KAT-pinned in the oracle; OTP-identical, RFC 1320).
 - `macs`: hmac, cmac, poly1305. All backed.
-- `ciphers`: full list of wired ciphers (AES-CBC/CTR/GCM + ChaCha20-Poly1305). All backed.
+- `ciphers`: the wired set -- AES-CBC/CTR/ECB (each in 128/192/256 plus the
+  key-length aliases), the standalone `chacha20` stream cipher, AES-GCM, and
+  ChaCha20-Poly1305 (18 atoms total). Every advertised atom is backed by a real
+  `crypto_one_time` / `crypto_one_time_aead` path -- no false claim. (DREAM
+  advertises *fewer* ciphers than OTP, which is the OTP-conservative convention;
+  CCM, CFB/OFB, blowfish, DES, RC2/RC4, SM4 are honest gaps -- absent, never
+  claimed-but-wrong.)
 - `public_keys`: ecdsa, rsa (backed by sign/verify/encrypt/decrypt BIFs) +
   eddsa (Ed25519, backed by `crypto:generate_key(eddsa, ed25519)` +
   `crypto:sign/verify(eddsa, none, ...)`) + ecdh (backed by

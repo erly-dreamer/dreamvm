@@ -275,6 +275,14 @@ fn bif_mac_cmac(sub_type: Term, key: Term, data: Term) -> Result<Term, Exception
                 _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
             }
         }
+        // An unrecognised cmac cipher sub-type raises `notsup`. OTP raises the
+        // 3-tuple `error:{badarg, {"mac.c",331}, "Unknown cipher"}` (probed:
+        // `crypto:mac(cmac, sha256, ...)`), but DREAM uses the simpler bare
+        // `notsup` atom for an unknown crypto algorithm throughout (the same
+        // documented additive divergence as `crypto:hash/2`'s
+        // `hash_notsup_unknown_atom` carve-out and the unknown-HMAC-hash path
+        // below). Bare-atom-vs-3-tuple is the convention; pure-BEAM code does
+        // not pattern-match the OTP location/message tuple.
         _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
     };
 
