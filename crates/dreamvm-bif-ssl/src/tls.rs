@@ -69,11 +69,11 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState,
+    ShutdownHow, SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState,
     bytes_to_charlist, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf,
     socket_get_sndbuf, socket_set_keepalive, socket_set_nodelay, socket_set_recbuf,
     socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_accept, tls_listener_close,
-    tls_socket_close, tls_socket_recv, tls_socket_send,
+    tls_socket_close, tls_socket_recv, tls_socket_send, tls_socket_shutdown,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::trap_io;
@@ -2435,6 +2435,73 @@ pub fn bif_close_1(socket_term: Term) -> Result<BifReturn, Exception> {
     // OTP can return {error, Reason} from the transport/gen_statem close paths;
     // replicating that is a v0.5 deferral (see the doc comment above).
     Ok(BifReturn::Term(Term::atom(atom_ok())))
+}
+
+// ---------------------------------------------------------------------------
+// ssl:shutdown/2
+// ---------------------------------------------------------------------------
+
+/// `ssl:shutdown(SslSocket, How) -> ok | {error, Reason}`
+///
+/// Immediately closes a connection socket in one or two directions.
+/// `How :: read | write | read_write`. `write` closes the write side (emitting
+/// the TLS close_notify alert) while reading remains possible; `read` closes
+/// the read side; `read_write` closes both.
+///
+/// On a connection socket DREAM performs the direction-scoped shutdown via the
+/// split read/write halves and returns `ok` (OTP's `ssl_gen_statem:shutdown`
+/// path). The socket resource stays in the table -- `shutdown/2` is
+/// direction-scoped, unlike `close/1` which drops the socket entirely; the
+/// caller still drives `ssl:close/1` (or owner-EOL) for the final teardown.
+///
+/// On a listening socket OTP returns `{error, enotconn}` (the
+/// `listener_config` clause delegating to `gen_tcp:shutdown` on a listen
+/// socket). A non-socket term, or an invalid `How`, raises `function_clause`
+/// (no matching `#sslsocket{}` / `How` clause in OTP).
+///
+/// The write-side shutdown emits close_notify on the wire, so this is genuinely
+/// async and routes through `trap_io` to avoid blocking the scheduler thread.
+///
+/// OTP: `lib/ssl/src/ssl.erl:shutdown/2` (lines 3392-3408) ->
+/// `ssl_gen_statem:shutdown/2`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "shutdown", arity = 2, cost = 10)]
+pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<BifReturn, Exception> {
+    // Validate `How` up front: an unrecognised atom has no matching OTP clause
+    // and raises function_clause regardless of the socket kind.
+    let how = match how_term.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "read" => ShutdownHow::Read,
+            "write" => ShutdownHow::Write,
+            "read_write" => ShutdownHow::ReadWrite,
+            _ => return Err(function_clause()),
+        },
+        _ => return Err(function_clause()),
+    };
+
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(function_clause()),
+    };
+
+    // Connection socket: perform the direction-scoped shutdown, leaving the
+    // socket in the table. Route the write-side close_notify via trap_io.
+    if let Some(inner) =
+        lookup_tls_socket(&rref).and_then(|res| res.with_value(TlsSocketState::clone_inner).ok())
+    {
+        return trap_io(async move {
+            tls_socket_shutdown(&inner, how).await;
+            Term::atom(atom_ok())
+        });
+    }
+
+    // Listening socket: OTP's listener_config clause -> {error, enotconn}.
+    if lookup_tls_listener(&rref).is_some() {
+        return Ok(BifReturn::Term(error_tuple(atom_term("enotconn"))));
+    }
+
+    // A resource that is neither a live socket nor a listener (already closed,
+    // or some other resource): no matching #sslsocket{} clause -> function_clause.
+    Err(function_clause())
 }
 
 // ---------------------------------------------------------------------------
@@ -6102,6 +6169,9 @@ mod tests {
     }
     fn t_close_1(socket: Term) -> Result<Term, dreamvm_error::Exception> {
         bif_close_1_inner(socket).map(term_of)
+    }
+    fn t_shutdown_2(socket: Term, how: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_shutdown_2_inner(socket, how).map(term_of)
     }
 
     fn rt() -> &'static tokio::runtime::Runtime {
@@ -11337,6 +11407,41 @@ mod tests {
         assert_error_atom(&bif_renegotiate_1_inner(server).unwrap(), "notsup");
         assert_error_atom(&bif_renegotiate_1_inner(listener).unwrap(), "enotconn");
         assert!(bif_renegotiate_1_inner(atom_term("not_a_socket")).is_err());
+    }
+
+    /// `ssl:shutdown/2`: a connection socket returns `ok` for every valid
+    /// direction (`read | write | read_write`); a listener returns
+    /// `{error, enotconn}` (OTP's `listener_config` clause); a bad `How` atom
+    /// and a non-socket term both raise `function_clause`. Bandit's WebSocket
+    /// teardown calls `ssl:shutdown(Socket, write)`, so the connected-`write`
+    /// path is the one the LiveView/channel close hits.
+    #[test]
+    fn shutdown_ok_connected_enotconn_listener_function_clause_otherwise() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Each valid direction needs its own live socket: `write` /
+        // `read_write` consume the write half, so re-use across directions
+        // would race the table state.
+        for how in ["read", "write", "read_write"] {
+            let (server, _listener) = connected_and_listener();
+            assert!(
+                is_ok_atom(&t_shutdown_2(server, atom_term(how)).unwrap()),
+                "ssl:shutdown(Socket, {how}) on a connected socket must return ok"
+            );
+        }
+
+        let (_server, listener) = connected_and_listener();
+        assert_error_atom(
+            &t_shutdown_2(listener, atom_term("write")).unwrap(),
+            "enotconn",
+        );
+
+        // Bad How -> function_clause (no matching OTP clause).
+        let (server, _l) = connected_and_listener();
+        assert!(t_shutdown_2(server, atom_term("sideways")).is_err());
+        // Non-socket term -> function_clause.
+        assert!(t_shutdown_2(atom_term("not_a_socket"), atom_term("write")).is_err());
     }
 
     /// `ssl:update_keys/2`: OTP validates `Type` first. On a connected socket a

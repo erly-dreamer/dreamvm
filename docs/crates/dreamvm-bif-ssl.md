@@ -61,6 +61,9 @@ BIF list (all in module `ssl`):
 - `ssl:recv/2` -- read bytes from a TLS connection.
 - `ssl:recv/3` -- read bytes with timeout.
 - `ssl:close/1` -- TLS close_notify + drop.
+- `ssl:shutdown/2` -- direction-scoped close (`read | write | read_write`);
+  emits close_notify on the write side, leaves the socket in the table
+  (Bandit's WebSocket teardown calls `ssl:shutdown(Socket, write)`).
 - `ssl:peercert/1` -- DER-encoded peer certificate.
 - `ssl:controlling_process/2` -- ownership transfer (records the new
   controlling pid on the socket; see the A6 follow-up section).
@@ -1118,6 +1121,7 @@ session-ticket gaps documented elsewhere are separate rustls-opacity limits.
 - `ssl:send/2`:                         `lib/ssl/src/ssl.erl:send/2`
 - `ssl:recv/2,3`:                       `lib/ssl/src/ssl.erl:recv/2,3`
 - `ssl:close/1`:                        `lib/ssl/src/ssl.erl:close/1`
+- `ssl:shutdown/2`:                     `lib/ssl/src/ssl.erl:shutdown/2` -> `ssl_gen_statem:shutdown/2`
 - `ssl:peercert/1`:                     `lib/ssl/src/ssl.erl:peercert/1`
 - `ssl:controlling_process/2`:          `lib/ssl/src/ssl.erl:controlling_process/2`
 - `ssl:setopts/2`:                      `lib/ssl/src/ssl.erl:setopts/2`

@@ -29,10 +29,11 @@ use crate::tls::{
     bif_handshake_continue_2_shim, bif_handshake_continue_3_shim, bif_listen_2_shim,
     bif_negotiated_protocol_1_shim, bif_peercert_1_shim, bif_peername_1_shim,
     bif_prepend_cipher_suites_2_shim, bif_prf_5_shim, bif_recv_2_shim, bif_recv_3_shim,
-    bif_renegotiate_1_shim, bif_send_2_shim, bif_setopts_2_shim, bif_signature_algs_2_shim,
-    bif_sockname_1_shim, bif_str_to_suite_1_shim, bif_suite_to_openssl_str_1_shim,
-    bif_suite_to_str_1_shim, bif_tls_version_1_shim, bif_transport_accept_1_shim,
-    bif_update_keys_2_shim, bif_versions_0_shim, ssl_filter_cipher_suites_2_ho,
+    bif_renegotiate_1_shim, bif_send_2_shim, bif_setopts_2_shim, bif_shutdown_2_shim,
+    bif_signature_algs_2_shim, bif_sockname_1_shim, bif_str_to_suite_1_shim,
+    bif_suite_to_openssl_str_1_shim, bif_suite_to_str_1_shim, bif_tls_version_1_shim,
+    bif_transport_accept_1_shim, bif_update_keys_2_shim, bif_versions_0_shim,
+    ssl_filter_cipher_suites_2_ho,
 };
 
 // ---------------------------------------------------------------------------
@@ -252,6 +253,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: CLOSE_COST,
         func: bif_close_1_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "shutdown",
+        arity: 2,
+        cost: CLOSE_COST,
+        func: bif_shutdown_2_shim,
     },
     BifEntry {
         module: "ssl",

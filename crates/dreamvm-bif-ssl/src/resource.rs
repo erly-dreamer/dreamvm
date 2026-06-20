@@ -1010,3 +1010,63 @@ pub async fn tls_socket_close(inner: &TlsSocketInner) {
     }
     let _ = inner.read_half.lock().await.take();
 }
+
+/// The direction(s) an `ssl:shutdown/2` request closes.
+#[derive(Clone, Copy)]
+pub enum ShutdownHow {
+    /// Close the read side; writing remains possible.
+    Read,
+    /// Close the write side (emits the TLS close_notify alert); reading remains
+    /// possible.
+    Write,
+    /// Close both directions.
+    ReadWrite,
+}
+
+/// Shut down one or both directions of a TLS socket via a cloned
+/// `TlsSocketInner` arc, leaving the socket resource itself in the table.
+///
+/// `ssl:shutdown(Socket, write)` shuts the write side but keeps the socket
+/// readable (OTP: `ssl_gen_statem:shutdown`). `read_write` additionally emits
+/// the TLS close_notify alert before the transport shutdown. `read` closes the
+/// read side only.
+///
+/// Unlike [`tls_socket_close`], this does not remove the socket from the
+/// delivery/lookup tables: OTP's `shutdown/2` is direction-scoped and the
+/// socket term stays valid (the still-open direction remains usable). The
+/// caller drops the socket via `ssl:close/1` (or owner-EOL) when fully done.
+///
+/// Genuinely async (`WriteHalf::shutdown().await` sends close_notify), so it is
+/// driven via `trap_io`, never `block_on`.
+///
+/// OTP: `ssl:shutdown/2` -> `ssl_gen_statem:shutdown/2`
+/// (`lib/ssl/src/ssl_gen_statem.erl:774-805`).
+pub async fn tls_socket_shutdown(inner: &TlsSocketInner, how: ShutdownHow) {
+    use tokio::io::AsyncWriteExt;
+    match how {
+        ShutdownHow::Read => {
+            // Signal the active-mode reader to stop and drop the read half so
+            // the read direction is closed; leave the write half intact.
+            inner.shutdown.notify_one();
+            let _ = inner.read_half.lock().await.take();
+        }
+        ShutdownHow::Write => {
+            // Shut down the write half: `WriteHalf::shutdown().await` emits the
+            // TLS close_notify alert. Leave the read half so the peer's data is
+            // still readable.
+            if let Some(mut s) = inner.write_half.lock().await.take() {
+                let _ = s.shutdown().await;
+            }
+        }
+        ShutdownHow::ReadWrite => {
+            // Both directions: emit close_notify on the write side and stop the
+            // reader. This is the same effect as a full close but without
+            // removing the socket from the tables.
+            inner.shutdown.notify_one();
+            if let Some(mut s) = inner.write_half.lock().await.take() {
+                let _ = s.shutdown().await;
+            }
+            let _ = inner.read_half.lock().await.take();
+        }
+    }
+}
