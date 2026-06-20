@@ -4967,38 +4967,57 @@ fn term_to_cmd_string(cmd: &Term) -> Result<String, Exception> {
 
 /// Options decoded from the `os:cmd/2` map argument.
 struct CmdOpts {
-    max_size: Option<usize>, // None = infinity
-    return_binary: bool,
+    max_size: Option<usize>,    // None = infinity
+    exception_on_failure: bool, // OTP 28+: throw on non-zero exit
 }
 
 /// Parse the `Options` map for `os:cmd/2`.
 ///
-/// Accepted keys: `max_size` (non-neg integer or atom `infinity`) and
-/// `return` (atom `list` or `binary`). Any other key is `badarg`.
+/// OTP's `os_command_opts()` (`os.erl:73`) has exactly two keys:
+/// `max_size => non_neg_integer() | infinity` and
+/// `exception_on_failure => boolean()`. Both are read through `get_option/3`,
+/// which matches *any* map and returns the per-key default when the key is
+/// absent:
 ///
-/// OTP source: `lib/kernel/src/os.erl` `get_option/3` + `do_cmd/2`.
+/// ```erlang
+/// get_option(Opt, Options, Default) ->
+///     case Options of
+///         #{Opt := Value} -> Value;
+///         #{} -> Default;
+///         _ -> throw(badopt)
+///     end.
+/// ```
+///
+/// The consequences DREAM must mirror:
+///
+/// * an *unknown* key is silently ignored (the map still matches `#{}`), not
+///   rejected -- DREAM previously raised `badarg`;
+/// * there is **no** `return => binary` option -- the result is always a
+///   list. DREAM previously honoured a fabricated `return => binary` and
+///   returned a binary, an invented divergence;
+/// * only a non-map `Options` raises `badarg` (the `_ -> throw(badopt)` arm).
+///
+/// OTP source: `lib/kernel/src/os.erl::get_option/3` + `do_cmd/2`.
 fn parse_cmd_opts(opts_term: &Term) -> Result<CmdOpts, Exception> {
     // os:cmd/2 opts is a map (OTP type os_command_opts/0).
     // Collect into an owned vec so we can iterate uniformly regardless of
     // whether the map is a SortedMap or a HamtMap.
     let pairs: Vec<(Term, Term)> = match opts_term.view() {
         ReprView::Map(sm) => sm.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        ReprView::HamtMap(hamt) => {
-            let mut v: Vec<(Term, Term)> =
-                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            v.sort_by(|(a, _), (b, _)| a.cmp(b));
-            v
-        }
+        ReprView::HamtMap(hamt) => hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        // Only a non-map Options raises badarg (OTP's `_ -> throw(badopt)`).
         _ => return Err(Exception::badarg_no_interner()),
     };
 
     let mut max_size: Option<usize> = None; // default: infinity
-    let mut return_binary = false; // default: list
+    let mut exception_on_failure = false; // default: false
 
     for (k, v) in &pairs {
         let key = match k.view() {
             ReprView::Atom(a) => a.atom().as_str().to_owned(),
-            _ => return Err(Exception::badarg_no_interner()),
+            // A non-atom key cannot be one of the recognised options, so it is
+            // ignored just like any other unknown key (OTP never inspects it).
+            _ => continue,
         };
         match key.as_str() {
             "max_size" => match v.view() {
@@ -5008,44 +5027,99 @@ fn parse_cmd_opts(opts_term: &Term) -> Result<CmdOpts, Exception> {
                 ReprView::Int(n) if n >= 0 => {
                     max_size = Some(n as usize);
                 }
+                // OTP feeds the raw value to get_data/7 with no parse-time
+                // validation; an out-of-domain value would surface there. We
+                // raise badarg rather than carry a malformed cap.
                 _ => return Err(Exception::badarg_no_interner()),
             },
-            "return" => match v.view() {
-                ReprView::Atom(a) => match a.atom().as_str() {
-                    "list" => return_binary = false,
-                    "binary" => return_binary = true,
-                    _ => return Err(Exception::badarg_no_interner()),
-                },
+            "exception_on_failure" => match v.view() {
+                ReprView::Atom(a) if a.atom().as_str() == "true" => exception_on_failure = true,
+                ReprView::Atom(a) if a.atom().as_str() == "false" => exception_on_failure = false,
                 _ => return Err(Exception::badarg_no_interner()),
             },
-            // OTP's os_command_opts() also has exception_on_failure (OTP 28+),
-            // but that key is not in the task scope. Unknown keys are badarg.
-            _ => return Err(Exception::badarg_no_interner()),
+            // Any other key is silently ignored, matching OTP's get_option/3
+            // (the map still matches `#{}` so the default is used).
+            _ => {}
         }
     }
 
     Ok(CmdOpts {
         max_size,
-        return_binary,
+        exception_on_failure,
     })
+}
+
+/// Select the shell `os:cmd` runs the command under.
+///
+/// OTP deliberately hard-codes an *absolute* `/bin/sh` rather than searching
+/// `$PATH` -- `os.erl::internal_init_cmd_shell/1` documents the reason: a stale
+/// NFS handle earlier on the path could otherwise shadow the real shell. It
+/// falls back to `/system/bin/sh` (Android) and finally to the literal
+/// `/bin/sh` if neither exists. DREAM mirrors that selection so `os:cmd` runs
+/// the same interpreter OTP would, not whatever `sh` happens to be first on
+/// `$PATH` (which on some hosts is a different binary, e.g. `/usr/sbin/sh`).
+///
+/// OTP source: `lib/kernel/src/os.erl::internal_init_cmd_shell/1`.
+fn os_cmd_shell() -> &'static str {
+    if std::path::Path::new("/bin/sh").is_file() {
+        "/bin/sh"
+    } else if std::path::Path::new("/system/bin/sh").is_file() {
+        "/system/bin/sh"
+    } else {
+        "/bin/sh"
+    }
+}
+
+/// Wrap a raw command the way OTP's `mk_cmd/3` does on unix.
+///
+/// OTP feeds the shell `("(", Cmd, "\n) </dev/null; echo ...")`. The two
+/// structural pieces that are observable through the return value are:
+///
+/// * the trailing `\n` after `Cmd`, so a command ending in a `#` comment with
+///   no newline does not swallow the closing paren; and
+/// * `</dev/null`, which closes the child's stdin so commands that block on
+///   stdin (`cat`, `more`) terminate instead of hanging on an inherited tty.
+///
+/// A side effect OTP shares: an *empty* or comment-only command becomes an
+/// empty subshell `(\n)`, which the shell reports as a syntax error -- that
+/// diagnostic is the command's output, not an empty string. DREAM previously
+/// returned `[]` here, diverging from C BEAM.
+///
+/// DREAM keeps the `-c` invocation (rather than OTP's `-s unix:cmd` stdin
+/// feed + `^D` framing, which exists only to let background jobs detach
+/// without blocking the port) since the return-value contract is identical.
+///
+/// OTP source: `lib/kernel/src/os.erl::mk_cmd/3` (unix branch).
+fn wrap_cmd(cmd_str: &str) -> String {
+    format!("({cmd_str}\n) </dev/null")
 }
 
 /// Run the shell command, collect stdout+stderr, and return the output
 /// as a `Term`. Enforces `max_size` if set.
 ///
 /// OTP source: `lib/kernel/src/os.erl` `do_cmd/2` + `mk_cmd/3`. On Unix,
-/// OTP runs `sh -s unix:cmd` with the command piped to stdin; DREAM uses
-/// `sh -c <cmd>` which is equivalent for the return-value surface.
+/// OTP runs `/bin/sh -s unix:cmd` with the wrapped command piped to stdin;
+/// DREAM runs the same `/bin/sh` with the OTP command wrapping via `-c`, which
+/// is equivalent for the return-value surface (see [`wrap_cmd`]).
 /// `stdout` and `stderr` are merged (OTP merges them via `stderr_to_stdout`
-/// in the port driver). The result is a charlist per OTP `do_cmd/2` line 612:
-/// `String = unicode:characters_to_list(Bytes)`.
+/// in the port driver). The result is always a charlist per OTP `do_cmd/2`
+/// line 612: `String = unicode:characters_to_list(Bytes)`. With
+/// `exception_on_failure => true` and a non-zero exit, OTP raises
+/// `error({command_failed, Result, ExitStatus})`.
 fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<Term, Exception> {
     // The child inherits the VM-owned env table (so `os:putenv` then `os:cmd`
     // round-trips), not the C environ.  We clear the inherited set and re-seed
     // it from the table snapshot.  OTP: `os:cmd` opens a port, which the driver
     // spawns with the global `erts_osenv_t` as its base environment.
-    let mut command = std::process::Command::new("sh");
-    command.arg("-c").arg(cmd_str).env_clear();
+    let mut command = std::process::Command::new(os_cmd_shell());
+    command
+        .arg("-c")
+        .arg(wrap_cmd(cmd_str))
+        // OTP's wrapper redirects the command's stdin from /dev/null; close it
+        // at the port level too so a command that reads stdin (`cat`) does not
+        // block on an inherited descriptor when os:cmd runs outside escript.
+        .stdin(std::process::Stdio::null())
+        .env_clear();
     for (key, val) in dreamvm_resources::env_store::snapshot() {
         command.env(key, val);
     }
@@ -5062,22 +5136,48 @@ fn run_cmd(cmd_str: &str, opts: &CmdOpts) -> Result<Term, Exception> {
         bytes.truncate(cap);
     }
 
-    if opts.return_binary {
-        Ok(Term::binary(bytes))
-    } else {
-        // Convert bytes to a charlist; non-UTF-8 sequences fall back to raw
-        // byte codepoints (same as OTP's `binary_to_list` fallback at line 616).
-        let s = match std::str::from_utf8(&bytes) {
-            Ok(s) => s.chars().collect::<Vec<_>>(),
-            Err(_) => bytes.iter().map(|&b| b as char).collect::<Vec<_>>(),
-        };
-        let mut list = Term::nil();
-        for ch in s.iter().rev() {
-            let cp = Term::int(*ch as i64);
-            list = Term::cons(cp, list);
-        }
-        Ok(list)
+    // Convert bytes to a charlist; non-UTF-8 sequences fall back to raw byte
+    // codepoints (same as OTP's `binary_to_list` fallback at line 616).
+    let chars: Vec<char> = match std::str::from_utf8(&bytes) {
+        Ok(s) => s.chars().collect(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    };
+    let mut result = Term::nil();
+    for ch in chars.iter().rev() {
+        result = Term::cons(Term::int(*ch as i64), result);
     }
+
+    // `exception_on_failure => true` (OTP 28+): a non-zero exit raises
+    // `error({command_failed, Result, ExitStatus})`.  A signal-terminated
+    // child has no `code()`; OTP reports the port's exit_status, which for a
+    // signalled child is 128 + signal -- mirror that here.
+    if opts.exception_on_failure {
+        let status = output.status;
+        let exit_code = status.code().unwrap_or_else(|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                status.signal().map(|sig| 128 + sig).unwrap_or(0)
+            }
+            #[cfg(not(unix))]
+            {
+                0
+            }
+        });
+        if exit_code != 0 {
+            let reason = Term::tuple(vec![
+                Term::atom(
+                    erly_symbols::Atom::from_utf8(b"command_failed")
+                        .expect("command_failed atom is valid ASCII"),
+                ),
+                result,
+                Term::int(exit_code as i64),
+            ]);
+            return Err(Exception::error(reason));
+        }
+    }
+
+    Ok(result)
 }
 
 /// `os:cmd/1` -- execute `Cmd` in a shell, return output as a charlist.
@@ -5094,17 +5194,21 @@ pub fn bif_os_cmd_1(cmd: Term) -> Result<Term, Exception> {
     let cmd_str = term_to_cmd_string(&cmd)?;
     let opts = CmdOpts {
         max_size: None,
-        return_binary: false,
+        exception_on_failure: false,
     };
     run_cmd(&cmd_str, &opts)
 }
 
-/// `os:cmd/2` -- execute `Cmd` with options map, return output as charlist
-/// or binary depending on `{return, list | binary}`.
+/// `os:cmd/2` -- execute `Cmd` with an options map. The return value is always
+/// a charlist, matching OTP (there is no `return => binary` option).
 ///
-/// Accepted options:
+/// Accepted options (OTP `os_command_opts/0`):
 /// - `max_size => infinity | non_neg_integer()` -- cap output length in bytes.
-/// - `return => list | binary` -- control the return type.
+/// - `exception_on_failure => boolean()` (OTP 28+) -- when `true`, a non-zero
+///   exit raises `error({command_failed, Result, ExitStatus})`.
+///
+/// Unknown keys are ignored (OTP's `get_option/3` matches any map); only a
+/// non-map `Options` raises `badarg`.
 ///
 /// OTP source: `lib/kernel/src/os.erl:582-597` (`cmd/2`); OTP 20.2.3+.
 #[dreamvm_bif_macro::bif(module = "os", name = "cmd", arity = 2, cost = 10)]

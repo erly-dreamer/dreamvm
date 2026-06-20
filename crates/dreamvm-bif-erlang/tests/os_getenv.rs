@@ -324,6 +324,41 @@ fn putenv_empty_value_is_accepted() {
 }
 
 #[test]
+fn putenv_value_with_equals_round_trips() {
+    // Only the *key* rejects '='; a value may contain any number of them.
+    // Verified against OTP 29.0.1: os:putenv("K", "a=b=c") then os:getenv("K")
+    // returns "a=b=c".
+    let t = BifTable::new();
+    let key = "DREAMVM_TEST_PUTENV_EQVAL_77";
+    call_os(&t, "putenv", &[charlist(key), charlist("a=b=c")]).expect("putenv eq-value");
+    let read = call_os(&t, "getenv", &[charlist(key)]).expect("getenv");
+    assert_eq!(
+        flatten_charlist(&read).as_deref(),
+        Some("a=b=c"),
+        "a value containing '=' must round-trip verbatim"
+    );
+}
+
+/// A var written with `os:putenv/2` is visible to a subsequent `os:cmd` child,
+/// because `os:cmd` seeds the child environment from the VM env table (not the
+/// C environ). OTP's port driver spawns with the same `erts_osenv_t` table.
+#[cfg(unix)]
+#[test]
+fn putenv_value_is_visible_to_os_cmd_child() {
+    let t = BifTable::new();
+    let key = "DREAMVM_TEST_CHILD_ENV_5c";
+    call_os(&t, "putenv", &[charlist(key), charlist("seen")]).expect("putenv");
+    let got = call_os(
+        &t,
+        "cmd",
+        &[charlist("printf %s \"$DREAMVM_TEST_CHILD_ENV_5c\"")],
+    )
+    .expect("os:cmd reads child env");
+    let s = flatten_charlist(&got).expect("charlist");
+    assert_eq!(s, "seen", "os:cmd child must see the putenv'd value");
+}
+
+#[test]
 fn putenv_key_with_equals_is_badarg() {
     // convert_key_to_native rejects '=' in the key -> badarg (non-Windows).
     let t = BifTable::new();
