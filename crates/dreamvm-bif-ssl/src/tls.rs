@@ -1991,6 +1991,26 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<BifReturn, Exceptio
     })
 }
 
+/// `ssl:transport_accept(ListenSocket, Timeout) -> {ok, SslSocket} | {error, Reason}`
+///
+/// The OTP 21+ accept idiom passes an explicit accept timeout. DREAM collapses
+/// the TCP accept + TLS handshake into one call (see `transport_accept/1`), so
+/// the subsequent `ssl:handshake/2` (negotiate) is a passthrough; the timeout
+/// is applied to the combined accept-then-handshake here, matching the bound
+/// `ssl:accept/2` enforces. This is the arity the inets `httpd` acceptor drives
+/// over a `{socket_type, {ssl, _}}` server (`http_transport:accept/3` ->
+/// `ssl:transport_accept(ListenSocket, Timeout)`); without it the acceptor
+/// loop raises `undef` and never serves a TLS connection.
+///
+/// OTP: `lib/ssl/src/ssl.erl:transport_accept/2`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 2, cost = 100)]
+pub fn bif_transport_accept_2(
+    listener_term: Term,
+    timeout_term: Term,
+) -> Result<BifReturn, Exception> {
+    bif_accept_2_inner(listener_term, timeout_term)
+}
+
 // ---------------------------------------------------------------------------
 // ssl:handshake/1,2
 // ---------------------------------------------------------------------------
@@ -8732,6 +8752,41 @@ mod tests {
             BifReturn::Trap(_) => {} // correct: returned a live future
             BifReturn::Term(t) => {
                 panic!("expected BifReturn::Trap in-slot for transport_accept, got Term({t:?})")
+            }
+            BifReturn::ApplyFunCall { .. } => {
+                panic!("expected BifReturn::Trap in-slot, got ApplyFunCall")
+            }
+        }
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    /// `ssl:transport_accept/2` (the OTP 21+ accept-with-timeout idiom the inets
+    /// `httpd` acceptor drives over an essl `{socket_type, {ssl, _}}` server)
+    /// returns `BifReturn::Trap` in-slot, exactly like `transport_accept/1`.
+    /// Before this arity was added the httpd-over-TLS acceptor loop raised
+    /// `undef` calling `ssl:transport_accept(ListenSocket, 50000)` and never
+    /// served a single HTTPS request (see `httpd_https_diff.rs`).
+    #[test]
+    fn transport_accept_2_returns_bif_return_trap_in_slot() {
+        let rt = rt();
+        let _enter = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("trap2-test-cert", &cert_pem);
+        let key_path = write_temp_pem("trap2-test-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+
+        let fake_pid = pid_term(88102);
+        dreamvm_resources::async_bif::set_current_pid(pid_of(&fake_pid));
+        // The httpd acceptor's exact call shape: a finite millisecond timeout.
+        let result = bif_transport_accept_2_inner(listener_rref_t.clone(), int(50000));
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        match result.expect("transport_accept/2 must not raise") {
+            BifReturn::Trap(_) => {} // correct: returned a live future
+            BifReturn::Term(t) => {
+                panic!("expected BifReturn::Trap in-slot for transport_accept/2, got Term({t:?})")
             }
             BifReturn::ApplyFunCall { .. } => {
                 panic!("expected BifReturn::Trap in-slot, got ApplyFunCall")

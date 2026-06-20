@@ -35,6 +35,14 @@ BIF list (all in module `ssl`):
 
 - `ssl:listen/2` -- bind a TLS listening socket (cert + key from file).
 - `ssl:transport_accept/1` -- accept TCP connection and drive TLS handshake.
+- `ssl:transport_accept/2` -- the OTP 21+ accept-with-timeout idiom
+  (`transport_accept(ListenSocket, Timeout)`). Delegates to the `accept/2`
+  accept-then-handshake-with-timeout path (DREAM collapses the TCP accept + TLS
+  handshake into one call; the subsequent `ssl:handshake/2` negotiate is a
+  passthrough). This is the arity the inets `httpd` acceptor drives over an
+  `essl` (`{socket_type, {ssl, _}}`) server -- `http_transport:accept/3` ->
+  `ssl:transport_accept(ListenSocket, 50000)`. Without it the acceptor loop
+  raised `undef` and never served a TLS connection (httpd-over-HTTPS sweep).
 - `ssl:handshake/1` -- no-op passthrough; handshake done inside transport_accept.
 - `ssl:handshake/2` -- accepts either a `timeout()` (validated, ignored --
   handshake done in `transport_accept`) or a server-options list (the
@@ -221,6 +229,23 @@ What neither oracle covers, and why:
 - **`send/2` iolist acceptance.** Successful sends need a connected socket;
   the nested-iolist flattening is covered by the round-trip test and by the
   `extract_binary_or_list_*` unit tests.
+
+### httpd-over-HTTPS integration (cross-crate, `crates/dreamvm`)
+
+The inets `httpd` + `ssl` *integration* -- an httpd serving over a TLS socket
+(the `{socket_type, {essl, SslOpts}}` config) -- is pinned by the differential
+test `crates/dreamvm/tests/httpd_https_diff.rs`. It boots a real OTP `httpd`
+with `{socket_type, {essl, [{certfile,_},{keyfile,_}]}}` on a loopback TLS
+socket (self-signed cert via `rcgen`), then drives raw `ssl:connect` HTTP/1.1
+requests at it, on BOTH DREAM and the pinned OTP from the IDENTICAL
+`httpd_https_probe` fixture, and diffs the normalized response bytes. It
+exercises the whole TLS-over-httpd stack via OTP's own `http_transport`:
+`ssl:listen/2` (httpd's listen socket) + `ssl:transport_accept/2` +
+`ssl:handshake/2` (negotiate) + `ssl:controlling_process/2` + `ssl:setopts/2` +
+`ssl:recv`/`ssl:send`/`ssl:close`, plus the in-VM `ssl` client. Scenarios:
+static GET, mod_esi dynamic (chunked) over TLS, 404, keep-alive (two responses
+over one TLS session), and a ~40 KiB response (ssl record chunking). The sweep
+that added it surfaced and fixed the missing `ssl:transport_accept/2` arity.
 
 ## Runtime stance
 

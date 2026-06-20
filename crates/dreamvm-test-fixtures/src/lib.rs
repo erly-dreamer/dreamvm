@@ -1108,6 +1108,23 @@ static HTTPC_CLIENT_DEEP_BEAM: &[u8] = include_bytes!("../fixtures/httpc_client_
 static HTTPD_SERVE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_serve_probe.beam");
 
 // ---------------------------------------------------------------------------
+// httpd_https_probe: differential probe of the inets `httpd` HTTP SERVER over
+// HTTPS (the `{socket_type, {essl, SslOpts}}` config). Boots httpd on a loopback
+// TLS socket with a self-signed cert/key, then drives raw `ssl:connect`
+// HTTP/1.1 requests (static GET/200, mod_esi dynamic, missing/404, keep-alive
+// over one TLS session, large ~40KiB response) at its own server and writes the
+// normalized response bytes. This exercises the FULL TLS-over-httpd integration:
+// ssl:listen/transport_accept/handshake/controlling_process/setopts/recv/send/
+// close plus the in-VM ssl CLIENT. Run on DREAM and C BEAM from the IDENTICAL
+// fixture; the byte-streams are diffed.
+// httpd_https_esi is the mod_esi callback module the /esi scenario dispatches to.
+// Used by crates/dreamvm/tests/httpd_https_diff.rs.
+// Source: sources/httpd_https_probe.erl + sources/httpd_https_esi.erl.
+// ---------------------------------------------------------------------------
+static HTTPD_HTTPS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_https_probe.beam");
+static HTTPD_HTTPS_ESI_BEAM: &[u8] = include_bytes!("../fixtures/httpd_https_esi.beam");
+
+// ---------------------------------------------------------------------------
 // httpd_modchain_probe: differential probe of the DEEP inets `httpd` request
 // pipeline. Boots httpd with the full mod chain (mod_alias / mod_esi /
 // mod_auth / mod_range / mod_responsecontrol / mod_get / mod_head) and drives
@@ -1844,6 +1861,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "httpc_client_deep" => HTTPC_CLIENT_DEEP_BEAM,
         // Differential probe of the inets httpd HTTP SERVER (file serving).
         "httpd_serve_probe" => HTTPD_SERVE_PROBE_BEAM,
+        // Differential probe of the inets httpd HTTP SERVER over HTTPS (essl).
+        "httpd_https_probe" => HTTPD_HTTPS_PROBE_BEAM,
+        "httpd_https_esi" => HTTPD_HTTPS_ESI_BEAM,
         "httpd_modchain_probe" => HTTPD_MODCHAIN_PROBE_BEAM,
         "httpd_esi_callbacks" => HTTPD_ESI_CALLBACKS_BEAM,
         // Differential probe of inets mod_cgi (external executable CGI scripts).
