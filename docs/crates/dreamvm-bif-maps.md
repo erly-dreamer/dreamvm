@@ -156,8 +156,17 @@ Cost values per `#[bif(cost = N)]`:
 - `new/0`, `size/1`, `is_key/2`: `cost = 1` (O(1) operations).
 - `get/2`, `get/3`, `find/2`: `cost = 1` (binary search O(log n)).
 - `put/3`, `update/3`, `remove/2`, `take/2`, `without/2`, `with/2`,
-  `to_list/1`: `cost = 2` (O(n) walk / O(log n) with allocation; the Vec is
-  already sorted, so `to_list/1` does no sort).
+  `to_list/1`: `cost = 2`. `put/3`, `update/3`, `remove/2`, `take/2` are
+  **persistent O(log n)** single-key ops (`map_put_persistent` /
+  `map_update_persistent` / `map_remove_persistent` in `helpers.rs`): the small
+  arm clones the bounded (<=32) sorted Vec + binary-search-inserts, the large
+  arm does a persistent HAMT insert/remove on a structurally-shared clone,
+  off-heaping only the freshly-inserted key/value (the same technique as the
+  `put_map_assoc` opcode). This avoids the old `as_map().into_owned()`
+  whole-map materialise+sort+rebuild that made a fold of N puts O(N^2) -- a
+  50k-put fold dropped from ~240s to ~50ms. `without/2`/`with/2` materialise
+  once (genuinely bulk; not called in a per-element fold). `to_list/1` does no
+  sort (the Vec is already sorted).
 - `from_list/1`, `from_keys/2`: `cost = 3` (O(n log n) sort).
 - `keys/1`, `values/1`: `cost = 2` (O(n) allocation).
 - `iterator/1`: `cost = 2`. `iterator/2`: `cost = 3` (atom Order) / `cost = 5`

@@ -35,8 +35,8 @@ use dreamvm_term::Term;
 use erly_symbols::Atom;
 
 use crate::helpers::{
-    as_map, badarg, badkey, badmap, is_function_of_arity, make_map_sorted, map_put, map_repr,
-    map_repr_get,
+    as_map, badarg, badkey, badmap, is_function_of_arity, make_map_sorted, map_put,
+    map_put_persistent, map_repr, map_repr_get,
 };
 
 /// Reborrow `Option<&mut C>` for one more iteration of a HO BIF loop.
@@ -256,13 +256,14 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
             Ok(BifReturn::Term(make_map_sorted(new_pairs)))
         }
         None => {
-            // Key absent: insert Init directly, no fun call.
-            // Materialise sorted Vec now (needed for map_put's sorted invariant).
-            let pairs_owned = as_map(map)
-                .expect("map_repr confirmed this is a map")
-                .into_owned();
-            let new_pairs = map_put(pairs_owned, key.clone(), init.clone());
-            Ok(BifReturn::Term(make_map_sorted(new_pairs)))
+            // Key absent: insert Init directly, no fun call. This is a plain
+            // single-key upsert with no closure in flight, so it takes the
+            // persistent O(log n) path rather than materialising the whole map.
+            Ok(BifReturn::Term(map_put_persistent(
+                map,
+                key.clone(),
+                init.clone(),
+            )))
         }
     }
 }

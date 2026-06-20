@@ -203,6 +203,113 @@ pub fn map_remove(mut pairs: Vec<(Term, Term)>, key: &Term) -> Vec<(Term, Term)>
     pairs
 }
 
+// ---------------------------------------------------------------------------
+// Persistent single-key mutation (the O(log n) put/update/remove path)
+// ---------------------------------------------------------------------------
+//
+// A single-key `maps:put/3` / `update/3` / `remove/2` must not pay an O(n)
+// whole-map materialise+sort+rebuild. The whole-map `as_map().into_owned()`
+// path collapses a HamtMap to a sorted Vec and rebuilds it through
+// `make_map_sorted` (which re-HAMTs from sorted pairs) -- so a fold doing N
+// puts is O(N^2). These helpers mirror the map-update OPCODE path
+// (`dreamvm-interp::dispatch::maps`): the small (sorted-Vec) arm is bounded at
+// 32 entries (cheap by construction), and the large (HAMT) arm does a
+// persistent O(log n) insert/remove on a structurally-shared clone of the
+// source, off-heaping only the freshly-inserted key/value.
+//
+// ## The flip-ON off-heap invariant
+//
+// A `HamtMap` is structurally shared, so every interior `Term` it holds must be
+// the heap-independent off-heap form (C1.6; `dreamvm-term` 9.9.2) -- a node
+// pointing into a collectable young `Region` would dangle after that process's
+// next GC. The source's interiors are already off-heap (they came from a
+// previously-constructed map), and `imbl::HashMap::clone` / `without` only
+// share them, so the only NEW interiors are the inserted key/value -- those are
+// `copy_into`'d into the off-heap arena before the insert. `hamt_map_offheap`
+// then wraps the result WITHOUT re-off-heaping the whole map (which would
+// re-introduce the O(n) cost this fix removes). The HamtMap arena-residency
+// tripwire in `dreamvm_term::arena_kernel` still fires in debug builds if any
+// interior is mistakenly arena-resident.
+
+/// Off-heap a freshly-built key/value so it is safe to store in a structurally-
+/// shared `HamtMap` interior. See the module note above.
+#[inline]
+fn off_heap(t: Term) -> Term {
+    t.copy_into(&mut dreamvm_term::Arena::off_heap())
+}
+
+/// Persistent upsert: associate `key` with `value` in `map`, returning the new
+/// map. Replaces an existing key, inserts a new one. O(log n) -- no whole-map
+/// sort/rebuild. The caller has already validated `map` is a map.
+///
+/// OTP source: `erl_map.c` `maps_put_3` (line 1898).
+pub fn map_put_persistent(map: &Term, key: Term, value: Term) -> Term {
+    match map.view() {
+        ReprView::Map(sm) => {
+            // Small map (<=32): cloning the sorted Vec + binary_search insert is
+            // bounded-cost. SAFETY: binary_search_by + insert preserves strict
+            // ascending key order with no duplicate keys.
+            let merged = map_put(sm.as_slice().to_vec(), key, value);
+            make_map_sorted(merged)
+        }
+        ReprView::HamtMap(hamt) => {
+            let mut new_hamt = hamt.clone();
+            new_hamt.insert(off_heap(key), off_heap(value));
+            Term::hamt_map_offheap(new_hamt)
+        }
+        // Caller validated `map` is a map; reachable only on a logic bug.
+        _ => unreachable!("map_put_persistent called on a non-map"),
+    }
+}
+
+/// Persistent update of an EXISTING key only. Returns `None` if `key` is absent
+/// (the caller raises `{badkey, Key}`). O(log n). The caller has already
+/// validated `map` is a map.
+///
+/// OTP source: `erl_map.c` `maps_update_3` (line ~1940).
+pub fn map_update_persistent(map: &Term, key: &Term, value: Term) -> Option<Term> {
+    match map.view() {
+        ReprView::Map(sm) => {
+            let updated = map_update(sm.as_slice().to_vec(), key, value)?;
+            Some(make_map_sorted(updated))
+        }
+        ReprView::HamtMap(hamt) => {
+            if !hamt.contains_key(key) {
+                return None;
+            }
+            let mut new_hamt = hamt.clone();
+            // The key already exists in the map (off-heap by construction);
+            // only the new value needs off-heaping. `insert` overwrites it.
+            new_hamt.insert(off_heap(key.clone()), off_heap(value));
+            Some(Term::hamt_map_offheap(new_hamt))
+        }
+        _ => unreachable!("map_update_persistent called on a non-map"),
+    }
+}
+
+/// Persistent removal of `key`, returning the new map. Idempotent: an absent
+/// key returns an equal map. O(log n) -- no whole-map sort/rebuild. The caller
+/// has already validated `map` is a map.
+///
+/// OTP source: `erl_map.c` `maps_remove_2` (line ~1960).
+pub fn map_remove_persistent(map: &Term, key: &Term) -> Term {
+    match map.view() {
+        ReprView::Map(sm) => make_map_sorted(map_remove(sm.as_slice().to_vec(), key)),
+        ReprView::HamtMap(hamt) => {
+            // `without` shares the surviving interiors (already off-heap); no new
+            // interior is introduced, so `hamt_map_offheap` is sound + O(1) wrap.
+            // A HamtMap that drops below the 33-entry floor on removal stays a
+            // HamtMap rather than demoting to a sorted Vec. That is
+            // BEAM-observably identical: DREAM's `Term::eq`/`Ord`/`Hash` compare a
+            // HamtMap and a SortedMap with the same key/value pairs as equal
+            // (`term.rs` map-eq arm), so the representation choice is invisible to
+            // pure-BEAM code. It matches the existing `maps:take/2` HAMT arm.
+            Term::hamt_map_offheap(hamt.without(key))
+        }
+        _ => unreachable!("map_remove_persistent called on a non-map"),
+    }
+}
+
 /// Update an existing key in a sorted map Vec, returning the new Vec.
 ///
 /// Returns `None` if the key is absent.

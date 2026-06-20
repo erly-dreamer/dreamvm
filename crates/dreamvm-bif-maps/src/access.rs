@@ -5,8 +5,8 @@ use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 
 use crate::helpers::{
-    as_map, badarg, badkey, badmap, list_to_vec, make_map_sorted, map_get, map_put, map_remove,
-    map_repr, map_repr_get, map_update,
+    as_map, badarg, badkey, badmap, list_to_vec, make_map_sorted, map_get, map_put_persistent,
+    map_remove, map_remove_persistent, map_repr, map_repr_get, map_update_persistent,
 };
 
 // ---------------------------------------------------------------------------
@@ -109,10 +109,15 @@ pub fn maps_find(key: Term, map: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `erts/emulator/beam/erl_map.c` `maps_put_3` (line 1898):
 /// always succeeds for a valid map; replaces if present, inserts if absent.
+///
+/// Persistent O(log n) upsert -- no whole-map materialise+sort+rebuild. A fold
+/// doing N puts is O(N log N), not O(N^2). See `map_put_persistent`.
 #[dreamvm_bif_macro::bif(module = "maps", name = "put", arity = 3, cost = 2)]
 pub fn maps_put(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    Ok(make_map_sorted(map_put(pairs.into_owned(), key, value)))
+    if !map.is_map() {
+        return Err(badmap(map));
+    }
+    Ok(map_put_persistent(&map, key, value))
 }
 
 // ---------------------------------------------------------------------------
@@ -130,11 +135,16 @@ pub fn maps_put(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
 ///
 /// Note: unlike `put/3` which upserts, `update/3` only updates existing keys.
 /// This distinction matters for OTP gen_server pattern-matched state updates.
+///
+/// Persistent O(log n) update -- no whole-map materialise+sort+rebuild. See
+/// `map_update_persistent`.
 #[dreamvm_bif_macro::bif(module = "maps", name = "update", arity = 3, cost = 2)]
 pub fn maps_update(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    match map_update(pairs.into_owned(), &key, value) {
-        Some(updated) => Ok(make_map_sorted(updated)),
+    if !map.is_map() {
+        return Err(badmap(map));
+    }
+    match map_update_persistent(&map, &key, value) {
+        Some(updated) => Ok(updated),
         None => Err(badkey(key)),
     }
 }
@@ -150,10 +160,15 @@ pub fn maps_update(key: Term, value: Term, map: Term) -> Result<Term, Exception>
 ///
 /// OTP: `erts/emulator/beam/erl_map.c` `maps_remove_2` (line ~1960):
 /// idempotent; absent key returns the original map.
+///
+/// Persistent O(log n) removal -- no whole-map materialise+sort+rebuild. See
+/// `map_remove_persistent`.
 #[dreamvm_bif_macro::bif(module = "maps", name = "remove", arity = 2, cost = 2)]
 pub fn maps_remove(key: Term, map: Term) -> Result<Term, Exception> {
-    let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    Ok(make_map_sorted(map_remove(pairs.into_owned(), &key)))
+    if !map.is_map() {
+        return Err(badmap(map));
+    }
+    Ok(map_remove_persistent(&map, &key))
 }
 
 // ---------------------------------------------------------------------------
@@ -172,7 +187,8 @@ pub fn maps_remove(key: Term, map: Term) -> Result<Term, Exception> {
 ///
 /// Uses `map_repr` for the key lookup -- O(log n) for both representations.
 /// The HamtMap removal path clones + removes via `imbl::HashMap::without`,
-/// O(log n), and rebuilds the `Repr::HamtMap` without a sort.
+/// O(log n), and wraps the result with `hamt_map_offheap` (no whole-map
+/// re-off-heap: `without` only shares the source's already-off-heap interiors).
 #[dreamvm_bif_macro::bif(module = "maps", name = "take", arity = 2, cost = 2)]
 pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
     match map.view() {
@@ -193,7 +209,7 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
             if let Some(value) = hamt.get(&key) {
                 let value = value.clone();
                 let new_hamt = hamt.without(&key);
-                Ok(Term::tuple(vec![value, Term::hamt_map(new_hamt)]))
+                Ok(Term::tuple(vec![value, Term::hamt_map_offheap(new_hamt)]))
             } else {
                 Ok(atom_term("error"))
             }
@@ -416,6 +432,154 @@ mod tests {
         assert!(
             matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
             "absent key must return the atom `error`"
+        );
+    }
+
+    // --- persistent put/update/remove: flatmap + hashmap semantics -----------
+    //
+    // These pin the put/update/remove rewrite (whole-map sort+rebuild ->
+    // persistent O(log n) insert): the result map must be byte-identical to the
+    // pre-rewrite whole-map path for an existing key, a new key, and a missing
+    // key, on BOTH the small (sorted-Vec) and large (HamtMap) representation.
+
+    fn small_map(pairs: &[(i64, i64)]) -> Term {
+        Term::map_from_pairs(
+            pairs
+                .iter()
+                .map(|&(k, v)| (Term::from(k), Term::from(v)))
+                .collect(),
+        )
+    }
+
+    /// Reference upsert via the OTP-faithful whole-map path -- the oracle the
+    /// persistent path must agree with.
+    fn ref_put(map: &Term, key: Term, value: Term) -> Term {
+        let pairs = crate::helpers::as_map(map).unwrap().into_owned();
+        crate::helpers::make_map_sorted(crate::helpers::map_put(pairs, key, value))
+    }
+
+    #[test]
+    fn put_flatmap_existing_new_and_value_identity() {
+        let m = small_map(&[(1, 10), (2, 20), (3, 30)]);
+        // Existing key overwrites.
+        let r = maps_put_inner(int(2), int(222), m.clone()).unwrap();
+        assert_eq!(r, ref_put(&m, int(2), int(222)));
+        assert!(matches!(r.view(), ReprView::Map(_)), "stays a flatmap");
+        // New key inserts.
+        let r = maps_put_inner(int(9), int(90), m.clone()).unwrap();
+        assert_eq!(r, ref_put(&m, int(9), int(90)));
+        // Source map is untouched (persistence).
+        assert_eq!(m, small_map(&[(1, 10), (2, 20), (3, 30)]));
+    }
+
+    #[test]
+    fn put_hashmap_existing_and_new_key_match_whole_map_path() {
+        let m = large_hamt(); // 0..50 -> i*10
+        assert!(matches!(m.view(), ReprView::HamtMap(_)));
+        // Existing key (7 -> 70) overwrites to 777.
+        let r = maps_put_inner(int(7), int(777), m.clone()).unwrap();
+        assert_eq!(r, ref_put(&m, int(7), int(777)));
+        assert!(matches!(r.view(), ReprView::HamtMap(_)), "stays a hashmap");
+        if let ReprView::HamtMap(h) = r.view() {
+            assert_eq!(h.get(&int(7)), Some(&int(777)));
+            assert_eq!(h.get(&int(8)), Some(&int(80)), "other keys preserved");
+            assert_eq!(h.len(), 50, "overwrite keeps size");
+        }
+        // New key (999) inserts.
+        let r = maps_put_inner(int(999), int(1), m.clone()).unwrap();
+        assert_eq!(r, ref_put(&m, int(999), int(1)));
+        if let ReprView::HamtMap(h) = r.view() {
+            assert_eq!(h.len(), 51, "new key grows the map");
+        }
+        // Source untouched.
+        assert!(matches!(m.view(), ReprView::HamtMap(h) if h.len() == 50));
+    }
+
+    #[test]
+    fn put_non_map_raises_badmap() {
+        assert!(maps_put_inner(int(1), int(2), int(42)).is_err());
+    }
+
+    #[test]
+    fn update_existing_key_flatmap_and_hashmap() {
+        let sm = small_map(&[(1, 10), (2, 20)]);
+        let r = maps_update_inner(int(1), int(11), sm.clone()).unwrap();
+        assert_eq!(r, small_map(&[(1, 11), (2, 20)]));
+
+        let hm = large_hamt();
+        let r = maps_update_inner(int(5), int(55), hm.clone()).unwrap();
+        if let ReprView::HamtMap(h) = r.view() {
+            assert_eq!(h.get(&int(5)), Some(&int(55)));
+            assert_eq!(h.len(), 50);
+        } else {
+            panic!("must stay a hashmap");
+        }
+    }
+
+    #[test]
+    fn update_missing_key_raises_badkey_both_reps() {
+        let sm = small_map(&[(1, 10)]);
+        assert!(maps_update_inner(int(99), int(0), sm).is_err());
+        let hm = large_hamt();
+        assert!(maps_update_inner(int(999), int(0), hm).is_err());
+    }
+
+    #[test]
+    fn remove_present_absent_flatmap_and_hashmap() {
+        // Flatmap: present key removed, absent key is a no-op.
+        let sm = small_map(&[(1, 10), (2, 20), (3, 30)]);
+        assert_eq!(
+            maps_remove_inner(int(2), sm.clone()).unwrap(),
+            small_map(&[(1, 10), (3, 30)])
+        );
+        assert_eq!(maps_remove_inner(int(99), sm.clone()).unwrap(), sm);
+
+        // Hashmap: present key removed (size shrinks), absent key is a no-op.
+        let hm = large_hamt();
+        let r = maps_remove_inner(int(10), hm.clone()).unwrap();
+        if let ReprView::HamtMap(h) = r.view() {
+            assert_eq!(h.len(), 49);
+            assert!(h.get(&int(10)).is_none());
+            assert_eq!(h.get(&int(11)), Some(&int(110)), "neighbours intact");
+        } else {
+            panic!("must stay a hashmap");
+        }
+        // Absent key: content-equal to the original.
+        assert_eq!(maps_remove_inner(int(999), hm.clone()).unwrap(), hm);
+    }
+
+    // --- perf-shaped: a fold of N puts must be ~O(N log N), not O(N^2) -------
+    //
+    // Before the rewrite each `maps:put` collapsed the HAMT to a sorted Vec and
+    // rebuilt it (O(n) per put -> O(N^2) for the fold). With the persistent
+    // insert each put is O(log n). 50k puts on a hashmap accumulator completes
+    // in well under a second; the old path took multiple seconds. The wall-clock
+    // bound is deliberately loose (seconds, not milliseconds) so the assertion
+    // is robust across machines/CI while still catching a return to quadratic.
+    #[test]
+    fn put_fold_50k_is_subquadratic() {
+        use std::time::Instant;
+        // Seed a hashmap so the accumulator stays a HamtMap throughout.
+        let mut acc = large_hamt(); // 50 entries
+        let n = 50_000i64;
+        let start = Instant::now();
+        for i in 100..(100 + n) {
+            acc = maps_put_inner(int(i), int(i * 2), acc).expect("put must succeed");
+        }
+        let elapsed = start.elapsed();
+        // Sanity: every key landed.
+        if let ReprView::HamtMap(h) = acc.view() {
+            assert_eq!(h.len() as i64, 50 + n);
+            assert_eq!(h.get(&int(100)), Some(&int(200)));
+            assert_eq!(h.get(&int(100 + n - 1)), Some(&int((100 + n - 1) * 2)));
+        } else {
+            panic!("accumulator must remain a hashmap");
+        }
+        assert!(
+            elapsed.as_secs() < 5,
+            "50k-put fold took {:?}; a return to O(N^2) whole-map rebuild would \
+             blow well past this loose bound",
+            elapsed
         );
     }
 }
