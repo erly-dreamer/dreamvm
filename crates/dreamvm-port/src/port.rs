@@ -191,6 +191,42 @@ pub struct PortConfig {
     /// OTP: `erts/preloaded/src/erlang.erl` line 7960 `stderr_to_stdout`
     /// option. Used by `peer.erl` when spawning attached child nodes.
     pub stderr_to_stdout: bool,
+
+    /// Data direction (the `in` / `out` open_port options).
+    ///
+    /// OTP: `erts/emulator/beam/erl_bif_port.c` lines 991-994, 1015 -- `in` sets
+    /// `DO_READ`, `out` sets `DO_WRITE`, and the absence of any direction option
+    /// defaults to `DO_READ | DO_WRITE`. Defaults to [`Direction::ReadWrite`].
+    pub direction: Direction,
+}
+
+/// The data direction of a port (`in` / `out` open_port options).
+///
+/// OTP encodes this as the `read_write` bitmask (`DO_READ` / `DO_WRITE`,
+/// `erts/emulator/beam/erl_bif_port.c`). A port that does not read from the
+/// child (no `DO_READ`) delivers no `{Port, {data, _}}` messages to its owner;
+/// a port that does not write to the child (no `DO_WRITE`) cannot accept
+/// `port_command/2`. The default (no `in`/`out` option) is bidirectional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Direction {
+    /// Bidirectional: read from and write to the child (the OTP default when
+    /// neither `in` nor `out` is given). Both `in` and `out` together also map
+    /// here.
+    #[default]
+    ReadWrite,
+    /// Read-only (`in` without `out`): the owner receives child output but the
+    /// port does not write to the child.
+    ReadOnly,
+    /// Write-only (`out` without `in`): the port writes to the child but the
+    /// child's stdout is not delivered to the owner as port data.
+    WriteOnly,
+}
+
+impl Direction {
+    /// `true` when the port reads from the child (delivers `{Port, {data, _}}`).
+    pub fn reads(self) -> bool {
+        matches!(self, Direction::ReadWrite | Direction::ReadOnly)
+    }
 }
 
 impl PortConfig {
@@ -379,8 +415,20 @@ impl Port {
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
             .kill_on_drop(true); // prevent child leak on Port drop or panic unwind
+
+        // Data direction: an `out`-only port (no `DO_READ`) does not read the
+        // child's stdout, so the owner receives no `{Port, {data, _}}` messages.
+        // We let stdout inherit the VM's stdout (matching the OS-level behaviour
+        // of a write-only port) rather than piping it to a reader task.
+        //
+        // OTP: `erts/emulator/beam/erl_bif_port.c` lines 991-1016 -- without
+        // `DO_READ` the driver does not open a read pipe to the child.
+        if config.direction.reads() {
+            cmd.stdout(Stdio::piped());
+        } else {
+            cmd.stdout(Stdio::inherit());
+        }
 
         // `stderr_to_stdout`: merge the child's stderr into the same stream the
         // owner receives as port data, so stderr output is delivered as

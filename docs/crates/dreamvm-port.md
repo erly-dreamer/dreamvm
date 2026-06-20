@@ -73,14 +73,36 @@ command.
   semantics) and `{spawn_executable, Path}` (direct exec with explicit args).
 - Port option parsing: `{args, [String]}` (spawn_executable only), `{cd, Dir}`,
   `{env, [{Key, Val | false}]}`, `binary`, `eof`, `exit_status`, `stream`,
-  `hide`, `use_stdio`/`nouse_stdio`, `stderr_to_stdout`, `{packet, 1|2|4}`,
-  the bare `line` atom (line mode, max 512), and `{line, L}`. `{packet, N}`
-  accepts only 1/2/4 -- `{packet, 0}` and `{packet, line}` raise `badarg`, as
-  in OTP (`erl_bif_port.c` lines 849-866). Line mode delivers
-  `{Port, {data, {eol | noeol, Line}}}` (`deliver_read_message` line-buffer
-  path): a complete line up to `L` bytes is `eol`; an over-long line splits
-  into `noeol` chunks of `L` bytes; a trailing partial line at EOF is `noeol`.
-  Unknown options raise `badarg` per OTP.
+  `in`, `out`, `hide`, `overlapped_io`, `use_stdio`/`nouse_stdio`,
+  `stderr_to_stdout`, `{parallelism, true|false}`,
+  `{busy_limits_port | busy_limits_msgq, disabled | {Low, High}}`,
+  `{packet, 1|2|4}`, the bare `line` atom (line mode, max 512), and
+  `{line, L}`. `{packet, N}` accepts only 1/2/4 -- `{packet, 0}` and
+  `{packet, line}` raise `badarg`, as in OTP (`erl_bif_port.c` lines 849-866).
+  Line mode delivers `{Port, {data, {eol | noeol, Line}}}`
+  (`deliver_read_message` line-buffer path): a complete line up to `L` bytes is
+  `eol`; an over-long line splits into `noeol` chunks of `L` bytes; a trailing
+  partial line at EOF is `noeol`. Unknown options raise `badarg` per OTP.
+  - **Direction (`in` / `out`).** `in` sets `DO_READ`, `out` sets `DO_WRITE`;
+    neither defaults to bidirectional (`erl_bif_port.c` lines 991-1016). An
+    `out`-only port does *not* read the child's stdout, so the owner receives
+    no `{Port, {data, _}}` messages (DREAM lets the child's stdout inherit the
+    VM's, matching the OS-level behaviour of a write-only port).
+  - **Validated no-ops (single-scheduler model).** `overlapped_io` (Windows
+    I/O-completion, off-Windows no-op like `hide`), `{parallelism, true|false}`
+    (driver parallel-run hint; only `true`/`false` accepted), and
+    `{busy_limits_port | busy_limits_msgq, disabled | {Low, High}}` (port /
+    msgq busy watermarks; shape + integer range `[1, ~0-1]` validated exactly
+    as OTP `erl_bif_port.c` lines 913-975, `Low > High` accepted-and-clamped)
+    are accepted and validated but carry no runtime effect: DREAM has no
+    parallel-driver path and `port_command` parks the caller on the pipe
+    directly rather than applying port-busy back-pressure.
+  - **Mutually exclusive combinations.** `line`/`{line, _}` together with
+    `{packet, N}` raises `badarg` (`erl_bif_port.c` line 1019:
+    `linebuf && packet_bytes`), as does `stderr_to_stdout` combined with
+    `nouse_stdio` (line 1020: `redir_stderr && !use_stdio`). Previously DREAM
+    let the last of `line`/`packet` win silently and accepted the
+    `stderr_to_stdout` + `nouse_stdio` pair.
 
 ### Child-spawn environment: the VM env table is the base
 

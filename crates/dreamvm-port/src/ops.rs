@@ -27,7 +27,7 @@ use dreamvm_term::{Port, ReprOwned, ReprView, Term};
 use erly_symbols::Port as ErlPort;
 use erly_symbols::{Atom, Pid as ErlPid};
 
-use crate::port::{PacketMode, PortConfig};
+use crate::port::{Direction, PacketMode, PortConfig};
 use crate::table::PortTable;
 
 // ---------------------------------------------------------------------------
@@ -413,13 +413,7 @@ fn parse_port_opts(
     name_tag: PortNameTag,
     opts: Term,
 ) -> Result<PortConfig, Exception> {
-    let mut cd: Option<String> = None;
-    let mut binary_mode = false;
-    let mut eof = false;
-    let mut exit_status = false;
-    let mut packet: Option<PacketMode> = None;
-    let mut env: Vec<(String, Option<String>)> = Vec::new();
-    let mut stderr_to_stdout = false;
+    let mut acc = OptAcc::default();
 
     // Walk the proper list.
     let mut cur = opts;
@@ -428,69 +422,128 @@ fn parse_port_opts(
             ReprOwned::Nil => break,
             ReprOwned::Cons(cell_h, cell_t) => {
                 let (head, tail) = (cell_h, cell_t);
-                parse_one_opt(
-                    &head,
-                    name_tag,
-                    &mut args,
-                    &mut cd,
-                    &mut binary_mode,
-                    &mut eof,
-                    &mut exit_status,
-                    &mut packet,
-                    &mut env,
-                    &mut stderr_to_stdout,
-                )?;
+                parse_one_opt(&head, name_tag, &mut args, &mut acc)?;
                 cur = tail;
             }
             _ => return Err(badarg()), // improper list
         }
     }
 
+    // Mutually exclusive arguments (OTP: `erl_bif_port.c` lines 1018-1022):
+    //   - `{line, _}`/`line` and `{packet, _}` may not both be set (a packet
+    //     mode of `Line` plus an N-byte packet mode is a contradiction).
+    //   - `stderr_to_stdout` requires stdio (`redir_stderr && !use_stdio` ->
+    //     `bad_settings`), so it cannot be combined with `nouse_stdio`.
+    if acc.line_set && acc.byte_packet_set {
+        return Err(badarg());
+    }
+    if acc.stderr_to_stdout && !acc.use_stdio {
+        return Err(badarg());
+    }
+
+    // Direction: `in` sets DO_READ, `out` sets DO_WRITE; neither -> default
+    // bidirectional (OTP `erl_bif_port.c` lines 991-1016).
+    let direction = match (acc.read, acc.write) {
+        (false, false) => Direction::ReadWrite, // OTP default when neither given
+        (true, false) => Direction::ReadOnly,
+        (false, true) => Direction::WriteOnly,
+        (true, true) => Direction::ReadWrite,
+    };
+
     Ok(PortConfig {
         name: otp_name,
         program,
         args,
-        cd,
-        binary_mode,
-        eof,
-        exit_status,
-        packet: packet.unwrap_or_default(),
-        env,
-        stderr_to_stdout,
+        cd: acc.cd,
+        binary_mode: acc.binary_mode,
+        eof: acc.eof,
+        exit_status: acc.exit_status,
+        packet: acc.packet.unwrap_or_default(),
+        env: acc.env,
+        stderr_to_stdout: acc.stderr_to_stdout,
+        direction,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Accumulator threaded through [`parse_one_opt`] while walking the option list.
+///
+/// Holds the parsed flags plus the bookkeeping the post-walk mutual-exclusion
+/// check needs (`line_set` / `byte_packet_set` to detect `line` + `packet`,
+/// `use_stdio` for the `stderr_to_stdout` + `nouse_stdio` conflict, and the
+/// `in` / `out` direction bits).
+struct OptAcc {
+    cd: Option<String>,
+    binary_mode: bool,
+    eof: bool,
+    exit_status: bool,
+    packet: Option<PacketMode>,
+    env: Vec<(String, Option<String>)>,
+    stderr_to_stdout: bool,
+    /// `true` once a `{line, _}` or bare `line` option has been seen.
+    line_set: bool,
+    /// `true` once a `{packet, N}` option has been seen (line mode excluded).
+    byte_packet_set: bool,
+    /// `true` unless `nouse_stdio` was given (OTP default: stdio in use).
+    use_stdio: bool,
+    /// `in` direction option seen (`DO_READ`).
+    read: bool,
+    /// `out` direction option seen (`DO_WRITE`).
+    write: bool,
+}
+
+impl Default for OptAcc {
+    fn default() -> Self {
+        Self {
+            cd: None,
+            binary_mode: false,
+            eof: false,
+            exit_status: false,
+            packet: None,
+            env: Vec::new(),
+            stderr_to_stdout: false,
+            line_set: false,
+            byte_packet_set: false,
+            use_stdio: true,
+            read: false,
+            write: false,
+        }
+    }
+}
+
 fn parse_one_opt(
     opt: &Term,
     name_tag: PortNameTag,
     args: &mut Vec<String>,
-    cd: &mut Option<String>,
-    binary_mode: &mut bool,
-    eof: &mut bool,
-    exit_status: &mut bool,
-    packet: &mut Option<PacketMode>,
-    env: &mut Vec<(String, Option<String>)>,
-    stderr_to_stdout: &mut bool,
+    acc: &mut OptAcc,
 ) -> Result<(), Exception> {
     match opt.view() {
         // Recognised atom options.
         ReprView::Atom(idx) => match idx.atom().as_str() {
-            "binary" => *binary_mode = true,
-            "eof" => *eof = true,
-            "exit_status" => *exit_status = true,
+            "binary" => acc.binary_mode = true,
+            "eof" => acc.eof = true,
+            "exit_status" => acc.exit_status = true,
             // The bare `line` atom selects line mode with the default maximum
             // line length of 512 bytes.
             //
             // OTP: `erts/emulator/beam/erl_bif_port.c` line 985:
             //   `} else if (*nargs == am_line) { linebuf = 512; }`.
-            "line" => *packet = Some(PacketMode::Line(512)),
+            "line" => {
+                acc.packet = Some(PacketMode::Line(512));
+                acc.line_set = true;
+            }
             // `stream` is the default packet mode (no framing). It is an
             // explicit no-op: OTP accepts it and leaves `packet_bytes = 0`.
             //
             // OTP: `erts/emulator/beam/erl_bif_port.c` line 979:
             //   `} else if (*nargs == am_stream) { opts.packet_bytes = 0; }`.
             "stream" => {}
+            // `in` / `out`: data direction (`DO_READ` / `DO_WRITE`). With
+            // neither, the port is bidirectional (the default). An `out`-only
+            // port delivers no `{Port, {data, _}}` messages to its owner.
+            //
+            // OTP: `erts/emulator/beam/erl_bif_port.c` lines 991-994.
+            "in" => acc.read = true,
+            "out" => acc.write = true,
             // `hide` is a Windows-only option that suppresses the console window.
             // On Linux it is a documented no-op.
             //
@@ -498,20 +551,29 @@ fn parse_one_opt(
             // "On MS Windows, this option will hide the window of the next
             //  created process. On other platforms, the option is ignored."
             "hide" => {}
+            // `overlapped_io` is a Windows-only I/O-completion option. OTP
+            // accepts it on every platform and ignores it off Windows (sets
+            // `opts.overlapped_io = 1`, used only by the Windows driver).
+            //
+            // OTP: `erts/emulator/beam/erl_bif_port.c` line 1001.
+            "overlapped_io" => {}
             // `stderr_to_stdout`: merge child stderr into the same pipe as
             // stdout. peer.erl passes this when spawning child nodes.
             //
             // OTP: `erts/preloaded/src/erlang.erl` line 7960
             // `stderr_to_stdout` option.
-            "stderr_to_stdout" => *stderr_to_stdout = true,
+            "stderr_to_stdout" => acc.stderr_to_stdout = true,
             // `use_stdio` / `nouse_stdio`: whether the child uses fd 0/1
             // (use_stdio, the default for spawned ports) or fd 3/4
             // (nouse_stdio).  DREAM always spawns via stdio pipes on Unix,
-            // so both are accepted and ignored.
+            // so both are accepted and ignored -- but `nouse_stdio` still
+            // participates in the `stderr_to_stdout` mutual-exclusion check
+            // (OTP `redir_stderr && !use_stdio` -> bad_settings).
             //
             // OTP: `erts/emulator/beam/erl_bif_port.c` lines 981-988;
             // `erts/preloaded/src/erlang.erl` lines 7974-7975.
-            "use_stdio" | "nouse_stdio" => {}
+            "use_stdio" => acc.use_stdio = true,
+            "nouse_stdio" => acc.use_stdio = false,
             // OTP raises badarg on unknown options
             // (`erts/preloaded/src/erlang.erl` line 7960).
             _ => return Err(badarg()),
@@ -532,10 +594,37 @@ fn parse_one_opt(
                     *args = list_to_strings(&elems[1])?;
                 }
                 "cd" => {
-                    *cd = Some(term_to_string(&elems[1])?);
+                    acc.cd = Some(term_to_string(&elems[1])?);
                 }
                 "packet" => {
-                    *packet = Some(parse_packet_mode(&elems[1])?);
+                    acc.packet = Some(parse_packet_mode(&elems[1])?);
+                    acc.byte_packet_set = true;
+                }
+                // `{parallelism, true | false}`: a scheduling hint for whether
+                // the port driver may run in parallel. DREAM's single-scheduler
+                // port model has no parallel-driver path, so the flag is a
+                // validated no-op (only `true`/`false` accepted, else badarg).
+                //
+                // OTP: `erts/emulator/beam/erl_bif_port.c` lines 913-919.
+                "parallelism" => match elems[1].view() {
+                    ReprView::Atom(a) if matches!(a.atom().as_str(), "true" | "false") => {}
+                    _ => return Err(badarg()),
+                },
+                // `{busy_limits_port, disabled | {Low, High}}` and
+                // `{busy_limits_msgq, ...}`: port / message-queue busy
+                // watermarks for flow control. DREAM does not implement
+                // port-busy back-pressure (its `port_command` write parks the
+                // caller on the pipe directly), so the option is a validated
+                // no-op: the shape and integer ranges are checked exactly as OTP
+                // does, but no watermark is stored.
+                //
+                // OTP: `erts/emulator/beam/erl_bif_port.c` lines 920-975. The
+                // bounds are `[ERL_DRV_BUSY_MSGQ_LIM_MIN=1,
+                // ERL_DRV_BUSY_MSGQ_LIM_MAX]`; `disabled` is the sentinel; a
+                // `Low > High` pair is silently clamped (`low = high`), not an
+                // error.
+                "busy_limits_port" | "busy_limits_msgq" => {
+                    validate_busy_limits(&elems[1])?;
                 }
                 "env" => {
                     // `{env, [{Key, Val | false}]}` -- set or remove environment
@@ -546,7 +635,7 @@ fn parse_one_opt(
                     //  name and the second is the value to set it to, or false if the
                     //  variable is to be unset."
                     // `erts/emulator/sys/unix/sys_drivers.c` `open_driver` env path.
-                    *env = parse_env_list(&elems[1])?;
+                    acc.env = parse_env_list(&elems[1])?;
                 }
                 "line" => {
                     // `{line, MaxLineLen}` -- enable line-mode delivery. Each
@@ -565,7 +654,8 @@ fn parse_one_opt(
                         ReprView::Int(n) if n > 0 => n as usize,
                         _ => return Err(badarg()),
                     };
-                    *packet = Some(PacketMode::Line(max));
+                    acc.packet = Some(PacketMode::Line(max));
+                    acc.line_set = true;
                 }
                 // Unknown tuple option -- badarg per OTP.
                 _ => return Err(badarg()),
@@ -638,6 +728,56 @@ fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
         },
         _ => Err(badarg()),
     }
+}
+
+/// Validate a `{busy_limits_port | busy_limits_msgq, Value}` option value.
+///
+/// `Value` is either the atom `disabled` or a `{Low, High}` 2-tuple of
+/// non-negative integers in `[ERL_DRV_BUSY_MSGQ_LIM_MIN, LIM_MAX]`. The bounds
+/// mirror OTP exactly: `MIN = 1`, `MAX = ~0 - 1` (one below the `disabled`
+/// sentinel), so `0` is out of range. A `Low > High` pair is *not* an error --
+/// OTP silently clamps `low = high` -- and DREAM does not store the watermark at
+/// all (no port-busy back-pressure in the single-scheduler model), so this is a
+/// pure shape/range validation.
+///
+/// OTP: `erts/emulator/beam/erl_bif_port.c` lines 920-975
+/// (`am_busy_limits_port` / `am_busy_limits_msgq`);
+/// `ERL_DRV_BUSY_MSGQ_*` in `erts/emulator/beam/erl_driver.h`.
+fn validate_busy_limits(value: &Term) -> Result<(), Exception> {
+    // `LIM_MAX = ERL_DRV_BUSY_MSGQ_DISABLED - 1`, where the sentinel is the
+    // all-ones machine word (`~0`). On any host that is `usize::MAX`.
+    const LIM_MIN: u64 = 1;
+    const LIM_MAX: u64 = u64::MAX - 1;
+
+    // `disabled` sentinel: accepted as-is.
+    if let ReprView::Atom(a) = value.view() {
+        if a.atom().as_str() == "disabled" {
+            return Ok(());
+        }
+        return Err(badarg());
+    }
+
+    // Otherwise it must be a `{Low, High}` 2-tuple of in-range non-negative ints.
+    let ReprView::Tuple(pair) = value.view() else {
+        return Err(badarg());
+    };
+    if pair.len() != 2 {
+        return Err(badarg());
+    }
+    for elem in pair.iter() {
+        let n = match elem.view() {
+            // `term_to_Uint` rejects negatives (an Erlang integer must be a
+            // non-negative bignum/small to convert to `Uint`).
+            ReprView::Int(n) if n >= 0 => n as u64,
+            _ => return Err(badarg()),
+        };
+        if !(LIM_MIN..=LIM_MAX).contains(&n) {
+            return Err(badarg());
+        }
+    }
+    // `Low > High` is intentionally accepted (OTP clamps it); DREAM stores
+    // nothing, so no clamp is needed.
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1894,24 +2034,11 @@ mod tests {
         // {line, L} must select Line(L), not a fixed length. Verified via the
         // PacketMode the parser produces.
         let opt = Term::tuple(vec![atom_term("line"), Term::from(7i64)]);
-        let mut packet: Option<PacketMode> = None;
         let mut args = Vec::new();
-        let (mut cd, mut bin, mut eof, mut exit_status, mut env, mut s2s) =
-            (None, false, false, false, Vec::new(), false);
-        parse_one_opt(
-            &opt,
-            PortNameTag::Spawn,
-            &mut args,
-            &mut cd,
-            &mut bin,
-            &mut eof,
-            &mut exit_status,
-            &mut packet,
-            &mut env,
-            &mut s2s,
-        )
-        .expect("{line,7} must parse");
-        assert_eq!(packet, Some(PacketMode::Line(7)));
+        let mut acc = OptAcc::default();
+        parse_one_opt(&opt, PortNameTag::Spawn, &mut args, &mut acc).expect("{line,7} must parse");
+        assert_eq!(acc.packet, Some(PacketMode::Line(7)));
+        assert!(acc.line_set, "{{line,7}} must set the line_set flag");
     }
 
     #[test]
@@ -1919,22 +2046,9 @@ mod tests {
         // OTP: {line, L} with L <= 0 is bad_settings.
         // OTP: `erts/emulator/beam/erl_bif_port.c` lines 866-868.
         let opt = Term::tuple(vec![atom_term("line"), Term::from(0i64)]);
-        let mut packet: Option<PacketMode> = None;
         let mut args = Vec::new();
-        let (mut cd, mut bin, mut eof, mut exit_status, mut env, mut s2s) =
-            (None, false, false, false, Vec::new(), false);
-        let r = parse_one_opt(
-            &opt,
-            PortNameTag::Spawn,
-            &mut args,
-            &mut cd,
-            &mut bin,
-            &mut eof,
-            &mut exit_status,
-            &mut packet,
-            &mut env,
-            &mut s2s,
-        );
+        let mut acc = OptAcc::default();
+        let r = parse_one_opt(&opt, PortNameTag::Spawn, &mut args, &mut acc);
         assert!(r.is_err(), "{{line,0}} must raise badarg");
     }
 
@@ -3074,6 +3188,218 @@ mod tests {
         assert!(
             matches!(result, BangOpResult::Badsig { .. }),
             "malformed message must return Badsig"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // open_port option-parsing differential (vs OTP 29.0.1)
+    //
+    // These options were verified accepted/rejected by probing real OTP
+    // (`open_port({spawn, "/bin/cat"}, [Opt])`). They drive `parse_port_opts`
+    // through the public `open_port` entry point so the test exercises the
+    // same path Erlang code reaches.
+    // ------------------------------------------------------------------
+
+    /// `parse_port_opts` (via a `spawn_executable` open_port) with the given
+    /// option list, returning the result so a test can assert ok-vs-badarg.
+    fn open_cat_with_opts(opts: Vec<Term>) -> Result<Term, Exception> {
+        let handle = local_handle();
+        // A fresh table per call: these tests assert on the parse result, not
+        // on table accumulation.
+        let mut table = PortTable::new();
+        let port_name = Term::tuple(vec![
+            atom_term("spawn_executable"),
+            Term::binary(b"/bin/cat".to_vec()),
+        ]);
+        open_port(
+            port_name,
+            build_list(opts),
+            test_owner(),
+            &mut table,
+            &handle,
+        )
+    }
+
+    #[test]
+    fn open_port_accepts_in_out_direction_options() {
+        // OTP 29.0.1: `in`, `out` are accepted (DO_READ / DO_WRITE bits).
+        // Before this fix DREAM raised badarg on both.
+        for opt in ["in", "out"] {
+            assert!(
+                open_cat_with_opts(vec![atom_term(opt), atom_term("binary")]).is_ok(),
+                "open_port must accept the `{opt}` direction option (OTP accepts it)"
+            );
+        }
+        // `in` + `out` together is the explicit bidirectional form.
+        assert!(
+            open_cat_with_opts(vec![atom_term("in"), atom_term("out")]).is_ok(),
+            "open_port must accept [in, out] (explicit bidirectional)"
+        );
+    }
+
+    #[test]
+    fn open_port_accepts_overlapped_io() {
+        // OTP 29.0.1: `overlapped_io` is accepted on every platform (a
+        // Windows-only no-op off Windows, like `hide`). DREAM badarg'd before.
+        assert!(
+            open_cat_with_opts(vec![atom_term("overlapped_io")]).is_ok(),
+            "open_port must accept `overlapped_io` (OTP accepts it everywhere)"
+        );
+    }
+
+    #[test]
+    fn open_port_accepts_parallelism_bool_rejects_other() {
+        // OTP 29.0.1: `{parallelism, true|false}` accepted; any other value
+        // bad_settings -> badarg.
+        for v in ["true", "false"] {
+            let opt = Term::tuple(vec![atom_term("parallelism"), atom_term(v)]);
+            assert!(
+                open_cat_with_opts(vec![opt]).is_ok(),
+                "open_port must accept {{parallelism, {v}}}"
+            );
+        }
+        let bad = Term::tuple(vec![atom_term("parallelism"), atom_term("perhaps")]);
+        assert!(
+            open_cat_with_opts(vec![bad]).is_err(),
+            "open_port must reject {{parallelism, perhaps}} (OTP bad_settings)"
+        );
+    }
+
+    #[test]
+    fn open_port_busy_limits_shape_and_range_match_otp() {
+        // OTP 29.0.1 probe matrix:
+        //   {busy_limits_port, disabled}     -> ok
+        //   {busy_limits_port, {1, 2}}       -> ok
+        //   {busy_limits_port, {4096, 1024}} -> ok (Low > High clamped, not error)
+        //   {busy_limits_port, {0, 4096}}    -> badarg (0 < LIM_MIN)
+        //   {busy_limits_port, {1024}}       -> badarg (arity != 2)
+        //   {busy_limits_port, foo}          -> badarg (not disabled/tuple)
+        let mk = |key: &str, v: Term| Term::tuple(vec![atom_term(key), v]);
+        let pair = |a: i64, b: i64| Term::tuple(vec![Term::from(a), Term::from(b)]);
+
+        for key in ["busy_limits_port", "busy_limits_msgq"] {
+            assert!(open_cat_with_opts(vec![mk(key, atom_term("disabled"))]).is_ok());
+            assert!(open_cat_with_opts(vec![mk(key, pair(1, 2))]).is_ok());
+            assert!(
+                open_cat_with_opts(vec![mk(key, pair(4096, 1024))]).is_ok(),
+                "Low > High is clamped by OTP, not an error"
+            );
+            assert!(
+                open_cat_with_opts(vec![mk(key, pair(0, 4096))]).is_err(),
+                "0 is below LIM_MIN -> badarg"
+            );
+            assert!(
+                open_cat_with_opts(vec![mk(key, Term::tuple(vec![Term::from(1024)]))]).is_err(),
+                "wrong-arity tuple -> badarg"
+            );
+            assert!(
+                open_cat_with_opts(vec![mk(key, atom_term("foo"))]).is_err(),
+                "non-disabled atom -> badarg"
+            );
+        }
+    }
+
+    #[test]
+    fn open_port_line_and_packet_together_is_badarg() {
+        // OTP 29.0.1: `{line, _}` and `{packet, _}` are mutually exclusive
+        // (`erl_bif_port.c` line 1019: `linebuf && packet_bytes` -> bad_settings).
+        // Both orderings badarg. Before this fix DREAM silently let the last
+        // option win.
+        let line = Term::tuple(vec![atom_term("line"), Term::from(80)]);
+        let packet = Term::tuple(vec![atom_term("packet"), Term::from(2)]);
+        assert!(
+            open_cat_with_opts(vec![line.clone(), packet.clone()]).is_err(),
+            "[{{line,80}},{{packet,2}}] must be badarg (mutually exclusive)"
+        );
+        assert!(
+            open_cat_with_opts(vec![packet, line]).is_err(),
+            "[{{packet,2}},{{line,80}}] must be badarg (order independent)"
+        );
+        // The bare `line` atom also conflicts with `{packet, N}`.
+        let bare_line = atom_term("line");
+        let packet2 = Term::tuple(vec![atom_term("packet"), Term::from(4)]);
+        assert!(
+            open_cat_with_opts(vec![bare_line, packet2]).is_err(),
+            "[line, {{packet,4}}] must be badarg"
+        );
+    }
+
+    #[test]
+    fn open_port_stderr_to_stdout_with_nouse_stdio_is_badarg() {
+        // OTP 29.0.1: `stderr_to_stdout` requires stdio
+        // (`erl_bif_port.c` line 1020: `redir_stderr && !use_stdio` ->
+        // bad_settings). Combined with `nouse_stdio` -> badarg, both orders.
+        assert!(
+            open_cat_with_opts(vec![
+                atom_term("stderr_to_stdout"),
+                atom_term("nouse_stdio")
+            ])
+            .is_err(),
+            "[stderr_to_stdout, nouse_stdio] must be badarg"
+        );
+        assert!(
+            open_cat_with_opts(vec![
+                atom_term("nouse_stdio"),
+                atom_term("stderr_to_stdout")
+            ])
+            .is_err(),
+            "[nouse_stdio, stderr_to_stdout] must be badarg (order independent)"
+        );
+        // stderr_to_stdout alone (default use_stdio) is fine.
+        assert!(
+            open_cat_with_opts(vec![atom_term("stderr_to_stdout")]).is_ok(),
+            "stderr_to_stdout alone must be accepted"
+        );
+        // A later explicit use_stdio re-enables stdio, clearing the conflict.
+        assert!(
+            open_cat_with_opts(vec![
+                atom_term("nouse_stdio"),
+                atom_term("use_stdio"),
+                atom_term("stderr_to_stdout"),
+            ])
+            .is_ok(),
+            "use_stdio after nouse_stdio re-enables stdio"
+        );
+    }
+
+    #[test]
+    fn open_port_out_only_suppresses_stdout_data_delivery() {
+        // OTP 29.0.1: an `out`-only port (DO_WRITE without DO_READ) does not
+        // read the child's stdout, so the owner receives no `{Port,{data,_}}`.
+        // We spawn `/bin/echo hi` with [out, binary]: in a read-capable port
+        // this would deliver `{data, <<"hi\n">>}`; out-only must deliver none.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let args_list = Term::cons(Term::binary(b"hi".to_vec()), Term::nil());
+        let args_opt = Term::tuple(vec![atom_term("args"), args_list]);
+        let opts = build_list(vec![atom_term("out"), atom_term("binary"), args_opt]);
+        let port_name = Term::tuple(vec![
+            atom_term("spawn_executable"),
+            Term::binary(b"/bin/echo".to_vec()),
+        ]);
+        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
+            .expect("out-only open_port must succeed");
+        let port_id = match port_term.view() {
+            ReprView::Port(p) => p.inner().id(),
+            _ => panic!("expected port"),
+        };
+
+        // Let the child run and exit.
+        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        let msgs = table
+            .get_mut(port_id)
+            .expect("out-only port still in table")
+            .drain_messages();
+        let has_data = msgs.iter().any(|m| {
+            matches!(
+                m,
+                PortMessage::Data(_) | PortMessage::LineData { .. } | PortMessage::RamReply(_)
+            )
+        });
+        assert!(
+            !has_data,
+            "out-only port must not deliver stdout as port data (got {msgs:?})"
         );
     }
 }
