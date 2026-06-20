@@ -29,7 +29,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_process::ExitReason;
+use dreamvm_process::{ExitReason, ProcessStatus};
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
@@ -130,8 +130,29 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation of {name}.erl failed");
 }
 
+/// Wall-clock budget for parking on an in-flight async-I/O trap before
+/// declaring a genuine deadlock. The `file:*` ops route through
+/// `file_io_server`, which calls `prim_file:*` BIFs that return
+/// `BifReturn::Trap(future)` backed by `tokio::spawn_blocking` (sync,
+/// datasync, pread, pwrite, ...). On a local SSD those complete in
+/// microseconds, but under heavy CPU contention the blocking thread can
+/// take many milliseconds to be scheduled, so the budget is generous.
+const TRAP_PARK_BUDGET_MS: u64 = 30_000;
+
 fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
-    let mut consecutive_drains = 0;
+    // A `Drained` slot means no process is currently runnable. That is a
+    // deadlock ONLY when nothing is pending. A process parked in
+    // `TrapWaiting` on a `BifReturn::Trap` file-I/O future drains too: its
+    // trap runs on a tokio blocking thread and `resume_completed_traps`
+    // (fired at the top of the next `run_one`) wakes it once the result
+    // lands. Under CPU saturation that blocking thread may not be scheduled
+    // for several consecutive slots, so a naive consecutive-drain counter
+    // false-positives as a deadlock. Mirror the `BootExecutor` drive loop:
+    // on a drain, if anything is `TrapWaiting`, sleep briefly and retry
+    // under a bounded wall-clock budget; only flag a real deadlock when the
+    // run queue is empty AND no trap is in flight.
+    let mut consecutive_idle_drains = 0;
+    let mut trap_park_ms_total: u64 = 0;
     for _ in 0..500_000 {
         match sched.run_one() {
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
@@ -144,15 +165,37 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
-                consecutive_drains += 1;
-                if consecutive_drains > 10 {
-                    return Err(
-                        "scheduler drained 10+ times consecutively: deadlock, entry not done"
-                            .into(),
-                    );
+                let has_trap_waiting = sched.process_table().iter_pids().any(|pid| {
+                    sched
+                        .process_table()
+                        .get(&pid)
+                        .map(|p| p.status == ProcessStatus::TrapWaiting)
+                        .unwrap_or(false)
+                });
+                if has_trap_waiting {
+                    // In-flight async file I/O: a park, not a deadlock. Yield
+                    // the thread so the tokio blocking pool can make progress,
+                    // then retry. The idle counter stays reset.
+                    if trap_park_ms_total >= TRAP_PARK_BUDGET_MS {
+                        return Err(format!(
+                            "process parked in TrapWaiting for >{TRAP_PARK_BUDGET_MS}ms: \
+                             a file-I/O trap never completed (genuine missing wakeup)"
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    trap_park_ms_total += 1;
+                    consecutive_idle_drains = 0;
+                } else {
+                    // Nothing pending: a real round-trip deadlocked.
+                    consecutive_idle_drains += 1;
+                    if consecutive_idle_drains > 10 {
+                        return Err("scheduler drained 10+ times consecutively with no \
+                                    pending trap: deadlock, entry not done"
+                            .into());
+                    }
                 }
             }
-            _ => consecutive_drains = 0,
+            _ => consecutive_idle_drains = 0,
         }
     }
     Err("entry did not complete within 500_000 slots".into())
