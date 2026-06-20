@@ -1,0 +1,788 @@
+//! Differential sweep of the process / spawn / fun introspection BIFs against
+//! OTP 29.0.1 (`mise exec erlang -- escript`, the `mise.toml`-pinned oracle).
+//!
+//! The runtime VALUES of these BIFs are environment-dependent (heap sizes,
+//! reduction counts, pids), so this battery pins the SHAPES and INVARIANTS the
+//! OTP probe established, not the exact numbers:
+//!
+//!   - `erlang:fun_info/1` -- the exact key SET + ORDER per fun type (local vs
+//!     external `fun M:F/A`), and the `undefined`-drop rule. OTP builds the
+//!     proplist in `erts/preloaded/src/erlang.erl::fun_info/1` by folding a
+//!     fixed key list through `fun_info/2` and PREPENDING each surviving pair.
+//!   - `erlang:process_flag/2` -- the PRIOR-value-return contract, plus the
+//!     `max_heap_size` integer-and-map forms (prior value is always the 4-key
+//!     map `#{error_logger, include_shared_binaries, kill, size}`).
+//!   - `erlang:spawn_opt/{2,4}` -- the return SHAPE: a bare pid without
+//!     `monitor`, and `{Pid, Ref}` with the bare `monitor` atom OR the
+//!     `{monitor, List}` tuple form.
+//!   - `erlang:process_info(Pid, garbage_collection)` -- the proplist key ORDER
+//!     (`[max_heap_size, min_bin_vheap_size, min_heap_size, fullsweep_after,
+//!     minor_gcs]`), which OTP fixes via its CONS-order in `erl_bif_info.c`.
+//!
+//! OTP probe outputs are quoted inline at each assertion so the next reader can
+//! see the oracle without re-running escript. Method per ADR 0008.
+//!
+//! The pure-`BIF_REGISTRY` BIFs (`fun_info`) are driven through the registry
+//! shim; the `wants_process` BIFs (`process_flag`, `spawn_opt`, `process_info`)
+//! are driven through the `ProcessBifTable`, both matching the established
+//! `exc_bifs.rs` / `process_bifs.rs` patterns.
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::{BIF_REGISTRY, ProcessBifTable};
+use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_term::{FunClosure, FunKind, Pid, ReprOwned, ReprView, Term};
+use erly_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn int(n: i64) -> Term {
+    Term::from(n)
+}
+
+fn atom_term(name: &str) -> Term {
+    Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid ASCII atom"))
+}
+
+fn atom_idx(name: &str) -> dreamvm_term::AtomIndex {
+    let tmp = AtomTable::default();
+    tmp.intern(name).expect("intern")
+}
+
+fn make_table() -> ProcessTable {
+    ProcessTable::new(Arc::new(AtomTable::default()))
+}
+
+fn spawn_in(table: &mut ProcessTable) -> Pid {
+    Pid::new(table.spawn(SpawnOpts::default()))
+}
+
+/// Drive a pure (non-process) registry BIF and unwrap its `Term` result.
+fn call_pure(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
+    let entry = BIF_REGISTRY
+        .iter()
+        .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
+        .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"));
+    (entry.func)(args).map(|br| match br {
+        dreamvm_error::BifReturn::Term(t) => t,
+        _ => unreachable!("non-trapping pure BIF must return Term"),
+    })
+}
+
+/// Drive a `wants_process` BIF through the `ProcessBifTable`.
+fn call_proc(
+    bif_table: &ProcessBifTable,
+    func: &str,
+    arity: u32,
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<Term, dreamvm_error::Exception> {
+    let idx = bif_table
+        .lookup("erlang", func, arity)
+        .unwrap_or_else(|| panic!("erlang:{func}/{arity} not in ProcessBifTable"));
+    bif_table
+        .dispatch(idx, caller, args, table)
+        .map(|br| match br {
+            dreamvm_error::BifReturn::Term(t) => t,
+            _ => unreachable!("non-trapping process BIF must return Term"),
+        })
+}
+
+/// Collect a proper list of `{Key, Value}` 2-tuples into a `Vec<(key_name, value)>`.
+fn proplist_pairs(term: &Term) -> Vec<(String, Term)> {
+    let mut out = Vec::new();
+    let mut cur = term.clone();
+    while let ReprView::Cons(h, t) = cur.view() {
+        match h.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                let key = match elems[0].view() {
+                    ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                    other => panic!("proplist key must be an atom, got {other:?}"),
+                };
+                out.push((key, elems[1].clone()));
+            }
+            other => panic!("proplist element must be a 2-tuple, got {other:?}"),
+        }
+        cur = t.clone();
+    }
+    assert!(
+        matches!(cur.view(), ReprView::Nil),
+        "expected a proper list, got improper tail"
+    );
+    out
+}
+
+fn keys(pairs: &[(String, Term)]) -> Vec<&str> {
+    pairs.iter().map(|(k, _)| k.as_str()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Fun fixtures (local closure + external `fun M:F/A`)
+// ---------------------------------------------------------------------------
+
+fn local_fun() -> Term {
+    Term::fun(FunClosure {
+        module: atom_idx("mymod"),
+        function: atom_idx("-fun-0-"),
+        arity: 1,
+        fun_label: 7,
+        env: vec![],
+        index: 3,
+        old_uniq: 99,
+        new_uniq: None,
+        kind: FunKind::Local,
+        creator: None,
+    })
+}
+
+fn external_fun() -> Term {
+    Term::fun(FunClosure {
+        module: atom_idx("lists"),
+        function: atom_idx("map"),
+        arity: 2,
+        fun_label: u32::MAX,
+        env: vec![],
+        index: 0,
+        old_uniq: 0,
+        new_uniq: None,
+        kind: FunKind::External,
+        creator: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// erlang:fun_info/1 -- key set + order per fun type
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe (local fun, no resolvable env / pid / md5):
+//   erlang:fun_info(fun(X) -> X+1 end) ->
+//     [{pid,_},{module,_},{new_index,0},{new_uniq,<<...>>},
+//      {index,0},{uniq,_},{name,_},{arity,1},{env,[]},{type,local}]
+//
+// OTP builds this by folding [type,env,arity,name,uniq,index,new_uniq,
+// new_index,module,pid] and PREPENDING each non-undefined pair, so the
+// observable order is the reverse of that list (with undefined entries
+// dropped). DREAM's local fixture has no creator pid and no module md5, so
+// `pid` and `new_uniq` drop out -> the surviving local order is
+// [module, new_index, index, uniq, name, arity, env, type].
+#[test]
+fn fun_info_1_local_key_order_drops_undefined() {
+    let pairs =
+        proplist_pairs(&call_pure("fun_info", 1, &[local_fun()]).expect("fun_info/1 local"));
+    assert_eq!(
+        keys(&pairs),
+        vec![
+            "module",
+            "new_index",
+            "index",
+            "uniq",
+            "name",
+            "arity",
+            "env",
+            "type",
+        ],
+        "fun_info/1 local: prepend-fold order with undefined (pid, new_uniq) dropped"
+    );
+
+    // Spot-check the values that are load-bearing.
+    let map: std::collections::HashMap<_, _> = pairs.into_iter().collect();
+    assert_eq!(map["type"], atom_term("local"));
+    assert_eq!(map["module"], atom_term("mymod"));
+    assert_eq!(map["name"], atom_term("-fun-0-"));
+    assert_eq!(map["arity"], int(1));
+    assert_eq!(map["index"], int(3));
+    assert_eq!(map["new_index"], int(3));
+    assert_eq!(map["uniq"], int(99));
+    assert_eq!(map["env"], Term::nil());
+    // `refc` is NOT in OTP's fun_info/1 key list even though fun_info/2 answers it.
+    assert!(
+        !map.contains_key("refc"),
+        "fun_info/1 must not include refc (absent from OTP's /1 key list)"
+    );
+}
+
+// OTP 29.0.1 probe (external `fun lists:map/2`):
+//   erlang:fun_info(fun lists:map/2) ->
+//     [{module,lists},{name,map},{arity,2},{env,[]},{type,external}]
+//
+// Every local-only key (pid/index/uniq/new_index/new_uniq) is `undefined`
+// for an external fun and drops out.
+#[test]
+fn fun_info_1_external_key_order_is_five_keys() {
+    let pairs =
+        proplist_pairs(&call_pure("fun_info", 1, &[external_fun()]).expect("fun_info/1 external"));
+    assert_eq!(
+        keys(&pairs),
+        vec!["module", "name", "arity", "env", "type"],
+        "fun_info/1 external: only the always-defined keys survive"
+    );
+    let map: std::collections::HashMap<_, _> = pairs.into_iter().collect();
+    assert_eq!(map["type"], atom_term("external"));
+    assert_eq!(map["module"], atom_term("lists"));
+    assert_eq!(map["name"], atom_term("map"));
+    assert_eq!(map["arity"], int(2));
+    assert_eq!(map["env"], Term::nil());
+}
+
+// fun_info/1 on a non-fun is badarg (OTP `fun_info(Fun) -> badarg_with_info`).
+#[test]
+fn fun_info_1_non_fun_is_badarg() {
+    let err = call_pure("fun_info", 1, &[int(42)]).unwrap_err();
+    assert_eq!(err.value, atom_term("badarg"));
+}
+
+// ---------------------------------------------------------------------------
+// erlang:process_flag/2 -- PRIOR value return contract
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   process_flag(trap_exit, true)  -> false   (default)
+//   process_flag(trap_exit, false) -> true    (the value just set)
+// The BIF returns the PRIOR value, never the new one.
+#[test]
+fn process_flag_trap_exit_returns_prior() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    let prior1 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("trap_exit"), atom_term("true")],
+        &mut pt,
+    )
+    .expect("process_flag trap_exit true");
+    assert_eq!(prior1, atom_term("false"), "default trap_exit is false");
+
+    let prior2 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("trap_exit"), atom_term("false")],
+        &mut pt,
+    )
+    .expect("process_flag trap_exit false");
+    assert_eq!(
+        prior2,
+        atom_term("true"),
+        "prior must be the value just set"
+    );
+}
+
+// OTP 29.0.1 probe:
+//   process_flag(priority, high)   -> normal  (default)
+//   process_flag(priority, normal) -> high
+#[test]
+fn process_flag_priority_returns_prior() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    let prior1 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("priority"), atom_term("high")],
+        &mut pt,
+    )
+    .expect("process_flag priority high");
+    assert_eq!(prior1, atom_term("normal"), "default priority is normal");
+
+    let prior2 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("priority"), atom_term("normal")],
+        &mut pt,
+    )
+    .expect("process_flag priority normal");
+    assert_eq!(prior2, atom_term("high"));
+}
+
+// OTP 29.0.1 probe:
+//   process_flag(message_queue_data, off_heap) -> on_heap   (default)
+//   process_flag(message_queue_data, on_heap)  -> off_heap
+#[test]
+fn process_flag_message_queue_data_returns_prior() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    let prior1 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("message_queue_data"), atom_term("off_heap")],
+        &mut pt,
+    )
+    .expect("mqd off_heap");
+    assert_eq!(
+        prior1,
+        atom_term("on_heap"),
+        "default message_queue_data is on_heap"
+    );
+
+    let prior2 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("message_queue_data"), atom_term("on_heap")],
+        &mut pt,
+    )
+    .expect("mqd on_heap");
+    assert_eq!(prior2, atom_term("off_heap"));
+}
+
+// OTP 29.0.1 probe: process_flag(fullsweep_after, 5) -> 65535 (default MAX_GEN_GCS).
+#[test]
+fn process_flag_fullsweep_after_default_is_65535() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let prior = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("fullsweep_after"), int(5)],
+        &mut pt,
+    )
+    .expect("fullsweep_after");
+    assert_eq!(prior, int(65535), "OTP default fullsweep_after is 65535");
+}
+
+// Bad flag values raise badarg (OTP).
+//   process_flag(priority, bogus)   -> badarg
+//   process_flag(trap_exit, perhaps)-> badarg
+//   process_flag(nonexistent, true) -> badarg
+//   process_flag(max_heap_size, -1) -> badarg
+#[test]
+fn process_flag_bad_values_are_badarg() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    for (flag, val) in [
+        ("priority", atom_term("bogus")),
+        ("trap_exit", atom_term("perhaps")),
+        ("message_queue_data", atom_term("sideways")),
+    ] {
+        let err =
+            call_proc(&bt, "process_flag", 2, &p, &[atom_term(flag), val], &mut pt).unwrap_err();
+        assert_eq!(
+            err.value,
+            atom_term("badarg"),
+            "process_flag({flag}, bad) must be badarg"
+        );
+    }
+
+    let err = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("nonexistent"), atom_term("true")],
+        &mut pt,
+    )
+    .unwrap_err();
+    assert_eq!(err.value, atom_term("badarg"), "unknown flag is badarg");
+
+    let err = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("max_heap_size"), int(-1)],
+        &mut pt,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.value,
+        atom_term("badarg"),
+        "negative max_heap_size is badarg"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// erlang:process_flag(max_heap_size, _) -- integer + map forms, map prior value
+// ---------------------------------------------------------------------------
+
+/// Materialise a `max_heap_size` map term into a sorted Vec<(key, value)>.
+fn map_pairs(term: &Term) -> Vec<(String, Term)> {
+    match term.view() {
+        ReprView::Map(m) => {
+            let mut v: Vec<(String, Term)> = m
+                .iter()
+                .map(|pair| {
+                    let (k, val) = pair;
+                    match k.view() {
+                        ReprView::Atom(a) => (a.atom().as_str().to_owned(), val.clone()),
+                        other => panic!("map key must be atom, got {other:?}"),
+                    }
+                })
+                .collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        }
+        other => panic!("expected a map, got {other:?}"),
+    }
+}
+
+// OTP 29.0.1 probe: the PRIOR value of max_heap_size is ALWAYS the 4-key map
+//   #{error_logger => true, include_shared_binaries => false,
+//     kill => true, size => 0}
+// even when the flag was set / is being set via the integer form.
+//
+//   process_flag(max_heap_size, 0)    -> #{... size => 0}  (default, disabled)
+//   process_flag(max_heap_size, 1000) -> #{... size => 0}  (prior was disabled)
+#[test]
+fn process_flag_max_heap_size_integer_form_prior_is_4key_map() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    let prior0 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("max_heap_size"), int(0)],
+        &mut pt,
+    )
+    .expect("max_heap_size 0");
+    let pairs = map_pairs(&prior0);
+    assert_eq!(
+        keys(&pairs),
+        vec!["error_logger", "include_shared_binaries", "kill", "size"],
+        "max_heap_size prior must be the OTP 4-key map (include_shared_binaries present)"
+    );
+    let m: std::collections::HashMap<_, _> = pairs.into_iter().collect();
+    assert_eq!(m["size"], int(0), "default max_heap_size is 0 (disabled)");
+    assert_eq!(m["kill"], atom_term("true"));
+    assert_eq!(m["error_logger"], atom_term("true"));
+    assert_eq!(m["include_shared_binaries"], atom_term("false"));
+
+    // Setting a non-zero integer: prior is still the disabled (size=>0) map.
+    let prior1 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("max_heap_size"), int(1000)],
+        &mut pt,
+    )
+    .expect("max_heap_size 1000");
+    let m1: std::collections::HashMap<_, _> = map_pairs(&prior1).into_iter().collect();
+    assert_eq!(
+        m1["size"],
+        int(0),
+        "prior to the 1000 set, the limit was disabled"
+    );
+}
+
+// OTP 29.0.1 probe (map form round-trip):
+//   process_flag(max_heap_size, #{size=>2000, kill=>false, error_logger=>true})
+//     -> #{... kill => true, size => 1000}   (the previously-set int form)
+//   process_flag(max_heap_size, 0)
+//     -> #{... kill => false, size => 2000}  (the map we just set, preserved)
+#[test]
+fn process_flag_max_heap_size_map_form_round_trips() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    // Seed a known integer limit (kill/error_logger default to true).
+    call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("max_heap_size"), int(1000)],
+        &mut pt,
+    )
+    .expect("seed 1000");
+
+    // Set the map form; the prior must reflect the seeded integer (size 1000, kill true).
+    let map_arg = Term::map_from_pairs(vec![
+        (atom_term("size"), int(2000)),
+        (atom_term("kill"), atom_term("false")),
+        (atom_term("error_logger"), atom_term("true")),
+    ]);
+    let prior_map = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("max_heap_size"), map_arg],
+        &mut pt,
+    )
+    .expect("set map form");
+    let pm: std::collections::HashMap<_, _> = map_pairs(&prior_map).into_iter().collect();
+    assert_eq!(pm["size"], int(1000), "prior size was the seeded integer");
+    assert_eq!(
+        pm["kill"],
+        atom_term("true"),
+        "prior kill was the integer-form default"
+    );
+
+    // Now disable; the prior must reflect the map we just set (size 2000, kill false).
+    let prior_after_map = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("max_heap_size"), int(0)],
+        &mut pt,
+    )
+    .expect("disable");
+    let am: std::collections::HashMap<_, _> = map_pairs(&prior_after_map).into_iter().collect();
+    assert_eq!(am["size"], int(2000), "the map's size must round-trip");
+    assert_eq!(
+        am["kill"],
+        atom_term("false"),
+        "the map's kill=false must round-trip"
+    );
+    assert_eq!(am["error_logger"], atom_term("true"));
+    assert_eq!(am["include_shared_binaries"], atom_term("false"));
+}
+
+// ---------------------------------------------------------------------------
+// erlang:spawn_opt/{2,4} -- return SHAPE
+// ---------------------------------------------------------------------------
+
+fn assert_is_pid(t: &Term) {
+    assert!(
+        matches!(t.view(), ReprView::Pid(_)),
+        "expected a bare pid, got {t:?}"
+    );
+}
+
+fn assert_pid_ref_pair(t: &Term) {
+    match t.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            assert!(
+                matches!(elems[0].view(), ReprView::Pid(_)),
+                "elem 0 must be a pid"
+            );
+            assert!(
+                matches!(elems[1].view(), ReprView::Ref(_)),
+                "elem 1 must be a ref"
+            );
+        }
+        other => panic!("expected {{Pid, Ref}}, got {other:?}"),
+    }
+}
+
+fn zero_arity_fun() -> Term {
+    Term::fun(FunClosure {
+        module: atom_idx("mymod"),
+        function: atom_idx("-spawned-0-"),
+        arity: 0,
+        fun_label: 1,
+        env: vec![],
+        index: 0,
+        old_uniq: 0,
+        new_uniq: None,
+        kind: FunKind::Local,
+        creator: None,
+    })
+}
+
+// OTP 29.0.1 probe:
+//   spawn_opt(F, [])         -> <0.84.0>            (bare pid)
+//   spawn_opt(F, [monitor])  -> {<0.85.0>, #Ref<>}  (pid+ref pair)
+#[test]
+fn spawn_opt_2_return_shape_bare_pid_vs_monitor_pair() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    let bare = call_proc(
+        &bt,
+        "spawn_opt",
+        2,
+        &p,
+        &[zero_arity_fun(), Term::nil()],
+        &mut pt,
+    )
+    .expect("spawn_opt/2 []");
+    assert_is_pid(&bare);
+
+    let monitored = call_proc(
+        &bt,
+        "spawn_opt",
+        2,
+        &p,
+        &[
+            zero_arity_fun(),
+            Term::cons(atom_term("monitor"), Term::nil()),
+        ],
+        &mut pt,
+    )
+    .expect("spawn_opt/2 [monitor]");
+    assert_pid_ref_pair(&monitored);
+}
+
+// OTP 29.0.1 probe:
+//   spawn_opt(F, [{monitor, [{alias, demonitor}]}]) -> {<0.87.0>, #Ref<>}
+//   spawn_opt(F, [{monitor, []}])                   -> {Pid, Ref}
+// The `{monitor, List}` tuple form must ALSO flip the return to {Pid, Ref}.
+// (This was the spawn_opt divergence: only the bare `monitor` atom was honoured.)
+#[test]
+fn spawn_opt_2_monitor_tuple_form_returns_pid_ref() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    let opts_empty = Term::cons(
+        Term::tuple(vec![atom_term("monitor"), Term::nil()]),
+        Term::nil(),
+    );
+    let r1 = call_proc(
+        &bt,
+        "spawn_opt",
+        2,
+        &p,
+        &[zero_arity_fun(), opts_empty],
+        &mut pt,
+    )
+    .expect("spawn_opt/2 [{monitor, []}]");
+    assert_pid_ref_pair(&r1);
+
+    let opts_alias = Term::cons(
+        Term::tuple(vec![
+            atom_term("monitor"),
+            Term::cons(
+                Term::tuple(vec![atom_term("alias"), atom_term("demonitor")]),
+                Term::nil(),
+            ),
+        ]),
+        Term::nil(),
+    );
+    let r2 = call_proc(
+        &bt,
+        "spawn_opt",
+        2,
+        &p,
+        &[zero_arity_fun(), opts_alias],
+        &mut pt,
+    )
+    .expect("spawn_opt/2 [{monitor, [{alias, demonitor}]}]");
+    assert_pid_ref_pair(&r2);
+}
+
+// OTP 29.0.1 probe:
+//   spawn_opt(erlang, apply, [F, []], [monitor]) -> {<0.89.0>, #Ref<>}
+//   spawn_opt(M, F, A, [])                       -> bare pid
+//   spawn_opt(M, F, A, [{monitor, []}])          -> {Pid, Ref}
+#[test]
+fn spawn_opt_4_return_shape() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    let mfa = |opts: Term| -> [Term; 4] {
+        [
+            atom_term("erlang"),
+            atom_term("apply"),
+            Term::cons(zero_arity_fun(), Term::nil()),
+            opts,
+        ]
+    };
+
+    let bare =
+        call_proc(&bt, "spawn_opt", 4, &p, &mfa(Term::nil()), &mut pt).expect("spawn_opt/4 []");
+    assert_is_pid(&bare);
+
+    let monitored = call_proc(
+        &bt,
+        "spawn_opt",
+        4,
+        &p,
+        &mfa(Term::cons(atom_term("monitor"), Term::nil())),
+        &mut pt,
+    )
+    .expect("spawn_opt/4 [monitor]");
+    assert_pid_ref_pair(&monitored);
+
+    let tuple_mon = Term::cons(
+        Term::tuple(vec![atom_term("monitor"), Term::nil()]),
+        Term::nil(),
+    );
+    let r = call_proc(&bt, "spawn_opt", 4, &p, &mfa(tuple_mon), &mut pt)
+        .expect("spawn_opt/4 [{monitor, []}]");
+    assert_pid_ref_pair(&r);
+}
+
+// ---------------------------------------------------------------------------
+// erlang:process_info(Pid, garbage_collection) -- proplist key ORDER
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   process_info(self(), garbage_collection) ->
+//     {garbage_collection,
+//      [{max_heap_size, #{...}}, {min_bin_vheap_size, _}, {min_heap_size, _},
+//       {fullsweep_after, _}, {minor_gcs, _}]}
+//
+// The CONS-order in erl_bif_info.c fixes the observable proplist order; an
+// ascending order was the divergence. The inner list keys must appear in
+// exactly this order.
+#[test]
+fn process_info_garbage_collection_key_order() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("garbage_collection")],
+        &mut pt,
+    )
+    .expect("process_info garbage_collection");
+
+    // Outer shape: {garbage_collection, List}.
+    let inner = match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("garbage_collection"));
+            elems[1].clone()
+        }
+        other => panic!("expected {{garbage_collection, List}}, got {other:?}"),
+    };
+
+    let pairs = proplist_pairs(&inner);
+    assert_eq!(
+        keys(&pairs),
+        vec![
+            "max_heap_size",
+            "min_bin_vheap_size",
+            "min_heap_size",
+            "fullsweep_after",
+            "minor_gcs",
+        ],
+        "OTP fixes this key order via CONS-order in erl_bif_info.c"
+    );
+
+    // max_heap_size value must be the 4-key map.
+    let m: std::collections::HashMap<_, _> = pairs.into_iter().collect();
+    let mhs = map_pairs(&m["max_heap_size"]);
+    assert_eq!(
+        keys(&mhs),
+        vec!["error_logger", "include_shared_binaries", "kill", "size"],
+        "max_heap_size value is the 4-key map"
+    );
+}

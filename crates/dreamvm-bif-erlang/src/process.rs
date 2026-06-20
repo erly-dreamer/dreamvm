@@ -1928,7 +1928,7 @@ fn bif_spawn_opt_4(
                 let head = &pair_h;
                 if is_atom_named(head, "link") {
                     do_link = true;
-                } else if is_atom_named(head, "monitor") {
+                } else if opt_is_monitor_request(head) {
                     do_monitor = true;
                 }
                 // Other options silently accepted for OTP-lib compatibility.
@@ -2135,7 +2135,7 @@ fn bif_spawn_opt_2(
                 let head = &pair_h;
                 if is_atom_named(head, "link") {
                     do_link = true;
-                } else if is_atom_named(head, "monitor") {
+                } else if opt_is_monitor_request(head) {
                     do_monitor = true;
                 }
                 cur = pair_t;
@@ -4609,8 +4609,8 @@ fn bif_process_info(
         let total_bytes = (heap_bytes + mailbox_bytes) as i64;
         Ok(Term::tuple(vec![key, Term::int(total_bytes)]))
     } else if is_atom_named(&key, "garbage_collection") {
-        // OTP: `{garbage_collection, [{minor_gcs, N}, {fullsweep_after, M},
-        //   {min_heap_size, X}, {min_bin_vheap_size, Y}, {max_heap_size, Z}]}`.
+        // OTP: `{garbage_collection, [{max_heap_size, Z}, {min_bin_vheap_size, Y},
+        //   {min_heap_size, X}, {fullsweep_after, M}, {minor_gcs, N}]}`.
         //
         // - `minor_gcs`: minor GC count since last major sweep.
         // - `fullsweep_after`: max minor GCs before a forced major sweep.
@@ -4619,14 +4619,22 @@ fn bif_process_info(
         //   as `min_heap_size`; no separate binary vheap at v0.6).
         // - `max_heap_size`: the `max_heap_size` map (or the integer 0 when unset).
         //
-        // OTP source: `erl_bif_info.c` `ERTS_PI_IX_GARBAGE_COLLECTION`.
+        // The list ORDER is load-bearing for BEAM-compat. OTP builds the
+        // proplist by CONS-ing `minor_gcs` FIRST (so it lands at the TAIL) and
+        // `max_heap_size` LAST (so it lands at the HEAD). The observable order
+        // is therefore `[max_heap_size, min_bin_vheap_size, min_heap_size,
+        // fullsweep_after, minor_gcs]`. Verified differentially against OTP
+        // 29.0.1 (ADR 0008); the earlier ascending order was a divergence.
+        //
+        // OTP source: `erl_bif_info.c::process_info_aux`
+        // `ERTS_PI_IX_GARBAGE_COLLECTION` (the CONS chain).
         let minor_gcs = proc.heap.minor_gc_count() as i64;
         let fullsweep_after = proc.heap.max_minor_gcs() as i64;
         let min_heap_size = proc.flags.min_heap_size as i64;
         let min_bin_vheap = proc.flags.min_bin_vheap_size as i64;
         // max_heap_size: OTP returns a map `#{size => N, kill => Bool, error_logger => Bool}`.
         // OTP source: `erl_bif_info.c::erts_process_info` calls `erts_max_heap_size_map`.
-        // The 3-key map mirrors `process_info(Pid, max_heap_size)`.
+        // The 4-key map mirrors `process_info(Pid, max_heap_size)`.
         let max_heap_val = {
             let size = proc.flags.max_heap_size.unwrap_or(0);
             let kill = proc.flags.max_heap_size_kill;
@@ -4635,20 +4643,20 @@ fn bif_process_info(
         };
 
         let items = vec![
-            Term::tuple(vec![cached_atom!("minor_gcs"), Term::int(minor_gcs)]),
+            Term::tuple(vec![cached_atom!("max_heap_size"), max_heap_val]),
             Term::tuple(vec![
-                cached_atom!("fullsweep_after"),
-                Term::int(fullsweep_after),
+                cached_atom!("min_bin_vheap_size"),
+                Term::int(min_bin_vheap),
             ]),
             Term::tuple(vec![
                 cached_atom!("min_heap_size"),
                 Term::int(min_heap_size),
             ]),
             Term::tuple(vec![
-                cached_atom!("min_bin_vheap_size"),
-                Term::int(min_bin_vheap),
+                cached_atom!("fullsweep_after"),
+                Term::int(fullsweep_after),
             ]),
-            Term::tuple(vec![cached_atom!("max_heap_size"), max_heap_val]),
+            Term::tuple(vec![cached_atom!("minor_gcs"), Term::int(minor_gcs)]),
         ];
         let gc_list = terms_to_list(items);
         Ok(Term::tuple(vec![key, gc_list]))
@@ -7436,6 +7444,42 @@ fn build_max_heap_size_map(size: usize, kill: bool, error_logger: bool) -> Term 
 // ---------------------------------------------------------------------------
 // Atom comparison helpers
 // ---------------------------------------------------------------------------
+
+/// Returns `true` if a `spawn_opt` option requests a monitor.
+///
+/// OTP accepts two shapes that both establish a monitor and flip the return
+/// value to `{Pid, Ref}`:
+///   - the bare atom `monitor`;
+///   - the tuple `{monitor, MonitorOpts}` where `MonitorOpts` is a *list*
+///     (e.g. `[]`, `[{alias, demonitor}]`, `[{tag, T}]`).
+///
+/// A non-list `MonitorOpts` (e.g. a map `#{}`) is `badarg` in OTP. DREAM does
+/// not yet implement custom alias/tag monitor semantics, so the `MonitorOpts`
+/// content is accepted but not acted on -- the observable contract DREAM
+/// honours is the `{Pid, Ref}` return shape, which is what the tuple form
+/// selects. (DREAM's leniency on the *content* matches its existing leniency on
+/// other spawn options; see the parser comments.)
+///
+/// OTP source: `erts/emulator/beam/erl_create_process` option parse; the
+/// `am_monitor` arm accepts both the atom and the `{monitor, List}` tuple
+/// (`bif.c` `spawn_opt` / `erl_bif_info` spawn-option handling).
+fn opt_is_monitor_request(opt: &Term) -> bool {
+    if is_atom_named(opt, "monitor") {
+        return true;
+    }
+    if let ReprView::Tuple(elems) = opt.view()
+        && elems.len() == 2
+        && is_atom_named(&elems[0], "monitor")
+    {
+        // The tuple form is a monitor request only when MonitorOpts is a list
+        // (OTP raises badarg for a non-list, e.g. a map). DREAM treats a
+        // non-list value as "not a monitor request" and falls through to the
+        // silent-accept path rather than raising, matching its lenient stance
+        // on other malformed-but-harmless spawn options.
+        return is_list_or_nil(&elems[1]);
+    }
+    false
+}
 
 /// Returns `true` if `term` is an atom with the given name.
 fn is_atom_named(term: &Term, name: &str) -> bool {

@@ -2462,8 +2462,6 @@ fn atom_term(name: &str) -> Term {
 /// OTP source: `erts/emulator/beam/erl_bif_info.c` `fun_info_2` (line ~3912).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "fun_info", arity = 2, cost = 1)]
 pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
-    use dreamvm_term::FunKind;
-
     let closure = match fun_term.view() {
         ReprView::Fun(c) => c,
         _ => return Err(Exception::badarg_no_interner()),
@@ -2472,10 +2470,32 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
         ReprView::Atom(idx) => idx.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+
+    match fun_info_value(closure, key.as_str()) {
+        Some(val) => Ok(Term::tuple(vec![item, val])),
+        None => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Compute the `fun_info/2` value Term for a single `Item`, or `None` if the
+/// item is not a recognised fun_info key (the caller raises `badarg`).
+///
+/// Keys that have no answer for the given fun type return `Some(undefined)` --
+/// e.g. `index`/`uniq`/`pid`/`new_uniq` on an external `fun M:F/A` -- mirroring
+/// OTP's `fun_info_2`, which always returns a `{Item, undefined}` 2-tuple for
+/// those rather than raising. (Only an unknown *item atom* raises `badarg`.)
+///
+/// Shared by `fun_info/2` and `fun_info/1`; the `/1` form folds over the OTP
+/// key list and drops the `undefined`-valued entries.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c` `fun_info_2`.
+fn fun_info_value(closure: &dreamvm_term::FunClosure, key: &str) -> Option<Term> {
+    use dreamvm_term::FunKind;
+
     let is_local = matches!(closure.kind, FunKind::Local);
     let undefined = || atom_term("undefined");
 
-    let val = match key.as_str() {
+    let val = match key {
         "type" => atom_term(if is_local { "local" } else { "external" }),
         "module" => Term::atom_indexed(closure.module.clone()),
         "name" => Term::atom_indexed(closure.function.clone()),
@@ -2533,10 +2553,74 @@ pub fn bif_fun_info_2(fun_term: Term, item: Term) -> Result<Term, Exception> {
             (true, Some(md5)) => Term::binary(md5.to_vec()),
             _ => undefined(),
         },
+        _ => return None,
+    };
+    Some(val)
+}
+
+/// `erlang:fun_info/1` -- retrieve the full property list of a fun.
+///
+/// In OTP this is a pure-Erlang wrapper (`erts/preloaded/src/erlang.erl`):
+///
+/// ```erlang
+/// fun_info(Fun) when is_function(Fun) ->
+///     Keys = [type,env,arity,name,uniq,index,new_uniq,new_index,module,pid],
+///     fun_info_1(Keys, Fun, []);   %% prepend each {K,V}, drop undefined
+/// ```
+///
+/// It folds the fixed key list, calls `fun_info/2` for each, DROPS any entry
+/// whose value is `undefined`, and PREPENDS the surviving `{Key, Value}` pairs
+/// onto the accumulator. The prepend reverses the iteration order, so the
+/// observable proplist is `[pid, module, new_index, new_uniq, index, uniq,
+/// name, arity, env, type]` for a local fun and `[module, name, arity, env,
+/// type]` for an external `fun M:F/A` (the local-only keys drop out as
+/// `undefined`). Verified differentially against OTP 29.0.1 (ADR 0008).
+///
+/// `refc` is deliberately NOT in OTP's `/1` key list, so it never appears here
+/// even though `fun_info/2` answers it.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl::fun_info/1` + `fun_info_1/3`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "fun_info", arity = 1, cost = 1)]
+pub fn bif_fun_info_1(fun_term: Term) -> Result<Term, Exception> {
+    let closure = match fun_term.view() {
+        ReprView::Fun(c) => c,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    Ok(Term::tuple(vec![item, val]))
+    // OTP's iteration order. The fold prepends, so the final list is the
+    // reverse of this, with `undefined`-valued entries dropped.
+    const KEYS: [&str; 10] = [
+        "type",
+        "env",
+        "arity",
+        "name",
+        "uniq",
+        "index",
+        "new_uniq",
+        "new_index",
+        "module",
+        "pid",
+    ];
+
+    let mut acc = Term::nil();
+    for key in KEYS {
+        let val = fun_info_value(closure, key)
+            .expect("fun_info/1 iterates only known keys, fun_info_value must answer");
+        if is_atom_named_val(&val, "undefined") {
+            continue;
+        }
+        let pair = Term::tuple(vec![atom_term(key), val]);
+        acc = Term::cons(pair, acc);
+    }
+    Ok(acc)
+}
+
+/// `true` if `term` is the atom with the given name. Local helper for the
+/// `fun_info/1` `undefined`-drop test (the BIF crate has several `is_atom_named`
+/// variants; this one is a self-contained value check that does not depend on
+/// the `process.rs` cache).
+fn is_atom_named_val(term: &Term, name: &str) -> bool {
+    matches!(term.view(), ReprView::Atom(idx) if idx.atom().as_str() == name)
 }
 
 // ---------------------------------------------------------------------------
