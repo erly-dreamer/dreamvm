@@ -410,25 +410,6 @@ remaining work items.
 
 ## Distribution
 
-- **Re-land the dist BIF gate + monitor_nodes node_type filter as ONE
-  cohesive lane (reverted 2026-06-20, `f307ded6`/`3754f66b`).** Two
-  OTP-correct fixes were swept but reverted because they were entangled with
-  each other and the test harness: (a) the NOT_ALIVE/NOT_CONNECTED gate makes
-  `monitor(process, RemotePid)` / cross-node `spawn_request` raise `badarg` on
-  a non-distributed VM (correct per OTP `erts/.../dist.c`), but it broke
-  `bif_monitor_2_round_trip_delivers_remote_down` (the test never marked its VM
-  distributed); (b) `monitor_nodes` `node_type` filtering for hidden peers
-  (OTP `send_nodes_mon_msgs`, dist.c:6961) -- DREAM was delivering nodeup/down
-  to every subscriber regardless of visibility and always reporting `visible`.
-  The filter broke `dist_app_failover` because the test harness
-  `initiator_dflags()` (`dreamvm-test-epmd`) omits `DFLAG_Published`, so a
-  "normal" node negotiates as HIDDEN and a plain `monitor_nodes(true)`
-  subscriber is correctly filtered out. Re-do landing ALL of: the gate, the
-  `MonitorNodesOpts.node_type` enum + `admits()` filter at the four fan-out
-  sites, the `bif_monitor_2` distributed-VM seed, AND the harness fix (both
-  initiator AND acceptor must negotiate `Published`, kept in sync with canonical
-  `dreamvm_distribution::client::default_dflags`). Full-workspace-validated.
-
 > **Two-node harness LANDED (`ClusterLab`).** The 2-daemon /
 > 2-node-differential residuals below are no longer blocked on test
 > infrastructure: `crates/dreamvm-acceptance/tests/harness/cluster_lab.rs`
