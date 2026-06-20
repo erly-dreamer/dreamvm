@@ -108,6 +108,42 @@ impl Scheduler {
             ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
             _ => None,
         };
+
+        // The real OTP `application_controller` gen_server (booted via the
+        // KernelProcess path -- ADR 0012) makes its OWN start-type node-down
+        // decision in `handle_info({'EXIT', Master, Reason})`: a `permanent`
+        // app, or a `transient` app exiting non-`normal`, yields
+        // `{stop, to_string({application_terminated, App, Reason}), State}`,
+        // which terminates the controller gen_server. In a real node `init` is
+        // linked to the controller and halts the VM when it dies. DREAM has no
+        // `init` link, so the controller's death would otherwise go unnoticed
+        // and the node would wrongly survive (the native-shim `master_exited`
+        // path below only fires when DREAM's own AC shim owns `ac_tab`, NOT when
+        // the OTP `application_controller.beam` is running). Detect the
+        // registered controller process exiting abnormally and surface node-down
+        // so the start-type crash matrix matches OTP for the real-AC path too.
+        //
+        // `normal`/`shutdown` are the clean controller-stop reasons (a
+        // deliberate `application:stop` / kernel shutdown); only a non-clean
+        // reason is the start-type-triggered termination. The controller stops
+        // with a flattened-string reason (`to_string/1`), so any non-atom or
+        // non-`normal`/`shutdown` atom reason is abnormal.
+        if self
+            .table
+            .registered_name(exited_pid)
+            .is_some_and(|name| name.as_str() == "application_controller")
+        {
+            let clean = matches!(reason_atom.as_deref(), Some("normal") | Some("shutdown"));
+            if !clean {
+                // Tear down every still-running application master before the
+                // node dies (each app gets its orderly `terminate/1`), mirroring
+                // the master-exit path's teardown sweep.
+                self.deliver_node_teardown();
+                return Some(reason_term.clone());
+            }
+            // A clean controller stop is not a start-type termination.
+            return None;
+        }
         // Lock controllers (outermost lock), call master_exited, then drop the
         // guard before calling deliver_node_teardown which also locks controllers.
         // Lock ordering: controllers (outermost) -> no inner locks held here.
