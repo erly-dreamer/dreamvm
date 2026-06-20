@@ -1118,6 +1118,25 @@ consumer reaches. The residual divergence (exotic PCRE2 recursion
 constructs) is documented and bounded; if a real consumer ever needs
 them, revisit option (b) with a fresh ADR and a real trigger.
 
+**PCRE-feature boundary (re-pcre-deep-sweep, probed OTP 29.0.1).**
+The supported-feature parity is pinned in `tests/oracles/re_oracle.toml`:
+lookaround, pattern backreferences, named groups, conditionals, atomic
+groups, possessive quantifiers, `\K`, POSIX classes (`[[:alpha:]]`),
+`\p{...}` unicode properties, inline flags (`(?i)`/`(?i:...)`),
+comments (`(?#...)`), and `\Q...\E` quoting all reproduce C BEAM's
+PCRE2 results. Two constructs are an **honest-error boundary** rather
+than a silent mismatch:
+- **Whole-pattern recursion `(?R)`/`(?0)`** raises `{error, {Reason,
+  Pos}}` on compile (`reject_unsupported_pcre`) and degrades to
+  `nomatch` on the run path. `fancy-regex` parses `(?R)` but does not
+  recurse, so it would otherwise return a WRONG span -- a silent wrong
+  answer. DREAM never emits that; it raises an honest error. A silent
+  wrong regex result is a correctness/security bug, so the guard is
+  load-bearing.
+- **Subroutine calls** (`(?1)`, `(?+1)`, `(?-1)`, `(?&name)`,
+  `(?P>name)`) fail to compile in `fancy-regex` already, surfacing as
+  `{error, _}` -- an honest bounded gap, not a silent-mismatch risk.
+
 **Integration notes:**
 
 - `fancy-regex` operates on `&str` (UTF-8), not `&[u8]`. DREAM decodes

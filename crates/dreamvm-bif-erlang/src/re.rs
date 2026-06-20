@@ -40,7 +40,35 @@
 //!   (via the `regex` crate) reads `[[` as a nested set and rejects it.
 //!   `translate_pcre_quirks` escapes bare `[` inside a class (and the
 //!   redundant-but-harmless `]`-after-`[` case) before the engine sees
-//!   the pattern. Needed for OTP's `prim_tty:ANSI_REGEXP`.
+//!   the pattern. Needed for OTP's `prim_tty:ANSI_REGEXP`. A POSIX class
+//!   `[:name:]` (e.g. `[[:alpha:]]`) is carved out (`posix_class_end`):
+//!   `fancy-regex` supports POSIX classes natively, so escaping the inner
+//!   `[` there would silently turn the class into a literal and `nomatch`.
+//! - **`\Q...\E` quoting is expanded** (`translate_quote_blocks`).
+//!   `fancy-regex` parse-errors on `\Q`; the quoted run is re-emitted as
+//!   escaped literals so OTP/PCRE quoting (`\Qa.+b\E` matches `a.+b`
+//!   literally) works. Runs first in the pipeline; recognises `\Q`
+//!   everywhere (PCRE quotes inside character classes too).
+//!
+//! ## Honest-error boundary (PCRE2 features the engine cannot do)
+//!
+//! `fancy-regex` covers most PCRE constructs OTP code exercises (lookaround,
+//! backreferences, named groups, conditionals, atomic groups, possessive
+//! quantifiers, `\K`, POSIX classes, `\p{...}`, inline flags, comments -- all
+//! verified against OTP 29.0.1 in `tests/oracles/re_oracle.toml`). The two
+//! constructs it cannot do honestly:
+//!
+//! - **Whole-pattern recursion `(?R)` / `(?0)` raises an HONEST compile
+//!   error** (`reject_unsupported_pcre`). `fancy-regex` PARSES `(?R)` but does
+//!   NOT recurse, so a balanced-paren pattern matches the WRONG span -- a
+//!   silent wrong answer (the worst case). DREAM rejects it at compile time
+//!   (`{error, {Reason, Pos}}`); on the run path it degrades to `nomatch`,
+//!   never a wrong match. Probed OTP 29.0.1:
+//!   `re:run("(a(b)c)","\\((?:[^()]|(?R))*\\)")` -> `{match,[{0,7}]}`.
+//! - **Subroutine calls `(?1)`, `(?+1)`, `(?-1)`, `(?&name)`, `(?P>name)`
+//!   fail to compile** (an honest `fancy-regex` parse error surfaced as
+//!   `{error, _}`). OTP supports them; DREAM does not. This is a bounded gap,
+//!   not a silent-mismatch risk -- no extra guard needed.
 //!
 //! ## Bounded known divergences (probed OTP 29.0.1, fixed where tractable)
 //!
@@ -555,6 +583,56 @@ fn escape_regex_meta(c: char, out: &mut String) {
     }
 }
 
+/// Translate PCRE `\Q...\E` quotation blocks into the equivalent escaped
+/// literal run for the `fancy-regex` / `regex` engine, which does not support
+/// `\Q...\E` (it parse-errors on `\Q`).
+///
+/// Everything between `\Q` and `\E` is a literal string in PCRE2/OTP (probed
+/// OTP 29.0.1: `re:run("a.b","a\\Q.\\Eb",...)` -> `{match,[{0,3}]}`;
+/// `re:run("a.+b","\\Qa.+b\\E",...)` -> `{match,[{0,4}]}`). Each quoted char is
+/// re-emitted with metacharacter escaping (`escape_regex_meta`). An
+/// unterminated `\Q` (no closing `\E`) quotes to end-of-pattern, matching PCRE.
+///
+/// This must run FIRST in the rewrite pipeline so the later passes
+/// (`translate_backrefs`, `translate_ascii_classes`, `translate_pcre_quirks`,
+/// `rewrite_no_auto_capture`) never see the raw quoted text and misread a
+/// quoted `[` / `\g{` / `(` as a real metaconstruct. PCRE recognises `\Q`
+/// EVERYWHERE, including inside a character class (probed OTP 29.0.1:
+/// `re:run("]","[\\Q]")` raises because the `\Q` quotes the `]`, leaving the
+/// class unterminated), so the walk does not track class state -- every `\Q`
+/// is a quote start. Each quoted char is emitted via `escape_regex_meta`,
+/// which keeps `]`/`[`/`(` literal in both class and non-class contexts.
+fn translate_quote_blocks(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'Q') => {
+                chars.next(); // consume 'Q'
+                loop {
+                    match chars.next() {
+                        None => break, // unterminated \Q...\E -- quote to EOL
+                        Some('\\') if chars.peek() == Some(&'E') => {
+                            chars.next(); // consume 'E'
+                            break;
+                        }
+                        Some(c) => escape_regex_meta(c, &mut out),
+                    }
+                }
+            }
+            '\\' => {
+                // Any other escape: pass the backslash and its target verbatim.
+                out.push(ch);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn rewrite_no_auto_capture(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut chars = pattern.chars().peekable();
@@ -566,28 +644,12 @@ fn rewrite_no_auto_capture(pattern: &str) -> String {
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
-                // F1: detect `\Q...\E` quotation blocks.
-                // Everything between `\Q` and `\E` is literal in PCRE2;
-                // the Rust `regex` crate does not support `\Q...\E`, so we
-                // emit each character individually with metacharacter escaping.
-                if chars.peek() == Some(&'Q') {
-                    chars.next(); // consume 'Q'
-                    loop {
-                        match chars.next() {
-                            None => break, // unterminated \Q...\E -- stop at EOL
-                            Some('\\') if chars.peek() == Some(&'E') => {
-                                chars.next(); // consume 'E'
-                                break;
-                            }
-                            Some(c) => escape_regex_meta(c, &mut out),
-                        }
-                    }
-                } else {
-                    // Regular escape: pass through the backslash and the next char verbatim.
-                    out.push(ch);
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
+                // `\Q...\E` quotation blocks are expanded earlier by
+                // `translate_quote_blocks`, so they never reach here. Any
+                // escape is passed through with its target char verbatim.
+                out.push(ch);
+                if let Some(next) = chars.next() {
+                    out.push(next);
                 }
             }
             '[' if class_depth == 0 => {
@@ -709,7 +771,21 @@ fn translate_pcre_quirks(pat: &str) -> String {
                 break;
             }
             if c == b'[' {
-                // PCRE: `[` is always literal inside a class.
+                // A POSIX class `[:name:]` (e.g. `[[:alpha:]]`) is supported
+                // natively by `fancy-regex` and must pass through verbatim --
+                // escaping the inner `[` to `\[` would silently turn the POSIX
+                // class into a literal `[` plus `:name:`, so `[[:alpha:]]+`
+                // would `nomatch` where OTP matches (probed OTP 29.0.1:
+                // `re:run("abc123","[[:alpha:]]+",...)` -> `{match,[{0,3}]}`).
+                // Any other interior `[` (e.g. the `prim_tty` ANSI_REGEXP
+                // `[[\]()#;?]*`) is literal in PCRE and `fancy-regex` rejects
+                // it, so it still gets escaped to `\[`.
+                if let Some(end) = posix_class_end(bytes, i) {
+                    out.push_str(&pat[i..end]);
+                    i = end;
+                    continue;
+                }
+                // PCRE: a non-POSIX `[` is always literal inside a class.
                 out.push_str("\\[");
                 i += 1;
                 continue;
@@ -718,6 +794,39 @@ fn translate_pcre_quirks(pat: &str) -> String {
         }
     }
     out
+}
+
+/// If a POSIX character class `[:name:]` (optionally negated `[:^name:]`)
+/// begins at byte offset `start` (which is on a `[`), return the byte offset
+/// just past its closing `:]`. Otherwise return `None`.
+///
+/// PCRE2/OTP and `fancy-regex` both accept POSIX classes; only the
+/// equivalence (`[=...=]`) and collating (`[....]`) forms differ, and those
+/// are rejected by OTP too, so they are intentionally not special-cased here.
+fn posix_class_end(bytes: &[u8], start: usize) -> Option<usize> {
+    // Must be `[:` ...
+    if bytes.get(start) != Some(&b'[') || bytes.get(start + 1) != Some(&b':') {
+        return None;
+    }
+    let mut j = start + 2;
+    // Optional negation.
+    if bytes.get(j) == Some(&b'^') {
+        j += 1;
+    }
+    // Class name: ASCII letters. An empty name is not a POSIX class.
+    let name_start = j;
+    while bytes.get(j).is_some_and(u8::is_ascii_alphabetic) {
+        j += 1;
+    }
+    if j == name_start {
+        return None;
+    }
+    // Must close with `:]`.
+    if bytes.get(j) == Some(&b':') && bytes.get(j + 1) == Some(&b']') {
+        Some(j + 2)
+    } else {
+        None
+    }
 }
 
 /// Translate PCRE backreference syntaxes that `fancy-regex` does not read as
@@ -913,6 +1022,74 @@ fn ascii_class_for(esc: u8, in_class: bool) -> String {
     }
 }
 
+/// A regex-compile failure: either a real `fancy-regex` error, or an
+/// HONEST rejection of a PCRE2 feature `fancy-regex` does not faithfully
+/// support and would otherwise SILENTLY MISMATCH (the worst case -- a wrong
+/// regex answer). [`compile_error_reason`] renders both as OTP's
+/// `{MessageCharlist, Position}` shape.
+enum RegexError {
+    Fancy(fancy_regex::Error),
+    /// An unsupported PCRE2 construct: `(message, byte_offset_in_pattern)`.
+    Unsupported(&'static str, usize),
+}
+
+impl From<fancy_regex::Error> for RegexError {
+    fn from(e: fancy_regex::Error) -> Self {
+        RegexError::Fancy(e)
+    }
+}
+
+/// Reject PCRE2 constructs `fancy-regex` parses but matches WRONG, so that
+/// DREAM raises an honest compile error instead of silently returning a wrong
+/// match (a correctness/security bug). Returns the byte offset of the offending
+/// construct.
+///
+/// Whole-pattern recursion `(?R)` (and the equivalent `(?0)`) is the prime
+/// case: `fancy-regex` accepts `(?R)` as a token but does NOT recurse, so a
+/// balanced-paren pattern like `\((?:[^()]|(?R))*\)` matches the wrong span
+/// (probed OTP 29.0.1: `re:run("(a(b)c)", "\\((?:[^()]|(?R))*\\)")` ->
+/// `{match,[{0,7}]}`; fancy-regex yields `{2,3}` -- a silent wrong answer).
+/// `(?0)` already fails to compile in fancy-regex, but is rejected here too so
+/// the honest-error boundary is explicit rather than incidental.
+///
+/// Subroutine calls (`(?1)`, `(?+1)`, `(?&name)`, `(?P>name)`) already fail to
+/// compile in fancy-regex (an honest `{error, _}`), so they need no extra
+/// guard -- they are a documented bounded gap, not a silent-mismatch risk.
+///
+/// The walk honours `\\` escapes and skips character classes (a `(?R)` inside
+/// `[...]` is literal text, not a group).
+fn reject_unsupported_pcre(pat: &str) -> Result<(), RegexError> {
+    let bytes = pat.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            b'(' if !in_class && bytes.get(i + 1) == Some(&b'?') => {
+                // `(?R)` or `(?0)` -- whole-pattern recursion.
+                let tag = bytes.get(i + 2).copied();
+                if (tag == Some(b'R') || tag == Some(b'0')) && bytes.get(i + 3) == Some(&b')') {
+                    return Err(RegexError::Unsupported(
+                        "recursion (?R) is not supported by the DREAM regex engine",
+                        i,
+                    ));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
 /// Apply the [`CompileFlags`] pattern rewrites + `RegexBuilder` setters and
 /// build the regex. Shared by `re:compile/{1,2}` and the Path-B raw-pattern
 /// shape of `re:run/3`, `re:replace/4`, and `re:split/3` so that an inline
@@ -922,10 +1099,16 @@ fn ascii_class_for(esc: u8, in_class: bool) -> String {
 /// OTP compiles a string pattern inside `re:run/replace/split` with the
 /// compile options present in the same options list (erl_bif_re.c run path),
 /// so the run-side Path B must honour them rather than compiling flag-free.
-fn build_regex_with_flags(
-    pattern_str: &str,
-    flags: &CompileFlags,
-) -> Result<Regex, fancy_regex::Error> {
+fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Regex, RegexError> {
+    // `\Q...\E` quotation blocks are expanded first so later passes never
+    // misread the quoted literal text as metaconstructs. OTP/PCRE support
+    // `\Q...\E`; fancy-regex parse-errors on `\Q`.
+    let pattern_str = &translate_quote_blocks(pattern_str);
+    // Honest-error guard: reject PCRE2 constructs fancy-regex would silently
+    // mismatch (whole-pattern recursion `(?R)`). Run AFTER quote expansion so a
+    // quoted literal `\Q(?R)\E` (which OTP matches as the text `(?R)`) is not
+    // falsely rejected -- it is now escaped literals, not a real group.
+    reject_unsupported_pcre(pattern_str)?;
     // Pattern rewrites are applied in order: no_auto_capture first (on the
     // original source), then anchoring prefixes, then ungreedy, then
     // PCRE-quirks translation last -- matching `compile_inner`'s ordering so
@@ -975,7 +1158,7 @@ fn build_regex_with_flags(
     builder.ignore_whitespace(flags.ignore_whitespace);
     // `unicode` is the default and a no-op (see `compile_inner`).
     let _ = flags.unicode;
-    builder.build()
+    builder.build().map_err(RegexError::from)
 }
 
 /// Extract compile-time flags from a `re:run/3` (or replace/split) options
@@ -1059,7 +1242,7 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
     }
 }
 
-/// Build OTP's `re:compile` error reason from a `fancy-regex` error.
+/// Build OTP's `re:compile` error reason from a [`RegexError`].
 ///
 /// OTP shape (probed against OTP 29.0.1):
 /// `re:compile("[")` -> `{error, {"missing terminating ] for character
@@ -1068,11 +1251,15 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
 /// DREAM cannot reproduce PCRE2's exact wording (different engine), but it
 /// matches the *shape*: `{MessageCharlist, Position}`. The position comes
 /// from `fancy-regex`'s `ParseError` variant (a byte offset into the
-/// pattern); compile / runtime errors with no position report `0`.
-fn compile_error_reason(e: &fancy_regex::Error) -> Term {
+/// pattern), or from the [`RegexError::Unsupported`] honest-rejection offset;
+/// compile / runtime errors with no position report `0`.
+fn compile_error_reason(e: &RegexError) -> Term {
     let (msg, pos): (String, i64) = match e {
-        fancy_regex::Error::ParseError(p, inner) => (inner.to_string(), *p as i64),
-        other => (other.to_string(), 0),
+        RegexError::Fancy(fancy_regex::Error::ParseError(p, inner)) => {
+            (inner.to_string(), *p as i64)
+        }
+        RegexError::Fancy(other) => (other.to_string(), 0),
+        RegexError::Unsupported(msg, pos) => ((*msg).to_string(), *pos as i64),
     };
     let msg_charlist = msg
         .chars()
@@ -3077,49 +3264,51 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // F1 -- \Q...\E quotation block handling (rewrite_no_auto_capture)
-    // OTP: PCRE2 pcre2pattern(3) "Quoted substrings" section.
+    // F1 -- \Q...\E quotation block handling (translate_quote_blocks)
+    // OTP: PCRE2 pcre2pattern(3) "Quoted substrings" section. The `\Q...\E`
+    // expansion is an always-on pipeline pass (it must apply with or without
+    // the `no_auto_capture` option), so it lives in `translate_quote_blocks`
+    // and runs FIRST -- ahead of `rewrite_no_auto_capture` and the other
+    // translations -- so a quoted metachar is never misread as a metaconstruct.
     // -----------------------------------------------------------------------
 
     // \Qabc\E: plain literal span -- no metacharacters, passes through as-is.
     #[test]
-    fn rewrite_no_auto_capture_q_e_plain_literal() {
-        // \Qabc\E should emit `abc` verbatim (no regex meta involved).
-        let out = rewrite_no_auto_capture(r"\Qabc\E");
+    fn quote_block_plain_literal() {
+        let out = translate_quote_blocks(r"\Qabc\E");
         assert_eq!(out, "abc");
     }
 
-    // \Q(foo)\E: parens inside the quotation must not be rewritten to `(?:`.
-    // Before the fix, the `(` after `\Q` fell through to the group-rewrite arm.
+    // \Q(foo)\E: parens inside the quotation must be escaped to literals, so a
+    // later `rewrite_no_auto_capture` (or the group parser) never sees a `(`.
     #[test]
-    fn rewrite_no_auto_capture_q_e_parens_not_rewritten() {
-        let out = rewrite_no_auto_capture(r"\Q(foo)\E");
+    fn quote_block_parens_escaped() {
+        let out = translate_quote_blocks(r"\Q(foo)\E");
         // `(` and `)` are metacharacters -> escaped as `\(` and `\)`.
         assert_eq!(out, r"\(foo\)");
     }
 
-    // \Q[\E: bracket inside quotation must be escaped so the Rust `regex`
-    // crate does not treat it as the start of a character class.
+    // \Q[\E: bracket inside quotation must be escaped so the engine does not
+    // treat it as the start of a character class.
     #[test]
-    fn rewrite_no_auto_capture_q_e_bracket_escaped() {
-        let out = rewrite_no_auto_capture(r"\Q[\E");
+    fn quote_block_bracket_escaped() {
+        let out = translate_quote_blocks(r"\Q[\E");
         assert_eq!(out, r"\[");
     }
 
     // Unterminated \Q (no \E) -- consume to end of pattern without panic.
     #[test]
-    fn rewrite_no_auto_capture_q_unterminated_survives() {
-        // `\Qabc` with no closing `\E` should emit `abc` and not panic.
-        let out = rewrite_no_auto_capture(r"\Qabc");
+    fn quote_block_unterminated_survives() {
+        let out = translate_quote_blocks(r"\Qabc");
         assert_eq!(out, "abc");
     }
 
-    // \Q...\E followed by a capturing group: the group after \E is still rewritten.
+    // \Q...\E followed by a capturing group: after the quote pass, the group
+    // survives unchanged for `rewrite_no_auto_capture` to demote to `(?:x)`.
     #[test]
-    fn rewrite_no_auto_capture_q_e_then_group() {
-        // `\Qabc\E(x)` -- `abc` is literal, `(x)` is a capturing group and should
-        // be demoted to `(?:x)` by no_auto_capture.
-        let out = rewrite_no_auto_capture(r"\Qabc\E(x)");
+    fn quote_block_then_no_auto_capture_group() {
+        // The pipeline order is translate_quote_blocks -> rewrite_no_auto_capture.
+        let out = rewrite_no_auto_capture(&translate_quote_blocks(r"\Qabc\E(x)"));
         assert_eq!(out, r"abc(?:x)");
     }
 
@@ -3163,7 +3352,7 @@ mod tests {
     #[test]
     fn escape_regex_meta_does_not_escape_ampersand_or_tilde() {
         // A `\Q...\E` span containing `&` and `~` -- neither should be backslash-escaped.
-        let out = rewrite_no_auto_capture(r"\Qfoo&bar~baz\E");
+        let out = translate_quote_blocks(r"\Qfoo&bar~baz\E");
         // All characters are literals; only regex metachars in the span would be escaped.
         assert_eq!(out, "foo&bar~baz");
     }
@@ -4370,5 +4559,161 @@ mod tests {
             "dupnames must still compile, got {:?}",
             r
         );
+    }
+
+    // -- PCRE feature boundary: honest error on silent-mismatch features ------
+    //
+    // OTP's PCRE2 supports whole-pattern recursion `(?R)`; the `fancy-regex`
+    // engine PARSES `(?R)` but does not recurse, so a balanced-paren pattern
+    // matches the WRONG span (a silent wrong answer -- the worst case). DREAM
+    // must instead raise an HONEST compile error. Probed OTP 29.0.1:
+    // `re:run("(a(b)c)","\\((?:[^()]|(?R))*\\)")` -> `{match,[{0,7}]}`;
+    // raw fancy-regex yields `{2,3}` (the inner `(b)`).
+
+    /// `(?R)` recursion: `re:compile` returns `{error, {Reason, Pos}}` -- the
+    /// OTP `re:compile` error shape (charlist message + integer position).
+    #[test]
+    fn recursion_paren_r_is_honest_compile_error() {
+        let r = bif_re_compile_1_inner(bin(r"\((?:[^()]|(?R))*\)")).unwrap();
+        let reason = match r.view() {
+            ReprView::Tuple(e) if e.len() == 2 && is_error(&e[0]) => e[1].clone(),
+            _ => panic!("expected {{error, _}} for (?R) recursion, got {:?}", r),
+        };
+        // Reason is the OTP-shaped {Charlist, Position} 2-tuple.
+        match reason.view() {
+            ReprView::Tuple(parts) if parts.len() == 2 => {
+                assert!(
+                    matches!(parts[0].view(), ReprView::Cons(_, _)),
+                    "reason message must be a non-empty charlist, got {:?}",
+                    parts[0]
+                );
+                assert!(
+                    matches!(parts[1].view(), ReprView::Int(_)),
+                    "reason position must be an integer, got {:?}",
+                    parts[1]
+                );
+            }
+            _ => panic!("expected {{Charlist, Pos}} reason, got {:?}", reason),
+        }
+    }
+
+    /// The bare `(?R)` form is rejected too (offset 0).
+    #[test]
+    fn recursion_bare_r_is_honest_compile_error() {
+        let r = bif_re_compile_1_inner(bin(r"(?R)")).unwrap();
+        assert!(
+            matches!(r.view(), ReprView::Tuple(e) if e.len() == 2 && is_error(&e[0])),
+            "bare (?R) must be {{error, _}}, got {:?}",
+            r
+        );
+    }
+
+    /// On the run path a `(?R)` pattern degrades to `nomatch` (an honest
+    /// non-match), NEVER a `{match, _}` with the wrong span. This is the
+    /// security-relevant assertion: no silent wrong answer escapes.
+    #[test]
+    fn recursion_run_is_nomatch_not_wrong_match() {
+        let r = bif_re_run_2_inner(bin("(a(b)c)"), bin(r"\((?:[^()]|(?R))*\)")).unwrap();
+        assert!(
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "nomatch"),
+            "(?R) run must be nomatch (not a wrong match), got {:?}",
+            r
+        );
+    }
+
+    /// A `(?R)` appearing as literal text INSIDE a character class is not a
+    /// recursion group and must still compile (it is `(`, `?`, `R`, `)` chars).
+    #[test]
+    fn literal_paren_r_in_class_still_compiles() {
+        let r = bif_re_compile_1_inner(bin(r"[(?R)]")).unwrap();
+        assert!(
+            matches!(r.view(), ReprView::Tuple(e) if e.len() == 2
+                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")),
+            "[(?R)] (literal class) must compile, got {:?}",
+            r
+        );
+    }
+
+    /// A `(?R)` that is QUOTED with `\Q...\E` is literal text, not recursion,
+    /// so the honest-error guard must NOT false-reject it (probed OTP 29.0.1:
+    /// `re:run("(?R)","\\Q(?R)\\E")` -> `{match,[{0,4}]}`). The rejection runs
+    /// after `translate_quote_blocks`, so the quoted `(?R)` is already escaped
+    /// literals by the time the guard sees it.
+    #[test]
+    fn quoted_recursion_compiles_and_is_literal() {
+        let r = bif_re_compile_1_inner(bin(r"\Q(?R)\E")).unwrap();
+        assert!(
+            matches!(r.view(), ReprView::Tuple(e) if e.len() == 2
+                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")),
+            "quoted \\Q(?R)\\E must compile (literal text), got {:?}",
+            r
+        );
+    }
+
+    /// The `prim_tty:ANSI_REGEXP` `[[\]()#;?]*` shape must still compile -- the
+    /// POSIX-class carve-out in `translate_pcre_quirks` must not regress the
+    /// generic literal-`[`-in-class escaping. (kernel/src/prim_tty.erl:146)
+    #[test]
+    fn prim_tty_ansi_regexp_still_compiles() {
+        let r = bif_re_compile_1_inner(bin(r"[[\]()#;?]*")).unwrap();
+        assert!(
+            matches!(r.view(), ReprView::Tuple(e) if e.len() == 2
+                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")),
+            "prim_tty ANSI_REGEXP must compile, got {:?}",
+            r
+        );
+    }
+
+    // -- helper unit tests ----------------------------------------------------
+
+    #[test]
+    fn posix_class_end_detects_posix_classes() {
+        // `[[:alpha:]]` -- the inner `[:alpha:]` starts at byte 1.
+        assert_eq!(posix_class_end(b"[[:alpha:]]", 1), Some(10));
+        // Negated `[:^digit:]`.
+        assert_eq!(posix_class_end(b"[[:^digit:]]", 1), Some(11));
+        // Not a POSIX class: bare nested `[` (prim_tty shape).
+        assert_eq!(posix_class_end(br"[[\]()]", 1), None);
+        // `[=a=]` equivalence class is NOT a `[:name:]` POSIX class.
+        assert_eq!(posix_class_end(b"[[=a=]]", 1), None);
+        // Empty name `[::]` is not a POSIX class.
+        assert_eq!(posix_class_end(b"[[::]]", 1), None);
+    }
+
+    #[test]
+    fn translate_quote_blocks_escapes_literals() {
+        // Quoted metacharacters become escaped literals.
+        assert_eq!(translate_quote_blocks(r"a\Q.+b\Ec"), r"a\.\+bc");
+        // Unterminated `\Q` quotes to end-of-pattern.
+        assert_eq!(translate_quote_blocks(r"a\Q.b"), r"a\.b");
+        // A `\Q` inside a character class IS a quote start in PCRE (probed OTP
+        // 29.0.1: `[\Q]` quotes the `]` and leaves the class unterminated), so
+        // the `]` is emitted escaped rather than closing the class.
+        assert_eq!(translate_quote_blocks(r"[\Q]"), r"[\]");
+        // No `\Q` -- pattern is unchanged.
+        assert_eq!(translate_quote_blocks(r"a(b)c"), r"a(b)c");
+    }
+
+    #[test]
+    fn reject_unsupported_pcre_only_rejects_recursion() {
+        assert!(matches!(
+            reject_unsupported_pcre(r"(?R)"),
+            Err(RegexError::Unsupported(_, 0))
+        ));
+        assert!(matches!(
+            reject_unsupported_pcre(r"\((?:[^()]|(?R))*\)"),
+            Err(RegexError::Unsupported(_, _))
+        ));
+        // `(?0)` whole-pattern recursion is rejected too.
+        assert!(matches!(
+            reject_unsupported_pcre(r"(?0)"),
+            Err(RegexError::Unsupported(_, 0))
+        ));
+        // Ordinary patterns and lookarounds pass.
+        assert!(reject_unsupported_pcre(r"foo(?=bar)").is_ok());
+        assert!(reject_unsupported_pcre(r"(?<=foo)bar").is_ok());
+        assert!(reject_unsupported_pcre(r"(abc)\1").is_ok());
+        // `(?R)` as literal class text is not a recursion group.
+        assert!(reject_unsupported_pcre(r"[(?R)]").is_ok());
     }
 }

@@ -147,3 +147,182 @@ pattern = "abc(?=abc)"
 capture = "first"
 capture_type = "index"
 expected = { kind = "match_groups", groups = [ { start = 0, len = 3 } ] }
+
+# --- PCRE-feature boundary deepening (re-pcre-deep-sweep) -------------------
+# Supported-feature parity: POSIX classes, \Q...\E quoting, atomic groups,
+# possessive quantifiers, conditionals, \K, \p{} unicode props, named-group
+# backrefs, inline flags, and comments all match OTP 29.0.1's PCRE2 results.
+# The honest-error boundary (recursion (?R), subroutine calls) is asserted in
+# the re.rs unit tests -- those return {error,_}/nomatch, not a {match,_} the
+# oracle schema models.
+
+[[entries]]
+name = "posix_alpha"
+subject = "abc123"
+pattern = "[[:alpha:]]+"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 3 } ] }
+
+[[entries]]
+name = "posix_digit"
+subject = "abc123"
+pattern = "[[:digit:]]+"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 3, len = 3 } ] }
+
+[[entries]]
+name = "posix_negated"
+subject = "abc123"
+pattern = "[[:^alpha:]]+"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 3, len = 3 } ] }
+
+[[entries]]
+name = "posix_two_classes"
+subject = "ab12!"
+pattern = "[[:alpha:][:digit:]]+"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 4 } ] }
+
+[[entries]]
+name = "quote_qe_meta"
+subject = "a.b"
+pattern = "a\\Q.\\Eb"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 3 } ] }
+
+[[entries]]
+name = "quote_qe_whole"
+subject = "a.+b"
+pattern = "\\Qa.+b\\E"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 4 } ] }
+
+[[entries]]
+name = "quote_qe_unterminated"
+subject = "a.b"
+pattern = "a\\Q.b"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 3 } ] }
+
+[[entries]]
+name = "quote_qe_special_only"
+subject = "x*y"
+pattern = "\\Q*\\E"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 1, len = 1 } ] }
+
+[[entries]]
+name = "atomic_group"
+subject = "abc"
+pattern = "(?>a)bc"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 3 } ] }
+
+[[entries]]
+name = "possessive_plus"
+subject = "aaa"
+pattern = "a++"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 3 } ] }
+
+[[entries]]
+name = "possessive_star"
+subject = "aaab"
+pattern = "a*+b"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 4 } ] }
+
+[[entries]]
+name = "conditional_group"
+subject = "ab"
+pattern = "(a)(?(1)b|c)"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 2 }, { start = 0, len = 1 } ] }
+
+[[entries]]
+name = "keep_k"
+subject = "foobar"
+pattern = "foo\\Kbar"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 3, len = 3 } ] }
+
+[[entries]]
+name = "unicode_prop_letter"
+subject = "abc123"
+pattern = "\\p{L}+"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 3 } ] }
+
+[[entries]]
+name = "unicode_prop_number"
+subject = "abc123"
+pattern = "\\p{N}+"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 3, len = 3 } ] }
+
+[[entries]]
+name = "named_backref_angle"
+subject = "foofoo"
+pattern = "(?<n>foo)\\k<n>"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 6 }, { start = 0, len = 3 } ] }
+
+[[entries]]
+name = "named_backref_P"
+subject = "foofoo"
+pattern = "(?P<n>foo)(?P=n)"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 6 }, { start = 0, len = 3 } ] }
+
+[[entries]]
+name = "inline_flag_caseless"
+subject = "FOO"
+pattern = "(?i)foo"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 3 } ] }
+
+[[entries]]
+name = "inline_flag_group"
+subject = "FOObar"
+pattern = "(?i:foo)bar"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 6 } ] }
+
+[[entries]]
+name = "comment_group"
+subject = "ab"
+pattern = "a(?#comment)b"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 2 } ] }
+
+# A `(?R)` that is QUOTED with \Q...\E is literal text, NOT recursion, so it
+# must still match (the honest-error guard must not false-reject it). Probed
+# OTP 29.0.1: re:run("(?R)","\\Q(?R)\\E") -> {match,[{0,4}]}.
+[[entries]]
+name = "quoted_recursion_is_literal"
+subject = "(?R)"
+pattern = "\\Q(?R)\\E"
+capture = "all"
+capture_type = "index"
+expected = { kind = "match_groups", groups = [ { start = 0, len = 4 } ] }
