@@ -1,0 +1,153 @@
+//! Differential battery for monitor / demonitor / link / unlink + exit-signal
+//! + DOWN-message semantics, driven end-to-end through the DREAM scheduler.
+//!
+//! # What this covers
+//!
+//! A single real `.beam` fixture (`monitor_link_signal_battery`) compiled from
+//! `.erl` against the `mise.toml`-pinned OTP (29.0.1) exercises the
+//! DREAM-owned signal surface and self-checks every observation against the
+//! value OTP produces, returning `pass` only on a full match. Each leg encodes
+//! an OTP-29.0.1-captured expectation; a mismatch crashes the fixture with a
+//! descriptive `{Tag, Got}` reason, so a divergence surfaces as a named
+//! `RunResult::Exception` rather than a silent wrong answer.
+//!
+//! Legs (every expected value verified live against OTP 29.0.1):
+//!
+//! - `{'DOWN', Ref, process, Pid, Reason}` with the 4th element a PID for a
+//!   pid-target monitor, and the exact reason term for `normal` / a crash
+//!   term / `killed` (`exit(P, kill)`).
+//! - `monitor` of an already-dead local pid -> immediate `noproc` DOWN (4th =
+//!   pid); of an unregistered local name -> immediate `noproc` DOWN whose 4th
+//!   element is `{Name, node()}`.
+//! - A name-target monitor reports `{Name, node()}` as the DOWN object even
+//!   when the name was unregistered before the target exited.
+//! - `demonitor(Ref, [info])` is `true` for an active monitor, `false` for one
+//!   that already fired or a made-up ref; `[flush]` scrubs a delivered DOWN.
+//! - `exit(P, kill)` is untrappable: a trapping target dies (its observer sees
+//!   `killed`), it does NOT receive `{'EXIT', _, killed}`.
+//! - `exit(P, normal)` to another process is a no-op.
+//! - A process that both links and monitors a crashing target receives the
+//!   `{'EXIT', ...}` BEFORE the `{'DOWN', ...}` (links walked before monitors).
+//! - `monitor(process, self())` returns a ref and fires no immediate DOWN.
+//!
+//! Compiles the fixture at test time (the `demonitor_flush.rs` pattern) so the
+//! battery lives next to the assertions it encodes and skips cleanly when the
+//! pinned OTP is not installed.
+//!
+//! OTP citations: `erts/emulator/beam/bif.c` (`monitor_2`, `demonitor_2`,
+//! `exit_2`); `erts/emulator/beam/erl_proc_sig_queue.c` (`handle_exit_signal`,
+//! `make_down_message` -- the `ERTS_ML_FLG_NAME` `{Name, node()}` object,
+//! lines ~4946-4959; the `kill -> killed` rewrite for `op == EXIT`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_term::ReprView;
+
+fn erlc_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
+    erlc.is_file().then_some(erlc)
+}
+
+fn unique_tmpdir(tag: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push(format!(
+        "dreamvm-mon-link-battery-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&p).expect("mkdir");
+    p
+}
+
+struct TableLowerer<'a>(&'a AtomTable);
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+const BATTERY_SRC: &str = include_str!("fixtures_src/monitor_link_signal_battery.erl");
+
+#[test]
+fn monitor_link_signal_battery_matches_otp() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("battery");
+    let erl = dir.join("monitor_link_signal_battery.erl");
+    std::fs::write(&erl, BATTERY_SRC).expect("write .erl");
+    let status = Command::new(&erlc)
+        .arg("-o")
+        .arg(&dir)
+        .arg(&erl)
+        .status()
+        .expect("spawn erlc");
+    assert!(status.success(), "erlc failed for the battery fixture");
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes =
+        std::fs::read(dir.join("monitor_link_signal_battery.beam")).expect("read fixture .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse fixture");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower fixture");
+    sched.register_module(Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // Drive to completion. On `Drained`, sleep so any `receive ... after`
+    // timer advances; bail after sustained no-progress to turn a hang into a
+    // failure rather than a wedge.
+    let mut consecutive_drains = 0;
+    let mut value = None;
+    for _ in 0..50_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, v) if pid == entry => {
+                value = Some(v);
+                break;
+            }
+            RunResult::Exception(pid, err) if pid == entry => {
+                panic!("battery fixture raised (DREAM diverged from OTP): {err:?}")
+            }
+            RunResult::Drained => {
+                consecutive_drains += 1;
+                if consecutive_drains >= 200 {
+                    panic!("battery fixture: scheduler drained without forward progress")
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            _ => consecutive_drains = 0,
+        }
+    }
+
+    let value = value.expect("battery fixture did not exit within the slot budget");
+    match value.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
+        other => panic!(
+            "battery fixture must return `pass` (every leg matched OTP 29.0.1); got {other:?}"
+        ),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

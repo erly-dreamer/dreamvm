@@ -3031,6 +3031,27 @@ fn bif_monitor_2(
     target: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
+    // `monitor/2` is `monitor/3` with no options -> no custom DOWN tag.
+    monitor_setup(caller, monitor_type, target, None, table)
+}
+
+/// Shared `monitor/2,3` setup. `tag` is the OTP 24+ `{tag, T}` custom DOWN tag
+/// (already off-heap-detached by the caller); `None` -> the default `'DOWN'`.
+///
+/// The tag is registered in `ProcessTable::monitor_tags` IMMEDIATELY after the
+/// monitor ref is minted, BEFORE any setup branch can fire -- so a synchronous
+/// `noproc` DOWN (dead pid, or an unregistered local name) carries the custom
+/// tag too, matching OTP. (OTP threads the tag onto the monitor data before
+/// `erts_monitor_create`, so `make_down_message` reads it on every DOWN,
+/// including the immediate `before_alive` one;
+/// `erts/emulator/beam/bif.c::erts_monitor` / `erl_proc_sig_queue.c`.)
+fn monitor_setup(
+    caller: &Pid,
+    monitor_type: Term,
+    target: Term,
+    tag: Option<Term>,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
     // Supported types: `process` (full), `time_offset` (benign stub).
     // OTP also supports `port` (deferred -- requires PortTable wiring).
     //
@@ -3070,6 +3091,17 @@ fn bif_monitor_2(
     let mref = fresh_ref();
     let term_ref = Term::reference(Ref::new(mref.clone()));
     let caller_erl = caller.inner().clone();
+
+    // Register the custom DOWN tag BEFORE any setup branch runs. The dead-pid
+    // and unregistered-name branches fire an immediate `noproc` DOWN inline; if
+    // the tag were stored only after `monitor_setup` returns (the old
+    // `monitor/3` ordering), those immediate DOWNs would have already been
+    // built with the default `'DOWN'` tag. The tag is already off-heap
+    // (detached by `bif_monitor_3`), so storing it here shares no collectable
+    // arena with the monitoring process.
+    if let Some(tag_off) = tag {
+        table.monitor_tags.insert(mref.clone(), tag_off);
+    }
 
     // `monitor_name` is `Some(Name)` when the monitor is created by a
     // registered name (the bare-atom or local `{Name, Node}` form). OTP keeps
@@ -3337,8 +3369,23 @@ fn bif_monitor_3(
     // Parse options.
     let options = parse_monitor_opts(&opts)?;
 
-    // Delegate to the 2-arg body (shared monitor setup).
-    let result = bif_monitor_2_inner(caller, monitor_type, target, table)?;
+    // OTP 24+ `{tag, T}`: detach the custom DOWN tag off-heap (it is retained
+    // until the monitor fires/demonitors, so it must not share the monitoring
+    // process's collectable arena) and hand it to `monitor_setup`, which
+    // registers it in `ProcessTable::monitor_tags` BEFORE any setup branch
+    // runs. Registering it up front is load-bearing: the dead-pid and
+    // unregistered-name branches fire an immediate `noproc` DOWN inline, and
+    // OTP carries the custom tag on that immediate DOWN too -- so the tag must
+    // be in place before the DOWN is built, not after `monitor_setup` returns.
+    let tag = options.tag.map(|t| {
+        let tag_off = t.copy_into(&mut Arena::off_heap());
+        tag_off.debug_assert_off_heap("erlang:monitor/3 tag");
+        tag_off
+    });
+
+    // Shared monitor setup (mints the ref, registers the tag, wires the
+    // monitor / fires any immediate DOWN).
+    let result = monitor_setup(caller, monitor_type, target, tag, table)?;
 
     if options.has_alias {
         // Register the returned ref as an alias pointing to the caller.
@@ -3350,18 +3397,6 @@ fn bif_monitor_3(
             let caller_erl = caller.inner().clone();
             table.alias_table.insert(r.inner().clone(), caller_erl);
         }
-    }
-
-    // OTP 24+ `{tag, T}`: record the custom DOWN tag keyed by the monitor ref so
-    // the DOWN-build sites use it instead of `'DOWN'`. Detach off-heap -- the tag
-    // is retained until the monitor fires/demonitors, so it must not share the
-    // monitoring process's collectable arena.
-    if let Some(tag) = options.tag
-        && let ReprView::Ref(r) = result.view()
-    {
-        let tag_off = tag.copy_into(&mut Arena::off_heap());
-        tag_off.debug_assert_off_heap("erlang:monitor/3 tag");
-        table.monitor_tags.insert(r.inner().clone(), tag_off);
     }
 
     Ok(result)
@@ -3385,8 +3420,10 @@ struct MonitorOpts {
 ///   sub-options as `explicit_unalias` (alias stays until `unalias/1` or
 ///   `demonitor`). See module doc Deferrals for the reply auto-deactivation
 ///   deferral.
-/// - `{tag, Atom}`: customises the DOWN message tag. Accepted and silently
-///   ignored (DREAM always sends `'DOWN'`; OTP tag support is deferred).
+/// - `{tag, T}`: customises the DOWN message's first element (OTP 24+). The
+///   tag is recorded in `ProcessTable::monitor_tags` by `monitor_setup` and
+///   used by every DOWN-build site -- the live-exit DOWN AND the immediate
+///   `noproc` DOWN (dead pid / unregistered name). Any term is a valid tag.
 /// - `priority` (bare atom): accepted and silently ignored. OTP sets the
 ///   `ERTS_ML_FLG_PRIO_ML` emulator flag, causing the monitor DOWN signal to
 ///   be delivered to the front of the receiver's signal queue (priority
@@ -7562,12 +7599,21 @@ fn deliver_immediate_down_term(
     table: &mut ProcessTable,
 ) {
     let caller_erl = caller.inner().clone();
+    // OTP 24+ `{tag, T}`: an immediate `noproc` DOWN (dead pid / unregistered
+    // name) carries the monitor's custom first-element tag too, not just the
+    // DOWNs fired on a later exit. `monitor_setup` registered the tag in
+    // `monitor_tags` before this fires; consume it here (one-shot, mirroring
+    // the live-exit DOWN path in `ProcessTable::exit_process`).
+    let tag = table
+        .monitor_tags
+        .remove(mref)
+        .unwrap_or_else(|| cached_atom!("DOWN"));
     if let Some(caller_proc) = table.get_mut(&caller_erl) {
         let reason_atom =
             erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("reason atom must parse");
         let reason_term = Term::atom_indexed(dreamvm_term::AtomIndex::pack(reason_atom, 0, 0));
         let down = Term::tuple(vec![
-            cached_atom!("DOWN"),
+            tag,
             Term::reference(Ref::new(mref.clone())),
             cached_atom!("process"),
             target.clone(),
@@ -14471,6 +14517,119 @@ mod tests {
             ReprView::Ref(_) => {}
             other => panic!("monitor/3 [priority] must return a Ref, got {other:?}"),
         }
+    }
+
+    /// Extract the first element (the tag) of the sole DOWN message in a
+    /// process's mailbox.
+    fn sole_down_tag(pt: &ProcessTable, pid: &ErlPid) -> Term {
+        let proc = pt.get(pid).expect("process exists");
+        let msgs = proc.mailbox.peek_all();
+        assert_eq!(msgs.len(), 1, "expected exactly one DOWN message");
+        let ReprView::Tuple(elems) = msgs[0].view() else {
+            panic!("DOWN message must be a tuple, got {:?}", msgs[0]);
+        };
+        assert_eq!(elems.len(), 5, "DOWN tuple must be a 5-tuple");
+        elems[0].clone()
+    }
+
+    /// `monitor/3` with `{tag, T}` on an already-DEAD local pid: the immediate
+    /// `noproc` DOWN must carry the custom tag as its first element, not the
+    /// default `'DOWN'`. (Differentially verified against OTP 29.0.1:
+    /// `monitor(process, DeadPid, [{tag, deadtag}])` yields
+    /// `{deadtag, Ref, process, DeadPid, noproc}`.)
+    ///
+    /// Failing-first proof of the immediate-DOWN tag-ordering fix: the tag is
+    /// now registered in `monitor_tags` BEFORE the immediate DOWN fires, so the
+    /// dead-pid path picks it up. The pre-fix code registered the tag only
+    /// after `monitor_setup` returned, so this immediate DOWN was always
+    /// `'DOWN'`.
+    ///
+    /// OTP: `make_down_message` reads the monitor's tag on every DOWN, incl.
+    /// the `before_alive` immediate one (`erl_proc_sig_queue.c`).
+    #[test]
+    fn monitor_3_tag_on_dead_pid_immediate_down() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
+        // Dead PID: same node, id never registered.
+        let dead_erl = ErlPid::new(
+            caller_erl.node().clone(),
+            caller_erl.id() + 10_000,
+            caller_erl.serial(),
+            caller_erl.creation(),
+        );
+        let dead_term = Term::pid(Pid::new(dead_erl));
+
+        // opts: [{tag, deadtag}]
+        let tag_key = Term::atom_indexed(at.intern("tag").unwrap());
+        let tag_val = Term::atom_indexed(at.intern("deadtag").unwrap());
+        let opts = Term::cons(Term::tuple(vec![tag_key, tag_val]), Term::nil());
+
+        bif_monitor_3_inner(&caller, process_atom, dead_term, opts, &mut pt).unwrap();
+
+        let tag = sole_down_tag(&pt, &caller_erl);
+        assert!(
+            is_atom_named(&tag, "deadtag"),
+            "immediate noproc DOWN for a dead pid must carry the custom tag \
+             `deadtag`, not the default `'DOWN'`; got {tag:?}"
+        );
+    }
+
+    /// `monitor/3` with `{tag, T}` on an UNREGISTERED name: the immediate
+    /// `noproc` DOWN must carry the custom tag AND the `{Name, node()}` object.
+    /// (Differentially verified against OTP 29.0.1:
+    /// `monitor(process, never_reg, [{tag, t2}])` yields
+    /// `{t2, Ref, process, {never_reg, node()}, noproc}`.)
+    ///
+    /// This exercises the combined custom-tag + name-object immediate-DOWN
+    /// path (`ProcessTable::deliver_immediate_named_down`).
+    #[test]
+    fn monitor_3_tag_on_unregistered_name_immediate_down() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
+        let no_such = Term::atom_indexed(at.intern("never_reg_name").unwrap());
+
+        // opts: [{tag, t2}]
+        let tag_key = Term::atom_indexed(at.intern("tag").unwrap());
+        let tag_val = Term::atom_indexed(at.intern("t2").unwrap());
+        let opts = Term::cons(Term::tuple(vec![tag_key, tag_val]), Term::nil());
+
+        bif_monitor_3_inner(&caller, process_atom, no_such, opts, &mut pt).unwrap();
+
+        // The sole DOWN message: first element is the custom tag, fourth is
+        // still the `{Name, node()}` object (the name override is not lost when
+        // a custom tag is present). Extracted inline because `sole_down_object`
+        // asserts the default `'DOWN'` first element, which a tagged DOWN does
+        // not carry.
+        let proc = pt.get(&caller_erl).expect("caller exists");
+        let msgs = proc.mailbox.peek_all();
+        assert_eq!(msgs.len(), 1, "expected exactly one DOWN message");
+        let ReprView::Tuple(elems) = msgs[0].view() else {
+            panic!("DOWN message must be a tuple, got {:?}", msgs[0]);
+        };
+        assert_eq!(elems.len(), 5, "DOWN tuple must be a 5-tuple");
+        assert!(
+            is_atom_named(&elems[0], "t2"),
+            "immediate noproc DOWN for an unregistered name must carry the \
+             custom tag `t2`; got {:?}",
+            elems[0]
+        );
+        let ReprView::Tuple(parts) = elems[3].view() else {
+            panic!(
+                "name-monitor DOWN object must be a tuple, got {:?}",
+                elems[3]
+            );
+        };
+        assert_eq!(parts.len(), 2, "object must be a {{Name, Node}} 2-tuple");
+        assert!(
+            is_atom_named(&parts[0], "never_reg_name"),
+            "first element of the object must be the name atom"
+        );
     }
 
     /// `demonitor/2` removes the alias entry for a ref created by `monitor/3

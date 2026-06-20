@@ -314,8 +314,16 @@ in `ProcessBifTable` bridge the interp dispatch path.
     `noconnection` if the peer is unreachable. (Previously this form raised
     `badarg`, breaking the canonical "monitor a named server on another node"
     pattern + `gen_server:call({Name, Node}, ...)` timeout safety.)
-- `erlang:monitor/3` -- 3-arg form per OTP 25+. Alias options raise
-  `badarg` (deferred); tag option silently accepted.
+- `erlang:monitor/3` -- 3-arg form per OTP 24+. `{alias, _}` registers the
+  returned ref as an alias (`Process::alias_table`); `{tag, T}` customises the
+  DOWN message's first element. The tag is registered in
+  `ProcessTable::monitor_tags` by `monitor_setup` BEFORE any setup branch runs,
+  so it is honoured on EVERY DOWN -- the live-exit DOWN AND the immediate
+  `noproc` DOWN for a dead pid / unregistered name (matching OTP's
+  `make_down_message`, which reads the monitor tag on the `before_alive`
+  immediate DOWN too). Earlier the tag was stored only after the setup
+  returned, so the immediate `noproc` DOWN always carried the default `'DOWN'`
+  -- a divergence from OTP 29.0.1 closed by the monitor/link/signal sweep.
 - `erlang:demonitor/1` -- cancels monitor. OTP `bif.c` `demonitor_1`.
   `erl_proc_sig_queue.h:180`.
 - `erlang:demonitor/2` -- with `[flush]` and/or `[info]` options.

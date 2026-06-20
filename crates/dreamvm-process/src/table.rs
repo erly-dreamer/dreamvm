@@ -3146,12 +3146,25 @@ impl ProcessTable {
             erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("reason atom must parse");
         let reason_term = Term::atom_indexed(AtomIndex::pack(reason_atom, 0, 0));
         let object = crate::signal_queue::name_node_object(name, &local_node);
-        let down = crate::signal_queue::down_message_with_object(
-            monitor_ref,
-            object,
-            reason_term,
-            &self.atom_table,
-        );
+        // OTP 24+ `{tag, T}`: an immediate `noproc` DOWN for an unregistered
+        // name carries the monitor's custom first-element tag too. The tag was
+        // registered in `monitor_tags` by `monitor_setup` before this fires;
+        // consume it one-shot (mirroring the live-exit name-target DOWN path).
+        let down = match self.monitor_tags.remove(monitor_ref) {
+            Some(tag) => crate::signal_queue::down_message_with_object_tagged(
+                monitor_ref,
+                tag,
+                object,
+                reason_term,
+                &self.atom_table,
+            ),
+            None => crate::signal_queue::down_message_with_object(
+                monitor_ref,
+                object,
+                reason_term,
+                &self.atom_table,
+            ),
+        };
         if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
             observer_proc.push_with_token(down, None);
             if observer_proc.status == ProcessStatus::Waiting {
