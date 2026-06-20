@@ -202,6 +202,24 @@ pub enum Pattern {
     /// `db_match_compile` walks the head with `dmc_one_term` which handles
     /// list cells (`erl_db_util.c`, the `is_list` arm).
     Cons(Box<Pattern>, Box<Pattern>),
+    /// Map pattern `#{K1 => P1, ...}`: a SUBSET match. The object must be a
+    /// map that contains every key `Ki` (a ground term, not a variable), and
+    /// the value stored under `Ki` must match the sub-pattern `Pi`. Extra keys
+    /// in the object are ignored; an empty map pattern matches any map.
+    ///
+    /// Keys are ground terms resolved at compile time: a `'$N'` variable or
+    /// `'_'` wildcard in key position is a compile error
+    /// (`erl_db_util.c:1790` "Variable found in map key." / "Underscore found
+    /// in map key."). Values are full sub-patterns (bind variables, nest, etc.).
+    /// Probed on OTP 29.0.1: `[{#{a=>'$1'},[],['$1']}]` over `#{a=>1,b=>2}`
+    /// selects `1`; a missing key excludes the row; a non-map object excludes
+    /// the row (no exception).
+    ///
+    /// OTP source: `dmc_one_term` flatmap/hashmap arm (`erl_db_util.c:1782`):
+    /// emits `matchMap`/`matchKey` and recurses into each value with
+    /// `dmc_one_term`. The runtime `matchKey` looks the key up in the object
+    /// map and fails the clause when absent.
+    Map(Vec<(Term, Pattern)>),
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +425,23 @@ pub enum Expr {
     /// `{a,1,2}` -> `[[1,2]]`; `[['$2'|'$3']]` -> `[[1|2]]`.
     List(Box<Expr>, Box<Expr>),
 
+    /// A map constructor `#{K1 => V1, ...}` in expression position. BOTH the
+    /// key and the value of every entry are full expressions: a `'$N'`
+    /// substitutes its bound value, a call form is evaluated, a `{const, X}`
+    /// embeds a literal. The resulting map has the evaluated keys and values.
+    ///
+    /// Unlike the head map PATTERN (where keys are ground and a variable key is
+    /// a compile error), a body map key MAY be a variable or computed value:
+    /// OTP's `dmc_map` (`erl_db_util.c:4411`) compiles each key and value
+    /// through `dmc_expr`. Probed on OTP 29.0.1: body `[#{'$1'=>'$2'}]` over
+    /// `{x,k1,9}` builds `#{k1=>9}`; `[#{{'+','$1','$2'}=>'$3'}]` builds
+    /// `#{3=>9}`. A failing value substitutes `'EXIT'` in body position
+    /// (matchCatch); a failing value or key is guard-fail in guard position.
+    ///
+    /// OTP source: `dmc_map` (`erl_db_util.c:4411`) emits `matchMkFlatMap` /
+    /// `matchMkHashMap` after pushing each compiled key+value pair.
+    Map(Vec<(Expr, Expr)>),
+
     // --- Arithmetic (OTP guard_tab[] `am_Plus/Minus/Times/Div/div/rem`) ---
     /// `{'+', A, B}` -- addition. `am_Plus` / `splus_2`.
     /// `None` on non-number arguments. OTP: `erl_arith.c::erts_mixed_plus`.
@@ -496,12 +531,12 @@ pub enum Expr {
     /// OTP: `erl_map.c::map_size_1`.
     MapSize(Box<Expr>),
     /// `{'map_get', Key, MapExpr}` -- the value stored under `Key` in the map
-    /// produced by `MapExpr`. `None` (guard-fail) when `MapExpr` is not a map
-    /// (OTP `badmap`) or the key is absent (OTP `badkey`). Probed on OTP
-    /// 29.0.1: in a guard, a missing key or non-map excludes the row; in a
-    /// body OTP substitutes `'EXIT'` (the body do_catch model, a separate
-    /// chunk -- DREAM excludes the row in both positions for now, consistent
-    /// with the existing body-failure divergence).
+    /// produced by `MapExpr`. `eval_expr` returns `None` when `MapExpr` is not
+    /// a map (OTP `badmap`) or the key is absent (OTP `badkey`). Probed on OTP
+    /// 29.0.1: in a GUARD, a missing key or non-map excludes the row; in a
+    /// BODY, OTP substitutes `'EXIT'` (the body do_catch model). DREAM matches
+    /// both: the `None` excludes the row in guard position, and
+    /// `eval_expr_body`'s catch-all substitutes `'EXIT'` in body position.
     /// OTP: `guard_tab[]` `am_map_get` / `map_get_2` (`erl_map.c::maps_get_2`).
     MapGet(Box<Expr>, Box<Expr>),
     /// `{'node'}` -- the local node's sysname (`node/0`).
@@ -1134,8 +1169,38 @@ fn compile_pattern(t: &Term) -> Result<Pattern, String> {
             let tail = compile_pattern(cell_t)?;
             Ok(Pattern::Cons(Box::new(head), Box::new(tail)))
         }
+        // Map pattern `#{K => P, ...}` -- a subset match. Each key must be a
+        // ground term: a `'$N'` variable or `'_'` wildcard in key position is
+        // a compile error (OTP erl_db_util.c:1790). Each value is a
+        // sub-pattern. Both Repr::Map (sorted) and Repr::HamtMap (large) are
+        // handled; the entry order is irrelevant to a subset match.
+        ReprView::Map(sm) => compile_map_pattern(sm.iter().map(|(k, v)| (k.clone(), v.clone()))),
+        ReprView::HamtMap(hamt) => {
+            compile_map_pattern(hamt.iter().map(|(k, v)| (k.clone(), v.clone())))
+        }
         _ => Ok(Pattern::Literal(t.clone())),
     }
+}
+
+/// Compile the key/value entries of a map head pattern.
+///
+/// Rejects a `'$N'` variable or `'_'` wildcard in key position (OTP:
+/// "Variable found in map key." / "Underscore found in map key.",
+/// `erl_db_util.c:1790`); values are compiled as sub-patterns.
+fn compile_map_pattern(entries: impl Iterator<Item = (Term, Term)>) -> Result<Pattern, String> {
+    let mut pairs = Vec::new();
+    for (k, v) in entries {
+        if let Some(name) = atom_name(&k) {
+            if name == "_" {
+                return Err("Underscore found in map key.".to_string());
+            }
+            if parse_dollar_var(&name).is_some() {
+                return Err("Variable found in map key.".to_string());
+            }
+        }
+        pairs.push((k, compile_pattern(&v)?));
+    }
+    Ok(Pattern::Map(pairs))
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,8 +1486,26 @@ fn compile_expr(t: &Term) -> Result<Expr, String> {
             let tail = compile_expr(cell_t)?;
             Ok(Expr::List(Box::new(head), Box::new(tail)))
         }
+        // Map constructor `#{K => V, ...}` in expression position: BOTH key and
+        // value are full expressions (dmc_map, erl_db_util.c:4411). Unlike a
+        // head pattern, a variable key is legal here. Both Repr::Map and
+        // Repr::HamtMap are handled.
+        ReprView::Map(sm) => compile_map_expr(sm.iter().map(|(k, v)| (k.clone(), v.clone()))),
+        ReprView::HamtMap(hamt) => {
+            compile_map_expr(hamt.iter().map(|(k, v)| (k.clone(), v.clone())))
+        }
         _ => Ok(Expr::Literal(t.clone())),
     }
+}
+
+/// Compile the key/value entries of a map constructor expression. Both the key
+/// and the value of each entry are full expressions (OTP `dmc_map`).
+fn compile_map_expr(entries: impl Iterator<Item = (Term, Term)>) -> Result<Expr, String> {
+    let mut pairs = Vec::new();
+    for (k, v) in entries {
+        pairs.push((compile_expr(&k)?, compile_expr(&v)?));
+    }
+    Ok(Expr::Map(pairs))
 }
 
 // ---------------------------------------------------------------------------
@@ -1753,6 +1836,28 @@ fn match_pattern(pat: &Pattern, term: &Term, bindings: &mut Vec<Option<Term>>) -
             };
             match_pattern(head_pat, cell_h, bindings) && match_pattern(tail_pat, cell_t, bindings)
         }
+        // Map subset match: the object must be a map; every pattern key must be
+        // present with a value that matches the sub-pattern. Extra object keys
+        // are ignored. A non-map object fails (no exception). An empty map
+        // pattern `#{}` matches any map but NOT a non-map (probed on OTP
+        // 29.0.1), so the is-a-map check precedes the per-key check.
+        Pattern::Map(pairs) => {
+            term.is_map()
+                && pairs.iter().all(|(key, val_pat)| {
+                    map_lookup(term, key).is_some_and(|v| match_pattern(val_pat, &v, bindings))
+                })
+        }
+    }
+}
+
+/// Look up `key` in a map term, returning the stored value. `None` when `term`
+/// is not a map or the key is absent. Handles both `Repr::Map` (sorted) and
+/// `Repr::HamtMap` (large).
+fn map_lookup(term: &Term, key: &Term) -> Option<Term> {
+    match term.view() {
+        ReprView::Map(sm) => sm.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()),
+        ReprView::HamtMap(hamt) => hamt.get(key).cloned(),
+        _ => None,
     }
 }
 
@@ -1762,6 +1867,12 @@ fn max_var_in_pattern(pat: &Pattern) -> u32 {
         Pattern::Variable(n) => *n,
         Pattern::Tuple(pats) => pats.iter().map(max_var_in_pattern).max().unwrap_or(0),
         Pattern::Cons(h, t) => max_var_in_pattern(h).max(max_var_in_pattern(t)),
+        // Keys are ground; only the value sub-patterns bind variables.
+        Pattern::Map(pairs) => pairs
+            .iter()
+            .map(|(_, p)| max_var_in_pattern(p))
+            .max()
+            .unwrap_or(0),
     }
 }
 
@@ -1793,6 +1904,12 @@ fn collect_bound_vars(pat: &Pattern, out: &mut std::collections::HashSet<u32>) {
         Pattern::Cons(h, t) => {
             collect_bound_vars(h, out);
             collect_bound_vars(t, out);
+        }
+        // Keys are ground; only the value sub-patterns bind variables.
+        Pattern::Map(pairs) => {
+            for (_, p) in pairs {
+                collect_bound_vars(p, out);
+            }
         }
     }
 }
@@ -1831,6 +1948,13 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
         Expr::List(head, tail) => {
             check_expr_vars(head, bound)?;
             check_expr_vars(tail, bound)
+        }
+        Expr::Map(pairs) => {
+            for (k, v) in pairs {
+                check_expr_vars(k, bound)?;
+                check_expr_vars(v, bound)?;
+            }
+            Ok(())
         }
         Expr::Add(a, b)
         | Expr::Sub(a, b)
@@ -2271,6 +2395,19 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
             let t = eval_expr(tail, obj, bindings, env)?;
             Some(Term::cons(h, t))
         }
+        // `#{K => V, ...}` -- map constructor. Evaluate every key and value;
+        // a guard-fail (None) on any sub-expression propagates. `map_from_pairs`
+        // applies OTP's last-value-wins rule on duplicate keys and the
+        // sorted/HAMT split. OTP: dmc_map / matchMkFlatMap (erl_db_util.c:4411).
+        Expr::Map(pairs) => {
+            let mut kvs = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                let kv = eval_expr(k, obj, bindings, env)?;
+                let vv = eval_expr(v, obj, bindings, env)?;
+                kvs.push((kv, vv));
+            }
+            Some(Term::map_from_pairs(kvs))
+        }
         // `{element, N, E}` -- 1-based tuple element.
         // `None` when E is not a tuple or N is out of range.
         // OTP: `element_2` raises badarg; match-spec guard catches it.
@@ -2662,6 +2799,24 @@ fn eval_expr_body(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEn
             let t = eval_expr_body(tail, obj, bindings, env);
             Term::cons(h, t)
         }
+        // Map constructor `#{K => V, ...}`: build the map even when some key or
+        // value fails. Each sub-expression evaluates in body-catch mode so
+        // 'EXIT' appears where a failing expression would have produced a
+        // value/key. Probed on OTP 29.0.1: body `[#{k=>{hd,'$1'}}]` over an
+        // atom builds `#{k => 'EXIT'}`. OTP: matchMkFlatMap proceeds through all
+        // pairs after do_catch is set.
+        Expr::Map(pairs) => {
+            let kvs: Vec<(Term, Term)> = pairs
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        eval_expr_body(k, obj, bindings, env),
+                        eval_expr_body(v, obj, bindings, env),
+                    )
+                })
+                .collect();
+            Term::map_from_pairs(kvs)
+        }
         // All other forms: delegate to guard-mode eval_expr and substitute
         // 'EXIT' on failure. This covers BIF calls (Hd, Tl, Add, ...), BoolGuard
         // forms (not/and/or/is_record/... in body position), AndAlso/OrElse, and
@@ -2734,6 +2889,20 @@ fn eval_trace_body(
             let h = eval_trace_body(head, args, bindings, env, actions);
             let t = eval_trace_body(tail, args, bindings, env, actions);
             Term::cons(h, t)
+        }
+        // Map constructor: recurse so a trace special form nested in a key or
+        // value still fires its side effect; the map is built from the results.
+        Expr::Map(pairs) => {
+            let kvs: Vec<(Term, Term)> = pairs
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        eval_trace_body(k, args, bindings, env, actions),
+                        eval_trace_body(v, args, bindings, env, actions),
+                    )
+                })
+                .collect();
+            Term::map_from_pairs(kvs)
         }
         // Body sequence: run every element (so intermediate trace forms fire
         // their actions), return the last value as the pam_result.
@@ -6556,5 +6725,223 @@ mod tests {
             Some(list(vec![atom("not_a_number"), atom("EXIT")])),
             "bound value kept; failing arith yields 'EXIT' in the list"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Map patterns (head) and map constructors (body)
+    //
+    // Differential battery against OTP 29.0.1 (`ets:test_ms`). Maps in
+    // match-spec heads do a SUBSET match binding value sub-patterns; in body
+    // position maps are constructed with both keys and values as expressions.
+    // -----------------------------------------------------------------------
+
+    fn map(pairs: Vec<(Term, Term)>) -> Term {
+        Term::map_from_pairs(pairs)
+    }
+
+    /// OTP 29.0.1: `[{#{a=>'$1'},[],['$1']}]` over `#{a=>1,b=>2}` -> `{ok,1}`.
+    /// A map head pattern binds the value sub-pattern; extra keys are ignored.
+    #[test]
+    fn map_head_pattern_binds_value_and_ignores_extra_keys() {
+        let head = map(vec![(atom("a"), atom("$1"))]);
+        let spec_term = build_spec(head, vec![], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = map(vec![(atom("a"), int(1)), (atom("b"), int(2))]);
+        assert_eq!(spec.run(&obj), Some(int(1)));
+    }
+
+    /// OTP 29.0.1: a map pattern key absent from the object -> `{ok,false}`
+    /// (the clause does not match), NOT an exception.
+    #[test]
+    fn map_head_pattern_absent_key_no_match() {
+        let head = map(vec![(atom("z"), atom("$1"))]);
+        let spec_term = build_spec(head, vec![], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = map(vec![(atom("a"), int(1))]);
+        assert_eq!(spec.run(&obj), None);
+    }
+
+    /// OTP 29.0.1: `[{#{a=>1},[],[matched]}]` matches `#{a=>1}` but excludes
+    /// `#{a=>2}` -- a literal value in a map pattern is matched exactly.
+    #[test]
+    fn map_head_pattern_literal_value_matches_exactly() {
+        let head = map(vec![(atom("a"), int(1))]);
+        let spec_term = build_spec(head, vec![], list(vec![atom("matched")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(
+            spec.run(&map(vec![(atom("a"), int(1))])),
+            Some(atom("matched"))
+        );
+        assert_eq!(spec.run(&map(vec![(atom("a"), int(2))])), None);
+    }
+
+    /// OTP 29.0.1: an empty map pattern `#{}` matches any map (`{ok,matched}`)
+    /// but excludes a non-map object (`{ok,false}`).
+    #[test]
+    fn map_head_empty_pattern_matches_any_map_only() {
+        let spec_term = build_spec(map(vec![]), vec![], list(vec![atom("matched")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(
+            spec.run(&map(vec![(atom("a"), int(1))])),
+            Some(atom("matched"))
+        );
+        // Non-map object: no match.
+        assert_eq!(spec.run(&tuple(vec![atom("a"), int(1)])), None);
+    }
+
+    /// OTP 29.0.1: a map pattern nested inside a tuple head still binds:
+    /// `[{{row,#{k=>'$1'}},[],['$1']}]` over `{row,#{k=>9}}` -> `{ok,9}`.
+    #[test]
+    fn map_head_pattern_nested_in_tuple_binds() {
+        let head = tuple(vec![atom("row"), map(vec![(atom("k"), atom("$1"))])]);
+        let spec_term = build_spec(head, vec![], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![atom("row"), map(vec![(atom("k"), int(9))])]);
+        assert_eq!(spec.run(&obj), Some(int(9)));
+    }
+
+    /// OTP 29.0.1: a value bound by a map pattern flows into a guard:
+    /// `[{#{a=>'$1'},[{'>','$1',3}],['$1']}]` over `#{a=>5}` -> `{ok,5}`.
+    #[test]
+    fn map_head_bound_value_usable_in_guard() {
+        let head = map(vec![(atom("a"), atom("$1"))]);
+        let guard = tuple(vec![atom(">"), atom("$1"), int(3)]);
+        let spec_term = build_spec(head, vec![guard], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        assert_eq!(spec.run(&map(vec![(atom("a"), int(5))])), Some(int(5)));
+        assert_eq!(spec.run(&map(vec![(atom("a"), int(1))])), None);
+    }
+
+    /// OTP 29.0.1: a `'$N'` variable in a map head KEY is a compile error
+    /// ("Variable found in map key."); `'_'` is "Underscore found in map key.".
+    #[test]
+    fn map_head_variable_or_underscore_key_is_compile_error() {
+        let var_key = map(vec![(atom("$1"), atom("v"))]);
+        let spec_term = build_spec(var_key, vec![], list(vec![atom("ok")]));
+        let err = compile_match_spec(&spec_term).unwrap_err();
+        assert!(err.contains("Variable found in map key"), "got: {err}");
+
+        let underscore_key = map(vec![(atom("_"), atom("v"))]);
+        let spec_term = build_spec(underscore_key, vec![], list(vec![atom("ok")]));
+        let err = compile_match_spec(&spec_term).unwrap_err();
+        assert!(err.contains("Underscore found in map key"), "got: {err}");
+    }
+
+    /// OTP 29.0.1: body `[#{first=>'$1',second=>'$2'}]` over `{x,1,2}` builds
+    /// `#{first=>1,second=>2}` -- map construction substitutes bound values.
+    #[test]
+    fn map_body_construct_substitutes_bound_values() {
+        let head = tuple(vec![atom("_"), atom("$1"), atom("$2")]);
+        let body_map = map(vec![
+            (atom("first"), atom("$1")),
+            (atom("second"), atom("$2")),
+        ]);
+        let spec_term = build_spec(head, vec![], list(vec![body_map]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![atom("x"), int(1), int(2)]);
+        assert_eq!(
+            spec.run(&obj),
+            Some(map(vec![(atom("first"), int(1)), (atom("second"), int(2))]))
+        );
+    }
+
+    /// OTP 29.0.1: body `[#{sum=>{'+','$1','$2'}}]` over `{x,1,2}` builds
+    /// `#{sum=>3}` -- a map value is a full expression (evaluated call).
+    #[test]
+    fn map_body_value_is_evaluated_expression() {
+        let head = tuple(vec![atom("_"), atom("$1"), atom("$2")]);
+        let plus = tuple(vec![atom("+"), atom("$1"), atom("$2")]);
+        let body_map = map(vec![(atom("sum"), plus)]);
+        let spec_term = build_spec(head, vec![], list(vec![body_map]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![atom("x"), int(1), int(2)]);
+        assert_eq!(spec.run(&obj), Some(map(vec![(atom("sum"), int(3))])));
+    }
+
+    /// OTP 29.0.1: body `[#{'$1'=>'$2'}]` over `{x,k1,9}` builds `#{k1=>9}` --
+    /// a map body KEY is also a full expression (variable substitution legal,
+    /// unlike head keys).
+    #[test]
+    fn map_body_key_is_evaluated_expression() {
+        let head = tuple(vec![atom("_"), atom("$1"), atom("$2")]);
+        let body_map = map(vec![(atom("$1"), atom("$2"))]);
+        let spec_term = build_spec(head, vec![], list(vec![body_map]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![atom("x"), atom("k1"), int(9)]);
+        assert_eq!(spec.run(&obj), Some(map(vec![(atom("k1"), int(9))])));
+    }
+
+    /// OTP 29.0.1: body `[#{k=>{hd,'$1'}}]` over `{x,a}` builds `#{k=>'EXIT'}`
+    /// -- a failing map VALUE substitutes 'EXIT' under matchCatch, the map is
+    /// still produced.
+    #[test]
+    fn map_body_failing_value_substitutes_exit() {
+        let head = tuple(vec![atom("_"), atom("$1")]);
+        let hd_call = tuple(vec![atom("hd"), atom("$1")]);
+        let body_map = map(vec![(atom("k"), hd_call)]);
+        let spec_term = build_spec(head, vec![], list(vec![body_map]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![atom("x"), atom("a")]);
+        assert_eq!(spec.run(&obj), Some(map(vec![(atom("k"), atom("EXIT"))])));
+    }
+
+    /// OTP 29.0.1: body `[#{outer=>#{inner=>'$1'}}]` over `{x,1}` builds
+    /// `#{outer=>#{inner=>1}}` -- nested map construction.
+    #[test]
+    fn map_body_nested_construction() {
+        let head = tuple(vec![atom("_"), atom("$1")]);
+        let inner = map(vec![(atom("inner"), atom("$1"))]);
+        let body_map = map(vec![(atom("outer"), inner)]);
+        let spec_term = build_spec(head, vec![], list(vec![body_map]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![atom("x"), int(1)]);
+        let expected = map(vec![(atom("outer"), map(vec![(atom("inner"), int(1))]))]);
+        assert_eq!(spec.run(&obj), Some(expected));
+    }
+
+    /// OTP 29.0.1: body `[{map_get,y,'$_'}]` over `#{x=>1}` -> `{ok,'EXIT'}`
+    /// (badkey under matchCatch in body position). The row is kept; 'EXIT' is
+    /// the result. (In guard position the same failure excludes the row.)
+    #[test]
+    fn map_get_body_missing_key_yields_exit() {
+        let body = list(vec![tuple(vec![atom("map_get"), atom("y"), atom("$_")])]);
+        let spec_term = build_spec(atom("$1"), vec![], body);
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = map(vec![(atom("x"), int(1))]);
+        assert_eq!(spec.run(&obj), Some(atom("EXIT")));
+    }
+
+    /// Guard-position counterpart: `[{'$1',[{'==',{map_get,y,'$1'},1}],['$1']}]`
+    /// over `#{x=>1}` -> `{ok,false}` (the missing-key failure excludes the row,
+    /// no 'EXIT'). Probed on OTP 29.0.1.
+    #[test]
+    fn map_get_guard_missing_key_excludes_row() {
+        let map_get = tuple(vec![atom("map_get"), atom("y"), atom("$1")]);
+        let guard = tuple(vec![atom("=="), map_get, int(1)]);
+        let spec_term = build_spec(atom("$1"), vec![guard], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = map(vec![(atom("x"), int(1))]);
+        assert_eq!(spec.run(&obj), None);
+    }
+
+    /// A `{const, Map}` value compares key-order-independently in a guard:
+    /// `[{{'$1','$2'},[{'==','$2',{const,#{b=>2,a=>1}}}],['$1']}]` over
+    /// `{x,#{a=>1,b=>2}}` -> `{ok,x}`. The const-wrapped map is a literal whose
+    /// `==` uses BEAM term equality (sorted-key invariant), so it matches even
+    /// though the literal was written in a different key order. Probed on OTP
+    /// 29.0.1.
+    #[test]
+    fn map_const_value_compares_key_order_independently() {
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let lit_map = map(vec![(atom("b"), int(2)), (atom("a"), int(1))]);
+        let const_wrap = tuple(vec![atom("const"), lit_map]);
+        let guard = tuple(vec![atom("=="), atom("$2"), const_wrap]);
+        let spec_term = build_spec(head, vec![guard], list(vec![atom("$1")]));
+        let spec = compile_match_spec(&spec_term).unwrap();
+        let obj = tuple(vec![
+            atom("x"),
+            map(vec![(atom("a"), int(1)), (atom("b"), int(2))]),
+        ]);
+        assert_eq!(spec.run(&obj), Some(atom("x")));
     }
 }

@@ -312,7 +312,15 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   `arith_cmp` home. OTP: `guard_tab[]` points the comparators at
   `slt_2`/`sgt_2`/`sle_2`/`sge_2` (`erl_bif_guard.c`), each
   `CMP_LT`/`CMP_GT`/`CMP_LE`/`CMP_GE` (`erl_utils.h:125-130`). Head patterns:
-  wildcard `_`, variable `$N`, literal, tuple.
+  wildcard `_`, variable `$N`, literal, tuple, cons `[H|T]`, and map
+  `#{K => P, ...}`. A map head is a SUBSET match (`dmc_one_term` flatmap arm,
+  `erl_db_util.c:1782`): the object must be a map containing every pattern key,
+  and the value under each key must match the value sub-pattern; extra keys are
+  ignored, an empty `#{}` matches any map but not a non-map. Map keys must be
+  ground -- a `$N` variable or `_` in key position is a compile error
+  ("Variable found in map key." / "Underscore found in map key.",
+  `erl_db_util.c:1790`); values are full sub-patterns that bind and nest.
+  Verified live against OTP 29.0.1.
   List construction in expr position (`dmc_list`, `erl_db_util.c:4269`,
   dispatched from `dmc_expr` line 5610) compiles EACH element recursively
   via the same expression compiler, for both proper and improper lists, in
@@ -324,6 +332,14 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   a `[]` literal; improper lists end in any non-nil tail expression
   (`['$1'|'$2']` builds the cons of bound values). Verified live against OTP
   29.0.1; `[]` itself stays a literal (OTP `simple_term`).
+  Map construction in expr position (`dmc_map`, `erl_db_util.c:4411`) compiles
+  BOTH the key and the value of every entry as a full expression: a `$N`
+  substitutes its bound value, a call form is evaluated, a `{const, X}` embeds a
+  literal. Unlike a head map key (which must be ground), a body map key MAY be a
+  variable or computed value (`[#{'$1'=>'$2'}]` over `{x,k1,9}` builds
+  `#{k1=>9}`). A failing value/key substitutes `'EXIT'` in body position
+  (matchCatch) and guard-fails in guard position. Verified live against OTP
+  29.0.1.
   Expression position (both guard operands and result bodies) is STRICT,
   matching OTP's `dmc_expr` (`erl_db_util.c`): only the constant-tuple
   constructor `{{ ... }}` (an arity-1 tuple wrapping a tuple, building that

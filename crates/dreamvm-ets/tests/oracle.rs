@@ -593,6 +593,66 @@ fn oracle_select_with_guard_filters() {
 }
 
 #[test]
+fn oracle_select_map_pattern_subset_match_and_body_construct() {
+    // OTP 29.0.1 (real ets:select over map-valued objects):
+    //   ets:insert(T, {1, #{role=>admin, age=>30}}), {2,user/25}, {3,admin/40}.
+    //   ets:select(T, [{{'$1', #{role=>admin, age=>'$2'}}, [], [{{'$1','$2'}}]}])
+    //     -> [{1,30},{3,40}]  (subset map head binds the value sub-pattern,
+    //        the double-tuple-wrap body constructs {Key, Age}).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        access: AccessMode::Public,
+        ..TableOptions::default()
+    };
+    let id = reg.new_table(atom_term("t"), opts, owner.clone()).unwrap();
+    let tid = id.to_term();
+    let mk_val = |role: &str, age: i64| {
+        Term::map_from_pairs(vec![
+            (atom_term("role"), atom_term(role)),
+            (atom_term("age"), int(age)),
+        ])
+    };
+    reg.insert(&tid, &owner, tuple(vec![int(1), mk_val("admin", 30)]))
+        .unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(2), mk_val("user", 25)]))
+        .unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(3), mk_val("admin", 40)]))
+        .unwrap();
+
+    // Head `{'$1', #{role=>admin, age=>'$2'}}`: subset map pattern with a
+    // literal `role` and a bound `age`. Body `[{{'$1','$2'}}]`: double-wrap
+    // tuple constructor.
+    let map_pat = Term::map_from_pairs(vec![
+        (atom_term("role"), atom_term("admin")),
+        (atom_term("age"), atom_term("$2")),
+    ]);
+    let head = tuple(vec![atom_term("$1"), map_pat]);
+    let body = tuple(vec![tuple(vec![atom_term("$1"), atom_term("$2")])]);
+    let clause = tuple(vec![head, nil(), body]);
+    let result = reg.select(&tid, &owner, &list(vec![clause])).unwrap();
+
+    let mut items = term_to_list_vec(&result);
+    // Order is table-internal; sort by the first tuple element for a stable
+    // assertion.
+    items.sort_by_key(first_int);
+    assert_eq!(items.len(), 2, "only the two admin rows match");
+    assert_eq!(items[0], tuple(vec![int(1), int(30)]));
+    assert_eq!(items[1], tuple(vec![int(3), int(40)]));
+}
+
+/// Extract the first element of a 2-tuple term as an i64 (test helper for the
+/// map-select sort above).
+fn first_int(t: &Term) -> i64 {
+    if let ReprView::Tuple(elems) = t.view()
+        && let ReprView::Int(n) = elems[0].view()
+    {
+        return n;
+    }
+    i64::MIN
+}
+
+#[test]
 fn oracle_select_is_integer_guard_matches_bignum() {
     // OTP 29.0.1:
     //   Big = 1 bsl 65,
