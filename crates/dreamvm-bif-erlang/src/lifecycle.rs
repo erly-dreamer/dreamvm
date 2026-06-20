@@ -1055,16 +1055,27 @@ pub fn bif_get_node_flag_1(flag: Term) -> Result<Term, Exception> {
 ///
 /// Writes to the per-VM cookie store. Returns `true`.
 ///
-/// OTP: `set_cookie(C) when is_atom(C) -> auth:set_cookie(C)`.
-/// Raises `function_clause` when the local node is not alive. DREAM
-/// accepts the call regardless of distribution state.
+/// OTP: `set_cookie(C) when is_atom(C) -> auth:set_cookie(C)`. `auth:set_cookie/1`
+/// raises `error(distribution_not_started)` when distribution is not running
+/// (the `auth` gen_server is only registered once `net_kernel` starts), so on a
+/// non-distributed node `erlang:set_cookie/1` errors and never stores a cookie.
+/// The argument-type `badarg` check (the `is_atom(C)` guard in `erlang.erl`)
+/// takes precedence over the distribution check, mirroring OTP's guard-then-
+/// delegate ordering.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/1`.
+/// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/1` ->
+/// `lib/kernel/src/auth.erl` `set_cookie/1`.
 #[bif(module = "erlang", name = "set_cookie", arity = 1, cost = 1)]
 pub fn bif_set_cookie_1(cookie: Term) -> Result<Term, Exception> {
     match cookie.view() {
         ReprView::Atom(a) => {
             let s = a.atom().as_str().to_owned();
+            // OTP `auth:set_cookie/1`: `whereis(auth)` is `undefined` until
+            // distribution starts -> `error(distribution_not_started)`. No
+            // cookie is stored on the failing path.
+            if !is_alive_override() {
+                return Err(distribution_not_started());
+            }
             if s.is_empty() {
                 tracing::warn!(
                     "erlang:set_cookie/1 called with an empty-string cookie -- \
@@ -1081,6 +1092,16 @@ pub fn bif_set_cookie_1(cookie: Term) -> Result<Term, Exception> {
     }
 }
 
+/// `error(distribution_not_started)` -- the exception OTP's `auth` module raises
+/// from `set_cookie/{1,2}` when the `auth` gen_server is not registered (i.e. the
+/// node is not distributed). Class `error`, reason atom `distribution_not_started`.
+///
+/// OTP source: `lib/kernel/src/auth.erl` `set_cookie/{1,2}`
+/// (`erlang:error(distribution_not_started)`).
+fn distribution_not_started() -> Exception {
+    Exception::error(atom(b"distribution_not_started"))
+}
+
 // ---------------------------------------------------------------------------
 // erlang:set_cookie/2
 // ---------------------------------------------------------------------------
@@ -1094,7 +1115,15 @@ pub fn bif_set_cookie_1(cookie: Term) -> Result<Term, Exception> {
 /// `nonode@nohost` (OTP: `function_clause`; DREAM promotes to `badarg` for
 /// simplicity).
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/2`.
+/// `auth:set_cookie/2` likewise raises `error(distribution_not_started)` when
+/// distribution is not running (it delegates to `set_cookie/1` for the local
+/// node, and checks `whereis(auth)` for a remote node -- both error on a
+/// non-distributed node). The `erlang.erl` argument guards run first, so a
+/// `nonode@nohost` / non-atom argument still trips `badarg` ahead of the
+/// distribution check.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/2` ->
+/// `lib/kernel/src/auth.erl` `set_cookie/2`.
 #[bif(module = "erlang", name = "set_cookie", arity = 2, cost = 1)]
 pub fn bif_set_cookie_2(node: Term, cookie: Term) -> Result<Term, Exception> {
     let node_str = match node.view() {
@@ -1110,6 +1139,11 @@ pub fn bif_set_cookie_2(node: Term, cookie: Term) -> Result<Term, Exception> {
         ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+    // Args validated; now the distribution precondition. A non-distributed node
+    // has no `auth` gen_server, so the cookie is never stored.
+    if !is_alive_override() {
+        return Err(distribution_not_started());
+    }
     let vm = current_or_fallback();
     if let Ok(mut store) = vm.cookies.write() {
         store.per_node.insert(node_str, cookie_str);
@@ -1123,13 +1157,20 @@ pub fn bif_set_cookie_2(node: Term, cookie: Term) -> Result<Term, Exception> {
 
 /// `erlang:get_cookie/0` -- return the default cookie, or `nocookie`.
 ///
-/// OTP: `auth:get_cookie()`. Returns the atom `nocookie` when distribution
-/// is not started. DREAM returns `nocookie` when the cookie store is empty
-/// (i.e. no cookie was set and none was loaded from `~/.erlang.cookie`).
+/// OTP: `auth:get_cookie()` returns `nocookie` when `whereis(auth)` is
+/// `undefined` -- i.e. on a non-distributed node, regardless of any cookie
+/// loaded from `~/.erlang.cookie` or an init arg. DREAM mirrors that: on a
+/// non-distributed node `get_cookie/0` is always `nocookie`; once distribution
+/// is up it returns the seeded default cookie.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/0`.
+/// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/0` ->
+/// `lib/kernel/src/auth.erl` `get_cookie/0`.
 #[bif(module = "erlang", name = "get_cookie", arity = 0, cost = 1)]
 pub fn bif_get_cookie_0() -> Result<Term, Exception> {
+    // OTP: `whereis(auth) =:= undefined` -> `nocookie` on a non-distributed node.
+    if !is_alive_override() {
+        return Ok(atom(b"nocookie"));
+    }
     let cookie = get_default_cookie();
     if cookie.is_empty() {
         return Ok(atom(b"nocookie"));
@@ -1147,15 +1188,22 @@ pub fn bif_get_cookie_0() -> Result<Term, Exception> {
 ///
 /// Returns the per-node cookie when one was set via `set_cookie/2`, else
 /// the default cookie. Returns the atom `nocookie` when no cookie is
-/// configured.
+/// configured, or whenever the node is not distributed (OTP: `whereis(auth)`
+/// is `undefined`). The `is_atom(Node)` guard in `erlang.erl` runs first, so a
+/// non-atom argument trips `badarg` ahead of the distribution check.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/1`.
+/// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/1` ->
+/// `lib/kernel/src/auth.erl` `get_cookie/1`.
 #[bif(module = "erlang", name = "get_cookie", arity = 1, cost = 1)]
 pub fn bif_get_cookie_1(node: Term) -> Result<Term, Exception> {
     let node_str = match node.view() {
         ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+    // OTP: `whereis(auth) =:= undefined` -> `nocookie` on a non-distributed node.
+    if !is_alive_override() {
+        return Ok(atom(b"nocookie"));
+    }
     let vm = current_or_fallback();
     let cookie = vm
         .cookies
@@ -1223,6 +1271,7 @@ fn collect_halt_charlist(term: &Term) -> Result<String, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_error::Class;
 
     fn atom_term(s: &'static str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
@@ -1238,47 +1287,151 @@ mod tests {
         f();
     }
 
+    /// Run `f` with the per-VM `is_alive` flag forced to `alive`, restoring the
+    /// prior value afterwards. The cookie BIFs gate on this flag (OTP's
+    /// `whereis(auth)` precondition), so the store-success tests must run
+    /// "distributed". Serialised via the shared lifecycle lock.
+    fn with_alive<F: FnOnce()>(alive: bool, f: F) {
+        with_lifecycle_lock(|| {
+            let prev = is_alive_override();
+            set_is_alive_override(alive);
+            f();
+            set_is_alive_override(prev);
+        });
+    }
+
     #[test]
     fn set_cookie_1_stores_and_get_cookie_0_reads_back() {
-        let cookie = atom_term("test_secret_abc");
-        let result = bif_set_cookie_1_inner(cookie);
-        assert!(result.is_ok());
-        let got = bif_get_cookie_0_inner();
-        assert!(got.is_ok());
-        // The returned term is an atom matching the cookie.
-        let got_term = got.unwrap();
-        match got_term.view() {
-            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "test_secret_abc"),
-            other => panic!("expected atom, got {other:?}"),
-        }
+        with_alive(true, || {
+            let cookie = atom_term("test_secret_abc");
+            let result = bif_set_cookie_1_inner(cookie);
+            assert!(result.is_ok());
+            let got = bif_get_cookie_0_inner();
+            assert!(got.is_ok());
+            // The returned term is an atom matching the cookie.
+            let got_term = got.unwrap();
+            match got_term.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "test_secret_abc"),
+                other => panic!("expected atom, got {other:?}"),
+            }
+        });
     }
 
     #[test]
     fn set_cookie_2_per_node_override() {
-        let node = atom_term("peer@host");
-        let cookie = atom_term("peer_secret_xyz");
-        let result = bif_set_cookie_2_inner(node.clone(), cookie);
-        assert!(result.is_ok());
-        let got = bif_get_cookie_1_inner(node);
-        assert!(got.is_ok());
-        match got.unwrap().view() {
-            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "peer_secret_xyz"),
-            other => panic!("expected atom, got {other:?}"),
-        }
+        with_alive(true, || {
+            let node = atom_term("peer@host");
+            let cookie = atom_term("peer_secret_xyz");
+            let result = bif_set_cookie_2_inner(node.clone(), cookie);
+            assert!(result.is_ok());
+            let got = bif_get_cookie_1_inner(node);
+            assert!(got.is_ok());
+            match got.unwrap().view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "peer_secret_xyz"),
+                other => panic!("expected atom, got {other:?}"),
+            }
+        });
     }
 
     #[test]
     fn get_cookie_0_returns_nocookie_when_empty() {
-        // Seed with empty so we know the state. Uses the fallback Arc
-        // (no slot active in unit-test context).
-        let vm = crate::vm_registries::current_or_fallback();
-        seed_default_cookie(&vm, "");
-        let got = bif_get_cookie_0_inner();
-        assert!(got.is_ok());
-        match got.unwrap().view() {
-            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "nocookie"),
-            other => panic!("expected nocookie atom, got {other:?}"),
-        }
+        with_alive(true, || {
+            // Seed with empty so we know the state. Uses the fallback Arc
+            // (no slot active in unit-test context).
+            let vm = crate::vm_registries::current_or_fallback();
+            seed_default_cookie(&vm, "");
+            let got = bif_get_cookie_0_inner();
+            assert!(got.is_ok());
+            match got.unwrap().view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "nocookie"),
+                other => panic!("expected nocookie atom, got {other:?}"),
+            }
+        });
+    }
+
+    /// OTP contract (non-distributed node): `auth:set_cookie/1` errors with
+    /// `distribution_not_started` because `whereis(auth)` is `undefined`, and
+    /// no cookie is stored. DREAM gates the BIF on the same `is_alive` flag.
+    #[test]
+    fn set_cookie_1_errors_distribution_not_started_when_not_alive() {
+        with_alive(false, || {
+            let vm = crate::vm_registries::current_or_fallback();
+            seed_default_cookie(&vm, "");
+            let result = bif_set_cookie_1_inner(atom_term("should_not_store"));
+            let exc = result.expect_err("set_cookie/1 must error when not distributed");
+            assert_eq!(exc.class, Class::Error);
+            match exc.value.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "distribution_not_started"),
+                other => panic!("expected distribution_not_started atom, got {other:?}"),
+            }
+            // The cookie must NOT have been stored on the failing path.
+            assert_eq!(get_default_cookie(), "");
+        });
+    }
+
+    /// Argument-type `badarg` takes precedence over the distribution check, so a
+    /// non-atom cookie still raises `badarg` (not `distribution_not_started`)
+    /// even when not distributed -- the `is_atom(C)` guard runs first in OTP.
+    #[test]
+    fn set_cookie_1_badarg_precedes_distribution_check() {
+        with_alive(false, || {
+            let result = bif_set_cookie_1_inner(Term::from(42i64));
+            let exc = result.expect_err("non-atom cookie must badarg");
+            assert_eq!(exc.class, Class::Error);
+            match exc.value.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "badarg"),
+                other => panic!("expected badarg, got {other:?}"),
+            }
+        });
+    }
+
+    /// `set_cookie/2` for a real node likewise errors `distribution_not_started`
+    /// when not distributed (OTP `auth:set_cookie/2` `whereis(auth)` undefined).
+    #[test]
+    fn set_cookie_2_errors_distribution_not_started_when_not_alive() {
+        with_alive(false, || {
+            let result =
+                bif_set_cookie_2_inner(atom_term("peer@host"), atom_term("should_not_store"));
+            let exc = result.expect_err("set_cookie/2 must error when not distributed");
+            assert_eq!(exc.class, Class::Error);
+            match exc.value.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "distribution_not_started"),
+                other => panic!("expected distribution_not_started, got {other:?}"),
+            }
+        });
+    }
+
+    /// `get_cookie/0` returns `nocookie` on a non-distributed node regardless of
+    /// any seeded cookie value (OTP: `whereis(auth)` undefined -> `nocookie`).
+    #[test]
+    fn get_cookie_0_returns_nocookie_when_not_alive() {
+        with_alive(false, || {
+            let vm = crate::vm_registries::current_or_fallback();
+            seed_default_cookie(&vm, "some_seeded_cookie");
+            let got = bif_get_cookie_0_inner().expect("get_cookie/0 ok");
+            match got.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "nocookie"),
+                other => panic!("expected nocookie, got {other:?}"),
+            }
+        });
+    }
+
+    /// `get_cookie/1` returns `nocookie` on a non-distributed node, but a
+    /// non-atom argument still trips `badarg` first (the `is_atom(Node)` guard).
+    #[test]
+    fn get_cookie_1_nocookie_when_not_alive_but_badarg_first() {
+        with_alive(false, || {
+            let vm = crate::vm_registries::current_or_fallback();
+            seed_default_cookie(&vm, "seeded");
+            let got = bif_get_cookie_1_inner(atom_term("a@b")).expect("ok");
+            match got.view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "nocookie"),
+                other => panic!("expected nocookie, got {other:?}"),
+            }
+            // Non-atom argument: badarg precedes the distribution check.
+            let bad = bif_get_cookie_1_inner(Term::from(42i64));
+            assert!(bad.is_err());
+        });
     }
 
     #[test]
