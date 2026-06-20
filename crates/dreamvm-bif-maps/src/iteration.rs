@@ -20,7 +20,12 @@ use crate::helpers::{as_map, badarg, badmap, vec_to_list};
 /// walks the flatmap key tuple and returns a list. For flatmaps the order
 /// is the sorted key order (DREAM's Vec is sorted, so DREAM returns
 /// keys in sorted BEAM term order, which is a valid "any order" result).
-#[dreamvm_bif_macro::bif(module = "maps", name = "keys", arity = 1, cost = 2)]
+///
+/// Cost is size-proportional (K3 Gap B): OTP `maps_keys_1` runs through the
+/// `erts_ycf_trap_driver` with `iterations_per_red = 15` (`erl_map.c:1242`),
+/// yielding + charging ~1 reduction per 15 entries. `len(arg1)` counts the
+/// map's key-value pairs (the cost DSL sizes both the small and HAMT shapes).
+#[dreamvm_bif_macro::bif(module = "maps", name = "keys", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_keys(map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
     let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
@@ -38,7 +43,11 @@ pub fn maps_keys(map: Term) -> Result<Term, Exception> {
 /// OTP: `erts/emulator/beam/erl_map.c` `maps_values_1` (line ~220):
 /// walks the flatmap value array and returns a list. Order follows key order
 /// for flatmaps.
-#[dreamvm_bif_macro::bif(module = "maps", name = "values", arity = 1, cost = 2)]
+///
+/// Cost is size-proportional (K3 Gap B): OTP `maps_values_1` runs through the
+/// `erts_ycf_trap_driver` with `iterations_per_red = 15` (`erl_map.c:2299`),
+/// matching `maps:keys/1`. `len(arg1)` counts the map's key-value pairs.
+#[dreamvm_bif_macro::bif(module = "maps", name = "values", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_values(map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
     let values: Vec<Term> = pairs.iter().map(|(_, v)| v.clone()).collect();

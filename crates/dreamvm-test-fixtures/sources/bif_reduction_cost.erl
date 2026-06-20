@@ -37,7 +37,7 @@
 %%
 %% OTP version: 29.0.1.
 -module(bif_reduction_cost).
--export([slope/0, interleave/0]).
+-export([slope/0, interleave/0, slope_trapping/0]).
 
 %% Sizes chosen large enough that the proportional charge dominates the loop's
 %% own per-iteration baseline reductions, so the slope is unambiguous, but small
@@ -140,3 +140,81 @@ drain_markers(N) ->
     after 0 ->
         N
     end.
+
+%% slope_trapping/0 -- the second tranche of classically-trapping BIFs the
+%% yield/reduction sweep converted from flat to size-proportional cost
+%% (`lists:reverse/1`, `lists:member/2`, `--`/`lists:subtract/2`,
+%% `maps:from_list/1`, `maps:keys/1`, `maps:values/1`). Same SLOPE contract as
+%% slope/0: each pair is the `process_info(reductions)` delta over a SMALL then
+%% a LARGE (10x) input; a proportional charge makes LARGE materially exceed
+%% SMALL, a flat charge keeps them ~equal (the failing-test-first signal).
+%%
+%% OTP divisors (verified against OTP 29.0 source, cited at each DREAM BIF):
+%%   lists:reverse/1   -- n/40  (erl_bif_lists.c:1147, CELLS_PER_RED)
+%%   lists:member/2    -- n/16  (erl_bif_lists.c:1115, 16*reds_left)
+%%   '--'/2, subtract  -- n/32  (erl_bif_lists.c:574, ELEMENTS_PER_RED)
+%%   maps:from_list/1  -- n/40  (erl_map.c:606, ycf iterations_per_red)
+%%   maps:keys/1       -- n/15  (erl_map.c:1242, ycf iterations_per_red)
+%%   maps:values/1     -- n/15  (erl_map.c:2299, ycf iterations_per_red)
+%%
+%% OTP 29.0 reference deltas (REPEAT=30; captured live, NOT asserted equal):
+%%   reverse:   small ~4503   large ~22221  (ratio ~4.9)
+%%   member:    small ~1954   large ~18814  (ratio ~9.6)
+%%   '--':      small ~3074   large ~38802  (ratio ~12.6)
+%%   from_list: small ~20428  large ~241392 (ratio ~11.8)
+%%   keys:      small ~2214   large ~21586  (ratio ~9.8)
+%%   values:    small ~2044   large ~21232  (ratio ~10.4)
+slope_trapping() ->
+    SmallList = lists:seq(1, ?SMALL),
+    LargeList = lists:seq(1, ?LARGE),
+    SmallPairs = [{X, X} || X <- SmallList],
+    LargePairs = [{X, X} || X <- LargeList],
+    SmallMap = maps:from_list(SmallPairs),
+    LargeMap = maps:from_list(LargePairs),
+    {
+        reds(fun() -> loop_reverse(?REPEAT, SmallList) end),
+        reds(fun() -> loop_reverse(?REPEAT, LargeList) end),
+        reds(fun() -> loop_member(?REPEAT, SmallList) end),
+        reds(fun() -> loop_member(?REPEAT, LargeList) end),
+        reds(fun() -> loop_subtract(?REPEAT, SmallList) end),
+        reds(fun() -> loop_subtract(?REPEAT, LargeList) end),
+        reds(fun() -> loop_from_list(?REPEAT, SmallPairs) end),
+        reds(fun() -> loop_from_list(?REPEAT, LargePairs) end),
+        reds(fun() -> loop_keys(?REPEAT, SmallMap) end),
+        reds(fun() -> loop_keys(?REPEAT, LargeMap) end),
+        reds(fun() -> loop_values(?REPEAT, SmallMap) end),
+        reds(fun() -> loop_values(?REPEAT, LargeMap) end)
+    }.
+
+loop_reverse(0, _L) -> ok;
+loop_reverse(N, L) when N > 0 ->
+    _ = lists:reverse(L),
+    loop_reverse(N - 1, L).
+
+%% Search for an absent element so the scan is forced to walk the whole list
+%% (a short-circuit hit would not exercise the size-proportional cost).
+loop_member(0, _L) -> ok;
+loop_member(N, L) when N > 0 ->
+    _ = lists:member(-1, L),
+    loop_member(N - 1, L).
+
+%% `L -- [done]`: the left list is the cost driver (the n/32 length-walk).
+loop_subtract(0, _L) -> ok;
+loop_subtract(N, L) when N > 0 ->
+    _ = L -- [done],
+    loop_subtract(N - 1, L).
+
+loop_from_list(0, _P) -> ok;
+loop_from_list(N, P) when N > 0 ->
+    _ = maps:from_list(P),
+    loop_from_list(N - 1, P).
+
+loop_keys(0, _M) -> ok;
+loop_keys(N, M) when N > 0 ->
+    _ = maps:keys(M),
+    loop_keys(N - 1, M).
+
+loop_values(0, _M) -> ok;
+loop_values(N, M) when N > 0 ->
+    _ = maps:values(M),
+    loop_values(N - 1, M).

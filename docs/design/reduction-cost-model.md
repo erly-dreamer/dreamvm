@@ -708,6 +708,68 @@ Gap C decision honoured: the charge is proportional but
 *without slice+trap* -- a single call runs to completion in one slot,
 then the negative `fcalls` carries into the next slot's tally.
 
+### Chunk 2 Residual -- second tranche of trapping BIFs (Gap B) -- LANDED
+
+Landed `feat(interp,bif): size-proportional cost for the trapping
+lists/maps BIFs (K3 Gap B)`.
+
+The yield/reduction sweep audited the rest of the classically-trapping
+BIF surface (the ones OTP makes yield so they do not monopolise a
+scheduler) and converted the flat-cost O(n) ones that DREAM diverged
+on. Verified live against OTP 29.0 (`process_info(reductions)` delta
+over a 10x input): each charged ~flat in DREAM but ratio ~5-13x in OTP.
+
+- **Cost DSL `len(argN)` now counts map entries** (`ReprView::Map` +
+  `ReprView::HamtMap` arms in `dreamvm-bif-macro/src/cost.rs`, alongside
+  cons cells / binary bytes / tuple arity), so a `maps:keys/values`
+  argument sizes proportionally.
+- **BIFs converted (divisors verified against OTP 29.0 source):**
+  - `lists:reverse/1,2` -> `len(arg1) / 40` (`erl_bif_lists.c:1147`,
+    `CELLS_PER_RED = 40`; `lists_reverse_alloc` traps via `BIF_TRAP2`).
+  - `lists:member/2` -> `len(arg2) / 16` (`erl_bif_lists.c:1115,1129`,
+    `max_iter = 16 * reds_left`, traps; the scanned list is arg2).
+  - `lists:subtract/2`, `erlang:--/2` -> `len(arg1) / 32`
+    (`erl_bif_lists.c:574-595`, `ELEMENTS_PER_RED = 32`, LHS length-walk).
+  - `maps:from_list/1` -> `len(arg1) / 40` (`erl_map.c:606`, ycf trap
+    driver `iterations_per_red = 40`).
+  - `maps:keys/1`, `maps:values/1` -> `len(arg1) / 15`
+    (`erl_map.c:1242,2299`, ycf `iterations_per_red = 15`; `len` sizes
+    the map argument via the new DSL arms).
+- **Declined as OTP-faithful-flat (verified in OTP 29.0 source):**
+  - `lists:keyfind/3`, `keysearch/3`, `keymember/3`
+    (`erl_bif_lists.c:1304`): trap at `10 * CONTEXT_REDS` but DO NOT
+    `BUMP_REDS` proportionally -- they return the baseline. For any list
+    under ~40k cells the charge is flat; DREAM's flat `cost = 3` matches.
+    The 40k trap point is Gap-C latitude (no slice+trap), accepted.
+  - `erlang:split_binary/2` (`binary.c:476`): O(1), no `BUMP_REDS` / no
+    trap -- sub-binaries share the bytes. DREAM's flat `cost = 1` is
+    already correct.
+- **Bounded (whole-term-size BIFs, deferred with reason):**
+  `erlang:term_to_binary/1,2`, `binary_to_term/1,2`, `erlang:phash2/1,2`
+  trap + charge proportional to the *deep* term size (OTP `external.c`
+  trap exports; `bif.c:5340` `trapping_make_hash2`). The `len(argN)` DSL
+  measures only the top-level shape, so it cannot size a deeply-nested
+  term faithfully -- it would charge proportional for a big flat
+  list/binary/tuple/map and flat (1) for a nested term, a half-measure.
+  A faithful charge needs either a `size(argN)` deep-walk DSL primitive
+  or a custom Rust cost-fn hook in the `#[bif]` macro; both are larger
+  surface than this lane, and a deep cost-walk on every dispatch doubles
+  the traversal the BIF itself does (a real perf concern Gap C does not
+  cover). Tracked as a follow-on, not silently dropped.
+- **Note on the live charge path:** the `lists` crate also carries a v0.3
+  static `BIF_REGISTRY` (`dispatch.rs`) with a flat `cost` field; that
+  table feeds the compat-matrix / shim-caller xtask checks, NOT the
+  runtime reduction charge. The live charge is the `#[bif]` `cost_fn`
+  (the `inventory` path), the same one Chunk 2 used -- proven by the
+  differential test (a flat build yields ratio ~1.0 and fails).
+
+Gate: `crates/dreamvm/tests/bif_reduction_cost.rs::reductions_grow_with_input_size_for_trapping_bifs`
+drives `slope_trapping/0` over the real `bif_reduction_cost.beam`
+(OTP 29.0.1) and asserts monotone reduction growth (10x input -> >= 1.5x
+reductions) for all six converted BIFs. Tolerance band per 3.2 (growth +
+yield, never exact integers). Failing-test-first verified: reverting any
+one BIF to flat cost produces ratio ~1.0 and fails.
+
 ### Chunk 3 -- Differential fairness / starvation harness
 
 - A reusable `.beam` fixture + harness that pins the *observable*
@@ -740,6 +802,7 @@ sibling run.
 |------|-------|-----|
 | GC reductions == 0 (Gap A) | **observable must-fix** | fairness + `process_info(reductions)` undercount; GC-heavy proc monopolises scheduler |
 | Flat cost on `length`/`++`/`append`/etc. (Gap B) | **observable must-fix -- LANDED** | O(n) BIF never yields; starvation under load + reductions undercount. Fixed: `len(argN)/D` DSL costs flow into the dispatch path via `cost_fn`; `length`->n/16, `++`/`append`->n/32, `list_to_binary`->n/8, `binary_to_list`->n/256 (OTP-verified). `setelement`/`make_tuple`/`crypto:hash` stay flat (OTP charges no proportional reds for them). |
+| Flat cost on `reverse`/`member`/`subtract`/`--`/`maps:from_list`/`keys`/`values` (Gap B residual) | **observable must-fix -- LANDED** | same axis, second tranche. `reverse`->n/40, `member`->n/16, `subtract`/`--`->n/32, `maps:from_list`->n/40, `maps:keys`/`values`->n/15 (OTP-verified; DSL `len` extended to count map entries). `keyfind`/`keysearch`/`keymember` stay flat (OTP traps at 40k but does not `BUMP_REDS` proportionally); `split_binary` stays flat (O(1) in OTP). `term_to_binary`/`binary_to_term`/`phash2` bounded: deep-term-size, not expressible by the top-level `len` DSL (follow-on). |
 | JIT charges 0 reductions (Gap D) | **observable must-fix** | unbounded monopolisation (worst case) |
 | Proportional charge without slice+trap (Gap C) | **internal latitude** | scheduling effect preserved via fcalls carry; latency bounded by max_heap_size; not a documented contract |
 | Exact per-BIF reduction integers | **internal latitude** | `process_info(reductions)` exactness is undocumented + version-unstable; tolerance band suffices |

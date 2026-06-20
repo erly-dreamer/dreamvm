@@ -35,7 +35,17 @@ pub fn maps_new() -> Result<Term, Exception> {
 /// `erts/emulator/beam/erl_map.c` `maps_from_list_1_helper` (line ~302).
 /// The C code validates list structure and calls `flatmap_from_validated_list`
 /// which sorts keys; duplicate keys: last wins.
-#[dreamvm_bif_macro::bif(module = "maps", name = "from_list", arity = 1, cost = 3)]
+///
+/// Cost is size-proportional (K3 Gap B): OTP `maps_from_list_1` runs through
+/// the `erts_ycf_trap_driver` with `iterations_per_red = 40` (`erl_map.c:606`),
+/// yielding + charging ~1 reduction per 40 list elements. `len(arg1)` is the
+/// input list's length, the cost driver.
+#[dreamvm_bif_macro::bif(
+    module = "maps",
+    name = "from_list",
+    arity = 1,
+    cost = "len(arg1) / 40"
+)]
 pub fn maps_from_list(list: Term) -> Result<Term, Exception> {
     let items = list_to_vec(&list).ok_or_else(badarg)?;
     let mut pairs = Vec::with_capacity(items.len());

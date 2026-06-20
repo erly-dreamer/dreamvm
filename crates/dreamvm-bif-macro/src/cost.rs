@@ -13,7 +13,8 @@
 //! `argN` refers to the Nth function parameter (1-indexed, matching the DSL
 //! doc). `len(argN)` evaluates to the size of the term at argument position N:
 //! a list counts its cons cells, a binary counts its bytes, a tuple counts its
-//! arity; any other term returns 1 (safe fallback rather than panic).
+//! arity, a map counts its key-value pairs; any other term returns 1 (safe
+//! fallback rather than panic).
 //!
 //! A `cost = "..."` expression that references `len(argN)` is *dynamic*: the
 //! `#[bif]` macro emits a `BifCostFn` (`fn(&[Term]) -> u32`) registered
@@ -163,7 +164,10 @@ impl CostExpr {
                         // on `&term.0` (the public `Repr`) rather than
                         // consuming the term. A proper or improper list counts
                         // its cons cells; a binary counts its bytes; a tuple
-                        // counts its arity; any other term falls back to 1 (a
+                        // counts its arity; a map (either the small sorted-Vec
+                        // or the large HAMT shape) counts its key-value pairs,
+                        // so `maps:keys/values` over a map argument size
+                        // proportionally; any other term falls back to 1 (a
                         // non-zero base cost, so a BIF declared with
                         // `len(argN)` never charges zero).
                         match #prefixed.view() {
@@ -172,6 +176,12 @@ impl CostExpr {
                             }
                             ::dreamvm_term::ReprView::Tuple(__elems) => {
                                 ::core::cmp::min(__elems.len(), u32::MAX as usize) as u32
+                            }
+                            ::dreamvm_term::ReprView::Map(__m) => {
+                                ::core::cmp::min(__m.len(), u32::MAX as usize) as u32
+                            }
+                            ::dreamvm_term::ReprView::HamtMap(__m) => {
+                                ::core::cmp::min(__m.len(), u32::MAX as usize) as u32
                             }
                             ::dreamvm_term::ReprView::Cons(_, _) => {
                                 let mut __n: u32 = 0;

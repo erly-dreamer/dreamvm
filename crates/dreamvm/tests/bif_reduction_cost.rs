@@ -126,3 +126,46 @@ fn proportional_bif_loop_yields_to_sibling() {
         int(&e[1])
     );
 }
+
+/// The same SLOPE contract for the second tranche of classically-trapping
+/// BIFs the yield/reduction sweep converted: `lists:reverse/1`,
+/// `lists:member/2`, `--`/`lists:subtract/2`, `maps:from_list/1`,
+/// `maps:keys/1`, `maps:values/1`. Each charged a flat constant before; OTP
+/// 29.0 charges proportional-to-size and traps (`erl_bif_lists.c` CELLS/
+/// ELEMENTS_PER_RED, `erl_map.c` ycf trap driver). The pin is monotone growth
+/// with input size, not exact integers (reduction-cost-model 3.2).
+///
+/// Failing-test-first: with the old flat costs the deltas were ~equal across
+/// 10x input (ratio ~1.0) and this assertion failed; the proportional `len`
+/// cost is what pulls LARGE above SMALL.
+#[test]
+fn reductions_grow_with_input_size_for_trapping_bifs() {
+    let mut vm = build_vm();
+    let e = tuple(&run(&mut vm, "slope_trapping"));
+    // {RevS,RevL, MemS,MemL, SubS,SubL, FromS,FromL, KeysS,KeysL, ValsS,ValsL}
+    let pairs = [
+        ("lists:reverse/1", int(&e[0]), int(&e[1])),
+        ("lists:member/2", int(&e[2]), int(&e[3])),
+        ("--/2", int(&e[4]), int(&e[5])),
+        ("maps:from_list/1", int(&e[6]), int(&e[7])),
+        ("maps:keys/1", int(&e[8]), int(&e[9])),
+        ("maps:values/1", int(&e[10]), int(&e[11])),
+    ];
+    const MARGIN_NUM: i64 = 3; // require large >= small * 1.5
+    const MARGIN_DEN: i64 = 2;
+    for (name, small, large) in pairs {
+        assert!(
+            small > 0 && large > 0,
+            "{name}: both deltas must be positive (small={small}, large={large}); \
+             a zero delta means reductions are not being charged at all"
+        );
+        assert!(
+            large * MARGIN_DEN > small * MARGIN_NUM,
+            "{name}: reduction delta must GROW with input size -- 10x input \
+             must charge >= 1.5x reductions (small={small}, large={large}, \
+             ratio={:.2}). A ratio near 1.0 means the cost is still FLAT, not \
+             size-proportional (pre-conversion behaviour).",
+            large as f64 / small as f64
+        );
+    }
+}

@@ -31,7 +31,14 @@ use crate::construction::{false_term, term_to_vec, true_term, value_atom_term};
 /// not a proper list.
 ///
 /// BEAM `bif.tab` line 434: `bif lists:member/2`.
-#[dreamvm_bif_macro::bif(module = "lists", name = "member", arity = 2, cost = 3)]
+///
+/// Cost is size-proportional (K3 Gap B): OTP `lists_member_2`
+/// (`erl_bif_lists.c:1115,1129`) walks at most `16 * reds_left` cells and
+/// traps (`BIF_TRAP2`) when it runs out, returning the consumed reductions as
+/// `reds_left - max_iter/16` -- i.e. ~1 reduction per 16 cells scanned. The
+/// scanned list is the second argument, so `len(arg2) / 16` is the cost
+/// (a worst-case bound: a hit short-circuits, which OTP also charges less for).
+#[dreamvm_bif_macro::bif(module = "lists", name = "member", arity = 2, cost = "len(arg2) / 16")]
 pub fn bif_member_2(elem: Term, list: Term) -> Result<Term, Exception> {
     let mut cur = list;
     loop {

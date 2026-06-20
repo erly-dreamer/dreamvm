@@ -141,22 +141,27 @@ pub(crate) fn value_atom_term() -> Term {
 // Reduction cost constants
 // ---------------------------------------------------------------------------
 //
-// DREAM charges a flat reduction cost per BIF dispatch. OTP instead charges
-// proportionally to work done within each BIF loop -- e.g. `lists_member_2`
-// (`erts/emulator/beam/erl_bif_lists.c:1114`) sets `max_iter = 16 * reds_left`
-// and bumps reductions by the elements consumed, trapping and re-scheduling on
-// long lists. So for large inputs DREAM's flat charge diverges from OTP's
-// per-element accounting, which shifts scheduler interleaving points (the
-// returned VALUES are unaffected -- these are deterministic BIFs).
+// The classically-*trapping* lists BIFs -- the ones OTP charges proportional
+// to input size and traps/reschedules on (`reverse/1,2`, `member/2`,
+// `subtract/2`/`--`, `++`/`append`, `length/1`) -- now declare a
+// size-proportional `#[bif(cost = "len(argN) / D")]` cost (K3 Gap B,
+// `docs/design/reduction-cost-model.md`), matching OTP's `*_PER_RED` divisors.
+// That cost flows through the `#[bif]` `cost_fn` dispatch path, so DREAM's
+// `process_info(reductions)` grows with the list size and the process yields
+// like C BEAM. Per the Gap C decision DREAM charges proportionally *after* the
+// call rather than slicing+trapping mid-call; the scheduling effect (yield +
+// reschedule) is preserved via the negative-`fcalls` carry.
 //
-// Reconciling the two models is a scheduler-level change (per-BIF trapping +
-// granular reduction bumps), not a layer-6 constant tweak, and there is no
-// layer-6 oracle that can observe scheduler interleaving. It is owned by the
-// reduction-accounting / BIF-trapping work, not this crate. The constants
-// below stay a deliberate, documented approximation until that lands.
+// The constant below is the residual flat charge for the *non-trapping* linear
+// lists BIFs (`flatten/1`, `last/1`, `min/1`, `delete/2`, ...) -- the ones OTP
+// itself does not make charge proportional reductions. A flat charge there is
+// faithful to C BEAM, not an approximation. (The static `BIF_REGISTRY` in
+// `dispatch.rs` carries this constant for the v0.3 compat-matrix surface; the
+// live reduction charge is the `#[bif]` `cost_fn`, not the registry field.)
 
-/// Flat reduction charge for O(n) linear list-traversal BIFs. See the module
-/// note above: an approximation of OTP's per-element accounting.
+/// Flat reduction charge for the non-trapping O(n) linear list-traversal BIFs.
+/// The size-proportional trapping BIFs use a `len(argN) / D` cost instead; see
+/// the module note above.
 pub(crate) const LISTS_LINEAR_COST: u32 = 3;
 
 /// Flat reduction charge for O(n log n) sort BIFs. See the module note above.
@@ -174,7 +179,12 @@ pub(crate) const LISTS_SORT_COST: u32 = 5;
 /// unchanged. Raises `badarg` if the first arg is not a proper list.
 ///
 /// BEAM `bif.tab` line 435: `bif lists:reverse/2`.
-#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 2, cost = 3)]
+///
+/// Cost is size-proportional (K3 Gap B): OTP `lists_reverse_alloc`
+/// (`erl_bif_lists.c:1147`) charges `CELLS_PER_RED = 40` cells per reduction
+/// and traps (`BIF_TRAP2`) when it cannot finish in budget. `len(arg1)` is the
+/// reversed list's cons-cell count, the cost driver (the appended tail is O(1)).
+#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 2, cost = "len(arg1) / 40")]
 pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
     // Walk list, collecting head elements; terminate at Nil and prepend tail.
     let mut acc = tail;
@@ -217,7 +227,10 @@ pub fn bif_reverse_2(list: Term, tail: Term) -> Result<Term, Exception> {
 ///   `[A, B | L]` and delegates to the reverse/2 BIF, which raises `badarg`
 ///   on the non-list `L`.
 /// - A proper list reverses normally.
-#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 1, cost = 3)]
+///
+/// Cost is size-proportional (K3 Gap B): like `reverse/2` it charges
+/// `len(arg1) / 40` (OTP `CELLS_PER_RED = 40`, `erl_bif_lists.c:1147`).
+#[dreamvm_bif_macro::bif(module = "lists", name = "reverse", arity = 1, cost = "len(arg1) / 40")]
 pub fn bif_reverse_1(list: Term) -> Result<Term, Exception> {
     // Clause 1: reverse([]) -> [].
     let (first, rest) = match list.into_repr_owned() {
@@ -681,7 +694,18 @@ pub fn bif_suffix_2(suffix: Term, list: Term) -> Result<Term, Exception> {
 /// OTP: `lib/stdlib/src/lists.erl:275` `subtract(L1, L2) -> L1 -- L2`.
 /// Each element in L2 removes the first matching occurrence in L1.
 /// Raises `badarg` on non-list arguments.
-#[dreamvm_bif_macro::bif(module = "lists", name = "subtract", arity = 2, cost = 3)]
+///
+/// Cost is size-proportional (K3 Gap B): OTP `subtract` (the same
+/// implementation `--`/2 traps through, `erl_bif_lists.c:574-595`) charges
+/// `ELEMENTS_PER_RED = 32` per reduction over the left-hand list's
+/// length-walk and traps when out of budget. `len(arg1)` is that LHS length,
+/// the dominant cost (matching the `++`/`append` n/32 shape).
+#[dreamvm_bif_macro::bif(
+    module = "lists",
+    name = "subtract",
+    arity = 2,
+    cost = "len(arg1) / 32"
+)]
 pub fn bif_subtract_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     let mut elems = term_to_vec(&list1).ok_or_else(Exception::badarg_no_interner)?;
     let removals = term_to_vec(&list2).ok_or_else(Exception::badarg_no_interner)?;

@@ -2701,7 +2701,12 @@ pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
 /// OTP: `erts/emulator/beam/bif.c` `subtract_2`. Removes the first
 /// occurrence in `list1` of each element of `list2`, in order. Raises
 /// `badarg` if either argument is not a proper list.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "--", arity = 2, cost = 3)]
+///
+/// Cost is size-proportional (K3 Gap B): the C `subtract` charges
+/// `ELEMENTS_PER_RED = 32` per reduction over the left-hand list and traps
+/// when out of budget (`erl_bif_lists.c:574-595`). `len(arg1)` is the LHS
+/// length, the dominant cost (matching `lists:subtract/2` and the `++` n/32).
+#[dreamvm_bif_macro::bif(module = "erlang", name = "--", arity = 2, cost = "len(arg1) / 32")]
 pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     // Collect both into Vecs.
     let mut left: Vec<Term> = Vec::new();
