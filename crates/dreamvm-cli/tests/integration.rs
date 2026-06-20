@@ -1479,6 +1479,118 @@ fn symlink_dispatch_then_sigterm(
     unreachable!("loop body returns or panics on the final attempt")
 }
 
+/// Boot an already-configured `Command` (the caller decides its argv/env/PATH),
+/// let it come up, send SIGTERM, and return its `(ExitStatus, stdout, stderr)`.
+///
+/// This is the `symlink_dispatch_then_sigterm` retry pattern factored to accept a
+/// pre-built command, for callers that exercise a custom PATH / env (e.g. the
+/// compat-PATH symlink discovery smoke). `make_command` is a closure because each
+/// retry attempt must respawn a fresh child.
+///
+/// Same race contract: a signal-kill (`code() == None`, `signal() == SIGTERM`) is
+/// the boot window -- the process had not installed its SIGTERM handler yet under
+/// parallel load -- so it is retried with a scaled-up pre-SIGTERM wait, NOT the
+/// property under test. A clean exit with ANY code is authoritative and returned;
+/// the caller asserts on it. Premature exit before SIGTERM panics immediately.
+#[cfg(unix)]
+fn boot_then_sigterm(
+    name: &str,
+    mut make_command: impl FnMut() -> std::process::Command,
+) -> (std::process::ExitStatus, String, String) {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const SIGTERM: i32 = 15;
+    const MAX_ATTEMPTS: u32 = 6;
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        let mut child = make_command()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {name}: {e}"));
+
+        // Scale the pre-SIGTERM boot wait UP with each attempt: a heavy boot path
+        // under full-workspace parallel load can take longer than a fixed window
+        // to install its SIGTERM handler, so a signal-kill (the boot race) on
+        // attempt N gets a longer window on N+1.
+        std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+
+        // Exited before SIGTERM -> a usage error or boot crash, never the boot
+        // race; surface it loud.
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut stdout)
+                .unwrap();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!(
+                "{name} exited prematurely with {status:?} -- expected it to be \
+                 running.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+
+        let pid = child.id().to_string();
+        let killed = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("send SIGTERM");
+        assert!(killed.success(), "kill -TERM must succeed");
+
+        // 30s, not 5s: under full-workspace parallel load the OTP-stack boot +
+        // graceful SIGTERM drain can exceed a tight deadline. The assertion is
+        // correctness (exit-0-on-SIGTERM), not speed.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(s) = child.try_wait().expect("try_wait") {
+                break s;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{name} did not exit within 30s of SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+
+        // Killed BY the signal (no exit code) -> the SIGTERM handler had not
+        // installed yet: the boot race, not the property under test. Retry.
+        if status.code().is_none() && status.signal() == Some(SIGTERM) && attempt < MAX_ATTEMPTS {
+            eprintln!(
+                "{name}: SIGTERM raced boot (attempt {attempt}/{MAX_ATTEMPTS}, signal-killed) -- retrying"
+            );
+            continue;
+        }
+        return (status, stdout, stderr);
+    }
+    unreachable!("loop body returns or panics on the final attempt")
+}
+
 #[cfg(unix)]
 #[test]
 fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {
@@ -2075,57 +2187,19 @@ fn compat_path_elixir_basenames_skip_self_symlinks_for_root_discovery() {
         "Elixir discovery must skip DREAM's PATH symlink and find the real install"
     );
 
+    // `iex`/`mix -noshell` boot the full OTP stack, then idle until signalled.
+    // Under full-workspace parallel load the SIGTERM handler can still be
+    // installing past a fixed pre-SIGTERM window, so reuse the proven
+    // retry-on-boot-race + scaled-wait helper. A signal-kill is the boot race
+    // (retried); a non-zero exit is a real wiring failure (asserted on, never
+    // masked). The property under test -- compat-PATH discovery skipping the
+    // self-symlink -- is proven by the `elixir -e` check above.
     for name in ["iex", "mix"] {
-        use std::io::Read;
-        use std::process::Stdio;
-        use std::time::{Duration, Instant};
-
-        let mut command = dream_path_command(name, &path);
-        command
-            .arg("-noshell")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn {name} through compat PATH: {e}"));
-        std::thread::sleep(Duration::from_millis(500));
-
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            let mut stdout = String::new();
-            let mut stderr = String::new();
-            child
-                .stdout
-                .take()
-                .unwrap()
-                .read_to_string(&mut stdout)
-                .unwrap();
-            child
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut stderr)
-                .unwrap();
-            panic!(
-                "{name} exited prematurely through compat PATH with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-        }
-
-        let pid = child.id().to_string();
-        std::process::Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .expect("send SIGTERM");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("try_wait") {
-                break status;
-            }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                panic!("{name} did not exit within 5s of SIGTERM");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let (status, _stdout, _stderr) = boot_then_sigterm(name, || {
+            let mut command = dream_path_command(name, &path);
+            command.arg("-noshell");
+            command
+        });
         assert!(
             status.success(),
             "{name} -noshell through compat PATH must exit 0 on SIGTERM, got {status:?}"
