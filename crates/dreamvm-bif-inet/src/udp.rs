@@ -245,6 +245,14 @@ pub(crate) fn try_udp_binary_mode(rref: &dreamvm_term::ResourceRef) -> Option<bo
     res.with_value(|us| us.binary_mode()).ok()
 }
 
+/// Return the controlling-process pid for a live UDP resource ref, or `None`
+/// if the ref does not identify a live UDP socket (or it has no recorded
+/// owner). Used by `inet:info/1` in `tcp.rs` to fill the OTP `owner` field.
+pub(crate) fn try_udp_owner(rref: &dreamvm_term::ResourceRef) -> Option<Pid> {
+    let res = lookup_udp(rref)?;
+    res.with_value(|us| us.owner()).ok().flatten()
+}
+
 // ---------------------------------------------------------------------------
 // Helpers (shared with tcp.rs via private module visibility)
 // ---------------------------------------------------------------------------

@@ -3290,6 +3290,198 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
     Err(badarg())
 }
 
+/// `inet:monitor(Socket) -> reference()`
+///
+/// Start a socket monitor. OTP's `inet:monitor/1` (`lib/kernel/src/inet.erl`)
+/// branches on the socket representation: a classic-inet socket is a *port*, so
+/// it does `erlang:monitor(port, Socket)`; a `socket`-backed (`{'$inet', ...}`)
+/// socket forwards to the gen-socket module; anything else raises `badarg`.
+///
+/// A DREAM socket is a `Resource`, neither a port nor a `{'$inet', _}` tuple,
+/// so OTP's Erlang `inet.erl` falls through to its final `badarg` clause. This
+/// shadow gives `inet:monitor/1` the DREAM-resource-aware behaviour: for any
+/// socket resource DREAM created (a live TCP socket, listener, or UDP socket,
+/// or a once-live handle that has since closed) it returns a fresh reference,
+/// matching OTP's "returns a reference" contract. A non-resource term raises
+/// `badarg`, matching OTP's final clause.
+///
+/// `snmpa_net_if` (the SNMP agent's UDP transport, `snmpa_net_if.erl:303`)
+/// calls `inet:monitor(Socket)` at boot to learn when its UDP socket dies; the
+/// returned reference is stored and later matched in a
+/// `{'DOWN', MRef, port, Socket, Reason}` clause. Without this shadow the agent
+/// net_if process crashes at init with `badarg` and the whole SNMP agent fails
+/// to start.
+///
+/// ## Bounded gap: DOWN-on-close delivery
+///
+/// OTP's port monitor delivers a `{'DOWN', MRef, port, Socket, Reason}` message
+/// when the monitored socket closes. DREAM's socket-delivery machinery
+/// (`dreamvm_resources::socket_delivery`) carries active-mode datagrams, not
+/// arbitrary monitor DOWN messages, so this shadow returns a valid monitoring
+/// reference but does not (yet) wire the DOWN message on socket close. For the
+/// SNMP agent this is observable only on agent shutdown / socket failure (the
+/// net_if process learns of a dead socket a different way -- its UDP recv loop
+/// returns `{error, closed}`); the GET/GETNEXT/GETBULK/SET request path never
+/// exercises the DOWN. Wiring full monitor-DOWN delivery through
+/// `socket_delivery` is a separate, broader change.
+#[dreamvm_bif_macro::bif(module = "inet", name = "monitor", arity = 1, cost = 2)]
+pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        // OTP `inet:monitor/1` final clause: `erlang:error(badarg, [Socket])`.
+        _ => return Err(badarg()),
+    };
+
+    if !is_known_socket_resource(&rref) {
+        // A resource that is not one of DREAM's sockets is not monitorable as a
+        // socket -- OTP's `inet:monitor/1` would have `badarg`ed on it too (it
+        // is neither a port nor a `{'$inet', _}` socket).
+        return Err(badarg());
+    }
+
+    Ok(fresh_socket_monitor_ref())
+}
+
+/// `inet:cancel_monitor(MRef) -> boolean()`
+///
+/// Cancel a socket monitor. OTP's `inet:cancel_monitor/1`
+/// (`lib/kernel/src/inet.erl`) looks the monitor up in `inet_db`; an unknown
+/// reference (already cancelled, or never tracked) returns `false`, a
+/// non-reference raises `badarg`.
+///
+/// DREAM does not track the references minted by [`bif_inet_monitor_1`] (it has
+/// no DOWN-on-close delivery to cancel -- see that function's bounded-gap note),
+/// so every cancel of a reference returns `false`, which is exactly OTP's
+/// "monitor not found / already cancelled" answer. A non-reference raises
+/// `badarg`, matching OTP's final clause.
+#[dreamvm_bif_macro::bif(module = "inet", name = "cancel_monitor", arity = 1, cost = 2)]
+pub fn bif_inet_cancel_monitor_1(mref_term: Term) -> Result<Term, Exception> {
+    match mref_term.view() {
+        ReprView::Ref(_) => Ok(Term::atom(crate::atoms::atom_false())),
+        // OTP `cancel_monitor/1` final clause: `erlang:error(badarg, [MRef])`.
+        _ => Err(badarg()),
+    }
+}
+
+/// `inet:info(Socket) -> Info :: map()`
+///
+/// Return miscellaneous information about a socket. OTP's `inet:info/1`
+/// (`lib/kernel/src/inet.erl`, since OTP 24) branches on a `{'$inet', _}`
+/// gen-socket or `is_port(Socket)`; a DREAM socket is a `Resource`, so OTP's
+/// Erlang `inet.erl` `function_clause`s. This shadow returns the OTP-shaped
+/// info map for a DREAM socket resource.
+///
+/// The SNMP agent's UDP transport (`snmpa_net_if.erl:308`, inside a `do_init`
+/// list comprehension) calls `inet:info(Socket)` at boot and logs the result
+/// via `~p`. Without this shadow the agent net_if process crashes at init with
+/// `function_clause`.
+///
+/// ## Returned shape (matches OTP 29's `inet:info/1` map keys)
+///
+/// `#{states, owner, links, monitors, memory, input, output, counters}`. DREAM
+/// fills the keys it knows truthfully (`states => [open]` for a live socket /
+/// `[closed]` for a closed one; `owner => OwnerPid` when recorded) and reports
+/// the inet-driver I/O counters (`input`/`output`/`counters`) as zero -- DREAM's
+/// socket layer does not keep the C inet driver's byte/packet statistics. These
+/// keys are purely informational (OTP exposes them for tracing); they are not a
+/// behavioural contract, and the SNMP agent only `~p`-prints the map.
+#[dreamvm_bif_macro::bif(module = "inet", name = "info", arity = 1, cost = 3)]
+pub fn bif_inet_info_1(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        // OTP `inet:info/1` has no clause for a non-port / non-`$inet` term.
+        _ => return Err(badarg()),
+    };
+
+    // Resolve liveness and the controlling-process pid across the three socket
+    // resource kinds (live TCP socket, listener, live UDP socket).
+    let (is_live, owner) = if let Some(res) = lookup_socket(&rref) {
+        (true, res.with_value(|ss| ss.owner()).ok().flatten())
+    } else if let Some(res) = lookup_listener(&rref) {
+        (true, res.with_value(|ls| ls.owner()).ok().flatten())
+    } else if crate::udp::is_live_udp_socket(&rref) {
+        (true, crate::udp::try_udp_owner(&rref))
+    } else if is_closed_handle(&rref) {
+        (false, None)
+    } else {
+        // A foreign resource: OTP would have `function_clause`d (badarg) on it.
+        return Err(badarg());
+    };
+
+    Ok(inet_info_map(is_live, owner))
+}
+
+/// Build the OTP-shaped `inet:info/1` map. `is_live` selects `states => [open]`
+/// vs `[closed]`; `owner` is the controlling pid when known.
+fn inet_info_map(is_live: bool, owner: Option<dreamvm_term::Pid>) -> Term {
+    let states_atom = if is_live {
+        erly_symbols::Atom::from_utf8(b"open").expect("valid atom")
+    } else {
+        erly_symbols::Atom::from_utf8(b"closed").expect("valid atom")
+    };
+    let states = Term::cons(Term::atom(states_atom), Term::nil());
+
+    let owner_term = match owner {
+        Some(pid) => Term::pid(pid),
+        // OTP always reports an owner; with no recorded controlling process
+        // DREAM reports `undefined` rather than fabricate a pid.
+        None => Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("valid atom")),
+    };
+
+    let mk = |name: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid atom"));
+
+    // The inet-driver I/O counters DREAM does not track -> reported as zero.
+    let counters = Term::map_from_pairs(vec![
+        (mk(b"recv_oct"), Term::from(0i64)),
+        (mk(b"recv_cnt"), Term::from(0i64)),
+        (mk(b"recv_max"), Term::from(0i64)),
+        (mk(b"recv_avg"), Term::from(0i64)),
+        (mk(b"recv_dvi"), Term::from(0i64)),
+        (mk(b"send_oct"), Term::from(0i64)),
+        (mk(b"send_cnt"), Term::from(0i64)),
+        (mk(b"send_max"), Term::from(0i64)),
+        (mk(b"send_avg"), Term::from(0i64)),
+        (mk(b"send_pend"), Term::from(0i64)),
+    ]);
+
+    Term::map_from_pairs(vec![
+        (mk(b"states"), states),
+        (mk(b"owner"), owner_term),
+        (mk(b"links"), Term::nil()),
+        (mk(b"monitors"), Term::nil()),
+        (mk(b"memory"), Term::from(0i64)),
+        (mk(b"input"), Term::from(0i64)),
+        (mk(b"output"), Term::from(0i64)),
+        (mk(b"counters"), counters),
+    ])
+}
+
+/// Whether a resource ref is one of DREAM's own sockets -- a live TCP socket,
+/// listener, or UDP socket, or a once-live handle that has since closed.
+fn is_known_socket_resource(rref: &dreamvm_term::ResourceRef) -> bool {
+    lookup_socket(rref).is_some()
+        || lookup_listener(rref).is_some()
+        || crate::udp::is_live_udp_socket(rref)
+        || is_closed_handle(rref)
+}
+
+/// Mint a fresh reference for [`bif_inet_monitor_1`].
+///
+/// Uses the same global ref counter as `erlang:make_ref/0`
+/// (`dreamvm_term::next_ref_counter`) so the monitor tag is unique across every
+/// ref-minting site. The node is the boot sentinel (`nonode@nohost`): an inet
+/// socket monitor is node-local and never crosses the distribution wire, so the
+/// sentinel node matches the existing inet-crate convention for locally-minted
+/// references.
+fn fresh_socket_monitor_ref() -> Term {
+    let counter = dreamvm_term::next_ref_counter();
+    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let node: erly_symbols::Atom = "nonode@nohost".parse().expect("valid atom");
+    let ids = [lo, hi, 0u32];
+    let erl_ref = erly_symbols::Ref::new(node, 0, &ids).expect("3-word ref is always valid");
+    Term::reference(dreamvm_term::Ref::new(erl_ref))
+}
+
 // ---------------------------------------------------------------------------
 // Cross-crate socket-fd extraction (for prim_file:sendfile/8)
 // ---------------------------------------------------------------------------
@@ -9162,5 +9354,153 @@ mod tests {
         );
 
         let _ = bif_close_1_inner(lref);
+    }
+
+    // ------------------------------------------------------------------
+    // inet:monitor/1, inet:cancel_monitor/1, inet:info/1
+    //
+    // These shadow OTP's `inet.erl` because a DREAM socket is a `Resource`,
+    // not a port, so OTP's Erlang `inet.erl` would `badarg` / `function_clause`.
+    // The SNMP agent's net_if calls all three at boot.
+    // ------------------------------------------------------------------
+
+    /// `inet:monitor/1` on a live UDP socket returns a reference (OTP contract:
+    /// "returns a reference"). Without this the SNMP agent net_if crashes at
+    /// boot with `badarg`.
+    #[test]
+    fn inet_monitor_udp_socket_returns_reference() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let udp = rref_term(
+            &crate::udp::bif_udp_open_1_inner(int(0)).expect("gen_udp:open/1 must not raise"),
+        );
+
+        let r = bif_inet_monitor_1_inner(udp.clone()).expect("inet:monitor/1 must not raise");
+        assert!(
+            matches!(r.view(), ReprView::Ref(_)),
+            "inet:monitor/1 on a UDP socket must return a reference, got {r:?}"
+        );
+
+        let _ = bif_inet_close_1_inner(udp);
+    }
+
+    /// `inet:monitor/1` on a TCP listener returns a reference too.
+    #[test]
+    fn inet_monitor_tcp_listener_returns_reference() {
+        let rt = rt();
+        let _g = rt.enter();
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen must succeed"));
+
+        let r = bif_inet_monitor_1_inner(lref.clone()).expect("inet:monitor/1 must not raise");
+        assert!(
+            matches!(r.view(), ReprView::Ref(_)),
+            "inet:monitor/1 on a listener must return a reference, got {r:?}"
+        );
+
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// `inet:monitor/1` on a non-socket term raises `badarg` -- OTP's final
+    /// `monitor(Socket) -> erlang:error(badarg, [Socket])` clause.
+    #[test]
+    fn inet_monitor_non_socket_raises_badarg() {
+        let r = bif_inet_monitor_1_inner(atom_term("not_a_socket"));
+        assert!(
+            r.is_err(),
+            "inet:monitor/1 on a non-socket must raise badarg, got {r:?}"
+        );
+    }
+
+    /// Two `inet:monitor/1` calls mint distinct references (OTP: "one monitor is
+    /// created per call").
+    #[test]
+    fn inet_monitor_mints_distinct_refs() {
+        let rt = rt();
+        let _g = rt.enter();
+        let udp = rref_term(
+            &crate::udp::bif_udp_open_1_inner(int(0)).expect("gen_udp:open/1 must not raise"),
+        );
+
+        let r1 = bif_inet_monitor_1_inner(udp.clone()).expect("monitor 1");
+        let r2 = bif_inet_monitor_1_inner(udp.clone()).expect("monitor 2");
+        assert_ne!(r1, r2, "each inet:monitor/1 call must mint a distinct ref");
+
+        let _ = bif_inet_close_1_inner(udp);
+    }
+
+    /// `inet:cancel_monitor/1` of a reference returns `false` (DREAM does not
+    /// track these monitors, which is OTP's "monitor not found" answer); a
+    /// non-reference raises `badarg`.
+    #[test]
+    fn inet_cancel_monitor_ref_false_nonref_badarg() {
+        let mref = fresh_socket_monitor_ref();
+        let r = bif_inet_cancel_monitor_1_inner(mref).expect("cancel_monitor must not raise");
+        assert!(
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+            "inet:cancel_monitor/1 of an untracked ref must return false, got {r:?}"
+        );
+
+        let bad = bif_inet_cancel_monitor_1_inner(atom_term("not_a_ref"));
+        assert!(
+            bad.is_err(),
+            "inet:cancel_monitor/1 of a non-reference must raise badarg, got {bad:?}"
+        );
+    }
+
+    /// `inet:info/1` on a live UDP socket returns a map with the OTP-shaped keys
+    /// and `states => [open]`. The SNMP agent net_if logs this at boot.
+    #[test]
+    fn inet_info_udp_socket_open_map() {
+        let rt = rt();
+        let _g = rt.enter();
+        let udp = rref_term(
+            &crate::udp::bif_udp_open_1_inner(int(0)).expect("gen_udp:open/1 must not raise"),
+        );
+
+        let info = bif_inet_info_1_inner(udp.clone()).expect("inet:info/1 must not raise");
+        let ReprView::Map(m) = info.view() else {
+            panic!("inet:info/1 must return a map, got {info:?}");
+        };
+        let lookup = |key: &str| -> Option<Term> {
+            let k = atom_term(key);
+            m.iter().find(|(kk, _)| kk == &k).map(|(_, v)| v.clone())
+        };
+        // states key present and == [open].
+        let states = lookup("states").expect("info map must have a states key");
+        match states.view() {
+            ReprView::Cons(h, t) => {
+                assert!(
+                    matches!(h.view(), ReprView::Atom(a) if a.atom().as_str() == "open"),
+                    "live socket states head must be `open`, got {states:?}"
+                );
+                assert!(
+                    matches!(t.view(), ReprView::Nil),
+                    "states must be the single-element list [open], got {states:?}"
+                );
+            }
+            _ => panic!("states must be a list, got {states:?}"),
+        }
+        // The structural keys OTP exposes must all be present.
+        for key in [
+            "owner", "links", "monitors", "memory", "input", "output", "counters",
+        ] {
+            assert!(
+                lookup(key).is_some(),
+                "inet:info/1 map missing key `{key}`: {info:?}"
+            );
+        }
+
+        let _ = bif_inet_close_1_inner(udp);
+    }
+
+    /// `inet:info/1` on a non-socket term raises `badarg`.
+    #[test]
+    fn inet_info_non_socket_raises_badarg() {
+        let r = bif_inet_info_1_inner(atom_term("not_a_socket"));
+        assert!(
+            r.is_err(),
+            "inet:info/1 on a non-socket must raise badarg, got {r:?}"
+        );
     }
 }

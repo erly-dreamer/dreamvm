@@ -25,7 +25,8 @@ use crate::resolve::{
 };
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
-    bif_controlling_process_2_shim, bif_getopts_2_shim, bif_inet_close_1_shim, bif_listen_2_shim,
+    bif_controlling_process_2_shim, bif_getopts_2_shim, bif_inet_cancel_monitor_1_shim,
+    bif_inet_close_1_shim, bif_inet_info_1_shim, bif_inet_monitor_1_shim, bif_listen_2_shim,
     bif_peername_1_shim, bif_port_1_shim, bif_prim_inet_async_accept_2_shim, bif_recv_2_shim,
     bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_shutdown_2_shim, bif_sockname_1_shim,
 };
@@ -272,6 +273,36 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 5,
         func: bif_inet_close_1_shim,
+    },
+    // `inet:monitor/1` / `inet:cancel_monitor/1` -- shadowed because a DREAM
+    // socket is a `Resource`, not a port, so OTP's Erlang `inet.erl` (which
+    // branches on `is_port(Socket)`) would `badarg`. The SNMP agent's UDP
+    // transport (`snmpa_net_if`) calls `inet:monitor/1` at boot; without these
+    // the agent net_if process crashes at init. See the bodies in `tcp.rs`.
+    BifEntry {
+        module: "inet",
+        function: "monitor",
+        arity: 1,
+        cost: 2,
+        func: bif_inet_monitor_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "cancel_monitor",
+        arity: 1,
+        cost: 2,
+        func: bif_inet_cancel_monitor_1_shim,
+    },
+    // `inet:info/1` -- shadowed for the same reason as `inet:monitor/1`: OTP's
+    // Erlang `inet.erl` `function_clause`s on a DREAM socket Resource. The SNMP
+    // agent's net_if logs `inet:info(Socket)` at boot. Returns the OTP-shaped
+    // info map. See the body in `tcp.rs`.
+    BifEntry {
+        module: "inet",
+        function: "info",
+        arity: 1,
+        cost: 3,
+        func: bif_inet_info_1_shim,
     },
     // v0.5 Phase 3 (iter 44): minimal stub to unblock the kernel
     // on_load chain's downstream child boot via inet_db. Returns

@@ -429,6 +429,35 @@ maps its rejected shapes to the OTP-correct outcome) with the
 
 ### Resolved gaps (v0.6 agent session)
 
+- **`inet:monitor/1`, `inet:cancel_monitor/1`, `inet:info/1` on a DREAM socket
+  resource** -- CLOSED (SNMP-agent sweep). OTP's `inet.erl` `monitor/1`,
+  `cancel_monitor/1`, and `info/1` branch on `is_port(Socket)` (or the
+  `{'$inet', _}` socket-module tuple); a DREAM socket is a `Resource`, so OTP's
+  Erlang `inet.erl` falls through to `badarg` (`monitor`) /
+  `function_clause` (`info`). The SNMP agent's UDP transport
+  (`snmpa_net_if.erl:303`/`:308`) calls `inet:monitor(Socket)` and
+  `inet:info(Socket)` at boot, so without these shadows the agent net_if
+  process crashes at init and the whole agent fails to start. DREAM now shadows
+  all three (`tcp.rs`, registered in `dispatch.rs`): `inet:monitor/1` returns a
+  fresh reference for any DREAM socket resource (live TCP socket / listener /
+  UDP socket, or a once-live closed handle), `badarg` for a non-resource;
+  `inet:cancel_monitor/1` returns `false` for a reference (DREAM does not track
+  these monitors, which is OTP's "monitor not found / already cancelled"
+  answer), `badarg` for a non-reference; `inet:info/1` returns the OTP-shaped
+  info map (`#{states, owner, links, monitors, memory, input, output,
+  counters}`) with `states => [open]` / `[closed]` and the controlling pid.
+  **Bounded gap:** `inet:monitor/1` returns a valid reference but does not yet
+  deliver the `{'DOWN', MRef, port, Socket, Reason}` message on socket close
+  (DREAM's `socket_delivery` carries active-mode datagrams, not arbitrary
+  monitor DOWNs); the inet-driver I/O counters in `inet:info/1`
+  (`input`/`output`/`counters`) are reported as zero since DREAM does not keep
+  the C driver's byte/packet statistics. Both are purely informational for the
+  SNMP agent (it `~p`-logs the info map and learns of a dead socket via its
+  recv loop). With these the full live agent runtime works -- see the
+  agent-runtime differential test. Tests: `inet_monitor_*`,
+  `inet_cancel_monitor_*`, `inet_info_*` (unit), plus the cli
+  `dream_snmp_agent_runtime_diff` integration test.
+
 - **`{active, N}` positive-delta accumulation** -- CLOSED. OTP treats *every*
   `{active, N}` integer as a delta added onto the current active count, not an
   absolute set: `prim_inet:enc_opt_val` encodes any N in `[-32768, 32767]` as

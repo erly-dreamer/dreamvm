@@ -62,7 +62,7 @@ stub (not a regression, not a silent gap).
 | `eldap` | WORKS (deep-verified) | request PDUs (bind / `equalityMatch` / `'and'` / `present` / `substrings` filters) BER-encode + decode-roundtrip byte-identical; `eldap:open`/`simple_bind` over gen_tcp match. See deep-verification note below |
 | `ftp` | WORKS | `ftp:open` against dead host -> identical `{noproc,...}` (app not started); module loads |
 | `tftp` | WORKS | `tftp:start([{port,0}])` -> `{ok,Pid}` on both; start/stop match |
-| `snmp` (agent+manager) | WORKS (deep-verified) | `snmp_pdus` enc/dec roundtrip (v1 GET, v2c GETBULK, v2c trap with TimeTicks/OID/Counter32/OctetString varbinds, v3 scoped PDU, v3 USM params) byte-match; **`snmpc:compile` (leex+yecc+MIB serializer) emits a byte-identical compiled `.bin`**; `application:ensure_all_started(snmp)` boots the supervision tree identically. See deep-verification note below |
+| `snmp` (agent+manager) | WORKS (deep-verified: codec + live agent runtime) | `snmp_pdus` enc/dec roundtrip (v1 GET, v2c GETBULK, v2c trap with TimeTicks/OID/Counter32/OctetString varbinds, v3 scoped PDU, v3 USM params) byte-match; **`snmpc:compile` (leex+yecc+MIB serializer) emits a byte-identical compiled `.bin`**; **a live single-VM `snmpa` agent + `snmpm` manager over loopback UDP is byte-faithful across GET/GETNEXT/GETBULK/SET, MIB-walk ordering, and the v1/v2c error_status mapping** (fixed `inet:monitor`/`info`/`cancel_monitor` for socket resources to boot the agent net_if). v3-USM-live + agent trap-sending deferred. See the two deep-verification notes below |
 | `megaco` | WORKS (deep-verified) | a full ServiceChange transaction encodes byte-identical through all three encoders (`megaco_pretty_text_encoder` / `megaco_compact_text_encoder` / `megaco_ber_encoder`) and decode-roundtrips on the text + BER decoders. See deep-verification note below |
 | `diameter` | WORKS (deep-verified) | `diameter_codec:encode/decode` for Base messages (CER with Host-IP-Address / Vendor-Id / Product-Name AVPs, DWR, DPR) byte-match end-to-end; start/start_service/services/stop match; `diameter_gen_base_rfc6733` dict lookup match. See deep-verification note below |
 | `et` (event tracer) | WORKS (non-GUI core) | `et_selector:make_pattern`, pattern encoding match; `et_collector:start_link` default-opts crashes headless on **both** VMs (pulls wx viewer) -- equivalent behaviour |
@@ -101,6 +101,10 @@ byte-identical at this depth; the verdicts are upgraded to WORKS
   byte-identical compiled `.bin` (same size + SHA-256), exercising the
   leex tokenizer, yecc grammar, and MIB serializer
   (`crates/dreamvm-cli/tests/dream_snmpc_mib_compile_diff.rs`).
+  (3) the **live agent runtime** -- see the dedicated agent-runtime section
+  below (2026-06-20); a real `snmpa` master agent + `snmpm` manager over
+  loopback UDP, swept differentially across GET/GETNEXT/GETBULK/SET, MIB-walk
+  ordering, and the v1/v2c error_status mapping.
 - **`diameter`** -- `diameter_codec:encode/decode/2` over the RFC 6733 Base
   dictionary: CER (Origin-Host/Realm, Host-IP-Address with the IPv4 family
   prefix, Vendor-Id, Product-Name, Auth-Application-Id), DWR (Origin-State-Id),
@@ -121,12 +125,63 @@ codec entry is `EncodingMod:encode_message/2` on the encoder module, not a
 `megaco:encode_message/2` (the latter does not exist). Both were verified
 against OTP before locking the references.
 
-What is *not* claimed: these probes cover the codec spine (the deep operation),
-not a live multi-node SNMP agent MIB walk, a Diameter transport peer
+What is *not* claimed (for diameter/megaco): a Diameter transport peer
 state-machine, or a megaco MG/MGC session over a transport. Those are
 integration surfaces above the codec; the codec being byte-faithful is the
 load-bearing BEAM-compat result and the part a `.beam`-loading VM must get
-exactly right.
+exactly right. (For SNMP the live single-VM agent runtime *is* now swept --
+see the next section.)
+
+## Deep-verification pass: SNMP agent runtime (2026-06-20)
+
+The SNMP verdict was upgraded a second time, from codec-only to **live agent
+runtime**. A real master agent (`snmpa`) + manager (`snmpm`) is booted in **one
+VM** over loopback UDP (single-VM, no distribution), configured programmatically
+via `snmpa_conf` / `snmpm_conf` (agent.conf / community.conf / standard.conf /
+vacm.conf / context.conf and the manager conf), with `SNMPv2-MIB` +
+`STANDARD-MIB` loaded. The full manager -> agent operation suite runs on DREAM
+and is diffed byte-for-byte against OTP 29.0.1 (only the wall-clock `TimeTicks`
+/ `sysUpTime` values are masked):
+
+- **GET** of `sysDescr.0` (OCTET STRING), `sysObjectID.0` (OBJECT IDENTIFIER) --
+  byte-identical varbinds + types.
+- **GETNEXT** + a bounded `system`-subtree **walk** -- the agent's lexicographic
+  MIB-walk ordering matches exactly (`sysDescr.0` -> `sysObjectID.0` ->
+  `sysUpTime.0` -> ... -> the snmpGroup `1.3.6.1.2.1.11.*`).
+- **GETBULK** with non-repeaters=0/max-rep=5 and the nr=1/mr=3 split -- the
+  varbind set + ordering match.
+- **SET** of the writable `sysName.0` + read-back -- byte-identical.
+- the v2c exception varbinds (`noSuchInstance`, `noSuchObject`, `endOfMibView`,
+  all `NULL`-typed, `noError`/0 error_status) **and** the v1 `error_status` +
+  `error_index` mapping for the *same* requests (`noSuchName` with the index of
+  the failing varbind; `wrongType` vs v1 `badValue`; `notWritable` vs v1
+  `noSuchName` on a read-only var) -- each version's distinct semantics match
+  C BEAM exactly.
+- the agent-side direct API (`snmpa:get/2`, `snmpa:get_next/2`),
+  `snmpa:which_mibs/0`, `snmpa:whereis_mib/2`.
+
+Locked in by `crates/dreamvm-cli/tests/dream_snmp_agent_runtime_diff.rs`.
+
+**Fixed to get the agent to boot at all** (owning crate `dreamvm-bif-inet`):
+`snmpa_net_if` calls `inet:monitor/1` and `inet:info/1` on its UDP socket at
+init. DREAM's socket is a `Resource`, not a port, so OTP's Erlang `inet.erl`
+(which branches on `is_port(Socket)`) `badarg`ed / `function_clause`d and the
+agent net_if crashed before serving a single request. DREAM now shadows
+`inet:monitor/1` (returns a reference), `inet:cancel_monitor/1` (returns
+`false` for an untracked ref), and `inet:info/1` (returns the OTP-shaped info
+map) for a DREAM socket resource. See the `dreamvm-bif-inet` scope doc's
+"Resolved gaps" for the bounded gaps (no DOWN-on-close delivery yet; the
+inet-driver I/O counters in `inet:info/1` are reported as zero -- both purely
+informational for the agent).
+
+**Bounded / not swept (documented-deep):** SNMPv3 (USM auth/priv, the
+user-based security model) and trap/inform *sending* from the agent to a
+manager were not exercised in this single-VM pass -- the sweep is v1/v2c
+community-based GET/GETNEXT/GETBULK/SET, which is the agent's request/response
+spine. The codec section above already proves the v3 scoped-PDU + USM-params
+*wire* bytes are byte-faithful; a live v3 USM handshake and the trap/inform
+target-addr delivery path are the next agent-runtime depth and are deferred,
+not claimed.
 
 ## Blocker detail: `debugger` (`int:i/1`)
 
