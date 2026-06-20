@@ -869,6 +869,23 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
 
 ## Network / TLS
 
+- **`socket`/`prim_socket` NIF module genuinely absent (scoped gap, 2026-06-20).**
+  OTP's modern `socket:*` API (and `gen_tcp` with `{inet_backend, socket}`'s
+  underlying NIF) is backed by the ~30k-line `socket_nif.c` -- distinct
+  multi-crate infra, out of v0.6 scope (same boundary as the `prim_inet:open`
+  port-driver stub). DREAM loads the real `socket.beam`/`prim_socket.beam`
+  bytecode whose `nif_*` bodies hit `nif_error(notsup)`, so `socket:*` now
+  degrades EXACTLY like an esock-disabled OTP build (a first-class OTP mode):
+  `socket:open(inet,stream,tcp)` -> `{error,{invalid,{protocol,tcp}}}`,
+  `which_sockets` -> `[]`, `info` -> `{error,{load,not_supported}}`,
+  `supports`/`is_supported` -> notsup -- NEVER a silent wrong answer. The fix
+  was running `prim_socket`/`prim_net` `on_load` at boot (the `erl_init`
+  static-NIF analogue, in `dreamvm_boot_driver`) so the persistent_term tables
+  populate. **`gen_tcp`/`gen_udp` with `{inet_backend, socket}` already works**
+  (DREAM's gen_tcp BIFs shadow the module, so the backend option is a no-op).
+  Promote a real `socket_nif` host only if a consumer needs the `socket:*` API
+  directly (gated `dream_socket_module_diff.rs`).
+
 - **ssh DREAM-client <-> FOREIGN (OTP/OpenSSH) daemon: handshake reaches the
   escalated reader-starvation cliff (negotiation/crypto/badarg ALL CLOSED).**
   **VERDICT 2026-06-20 (foreign-peer ssh-client lane re-verification, hermetic
