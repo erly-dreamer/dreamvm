@@ -190,20 +190,6 @@ pub(crate) fn read_hidden_peers_bif() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether `node_name` is currently in this VM's connection pool snapshot
-/// (visible or hidden).
-///
-/// The same eventually-consistent store `erlang:nodes/{0,1,2}` and
-/// `disconnect_node/1` read, pushed by the daemon after each `poll_all` cycle.
-/// On a non-distributed / escript VM the pool is always empty, so this is always
-/// `false` -- which is exactly what a cross-node `spawn_request` /
-/// `dist_spawn_request` needs to short-circuit to an immediate `noconnection`
-/// reply rather than queueing a pending request the (absent) daemon never drains.
-pub(crate) fn is_node_connected_bif(node_name: &str) -> bool {
-    read_visible_peers_bif().iter().any(|n| n == node_name)
-        || read_hidden_peers_bif().iter().any(|n| n == node_name)
-}
-
 /// Read the current visible-peer snapshot with connection IDs (for `nodes/2`).
 pub(crate) fn read_visible_peers_with_ids_bif() -> Vec<(String, u64)> {
     node_pool_store()

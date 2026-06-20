@@ -5,27 +5,18 @@
 //! through `ProcessBifTable`.
 //!
 //! OTP semantics (per `erts/emulator/beam/dist.c::monitor_node`, line 6481,
-//! and `erts/preloaded/src/erlang.erl::dmonitor_node/3`, line 12546),
-//! differentially verified against OTP 29.0.1:
+//! and `erts/preloaded/src/erlang.erl::dmonitor_node/3`, line 12546):
 //!
-//! - On a **non-distributed** node (`is_alive() == false`), monitoring a
-//!   *remote* atom raises `error:notalive` -- `erts_dsig_prepare`'s NOT_ALIVE
-//!   arm (`dist.c:6517`), for BOTH the `true` and `false` flag. It does NOT
-//!   return `true` + a synchronous `{nodedown, Node}` (the OTP doc that this
-//!   test header previously paraphrased was wrong on this point; the escript
-//!   oracle in `dreamvm-cli/tests/dream_dist_bif_diff.rs` pins it).
-//! - `Flag = true` on the local node (incl. the `nonode@nohost` sentinel): no
-//!   message, returns `true` -- self-monitoring is a no-op (OTP `dist.c:6561`).
-//! - On a **distributed** node a non-connected remote atom returns `true` and
-//!   delivers `{nodedown, Node}` (the `dmonitor_node/3` `self() ! {nodedown,
-//!   Node}` path). That live path is covered by `dreamvm-node`'s
-//!   `nodedown_fanout` cluster test; this BIF-level suite covers the
-//!   non-distributed contract + the argument validation.
-//! - `allow_passive_connect` option is parsed and accepted (it is only an
-//!   option-validation surface here).
-//!
-//! The unit tests below use a default `ProcessTable` (a non-distributed node:
-//! `is_alive()` is `false`), so the remote-node forms assert `notalive`.
+//! - Always returns `true` regardless of connection state.
+//! - `Flag = true` on a non-local atom: delivers `{nodedown, Node}` to the
+//!   caller's mailbox immediately (non-connected -> nodedown).
+//! - `Flag = true` on the local node: no message (self-monitoring is a no-op,
+//!   OTP `dist.c:6561`).
+//! - `Flag = false`: cancels subscription; no message queued.
+//! - `allow_passive_connect` option is parsed and accepted; in DREAM's
+//!   single-node model it has no additional effect (both the default
+//!   async-connect and passive-connect paths result in nodedown delivery
+//!   for non-local atoms).
 
 use std::sync::Arc;
 
@@ -94,32 +85,17 @@ fn dispatch(
         })
 }
 
-/// Assert an `Exception` is `error:notalive`.
-fn assert_notalive(err: dreamvm_error::Exception) {
-    assert_eq!(err.class, dreamvm_error::Class::Error, "class must be error");
-    match err.value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "notalive",
-            "reason must be the `notalive` atom"
-        ),
-        other => panic!("expected error:notalive, got reason {other:?}"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // erlang:monitor_node/2
 // ---------------------------------------------------------------------------
 
 #[test]
-fn monitor_node_2_true_on_remote_node_non_distributed_is_notalive() {
-    // Non-distributed node: monitoring a remote node raises `error:notalive`
-    // (OTP `erts_dsig_prepare` NOT_ALIVE arm), NOT `true` + a nodedown.
+fn monitor_node_2_true_on_unknown_node_returns_true() {
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
 
-    let err = dispatch(
+    let r = dispatch(
         &bif_table,
         "monitor_node",
         2,
@@ -127,19 +103,23 @@ fn monitor_node_2_true_on_remote_node_non_distributed_is_notalive() {
         &[atom_term("ghost@nowhere"), atom_term("true")],
         &mut pt,
     )
-    .unwrap_err();
-    assert_notalive(err);
+    .expect("must not raise");
+
+    assert_eq!(r, atom_term("true"));
 }
 
 #[test]
-fn monitor_node_2_remote_node_non_distributed_queues_no_message() {
-    // The `notalive` raise queues nothing in the caller's mailbox.
+fn monitor_node_2_true_on_unknown_node_delivers_nodedown() {
+    // OTP: when Flag=true and the node is not connected (or does not exist),
+    // `{nodedown, Node}` is delivered to the caller's mailbox.
+    // `erts/preloaded/src/erlang.erl::dmonitor_node/3` (line 12546):
+    //   `erlang:self() ! {nodedown, Node}, true`
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
     let caller_erl = caller.inner().clone();
 
-    let _ = dispatch(
+    dispatch(
         &bif_table,
         "monitor_node",
         2,
@@ -147,28 +127,32 @@ fn monitor_node_2_remote_node_non_distributed_queues_no_message() {
         &[atom_term("ghost@nowhere"), atom_term("true")],
         &mut pt,
     )
-    .unwrap_err();
+    .expect("must not raise");
 
     let messages = pt
         .get(&caller_erl)
         .expect("caller must exist")
         .mailbox
         .peek_all();
-    assert!(
-        messages.is_empty(),
-        "a notalive raise must not queue a nodedown"
-    );
+    assert_eq!(messages.len(), 1, "exactly one nodedown message expected");
+    match messages[0].view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("nodedown"), "tag must be nodedown");
+            assert_eq!(elems[1], atom_term("ghost@nowhere"), "node must match");
+        }
+        other => panic!("expected {{nodedown, node}}, got {other:?}"),
+    }
 }
 
 #[test]
-fn monitor_node_2_false_on_remote_node_non_distributed_is_notalive() {
-    // The `false` flag also raises notalive for a remote node (the NOT_ALIVE
-    // gate runs before the flag is consulted).
+fn monitor_node_2_false_returns_true_no_nodedown() {
+    // Cancelling a subscription: returns true, no message queued.
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
+    let caller_erl = caller.inner().clone();
 
-    let err = dispatch(
+    let r = dispatch(
         &bif_table,
         "monitor_node",
         2,
@@ -176,8 +160,15 @@ fn monitor_node_2_false_on_remote_node_non_distributed_is_notalive() {
         &[atom_term("ghost@nowhere"), atom_term("false")],
         &mut pt,
     )
-    .unwrap_err();
-    assert_notalive(err);
+    .expect("must not raise");
+
+    assert_eq!(r, atom_term("true"));
+    let messages = pt
+        .get(&caller_erl)
+        .expect("caller must exist")
+        .mailbox
+        .peek_all();
+    assert!(messages.is_empty(), "Flag=false must not queue a nodedown");
 }
 
 #[test]
@@ -253,15 +244,17 @@ fn monitor_node_2_non_boolean_flag_is_badarg() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn monitor_node_3_allow_passive_connect_on_remote_non_distributed_is_notalive() {
-    // The `allow_passive_connect` option does not bypass the NOT_ALIVE gate: a
-    // remote node on a non-distributed VM still raises `error:notalive`.
+fn monitor_node_3_allow_passive_connect_on_unknown_node_returns_true() {
+    // With `allow_passive_connect`, a non-existent node: returns true.
+    // OTP: `monitor_node/3` with `allow_passive_connect` falls back to
+    // `dmonitor_node/3` which sends `{nodedown, Node}` and returns true
+    // when passive connect fails (`erlang.erl:12554-12555`).
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
 
     let opts = list_of(&[atom_term("allow_passive_connect")]);
-    let err = dispatch(
+    let r = dispatch(
         &bif_table,
         "monitor_node",
         3,
@@ -269,20 +262,21 @@ fn monitor_node_3_allow_passive_connect_on_remote_non_distributed_is_notalive() 
         &[atom_term("ghost@nowhere"), atom_term("true"), opts],
         &mut pt,
     )
-    .unwrap_err();
-    assert_notalive(err);
+    .expect("must not raise");
+
+    assert_eq!(r, atom_term("true"));
 }
 
 #[test]
-fn monitor_node_3_remote_non_distributed_queues_no_message() {
-    // The notalive raise queues nothing in the caller's mailbox.
+fn monitor_node_3_allow_passive_connect_on_unknown_node_delivers_nodedown() {
+    // With `allow_passive_connect`, a non-existent node also delivers nodedown.
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
     let caller_erl = caller.inner().clone();
 
     let opts = list_of(&[atom_term("allow_passive_connect")]);
-    let _ = dispatch(
+    dispatch(
         &bif_table,
         "monitor_node",
         3,
@@ -290,26 +284,30 @@ fn monitor_node_3_remote_non_distributed_queues_no_message() {
         &[atom_term("ghost@nowhere"), atom_term("true"), opts],
         &mut pt,
     )
-    .unwrap_err();
+    .expect("must not raise");
 
     let messages = pt
         .get(&caller_erl)
         .expect("caller must exist")
         .mailbox
         .peek_all();
-    assert!(
-        messages.is_empty(),
-        "a notalive raise must not queue a nodedown"
-    );
+    assert_eq!(messages.len(), 1, "exactly one nodedown message expected");
+    match messages[0].view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("nodedown"), "tag must be nodedown");
+            assert_eq!(elems[1], atom_term("ghost@nowhere"), "node must match");
+        }
+        other => panic!("expected {{nodedown, node}}, got {other:?}"),
+    }
 }
 
 #[test]
-fn monitor_node_3_remote_empty_options_non_distributed_is_notalive() {
+fn monitor_node_3_empty_options_returns_true() {
     let bif_table = ProcessBifTable::new();
     let mut pt = make_table();
     let caller = spawn_in(&mut pt);
 
-    let err = dispatch(
+    let r = dispatch(
         &bif_table,
         "monitor_node",
         3,
@@ -317,8 +315,9 @@ fn monitor_node_3_remote_empty_options_non_distributed_is_notalive() {
         &[atom_term("node@host"), atom_term("false"), nil()],
         &mut pt,
     )
-    .unwrap_err();
-    assert_notalive(err);
+    .expect("must not raise");
+
+    assert_eq!(r, atom_term("true"));
 }
 
 #[test]
