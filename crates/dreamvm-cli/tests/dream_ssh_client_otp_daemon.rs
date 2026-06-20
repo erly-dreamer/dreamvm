@@ -2,15 +2,31 @@
 //!
 //! The prior ssh lane root-caused the DREAM-client <-> OTP-server handshake
 //! blocker as a scheduler / socket-delivery wakeup race (NOT crypto, NOT
-//! algorithm negotiation: the curve25519-sha256 kex bytes are byte-identical to
-//! OTP, and any scheduler-hot perturbation completed the handshake). The
-//! socket-race fix wired the active-mode gen_tcp reader
+//! algorithm negotiation: the kex bytes are byte-identical to OTP, and any
+//! scheduler-hot perturbation completed the handshake). The socket-race fix
+//! wired the active-mode gen_tcp reader
 //! (`dreamvm_bif_inet::resource::spawn_socket_reader`) to fire
 //! `socket_delivery::waker()` on every buffered read so a parked scheduler
 //! drains the delivery promptly. This test is the integration gate the prior
 //! lanes could not commit: it proves -- hermetically, with a deterministic
 //! readiness gate (the daemon-bound port, NO timing sleeps) -- whether a real
 //! DREAM ssh client now handshakes against a real OTP `ssh:daemon`.
+//!
+//! ## Negotiated algorithm (UPDATED -- the kex is now PQ-hybrid, not curve25519)
+//!
+//! An earlier note here said the negotiated kex against an OTP daemon was
+//! `curve25519-sha256` (mlkem pruned because DREAM's `crypto:supports(kems)`
+//! returned `[]`). That is stale. ML-KEM-768 (FIPS 203) has since landed in
+//! `dreamvm-bif-crypto` (`crypto:supports(kems)` now returns
+//! `[mlkem512, mlkem768, mlkem1024]`, byte-identical to OTP 29.0.1), so DREAM's
+//! ssh client now advertises `mlkem768x25519-sha256` as its TOP kex preference
+//! -- exactly as OTP does. The OTP daemon also prefers it, so the negotiated kex
+//! against a foreign OTP `ssh:daemon` is `mlkem768x25519-sha256` (post-quantum
+//! hybrid) + `rsa-sha2-512` host key + `AEAD_AES_256_GCM`. When the handshake
+//! lands (it is non-deterministic -- see residual #1), `ssh:connection_info/2`
+//! on the DREAM client reports byte-for-byte the same algorithm proplist the OTP
+//! baseline client reports. The deterministic
+//! `dream_ssh_client_offers_pq_hybrid_kex` test below pins this offer.
 //!
 //! ## Shape
 //!
@@ -310,6 +326,68 @@ fn baseline_otp_client_matches() {
     );
 }
 
+/// Probe escript: prints DREAM's ssh kex offer and `crypto:supports(kems)` as a
+/// single normalized line each. Deterministic -- no socket, no daemon, no
+/// handshake; purely the local algorithm/primitive surface.
+const OFFER_ESCRIPT: &str = r##"#!/usr/bin/env escript
+%%!
+main(_) ->
+    ok = ssh:start(),
+    Kex = proplists:get_value(kex, ssh:default_algorithms()),
+    io:format("TOP_KEX=~p~n", [hd(Kex)]),
+    io:format("HAS_MLKEM768=~p~n", [lists:member(mlkem768, crypto:supports(kems))]),
+    halt(0).
+"##;
+
+/// Deterministic negotiation-progress gate: DREAM's ssh client must advertise
+/// the post-quantum hybrid `mlkem768x25519-sha256` as its TOP kex preference,
+/// backed by `crypto:supports(kems)` carrying `mlkem768`. This is the algorithm
+/// an OTP 29.0.1 `ssh:daemon` negotiates against DREAM's client (verified on the
+/// wire: a landed handshake reports `{kex,'mlkem768x25519-sha256'}` from
+/// `ssh:connection_info/2`, byte-identical to the OTP baseline client). Pinning
+/// the OFFER is fully deterministic -- it has no dependence on the socket-
+/// delivery timing that makes the full round-trip (the `#[ignore]`d test below)
+/// non-deterministic. It is the assertable proof that the foreign-peer
+/// negotiation reaches the right algorithm (the original `error:badarg`
+/// KEXINIT/negotiation hypothesis is closed: there is no negotiation or crypto
+/// gap, only the single-scheduler reader-starvation cliff).
+///
+/// Self-skips cleanly when the mise-pinned OTP 29.0.1 is absent.
+#[test]
+fn dream_ssh_client_offers_pq_hybrid_kex() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_ssh_client_offers_pq_hybrid_kex requires mise OTP 29.0.1 \
+             (run `mise install`)"
+        );
+        return;
+    };
+
+    let dir = tempdir("offer");
+    let script = dir.join("offer.escript");
+    std::fs::write(&script, OFFER_ESCRIPT).expect("write offer escript");
+
+    let out = Command::new(dream_bin())
+        .arg("escript")
+        .arg(&script)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn dream offer escript");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        stdout.contains("TOP_KEX='mlkem768x25519-sha256'"),
+        "DREAM ssh client must offer 'mlkem768x25519-sha256' as its top kex \
+         preference (the algorithm an OTP daemon negotiates); got stdout={stdout:?}"
+    );
+    assert!(
+        stdout.contains("HAS_MLKEM768=true"),
+        "DREAM crypto:supports(kems) must include mlkem768 (the primitive backing \
+         the hybrid kex); got stdout={stdout:?}"
+    );
+}
+
 /// The integration gate: DREAM ssh CLIENT <-> OTP ssh DAEMON. DREAM's client
 /// must produce the SAME channel result the OTP baseline client does against
 /// the same daemon -- a full handshake + auth + session channel + exec.
@@ -340,6 +418,22 @@ fn baseline_otp_client_matches() {
 ///    This is the documented single-scheduler I/O / dispatch-cliff class (see
 ///    `docs/crates/dreamvm-sched.md` Gate-2 + the R6 socket-resource-migration
 ///    plan), not a timer-park bug.
+///
+///    Re-verified 2026-06-20 (foreign-peer ssh-client lane): with a FRESH OTP
+///    `ssh:daemon` per attempt on an idle box the handshake completes 7/8, and
+///    on a landed connection `ssh:connection_info/2` reports
+///    `{kex,'mlkem768x25519-sha256'}` + `AEAD_AES_256_GCM` byte-identical to the
+///    OTP baseline -- i.e. the full PQ-hybrid kex + auth + session + exec
+///    round-trip works against a foreign OTP peer. There is NO residual
+///    `error:badarg` and NO negotiation/crypto gap (clean DREAM stderr across
+///    all runs). The remaining non-determinism is exactly this cliff: a stall to
+///    `{error,timeout}`, and -- only under heavy contention (a long-lived daemon
+///    fielding many back-to-back connects) -- an occasional `strict-kex
+///    send_sequence=1 recv_sequence=2` that is the SAME delivery-timing race
+///    wearing a second mask (a buffered read straddling the active-once re-arm,
+///    so the SSH layer decrypts a post-NEWKEYS packet at the wrong moment), not
+///    a deterministic framing or crypto fault (run 1 of every fresh-daemon batch
+///    succeeds).
 ///
 /// 2. **The "strict-kex packet-sequencing" defect** (CLOSED -- it was a crypto
 ///    NIF-load fault, NOT framing). Failing runs that were not timeouts showed

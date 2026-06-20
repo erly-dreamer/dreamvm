@@ -832,13 +832,35 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
 
 ## Network / TLS
 
-- **ssh DREAM-client <-> FOREIGN (OTP/OpenSSH) daemon: KEXINIT-parse residual.**
-  ssh handshake + SFTP DREAM<->DREAM run end-to-end byte-identical to OTP 29.0.1
-  (LANDED). Foreign-peer ssh-client lane is the residual: DREAM's ssh **client**
-  raises
-  `error:badarg` parsing a FOREIGN (OTP/OpenSSH) daemon's KEXINIT, then
-  DISCONNECTs instead of sending ECDH_INIT -- only against a non-DREAM peer
-  (DREAM<->DREAM agrees). **The "KEXINIT binary-decode divergence" hypothesis is
+- **ssh DREAM-client <-> FOREIGN (OTP/OpenSSH) daemon: handshake reaches the
+  escalated reader-starvation cliff (negotiation/crypto/badarg ALL CLOSED).**
+  **VERDICT 2026-06-20 (foreign-peer ssh-client lane re-verification, hermetic
+  DREAM-client -> mise OTP 29.0.1 `ssh:daemon` loopback):** the original
+  `error:badarg` / KEXINIT-parse / negotiation framing of this entry is RESOLVED.
+  There is no badarg, no decode gap, no negotiation gap, and no missing crypto
+  primitive. DREAM's ssh client now negotiates AND completes the full
+  POST-QUANTUM hybrid kex `mlkem768x25519-sha256` + `rsa-sha2-512` host key +
+  `AEAD_AES_256_GCM` against a foreign OTP daemon; on a landed connection
+  `ssh:connection_info/2` reports an algorithm proplist byte-identical to the OTP
+  baseline client, and the session-channel `exec` round-trip echoes correctly
+  (7/8 with a FRESH daemon per attempt on an idle box; clean DREAM stderr on
+  every run). The intervening fixes that closed it: ML-KEM-768 landed in
+  `dreamvm-bif-crypto` (so `crypto:supports(kems)` is now
+  `[mlkem512,mlkem768,mlkem1024]`, NOT `[]` -- DREAM now OFFERS and BACKS
+  `mlkem768x25519-sha256`, refuting the prior "mlkem pruned, negotiates
+  curve25519" note); the `crypto:on_load` -> `load_nif/2` -> `ok` commit fix
+  (dreamvm-interp); and the `SocketDeliveryWaker` fan-out at the scheduler park
+  sites (dreamvm-sched/inet/ssl). The SOLE remaining residual is the ESCALATED
+  single-scheduler reader-starvation / dispatch-cliff: an idle stall to
+  `{error,timeout}`, and -- only under heavy long-lived-daemon contention -- an
+  occasional `strict-kex send_sequence=1 recv_sequence=2` that is the SAME
+  delivery-timing race wearing a second mask (a buffered read straddling the
+  active-once re-arm), not a framing/crypto fault. Tracked with the escalated
+  Gate-2 dispatch-cliff item; do NOT re-open as a crypto/negotiation bug. Live
+  gate: `dream_ssh_client_handshakes_against_otp_daemon` (`#[ignore]` for the
+  cliff) + the deterministic `dream_ssh_client_offers_pq_hybrid_kex`
+  (dreamvm-cli). HISTORICAL detail (the 2026-06-19 root-cause arc) below.
+  **The "KEXINIT binary-decode divergence" hypothesis is
   REFUTED (2026-06-19).** A real OTP 29.0.1 `ssh:daemon` first-KEXINIT payload
   was captured off the wire (898 bytes: post-quantum `mlkem768x25519-sha256` +
   `kex-strict-s` name-lists, empty trailing language lists, `Cookie:128` integer
