@@ -320,6 +320,22 @@ pub struct TraceRegistry {
     /// (`erts/emulator/beam/erl_ptab.h`), which chains one ref per session for
     /// each traced process.
     pub tracees: HashMap<ErlPid, (u32, ErlPid)>,
+    /// MFAs whose call-trace pattern was installed with the `local` scope
+    /// (`trace_pattern(MFA, MS, [local])`), as opposed to the default `global`
+    /// scope. Tracks only the scope of an *active* pattern in [`Self::patterns`];
+    /// a key here is also present in `patterns` with a non-`Disable` value.
+    ///
+    /// `trace_info({M,F,A}, traced)` reports `local` when the covering pattern
+    /// key is in this set, `global` when it is in `patterns` but NOT here, and
+    /// `false` when no active pattern covers the MFA. OTP distinguishes the two
+    /// because only a `local` pattern arms the per-call `return_to` breakpoint;
+    /// a `global` pattern traces the exported entry only.
+    ///
+    /// OTP analog: the `BeamInstr` breakpoint distinguishes
+    /// `ERTS_BPF_GLOBAL_TRACE` from `ERTS_BPF_LOCAL_TRACE`
+    /// (`erts/emulator/beam/beam_bp.h`); DREAM records the scope registry-side
+    /// rather than embedding it in the code layout.
+    pub local_patterns: HashSet<MfaKey>,
 }
 
 impl TraceRegistry {

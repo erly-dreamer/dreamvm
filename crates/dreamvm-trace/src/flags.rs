@@ -74,14 +74,46 @@ pub const TRACE_SOL1: u32 = 1 << 9;
 /// Scheduler-exit tracing: emit `{trace, Pid, in_exiting | out_exiting |
 /// out_exited, MFA}` while an exiting process is scheduled in/out.
 ///
-/// OTP: `F_TRACE_SCHED_EXIT = F_TRACE_FLAG(15)` = 1 << 18.
-pub const TRACE_SCHED_EXIT: u32 = 1 << 18;
+/// OTP: `F_TRACE_SCHED_EXIT = F_TRACE_FLAG(21)` = 1 << 24.
+pub const TRACE_SCHED_EXIT: u32 = 1 << 24;
 
 /// Silent tracing: while set, the process emits NO call/return/exception
 /// trace messages. Toggled by the `{silent, Bool}` match-spec action.
 ///
-/// OTP: `F_TRACE_SILENT = F_TRACE_FLAG(0)` = 1 << 3 (`erl_process.h`).
-pub const TRACE_SILENT: u32 = 1 << 3;
+/// OTP: `F_TRACE_SILENT = F_TRACE_FLAG(14)` = 1 << 17 (`erl_process.h`).
+pub const TRACE_SILENT: u32 = 1 << 17;
+
+/// Port process events: spawn/exit/link/unlink/open/closed on ports. The port
+/// equivalent of [`TRACE_PROCS`]. Accepted by `erlang:trace/3` as `ports`.
+///
+/// DREAM has no first-class port-as-scheduled-entity surface, so this flag is
+/// stored and round-tripped through `trace_info(_, flags)` for option-surface
+/// BEAM-compat; the port lifecycle events are emitted where DREAM models ports.
+///
+/// OTP: `F_TRACE_PORTS = F_TRACE_FLAG(19)` = 1 << 22.
+pub const TRACE_PORTS: u32 = 1 << 22;
+
+/// Virtual-scheduling trace of processes: `in`/`out` when a process is
+/// scheduled in/out (the `running_procs` flag). Distinct from [`TRACE_SCHED`]
+/// (`running`), which OTP keeps as a separate bit for back-compat even though
+/// the two overlap for processes.
+///
+/// OTP: `F_TRACE_SCHED_PROCS = F_TRACE_FLAG(18)` = 1 << 21.
+pub const TRACE_SCHED_PROCS: u32 = 1 << 21;
+
+/// Virtual-scheduling trace of ports (the `running_ports` flag): `in`/`out`
+/// when a port is scheduled in/out. Same DREAM port-surface bound as
+/// [`TRACE_PORTS`].
+///
+/// OTP: `F_TRACE_SCHED_PORTS = F_TRACE_FLAG(17)` = 1 << 20.
+pub const TRACE_SCHED_PORTS: u32 = 1 << 20;
+
+/// Scheduler-id flag (`scheduler_id`): when set, scheduler in/out events carry
+/// the scheduler number as an extra element. DREAM is single-scheduler, so the
+/// reported id is always `1`; the flag is accepted and round-tripped.
+///
+/// OTP: `F_TRACE_SCHED_NO = F_TRACE_FLAG(20)` = 1 << 23.
+pub const TRACE_SCHED_NO: u32 = 1 << 23;
 
 // ---------------------------------------------------------------------------
 // Timestamp-type bits (bits 0-2)
@@ -130,9 +162,11 @@ pub fn ts_type(flags: u32) -> u32 {
     bits & bits.wrapping_neg()
 }
 
-/// Bitmask of all tracee-settable flags.
+/// Bitmask of all tracee-settable flags -- the set `erlang:trace(_, _, [all])`
+/// turns on. Includes the timestamp-type bits (`F_TIMESTAMP_MASK`), so `[all]`
+/// reads back with all three timestamp atoms present, matching OTP.
 ///
-/// OTP: `TRACEE_FLAGS` from `erl_process.h`.
+/// OTP: `TRACEE_FLAGS` from `erl_process.h` (lines 1777-1784).
 pub const TRACEE_FLAGS: u32 = TRACE_PROCS
     | TRACE_CALLS
     | TRACE_SOS
@@ -142,15 +176,27 @@ pub const TRACEE_FLAGS: u32 = TRACE_PROCS
     | TRACE_SOL1
     | TRACE_SEND
     | TRACE_SCHED
-    | TRACE_SCHED_EXIT
+    | TRACE_TS_TYPE_MASK
     | TRACE_GC
     | TRACE_ARITY_ONLY
-    | TRACE_RETURN_TO;
+    | TRACE_RETURN_TO
+    | TRACE_SILENT
+    | TRACE_SCHED_PROCS
+    | TRACE_PORTS
+    | TRACE_SCHED_PORTS
+    | TRACE_SCHED_NO
+    | TRACE_SCHED_EXIT;
 
 /// Parse an atom name to the corresponding trace flag constant.
 ///
 /// Returns `None` for unknown flag atoms. Used by `erlang:trace/3` to
 /// decode the `FlagList` argument.
+/// The exact atom set OTP's `erts_trace_flag2bit` accepts
+/// (`erl_bif_trace.c:757-781`). Atoms outside this set return `None`, which the
+/// `erlang:trace/3` flag-list parser turns into `badarg` -- OTP does NOT accept
+/// loose aliases. In particular `gc` is rejected (the atom is
+/// `garbage_collection`) and `scheduler` is rejected (the atom is `running`);
+/// DREAM previously accepted both as aliases, which diverged.
 pub fn flag_from_atom(name: &str) -> Option<u32> {
     match name {
         "call" => Some(TRACE_CALLS),
@@ -158,10 +204,15 @@ pub fn flag_from_atom(name: &str) -> Option<u32> {
         "send" => Some(TRACE_SEND),
         "receive" => Some(TRACE_RECEIVE),
         "procs" => Some(TRACE_PROCS),
-        "gc" => Some(TRACE_GC),
-        "running" | "scheduler" => Some(TRACE_SCHED),
+        "ports" => Some(TRACE_PORTS),
+        "garbage_collection" => Some(TRACE_GC),
+        "running" => Some(TRACE_SCHED),
+        "running_procs" => Some(TRACE_SCHED_PROCS),
+        "running_ports" => Some(TRACE_SCHED_PORTS),
+        "scheduler_id" => Some(TRACE_SCHED_NO),
         "exiting" => Some(TRACE_SCHED_EXIT),
         "arity" => Some(TRACE_ARITY_ONLY),
+        "silent" => Some(TRACE_SILENT),
         "set_on_spawn" => Some(TRACE_SOS),
         "set_on_first_spawn" => Some(TRACE_SOS1),
         "set_on_link" => Some(TRACE_SOL),
@@ -170,28 +221,41 @@ pub fn flag_from_atom(name: &str) -> Option<u32> {
         // treats them as ordinary entries in the trace `FlagList`; setting one
         // turns every event tuple into the `{trace_ts, ..., Timestamp}` form.
         // `cpu_timestamp` is v0.6-OUT per ADR 0016 -- it is NOT decoded here,
-        // so `erlang:trace(_, true, [cpu_timestamp])` leaves the TS bits clear
-        // (no timestamp), the loud-`notsup` stance the ADR records.
+        // so `erlang:trace(_, true, [cpu_timestamp])` raises `badarg`, the
+        // loud-`notsup` stance the ADR records (OTP accepts it only with the
+        // hardware CPU-timestamp capability; without it OTP also raises).
         "timestamp" => Some(TRACE_TS_NOW),
         "monotonic_timestamp" => Some(TRACE_TS_MONOTONIC),
         "strict_monotonic_timestamp" => Some(TRACE_TS_STRICT_MONOTONIC),
-        // Ignore known but unsupported modifier-only atoms gracefully.
-        "silent" => None,
         "all" => Some(TRACEE_FLAGS),
         _ => None,
     }
 }
 
-/// Build the flag atom name list for `trace_info(..., flags)` read-back.
+/// Build the flag atom name list for `trace_info(..., flags)` read-back, in
+/// OTP's exact emission order.
 ///
-/// Returns the sorted set of flag names that are currently set in `flags`.
+/// OTP's `build_trace_flags_term` (`erl_bif_trace.c:1538-1556`) CONSes each set
+/// flag onto the front of the list in a fixed sequence, so the final list is
+/// the REVERSE of that sequence. The `trace_info_pid_item` caller reverses this
+/// `Vec` when it builds the cons list, so this `Vec` must follow OTP's
+/// `ERTS_TFLAG__` ordering for the resulting list to be byte-identical to OTP.
+///
+/// Sequence (OTP `ERTS_TFLAG__` order): timestamp, strict_monotonic_timestamp,
+/// monotonic_timestamp, send, receive, set_on_spawn, call, procs,
+/// set_on_first_spawn, set_on_link, set_on_first_link, running, exiting,
+/// garbage_collection, arity, return_to, silent, scheduler_id, ports,
+/// running_ports, running_procs.
 pub fn flags_to_atoms(flags: u32) -> Vec<&'static str> {
     let mut out = Vec::new();
-    if flags & TRACE_CALLS != 0 {
-        out.push("call");
+    if flags & TRACE_TS_NOW != 0 {
+        out.push("timestamp");
     }
-    if flags & TRACE_RETURN_TO != 0 {
-        out.push("return_to");
+    if flags & TRACE_TS_STRICT_MONOTONIC != 0 {
+        out.push("strict_monotonic_timestamp");
+    }
+    if flags & TRACE_TS_MONOTONIC != 0 {
+        out.push("monotonic_timestamp");
     }
     if flags & TRACE_SEND != 0 {
         out.push("send");
@@ -199,23 +263,14 @@ pub fn flags_to_atoms(flags: u32) -> Vec<&'static str> {
     if flags & TRACE_RECEIVE != 0 {
         out.push("receive");
     }
-    if flags & TRACE_PROCS != 0 {
-        out.push("procs");
-    }
-    if flags & TRACE_GC != 0 {
-        out.push("gc");
-    }
-    if flags & TRACE_SCHED != 0 {
-        out.push("running");
-    }
-    if flags & TRACE_SCHED_EXIT != 0 {
-        out.push("exiting");
-    }
-    if flags & TRACE_ARITY_ONLY != 0 {
-        out.push("arity");
-    }
     if flags & TRACE_SOS != 0 {
         out.push("set_on_spawn");
+    }
+    if flags & TRACE_CALLS != 0 {
+        out.push("call");
+    }
+    if flags & TRACE_PROCS != 0 {
+        out.push("procs");
     }
     if flags & TRACE_SOS1 != 0 {
         out.push("set_on_first_spawn");
@@ -226,15 +281,35 @@ pub fn flags_to_atoms(flags: u32) -> Vec<&'static str> {
     if flags & TRACE_SOL1 != 0 {
         out.push("set_on_first_link");
     }
-    // Timestamp-type flags read back as their atoms (the low 3 bits).
-    if flags & TRACE_TS_NOW != 0 {
-        out.push("timestamp");
+    if flags & TRACE_SCHED != 0 {
+        out.push("running");
     }
-    if flags & TRACE_TS_STRICT_MONOTONIC != 0 {
-        out.push("strict_monotonic_timestamp");
+    if flags & TRACE_SCHED_EXIT != 0 {
+        out.push("exiting");
     }
-    if flags & TRACE_TS_MONOTONIC != 0 {
-        out.push("monotonic_timestamp");
+    if flags & TRACE_GC != 0 {
+        out.push("garbage_collection");
+    }
+    if flags & TRACE_ARITY_ONLY != 0 {
+        out.push("arity");
+    }
+    if flags & TRACE_RETURN_TO != 0 {
+        out.push("return_to");
+    }
+    if flags & TRACE_SILENT != 0 {
+        out.push("silent");
+    }
+    if flags & TRACE_SCHED_NO != 0 {
+        out.push("scheduler_id");
+    }
+    if flags & TRACE_PORTS != 0 {
+        out.push("ports");
+    }
+    if flags & TRACE_SCHED_PORTS != 0 {
+        out.push("running_ports");
+    }
+    if flags & TRACE_SCHED_PROCS != 0 {
+        out.push("running_procs");
     }
     out
 }

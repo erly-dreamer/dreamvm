@@ -887,6 +887,7 @@ static OS_MON_CALLBACK_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/os_mon_ca
 // Compiled against OTP 29.0.1 (mise-pinned).
 // ---------------------------------------------------------------------------
 static DBG_TRACE_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/dbg_trace_smoke.beam");
+static TRACE_INFO_READBACK_BEAM: &[u8] = include_bytes!("../fixtures/trace_info_readback.beam");
 static TPL_TAIL_CALL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_tail_call.beam");
 static TPL_XMOD_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tpl_xmod_driver.beam");
 static TPL_XMOD_CALLEE_BEAM: &[u8] = include_bytes!("../fixtures/tpl_xmod_callee.beam");
@@ -1593,6 +1594,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "timetrap_SUITE" => TIMETRAP_SUITE_BEAM,
         // :dbg / recon-style end-to-end trace smoke (observability O5).
         "dbg_trace_smoke" => DBG_TRACE_SMOKE_BEAM,
+        // erlang:trace/3 flag validation + trace_info/2 MFA read-back.
+        "trace_info_readback" => TRACE_INFO_READBACK_BEAM,
         // dbg:tpl local-TAIL-call trace regression (observability O5).
         "tpl_tail_call" => TPL_TAIL_CALL_BEAM,
         // dbg:tpl cross-module-TAIL-call trace regression (observability O5).
@@ -1990,6 +1993,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "tpl_xmod_driver",
         "tprof_driver",
         "trace_events",
+        "trace_info_readback",
         "trace_matchspec",
         "trace_o2_events",
         "trace_sol_events",

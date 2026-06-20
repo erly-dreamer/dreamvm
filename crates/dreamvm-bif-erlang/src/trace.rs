@@ -316,35 +316,45 @@ fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
                 let head = &cell_h;
                 let tail = cell_t.clone();
                 match head.view() {
-                    // `{tracer, Pid}` / `{tracer, Port}` option
+                    // `{tracer, Pid}` / `{tracer, Port}` option. OTP accepts
+                    // ONLY the `{tracer, _}` 2-tuple in a flag list; any other
+                    // 2-tuple raises `badarg` (`erts_trace_flags`,
+                    // `erl_bif_trace.c`).
                     ReprView::Tuple(elems) if elems.len() == 2 => {
-                        if let ReprView::Atom(a) = elems[0].view()
-                            && a.atom().as_str() == "tracer"
-                        {
-                            match elems[1].view() {
-                                ReprView::Pid(p) => {
-                                    tracer = Some(p.inner().clone());
-                                }
-                                // A port tracer: `dbg:trace_port(ip, ...)`
-                                // installs an IP-tracer port as the tracer. OTP
-                                // accepts `is_internal_port(tracer)` in the
-                                // tracer-validation path (`erl_bif_trace.c`).
-                                ReprView::Port(p) => {
-                                    port_tracer = Some(p.inner().clone());
-                                }
-                                _ => return Err(Exception::badarg_no_interner()),
-                            }
+                        let is_tracer = matches!(
+                            elems[0].view(),
+                            ReprView::Atom(a) if a.atom().as_str() == "tracer"
+                        );
+                        if !is_tracer {
+                            return Err(Exception::badarg_no_interner());
                         }
-                        // Unknown 2-tuple options ignored for compat.
+                        match elems[1].view() {
+                            ReprView::Pid(p) => {
+                                tracer = Some(p.inner().clone());
+                            }
+                            // A port tracer: `dbg:trace_port(ip, ...)`
+                            // installs an IP-tracer port as the tracer. OTP
+                            // accepts `is_internal_port(tracer)` in the
+                            // tracer-validation path (`erl_bif_trace.c`).
+                            ReprView::Port(p) => {
+                                port_tracer = Some(p.inner().clone());
+                            }
+                            _ => return Err(Exception::badarg_no_interner()),
+                        }
                     }
                     // Atom flag (includes the timestamp-type atoms, which
-                    // `flag_from_atom` maps to the TRACE_TS_* bits).
-                    ReprView::Atom(a) => {
-                        if let Some(f) = trace_flags::flag_from_atom(a.atom().as_str()) {
-                            flags |= f;
-                        }
-                    }
-                    _ => {}
+                    // `flag_from_atom` maps to the TRACE_TS_* bits). An atom
+                    // outside OTP's accepted set raises `badarg`, atomically:
+                    // OTP's `erts_trace_flags` scans the whole list before
+                    // applying anything, so a single bad atom leaves the
+                    // tracee's flags untouched (`erl_bif_trace.c`).
+                    ReprView::Atom(a) => match trace_flags::flag_from_atom(a.atom().as_str()) {
+                        Some(f) => flags |= f,
+                        None => return Err(Exception::badarg_no_interner()),
+                    },
+                    // Anything else in the flag list (integers, non-2-tuples,
+                    // ...) is a malformed flag entry: OTP raises `badarg`.
+                    _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
             }
@@ -867,6 +877,10 @@ struct PatternFlags {
     call_memory: bool,
     /// `reset` present (re-arm + zero the accumulator).
     reset: bool,
+    /// `local` present: install a per-call (local) call-trace breakpoint that
+    /// also arms `return_to`, vs the default `global` (exported-entry-only)
+    /// pattern. Reported by `trace_info(MFA, traced)` as `local` vs `global`.
+    local: bool,
 }
 
 /// Parse the flag list for `trace_pattern/3`'s third argument.
@@ -884,6 +898,9 @@ fn parse_pattern_flag_list(flag_list: &Term) -> PatternFlags {
                         "call_time" => out.call_time = true,
                         "call_memory" => out.call_memory = true,
                         "reset" => out.reset = true,
+                        "local" => out.local = true,
+                        // `global` is the default scope; named explicitly it is
+                        // a no-op (out.local stays false).
                         _ => {} // other flags -- accepted/ignored
                     }
                 }
@@ -983,6 +1000,17 @@ fn apply_trace_pattern_body(
             .values()
             .any(|v| !matches!(v, MatchSpecValue::Disable));
         reg.patterns.insert(key.clone(), msv.clone());
+        // Track the local/global scope for `trace_info(MFA, traced)` read-back.
+        // An active (non-Disable) pattern records its scope; a `Disable` clears
+        // it (a disabled pattern reads back as `{traced, false}`, not local or
+        // global).
+        if matches!(msv, MatchSpecValue::Disable) {
+            reg.local_patterns.remove(&key);
+        } else if pflags.local {
+            reg.local_patterns.insert(key.clone());
+        } else {
+            reg.local_patterns.remove(&key);
+        }
         let has_active = reg
             .patterns
             .values()
@@ -1571,11 +1599,157 @@ fn trace_info_mfa_item_with_key(
                 _ => atom_named("false"),
             }
         }
-        "traced" => atom_named("false"),
-        "match_spec" | "meta" | "meta_match_spec" => atom_named("false"),
+        "traced" => trace_info_mfa_traced(key, session_id),
+        "match_spec" => trace_info_mfa_match_spec(key, session_id),
+        // DREAM has no meta-tracer breakpoint install path yet, so `meta` and
+        // `meta_match_spec` read back `false` (no meta breakpoint set). When a
+        // meta breakpoint exists OTP returns the meta-tracer pid / its spec;
+        // that is a separate feature, bounded here.
+        "meta" | "meta_match_spec" => atom_named("false"),
+        // `all` aggregates the per-item read-backs in OTP's exact order, or the
+        // bare atom `false` when the function is wholly untraced.
+        "all" => return trace_info_mfa_all(key, session_id),
         _ => atom_undefined(),
     };
     Ok(Term::tuple(vec![atom_named(item), value]))
+}
+
+/// Resolve the call-trace pattern covering `key` in `session_id`, if any.
+///
+/// Returns `(MatchSpecValue, is_local)` for the covering pattern, or `None`
+/// when no active (non-`Disable`) pattern covers the MFA. Uses the same
+/// wildcard precedence as the call-site dispatch ([`registry_mfa_pattern`]).
+fn resolve_mfa_pattern(key: &MfaKey, session_id: u64) -> Option<(MatchSpecValue, bool)> {
+    let vm = trace_vm();
+    let map = vm.trace.read().unwrap();
+    let reg = map.get(session_id)?;
+    let msv = registry_mfa_pattern(reg, &key.module, &key.function, key.arity)?;
+    if matches!(msv, MatchSpecValue::Disable) {
+        return None;
+    }
+    // The scope (local/global) is tracked on the *exact* covering key. Find
+    // which stored key matched so the local-set lookup is accurate.
+    let covering_key = covering_pattern_key(reg, key)?;
+    let is_local = reg.local_patterns.contains(&covering_key);
+    Some((msv.clone(), is_local))
+}
+
+/// Find the stored pattern key that covers `key`, mirroring the precedence in
+/// [`registry_mfa_pattern`] (exact, then `M:F/_`, then `M:_/_`, then
+/// `_:_/_`). Returns `None` when no key covers it.
+fn covering_pattern_key(reg: &TraceRegistry, key: &MfaKey) -> Option<MfaKey> {
+    let exact = key.clone();
+    if reg.patterns.contains_key(&exact) {
+        return Some(exact);
+    }
+    let wild_arity = MfaKey {
+        module: key.module.clone(),
+        function: key.function.clone(),
+        arity: u32::MAX,
+    };
+    if reg.patterns.contains_key(&wild_arity) {
+        return Some(wild_arity);
+    }
+    let wild_func = MfaKey {
+        module: key.module.clone(),
+        function: "$all$".to_string(),
+        arity: u32::MAX,
+    };
+    if reg.patterns.contains_key(&wild_func) {
+        return Some(wild_func);
+    }
+    let wild_all = MfaKey {
+        module: "$all$".to_string(),
+        function: "$all$".to_string(),
+        arity: u32::MAX,
+    };
+    if reg.patterns.contains_key(&wild_all) {
+        return Some(wild_all);
+    }
+    None
+}
+
+/// `trace_info(MFA, traced)` value: `local` / `global` / `false`.
+fn trace_info_mfa_traced(key: &MfaKey, session_id: u64) -> Term {
+    match resolve_mfa_pattern(key, session_id) {
+        Some((_, true)) => atom_named("local"),
+        Some((_, false)) => atom_named("global"),
+        None => atom_named("false"),
+    }
+}
+
+/// `trace_info(MFA, match_spec)` value: the stored match-spec list, `[]` when
+/// the function is traced with no spec (plain `true`), or `false` when
+/// untraced. Matches OTP's `am_match_spec` read-back.
+fn trace_info_mfa_match_spec(key: &MfaKey, session_id: u64) -> Term {
+    match resolve_mfa_pattern(key, session_id) {
+        // `trace_pattern(MFA, true, _)` -> Enable -> read back `[]` (OTP returns
+        // the empty match-spec list, not the atom `true`).
+        Some((MatchSpecValue::Enable, _)) => term_nil(),
+        Some((MatchSpecValue::MatchSpec(ms), _)) => ms,
+        // Disable is filtered out by resolve_mfa_pattern (returns None).
+        Some((MatchSpecValue::Disable, _)) | None => atom_named("false"),
+    }
+}
+
+/// `trace_info(MFA, all)` value: OTP returns either the bare atom `false` (the
+/// function is wholly untraced -- no call pattern, no breakpoint) or the
+/// ordered item list `[{traced,_},{match_spec,_},{meta,_},{meta_match_spec,_},
+/// {call_memory,_},{call_time,_},{call_count,_}]`.
+///
+/// OTP source: `erl_bif_trace.c::trace_info_func` `am_all` branch builds the
+/// list in this exact order via repeated CONS.
+fn trace_info_mfa_all(key: &MfaKey, session_id: u64) -> Result<Term, Exception> {
+    // Compute each sub-item via the existing per-item resolvers.
+    let traced = trace_info_mfa_traced(key, session_id);
+    let match_spec = trace_info_mfa_match_spec(key, session_id);
+    let call_count = trace_info_mfa_item_with_key("call_count", key, session_id)?;
+    let call_time = trace_info_mfa_item_with_key("call_time", key, session_id)?;
+    let call_memory = trace_info_mfa_item_with_key("call_memory", key, session_id)?;
+
+    // `false` for every column means the function is wholly untraced: OTP
+    // collapses that to the bare atom `false`.
+    let untraced = is_false_atom(&traced)
+        && is_pair_false(&call_count)
+        && is_pair_false(&call_time)
+        && is_pair_false(&call_memory);
+    if untraced {
+        return Ok(Term::tuple(vec![atom_named("all"), atom_named("false")]));
+    }
+
+    let pair = |k: &str, v: Term| Term::tuple(vec![atom_named(k), v]);
+    let items = vec![
+        pair("traced", traced),
+        pair("match_spec", match_spec),
+        pair("meta", atom_named("false")),
+        pair("meta_match_spec", atom_named("false")),
+        // call_count/call_time/call_memory resolvers already return the
+        // `{item, Value}` pair tuple, so reuse them directly.
+        call_memory,
+        call_time,
+        call_count,
+    ];
+    let list = items
+        .into_iter()
+        .rev()
+        .fold(term_nil(), |tail, e| Term::cons(e, tail));
+    Ok(Term::tuple(vec![atom_named("all"), list]))
+}
+
+/// True when `t` is the atom `false`.
+fn is_false_atom(t: &Term) -> bool {
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "false")
+}
+
+/// True when `t` is a `{item, false}` 2-tuple (the untraced read-back shape for
+/// `call_count` / `call_time` / `call_memory`).
+fn is_pair_false(t: &Term) -> bool {
+    if let ReprView::Tuple(elems) = t.view()
+        && elems.len() == 2
+    {
+        return is_false_atom(&elems[1]);
+    }
+    false
 }
 
 /// `erts_internal:trace_info(Target, Item) -> {Item, Value}`.
