@@ -68,7 +68,7 @@ use std::any::Any;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use adler::adler32_slice;
+use adler::{Adler32, adler32_slice};
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
@@ -516,7 +516,12 @@ pub fn bif_zlib_open() -> Result<Term, Exception> {
 
 /// `zlib:close(Z) -> ok`
 ///
-/// Release the zlib stream object. Subsequent calls with the same Z raise
+/// Release the zlib stream object. A second `close/1` on the same already-closed
+/// Z raises `error:not_initialized`, matching OTP: the NIF resource is destroyed
+/// on first close, so the second call cannot resolve the handle and the wrapper
+/// surfaces `not_initialized`.
+///
+/// OTP probe (OTP 29.0.1): `Z = zlib:open(), zlib:close(Z), zlib:close(Z)` ->
 /// `error:not_initialized`.
 ///
 /// OTP source: `erts/preloaded/src/zlib.erl` `close/1` -> `close_nif/1`.
@@ -524,6 +529,9 @@ pub fn bif_zlib_open() -> Result<Term, Exception> {
 pub fn bif_zlib_close(z: Term) -> Result<Term, Exception> {
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(&*guard, StreamState::Closed) {
+            return Err(not_initialized());
+        }
         *guard = StreamState::Closed;
         Ok(atom_ok())
     })
@@ -621,10 +629,36 @@ pub fn bif_zlib_deflate_init_6(
 /// it receives the `{need_dictionary, Adler32}` signal from `inflate` or
 /// `safeInflate`.
 ///
-/// OTP source: `erts/emulator/nifs/common/zlib_nif.c` `zlib_deflateSetDictionary`.
-/// The NIF calls `deflateSetDictionary(&d->s, bin.data, bin.size)` then returns
-/// `d->s.adler` (or recomputes it for raw-deflate streams where zlib does not
-/// update `z_stream.adler`).
+/// OTP source: `erts/emulator/nifs/common/zlib_nif.c` `zlib_deflateSetDictionary`
+/// (OTP 29.0.1, lines 655-664):
+///
+/// ```c
+/// if((res = deflateSetDictionary(&d->s, bin.data, bin.size)) == Z_OK) {
+///     uLong checksum = d->s.adler;
+///     /* d->s.adler is not updated in raw deflate mode, so we'll calculate it
+///      * ourselves in case the user wants to rely on that behavior. */
+///     if(d->is_raw_stream) {
+///         checksum = adler32(0, bin.data, bin.size);
+///     }
+///     return enif_make_ulong(env, checksum);
+/// }
+/// ```
+///
+/// The returned checksum differs by the Adler-32 SEED depending on the stream
+/// mode:
+/// - **zlib** (and gzip) mode: `d->s.adler`, which zlib sets to
+///   `adler32(1, dict, len)` -- the standard Adler-32 with the conventional
+///   seed of 1 (== `erlang:adler32(Dict)`).
+/// - **raw** mode (`WindowBits < 0`): zlib does NOT maintain `z_stream.adler`,
+///   so the NIF recomputes it as `adler32(0, dict, len)` -- seed 0, NOT seed 1.
+///
+/// Differential against OTP 29.0.1 with `Dict =
+/// <<"the quick brown fox dictionary preset words">>`:
+/// - zlib stream: `1718096012` == `erlang:adler32(Dict)` (seed 1)
+/// - raw stream:  `1715277963` == `adler32(0, Dict)`     (seed 0)
+///
+/// DREAM previously returned `adler32_slice(&dict)` (seed 1) for BOTH modes,
+/// diverging by exactly the seed offset on raw-deflate streams.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateSetDictionary", arity = 2, cost = 10)]
 pub fn bif_zlib_deflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term, Exception> {
     let dict = flatten_iodata(&dictionary)?;
@@ -632,10 +666,17 @@ pub fn bif_zlib_deflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         match &mut *guard {
             StreamState::Deflate(ds) => {
-                // Compute adler32 regardless of mode; for raw-deflate the zlib
-                // NIF also computes it manually (see zlib_nif.c line ~660).
-                let adler = adler32_slice(&dict);
                 ds.enc.set_dictionary(&dict).map_err(|_| badarg())?;
+                // Seed depends on stream mode (see doc): raw uses seed 0, zlib
+                // (and gzip) seed 1.
+                let adler = match ds.mode {
+                    ZlibMode::Raw => {
+                        let mut h = Adler32::from_checksum(0);
+                        h.write_slice(&dict);
+                        h.checksum()
+                    }
+                    ZlibMode::Zlib | ZlibMode::Gzip => adler32_slice(&dict),
+                };
                 Ok(Term::int(adler as i64))
             }
             StreamState::Uninit => Err(not_initialized()),
