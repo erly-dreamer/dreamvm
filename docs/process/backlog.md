@@ -677,8 +677,15 @@ remaining work items.
 - `zlib:*` -- verify full OTP `zlib.beam` coverage on the next
   consumer touch (the common surface is implemented via flate2).
 - **`peer` module substrate.** `peer:start(#{connection => standard_io})`
-  spawns + boots a child node on DREAM (the self-spawn argv[0] routing landed
-  2026-06-20), but `peer:call` does not yet round-trip. Remaining:
+  spawns a child node, but `peer:call` does not round-trip. NOTE: a first attempt
+  at the self-spawn argv[0] routing (`is_peer_self_spawn` -> `run_as_erl`) was
+  REVERTED 2026-06-20 -- its gate (argv[0]==self + any `-name`/`-sname`) was too
+  broad and mis-routed daemon `--name X -name Y` forward-compat invocations + the
+  `ct_run` node-spawn path (regressed `daemon_explicit_name_flag_beats_forward_
+  compat_name` + 5 `ct_run` integration tests). Re-attempt with a NARROWER
+  signal: the peer child is `dream -sname N -user peer` -- gate on `-user peer`
+  (or the absence of any clap subcommand), and run the FULL `dreamvm-cli`
+  integration suite (not just the peer test) before landing. Remaining:
   - **THE `standard_io` blocker: `open_port({fd, In, Out}, ...)` is
     unsupported (`{error, badarg}`).** The booted peer child runs
     `peer:io_server/0`, whose control channel is `open_port({fd, 0, 1},
