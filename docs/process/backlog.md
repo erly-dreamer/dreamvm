@@ -1223,6 +1223,25 @@ Items the design deliberately does NOT own (kept here):
   `io:get_line`/`get_chars`, `-remsh` passthrough) are in; the full
   user_drv/group stack rides the interactive-shell arc in plan.md.
   Largest daily-ops pain.
+  - **`shell:start_interactive/1` graceful-fail (etop-text blocker).**
+    DREAM registers `user` as `dreamvm_user_io` but boots no `user_drv`
+    gen_statem, so `whereis(user_drv) =:= undefined`. OTP's noshell
+    `user_drv` answers `shell:start_interactive({noshell, raw})` with
+    `{error, enotsup}` (a graceful capability-probe reply); on DREAM the
+    `gen_statem:call(user_drv, {start_shell, _})` raises `noproc`. This
+    breaks `etop:start([{output, text}, ...])` -- `etop.erl:237` probes
+    raw-mode via exactly this call and expects the `{error,_}` arm.
+    `etop`'s DATA-collection surface is otherwise green (verified:
+    `observer_backend:sys_info/0` keys + value-shapes, `procs_info/1`,
+    `get_port_list/0` 14-key per-port proplist, `get_table_list/2`,
+    `statistics(scheduler_wall_time_all)` 3-tuple shape,
+    `scheduler:sample/0`/`sample_all/0`/`utilization/1,2`,
+    `system_information:report/0`+`to_file/1`, `appmon_info:start_link/3`
+    all match OTP 29.0.1). The minimal fix is to register a stub
+    `user_drv`-named process (or special-case the BIF) that answers the
+    noshell `start_shell` call with `{error, enotsup}` rather than the
+    full interactive driver. Failing-first pin: `shell:start_interactive(
+    {noshell, raw})` must return `{error, _}`, not raise `noproc`.
 - **LiveDashboard OS-data page full web-boot acceptance smoke.** The
   `os_mon` native backend + the `:os_mon` application no-op are closed
   (O-1..O-6; the `os_mon_callback/0` MFA sequence returns real data

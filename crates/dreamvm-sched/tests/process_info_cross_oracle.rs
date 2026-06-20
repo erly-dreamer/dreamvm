@@ -718,3 +718,73 @@ fn process_info_cross_list_form_matches_otp() {
         "B parked in a receive -> {{status, waiting}}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Task-less target: `process_info(Ghost, SnapshotKey)` must NOT hang.
+//
+// DREAM seeds an `application_controller` placeholder process (the `<0.1.0>`
+// ghost) that is alive + runnable but has NO interpreter `Task`: it never runs
+// a dispatch slot, so it can never serve a parked `pending_introspect` snapshot
+// request at its own serve point. The cross-process intercept gates only on
+// `is_alive` (a ghost IS alive), so a layer-7 snapshot key
+// (`current_function`, `current_stacktrace`, ...) parked a request that the
+// ghost would never serve -- the caller trapped FOREVER.
+//
+// Real introspection tools sweep `erlang:processes()` and call
+// `process_info(P, Keys)` on every process (`etop`,
+// `observer_backend:procs_info`, `recon`), so they all wedged on the ghost.
+// The fix: the scheduler's task-less reaper now serves the snapshot keys + the
+// list form with the OTP frame-less fallback (the same value DREAM's layer-6
+// cross-process BIF returns for a non-frame-bearing target), so the sweep
+// returns instead of hanging.
+//
+// This is a HANG regression, not a value oracle: a task-less process has no C
+// BEAM analogue (every OTP process runs real code), so there is no byte-oracle
+// for the ghost's value. The pinned contract is the absence of a wedge plus a
+// well-formed `{Key, Value}` reply for every process. The `run_fixture`
+// harness panics with "drained 50 times" if any call hangs -- that panic is
+// the failing-first signal this test asserts against.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn process_info_taskless_target_does_not_hang() {
+    // The fixture spawns a normal worker, then folds the single-key and list
+    // snapshot forms over the WHOLE process list -- which includes the
+    // task-less `application_controller` placeholder ghost. Before the fix the
+    // ghost hung the fold; after it, `run/0` returns
+    // `{ok, NProcs, NCurrentFunction, NList}` with every count == NProcs (every
+    // process answered).
+    let result = run_fixture("process_info_taskless");
+
+    let top = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 4 => elems,
+        other => panic!("run/0 must return {{ok, NProcs, NCf, NList}}, got {other:?}"),
+    };
+    assert_eq!(atom_str(&top[0], "leading tag"), "ok");
+
+    let int_at = |i: usize, what: &str| match top[i].view() {
+        ReprView::Int(n) => n,
+        other => panic!("{what} must be an integer, got {other:?}"),
+    };
+    let n_procs = int_at(1, "NProcs");
+    let n_cf = int_at(2, "NCurrentFunction");
+    let n_list = int_at(3, "NList");
+
+    // The ghost is one of the swept processes, so NProcs is at least the worker
+    // + the placeholder + the runner; the load-bearing assertion is that EVERY
+    // process answered both forms (no wedge, no dropped reply).
+    assert!(
+        n_procs >= 2,
+        "the sweep must see at least the runner + the task-less placeholder, got {n_procs}"
+    );
+    assert_eq!(
+        n_cf, n_procs,
+        "every process (incl. the task-less ghost) must answer \
+         process_info(P, current_function) -- a missing reply means the caller hung"
+    );
+    assert_eq!(
+        n_list, n_procs,
+        "every process (incl. the task-less ghost) must answer the list form \
+         process_info(P, [current_function, ...]) -- the shape etop/procs_info use"
+    );
+}

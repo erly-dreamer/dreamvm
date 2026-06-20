@@ -821,6 +821,13 @@ static PROCESS_INFO_CROSS_O4C_BEAM: &[u8] =
 static PROCESS_INFO_CROSS_LIST_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_list.beam");
 
+/// Cross-process `process_info/2` over a TASK-LESS target (runtime_tools +
+/// observer backend sweep). Folds the single-key + list snapshot forms over the
+/// WHOLE process list (which includes the `application_controller` placeholder
+/// ghost that never runs a slot), proving no call hangs. See
+/// `sources/process_info_taskless.erl`.
+static PROCESS_INFO_TASKLESS_BEAM: &[u8] = include_bytes!("../fixtures/process_info_taskless.beam");
+
 /// `process_info(self(), [dictionary | _])` list-form must return the LIVE
 /// pdict (not the layer-6 stub's `[]`). See
 /// `sources/process_info_self_list_dict.erl`.
@@ -1577,6 +1584,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
         "process_info_cross_o4c" => PROCESS_INFO_CROSS_O4C_BEAM,
         "process_info_cross_list" => PROCESS_INFO_CROSS_LIST_BEAM,
+        "process_info_taskless" => PROCESS_INFO_TASKLESS_BEAM,
         "process_info_self_list_dict" => PROCESS_INFO_SELF_LIST_DICT_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,

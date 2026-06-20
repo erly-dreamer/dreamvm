@@ -257,6 +257,15 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // through to badarg. OTP 29.0.1 probe: dynamic_trace -> none.
         "dynamic_trace" => Some(atom("none")),
 
+        // `dynamic_trace_probes` -- whether dynamic-trace PROBES are enabled in
+        // the build: a boolean. The companion key to `dynamic_trace`; OTP's
+        // `dyntrace` docs steer capability checks here. DREAM has no
+        // dynamic-trace backend, so probes are `false` -- the faithful answer,
+        // and a valid documented key, so it must return a value rather than fall
+        // through to badarg. OTP 29.0.1 probe: dynamic_trace_probes -> false.
+        // OTP source: `erl_bif_info.c::system_info_1` `am_dynamic_trace_probes`.
+        "dynamic_trace_probes" => Some(atom("false")),
+
         // ---------------------------------------------------------------------------
         // v0.6 Chain B Batch 2: new system_info keys
         // ---------------------------------------------------------------------------
@@ -1442,6 +1451,32 @@ mod tests {
                 a.atom().as_str()
             ),
             other => panic!("dynamic_trace must be Atom, got {other:?}"),
+        }
+    }
+
+    // dynamic_trace_probes is the companion boolean key to dynamic_trace; OTP's
+    // `dyntrace` docs steer capability checks here. OTP returns `false` on a
+    // build without dynamic-trace probes. DREAM must NOT raise badarg for it
+    // (the runtime_tools + observer backend sweep found it raising badarg, which
+    // diverged from OTP 29.0.1).
+    //
+    // OTP 29.0.1 probe: erlang:system_info(dynamic_trace_probes) -> false
+    // OTP source: erl_bif_info.c `am_dynamic_trace_probes`.
+    #[test]
+    fn dynamic_trace_probes_returns_false() {
+        let t = si("dynamic_trace_probes").expect(
+            "dynamic_trace_probes must be Some (a valid system_info key, OTP returns `false`); \
+             returning None makes it raise badarg, which diverges from OTP",
+        );
+        match t.view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "false",
+                "dynamic_trace_probes must be 'false' (OTP erl_bif_info.c \
+                 am_dynamic_trace_probes; no dynamic-trace probes compiled in); got '{}'",
+                a.atom().as_str()
+            ),
+            other => panic!("dynamic_trace_probes must be Atom, got {other:?}"),
         }
     }
 

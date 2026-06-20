@@ -344,43 +344,111 @@ impl Scheduler {
         }
     }
 
-    /// Reap parked `check_process_code` introspection requests on a task-less
-    /// process by delivering `false` (observability O4d).
+    /// Reap parked introspection requests on a task-less process by delivering
+    /// the frame-less fallback (observability O4 / runtime_tools + observer
+    /// backend sweep).
     ///
-    /// A process with no BEAM `Task` (the `application_controller` placeholder,
-    /// or any Rust-side process) never runs a dispatch slot, so it never serves
-    /// its parked `pending_introspect` requests. For the O4d purge fan-out the
-    /// orchestrator traps until EVERY candidate replies, so an unservable cell
-    /// would deadlock the collect. A task-less process holds no BEAM frame in
-    /// any module instance, so its `check_process_code` verdict is
-    /// unconditionally `false`; delivering it here lets the trapped purge
-    /// resolve. Called from `run_one` when a dequeued pid turns out to be a
-    /// ghost (no task).
+    /// A process with no BEAM `Task` (the `application_controller` placeholder
+    /// `<0.1.0>` ghost, or any Rust-side process) never runs a dispatch slot, so
+    /// it never serves its parked `pending_introspect` requests. The
+    /// cross-process `process_info` intercept gates only on `is_alive` -- a ghost
+    /// IS alive -- so a snapshot key (`current_function`, `current_stacktrace`,
+    /// the list form, ...) parks a request that the ghost would NEVER serve, and
+    /// the caller traps forever. Real introspection tools sweep
+    /// `erlang:processes()` and call `process_info(P, Keys)` on every process
+    /// (`etop`, `observer_backend:procs_info`, `recon`), so they all wedged on
+    /// the ghost.
     ///
-    /// Only `CheckProcessCode` requests are reaped: the term-build `process_info`
-    /// snapshot keys (O4a-c) are never fanned out to task-less processes (a
-    /// `process_info(Other, Key)` requester targets one live pid that the cross
-    /// intercept already gated on `is_alive` + frame-bearing), so leaving them
-    /// parked is inert.
+    /// A task-less process holds no layer-7 `ProcessImpl`, so every snapshot key
+    /// resolves to its frame-less fallback -- the SAME value DREAM's layer-6
+    /// cross-process `process_info` BIF returns for a non-frame-bearing target
+    /// (`{current_function, undefined}`, `{current_stacktrace, []}`,
+    /// `{dictionary, []}`, `{catchlevel, 0}`, ...). `CheckProcessCode` is a
+    /// boolean frame scan -> unconditionally `false` (no live frame in any module
+    /// instance). Delivering these here lets the trapped requester (or the O4d
+    /// purge orchestrator) resolve instead of hanging.
+    ///
+    /// Called from `run_one` when a dequeued pid turns out to be a ghost (no
+    /// task). Every parked request is served and removed; none is left inert.
     pub(super) fn reap_taskless_introspect(&mut self, pid: &ErlPid) {
-        use dreamvm_resources::cross_sched::IntrospectItems;
         let Some(proc) = self.table.get_mut(pid) else {
             return;
         };
         if proc.pending_introspect.is_empty() {
             return;
         }
-        let false_atom = Term::atom(
-            erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom"),
-        );
-        proc.pending_introspect.retain(|req| {
-            if matches!(req.items, IntrospectItems::CheckProcessCode(_)) {
-                req.reply.deliver(false_atom.clone());
-                false // remove the reaped request
-            } else {
-                true // leave non-purge introspect requests parked (inert)
+        let parked: Vec<dreamvm_process::PendingIntrospect> =
+            proc.pending_introspect.drain(..).collect();
+        for req in parked {
+            req.reply
+                .deliver(Self::frameless_introspect_reply(&req.items));
+        }
+    }
+
+    /// Build the frame-less fallback reply for a parked introspect request on a
+    /// task-less process.
+    ///
+    /// Mirrors the layer-6 cross-process `process_info` BIF fallback arms
+    /// (`dreamvm-bif-erlang::process`) for a non-frame-bearing target, so the two
+    /// paths agree on what a process with no live `ProcessImpl` reports:
+    ///
+    /// - `current_function` / `current_location` -> `{Key, undefined}`
+    /// - `current_stacktrace` / `dictionary` / `garbage_collection_info`
+    ///   / `backtrace`-as-empty -> `{Key, []}` / `<<>>`
+    /// - `{dictionary, LookupKey}` -> `{{dictionary, LookupKey}, undefined}`
+    /// - `stack_size` / `catchlevel` -> `{Key, 0}`
+    /// - `label` -> `{label, undefined}`
+    /// - `check_process_code` -> `false`
+    /// - the list form -> `[{Key, Value}, ...]` in request order, with the
+    ///   already-`Resolved` layer-6 entries emitted verbatim and the `Snapshot`
+    ///   slots filled with their own frame-less fallback (ALWAYS_WRAP shape).
+    fn frameless_introspect_reply(items: &dreamvm_resources::cross_sched::IntrospectItems) -> Term {
+        use dreamvm_resources::cross_sched::{IntrospectItems, KeyListItem};
+
+        let atom = |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("ASCII atom"));
+        let undefined = || atom(b"undefined");
+
+        match items {
+            IntrospectItems::CurrentStacktrace => {
+                Term::tuple(vec![atom(b"current_stacktrace"), Term::nil()])
             }
-        });
+            IntrospectItems::Dictionary => Term::tuple(vec![atom(b"dictionary"), Term::nil()]),
+            IntrospectItems::DictionaryKey(lookup_key) => Term::tuple(vec![
+                Term::tuple(vec![atom(b"dictionary"), lookup_key.clone()]),
+                undefined(),
+            ]),
+            IntrospectItems::StackSize => Term::tuple(vec![atom(b"stack_size"), Term::int(0)]),
+            IntrospectItems::CatchLevel => Term::tuple(vec![atom(b"catchlevel"), Term::int(0)]),
+            IntrospectItems::Label => Term::tuple(vec![atom(b"label"), undefined()]),
+            IntrospectItems::Backtrace => {
+                Term::tuple(vec![atom(b"backtrace"), Term::binary(Vec::new())])
+            }
+            IntrospectItems::CurrentFunction => {
+                Term::tuple(vec![atom(b"current_function"), undefined()])
+            }
+            IntrospectItems::CurrentLocation => {
+                Term::tuple(vec![atom(b"current_location"), undefined()])
+            }
+            IntrospectItems::GcInfo => {
+                Term::tuple(vec![atom(b"garbage_collection_info"), Term::nil()])
+            }
+            IntrospectItems::CheckProcessCode(_) => atom(b"false"),
+            IntrospectItems::KeyList(list_items) => {
+                // Assemble `[{Key, Value}, ...]` in request order: Resolved
+                // layer-6 entries verbatim, Snapshot slots via their own
+                // frame-less fallback. Build back-to-front so the head is the
+                // first requested key.
+                let mut list = Term::nil();
+                for item in list_items.iter().rev() {
+                    let entry = match item {
+                        KeyListItem::Resolved(term) => term.clone(),
+                        KeyListItem::Snapshot(snap) => Self::frameless_introspect_reply(snap),
+                    };
+                    list = Term::cons(entry, list);
+                }
+                list
+            }
+        }
     }
 
     /// Serve parked `check_process_code` requests from scheduler-owned task
