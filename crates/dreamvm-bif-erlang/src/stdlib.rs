@@ -31,6 +31,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 
+/// OTP's `ERTS_MAX_TUPLE_SIZE` -- the largest arity any tuple may have.
+///
+/// OTP source: `erts/emulator/beam/erl_term.h:322-323`:
+/// `MAX_ARITYVAL = ((1 << 24) - 1)` and `ERTS_MAX_TUPLE_SIZE = MAX_ARITYVAL`.
+/// Every tuple-building BIF (`make_tuple/{2,3}`, `append_element/2`,
+/// `insert_element/3`, `list_to_tuple/1`) checks the requested arity against
+/// this bound and raises `badarg` when it is exceeded, rather than attempting
+/// an enormous allocation. DREAM mirrors that cap.
+const ERTS_MAX_TUPLE_SIZE: i64 = (1 << 24) - 1;
+
 // ---------------------------------------------------------------------------
 // Atom helpers
 // ---------------------------------------------------------------------------
@@ -252,6 +262,11 @@ pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, 
             if n < 1 || n > arity + 1 {
                 return Err(Exception::badarg_no_interner());
             }
+            // OTP `insert_element_3` rejects a result exceeding ERTS_MAX_TUPLE_SIZE
+            // (`bif.c:3087`: `if (arity + 1 > ERTS_MAX_TUPLE_SIZE)`).
+            if arity + 1 > ERTS_MAX_TUPLE_SIZE {
+                return Err(Exception::badarg_no_interner());
+            }
             let idx = (n - 1) as usize;
             let mut new_elems = elems.to_vec();
             new_elems.insert(idx, term);
@@ -279,6 +294,12 @@ pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, 
 pub fn bif_append_element(tuple: Term, term: Term) -> Result<Term, Exception> {
     match tuple.view() {
         ReprView::Tuple(elems) => {
+            // OTP `append_element_2` rejects a result exceeding ERTS_MAX_TUPLE_SIZE
+            // (`bif.c:3087`: `if (arity + 1 > ERTS_MAX_TUPLE_SIZE)`, shared with
+            // insert_element_3).
+            if elems.len() as i64 + 1 > ERTS_MAX_TUPLE_SIZE {
+                return Err(Exception::badarg_no_interner());
+            }
             let mut new_elems = elems.to_vec();
             new_elems.push(term);
             Ok(Term::tuple(new_elems))
@@ -337,7 +358,8 @@ pub fn bif_make_tuple2(arity: Term, initial_value: Term) -> Result<Term, Excepti
         ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    if n < 0 {
+    // OTP `make_tuple_2` (`bif.c:3002`): `n < 0 || n > ERTS_MAX_TUPLE_SIZE` -> badarg.
+    if !(0..=ERTS_MAX_TUPLE_SIZE).contains(&n) {
         return Err(Exception::badarg_no_interner());
     }
     Ok(Term::tuple(vec![initial_value; n as usize]))
@@ -362,7 +384,8 @@ pub fn bif_make_tuple3(
         ReprView::Int(n) => n,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    if n < 0 {
+    // OTP `make_tuple_3` (`bif.c:3025`): `n < 0 || n > ERTS_MAX_TUPLE_SIZE` -> badarg.
+    if !(0..=ERTS_MAX_TUPLE_SIZE).contains(&n) {
         return Err(Exception::badarg_no_interner());
     }
     let mut elems: Vec<Term> = vec![default_value; n as usize];
@@ -2774,6 +2797,11 @@ pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
         match cur.into_repr_owned() {
             ReprOwned::Nil => return Ok(Term::tuple(elems)),
             ReprOwned::Cons(cell_h, cell_t) => {
+                // OTP `list_to_tuple_1` (`bif.c:3787`) rejects a list whose length
+                // exceeds ERTS_MAX_TUPLE_SIZE before allocating the tuple.
+                if elems.len() as i64 >= ERTS_MAX_TUPLE_SIZE {
+                    return Err(Exception::badarg_no_interner());
+                }
                 elems.push(cell_h);
                 cur = cell_t;
             }
@@ -3907,6 +3935,241 @@ pub fn bif_iolist_size(iolist: Term) -> Result<Term, Exception> {
         Ok(Term::int(total as i64))
     } else {
         Ok(Term::bigint_or_int(num_bigint::BigInt::from(total)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:list_to_bitstring/1
+// ---------------------------------------------------------------------------
+
+/// A growable MSB-first bit buffer.
+///
+/// Bits are packed most-significant-first into `bytes`, matching BEAM's
+/// bitstring storage layout (`erl_bits.h`). `tail_bits` counts how many bits
+/// of the final `bytes` element are significant (0 means byte-aligned). This
+/// is the accumulator behind `list_to_bitstring/1`: it appends whole bytes,
+/// byte-aligned binaries, and sub-byte bitstrings, preserving bit order so a
+/// `[<<1:4>>, <<2:4>>]` flattens to the single byte `<<18>>` exactly as OTP's
+/// `erts_iolist_to_buf` does.
+struct BitAccumulator {
+    /// MSB-first packed bits; the last byte holds `tail_bits` significant bits.
+    bytes: Vec<u8>,
+    /// Significant bits in the final byte (`0` when byte-aligned, else `1..=7`).
+    tail_bits: u8,
+}
+
+impl BitAccumulator {
+    fn new() -> Self {
+        BitAccumulator {
+            bytes: Vec::new(),
+            tail_bits: 0,
+        }
+    }
+
+    /// Append a single bit (`0` or `1`) MSB-first.
+    #[inline]
+    fn push_bit(&mut self, bit: u8) {
+        if self.tail_bits == 0 {
+            // Byte-aligned: start a fresh byte with the bit in the MSB.
+            self.bytes.push(bit << 7);
+            self.tail_bits = 1;
+        } else {
+            let last = self.bytes.last_mut().expect("tail_bits>0 implies a byte");
+            *last |= bit << (7 - self.tail_bits);
+            self.tail_bits += 1;
+            if self.tail_bits == 8 {
+                self.tail_bits = 0;
+            }
+        }
+    }
+
+    /// Append a whole byte (8 bits). Fast path when byte-aligned.
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        if self.tail_bits == 0 {
+            self.bytes.push(b);
+        } else {
+            // Straddle the current partial byte: high bits complete it, the
+            // remaining low bits spill into a new byte at the same tail offset.
+            let used = self.tail_bits;
+            let last = self.bytes.last_mut().expect("tail_bits>0 implies a byte");
+            *last |= b >> used;
+            self.bytes.push(b << (8 - used));
+            // tail_bits is unchanged: we added exactly 8 bits.
+        }
+    }
+
+    /// Append the first `nbits` MSB-first bits of `b` (`nbits` in `1..=8`).
+    #[inline]
+    fn push_partial(&mut self, b: u8, nbits: u8) {
+        for i in 0..nbits {
+            self.push_bit((b >> (7 - i)) & 1);
+        }
+    }
+
+    /// Append every bit of a byte-aligned binary.
+    #[inline]
+    fn push_bytes(&mut self, src: &[u8]) {
+        if self.tail_bits == 0 {
+            self.bytes.extend_from_slice(src);
+        } else {
+            for &b in src {
+                self.push_byte(b);
+            }
+        }
+    }
+
+    /// Finalise into a bitstring `Term` (byte-aligned binaries demote to
+    /// `Repr::Binary` via [`Term::bitstring`]).
+    fn into_term(self) -> Term {
+        let bit_len = if self.tail_bits == 0 {
+            (self.bytes.len() as u64) * 8
+        } else {
+            ((self.bytes.len() as u64) - 1) * 8 + self.tail_bits as u64
+        };
+        Term::bitstring(std::sync::Arc::from(self.bytes), 0, bit_len)
+    }
+}
+
+/// Recursive bitstring accumulator for `list_to_bitstring/1`.
+///
+/// Mirrors [`collect_iolist`] but accumulates *bits* (so sub-byte bitstring
+/// elements and a sub-byte bitstring tail are preserved) and rejects a bare
+/// binary at the top level the way OTP's `list_to_bitstring_1` does (it
+/// requires a list). Elements may be a byte integer (`0..=255`), a bitstring
+/// (byte-aligned binary or sub-byte), a nested list, or -- only as the final
+/// improper tail -- a bitstring.
+///
+/// OTP source: `erts/emulator/beam/erl_iolist.c` `erts_iolist_to_buf`
+/// (bit-granular variant) driving `list_to_bitstring_1` (`bif.c`).
+fn collect_bitstring(term: &Term, acc: &mut BitAccumulator) -> Result<(), Exception> {
+    let mut cur = term.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(()),
+            // A bitstring tail (improper list ending in a bitstring) is allowed.
+            ReprView::Binary(bytes) => {
+                acc.push_bytes(bytes);
+                return Ok(());
+            }
+            ReprView::BitBinary(bb) => {
+                let (canon, tail) = bb.to_canonical_bytes();
+                push_bitbinary(acc, &canon, tail);
+                return Ok(());
+            }
+            ReprView::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => acc.push_byte(n as u8),
+                    ReprView::Binary(bytes) => acc.push_bytes(bytes),
+                    ReprView::BitBinary(bb) => {
+                        let (canon, t) = bb.to_canonical_bytes();
+                        push_bitbinary(acc, &canon, t);
+                    }
+                    ReprView::Cons(_, _) | ReprView::Nil => collect_bitstring(head, acc)?,
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail.clone();
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+}
+
+/// Append a canonical (offset-0) bitstring buffer of `tail_bits` trailing bits.
+fn push_bitbinary(acc: &mut BitAccumulator, canon: &[u8], tail_bits: u8) {
+    if tail_bits == 0 {
+        acc.push_bytes(canon);
+    } else {
+        // All but the last byte are whole bytes; the final byte holds
+        // `tail_bits` significant bits in its most-significant positions.
+        acc.push_bytes(&canon[..canon.len() - 1]);
+        acc.push_partial(canon[canon.len() - 1], tail_bits);
+    }
+}
+
+/// `erlang:list_to_bitstring/1` -- flatten a bitstring list into one bitstring.
+///
+/// Like `list_to_binary/1` but the elements (and the improper tail) may be
+/// sub-byte bitstrings, and the result may itself be a sub-byte bitstring. A
+/// byte integer contributes 8 bits; a bitstring contributes its exact bits;
+/// the result is concatenated MSB-first. The argument must be a (possibly
+/// improper, bitstring-tailed) list -- a bare bitstring at the top level is
+/// `badarg` (OTP requires `is_list`).
+///
+/// Raises `error:badarg` on an integer outside `0..=255`, a non-bitstring /
+/// non-integer / non-list element, or an improper tail that is not a bitstring.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `list_to_bitstring_1`
+/// (`erl_iolist.c` `erts_iolist_to_buf` with the bit-granular sink). Probed on
+/// OTP 29.0.1: `list_to_bitstring([1,<<2:4>>,<<3:4>>])` -> `<<1,35>>`;
+/// `list_to_bitstring([<<1:4>>,<<2:4>>])` -> `<<18>>`;
+/// `list_to_bitstring([1|<<3:4>>])` -> `<<1,3:4>>`;
+/// `list_to_bitstring(<<1,2>>)` -> `badarg`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_bitstring", arity = 1, cost = 1)]
+pub fn bif_list_to_bitstring(list: Term) -> Result<Term, Exception> {
+    match list.view() {
+        ReprView::Nil | ReprView::Cons(_, _) => {
+            let mut acc = BitAccumulator::new();
+            collect_bitstring(&list, &mut acc)?;
+            Ok(acc.into_term())
+        }
+        // A bare bitstring (or any non-list) is badarg: OTP's list_to_bitstring_1
+        // guards on `is_list(BIF_ARG_1)`.
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:bitstring_to_list/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:bitstring_to_list/1` -- convert a bitstring to a list of bytes,
+/// with a trailing sub-byte bitstring element when the input is not
+/// byte-aligned.
+///
+/// For a byte-aligned binary the result is a plain list of byte integers
+/// (identical to `binary_to_list/1`). For a sub-byte bitstring the whole bytes
+/// become leading integers and the final `bit_size rem 8` bits become a
+/// trailing bitstring element, e.g. `bitstring_to_list(<<1,2,3:4>>)` ->
+/// `[1, 2, <<3:4>>]`.
+///
+/// Raises `error:badarg` on any non-bitstring argument.
+///
+/// OTP source: `erts/emulator/beam/binary.c` `bitstring_to_list_1`: walks the
+/// whole bytes building integer conses, then appends a sub-bitstring tail
+/// element when `bit_offset + bit_size` is not byte-aligned. Probed on OTP
+/// 29.0.1: `bitstring_to_list(<<1,2,3:4>>)` -> `[1,2,<<3:4>>]`;
+/// `bitstring_to_list(<<5:4>>)` -> `[<<5:4>>]`;
+/// `bitstring_to_list(<<0:9>>)` -> `[0,<<0:1>>]`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bitstring_to_list", arity = 1, cost = 1)]
+pub fn bif_bitstring_to_list(bitstring: Term) -> Result<Term, Exception> {
+    match bitstring.view() {
+        ReprView::Binary(bytes) => {
+            let mut acc = Term::nil();
+            for &b in bytes.iter().rev() {
+                acc = Term::cons(Term::int(b as i64), acc);
+            }
+            Ok(acc)
+        }
+        ReprView::BitBinary(bb) => {
+            let (canon, tail_bits) = bb.to_canonical_bytes();
+            // The final canonical byte holds the `tail_bits` sub-byte tail; the
+            // bytes before it are the whole-byte integer prefix.
+            let full_len = canon.len() - 1;
+            // Build the trailing sub-bitstring element: the high `tail_bits` of
+            // the last canonical byte, packed at offset 0.
+            let tail_term = Term::bitstring(
+                std::sync::Arc::from(vec![canon[full_len]]),
+                0,
+                tail_bits as u64,
+            );
+            let mut acc = Term::cons(tail_term, Term::nil());
+            for &b in canon[..full_len].iter().rev() {
+                acc = Term::cons(Term::int(b as i64), acc);
+            }
+            Ok(acc)
+        }
+        _ => Err(Exception::badarg_no_interner()),
     }
 }
 
