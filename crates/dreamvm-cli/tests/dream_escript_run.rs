@@ -337,3 +337,103 @@ fn dream_escript_script_name_resolves_like_otp() {
     // Both VMs see the same absolute path, so stdout should be byte-identical.
     assert_escript_matches(&otp_root, "script_name", &script, &[]);
 }
+
+/// Regression: the interactive-boot + crypto:start surface.
+///
+/// This pins the lane that re-applied `init:get_argument(mode) -> error`
+/// (interactive default, not embedded) on top of the `erl_prim_loader`
+/// interactive-boot fix. Two things must both hold, and they are coupled:
+///
+/// 1. **Interactive in-process kernel boot must succeed.** A `dream escript`
+///    boots the kernel through `BootExecutor::run`; on the interactive
+///    `code_server:init/3` path that walks
+///    `create_namedb -> insert_dir -> absname -> erl_prim_loader:get_cwd/0 ->
+///    get_loader_config/0`. `get_loader_config/0` is
+///    `persistent_term:get(erl_prim_loader)`, which `badarg`s unless the loader
+///    config was seeded ahead of the script (the C emulator's
+///    `erl_prim_loader:start_efile/1` does `set_loader_config({efile,
+///    undefined})`). `BootExecutor::run` now seeds it. If that seed regresses,
+///    the escript never produces any output -- the boot crashes with the
+///    `erl_prim_loader` `badarg` -- and stdout diverges from OTP.
+///
+/// 2. **Starting crypto must commit.** `crypto:on_load/0` branches
+///    `{code:get_mode(), application:load(crypto)}` and RAISES the
+///    "embedded mode" error on `{embedded, ok}`. The `init:get_argument(mode)
+///    -> error` default makes `code:get_mode()` report `interactive`, so the
+///    first autoloaded `crypto:*` call (here `application:start(crypto)`, the
+///    form `crypto:start/0` wraps) commits its on_load instead of surfacing a
+///    spurious `undef`.
+///
+/// Asserted differentially against OTP's own escript -- the oracle for the
+/// exact result lines (`crypto_start=ok`, `code_get_mode=interactive`,
+/// `init_mode=error`, `crypto_stop=ok` on OTP 29.0.1).
+#[test]
+fn dream_escript_interactive_boot_and_crypto_start_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_escript_interactive_boot_and_crypto_start_match_otp \
+             requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("crypto_boot.escript");
+    // `crypto:start/0` + `crypto:stop/0` emit a deprecation warning and a
+    // timestamped `=INFO REPORT=` (the `application: crypto exited: stopped`
+    // line) that both VMs print but whose wall-clock differs run to run, so a
+    // raw byte diff is non-deterministic. We instead pin the four load-bearing
+    // `key=value` RESULT lines (each prefixed `RES:` so they are trivially
+    // siftable from the surrounding warning/report noise) and diff only those.
+    // Those lines ARE the lane contract: crypto:start ok, interactive mode,
+    // init:get_argument(mode) = error, crypto:stop ok.
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         main(_) ->\n\
+         \x20   io:format(\"RES:crypto_start=~p~n\", [application:start(crypto)]),\n\
+         \x20   io:format(\"RES:code_get_mode=~p~n\", [code:get_mode()]),\n\
+         \x20   io:format(\"RES:init_mode=~p~n\", [init:get_argument(mode)]),\n\
+         \x20   io:format(\"RES:crypto_stop=~p~n\", [application:stop(crypto)]),\n\
+         \x20   halt(0).\n",
+    )
+    .expect("write crypto_boot escript");
+
+    let result_lines = |run: &Run| -> Vec<String> {
+        run.stdout
+            .lines()
+            .filter(|l| l.starts_with("RES:"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let otp = run_otp_escript(&otp_root, &script, &[]);
+    let dream = run_dream_escript(&otp_root, &script, &[]);
+    let otp_lines = result_lines(&otp);
+    let dream_lines = result_lines(&dream);
+
+    // OTP is the oracle: it must produce all four result lines, and DREAM must
+    // match them exactly. (If DREAM's interactive boot crashed on the
+    // `erl_prim_loader` badarg, it would produce NO result lines and this would
+    // red on the empty-vs-four mismatch.)
+    assert_eq!(
+        otp_lines,
+        vec![
+            "RES:crypto_start=ok".to_string(),
+            "RES:code_get_mode=interactive".to_string(),
+            "RES:init_mode=error".to_string(),
+            "RES:crypto_stop=ok".to_string(),
+        ],
+        "OTP 29.0.1 oracle drifted -- regenerate the expected result lines"
+    );
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM interactive-boot + crypto surface diverged from OTP:\n\
+         dream={dream_lines:?}\notp={otp_lines:?}\n\
+         (empty dream lines => interactive kernel boot crashed on the \
+         erl_prim_loader get_loader_config badarg)"
+    );
+    assert_eq!(
+        dream.code, otp.code,
+        "exit code diverged: dream={} otp={}",
+        dream.code, otp.code
+    );
+}

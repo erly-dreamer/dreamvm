@@ -567,10 +567,12 @@ pub struct ProcessBifCtx<'a> {
     /// `init:get_argument/1` and `init:get_arguments/0`.
     ///
     /// `None` for unit-test call paths that never set flags; the dispatcher
-    /// then sees only the synthesised entries (`mode -> ["embedded"]`,
-    /// `root -> [<otp_root>]` when derivable from the code path,
-    /// `nouser -> []`). With `Some(args)` the dispatcher additionally
-    /// honours every flag the operator passed on the command line.
+    /// then sees only the substrate-owned entries (`root -> [<otp_root>]` when
+    /// derivable from the code path, `user -> ["dreamvm_user_io"]`). `mode` is
+    /// NOT synthesised -- OTP lists only flags the operator passed, so a bare
+    /// boot reports `init:get_argument(mode) -> error` (read as `interactive`).
+    /// With `Some(args)` the dispatcher additionally honours every flag the
+    /// operator passed on the command line, including an explicit `-mode`.
     ///
     /// Chunk 7 of `docs/design/scheduler-environment-decomposition.md`:
     /// holds `Arc<InitArgs>` rather than `&'a InitArgs`. The slot-build
@@ -3038,12 +3040,25 @@ fn init_get_argument_answer(
                 None => Some(atom("error")),
             };
         }
-        // {ok, [["<mode>"]]} -- check init_args first; fall back to
-        // `embedded`. Embedded mode skips the interactive code_server LibDir
-        // walk (`code_server.erl:104-114`), giving the boot path a fast init.
-        // Operators may pass `-mode interactive` (or `-mode minimal`) via
-        // vm.args / trailing erl_flags; their choice should be reflected here
-        // rather than silently overriding to embedded.
+        // {ok, [["<mode>"]]} when `-mode` was passed; `error` (flag not set)
+        // otherwise -- the exact shape OTP's `init:get_argument(mode)` returns.
+        // OTP never synthesises a `mode` flag: `code:start_get_mode/0`
+        // (`lib/kernel/src/code.erl`) reads `init:get_argument(mode)`, treats a
+        // bare `["embedded"]` as embedded, and EVERYTHING ELSE -- including the
+        // `error` "not set" answer -- as `interactive`. A plain `erl` / escript
+        // boot therefore runs interactive; only an explicit `-mode embedded`
+        // (the daemon/release path, which threads it through `configure_init_args`
+        // into `init_args`) selects embedded.
+        //
+        // Synthesising `embedded` by default was a BEAM-compat divergence:
+        // `crypto:on_load/0` branches `{code:get_mode(), application:load(crypto)}`
+        // and RAISES `{on_load, "Module 'crypto' cannot be loaded in embedded
+        // mode without application 'crypto' being loaded"}` on `{embedded, ok}`
+        // (crypto.erl). With the default flipped to embedded, the first
+        // `crypto:*` call that autoloads `crypto.beam` (e.g. `crypto:start/0`,
+        // `crypto:info_lib/0`) failed on_load -> the module rolled back -> the
+        // call surfaced a spurious `undef`. Returning the OTP "not set" shape
+        // makes `code:get_mode()` report `interactive` and on_load commit.
         "mode" => {
             if let Some(args) = init_args
                 && let Some(occurrences) = args.get("mode")
@@ -3052,7 +3067,7 @@ fn init_get_argument_answer(
             {
                 return Some(ok_one_value(charlist(value)));
             }
-            return Some(ok_one_value(charlist("embedded")));
+            return Some(atom("error"));
         }
         // {ok, [[]]} -- the `nouser` flag itself is still recognised so
         // that an explicit `-nouser` CLI flag works as in OTP. DREAM no
@@ -3602,16 +3617,21 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     if let Some(r) = root {
         entries.push(Term::tuple(vec![atom("root"), singleton_charlist(r)]));
     }
-    let mode_value = init_args
+    // OTP never synthesises a `mode` entry: `init:get_arguments/0` lists only
+    // flags the operator actually passed. Emit `{mode, [Value]}` iff `-mode`
+    // was given, matching `get_argument/1`'s `error`-when-absent answer above.
+    // (Synthesising `{mode, ["embedded"]}` by default was the same BEAM-compat
+    // divergence the `get_argument/1` `mode` arm carried -- see that comment.)
+    if let Some(mode_value) = init_args
         .and_then(|a| a.get("mode"))
         .and_then(|occs| occs.first())
         .and_then(|vals| vals.first())
-        .map(String::as_str)
-        .unwrap_or("embedded");
-    entries.push(Term::tuple(vec![
-        atom("mode"),
-        singleton_charlist(mode_value),
-    ]));
+    {
+        entries.push(Term::tuple(vec![
+            atom("mode"),
+            singleton_charlist(mode_value),
+        ]));
+    }
     // Whether the operator passed an explicit `-user <mod>` flag (appended
     // from init_args in the ordered-flags loop below) and whether this is an
     // interactive-shell boot. The synthetic `dreamvm_user_io` entry is gated
@@ -20808,16 +20828,14 @@ mod tests {
     }
 
     #[test]
-    fn init_get_arguments_returns_mode_only_with_no_root() {
-        // Even without a derivable root, `mode -> ["embedded"]` is the
-        // canonical v0.5 default and `init:get_argument(mode)` answers
-        // `{ok, [["embedded"]]}`; `init:get_arguments/0`'s list MUST
-        // include the same key so a caller walking the list sees
-        // mode and `get_argument(mode)` doesn't diverge.
-        assert!(get_arguments_contains_key(
-            init_get_arguments_answer(None, None),
-            "mode",
-        ));
+    fn init_get_arguments_omits_mode_when_not_passed() {
+        // OTP's `init:get_arguments/0` lists only flags the operator actually
+        // passed: with no `-mode`, there is NO `{mode, _}` entry (and
+        // `init:get_argument(mode)` answers `error`). The two must agree.
+        assert!(
+            !get_arguments_contains_key(init_get_arguments_answer(None, None), "mode"),
+            "get_arguments must omit the mode entry when -mode was not passed"
+        );
     }
 
     #[test]
@@ -20838,20 +20856,21 @@ mod tests {
     }
 
     #[test]
-    fn init_get_arguments_returns_root_and_mode_when_root_known() {
-        // The list MUST contain a {root, [Root]} entry when the scheduler
-        // has derived a root from the code path AND a {mode, ["embedded"]}
-        // entry (parity with init:get_argument/1). We scan for entries by
-        // name rather than positional indexing so adding sibling entries
-        // does not silently break the test.
+    fn init_get_arguments_returns_root_without_synthetic_mode() {
+        // The list MUST contain a {root, [Root]} entry when the scheduler has
+        // derived a root from the code path, but MUST NOT synthesise a
+        // {mode, _} entry (OTP lists only flags actually passed; parity with
+        // init:get_argument(mode) answering `error`). We scan for entries by
+        // name rather than positional indexing so adding sibling entries does
+        // not silently break the test.
         let answer = init_get_arguments_answer(Some("/opt/otp"), None);
         assert!(
             get_arguments_contains_key(answer.clone(), "root"),
             "get_arguments list must include a {{root, [Root]}} entry"
         );
         assert!(
-            get_arguments_contains_key(answer, "mode"),
-            "get_arguments list must include a {{mode, [\"embedded\"]}} entry"
+            !get_arguments_contains_key(answer, "mode"),
+            "get_arguments list must NOT synthesise a {{mode, _}} entry"
         );
     }
 
@@ -21134,11 +21153,7 @@ mod tests {
         let answer = init_get_arguments_answer(None, Some(&init_args));
         assert_eq!(
             get_arguments_keys(answer),
-            vec![
-                "mode".to_string(),
-                "noshell".to_string(),
-                "user".to_string()
-            ],
+            vec!["noshell".to_string(), "user".to_string()],
             "init:get_arguments/0 must keep -noshell before -user for IEx-style argv"
         );
 
@@ -21150,11 +21165,7 @@ mod tests {
         let answer = init_get_arguments_answer(None, Some(&reverse_init_args));
         assert_eq!(
             get_arguments_keys(answer),
-            vec![
-                "mode".to_string(),
-                "user".to_string(),
-                "noshell".to_string()
-            ],
+            vec!["user".to_string(), "noshell".to_string()],
             "init:get_arguments/0 must keep -user before -noshell when argv has that order"
         );
     }
@@ -21192,11 +21203,7 @@ mod tests {
         let user_pos = keys.iter().position(|k| k == "user");
         assert_eq!(
             keys,
-            vec![
-                "mode".to_string(),
-                "noshell".to_string(),
-                "user".to_string()
-            ],
+            vec!["noshell".to_string(), "user".to_string()],
             "synthetic {{user, [\"dreamvm_user_io\"]}} must be appended AFTER -noshell so \
              check_flags/3's last-match-wins fold selects dreamvm_user_io (latin1), not \
              user_drv (UTF-8). keys={keys:?}"
@@ -21266,8 +21273,10 @@ mod tests {
 
     #[test]
     fn init_get_arguments_includes_present_cli_flags() {
-        // The list-walking caller sees every cli flag plus the synthesised
-        // entries (`mode`, `nouser`, `root` when known).
+        // The list-walking caller sees every cli flag the operator passed plus
+        // the substrate-owned entries (`user`, `root` when known). With no
+        // `-mode` flag there is NO synthesised mode entry (OTP lists only flags
+        // actually given).
         let init_args =
             InitArgs::from_pairs(vec![("-progname".to_string(), vec!["foo".to_string()])]);
         let answer = init_get_arguments_answer(None, Some(&init_args));
@@ -21275,37 +21284,27 @@ mod tests {
             get_arguments_contains_key(answer.clone(), "progname"),
             "get_arguments must include the cli-passed -progname entry"
         );
-        // The synthesised `mode` entry must still be present.
         assert!(
-            get_arguments_contains_key(answer, "mode"),
-            "get_arguments must still include the synthesised mode entry"
+            !get_arguments_contains_key(answer, "mode"),
+            "get_arguments must omit the mode entry when -mode was not passed"
         );
     }
 
     #[test]
-    fn init_get_argument_mode_defaults_to_embedded() {
+    fn init_get_argument_mode_absent_returns_error() {
         // When no -mode is in init_args, `init:get_argument(mode)` answers
-        // `{ok, [["embedded"]]}` -- the canonical DREAM default.
+        // `error` -- the OTP "flag not set" shape. OTP never synthesises a
+        // `mode` flag; `code:start_get_mode/0` reads this `error` as
+        // `interactive`. (Synthesising `{ok, [["embedded"]]}` here made
+        // `crypto:on_load/0` raise the embedded-mode error and the first
+        // autoloaded `crypto:*` call surface a spurious undef.)
         let flag = Term::atom(erly_symbols::Atom::from_utf8(b"mode").unwrap());
-        let answer = init_get_argument_answer(&flag, None, None).expect("Some(...)");
-        let tuple = match answer.into_repr_owned() {
-            ReprOwned::Tuple(elems) => elems,
-            other => panic!("expected Tuple, got {other:?}"),
-        };
+        let answer = init_get_argument_answer(&flag, None, None);
         assert_eq!(
-            tuple[0],
-            Term::atom(erly_symbols::Atom::from_utf8(b"ok").unwrap())
+            answer,
+            Some(Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap())),
+            "init:get_argument(mode) must answer `error` when -mode was not passed"
         );
-        let outer = match tuple[1].view() {
-            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
-            other => panic!("expected outer Cons, got {other:?}"),
-        };
-        let inner_cons = match outer.0.view() {
-            ReprView::Cons(c_h, c_t) => (c_h.clone(), c_t.clone()),
-            other => panic!("expected inner Cons, got {other:?}"),
-        };
-        let mode = charlist_to_string(inner_cons.0.clone());
-        assert_eq!(mode, "embedded");
     }
 
     #[test]

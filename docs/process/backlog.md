@@ -945,21 +945,6 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
 - Cover-compiled module support.
-- **`erl_prim_loader` interactive `get_cwd`/`get_loader_config` boot path
-  (blocks the `init:get_argument(mode)` interactive fix; reverted 2026-06-20
-  `c31a7e9c`).** DREAM defaults `init:get_argument(mode)` to `embedded`; OTP's
-  default is interactive (absent flag -> `error`). The embedded default has
-  been MASKING a latent bug: on the *interactive* `code_server` boot path
-  (`code_server:create_namedb -> insert_dir -> absname ->
-  erl_prim_loader:get_cwd -> get_loader_config`), `erl_prim_loader` raises
-  `badarg`, crashing kernel boot for every in-process `dreamvm_boot_driver`
-  test (e.g. `beam_lib_chunks_probe`). The OTP-correct interactive default also
-  fixes `crypto:on_load/0` (which raises the embedded-mode error on
-  `{embedded, ok}` -> spurious `undef` on first crypto autoload) and
-  `code:get_mode()`/`init:get_arguments()`. Fix `erl_prim_loader`'s interactive
-  `get_cwd`/`get_loader_config` FIRST, THEN flip the mode default, validated
-  against the FULL workspace (not just daemon-boot smoke tests, which the first
-  attempt passed while breaking in-process boot).
 
 ## Application / OTP
 

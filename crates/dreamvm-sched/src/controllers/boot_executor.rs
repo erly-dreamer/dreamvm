@@ -244,6 +244,27 @@ impl<'a> BootExecutor<'a> {
             apply_slot_budget,
         } = self;
 
+        // Seed `erl_prim_loader`'s loader config before the boot script runs.
+        // The C emulator starts the `erl_prim_loader` server before `init`
+        // walks the boot script; its `start_efile/1` does
+        // `set_loader_config({efile, undefined})`
+        // (`persistent_term:put(erl_prim_loader, {efile, undefined})`). DREAM
+        // does not run that server, so the persistent_term key is absent unless
+        // seeded. The interactive `code_server:init/3` boot path then does
+        // `create_namedb -> insert_dir -> absname -> erl_prim_loader:get_cwd/0
+        // -> get_loader_config/0`, and `get_loader_config/0` is
+        // `persistent_term:get(erl_prim_loader)`, which raises `badarg` on a
+        // missing key -- crashing kernel boot. Seeding here, at the single
+        // chokepoint every boot path (daemon AND in-process) flows through,
+        // closes the gap. (The daemon also seeds this earlier for the
+        // relative-`-pa` code-path-assembly window; a redundant put is a no-op
+        // overwrite with the identical value.)
+        //
+        // OTP reference: `erts/preloaded/src/erl_prim_loader.erl`
+        // (`start_efile/1` -> `set_loader_config({efile, undefined})`;
+        // `get_loader_config/0` = `persistent_term:get(?MODULE)`).
+        seed_prim_loader_config(scheduler);
+
         let script_term =
             build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
 
@@ -361,6 +382,30 @@ fn resolve_user_io_server(scheduler: &Scheduler) -> Option<ErlPid> {
         Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
         _ => None,
     }
+}
+
+/// Seed `erl_prim_loader`'s loader config persistent_term the way the C
+/// emulator's `erl_prim_loader:start_efile/1` does before `init` runs the boot
+/// script: `persistent_term:put(erl_prim_loader, {efile, undefined})`. Without
+/// it, `erl_prim_loader:get_loader_config/0` (`persistent_term:get(?MODULE)`)
+/// raises `badarg`, crashing the interactive `code_server:init/3`
+/// `create_namedb -> absname -> get_cwd` boot chain. Idempotent: re-seeding
+/// overwrites with the identical `{efile, undefined}` value.
+///
+/// OTP reference: `erts/preloaded/src/erl_prim_loader.erl` `start_efile/1` ->
+/// `set_loader_config({efile, undefined})`.
+fn seed_prim_loader_config(scheduler: &Scheduler) {
+    let intern = |s: &str| {
+        Term::atom_indexed(
+            scheduler
+                .atom_table()
+                .intern(s)
+                .expect("atom table cap exceeded interning erl_prim_loader config atom"),
+        )
+    };
+    let key = intern("erl_prim_loader");
+    let value = Term::tuple(vec![intern("efile"), intern("undefined")]);
+    scheduler.persistent_term_table().put(key, value);
 }
 
 // ---------------------------------------------------------------------------
