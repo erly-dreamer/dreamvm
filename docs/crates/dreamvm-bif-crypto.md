@@ -477,6 +477,35 @@ interpreter, bottoming out on `asn1rt_nif:decode_ber_tlv/1` in
 (B3). The native `public_key:der_decode('CRLDistributionPoints', _)` type is
 unsupported here, but it is *not* on the pkix path -- pkix never calls it.
 
+### CRL revocation surface (`der_decode('CertificateList', _)`)
+
+The native `public_key:der_decode/2` now decodes `'CertificateList'` (CRL) into
+the `#'CertificateList'{}` record byte-exact with OTP's `'PKIX1Explicit-2009'`
+decoder (`pki.rs::decode_certificate_list`). This is the leaf the **whole CRL
+revocation API bottoms out on**: `public_key:pkix_crl_verify/2` and
+`public_key:pkix_crls_validate/3` (pure-BEAM `pubkey_crl`) both start by calling
+`der_decode('CertificateList', DerCRL)`. Before it was wired, *every* CRL call
+raised `error:{badarg, {unknown_type, 'CertificateList'}}` -- a BEAM-compat gap
+that made the documented OTP revocation-checking path unusable on DREAM (and a
+latent revocation-security gap: a caller cannot tell DREAM a cert is revoked).
+
+The signature check does NOT re-encode the record:
+`pubkey_crl:extract_crl_verify_data/2` pulls the TBS bytes from the original DER
+via `'PKIX1Explicit-2009':decode_TBSCertList_exclusive/1` (asn1 bytecode +
+`dreamvm-bif-asn1` leaf) and runs `crypto:verify` over them, so the only native
+work this crate does is the record decode. Differential-pinned end to end in
+`crates/dreamvm/tests/pkix_crl_validation_diff.rs` (DREAM runs OTP's
+`public_key.beam` over a real OTP-signed CRL: correct-signer `pkix_crl_verify`
+-> `true`, wrong-signer -> `false`, revoked leaf -> `{bad_cert, {revoked, _}}`,
+not-revoked -> `valid`, no-CRLs -> `revocation_status_undetermined`), and the
+record shape is pinned at the crate level in
+`pki.rs::der_decode_certificatelist_matches_otp_record`.
+
+**Still native-`notsup`/unwired in `der_decode/2`:** the PKCS#7 and OCSP request/
+response types and `CRLDistributionPoints` (none on a CRL-validation path; the
+`DistributionPoint` records used by `pkix_crls_validate` come from the cert's own
+decoded extensions, not a separate `der_decode`). Promote per consumer.
+
 ### EdDSA (Ed25519) sign/verify
 
 `crypto:sign(eddsa, none, Msg, [Priv, ed25519])` and
@@ -791,9 +820,10 @@ with the crate (ADR 0005).
   AES-192-CBC, PBES1, and DES-EDE3-CBC. Engineering reason: no v0.6 consumer
   provisions keys under the legacy ciphers; modern openssl/PKCS#8 defaults to
   AES-256-CBC, AES-128-CBC is the other common choice, and both are covered.
-- **`public_key:der_decode/2` for PKCS#7/OCSP/CRL types.** Engineering reason:
+- **`public_key:der_decode/2` for PKCS#7/OCSP types.** Engineering reason:
   no acceptance consumer; TLS cert chain validation runs in rustls.
   (`PrivateKeyInfo`/PKCS#8 is now implemented: RSA and EC unwrap to their inner record shapes.)
+  **`CertificateList` (CRL) is now implemented** -- see the CRL note below.
 - **Typed extension records in the certificate decode.** The plain
   `der_decode('Certificate', _)` returns extensions as
   `[{'Extension', Oid, Critical, <<RawValue>>}]` with the raw `extnValue` DER --

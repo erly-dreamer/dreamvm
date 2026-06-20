@@ -2001,6 +2001,187 @@ fn decode_cert_with_tags(der: &[u8], tags: &CertTags) -> Result<Term, Exception>
     ))
 }
 
+/// `der_decode('CertificateList', Der)` -> the `#'CertificateList'{}` record.
+///
+/// `der_decode('CertificateList', _)` routes to the `'PKIX1Explicit-2009'` ASN.1
+/// module (`public_key:get_asn1_module('CertificateList')`); its generated
+/// decoder returns, positionally:
+///
+/// ```erlang
+/// {'CertificateList',
+///  {'TBSCertList', Version, {'TBSCertList_signature', AlgOid, Params},
+///   Issuer, {utcTime|generalTime, ThisUpdate}, NextUpdate,
+///   RevokedCertificates, CrlExtensions},
+///  {'CertificateList_algorithmIdentifier', AlgOid, Params},
+///  <<Signature>>}
+/// ```
+///
+/// where `Version` is `asn1_NOVALUE` when absent else `v2`; `NextUpdate` and
+/// `CrlExtensions` are `asn1_NOVALUE` when absent; `RevokedCertificates` is
+/// `asn1_NOVALUE` when the (OPTIONAL) SEQUENCE OF is absent, else a list of
+/// `{'TBSCertList_revokedCertificates_SEQOF', Serial, {utcTime|generalTime, _},
+/// CrlEntryExtensions}`. The `signature` BIT STRING renders as a raw binary.
+///
+/// This is the native leaf that `public_key:pkix_crl_verify/2` and
+/// `pkix_crls_validate/3` (pure-BEAM `pubkey_crl`) decode the CRL with. The TBS
+/// bytes used for the CRL *signature* check are NOT re-encoded from this record
+/// -- `pubkey_crl:extract_crl_verify_data/2` pulls them from the original DER via
+/// `'PKIX1Explicit-2009':decode_TBSCertList_exclusive/1` -- so this decode only
+/// needs the record-shape fields the revocation logic reads (`signature`,
+/// `algorithmIdentifier`, `toBeSigned.{issuer,revokedCertificates}`).
+/// Cross-verified against OTP 29.0.1.
+///
+/// OTP source: `lib/public_key/asn1/PKIX1Explicit-2009.asn1`
+/// (`CertificateList` / `TBSCertList`), the generated `PKIX1Explicit-2009`
+/// decoder, and `lib/public_key/include/public_key.hrl`.
+fn decode_certificate_list(der: &[u8]) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    // CertificateList ::= SEQUENCE { tbsCertList, signatureAlgorithm, signature }
+    let body = der_seq(der).map_err(|_| bad())?;
+
+    // tbsCertList SEQUENCE
+    let tbs = der_tlv(body).map_err(|_| bad())?;
+    if tbs.tag != 0x30 {
+        return Err(bad());
+    }
+    let tbs_term = decode_tbs_cert_list(tbs.content).map_err(|_| bad())?;
+    let after_tbs = tbs.total;
+
+    // signatureAlgorithm AlgorithmIdentifier
+    let alg_tlv = der_tlv(&body[after_tbs..]).map_err(|_| bad())?;
+    let alg =
+        alg_id_term("CertificateList_algorithmIdentifier", alg_tlv.content).map_err(|_| bad())?;
+    let after_alg = after_tbs + alg_tlv.total;
+
+    // signature BIT STRING -> raw binary (unused-bits byte stripped).
+    let (sig_bits, _) = der_bit_str(&body[after_alg..]).map_err(|_| bad())?;
+
+    Ok(record(
+        "CertificateList",
+        vec![tbs_term, alg, Term::binary(sig_bits.to_vec())],
+    ))
+}
+
+/// Decode the `TBSCertList` body into the OTP `#'TBSCertList'{}` record shape.
+fn decode_tbs_cert_list(tbs_body: &[u8]) -> Result<Term, DerErr> {
+    let mut pos = 0;
+
+    // version INTEGER OPTIONAL (v1=0, v2=1). Present only for v2 CRLs (the common
+    // case); absent => asn1_NOVALUE. The first element is the version INTEGER iff
+    // the SECOND element is the `signature` AlgorithmIdentifier SEQUENCE -- but an
+    // INTEGER first element is unambiguous here since `signature` is a SEQUENCE.
+    let first = der_tlv(&tbs_body[pos..])?;
+    let version_term = if first.tag == 0x02 {
+        pos += first.total;
+        // `first` IS the (bare, not [0]-wrapped) version INTEGER TLV, so the
+        // value is its content bytes -- a single byte for v1(0)/v2(1).
+        let v = first.content.last().copied().unwrap_or(0);
+        let name = match v {
+            0 => "v1",
+            1 => "v2",
+            _ => "v2",
+        };
+        Term::atom(Atom::from_utf8(name.as_bytes()).expect("ascii"))
+    } else {
+        Term::atom(atom_novalue().clone())
+    };
+
+    // signature AlgorithmIdentifier
+    let sig_alg_tlv = der_tlv(&tbs_body[pos..])?;
+    pos += sig_alg_tlv.total;
+    let sig_alg = alg_id_term("TBSCertList_signature", sig_alg_tlv.content)?;
+
+    // issuer Name
+    let issuer_tlv = der_tlv(&tbs_body[pos..])?;
+    pos += issuer_tlv.total;
+    let issuer = name_term(issuer_tlv.content)?;
+
+    // thisUpdate Time
+    let this_tlv = der_tlv(&tbs_body[pos..])?;
+    pos += this_tlv.total;
+    let this_update = time_choice_term(&this_tlv);
+
+    // nextUpdate Time OPTIONAL -- present iff the next element is a UTCTime/
+    // GeneralizedTime (0x17/0x18); a SEQUENCE (0x30) is revokedCertificates.
+    let (next_update, next_consumed) = match der_tlv(&tbs_body[pos..]) {
+        Ok(t) if t.tag == 0x17 || t.tag == 0x18 => (time_choice_term(&t), t.total),
+        _ => (Term::atom(atom_novalue().clone()), 0),
+    };
+    pos += next_consumed;
+
+    // revokedCertificates SEQUENCE OF OPTIONAL -- a SEQUENCE (0x30) that is NOT
+    // the `[0] crlExtensions` ([0] EXPLICIT is tag 0xa0). Absent => asn1_NOVALUE.
+    let (revoked, revoked_consumed) = match der_tlv(&tbs_body[pos..]) {
+        Ok(t) if t.tag == 0x30 => (decode_revoked_certificates(t.content)?, t.total),
+        _ => (Term::atom(atom_novalue().clone()), 0),
+    };
+    pos += revoked_consumed;
+
+    // crlExtensions [0] EXPLICIT SEQUENCE OF Extension OPTIONAL.
+    let crl_exts = match der_tlv(&tbs_body[pos..]) {
+        Ok(t) if t.tag == 0xa0 => {
+            let inner = der_tlv(t.content)?;
+            extensions_term(inner.content)?
+        }
+        _ => Term::atom(atom_novalue().clone()),
+    };
+
+    Ok(record(
+        "TBSCertList",
+        vec![
+            version_term,
+            sig_alg,
+            issuer,
+            this_update,
+            next_update,
+            revoked,
+            crl_exts,
+        ],
+    ))
+}
+
+/// Decode the `revokedCertificates` SEQUENCE OF into the OTP list shape
+/// `[{'TBSCertList_revokedCertificates_SEQOF', Serial, {Time}, CrlEntryExts}]`.
+fn decode_revoked_certificates(seq_body: &[u8]) -> Result<Term, DerErr> {
+    let mut entries: Vec<Term> = Vec::new();
+    let mut pos = 0;
+    while pos < seq_body.len() {
+        let entry = der_tlv(&seq_body[pos..])?;
+        pos += entry.total;
+        let body = entry.content;
+        let mut epos = 0;
+
+        // userCertificate CertificateSerialNumber (INTEGER)
+        let serial_tlv = der_tlv(&body[epos..])?;
+        epos += serial_tlv.total;
+        let serial = signed_int_term(serial_tlv.content);
+
+        // revocationDate Time
+        let date_tlv = der_tlv(&body[epos..])?;
+        epos += date_tlv.total;
+        let date = time_choice_term(&date_tlv);
+
+        // crlEntryExtensions Extensions OPTIONAL (a bare SEQUENCE, no [0] wrap).
+        let crl_entry_exts = if epos < body.len() {
+            let ext_tlv = der_tlv(&body[epos..])?;
+            if ext_tlv.tag == 0x30 {
+                extensions_term(ext_tlv.content)?
+            } else {
+                Term::atom(atom_novalue().clone())
+            }
+        } else {
+            Term::atom(atom_novalue().clone())
+        };
+
+        entries.push(record(
+            "TBSCertList_revokedCertificates_SEQOF",
+            vec![serial, date, crl_entry_exts],
+        ));
+    }
+    Ok(t_list(entries))
+}
+
 /// Decode a DER INTEGER content (big-endian two's complement) into a Term,
 /// preserving values that exceed `i64`.
 fn signed_int_term(content: &[u8]) -> Term {
@@ -3280,6 +3461,10 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
         // Probed against OTP 29.0.1 (the two are distinct ASN.1 modules).
         "Certificate" => decode_cert_plain(&der),
         "OTPCertificate" => decode_cert(&der),
+        // `der_decode('CertificateList', _)` -- the CRL decode leaf that
+        // `public_key:pkix_crl_verify/2` and `pkix_crls_validate/3` (pubkey_crl)
+        // bottom out on. See `decode_certificate_list`.
+        "CertificateList" => decode_certificate_list(&der),
         "RSAPublicKey" => decode_rsa_pub_key(&der),
         "RSAPrivateKey" => decode_rsa_priv_key(&der),
         // der_decode returns the RAW SPKI record; only pem_entry_decode/1
@@ -3454,6 +3639,9 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
         // keeps the OTP shape.
         "Certificate" => decode_cert_plain(&der),
         "OTPCertificate" => decode_cert(&der),
+        // A `X509 CRL` PEM entry decodes to the `#'CertificateList'{}` record,
+        // the same shared shape as `der_decode('CertificateList', _)`.
+        "CertificateList" => decode_certificate_list(&der),
         "RSAPublicKey" => decode_rsa_pub_key(&der),
         "RSAPrivateKey" => decode_rsa_priv_key(&der),
         // pem_entry_decode/2's not_encrypted clause is `der_decode(Asn1Type,
@@ -3958,6 +4146,32 @@ mod tests {
             ecpk_der.expect("EcpkParameters entry missing"),
             vec![6, 8, 42, 134, 72, 206, 61, 3, 1, 7],
         );
+    }
+
+    /// `der_decode('CertificateList', _)` of a real OTP 29.0.1 CRL produces the
+    /// `#'CertificateList'{}` record byte-exact with OTP's
+    /// `'PKIX1Explicit-2009'` decoder. This is the native leaf the CRL
+    /// revocation API (`pkix_crl_verify/2`, `pkix_crls_validate/3`) bottoms out
+    /// on; before this decode was wired DREAM raised
+    /// `{badarg, {unknown_type, 'CertificateList'}}` and the entire CRL surface
+    /// was unusable on DREAM (a BEAM-compat + revocation-security gap).
+    ///
+    /// The DER is the committed `tests/fixtures/pkix_constraints/crl_revoked.der`
+    /// (an ECDSA-P256/SHA-256 CRL revoking serial 3, generated by OTP 29.0.1 --
+    /// see that dir's PROVENANCE.md). The golden is the OTP `~p` render of
+    /// `public_key:der_decode('CertificateList', Der)` captured on the pinned
+    /// node.
+    #[test]
+    fn der_decode_certificatelist_matches_otp_record() {
+        const CRL_HEX: &str = "308201273081ce020101300a06082a8648ce3d040302308188311f301d06092a864886f70d0109011610726f6f74406578616d706c652e6f7267311730150603550403130e53455256455220524f4f54204341311230100603550407130953746f636b686f6c6d310b3009060355040613025345310f300d060355040a130665726c616e67311a3018060355040b13116175746f6d617465642074657374696e67170d3235303130313030303030305a170d3335303130313030303030305a30143012020103170d3235303130313030303030305a300a06082a8648ce3d0403020348003045022100b19f5cd2b892dce2974d131bc4b4b6019858bbc308ec50040f5df7acfa341a140220123c2e4c9b4109374074947b52e2e80ae7afb3a5bd2bd2f41acf80e695973ac6";
+        const OTP_GOLDEN: &str = "{'CertificateList',{'TBSCertList',v2,{'TBSCertList_signature',{1,2,840,10045,4,3,2},asn1_NOVALUE},{rdnSequence,[[{'AttributeTypeAndValue',{1,2,840,113549,1,9,1},\"root@example.org\"}],[{'AttributeTypeAndValue',{2,5,4,3},{printableString,\"SERVER ROOT CA\"}}],[{'AttributeTypeAndValue',{2,5,4,7},{printableString,\"Stockholm\"}}],[{'AttributeTypeAndValue',{2,5,4,6},\"SE\"}],[{'AttributeTypeAndValue',{2,5,4,10},{printableString,\"erlang\"}}],[{'AttributeTypeAndValue',{2,5,4,11},{printableString,\"automated testing\"}}]]},{utcTime,\"250101000000Z\"},{utcTime,\"350101000000Z\"},[{'TBSCertList_revokedCertificates_SEQOF',3,{utcTime,\"250101000000Z\"},asn1_NOVALUE}],asn1_NOVALUE},{'CertificateList_algorithmIdentifier',{1,2,840,10045,4,3,2},asn1_NOVALUE},<<48,69,2,33,0,177,159,92,210,184,146,220,226,151,77,19,27,196,180,182,1,152,88,187,195,8,236,80,4,15,93,247,172,250,52,26,20,2,32,18,60,46,76,155,65,9,55,64,116,148,123,82,226,232,10,231,175,179,165,189,43,210,244,26,207,128,230,149,151,58,198>>}";
+        let der = hex_to_bytes(CRL_HEX);
+        let result = bif_der_decode_2_inner(
+            Term::atom(Atom::from_utf8(b"CertificateList").unwrap()),
+            Term::binary(der),
+        )
+        .unwrap();
+        assert_eq!(format!("{result}"), OTP_GOLDEN);
     }
 
     /// `der_decode('EcpkParameters', _)` of a named-curve EC PARAMETERS body
