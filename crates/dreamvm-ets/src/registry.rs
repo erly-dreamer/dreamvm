@@ -320,21 +320,32 @@ impl EtsRegistry {
 
     /// Destroy a table, checking that the caller is allowed to do so.
     ///
-    /// Per OTP semantics: `ets:delete/1` (table-destroy) is restricted to
-    /// the owner process regardless of the table's `protection` setting.
-    /// A non-owner attempting to destroy even a `public` table receives
-    /// `error:badarg` (OTP 29.0.1).
+    /// Per OTP semantics: `ets:delete/1` (table-destroy) requires *write
+    /// access*, not ownership. `ets_delete_1` fetches the table with
+    /// `DB_BIF_GET_TABLE(tb, DB_WRITE, ...)` where `DB_WRITE == DB_PUBLIC`.
+    /// A `public` table therefore may be destroyed by any process (OTP then
+    /// transfers ownership to the caller before freeing the table); a
+    /// `protected` or `private` table may only be destroyed by its owner.
+    /// A non-owner attempting to destroy a non-public table receives
+    /// `error:badarg` (`EXI_ACCESS`). Verified live against OTP 29.0.1.
     ///
-    /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_1` --
-    /// `erts_db_process2tab` enforces owner check before `erts_db_table_free`.
+    /// This is the path mnesia's `mnesia_index:delete_transient_index/3`
+    /// exercises: a transient index ETS table is `public`, so the dumper
+    /// process (not the table owner) destroys it via `ets:delete/1`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_1` (the
+    /// `DB_BIF_GET_TABLE(tb, DB_WRITE, ...)` fetch plus the post-fetch
+    /// `tb->common.owner != BIF_P->common.id` ownership-transfer branch) and
+    /// `db_get_table_aux` -> `handle_lacking_permission` (`!(status & what)`
+    /// yields `EXI_ACCESS` for a non-owner; `DB_WRITE == DB_PUBLIC` in
+    /// `erl_db_util.h:450`).
     pub fn delete(&mut self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         {
-            // Owner check: only the table owner may destroy it.
+            // Write-access check (DB_WRITE == DB_PUBLIC): a public table is
+            // destroyable by any process; protected/private only by the owner.
             let t = arc.read().unwrap();
-            if &t.owner != caller {
-                return Err(EtsError::AccessDenied);
-            }
+            t.check_write(caller)?;
         }
         // Resolve the numeric id for delete_table.
         let id = {
@@ -3047,8 +3058,13 @@ mod tests {
     }
 
     #[test]
-    fn delete_by_non_owner_returns_access_denied() {
-        // OTP: only the owner may destroy the table regardless of protection.
+    fn delete_public_table_by_non_owner_succeeds() {
+        // OTP 29.0.1: `ets:delete/1` requires write access (DB_WRITE ==
+        // DB_PUBLIC). A `public` table is therefore destroyable by ANY
+        // process, not just the owner -- OTP transfers ownership to the
+        // caller and frees it. This is the mnesia transient-index path
+        // (`mnesia_index:delete_transient_index/3` runs in the dumper,
+        // not the index owner).
         let mut reg = EtsRegistry::new();
         let owner = make_pid(1);
         let other = make_pid(2);
@@ -3056,9 +3072,46 @@ mod tests {
         opts.access = AccessMode::Public;
         let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
         let tid = id.to_term();
+        let result = reg.delete(&tid, &other).unwrap();
+        assert_eq!(result, atom("true"));
+        // Table is gone.
+        assert!(reg.get_by_id(id).is_none());
+    }
+
+    #[test]
+    fn delete_protected_table_by_non_owner_returns_access_denied() {
+        // OTP 29.0.1: a `protected` (or `private`) table lacks DB_PUBLIC, so
+        // a non-owner `ets:delete/1` raises badarg (EXI_ACCESS). The owner
+        // may still destroy it.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let other = make_pid(2);
+        let mut opts = default_opts();
+        opts.access = AccessMode::Protected;
+        let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
         let result = reg.delete(&tid, &other);
         assert_eq!(result, Err(EtsError::AccessDenied));
         // Table must still exist.
+        assert!(reg.get_by_id(id).is_some());
+        // The owner can destroy it.
+        assert_eq!(reg.delete(&tid, &owner).unwrap(), atom("true"));
+        assert!(reg.get_by_id(id).is_none());
+    }
+
+    #[test]
+    fn delete_private_table_by_non_owner_returns_access_denied() {
+        // OTP 29.0.1: `private` tables also lack DB_PUBLIC -> non-owner
+        // delete is badarg.
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let other = make_pid(2);
+        let mut opts = default_opts();
+        opts.access = AccessMode::Private;
+        let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        let result = reg.delete(&tid, &other);
+        assert_eq!(result, Err(EtsError::AccessDenied));
         assert!(reg.get_by_id(id).is_some());
     }
 
