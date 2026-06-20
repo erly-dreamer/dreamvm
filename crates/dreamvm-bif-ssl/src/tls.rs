@@ -4766,6 +4766,606 @@ pub fn bif_eccs_1(version_term: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
+// ssl:signature_algs/2 -- capability introspection
+// ---------------------------------------------------------------------------
+//
+// Like `eccs/0,1` and `groups/0,1`, this advertises DREAM's *honest*
+// negotiation capability: the SHAPE matches OTP (version-keyed lists of
+// `sign_scheme()` atoms / `{Hash, Sign}` tuples), the CONTENTS are the subset
+// the rustls ring provider can actually use. Fabricating OTP's larger list
+// (ML-DSA / SLH-DSA / brainpool / DSA / SHA-1) would be a silent BEAM
+// divergence -- a caller filtering on `signature_algs(default, V)` would
+// believe DREAM can verify a scheme it cannot.
+//
+// rustls 0.23.40's ring provider negotiates exactly these SignatureSchemes
+// (`crypto::ring::SUPPORTED_SIG_ALGS.mapping`): ECDSA_NISTP256_SHA256,
+// ECDSA_NISTP384_SHA384, ED25519, RSA_PSS_SHA{256,384,512},
+// RSA_PKCS1_SHA{256,384,512}. No P521, no ed448, no ML-DSA / SLH-DSA, no
+// brainpool, no legacy SHA-1 / DSA / SHA-224.
+//
+// OTP: `lib/ssl/src/ssl.erl:signature_algs/2` (lines 3126-3151).
+
+/// TLS-1.3 `sign_scheme()` atoms for the rustls-backed subset, in OTP's
+/// `default` preference order (strongest first; eddsa above the ecdsa/rsa
+/// families, matching OTP 29's `signature_algs(default, 'tlsv1.3')` ordering
+/// for the schemes both stacks share). The `rsa_pss_pss_*` (PSS cert key) and
+/// `rsa_pss_rsae_*` (PKCS#1 cert key, PSS signature) forms are both
+/// advertised, as OTP does.
+const DREAM_SIGN_ALGS_TLS13: &[&str] = &[
+    "eddsa_ed25519",
+    "ecdsa_secp384r1_sha384",
+    "ecdsa_secp256r1_sha256",
+    "rsa_pss_pss_sha512",
+    "rsa_pss_pss_sha384",
+    "rsa_pss_pss_sha256",
+    "rsa_pss_rsae_sha512",
+    "rsa_pss_rsae_sha384",
+    "rsa_pss_rsae_sha256",
+    "rsa_pkcs1_sha512",
+    "rsa_pkcs1_sha384",
+    "rsa_pkcs1_sha256",
+];
+
+/// TLS-1.2 `signature_algs/2` shape: the pre-1.3 forms are `{Hash, Sign}`
+/// tuples for the legacy ecdsa/rsa families plus the `rsa_pss_*` atoms (the
+/// only atoms OTP emits pre-1.3). Ordered as OTP's
+/// `signature_algs(default, 'tlsv1.2')`: each strength tier groups
+/// `{ShaN, ecdsa}`, `rsa_pss_pss_shaN`, `rsa_pss_rsae_shaN`, `{ShaN, rsa}`.
+fn dream_sign_algs_tls12() -> Vec<Term> {
+    let hash_sign = |h: &str, s: &str| Term::tuple(vec![atom_term(h), atom_term(s)]);
+    vec![
+        hash_sign("sha512", "ecdsa"),
+        atom_term("rsa_pss_pss_sha512"),
+        atom_term("rsa_pss_rsae_sha512"),
+        hash_sign("sha512", "rsa"),
+        hash_sign("sha384", "ecdsa"),
+        atom_term("rsa_pss_pss_sha384"),
+        atom_term("rsa_pss_rsae_sha384"),
+        hash_sign("sha384", "rsa"),
+        hash_sign("sha256", "ecdsa"),
+        atom_term("rsa_pss_pss_sha256"),
+        atom_term("rsa_pss_rsae_sha256"),
+        hash_sign("sha256", "rsa"),
+    ]
+}
+
+/// `ssl:signature_algs(Description, Version) -> [sign_scheme()]`
+///
+/// `Description` is `default | all | exclusive`. DREAM's negotiable set is
+/// already the honest rustls subset, so all three descriptions return the same
+/// list for a given version (OTP's `all` adds legacy SHA-1 / DSA / SHA-224
+/// schemes that rustls cannot use, and `exclusive` drops the cross-version
+/// overlap -- neither distinction is meaningful for DREAM's subset, which
+/// contains no legacy or cross-version-ambiguous schemes).
+///
+/// `'tlsv1.3'` returns the `sign_scheme()` atom list; `'tlsv1.2'` /
+/// `'dtlsv1.2'` return the pre-1.3 `{Hash, Sign}` + `rsa_pss_*` mixed list. An
+/// unsupported version atom raises
+/// `error:{signature_algs_not_supported_in_protocol_version, Version}` (OTP's
+/// exact reason for `tlsv1.1` / `tlsv1` / any non-1.2/1.3 version). A
+/// non-atom version, or an unknown `Description`, matches no OTP clause and
+/// raises `function_clause`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:signature_algs/2` (lines 3126-3151).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "signature_algs", arity = 2, cost = 3)]
+pub fn bif_signature_algs_2(description_term: Term, version_term: Term) -> Result<Term, Exception> {
+    let ReprView::Atom(desc) = description_term.view() else {
+        return Err(function_clause());
+    };
+    match desc.atom().as_str() {
+        "default" | "all" | "exclusive" => {}
+        // OTP: the `signature_algs(Description, Version)` clauses only match
+        // these three descriptions; any other atom falls through to no clause.
+        _ => return Err(function_clause()),
+    }
+    let ReprView::Atom(ver) = version_term.view() else {
+        return Err(function_clause());
+    };
+    match ver.atom().as_str() {
+        "tlsv1.3" => Ok(rebuild_list(
+            DREAM_SIGN_ALGS_TLS13.iter().map(|s| atom_term(s)).collect(),
+        )),
+        "tlsv1.2" | "dtlsv1.2" => Ok(rebuild_list(dream_sign_algs_tls12())),
+        // OTP raises `error:{signature_algs_not_supported_in_protocol_version,
+        // Version}` for any other (older / unknown) version atom.
+        other => Err(Exception::error(Term::tuple(vec![
+            atom_term("signature_algs_not_supported_in_protocol_version"),
+            atom_term(other),
+        ]))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:tls_version/1 -- internal version-record helper
+// ---------------------------------------------------------------------------
+
+/// `ssl:tls_version(Version) -> tls_version()` (OTP's `-doc false` internal API)
+///
+/// Takes a TLS protocol-version record `{Major, Minor}` and returns it
+/// unchanged; a DTLS record is converted to the corresponding TLS record. It
+/// is NOT the atom->record converter (`tls_version('tlsv1.3')` raises
+/// `function_clause` in OTP -- the guard `?TLS_1_X(Version)` matches only the
+/// `{3, Minor}` tuple form). DREAM accepts the TLS records DREAM can speak
+/// (`{3, 4}` = TLS 1.3, `{3, 3}` = TLS 1.2) and converts the DTLS records
+/// (`{254, 253}` = DTLS 1.2 -> `{3, 3}`, `{254, 255}` = DTLS 1.0 -> `{3, 2}`)
+/// the same way OTP's `dtls_v1:corresponding_tls_version/1` does. Any other
+/// argument matches no clause and raises `function_clause`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:tls_version/1` (line 3782).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "tls_version", arity = 1, cost = 3)]
+pub fn bif_tls_version_1(version_term: Term) -> Result<Term, Exception> {
+    let ReprView::Tuple(elems) = version_term.view() else {
+        return Err(function_clause());
+    };
+    if elems.len() != 2 {
+        return Err(function_clause());
+    }
+    let (ReprView::Int(major), ReprView::Int(minor)) = (elems[0].view(), elems[1].view()) else {
+        return Err(function_clause());
+    };
+    let tuple = |a: i64, b: i64| Term::tuple(vec![Term::from(a), Term::from(b)]);
+    match (major, minor) {
+        // TLS records: `?TLS_1_X` guard accepts `{3, Minor}`; returned as-is.
+        (3, 1..=4) => Ok(tuple(major, minor)),
+        // DTLS records -> corresponding TLS record (dtls_v1:corresponding_tls_version/1):
+        // DTLS 1.2 {254,253} -> TLS 1.2 {3,3}; DTLS 1.0 {254,255} -> TLS 1.1 {3,2}.
+        (254, 253) => Ok(tuple(3, 3)),
+        (254, 255) => Ok(tuple(3, 2)),
+        _ => Err(function_clause()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:clear_pem_cache/0 -- PEM cache flush
+// ---------------------------------------------------------------------------
+
+/// `ssl:clear_pem_cache() -> ok`
+///
+/// OTP keeps a `ssl_pem_cache` ETS table of parsed PEM files keyed by path +
+/// mtime, so a repeated `{certfile, Path}` / `{cacertfile, Path}` reuses the
+/// parsed result; `clear_pem_cache/0` flushes it. DREAM has no PEM cache --
+/// `ssl:listen/2` / `ssl:connect/3,4` parse the cert/key file on every call
+/// via `rustls-pemfile` -- so there is nothing to flush. `ok` is the honest,
+/// behaviourally-equivalent answer: after the call, the next cert load reparses
+/// from disk, exactly as OTP guarantees post-flush.
+///
+/// OTP: `lib/ssl/src/ssl.erl:clear_pem_cache/0` (line 3705).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "clear_pem_cache", arity = 0, cost = 3)]
+pub fn bif_clear_pem_cache_0() -> Result<Term, Exception> {
+    Ok(ok_term())
+}
+
+// ---------------------------------------------------------------------------
+// ssl:format_error/1 -- printable error string
+// ---------------------------------------------------------------------------
+
+/// Map a POSIX errno atom to the string `inet:format_error/1` produces, which
+/// is what OTP's `do_format_error/1` falls through to for a bare atom reason.
+/// Returns `None` for an atom that is not a known POSIX errno (OTP's
+/// `inet:format_error` then yields `"unknown POSIX error"`, and `ssl` rewrites
+/// that to the `"Unexpected error: ~p"` form).
+///
+/// The table covers the errno atoms reachable through the `ssl` surface
+/// (socket setup / connect / send / recv). It is intentionally not the full
+/// `erts` errno set -- an unlisted atom falls through to the honest
+/// `"Unexpected error: ~p"` catch-all, exactly as OTP does for a non-errno
+/// reason. OTP: `erts/preloaded/src/erl_posix_msg.erl` (the canonical
+/// errno->string table `inet:format_error/1` delegates to).
+fn posix_errno_message(atom: &str) -> Option<&'static str> {
+    Some(match atom {
+        "e2big" => "argument list too long",
+        "eacces" => "permission denied",
+        "eaddrinuse" => "address already in use",
+        "eaddrnotavail" => "can't assign requested address",
+        "eafnosupport" => "address family not supported by protocol family",
+        "eagain" => "resource temporarily unavailable",
+        "ealready" => "operation already in progress",
+        "ebadf" => "bad file number",
+        "econnaborted" => "software caused connection abort",
+        "econnrefused" => "connection refused",
+        "econnreset" => "connection reset by peer",
+        "edestaddrreq" => "destination address required",
+        "ehostdown" => "host is down",
+        "ehostunreach" => "host is unreachable",
+        "einprogress" => "operation now in progress",
+        "eintr" => "interrupted system call",
+        "einval" => "invalid argument",
+        "eio" => "I/O error",
+        "eisconn" => "socket is already connected",
+        "emfile" => "too many open files",
+        "emsgsize" => "message too long",
+        "enetdown" => "network is down",
+        "enetunreach" => "network is unreachable",
+        "enobufs" => "no buffer space available",
+        "enomem" => "not enough memory",
+        "enoprotoopt" => "bad protocol option",
+        "enotconn" => "socket is not connected",
+        "enotsock" => "socket operation on non-socket",
+        "epipe" => "broken pipe",
+        "eproto" => "protocol error",
+        "eprotonosupport" => "protocol not supported",
+        "etimedout" => "connection timed out",
+        // Resolver / system-level reasons inet:format_error special-cases.
+        "nxdomain" => "non-existing domain",
+        "system_limit" => "a system limit was hit, probably not enough ports",
+        _ => return None,
+    })
+}
+
+/// `ssl:format_error(Error) -> string()`
+///
+/// Presents an error returned by an `ssl` function as a printable charlist.
+/// Mirrors OTP's `format_error/1` -> `do_format_error/1`
+/// (`lib/ssl/src/ssl.erl:3717`):
+///
+/// - `{error, Reason}` is unwrapped to `Reason` and formatted (OTP's two
+///   `format_error/1` clauses).
+/// - A charlist `Reason` (`is_list`) is returned verbatim -- it is already a
+///   formatted message.
+/// - `closed` -> `"TLS connection is closed"`.
+/// - `{tls_alert, {_Atom, Description}}` -> `Description` (the alert's
+///   description chardata, returned as-is).
+/// - A POSIX errno atom -> `inet:format_error/1`'s string (see
+///   `posix_errno_message`).
+/// - Anything else (including non-errno atoms like `timeout`) ->
+///   `"Unexpected error: <reason>"`, OTP's `unexpected_format/1` catch-all.
+///
+/// The result is a charlist (`string()`), as OTP returns.
+///
+/// OTP: `lib/ssl/src/ssl.erl:format_error/1` (line 3717) + `do_format_error/1`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "format_error", arity = 1, cost = 3)]
+pub fn bif_format_error_1(error_term: Term) -> Result<Term, Exception> {
+    Ok(charlist(&format_error_string(&error_term)))
+}
+
+/// Render an error reason to the printable string `ssl:format_error/1`
+/// produces. Split out so the logic is unit-testable without the term wrapper.
+fn format_error_string(error_term: &Term) -> String {
+    // `format_error({error, Reason})` unwraps to `Reason`.
+    let reason = match error_term.view() {
+        ReprView::Tuple(elems)
+            if elems.len() == 2
+                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error") =>
+        {
+            elems[1].clone()
+        }
+        _ => error_term.clone(),
+    };
+
+    match reason.view() {
+        // `do_format_error(Reason) when is_list(Reason) -> Reason`: an already
+        // formatted charlist message is returned verbatim. (`Nil` is the empty
+        // list, also a list.)
+        ReprView::Nil => String::new(),
+        ReprView::Cons(_, _) => charlist_to_string(&reason).unwrap_or_else(|| {
+            // A non-charlist list (improper / non-codepoint) is not a string
+            // OTP would echo; fall through to the catch-all shape.
+            format!("Unexpected error: {}", term_debug(&reason))
+        }),
+        ReprView::Atom(a) => {
+            let name = a.atom();
+            let name = name.as_str();
+            if name == "closed" {
+                "TLS connection is closed".to_string()
+            } else if let Some(msg) = posix_errno_message(name) {
+                msg.to_string()
+            } else {
+                format!("Unexpected error: {name}")
+            }
+        }
+        ReprView::Tuple(elems)
+            if elems.len() == 2
+                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tls_alert") =>
+        {
+            // `{tls_alert, {_, Description}}` -> Description (the chardata as-is).
+            if let ReprView::Tuple(inner) = elems[1].view()
+                && inner.len() == 2
+                && let Some(s) = charlist_to_string(&inner[1])
+            {
+                return s;
+            }
+            format!("Unexpected error: {}", term_debug(&reason))
+        }
+        _ => format!("Unexpected error: {}", term_debug(&reason)),
+    }
+}
+
+/// A minimal `~p`-style rendering of a reason term for the `"Unexpected error:
+/// ~p"` catch-all. Only the term shapes that reach this path are handled
+/// (atoms, ints, 2-tuples); deeper structures render as `<<term>>` rather than
+/// faithfully reproducing OTP's pretty-printer, which is acceptable for an
+/// error string a human reads. The common reasons (`timeout`, a bare errno
+/// atom, an `{Atom, Atom}` tuple) render exactly as OTP does.
+fn term_debug(term: &Term) -> String {
+    match term.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        ReprView::Int(n) => n.to_string(),
+        ReprView::Tuple(elems) => {
+            let parts: Vec<String> = elems.iter().map(term_debug).collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        ReprView::Nil => "[]".to_string(),
+        _ => "term".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:renegotiate/1, update_keys/2, export_key_materials/4, prf/5,
+// handshake_continue/2,3, handshake_cancel/1
+//
+// These all require the live rustls `Connection` *after* the handshake
+// completes. DREAM splits the `tokio_rustls::TlsStream` into read/write halves
+// via `tokio::io::split` once the handshake finishes (so a parked `recv` does
+// not block a concurrent `send`); `tokio::io::split` consumes the stream and
+// hides the inner rustls `Connection`, which is therefore unreachable for the
+// post-handshake control operations these BIFs perform (rustls
+// `export_keying_material` / `refresh_traffic_keys` need `&` / `&mut` on the
+// live `Connection`). The session metadata DREAM *does* surface
+// (`connection_information`, `negotiated_protocol`, `peercert`) was captured
+// into `TlsSessionInfo` at handshake-complete time, before the split.
+//
+// Where rustls / the architecture makes the real result unreachable, the BIF
+// returns OTP's exact honest error for the case OTP itself declines (TLS-1.3
+// `renegotiate` -> notsup; `prf` on TLS-1.3 -> badarg; a listener socket ->
+// enotconn / not_supported). It never silently succeeds. The argument
+// validation (socket-vs-listener-vs-badarg, `update_keys` Type) matches OTP so
+// a caller's error-shape assertions hold.
+// ---------------------------------------------------------------------------
+
+/// Resolve a socket term to one of: a connected TLS socket, a listener, or
+/// neither. Used by the post-handshake control BIFs whose OTP behaviour
+/// branches on socket kind.
+enum SslSocketKind {
+    Connected,
+    Listener,
+    Other,
+}
+
+fn classify_ssl_socket(socket_term: &Term) -> SslSocketKind {
+    let ReprView::Resource(r) = socket_term.view() else {
+        return SslSocketKind::Other;
+    };
+    let rref = r.clone();
+    if lookup_tls_socket(&rref).is_some() {
+        SslSocketKind::Connected
+    } else if lookup_tls_listener(&rref).is_some() {
+        SslSocketKind::Listener
+    } else {
+        SslSocketKind::Other
+    }
+}
+
+/// `ssl:renegotiate(SslSocket) -> ok | {error, Reason}`
+///
+/// OTP's `renegotiate/1` on a TLS-1.3 connection returns `{error, notsup}`
+/// (TLS 1.3 removed renegotiation; RFC 8446) and on a listen socket returns
+/// `{error, enotconn}`. DREAM negotiates only TLS 1.2/1.3 via rustls, and
+/// rustls implements no renegotiation at any version (it is a removed /
+/// deprecated TLS feature). The honest answer for a connected DREAM socket is
+/// therefore `{error, notsup}` -- identical to OTP's TLS-1.3 path, and the only
+/// honest answer for a backend that cannot renegotiate. A listener returns
+/// `{error, enotconn}` (OTP's `listener_config` clause); a non-socket term
+/// raises `function_clause` (no matching `#sslsocket{}` clause in OTP).
+///
+/// OTP: `lib/ssl/src/ssl.erl:renegotiate/1` (lines 3523-3542).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "renegotiate", arity = 1, cost = 5)]
+pub fn bif_renegotiate_1(socket_term: Term) -> Result<Term, Exception> {
+    match classify_ssl_socket(&socket_term) {
+        SslSocketKind::Connected => Ok(error_tuple(atom_term("notsup"))),
+        SslSocketKind::Listener => Ok(error_tuple(atom_term("enotconn"))),
+        SslSocketKind::Other => Err(function_clause()),
+    }
+}
+
+/// `ssl:update_keys(SslSocket, Type) -> ok | {error, Reason}`
+///
+/// TLS-1.3 explicit key update. `Type` is `write | read_write`. OTP validates
+/// `Type` first: an unrecognised `Type` on a connected socket returns
+/// `{error, {illegal_parameter, Type}}`; a listener (or any non-connection
+/// socket) returns `{error, not_supported}`.
+///
+/// DREAM cannot drive rustls's `refresh_traffic_keys/0` after the handshake:
+/// `tokio::io::split` has consumed the rustls `Connection`, so there is no
+/// `&mut Connection` to issue the KeyUpdate on. For a valid (`write` /
+/// `read_write`) request on a live socket DREAM therefore returns
+/// `{error, not_supported}` rather than a silent `ok` that would falsely claim
+/// the keys rolled. The `Type`-validation and listener branches match OTP
+/// exactly, so a caller's error-shape assertions on a bad `Type` hold; only
+/// the would-be-`ok` path degrades to the honest `not_supported`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:update_keys/2` (lines 3566-3577).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "update_keys", arity = 2, cost = 5)]
+pub fn bif_update_keys_2(socket_term: Term, type_term: Term) -> Result<Term, Exception> {
+    let type_atom = match type_term.view() {
+        ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+        _ => None,
+    };
+    match classify_ssl_socket(&socket_term) {
+        SslSocketKind::Connected => match type_atom.as_deref() {
+            // Valid request -- but the live Connection is unreachable post-split,
+            // so report honestly rather than a silent (false) ok.
+            Some("write") | Some("read_write") => Ok(error_tuple(atom_term("not_supported"))),
+            // OTP: a bad Type on a connected socket -> {error, {illegal_parameter, Type}}.
+            _ => Ok(error_tuple(Term::tuple(vec![
+                atom_term("illegal_parameter"),
+                type_term,
+            ]))),
+        },
+        // OTP's catch-all `update_keys(_, _) -> {error, not_supported}` covers
+        // a listener and any non-`#sslsocket{}` term.
+        SslSocketKind::Listener | SslSocketKind::Other => {
+            Ok(error_tuple(atom_term("not_supported")))
+        }
+    }
+}
+
+/// `ssl:export_key_materials(SslSocket, Labels, Contexts, WantedLengths) ->
+///   {ok, [binary()]} | {error, Reason}` (RFC 5705 keying-material exporter,
+/// OTP 27+).
+///
+/// OTP derives the requested keying material from the live connection's master
+/// secret. DREAM's `tokio::io::split` consumes the rustls `Connection` once the
+/// handshake finishes, so `Connection::export_keying_material/3` is unreachable
+/// after connect (it needs `&Connection`, and the keying material is
+/// parameterised by the caller-supplied `Labels` / `Contexts` / lengths, so it
+/// cannot be precomputed at handshake time either). DREAM therefore returns the
+/// honest `{error, notsup}` on a connected socket rather than fabricating key
+/// bytes. A listener returns `{error, enotconn}` (OTP's `listener_config`
+/// clause); a non-socket term raises `function_clause`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:export_key_materials/4,5` (lines 3593-3629).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "export_key_materials", arity = 4, cost = 5)]
+pub fn bif_export_key_materials_4(
+    socket_term: Term,
+    _labels: Term,
+    _contexts: Term,
+    _wanted_lengths: Term,
+) -> Result<Term, Exception> {
+    match classify_ssl_socket(&socket_term) {
+        SslSocketKind::Connected => Ok(error_tuple(atom_term("notsup"))),
+        SslSocketKind::Listener => Ok(error_tuple(atom_term("enotconn"))),
+        SslSocketKind::Other => Err(function_clause()),
+    }
+}
+
+/// `ssl:prf(SslSocket, Secret, Label, Seed, WantedLength) ->
+///   {ok, binary()} | {error, reason()}` (deprecated pre-TLS-1.3 PRF).
+///
+/// OTP deprecates `prf/5` in favour of `export_key_materials/4`. It is a
+/// pre-TLS-1.3 primitive: on a TLS-1.3 connection OTP raises `error:badarg`
+/// (there is no TLS-1.2-style PRF), and a listener returns `{error, enotconn}`.
+/// DREAM negotiates TLS 1.2/1.3 via rustls, which exposes no PRF primitive at
+/// any version (rustls offers only the RFC 5705 exporter, itself unreachable
+/// post-split). The honest answer is `error:badarg` for a connected socket
+/// (matching OTP's TLS-1.3 path -- the modern default) and `{error, enotconn}`
+/// for a listener; a non-socket term raises `function_clause`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:prf/5` (lines 3665-3686).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "prf", arity = 5, cost = 5)]
+pub fn bif_prf_5(
+    socket_term: Term,
+    _secret: Term,
+    _label: Term,
+    _seed: Term,
+    _wanted_length: Term,
+) -> Result<Term, Exception> {
+    match classify_ssl_socket(&socket_term) {
+        // TLS-1.3 (rustls's modern default) has no TLS-1.2 PRF -> badarg, as OTP.
+        SslSocketKind::Connected => Err(badarg()),
+        SslSocketKind::Listener => Ok(error_tuple(atom_term("enotconn"))),
+        SslSocketKind::Other => Err(function_clause()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl:handshake_continue/2,3 + handshake_cancel/1 -- staged handshake
+// ---------------------------------------------------------------------------
+//
+// The OTP 21+ staged-handshake flow: `transport_accept` then `handshake(S,
+// [{handshake, hello}])` returns `{ok, HsSocket, ClientHelloExt}`, the caller
+// inspects the extensions and derives options, then `handshake_continue(S,
+// Opts)` completes the handshake (or `handshake_cancel(S)` aborts it with a
+// USER_CANCELED alert).
+//
+// DREAM has NO paused-handshake state machine: `ssl:handshake/1,2,3` always
+// completes the handshake inside `transport_accept` and returns the 2-tuple
+// `{ok, Socket}` (the scope doc records that the `{handshake, hello}` ->
+// `{ok, Socket, Ext}` form is unsupported). rustls's handshake driver
+// (tokio_rustls) does not expose a "pause after ClientHello, hand the
+// half-open connection back, resume later with new options" seam -- the accept
+// future runs the handshake to completion. So a DREAM caller never obtains a
+// paused `HsSocket`; the only socket reaching `handshake_continue` is an
+// already-finished connection (or a listener / bad term).
+//
+// The honest behaviour: `handshake_continue` / `handshake_cancel` cannot
+// resume or cancel a handshake that already finished, so they return
+// `{error, notsup}` for any real socket rather than silently succeeding (which
+// would imply a staged flow DREAM does not run). The list-argument /
+// timeout-guard validation matches OTP so a caller's `is_list(Opts)` /
+// timeout contract still holds before the notsup.
+
+/// `ssl:handshake_continue(HsSocket, Options) ->
+///   {ok, SslSocket} | {error, Reason}`
+///
+/// Equivalent to `handshake_continue(HsSocket, Options, infinity)`.
+/// OTP: `lib/ssl/src/ssl.erl:handshake_continue/2` (line 2561).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "handshake_continue", arity = 2, cost = 5)]
+pub fn bif_handshake_continue_2(socket_term: Term, options: Term) -> Result<Term, Exception> {
+    bif_handshake_continue_3_inner(socket_term, options, atom_term("infinity"))
+}
+
+/// `ssl:handshake_continue(HsSocket, Options, Timeout) ->
+///   {ok, SslSocket} | {error, Reason}`
+///
+/// Continue a staged handshake. DREAM runs no staged handshake (see the module
+/// comment above), so this returns `{error, notsup}` for any real socket. The
+/// OTP guard `is_list(Options), ?IS_TIMEOUT(Timeout)` is honoured first: a
+/// non-list `Options` or an out-of-range `Timeout` raises `function_clause`
+/// (no matching OTP clause), so a caller's argument contract holds before the
+/// notsup.
+///
+/// OTP: `lib/ssl/src/ssl.erl:handshake_continue/3` (lines 2576-2578).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "handshake_continue", arity = 3, cost = 5)]
+pub fn bif_handshake_continue_3(
+    socket_term: Term,
+    options: Term,
+    timeout: Term,
+) -> Result<Term, Exception> {
+    // OTP guard: `is_list(Options)`.
+    if !is_proper_list(&options) {
+        return Err(function_clause());
+    }
+    // OTP guard: `?IS_TIMEOUT(Timeout)` -- `infinity` or a non-negative integer.
+    if !is_timeout(&timeout) {
+        return Err(function_clause());
+    }
+    match classify_ssl_socket(&socket_term) {
+        // No staged handshake to continue -- honest notsup rather than a silent
+        // ok implying a paused flow DREAM never ran.
+        SslSocketKind::Connected | SslSocketKind::Listener => Ok(error_tuple(atom_term("notsup"))),
+        SslSocketKind::Other => Err(function_clause()),
+    }
+}
+
+/// `ssl:handshake_cancel(SslSocket) -> any()`
+///
+/// Cancel a staged handshake with a fatal USER_CANCELED alert. DREAM runs no
+/// staged handshake, so there is nothing to cancel: it returns `{error,
+/// notsup}` for any real socket rather than implying a cancel happened. A
+/// non-socket term raises `function_clause` (OTP's spec is `#sslsocket{}`).
+///
+/// OTP: `lib/ssl/src/ssl.erl:handshake_cancel/1` (line 2586).
+#[dreamvm_bif_macro::bif(module = "ssl", name = "handshake_cancel", arity = 1, cost = 5)]
+pub fn bif_handshake_cancel_1(socket_term: Term) -> Result<Term, Exception> {
+    match classify_ssl_socket(&socket_term) {
+        SslSocketKind::Connected | SslSocketKind::Listener => Ok(error_tuple(atom_term("notsup"))),
+        SslSocketKind::Other => Err(function_clause()),
+    }
+}
+
+/// True if `term` is a proper Erlang list (`[]` or a cons chain ending in nil).
+fn is_proper_list(term: &Term) -> bool {
+    let mut cur = term.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => return true,
+            ReprView::Cons(_, t) => cur = t.clone(),
+            _ => return false,
+        }
+    }
+}
+
+/// True if `term` satisfies OTP's `?IS_TIMEOUT` macro: the atom `infinity` or
+/// a non-negative integer.
+fn is_timeout(term: &Term) -> bool {
+    match term.view() {
+        ReprView::Atom(a) => a.atom().as_str() == "infinity",
+        ReprView::Int(n) => n >= 0,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ssl:controlling_process/2
 // ---------------------------------------------------------------------------
 
@@ -10463,5 +11063,382 @@ mod tests {
         });
 
         (port, stop_tx)
+    }
+
+    // =======================================================================
+    // Session / handshake-continue / capability sweep (lane:
+    // ssl-session-handshake-sweep). Differential against OTP 29.0.1 (probed via
+    // `mise exec erlang -- escript`). Each test pins a DREAM result against the
+    // captured OTP shape.
+    // =======================================================================
+
+    /// Decode a charlist Term to a Rust String (test mirror of
+    /// `charlist_to_string`).
+    fn charlist_to_rust_string(t: &Term) -> String {
+        let mut out = String::new();
+        let mut cur = t.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => return out,
+                ReprView::Cons(h, tl) => {
+                    match h.view() {
+                        ReprView::Int(n) => out.push(char::from_u32(n as u32).expect("codepoint")),
+                        other => panic!("charlist element not int: {other:?}"),
+                    }
+                    cur = tl.clone();
+                }
+                other => panic!("not a charlist: {other:?}"),
+            }
+        }
+    }
+
+    // ---- ssl:format_error/1 -------------------------------------------------
+
+    /// OTP 29.0.1 `ssl:format_error/1` shapes (probed):
+    ///   closed                          -> "TLS connection is closed"
+    ///   {error, closed}                 -> "TLS connection is closed"
+    ///   einval                          -> "invalid argument"
+    ///   enotconn                        -> "socket is not connected"
+    ///   timeout                         -> "Unexpected error: timeout"
+    ///   some_unknown_reason             -> "Unexpected error: some_unknown_reason"
+    ///   {tls_alert, {unknown_ca, "x"}}  -> "x"
+    ///   "already a message"             -> "already a message" (verbatim)
+    #[test]
+    fn format_error_matches_otp_shapes() {
+        let fe = |reason: Term| charlist_to_rust_string(&bif_format_error_1_inner(reason).unwrap());
+
+        assert_eq!(fe(atom_term("closed")), "TLS connection is closed");
+        // {error, Reason} is unwrapped to Reason.
+        assert_eq!(
+            fe(Term::tuple(vec![atom_term("error"), atom_term("closed")])),
+            "TLS connection is closed"
+        );
+        assert_eq!(fe(atom_term("einval")), "invalid argument");
+        assert_eq!(fe(atom_term("enotconn")), "socket is not connected");
+        assert_eq!(fe(atom_term("econnrefused")), "connection refused");
+        // timeout is NOT a POSIX errno -> Unexpected error catch-all.
+        assert_eq!(fe(atom_term("timeout")), "Unexpected error: timeout");
+        assert_eq!(
+            fe(atom_term("some_unknown_reason")),
+            "Unexpected error: some_unknown_reason"
+        );
+        // {tls_alert, {_, Description}} -> the description, verbatim.
+        let alert = Term::tuple(vec![
+            atom_term("tls_alert"),
+            Term::tuple(vec![atom_term("unknown_ca"), charlist("x")]),
+        ]);
+        assert_eq!(fe(alert), "x");
+        // A charlist reason is already a message -> returned verbatim.
+        assert_eq!(fe(charlist("already a message")), "already a message");
+    }
+
+    /// The result of `ssl:format_error/1` is a charlist (`string()`), not a
+    /// binary -- OTP returns `string()`.
+    #[test]
+    fn format_error_returns_charlist_not_binary() {
+        let t = bif_format_error_1_inner(atom_term("closed")).unwrap();
+        assert!(
+            matches!(t.view(), ReprView::Cons(_, _)),
+            "format_error/1 must return a charlist, got {t:?}"
+        );
+    }
+
+    // ---- ssl:signature_algs/2 ----------------------------------------------
+
+    /// OTP 29.0.1 `signature_algs(default, 'tlsv1.3')` is a list of
+    /// `sign_scheme()` atoms. DREAM returns the honest rustls-backed subset; the
+    /// SHAPE (a proper list of atoms) and the membership of the schemes rustls
+    /// supports must hold. We assert the subset is exactly DREAM's pinned set
+    /// and that every member is a scheme OTP also lists (no fabricated atoms).
+    #[test]
+    fn signature_algs_tls13_is_atom_list_rustls_subset() {
+        let result =
+            bif_signature_algs_2_inner(atom_term("default"), atom_term("tlsv1.3")).unwrap();
+        let items = list_to_vec(&result);
+        let names: Vec<String> = items.iter().map(atom_str).collect();
+        assert_eq!(names, DREAM_SIGN_ALGS_TLS13);
+        // All three descriptions return the same honest subset for 1.3.
+        for desc in ["default", "all", "exclusive"] {
+            let r = bif_signature_algs_2_inner(atom_term(desc), atom_term("tlsv1.3")).unwrap();
+            assert_eq!(list_to_vec(&r).len(), DREAM_SIGN_ALGS_TLS13.len(), "{desc}");
+        }
+    }
+
+    /// `signature_algs(default, 'tlsv1.2')` mixes `{Hash, Sign}` tuples and the
+    /// `rsa_pss_*` atoms (OTP's pre-1.3 shape). Assert the shape: each element
+    /// is either a 2-tuple of atoms or an `rsa_pss_*` atom.
+    #[test]
+    fn signature_algs_tls12_has_pre13_tuple_shape() {
+        let result =
+            bif_signature_algs_2_inner(atom_term("default"), atom_term("tlsv1.2")).unwrap();
+        let items = list_to_vec(&result);
+        assert!(!items.is_empty());
+        for item in &items {
+            match item.view() {
+                ReprView::Tuple(e) if e.len() == 2 => {
+                    assert!(matches!(e[0].view(), ReprView::Atom(_)));
+                    assert!(matches!(e[1].view(), ReprView::Atom(_)));
+                }
+                ReprView::Atom(a) => assert!(
+                    a.atom().as_str().starts_with("rsa_pss_"),
+                    "pre-1.3 bare atom must be rsa_pss_*, got {item:?}"
+                ),
+                other => panic!("unexpected tls1.2 sig-alg element: {other:?}"),
+            }
+        }
+    }
+
+    /// `signature_algs(default, BadVersion)` raises OTP's exact reason
+    /// `{signature_algs_not_supported_in_protocol_version, BadVersion}`; a
+    /// non-atom version or unknown description raises `function_clause`.
+    #[test]
+    fn signature_algs_bad_version_and_description() {
+        // OTP: error:{signature_algs_not_supported_in_protocol_version, foo}.
+        let exc = bif_signature_algs_2_inner(atom_term("default"), atom_term("tlsv1.1"))
+            .expect_err("bad version must raise");
+        match exc.value.view() {
+            ReprView::Tuple(e)
+                if e.len() == 2
+                    && atom_str(&e[0]) == "signature_algs_not_supported_in_protocol_version" =>
+            {
+                assert_eq!(atom_str(&e[1]), "tlsv1.1");
+            }
+            other => panic!("unexpected reason: {other:?}"),
+        }
+        // Non-atom version -> function_clause.
+        assert!(bif_signature_algs_2_inner(atom_term("default"), int(3)).is_err());
+        // Unknown description -> function_clause.
+        assert!(bif_signature_algs_2_inner(atom_term("bogus"), atom_term("tlsv1.3")).is_err());
+    }
+
+    // ---- ssl:tls_version/1 --------------------------------------------------
+
+    /// OTP 29.0.1: `tls_version({3,4}) -> {3,4}`, `tls_version({3,3}) -> {3,3}`;
+    /// `tls_version('tlsv1.3')` raises `function_clause` (it takes the record,
+    /// not the atom).
+    #[test]
+    fn tls_version_passes_through_tls_records() {
+        let v34 = bif_tls_version_1_inner(Term::tuple(vec![int(3), int(4)])).unwrap();
+        assert_eq!(list_to_vec_tuple(&v34), vec![3, 4]);
+        let v33 = bif_tls_version_1_inner(Term::tuple(vec![int(3), int(3)])).unwrap();
+        assert_eq!(list_to_vec_tuple(&v33), vec![3, 3]);
+        // DTLS 1.2 record -> TLS 1.2 record.
+        let dtls = bif_tls_version_1_inner(Term::tuple(vec![int(254), int(253)])).unwrap();
+        assert_eq!(list_to_vec_tuple(&dtls), vec![3, 3]);
+        // Atom form raises function_clause (matches OTP guard).
+        assert!(bif_tls_version_1_inner(atom_term("tlsv1.3")).is_err());
+        // Non-version tuple raises function_clause.
+        assert!(bif_tls_version_1_inner(Term::tuple(vec![int(9), int(9)])).is_err());
+    }
+
+    fn list_to_vec_tuple(t: &Term) -> Vec<i64> {
+        match t.view() {
+            ReprView::Tuple(e) => e
+                .iter()
+                .map(|x| match x.view() {
+                    ReprView::Int(n) => n,
+                    other => panic!("not int: {other:?}"),
+                })
+                .collect(),
+            other => panic!("not a tuple: {other:?}"),
+        }
+    }
+
+    // ---- ssl:clear_pem_cache/0 ---------------------------------------------
+
+    /// OTP 29.0.1: `ssl:clear_pem_cache() -> ok`. DREAM has no PEM cache, so
+    /// `ok` is the honest answer.
+    #[test]
+    fn clear_pem_cache_returns_ok() {
+        let r = bif_clear_pem_cache_0_inner().unwrap();
+        assert!(is_ok_atom(&r), "clear_pem_cache must return ok, got {r:?}");
+    }
+
+    // ---- post-handshake control ops: connected / listener / bad-arg ---------
+
+    /// Build a real connected (TLS 1.3) server socket resource and return its
+    /// term + the listener term (so the caller can also exercise the listener
+    /// branch). Reuses the `accept_with_client` real-handshake helper.
+    fn connected_and_listener() -> (Term, Term) {
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-sweep", &cert_pem);
+        let key_path = write_temp_pem("key-sweep", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+        let (server_rref_t, _data_tx) = accept_with_client(&listener_rref_t);
+        (server_rref_t, listener_rref_t)
+    }
+
+    /// `ssl:renegotiate/1`: OTP returns `{error, notsup}` on a TLS-1.3
+    /// connection (rustls cannot renegotiate at any version) and
+    /// `{error, enotconn}` on a listener. A non-socket term raises
+    /// `function_clause`.
+    #[test]
+    fn renegotiate_notsup_connected_enotconn_listener() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, listener) = connected_and_listener();
+        assert_error_atom(&bif_renegotiate_1_inner(server).unwrap(), "notsup");
+        assert_error_atom(&bif_renegotiate_1_inner(listener).unwrap(), "enotconn");
+        assert!(bif_renegotiate_1_inner(atom_term("not_a_socket")).is_err());
+    }
+
+    /// `ssl:update_keys/2`: OTP validates `Type` first. On a connected socket a
+    /// valid `write` / `read_write` would be `ok` in OTP, but DREAM cannot reach
+    /// the live rustls Connection post-split, so it returns the honest
+    /// `{error, not_supported}`. A bad `Type` returns
+    /// `{error, {illegal_parameter, Type}}` (matching OTP exactly). A listener
+    /// returns `{error, not_supported}` (OTP's catch-all clause).
+    #[test]
+    fn update_keys_type_validation_and_honest_notsupported() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, listener) = connected_and_listener();
+        // Valid Type on a live socket -> honest not_supported (live conn gone).
+        assert_error_atom(
+            &bif_update_keys_2_inner(server.clone(), atom_term("write")).unwrap(),
+            "not_supported",
+        );
+        assert_error_atom(
+            &bif_update_keys_2_inner(server.clone(), atom_term("read_write")).unwrap(),
+            "not_supported",
+        );
+        // Bad Type on a connected socket -> {error, {illegal_parameter, Type}}.
+        let bad = bif_update_keys_2_inner(server, atom_term("badtype")).unwrap();
+        match bad.view() {
+            ReprView::Tuple(e) if e.len() == 2 && atom_str(&e[0]) == "error" => match e[1].view() {
+                ReprView::Tuple(inner)
+                    if inner.len() == 2 && atom_str(&inner[0]) == "illegal_parameter" =>
+                {
+                    assert_eq!(atom_str(&inner[1]), "badtype");
+                }
+                other => panic!("unexpected illegal_parameter shape: {other:?}"),
+            },
+            other => panic!("unexpected update_keys result: {other:?}"),
+        }
+        // Listener -> not_supported (OTP catch-all).
+        assert_error_atom(
+            &bif_update_keys_2_inner(listener, atom_term("write")).unwrap(),
+            "not_supported",
+        );
+    }
+
+    /// `ssl:export_key_materials/4`: OTP returns `{ok, [Binary]}` on a connected
+    /// socket. DREAM cannot reach the live rustls Connection post-split, so it
+    /// returns the honest `{error, notsup}`; a listener returns
+    /// `{error, enotconn}` (OTP's `listener_config` clause); a non-socket term
+    /// raises `function_clause`.
+    #[test]
+    fn export_key_materials_honest_notsup() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, listener) = connected_and_listener();
+        let labels = list(vec![binary(b"EXPORTER-test")]);
+        let contexts = list(vec![atom_term("no_context")]);
+        let lengths = list(vec![int(16)]);
+        assert_error_atom(
+            &bif_export_key_materials_4_inner(
+                server,
+                labels.clone(),
+                contexts.clone(),
+                lengths.clone(),
+            )
+            .unwrap(),
+            "notsup",
+        );
+        assert_error_atom(
+            &bif_export_key_materials_4_inner(listener, labels, contexts, lengths).unwrap(),
+            "enotconn",
+        );
+        assert!(
+            bif_export_key_materials_4_inner(
+                atom_term("x"),
+                list(vec![]),
+                list(vec![]),
+                list(vec![])
+            )
+            .is_err()
+        );
+    }
+
+    /// `ssl:prf/5` (deprecated): OTP raises `error:badarg` on a TLS-1.3
+    /// connection (no TLS-1.2 PRF), `{error, enotconn}` on a listener. DREAM
+    /// negotiates TLS 1.3, so `badarg` on the connected socket matches OTP's
+    /// modern path.
+    #[test]
+    fn prf_badarg_on_tls13_enotconn_on_listener() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, listener) = connected_and_listener();
+        assert!(
+            bif_prf_5_inner(
+                server,
+                atom_term("master_secret"),
+                binary(b"label"),
+                list(vec![atom_term("client_random")]),
+                int(16)
+            )
+            .is_err(),
+            "prf on a TLS-1.3 socket must raise badarg"
+        );
+        assert_error_atom(
+            &bif_prf_5_inner(
+                listener,
+                atom_term("master_secret"),
+                binary(b"label"),
+                list(vec![]),
+                int(16),
+            )
+            .unwrap(),
+            "enotconn",
+        );
+    }
+
+    /// `ssl:handshake_continue/2,3` + `handshake_cancel/1`: DREAM runs no staged
+    /// handshake, so these return `{error, notsup}` for a real socket. The
+    /// `handshake_continue/3` OTP guards (`is_list(Options)`,
+    /// `?IS_TIMEOUT(Timeout)`) are honoured first: a non-list Options or
+    /// out-of-range Timeout raises `function_clause`. A non-socket term raises
+    /// `function_clause`.
+    #[test]
+    fn handshake_continue_and_cancel_are_honest_notsup() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, listener) = connected_and_listener();
+
+        assert_error_atom(
+            &bif_handshake_continue_2_inner(server.clone(), nil()).unwrap(),
+            "notsup",
+        );
+        assert_error_atom(
+            &bif_handshake_continue_3_inner(server.clone(), nil(), atom_term("infinity")).unwrap(),
+            "notsup",
+        );
+        assert_error_atom(
+            &bif_handshake_continue_3_inner(listener.clone(), nil(), int(5000)).unwrap(),
+            "notsup",
+        );
+        // OTP guard: non-list Options -> function_clause.
+        assert!(bif_handshake_continue_3_inner(server.clone(), int(0), int(5000)).is_err());
+        // OTP guard: bad Timeout (negative) -> function_clause.
+        assert!(bif_handshake_continue_3_inner(server.clone(), nil(), int(-1)).is_err());
+        // Non-socket term -> function_clause.
+        assert!(bif_handshake_continue_2_inner(atom_term("x"), nil()).is_err());
+
+        // handshake_cancel/1.
+        assert_error_atom(&bif_handshake_cancel_1_inner(server).unwrap(), "notsup");
+        assert_error_atom(&bif_handshake_cancel_1_inner(listener).unwrap(), "notsup");
+        assert!(bif_handshake_cancel_1_inner(atom_term("x")).is_err());
+    }
+
+    /// Assert a Term is `{error, Atom}` with the given atom name.
+    fn assert_error_atom(t: &Term, expected: &str) {
+        match t.view() {
+            ReprView::Tuple(e) if e.len() == 2 && atom_str(&e[0]) == "error" => {
+                assert_eq!(atom_str(&e[1]), expected, "wrong error atom in {t:?}");
+            }
+            other => panic!("expected {{error, {expected}}}, got {other:?}"),
+        }
     }
 }

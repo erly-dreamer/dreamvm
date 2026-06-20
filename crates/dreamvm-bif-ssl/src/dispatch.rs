@@ -20,16 +20,19 @@ use erly_symbols::Atom;
 
 use crate::tls::{
     bif_accept_1_shim, bif_accept_2_shim, bif_append_cipher_suites_2_shim,
-    bif_cipher_suites_2_shim, bif_cipher_suites_3_shim, bif_close_1_shim, bif_connect_3_shim,
-    bif_connect_4_shim, bif_connection_information_1_shim, bif_connection_information_2_shim,
-    bif_controlling_process_2_shim, bif_eccs_0_shim, bif_eccs_1_shim, bif_getopts_2_shim,
+    bif_cipher_suites_2_shim, bif_cipher_suites_3_shim, bif_clear_pem_cache_0_shim,
+    bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim, bif_connection_information_1_shim,
+    bif_connection_information_2_shim, bif_controlling_process_2_shim, bif_eccs_0_shim,
+    bif_eccs_1_shim, bif_export_key_materials_4_shim, bif_format_error_1_shim, bif_getopts_2_shim,
     bif_getstat_1_shim, bif_getstat_2_shim, bif_groups_0_shim, bif_groups_1_shim,
-    bif_handshake_1_shim, bif_handshake_2_shim, bif_handshake_3_shim, bif_listen_2_shim,
+    bif_handshake_1_shim, bif_handshake_2_shim, bif_handshake_3_shim, bif_handshake_cancel_1_shim,
+    bif_handshake_continue_2_shim, bif_handshake_continue_3_shim, bif_listen_2_shim,
     bif_negotiated_protocol_1_shim, bif_peercert_1_shim, bif_peername_1_shim,
-    bif_prepend_cipher_suites_2_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim,
-    bif_setopts_2_shim, bif_sockname_1_shim, bif_str_to_suite_1_shim,
-    bif_suite_to_openssl_str_1_shim, bif_suite_to_str_1_shim, bif_transport_accept_1_shim,
-    bif_versions_0_shim, ssl_filter_cipher_suites_2_ho,
+    bif_prepend_cipher_suites_2_shim, bif_prf_5_shim, bif_recv_2_shim, bif_recv_3_shim,
+    bif_renegotiate_1_shim, bif_send_2_shim, bif_setopts_2_shim, bif_signature_algs_2_shim,
+    bif_sockname_1_shim, bif_str_to_suite_1_shim, bif_suite_to_openssl_str_1_shim,
+    bif_suite_to_str_1_shim, bif_tls_version_1_shim, bif_transport_accept_1_shim,
+    bif_update_keys_2_shim, bif_versions_0_shim, ssl_filter_cipher_suites_2_ho,
 };
 
 // ---------------------------------------------------------------------------
@@ -105,8 +108,16 @@ const SUITE_STR_COST: u32 = 5;
 /// the suite list (subtraction + concat).
 const CIPHER_LIST_OP_COST: u32 = 10;
 
-/// `ssl:versions/0`, `groups/0,1`, `eccs/0,1` -- static capability lists.
+/// `ssl:versions/0`, `groups/0,1`, `eccs/0,1`, `signature_algs/2`,
+/// `tls_version/1`, `clear_pem_cache/0`, `format_error/1` -- static / pure
+/// capability and formatting BIFs; small table lookup + term build.
 const INTROSPECT_COST: u32 = 3;
+
+/// `ssl:renegotiate/1`, `update_keys/2`, `export_key_materials/4`, `prf/5`,
+/// `handshake_continue/2,3`, `handshake_cancel/1` -- post-handshake control
+/// ops; a socket-table classify + term build (no network round-trip, since
+/// the live rustls connection is unreachable post-split; see `tls.rs`).
+const POST_HANDSHAKE_CTRL_COST: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -441,6 +452,90 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: INTROSPECT_COST,
         func: bif_eccs_1_shim,
+    },
+    // ssl:signature_algs/2 -- honest rustls-backed sign_scheme() subset.
+    BifEntry {
+        module: "ssl",
+        function: "signature_algs",
+        arity: 2,
+        cost: INTROSPECT_COST,
+        func: bif_signature_algs_2_shim,
+    },
+    // ssl:tls_version/1 -- internal {Major,Minor} version-record helper.
+    BifEntry {
+        module: "ssl",
+        function: "tls_version",
+        arity: 1,
+        cost: INTROSPECT_COST,
+        func: bif_tls_version_1_shim,
+    },
+    // ssl:clear_pem_cache/0 -- DREAM has no PEM cache; ok (honest no-op).
+    BifEntry {
+        module: "ssl",
+        function: "clear_pem_cache",
+        arity: 0,
+        cost: INTROSPECT_COST,
+        func: bif_clear_pem_cache_0_shim,
+    },
+    // ssl:format_error/1 -- printable error string (do_format_error/1 parity).
+    BifEntry {
+        module: "ssl",
+        function: "format_error",
+        arity: 1,
+        cost: INTROSPECT_COST,
+        func: bif_format_error_1_shim,
+    },
+    // Post-handshake control ops. The live rustls Connection is unreachable
+    // after tokio::io::split, so these return OTP's honest error for the case
+    // OTP itself declines (TLS-1.3 renegotiate -> notsup, etc.); see tls.rs.
+    BifEntry {
+        module: "ssl",
+        function: "renegotiate",
+        arity: 1,
+        cost: POST_HANDSHAKE_CTRL_COST,
+        func: bif_renegotiate_1_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "update_keys",
+        arity: 2,
+        cost: POST_HANDSHAKE_CTRL_COST,
+        func: bif_update_keys_2_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "export_key_materials",
+        arity: 4,
+        cost: POST_HANDSHAKE_CTRL_COST,
+        func: bif_export_key_materials_4_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "prf",
+        arity: 5,
+        cost: POST_HANDSHAKE_CTRL_COST,
+        func: bif_prf_5_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "handshake_continue",
+        arity: 2,
+        cost: POST_HANDSHAKE_CTRL_COST,
+        func: bif_handshake_continue_2_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "handshake_continue",
+        arity: 3,
+        cost: POST_HANDSHAKE_CTRL_COST,
+        func: bif_handshake_continue_3_shim,
+    },
+    BifEntry {
+        module: "ssl",
+        function: "handshake_cancel",
+        arity: 1,
+        cost: POST_HANDSHAKE_CTRL_COST,
+        func: bif_handshake_cancel_1_shim,
     },
 ];
 

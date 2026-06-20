@@ -948,6 +948,140 @@ OTP: `client_option_tls13()` `{session_tickets, disabled | manual | auto}`
 `server_option_tls13()` `{session_tickets, disabled | stateful | stateless}`
 (`lib/ssl/src/ssl.erl:2063`).
 
+## v0.6 Network/TLS surface -- landed (session / handshake-continue / capability sweep)
+
+The session/handshake-continue/cipher-introspection sweep against OTP 29.0.1
+added the remaining `ssl` API the basic + mTLS + SNI sweeps had not covered.
+Two groups: pure/capturable BIFs implemented faithfully, and post-handshake
+control BIFs bounded by an architecture limit with OTP's honest error.
+
+### ssl:format_error/1 -- printable error string
+
+`ssl:format_error(Error) -> string()` renders an error reason as a printable
+charlist, byte-faithful to OTP's `do_format_error/1`
+(`lib/ssl/src/ssl.erl:3717`):
+
+- `{error, Reason}` is unwrapped to `Reason` (OTP's two `format_error/1`
+  clauses).
+- A charlist reason (`is_list`) is returned verbatim (already a message).
+- `closed` -> `"TLS connection is closed"`.
+- `{tls_alert, {_, Description}}` -> the alert `Description` chardata.
+- A POSIX errno atom -> the `inet:format_error/1` string (`einval` ->
+  `"invalid argument"`, `enotconn` -> `"socket is not connected"`, ...), via a
+  focused errno table mirroring `erl_posix_msg`.
+- Anything else (including `timeout`, a non-errno atom) ->
+  `"Unexpected error: <reason>"` (OTP's `unexpected_format/1` catch-all).
+
+The result is a charlist (`string()`), not a binary. Verified against an OTP
+29.0.1 probe. Covered by `format_error_matches_otp_shapes`,
+`format_error_returns_charlist_not_binary`.
+
+### ssl:signature_algs/2 -- capability introspection (honest rustls subset)
+
+`ssl:signature_algs(Description, Version) -> [sign_scheme()]`, the same
+honest-subset doctrine as `eccs`/`groups`: SHAPE matches OTP, CONTENTS are the
+rustls ring provider's negotiable `SignatureScheme` set, never OTP's larger
+advertised list (no ML-DSA / SLH-DSA / brainpool / DSA / SHA-1 -- rustls cannot
+use them, so advertising them would be a silent BEAM divergence).
+
+- `'tlsv1.3'` -> the `sign_scheme()` atom list (`eddsa_ed25519`,
+  `ecdsa_secp{256r1,384r1}_*`, `rsa_pss_pss_*`, `rsa_pss_rsae_*`,
+  `rsa_pkcs1_*`), in OTP `default` preference order.
+- `'tlsv1.2'` / `'dtlsv1.2'` -> the pre-1.3 mixed list of `{Hash, Sign}`
+  tuples + `rsa_pss_*` atoms.
+- `default` / `all` / `exclusive` return the same subset (OTP's `all` adds
+  legacy schemes rustls cannot use; the distinction is meaningless for DREAM's
+  subset, which contains no legacy or cross-version-ambiguous scheme).
+- An unsupported version atom raises OTP's exact
+  `error:{signature_algs_not_supported_in_protocol_version, Version}`; a
+  non-atom version or unknown description raises `function_clause`.
+
+The honest subset is derived from rustls 0.23.40's
+`crypto::ring::SUPPORTED_SIG_ALGS.mapping`. Covered by
+`signature_algs_tls13_is_atom_list_rustls_subset`,
+`signature_algs_tls12_has_pre13_tuple_shape`,
+`signature_algs_bad_version_and_description`. OTP:
+`lib/ssl/src/ssl.erl:signature_algs/2` (3126-3151).
+
+### ssl:tls_version/1 -- internal version-record helper
+
+`ssl:tls_version(Version)` (OTP's `-doc false` internal API) takes a TLS
+protocol-version *record* `{Major, Minor}` and returns it; a DTLS record is
+converted to the corresponding TLS record. It is NOT the atom->record
+converter -- `tls_version('tlsv1.3')` raises `function_clause` in OTP (the guard
+`?TLS_1_X(Version)` matches only the tuple form). DREAM accepts `{3, 1..4}`
+(returned as-is) and the DTLS records `{254, 253}` -> `{3, 3}` /
+`{254, 255}` -> `{3, 2}` (per `dtls_v1:corresponding_tls_version/1`); any other
+argument raises `function_clause`. Verified against OTP 29.0.1. Covered by
+`tls_version_passes_through_tls_records`. OTP: `lib/ssl/src/ssl.erl:3782`.
+
+### ssl:clear_pem_cache/0 -- PEM cache flush (honest no-op)
+
+`ssl:clear_pem_cache() -> ok`. OTP keeps a `ssl_pem_cache` ETS table of parsed
+PEM files; `clear_pem_cache/0` flushes it. DREAM has no PEM cache -- every
+`ssl:listen/2` / `ssl:connect/3,4` reparses the cert/key file via
+`rustls-pemfile` on each call -- so there is nothing to flush. `ok` is the
+honest, behaviourally-equivalent answer (after the call, the next cert load
+reparses from disk, exactly as OTP guarantees post-flush). Covered by
+`clear_pem_cache_returns_ok`. OTP: `lib/ssl/src/ssl.erl:3705`.
+
+### Post-handshake control ops -- bounded by the split-stream architecture
+
+`ssl:renegotiate/1`, `ssl:update_keys/2`, `ssl:export_key_materials/4`,
+`ssl:prf/5`, `ssl:handshake_continue/2,3`, and `ssl:handshake_cancel/1` all
+require the live rustls `Connection` *after* the handshake completes. DREAM
+splits the `tokio_rustls::TlsStream` into read/write halves via
+`tokio::io::split` once the handshake finishes (so a parked `recv` does not
+block a concurrent `send` -- the A6 duplex split). `tokio::io::split` consumes
+the stream and hides the inner rustls `Connection`, so it is **structurally
+unreachable** for these post-handshake control operations (rustls
+`export_keying_material` needs `&Connection`, `refresh_traffic_keys` needs
+`&mut Connection`). The session metadata DREAM *does* surface
+(`connection_information`, `negotiated_protocol`, `peercert`) was captured into
+`TlsSessionInfo` at handshake-complete time, before the split; these
+caller-parameterised control ops cannot be precomputed there.
+
+Each BIF returns OTP's **exact honest error for the case OTP itself declines**,
+never a silent success, and validates its arguments so a caller's error-shape
+assertions hold. Verified against an OTP 29.0.1 live TLS-1.3 loopback:
+
+| BIF | connected (TLS 1.3) | listener | bad term |
+|---|---|---|---|
+| `renegotiate/1` | `{error, notsup}` (= OTP TLS-1.3; rustls cannot renegotiate at any version) | `{error, enotconn}` | `function_clause` |
+| `update_keys/2` | valid `write`/`read_write` -> `{error, not_supported}` (live conn gone); bad Type -> `{error, {illegal_parameter, Type}}` (= OTP) | `{error, not_supported}` | `{error, not_supported}` (OTP catch-all) |
+| `export_key_materials/4` | `{error, notsup}` (live conn gone) | `{error, enotconn}` | `function_clause` |
+| `prf/5` | `error:badarg` (= OTP TLS-1.3: no TLS-1.2 PRF) | `{error, enotconn}` | `function_clause` |
+| `handshake_continue/2,3` | `{error, notsup}` | `{error, notsup}` | `function_clause` |
+| `handshake_cancel/1` | `{error, notsup}` | `{error, notsup}` | `function_clause` |
+
+`renegotiate/1` and `prf/5` on a connected DREAM socket match OTP's TLS-1.3
+behaviour *exactly* (OTP also declines: TLS 1.3 removed renegotiation per RFC
+8446, and `prf/5` is a pre-1.3 primitive). For `update_keys/2`,
+`export_key_materials/4` the would-be-`ok` path degrades to the honest
+`not_supported` / `notsup` -- the only honest answer once the live `Connection`
+is consumed; the `Type`-validation and listener branches match OTP exactly.
+
+`handshake_continue/2,3` + `handshake_cancel/1`: DREAM runs **no
+paused-handshake state machine** -- `ssl:handshake/1,2,3` always completes the
+handshake inside `transport_accept` and returns the 2-tuple `{ok, Socket}` (the
+`{handshake, hello}` -> `{ok, Socket, Ext}` staged form is unsupported; rustls'
+tokio_rustls driver exposes no "pause after ClientHello, resume later" seam), so
+a caller never obtains a paused `HsSocket`. `handshake_continue` honours OTP's
+`is_list(Options)` / `?IS_TIMEOUT(Timeout)` guards (`function_clause` on
+violation) before returning `{error, notsup}`.
+
+Covered by `renegotiate_notsup_connected_enotconn_listener`,
+`update_keys_type_validation_and_honest_notsupported`,
+`export_key_materials_honest_notsup`, `prf_badarg_on_tls13_enotconn_on_listener`,
+`handshake_continue_and_cancel_are_honest_notsup` (each drives a real TLS-1.3
+loopback handshake to build the connected-socket resource).
+
+**Lifts when:** a future DREAM refactor keeps the rustls `Connection`
+reachable post-handshake (e.g. a custom split that retains a handle to the
+`tokio_rustls` stream's `get_ref().1`), at which point `update_keys/2` and
+`export_key_materials/4` can return the real result. The PQ / TLS-1.3
+session-ticket gaps documented elsewhere are separate rustls-opacity limits.
+
 ## OTP citations
 
 - `ssl:listen/2`:                       `lib/ssl/src/ssl.erl:listen/2`
@@ -973,3 +1107,13 @@ OTP: `client_option_tls13()` `{session_tickets, disabled | manual | auto}`
 - `ssl:listen/2` `verify_peer` opts:    `lib/ssl/src/ssl_config.erl:opt_verification/3`
 - `fail_if_no_peer_cert` semantics:     `lib/ssl/src/ssl.erl:2088` + `ssl_config.erl:708-712`
 - `inet:setopts/2` kernel options:      `erts/preloaded/src/prim_inet.erl:setopts/2`
+- `ssl:format_error/1`:                 `lib/ssl/src/ssl.erl:3717` (`do_format_error/1`)
+- `ssl:signature_algs/2`:               `lib/ssl/src/ssl.erl:3126-3151`
+- `ssl:tls_version/1`:                  `lib/ssl/src/ssl.erl:3782`
+- `ssl:clear_pem_cache/0`:              `lib/ssl/src/ssl.erl:3705`
+- `ssl:renegotiate/1`:                  `lib/ssl/src/ssl.erl:3523-3542`
+- `ssl:update_keys/2`:                  `lib/ssl/src/ssl.erl:3566-3577`
+- `ssl:export_key_materials/4,5`:       `lib/ssl/src/ssl.erl:3593-3629`
+- `ssl:prf/5`:                          `lib/ssl/src/ssl.erl:3665-3686`
+- `ssl:handshake_continue/2,3`:         `lib/ssl/src/ssl.erl:2561-2578`
+- `ssl:handshake_cancel/1`:             `lib/ssl/src/ssl.erl:2586`
