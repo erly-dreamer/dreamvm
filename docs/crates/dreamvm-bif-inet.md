@@ -62,25 +62,57 @@ All implementation lives in `crates/dreamvm-bif-inet/src/udp.rs`.
 
 - `gen_udp:open/1` -- bind UDP socket to port (0 = OS-assigned).
 - `gen_udp:open/2` -- bind with options: `{ip, IpAddr}`, `{active, Mode}`,
+  `{mode, binary | list}` (+ bare `binary` / `list` aliases),
   `{recbuf, N}` (accept-and-ignore), `{sndbuf, N}` (accept-and-ignore),
-  `{broadcast, Bool}`, `inet6`.
+  `{broadcast, Bool}`, `inet6`. **Default `{active, true}`** when no
+  `{active, _}` is given (OTP `udp_opts` defaults to `[{active, true}]`,
+  `inet_int.hrl`); **default mode `list`** (OTP `gen_udp` default).
 - `gen_udp:close/1` -- close socket, deregister active-mode delivery, `ok`.
+- `gen_udp:send/2` -- `(Socket, Data)` -- connected send (see `connect/3`).
+  On an unconnected socket returns `{error, enotconn}`.
 - `gen_udp:send/3` -- `(Socket, {Host, Port}, Data)` -- sends datagram via
   trap. `Host` accepts IP literals and DNS hostnames; `Port` accepts an
   integer or service-name atom (OTP resolves both via `getaddr`/`getserv`).
 - `gen_udp:send/4` -- `(Socket, Host, Port, Data)` -- sends datagram via trap.
   Same `Host`/`Port` resolution as `send/3`.
+- `gen_udp:send/5` -- `(Socket, Host, Port, AncData, Data)` -- empty `AncData`
+  (`[]`) equals `send/4` (OTP equates the two); a **non-empty** `AncData` is a
+  bounded `{error, einval}` (TOS/TTL/TCLASS are not threaded to `sendmsg`); a
+  non-list `AncData` raises `badarg` (OTP's `is_list/1` guard).
+- `gen_udp:connect/3` -- `(Socket, Address, Port)` -- fix a default peer via
+  `UdpSocket::connect`; enables `send/2`. Resolves the full `connect`
+  address space (literals + hostnames + service-name port atoms).
 - `gen_udp:recv/2` -- `(Socket, Length)` -- blocking recv via trap, returns
-  `{ok, {IP, Port, Data}}` or `{error, Reason}`.
-- `gen_udp:recv/3` -- `(Socket, Length, Timeout)` -- recv with timeout.
+  `{ok, {IP, Port, Data}}` or `{error, Reason}`. `Data` is a binary in
+  `{mode, binary}` and a **charlist** in `{mode, list}`, matching OTP. A recv
+  on a socket in any **active** mode returns `{error, einval}` (OTP refuses).
+- `gen_udp:recv/3` -- `(Socket, Length, Timeout)` -- recv with timeout. Same
+  mode + active-socket-einval semantics as `recv/2`.
 - `gen_udp:controlling_process/2` -- transfer ownership, re-target active-mode
   delivery.
+
+`inet:setopts/2` on a UDP socket honours `{mode, binary | list}` (and the bare
+`binary` / `list` aliases) live: the flag is shared with the active-mode reader
+via an `AtomicBool` on `UdpInner`, so a mid-stream `setopts({mode, _})` is
+applied on the next datagram. `inet:getopts(S, [mode])` reports the live mode.
 
 Active mode: `inet:setopts({active, once|true|N})` on a UDP socket arms a
 tokio reader task that delivers `{udp, Socket, IP, Port, Data}` /
 `{udp_closed, S}` / `{udp_error, S, Reason}` / `{udp_passive, S}` to the
-controlling process. The `SocketKind::Udp` variant in
+controlling process. The 5-tuple's IP is an address **tuple**
+(`{127,0,0,1}`), not a string; the port is an integer; `Data` follows the
+socket's `{mode, _}` (binary or charlist), built in
+`socket_delivery::message_term`. The `SocketKind::Udp` variant in
 `dreamvm-resources::socket_delivery` handles the UDP atom family.
+
+**Ancillary 6-tuple (bounded gap).** With `{recvtos, true}` / `{recvttl, true}`
+/ `{recvtclass, true}`, OTP delivers a **6-tuple**
+`{udp, S, IP, Port, AncData, Data}` (e.g. `AncData = [{ttl,64},{tos,0}]`) and
+`getopts` reports the option. DREAM does not arm `IP_RECVTOS` / `IP_RECVTTL`
+recvmsg-side cmsg collection, so it accept-and-ignores those options and always
+delivers the **5-tuple**. This is a bounded recvmsg-ancillary gap, not a silent
+shape divergence on the common path: pure-BEAM code that does not request
+ancillary data observes the exact OTP 5-tuple. Probed against OTP 29.0.1.
 
 ### inet multicast options (via `inet:setopts/2` on UDP sockets)
 

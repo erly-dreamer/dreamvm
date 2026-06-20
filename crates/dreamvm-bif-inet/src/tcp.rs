@@ -2840,10 +2840,18 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.exit_on_close()).ok())
         .unwrap_or(true); // default true per OTP
-    let soft_opts = socket_res_opt
+    let mut soft_opts = socket_res_opt
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.soft_opts()).ok())
         .unwrap_or_default();
+
+    // UDP sockets have no TCP `soft_opts` record, so their `{mode, _}` lives on
+    // the UDP resource. Reflect it so `getopts([mode])` reports the real mode.
+    if let ReprView::Resource(r) = socket_term.view()
+        && let Some(binary) = crate::udp::try_udp_binary_mode(r)
+    {
+        soft_opts.binary_mode = binary;
+    }
 
     let mut pairs: Vec<Term> = Vec::new();
     let mut current = &names_term;

@@ -93,6 +93,10 @@ pub(crate) struct UdpInner {
     /// going through the resource table.
     #[allow(dead_code)]
     pub(crate) local_addr: Option<SocketAddr>,
+    /// Live `{mode, binary | list}` flag, shared with the active-mode reader
+    /// task so a `setopts({mode, _})` mid-stream is honoured on the next
+    /// datagram. `true` = binary, `false` = list (OTP `gen_udp` default).
+    pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Resource wrapper for `UdpInner` -- stored in `Resource<UdpSocketState>`.
@@ -103,19 +107,24 @@ pub struct UdpSocketState {
     /// Active-mode delivery registration id (set on first `setopts({active,_})`
     /// with a known owner).
     delivery_id: Mutex<Option<u64>>,
+    /// Connected peer set by `gen_udp:connect/3`. When `Some`, `gen_udp:send/2`
+    /// targets it. OTP stores this in the driver as the default send address.
+    connected: Mutex<Option<SocketAddr>>,
 }
 
 impl UdpSocketState {
-    pub fn new(socket: UdpSocket, owner: Option<Pid>) -> Self {
+    pub fn with_mode(socket: UdpSocket, owner: Option<Pid>, binary_mode: bool) -> Self {
         let local_addr = socket.local_addr().ok();
         Self {
             inner: UdpInner {
                 socket: Arc::new(TokioMutex::new(Some(Arc::new(socket)))),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 local_addr,
+                binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(binary_mode)),
             },
             owner: Mutex::new(owner),
             delivery_id: Mutex::new(None),
+            connected: Mutex::new(None),
         }
     }
 
@@ -137,6 +146,26 @@ impl UdpSocketState {
 
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
+    }
+
+    pub(crate) fn binary_mode(&self) -> bool {
+        self.inner
+            .binary_mode
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_binary_mode(&self, binary: bool) {
+        self.inner
+            .binary_mode
+            .store(binary, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn connected_peer(&self) -> Option<SocketAddr> {
+        *self.connected.lock().expect("connected mutex poisoned")
+    }
+
+    pub(crate) fn set_connected(&self, peer: SocketAddr) {
+        *self.connected.lock().expect("connected mutex poisoned") = Some(peer);
     }
 }
 
@@ -203,6 +232,17 @@ pub(crate) fn try_udp_active_mode(rref: &dreamvm_term::ResourceRef) -> Option<Ac
     let res = lookup_udp(rref)?;
     let delivery_id = res.with_value(|us| us.delivery_id()).ok().flatten()?;
     socket_delivery::active_mode(delivery_id)
+}
+
+/// Return the live `{mode, binary | list}` flag for a UDP resource ref
+/// (`true` = binary), or `None` if the ref does not identify a live UDP socket.
+///
+/// Used by `bif_getopts_2` in `tcp.rs` so that `{mode, _}` getopts on a UDP
+/// socket returns the socket's real payload mode (the TCP `soft_opts` path
+/// reports nothing for a UDP socket).
+pub(crate) fn try_udp_binary_mode(rref: &dreamvm_term::ResourceRef) -> Option<bool> {
+    let res = lookup_udp(rref)?;
+    res.with_value(|us| us.binary_mode()).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -343,6 +383,8 @@ struct OpenOpts {
     sndbuf: Option<usize>,
     broadcast: bool,
     active: Option<ActiveMode>,
+    /// `true` = binary, `false` = list. OTP's `gen_udp` default mode is `list`.
+    binary_mode: bool,
 }
 
 impl Default for OpenOpts {
@@ -353,7 +395,11 @@ impl Default for OpenOpts {
             recbuf: None,
             sndbuf: None,
             broadcast: false,
-            active: None,
+            // OTP `udp_opts` defaults to `[{active, true}]` (`inet_int.hrl`);
+            // an open with no `{active, _}` opens an active-true socket.
+            active: Some(ActiveMode::True),
+            // OTP `gen_udp` default mode is `list`.
+            binary_mode: false,
         }
     }
 }
@@ -379,7 +425,9 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
         ReprView::Atom(a) => match a.atom().as_str() {
             "inet6" => o.inet6 = true,
             "inet" => {} // default; explicit is fine
-            _ => {}      // unknown bare-atom options: accept-and-ignore
+            "binary" => o.binary_mode = true,
+            "list" => o.binary_mode = false,
+            _ => {} // unknown bare-atom options: accept-and-ignore
         },
         ReprView::Tuple(elems) if elems.len() == 2 => {
             let key = match elems[0].view() {
@@ -389,6 +437,16 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
             match key.as_str() {
                 "ip" => {
                     o.bind_ip = parse_ip_addr(&elems[1])?;
+                }
+                "mode" => {
+                    o.binary_mode = match elems[1].view() {
+                        ReprView::Atom(a) => match a.atom().as_str() {
+                            "binary" => true,
+                            "list" => false,
+                            _ => return Err(badarg()),
+                        },
+                        _ => return Err(badarg()),
+                    };
                 }
                 "port" => {
                     // port is the first positional arg to open/2 -- if
@@ -501,9 +559,13 @@ fn spawn_udp_reader(
             };
             match recv_result {
                 Ok((n, peer)) => {
+                    // Read the live `{mode, _}` flag so a `setopts({mode, _})`
+                    // mid-stream is honoured on the next datagram.
+                    let list_mode = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
                     let msg = socket_delivery::SocketMessage::Datagram {
                         from: peer,
                         data: buf[..n].to_vec(),
+                        list: list_mode,
                     };
                     if tx.send(msg).is_err() {
                         break;
@@ -606,11 +668,16 @@ fn bind_and_register_udp_socket(
     // Clone before moving into UdpSocketState, so we still have it for the
     // active-mode arm below.
     let owner_clone = owner.clone();
-    let state = Resource::new(UdpSocketState::new(tokio_socket, owner));
+    let state = Resource::new(UdpSocketState::with_mode(
+        tokio_socket,
+        owner,
+        o.binary_mode,
+    ));
     let (_key, rref) = register_udp(state);
     let socket_term = Term::resource(rref);
 
-    // If the opts included `{active, _}` with a non-passive mode, arm it.
+    // Arm active mode if requested (or the OTP default `{active, true}` when no
+    // `{active, _}` was given). A passive open arms nothing.
     if let Some(mode) = o.active
         && mode.is_active()
         && let Some(owner_pid) = owner_clone
@@ -943,19 +1010,38 @@ pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn,
         Some(res) => res,
         None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
     };
-    let inner = res
-        .with_value(|us| us.clone_inner())
+    // A passive `recv` on a socket in any active mode is `{error, einval}` in
+    // OTP -- the driver refuses (`prim_inet:recv0` -> `ctl` returns einval when
+    // the socket is active). DREAM previously trapped, stealing the datagram
+    // from (or deadlocking against) the active-mode reader task.
+    if udp_is_active(&res) {
+        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+    }
+    let (inner, binary_mode) = res
+        .with_value(|us| (us.clone_inner(), us.binary_mode()))
         .map_err(|_| badarg())?;
 
     trap_io(async move {
         match udp_recv(&inner, None).await {
             Ok((from, data)) => {
-                let result = udp_recv_tuple(from, data);
+                let result = udp_recv_tuple(from, data, binary_mode);
                 ok_tuple(result)
             }
             Err(e) => error_tuple(io_error_term(&e)),
         }
     })
+}
+
+/// Return `true` if the UDP socket is currently in an active mode (`once`,
+/// `true`, or `N`). A passive `recv` on an active socket is `{error, einval}`.
+fn udp_is_active(res: &Resource<UdpSocketState>) -> bool {
+    let delivery_id = res.with_value(|us| us.delivery_id()).ok().flatten();
+    match delivery_id {
+        Some(id) => socket_delivery::active_mode(id)
+            .map(|m| m.is_active())
+            .unwrap_or(false),
+        None => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -993,8 +1079,11 @@ pub fn bif_udp_recv_3(
         Some(res) => res,
         None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
     };
-    let inner = res
-        .with_value(|us| us.clone_inner())
+    if udp_is_active(&res) {
+        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+    }
+    let (inner, binary_mode) = res
+        .with_value(|us| (us.clone_inner(), us.binary_mode()))
         .map_err(|_| badarg())?;
 
     trap_io(async move {
@@ -1009,7 +1098,7 @@ pub fn bif_udp_recv_3(
             }
         };
         match result {
-            Ok((from, data)) => ok_tuple(udp_recv_tuple(from, data)),
+            Ok((from, data)) => ok_tuple(udp_recv_tuple(from, data, binary_mode)),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 error_tuple(Term::atom(atom_timeout()))
             }
@@ -1044,7 +1133,11 @@ async fn udp_recv(
 }
 
 /// Build the `{IP, Port, Data}` inner tuple for `{ok, {IP, Port, Data}}`.
-fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>) -> Term {
+///
+/// `Data` is a binary in `{mode, binary}` and a charlist in `{mode, list}`,
+/// matching OTP's `gen_udp:recv` payload shape (the driver renders the datagram
+/// per the socket's mode option).
+fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>, binary_mode: bool) -> Term {
     // Build the IP tuple and port term directly from the SocketAddr, avoiding
     // a destructure-move of Term (which implements Drop).
     let ip_tuple = match from.ip() {
@@ -1063,7 +1156,14 @@ fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>) -> Term {
         }
     };
     let port_term = Term::from(from.port() as i64);
-    Term::tuple(vec![ip_tuple, port_term, Term::binary(data)])
+    let data_term = if binary_mode {
+        Term::binary(data)
+    } else {
+        data.iter().rev().fold(Term::nil(), |tail, &b| {
+            Term::cons(Term::from(b as i64), tail)
+        })
+    };
+    Term::tuple(vec![ip_tuple, port_term, data_term])
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,6 +1216,172 @@ pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Resul
 }
 
 // ---------------------------------------------------------------------------
+// gen_udp:connect/3
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:connect(Socket, Address, Port) -> ok | {error, Reason}`
+///
+/// Fix a default peer for the UDP socket. After a successful connect,
+/// `gen_udp:send/2` may be used (it targets the connected peer), and the OS
+/// filters inbound datagrams to that peer. `Address` accepts the full
+/// `gen_tcp:connect/3` address space (IP literals + DNS hostnames); `Port`
+/// accepts an integer or a service-name atom.
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:connect/3` -> `inet_udp:connect/3`.
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "connect", arity = 3, cost = 15)]
+pub fn bif_udp_connect_3(
+    socket_term: Term,
+    addr_term: Term,
+    port_term: Term,
+) -> Result<BifReturn, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let dest_port = crate::tcp::resolve_port(&port_term)?;
+    let host = crate::tcp::parse_connect_host(&addr_term)?;
+
+    let res = match lookup_udp(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+    };
+    let inner = res
+        .with_value(|us| us.clone_inner())
+        .map_err(|_| badarg())?;
+
+    trap_io(async move {
+        let dests = match resolve_send_dest(host, dest_port).await {
+            Ok(d) => d,
+            Err(reason) => return error_tuple(Term::atom(reason)),
+        };
+        // `UdpSocket::connect` only sets the default peer (no handshake); try
+        // each resolved address (a v4-bound socket cannot connect a v6 peer)
+        // and store the one that takes.
+        let guard = inner.socket.lock().await;
+        let Some(sock) = &*guard else {
+            return error_tuple(Term::atom(atom_closed()));
+        };
+        let mut last_err = None;
+        for dest in dests {
+            match sock.connect(dest).await {
+                Ok(()) => {
+                    drop(guard);
+                    // Record the connected peer for send/2. Re-lookup under the
+                    // table to avoid holding the socket lock across the store.
+                    if let Some(res) = lookup_udp(&rref) {
+                        let _ = res.with_value(|us| us.set_connected(dest));
+                    }
+                    return Term::atom(atom_ok());
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        error_tuple(io_error_term(
+            &last_err.expect("non-empty dest list had an error"),
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:send/2 -- connected send
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:send(Socket, Packet) -> ok | {error, Reason}`
+///
+/// Send a datagram on a connected UDP socket (see `connect/3`). Sending on a
+/// socket that was never connected is `{error, enotconn}`, matching OTP's
+/// driver (`prim_inet:sendto` with no address on an unconnected socket).
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:send/2`.
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 2, cost = 15)]
+pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let data = crate::tcp::extract_iodata_pub(&data_term)?;
+
+    let res = match lookup_udp(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+    };
+    let (inner, peer) = res
+        .with_value(|us| (us.clone_inner(), us.connected_peer()))
+        .map_err(|_| badarg())?;
+
+    let Some(dest) = peer else {
+        // Not connected: OTP's driver returns enotconn for an addressless send.
+        return Ok(BifReturn::Term(error_tuple(Term::atom(
+            crate::atoms::atom_enotconn(),
+        ))));
+    };
+
+    trap_io(async move {
+        match udp_send(&inner, dest, data).await {
+            Ok(()) => Term::atom(atom_ok()),
+            Err(e) => error_tuple(io_error_term(&e)),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// gen_udp:send/5 -- (Socket, Host, Port, AncData, Data)
+// ---------------------------------------------------------------------------
+
+/// `gen_udp:send(Socket, Host, Port, AncData, Data) -> ok | {error, Reason}`
+///
+/// Send a datagram to `Host:Port` with ancillary data. OTP equates
+/// `send(S, Host, Port, [], Packet)` with `send/4` (`gen_udp.erl:497-510`).
+/// DREAM honours the empty-`AncData` path (the common case) exactly like
+/// `send/4`; a non-empty `AncData` list (per-packet TOS/TTL/TCLASS) is not
+/// wired through to `sendmsg` here, so it is rejected with `{error, einval}`
+/// rather than silently sending without the requested ancillary data -- an
+/// honest typed error over a silent divergence. A non-list `AncData` is a
+/// `badarg` (OTP's `is_list(AncData)` guard fails the clause).
+///
+/// OTP: `lib/kernel/src/gen_udp.erl:485-512`.
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 5, cost = 15)]
+pub fn bif_udp_send_5(
+    socket_term: Term,
+    host_term: Term,
+    port_term: Term,
+    anc_term: Term,
+    data_term: Term,
+) -> Result<BifReturn, Exception> {
+    // OTP guards `send/5` with `is_list(AncData)`; a non-list fails the clause
+    // (a raised error). An empty list is the no-ancillary path == send/4. A
+    // non-empty list carries TOS/TTL/TCLASS we do not thread to sendmsg.
+    match anc_term.view() {
+        ReprView::Nil => {}
+        ReprView::Cons(_, _) => {
+            return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+        }
+        _ => return Err(badarg()),
+    }
+
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+
+    let dest_port = crate::tcp::resolve_port(&port_term)?;
+    let host = crate::tcp::parse_connect_host(&host_term)?;
+    let data = crate::tcp::extract_iodata_pub(&data_term)?;
+
+    let res = match lookup_udp(&rref) {
+        Some(res) => res,
+        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+    };
+    let inner = res
+        .with_value(|us| us.clone_inner())
+        .map_err(|_| badarg())?;
+
+    trap_io(async move { udp_send_resolved(&inner, host, dest_port, data).await })
+}
+
+// ---------------------------------------------------------------------------
 // inet:setopts/2 -- UDP socket multicast + active-mode extensions
 // ---------------------------------------------------------------------------
 
@@ -1148,6 +1414,14 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
             ReprView::Cons(cell_h, cell_t) => {
                 if let Some(err_term) = apply_udp_setopts_opt(cell_h, &inner)? {
                     return Ok(Some(err_term));
+                }
+                // `{mode, binary | list}` (and the bare `binary` / `list`
+                // aliases) switch the payload shape. Applied live via the
+                // shared atomic, so the active-mode reader honours it on the
+                // next datagram.
+                if let Some(binary) = parse_mode_entry_opt(cell_h) {
+                    res.with_value(|us| us.set_binary_mode(binary))
+                        .map_err(|_| badarg())?;
                 }
                 // Check for active option.
                 match parse_active_entry_opt(cell_h) {
@@ -1189,6 +1463,33 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
 enum BadOrMode {
     Bad,
     Mode(ActiveMode),
+}
+
+/// Parse a `{mode, binary | list}` tuple or a bare `binary` / `list` atom from
+/// a setopts entry, returning `Some(true)` for binary, `Some(false)` for list,
+/// `None` for any other option. Used by `try_udp_setopts` to switch the live
+/// payload mode.
+fn parse_mode_entry_opt(opt: &Term) -> Option<bool> {
+    match opt.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "binary" => Some(true),
+            "list" => Some(false),
+            _ => None,
+        },
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            if let (ReprView::Atom(key), ReprView::Atom(val)) = (elems[0].view(), elems[1].view())
+                && key.atom().as_str() == "mode"
+            {
+                return match val.atom().as_str() {
+                    "binary" => Some(true),
+                    "list" => Some(false),
+                    _ => None,
+                };
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn parse_active_entry_opt(opt: &Term) -> Result<Option<BadOrMode>, Exception> {
@@ -1626,6 +1927,11 @@ mod tests {
         Term::tuple(elems)
     }
 
+    /// `{active, false}` -- force a passive socket so a `recv` is legal.
+    fn bin_false_active() -> Term {
+        tuple(vec![atom_term("active"), atom_term("false")])
+    }
+
     fn term_of(br: BifReturn) -> Term {
         match br {
             BifReturn::Term(t) => t,
@@ -1716,9 +2022,14 @@ mod tests {
         let rt = rt();
         let _g = rt.enter();
 
-        // Open two sockets on port 0.
+        // Open two sockets on port 0. The receiver is opened in binary mode so
+        // the recv payload is a binary (the OTP `gen_udp` default mode is list;
+        // a separate test covers the charlist shape).
         let a_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
-        let b_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
+        let b_term = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("binary"), bin_false_active()]))
+                .expect("open b"),
+        );
 
         // Get port of b so we can send to it.
         let b_port: u16 = {
@@ -1782,7 +2093,10 @@ mod tests {
         let _g = rt.enter();
 
         let a_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
-        let b_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
+        let b_term = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("binary"), bin_false_active()]))
+                .expect("open b"),
+        );
 
         let b_port: u16 = {
             let rref = match b_term.view() {
@@ -1827,7 +2141,10 @@ mod tests {
         let _g = rt.enter();
 
         let a_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
-        let b_term = rref_of(&bif_udp_open_1_inner(int(0)).expect("open b"));
+        let b_term = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("binary"), bin_false_active()]))
+                .expect("open b"),
+        );
 
         let b_port: u16 = {
             let rref = match b_term.view() {
@@ -2215,7 +2532,7 @@ mod tests {
             let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
             std_sock.set_nonblocking(true).unwrap();
             let tok_sock = tokio::net::UdpSocket::from_std(std_sock).unwrap();
-            Resource::new(UdpSocketState::new(tok_sock, None))
+            Resource::new(UdpSocketState::with_mode(tok_sock, None, false))
         };
         let rref = dummy_res.as_resource_ref();
         // Not registered in the table, so lookup should return None.
@@ -2622,5 +2939,354 @@ mod tests {
             }
             _ => panic!("expected {{error, einval}}: {bad:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // gen_udp sweep (2026-06): mode / connect / send-2 / send-5 / active recv
+    // -----------------------------------------------------------------------
+
+    /// Decode a proper charlist term to bytes, or `None` if it is not one.
+    fn charlist_bytes(t: &Term) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut cur = t.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => return Some(out),
+                ReprView::Cons(h, tl) => {
+                    match h.view() {
+                        ReprView::Int(n) if (0..=255).contains(&n) => out.push(n as u8),
+                        _ => return None,
+                    }
+                    cur = tl.clone();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Open a passive UDP socket in `{mode, list}` and recv -- the `Data`
+    /// element must be a charlist, not a binary. OTP 29.0.1 differential:
+    /// `gen_udp:recv(S, 0)` on a `[list, {active,false}]` socket returns
+    /// `{ok, {{127,0,0,1}, P, "hello"}}`.
+    #[test]
+    fn udp_recv_list_mode_returns_charlist() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let recv_sock = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("list"), bin_false_active()]))
+                .expect("open list-mode receiver"),
+        );
+        let sender = rref_of(&bif_udp_open_1_inner(int(0)).expect("open sender"));
+
+        let recv_port: u16 = {
+            let rref = match recv_sock.view() {
+                ReprView::Resource(r) => r.clone(),
+                _ => panic!(),
+            };
+            lookup_udp(&rref)
+                .unwrap()
+                .with_value(|us| us.clone_inner().local_addr.unwrap().port())
+                .unwrap()
+        };
+
+        let dest = tuple(vec![
+            tuple(vec![int(127), int(0), int(0), int(1)]),
+            int(recv_port as i64),
+        ]);
+        let send_result =
+            term_of(bif_udp_send_3_inner(sender.clone(), dest, binary(b"hello")).expect("send"));
+        assert!(is_ok(&send_result), "{send_result:?}");
+
+        let recv_result = term_of(bif_udp_recv_2_inner(recv_sock.clone(), int(0)).expect("recv"));
+        match recv_result.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => match outer[1].view() {
+                ReprView::Tuple(inner) if inner.len() == 3 => {
+                    let data = charlist_bytes(&inner[2]).unwrap_or_else(|| {
+                        panic!("list mode must yield a charlist: {recv_result:?}")
+                    });
+                    assert_eq!(
+                        data, b"hello",
+                        "list-mode recv data is the charlist \"hello\""
+                    );
+                }
+                _ => panic!("expected 3-tuple inner: {recv_result:?}"),
+            },
+            _ => panic!("expected {{ok, _}}: {recv_result:?}"),
+        }
+
+        let _ = bif_udp_close_1_inner(recv_sock);
+        let _ = bif_udp_close_1_inner(sender);
+    }
+
+    /// `inet:setopts({mode, binary|list})` switches the live mode and
+    /// `getopts([mode])` reports it. OTP 29.0.1: a `[list]` socket reports
+    /// `{mode, list}`; after `setopts([{mode, binary}])` it reports
+    /// `{mode, binary}`.
+    #[test]
+    fn udp_getopts_mode_round_trips_through_setopts() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let sock = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("list"), bin_false_active()]))
+                .expect("open"),
+        );
+
+        let mode_of = |sock: &Term| -> String {
+            let got = crate::tcp::bif_getopts_2_inner(sock.clone(), list(vec![atom_term("mode")]))
+                .expect("getopts");
+            // {ok, [{mode, V}]}
+            match got.view() {
+                ReprView::Tuple(outer) if outer.len() == 2 => match outer[1].view() {
+                    ReprView::Cons(h, _) => match h.view() {
+                        ReprView::Tuple(pair) if pair.len() == 2 => match pair[1].view() {
+                            ReprView::Atom(a) => a.atom().as_str().to_string(),
+                            _ => panic!("mode value not an atom: {got:?}"),
+                        },
+                        _ => panic!("expected {{mode, _}}: {got:?}"),
+                    },
+                    _ => panic!("expected non-empty opt list: {got:?}"),
+                },
+                _ => panic!("expected {{ok, _}}: {got:?}"),
+            }
+        };
+
+        assert_eq!(mode_of(&sock), "list", "opened in list mode");
+
+        let set = crate::tcp::bif_setopts_2_inner(
+            sock.clone(),
+            list(vec![tuple(vec![atom_term("mode"), atom_term("binary")])]),
+        )
+        .expect("setopts");
+        assert!(is_ok(&set), "setopts mode must be ok: {set:?}");
+        assert_eq!(mode_of(&sock), "binary", "after setopts({{mode, binary}})");
+
+        let _ = bif_udp_close_1_inner(sock);
+    }
+
+    /// `gen_udp:connect/3` fixes a default peer, then `gen_udp:send/2` targets
+    /// it. OTP 29.0.1: connect ok, send/2 ok, the connected peer receives.
+    #[test]
+    fn udp_connect_then_send2_round_trip() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let a = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
+        let b = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("binary"), bin_false_active()]))
+                .expect("open b"),
+        );
+
+        let b_port: u16 = {
+            let rref = match b.view() {
+                ReprView::Resource(r) => r.clone(),
+                _ => panic!(),
+            };
+            lookup_udp(&rref)
+                .unwrap()
+                .with_value(|us| us.clone_inner().local_addr.unwrap().port())
+                .unwrap()
+        };
+
+        let ip = tuple(vec![int(127), int(0), int(0), int(1)]);
+        let conn = term_of(
+            bif_udp_connect_3_inner(a.clone(), ip, int(b_port as i64))
+                .expect("connect must not raise"),
+        );
+        assert!(is_ok(&conn), "connect/3 must be ok: {conn:?}");
+
+        let snd = term_of(bif_udp_send_2_inner(a.clone(), binary(b"linked")).expect("send/2"));
+        assert!(
+            is_ok(&snd),
+            "send/2 on a connected socket must be ok: {snd:?}"
+        );
+
+        let recv = term_of(bif_udp_recv_2_inner(b.clone(), int(0)).expect("recv"));
+        if let ReprView::Tuple(outer) = recv.view()
+            && let ReprView::Tuple(inner) = outer[1].view()
+        {
+            match inner[2].view() {
+                ReprView::Binary(d) => assert_eq!(d, b"linked"),
+                _ => panic!("expected binary, got {:?}", inner[2]),
+            }
+        } else {
+            panic!("expected {{ok, {{IP, Port, Data}}}}: {recv:?}");
+        }
+
+        let _ = bif_udp_close_1_inner(a);
+        let _ = bif_udp_close_1_inner(b);
+    }
+
+    /// `gen_udp:send/2` on an unconnected socket is `{error, enotconn}`. OTP's
+    /// driver rejects an addressless send on an unconnected UDP socket.
+    #[test]
+    fn udp_send2_unconnected_returns_enotconn() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let a = rref_of(&bif_udp_open_1_inner(int(0)).expect("open"));
+        let snd = term_of(bif_udp_send_2_inner(a.clone(), binary(b"x")).expect("send/2"));
+        assert_eq!(
+            error_reason_atom(&snd),
+            "enotconn",
+            "send/2 on an unconnected socket is enotconn: {snd:?}"
+        );
+
+        let _ = bif_udp_close_1_inner(a);
+    }
+
+    /// `gen_udp:send/5` with an empty `AncData` list equals `send/4`. OTP
+    /// equates `send(S, Host, Port, [], Packet)` with `send/4`.
+    #[test]
+    fn udp_send5_empty_ancdata_equals_send4() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let a = rref_of(&bif_udp_open_1_inner(int(0)).expect("open a"));
+        let b = rref_of(
+            &bif_udp_open_2_inner(int(0), list(vec![atom_term("binary"), bin_false_active()]))
+                .expect("open b"),
+        );
+        let b_port: u16 = {
+            let rref = match b.view() {
+                ReprView::Resource(r) => r.clone(),
+                _ => panic!(),
+            };
+            lookup_udp(&rref)
+                .unwrap()
+                .with_value(|us| us.clone_inner().local_addr.unwrap().port())
+                .unwrap()
+        };
+
+        let ip = tuple(vec![int(127), int(0), int(0), int(1)]);
+        let snd = term_of(
+            bif_udp_send_5_inner(a.clone(), ip, int(b_port as i64), nil(), binary(b"anc0"))
+                .expect("send/5 empty anc"),
+        );
+        assert!(is_ok(&snd), "send/5 with [] AncData must be ok: {snd:?}");
+
+        let recv = term_of(bif_udp_recv_2_inner(b.clone(), int(0)).expect("recv"));
+        if let ReprView::Tuple(outer) = recv.view()
+            && let ReprView::Tuple(inner) = outer[1].view()
+        {
+            match inner[2].view() {
+                ReprView::Binary(d) => assert_eq!(d, b"anc0"),
+                _ => panic!("expected binary, got {:?}", inner[2]),
+            }
+        }
+
+        let _ = bif_udp_close_1_inner(a);
+        let _ = bif_udp_close_1_inner(b);
+    }
+
+    /// `gen_udp:send/5` with a NON-empty `AncData` list is rejected with
+    /// `{error, einval}` -- DREAM does not thread per-packet TOS/TTL/TCLASS to
+    /// `sendmsg`, so it returns an honest typed error rather than silently
+    /// dropping the requested ancillary data. (Bounded gap, not a silent
+    /// divergence.) A non-list `AncData` is a raised `badarg` (OTP's
+    /// `is_list(AncData)` guard fails the clause).
+    #[test]
+    fn udp_send5_nonempty_ancdata_returns_einval_and_nonlist_badargs() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let a = rref_of(&bif_udp_open_1_inner(int(0)).expect("open"));
+        let ip = || tuple(vec![int(127), int(0), int(0), int(1)]);
+        let anc = list(vec![tuple(vec![atom_term("tos"), int(8)])]);
+        let snd = term_of(
+            bif_udp_send_5_inner(a.clone(), ip(), int(1), anc, binary(b"x"))
+                .expect("send/5 with anc must not raise"),
+        );
+        assert_eq!(
+            error_reason_atom(&snd),
+            "einval",
+            "non-empty AncData is a bounded einval: {snd:?}"
+        );
+
+        // Non-list AncData fails OTP's is_list guard -> raised badarg.
+        assert!(
+            bif_udp_send_5_inner(
+                a.clone(),
+                ip(),
+                int(1),
+                atom_term("not_a_list"),
+                binary(b"x")
+            )
+            .is_err(),
+            "non-list AncData must raise badarg"
+        );
+
+        let _ = bif_udp_close_1_inner(a);
+    }
+
+    /// A passive `recv` on a socket armed in an active mode is `{error, einval}`
+    /// in OTP -- the driver refuses. DREAM previously trapped and blocked. We
+    /// arm active mode with a recorded owner (via `set_current_pid` on open) so
+    /// the delivery registry reflects an active socket.
+    #[test]
+    fn udp_recv_on_active_socket_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Open with an attributed owner so the default `{active, true}` arms.
+        async_bif::set_current_pid(pid_at(7001));
+        let sock = rref_of(&bif_udp_open_1_inner(int(0)).expect("open active"));
+        async_bif::clear_current_pid();
+
+        // The socket is active -> a passive recv must be {error, einval}.
+        let r2 =
+            term_of(bif_udp_recv_2_inner(sock.clone(), int(0)).expect("recv/2 must not raise"));
+        assert_eq!(
+            error_reason_atom(&r2),
+            "einval",
+            "recv/2 on an active socket is einval: {r2:?}"
+        );
+        let r3 = term_of(
+            bif_udp_recv_3_inner(sock.clone(), int(0), int(10)).expect("recv/3 must not raise"),
+        );
+        assert_eq!(
+            error_reason_atom(&r3),
+            "einval",
+            "recv/3 on an active socket is einval: {r3:?}"
+        );
+
+        let _ = bif_udp_close_1_inner(sock);
+    }
+
+    /// `gen_udp:open` with no `{active, _}` defaults to `{active, true}` (OTP
+    /// `udp_opts` default `[{active, true}]`). With a recorded owner the socket
+    /// is armed active, so `getopts([active])` reports `true`.
+    #[test]
+    fn udp_open_defaults_to_active_true() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        async_bif::set_current_pid(pid_at(7100));
+        let sock = rref_of(&bif_udp_open_1_inner(int(0)).expect("open"));
+        async_bif::clear_current_pid();
+
+        let got = crate::tcp::bif_getopts_2_inner(sock.clone(), list(vec![atom_term("active")]))
+            .expect("getopts");
+        // {ok, [{active, true}]}
+        let active_val: String = match got.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => match outer[1].view() {
+                ReprView::Cons(h, _) => match h.view() {
+                    ReprView::Tuple(pair) if pair.len() == 2 => match pair[1].view() {
+                        ReprView::Atom(a) => a.atom().as_str().to_string(),
+                        _ => panic!("active value not an atom: {got:?}"),
+                    },
+                    _ => panic!("expected {{active, _}}: {got:?}"),
+                },
+                _ => panic!("expected non-empty list: {got:?}"),
+            },
+            _ => panic!("expected {{ok, _}}: {got:?}"),
+        };
+        assert_eq!(
+            active_val, "true",
+            "default open must arm active true, getopts active = {active_val}"
+        );
+
+        let _ = bif_udp_close_1_inner(sock);
     }
 }

@@ -31,9 +31,9 @@ use crate::tcp::{
 };
 use crate::udp::{
     bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_gethostbyname_tm_3_shim,
-    bif_udp_close_1_shim, bif_udp_controlling_process_2_shim, bif_udp_open_1_shim,
-    bif_udp_open_2_shim, bif_udp_recv_2_shim, bif_udp_recv_3_shim, bif_udp_send_3_shim,
-    bif_udp_send_4_shim,
+    bif_udp_close_1_shim, bif_udp_connect_3_shim, bif_udp_controlling_process_2_shim,
+    bif_udp_open_1_shim, bif_udp_open_2_shim, bif_udp_recv_2_shim, bif_udp_recv_3_shim,
+    bif_udp_send_2_shim, bif_udp_send_3_shim, bif_udp_send_4_shim, bif_udp_send_5_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -355,6 +355,27 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: 15,
         func: bif_udp_send_4_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "send",
+        arity: 2,
+        cost: 15,
+        func: bif_udp_send_2_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "send",
+        arity: 5,
+        cost: 15,
+        func: bif_udp_send_5_shim,
+    },
+    BifEntry {
+        module: "gen_udp",
+        function: "connect",
+        arity: 3,
+        cost: 15,
+        func: bif_udp_connect_3_shim,
     },
     BifEntry {
         module: "gen_udp",

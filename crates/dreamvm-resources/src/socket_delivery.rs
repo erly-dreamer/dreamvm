@@ -141,6 +141,11 @@ pub enum SocketMessage {
         from: std::net::SocketAddr,
         /// Datagram payload bytes.
         data: Vec<u8>,
+        /// `true` to render `Data` as a charlist (`{mode, list}`); `false` for
+        /// a binary (`{mode, binary}`). OTP's `gen_udp` default is `list`, but
+        /// the reader task captures the socket's live mode at arming time and
+        /// sets this per datagram so a `setopts({mode, _})` is honoured.
+        list: bool,
     },
 }
 
@@ -532,7 +537,7 @@ impl SocketDeliveryRegistry {
                             emit_passive,
                         });
                     }
-                    SocketMessage::Datagram { from, data } => {
+                    SocketMessage::Datagram { from, data, list } => {
                         // UDP datagrams use the same active-mode budget as TCP
                         // data. Each datagram is one active-mode credit,
                         // matching OTP `inet_drv.c:1554` -- one message per
@@ -543,7 +548,7 @@ impl SocketDeliveryRegistry {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.clone(),
                             kind: s.kind,
-                            message: SocketMessage::Datagram { from, data },
+                            message: SocketMessage::Datagram { from, data, list },
                             emit_passive,
                         });
                     }
@@ -764,17 +769,24 @@ where
                 payload.clone(),
             ])
         }
-        SocketMessage::Datagram { from, data } => {
+        SocketMessage::Datagram { from, data, list } => {
             // OTP: `{udp, Socket, IP, Port, Data}`
-            // `lib/kernel/src/gen_udp.erl` active-mode message shape.
+            // `lib/kernel/src/gen_udp.erl` active-mode message shape. `Data` is
+            // a charlist in `{mode, list}` and a binary in `{mode, binary}`,
+            // matching the passive `recv` payload shape exactly.
             let ip_tuple = sockaddr_ip_to_term(from.ip());
             let port_term = Term::int(from.port() as i64);
+            let data_term = if *list {
+                bytes_to_charlist(data)
+            } else {
+                Term::binary(data.clone())
+            };
             Term::tuple(vec![
                 atom(data_atom),
                 delivery.socket_term.clone(),
                 ip_tuple,
                 port_term,
-                Term::binary(data.clone()),
+                data_term,
             ])
         }
         SocketMessage::Closed => Term::tuple(vec![atom(closed_atom), delivery.socket_term.clone()]),
@@ -784,6 +796,16 @@ where
             atom(reason),
         ]),
     }
+}
+
+/// Convert datagram bytes to an Erlang charlist (`{mode, list}` payload).
+///
+/// Each byte becomes a small-integer cons cell, matching OTP's `{mode, list}`
+/// delivery where the UDP driver builds a list of byte values.
+fn bytes_to_charlist(data: &[u8]) -> Term {
+    data.iter().rev().fold(Term::nil(), |tail, &b| {
+        Term::cons(Term::int(b as i64), tail)
+    })
 }
 
 /// Convert an `IpAddr` to an OTP-style IP-address tuple term.
@@ -1011,5 +1033,82 @@ mod tests {
             matches!(&drained_b[0].message, SocketMessage::Data(b) if b == b"beta"),
             "VM B's drain returns only its own payload"
         );
+    }
+
+    /// `message_term` builds the active-mode UDP 5-tuple
+    /// `{udp, Socket, {A,B,C,D}, Port, Data}` with `Data` shaped by the live
+    /// `{mode, _}` flag: a binary in binary mode, a charlist in list mode --
+    /// byte-identical to the passive `recv` payload. OTP 29.0.1 differential:
+    /// `{udp, S, {127,0,0,1}, P, <<"hi">>}` (binary) /
+    /// `{udp, S, {127,0,0,1}, P, "hi"}` (list).
+    #[test]
+    fn udp_datagram_message_term_honours_mode() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4242);
+        let mk = |list: bool| PendingDelivery {
+            owner: test_pid(1),
+            socket_term: dummy_socket_term(),
+            kind: SocketKind::Udp,
+            message: SocketMessage::Datagram {
+                from,
+                data: b"hi".to_vec(),
+                list,
+            },
+            emit_passive: false,
+        };
+        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+        // Binary mode -> 5-tuple with a binary payload.
+        let bin = message_term(&mk(false), atom);
+        let bin_elems = match bin.view() {
+            dreamvm_term::ReprView::Tuple(es) => es.to_vec(),
+            other => panic!("expected a tuple, got {other:?}"),
+        };
+        assert_eq!(bin_elems.len(), 5, "UDP active message is a 5-tuple");
+        assert!(
+            matches!(bin_elems[0].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "udp"),
+            "first element is the udp atom"
+        );
+        // IP is a 4-tuple, NOT a string.
+        assert!(
+            matches!(bin_elems[2].view(), dreamvm_term::ReprView::Tuple(ip) if ip.len() == 4),
+            "IP is a 4-tuple {{127,0,0,1}}, got {:?}",
+            bin_elems[2]
+        );
+        assert!(
+            matches!(bin_elems[3].view(), dreamvm_term::ReprView::Int(4242)),
+            "port is the integer 4242, got {:?}",
+            bin_elems[3]
+        );
+        assert!(
+            matches!(bin_elems[4].view(), dreamvm_term::ReprView::Binary(b) if b == b"hi"),
+            "binary mode delivers a binary payload, got {:?}",
+            bin_elems[4]
+        );
+
+        // List mode -> same 5-tuple shape but a charlist payload.
+        let lst = message_term(&mk(true), atom);
+        let lst_elems = match lst.view() {
+            dreamvm_term::ReprView::Tuple(es) => es.to_vec(),
+            other => panic!("expected a tuple, got {other:?}"),
+        };
+        // Walk the charlist: [$h, $i].
+        let mut chars = Vec::new();
+        let mut cur = lst_elems[4].clone();
+        loop {
+            match cur.view() {
+                dreamvm_term::ReprView::Nil => break,
+                dreamvm_term::ReprView::Cons(h, t) => {
+                    match h.view() {
+                        dreamvm_term::ReprView::Int(n) => chars.push(n as u8),
+                        other => panic!("charlist element must be an int, got {other:?}"),
+                    }
+                    cur = t.clone();
+                }
+                other => panic!("list mode must deliver a proper charlist, got {other:?}"),
+            }
+        }
+        assert_eq!(chars, b"hi", "list mode delivers the bytes as a charlist");
     }
 }
