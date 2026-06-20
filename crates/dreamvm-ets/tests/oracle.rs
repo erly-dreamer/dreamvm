@@ -1907,7 +1907,7 @@ fn oracle_give_away_transfer_message_shape() {
     let id = reg
         .new_table(atom_term("t"), TableOptions::default(), owner.clone())
         .unwrap();
-    let tid = id.to_term();
+    let tid = reg.tid_term_for(id).unwrap();
     let msg = reg
         .give_away(&tid, &owner, new_owner.clone(), atom_term("gift_data"))
         .unwrap();
@@ -1921,8 +1921,13 @@ fn oracle_give_away_transfer_message_shape() {
         panic!("first element must be atom");
     };
     assert_eq!(tag.atom().as_str(), "ETS-TRANSFER");
-    // Second element: the table id.
-    assert!(matches!(elems[1].view(), ReprView::Int(_)));
+    // Second element: the table's reference tid (N5), not an integer.
+    assert!(
+        matches!(elems[1].view(), ReprView::Ref(_)),
+        "ETS-TRANSFER Tid must be a reference (N5), got {:?}",
+        elems[1]
+    );
+    assert_eq!(elems[1], tid, "ETS-TRANSFER Tid must be the table's tid");
     // Fourth element: gift_data.
     let ReprView::Atom(data) = elems[3].view() else {
         panic!("fourth element must be atom");
@@ -3460,35 +3465,177 @@ fn oracle_setopts_by_non_owner_raises_error() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn oracle_match_spec_compile_returns_opaque_form() {
-    // OTP: CMS = ets:match_spec_compile([{{'_','$1'},[],[foo]}]), is_reference(CMS).
-    // DREAM wraps in {'$dream_ms', Spec}.
-    let reg = EtsRegistry::new();
+fn oracle_match_spec_compile_returns_reference() {
+    // OTP 29.0.1: CMS = ets:match_spec_compile([{{'_','$1'},[],[foo]}]),
+    //   is_reference(CMS) =:= true.
+    // N5: DREAM mints an opaque reference (was {'$dream_ms', Spec}).
+    let mut reg = EtsRegistry::new();
     let spec = list(vec![tuple(vec![
         tuple(vec![atom_term("_"), atom_term("$1")]),
         nil(),
         list(vec![atom_term("foo")]),
     ])]);
     let cms = reg.match_spec_compile(&spec).unwrap();
-    // Must be a tuple whose first element is the internal tag.
-    let ReprView::Tuple(elems) = cms.view() else {
-        panic!("compiled MS must be a tuple, got {:?}", cms);
-    };
-    assert_eq!(elems.len(), 2);
-    match elems[0].view() {
-        ReprView::Atom(a) => assert!(
-            a.atom().as_str().starts_with('$'),
-            "compiled MS tag must start with '$'"
-        ),
-        other => panic!("expected atom tag, got {:?}", other),
-    }
+    assert!(
+        matches!(cms.view(), ReprView::Ref(_)),
+        "compiled MS must be a reference (is_reference=true), got {cms:?}"
+    );
+    assert!(
+        reg.is_compiled_ms(&cms),
+        "the minted reference must be recognised as a compiled ms"
+    );
 }
 
 #[test]
 fn oracle_match_spec_compile_bad_spec_raises_badarg() {
     // OTP: ets:match_spec_compile(not_a_list) -> error:badarg.
-    let reg = EtsRegistry::new();
+    let mut reg = EtsRegistry::new();
     assert!(reg.match_spec_compile(&atom_term("not_a_list")).is_err());
+}
+
+#[test]
+fn oracle_match_spec_run_resolves_reference_handle() {
+    // The minted reference must round-trip through match_spec_run/2 exactly
+    // as before -- N5 changes the handle repr (tuple -> ref), not the
+    // run semantics.
+    // OTP 29.0.1: CMS = ets:match_spec_compile([{{'$1','_'},[],['$1']}]),
+    //   [a] = ets:match_spec_run([{a,1}], CMS).
+    let mut reg = EtsRegistry::new();
+    let caller = make_pid(1);
+    let head = tuple(vec![atom_term("$1"), atom_term("_")]);
+    let spec = list(vec![tuple(vec![head, nil(), list(vec![atom_term("$1")])])]);
+    let cms = reg.match_spec_compile(&spec).unwrap();
+    assert!(
+        matches!(cms.view(), ReprView::Ref(_)),
+        "compiled MS must be a reference"
+    );
+    let items = list(vec![tuple(vec![atom_term("a"), int(1)])]);
+    let result = reg.match_spec_run(&items, &caller, &cms).unwrap();
+    assert_eq!(term_to_list_vec(&result), vec![atom_term("a")]);
+}
+
+#[test]
+fn oracle_is_compiled_ms_false_for_fabricated_reference() {
+    // A reference that did NOT come from match_spec_compile/1 is not a
+    // compiled MS. A user cannot forge OTP's magic ref either; N5 mirrors
+    // that by recognising only references the registry minted.
+    let mut reg = EtsRegistry::new();
+    // make_ref-style fabricated reference (not in the compiled_ms table).
+    let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+    let fab = erly_symbols::Ref::new(node, 0, &[7, 0, 0]).unwrap();
+    let fab_term = Term::reference(dreamvm_term::Ref::new(fab));
+    assert!(
+        !reg.is_compiled_ms(&fab_term),
+        "a fabricated reference must not be a compiled MS"
+    );
+    // And a genuine one is.
+    let spec = list(vec![tuple(vec![
+        atom_term("$1"),
+        nil(),
+        list(vec![atom_term("$1")]),
+    ])]);
+    let cms = reg.match_spec_compile(&spec).unwrap();
+    assert!(reg.is_compiled_ms(&cms));
+}
+
+// ---------------------------------------------------------------------------
+// ets:new/2 tid is a reference (N5, OTP 27+)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_new_anonymous_tid_is_a_reference() {
+    // OTP 29.0.1: is_reference(ets:new(t, [])) =:= true,
+    //   is_integer(ets:new(t, [])) =:= false.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = reg.tid_term_for(id).unwrap();
+    assert!(
+        matches!(tid.view(), ReprView::Ref(_)),
+        "anonymous ets tid must be a reference (is_reference=true), got {tid:?}"
+    );
+    assert!(
+        !matches!(tid.view(), ReprView::Int(_)),
+        "anonymous ets tid must NOT be an integer (is_integer=false)"
+    );
+}
+
+#[test]
+fn oracle_named_table_tid_is_the_atom_name_in_all_and_returns() {
+    // OTP 29.0.1: a named_table's `ets:new/2` return and its `ets:all/0`
+    // listing are the atom NAME (not the tid). Only the underlying
+    // ets:whereis/1 surfaces the reference. This pins the named/anonymous
+    // asymmetry N5 must preserve.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let opts = TableOptions {
+        named_table: true,
+        ..TableOptions::default()
+    };
+    let _id = reg
+        .new_table(atom_term("my_named"), opts, owner.clone())
+        .unwrap();
+    let all = reg.all_table_terms();
+    assert!(
+        all.contains(&atom_term("my_named")),
+        "ets:all/0 must list a named table under its atom name, got {all:?}"
+    );
+    assert!(
+        !all.iter().any(|t| matches!(t.view(), ReprView::Ref(_))),
+        "a named-only registry must surface no reference tids in ets:all/0"
+    );
+}
+
+#[test]
+fn oracle_reference_tid_resolves_for_every_op() {
+    // The reference tid `ets:new/2` returns must be usable for every
+    // `ets:*` op (insert/lookup/member/info/delete), matching OTP where the
+    // returned ref is the table handle.
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let id = reg
+        .new_table(atom_term("t"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let tid = reg.tid_term_for(id).unwrap();
+    reg.insert(&tid, &owner, tuple(vec![int(1), atom_term("a")]))
+        .unwrap();
+    let looked = reg.lookup(&tid, &owner, int(1)).unwrap();
+    assert_eq!(
+        term_to_list_vec(&looked),
+        vec![tuple(vec![int(1), atom_term("a")])],
+        "lookup via the reference tid must return the row"
+    );
+    assert_eq!(reg.member(&tid, &owner, int(1)).unwrap(), atom_term("true"));
+    // ets:all/0 lists the anonymous table under its reference tid.
+    assert!(
+        reg.all_table_terms().contains(&tid),
+        "ets:all/0 must list the anonymous table under its reference tid"
+    );
+    // After delete the reference no longer resolves.
+    reg.delete(&tid, &owner).unwrap();
+    assert!(
+        reg.lookup(&tid, &owner, int(1)).is_err(),
+        "a deleted table's reference tid must no longer resolve"
+    );
+}
+
+#[test]
+fn oracle_distinct_tables_get_distinct_reference_tids() {
+    // Two tables created back to back have distinct reference tids
+    // (OTP mints a fresh ref per table; term ordering distinguishes them).
+    let mut reg = EtsRegistry::new();
+    let owner = make_pid(1);
+    let a = reg
+        .new_table(atom_term("a"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let b = reg
+        .new_table(atom_term("b"), TableOptions::default(), owner.clone())
+        .unwrap();
+    let ta = reg.tid_term_for(a).unwrap();
+    let tb = reg.tid_term_for(b).unwrap();
+    assert_ne!(ta, tb, "distinct tables must have distinct reference tids");
 }
 
 #[test]
@@ -3498,7 +3645,7 @@ fn oracle_match_spec_run_applies_compiled_ms() {
     // Verified against OTP 29.0.1:
     //   CMS = ets:match_spec_compile([{{'$1','_'},[],[{{'$1',found}}]}]),
     //   [{foo,found}] = ets:match_spec_run([{foo,bar}], CMS).
-    let reg = EtsRegistry::new();
+    let mut reg = EtsRegistry::new();
     let caller = make_pid(1);
     // Build spec: [{{'$1','_'},[],[{{'$1',found}}]}]
     // Body {{...}} ctor: arity-1 tuple wrapping the inner tuple.
@@ -3524,7 +3671,7 @@ fn oracle_match_spec_run_filters_non_matching() {
     // OTP: items that don't match are excluded.
     // CMS = ets:match_spec_compile([{{a,'_'},[],[matched]}]),
     // [matched] = ets:match_spec_run([{a,1},{b,2}], CMS).
-    let reg = EtsRegistry::new();
+    let mut reg = EtsRegistry::new();
     let caller = make_pid(1);
     let head = tuple(vec![atom_term("a"), atom_term("_")]);
     let spec = list(vec![tuple(vec![

@@ -298,28 +298,27 @@ fn all_table_terms_returns_named_atom_and_anon_tid() {
     let mut terms = reg.all_table_terms();
     assert_eq!(terms.len(), 2, "must surface every table once");
 
-    // Sort by an arbitrary stable key for assertion: we expect one atom-shaped
-    // and one int-shaped (anon) entry.
+    // We expect one atom-shaped (named) and one reference-shaped (anon) entry.
+    // N5: the anonymous tid is an Erlang reference (OTP 27+), matching
+    // `is_reference(ets:new(t, []))` =:= true.
     let mut atoms = 0;
-    let mut ints = 0;
+    let mut refs = 0;
     for t in &terms {
         match t.view() {
             ReprView::Atom(a) => {
                 atoms += 1;
                 assert_eq!(a.atom().as_str(), "a_named_table");
             }
-            ReprView::Int(_) | ReprView::Tuple(_) => {
-                // TableId::to_term may render as an int or as a tuple wrapper
-                // depending on the registry's representation -- accept either,
-                // and verify it matches the anon id's own term.
-                ints += 1;
-                assert_eq!(*t, anon_id.to_term());
+            ReprView::Ref(_) => {
+                refs += 1;
+                // It must be the anon table's own reference tid.
+                assert_eq!(*t, reg.tid_term_for(anon_id).unwrap());
             }
             other => panic!("unexpected term shape: {other:?}"),
         }
     }
     assert_eq!(atoms, 1, "exactly one named-table atom");
-    assert_eq!(ints, 1, "exactly one anonymous tid");
+    assert_eq!(refs, 1, "exactly one anonymous reference tid");
     let _ = named_id;
     let _ = terms.pop();
 }

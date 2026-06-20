@@ -32,16 +32,12 @@
 //! ## Findings
 //!
 //! Clean sweep: every deterministic probe is byte-identical to OTP 29.0.1.
-//! The one observable divergence found during the sweep is cosmetic and
-//! out-of-scope: a chunked `select/3` / `match/3` continuation embeds the
-//! compiled match-spec, which DREAM represents as the structurally-inspectable
-//! `{'$dream_ms', SourceSpec}` wrapper rather than OTP's opaque
-//! `#Ref<>`-backed compiled-match-spec. That is the known N5 magic-ref-repr
-//! residual (see `docs/crates/dreamvm-ets.md`), surfacing through dets rather
-//! than a dets-specific bug; the continuation still round-trips correctly
-//! within DREAM (the drain probes prove it). The full continuation term is
-//! therefore *not* printed here -- it also carries a node-local pid + ref whose
-//! decimal rendering is not portable across VMs.
+//! A chunked `select/3` / `match/3` continuation embeds the compiled
+//! match-spec, which DREAM now represents as an opaque `#Ref<>`-backed handle
+//! exactly like OTP (the N5 magic-ref-repr residual is closed; see
+//! `docs/crates/dreamvm-ets.md`). The full continuation term is still *not*
+//! printed here -- it carries a node-local pid + ref whose decimal rendering is
+//! not portable across VMs.
 //!
 //! ## Why differential, not golden
 //!

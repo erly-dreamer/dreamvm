@@ -20,8 +20,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{Ref as DreamRef, ReprView, Term, next_ref_counter, ref_counter_words};
 use erly_symbols::Pid as ErlPid;
+use erly_symbols::Ref as ErlRef;
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{ApplyFunContinuation, BifReturn, EtsFoldKind};
@@ -134,6 +135,26 @@ impl TableId {
     }
 }
 
+/// Mint a fresh node-local Erlang reference from the VM-wide ref counter.
+///
+/// Used for the ETS tid (`ets:new/2`) and the compiled match-spec handle
+/// (`ets:match_spec_compile/1`), both of which OTP represents as references
+/// (a magic ref in C BEAM). The node slot is the `nonode@nohost` boot
+/// sentinel: an ETS tid / compiled-MS ref is a node-local identity that never
+/// legitimately crosses the wire as a usable handle, and a creation-0 local
+/// ref renders its channel slot as `0` (local) regardless of the node atom --
+/// the same convention `make_ref/0` / `fresh_ref` use.
+///
+/// OTP source: `erl_db.c::make_tid` (a small magic ref) and
+/// `erl_db.c::ets_match_spec_compile_1` (a magic-binary ref).
+fn mint_local_ref() -> ErlRef {
+    let counter = next_ref_counter();
+    let (lo, hi) = ref_counter_words(counter);
+    let node =
+        erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is a valid atom");
+    ErlRef::new(node, 0, &[lo, hi, 0]).expect("mint_local_ref: valid ref inputs")
+}
+
 // ---------------------------------------------------------------------------
 // EtsRegistry
 // ---------------------------------------------------------------------------
@@ -150,6 +171,24 @@ pub struct EtsRegistry {
     ///
     /// Only populated for tables created with `named_table` option.
     named: HashMap<String, TableId>,
+    /// The externally-visible tid term (an Erlang reference) minted for each
+    /// table at creation. This is the value `ets:new/2` returns to user code
+    /// (`is_reference(Tid)` is `true`, matching OTP 27+); `tid_term_for`
+    /// hands it back to BIF shims and the `ets:all/0` / `whereis` / ETS-TRANSFER
+    /// surfaces. N5 (ADR 0013 section 3); OTP `erl_db.c::make_tid`.
+    tid_refs: HashMap<TableId, Term>,
+    /// Reverse index: the minted tid ref -> `TableId`, keyed on the canonical
+    /// `erly_symbols::Ref` (creation-free local identity). `resolve` consults
+    /// this so every `ets:*` BIF accepts the reference tid. The integer-tid
+    /// form (`TableId::to_term`) remains accepted as an internal round-trip
+    /// shim for in-VM controllers that hold a `TableId` directly.
+    ref_to_id: HashMap<ErlRef, TableId>,
+    /// Compiled match-spec store: a minted reference (`ets:match_spec_compile/1`)
+    /// -> the source spec it was compiled from. The reference is opaque and
+    /// `is_reference`-true like OTP's magic ref; `match_spec_run/2` and
+    /// `is_compiled_ms/1` resolve it here. N5 (ADR 0013 section 3); OTP
+    /// `erl_db.c::ets_match_spec_compile_1` (a magic-binary ref).
+    compiled_ms: HashMap<ErlRef, Term>,
     /// Monotonically increasing ID counter.
     next_id: u64,
     /// Maximum number of simultaneously existing tables (`+e`).
@@ -175,6 +214,9 @@ impl EtsRegistry {
         Self {
             tables: HashMap::new(),
             named: HashMap::new(),
+            tid_refs: HashMap::new(),
+            ref_to_id: HashMap::new(),
+            compiled_ms: HashMap::new(),
             next_id: 1,
             max_tables: Self::DEFAULT_MAX_TABLES,
         }
@@ -250,7 +292,24 @@ impl EtsRegistry {
             self.named.insert(name_str, id);
         }
         self.tables.insert(id, arc);
+
+        // Mint the externally-visible reference tid and index it both ways.
+        // OTP `ets:new/2` returns a reference for an anonymous table (the
+        // named-table return is the atom name, handled at the BIF shim).
+        let er = mint_local_ref();
+        self.ref_to_id.insert(er.clone(), id);
+        self.tid_refs.insert(id, Term::reference(DreamRef::new(er)));
+
         Ok(id)
+    }
+
+    /// The externally-visible tid term (an Erlang reference) for a table.
+    ///
+    /// This is the value `ets:new/2` returns to user code for an anonymous
+    /// table, and what `ets:all/0` / `ets:whereis/1` / the ETS-TRANSFER message
+    /// report. `None` only for an unknown id. N5 (ADR 0013 section 3).
+    pub fn tid_term_for(&self, id: TableId) -> Option<Term> {
+        self.tid_refs.get(&id).cloned()
     }
 
     // -----------------------------------------------------------------------
@@ -272,13 +331,23 @@ impl EtsRegistry {
 
     /// Resolve a `Term` to an `Arc<RwLock<Table>>`.
     ///
-    /// Accepts either a `TableId` integer or (for named tables) an atom name.
+    /// Accepts a reference tid (the value `ets:new/2` hands user code, N5),
+    /// an integer tid (the internal round-trip form in-VM controllers build
+    /// from a `TableId`), or (for named tables) an atom name.
     pub fn resolve(&self, tid_term: &Term) -> Result<Arc<RwLock<Table>>, EtsError> {
-        // Try numeric TableId first.
+        // Try the reference tid first (the OTP-faithful external form).
+        if let ReprView::Ref(r) = tid_term.view() {
+            return self
+                .ref_to_id
+                .get(r.inner())
+                .and_then(|id| self.get_by_id(*id))
+                .ok_or(EtsError::NoSuchTable);
+        }
+        // Then the integer tid (internal controller round-trip shim).
         if let Some(id) = TableId::from_term(tid_term) {
             return self.get_by_id(id).ok_or(EtsError::NoSuchTable);
         }
-        // Try named table lookup via atom.
+        // Finally a named table lookup via atom.
         if let Some(name) = atom_name_str(tid_term) {
             return self.get_by_name(&name).ok_or(EtsError::NoSuchTable);
         }
@@ -314,6 +383,12 @@ impl EtsRegistry {
             && let Some(s) = atom_name_str(name)
         {
             self.named.remove(&s);
+        }
+        // Drop the tid ref both ways so a stale ref no longer resolves.
+        if let Some(tid_term) = self.tid_refs.remove(&id)
+            && let ReprView::Ref(r) = tid_term.view()
+        {
+            self.ref_to_id.remove(r.inner());
         }
         Ok(())
     }
@@ -409,8 +484,10 @@ impl EtsRegistry {
                         t.owner = heir_pid.clone();
                     }
                     // Build the ETS-TRANSFER message:
-                    // {'ETS-TRANSFER', TableId, FromPid, HeirData}
-                    let msg = ets_transfer_msg(id, owner.clone(), data.as_term().clone());
+                    // {'ETS-TRANSFER', Tid, FromPid, HeirData}. The tid is the
+                    // reference form (N5) the table was minted with.
+                    let tid_term = self.tid_term_for(id).unwrap_or_else(|| id.to_term());
+                    let msg = ets_transfer_msg(tid_term, owner.clone(), data.as_term().clone());
                     transfers.push((heir_pid, msg));
                 }
             }
@@ -483,7 +560,9 @@ impl EtsRegistry {
             let mut t = arc.write().unwrap();
             t.owner = new_owner.clone();
         }
-        let msg = ets_transfer_msg(id, caller.clone(), gift_data);
+        // Embed the reference tid (N5) the table was minted with.
+        let tid_term = self.tid_term_for(id).unwrap_or_else(|| id.to_term());
+        let msg = ets_transfer_msg(tid_term, caller.clone(), gift_data);
         Ok((new_owner, msg))
     }
 
@@ -512,7 +591,7 @@ impl EtsRegistry {
             // OTP 29.0.1.
             match &t.name {
                 Some(name_term) if t.options.named_table => out.push(name_term.clone()),
-                _ => out.push(id.to_term()),
+                _ => out.push(self.tid_term_for(*id).unwrap_or_else(|| id.to_term())),
             }
         }
         out
@@ -1991,10 +2070,17 @@ impl EtsRegistry {
     /// Compile a match specification into a compiled form that can be passed
     /// to `match_spec_run/2`.
     ///
-    /// Returns an opaque term (`{'$dream_ms', <source_spec>}`) that encodes
-    /// the original match-spec source.  `match_spec_run/2` decodes this and
-    /// recompiles for each call.  This is correct because `MatchSpec` is not
-    /// `Term`-encodable (it's a Rust IR), so DREAM re-compiles on demand.
+    /// Returns an opaque Erlang reference (`is_reference/1` is `true`, matching
+    /// OTP's magic ref) that resolves to the source spec via the registry's
+    /// `compiled_ms` side table.  `match_spec_run/2` looks the source up and
+    /// recompiles for each call -- correct because `MatchSpec` is a Rust IR,
+    /// not `Term`-encodable, so DREAM re-compiles on demand.
+    ///
+    /// N5 (ADR 0013 section 3): the handle is now an opaque reference rather
+    /// than the structurally-inspectable `{'$dream_ms', Spec}` wrapper, so a
+    /// user cannot forge or inspect it -- exactly OTP's contract.  This also
+    /// closes the `dets` continuation cosmetic gap (a chunked continuation now
+    /// carries `{match_spec, #Ref<>}` like OTP, not the wrapper).
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::match_spec_compile/1` (line 1185);
     /// the actual compilation is in `erts/emulator/beam/erl_db_util.c::db_match_compile`.
@@ -2002,12 +2088,13 @@ impl EtsRegistry {
     /// `match_spec_compile` is only a performance optimisation -- the spec is
     /// intended to be compiled once and reused across many calls.  OTP itself
     /// states "the compiled form is only valid in the current session" (docs).
-    pub fn match_spec_compile(&self, spec_term: &Term) -> Result<Term, EtsError> {
+    pub fn match_spec_compile(&mut self, spec_term: &Term) -> Result<Term, EtsError> {
         // Validate: attempt to compile; reject malformed specs with badarg.
         compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
-        // Return an opaque wrapper: {'$dream_ms', OriginalSpec}.
-        let tag = atom_term(COMPILED_MS_TAG);
-        Ok(Term::tuple(vec![tag, spec_term.clone()]))
+        // Mint an opaque reference handle and remember its source spec.
+        let er = mint_local_ref();
+        self.compiled_ms.insert(er.clone(), spec_term.clone());
+        Ok(Term::reference(DreamRef::new(er)))
     }
 
     // -----------------------------------------------------------------------
@@ -2026,20 +2113,25 @@ impl EtsRegistry {
     /// forge a magic ref, so in C BEAM the embedded program is always valid by
     /// construction.
     ///
-    /// DREAM's compiled MS is the structurally-inspectable wrapper
-    /// `{'$dream_ms', OriginalSpec}` rather than an opaque magic ref (see the
-    /// repr note on [`EtsRegistry::match_spec_compile`]).  To mirror OTP's
-    /// "always a genuine program" guarantee against a term a user *could*
-    /// hand-construct, the recognizer requires both the wrapper shape and that
-    /// the embedded spec actually compiles -- a forged `{'$dream_ms', <junk>}`
-    /// returns `false`, matching the contract that only the genuine compiled
-    /// form is `true`.  A magic-ref-backed repr that makes the wrapper
-    /// unforgeable is tracked as the N5 residual; see `docs/crates/dreamvm-ets.md`.
+    /// DREAM's compiled MS is now an opaque reference (N5) backed by the
+    /// registry's `compiled_ms` side table -- a user cannot forge it, exactly
+    /// like OTP's magic ref.  The recognizer returns `true` iff `term` is a
+    /// reference present in that table (a genuine `match_spec_compile/1`
+    /// result); any other term, including a raw match-spec list or a fabricated
+    /// reference, returns `false`.
     pub fn is_compiled_ms(&self, term: &Term) -> bool {
-        match decode_compiled_ms(term) {
-            Some(source) => compile_match_spec(source).is_ok(),
-            None => false,
-        }
+        self.compiled_ms_source(term).is_some()
+    }
+
+    /// Resolve a compiled-MS handle to its source spec.
+    ///
+    /// Returns the stored source for a genuine `match_spec_compile/1`
+    /// reference, or `None` for anything else.
+    fn compiled_ms_source(&self, term: &Term) -> Option<&Term> {
+        let ReprView::Ref(r) = term.view() else {
+            return None;
+        };
+        self.compiled_ms.get(r.inner())
     }
 
     // -----------------------------------------------------------------------
@@ -2066,7 +2158,9 @@ impl EtsRegistry {
         caller: &ErlPid,
         compiled_ms: &Term,
     ) -> Result<Term, EtsError> {
-        let spec_source = decode_compiled_ms(compiled_ms).ok_or(EtsError::BadArg)?;
+        let spec_source = self
+            .compiled_ms_source(compiled_ms)
+            .ok_or(EtsError::BadArg)?;
         let ms = compile_match_spec(spec_source).map_err(|_| EtsError::BadArg)?;
         let items = term_to_list(list_term).ok_or(EtsError::BadArg)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
@@ -2308,35 +2402,10 @@ fn atom_name_str(t: &Term) -> Option<String> {
 ///
 /// OTP source: `erl_db.c::send_ets_transfer` -- builds a 4-tuple message
 /// and sends it to the heir process.
-fn ets_transfer_msg(id: TableId, from: ErlPid, data: Term) -> Term {
+fn ets_transfer_msg(tid_term: Term, from: ErlPid, data: Term) -> Term {
     let tag = atom_term("ETS-TRANSFER");
-    let tid_term = id.to_term();
     let from_term = pid_term(from);
     Term::tuple(vec![tag, tid_term, from_term, data])
-}
-
-/// Internal tag atom for the compiled match-spec opaque wrapper returned by
-/// `ets:match_spec_compile/1`.
-///
-/// The `$` prefix keeps it out of any user namespace.  The full form is
-/// `{'$dream_ms', OriginalSpec}`.
-const COMPILED_MS_TAG: &str = "$dream_ms";
-
-/// Decode a compiled match-spec produced by [`EtsRegistry::match_spec_compile`].
-///
-/// Returns a reference to the embedded source-spec term, or `None` if `t` is
-/// not a well-formed DREAM compiled-MS term.
-fn decode_compiled_ms(t: &Term) -> Option<&Term> {
-    let ReprView::Tuple(elems) = t.view() else {
-        return None;
-    };
-    if elems.len() != 2 {
-        return None;
-    }
-    if atom_name_str(&elems[0]).as_deref() != Some(COMPILED_MS_TAG) {
-        return None;
-    }
-    Some(&elems[1])
 }
 
 /// Internal tag atom for a `select/3` continuation.
@@ -4903,15 +4972,20 @@ mod tests {
         let id = reg
             .new_table(atom("orig"), default_opts(), owner.clone())
             .unwrap();
-        let tid = id.to_term();
+        // N5: the tid is the minted reference, not an integer.
+        let tid = reg.tid_term_for(id).unwrap();
+        assert!(
+            matches!(tid.view(), ReprView::Ref(_)),
+            "anonymous tid must be a reference (N5)"
+        );
         let result = reg.rename(&tid, &owner, atom("newname")).unwrap();
         // Return value is the tid, not the new atom.
         assert_eq!(result, tid, "rename of unnamed table must return the tid");
-        // ets:all/0 must list the tid, never the synthetic atom.
+        // ets:all/0 must list the tid (a reference), never the synthetic atom.
         let all = reg.all_table_terms();
         assert!(
             all.contains(&tid),
-            "ets:all/0 must list the unnamed table's tid"
+            "ets:all/0 must list the unnamed table's reference tid"
         );
         assert!(
             !all.iter()
@@ -5133,29 +5207,29 @@ mod tests {
     // re-derives the compiled form from the tag's payload.
     // -----------------------------------------------------------------------
 
-    /// `match_spec_compile/1` accepts a valid spec and returns an opaque term.
+    /// `match_spec_compile/1` accepts a valid spec and returns an opaque
+    /// reference (N5): `is_reference(CMS)` is `true` and `is_compiled_ms(CMS)`
+    /// recognises it. OTP 29.0.1 returns a magic ref the same way.
     #[test]
-    fn match_spec_compile_valid_spec_returns_opaque_term() {
-        let reg = EtsRegistry::new();
+    fn match_spec_compile_valid_spec_returns_reference() {
+        let mut reg = EtsRegistry::new();
         let head = tuple(vec![atom("$1"), atom("_")]);
         let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("$1")])]);
         let compiled = reg.match_spec_compile(&spec).unwrap();
-        // Must be a 2-tuple {'$dream_ms', _}.
-        let ReprView::Tuple(elems) = compiled.view() else {
-            panic!("compiled ms must be a tuple, got {compiled:?}");
-        };
-        assert_eq!(elems.len(), 2);
         assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "$dream_ms"),
-            "first element must be '$dream_ms', got {:?}",
-            elems[0]
+            matches!(compiled.view(), ReprView::Ref(_)),
+            "compiled ms must be a reference (is_reference=true), got {compiled:?}"
+        );
+        assert!(
+            reg.is_compiled_ms(&compiled),
+            "the minted reference must be recognised as a compiled ms"
         );
     }
 
     /// `match_spec_compile/1` rejects a malformed spec with badarg.
     #[test]
     fn match_spec_compile_malformed_spec_raises_badarg() {
-        let reg = EtsRegistry::new();
+        let mut reg = EtsRegistry::new();
         // A non-list is not a valid spec.
         let result = reg.match_spec_compile(&atom("not_a_list"));
         assert_eq!(result, Err(EtsError::BadArg));
@@ -5167,7 +5241,7 @@ mod tests {
     /// return the body value.
     #[test]
     fn match_spec_run_filters_and_returns_body_values() {
-        let reg = EtsRegistry::new();
+        let mut reg = EtsRegistry::new();
         let caller = make_pid(1);
         // Spec: [{{'$1', _}, [], ['$1']}] -- extract first element of 2-tuples.
         let head = tuple(vec![atom("$1"), atom("_")]);
@@ -5199,7 +5273,7 @@ mod tests {
 
     #[test]
     fn match_spec_run_self_guard_sees_caller_pid() {
-        let reg = EtsRegistry::new();
+        let mut reg = EtsRegistry::new();
         let caller = make_pid(7);
         let other = make_pid(8);
         let caller_term = pid_term(caller.clone());
@@ -5225,7 +5299,7 @@ mod tests {
 
     #[test]
     fn match_spec_run_node_body_sees_caller_node() {
-        let reg = EtsRegistry::new();
+        let mut reg = EtsRegistry::new();
         let caller = make_pid(7);
 
         // OTP 29.0.1:
@@ -5246,7 +5320,7 @@ mod tests {
     /// `match_spec_run/2` on an empty list returns an empty list.
     #[test]
     fn match_spec_run_empty_list_returns_empty() {
-        let reg = EtsRegistry::new();
+        let mut reg = EtsRegistry::new();
         let caller = make_pid(1);
         let head = tuple(vec![atom("_")]);
         let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);

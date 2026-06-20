@@ -97,6 +97,15 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   `ETS_HO_BIF_REGISTRY`):
   - `ets:new/2` -- table creation with full option parsing
     (`parse_table_options` is a public export for BIF dispatch callers).
+    For an anonymous table the return is a **reference** tid (N5; OTP 27+,
+    `is_reference(ets:new(t, []))` is `true`), minted at creation and indexed
+    both ways (`tid -> TableId`, `TableId -> tid`) so every `ets:*` BIF resolves
+    it. With `named_table` the return is the atom name (unchanged), and the
+    underlying reference tid is reachable via `ets:whereis/1`. The integer-tid
+    form (`TableId::to_term`) is still *accepted* by `resolve` as an internal
+    round-trip shim for in-VM controllers that hold a `TableId` directly (e.g.
+    the AC / logger tables in `dreamvm-sched`); it is never the value handed to
+    user BEAM code. OTP: `erl_db.c::make_tid`.
   - `ets:insert/2` -- single tuple or list of tuples; returns `true`.
   - `ets:insert_new/2` -- insert only if no key already exists *in the
     table*; returns `true` on success, `false` if any key is already
@@ -106,9 +115,9 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
     keys returns `true` and inserts them with the table's own collision
     rule (set/ordered_set last-wins). OTP: `erl_db.c::ets_insert_new_2`.
   - `ets:all/0` -- list every visible table: the atom name for named
-    tables, the tid otherwise. OTP: `erl_db.c::ets_all_0`.
-  - `ets:whereis/1` -- resolve a named table to its tid, or `undefined`.
-    OTP: `ets.erl::whereis/1`.
+    tables, the reference tid otherwise (N5). OTP: `erl_db.c::ets_all_0`.
+  - `ets:whereis/1` -- resolve a named table to its reference tid (N5; usable
+    for every `ets:*` op), or `undefined`. OTP: `ets.erl::whereis/1`.
   - `ets:lookup/2` -- returns BEAM list of matching objects.
   - `ets:lookup_element/3` -- 1-based element extraction.
   - `ets:lookup_element/4` -- 1-based element extraction with default on
@@ -222,30 +231,29 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
     creation-only and raise `badarg` here, as does any other key. Owner-only.
     OTP: `erl_db.c::ets_setopts_2` (the option switch has only `am_heir` and
     `am_protection` arms; everything else hits `default: goto badarg`).
-  - `ets:match_spec_compile/1` -- compile a match-spec into an opaque form
-    `{'$dream_ms', SourceSpec}`. Validates by compiling; the source is stored
-    for re-compilation by `match_spec_run/2`. Term-round-trip safe (no embedded
-    native pointers). OTP: `ets.erl::match_spec_compile/1`.
-  - `ets:is_compiled_ms/1` -- `true` iff the term is a genuine compiled
-    match-spec (the `{'$dream_ms', SourceSpec}` wrapper whose embedded source
-    still compiles), `false` for everything else -- in particular a *raw*
-    (uncompiled) match-spec list is `false`. OTP's
-    `erl_db.c::ets_is_compiled_ms_1` tests for an internal magic ref backed by
-    a compiled match-prog binary (`erts_db_get_match_prog_binary`); a user
-    cannot forge a magic ref, so the embedded program is always valid by
-    construction. DREAM's compiled MS is a structurally-inspectable tuple a
-    user *could* hand-build, so the recognizer additionally requires the
-    embedded spec to compile -- a forged `{'$dream_ms', <junk>}` returns
-    `false`, mirroring OTP's "always a genuine program" guarantee. Making the
-    wrapper unforgeable (an opaque/magic-ref `Term` variant) is the N5
-    magic-ref-repr residual and is deliberately out of this BIF's scope.
-    OTP: `ets.erl::is_compiled_ms/1` + `erl_db.c::ets_is_compiled_ms_1`.
-    The N5 wrapper also surfaces through `dets`: a chunked `dets:select/3` /
-    `dets:match/3` continuation embeds the compiled match-spec, so OTP's
-    continuation carries `{match_spec, #Ref<>}` where DREAM carries
-    `{match_spec, {'$dream_ms', SourceSpec}}`. The continuation still
-    round-trips correctly within DREAM; only its printed form differs. Closing
-    N5 closes the dets-continuation cosmetic gap with it.
+  - `ets:match_spec_compile/1` -- compile a match-spec into an opaque
+    **reference** handle (N5; `is_reference/1` is `true`, matching OTP's magic
+    ref). Validates by compiling, mints a node-local reference, and stores
+    `ref -> SourceSpec` in the registry's `compiled_ms` side table for
+    re-compilation by `match_spec_run/2`. The handle is opaque and not
+    term-inspectable -- a user cannot forge or destructure it, exactly OTP's
+    contract. OTP: `ets.erl::match_spec_compile/1` +
+    `erl_db.c::ets_match_spec_compile_1` (a magic-binary ref).
+  - `ets:is_compiled_ms/1` -- `true` iff the term is a reference present in the
+    registry's `compiled_ms` side table (a genuine `match_spec_compile/1`
+    result), `false` for everything else -- in particular a *raw* (uncompiled)
+    match-spec list, an arbitrary term, or a fabricated reference is `false`.
+    OTP's `erl_db.c::ets_is_compiled_ms_1` tests for an internal magic ref
+    backed by a compiled match-prog binary (`erts_db_get_match_prog_binary`);
+    a user cannot forge a magic ref, so the embedded program is always valid by
+    construction. DREAM mirrors this exactly: only references the registry
+    minted are recognised, so a forged reference returns `false`. N5 (ADR 0013
+    section 3) closed the prior structurally-inspectable `{'$dream_ms', Spec}`
+    wrapper. OTP: `ets.erl::is_compiled_ms/1` + `erl_db.c::ets_is_compiled_ms_1`.
+    The compiled-MS reference also surfaces through `dets`: a chunked
+    `dets:select/3` / `dets:match/3` continuation embeds the compiled match-spec,
+    so both OTP and DREAM now carry `{match_spec, #Ref<>}`. Closing N5 closed the
+    dets-continuation cosmetic gap with it.
   - `ets:match_spec_run/2` -- apply a compiled match-spec to each element of a
     list; returns the results of matching elements. Decodes the compiled form
     and recompiles for each call. OTP: `ets.erl::match_spec_run/2` +
@@ -543,6 +551,14 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
 ## Definition of done
 
 - [x] Four table types functional with correct OTP access semantics.
+- [x] Anonymous `ets:new/2` returns a **reference** tid (N5, ADR 0013 section 3;
+      `is_reference(ets:new(t, []))` is `true`, `is_integer` is `false`, matching
+      OTP 27+). Minted at creation, indexed both ways, resolved by every
+      `ets:*` BIF; the named-table atom return is unchanged; the integer-tid
+      form stays an accepted internal round-trip shim. `ets:all/0` /
+      `ets:whereis/1` / the ETS-TRANSFER message all surface the reference.
+      Verified live vs OTP 29.0.1; oracle entries + 5 oracle tests;
+      red-before-green confirmed.
 - [x] Core BIF set implemented and passing the differential oracle (37 regular
       + 2 HO BIFs; all oracle tests green).
 - [x] Match-spec compiler and evaluator for `ets:select/2` (wired, not a stub).
@@ -605,8 +621,9 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
 - [x] `ets:setopts/2` -- post-creation option mutation: heir and protection
       only (concurrency options are creation-only, rejected with `badarg`
       like OTP) (v0.6 BIF surface chunk).
-- [x] `ets:match_spec_compile/1` -- compile a match-spec into an opaque form
-      (v0.6 BIF surface chunk).
+- [x] `ets:match_spec_compile/1` -- compile a match-spec into an opaque
+      reference handle (`is_reference/1` true, N5; was an inspectable wrapper)
+      (v0.6 BIF surface chunk + N5).
 - [x] `ets:match_spec_run/2` -- run a compiled match-spec against a list
       (v0.6 BIF surface chunk).
 - [x] `ets:repair_continuation/2` -- restore a select continuation; DREAM

@@ -2257,3 +2257,36 @@ ets:insert(T, {{a,b}, v}),
 """
 expected_value = "1"
 otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:insert(T,{{a,b},v}), ets:select_replace(T,[{{'$1','$2'},[],[{{'$1',changed}}]}]) end)()"
+
+[[entries]]
+name = "new_anonymous_tid_is_a_reference"
+bif = "new"
+description = "ets:new/2 on an anonymous table returns an Erlang reference tid (OTP 27+, N5); is_reference is true and is_integer is false"
+otp_verification = """
+true = is_reference(ets:new(t, [])),
+false = is_integer(ets:new(t2, [])).
+"""
+expected_value = "true"
+otp_expr = "(fun() -> is_reference(ets:new(t, [])) end)()"
+
+[[entries]]
+name = "new_named_table_returns_the_atom_name"
+bif = "new"
+description = "ets:new/2 with named_table returns the atom name (not a reference); only the named/anonymous tid asymmetry, preserved by N5"
+otp_verification = """
+true = is_atom(ets:new(named, [named_table])).
+"""
+expected_value = "true"
+otp_expr = "(fun() -> is_atom(ets:new(named, [named_table])) end)()"
+
+[[entries]]
+name = "match_spec_compile_returns_a_reference"
+bif = "match_spec_compile"
+description = "ets:match_spec_compile/1 returns an opaque reference (a magic ref in C BEAM, N5); is_reference is true and is_compiled_ms recognises it"
+otp_verification = """
+CMS = ets:match_spec_compile([{a,[],[true]}]),
+true = is_reference(CMS),
+true = ets:is_compiled_ms(CMS).
+"""
+expected_value = "true"
+otp_expr = "(fun() -> is_reference(ets:match_spec_compile([{a,[],[true]}])) end)()"

@@ -150,21 +150,23 @@ fn shim_new_2(
     let opts = parse_table_options(&args[1]).map_err(|e| e.into_exception())?;
     let named = opts.named_table;
     // new_table mutates the directory (tables, named, next_id): write lock.
-    let id = ets
-        .write()
-        .expect("ets registry lock poisoned")
+    let mut guard = ets.write().expect("ets registry lock poisoned");
+    let id = guard
         .new_table(args[0].clone(), opts, caller.clone())
         .map_err(|e| e.into_exception())?;
     // OTP `ets:new/2` (`erl_db.c::ets_new_2`): with the `named_table`
     // option the return value is the table's atom `Name` (not the Tid);
-    // without it, the return is the Tid. Callers like
+    // without it, the return is the Tid -- a reference since OTP 27+
+    // (`is_reference(Tid)` is `true`, N5). Callers like
     // `code_server.erl:95` `Db = ets:whereis(ets:new(?moddb, [named_table,
-    // protected]))` depend on this -- ets:whereis(Tid) raises badarg
+    // protected]))` depend on the named form -- ets:whereis(Tid) raises badarg
     // (whereis expects an atom name).
     if named {
         Ok(args[0].clone())
     } else {
-        Ok(id.to_term())
+        Ok(guard
+            .tid_term_for(id)
+            .expect("freshly created table must carry a tid ref"))
     }
 }
 
@@ -277,19 +279,18 @@ fn shim_whereis_1(
     debug_assert_eq!(args.len(), 1);
     // OTP `ets_whereis_1` (`erl_db.c::ets_whereis_1`): non-atom arg ->
     // badarg; atom with no named table -> `undefined`; atom with a named
-    // table -> the tid.
+    // table -> the tid reference (N5; usable for every `ets:*` op).
     let name = match args[0].view() {
         ReprView::Atom(idx) => idx.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    match ets
-        .read()
-        .expect("ets registry lock poisoned")
-        .get_by_name(&name)
-    {
+    let guard = ets.read().expect("ets registry lock poisoned");
+    match guard.get_by_name(&name) {
         Some(arc) => {
-            let id = arc.read().expect("ets table lock poisoned").id;
-            Ok(TableId(id).to_term())
+            let id = TableId(arc.read().expect("ets table lock poisoned").id);
+            Ok(guard
+                .tid_term_for(id)
+                .expect("named table must carry a tid ref"))
         }
         None => Ok(atom_term("undefined")),
     }
@@ -913,7 +914,8 @@ fn shim_match_spec_compile_1(
     ets: &RwLock<EtsRegistry>,
 ) -> Result<Term, Exception> {
     debug_assert_eq!(args.len(), 1);
-    ets.read()
+    // match_spec_compile mints + stores a reference handle: write lock.
+    ets.write()
         .expect("ets registry lock poisoned")
         .match_spec_compile(&args[0])
         .map_err(|e| e.into_exception())
@@ -2297,12 +2299,10 @@ mod tests {
     #[test]
     fn whereis_resolves_named_table_to_tid() {
         // `ets:whereis/1` maps a name -> tid (that's the BIF's job).
-        // Iter 32 changed `ets:new(Name, [named_table, ...])`'s *own* return
-        // shape from the tid to the atom `Name` (OTP-faithful); the
-        // `new_table` internal API used here still returns the tid, so the
-        // whereis(name) -> tid mapping under test is unaffected. Renamed
-        // from `whereis_returns_tid_for_named_table` -- the prior name read
-        // as if it pinned `ets:new`'s return shape too, which it does not.
+        // N5: the tid is now an Erlang reference (OTP 27+,
+        // `is_reference(ets:whereis(named))` is `true`), and that reference
+        // resolves back to the same table for every op. This test pins both:
+        // the whereis result is a reference, and it points at the created table.
         let ets = make_ets();
         let opts = crate::TableOptions {
             named_table: true,
@@ -2314,10 +2314,21 @@ mod tests {
             .new_table(atom_arg("logger_cfg"), opts, caller_pid())
             .expect("create named table");
         let res = shim_whereis_1(&caller_pid(), &[atom_arg("logger_cfg")], &ets).unwrap();
+        assert!(
+            matches!(res.view(), ReprView::Ref(_)),
+            "whereis must return a reference tid (N5), got {res:?}",
+        );
+        // The reference must resolve to the same table the name does.
+        let by_ref = ets.read().unwrap().resolve(&res).expect("ref resolves");
+        let by_name = ets
+            .read()
+            .unwrap()
+            .get_by_name("logger_cfg")
+            .expect("name resolves");
         assert_eq!(
-            TableId::from_term(&res),
-            Some(created),
-            "whereis must return the tid for a named table",
+            by_ref.read().unwrap().id,
+            by_name.read().unwrap().id,
+            "the whereis reference must point at the named table (id {created:?})",
         );
     }
 
@@ -2423,10 +2434,11 @@ mod tests {
 
     #[test]
     fn is_compiled_ms_false_for_forged_wrapper_with_bad_spec() {
-        // A hand-built `{'$dream_ms', <non-compilable>}` is not a genuine
-        // compiled MS: it never came out of match_spec_compile/1, so the
-        // embedded spec does not compile. Mirrors OTP's "the magic ref always
-        // holds a valid program" guarantee against a forgeable wrapper.
+        // Under N5 the compiled MS is an opaque reference backed by the
+        // registry side table; a user cannot forge it. A hand-built tuple
+        // (the old `{'$dream_ms', _}` shape) never came out of
+        // match_spec_compile/1, so it is not recognised -- exactly OTP's
+        // "the magic ref always holds a valid program" guarantee.
         let table = EtsBifTable::new();
         let ets = make_ets();
         let forged = Term::tuple(vec![atom_arg("$dream_ms"), Term::int(7)]);
