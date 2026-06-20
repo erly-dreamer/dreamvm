@@ -744,18 +744,13 @@ over a 10x input): each charged ~flat in DREAM but ratio ~5-13x in OTP.
   - `erlang:split_binary/2` (`binary.c:476`): O(1), no `BUMP_REDS` / no
     trap -- sub-binaries share the bytes. DREAM's flat `cost = 1` is
     already correct.
-- **Bounded (whole-term-size BIFs, deferred with reason):**
-  `erlang:term_to_binary/1,2`, `binary_to_term/1,2`, `erlang:phash2/1,2`
-  trap + charge proportional to the *deep* term size (OTP `external.c`
-  trap exports; `bif.c:5340` `trapping_make_hash2`). The `len(argN)` DSL
-  measures only the top-level shape, so it cannot size a deeply-nested
-  term faithfully -- it would charge proportional for a big flat
-  list/binary/tuple/map and flat (1) for a nested term, a half-measure.
-  A faithful charge needs either a `size(argN)` deep-walk DSL primitive
-  or a custom Rust cost-fn hook in the `#[bif]` macro; both are larger
-  surface than this lane, and a deep cost-walk on every dispatch doubles
-  the traversal the BIF itself does (a real perf concern Gap C does not
-  cover). Tracked as a follow-on, not silently dropped.
+- **Whole-term-walk BIFs (deep-term size) -- LANDED (Chunk 2 Residual 2):**
+  see Chunk 2 Residual 2 below. `phash2/1,2` and `binary_to_term/1,2` now
+  charge size-proportional reductions via a *post-hoc body-computed charge*
+  (the work the BIF body already did), with NO double-walk. `term_to_binary`
+  was investigated and DELIBERATELY left flat: OTP 29.0.1 charges it ~1
+  reduction even at 1,000,000 nodes, so a proportional charge would diverge
+  from C BEAM.
 - **Note on the live charge path:** the `lists` crate also carries a v0.3
   static `BIF_REGISTRY` (`dispatch.rs`) with a flat `cost` field; that
   table feeds the compat-matrix / shim-caller xtask checks, NOT the
@@ -769,6 +764,86 @@ drives `slope_trapping/0` over the real `bif_reduction_cost.beam`
 reductions) for all six converted BIFs. Tolerance band per 3.2 (growth +
 yield, never exact integers). Failing-test-first verified: reverting any
 one BIF to flat cost produces ratio ~1.0 and fails.
+
+### Chunk 2 Residual 2 -- whole-term-walk BIFs (deep-term size) -- LANDED
+
+Landed `feat(interp,bif): post-hoc size-proportional cost for whole-term-walk
+BIFs (K3 Gap B)`.
+
+The residual Chunk 2 Residual left open: `phash2/1,2`, `binary_to_term/1,2`,
+`term_to_binary/1,2` charge proportional to the *deep* term size (total node
+count a single traversal visits), which the `len(argN)` cost DSL cannot size --
+it measures only the top-level shape, charging flat (1) for a deeply-nested
+term. The named blocker was the double-walk: computing the deep size *before*
+dispatch (a `size(argN)` DSL primitive) would walk the whole term a second time,
+doubling the work the BIF body already does.
+
+**OTP 29.0.1 measurement (the BEAM-compat oracle, ADR 0008).** Measured
+`process_info(reductions)` deltas before implementing anything:
+
+| BIF | 10k-node deep | 1M-node deep | shape |
+|-----|--------------:|-------------:|-------|
+| `term_to_binary/1,2` | **1** | **1** | **FLAT** |
+| `binary_to_term/1,2` | 470 | 46887 | proportional (~bytes/128) |
+| `phash2/1,2` | 470 | 46877 | proportional (~nodes/N) |
+
+The headline correction: **`term_to_binary` charges FLAT in OTP 29.0.1**, even
+at 1,000,000 nodes. The spec table (2.3) and this doc's earlier deferred entry
+asserted it charges proportional + traps; the source proves otherwise --
+`external.c`'s size/encode passes only decrement the reduction budget when a
+magic-bin trap *context* is created, which the common in-one-pass path does not
+do (`erts_term_to_binary_simple` fast path `BUMP_REDS(p, 1)`; `enc_term_int`'s
+`if (ctx && --r <= 0)` decrement is ctx-gated). Charging `term_to_binary`
+proportionally would *diverge* from C BEAM, so it KEEPS `cost = 1`. (No
+fabrication -- measured + cited.)
+
+**Mechanism (no double-walk): post-hoc body-computed charge.** A thread-local
+charge channel in `dreamvm-error` (`extra_reductions::charge_extra_reductions`
+/ `take_extra_reductions`). The BIF body -- which already walks every node --
+reports the work it did; the interpreter's dispatch path drains it *after* the
+body returns (`Interp::charge_post_hoc_bif_reductions`, scaled by the policy
+multiplier like every other charge) and adds it on top of the flat base cost.
+The count is the BIF's own traversal count (one increment per node visited),
+so there is no second walk. This is the DREAM analogue of OTP's
+`BUMP_REDS(p, (initial_reds - reds) / PER_RED)`, where `initial_reds - reds`
+is the work the single pass performed. Thread-local because a scheduler thread
+runs one BIF body at a time and the value is set+drained within that one
+synchronous dispatch (no yield interleaves), and the drain resets it so a body
+that records nothing leaves the next BIF's drain at 0. The drain is wired into
+every dispatch arm that runs a `BifTable`/`ProcessBifTable` body
+(`op_call_ext`/`op_call_ext_only`, the nif-start intercept, `op_gc_bif1/2/3`,
+`op_bif1/2/3`, and the process-BIF arm) so it cannot leak across BIFs
+regardless of which opcode erlc emits.
+
+What shipped:
+
+- **`dreamvm-error`**: `extra_reductions` module (the thread-local channel).
+- **`dreamvm-bif-erlang`**: `make_hash2_counted` returns `(hash, node_count)`
+  (one count per `hash_one`); `phash2/1,2` charge `nodes /
+  PHASH2_NODES_PER_REDUCTION` (32). `binary_to_term/1,2` charge
+  `input_bytes / B2T_BYTES_PER_REDUCTION` (128, OTP's
+  `B2T_BYTES_PER_REDUCTION`) -- the byte count is the payload the decode walk
+  consumes, read O(1) from the input binary (not a re-walk). `term_to_binary`
+  unchanged (flat).
+- **`dreamvm-interp`**: `charge_post_hoc_bif_reductions` + drains at every BIF
+  dispatch arm.
+
+Divisors are calibrated to track OTP's *shape* (monotone in deep size,
+comparable magnitude), not exact integers (3.2). The process-BIF dispatch path
+(`binary_to_term`'s home) previously charged no BIF cost beyond the opcode
+baseline; the post-hoc drain is its first reduction charge, a small additional
+fidelity gain that lands with this residual.
+
+Gate: `crates/dreamvm/tests/bif_reduction_cost.rs::reductions_grow_with_deep_term_size_for_walk_bifs`
+drives `slope_deep/0` over the real `bif_reduction_cost.beam` (OTP 29.0.1). The
+deep-term fixture is `{deep, [{K, K*K} || K <- 1..N]}` -- top-level length is a
+constant 2 (a 2-tuple), so a `len(argN)` charge would stay flat; only a
+deep-walk-derived charge grows with N. Asserts (1) `phash2`/`binary_to_term`
+deltas GROW >= 1.5x over a 10x term, and (2) `term_to_binary` stays FLAT (the
+guard against a future proportional-by-mistake regression that would diverge
+from C BEAM). OTP reference captured in the test header. Failing-test-first
+verified: neutralising the post-hoc drain makes the phash2 ratio collapse to
+~0.3 and the test fails.
 
 ### Chunk 3 -- Differential fairness / starvation harness
 
@@ -802,7 +877,8 @@ sibling run.
 |------|-------|-----|
 | GC reductions == 0 (Gap A) | **observable must-fix** | fairness + `process_info(reductions)` undercount; GC-heavy proc monopolises scheduler |
 | Flat cost on `length`/`++`/`append`/etc. (Gap B) | **observable must-fix -- LANDED** | O(n) BIF never yields; starvation under load + reductions undercount. Fixed: `len(argN)/D` DSL costs flow into the dispatch path via `cost_fn`; `length`->n/16, `++`/`append`->n/32, `list_to_binary`->n/8, `binary_to_list`->n/256 (OTP-verified). `setelement`/`make_tuple`/`crypto:hash` stay flat (OTP charges no proportional reds for them). |
-| Flat cost on `reverse`/`member`/`subtract`/`--`/`maps:from_list`/`keys`/`values` (Gap B residual) | **observable must-fix -- LANDED** | same axis, second tranche. `reverse`->n/40, `member`->n/16, `subtract`/`--`->n/32, `maps:from_list`->n/40, `maps:keys`/`values`->n/15 (OTP-verified; DSL `len` extended to count map entries). `keyfind`/`keysearch`/`keymember` stay flat (OTP traps at 40k but does not `BUMP_REDS` proportionally); `split_binary` stays flat (O(1) in OTP). `term_to_binary`/`binary_to_term`/`phash2` bounded: deep-term-size, not expressible by the top-level `len` DSL (follow-on). |
+| Flat cost on `reverse`/`member`/`subtract`/`--`/`maps:from_list`/`keys`/`values` (Gap B residual) | **observable must-fix -- LANDED** | same axis, second tranche. `reverse`->n/40, `member`->n/16, `subtract`/`--`->n/32, `maps:from_list`->n/40, `maps:keys`/`values`->n/15 (OTP-verified; DSL `len` extended to count map entries). `keyfind`/`keysearch`/`keymember` stay flat (OTP traps at 40k but does not `BUMP_REDS` proportionally); `split_binary` stays flat (O(1) in OTP). |
+| Flat cost on `phash2`/`binary_to_term` (deep-term size, Gap B residual 2) | **observable must-fix -- LANDED** | deep-term-size, not expressible by top-level `len`. Charged post-hoc from the BIF body's own walk (no double-walk): `phash2`->nodes/32, `binary_to_term`->bytes/128. `term_to_binary` stays FLAT -- OTP 29.0.1 charges it ~1 reduction even at 1M nodes (measured), so proportional would diverge from C BEAM. |
 | JIT charges 0 reductions (Gap D) | **observable must-fix** | unbounded monopolisation (worst case) |
 | Proportional charge without slice+trap (Gap C) | **internal latitude** | scheduling effect preserved via fcalls carry; latency bounded by max_heap_size; not a documented contract |
 | Exact per-BIF reduction integers | **internal latitude** | `process_info(reductions)` exactness is undocumented + version-unstable; tolerance band suffices |

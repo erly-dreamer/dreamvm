@@ -25,8 +25,14 @@
 //!
 //! ## Deferred (with engineering reason)
 //!
-//! - `size(argN)` and `depth(argN)`: in-domain but absent at v0.2 because no
-//!   v0.2 BIF requires them; adding without a consumer is premature abstraction.
+//! - `size(argN)` and `depth(argN)`: in-domain but absent. The one set of BIFs
+//!   that needs a deep-term size charge (`phash2/1,2`, `binary_to_term/1,2` --
+//!   reduction-cost-model Gap B residual 2) is served *not* by a `size(argN)`
+//!   DSL primitive but by a post-hoc body-computed charge
+//!   (`dreamvm_error::extra_reductions`): a pre-dispatch deep `size` walk would
+//!   double the traversal the BIF body already does. So `size(argN)` stays
+//!   deferred -- adding it would re-introduce that double-walk for the only
+//!   consumer it would have. `depth(argN)` has no consumer at all.
 //! - Operator precedence beyond left-to-right binary chains: unnecessary at
 //!   v0.2; the existing grammar is sufficient for all v0.2 BIF cost
 //!   expressions.

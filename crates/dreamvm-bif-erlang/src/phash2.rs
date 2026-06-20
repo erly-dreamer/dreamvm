@@ -431,25 +431,60 @@ fn is_byte(t: &Term) -> bool {
     matches!(t.view(), ReprView::Int(v) if (0..=255).contains(&v))
 }
 
-/// Compute the full 32-bit `make_hash2` of `term`. BEAM-exact.
+/// Reductions charged per term node the `phash2` hash walk visits (K3 Gap B
+/// residual). OTP charges `phash2` proportional to the make_hash2 traversal,
+/// trapping via the YCF driver at a fixed iterations-per-reduction
+/// (`erts/emulator/beam/utils.c` `trapping_make_hash2`). The exact OTP divisor
+/// is buried in YCF-generated code; this value is calibrated so DREAM's
+/// `process_info(reductions)` delta tracks OTP 29.0.1's *shape* (monotone in
+/// deep term size, comparable magnitude) -- the reduction-cost-model contract
+/// is matching yielding behaviour, not exact integers (section 3.2). A node
+/// count below the divisor charges 0 extra (the flat base cost still applies),
+/// matching OTP, where a small term charges the baseline 1.
+const PHASH2_NODES_PER_REDUCTION: u32 = 32;
+
+/// Compute the full 32-bit `make_hash2` of `term`. BEAM-exact. Thin wrapper over
+/// [`make_hash2_counted`] for callers that do not need the node count (the
+/// legacy `make_hash` map arm).
 pub(crate) fn make_hash2(term: &Term) -> u32 {
+    make_hash2_counted(term).0
+}
+
+/// Compute the full 32-bit `make_hash2` of `term` *and* the number of term
+/// nodes the single traversal visited.
+///
+/// The node count is the post-hoc reduction-charge source for `phash2/1,2`
+/// (K3 Gap B residual): OTP charges `phash2` proportional to the deep term
+/// size via `BUMP_REDS(p, (init_reds - reds) / iterations_per_red)`, where the
+/// decremented `reds` is the count of nodes the make_hash2 walk visited
+/// (`erts/emulator/beam/utils.c` `erts_ycf_trap_driver` + the make_hash2
+/// yielding loop). DREAM mirrors that by counting one node per `hash_one`
+/// call here and letting the BIF body charge `count / divisor` post-hoc, so
+/// the charge is derived from the work the hash walk *already* did -- no second
+/// pre-dispatch walk of the term (the double-walk the cost DSL `len(argN)`
+/// path would incur on a deeply nested term).
+pub(crate) fn make_hash2_counted(term: &Term) -> (u32, u32) {
     let mut h = Hasher::new();
     // The map fold accumulator lives outside the per-term `hash`; OTP keeps
     // it in `hash_xor_pairs`. We thread it through the loop explicitly.
     let mut hash_xor_pairs: u32 = 0;
     let mut stack: Vec<Work> = Vec::new();
     let mut current = Some(term.clone());
+    // One increment per node visited (every `hash_one` call). Saturates so a
+    // pathologically large term cannot wrap the count.
+    let mut nodes: u32 = 0;
 
     loop {
         // --- hash the current term (if any), pushing children ---
         if let Some(term) = current.take() {
+            nodes = nodes.saturating_add(1);
             hash_one(&mut h, &mut hash_xor_pairs, &mut stack, term);
         }
 
         // --- hash2_common: pop the next work item ---
         loop {
             match stack.pop() {
-                None => return h.hash,
+                None => return (h.hash, nodes),
                 Some(Work::Term(t)) => {
                     current = Some(t);
                     break;
@@ -752,8 +787,9 @@ fn hash_list(h: &mut Hasher, stack: &mut Vec<Work>, list: Term) {
 /// OTP source: `bif.c` `phash2_1`: `make_small(make_hash2(T) & ((1<<27)-1))`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "phash2", arity = 1, cost = 1)]
 pub fn bif_phash2_1(term: Term) -> Result<Term, Exception> {
-    let hash = make_hash2(&term) & ((1u32 << 27) - 1);
-    Ok(Term::from(hash as i64))
+    let (hash, nodes) = make_hash2_counted(&term);
+    dreamvm_error::extra_reductions::charge_extra_reductions(nodes / PHASH2_NODES_PER_REDUCTION);
+    Ok(Term::from((hash & ((1u32 << 27) - 1)) as i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -785,7 +821,8 @@ pub fn bif_phash2_2(term: Term, range: Term) -> Result<Term, Exception> {
         return Err(Exception::badarg_no_interner());
     }
 
-    let hash = make_hash2(&term);
+    let (hash, nodes) = make_hash2_counted(&term);
+    dreamvm_error::extra_reductions::charge_extra_reductions(nodes / PHASH2_NODES_PER_REDUCTION);
     let final_hash: u64 = if range_u == (1u64 << 32) {
         // Special case: full 32-bit hash, no modulus.
         hash as u64

@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-20T09:58:00Z"
-git_commit   = "75682b5428881bc9307b5ec423a490d0b99e464e"
+generated_at = "2026-06-20T13:46:12Z"
+git_commit   = "6aa4debdaad0fdff747a4cbc819e782a4e5a1fc2"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -20,7 +20,7 @@ b1b_badboot_driver = "a1e8d989ad1eec221bcef2d9fef02f5efc235b3e02c8e02abbc6e64ddc
 b1b_sup_app = "3ddcaea90ae18a8bcaacf9829c0451bb02e6afd58f452dbcef620347a6bcea08"
 b1b_teardown_app = "2a4839c19706df3c22123b4185c7701b304f0c6ee7af60c0ca97fb08fa8c391d"
 b1b_teardown_driver = "7ed3e3aa51ac790a8f3dfb0cc068b63ca5b4bf75a2ae87af7661b66dfa37101d"
-bif_reduction_cost = "3800ba0dfbdf7248d2a490af3fc65ea04b0873649851338d7a619da366b652fa"
+bif_reduction_cost = "f963ef515dd5a3e5f0e708372f3fc8b701504d33762c4f0d0c3fe3e4cbfdf415"
 bignum_arith = "920a229614cbbff71c93569badf31b84aad521913db6714e60a029f5be9b07e6"
 bignum_inline = "501051172dd357c6e90d7b8a87c7c59c2d8f1917e2e658be3509099483591f5b"
 bignum_literal = "79c50a79588ee073b762e3436b4f8366e998c6cae9fd9ada937b31dcc8f8fbfe"

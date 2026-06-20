@@ -9217,6 +9217,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .unwrap_or(0)
     }
 
+    /// Drain and charge the post-hoc (body-computed) reduction cost a BIF body
+    /// recorded for a whole-term traversal it just performed (K3 Gap B
+    /// residual: `phash2/1,2`). Called immediately after `bif_table.dispatch`
+    /// returns, on every dispatch path that runs a `BifTable` body.
+    ///
+    /// Unlike the pre-dispatch `bif_scaled_cost`, this charges the work the BIF
+    /// *actually did* -- the deep node count its single hash/decode walk
+    /// visited -- so a deeply-nested term charges size-proportional reductions
+    /// (matching OTP `BUMP_REDS(p, work / per_red)`) without a second
+    /// pre-dispatch walk of the term. The body reports the count via
+    /// `dreamvm_error::extra_reductions::charge_extra_reductions`; this drains
+    /// it (resetting to 0 for the next BIF) and scales it by the policy
+    /// multiplier exactly as the flat/`cost_fn` charge is scaled. Bodies that
+    /// record nothing (the common case) drain 0, a single thread-local read.
+    fn charge_post_hoc_bif_reductions(&mut self) {
+        let extra = dreamvm_error::extra_reductions::take_extra_reductions();
+        if extra == 0 {
+            return;
+        }
+        let scaled = extra
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0);
+        self.process.charge_reductions(scaled);
+    }
+
     /// Stamp a faulting native `erlang`-module BIF's MFA + EEP-54 `error_info`
     /// onto its exception, so the materialised stacktrace's top frame names the
     /// BIF itself (`{erlang, F, Args, [{error_info, #{module => erl_erts_errors}}]}`)
@@ -9346,7 +9372,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // size-proportional BIF (K3 Gap B) charges via its `cost_fn`.
         let scaled_cost = self.bif_scaled_cost(bif, &args);
         self.process.charge_reductions(scaled_cost);
-        match self.bif_table.dispatch(bif, &args) {
+        let dispatch_result = self.bif_table.dispatch(bif, &args);
+        self.charge_post_hoc_bif_reductions();
+        match dispatch_result {
             Ok(BifReturn::Term(result)) => {
                 self.process.x_regs[0] = result;
                 self.tail_return_step()
@@ -13498,7 +13526,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // BIF succeeds or raises.
             let scaled_cost = self.bif_scaled_cost(bif_ref, &args);
             self.process.charge_reductions(scaled_cost);
-            return Handled(match self.bif_table.dispatch(bif_ref, &args) {
+            let dispatch_result = self.bif_table.dispatch(bif_ref, &args);
+            // Charge any post-hoc body-computed reductions (deep-term-walk BIFs
+            // like phash2) the body just recorded -- the work it actually did,
+            // not a pre-dispatch re-walk. Drain on every outcome.
+            self.charge_post_hoc_bif_reductions();
+            return Handled(match dispatch_result {
                 Ok(BifReturn::Term(result)) => {
                     self.process.x_regs[0] = result;
                     // A.3: erlang:yield/0 forces a reschedule by zeroing fcalls
@@ -13544,6 +13577,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let result =
                     ctx.process_bif_table
                         .dispatch(idx, &self.process.pid, &args, ctx.table);
+                // Charge any post-hoc body-computed reductions a process-BIF
+                // body recorded for a whole-term walk it just did (K3 Gap B
+                // residual: binary_to_term decodes the whole payload). `ctx`
+                // borrows `self.proc_ctx`, but `self.process` is a distinct
+                // field, so the charge is allowed here. Draining unconditionally
+                // also clears any value set by an earlier BIF on a path that did
+                // not drain, so it cannot leak into a later charge.
+                {
+                    let extra = dreamvm_error::extra_reductions::take_extra_reductions();
+                    if extra != 0 {
+                        let scaled = extra
+                            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                            .unwrap_or(0);
+                        self.process.charge_reductions(scaled);
+                    }
+                }
                 let step = match result {
                     Ok(BifReturn::Term(value)) => {
                         self.process.x_regs[0] = value;
@@ -14815,7 +14865,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `BUMP_REDS` runs whether the BIF succeeds or raises).
         let scaled_cost = self.bif_scaled_cost(*bif, &bif_args);
         self.process.charge_reductions(scaled_cost);
-        match self.bif_table.dispatch(*bif, &bif_args) {
+        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        self.charge_post_hoc_bif_reductions();
+        match dispatch_result {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -14906,7 +14958,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // succeeds or raises).
         let scaled_cost = self.bif_scaled_cost(*bif, &bif_args);
         self.process.charge_reductions(scaled_cost);
-        match self.bif_table.dispatch(*bif, &bif_args) {
+        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        self.charge_post_hoc_bif_reductions();
+        match dispatch_result {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -14968,7 +15022,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bv = eval_operand(b, self.process)?;
         let cv = eval_operand(c, self.process)?;
         let bif_args = [av, bv, cv];
-        match self.bif_table.dispatch(*bif, &bif_args) {
+        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        self.charge_post_hoc_bif_reductions();
+        match dispatch_result {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -15073,7 +15129,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         }
         let bif_args = [av, bv];
-        match self.bif_table.dispatch(*bif, &bif_args) {
+        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        self.charge_post_hoc_bif_reductions();
+        match dispatch_result {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -15140,7 +15198,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         }
         let bif_args = [av];
-        match self.bif_table.dispatch(*bif, &bif_args) {
+        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        self.charge_post_hoc_bif_reductions();
+        match dispatch_result {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
@@ -15190,7 +15250,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bv = eval_operand(b, self.process)?;
         let cv = eval_operand(c, self.process)?;
         let bif_args = [av, bv, cv];
-        match self.bif_table.dispatch(*bif, &bif_args) {
+        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        self.charge_post_hoc_bif_reductions();
+        match dispatch_result {
             Ok(BifReturn::Term(result)) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;

@@ -37,7 +37,7 @@
 %%
 %% OTP version: 29.0.1.
 -module(bif_reduction_cost).
--export([slope/0, interleave/0, slope_trapping/0]).
+-export([slope/0, interleave/0, slope_trapping/0, slope_deep/0]).
 
 %% Sizes chosen large enough that the proportional charge dominates the loop's
 %% own per-iteration baseline reductions, so the slope is unambiguous, but small
@@ -218,3 +218,65 @@ loop_values(0, _M) -> ok;
 loop_values(N, M) when N > 0 ->
     _ = maps:values(M),
     loop_values(N - 1, M).
+
+%% slope_deep/0 -- the whole-term-walk BIFs whose cost is proportional to the
+%% DEEP term size (total node count), not a top-level length: `phash2/1` and
+%% `binary_to_term/1`. These were left flat by the earlier Gap-B tranches
+%% because the `len(argN)` cost DSL measures only the outermost shape; this
+%% tranche charges them post-hoc from the work the BIF body already does (the
+%% hash / decode walk), so no second pre-dispatch walk of the term.
+%%
+%% Two contracts:
+%%   * SLOPE -- a DEEPLY-NESTED term 10x larger charges materially more
+%%     reductions (proportional to node count). A flat charge keeps the deltas
+%%     ~equal (the failing-test-first signal). This is the bug `len(argN)`
+%%     could not fix: it would charge flat (1) for a nested term.
+%%   * FLAT-GUARD -- `term_to_binary/1` stays FLAT even on a 10x-larger deep
+%%     term, matching OTP 29.0.1 (which charges ~1 reduction regardless of size
+%%     -- charging it proportionally would DIVERGE from C BEAM). The Deep ratio
+%%     must stay near 1.0.
+%%
+%% Returns:
+%%   {HashSmall, HashLarge,        %% phash2/1 over deep nested term, 10x
+%%    B2tSmall,  B2tLarge,         %% binary_to_term/1 over a deep term, 10x
+%%    T2bSmall,  T2bLarge}         %% term_to_binary/1 over a deep term (FLAT)
+slope_deep() ->
+    SmallDeep = deep_term(?SMALL),
+    LargeDeep = deep_term(?LARGE),
+    SmallBin = term_to_binary(SmallDeep),
+    LargeBin = term_to_binary(LargeDeep),
+    {
+        reds(fun() -> loop_phash2(?REPEAT, SmallDeep) end),
+        reds(fun() -> loop_phash2(?REPEAT, LargeDeep) end),
+        reds(fun() -> loop_b2t(?REPEAT, SmallBin) end),
+        reds(fun() -> loop_b2t(?REPEAT, LargeBin) end),
+        reds(fun() -> loop_t2b(?REPEAT, SmallDeep) end),
+        reds(fun() -> loop_t2b(?REPEAT, LargeDeep) end)
+    }.
+
+%% A shape whose TOP-LEVEL length is a constant 2 (a 2-tuple) but whose DEEP
+%% node count scales with N: `{deep, [{K, K*K} || K <- 1..N]}`. The cost DSL
+%% `len(argN)` measures only the outermost term -- it sees tuple arity 2,
+%% independent of N -- so a `len`-based charge stays FLAT as N grows. Only a
+%% deep walk (the one phash2/term_to_binary/binary_to_term already do) sees the
+%% ~3N inner nodes. Depth stays a shallow 3 (tuple -> list -> pair), so building
+%% and walking it does not stress the C-stack the way a 10000-deep nested chain
+%% would. This is the precise shape that distinguishes a deep-size charge from
+%% the top-level `len(argN)` the earlier tranches used.
+deep_term(N) ->
+    {deep, [{K, K * K} || K <- lists:seq(1, N)]}.
+
+loop_phash2(0, _T) -> ok;
+loop_phash2(N, T) when N > 0 ->
+    _ = erlang:phash2(T),
+    loop_phash2(N - 1, T).
+
+loop_b2t(0, _B) -> ok;
+loop_b2t(N, B) when N > 0 ->
+    _ = erlang:binary_to_term(B),
+    loop_b2t(N - 1, B).
+
+loop_t2b(0, _T) -> ok;
+loop_t2b(N, T) when N > 0 ->
+    _ = erlang:term_to_binary(T),
+    loop_t2b(N - 1, T).

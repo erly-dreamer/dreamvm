@@ -393,6 +393,35 @@ fn compress_raw_etf(raw: &[u8], uncompressed_len: usize, level: u8) -> Option<Ve
 // BIFs
 // ---------------------------------------------------------------------------
 
+/// Input bytes per reduction charged for `binary_to_term/1,2` (K3 Gap B
+/// residual). OTP decodes the external-term payload byte-by-byte, decrementing
+/// a `reds` budget and charging `BUMP_REDS(p, consumed / B2T_BYTES_PER_REDUCTION)`
+/// where `B2T_BYTES_PER_REDUCTION = 128` (`erts/emulator/beam/external.c:1914`).
+/// DREAM mirrors the proportionality by charging `input_byte_len / 128`
+/// post-hoc -- derived from the payload the decode walk already consumed, so
+/// there is no separate pre-dispatch sizing walk. A payload below the divisor
+/// charges 0 extra (the flat base cost still applies), matching OTP's baseline
+/// for tiny terms.
+///
+/// Note: `term_to_binary/1,2` is deliberately NOT charged proportionally.
+/// Measured against OTP 29.0.1, `term_to_binary` charges a FLAT ~1 reduction
+/// even for a 1,000,000-node term (deep or flat) -- its trapping size/encode
+/// passes only decrement the reduction budget when a magic-bin trap context is
+/// in play, which the common in-one-pass path does not create. Charging it
+/// proportionally would DIVERGE from C BEAM; BEAM-compat is non-negotiable, so
+/// it keeps `cost = 1`. (`external.c` `term_to_binary_1` fast path
+/// `BUMP_REDS(p, 1)` and the `enc_term_int` ctx-gated `--r`.)
+const B2T_BYTES_PER_REDUCTION: usize = 128;
+
+/// Record the post-hoc reduction charge for a `binary_to_term` decode over
+/// `byte_len` input bytes. The interpreter's process-BIF dispatch path drains
+/// and charges it after the body returns (see
+/// `dreamvm_error::extra_reductions`).
+fn charge_b2t_reductions(byte_len: usize) {
+    let reds = (byte_len / B2T_BYTES_PER_REDUCTION).min(u32::MAX as usize) as u32;
+    dreamvm_error::extra_reductions::charge_extra_reductions(reds);
+}
+
 /// `erlang:term_to_binary/1` -- serialise to the external term format.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_binary", arity = 1, cost = 1)]
 pub fn bif_term_to_binary_1(term: Term) -> Result<Term, Exception> {
@@ -575,6 +604,10 @@ pub fn bif_binary_to_term_1(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let bytes = binary_bytes(&bin)?;
+    // K3 Gap B: charge size-proportional reductions for the decode walk, derived
+    // from the payload byte count we are about to traverse (no separate sizing
+    // pass). OTP `BUMP_REDS(p, consumed / 128)`.
+    charge_b2t_reductions(bytes.len());
     // Intern atoms into the node table before the decode (OTP's non-safe
     // `erts_atom_put`). The walker scans the raw ETF payload, so strip the 131
     // version byte first (same offset the safe prescan uses). Best-effort:
@@ -674,6 +707,9 @@ pub fn bif_binary_to_term_2(
         }
     }
     let bytes = binary_bytes(&bin)?;
+    // K3 Gap B: charge size-proportional reductions for the decode walk (see
+    // `binary_to_term/1`). OTP `BUMP_REDS(p, consumed / 128)`.
+    charge_b2t_reductions(bytes.len());
     // Non-safe decode interns every decoded atom into the node table (OTP's
     // `dec_atom` -> `erts_atom_put`); the safe path only looks atoms up
     // (`erts_atom_get`, handled inside `binary_to_term_with_opts`'s prescan) and

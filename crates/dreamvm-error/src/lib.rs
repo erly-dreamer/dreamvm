@@ -696,6 +696,57 @@ pub struct BifRegistration {
 
 inventory::collect!(BifRegistration);
 
+/// Post-hoc (body-computed) reduction charge for whole-term-walk BIFs (K3 Gap
+/// B residual).
+///
+/// Some BIFs charge reductions proportional to the *deep* size of a term --
+/// the total node count a single traversal visits (`phash2/1,2` ->
+/// `make_hash2`; `binary_to_term/1,2` -> the decode walk). The static
+/// `cost_fn` path ([`BifCostFn`]) cannot size these faithfully: a top-level
+/// `len(argN)` measures only the outermost shape, and computing the deep size
+/// *before* dispatch would walk the whole term a second time -- doubling the
+/// work the BIF body already does.
+///
+/// Instead, the BIF body -- which already walks every node -- reports the work
+/// it did via [`charge_extra_reductions`], and the interpreter's dispatch path
+/// drains it with [`take_extra_reductions`] *after* the body returns, charging
+/// it on top of the BIF's flat base cost. The count is the BIF's own traversal
+/// count (one increment per node visited), so there is no second walk.
+///
+/// This mirrors OTP's `BUMP_REDS(p, (initial_reds - reds) / PER_RED)` pattern,
+/// where `initial_reds - reds` is the work the BIF actually performed during
+/// its single pass (`erts/emulator/beam/external.c`, `utils.c` make_hash2).
+///
+/// Thread-local because a scheduler thread runs at most one BIF body at a time
+/// and the value is set + drained within that single synchronous dispatch
+/// (no yield can interleave between the body returning and the drain). It is
+/// reset by the drain, so a body that does not set it leaves the next BIF's
+/// drain at zero.
+pub mod extra_reductions {
+    use core::cell::Cell;
+
+    thread_local! {
+        static EXTRA_BIF_REDUCTIONS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Record additional reductions the current BIF body performed, to be
+    /// charged by the dispatch path after the body returns. Saturating-adds to
+    /// any value already pending (a body that calls this more than once
+    /// accumulates). Called from BIF bodies that walk a whole term.
+    #[inline]
+    pub fn charge_extra_reductions(reds: u32) {
+        EXTRA_BIF_REDUCTIONS.with(|c| c.set(c.get().saturating_add(reds)));
+    }
+
+    /// Drain and reset the pending post-hoc reduction charge. Called by the
+    /// interpreter dispatch path immediately after a BIF body returns. Returns
+    /// 0 when the body recorded nothing (the overwhelming common case).
+    #[inline]
+    pub fn take_extra_reductions() -> u32 {
+        EXTRA_BIF_REDUCTIONS.with(|c| c.replace(0))
+    }
+}
+
 /// Default maximum stack-trace depth.
 ///
 /// Matches OTP's `DEFAULT_BACKTRACE_SIZE` (`erts/emulator/beam/error.h:207`).

@@ -169,3 +169,74 @@ fn reductions_grow_with_input_size_for_trapping_bifs() {
         );
     }
 }
+
+/// The whole-term-WALK BIFs whose cost is proportional to the DEEP node count,
+/// not a top-level length (K3 Gap B residual): `phash2/1` and
+/// `binary_to_term/1`. The `len(argN)` cost DSL could not size these -- it
+/// measures only the outermost shape, charging flat (1) for a deeply-nested
+/// term -- so they are charged post-hoc from the work the BIF body already
+/// does (its hash / decode walk), with no second pre-dispatch walk.
+///
+/// Two contracts, asserted by SHAPE (reduction-cost-model 3.2):
+///
+///   1. SLOPE -- `phash2`/`binary_to_term` over a DEEPLY-NESTED term 10x larger
+///      charge materially more reductions (proportional to node count). With
+///      the pre-fix flat cost the deltas were ~equal (ratio ~1.0). The
+///      DEEP-term input is the load-bearing part: its top-level length is a
+///      constant 2 (a 2-tuple), so a `len(argN)` charge would NOT grow -- only
+///      a deep-walk-derived charge does.
+///
+///   2. FLAT-GUARD -- `term_to_binary/1` stays FLAT even on a 10x-larger deep
+///      term, matching OTP 29.0.1 (measured: small=34, large=34, ratio 1.0).
+///      OTP charges `term_to_binary` ~1 reduction regardless of term size;
+///      charging it proportionally would DIVERGE from C BEAM (BEAM-compat is
+///      non-negotiable). This guard fails if a future change wrongly makes
+///      `term_to_binary` size-proportional.
+///
+/// OTP 29.0.1 reference (same fixture, NOT asserted equal):
+///   phash2:         small ~1444  large ~14105 (ratio ~9.8)
+///   binary_to_term: small ~6551  large ~14608 (ratio ~2.2)
+///   term_to_binary: small ~34    large ~34    (ratio ~1.0  -- FLAT)
+#[test]
+fn reductions_grow_with_deep_term_size_for_walk_bifs() {
+    let mut vm = build_vm();
+    let e = tuple(&run(&mut vm, "slope_deep"));
+    // {HashS,HashL, B2tS,B2tL, T2bS,T2bL}
+    let proportional = [
+        ("phash2/1", int(&e[0]), int(&e[1])),
+        ("binary_to_term/1", int(&e[2]), int(&e[3])),
+    ];
+    const MARGIN_NUM: i64 = 3; // require large >= small * 1.5
+    const MARGIN_DEN: i64 = 2;
+    for (name, small, large) in proportional {
+        assert!(
+            small > 0 && large > 0,
+            "{name}: both deltas must be positive (small={small}, large={large}); \
+             a zero delta means reductions are not being charged at all"
+        );
+        assert!(
+            large * MARGIN_DEN > small * MARGIN_NUM,
+            "{name}: reduction delta must GROW with DEEP term size -- a 10x-larger \
+             nested term must charge >= 1.5x reductions (small={small}, \
+             large={large}, ratio={:.2}). A ratio near 1.0 means the cost is \
+             still FLAT: the top-level `len(argN)` DSL cannot size a deep term, \
+             so the post-hoc node-count charge is what makes this grow.",
+            large as f64 / small as f64
+        );
+    }
+
+    // FLAT-GUARD: term_to_binary must stay flat (OTP charges ~1 reduction
+    // regardless of size). The deltas across a 10x-larger deep term must stay
+    // within a tight band of each other -- a clear growth would mean DREAM has
+    // wrongly made term_to_binary size-proportional, diverging from C BEAM.
+    let (t2b_small, t2b_large) = (int(&e[4]), int(&e[5]));
+    assert!(
+        t2b_large < t2b_small * 3 / 2 + 4,
+        "term_to_binary/1 must stay FLAT across a 10x-larger deep term to match \
+         OTP 29.0.1 (small={t2b_small}, large={t2b_large}, ratio={:.2}). A \
+         materially larger LARGE delta means it was wrongly made \
+         size-proportional -- OTP charges ~1 reduction regardless of term size, \
+         so a proportional charge here DIVERGES from C BEAM.",
+        t2b_large as f64 / t2b_small.max(1) as f64
+    );
+}
