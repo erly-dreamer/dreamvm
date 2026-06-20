@@ -1752,20 +1752,43 @@ fn parse_capture_type(term: &Term) -> CaptureType {
     }
 }
 
+/// The number of capture entries OTP's `{capture, all, _}` (and `all_but_first`)
+/// emits: `1 + the highest-numbered group that participated in the match`.
+///
+/// OTP / PCRE2 truncate the ovector at the highest group that was actually
+/// set, so trailing optional groups that did not participate are dropped
+/// entirely (not emitted as `[]`/`<<>>`/`{-1,0}`). A non-participating group
+/// that sits *below* a higher participating group is still emitted as the
+/// unmatched placeholder. `fancy_regex` always reports `caps.len()` slots, so
+/// without this bound DREAM over-reports trailing unmatched groups -- a real
+/// BEAM-compat divergence (e.g. `re:run("29","(\\d+)(\\d+)?")` returned
+/// `["29","29",[]]` where OTP returns `["29","29"]`).
+///
+/// Reference: PCRE2 `pcre2_match` return value (`1 + highest set group`),
+/// surfaced through OTP `erts/emulator/beam/erl_bif_re.c` building the result
+/// list from `loop_count` ovector pairs.
+fn participating_group_count(caps: &Captures<'_>) -> usize {
+    (0..caps.len())
+        .rev()
+        .find(|&i| caps.get(i).is_some())
+        .map_or(0, |i| i + 1)
+}
+
 fn build_captures_term(caps: &Captures<'_>, subj: &Subject, opts: &RunOptions) -> Term {
     let mut results: Vec<Term> = Vec::new();
+    let participating = participating_group_count(caps);
     match &opts.capture_spec {
         CaptureSpec::None => return Term::nil(),
         // `AllNames` is resolved to a concrete `Named` (or `None`) spec in
         // `run_with_regex` before any capture term is built, so it never
         // reaches here. Treat it as `All` defensively rather than panic.
         CaptureSpec::AllNames => {
-            for i in 0..caps.len() {
+            for i in 0..participating {
                 results.push(format_capture(caps.get(i), subj, opts.capture_type));
             }
         }
         CaptureSpec::All => {
-            for i in 0..caps.len() {
+            for i in 0..participating {
                 results.push(format_capture(caps.get(i), subj, opts.capture_type));
             }
         }
@@ -1773,7 +1796,7 @@ fn build_captures_term(caps: &Captures<'_>, subj: &Subject, opts: &RunOptions) -
             results.push(format_capture(caps.get(0), subj, opts.capture_type));
         }
         CaptureSpec::AllButFirst => {
-            for i in 1..caps.len() {
+            for i in 1..participating {
                 results.push(format_capture(caps.get(i), subj, opts.capture_type));
             }
         }

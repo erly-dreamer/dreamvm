@@ -460,6 +460,136 @@ fn run_capture_modes() {
 }
 
 // ===========================================================================
+// re:run/3 -- trailing non-participating capture groups are TRUNCATED
+// ===========================================================================
+
+/// PCRE2 (and thus OTP `re`) size the captured-group list at
+/// `1 + the highest-numbered group that participated in the match`. A trailing
+/// optional group that did not participate is dropped entirely, NOT emitted as
+/// an unmatched placeholder. A non-participating group that sits *below* a
+/// higher participating group is still emitted as the placeholder.
+///
+/// DREAM previously reported every group up to `caps.len()`, so trailing
+/// optional groups leaked through as `[]`/`<<>>`/`{-1,0}`. That broke rebar3:
+/// `rebar_utils:version_tuple("29")` runs `re:run("29","R?(\\d+)...(\\d+)?...")`
+/// and pattern-matches the result list arity to pick a clause, then
+/// `list_to_integer([])` raised `badarg` on the spurious trailing `[]`. All
+/// expectations below are the OTP 29.0.1 oracle.
+#[test]
+fn run_trailing_nonparticipating_groups_truncated() {
+    let t = BifTable::new();
+    // re:run("29","R?(\\d+)B?.?-?(\\d+)?.?-?(\\d+)?",[{capture,all,list}])
+    //   -> {match,["29","29"]}   (groups 2 and 3 did not participate -> dropped)
+    // This is the exact rebar_utils:version_tuple/1 shape.
+    assert_lists(
+        run(
+            &t,
+            bin("29"),
+            bin(r"R?(\d+)B?.?-?(\d+)?.?-?(\d+)?"),
+            list(vec![capture(atom("all"), "list")]),
+        ),
+        "version_tuple_29",
+        &["29", "29"],
+    );
+    // re:run("29.0.1", same RE) -> all three groups participate, none dropped.
+    assert_lists(
+        run(
+            &t,
+            bin("29.0.1"),
+            bin(r"R?(\d+)B?.?-?(\d+)?.?-?(\d+)?"),
+            list(vec![capture(atom("all"), "list")]),
+        ),
+        "version_tuple_29_0_1",
+        &["29.0.1", "29", "0", "1"],
+    );
+    // Two trailing optional groups dropped; whole match + group 1 + group 2 kept.
+    // re:run("ab","(a)(b)(c)?(d)?",[{capture,all,list}]) -> {match,["ab","a","b"]}
+    assert_lists(
+        run(
+            &t,
+            bin("ab"),
+            bin("(a)(b)(c)?(d)?"),
+            list(vec![capture(atom("all"), "list")]),
+        ),
+        "trailing_two_dropped",
+        &["ab", "a", "b"],
+    );
+    // A MIDDLE non-participating group is KEPT (a higher group participated).
+    // re:run("ab","(a)(x)?(b)",[{capture,all,list}]) -> {match,["ab","a",[],"b"]}
+    assert_lists(
+        run(
+            &t,
+            bin("ab"),
+            bin("(a)(x)?(b)"),
+            list(vec![capture(atom("all"), "list")]),
+        ),
+        "middle_kept",
+        &["ab", "a", "", "b"],
+    );
+    // No group participates: only the whole match (group 0) survives.
+    // re:run("","(a)?(b)?",[{capture,all,list}]) -> {match,[[]]}  (just group 0)
+    assert_lists(
+        run(
+            &t,
+            bin(""),
+            bin("(a)?(b)?"),
+            list(vec![capture(atom("all"), "list")]),
+        ),
+        "no_group_participates",
+        &[""],
+    );
+    // all_but_first follows the same truncation: trailing dropped, group 0 elided.
+    // re:run("ab","(a)(b)(c)?",[{capture,all_but_first,list}]) -> {match,["a","b"]}
+    assert_lists(
+        run(
+            &t,
+            bin("ab"),
+            bin("(a)(b)(c)?"),
+            list(vec![capture(atom("all_but_first"), "list")]),
+        ),
+        "all_but_first_trailing_dropped",
+        &["a", "b"],
+    );
+    // Index + binary capture-type variants of the truncation (no trailing slots).
+    // re:run("ab","(a)(b)(c)?(d)?",[{capture,all,index}]) -> [{0,2},{0,1},{1,1}]
+    assert_spans(
+        run(
+            &t,
+            bin("ab"),
+            bin("(a)(b)(c)?(d)?"),
+            list(vec![capture(atom("all"), "index")]),
+        ),
+        "trailing_dropped_index",
+        &[(0, 2), (0, 1), (1, 1)],
+    );
+    // re:run("ab","(a)(b)(c)?(d)?",[{capture,all,binary}]) -> [<<"ab">>,<<"a">>,<<"b">>]
+    assert_binaries(
+        run(
+            &t,
+            bin("ab"),
+            bin("(a)(b)(c)?(d)?"),
+            list(vec![capture(atom("all"), "binary")]),
+        ),
+        "trailing_dropped_binary",
+        &[b"ab", b"a", b"b"],
+    );
+    // An EXPLICIT index capture beyond the participating groups is still
+    // honoured as a placeholder (the user asked for it by number) -- truncation
+    // only applies to the `all`/`all_but_first` modes.
+    // re:run("ab","(a)(b)(c)?",[{capture,[4],binary}]) -> {match,[<<>>]}
+    assert_binaries(
+        run(
+            &t,
+            bin("ab"),
+            bin("(a)(b)(c)?"),
+            list(vec![capture(list(vec![int(4)]), "binary")]),
+        ),
+        "explicit_index_beyond_participating",
+        &[b""],
+    );
+}
+
+// ===========================================================================
 // re:run/3 -- global + offset
 // ===========================================================================
 

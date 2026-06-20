@@ -111,7 +111,8 @@ use crate::io_format::{
     bif_io_format_1_shim, bif_io_format_2_shim, bif_io_format_3_shim, bif_io_fwrite_1_shim,
     bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_io_get_chars_2_shim, bif_io_get_chars_3_shim,
     bif_io_get_line_1_shim, bif_io_get_line_2_shim, bif_io_getopts_0_shim, bif_io_getopts_1_shim,
-    bif_io_put_chars_2_shim, bif_io_put_chars_3_shim, bif_io_setopts_1_shim, bif_io_setopts_2_shim,
+    bif_io_put_chars_1_shim, bif_io_put_chars_2_shim, bif_io_put_chars_3_shim,
+    bif_io_setopts_1_shim, bif_io_setopts_2_shim,
 };
 use crate::rand_mod::{
     bif_rand_bytes_1_shim, bif_rand_export_seed_0_shim, bif_rand_jump_0_shim,
@@ -9414,11 +9415,24 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
     // the caller pid (the io_request `From`) and the process table (to mint a
     // reply ref, deliver the message, and register the reply-slot). A Pid
     // device that fell into the old Device::Stdout arm wrote to stdout and
-    // left the open file empty. put_chars/1 stays a plain (inventory) BIF:
-    // it has no device argument.
+    // left the open file empty.
     //
-    // OTP source: lib/stdlib/src/io.erl::put_chars/{2,3} ->
-    // request(Pid, {put_chars,Enc,Chars}) -> execute_request/3.
+    // put_chars/1 is ALSO process-aware: its (implicit) device is the caller's
+    // group leader. When the GL is a custom capturing process -- as every eunit
+    // test process installs -- the write must be delivered as an io_request to
+    // that GL, not printed to host stdout. A plain-stdout put_chars/1 made
+    // eunit capture no output (`[]`) where OTP captures `[<<>>]`, which leaked a
+    // spurious empty `Output:` line into rebar3's eunit failure reports.
+    //
+    // OTP source: lib/stdlib/src/io.erl::put_chars/{1,2,3} ->
+    // request(default_output() | Pid, {put_chars,Enc,Chars}) -> execute_request/3.
+    ProcessBifEntry {
+        module: "io",
+        function: "put_chars",
+        arity: 1,
+        cost: crate::io_format::IO_FORMAT_COST,
+        func: bif_io_put_chars_1_shim,
+    },
     ProcessBifEntry {
         module: "io",
         function: "put_chars",

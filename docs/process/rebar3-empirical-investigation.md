@@ -30,6 +30,84 @@ The `dream escript` launcher itself is faithful.
 | `rebar3 new lib mylib` | 6 files, exit 0 | **6 files, exit 0** (offline AND online; working drop-in as of 2026-06-15 slot-3) | GAP-R1 + GAP-R3 RESOLVED; the boot-driver-drain blocker CLOSED by the spawn-port drain fix (see below). GAP-R4's code path is fixed as of 2026-06-15; full artifact diff rerun pending. |
 | `rebar3 compile` (generated `mylib`) | 3 artifacts, exit 0 | verifies dependencies, analyzes applications, compiles `mylib`, exit 0 | none (GAP-R2 closed 2026-06-15) |
 
+## `rebar3 eunit` + `rebar3 ct` RUN END-TO-END 2026-06-20
+
+The test-runner half of the toolchain now works on DREAM, matching OTP
+29.0.1 byte-for-byte. A tiny hand-written project (`rebar.config` +
+`.app.src` + a module + an eunit suite with `?assert`/`?assertEqual`/
+`?assertError`) ran on both VMs:
+
+| Command | C BEAM | DREAM | Gap |
+| ------- | ------ | ----- | --- |
+| `rebar3 eunit` (green) | `3 tests, 0 failures`, exit 0 | identical | none (after the two fixes below) |
+| `rebar3 eunit` (1 failing `?assertEqual`) | failure block + `4 tests, 1 failures`, exit 1 | identical block (expected/got diff + `{file,line}` with `test/` path intact) + same exit code | none |
+| `rebar3 ct` (2 cases) | `All 2 tests passed.`, exit 0 | identical headline, exit 0 (DREAM prints extra `Testing lib.myapp:` progress lines -- cosmetic CT log verbosity, not a correctness gap) | none material |
+
+Two real BEAM-compat divergences were found and FIXED to get there.
+
+### GAP-R5: `re:run` over-reports trailing non-participating capture groups [RESOLVED 2026-06-20]
+
+**First blocker for `rebar3 eunit`.** `rebar_utils:version_tuple/1`
+(`apps/rebar/src/rebar_utils.erl:556`) runs
+`re:run(OtpRelease, "R?(\\d+)B?.?-?(\\d+)?.?-?(\\d+)?", [{capture, all, list}])`
+and pattern-matches the result-list arity to pick a `{Maj,Min,Patch}`
+clause. For the OTP release string `"29"` only group 1 participates, so OTP
+returns `["29","29"]` (matches the 2-element clause -> `{29,0,0}`). DREAM
+returned `["29","29",[],[]]` (4 elements -> the 4-element clause ->
+`list_to_integer([])` -> **`badarg`**, crashing `rebar_core` before any test
+ran).
+
+Root cause: PCRE2 (and thus OTP `re`) size the captured-group list at
+`1 + the highest-numbered group that participated`; a trailing optional group
+that did not participate is dropped entirely (NOT emitted as `[]`/`<<>>`/
+`{-1,0}`). A non-participating group *below* a higher participating group is
+still emitted as the unmatched placeholder. DREAM's `fancy_regex`-backed
+`build_captures_term` iterated `0..caps.len()` for the `all`/`all_names`/
+`all_but_first` specs, leaking trailing slots. Fix
+(`dreamvm-bif-erlang/src/re.rs`): bound those loops by
+`participating_group_count(caps)` = `1 + highest set group`. Explicit
+index-list captures (`{capture,[N],_}`) still honour out-of-range indices as
+placeholders -- truncation is only for the `all`* modes. Regression:
+`re_differential_sweep::run_trailing_nonparticipating_groups_truncated`
+(OTP 29.0.1 oracle, list/binary/index variants + the exact version_tuple
+shape).
+
+### GAP-R6: `io:put_chars/1` wrote to host stdout instead of the caller's group leader [RESOLVED 2026-06-20]
+
+**Surfaced once eunit ran: a spurious empty `Output:` line in the failure
+block.** eunit's `eunit_proc:run_test/1` re-emits each test's captured output
+via `io:put_chars(Output)` to a personal capturing group leader; the
+insulator buffers it and reports it as the test's `output`. For a test with
+no output OTP captures `[<<>>]` (one `put_chars` of an empty binary, encoded),
+which rebar3's `eunit_progress:print_failure_output(_, [<<>>], _) -> ok`
+suppresses. DREAM's `io:put_chars/1` was hard-wired to host stdout (a
+documented v0.5 deferral) -- it neither routed to the custom GL nor encoded
+the payload, so eunit captured `[]`, missed both suppression guards, and
+printed `Output:` (twice, empty).
+
+Fix (`dreamvm-bif-erlang/src/io_format.rs` + `process.rs`): `io:put_chars/1`
+is now `wants_process` and resolves the caller's group leader exactly like
+`io:format/1`. A custom (non-self) GL gets a `{io_request, From, ReplyAs,
+{put_chars, unicode, Binary}}` message (empty iolist encodes to `<<>>`);
+GL == self fast-paths to stdout. OTP source: `lib/stdlib/src/io.erl`
+`put_chars/1 -> put_chars(default_output(), Chars)` /
+`request(Pid, {put_chars,Enc,Chars}) -> {put_chars,Enc,Binary}`. Regressions
+(`dreamvm-bif-erlang/tests/process_bifs.rs`):
+`io_put_chars_1_routes_to_custom_group_leader_as_binary`,
+`io_put_chars_1_empty_iolist_encodes_to_empty_binary`,
+`io_put_chars_1_self_group_leader_fast_paths_to_stdout`.
+
+End-to-end differential (heavy, `#[ignore]`):
+`dreamvm-cli/tests/integration.rs::dream_rebar3_compile_and_eunit_matches_otp`
+(`cargo test -p dreamvm-cli -- --ignored dream_rebar3`). This is the Erlang
+equivalent of the `dream_mix_test_exunit_suite_matches_otp` flow.
+
+Note: `io:put_chars/{2,3}` with an atom device of `standard_io`/`user` still
+collapse to stdout via `classify_device` rather than resolving the GL; not
+exercised by the rebar3/eunit path. A future consumer that needs GL routing
+through the explicit-device arity-2/3 forms would extend `classify_device`
+the same way -- noted, not a current gap.
+
 ### `rebar3 new` UNBLOCKED 2026-06-15 (slot-3): spawn-port drain
 
 The "run queue drained while boot driver still alive" blocker (the previous

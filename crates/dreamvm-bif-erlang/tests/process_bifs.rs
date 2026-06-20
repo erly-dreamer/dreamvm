@@ -2525,3 +2525,178 @@ fn start_timer_to_registered_name_resolves_at_fire_time() {
         "fire-time name resolution delivers the original Msg"
     );
 }
+
+// ---------------------------------------------------------------------------
+// io:put_chars/1 -- routes through the caller's custom group leader
+// ---------------------------------------------------------------------------
+
+/// Dispatch a BIF that may return a `Trap` (e.g. an io_request awaiting a
+/// reply). The io_request message is delivered synchronously inside the BIF
+/// body before the trap future is returned, so the GL's mailbox can be
+/// inspected even though the call traps. Returns `Ok(())` on either a plain
+/// `Term` or a `Trap`; surfaces a raised exception as `Err`.
+fn dispatch_allow_trap(
+    bif_table: &ProcessBifTable,
+    module: &str,
+    func: &str,
+    arity: u32,
+    caller: &Pid,
+    args: &[Term],
+    table: &mut ProcessTable,
+) -> Result<(), dreamvm_error::Exception> {
+    let idx = bif_table
+        .lookup(module, func, arity)
+        .unwrap_or_else(|| panic!("BIF {module}:{func}/{arity} not found in ProcessBifTable"));
+    bif_table.dispatch(idx, caller, args, table).map(|_| ())
+}
+
+fn set_group_leader(table: &ProcessBifTable, pt: &mut ProcessTable, who: &Pid, leader: &Pid) {
+    dispatch(
+        table,
+        "erlang",
+        "group_leader",
+        2,
+        who,
+        &[Term::pid(leader.clone()), Term::pid(who.clone())],
+        pt,
+    )
+    .expect("group_leader/2 must not raise");
+}
+
+/// `io:put_chars/1` writes to the calling process's group leader. When the GL
+/// is a custom (non-self) process -- as every eunit test process installs --
+/// the write must be delivered as `{io_request, Caller, ReplyAs, {put_chars,
+/// unicode, Binary}}` to that GL, NOT printed to host stdout.
+///
+/// Pre-fix, `io:put_chars/1` always wrote to host stdout and delivered no
+/// io_request, so eunit captured `[]` where OTP captures `[<<>>]` and leaked a
+/// spurious empty `Output:` line into rebar3's eunit failure reports. The
+/// payload is always a binary (a charlist or empty iolist is encoded), matching
+/// OTP `io_request(Pid, {put_chars,Enc,Chars}) -> {put_chars, Enc, Binary}`.
+#[test]
+fn io_put_chars_1_routes_to_custom_group_leader_as_binary() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let gl = spawn_in(&mut pt);
+    set_group_leader(&table, &mut pt, &caller, &gl);
+
+    // A non-empty charlist must encode to a binary in the io_request.
+    let chars = Term::cons(
+        Term::int(b'h' as i64),
+        Term::cons(Term::int(b'i' as i64), Term::nil()),
+    );
+    dispatch_allow_trap(&table, "io", "put_chars", 1, &caller, &[chars], &mut pt)
+        .expect("io:put_chars/1 must not raise");
+
+    let msgs = mailbox_msgs(&pt, &gl);
+    assert_eq!(
+        msgs.len(),
+        1,
+        "the GL must receive exactly one io_request, got {msgs:?}"
+    );
+    let ReprView::Tuple(elems) = msgs[0].view() else {
+        panic!("io_request must be a 4-tuple, got {:?}", msgs[0].view());
+    };
+    assert_eq!(elems.len(), 4, "io_request tuple arity");
+    assert!(
+        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_request"),
+        "tag must be io_request"
+    );
+    assert!(
+        matches!(elems[1].view(), ReprView::Pid(p) if p.inner() == caller.inner()),
+        "From must be the caller pid"
+    );
+    let ReprView::Tuple(req) = elems[3].view() else {
+        panic!("request must be a {{put_chars, unicode, Binary}} tuple");
+    };
+    assert_eq!(req.len(), 3, "put_chars request arity");
+    assert!(
+        matches!(req[0].view(), ReprView::Atom(a) if a.atom().as_str() == "put_chars"),
+        "request tag must be put_chars"
+    );
+    assert!(
+        matches!(req[1].view(), ReprView::Atom(a) if a.atom().as_str() == "unicode"),
+        "encoding must be unicode"
+    );
+    let ReprView::Binary(bytes) = req[2].view() else {
+        panic!(
+            "payload must be a Binary (OTP encodes the chars), got {:?}",
+            req[2].view()
+        );
+    };
+    assert_eq!(bytes, b"hi", "payload bytes must be the encoded chars");
+}
+
+/// The empty-iolist case is the one eunit actually hits: a passing/failing test
+/// with no output triggers `io:put_chars([])` from `eunit_proc:run_test/1`'s
+/// output re-emit. OTP encodes `[]` to `<<>>`; that is what lets eunit's
+/// `print_failure_output(_, [<<>>], _) -> ok` clause suppress the empty line.
+#[test]
+fn io_put_chars_1_empty_iolist_encodes_to_empty_binary() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let gl = spawn_in(&mut pt);
+    set_group_leader(&table, &mut pt, &caller, &gl);
+
+    dispatch_allow_trap(
+        &table,
+        "io",
+        "put_chars",
+        1,
+        &caller,
+        &[Term::nil()],
+        &mut pt,
+    )
+    .expect("io:put_chars/1 on [] must not raise");
+
+    let msgs = mailbox_msgs(&pt, &gl);
+    assert_eq!(
+        msgs.len(),
+        1,
+        "empty put_chars still delivers one io_request"
+    );
+    let ReprView::Tuple(elems) = msgs[0].view() else {
+        panic!("io_request 4-tuple expected");
+    };
+    let ReprView::Tuple(req) = elems[3].view() else {
+        panic!("put_chars request tuple expected");
+    };
+    let ReprView::Binary(bytes) = req[2].view() else {
+        panic!("payload must be an (empty) Binary, got {:?}", req[2].view());
+    };
+    assert!(bytes.is_empty(), "empty iolist must encode to <<>>");
+}
+
+/// With no custom group leader (GL == self, the default), `io:put_chars/1`
+/// fast-paths to host stdout and returns `ok` -- it must NOT trap or deliver an
+/// io_request to itself. This guards against regressing the common headless
+/// path while fixing the custom-GL path.
+#[test]
+fn io_put_chars_1_self_group_leader_fast_paths_to_stdout() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    // No group_leader set => GL is self => stdout fast path.
+
+    let chars = Term::binary(b"x".to_vec());
+    let idx = table
+        .lookup("io", "put_chars", 1)
+        .expect("io:put_chars/1 registered");
+    let ret = table
+        .dispatch(idx, &caller, &[chars], &mut pt)
+        .expect("io:put_chars/1 must not raise on the stdout fast path");
+    match ret {
+        dreamvm_error::BifReturn::Term(t) => assert!(
+            matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "stdout fast path returns ok"
+        ),
+        other => panic!("stdout fast path must return a plain ok Term, got {other:?}"),
+    }
+    // No io_request delivered to self.
+    assert!(
+        mailbox_msgs(&pt, &caller).is_empty(),
+        "self-GL put_chars must not deliver an io_request to itself"
+    );
+}

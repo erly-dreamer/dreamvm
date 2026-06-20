@@ -932,12 +932,40 @@ fn put_chars_to(device: Device, chars: &Term) -> Result<Term, Exception> {
     Ok(atom_ok())
 }
 
-/// `io:put_chars/1` -- write IoData to standard output.
+/// `io:put_chars/1` -- write IoData to the calling process's group leader.
 ///
-/// OTP source: `lib/stdlib/src/io.erl` `put_chars/1 -> o_request(put_chars, [Chars])`.
-#[dreamvm_bif_macro::bif(module = "io", name = "put_chars", arity = 1, cost = 1)]
-pub fn bif_io_put_chars_1(chars: Term) -> Result<Term, Exception> {
-    put_chars_to(Device::Stdout, &chars)
+/// OTP: `put_chars/1 -> put_chars(default_output(), Chars)` where
+/// `default_output() = group_leader()` (`lib/stdlib/src/io.erl`). When the
+/// caller has a custom (non-self) group leader -- as every eunit test process
+/// does, since `eunit_proc` installs a personal capturing GL -- the write must
+/// be delivered as a `{io_request, From, ReplyAs, {put_chars, unicode, Binary}}`
+/// message to that GL, NOT printed to host stdout. The payload is always a
+/// binary (an empty iolist encodes to `<<>>`), matching OTP's
+/// `io_request(Pid, {put_chars,Enc,Chars}) -> {put_chars, Enc, Binary}`; this
+/// is what lets eunit's insulator capture `[<<>>]` (and suppress the empty
+/// `Output:` line) rather than seeing nothing.
+///
+/// No custom GL => fast-path straight to host stdout.
+#[dreamvm_bif_macro::bif(
+    module = "io",
+    name = "put_chars",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_io_put_chars_1(
+    caller: &Pid,
+    chars: Term,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    match resolve_gl_device(caller, table) {
+        Device::IoServer(gl_pid) => {
+            let bytes = iodata_to_bytes(&chars)?;
+            let gl_term = Term::pid(Pid::new(gl_pid));
+            put_chars_to_io_pid(caller, &gl_term, bytes, table)
+        }
+        device => put_chars_to(device, &chars).map(BifReturn::Term),
+    }
 }
 
 /// `io:printable_range/0` -- return the host's printable-character range,
