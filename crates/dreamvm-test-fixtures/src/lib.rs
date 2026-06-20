@@ -756,6 +756,42 @@ static G6_STATEM_ADV_STATE_ENTER_BEAM: &[u8] =
 static G6_STATEM_ADV_REPEAT_STATE_BEAM: &[u8] =
     include_bytes!("../fixtures/g6_statem_adv_repeat_state.beam");
 
+/// Phoenix-Channel-like gen_statem composed stress probe: drives a single
+/// interleaved event sequence (postponed pushes + postponed await CALLS, a
+/// transition that carries a next_event, state_enter callbacks, and a generic
+/// heartbeat timeout) and self-asserts the exact OTP-29.0.1 callback /
+/// transition / timeout trace. Pins the postpone-vs-next_event-vs-state_enter
+/// ordering and reply-from-a-different-state contract that Phoenix Channels
+/// lean on. Any divergence routes into DREAM's timer / message-ordering /
+/// selective-receive BIFs (gen_statem runs as OTP stdlib bytecode).
+static PHX_CHANNEL_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/phx_channel_stress.beam");
+
+/// gen_statem composed stress probe: call-timeout-mid-processing + the async
+/// request/response surface. A short-timeout `call` expires while the server is
+/// busy (caller gets exit:{timeout,_}; the late reply is dropped via the
+/// deactivated alias so the mailbox stays clean), then send_request /
+/// receive_response / check_response exercise the async req-resp path. Drives
+/// DREAM's monitor / alias / timer / selective-receive BIFs.
+static STATEM_CALL_TIMEOUT_ASYNC_BEAM: &[u8] =
+    include_bytes!("../fixtures/statem_call_timeout_async.beam");
+
+/// gen_statem composed stress probe: same-slot multi-timeout ordering, an
+/// immediate next_event vs three zero-deadline generic timeouts, and
+/// hibernate-then-timeout wakeup. Verifies the just-landed monitor/hibernate
+/// interaction wakes the process for a real-deadline timeout while hibernating.
+/// Self-asserts the OTP-29.0.1 trace; divergence routes into DREAM's timer /
+/// message-ordering / selective-receive BIFs.
+static STATEM_HIBERNATE_SLOTS_BEAM: &[u8] =
+    include_bytes!("../fixtures/statem_hibernate_slots.beam");
+
+/// gen_statem composed stress probe: a state_timeout that fires WHILE events
+/// sit postponed (the postpones are keep_state, so the deadline survives), then
+/// those postponed events re-deliver across a repeat_state re-entry. Pins the
+/// state_timeout-survives-postpone + postpone-queue-across-repeat_state ordering
+/// on DREAM's timer / message-ordering / selective-receive BIFs.
+static STATEM_STATE_TIMEOUT_POSTPONE_BEAM: &[u8] =
+    include_bytes!("../fixtures/statem_state_timeout_postpone.beam");
+
 // ---------------------------------------------------------------------------
 // v0.6 process-model fixtures: async unlink protocol, error_handler flag,
 // max_heap_size flag.
@@ -1583,6 +1619,10 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.5 Phase 3 iter 30: closure-with-env passed to lists:foldl/3.
         "foldl_closure_env_test" => FOLDL_CLOSURE_ENV_TEST_BEAM,
         "parallel_pool_apply_test" => PARALLEL_POOL_APPLY_TEST_BEAM,
+        "phx_channel_stress" => PHX_CHANNEL_STRESS_BEAM,
+        "statem_call_timeout_async" => STATEM_CALL_TIMEOUT_ASYNC_BEAM,
+        "statem_hibernate_slots" => STATEM_HIBERNATE_SLOTS_BEAM,
+        "statem_state_timeout_postpone" => STATEM_STATE_TIMEOUT_POSTPONE_BEAM,
         "apply_intercept_dispatch_test" => APPLY_INTERCEPT_DISPATCH_TEST_BEAM,
         // v0.4 A1d receive-marker opcode-coverage fixture.
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
@@ -2140,6 +2180,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/unicode_util",
         "otp/uri_string",
         "parallel_pool_apply_test",
+        "phx_channel_stress",
         "ping_pong_bench",
         "proc_info_self_my_info",
         "process_info_cross_list",
@@ -2173,6 +2214,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "sieve",
         "skip_split_SUITE",
         "ssh_kexinit_decode",
+        "statem_call_timeout_async",
+        "statem_hibernate_slots",
+        "statem_state_timeout_postpone",
         "statistics_profile_probe",
         "string_differential",
         "system_monitor_large_heap",

@@ -2724,6 +2724,88 @@ mod tests {
         assert_probe_returns_pass(&vm, "g6_statem_adv_repeat_state");
     }
 
+    #[test]
+    fn phx_channel_stress_composed_event_sequence_matches_otp() {
+        // Phoenix-Channel-like gen_statem driven through ONE interleaved event
+        // sequence that COMPOSES the advanced features (vs the single-feature
+        // adv_* sweep): postponed pushes AND postponed await CALLS in handshake,
+        // a handshake->joined transition carrying {next_event, internal, flush},
+        // a state_enter that arms a generic {timeout, heartbeat}, and replies
+        // delivered from a DIFFERENT state than the call was received in.
+        //
+        // The interaction ordering under test, on entering `joined`:
+        //   state_enter callback -> transition next_event (flush) ->
+        //   postponed events re-delivered FIFO (early1, await, await, early2) ->
+        //   later, the heartbeat generic-timeout fires.
+        //
+        // The probe self-asserts the OTP-29.0.1 ground-truth trace inside
+        // run/0 and returns `pass` only when DREAM's callback / transition /
+        // timeout order matches byte-for-byte. gen_statem runs as OTP stdlib
+        // bytecode, so a divergence here is a DREAM timer / message-ordering /
+        // selective-receive BIF bug, not a gen_statem bug.
+        let vm = build_g6_statem_vm("phx_channel_stress");
+        assert_probe_returns_pass(&vm, "phx_channel_stress");
+    }
+
+    #[test]
+    fn statem_hibernate_slots_multitimeout_and_hibernate_wakeup_match_otp() {
+        // Same-slot multi-timeout ordering + hibernate-then-timeout, the two
+        // surfaces flagged as the likeliest DREAM BIF interaction bugs.
+        //
+        // In one state, `arm` queues an immediate {next_event, internal, ne}
+        // plus THREE distinct zero-deadline generic timeouts {timeout,t1|t2|t3}.
+        // OTP fires the next_event first (front-inserted), then the three
+        // zero-deadline timeouts in SET order t1, t2, t3 -- a same-slot ordering
+        // a naive timer wheel could shuffle. Then `hib` arms a real-deadline
+        // {timeout, late} (30ms) and returns `hibernate`; the process hibernates
+        // and the late timeout must still wake it and fire (the just-landed
+        // monitor/hibernate interaction on DREAM's timer path).
+        //
+        // OTP-29: [armed, {internal,ne}, {tmo,t1,t1c}, {tmo,t2,t2c},
+        //          {tmo,t3,t3c}, hibernating, {tmo,late,latec}].
+        let vm = build_g6_statem_vm("statem_hibernate_slots");
+        assert_probe_returns_pass(&vm, "statem_hibernate_slots");
+    }
+
+    #[test]
+    fn statem_call_timeout_async_call_timeout_and_req_resp_match_otp() {
+        // call-timeout-mid-processing + the async request/response surface.
+        //
+        // A gen_statem:call(_, ping, 20) is issued while the server is parked in
+        // a 100ms busy sleep; the 20ms caller timeout expires first, so the
+        // caller gets exit:{timeout,_} and the server's LATE reply is dropped
+        // via the deactivated alias-ref -- the caller mailbox must stay clean
+        // (the monitor / alias / selective-receive path). Then send_request /
+        // receive_response / check_response drive the async req-resp surface;
+        // check_response on an unrelated message must return no_reply.
+        //
+        // OTP-29: [{call_timeout,{caught_exit,timeout}}, {mailbox,clean},
+        //          {async_resp,{reply,{echoed,hello}}},
+        //          {check_nomatch,consumed_unrelated},
+        //          {async_resp2,{reply,{echoed,world}}}].
+        let vm = build_g6_statem_vm("statem_call_timeout_async");
+        assert_probe_returns_pass(&vm, "statem_call_timeout_async");
+    }
+
+    #[test]
+    fn statem_state_timeout_postpone_survives_and_reorders_across_repeat_state() {
+        // A state_timeout that fires WHILE events sit postponed, then those
+        // events re-deliver across a repeat_state re-entry.
+        //
+        // On entering `waiting` a {state_timeout, 30, deadline} is armed; two
+        // `{ev,_}` casts are postponed (keep_state, NOT a state change), so the
+        // deadline SURVIVES the postpones and fires. The timeout drives
+        // waiting -> active; the postponed `a` re-delivers and returns
+        // repeat_state (re-firing enter), then `b` re-delivers after the
+        // re-entry -- pinning the postpone-queue-across-repeat_state ordering.
+        //
+        // OTP-29: [{enter,waiting}, {wait_postpone,a}, {wait_postpone,b},
+        //          deadline_fired, {enter,active},
+        //          {active,a}, {enter,active}, {active,b}].
+        let vm = build_g6_statem_vm("statem_state_timeout_postpone");
+        assert_probe_returns_pass(&vm, "statem_state_timeout_postpone");
+    }
+
     // -----------------------------------------------------------------------
     // A.4: receive-after timeout fires through the idle scheduler.
     //
