@@ -17203,31 +17203,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // module) push a cross-module ReturnFrame and jump. When M
                 // is absent, signal auto-load (re-running this apply re-
                 // reads M/F/args from the same registers, untouched).
-                let in_module_table = if mod_idx == module.name {
-                    true
-                } else if let Some(ctx) = self.proc_ctx.as_ref() {
-                    ctx.module_table
-                        .as_ref()
-                        .map(|mt| mt.contains_key(&mod_idx))
-                        .unwrap_or(false)
+                // Resolve the target module from the loaded set. The current
+                // module is always reachable; otherwise consult
+                // `proc_ctx.module_table` (the scheduler-supplied table) and
+                // fall back to `process.module_table` (stashed at first
+                // dispatch_loop entry). The latter is the only table populated
+                // when Apply runs inside a recursive dispatch_loop with no
+                // proc_ctx -- e.g. the `string:equal/4` casefold path, where
+                // `unicode_util:Norm(A0)` compiles to `{apply,1}`. Without the
+                // process.module_table fallback that dynamic apply surfaced as
+                // `undef` while the static `unicode_util:casefold/1` call_ext
+                // (which already has the fallback) resolved fine. Mirrors the
+                // CallExt no-proc_ctx arm.
+                let target_mod_arc: Option<Arc<DreamModule>> = if mod_idx == module.name {
+                    Some(Arc::clone(&self.cur_module))
                 } else {
-                    false
+                    self.proc_ctx
+                        .as_ref()
+                        .and_then(|ctx| ctx.module_table.as_ref())
+                        .and_then(|mt| mt.get(&mod_idx).cloned())
+                        .or_else(|| {
+                            self.process
+                                .module_table
+                                .as_ref()
+                                .and_then(|mt| mt.get(&mod_idx).cloned())
+                        })
                 };
-                if in_module_table {
-                    let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
-                        Arc::clone(&self.cur_module)
-                    } else {
-                        let ctx = self.proc_ctx.as_ref().expect(
-                            "Apply: in_module_table is only true with a proc_ctx + module_table",
-                        );
-                        let mt = ctx.module_table.as_ref().expect(
-                            "Apply: in_module_table check passed, so ctx.module_table is Some",
-                        );
-                        let m = mt.get(&mod_idx).expect(
-                            "Apply: in_module_table check passed, so mod_idx is present in mt",
-                        );
-                        Arc::clone(m)
-                    };
+                if let Some(target_mod_arc) = target_mod_arc {
                     // O(1) MFA -> entry_ip resolution (per-module lazy cache);
                     // replaces the per-apply `functions.iter().find(...)` scan.
                     match target_mod_arc.resolve_function(&fun_idx, *arity) {
@@ -17370,21 +17372,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
                 // Not an intercept / BIF: user-module dispatch or autoload.
-                let in_module_table = if mod_idx == module.name {
-                    true
-                } else if let Some(ctx) = self.proc_ctx.as_ref() {
-                    ctx.module_table
-                        .as_ref()
-                        .map(|mt| mt.contains_key(&mod_idx))
-                        .unwrap_or(false)
+                // Resolve the target module from the loaded set: the current
+                // module is always reachable; otherwise consult
+                // `proc_ctx.module_table` then fall back to
+                // `process.module_table` (the table stashed at first
+                // dispatch_loop entry, the only one populated when ApplyLast
+                // runs inside a recursive dispatch_loop with no proc_ctx).
+                // Mirrors `op_apply` + the CallExt no-proc_ctx arm.
+                let target_mod_arc: Option<Arc<DreamModule>> = if mod_idx == module.name {
+                    Some(Arc::clone(&self.cur_module))
                 } else {
-                    false
+                    self.proc_ctx
+                        .as_ref()
+                        .and_then(|ctx| ctx.module_table.as_ref())
+                        .and_then(|mt| mt.get(&mod_idx).cloned())
+                        .or_else(|| {
+                            self.process
+                                .module_table
+                                .as_ref()
+                                .and_then(|mt| mt.get(&mod_idx).cloned())
+                        })
                 };
                 // D1b auto-load hook (apply_last/3): a missing module signals
                 // the scheduler to resolve M.beam and RE-RUN this instruction.
                 // This MUST happen BEFORE the destructive Y-slot deallocate; a
                 // re-run after a load would double-pop the stack.
-                if !in_module_table {
+                let Some(target_mod_arc) = target_mod_arc else {
                     let can_autoload = self
                         .proc_ctx
                         .as_ref()
@@ -17398,27 +17411,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Term::int(*arity as i64),
                         can_autoload,
                     );
-                }
+                };
                 // Deallocate Y-slots before the tail-jump into the callee, which
                 // expects the caller's frame already popped. Move the watermark
                 // down; do NOT truncate y_stack (latent data is preserved).
                 self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
-                // `in_module_table` is guaranteed true here: the `!in_module_table`
-                // arm above already returned (autoload / no-op undef).
-                let target_mod_arc: Arc<DreamModule> = if mod_idx == module.name {
-                    Arc::clone(&self.cur_module)
-                } else {
-                    let ctx = self.proc_ctx.as_ref().expect(
-                        "ApplyLast: in_module_table is only true with a proc_ctx + module_table",
-                    );
-                    let mt = ctx.module_table.as_ref().expect(
-                        "ApplyLast: in_module_table check passed, so ctx.module_table is Some",
-                    );
-                    let m = mt.get(&mod_idx).expect(
-                        "ApplyLast: in_module_table check passed, so mod_idx is present in mt",
-                    );
-                    Arc::clone(m)
-                };
                 // O(1) MFA -> entry_ip resolution (per-module lazy cache);
                 // replaces the per-apply `functions.iter().find(...)` scan.
                 match target_mod_arc.resolve_function(&fun_idx, *arity) {

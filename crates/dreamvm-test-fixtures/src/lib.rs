@@ -498,6 +498,18 @@ static URI_STRING_DIFFERENTIAL_BEAM: &[u8] =
     include_bytes!("../fixtures/uri_string_differential.beam");
 
 // ---------------------------------------------------------------------------
+// string_differential fixture: OTP `string` (Unicode-aware grapheme API)
+// differential surface. Drives the committed otp/string.beam (+ its
+// pure-Erlang deps unicode_util/unicode/binary/lists) on DREAM and asserts
+// byte/structural equality with the OTP 29.0.1 oracle. The only native
+// surface under `string` is `unicode:characters_to_*` (a DREAM BIF); a
+// divergence here roots there or in the interpreter, never in a DREAM
+// reimplementation of `string`. All values pinned in the dedicated oracle
+// test `dreamvm-interp/tests/string_differential_oracle.rs`.
+// ---------------------------------------------------------------------------
+static STRING_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/string_differential.beam");
+
+// ---------------------------------------------------------------------------
 // v0.6 opcode 121: bs_test_tail2 -- standalone tail-size assertion.
 // Exercises the pre-OTP-25 form of the exact-remaining-bits check. OTP 25+
 // compilers fold this into bs_match's ensure_exactly command; the standalone
@@ -1368,6 +1380,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "json_differential" => JSON_DIFFERENTIAL_BEAM,
         // v0.6 OTP uri_string (RFC 3986) byte/structural differential.
         "uri_string_differential" => URI_STRING_DIFFERENTIAL_BEAM,
+        "string_differential" => STRING_DIFFERENTIAL_BEAM,
         // v0.4 A1a opcode-coverage fixtures.
         "jump_test" => JUMP_TEST_BEAM,
         "function_clause_test" => FUNCTION_CLAUSE_TEST_BEAM,
@@ -1907,6 +1920,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "sieve",
         "ssh_kexinit_decode",
         "statistics_profile_probe",
+        "string_differential",
         "system_monitor_large_heap",
         "system_monitor_long_gc",
         "system_monitor_long_message_queue",

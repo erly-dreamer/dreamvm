@@ -1,0 +1,315 @@
+//! Differential oracle for the Unicode-aware (post-OTP-20, grapheme-cluster)
+//! `string` module surface, run as real OTP stdlib bytecode on DREAM.
+//!
+//! The `string` module is pure-Erlang stdlib; the only native primitive under
+//! it is `unicode:characters_to_*` (a DREAM BIF). So a divergence here roots
+//! in that BIF or in the interpreter, never in a DREAM reimplementation of
+//! `string`. Each case drives a zero-arity wrapper in the
+//! `string_differential` fixture (which calls one `string:*` function) and
+//! asserts the result equals the OTP 29.0.1 value captured via
+//! `mise exec -- escript`.
+//!
+//! Expected values are constructed directly as `Term`s rather than parsed
+//! from term notation: the grapheme API returns improper lists
+//! (`[CP | Binary]`) and `pad`/`graphemes` return nested mixed int/binary/list
+//! structures the shared term-notation parser does not model. Building the
+//! `Term`s here keeps each expectation explicit and exact.
+//!
+//! OTP source: `lib/stdlib/src/string.erl`, `lib/stdlib/src/unicode_util.erl`.
+
+use dreamvm_test_harness::{Harness, Term};
+
+/// The OTP stdlib modules `string` depends on, plus the fixture itself. Order
+/// is dependency-first so each load resolves its imports.
+const DEPS: &[&str] = &[
+    "otp/binary",
+    "otp/unicode_util",
+    "otp/unicode",
+    "otp/lists",
+    "otp/string",
+    "string_differential",
+];
+
+fn harness() -> Harness {
+    let mut h = Harness::new();
+    for dep in DEPS {
+        h.load_fixture(dep)
+            .unwrap_or_else(|e| panic!("load_fixture({dep:?}) failed: {e}"));
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Term builders
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
+}
+
+/// A proper list from a vec of terms.
+fn list(elems: Vec<Term>) -> Term {
+    elems
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, t| Term::cons(t, tail))
+}
+
+/// An improper list `[elems... | tail]` -- the `[CP | Binary]` shape the
+/// grapheme API returns.
+fn improper(elems: Vec<Term>, tail: Term) -> Term {
+    elems.into_iter().rev().fold(tail, |t, e| Term::cons(e, t))
+}
+
+fn ints(cps: &[i64]) -> Term {
+    list(cps.iter().map(|&c| Term::int(c)).collect())
+}
+
+fn bin(s: &str) -> Term {
+    Term::binary(s.as_bytes().to_vec())
+}
+
+fn bin_bytes(bytes: &[u8]) -> Term {
+    Term::binary(bytes.to_vec())
+}
+
+/// Run `string_differential:F/0` and assert the result equals `expected`.
+fn check(h: &Harness, f: &str, expected: Term) {
+    let got = h.call("string_differential", f, &[]).expect_ok();
+    assert_eq!(
+        got, expected,
+        "string_differential:{f}/0 diverged from OTP 29.0.1\n  got:      {got:?}\n  expected: {expected:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// length: grapheme clusters, not codepoints
+// ---------------------------------------------------------------------------
+
+#[test]
+fn length_counts_grapheme_clusters() {
+    let h = harness();
+    // 'a' + U+0301 combining acute = one grapheme.
+    check(&h, "len_combining", Term::int(1));
+    // man-woman-girl family joined by ZWJ = one grapheme.
+    check(&h, "len_zwj_emoji", Term::int(1));
+    // Regional indicators S + E = one flag grapheme.
+    check(&h, "len_regional", Term::int(1));
+    // CR and LF do NOT cluster in OTP's unicode_util: "a\r\nb" = 3 graphemes.
+    check(&h, "len_crlf", Term::int(3));
+    check(&h, "len_plain", Term::int(5));
+    // 'e' with acute is one codepoint here, so one grapheme.
+    check(&h, "len_binary_multibyte", Term::int(5));
+}
+
+// ---------------------------------------------------------------------------
+// to_graphemes / next_grapheme / next_codepoint
+// ---------------------------------------------------------------------------
+
+#[test]
+fn to_graphemes_and_iterators() {
+    let h = harness();
+    // [[97,769],98]
+    check(
+        &h,
+        "graphemes_combining",
+        list(vec![ints(&[97, 769]), Term::int(98)]),
+    );
+    // [97,"\r\n",98] = [97,[13,10],98]
+    check(
+        &h,
+        "graphemes_crlf",
+        list(vec![Term::int(97), ints(&[13, 10]), Term::int(98)]),
+    );
+    // next_grapheme on a list returns [Grapheme | Rest] -> [[97,769],98]
+    check(
+        &h,
+        "next_grapheme_combining",
+        list(vec![ints(&[97, 769]), Term::int(98)]),
+    );
+    // next_codepoint on a binary returns an improper [CP | Binary]: [104|<<"i">>]
+    check(
+        &h,
+        "next_codepoint_bin",
+        improper(vec![Term::int(104)], bin("i")),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// casefold / case mapping (full folding)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn casefold_and_case_mapping() {
+    let h = harness();
+    // Eszett full-folds to "ss".
+    check(&h, "casefold_eszett", bin("gross"));
+    // Final-sigma stays sigma under casefold: <<206,177,207,131>>.
+    check(&h, "casefold_sigma", bin_bytes(&[206, 177, 207, 131]));
+    check(&h, "casefold_ascii", bin("hello"));
+    // Eszett uppercases to "SS".
+    check(&h, "uppercase_eszett", bin("GROSS"));
+    check(&h, "uppercase_ascii", bin("HELLO"));
+    check(&h, "lowercase_ascii", bin("hello"));
+    // Capital dotted I (U+0130) lowercases to "i" + combining dot above.
+    check(&h, "lowercase_turkish_dotted", bin_bytes(&[105, 204, 135]));
+    // DZ digraph (U+01C6) titlecases to Dz (U+01C5) = <<199,133>>.
+    check(&h, "titlecase_dz", bin_bytes(&[199, 133]));
+}
+
+// ---------------------------------------------------------------------------
+// equal with case insensitivity (incl. the casefold+nocase apply path)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn equal_case_insensitive() {
+    let h = harness();
+    check(&h, "equal_nocase", atom("true"));
+    // equal/4 with {true, casefold}: "groß" full-folds to "gross" == "GROSS".
+    // This path drives `unicode_util:Norm(A0)` via the {apply,1} opcode; it
+    // regressed to `undef` before the apply-opcode module-table fix.
+    check(&h, "equal_casefold", atom("true"));
+    check(&h, "equal_plain_false", atom("false"));
+}
+
+/// Direct regression guard for the apply-opcode fix: a dynamic
+/// `unicode_util:Norm(Bin)` (Norm bound to a variable) resolves the loaded
+/// `unicode_util` module instead of raising `undef`.
+#[test]
+fn dynamic_apply_into_loaded_module() {
+    let h = harness();
+    check(
+        &h,
+        "dynamic_apply_loaded_module",
+        improper(vec![Term::int(103)], bin_bytes(&[114, 111, 195, 159])),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// to_integer / to_float: {Num, Rest} | {error, Reason}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn to_integer_and_to_float() {
+    let h = harness();
+    // {123,"abc"}
+    check(
+        &h,
+        "to_integer_rest",
+        Term::tuple(vec![Term::int(123), ints(&[97, 98, 99])]),
+    );
+    // Leading whitespace is not consumed -> {error, no_integer}.
+    check(
+        &h,
+        "to_integer_sign",
+        Term::tuple(vec![atom("error"), atom("no_integer")]),
+    );
+    // {7,[]}
+    check(
+        &h,
+        "to_integer_plus",
+        Term::tuple(vec![Term::int(7), Term::nil()]),
+    );
+    check(
+        &h,
+        "to_integer_garbage",
+        Term::tuple(vec![atom("error"), atom("no_integer")]),
+    );
+    check(
+        &h,
+        "to_integer_leadingws",
+        Term::tuple(vec![atom("error"), atom("no_integer")]),
+    );
+    // {3.5,"xyz"}
+    check(
+        &h,
+        "to_float_rest",
+        Term::tuple(vec![Term::float(3.5), ints(&[120, 121, 122])]),
+    );
+    // A bare integer is not a float -> {error, no_float}.
+    check(
+        &h,
+        "to_float_noint",
+        Term::tuple(vec![atom("error"), atom("no_float")]),
+    );
+    // {-2.5,[]}
+    check(
+        &h,
+        "to_float_neg",
+        Term::tuple(vec![Term::float(-2.5), Term::nil()]),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// jaro_similarity: exact float
+// ---------------------------------------------------------------------------
+
+#[test]
+fn jaro_similarity_exact_float() {
+    let h = harness();
+    check(&h, "jaro_martha", Term::float(0.944_444_444_444_444_5));
+    check(&h, "jaro_zero", Term::float(0.0));
+    check(&h, "jaro_identical", Term::float(1.0));
+}
+
+// ---------------------------------------------------------------------------
+// slice / trim / pad / take on grapheme boundaries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn slice_trim_pad_take() {
+    let h = harness();
+    // slice past the [a + combining] grapheme -> "bc" (a codepoint list).
+    check(&h, "slice_combining", ints(&[98, 99]));
+    check(&h, "slice_len", bin("ell"));
+    check(&h, "trim_both", bin("hi"));
+    check(&h, "trim_leading", bin("hi  "));
+    // pad leading: ["  ", <<"x">>]  (the pad is a codepoint list [32,32]).
+    check(&h, "pad_leading", list(vec![ints(&[32, 32]), bin("x")]));
+    // pad trailing: [<<"x">>, 32, 32]  (the pad codepoints are spliced in).
+    check(
+        &h,
+        "pad_trailing",
+        list(vec![bin("x"), Term::int(32), Term::int(32)]),
+    );
+    // take alpha prefix -> {<<"abc">>, <<"123">>}
+    check(&h, "take_alpha", Term::tuple(vec![bin("abc"), bin("123")]));
+    // take complement (non-alpha prefix) -> {<<"123">>, <<"abc">>}
+    check(
+        &h,
+        "take_complement",
+        Term::tuple(vec![bin("123"), bin("abc")]),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// split / lexemes / find / prefix / replace
+// ---------------------------------------------------------------------------
+
+#[test]
+fn split_lexemes_find_prefix_replace() {
+    let h = harness();
+    check(&h, "split_all", list(vec![bin("a"), bin("b"), bin("c")]));
+    check(&h, "split_first", list(vec![bin("a"), bin("b,c")]));
+    // Multiple separators collapse (empty lexemes dropped).
+    check(
+        &h,
+        "lexemes_multisep",
+        list(vec![bin("a"), bin("b"), bin("c")]),
+    );
+    check(&h, "nth_lexeme", bin("b"));
+    check(&h, "find_leading", bin("world"));
+    // trailing direction returns the substring from the LAST match onward.
+    check(&h, "find_trailing", bin("lo"));
+    check(&h, "prefix_match", bin("llo"));
+    check(&h, "prefix_nomatch", atom("nomatch"));
+    // replace/4 all: the result interleaves the unmatched parts and the
+    // replacement, it does NOT flatten to a single binary.
+    check(
+        &h,
+        "replace_all",
+        list(vec![bin("a"), bin("-"), bin("b"), bin("-"), bin("c")]),
+    );
+    // reverse keeps each grapheme cluster intact; one cluster here -> [[97,769]]
+    check(&h, "reverse_combining", list(vec![ints(&[97, 769])]));
+}
