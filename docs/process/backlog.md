@@ -927,6 +927,14 @@ follow-on, and the erly-first `+pc unicode` `~p` printable-range). The
   profiler shows file I/O blocking a scheduler thread. (Long-running I/O
   *inside* the host task offloads to the tokio blocking pool via
   `BifReturn::Trap`, as the current streaming `prim_file` ops already do.)
+- `file:open(F, [compressed])` transparent gunzip on read. ERLY-OWNED
+  (`erly-file-host-core::device` currently accepts and ignores the
+  `compressed` open mode). Surfaced by the sasl sweep:
+  `systools:make_tar` writes a correct `.tar.gz` (C BEAM reads it), but
+  `erl_tar:table(F, [compressed])` on DREAM returns `{error, eio}`
+  because the device serves the raw gzip bytes instead of decompressing.
+  `zlib:gunzip/1` over the whole-file bytes works, so the gap is purely
+  the streaming transparent-gunzip device mode.
 
 ## Code loading
 

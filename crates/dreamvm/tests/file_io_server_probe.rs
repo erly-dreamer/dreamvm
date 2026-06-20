@@ -266,9 +266,15 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     assert!(!ebins.is_empty(), "OTP ebin dirs must be present");
 
     // Write a temp file that the probe will read via file_io_server.
+    //
+    // The content is laid out so three reads have deterministic boundaries:
+    //   bytes  0..26  -- "hello from file_io_server\n"  (file:read(Fd, 26))
+    //   bytes 26..31  -- "ABCDE"                         (io:get_chars(Fd, '', 5))
+    //   bytes 31..40  -- "line two\n"                    (io:get_line(Fd, ""))
     let dir = unique_tmpdir("file-io-server-probe");
     let probe_file = dir.join("probe.txt");
-    std::fs::write(&probe_file, "hello from file_io_server\nline two\n").expect("write probe.txt");
+    std::fs::write(&probe_file, "hello from file_io_server\nABCDEline two\n")
+        .expect("write probe.txt");
 
     // Compile the Erlang probe:
     //   1. Opens via file:open/2 (non-raw -> file_server_2 -> file_io_server Pid).
@@ -289,19 +295,24 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     let probe_src = format!(
         "-module(file_io_server_probe).\n\
          -export([run/0]).\n\
-         %% Exercises both the get_chars and get_line io_request paths through\n\
-         %% file_io_server. Returns {{ReadData, GetLineData}}.\n\
+         %% Exercises the get_chars (file:read AND io:get_chars) and get_line\n\
+         %% io_request paths through file_io_server. Returns\n\
+         %% {{ReadData, CharsData, GetLineData}}.\n\
          run() ->\n\
              {{ok, Fd}} = file:open(\"{path}\", [read]),\n\
              true = is_pid(Fd),\n\
              %% file:read exercises the {{get_chars, latin1, '', N}} io_request path.\n\
              {{ok, ReadData}} = file:read(Fd, 26),\n\
+             %% io:get_chars(Fd, '', N) exercises the io:get_chars/3 BIF's\n\
+             %% device-Pid routing -- the BIF must send the io_request to the\n\
+             %% file_io_server Pid, not the caller's group leader.\n\
+             CharsData = io:get_chars(Fd, '', 5),\n\
              %% io:get_line exercises the {{get_line, unicode, \"\"}} path.\n\
              %% file_io_server:io_request calls byte_size on a match context\n\
              %% (OTP 29 compiles collect_line_bin to use match contexts directly).\n\
              Line = io:get_line(Fd, \"\"),\n\
              ok = file:close(Fd),\n\
-             {{ReadData, Line}}.\n",
+             {{ReadData, CharsData, Line}}.\n",
         path = probe_path_erlang.replace('\\', "\\\\").replace('"', "\\\"")
     );
     compile(&erlc, &dir, "file_io_server_probe", &probe_src);
@@ -395,16 +406,17 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
         }
     }
 
-    // Green-state contract: the probe returns {ReadData, GetLineData}.
+    // Green-state contract: the probe returns {ReadData, CharsData, GetLineData}.
     //
-    // ReadData: file:read(Fd, 26) via get_chars -- first line including \n (26 bytes).
-    // GetLineData: io:get_line(Fd, "") via get_line -- second line including \n.
+    // ReadData:    file:read(Fd, 26)      via get_chars -- first line incl \n (26 bytes).
+    // CharsData:   io:get_chars(Fd, '', 5) via get_chars -- "ABCDE" (the 5 chars after).
+    // GetLineData: io:get_line(Fd, "")    via get_line -- "line two\n".
     //
     // file_io_server returns data in list mode (read_mode=list) for [read] opens.
-    // io:get_line in OTP's file_io_server returns a charlist (list of codepoints).
-    let (read_data, get_line_data) = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => (&elems[0], &elems[1]),
-        _ => panic!("expected {{ReadData, GetLineData}} tuple, got: {result:?}"),
+    // io:get_chars / io:get_line in OTP's file_io_server return charlists.
+    let (read_data, chars_data, get_line_data) = match result.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => (&elems[0], &elems[1], &elems[2]),
+        _ => panic!("expected {{ReadData, CharsData, GetLineData}} tuple, got: {result:?}"),
     };
     let read_str =
         term_to_string(read_data).unwrap_or_else(|| format!("unexpected read term: {read_data:?}"));
@@ -413,11 +425,22 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
         "file:read must return first line; got {:?}",
         read_data
     );
+    // io:get_chars/3 must route the io_request to the file_io_server Pid (NOT the
+    // caller's group leader). Pre-fix, the BIF ignored the device argument and
+    // sent the request to the GL, so a file device returned the atom `eof`.
+    let chars_str = term_to_string(chars_data)
+        .unwrap_or_else(|| format!("unexpected get_chars term: {chars_data:?}"));
+    assert_eq!(
+        chars_str, "ABCDE",
+        "io:get_chars(Fd, '', 5) must read 5 chars from the file device; got {:?} \
+         (the atom `eof` here means the BIF mis-routed the request to the group leader)",
+        chars_data
+    );
     let line_str = term_to_string(get_line_data)
         .unwrap_or_else(|| format!("unexpected get_line term: {get_line_data:?}"));
     assert_eq!(
         line_str, "line two\n",
-        "io:get_line must return second line; got {:?}",
+        "io:get_line must return third segment; got {:?}",
         get_line_data
     );
 

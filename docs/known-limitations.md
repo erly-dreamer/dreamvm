@@ -303,6 +303,22 @@ invocations that are not pre-loaded as `.beam` files will fail.
 Workaround: compile scripts to `.beam` and use `dreamvm-cli run`.
 Backlog: Compat-binary tree cluster in the v0.6 backlog.
 
+**PARTIAL: `systools:make_tar` writes a correct tarball, but reading a
+gzip file via `file:open(F, [compressed])` is not wired.**
+`systools:make_tar/2` runs OTP's `systools.beam` on DREAM and produces
+a byte-size-identical `.tar.gz` that C BEAM's `erl_tar` reads cleanly
+(differential-verified). The gap is on the *read* side:
+`file:open(File, [read, compressed])` -> `file:read/2` returns
+`{error, eio}` on DREAM where C BEAM transparently gunzips the stream.
+Root cause: the file device accepts and *ignores* the `compressed`
+open mode (erly `erly-file-host-core` device, documented deferral), so
+`erl_tar:table(F, [compressed])` / `erl_tar:extract(F, [compressed])`
+cannot read a gzip tar. `zlib:gunzip/1` on the whole-file bytes works,
+so the workaround is `{ok,B} = file:read_file(F), erl_tar:table({binary,
+zlib:gunzip(B)})` (uncompressed table over the decompressed bytes).
+Backlog: "`file:open` compressed-mode read (transparent gunzip)" --
+ERLY-OWNED (`erly-file-host-core`).
+
 **MISSING: `dialyzer` / `typer`.**
 Not yet scoped for v0.6. These are pure Erlang toolchain tools;
 blockers are bit-binary repr + HAMT maps + the ~30-module compiler
@@ -336,16 +352,30 @@ Backlog: "`erl` remaining gaps" in the Compat-binary tree cluster.
 
 ## Hot upgrade / release handler
 
-**MISSING: `release_handler` / `relup` / `appup` / rolling upgrade.**
-Hot code upgrade via `release_handler:install_release/1` is not
-implemented. ERLY-OWNED scaffolding is the planned path.
-Workaround: rolling restarts. DREAM's hot-reload-at-module-level
-(`code:purge/1` + `code:load_file/1`) is wired and tested; the
-`release_handler` orchestration layer above it is not.
-See `docs/mix-release-guide.md` for the recommended rolling-restart
-procedure.
-Backlog: "`release_handler` / `relup` / `appup`" in Application / OTP;
-ERLY-OWNED (`erly-release`).
+**PARTIAL: `release_handler` deterministic query/parse surface works;
+live multi-version hot upgrade is the deep boundary.**
+The `release_handler` *query* surface runs OTP's own
+`release_handler.beam` UNMODIFIED on DREAM and is byte-faithful to
+C BEAM (differential-tested): the gen_server boots, parses the
+on-disk `RELEASES` file (`consult` + `transform_release`), and
+serves `which_releases/0,1` (the `[{Name, Vsn, Apps, Status}]` shape,
+`Status = permanent | current | unpacked | old`) plus the
+deterministic error returns -- `{error, {no_such_release, Vsn}}`,
+`{error, {permanent, Vsn}}`, `{error, {enoent, RelFile}}`. See
+`crates/dreamvm/tests/release_handler_query_probe.rs`. The R4
+probe additionally proves the `RELEASES`-file *byte* output across
+the set_unpacked / make_permanent / fallback lifecycle.
+What is NOT done: the *live* hot code upgrade itself
+(`release_handler:install_release/1` driving an actual running
+multi-version system end to end -- suspend / load / code_change /
+resume across the supervision tree). ERLY-OWNED scaffolding is the
+planned path. Workaround: rolling restarts. DREAM's
+hot-reload-at-module-level (`code:purge/1` + `code:load_file/1`) is
+wired and tested; the full `release_handler` orchestration above it
+is not. See `docs/mix-release-guide.md` for the recommended
+rolling-restart procedure.
+Backlog: "`release_handler` live install_release / relup / appup" in
+Application / OTP; ERLY-OWNED (`erly-release`).
 
 ---
 

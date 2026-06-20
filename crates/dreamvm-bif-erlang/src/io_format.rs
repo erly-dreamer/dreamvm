@@ -1516,6 +1516,65 @@ fn send_input_request(
     }
 }
 
+/// Send an input `{io_request, ...}` to an explicit `IoDevice`, used by the
+/// arity-N input BIFs (`io:get_line/2`, `io:get_chars/3`, ...) that take a
+/// device argument.
+///
+/// When the device is an explicit local Pid (e.g. a `file_io_server` returned
+/// by `file:open/2`), the request is routed directly to that Pid and the BIF
+/// traps on the `{io_reply, ReplyAs, Reply}` round-trip -- matching OTP's
+/// `io:request(Pid, ...) -> execute_request -> send {io_request, ...}`. A remote
+/// or dead device degrades to `eof` (the BEAM-compat safe answer). For
+/// `standard_io` / `user` / atom devices (any non-Pid term), the request falls
+/// through to the group-leader routing in [`send_input_request`].
+fn send_input_request_to_device(
+    caller: &Pid,
+    device: &Term,
+    table: &mut ProcessTable,
+    request_inner: Term,
+) -> Result<BifReturn, Exception> {
+    if let ReprView::Pid(device_pid) = device.view() {
+        let is_local = device_pid.inner().node() == table.local_node();
+        if !is_local {
+            // Remote device: distributed I/O is deferred; degrade to eof.
+            return Ok(BifReturn::Term(term_atom("eof")));
+        }
+
+        // Local device Pid: standard io_request round-trip (same protocol as
+        // the local GL path in send_input_request's IoServer arm).
+        let (erl_ref, reply_as_term) = fresh_reply_ref(table);
+        let from_term = Term::pid(caller.clone());
+        let msg = Term::tuple(vec![
+            term_atom("io_request"),
+            from_term,
+            reply_as_term,
+            request_inner,
+        ]);
+        let delivered = table
+            .deliver_send(caller.inner(), device, msg, true)
+            .ok()
+            .and_then(|opt| opt)
+            .is_some();
+
+        if !delivered {
+            // Device Pid is dead: return eof (OTP: {error, terminated}).
+            return Ok(BifReturn::Term(term_atom("eof")));
+        }
+
+        let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+        if let Some(proc) = table.get_mut(caller.inner()) {
+            proc.io_reply_waiters.insert(erl_ref, Arc::clone(&slot));
+        }
+        let fut: Pin<
+            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+        > = Box::pin(IoReplyPassthrough { slot });
+        return Ok(BifReturn::Trap(fut));
+    }
+
+    // standard_io / user / atoms -> the caller's group leader.
+    send_input_request(caller, table, request_inner)
+}
+
 // --- io:get_line/{1,2} ------------------------------------------------------
 
 /// `io:get_line/1` -- read a line from the calling process's group leader.
@@ -1565,57 +1624,7 @@ pub fn bif_io_get_line_2(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     let request_inner = Term::tuple(vec![term_atom("get_line"), term_atom("unicode"), prompt]);
-
-    // When the device is an explicit Pid (e.g. a file_io_server returned by
-    // file:open/2), route the io_request directly to that Pid. This matches
-    // OTP's io:request(Pid, ...) -> execute_request -> send {io_request,...}.
-    //
-    // For standard_io / user / atoms / other non-Pid values, fall through to
-    // the GL-based routing (send_input_request) as before.
-    if let ReprView::Pid(device_pid) = device.view() {
-        let device_erl = device_pid.inner().clone();
-        let is_local = device_erl.node() == table.local_node();
-
-        if !is_local {
-            // Remote device: fire-and-forget, return eof. Distributed I/O is
-            // a deferred item; degrading to eof is the safe BEAM-compat choice.
-            return Ok(BifReturn::Term(term_atom("eof")));
-        }
-
-        // Local device Pid: standard io_request round-trip (same protocol as
-        // the local GL path in send_input_request's IoServer arm).
-        let (erl_ref, reply_as_term) = fresh_reply_ref(table);
-        let from_term = Term::pid(caller.clone());
-        let msg = Term::tuple(vec![
-            term_atom("io_request"),
-            from_term,
-            reply_as_term,
-            request_inner,
-        ]);
-        let device_term = device.clone();
-        let delivered = table
-            .deliver_send(caller.inner(), &device_term, msg, true)
-            .ok()
-            .and_then(|opt| opt)
-            .is_some();
-
-        if !delivered {
-            // Device Pid is dead: return eof (OTP: {error, terminated}).
-            return Ok(BifReturn::Term(term_atom("eof")));
-        }
-
-        let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
-        if let Some(proc) = table.get_mut(caller.inner()) {
-            proc.io_reply_waiters.insert(erl_ref, Arc::clone(&slot));
-        }
-        let fut: Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(IoReplyPassthrough { slot });
-        return Ok(BifReturn::Trap(fut));
-    }
-
-    // GL-based routing for standard_io / user / atoms.
-    send_input_request(caller, table, request_inner)
+    send_input_request_to_device(caller, &device, table, request_inner)
 }
 
 // --- io:get_chars/{2,3} -----------------------------------------------------
@@ -1669,7 +1678,7 @@ pub fn bif_io_get_chars_2(
 )]
 pub fn bif_io_get_chars_3(
     caller: &Pid,
-    _device: Term,
+    device: Term,
     prompt: Term,
     count: Term,
     table: &mut ProcessTable,
@@ -1685,7 +1694,12 @@ pub fn bif_io_get_chars_3(
         prompt,
         count,
     ]);
-    send_input_request(caller, table, request_inner)
+    // Route to the explicit device: an explicit Pid device (a file_io_server
+    // from file:open/2) gets the io_request directly; standard_io / atoms fall
+    // through to the caller's group leader. Previously the device argument was
+    // ignored and every request went to the GL, so io:get_chars on a file
+    // device wrongly returned `eof` (the GL had no bytes to give).
+    send_input_request_to_device(caller, &device, table, request_inner)
 }
 
 // ---------------------------------------------------------------------------
