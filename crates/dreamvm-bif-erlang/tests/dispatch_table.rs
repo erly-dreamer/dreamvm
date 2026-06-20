@@ -288,6 +288,7 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "gen_tcp"
                     | "gen_udp"
                     | "inet"
+                    | "inet_udp"
                     | "prim_inet"
                     | "string"
             ),
