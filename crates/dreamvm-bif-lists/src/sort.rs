@@ -83,9 +83,14 @@ pub fn bif_sort_1(list: Term) -> Result<Term, Exception> {
 /// - Valid `N` but `L` is improper / not a list -> the inner
 ///   `case L of [] | [_] | [X,Y|T]` matches no clause -> `{case_clause, L}`
 ///   (`lists:keysort(1, foo)` -> `{case_clause, foo}`).
-/// - Valid `N`, proper list, but an element is not a tuple with at least `N`
-///   elements -> `element/2` inside the case raises `badarg`
-///   (`lists:keysort(1, [{1,a}, notuple])` -> `badarg`).
+/// - Valid `N`, proper list of 2+ elements, but an element is not a tuple with
+///   at least `N` elements -> `element/2` inside the `[X,Y|T]` clause raises
+///   `badarg` (`lists:keysort(1, [{1,a}, notuple])` -> `badarg`).
+/// - Empty or single-element list -> OTP's `[] -> L` / `[_] -> L` clauses return
+///   `L` *unchanged with NO element validation*. So `keysort(2, [{1}])`,
+///   `keysort(5, [{1,a}])`, and even `keysort(1, [notuple])` all return the
+///   one-element list as-is rather than raising `badarg` -- the out-of-range
+///   key (or non-tuple element) is never touched. Verified against OTP 29.0.1.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keysort", arity = 2, cost = 5)]
 pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = match n.view() {
@@ -97,6 +102,13 @@ pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
     // or non-list `L` raises `{case_clause, L}` (the unmatched value).
     let mut elems =
         term_to_vec(&list).ok_or_else(|| Exception::case_clause_no_interner(list.clone()))?;
+    // OTP short-circuits `[] -> L` and `[_] -> L` BEFORE any `element/2` call,
+    // so a 0/1-element list is returned verbatim -- no tuple-shape validation.
+    // Only the `[X,Y|T]` clause (2+ elements) applies `element(I, _)`, which is
+    // where a non-tuple element or an out-of-range key raises `badarg`.
+    if elems.len() < 2 {
+        return Ok(vec_to_list(elems));
+    }
     // Validate all elements are tuples with at least n_int elements.
     for e in &elems {
         match e.view() {
