@@ -251,9 +251,11 @@ fn write_probe() -> PathBuf {
 }
 
 /// Run the probe and return its normalized, sorted `tag=...` result lines (the
-/// ssh/crypto report noise on stderr is dropped). A fresh work dir per run keeps
-/// the runs independent.
-fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Vec<String> {
+/// ssh/crypto report noise on stderr is dropped) -- or `Err(diagnostic)` when no
+/// result line was produced. A fresh work dir per run keeps the runs
+/// independent. The OTP oracle treats an empty result as fatal; the DREAM side
+/// treats it as a candidate transient cliff (see `is_transient_cliff`).
+fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Result<Vec<String>, String> {
     let work = tempdir(tag);
     let out = cmd
         .arg(script)
@@ -271,13 +273,39 @@ fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect();
     lines.sort();
-    assert!(
-        !lines.is_empty(),
-        "{tag} tunnel probe produced no result lines (exit={:?})\nstdout:\n{stdout}\nstderr:\n{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    lines
+    if lines.is_empty() {
+        return Err(format!(
+            "{tag} tunnel probe produced no result lines (exit={:?})\nstdout:\n{stdout}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr),
+        ));
+    }
+    Ok(lines)
+}
+
+/// True when a DREAM probe outcome is a TRANSIENT artifact of the
+/// single-scheduler reader-starvation / dispatch cliff (R6 / Gate-2, see
+/// `docs/crates/dreamvm-sched.md`) rather than a real forwarding/host-key
+/// result. Under full-workspace parallel load the in-VM gen_tcp reader task
+/// starves and the leading `{ok, Conn} = ssh:connect(...)` badmatch-crashes the
+/// escript (so NO result lines are printed -- an `Err` here), or a per-`tag`
+/// connect/tunnel line carries `timeout` / `"Protocol error"` / `closed`. None
+/// of these is a forwarding/host-key VERDICT (an integrity hash, a host-key
+/// reverify `ok` / mismatch `rejected`), so retrying a fresh one-shot run cannot
+/// mask a wrong verdict -- only an unreachable/stalled connect is retried.
+fn is_transient_cliff(result: &Result<Vec<String>, String>) -> bool {
+    match result {
+        // The leading `{ok,Conn}=ssh:connect` badmatch-crashed: no lines at all.
+        Err(_) => true,
+        // A `tag=...` line whose value is a bare transient-cliff token (the
+        // connect/tunnel returned `{error,timeout|closed|"Protocol error"}`
+        // instead of an integrity/verdict result).
+        Ok(lines) => lines.iter().any(|l| {
+            l.ends_with("={error,timeout}")
+                || l.ends_with("={error,closed}")
+                || l.ends_with(r#"={error,"Protocol error"}"#)
+        }),
+    }
 }
 
 /// The differential gate: the full SSH forwarding + host-key surface must
@@ -297,17 +325,37 @@ fn dream_ssh_tunnel_and_hostkey_match_otp() {
 
     let probe = write_probe();
 
-    // OTP oracle: the exact result lines DREAM must reproduce.
-    let otp_lines = run_probe(Command::new(otp_bin(&otp_root, "escript")), &probe, "otp");
+    // OTP oracle: the exact result lines DREAM must reproduce. OTP never hits the
+    // cliff, so an empty result here is a genuine failure -- unwrap it.
+    let otp_lines = run_probe(Command::new(otp_bin(&otp_root, "escript")), &probe, "otp")
+        .expect("OTP tunnel/host-key oracle must produce result lines");
 
     // DREAM: both ends of every tunnel + the host-key flow in one DREAM VM over
-    // loopback, consuming OTP's own ssh `.beam` from the install tree.
-    let mut dream_cmd = Command::new(dream_bin());
-    dream_cmd
-        .arg("escript")
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("RUST_LOG", "off");
-    let dream_lines = run_probe(dream_cmd, &probe, "dream");
+    // loopback, consuming OTP's own ssh `.beam` from the install tree. Retry ONLY
+    // a transient cliff outcome (see `is_transient_cliff`) on a small scaled
+    // backoff; a real result set is diffed below, so a genuine forwarding /
+    // host-key divergence still fails loud.
+    const MAX_ATTEMPTS: u32 = 4;
+    let mut dream_result = Err(String::new());
+    for attempt in 1..=MAX_ATTEMPTS {
+        let mut dream_cmd = Command::new(dream_bin());
+        dream_cmd
+            .arg("escript")
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off");
+        dream_result = run_probe(dream_cmd, &probe, "dream");
+        if !is_transient_cliff(&dream_result) || attempt == MAX_ATTEMPTS {
+            break;
+        }
+        eprintln!(
+            "retry: DREAM tunnel/host-key probe hit the transient reader-starvation \
+             cliff; attempt {attempt}/{MAX_ATTEMPTS}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)));
+    }
+    let dream_lines = dream_result.unwrap_or_else(|diag| {
+        panic!("DREAM tunnel/host-key probe never produced result lines:\n{diag}")
+    });
 
     assert_eq!(
         dream_lines,

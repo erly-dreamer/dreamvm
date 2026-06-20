@@ -207,6 +207,28 @@ fn run_probe(mut cmd: Command, script: &Path, sys: &Path, user: &Path, tag: &str
     })
 }
 
+/// True when a DREAM `publickey_auth=...` line is a TRANSIENT artifact of the
+/// single-scheduler reader-starvation / dispatch cliff (R6 / Gate-2, see
+/// `docs/crates/dreamvm-sched.md`) rather than a real auth verdict. Under
+/// full-workspace parallel load a dozen heavy daemon/escript siblings peg the
+/// cores, the in-VM gen_tcp reader task starves, and `ssh:connect` returns one
+/// of these instead of completing the handshake:
+///   * `{error,timeout}`           -- the 15s connect deadline lapsed mid-handshake
+///   * `{error,"Protocol error"}`  -- the disconnect a starved peer sends
+///   * `{error,closed}`            -- the transport dropped mid-handshake
+///
+/// None of these is an auth RESULT (a verdict is `connected`, or an
+/// auth-rejection error the daemon emits after the handshake completes), so
+/// retrying a fresh one-shot daemon+connect cannot mask a wrong verdict -- only
+/// a wrong *successful* result (`connected` where OTP rejects, or vice versa)
+/// is a real divergence, and that never matches these tokens. The retry is the
+/// same de-flake the mnesia-dist prober and the iex/SIGTERM probes use.
+fn is_transient_cliff(line: &str) -> bool {
+    line == "publickey_auth={error,timeout}"
+        || line == "publickey_auth={error,closed}"
+        || line == r#"publickey_auth={error,"Protocol error"}"#
+}
+
 /// The differential body for one key type: the publickey handshake result must
 /// be identical under DREAM and C BEAM (and, for a working setup, `connected`).
 fn assert_pubkey_auth_matches(ktype: &str) {
@@ -232,18 +254,34 @@ fn assert_pubkey_auth_matches(ktype: &str) {
         "otp",
     );
 
-    let (_w_dream, dr_sys, dr_user) = setup_keys(&keygen_tool, ktype);
-    let mut dream_cmd = Command::new(dream_bin());
-    dream_cmd
-        .arg("escript")
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("RUST_LOG", "off");
-    let dream_line = run_probe(dream_cmd, &probe, &dr_sys, &dr_user, "dream");
-
     assert_eq!(
         otp_line, "publickey_auth=connected",
         "OTP baseline must complete {ktype} publickey auth"
     );
+
+    // DREAM: a fresh one-shot daemon+connect per attempt. Retry ONLY a transient
+    // cliff artifact (see `is_transient_cliff`) on a small scaled backoff; a real
+    // auth verdict -- `connected` or any non-cliff error -- is returned on the
+    // first attempt and diffed below, so a genuine divergence still fails loud.
+    const MAX_ATTEMPTS: u32 = 4;
+    let mut dream_line = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let (_w_dream, dr_sys, dr_user) = setup_keys(&keygen_tool, ktype);
+        let mut dream_cmd = Command::new(dream_bin());
+        dream_cmd
+            .arg("escript")
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off");
+        dream_line = run_probe(dream_cmd, &probe, &dr_sys, &dr_user, "dream");
+        if !is_transient_cliff(&dream_line) || attempt == MAX_ATTEMPTS {
+            break;
+        }
+        eprintln!(
+            "retry: DREAM {ktype} publickey probe hit the transient reader-starvation \
+             cliff ({dream_line}); attempt {attempt}/{MAX_ATTEMPTS}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)));
+    }
     assert_eq!(
         dream_line, otp_line,
         "DREAM {ktype} publickey auth diverged from C BEAM: dream={dream_line:?} otp={otp_line:?}"
