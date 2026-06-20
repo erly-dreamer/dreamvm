@@ -393,6 +393,13 @@ pub(crate) struct SocketInner {
     /// `SocketInner` clone and cannot reach `SocketState`. `http`/`http_bin`
     /// payloads are tuples and unaffected by this flag.
     pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
+    /// Mirror of `SocketState::soft_opts.header` (`{header, N}`), kept in
+    /// lock-step by `setopts` for the same reason as `binary_mode`: the active-
+    /// mode reader holds only a `SocketInner` clone. Consulted (with
+    /// `binary_mode`) by `drain_active_frames` to split the leading `N` bytes of
+    /// each binary-mode payload into a list prefix. `http`/`http_bin` payloads
+    /// are tuples and unaffected.
+    pub(crate) header: Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// Packet-framing mode for the `packet` inet option.
@@ -458,6 +465,37 @@ pub struct SoftOpts {
     ///
     /// OTP: `prim_inet:type_opt_1(packet_size)` -> `uint` (`prim_inet.erl:1779`).
     pub packet_size: u32,
+    /// `{header, N}` -- in *binary* mode, deliver the first `N` bytes of each
+    /// payload as a leading byte-integer list and the remainder as a binary
+    /// tail (`[B0, B1, .. | <<Rest>>]`). Applied on both the passive `recv`
+    /// path and the active-mode reader, to the de-framed payload. A no-op in
+    /// list mode (the whole payload is already a list) and when `N == 0`.
+    ///
+    /// OTP: `INET_LOPT_HEADER` (`inet_drv.c:896`); the split is implemented in
+    /// `tcp_reply_binary_data` / `tcp_reply_data` / `inet_async_binary_data`
+    /// (`inet_drv.c:2755`, `2774`, `3182`): `(mode == LIST || hsz > len)`
+    /// delivers the whole payload as a list, else the first `hsz` bytes become a
+    /// `STRING_CONS` prefix and `len-hsz` bytes the binary tail.
+    pub header: u32,
+    /// `{deliver, port | term}` -- message-shape selector. `term` (the default)
+    /// delivers `{tcp, S, Data}`; `port` delivers `{S, {data, Data}}`. DREAM
+    /// only models the `term` shape on its delivery path, so this is store-only
+    /// and round-tripped by `getopts`; no DREAM consumer sets `port`.
+    ///
+    /// OTP: `INET_LOPT_DELIVER` (`prim_inet:enc_opt(deliver)`, `prim_inet.erl`);
+    /// `true` == `term`, `false` == `port`. Default `term`.
+    pub deliver_term: bool,
+    /// `{high_watermark, N}` -- send-queue high watermark. Store-only against a
+    /// tokio stream (DREAM does not model the driver's busy-port flow control).
+    /// Default 8192, matching the inet driver.
+    ///
+    /// OTP: `INET_LOPT_TCP_HIWTRMRK` (`inet_drv.c`); default `INET_HIGH_WATERMARK`.
+    pub high_watermark: u32,
+    /// `{low_watermark, N}` -- send-queue low watermark. Store-only; default
+    /// 4096, matching the inet driver.
+    ///
+    /// OTP: `INET_LOPT_TCP_LOWTRMRK` (`inet_drv.c`); default `INET_LOW_WATERMARK`.
+    pub low_watermark: u32,
 }
 
 impl Default for SoftOpts {
@@ -475,6 +513,10 @@ impl Default for SoftOpts {
             buffer: 1460,
             delay_send: false,
             packet_size: 0,
+            header: 0,
+            deliver_term: true,
+            high_watermark: 8192,
+            low_watermark: 4096,
         }
     }
 }
@@ -592,6 +634,7 @@ impl SocketState {
                 http_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 // Default raw, mirroring SoftOpts::default().packet.
                 packet_mode: Arc::new(std::sync::Mutex::new(PacketMode::Size(0))),
+                header: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 // Default list, mirroring SoftOpts::default().binary_mode (OTP
                 // gen_tcp defaults to list mode; `binary` flips it true).
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -711,11 +754,13 @@ impl SocketState {
 
     /// Apply a mutation to the stored soft inet-driver options.
     ///
-    /// Mirrors the resulting `packet` mode and `binary | list` mode into the
-    /// shared [`SocketInner::packet_mode`] / [`SocketInner::binary_mode`] so the
-    /// active-mode reader task observes a mid-stream `setopts({packet, _})` /
-    /// `setopts({mode, _})` on its next frame. The copies are kept in lock-step
-    /// here (the single write point), so the reader never sees a stale mode.
+    /// Mirrors the resulting `packet` mode, `binary | list` mode, and
+    /// `{header, N}` into the shared [`SocketInner::packet_mode`] /
+    /// [`SocketInner::binary_mode`] / [`SocketInner::header`] so the active-mode
+    /// reader task observes a mid-stream `setopts({packet, _})` /
+    /// `setopts({mode, _})` / `setopts({header, _})` on its next frame. The
+    /// copies are kept in lock-step here (the single write point), so the reader
+    /// never sees a stale mode.
     pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut SoftOpts)) {
         let mut opts = self.soft_opts.lock().expect("soft_opts mutex poisoned");
         f(&mut opts);
@@ -727,6 +772,9 @@ impl SocketState {
         self.inner
             .binary_mode
             .store(opts.binary_mode, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .header
+            .store(opts.header, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return the current `exit_on_close` value.
@@ -919,13 +967,29 @@ fn drain_active_frames(
     // `"SSH-" ++ _` (`ssh_connection_handler.erl:1154`). Read live so a
     // mid-stream `setopts({mode, _})` takes effect on the next frame.
     let binary_mode = inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
+    // `{header, N}` splits the leading N bytes of a binary-mode payload into a
+    // list prefix (a no-op in list mode and when N == 0). Read live so a
+    // mid-stream `setopts({header, _})` takes effect on the next frame.
+    let header = inner.header.load(std::sync::atomic::Ordering::Relaxed);
 
-    // Raw / unframed: deliver the bytes as-is, one Data message (the historical
+    // Raw / unframed: deliver the bytes as-is, one message (the historical
     // reader behaviour). Bypass recv_buf so a raw socket carries no leftover. In
-    // list mode wrap the bytes as a charlist payload instead of a binary.
+    // list mode wrap the bytes as a charlist payload; in binary mode honour
+    // `{header, N}` (a plain binary when N == 0).
     let Some(mode) = frame_mode else {
         let msg = if binary_mode {
-            SocketMessage::Data(new_bytes.to_vec())
+            if header == 0 {
+                // Plain binary: keep the historical `Data` shape (byte-identical
+                // to a raw passive `recv`); `message_term` wraps it as `<<bin>>`.
+                SocketMessage::Data(new_bytes.to_vec())
+            } else {
+                // `{header, N}` splits the leading N bytes into a list prefix; the
+                // payload term is built here and delivered via `Framed`.
+                SocketMessage::Framed {
+                    payload: binary_payload_with_header(new_bytes, header),
+                    http: false,
+                }
+            }
         } else {
             SocketMessage::Framed {
                 payload: bytes_to_charlist(new_bytes),
@@ -985,7 +1049,7 @@ fn drain_active_frames(
         other => {
             while let Some(frame) = try_extract_frame(&mut leftover, &other) {
                 let payload = if binary_mode {
-                    Term::binary(frame)
+                    binary_payload_with_header(&frame, header)
                 } else {
                     bytes_to_charlist(&frame)
                 };
@@ -1014,6 +1078,40 @@ pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
         list = Term::cons(Term::int(b as i64), list);
     }
     list
+}
+
+/// Build the OTP-shaped payload term for a de-framed binary-mode payload,
+/// honouring `{header, N}`.
+///
+/// With `header == 0` the result is a plain binary `<<Bytes>>`. With
+/// `header == N > 0` the first `min(N, len)` bytes become a leading list of byte
+/// integers; if `N >= len` the whole payload is delivered as a *proper* list
+/// (no binary tail), otherwise the remaining `len - N` bytes form the binary
+/// tail (`[B0, .. | <<Rest>>]`). This mirrors `tcp_reply_binary_data` /
+/// `inet_async_binary_data` in OTP's `inet_drv.c` (lines 2774, 3182): the guard
+/// is `(mode == LIST || hsz > len)` -> whole payload as a list, else
+/// `STRING_CONS(hsz) ++ <<rest>>`.
+///
+/// Only called on the binary-mode path; in list mode the whole payload is
+/// already a charlist (`bytes_to_charlist`) and `header` is a no-op, matching
+/// OTP's `mode == LIST` short-circuit.
+pub(crate) fn binary_payload_with_header(bytes: &[u8], header: u32) -> Term {
+    let hsz = header as usize;
+    // hsz == 0: plain binary (the common case -- no leading list prefix).
+    if hsz == 0 {
+        return Term::binary(bytes.to_vec());
+    }
+    // hsz > len: whole payload as a proper list (OTP `hsz > len` short-circuit).
+    if hsz > bytes.len() {
+        return bytes_to_charlist(bytes);
+    }
+    // hsz <= len: first hsz bytes as a list prefix, the rest as a binary tail
+    // (improper list, possibly with an empty `<<>>` tail when hsz == len).
+    let mut term = Term::binary(bytes[hsz..].to_vec());
+    for &b in bytes[..hsz].iter().rev() {
+        term = Term::cons(Term::int(b as i64), term);
+    }
+    term
 }
 
 /// Map a read-side `std::io::Error` to an OTP POSIX reason atom name for the
@@ -1697,6 +1795,54 @@ pub fn socket_get_linger(fd: &OwnedFd) -> (bool, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_term::ReprView;
+
+    /// `binary_payload_with_header` reproduces OTP's `inet_drv.c` `hsz` split
+    /// exactly (lines 2774 / 3182). The boundary is `hsz > len` (proper list)
+    /// vs `hsz <= len` (list prefix + binary tail, possibly `<<>>`).
+    #[test]
+    fn binary_payload_with_header_matches_otp_boundary() {
+        // Decompose a payload term into (list-prefix bytes, Option<tail bytes>).
+        // `None` tail means a proper list (Nil terminator).
+        fn parts(t: &Term) -> (Vec<u8>, Option<Vec<u8>>) {
+            let mut prefix = Vec::new();
+            let mut cur = t.clone();
+            loop {
+                match cur.view() {
+                    ReprView::Cons(h, tail) => {
+                        let ReprView::Int(b) = h.view() else {
+                            panic!("prefix element not a byte int: {h:?}");
+                        };
+                        prefix.push(b as u8);
+                        cur = tail.clone();
+                    }
+                    ReprView::Binary(b) => return (prefix, Some(b.to_vec())),
+                    ReprView::Nil => return (prefix, None),
+                    other => panic!("unexpected tail: {other:?}"),
+                }
+            }
+        }
+
+        // header == 0: plain binary (empty list prefix, full binary tail).
+        let (p, tail) = parts(&binary_payload_with_header(b"abcde", 0));
+        assert!(p.is_empty());
+        assert_eq!(tail.as_deref(), Some(&b"abcde"[..]));
+
+        // hsz < len: N-byte list prefix + binary tail.
+        let (p, tail) = parts(&binary_payload_with_header(b"abcdefgh", 3));
+        assert_eq!(p, b"abc");
+        assert_eq!(tail.as_deref(), Some(&b"defgh"[..]));
+
+        // hsz == len: full list prefix + empty `<<>>` tail (NOT a proper list).
+        let (p, tail) = parts(&binary_payload_with_header(b"abc", 3));
+        assert_eq!(p, b"abc");
+        assert_eq!(tail.as_deref(), Some(&b""[..]));
+
+        // hsz > len: proper list, no binary tail.
+        let (p, tail) = parts(&binary_payload_with_header(b"abc", 10));
+        assert_eq!(p, b"abc");
+        assert_eq!(tail, None);
+    }
 
     /// End-to-end active-mode delivery wakeup seam: a real loopback `{active,
     /// once}` reader task fires the registry waker after a buffered read, so a

@@ -1486,13 +1486,10 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
         Some(res) => res,
         None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
     };
-    let (inner_arc, packet, binary_mode) = socket_res
+    let (inner_arc, packet, binary_mode, header) = socket_res
         .with_value(|ss| {
-            (
-                ss.clone_inner(),
-                ss.soft_opts().packet,
-                ss.soft_opts().binary_mode,
-            )
+            let so = ss.soft_opts();
+            (ss.clone_inner(), so.packet, so.binary_mode, so.header)
         })
         .map_err(|_| badarg())?;
     let frame_mode = FrameMode::from_packet_mode(&packet);
@@ -1530,7 +1527,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
             None => socket_recv(&inner_arc, length).await,
         };
         match result {
-            Ok(data) => ok_tuple(recv_payload_term(data, binary_mode)),
+            Ok(data) => ok_tuple(recv_payload_term(data, binary_mode, header)),
             Err(e) => error_tuple(io_error_term(&e)),
         }
     })
@@ -1539,9 +1536,14 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
 /// Wrap the received bytes in the shape the socket's `{mode, _}` flag dictates:
 /// a binary in binary mode, an Erlang string (list of byte integers) in list
 /// mode -- the same convention the active-mode reader uses (`bytes_to_charlist`).
-fn recv_payload_term(data: Vec<u8>, binary_mode: bool) -> Term {
+///
+/// In binary mode the payload also honours `{header, N}`: the leading `N` bytes
+/// become a list prefix (`[B0, .. | <<Rest>>]`), a no-op when `N == 0`. In list
+/// mode `header` is a no-op (the whole payload is already a list), matching OTP's
+/// `mode == LIST` short-circuit in `inet_drv.c`.
+fn recv_payload_term(data: Vec<u8>, binary_mode: bool, header: u32) -> Term {
     if binary_mode {
-        Term::binary(data)
+        crate::resource::binary_payload_with_header(&data, header)
     } else {
         bytes_to_charlist(&data)
     }
@@ -1578,13 +1580,10 @@ pub fn bif_recv_3(
         Some(res) => res,
         None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
     };
-    let (inner_arc, packet, binary_mode) = socket_res
+    let (inner_arc, packet, binary_mode, header) = socket_res
         .with_value(|ss| {
-            (
-                ss.clone_inner(),
-                ss.soft_opts().packet,
-                ss.soft_opts().binary_mode,
-            )
+            let so = ss.soft_opts();
+            (ss.clone_inner(), so.packet, so.binary_mode, so.header)
         })
         .map_err(|_| badarg())?;
     let frame_mode = FrameMode::from_packet_mode(&packet);
@@ -1607,10 +1606,10 @@ pub fn bif_recv_3(
                     .map(|parsed| http_parsed_to_term(&parsed, binary)),
                 Some(fm) => socket_recv_framed(&inner_arc, fm)
                     .await
-                    .map(|data| recv_payload_term(data, binary_mode)),
+                    .map(|data| recv_payload_term(data, binary_mode, header)),
                 None => socket_recv(&inner_arc, length)
                     .await
-                    .map(|data| recv_payload_term(data, binary_mode)),
+                    .map(|data| recv_payload_term(data, binary_mode, header)),
             }
         };
         let result = match timeout_ms {
@@ -2289,6 +2288,10 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                                     SoftOptSet::Buffer(n) => so.buffer = *n,
                                     SoftOptSet::DelaySend(b) => so.delay_send = *b,
                                     SoftOptSet::PacketSize(n) => so.packet_size = *n,
+                                    SoftOptSet::Header(n) => so.header = *n,
+                                    SoftOptSet::Deliver(b) => so.deliver_term = *b,
+                                    SoftOptSet::HighWatermark(n) => so.high_watermark = *n,
+                                    SoftOptSet::LowWatermark(n) => so.low_watermark = *n,
                                 })
                             });
                         }
@@ -2429,9 +2432,11 @@ fn inet_apply_kernel_opt(opt: &Term, fd: &std::os::unix::io::OwnedFd) {
 
 /// The parsed active option value for `setopts`.
 enum ParsedActiveOpt {
-    /// Direct mode switch: `false` | `true` | `once` | non-negative `N`.
+    /// Direct mode switch from a non-integer value: `false` | `true` | `once`.
+    /// (Integer `{active, N}` is always [`Self::Delta`] -- OTP accumulates it.)
     Mode(ActiveMode),
-    /// Delta accumulation: a signed integer `N` in `[-32768, 32767]`.
+    /// Delta accumulation: a signed integer `N` in `[-32768, 32767]` added onto
+    /// the current count (OTP `inet_drv.c:6959` `active_count += nval`).
     Delta(i16),
 }
 
@@ -2477,6 +2482,14 @@ enum SoftOptSet {
     DelaySend(bool),
     /// `{packet_size, N}`.
     PacketSize(u32),
+    /// `{header, N}` -- binary-mode leading-list size.
+    Header(u32),
+    /// `{deliver, port | term}` -- `true` == term.
+    Deliver(bool),
+    /// `{high_watermark, N}`.
+    HighWatermark(u32),
+    /// `{low_watermark, N}`.
+    LowWatermark(u32),
 }
 
 /// Parse one `setopts` list entry into a [`SetoptsEntry`].
@@ -2503,17 +2516,18 @@ fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
             match key.as_str() {
                 "active" => Ok(match parse_active_value_ext(&elems[1]) {
                     Some(ActiveSetValue::Mode(m)) => SetoptsEntry::Active(ParsedActiveOpt::Mode(m)),
-                    Some(ActiveSetValue::Delta(n)) if n >= 0 => {
-                        // Non-negative N: treat as absolute (Multi or Passive).
-                        let mode = if n == 0 {
-                            ActiveMode::Passive
-                        } else {
-                            ActiveMode::Multi(n as u32)
-                        };
-                        SetoptsEntry::Active(ParsedActiveOpt::Mode(mode))
-                    }
+                    // EVERY `{active, N}` integer is a *delta* onto the current
+                    // count, not an absolute value -- positive and negative alike.
+                    // OTP `prim_inet:enc_opt_val` encodes any integer N in
+                    // [-32768, 32767] as `INET_MULTI` with N as a delta, and
+                    // `inet_drv.c:6959` does `active_count += nval` (then clamps
+                    // < 0 to passive). So `{active,1}` followed by `{active,2}`
+                    // yields a count of 3, not 2. Routing positive N through the
+                    // absolute `Mode` path (the prior behaviour) lost the
+                    // accumulation and diverged from OTP. Verified against OTP
+                    // 29.0.1: set 1 -> {active,1}; set 2 -> {active,3}; set -1 ->
+                    // {active,2}.
                     Some(ActiveSetValue::Delta(n)) => {
-                        // Negative delta: accumulate onto existing count.
                         SetoptsEntry::Active(ParsedActiveOpt::Delta(n))
                     }
                     None => SetoptsEntry::BadActive,
@@ -2593,6 +2607,39 @@ fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
                     }
                     _ => SetoptsEntry::Other,
                 }),
+                // `{header, N}`. OTP: type_opt_1(header) -> uint
+                // (prim_inet.erl); the leading-list size in binary mode.
+                "header" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n >= 0 => SetoptsEntry::Soft(SoftOptSet::Header(n as u32)),
+                    _ => SetoptsEntry::Other,
+                }),
+                // `{deliver, port | term}`. OTP: type_opt_1(deliver) enum, `true`
+                // == term, `false` == port (prim_inet.erl). Store-only.
+                "deliver" => Ok(match elems[1].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "term" => {
+                        SetoptsEntry::Soft(SoftOptSet::Deliver(true))
+                    }
+                    ReprView::Atom(a) if a.atom().as_str() == "port" => {
+                        SetoptsEntry::Soft(SoftOptSet::Deliver(false))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                // `{high_watermark, N}` / `{low_watermark, N}`. OTP:
+                // type_opt_1(high_watermark|low_watermark) -> int (prim_inet.erl).
+                // Store-only (DREAM does not model the driver's busy-port flow
+                // control).
+                "high_watermark" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n >= 0 => {
+                        SetoptsEntry::Soft(SoftOptSet::HighWatermark(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                "low_watermark" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n >= 0 => {
+                        SetoptsEntry::Soft(SoftOptSet::LowWatermark(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
                 _ => Ok(SetoptsEntry::Other), // {Key, Val} other: accepted, ignored
             }
         }
@@ -2629,9 +2676,10 @@ fn parse_active_value_ext(val: &Term) -> Option<ActiveSetValue> {
             "once" => Some(ActiveSetValue::Mode(ActiveMode::Once)),
             _ => None,
         },
-        // {active, N}: N in [-32768, 32767]. Positive N and 0 are absolute;
-        // negative N is a delta. All go through the delta path so the driver's
-        // `ac += nval` accumulation is preserved.
+        // {active, N}: N in [-32768, 32767]. EVERY integer is a delta added onto
+        // the current count -- positive, zero, and negative alike (OTP encodes
+        // all as INET_MULTI; `inet_drv.c:6959` does `active_count += nval`). So
+        // `{active,1}` then `{active,2}` accumulates to 3, not 2.
         ReprView::Int(n) if (-32768..=32767).contains(&n) => Some(ActiveSetValue::Delta(n as i16)),
         _ => None,
     }
@@ -2896,6 +2944,19 @@ fn getopts_pair(
         "packet_size" => Term::from(soft_opts.packet_size as i64),
         "buffer" => Term::from(soft_opts.buffer as i64),
         "delay_send" => bool_term(soft_opts.delay_send),
+        // `{header, N}` -- binary-mode leading-list size (default 0).
+        "header" => Term::from(soft_opts.header as i64),
+        // `{deliver, port | term}` -- default term.
+        "deliver" => {
+            if soft_opts.deliver_term {
+                Term::atom(crate::atoms::atom_term())
+            } else {
+                Term::atom(crate::atoms::atom_port())
+            }
+        }
+        // `{high_watermark, N}` / `{low_watermark, N}` (defaults 8192 / 4096).
+        "high_watermark" => Term::from(soft_opts.high_watermark as i64),
+        "low_watermark" => Term::from(soft_opts.low_watermark as i64),
         // `{reuseaddr, Bool}` read live from SO_REUSEADDR (default false).
         "reuseaddr" => bool_term(fd.map(socket_get_reuseaddr).unwrap_or(false)),
         // `{linger, {OnOff, Seconds}}` read live from SO_LINGER.
@@ -3761,6 +3822,282 @@ mod tests {
 
         let _ = bif_close_1_inner(sock);
         let _ = bif_close_1_inner(listener);
+    }
+
+    // -----------------------------------------------------------------------
+    // header / deliver / high_watermark / low_watermark
+    //
+    // Differential against OTP 29.0.1 (loopback escript oracle):
+    //   - getopts defaults: {header,0}, {deliver,term}, {high_watermark,8192},
+    //     {low_watermark,4096}.
+    //   - setopts round-trips every one of them via getopts.
+    //   - {header, N} in *binary* mode splits the leading N bytes of each
+    //     payload into a byte-integer list prefix: data longer than N gives
+    //     `[B0,..|<<Rest>>]`; data shorter-or-equal to N gives a proper list
+    //     (`hsz > len` short-circuit) -- except `len == N` keeps the `<<>>` tail.
+    //   - {header, N} is a no-op in list mode (the whole payload is a list).
+    // -----------------------------------------------------------------------
+
+    /// `getopts` reports the OTP-faithful defaults for header / deliver /
+    /// high_watermark / low_watermark on a fresh socket.
+    #[test]
+    fn getopts_header_deliver_watermark_defaults() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        let names = list(vec![
+            atom_term("header"),
+            atom_term("deliver"),
+            atom_term("high_watermark"),
+            atom_term("low_watermark"),
+        ]);
+        let got = bif_getopts_2_inner(sock.clone(), names).expect("getopts must not raise");
+        assert_int(&getopt_value(&got, "header"), 0);
+        assert_atom(&getopt_value(&got, "deliver"), "term");
+        assert_int(&getopt_value(&got, "high_watermark"), 8192);
+        assert_int(&getopt_value(&got, "low_watermark"), 4096);
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `setopts` stores header / deliver / high_watermark / low_watermark and
+    /// `getopts` round-trips the stored values.
+    #[test]
+    fn setopts_header_deliver_watermark_round_trip() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("header"), int(4)]),
+            Term::tuple(vec![atom_term("deliver"), atom_term("port")]),
+            Term::tuple(vec![atom_term("high_watermark"), int(16384)]),
+            Term::tuple(vec![atom_term("low_watermark"), int(8192)]),
+        ]);
+        let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
+        assert!(is_ok_atom(&r), "setopts must return ok, got {r:?}");
+
+        let names = list(vec![
+            atom_term("header"),
+            atom_term("deliver"),
+            atom_term("high_watermark"),
+            atom_term("low_watermark"),
+        ]);
+        let got = bif_getopts_2_inner(sock.clone(), names).expect("getopts must not raise");
+        assert_int(&getopt_value(&got, "header"), 4);
+        assert_atom(&getopt_value(&got, "deliver"), "port");
+        assert_int(&getopt_value(&got, "high_watermark"), 16384);
+        assert_int(&getopt_value(&got, "low_watermark"), 8192);
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// Decompose a `{ok, Payload}` whose `Payload` is `[B0,..|<<Tail>>]` into the
+    /// list-prefix bytes and the binary tail. Panics if the shape is wrong.
+    fn ok_header_split(t: Term) -> (Vec<u8>, Vec<u8>) {
+        let payload = match t.view() {
+            ReprView::Tuple(e) if e.len() == 2 => e[1].clone(),
+            _ => panic!("expected {{ok, Payload}}, got {t:?}"),
+        };
+        let mut prefix = Vec::new();
+        let mut cursor = payload;
+        loop {
+            match cursor.view() {
+                ReprView::Cons(h, tail) => {
+                    let ReprView::Int(b) = h.view() else {
+                        panic!("header prefix element must be a byte integer, got {h:?}");
+                    };
+                    prefix.push(b as u8);
+                    cursor = tail.clone();
+                }
+                ReprView::Binary(b) => return (prefix, b.to_vec()),
+                ReprView::Nil => {
+                    panic!("expected a binary tail for an improper-list header payload, got nil")
+                }
+                other => panic!("unexpected header payload tail: {other:?}"),
+            }
+        }
+    }
+
+    /// `{header, N}` in binary mode, data longer than N: the first N bytes become
+    /// a byte-integer list prefix and the rest a binary tail. OTP 29.0.1:
+    /// `gen_tcp:recv` with `{header,3}` + binary on `<<"abcdefgh">>` ->
+    /// `[97,98,99|<<"defgh">>]`.
+    #[test]
+    fn recv_header_binmode_splits_prefix() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_binary_mode(&server);
+        let r = bif_setopts_2_inner(
+            server.clone(),
+            list(vec![Term::tuple(vec![atom_term("header"), int(3)])]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&r));
+
+        t_send_2(client.clone(), binary(b"abcdefgh")).expect("send must not raise");
+        let got = t_recv_2(server.clone(), int(0)).expect("recv must not raise");
+        let (prefix, tail) = ok_header_split(got);
+        assert_eq!(prefix, b"abc", "first 3 bytes must be the list prefix");
+        assert_eq!(tail, b"defgh", "remaining bytes must be the binary tail");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `{header, N}` in binary mode, data exactly N bytes: a list prefix with an
+    /// empty binary tail (`[97,98,99|<<>>]`). OTP `hsz <= len` keeps the `<<>>`
+    /// tail (only `hsz > len` collapses to a proper list).
+    #[test]
+    fn recv_header_binmode_exact_len_keeps_empty_tail() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_binary_mode(&server);
+        let r = bif_setopts_2_inner(
+            server.clone(),
+            list(vec![Term::tuple(vec![atom_term("header"), int(3)])]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&r));
+
+        t_send_2(client.clone(), binary(b"abc")).expect("send must not raise");
+        let got = t_recv_2(server.clone(), int(0)).expect("recv must not raise");
+        let (prefix, tail) = ok_header_split(got);
+        assert_eq!(prefix, b"abc");
+        assert!(tail.is_empty(), "tail must be <<>> when len == header N");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `{header, N}` in binary mode, data shorter than N: a *proper* list (no
+    /// binary tail). OTP `hsz > len` short-circuit: `{header,10}` + binary on
+    /// `<<"abc">>` -> `"abc"`.
+    #[test]
+    fn recv_header_binmode_short_data_is_proper_list() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        set_binary_mode(&server);
+        let r = bif_setopts_2_inner(
+            server.clone(),
+            list(vec![Term::tuple(vec![atom_term("header"), int(10)])]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&r));
+
+        t_send_2(client.clone(), binary(b"abc")).expect("send must not raise");
+        let got = t_recv_2(server.clone(), int(0)).expect("recv must not raise");
+        // A proper charlist: charlist_to_bytes panics on an improper tail.
+        let payload = match got.view() {
+            ReprView::Tuple(e) if e.len() == 2 => e[1].clone(),
+            _ => panic!("expected {{ok, Payload}}, got {got:?}"),
+        };
+        assert_eq!(charlist_to_bytes(&payload), b"abc");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `{header, N}` is a no-op in list mode: the whole payload is already a
+    /// proper charlist. OTP `mode == LIST` short-circuit.
+    #[test]
+    fn recv_header_listmode_is_noop() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        // Leave the default list mode; set header.
+        let r = bif_setopts_2_inner(
+            server.clone(),
+            list(vec![Term::tuple(vec![atom_term("header"), int(3)])]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&r));
+
+        t_send_2(client.clone(), binary(b"abcdefgh")).expect("send must not raise");
+        let got = t_recv_2(server.clone(), int(0)).expect("recv must not raise");
+        let payload = match got.view() {
+            ReprView::Tuple(e) if e.len() == 2 => e[1].clone(),
+            _ => panic!("expected {{ok, Payload}}, got {got:?}"),
+        };
+        assert_eq!(
+            charlist_to_bytes(&payload),
+            b"abcdefgh",
+            "list mode delivers the whole payload as a charlist regardless of header"
+        );
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// Active-mode delivery honours `{header, N}` in binary mode: the `Framed`
+    /// payload is `[B0,..|<<Rest>>]`, the same split a passive `recv` returns.
+    /// OTP `inet_async_binary_data` applies the same `hsz` split on the active
+    /// path (`inet_drv.c:3182`).
+    #[test]
+    fn active_header_binmode_splits_prefix() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+
+        let worker = pid_term(4646);
+        bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process");
+
+        // binary + {header, 3} + active:true.
+        let so = bif_setopts_2_inner(
+            server.clone(),
+            list(vec![
+                atom_term("binary"),
+                Term::tuple(vec![atom_term("header"), int(3)]),
+                Term::tuple(vec![atom_term("active"), atom_term("true")]),
+            ]),
+        )
+        .expect("setopts must not raise");
+        assert!(is_ok_atom(&so), "setopts must return ok: {so:?}");
+
+        t_send_2(client.clone(), binary(b"abcdefgh")).expect("send");
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(120)).await });
+
+        let deliveries: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|d| {
+                let ReprView::Pid(w) = worker.view() else {
+                    return false;
+                };
+                d.owner.inner() == w.inner()
+            })
+            .collect();
+        assert_eq!(deliveries.len(), 1, "active:true must deliver one message");
+        let payload = match &deliveries[0].message {
+            socket_delivery::SocketMessage::Framed {
+                payload,
+                http: false,
+            } => payload.clone(),
+            other => panic!("expected a Framed header payload, got {other:?}"),
+        };
+        // Re-wrap as {ok, Payload} to reuse the split assertion.
+        let (prefix, tail) = ok_header_split(Term::tuple(vec![atom_term("ok"), payload]));
+        assert_eq!(prefix, b"abc");
+        assert_eq!(tail, b"defgh");
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
     }
 
     // -----------------------------------------------------------------------
@@ -6028,6 +6365,57 @@ mod tests {
             assert!(
                 matches!(pair[1].view(), ReprView::Int(n) if n == 3),
                 "after {{active, -2}} on N=5, active must be 3, got {got:?}"
+            );
+        } else {
+            panic!("expected {{ok, [{{active, 3}}]}}, got {got:?}");
+        }
+
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// A *positive* `{active, N}` accumulates onto the existing count -- it is a
+    /// delta, not an absolute set. OTP `inet_drv.c:6959` does
+    /// `active_count += nval` for every integer N (encoded as `INET_MULTI` by
+    /// `prim_inet:enc_opt_val`). Verified against OTP 29.0.1: `{active,1}` then
+    /// `{active,2}` yields `{active,3}` (not 2). Before the fix DREAM routed
+    /// non-negative N through an absolute set, losing the accumulation.
+    #[test]
+    fn setopts_active_positive_delta_accumulates() {
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let _client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+
+        let worker = pid_term(4402);
+        bif_controlling_process_2_inner(server.clone(), worker).expect("controlling_process");
+
+        // {active, 1} from passive -> count 1.
+        bif_setopts_2_inner(
+            server.clone(),
+            list(vec![Term::tuple(vec![atom_term("active"), int(1)])]),
+        )
+        .expect("setopts {active,1}");
+        // {active, 2} accumulates -> count 3 (OTP delta semantics), NOT 2.
+        let r = bif_setopts_2_inner(
+            server.clone(),
+            list(vec![Term::tuple(vec![atom_term("active"), int(2)])]),
+        )
+        .expect("setopts {active,2} must not raise");
+        assert!(is_ok_atom(&r));
+
+        let got =
+            bif_getopts_2_inner(server.clone(), list(vec![atom_term("active")])).expect("getopts");
+        if let ReprView::Tuple(outer) = got.view()
+            && let ReprView::Cons(cell_h, _t) = outer[1].view()
+            && let ReprView::Tuple(pair) = cell_h.view()
+        {
+            assert!(
+                matches!(pair[1].view(), ReprView::Int(n) if n == 3),
+                "after {{active,1}} then {{active,2}}, active must be 3 (delta), got {got:?}"
             );
         } else {
             panic!("expected {{ok, [{{active, 3}}]}}, got {got:?}");

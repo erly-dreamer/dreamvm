@@ -248,16 +248,95 @@ maps its rejected shapes to the OTP-correct outcome) with the
   an interface index (not available from the 2-tuple address form OTP uses).
   Returns `{error, einval}` on IPv6 membership attempts.
 
+- **`{tcp_passive, S}` on a `setopts`-forced active->0 transition**: OTP emits
+  `{tcp_passive, S}` *synchronously* from `setopts` when an `{active, N}` delta
+  drives the count to 0 from a previously-active state (e.g. `{active, true}`
+  then `{active, 0}`, or `{active, 2}` then `{active, -2}`) -- the
+  `packet_passive_message` call in `inet_drv.c:6972`. DREAM transitions the
+  socket to passive (the `getopts` state is correct: `{active, false}`) but does
+  not emit the `{tcp_passive, S}` mailbox message in this `setopts`-driven case.
+  The *natural* `{tcp_passive, S}` -- the counter reaching 0 through active
+  delivery -- works correctly (the scheduler's `drain` sets `emit_passive` when
+  `Multi(n)` decrements to 0). The `setopts`-forced emission needs the option
+  BIF (layer 6) to inject a passive notification into the owner's mailbox, which
+  is a scheduler-layer (layer 7) concern -- the `socket_delivery` channel carries
+  only `Data`/`Closed`/`Error`/`Framed`/`Datagram`, with no standalone passive
+  marker. A cross-crate item, not fixable in `dreamvm-bif-inet` alone. Narrow
+  edge: requires deliberately zeroing the active counter via `setopts` (vs the
+  common natural decrement). Probed against OTP 29.0.1.
+
 - **`{packet, asn1 | cdr | sunrm | fcgi | tpkt}` framing**:
-  these named wire-protocol packet modes are stored and round-tripped by
-  `getopts` but not yet framed on the read path -- `recv` hands back raw bytes
-  for these, where OTP would return the protocol-specific frame. `{packet, line}`,
-  `{packet, 1 | 2 | 4}` (length-prefix), and `{packet, http | http_bin}` **are**
-  framed on the passive `recv` path; see the resolved-gaps entries below. Promote
-  the remaining modes when a consumer needs them. Active-mode `{active, _}`
-  delivery is still raw for all packet modes.
+  `sunrm`, `fcgi`, `cdr`, and `tpkt` are framed on both the passive `recv` and
+  the active-mode delivery paths (`asn1` shares `sunrm`'s 4-byte-length framing);
+  `{packet, line}`, `{packet, 1 | 2 | 4}` (length-prefix), and
+  `{packet, http | http_bin}` are likewise framed on both paths. The active-mode
+  reader (`drain_active_frames`) mirrors the passive `recv` framing exactly. See
+  the resolved-gaps entries below.
+
+- **`inet:getopts/2` unknown-option strictness (bounded, not closed)**: OTP
+  29.0.1 returns `{error, einval}` from `getopts` when **any** queried name is
+  not a recognised option (a single `bogus_opt` in the list fails the whole
+  call); `setopts` likewise returns `{error, einval}` for an unrecognised
+  `{Key, Val}` or bare-atom entry. DREAM is lenient here: `getopts` silently
+  omits an unrecognised name and `setopts` accept-and-ignores it (returning
+  `ok`). Tightening to einval correctly requires DREAM to first recognise OTP's
+  full known-option set (`tos`, `priority`, `ttl`, `reuseport`, `dontroute`,
+  `broadcast`, `show_econnreset`, `nopush`, `bind_to_device`, `pktoptions`,
+  `recvtos`, `recvttl`, ...): a strict gate that errors on a name OTP *does*
+  recognise but DREAM does not model would be a worse divergence (einval where
+  OTP returns a value) than the current lenient stance. Deferred until the
+  known-option table is modeled; the lenient stance is the safer interim
+  behaviour. Probed against OTP 29.0.1 (`bogus_opt` -> `{error,einval}` in both
+  `getopts` and `setopts`).
 
 ### Resolved gaps (v0.6 agent session)
+
+- **`{active, N}` positive-delta accumulation** -- CLOSED. OTP treats *every*
+  `{active, N}` integer as a delta added onto the current active count, not an
+  absolute set: `prim_inet:enc_opt_val` encodes any N in `[-32768, 32767]` as
+  `INET_MULTI` and `inet_drv.c:6959` does `active_count += nval`. So
+  `{active, 1}` followed by `{active, 2}` yields a count of **3**, not 2.
+  DREAM previously routed non-negative N through an absolute set, so the
+  accumulation was lost (`{active,1}` then `{active,2}` gave 2). Fixed: all
+  integer values go through the delta path (`ParsedActiveOpt::Delta`); the
+  negative-delta and clamp-to-passive behaviour is unchanged. Verified against
+  OTP 29.0.1: set 1 -> `{active,1}`; set 2 -> `{active,3}`; set -1 ->
+  `{active,2}`; `{active,true}` then `{active,2}` -> `{active,2}` (true resets
+  the count to 0 first). Test: `setopts_active_positive_delta_accumulates`.
+
+- **`{header, N}` option (get/set/recv/active)** -- CLOSED. Previously
+  unrecognised: `setopts({header, N})` was accept-and-ignored and `getopts`
+  omitted it. DREAM now stores `header` on `SoftOpts` (default 0), round-trips it
+  via `getopts`, and applies it on the payload-building path. In *binary* mode
+  the leading `N` bytes of each de-framed payload become a byte-integer list
+  prefix: `[B0, .. | <<Rest>>]` when `len > N`, a full prefix with a `<<>>` tail
+  when `len == N` (OTP `hsz <= len`), and a *proper* list when `len < N` (OTP's
+  `hsz > len` short-circuit). A no-op in list mode (the whole payload is already
+  a list) and when `N == 0`. Applied identically on the passive `recv` path
+  (`recv_payload_term`) and the active-mode reader (`drain_active_frames` ->
+  `binary_payload_with_header`), and to the de-framed payload under
+  `{packet, 1 | 2 | 4 | line | ...}`. Differential against OTP 29.0.1 loopback
+  (`gen_tcp:recv` + active delivery, len `>`/`==`/`<` N, list-mode no-op). OTP
+  source: `INET_LOPT_HEADER` (`inet_drv.c:896`); the split in
+  `tcp_reply_binary_data` / `inet_async_binary_data` (`inet_drv.c:2774`, `3182`).
+
+- **`{deliver, port | term}`, `{high_watermark, N}`, `{low_watermark, N}`
+  getopts round-trip** -- CLOSED. Previously omitted by `getopts` (OTP recognises
+  and reports all three: defaults `{deliver, term}`, `{high_watermark, 8192}`,
+  `{low_watermark, 4096}`). DREAM now stores them on `SoftOpts` and round-trips
+  them via `getopts`. Store-only: DREAM models only the `term` delivery shape on
+  its active-mode path and does not implement the driver's busy-port flow
+  control, so `port` delivery and the watermark thresholds are not acted on (no
+  DREAM consumer sets them). Differential against OTP 29.0.1 loopback.
+
+- **Active-mode `list` / `binary` payload shape + `{packet, _}` active framing**
+  -- already correct (verified this session). `{active, _}` delivery honours
+  `{mode, list | binary}` (a charlist payload in list mode, a binary in binary
+  mode) and reframes `{packet, 1 | 2 | 4 | line | http* | sunrm | fcgi | cdr |
+  tpkt}` on the reader path exactly like passive `recv`. The earlier scope-doc
+  claim that active delivery was "still raw for all packet modes" was stale.
+  Differential against OTP 29.0.1 loopback (`{tcp, S, "hello"}` list payload,
+  `{tcp, S, "hi"}` from a `{packet, 2}` list-mode frame).
 
 - **`{packet, line}` and `{packet, 1 | 2 | 4}` passive-recv framing** -- CLOSED.
   Previously every `{packet, _}` mode was store-only: `getopts` round-tripped the
