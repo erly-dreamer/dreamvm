@@ -21,7 +21,7 @@ use crate::address::{
 use crate::resolve::{
     bif_getaddr_2_shim, bif_getaddr_tm_3_shim, bif_getaddrs_2_shim, bif_getaddrs_tm_3_shim,
     bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim, bif_gethostbyaddr_tm_2_shim,
-    bif_gethostname_0_shim,
+    bif_gethostname_0_shim, bif_gethostname_1_shim,
 };
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
@@ -30,10 +30,11 @@ use crate::tcp::{
     bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_shutdown_2_shim, bif_sockname_1_shim,
 };
 use crate::udp::{
-    bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_gethostbyname_tm_3_shim,
-    bif_udp_close_1_shim, bif_udp_connect_3_shim, bif_udp_controlling_process_2_shim,
-    bif_udp_open_1_shim, bif_udp_open_2_shim, bif_udp_recv_2_shim, bif_udp_recv_3_shim,
-    bif_udp_send_2_shim, bif_udp_send_3_shim, bif_udp_send_4_shim, bif_udp_send_5_shim,
+    bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_gethostbyname_3_shim,
+    bif_gethostbyname_tm_3_shim, bif_udp_close_1_shim, bif_udp_connect_3_shim,
+    bif_udp_controlling_process_2_shim, bif_udp_open_1_shim, bif_udp_open_2_shim,
+    bif_udp_recv_2_shim, bif_udp_recv_3_shim, bif_udp_send_2_shim, bif_udp_send_3_shim,
+    bif_udp_send_4_shim, bif_udp_send_5_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -413,6 +414,18 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 30,
         func: bif_gethostbyname_2_shim,
     },
+    // The exported arity-3 form (`inet:gethostbyname/3`). `net_adm:names/0` ->
+    // `erl_epmd:getepmdbyname/2` (`erl_epmd.erl:152`) reaches this via a
+    // cross-module `call_ext`; its *local* call to `gethostbyname_tm/3` does NOT
+    // hit the BIF intercept, so the `_tm/3` registration alone left `names/0`
+    // crashing `{could_not_start_server,inet_gethost_native}`. See `udp.rs`.
+    BifEntry {
+        module: "inet",
+        function: "gethostbyname",
+        arity: 3,
+        cost: 30,
+        func: bif_gethostbyname_3_shim,
+    },
     // v0.6 pure IP-address parsers (no socket / no I/O). uri_string's host
     // classification (validate_ipv4_address / validate_ipv6_address) calls the
     // strict variants; without them recompose/normalize/parse-with-host raised
@@ -506,6 +519,18 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 0,
         cost: 3,
         func: bif_gethostname_0_shim,
+    },
+    // The socket-arg form. `inet_config:set_hostname/0` (`inet_config.erl:226`)
+    // calls it at boot; without the intercept it raises `function_clause` on a
+    // DREAM UDP resource and the boot path sets the resolver domain to
+    // `"nodomain"`, which made `net_adm:localhost/0` append a spurious
+    // `.nodomain`. Returns the full (un-shortened) OS hostname. See `resolve.rs`.
+    BifEntry {
+        module: "inet",
+        function: "gethostname",
+        arity: 1,
+        cost: 3,
+        func: bif_gethostname_1_shim,
     },
     // The timer-bearing `_tm` internal entry points. These are the resolver
     // functions `gen_tcp:connect1/4` / `inet_tcp:getaddr{,s}/2` /

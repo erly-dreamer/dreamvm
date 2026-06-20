@@ -1771,6 +1771,42 @@ pub fn bif_gethostbyname_tm_3(
     bif_gethostbyname_impl(hostname, want_v6)
 }
 
+/// `inet:gethostbyname(Name, Family, Timeout) -> {ok, hostent()} | {error, posix()}`
+///
+/// The *exported* arity-3 form (`inet.erl:2582`). It is a thin wrapper that
+/// starts a timer and tail-calls the internal `gethostbyname_tm/3`
+/// (`inet.erl:2583`), so it behaves identically to that function -- including a
+/// bad family (`any`, a non-`inet`/`inet6` atom, a non-atom) answering
+/// `{error,einval}` rather than raising (probed against OTP 29.0.1:
+/// `inet:gethostbyname("127.0.0.1", any, infinity) => {error,einval}`).
+///
+/// This is the entry point `net_adm:names/0`, `erl_epmd:getepmdbyname/2`
+/// (`erl_epmd.erl:152`), and any caller that resolves a host with an explicit
+/// timeout reach via a cross-module `call_ext`. Intercepting the public arity-3
+/// BIF directly is required because `gethostbyname/3`'s *local* call to
+/// `gethostbyname_tm/3` does NOT hit the BIF dispatch (only cross-module
+/// `call_ext` does), so the `gethostbyname_tm/3` intercept alone does not cover
+/// it -- the local call runs the real bytecode and crashes
+/// `{could_not_start_server,inet_gethost_native}` under the default `[native]`
+/// lookup. The `Timeout` is dropped (literal/loopback are synchronous, the name
+/// path traps -- the same stance the `_tm` variants take).
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 3, cost = 30)]
+pub fn bif_gethostbyname_3(
+    hostname: Term,
+    family: Term,
+    _timeout: Term,
+) -> Result<BifReturn, Exception> {
+    let want_v6 = match family.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "inet" => false,
+            "inet6" => true,
+            _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+        },
+        _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+    };
+    bif_gethostbyname_impl(hostname, want_v6)
+}
+
 fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<BifReturn, Exception> {
     let name: String = match hostname.view() {
         ReprView::Binary(b) => std::str::from_utf8(b).map_err(|_| badarg())?.to_string(),
@@ -2938,6 +2974,75 @@ mod tests {
                 );
             }
             _ => panic!("expected {{error, einval}}: {bad:?}"),
+        }
+    }
+
+    /// `inet:gethostbyname/3` is the *exported* arity-3 form (`inet.erl:2582`)
+    /// that `net_adm:names/0` -> `erl_epmd:getepmdbyname/2` reaches. Its *local*
+    /// call to `gethostbyname_tm/3` does NOT hit the BIF intercept (only a
+    /// cross-module `call_ext` does), so before this BIF was registered the
+    /// `names/0` path crashed `{could_not_start_server,inet_gethost_native}`.
+    /// It behaves identically to `gethostbyname_tm/3`: a literal IP resolves,
+    /// a bad family is `{error,einval}` (a VALUE, not a raised `badarg`). OTP
+    /// 29.0.1: `inet:gethostbyname("127.0.0.1", inet, infinity)` =>
+    /// `{ok,{hostent,"127.0.0.1",[],inet,4,[{127,0,0,1}]}}`;
+    /// `inet:gethostbyname("127.0.0.1", any, infinity)` => `{error,einval}`.
+    #[test]
+    fn gethostbyname_3_resolves_literal_ip_and_einvals_bad_family() {
+        let rt = rt();
+        let _g = rt.enter();
+        let inf = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
+
+        let ok = term_of(
+            bif_gethostbyname_3_inner(
+                Term::binary(b"127.0.0.1".to_vec()),
+                Term::atom(erly_symbols::Atom::from_utf8(b"inet").unwrap()),
+                inf.clone(),
+            )
+            .expect("must not raise"),
+        );
+        let hostent = match ok.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
+                assert!(
+                    matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "expected ok, got {ok:?}"
+                );
+                outer[1].clone()
+            }
+            _ => panic!("expected {{ok, Hostent}}: {ok:?}"),
+        };
+        let h_name = match hostent.view() {
+            ReprView::Tuple(elems) if elems.len() == 6 => elems[1].clone(),
+            _ => panic!("expected 6-field hostent: {hostent:?}"),
+        };
+        assert_eq!(
+            list_to_string(&h_name).expect("h_name char list"),
+            "127.0.0.1"
+        );
+
+        // Bad family -> {error, einval} (value, not raised), mirroring _tm/3.
+        for fam in ["any", "frobnicate"] {
+            let bad = term_of(
+                bif_gethostbyname_3_inner(
+                    Term::binary(b"127.0.0.1".to_vec()),
+                    Term::atom(erly_symbols::Atom::from_utf8(fam.as_bytes()).unwrap()),
+                    inf.clone(),
+                )
+                .expect("must not raise"),
+            );
+            match bad.view() {
+                ReprView::Tuple(elems) if elems.len() == 2 => {
+                    assert!(
+                        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+                        "bad family {fam} must be error: {bad:?}"
+                    );
+                    assert!(
+                        matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval"),
+                        "bad family {fam} must be einval: {bad:?}"
+                    );
+                }
+                _ => panic!("expected {{error, einval}} for family {fam}: {bad:?}"),
+            }
         }
     }
 

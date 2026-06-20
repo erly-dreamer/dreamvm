@@ -126,13 +126,26 @@ UDP resource:
 - `{multicast_if, IfaceIP}` -- accepted-and-ignored (tokio 1.x does not expose
   `IP_MULTICAST_IF`; tracked as a v0.6 gap below).
 
-### inet:gethostbyname/1,2
+### inet:gethostbyname/1,2,3
 
 Resolves via `tokio::net::lookup_host` (OS `getaddrinfo`). Returns
 `{ok, {hostent, Name, [], AddrType, AddrLen, AddrList}}` on success,
 `{error, nxdomain}` on resolution failure. `Name` is the original
 caller-supplied hostname as a `string()` (char list), matching OTP's
 `make_hostent/4` (`lib/kernel/src/inet.erl:3876-3881`) -- not an atom.
+
+`gethostbyname/3` (the *exported* arity-3 form, `inet.erl:2582`) is a thin
+wrapper that starts a timer and tail-calls the internal `gethostbyname_tm/3`,
+so it behaves identically -- including a bad family (`any`, a non-atom)
+answering `{error,einval}` as a VALUE, not a raised `badarg`. It must be
+intercepted as its own BIF: `gethostbyname/3`'s body makes a *local* call to
+`gethostbyname_tm/3`, which does NOT hit the BIF dispatch (only a cross-module
+`call_ext` does), so the `gethostbyname_tm/3` intercept alone left the public
+arity-3 path crashing `{could_not_start_server,inet_gethost_native}` under the
+default `[native]` lookup. `net_adm:names/0` -> `erl_epmd:getepmdbyname/2`
+(`erl_epmd.erl:152`) reaches `gethostbyname/3` via a `call_ext`, so this
+intercept closes that crash. The `Timeout` is dropped (literal/loopback are
+synchronous, the name path traps -- same stance as the `_tm` variants).
 
 ### inet name/address resolution (`resolve.rs`, v0.6)
 
@@ -161,6 +174,15 @@ the `"nohost.nodomain"` fallback (confirmed differentially against OTP 29.0.1).
 - `inet:gethostname/0` -- reads the OS hostname (`/proc/sys/kernel/hostname`),
   shortened to the part before the first `.` (OTP's `do_gethostname/1`), with
   the `"nohost.nodomain"` fallback only if the read fails.
+- `inet:gethostname/1` -- the socket-arg form (`inet.erl:2460` ->
+  `prim_inet:gethostname/1`). Ignores the socket and returns the *full*
+  (un-shortened) OS hostname. `inet_config:set_hostname/0`
+  (`inet_config.erl:226`) calls it at boot; without the intercept it raised
+  `function_clause` on a DREAM UDP resource. NOTE: at boot the prior hop
+  `inet_udp:open(0,[])` still fails via the `prim_inet:open` stub, so
+  `set_hostname/0` never reaches this BIF and the resolver domain default
+  remains `"nodomain"` -- see the residual note under
+  `inet_gethost_native resolver port` below.
 
 `is_ipv4_address/1`, `is_ipv6_address/1`, and `ipv4_mapped_ipv6_address/1` are
 pure Erlang guards in `inet.erl` and run correctly as DREAM bytecode (verified
@@ -204,6 +226,43 @@ crash -- the path real consumers (`ssh`, `gen_tcp`) hit. A genuine wide-area
 `inet_gethost_native` port driver (PTR over a configured nameserver) remains out
 of scope; DREAM resolves forward via OS `getaddrinfo` and reverse via the hosts
 file + loopback self-entry, which covers the hermetic cases C BEAM resolves.
+
+**`net_adm:names/0` native-resolver crash -- CLOSED** (the `global`/`net_kernel`
+sweep flagged it). `net_adm:names/0` -> `net_adm:localhost/0` ->
+`erl_epmd:names/1` -> `getepmdbyname/2` -> `inet:gethostbyname(Host, Family,
+Timeout)` (`erl_epmd.erl:152`). That last hop is the *exported arity-3*
+`gethostbyname/3`, which DREAM did not intercept. Its body makes a *local* call
+to `gethostbyname_tm/3` (`inet.erl:2583`); a local call bypasses the BIF
+dispatch (only a cross-module `call_ext` fires it), so even though
+`gethostbyname_tm/3` was intercepted, the public `gethostbyname/3` path ran the
+real bytecode and crashed `{could_not_start_server,inet_gethost_native}` under
+the default `[native]` lookup. Fix: intercept the public `inet:gethostbyname/3`
+BIF directly (mirrors `gethostbyname_tm/3`); also intercept `inet:gethostname/1`
+(was `function_clause`-raising on a DREAM UDP resource). After the fix
+`net_adm:names/0` no longer crashes the resolver port. Guard:
+`dreamvm-cli`'s `dream_net_adm_names_diff.rs` (byte-compares `gethostbyname/3`
+against OTP 29.0.1 and asserts `names/0` does NOT crash
+`inet_gethost_native`); unit guards in `udp.rs` / `resolve.rs`.
+
+Two genuine residuals remain (documented, not fabricated -- see the backlog
+`net_adm:names` entry):
+
+1. **Resolver domain default is `"nodomain"`.** At boot `inet_config:set_hostname/0`
+   (`inet_config.erl:226`) opens a probe UDP socket via `inet_udp:open(0,[])`,
+   which fails through the permanent `prim_inet:open` stub, so the boot path
+   takes the `set_hostname({ok,[]})` clause -> `set_search_dom("nodomain")`.
+   `inet_db:res_option(domain)` then returns `"nodomain"` (OTP returns `[]` on a
+   dotless hostname), and `net_adm:localhost/0` appends a spurious `.nodomain`
+   suffix that no longer resolves. The `inet:gethostname/1` intercept makes the
+   gethostname hop itself correct, but the failing `inet_udp:open` short-circuits
+   before it. Root cause is the port-driver stub (out of v0.6 scope); a faithful
+   fix needs either the port-driver host or an `inet_udp:open` boot intercept.
+2. **`epmd` NAMES TCP round-trip.** Even with the domain fixed, `net_adm:names/0`
+   would connect to a live `epmd` and run the NAMES query. DREAM's
+   `gen_tcp:connect` to a *successfully listening* remote port hangs in the
+   single-shot escript runtime (a `connect` to a *non*-listening port returns
+   `econnrefused` correctly), so the round-trip does not complete. This is a TCP
+   / active-mode scheduler defect, distinct from the resolver gap.
 
 **Forward-resolution duplicate nuance**: tokio requests a single socktype, so
 it collapses the per-socktype duplicates OTP's hint-less `getaddrinfo`

@@ -666,14 +666,34 @@ remaining work items.
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
 - `net_adm:ping/1` + `names/0,1` (gated on `rpc:call` from
-  ERLY-OWNED cluster). NOTE (2026-06-20 global/net_kernel sweep):
-  `net_adm:names/0` crashes on a headless host with
-  `{could_not_start_server, inet_gethost_native}` where OTP returns
-  `{ok, []}` -- same `inet_gethost_native` resolver-port gap as the
-  literal-IP `ssh:connect` path (a prior lane fixed the `_tm`
-  literal-IP short-circuit; `names/0` needs the native resolver itself
-  or an OTP-faithful `{error, address}`/`{ok,[]}` fallback). Single-node
-  `net_adm:ping/1` -> `pang` is already correct.
+  ERLY-OWNED cluster). Single-node `net_adm:ping/1` -> `pang` is
+  already correct. The `names/0` `inet_gethost_native` CRASH is CLOSED
+  (2026-06-20 resolver lane): the exported `inet:gethostbyname/3` (the
+  hop `erl_epmd:getepmdbyname/2` reaches at `erl_epmd.erl:152`) was not
+  intercepted -- its body's *local* call to `gethostbyname_tm/3` bypasses
+  the BIF dispatch (only `call_ext` fires it), so the public arity-3 path
+  crashed `{could_not_start_server,inet_gethost_native}` under the default
+  `[native]` lookup despite the `_tm/3` intercept. Fixed by intercepting
+  `inet:gethostbyname/3` (+ `inet:gethostname/1`, was `function_clause`).
+  Guard: `dreamvm-cli`'s `dream_net_adm_names_diff.rs`. Two GENUINE
+  residuals remain (NOT the resolver-port crash; do not re-file as such):
+  - **Resolver domain default `"nodomain"`.** At boot
+    `inet_config:set_hostname/0` opens a probe UDP socket via
+    `inet_udp:open(0,[])`, which fails through the permanent
+    `prim_inet:open` port-driver stub, so the boot path sets the resolver
+    domain to `"nodomain"` (OTP leaves it `[]` on a dotless hostname).
+    `net_adm:localhost/0` then appends a spurious `.nodomain` that no
+    longer resolves, so `names/0` returns `{error,nxdomain}` where OTP
+    returns `{ok,[]}`. Root cause is the port-driver stub (v0.6-OUT); a
+    faithful fix needs the port-driver host or an `inet_udp:open` boot
+    intercept. Scope: `dreamvm-bif-inet` + boot substrate.
+  - **`gen_tcp:connect` success-path trap resume.** A `connect` to a
+    *successfully listening* socket completes the accept side but the
+    connecting process's `connect` call never resumes with `{ok, Socket}`
+    (a `connect` to a non-listening port returns `econnrefused`
+    correctly). This wedges the `epmd` NAMES round-trip `names/0` would
+    run after resolution. A TCP / scheduler trap-resume defect, distinct
+    from the resolver gap. Scope: `dreamvm-bif-inet` + `dreamvm-sched`.
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in

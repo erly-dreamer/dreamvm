@@ -471,17 +471,55 @@ pub fn bif_gethostname_0() -> Result<Term, Exception> {
     Ok(ok_tuple(charlist(&name)))
 }
 
+/// `inet:gethostname(Socket) -> {ok, Hostname}`
+///
+/// OTP: `lib/kernel/src/inet.erl:2460` -> `prim_inet:gethostname(Socket)`,
+/// which returns the *full* (un-shortened) OS hostname. DREAM ships no port
+/// driver, so the real bytecode path runs the `prim_inet:open` stub and
+/// `gethostname/1` raises `function_clause` on a DREAM UDP-socket resource;
+/// `inet_config:set_hostname/0` (`inet_config.erl:226`) then catches nothing
+/// and the boot path falls through to `set_hostname({ok,[]})`, which sets the
+/// resolver domain to `"nodomain"`. That made `inet_db:res_option(domain)`
+/// return `"nodomain"` (OTP returns `[]` on a dotless hostname) and
+/// `net_adm:localhost/0` append a spurious `.nodomain` suffix that no longer
+/// resolves. This intercept returns the real OS hostname so `set_hostname`
+/// splits it into `{Host, []}` and leaves the domain empty, matching OTP on a
+/// box whose hostname has no dot.
+///
+/// The `Socket` argument is ignored: DREAM resolves the hostname from the OS
+/// directly rather than over a port. Returns the full hostname (NOT shortened);
+/// OTP's `do_gethostname/1` does the `splitwith($.)` shortening at the
+/// `gethostname/0` layer, and `set_hostname` does its own split on the full
+/// name -- so `/1` must hand back the un-shortened string.
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostname", arity = 1, cost = 3)]
+pub fn bif_gethostname_1(_socket: Term) -> Result<Term, Exception> {
+    let name = os_hostname_full().unwrap_or_else(|| "nohost.nodomain".to_string());
+    Ok(ok_tuple(charlist(&name)))
+}
+
 /// The OS hostname, shortened to the part before the first `.` (OTP's
 /// `do_gethostname/1` `splitwith($.)`). Reads `/proc/sys/kernel/hostname` on
 /// Linux. Returns `None` only if the read fails (the caller then uses OTP's
 /// `"nohost.nodomain"` fallback).
 fn os_hostname() -> Option<String> {
+    Some(
+        os_hostname_full()?
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
+
+/// The full (un-shortened) OS hostname read from `/proc/sys/kernel/hostname`.
+/// Returns `None` only if the read fails or the file is empty.
+fn os_hostname_full() -> Option<String> {
     let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.split('.').next().unwrap_or(trimmed).to_string())
+    Some(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -770,6 +808,34 @@ mod tests {
         assert!(
             !bytes.contains(&b'.'),
             "gethostname must return the short name (no '.')"
+        );
+    }
+
+    /// `inet:gethostname/1` (the socket-arg form) returns `{ok, FullName}`. The
+    /// argument is ignored; without the intercept it raises `function_clause`
+    /// on a DREAM UDP resource, which breaks `inet_config:set_hostname/0`. The
+    /// `/1` form returns the FULL hostname (un-shortened) so `set_hostname` can
+    /// split it; `/0` does the `splitwith($.)` shortening. OTP: the `/1` result
+    /// is `prim_inet:gethostname/1`'s full name, the `/0` result its short part.
+    #[test]
+    fn gethostname_1_returns_full_name_and_ignores_socket() {
+        let dummy_socket = Term::atom(erly_symbols::Atom::from_utf8(b"ignored").unwrap());
+        let inner = ok_inner(&bif_gethostname_1_inner(dummy_socket).unwrap());
+        let ReprView::Cons(_, _) = inner.view() else {
+            panic!("expected a non-empty char list, got {inner:?}");
+        };
+        let full = crate::tcp::collect_list_bytes_pub(&inner).unwrap();
+        assert!(!full.is_empty());
+
+        // The /0 short name must be a prefix of the /1 full name (the part
+        // before the first '.'), i.e. /1 hands back the un-shortened string.
+        let short =
+            crate::tcp::collect_list_bytes_pub(&ok_inner(&bif_gethostname_0_inner().unwrap()))
+                .unwrap();
+        let full_short: Vec<u8> = full.iter().copied().take_while(|&b| b != b'.').collect();
+        assert_eq!(
+            full_short, short,
+            "gethostname/1 full name's leading label must equal gethostname/0"
         );
     }
 
