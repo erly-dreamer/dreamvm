@@ -1444,6 +1444,15 @@ impl Term {
             (ReprView::BigInt(a), ReprView::Float(b)) => {
                 compare_bigint_to_float(a, b) == Ordering::Equal
             }
+            (ReprView::Float(a), ReprView::Float(b)) => {
+                // Arithmetic `==` uses IEEE numeric equality, where `+0.0` and
+                // `-0.0` are EQUAL (oracle erl 29.0.1: `+0.0 == -0.0` is true).
+                // This differs from `=:=` / `Eq` (bit-exact, so the two zeros
+                // are distinct). Routing through `compare_floats` keeps `==`
+                // OTP-faithful without disturbing the bit-exact `Eq` used by
+                // map keys, `term_to_binary`, and the total term order.
+                compare_floats(a, b) == Ordering::Equal
+            }
             (ReprView::Float(a), ReprView::BigInt(b)) => {
                 compare_bigint_to_float(b, a) == Ordering::Equal
             }
@@ -1476,8 +1485,17 @@ impl Term {
             (ReprView::Float(a), ReprView::Int(b)) => compare_i64_to_float(b, a).reverse(),
             (ReprView::BigInt(a), ReprView::Float(b)) => compare_bigint_to_float(a, b),
             (ReprView::Float(a), ReprView::BigInt(b)) => compare_bigint_to_float(b, a).reverse(),
-            // Same-type and different-rank pairs have no integer/float
-            // tie-break to suppress; the total order is already correct.
+            // Float vs Float under the arithmetic operators uses IEEE numeric
+            // order, where `+0.0` and `-0.0` are EQUAL (oracle erl 29.0.1:
+            // `+0.0 =< -0.0` and `+0.0 >= -0.0` are both true, `+0.0 < -0.0`
+            // is false). The total term order (`Ord::cmp`) instead applies a
+            // bit-pattern tie-break to keep `Ord` consistent with the
+            // bit-exact `Eq`; that tie-break is WRONG for the comparison
+            // operators, so route through `compare_floats` here.
+            (ReprView::Float(a), ReprView::Float(b)) => compare_floats(a, b),
+            // Same-type (non-float) and different-rank pairs have no
+            // integer/float tie-break to suppress; the total order is already
+            // correct.
             _ => self.cmp(other),
         }
     }
@@ -2535,6 +2553,54 @@ mod display_tests {
         assert!(
             map_b < map_a,
             "#{{zebra=>1,cherry=>2}} < #{{apple=>1,cherry=>2}}: zebra has lower index"
+        );
+    }
+
+    #[test]
+    fn map_ordering_compares_all_keys_before_any_value() {
+        // OTP compares maps in two phases: ALL keys first, then ALL values.
+        // This is the case that distinguishes a two-phase walk from an
+        // interleaved key/value/key/value walk.
+        //
+        // A = #{1 => 0, 3 => 0}   keys [1,3]  vals [0,0]
+        // B = #{1 => 9, 2 => 0}   keys [1,2]  vals [9,0]
+        //
+        // Keys phase: idx0 1==1, idx1 3 vs 2 -> A's key is greater -> A > B.
+        // An interleaved walk would stop at the first value pair (0 vs 9 at
+        // idx0) and wrongly conclude A < B.
+        //
+        // OTP oracle (erl 29.0.1):
+        //   A < B -> false, A > B -> true, lists:sort([A,B]) -> [B, A]
+        // OTP source: utils.c compare_terms flatmap case, comment lines
+        // 2010-2011 ("two phases, first only keys and then values").
+        let map_a = Term::map_from_pairs(vec![(int(1), int(0)), (int(3), int(0))]);
+        let map_b = Term::map_from_pairs(vec![(int(1), int(9)), (int(2), int(0))]);
+
+        assert_eq!(
+            map_a.cmp(&map_b),
+            Ordering::Greater,
+            "#{{1=>0,3=>0}} > #{{1=>9,2=>0}}: key 3>2 decides in the keys phase, \
+             not value 0<9 at the earlier position"
+        );
+        assert_eq!(map_b.cmp(&map_a), Ordering::Less, "antisymmetry");
+    }
+
+    #[test]
+    fn map_ordering_values_decide_only_when_all_keys_equal() {
+        // When every key compares equal, the values decide -- and the FIRST
+        // differing value in key order wins, regardless of later values.
+        //
+        // A = #{1 => 5, 2 => 0}   B = #{1 => 0, 2 => 9}
+        // Keys identical [1,2]. Values: idx0 5 vs 0 -> A > B (idx1 ignored).
+        //
+        // OTP oracle (erl 29.0.1): A < B -> false, A > B -> true.
+        let map_a = Term::map_from_pairs(vec![(int(1), int(5)), (int(2), int(0))]);
+        let map_b = Term::map_from_pairs(vec![(int(1), int(0)), (int(2), int(9))]);
+
+        assert_eq!(
+            map_a.cmp(&map_b),
+            Ordering::Greater,
+            "#{{1=>5,2=>0}} > #{{1=>0,2=>9}}: keys equal, first value 5>0 decides"
         );
     }
 
@@ -3827,9 +3893,28 @@ fn compare_i64_to_float(n: i64, f: f64) -> Ordering {
     if n.unsigned_abs() <= (1u64 << 53) {
         return compare_floats(n as f64, f);
     }
-    // Exact path: decompose f into sign * mantissa * 2^exp (integers only),
-    // build both sides as NumBigInt, and compare exactly.
-    // This matches OTP's `double_to_big` + `big_comp` strategy.
+    // Exact path: compare against the float decomposed into a SIGNED
+    // big integer scaled by a power of two (no precision loss).
+    let n_big = NumBigInt::from(n);
+    compare_bigint_to_finite_float_exact(&n_big, f)
+}
+
+/// Exact comparison of a `NumBigInt` against a FINITE `f64`, with no precision
+/// loss. Decomposes the float into `sign * mantissa * 2^exp` (all integers)
+/// and compares against `n` using big-integer arithmetic, mirroring OTP's
+/// `double_to_big` + `big_comp`.
+///
+/// Returns the pure NUMERIC ordering (no `Int < Float` tie-break); the caller
+/// applies the BEAM tie-break on `Equal`.
+///
+/// The float's sign is folded into a SIGNED magnitude before the comparison,
+/// so negative-vs-negative and the zero-crossing cases fall out of a single
+/// `NumBigInt::cmp` with no manual sign juggling. (An earlier version compared
+/// the signed `n` against the unsigned float magnitude and then tried to
+/// recover the sign by hand; that mis-ordered negative integers against
+/// negative floats in the exact range, e.g. `-(2^64)-1` vs `float(-(2^64))`.)
+fn compare_bigint_to_finite_float_exact(n: &NumBigInt, f: f64) -> Ordering {
+    debug_assert!(f.is_finite());
     let bits = f.to_bits();
     let negative = (bits >> 63) != 0;
     let raw_exp = ((bits >> 52) & 0x7ff) as i32;
@@ -3841,58 +3926,26 @@ fn compare_i64_to_float(n: i64, f: f64) -> Ordering {
     } else {
         (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
     };
-    // exp: the IEEE 754 biased exponent encodes (actual_exp + 1023).
-    // The 52 mantissa bits already contribute to the value as integer*2^-52,
-    // so the effective exponent offset is 1023 + 52 = 1075.
+    // exp: the IEEE 754 biased exponent encodes (actual_exp + 1023). The 52
+    // mantissa bits already contribute as integer*2^-52, so the effective
+    // exponent offset is 1023 + 52 = 1075.
     let exp: i32 = raw_exp - 1075;
 
-    // m is the integer value of the mantissa (always non-negative).
-    let m = NumBigInt::from(mantissa);
-    // float_as_bigint = sign * mantissa * 2^exp
-    // Build as an integer on the appropriate side of the comparison:
-    //   if exp >= 0: float_int = m << exp; compare N vs float_int.
-    //   if exp < 0:  multiply N up: N * 2^(-exp) vs m (both exact integers).
-    let n_big = NumBigInt::from(n);
-    let raw_cmp: Ordering = if exp >= 0 {
-        let float_int = m << (exp as usize);
-        n_big.cmp(&float_int)
+    // Signed magnitude of the float as a big integer. When mantissa == 0 the
+    // value is +/-0.0; both compare as the integer 0 (sign is irrelevant).
+    let mag = NumBigInt::from(mantissa);
+    let signed_mag = if negative { -mag } else { mag };
+
+    // float_value = signed_mag * 2^exp.
+    //   exp >= 0: float_int = signed_mag << exp; compare n vs float_int.
+    //   exp <  0: scale n up by 2^(-exp) instead (both sides exact integers),
+    //             compare n * 2^(-exp) vs signed_mag.
+    if exp >= 0 {
+        let float_int = signed_mag << (exp as usize);
+        n.cmp(&float_int)
     } else {
-        // Shift N left by -exp to match the scale of m.
-        let n_scaled = n_big << ((-exp) as usize);
-        n_scaled.cmp(&m)
-    };
-    // If the float is negative, the mantissa was treated as positive above;
-    // we need to flip the comparison direction. (N cmp -|f| = -(N cmp |f|)
-    // ... actually we need N cmp (negative * m * 2^exp)).
-    // Restate: float = -|float| when negative. So N > float iff N > -|float|
-    // which is always true when N >= 0, and for N < 0: |N| < |float| => N > float.
-    // The signed bigint approach: build signed m and let BigInt::cmp do the work.
-    // The raw_cmp above compared n_big (signed) vs float_int (unsigned, i.e. |float_int|).
-    // Correct: if !negative, raw_cmp is already correct (both sides same sign as n).
-    // If negative, float is negative, so we need n_big.cmp(&(-float_int)).
-    if negative {
-        // -|float| < 0 always, so if n >= 0 => n > float; if n < 0 compare magnitudes reversed.
-        // Negate: n_big cmp (-|float_int|) = -((-n_big) cmp |float_int|) by symmetry,
-        // but more simply: n_big.cmp(&(-float_int)) where float_int is the magnitude.
-        // We already have raw_cmp = n_big.cmp(&|float_int|).
-        // n_big.cmp(&(-|float_int|)):
-        //   if n >= 0: n >= 0 > -|float_int|, so Greater (raw_cmp doesn't matter here
-        //              unless n == 0 and |float_int| == 0, handled below).
-        //   if n < 0:  both sides negative. n cmp (-|f|) = |f| cmp |n| = raw_cmp.reverse().
-        // Handle mantissa=0 (float is -0.0, but we checked is_finite above and -0.0 is finite).
-        // -0.0 has mantissa=0 after reconstruction only if the raw bits encode -0.0.
-        // In that case float_int = 0, raw_cmp = n_big.cmp(0).
-        if mantissa == 0 {
-            // float is -0.0; treat as 0 (IEEE 754: -0.0 == 0.0 numerically).
-            // negative flag on -0.0 is set but the value is 0; n.cmp(0) is raw_cmp already.
-            raw_cmp
-        } else if n >= 0 {
-            Ordering::Greater
-        } else {
-            raw_cmp.reverse()
-        }
-    } else {
-        raw_cmp
+        let n_scaled = n << ((-exp) as usize);
+        n_scaled.cmp(&signed_mag)
     }
 }
 
@@ -3922,35 +3975,8 @@ fn compare_bigint_to_float(n: &NumBigInt, f: f64) -> Ordering {
     {
         return compare_i64_to_float(i, f);
     }
-    // Exact path: same decomposition as compare_i64_to_float.
-    let bits = f.to_bits();
-    let negative = (bits >> 63) != 0;
-    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
-    let mantissa: u64 = if raw_exp == 0 {
-        (bits & 0x000F_FFFF_FFFF_FFFF) << 1
-    } else {
-        (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
-    };
-    let exp: i32 = raw_exp - 1075;
-    let m = NumBigInt::from(mantissa);
-    let raw_cmp: Ordering = if exp >= 0 {
-        let float_int = m << (exp as usize);
-        n.cmp(&float_int)
-    } else {
-        let n_scaled = n << ((-exp) as usize);
-        n_scaled.cmp(&m)
-    };
-    if negative {
-        if mantissa == 0 {
-            raw_cmp
-        } else if *n >= NumBigInt::ZERO {
-            Ordering::Greater
-        } else {
-            raw_cmp.reverse()
-        }
-    } else {
-        raw_cmp
-    }
+    // Exact path: compare against the float as a signed scaled big integer.
+    compare_bigint_to_finite_float_exact(n, f)
 }
 
 /// Total comparison on `f64`, extending IEEE 754 partial order to a total order.
@@ -4130,6 +4156,26 @@ fn compare_tuples(a: &[Term], b: &[Term]) -> Ordering {
 /// lexicographic string order). For comparison, the atom partition is
 /// re-sorted into atom-table-index order before comparing positionally.
 /// Non-atom keys (numbers, refs, etc.) compare identically in both orderings.
+///
+/// ## Two-phase comparison (keys first, then values)
+///
+/// OTP compares the two maps in **two phases**: first ALL keys (across the
+/// number / atom / rest partitions), and only if every key pair compares
+/// equal does it compare ALL values in the same key order. This is NOT an
+/// interleaved key/value/key/value walk.
+///
+/// OTP source: `erts/emulator/beam/utils.c` `compare_terms`, flatmap case,
+/// comment at lines 2010-2011: "The tree partitions are compared separately
+/// in two phases, first only keys and then values." The WSTACK pushes at
+/// lines 2028-2064 enqueue every key-array partition above every value-array
+/// partition, so the LIFO stack pops all keys before any values.
+///
+/// The distinction is observable: for size-equal maps whose first differing
+/// VALUE is at an earlier key position than the first differing KEY, an
+/// interleaved walk returns the wrong direction. Example:
+///   A = #{1 => 0, 3 => 0}, B = #{1 => 9, 2 => 0}
+/// Keys phase: 1==1, then 3 vs 2 -> A > B. An interleaved walk would stop at
+/// the first value pair (0 vs 9) and wrongly return A < B.
 fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
     // Size first -- OTP: RETURN_NEQ((int)(i - flatmap_get_size(bfm)))
     let size_cmp = a.len().cmp(&b.len());
@@ -4140,15 +4186,23 @@ fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
         return Ordering::Equal;
     }
 
-    // Re-order both into OTP map-comparison order and compare positionally.
+    // Re-order both into OTP map-comparison order.
     let a_ord = otp_map_compare_order(a);
     let b_ord = otp_map_compare_order(b);
 
+    // Phase 1: compare ALL keys in OTP comparison order.
     for (ap, bp) in a_ord.iter().zip(b_ord.iter()) {
         let key_cmp = otp_map_key_cmp(&ap.0, &bp.0);
-        let pair_cmp = key_cmp.then_with(|| ap.1.cmp(&bp.1));
-        if pair_cmp != Ordering::Equal {
-            return pair_cmp;
+        if key_cmp != Ordering::Equal {
+            return key_cmp;
+        }
+    }
+
+    // Phase 2: keys all compared equal -- compare ALL values in key order.
+    for (ap, bp) in a_ord.iter().zip(b_ord.iter()) {
+        let val_cmp = ap.1.cmp(&bp.1);
+        if val_cmp != Ordering::Equal {
+            return val_cmp;
         }
     }
 
@@ -5586,6 +5640,76 @@ mod tests {
             t_float.cmp(&t_big),
             Ordering::Less,
             "Float(2^63) < BigInt(2^63+128) in Ord (exact path)"
+        );
+    }
+
+    // Negative bignum vs negative float, exact path. `-(2^64)-1` is MORE
+    // negative than `float(-(2^64))`, so it sorts BEFORE the float.
+    //
+    // Regression: the prior exact path compared the signed integer against the
+    // float's UNSIGNED magnitude and recovered the sign by hand, which made
+    // any negative integer compare as Greater than a negative float in the
+    // exact range. The fix folds the float's sign into a signed big integer.
+    //
+    // OTP oracle (erl 29.0.1): -(1 bsl 64)-1 < float(-(1 bsl 64)) -> true;
+    // lists:sort keeps the bignum first.
+    #[test]
+    fn cmp_negative_bigint_vs_negative_float_exact() {
+        // -(2^64) - 1: outside i64 range, stays BigInt.
+        let two_64: NumBigInt = NumBigInt::from(1u64) << 64;
+        let neg_big = Term::bigint(-(two_64.clone() + NumBigInt::from(1u64)));
+        // float(-(2^64)): exactly representable (power of two).
+        let neg_float = Term::from(-((1u128 << 64) as f64));
+
+        assert_eq!(
+            neg_big.cmp(&neg_float),
+            Ordering::Less,
+            "-(2^64)-1 < float(-(2^64)): the integer is strictly more negative"
+        );
+        assert_eq!(
+            neg_float.cmp(&neg_big),
+            Ordering::Greater,
+            "float(-(2^64)) > -(2^64)-1 (antisymmetry)"
+        );
+        assert!(
+            !neg_big.cmp_equiv_eq(&neg_float),
+            "-(2^64)-1 /= float(-(2^64)) under =="
+        );
+
+        // The exactly-representable negative bignum compares EQUAL under ==.
+        let neg_exact = Term::bigint(-two_64);
+        assert!(
+            neg_exact.cmp_equiv_eq(&neg_float),
+            "-(2^64) == float(-(2^64)): exactly representable"
+        );
+    }
+
+    // `+0.0` and `-0.0`: ARITHMETIC equal (`==`, `=<`, `>=`, `<`, `>`) but
+    // EXACT distinct (`=:=`, map keys, term_to_binary, total term order).
+    //
+    // OTP oracle (erl 29.0.1):
+    //   +0.0 == -0.0  -> true     +0.0 =:= -0.0 -> false
+    //   +0.0 =< -0.0  -> true     +0.0 <   -0.0 -> false
+    #[test]
+    fn cmp_signed_zero_arith_equal_exact_distinct() {
+        let pos = float(0.0);
+        let neg = float(-0.0);
+
+        // Arithmetic `==` (cmp_equiv_eq) and the operators (cmp_arith): equal.
+        assert!(pos.cmp_equiv_eq(&neg), "+0.0 == -0.0 (arithmetic)");
+        assert_eq!(
+            pos.cmp_arith(&neg),
+            Ordering::Equal,
+            "+0.0 and -0.0 compare Equal under the </=</> operators"
+        );
+
+        // Exact `=:=` (Eq) and the total term order (Ord::cmp): distinct, so
+        // map keys / term_to_binary / SortedMap keep them apart.
+        assert!(pos != neg, "+0.0 =/= -0.0 under =:= (bit-exact)");
+        assert_ne!(
+            pos.cmp(&neg),
+            Ordering::Equal,
+            "Ord::cmp keeps +0.0 and -0.0 distinct (consistent with bit-exact Eq)"
         );
     }
 
