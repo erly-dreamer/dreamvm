@@ -412,6 +412,19 @@ remaining work items.
   (dreamvm-interp). Each site cites this stance; this entry is the
   single list so the native-record chunk misses none.
 
+- **`erts_debug:flat_size/1` hashmap (>32-key) residual.**
+  `Term::heap_word_size` (`dreamvm-term::repr_view`) is now OTP-29
+  byte-exact for every term shape EXCEPT large maps: a map with more
+  than 32 keys becomes a HAMT in C BEAM, and `size_object` walks the
+  collision-tree nodes (`1 + bitcount + header_arity` per node,
+  `copy.c`). DREAM's large map is an `imbl::HashMap`, a different data
+  structure, so the per-node geometry cannot be reproduced; large maps
+  reuse the flatmap word shape as a faithful lower-bound (a 33-key map
+  reports 70 vs OTP's 123). Repro: `erts_debug:flat_size(maps:from_list(
+  [{I,0}||I<-lists:seq(1,33)]))` -> DREAM 70, OTP 123. Closing this
+  needs DREAM to model the OTP HAMT node fan-out for the size walk only
+  (the stored structure stays `imbl`); low-value (flat_size of big maps
+  is rarely consumed at exactness) and gated behind a real consumer.
 - **Bit-level binary residuals.** The `Repr::BitBinary` representation
   is built (see `docs/design/bit-level-binary-representation.md`).
   Remaining: the zero-copy-send perf follow-on below.
@@ -1802,6 +1815,24 @@ specific v0.6 use case + wire-up location.
   When erly ships `erly-code-blocking`, DREAM's
   `dreamvm-host-runtime` should pick it up rather than reinventing
   the wire codec.
+
+## Erly-side BEAM-compat fixes DREAM needs (erly agent-pool work)
+
+- **`erly-io-lib` stubs local funs as `#Fun<...>`.** The Rust
+  `io_lib:write`/`~p`/`~w` fast-path (`erly-io-lib::write::write_term`,
+  the `Term::NewFun(_)` arm) emits the literal `#Fun<...>` instead of
+  OTP's `#Fun<module.old_index.old_uniq>`. Any DREAM program that prints
+  a closure through the Rust format fast-path diverges from C BEAM.
+  Repro (compile + run on DREAM `run`, not escript -- the escript path
+  uses a different formatter and is already correct):
+  `clop:run/0` where `run() -> N=3, F=fun(X)->X+N end,
+  io:format("~p~n",[F]).` -> DREAM prints `#Fun<...>`, OTP prints
+  `#Fun<clop.0.28945025>`. `erly_etf::NewFun` already carries `module`,
+  `old_index`, `old_uniq`; mirror the `Term::Export` arm just above it.
+  `dreamvm-term`'s own `Display` (term.rs `ReprView::Fun`) is already
+  faithful -- only the `erly-io-lib` ETF-Term formatter is wrong. Land
+  via the erly agent-pool (`~/projects/erly/.claude/agent-pool/slot-N`),
+  not a DREAM worktree.
 
 ## Erly crates NOT to consume (preempting future questions)
 

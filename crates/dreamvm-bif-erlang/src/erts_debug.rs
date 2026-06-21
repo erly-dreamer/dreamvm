@@ -477,35 +477,68 @@ mod tests {
         Term::atom_indexed(tmp.intern(s).expect("test atom"))
     }
 
+    // These mirror OTP 29 `erts_debug:flat_size/1` exactly (verified against
+    // `mise exec erlang -- escript`). Immediates are 0 heap words.
+
     #[test]
-    fn flat_size_small_int_is_one_word() {
+    fn flat_size_small_int_is_zero_words() {
+        // OTP: a small int is an immediate, 0 heap words.
         let res = bif_erts_debug_flat_size_1_inner(Term::int(42)).unwrap();
-        assert!(matches!(res.view(), ReprView::Int(1)));
+        assert!(matches!(res.view(), ReprView::Int(0)));
     }
 
     #[test]
-    fn flat_size_nil_is_one_word() {
+    fn flat_size_nil_is_zero_words() {
+        // OTP: nil is an immediate, 0 heap words.
         let res = bif_erts_debug_flat_size_1_inner(Term::nil()).unwrap();
-        assert!(matches!(res.view(), ReprView::Int(1)));
+        assert!(matches!(res.view(), ReprView::Int(0)));
     }
 
     #[test]
-    fn flat_size_tuple_of_two_ints_is_four() {
-        // Tuple header (2) + 2 int words = 4
+    fn flat_size_tuple_of_two_ints_is_three() {
+        // OTP: arity(2) + 1 header word = 3; the int elements are immediate (0).
         let t = Term::tuple(vec![Term::int(1), Term::int(2)]);
         let res = bif_erts_debug_flat_size_1_inner(t).unwrap();
-        assert!(matches!(res.view(), ReprView::Int(4)));
+        assert!(matches!(res.view(), ReprView::Int(3)));
     }
 
     #[test]
-    fn flat_size_proper_list_of_three() {
-        // [1,2,3] = cons + 1 + cons + 1 + cons + 1 + nil = 2+1+2+1+2+1+1 = 10
+    fn flat_size_proper_list_of_three_is_six() {
+        // OTP: [1,2,3] = 3 cons cells * 2 words = 6 (the ints are immediate).
         let l = Term::cons(
             Term::int(1),
             Term::cons(Term::int(2), Term::cons(Term::int(3), Term::nil())),
         );
         let res = bif_erts_debug_flat_size_1_inner(l).unwrap();
-        assert!(matches!(res.view(), ReprView::Int(10)));
+        assert!(matches!(res.view(), ReprView::Int(6)));
+    }
+
+    #[test]
+    fn flat_size_empty_tuple_is_zero() {
+        // OTP: the empty tuple is a global literal, 0 words.
+        let res = bif_erts_debug_flat_size_1_inner(Term::tuple(vec![])).unwrap();
+        assert!(matches!(res.view(), ReprView::Int(0)));
+    }
+
+    #[test]
+    fn flat_size_float_is_two() {
+        // OTP: boxed header + one 64-bit data word.
+        let res = bif_erts_debug_flat_size_1_inner(Term::float(1.5)).unwrap();
+        assert!(matches!(res.view(), ReprView::Int(2)));
+    }
+
+    #[test]
+    fn flat_size_small_binary_is_heap_bits() {
+        // OTP: <<1,2,3>> = heap bits, 2 + ceil(3/8) = 3.
+        let res = bif_erts_debug_flat_size_1_inner(Term::binary(vec![1, 2, 3])).unwrap();
+        assert!(matches!(res.view(), ReprView::Int(3)));
+    }
+
+    #[test]
+    fn flat_size_large_binary_is_refc() {
+        // OTP: a binary over 64 bytes is refc, fixed 8 words (BinRef + SubBits).
+        let res = bif_erts_debug_flat_size_1_inner(Term::binary(vec![0u8; 100])).unwrap();
+        assert!(matches!(res.view(), ReprView::Int(8)));
     }
 
     #[test]

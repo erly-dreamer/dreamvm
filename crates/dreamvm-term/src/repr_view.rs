@@ -273,68 +273,131 @@ impl Term {
     /// Structural size of this term in BEAM heap words, counting every
     /// sub-term as if not shared (the "flat" size).
     ///
-    /// This is the canonical term-size walk. It mirrors OTP's
-    /// `size_object` / `erts_debug_flat_size` (`erts/emulator/beam/erl_debug.c`)
-    /// and the per-message accumulation `erts_msg_attached_data_size` folds
-    /// into the GC need at `erl_gc.c:616-625`. DREAM's in-memory layout is not
-    /// byte-identical to BEAM's `Eterm` word layout, so the absolute counts
-    /// are an approximation; the contract is a finite, non-negative,
-    /// run-stable word count that grows monotonically with structural size --
-    /// the property every BEAM consumer (`erts_debug:flat_size/1`, the
-    /// `max_heap_size` mailbox fold) actually relies on.
+    /// This is the canonical term-size walk and the value `erts_debug:flat_size/1`
+    /// / `erts_debug:size/1` report. It mirrors OTP 29's `size_object`
+    /// (`erts/emulator/beam/copy.c`) word-for-word for every term shape DREAM
+    /// can construct, and feeds the per-message accumulation
+    /// `erts_msg_attached_data_size` folds into the GC need (`erl_gc.c`). The
+    /// counts are byte-exact against C BEAM, not an approximation:
+    /// `erts_debug:flat_size` is a documented differential surface, so a
+    /// faithful word count is required, and a faithful count is also strictly
+    /// the right input for the `max_heap_size` mailbox fold.
     ///
-    /// Word budget per arm:
-    /// - immediates (Int / Atom / Nil / Pid / Port / Ref): 1 word.
+    /// Word budget per arm (OTP 64-bit, `copy.c::size_object`):
+    /// - immediates (small Int / Atom / Nil / local Pid / local Port): 0 words.
     /// - Float: 2 (boxed header + 64-bit double).
-    /// - BigInt: 3 + ceil(bits / 64).
-    /// - Fun: 4 (header + module + index + env ptr; approximate).
-    /// - Tuple of N: 2 (header + arity) + sum of element sizes.
+    /// - BigInt: `1 + ceil(bits / 64)` (header + 64-bit limbs). An integer
+    ///   inside the small range (`-2^59 .. 2^59-1`) is an immediate (0) even if
+    ///   DREAM packs it slightly differently internally; the cost is decided by
+    ///   the *value*, not DREAM's `Int`/`BigInt` tag, so the count matches BEAM.
+    /// - local Ref: 3. DREAM has no node context at this layer, so pid/port/ref
+    ///   are sized as local (the non-distributed case every flat_size consumer
+    ///   observes); external pid/ref/port sizing is a documented residual.
+    /// - Fun: `ERL_FUN_SIZE + num_free` (env count) + recursive env sizes.
+    ///   `ERL_FUN_SIZE` is 7 words on OTP 29 (`sizeof(ErlFunThing)/sizeof(Eterm)`).
+    /// - Tuple of N (N>=1): `N + 1` (boxed header + arity) + element sizes.
+    ///   The empty tuple is a global literal: 0 words.
     /// - Cons: 2 (cell) + head size + tail size.
-    /// - Map (flat or HAMT): 4 + sum of {key, value} sizes per entry.
-    /// - Binary / BitBinary: 4 (header) + ceil(bytes / 8) data words.
+    /// - Flatmap (<=32 keys, N): `N + 3` + the keys tuple `N + 1` + value sizes.
+    /// - Hashmap (>32 keys): OTP walks the HAMT nodes (`1 + bitcount +
+    ///   header_arity` each). DREAM's map is an `imbl::HashMap`, not OTP's
+    ///   collision-tree layout, so the per-node geometry cannot be reproduced
+    ///   exactly; large maps reuse the flatmap shape as a faithful lower-bound.
+    ///   Documented residual.
+    /// - Binary (<=64 bytes): heap bits, `2 + ceil(bytes / 8)`.
+    /// - Binary (>64 bytes): refc, fixed `ERL_REFC_BITS_SIZE` = 8 words.
+    /// - BitBinary: heap bits from `ceil(bits/8)` bytes, or refc (8) past 64 B.
     /// - Resource: 3.
-    /// - transient internal terms (NonValue, MatchContext): 1.
+    /// - transient internal terms (NonValue, MatchContext): 0 (never reach a
+    ///   flat_size call site).
     pub fn heap_word_size(&self) -> u64 {
+        // OTP heap-bits / refc-binary split: a bitstring whose payload exceeds
+        // 64 bytes lives off-heap behind a fixed-size BinRef + SubBits term.
+        const ONHEAP_BYTES_LIMIT: u64 = 64;
+        const REFC_BITS_SIZE: u64 = 8; // ERL_BIN_REF_SIZE(3) + ERL_SUB_BITS_SIZE(5)
+        const FUN_SIZE: u64 = 7; // sizeof(ErlFunThing)/sizeof(Eterm), OTP 29
+        // Small-int window: the 60-bit tagged signed range -2^59 .. 2^59-1.
+        const SMALL_LIMIT: i128 = 1 << 59;
+
+        fn bytes_words(bytes: u64) -> u64 {
+            if bytes > ONHEAP_BYTES_LIMIT {
+                REFC_BITS_SIZE
+            } else {
+                // heap_bin_size__: 2 + ceil(bytes / 8).
+                2 + bytes.div_ceil(8)
+            }
+        }
+
+        fn bignum_words(bits: u64) -> u64 {
+            1 + bits.max(1).div_ceil(64)
+        }
+
+        // OTP flatmap: header + size word + a pointer to the keys tuple + N
+        // value slots, plus the keys tuple itself (arity N + 1 words).
+        // size_object: `sum += (N + 1) + 2` then recurses into the keys tuple
+        // and the N values. Empty map -> 3 (the keys tuple is the global
+        // empty-tuple literal, 0 words).
+        fn map_words(entries_body: u64, n: u64) -> u64 {
+            if n == 0 {
+                3
+            } else {
+                // (N + 3) flatmap frame + (N + 1) keys tuple + entry bodies.
+                (n + 3) + (n + 1) + entries_body
+            }
+        }
+
         match self.view() {
-            ReprView::Int(_) => 1,
-            ReprView::Atom(_) => 1,
-            ReprView::Nil => 1,
-            ReprView::Pid(_) => 1,
-            ReprView::Port(_) => 1,
-            ReprView::Ref(_) => 1,
+            ReprView::Int(i) => {
+                let v = i128::from(i);
+                if (-SMALL_LIMIT..SMALL_LIMIT).contains(&v) {
+                    0
+                } else {
+                    // An i64 outside the small range is a bignum in BEAM.
+                    bignum_words(128 - v.unsigned_abs().leading_zeros() as u64)
+                }
+            }
+            ReprView::Atom(_) => 0,
+            ReprView::Nil => 0,
+            ReprView::Pid(_) => 0,
+            ReprView::Port(_) => 0,
+            ReprView::Ref(_) => 3,
             ReprView::Float(_) => 2,
             ReprView::BigInt(b) => {
                 use num_traits::Signed;
-                let bits = b.abs().bits().max(1);
-                3 + bits.div_ceil(64)
+                bignum_words(b.abs().bits())
             }
-            ReprView::Fun(_) => 4,
+            ReprView::Fun(f) => {
+                let env_words: u64 = f.env.iter().map(Term::heap_word_size).sum();
+                FUN_SIZE + f.env.len() as u64 + env_words
+            }
             ReprView::Tuple(elems) => {
-                let body: u64 = elems.iter().map(Term::heap_word_size).sum();
-                2 + body
+                if elems.is_empty() {
+                    0 // global empty-tuple literal
+                } else {
+                    let body: u64 = elems.iter().map(Term::heap_word_size).sum();
+                    elems.len() as u64 + 1 + body
+                }
             }
             ReprView::Cons(head, tail) => 2 + head.heap_word_size() + tail.heap_word_size(),
-            ReprView::Map(sm) => {
-                let body: u64 = sm
-                    .as_slice()
+            ReprView::Map(sm) => map_words(
+                sm.as_slice()
                     .iter()
                     .map(|(k, v)| k.heap_word_size() + v.heap_word_size())
-                    .sum();
-                4 + body
-            }
-            ReprView::HamtMap(hm) => {
-                let body: u64 = hm
-                    .iter()
+                    .sum(),
+                sm.as_slice().len() as u64,
+            ),
+            ReprView::HamtMap(hm) => map_words(
+                hm.iter()
                     .map(|(k, v)| k.heap_word_size() + v.heap_word_size())
-                    .sum();
-                4 + body
-            }
-            ReprView::Binary(b) => 4 + (b.len() as u64).div_ceil(8),
-            ReprView::BitBinary(bb) => 4 + bb.bit_len().div_ceil(64),
+                    .sum(),
+                hm.len() as u64,
+            ),
+            ReprView::Binary(b) => bytes_words(b.len() as u64),
+            ReprView::BitBinary(bb) => bytes_words(bb.bit_len().div_ceil(8)),
             ReprView::Resource(_) => 3,
             // Internal transient terms (in-progress bs_match contexts, the
-            // NON_VALUE sentinel): not user-observable; 1 word for the calc.
-            ReprView::NonValue | ReprView::MatchContext(_) => 1,
+            // NON_VALUE sentinel): not user-observable; never reach flat_size.
+            ReprView::NonValue | ReprView::MatchContext(_) => 0,
         }
     }
 }
@@ -407,6 +470,65 @@ mod tests {
             }
             other => panic!("expected Cons, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn heap_word_size_matches_otp_29_size_object() {
+        // Every value here was cross-checked against
+        // `mise exec erlang -- escript` running `erts_debug:flat_size/1`
+        // on the mise.toml-pinned OTP 29. `heap_word_size` IS the
+        // `erts_debug:flat_size/1` answer, so it must be byte-exact.
+
+        // Immediates: 0 heap words.
+        assert_eq!(Term::int(0).heap_word_size(), 0);
+        assert_eq!(Term::int(42).heap_word_size(), 0);
+        // Largest small int (2^59 - 1) is still immediate.
+        assert_eq!(Term::int((1 << 59) - 1).heap_word_size(), 0);
+        assert_eq!(Term::nil().heap_word_size(), 0);
+        assert_eq!(atom("foo").heap_word_size(), 0);
+
+        // Just past the small-int window the value becomes a bignum
+        // (1 header + 1 limb), even though DREAM still packs it as `Int`.
+        assert_eq!(Term::int(1 << 59).heap_word_size(), 2);
+        assert_eq!(Term::int(1 << 60).heap_word_size(), 2);
+
+        // Float: boxed header + 64-bit data word.
+        assert_eq!(Term::float(1.5).heap_word_size(), 2);
+
+        // Tuple of N (N>=1): N + 1; empty tuple is a global literal (0).
+        assert_eq!(Term::tuple(vec![]).heap_word_size(), 0);
+        assert_eq!(Term::tuple(vec![Term::int(1)]).heap_word_size(), 2);
+        assert_eq!(
+            Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]).heap_word_size(),
+            4
+        );
+
+        // Cons: 2 words per cell. [1,2,3] = 6.
+        let list = Term::cons(
+            Term::int(1),
+            Term::cons(Term::int(2), Term::cons(Term::int(3), Term::nil())),
+        );
+        assert_eq!(list.heap_word_size(), 6);
+
+        // Binary: heap bits (2 + ceil(bytes/8)) up to 64 bytes, refc (8) beyond.
+        assert_eq!(Term::binary(vec![]).heap_word_size(), 2);
+        assert_eq!(Term::binary(vec![1, 2, 3]).heap_word_size(), 3);
+        assert_eq!(Term::binary(vec![0u8; 64]).heap_word_size(), 10);
+        assert_eq!(Term::binary(vec![0u8; 65]).heap_word_size(), 8);
+        assert_eq!(Term::binary(vec![0u8; 100]).heap_word_size(), 8);
+
+        // Flatmap (<=32 keys): empty = 3; 1 key = 6 (3 frame + 2 keytuple + 1
+        // value, all immediate); 2 keys = 8.
+        assert_eq!(Term::map_from_pairs(vec![]).heap_word_size(), 3);
+        assert_eq!(
+            Term::map_from_pairs(vec![(atom("a"), Term::int(1))]).heap_word_size(),
+            6
+        );
+        assert_eq!(
+            Term::map_from_pairs(vec![(atom("a"), Term::int(1)), (atom("b"), Term::int(2))])
+                .heap_word_size(),
+            8
+        );
     }
 
     #[test]
