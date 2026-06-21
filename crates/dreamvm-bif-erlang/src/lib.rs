@@ -130,3 +130,10 @@ pub use process::{
     process_info_single_key,
 };
 pub use vm_registries::{VmRegistries, clear_current_vm, current_vm, set_current_vm};
+
+// Boot-time installer for the standard_io / standard_error default encoding
+// (`unicode` under a valid installed UTF-8 locale, else `latin1`). The daemon
+// probes the host locale codeset once at boot and calls this, mirroring
+// `dreamvm-bif-file::set_native_name_encoding`. See `io_format`'s
+// "Boot-installed standard_io / standard_error default encoding" section.
+pub use io_format::set_stdio_default_encoding_unicode;

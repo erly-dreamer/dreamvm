@@ -4085,6 +4085,30 @@ fn configure_vm_flags(
         None => {}
     }
 
+    // standard_io / standard_error default encoding: OTP 29 defaults the device
+    // to `unicode` when the host's *installed* LC_CTYPE locale has a UTF-8
+    // codeset, else `latin1` (`prim_tty:unicode/1` -> setlocale + nl_langinfo).
+    // This is independent of `+fnl`/`+fnu` (the filename-encoding flag above);
+    // it keys purely off the live locale codeset. Probe it once at boot and
+    // install the resolved default so `io:getopts(standard_io)` and the
+    // `~ts`/`io:put_chars` down-coding path match C BEAM. The probe is safe (it
+    // shells `locale charmap`, which drives the same glibc setlocale path);
+    // when the probe is unavailable the default stays `latin1` (the OTP value
+    // for the POSIX / no-locale case).
+    let stdio_unicode = host_locale_codeset_is_utf8();
+    // (1) Rust BIF-intercept fast path (io:format/1,2 to a self-GL, getopts
+    //     defaults computed Rust-side).
+    dreamvm_bif_erlang::set_stdio_default_encoding_unicode(stdio_unicode);
+    // (2) The headless `dreamvm_user_io` io_server (the `-noshell` standard_io /
+    //     standard_error / user server) reads its default encoding from this
+    //     persistent_term at start -- the same Rust->Erlang boot seam the loader
+    //     config uses (`seed_prim_loader_config`). `latin1`/`unicode` atoms.
+    seed_stdio_default_encoding(scheduler, stdio_unicode);
+    tracing::info!(
+        unicode = stdio_unicode,
+        "standard_io/standard_error default encoding resolved from host locale codeset"
+    );
+
     // v0.6 backlog: remaining VmFlags fields not yet fully wired:
     //   +Q -> port-table max-capacity constructor arg
     //   +S -> scheduler thread count (pool construction)
@@ -4092,6 +4116,53 @@ fn configure_vm_flags(
     //   +W -> port warning mode on PortTable
     // (NOTE: +t is wired -- applied pre-boot by extract_atom_table_size)
     Ok(())
+}
+
+/// Probe whether the host's active locale codeset is UTF-8, mirroring OTP's
+/// `prim_tty:unicode/1` gate (`setlocale(LC_CTYPE, "") + nl_langinfo(CODESET)`).
+///
+/// `dreamvm-cli` is `#![forbid(unsafe_code)]`, so it cannot call libc directly.
+/// Instead it shells the POSIX `locale charmap` utility, which performs exactly
+/// that glibc query: it returns the codeset of the *installed* locale resolved
+/// from `LC_ALL`/`LC_CTYPE`/`LANG`. The installed check is what distinguishes a
+/// valid `C.UTF-8` (-> `UTF-8`) from a named-but-uninstalled `en_US.UTF-8`
+/// (-> the C codeset `ANSI_X3.4-1968`, with a warning on stderr) -- matching
+/// OTP, which keys off `setlocale` succeeding rather than the `LANG` string.
+///
+/// Returns `false` (latin1 default) when `locale` is absent or the codeset is
+/// not UTF-8 -- the conservative OTP value for the POSIX / no-locale case.
+fn host_locale_codeset_is_utf8() -> bool {
+    let Ok(out) = std::process::Command::new("locale").arg("charmap").output() else {
+        // `locale` not on PATH (e.g. a minimal musl container): default latin1.
+        return false;
+    };
+    let codeset = String::from_utf8_lossy(&out.stdout);
+    let codeset = codeset.trim().to_ascii_uppercase();
+    // glibc reports `UTF-8`; be lenient about the hyphen for other libcs.
+    codeset == "UTF-8" || codeset == "UTF8"
+}
+
+/// Seed `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)` so
+/// the headless `dreamvm_user_io` io_server picks the boot-resolved locale
+/// default for its `?DEFAULT_OPTS` `{encoding, _}` entry at `start/0`. Mirrors
+/// [`seed_prim_loader_config`]'s Rust->Erlang boot seam; the io_server reads it
+/// with `persistent_term:get({dreamvm_user_io, encoding}, latin1)`, so an unset
+/// key (older boot path / unit harness) keeps the conservative `latin1` default.
+fn seed_stdio_default_encoding(scheduler: &mut Scheduler, unicode: bool) {
+    use dreamvm_term::Term;
+
+    let intern = |s: &str| {
+        scheduler
+            .atom_table()
+            .intern(s)
+            .expect("atom table cap exceeded interning stdio encoding atom")
+    };
+    let key = Term::tuple(vec![
+        Term::atom_indexed(intern("dreamvm_user_io")),
+        Term::atom_indexed(intern("encoding")),
+    ]);
+    let value = Term::atom_indexed(intern(if unicode { "unicode" } else { "latin1" }));
+    scheduler.persistent_term_table().put(key, value);
 }
 
 /// ADR 0011: drive the OTP-path `.boot`-script executor when the resolved
@@ -7735,6 +7806,58 @@ mod tests {
             got, expected,
             "seed must install {{efile, undefined}} (OTP set_loader_config value)"
         );
+    }
+
+    // The standard_io / standard_error default encoding the headless
+    // `dreamvm_user_io` io_server reads at start must be seeded into
+    // `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)` from
+    // the boot-resolved host locale codeset. `unicode=true` installs `unicode`;
+    // `false` installs `latin1` (the conservative POSIX / no-locale value).
+    #[test]
+    fn seed_stdio_default_encoding_installs_resolved_atom() {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_bif_erlang::BifTable;
+        use dreamvm_sched::Scheduler;
+        use dreamvm_term::Term;
+
+        for (unicode, expect_atom) in [(true, "unicode"), (false, "latin1")] {
+            let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+            let key = Term::tuple(vec![
+                Term::atom_indexed(
+                    scheduler
+                        .atom_table()
+                        .intern("dreamvm_user_io")
+                        .expect("intern dreamvm_user_io"),
+                ),
+                Term::atom_indexed(
+                    scheduler
+                        .atom_table()
+                        .intern("encoding")
+                        .expect("intern encoding"),
+                ),
+            ]);
+            assert!(
+                scheduler.persistent_term_table().get(&key).is_none(),
+                "stdio encoding pt should be unseeded before seed_stdio_default_encoding"
+            );
+
+            seed_stdio_default_encoding(&mut scheduler, unicode);
+
+            let expected = Term::atom_indexed(
+                scheduler
+                    .atom_table()
+                    .intern(expect_atom)
+                    .expect("intern atom"),
+            );
+            let got = scheduler
+                .persistent_term_table()
+                .get(&key)
+                .expect("stdio encoding must be seeded");
+            assert_eq!(
+                got, expected,
+                "seed must install the {expect_atom} atom for unicode={unicode}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

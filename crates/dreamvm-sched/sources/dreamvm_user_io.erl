@@ -80,6 +80,9 @@
 %%
 %% Order is irrelevant (callers use `proplists`/`lists:sort`); the key/value set
 %% must match.
+%% The `{encoding, _}` entry is the conservative POSIX/no-locale default; the
+%% live value comes from `default_opts/0`, which overrides it with the
+%% boot-resolved host-locale codeset (see `default_opts/0`).
 -define(DEFAULT_OPTS,
         [{binary,       false},
          {encoding,     latin1},
@@ -91,6 +94,22 @@
          {stderr,       false},
          {stdin,        false},
          {stdout,       false}]).
+
+%% The default io_server opts with the `{encoding, _}` entry resolved from the
+%% host locale codeset.
+%%
+%% OTP 29 defaults standard_io / standard_error / user to `unicode` when the
+%% host's *installed* LC_CTYPE locale has a UTF-8 codeset, else `latin1`
+%% (`prim_tty:unicode/1` -> libc setlocale + nl_langinfo). The daemon performs
+%% that probe once at boot and seeds the result into
+%% `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)`
+%% (see `dreamvm-cli`'s `seed_stdio_default_encoding`). Reading it here keeps the
+%% headless io_server's default encoding in lockstep with the Rust BIF-intercept
+%% fast path. An unset key (older boot path / a test harness that did not seed
+%% it) falls back to `latin1` -- the OTP value for the POSIX / no-locale case.
+default_opts() ->
+    Enc = persistent_term:get({?MODULE, encoding}, latin1),
+    lists:keystore(encoding, 1, ?DEFAULT_OPTS, {encoding, Enc}).
 
 %% --- boot entry: register the headless kernel IO tree ----------------------
 %%
@@ -129,13 +148,13 @@ ensure_kernel_io() ->
 
 -spec start() -> pid().
 start() ->
-    Pid = spawn(?MODULE, loop, [?DEFAULT_OPTS, dreamvm_host_stdout]),
+    Pid = spawn(?MODULE, loop, [default_opts(), dreamvm_host_stdout]),
     register(user, Pid),
     Pid.
 
 -spec start_link() -> {ok, pid()}.
 start_link() ->
-    Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS, dreamvm_host_stdout]),
+    Pid = spawn_link(?MODULE, loop, [default_opts(), dreamvm_host_stdout]),
     register(user, Pid),
     {ok, Pid}.
 
@@ -151,13 +170,13 @@ start_link() ->
 %% (`register(standard_error, self())`).
 -spec start_standard_error() -> pid().
 start_standard_error() ->
-    Pid = spawn(?MODULE, loop, [?DEFAULT_OPTS, dreamvm_host_stderr]),
+    Pid = spawn(?MODULE, loop, [default_opts(), dreamvm_host_stderr]),
     register(standard_error, Pid),
     Pid.
 
 -spec start_standard_error_link() -> {ok, pid()}.
 start_standard_error_link() ->
-    Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS, dreamvm_host_stderr]),
+    Pid = spawn_link(?MODULE, loop, [default_opts(), dreamvm_host_stderr]),
     register(standard_error, Pid),
     {ok, Pid}.
 
@@ -464,7 +483,19 @@ effective_encoding(Opts) ->
 encode_for_device(Chars, latin1) ->
     downcode_latin1(Chars, <<>>);
 encode_for_device(Chars, _Encoding) ->
-    Chars.
+    %% Unicode device (a valid installed UTF-8 locale): the payload is unicode
+    %% codepoints (a charlist / deep iolist of code points, or an already-UTF-8
+    %% binary), exactly as for the latin1 branch. UTF-8-encode it to bytes so the
+    %% raw host-fd write in `write_chars/3` emits real UTF-8 (e.g. `[16#E9]` ->
+    %% `<<16#C3,16#A9>>`), matching C BEAM's unicode standard_io. Passing the raw
+    %% codepoint list through would make `io:put_chars` badarg on any code point
+    %% > 255 (the `catch` then silently drops the write). On malformed input
+    %% `characters_to_binary` returns an error tuple; fall back to the latin1
+    %% down-code so output is never lost.
+    case unicode:characters_to_binary(Chars, unicode, utf8) of
+        Bin when is_binary(Bin) -> Bin;
+        _ -> downcode_latin1(Chars, <<>>)
+    end.
 
 %% Walk an iodata payload of unicode codepoints, appending each codepoint's
 %% latin1 down-coded byte(s). An embedded binary is treated as UTF-8 bytes and

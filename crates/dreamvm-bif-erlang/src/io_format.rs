@@ -394,10 +394,82 @@ enum OutputEncoding {
     Unicode,
 }
 
+// ---------------------------------------------------------------------------
+// Boot-installed standard_io / standard_error default encoding
+// ---------------------------------------------------------------------------
+//
+// OTP 29 decides the `-noshell` standard_io / standard_error default encoding
+// from the host's `LC_CTYPE` codeset: `prim_tty:unicode/1` calls libc
+// `setlocale(LC_CTYPE, "") + nl_langinfo(CODESET)` and defaults the device to
+// `unicode` when the *installed* locale's codeset is UTF-8, else `latin1`.
+// Crucially the gate is whether `setlocale` succeeds (the locale is actually
+// installed), NOT merely whether the `LANG`/`LC_*` string contains "UTF-8": a
+// named-but-uninstalled `en_US.UTF-8` falls back to the C codeset and stays
+// `latin1`. Verified on OTP 29.0.1:
+//   LC_ALL=C.UTF-8 (installed)         -> io:getopts(standard_io) -> unicode
+//   LC_ALL=en_US.UTF-8 (uninstalled)   -> latin1
+//   LC_ALL=C / POSIX / unset           -> latin1
+// The decision is independent of `+fnl`/`+fnu` (the filename-encoding flag):
+// `+fnl` under C.UTF-8 still yields `unicode` stdio; `+fnu` under C still
+// yields `latin1` stdio.
+//
+// `dreamvm-bif-erlang` is `#![forbid(unsafe_code)]`, so it cannot perform the
+// libc query itself. The daemon resolves the host codeset once at boot (via a
+// safe host probe -- `locale charmap`, which drives the same glibc
+// setlocale/nl_langinfo path) and installs the resolved default here, mirroring
+// how `dreamvm-bif-file::set_native_name_encoding` installs the `+fn*`-resolved
+// filename encoding. When the daemon installs nothing (unit tests, an
+// unresolved probe) the default stays `latin1` -- the conservative OTP value
+// for the POSIX / no-locale case.
+use std::sync::atomic::{AtomicU8, Ordering};
+
+const STDIO_DEFAULT_LATIN1: u8 = 0;
+const STDIO_DEFAULT_UNICODE: u8 = 1;
+static STDIO_DEFAULT_ENCODING: AtomicU8 = AtomicU8::new(STDIO_DEFAULT_LATIN1);
+
+/// Install the boot-resolved standard_io / standard_error default encoding.
+///
+/// Called once on the daemon boot path after the host locale codeset is probed
+/// (see `dreamvm-cli`'s boot-time locale resolution). `unicode` is installed
+/// only when the active, *installed* locale's codeset is UTF-8 -- matching OTP's
+/// `prim_tty:unicode/1` gate. Idempotent and safe to call before scheduler
+/// threads spawn.
+pub fn set_stdio_default_encoding_unicode(unicode: bool) {
+    STDIO_DEFAULT_ENCODING.store(
+        if unicode {
+            STDIO_DEFAULT_UNICODE
+        } else {
+            STDIO_DEFAULT_LATIN1
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// The boot-installed standard_io / standard_error default encoding. `latin1`
+/// until the daemon installs the locale-resolved value (the OTP default for the
+/// POSIX / no-locale / unresolved case).
+fn stdio_default_encoding() -> OutputEncoding {
+    match STDIO_DEFAULT_ENCODING.load(Ordering::Relaxed) {
+        STDIO_DEFAULT_UNICODE => OutputEncoding::Unicode,
+        _ => OutputEncoding::Latin1,
+    }
+}
+
+/// The default encoding atom (`latin1` | `unicode`) reported by
+/// `io:getopts(standard_io)` when nothing has been set via `io:setopts`.
+/// Tracks the boot-installed locale-resolved default.
+fn stdio_default_encoding_atom() -> Term {
+    match stdio_default_encoding() {
+        OutputEncoding::Unicode => term_atom("unicode"),
+        OutputEncoding::Latin1 => term_atom("latin1"),
+    }
+}
+
 /// Read the caller's standard_io output encoding from its `io_opts`
-/// (set via `io:setopts`). Defaults to `latin1` to match OTP's standard_io
-/// default in the non-interactive / `-noshell` path that DREAM's compat
-/// binaries run under.
+/// (set via `io:setopts`). When the caller has set no explicit `encoding` opt,
+/// falls back to the boot-installed locale-resolved default
+/// ([`stdio_default_encoding`]) -- `unicode` under a valid installed UTF-8
+/// locale, `latin1` otherwise -- matching OTP's standard_io default.
 fn caller_output_encoding(caller: &Pid, table: &ProcessTable) -> OutputEncoding {
     let enc = table
         .get(caller.inner())
@@ -406,7 +478,9 @@ fn caller_output_encoding(caller: &Pid, table: &ProcessTable) -> OutputEncoding 
         Some(ReprView::Atom(a)) if matches!(a.atom().as_str(), "unicode" | "utf8") => {
             OutputEncoding::Unicode
         }
-        _ => OutputEncoding::Latin1,
+        Some(ReprView::Atom(a)) if a.atom().as_str() == "latin1" => OutputEncoding::Latin1,
+        // No explicit per-process encoding opt: use the boot-resolved default.
+        _ => stdio_default_encoding(),
     }
 }
 
@@ -1467,10 +1541,16 @@ fn build_getopts_reply(caller: &Pid, table: &mut ProcessTable) -> Term {
 /// maps:get(stdout, _)}` = `{terminal,false}` and the flattened map adds
 /// `{stderr,false}, {stdin,false}, {stdout,false}`.
 ///
-/// Verified against `io:getopts()` on OTP 29 under `erl -noshell` (sorted):
+/// Verified against `io:getopts()` on OTP 29 under `erl -noshell` (sorted, in
+/// a non-UTF-8 / POSIX locale):
 /// `[{binary,false}, {echo,false}, {encoding,latin1}, {expand_fun,false},
 /// {line_history,false}, {log,none}, {stderr,false}, {stdin,false},
 /// {stdout,false}, {terminal,false}]`.
+///
+/// The `{encoding, _}` value is NOT fixed at `latin1`: it tracks the
+/// boot-resolved host locale codeset (`unicode` under a valid installed UTF-8
+/// locale, else `latin1`), matching OTP's `prim_tty:unicode/1` gate. See the
+/// "Boot-installed standard_io / standard_error default encoding" section above.
 ///
 /// Earlier this reported `echo => true`, `line_history => true`, and omitted
 /// the four terminal keys -- a real divergence from C BEAM's `io:getopts()`.
@@ -1481,7 +1561,10 @@ fn default_getopts() -> Vec<(&'static str, Term)> {
         ("line_history", term_atom("false")),
         ("log", term_atom("none")),
         ("binary", term_atom("false")),
-        ("encoding", term_atom("latin1")),
+        // `encoding` tracks the boot-resolved locale default: `unicode` under a
+        // valid installed UTF-8 locale, else `latin1` -- matching OTP's
+        // `io:getopts(standard_io)`.
+        ("encoding", stdio_default_encoding_atom()),
         ("terminal", term_atom("false")),
         ("stderr", term_atom("false")),
         ("stdin", term_atom("false")),
