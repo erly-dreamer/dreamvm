@@ -3584,6 +3584,29 @@ fn run_erl_shim_inner(
             );
             Ok(Some(os_code))
         }
+        Err(e @ BootExecError::NodeTerminated(_)) => {
+            // A non-`temporary` application's top process crashed mid-script and
+            // the OTP `application_controller` (the `kernel` pid) stopped,
+            // taking the node down. OTP's `init:terminate` -> `init:crash`
+            // prints `Kernel pid terminated (application_controller) (Reason)`
+            // and halts with OS exit code 1. Reproduce that observable here so
+            // `dream escript` / `dream erl -run ...` match OTP, rather than
+            // surfacing the generic boot-load error (exit 3) with a raw Rust
+            // debug dump of the reason term.
+            //
+            // `BootExecError::NodeTerminated`'s Display already renders the full
+            // `Kernel pid terminated (application_controller) (Reason)` line, so
+            // print it verbatim. This is a node-halting event, not a launcher
+            // usage error, so it goes to stderr unconditionally (OTP always
+            // prints this line; the generic `error: ...` wrapper below would
+            // mislabel it).
+            //
+            // OTP source: `erts/preloaded/src/init.erl::terminate/3` ->
+            // `crash("Kernel pid terminated", [Name, Reason])` ->
+            // `halt(halt_string(...))` (OS status 1).
+            eprintln!("{e}");
+            Ok(Some(1))
+        }
         Err(e) => Err(DaemonError::load(format!("erl shim flag: {e}"))),
     }
 }

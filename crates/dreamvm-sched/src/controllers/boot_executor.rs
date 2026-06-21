@@ -175,6 +175,23 @@ pub enum BootExecError {
     /// not an error.
     #[error("boot script: halt requested (code={0})")]
     HaltRequested(i32),
+
+    /// The scheduler's start-type policy took the node down mid-script: a
+    /// non-`temporary` application's top process exited and the OTP
+    /// `application_controller` stopped (OTP
+    /// `application_controller.erl::handle_info({'EXIT',...})` ->
+    /// `{stop, to_string({application_terminated, App, Reason}), _}`). The
+    /// emulator then halts via `init:crash("Kernel pid terminated",
+    /// [application_controller, Reason])` with OS exit code 1.
+    ///
+    /// Callers that run a boot script on behalf of a full node (like
+    /// `run_erl_shim_flags`) must reproduce that observable: exit code 1 and the
+    /// `Kernel pid terminated (application_controller) (Reason)` line -- NOT a
+    /// generic boot-load error. The string is the reason rendered as OTP's `~p`
+    /// (`Display for Term`), matching what `init:crash`'s
+    /// `erts_internal:term_to_string` produces for the `things_to_string` slot.
+    #[error("Kernel pid terminated (application_controller) ({0})")]
+    NodeTerminated(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +390,14 @@ impl<'a> BootExecutor<'a> {
                 arity: 1,
                 reason,
             }),
+            DriveOutcome::NodeDown(reason) => {
+                // Render the reason as OTP's `~p` (Display for Term). For the
+                // real OTP AC path this is the flattened charlist
+                // `"{application_terminated,App,Reason}"`; for the native-AC
+                // shim it is the `{application_terminated, App, Reason}` tuple.
+                // Either way it matches OTP's `init:crash` terminal-line slot.
+                Err(BootExecError::NodeTerminated(format!("{reason}")))
+            }
             DriveOutcome::Wedged(snapshot) => Err(BootExecError::ApplyFailed {
                 module: BOOT_DRIVER_MODULE.to_string(),
                 function: BOOT_DRIVER_FUNCTION.to_string(),
@@ -530,9 +555,19 @@ enum DriveOutcome {
     /// envelopes.
     Abnormal(Term),
     /// Target process crashed in a way that produced a non-structured reason
-    /// (uncaught exception in interpreter machinery, kill, NodeTerminated).
+    /// (uncaught exception in interpreter machinery, kill).
     /// The string is a diagnostic only.
     Crashed(String),
+    /// The scheduler's start-type policy took the node down mid-script: a
+    /// non-`temporary` application's top process exited and the OTP
+    /// `application_controller` (the `kernel` pid) stopped, halting the node.
+    /// Carries the reason term OTP threads into `init:crash("Kernel pid
+    /// terminated", [application_controller, Reason])` -- the
+    /// `{application_terminated, App, Reason}` tuple (native-AC shim) or the
+    /// flattened `to_string(...)` charlist (real OTP AC). Surfaced as a typed
+    /// outcome so the caller can reproduce OTP's exit code (1) + terminal line
+    /// rather than collapsing to a generic boot-load error.
+    NodeDown(Term),
     /// Scheduler drained with the target still alive (nothing else can wake it).
     /// Carries a rendered snapshot of every live process at the drain point
     /// (`pid status module ip` per line) -- iter 36 wedge diagnostic.
@@ -618,7 +653,7 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                 return DriveOutcome::Crashed(format!("{err:?}"));
             }
             RunResult::NodeTerminated(reason) => {
-                return DriveOutcome::Crashed(format!("node terminated: {reason:?}"));
+                return DriveOutcome::NodeDown(reason);
             }
             RunResult::HaltRequested(code) => {
                 // A halt during the boot script is the normal exit path for
@@ -1190,6 +1225,7 @@ mod tests {
             ),
             DriveOutcome::Abnormal(_)
             | DriveOutcome::Crashed(_)
+            | DriveOutcome::NodeDown(_)
             | DriveOutcome::BudgetExceeded
             | DriveOutcome::SpawnLoop { .. }
             | DriveOutcome::HaltRequested(_) => {
