@@ -1,0 +1,301 @@
+//! Differential end-to-end test of a real Elixir web stack -- `Plug` + `Bandit`
+//! over plain HTTP/1.1 -- the layer BENEATH Phoenix.
+//!
+//! The committed fixture (`tests/fixtures/plug_bandit`) is a minimal mix app: a
+//! `Plug.Router` (plain-text GET, JSON GET, body-echoing POST, query reflector,
+//! custom status + header, chunked transfer-encoding, default 404) served by
+//! `Bandit` on a loopback ephemeral port. `driver.exs` boots the app, discovers
+//! the bound port, and drives a fixed battery of real HTTP/1.1 requests against
+//! itself over raw `gen_tcp` (the client side exercises the inet/socket BIF
+//! path directly -- the `decode_packet` / packet-framing / active-socket fixes
+//! have a real consumer here), printing one normalized `LABEL=VALUE` line per
+//! probe.
+//!
+//! The test runs `driver.exs` under both the pinned OTP `elixir` and `dream
+//! mix`, then byte-compares the probe lines. The HTTP response (status,
+//! normalized headers, body, chunked encoding, keep-alive) is the contract.
+//! JSON-body probes compare the DECODED structure (canonical sorted pairs),
+//! not the textual key order -- small-map key order is OTP-undefined
+//! (`maps:to_list/1`: "the order ... is not defined"), so DREAM's
+//! deterministic term-order serialization is a valid, additive choice.
+//!
+//! ## Known gap (filed, not yet fixed)
+//!
+//! On DREAM, `Application.stop/1` HANGS while tearing down the
+//! Bandit/ThousandIsland listener supervision tree (the boot driver then trips
+//! "run queue drained while boot driver still alive" and exits 3). A plain
+//! supervised `gen_tcp` listen-socket close does NOT wedge, so the bug is
+//! specific to the ThousandIsland graceful-drain shutdown sequence. `driver.exs`
+//! therefore `System.halt/0`s directly instead of stopping the app -- the same
+//! way an OTP escript exit tears the node down -- so the request/response cycle
+//! is still exercised. Tracked in `docs/process/backlog.md`.
+//!
+//! ## Gating
+//!
+//! `#[ignore]` -- heavy: provisions deps offline and `mix compile`s
+//! Plug+Bandit, then boots the server under both VMs (tens of seconds). Run:
+//!
+//! ```text
+//! cargo test -p dreamvm-cli --test dream_plug_bandit_diff -- --ignored
+//! ```
+//!
+//! Self-skips green when the mise-pinned OTP/Elixir toolchain is absent.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The `mise`-pinned OTP install root. `None` when not installed.
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+/// The `mise`-pinned Elixir install root (verified down to `elixir/ebin`).
+fn mise_elixir_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
+    root.join("lib")
+        .join("elixir")
+        .join("ebin")
+        .is_dir()
+        .then_some(root)
+}
+
+/// The DREAM binary under test.
+fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
+    bin
+}
+
+/// The committed fixture project root.
+fn fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("plug_bandit")
+}
+
+/// Recursively copy `src` into `dst`, skipping `_build`/`deps` (each temp dir
+/// provisions its own offline via `mix deps.get` against the pinned `mix.lock`).
+fn copy_tree(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("create dst dir");
+    for entry in std::fs::read_dir(src).expect("read_dir src") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name == "_build" || name == "deps" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_tree(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).expect("copy file");
+        }
+    }
+}
+
+fn prepend_path(dirs: &[PathBuf]) -> std::ffi::OsString {
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut joined: Vec<PathBuf> = dirs.to_vec();
+    joined.extend(std::env::split_paths(&existing));
+    std::env::join_paths(joined).expect("join PATH")
+}
+
+struct Run {
+    stdout: String,
+    stderr: String,
+    code: i32,
+    timed_out: bool,
+    elapsed: Duration,
+}
+
+fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
+    let start = Instant::now();
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bounded command");
+
+    let mut timed_out = false;
+    loop {
+        match child.try_wait().expect("poll bounded command") {
+            Some(_) => break,
+            None if start.elapsed() >= wall => {
+                let _ = child.kill();
+                timed_out = true;
+                break;
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+
+    let out = child.wait_with_output().expect("collect bounded command");
+    Run {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: out.status.code().unwrap_or(-1),
+        timed_out,
+        elapsed: start.elapsed(),
+    }
+}
+
+/// Extract the probe lines (`LABEL.field=...`) in order, dropping banner /
+/// warning noise so the comparison is over the contract only.
+fn probe_lines(stdout: &str) -> Vec<&str> {
+    const LABELS: [&str; 8] = [
+        "root.",
+        "json.",
+        "query.",
+        "teapot.",
+        "missing.",
+        "chunked.",
+        "echo.",
+        "keepalive.",
+    ];
+    stdout
+        .lines()
+        .filter(|l| LABELS.iter().any(|p| l.starts_with(p)))
+        .collect()
+}
+
+#[test]
+#[ignore = "heavy: provisions deps offline + mix compile of Plug/Bandit, then boots the server on OTP and DREAM"]
+fn dream_plug_bandit_http_cycle_matches_oracle() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
+        eprintln!(
+            "skip: dream_plug_bandit_http_cycle_matches_oracle requires mise OTP 29.0.1 + \
+             Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+
+    let scratch = std::env::temp_dir().join(format!("dream_plug_bandit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+
+    let elixir_bin = elixir_root.join("bin");
+
+    // Provision (deps.get) + compile each temp dir offline with the OTP
+    // toolchain. The compiled `.beam` set is VM-agnostic and is the thing under
+    // test on DREAM's side -- ADR 0012: DREAM runs Elixir's own compiled .beam
+    // set on its VM. Compiling Plug/Bandit under DREAM's `mix compile` is a
+    // separate (slow) concern; this test pins the *runtime* HTTP cycle, so both
+    // sides run pre-compiled beams and DREAM only executes them.
+    let mix = |dir: &Path, args: &[&str], wall: Duration| -> Run {
+        let mut cmd = Command::new(elixir_bin.join("elixir"));
+        cmd.arg(elixir_bin.join("mix"))
+            .args(args)
+            .current_dir(dir)
+            .env(
+                "PATH",
+                prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
+            )
+            .env("ELIXIR_ERL_OPTIONS", "+fnu")
+            .env("HEX_OFFLINE", "1")
+            .env("MIX_ENV", "dev");
+        run_bounded(cmd, wall)
+    };
+    let provision = |dir: &Path| {
+        for args in [["deps.get"].as_slice(), ["compile"].as_slice()] {
+            let run = mix(dir, args, Duration::from_secs(180));
+            assert!(
+                !run.timed_out && run.code == 0,
+                "offline `mix {}` failed (code {}, timed_out {}):\nstdout:\n{}\nstderr:\n{}\n\
+                 (the hex cache must contain the `mix.lock`-pinned deps; run `mix deps.get` \
+                 once with network to seed ~/.hex)",
+                args.join(" "),
+                run.code,
+                run.timed_out,
+                run.stdout,
+                run.stderr
+            );
+        }
+    };
+
+    // --- oracle: pinned Elixir + OTP via bin/elixir + bin/mix ---
+    let oracle_dir = scratch.join("oracle");
+    copy_tree(&fixture_root(), &oracle_dir);
+    provision(&oracle_dir);
+
+    let mut oracle_cmd = Command::new(elixir_bin.join("elixir"));
+    oracle_cmd
+        .arg(elixir_bin.join("mix"))
+        .args(["run", "driver.exs"])
+        .current_dir(&oracle_dir)
+        .env(
+            "PATH",
+            prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
+        )
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("HEX_OFFLINE", "1")
+        .env("MIX_ENV", "dev");
+    let oracle = run_bounded(oracle_cmd, Duration::from_secs(180));
+    assert!(
+        !oracle.timed_out,
+        "oracle mix run timed out after {:?}; stderr:\n{}",
+        oracle.elapsed, oracle.stderr
+    );
+    assert_eq!(
+        oracle.code, 0,
+        "oracle mix run failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        oracle.code, oracle.stdout, oracle.stderr
+    );
+    let oracle_probes = probe_lines(&oracle.stdout);
+    assert!(
+        !oracle_probes.is_empty(),
+        "oracle emitted no probe lines:\n{}",
+        oracle.stdout
+    );
+
+    // --- DREAM: consume the same pinned Elixir .beam set on DREAM's VM ---
+    let dream_dir = scratch.join("dream");
+    copy_tree(&fixture_root(), &dream_dir);
+    provision(&dream_dir);
+
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd
+        .args(["mix", "run", "driver.exs"])
+        .current_dir(&dream_dir)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("HEX_OFFLINE", "1")
+        .env("MIX_ENV", "dev")
+        .env("RUST_LOG", "off");
+    let dream = run_bounded(dream_cmd, Duration::from_secs(240));
+    assert!(
+        !dream.timed_out,
+        "dream mix run timed out after {:?}; stderr:\n{}\nstdout:\n{}",
+        dream.elapsed, dream.stderr, dream.stdout
+    );
+    assert_eq!(
+        dream.code, 0,
+        "dream mix run failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        dream.code, dream.stdout, dream.stderr
+    );
+    let dream_probes = probe_lines(&dream.stdout);
+
+    // The HTTP request/response cycle is the contract -- it must match OTP
+    // byte-for-byte across every probe.
+    assert_eq!(
+        dream_probes, oracle_probes,
+        "DREAM Plug+Bandit HTTP cycle diverged from the pinned OTP+Elixir oracle\n\
+         DREAM stdout:\n{}\nOracle stdout:\n{}",
+        dream.stdout, oracle.stdout
+    );
+
+    // Sanity: the battery actually exercised the stack (catches a driver that
+    // silently produced no requests).
+    assert!(
+        oracle_probes.iter().any(|l| l.starts_with("chunked.body="))
+            && oracle_probes.contains(&"keepalive.both_ok=true"),
+        "oracle battery missing chunked/keepalive probes:\n{}",
+        oracle.stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}

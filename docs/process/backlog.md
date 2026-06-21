@@ -1216,6 +1216,36 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   called after boot. Requires AC proper boot (Chain A file_server_2
   phase).
 
+- **`application:stop/1` HANGS tearing down a Bandit/ThousandIsland
+  listener supervision tree.** Surfaced by the Plug+Bandit web-stack
+  differential (`crates/dreamvm-cli/tests/dream_plug_bandit_diff.rs`):
+  the request/response cycle is byte-perfect vs OTP 29.0.1, but a
+  follow-up `Application.stop(:plug_bandit)` never returns on DREAM --
+  the boot driver then trips `run queue drained while boot driver still
+  alive` and exits 3, where OTP exits 0. Minimal repro (run under `dream
+  mix run` from the fixture dir after `mix deps.get && mix compile`):
+  ```elixir
+  {:ok, _} = Application.ensure_all_started(:plug_bandit)
+  IO.puts("started")
+  :ok = Application.stop(:plug_bandit)   # never returns on DREAM
+  IO.puts("stopped")
+  System.halt(0)
+  ```
+  Narrowing done: a plain supervised `gen_tcp:listen` socket closed on a
+  `{shutdown, _}` message does NOT wedge (verified by an escript repro),
+  and stopping the bare `:thousand_island` app (no live listener) is
+  clean -- so the hang is specific to the ThousandIsland graceful-drain
+  shutdown sequence (`ShutdownListener` + acceptor-pool + active
+  connection-handler teardown under the supervisor stop), not a plain
+  listen-socket close. Likely a process-model / supervisor-shutdown
+  signal-ordering gap (the stopping process blocks in
+  `application_master`/`supervisor` waiting on a child that never
+  reports terminated). The differential test works around it by halting
+  directly instead of `Application.stop`-ing, so the HTTP cycle is still
+  pinned; this entry tracks the real teardown fix. Owner crate likely
+  `dreamvm-sched` / `dreamvm-process` (supervisor child-shutdown
+  signalling); reproduce on a fresh worktree binary before fixing.
+
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
 - pg interpreter wiring: `Signal::Down` -> caller-pid sentinel

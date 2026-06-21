@@ -1,0 +1,9 @@
+# Plug+Bandit fixture build tree (ADR 0010): the app *source* (mix.exs, lib/,
+# driver.exs) + mix.lock are committed; the compiled artifacts and fetched
+# dependency source are NOT -- they are third-party, version-coupled bytecode
+# rebuilt offline from the pinned mix.lock by the differential test
+# (`mix deps.get && mix run`), never vendored. mix.lock IS tracked so the
+# dependency graph is pinned for reproducibility; re-run + re-commit it after a
+# dependency bump.
+/_build/
+/deps/
