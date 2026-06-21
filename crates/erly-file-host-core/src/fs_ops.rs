@@ -210,9 +210,21 @@ fn is_cwd(path: &Path) -> bool {
 
 /// Remove the file at `path`.
 ///
-/// Reference: `prim_file:delete/1` -> `prim_file_nif.c:efile_delete`.
+/// Reference: `prim_file:delete/1` -> `unix_prim_file.c:efile_del_file`.
+///
+/// Like `del_dir`/`rename`, OTP's `efile_del_file` remaps one Linux errno: an
+/// `unlink` of a directory sets `EISDIR` on Linux, but OTP downgrades it to
+/// `EPERM` (the POSIX `remove()`-on-directory error). We mirror it so the posix
+/// atom matches C BEAM. (`unix_prim_file.c` `efile_del_file`, EISDIR -> EPERM.)
 pub fn delete(path: &Path) -> Result<(), PosixError> {
-    std::fs::remove_file(path).map_err(|e| io_error_to_posix(&e))
+    let Err(e) = std::fs::remove_file(path) else {
+        return Ok(());
+    };
+    let posix = io_error_to_posix(&e);
+    if posix == PosixError::Eisdir {
+        return Err(PosixError::Eperm);
+    }
+    Err(posix)
 }
 
 /// Rename / move `from` to `to`.
@@ -709,6 +721,34 @@ mod tests {
         std::fs::write(dst.join("b"), b"2").expect("seed dst");
 
         assert_eq!(rename(&src, &dst), Err(PosixError::Eexist));
+    }
+
+    #[test]
+    fn delete_on_directory_is_eperm_not_eisdir() {
+        // OTP `efile_del_file` maps EISDIR -> EPERM: `file:delete/1` on a
+        // directory returns `{error, eperm}`, never `eisdir`. Linux `unlink`
+        // sets EISDIR; C BEAM downgrades it.
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("a_directory");
+        std::fs::create_dir(&dir).expect("mkdir");
+        assert_eq!(delete(&dir), Err(PosixError::Eperm));
+    }
+
+    #[test]
+    fn delete_succeeds_for_regular_file() {
+        // The EISDIR remap must not disturb the success path.
+        let root = tempfile::tempdir().expect("tempdir");
+        let f = root.path().join("victim.txt");
+        std::fs::write(&f, b"x").expect("seed");
+        assert_eq!(delete(&f), Ok(()));
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn delete_missing_is_enoent() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing = root.path().join("nope");
+        assert_eq!(delete(&missing), Err(PosixError::Enoent));
     }
 
     #[test]
