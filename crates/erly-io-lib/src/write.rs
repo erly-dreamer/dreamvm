@@ -81,11 +81,13 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
         Term::BitBinary(bb) => write_bit_binary(out, bb, depth),
         Term::Map(pairs) => write_map(out, pairs, depth, mode),
         Term::NativeRecord(rec) => write_native_record(out, rec, depth, mode),
-        // Pids / ports / refs / funs have node- and runtime-specific textual
-        // forms (`<0.10.0>`, `#Ref<...>`, `#Fun<...>`) that a sans-io
-        // renderer cannot reproduce faithfully (the values are not in the
-        // Term). Render the OTP-shaped wrapper so the output is recognisable;
-        // these are excluded from the differential oracle for that reason.
+        // Pids / ports / refs have node- and runtime-specific textual forms
+        // (`<0.10.0>`, `#Ref<...>`) that a sans-io renderer cannot reproduce
+        // faithfully (the values are not in the Term). Render the OTP-shaped
+        // wrapper so the output is recognisable; these are excluded from the
+        // differential oracle for that reason. Funs (`Export`, `NewFun`) carry
+        // their full identity in the Term and render byte-faithfully -- see
+        // their arms below.
         Term::Pid(p) => {
             // OTP renders a pid as `<NodeIdx.Id.Serial>`, where `NodeIdx` is
             // the runtime's index for the originating node in the local node's
@@ -136,7 +138,23 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
             out.push('/');
             push_i64(out, i64::from(e.arity));
         }
-        Term::NewFun(_) => out.push_str("#Fun<...>"),
+        // A local fun (closure) prints as `#Fun<module.OldIndex.OldUniq>`.
+        // OTP source: `erts/emulator/beam/erl_printf_term.c:674-690` (FUN_DEF,
+        // `is_local_fun`) prints the defining module atom, then `fe->old_index`
+        // and `fe->old_uniq` separated by dots. The wire NEW_FUN_EXT carries
+        // those exact values in its OldIndex / OldUniq fields (decode.rs), so
+        // this render is byte-faithful sans-io -- unlike pids/ports/refs whose
+        // textual form depends on runtime state not present in the Term.
+        // `~p` and `~w` render identically (OTP has no print-mode branch here).
+        Term::NewFun(nf) => {
+            out.push_str("#Fun<");
+            erly_symbols::push_atom_name(out, nf.module.as_str());
+            out.push('.');
+            push_i64(out, i64::from(nf.old_index));
+            out.push('.');
+            push_i64(out, i64::from(nf.old_uniq));
+            out.push('>');
+        }
     }
 }
 
@@ -489,7 +507,7 @@ fn push_i64(out: &mut String, v: i64) {
 
 #[cfg(test)]
 mod tests {
-    use erly_etf::Term;
+    use erly_etf::{NewFun, Term};
     use erly_symbols::{Atom, Pid};
 
     use super::{print_single_line, write};
@@ -526,5 +544,45 @@ mod tests {
         assert!(s.starts_with('<') && s.ends_with('>'), "{s}");
         assert_eq!(s.matches('.').count(), 2, "three fields: {s}");
         assert!(!s.starts_with("<5."), "node-idx field must precede id: {s}");
+    }
+
+    fn local_new_fun(module: &str, old_index: i32, old_uniq: i32) -> Term {
+        Term::NewFun(NewFun {
+            size: 0,
+            arity: 1,
+            uniq: [0u8; 16],
+            index: 7,
+            module: Atom::from_utf8(module.as_bytes()).unwrap(),
+            old_index,
+            old_uniq,
+            pid: Pid::new(node(), 0, 0, 0),
+            free_vars: Vec::new(),
+        })
+    }
+
+    // A local closure must render as OTP's `#Fun<module.OldIndex.OldUniq>`
+    // form, NOT the placeholder `#Fun<...>`. OTP source
+    // `erts/emulator/beam/erl_printf_term.c:674-690` (FUN_DEF, is_local_fun):
+    // prints `#Fun<`, the defining module atom, `.`, `fe->old_index`, `.`,
+    // `fe->old_uniq`, `>`. The wire NEW_FUN_EXT OldIndex/OldUniq fields
+    // (decode.rs:711-713) carry exactly those values. `~p` and `~w` render
+    // identically. Differential against OTP 29.0.1:
+    // `io:format("~p",[fun(X)->X+N end])` -> `#Fun<clop.42.130099583>`.
+    #[test]
+    fn local_closure_renders_otp_module_index_uniq() {
+        let f = local_new_fun("clop", 42, 130_099_583);
+        assert_eq!(write(&f), "#Fun<clop.42.130099583>");
+        assert_eq!(
+            print_single_line(&f, -1, true, false),
+            "#Fun<clop.42.130099583>"
+        );
+    }
+
+    // A module name needing quoting (non-ident atom) is quoted in the render,
+    // matching OTP's atom-name printing inside `#Fun<...>`.
+    #[test]
+    fn local_closure_quotes_module_atom() {
+        let f = local_new_fun("has space", 0, 5);
+        assert_eq!(write(&f), "#Fun<'has space'.0.5>");
     }
 }
