@@ -1007,25 +1007,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   `DREAMVM_TRACE_EXIT_TO=Elixir.Phoenix.Tracker.Shard` in a 3-daemon
   run to confirm and identify the crash reason. Investigation notes
   in `docs/process/tracker-noproc-investigation.md`.
-- **`Phoenix.Tracker.State.down_replicas/1` crash -- upstream State
-  corruption (SINGLE-node, `nonode@nohost`).** Surfaced by the Class-1
-  fan-out / presence load rig (`scripts/perf-phoenix-liveview-load.sh`,
-  `perf-phoenix-liveview-load-2026-06-14.md`): once 2+ presences are
-  tracked, the Tracker's 1500ms heartbeat raises
-  `FunctionClauseError in Phoenix.Tracker.State.down_replicas/1` with the
-  bare KEY tuple `{nonode@nohost, vsn}` as the arg. The maps/interp
-  enumeration lane is ruled OUT (differential `.beam` execution proved
-  DREAM's `for {K,V} <- Map` -> `maps:fold/3` iterator path matches OTP
-  29.0.1 exactly; locked in by the `map_enum_tuplekey` real-`.beam`
-  fixture). The live crash means `down_replicas/1` receives a bare
-  `{node,vsn}` where a `%State{}` is expected -- the State struct is
-  corrupted / mis-passed UPSTREAM (Tracker merge/clock/delta logic, or
-  dist term decode of a received `replicas` map). Next step: trace the
-  caller arg with `DREAMVM_TRACE_EXIT_TO=Elixir.Phoenix.Tracker.Shard`
-  (or instrument the heartbeat) to find where a replica name is
-  substituted for the State at a `down_replicas(state)` call site. Repro:
-  `MODE=fanout CLIENTS=2 BUMPS=4` with the publish settle raised above
-  1500ms, or `MODE=presence`.
 
 ## Compat-binary tree
 
@@ -2099,10 +2080,13 @@ perf-rig work that still gates CONTINGENT triggers:
   shape (big assigns / large JSON frames) where the large-binary message-copy
   share IS the correct fix. Add a payload-size knob to the driver so the rig
   measures the share-eligible fan-out shape (crate-source, not docs).
-- **Class-1 measurement gaps (rig follow-ups).** presence churn is BLOCKED on
-  the DREAM Tracker upstream-corruption bug (see `down_replicas/1` under pg);
-  browser render has no headless browser; cross-node fan-out/presence is
-  measured single-node only. Each is a rig-extension, not a Gate-2 lever.
+- **Class-1 measurement gaps (rig follow-ups).** browser render has no
+  headless browser; cross-node fan-out/presence is measured single-node only.
+  Each is a rig-extension, not a Gate-2 lever. (The Tracker `down_replicas/1`
+  heartbeat crash that previously blocked presence churn was the cross-module
+  HO-BIF tail-call dispatch bug, fixed 2026-06-14 -- see
+  `docs/process/tracker-presence-investigation-2026-06-14.md`; guarded by the
+  `cross_module_ho_fun` regression test.)
 
 ---
 
