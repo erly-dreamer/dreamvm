@@ -22,7 +22,7 @@
 //!   4. Runs a probe module that calls `recon_trace:calls({lists, seq, 2}, 5)`.
 //!   5. Invokes `lists:seq(1, 3)` to trigger a trace event.
 //!
-//! ## Current status: process-tracer delivery WORKS; ignored only on packaging
+//! ## Current status: recon runs end-to-end on DREAM (differential CLEAN)
 //!
 //! `recon_trace` spawns a receiver process and passes it to `erlang:trace/3`
 //! as `{tracer, ReceiverPid}`. As of observability O5, DREAM's `erlang:trace/3`
@@ -34,6 +34,21 @@
 //! message-for-message against OTP 29.0.1, using the identical
 //! `erlang:trace_pattern/3` + `erlang:trace(Pid, true, [call, {tracer, T}])`
 //! surface `recon_trace` drives. So the VM-side blocker is GONE.
+//!
+//! An end-to-end differential of the REAL `recon` 2.5.6 (compiled offline from
+//! `~/github/ferd/recon/src` against the pinned OTP 29.0.1, run on a fresh
+//! worktree binary via `dream escript`) confirms the whole surface is CLEAN vs
+//! OTP: `recon:proc_count/2` rankings, `recon:info/1` group keys,
+//! `recon:get_state`, `recon:bin_leak`, `recon:proc_window`,
+//! `recon:node_stats/4`, and crucially `recon_trace:calls/2` collecting +
+//! formatting trace lines byte-identical to OTP. Two `recon_alloc` divergences
+//! were found: `{allocator, erts_mmap}` returning `false` instead of `badarg`
+//! (FIXED -- `recon_alloc:allocators/0` now degrades to `[]` cleanly; pinned by
+//! `dreamvm-interp::runtime_system_info`'s
+//! `allocator_tuple_false_names_unknown_and_erts_mmap_are_none`), and
+//! `recon_alloc:memory(usage)` `badarith` (the recon `0/0` div-by-zero on
+//! DREAM's empty alloc_util set -- filed under
+//! `## Observability / introspection` in `docs/process/backlog.md`).
 //!
 //! This probe stays `#[ignore]`d for one remaining reason only: fetching
 //! `recon` from hex.pm requires rebar3 + network, which the standard

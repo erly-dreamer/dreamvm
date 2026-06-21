@@ -1469,6 +1469,43 @@ Items the design deliberately does NOT own (kept here):
   lock-free topology has no OTP-shaped locks to count). Verification
   probes already exist (`dbg_tracer_probe`, `recon_probe`,
   `tprof_probe`, `observer_cli_bif_surface`).
+- **`recon_alloc:memory(usage)` div-by-zero (`badarith`); no alloc_util
+  instance data.** End-to-end differential of the real `recon` 2.5.6 ops
+  library (compiled offline from `~/github/ferd/recon/src` against the
+  pinned OTP 29.0.1, run on a fresh worktree binary via `dream escript`)
+  is CLEAN across the whole surface -- `recon:proc_count/2` rankings,
+  `recon:info/1` group keys, `recon:get_state`, `recon:bin_leak`,
+  `recon:proc_window`, `recon:node_stats/4`, and crucially
+  `recon_trace:calls/2` collect+format trace lines byte-identical to OTP
+  -- EXCEPT `recon_alloc:memory(usage)`, which raises `error:badarith`.
+  Root cause: DREAM advertises the 10-name `alloc_util_allocators` list
+  (WS-7, for observer_cli) but `system_info({allocator, A})` returns
+  `false` for every one (DREAM has no ERTS alloc_util allocator -- one
+  Rust global allocator). recon's `util_alloc()` is therefore empty, so
+  `memory(usage)` = `memory(used)/memory(allocated)` = `0/0`
+  (recon_alloc.erl:228, unguarded -- OTP never hits it because a live node
+  always has allocator instances). `memory(used|allocated|unused)` already
+  return `0` cleanly (no crash); only the `usage` ratio divides by zero.
+  Fix requires DREAM to report a non-empty OTP-shaped `{allocator, A}`
+  instance list (`[{instance, 0, [{mbcs,[{blocks,[{A,[{count,...},
+  {size,...}]}]},{carriers_size,...}]},{sbcs,...}]}]`) carrying DREAM's
+  real aggregate memory, so recon's `container_value`/`format_blocks`
+  parse to real numbers. Deferred, not done here: synthesising correct
+  per-allocator carrier data DREAM does not track risks fabricating
+  data (no-fabrication discipline); a faithful fix maps DREAM's real
+  `erlang:memory()` totals onto one representative instance and is a
+  bounded but non-trivial system_info surface. The adjacent `erts_mmap`
+  contract WAS fixed in this lane (see below). Repro: compile recon offline,
+  `dream escript` a driver calling `recon_alloc:memory(usage)`. Owner:
+  dreamvm-interp (`runtime_system_info::allocator_tuple_info`).
+  NOTE: `{allocator, erts_mmap}` returning `false` (instead of OTP's
+  `badarg` for the unconfigured super-carrier mmap allocator) leaked a
+  malformed `{{erts_mmap, 0}, false}` entry into `recon_alloc:allocators/0`
+  -- recon wraps that probe in `try ... catch error:badarg -> []`. FIXED:
+  `erts_mmap` now falls through to `badarg` (removed from the false-set),
+  so `recon_alloc:allocators/0` degrades to `[]` cleanly, matching OTP's
+  shape. Pinned by the `allocator_tuple_false_names_unknown_and_erts_mmap_are_none`
+  unit test in `dreamvm-interp::runtime_system_info`.
 - **SASL error reports + legacy `error_logger` shape.** Routes
   through OTP's gen_event mechanism; full path needs Chain A
   kernel boot (event manager). Not a BIF surface gap.

@@ -61,19 +61,30 @@ fn charlist_from_str(s: &str) -> Term {
     acc
 }
 
-/// The ERTS allocator names DREAM recognises for the `{allocator, A}` /
-/// `{allocator_sizes, A}` tuple keys.
+/// The ERTS allocator names DREAM answers with `false` for the
+/// `{allocator, A}` / `{allocator_sizes, A}` tuple keys.
 ///
-/// This is the OTP-29 `alloc_util_allocators` set plus the three non-`alloc_util`
-/// allocators OTP also accepts as the second tuple element (`sys_alloc`,
-/// `mseg_alloc`, `erts_mmap`). OTP returns an instance-info list for an
-/// *enabled* allocator, `false` for a *disabled* one, and raises `badarg`
-/// for any name outside this set (e.g. `mtrace`, `instr`, garbage atoms).
+/// This is the OTP-29 `alloc_util_allocators` set plus the two non-`alloc_util`
+/// allocators OTP also accepts and returns `false` for when *disabled*
+/// (`sys_alloc`, `mseg_alloc`). DREAM has no ERTS `alloc_util` allocator, so
+/// each of these reports as the OTP-valid *disabled* answer (`false`).
+///
+/// `erts_mmap` is deliberately NOT in this set: OTP raises `badarg` for
+/// `{allocator, erts_mmap}` when the super-carrier mmap allocator is not
+/// configured (which is always DREAM's case), and `recon_alloc:allocators/0`
+/// relies on exactly that -- it wraps the `erts_mmap` probe in
+/// `try ... catch error:badarg -> [] end`. Returning `false` for `erts_mmap`
+/// leaks a malformed `{{erts_mmap, 0}, false}` entry into the
+/// `recon_alloc:allocators/0` result (the `false` is not a props list); raising
+/// `badarg` makes recon's `try/catch` degrade to `[]`, matching OTP's shape.
+/// So `erts_mmap` falls through to the unknown-name `badarg` path.
 ///
 /// Authority: `erlang:system_info(alloc_util_allocators)` (OTP 29.0.1) +
-/// the `sys_alloc`/`mseg_alloc`/`erts_mmap` probe;
+/// the `sys_alloc`/`mseg_alloc` disabled probe + recon_alloc's own
+/// `try ... catch error:badarg` guard around the `erts_mmap` probe
+/// (recon_alloc.erl `allocators/0`, line 372);
 /// `erl_bif_info.c::erts_allocator_info` / `erts_allocator_options`.
-const KNOWN_ALLOCATOR_NAMES: [&str; 13] = [
+const FALSE_ALLOCATOR_NAMES: [&str; 12] = [
     "temp_alloc",
     "sl_alloc",
     "std_alloc",
@@ -86,26 +97,29 @@ const KNOWN_ALLOCATOR_NAMES: [&str; 13] = [
     "driver_alloc",
     "sys_alloc",
     "mseg_alloc",
-    "erts_mmap",
 ];
 
 /// Handle the `{allocator, A}` and `{allocator_sizes, A}` tuple keys of
-/// `erlang:system_info/1`. `recon_alloc:memory/1,2` and `observer_cli`'s
-/// allocator panel read these.
+/// `erlang:system_info/1`. `recon_alloc:memory/1,2`, `recon_alloc:allocators/0`,
+/// and `observer_cli`'s allocator panel read these.
 ///
 /// DREAM has no ERTS `alloc_util` allocator -- every allocation goes through
-/// the Rust global allocator -- so every *known* allocator name reports as a
-/// disabled allocator (`false`), which is the OTP-valid answer for a disabled
-/// allocator and the exact shape `recon_alloc:allocators/0` filters out
-/// (`Allocs =/= false`): the ops tooling degrades to an empty allocator
-/// breakdown instead of crashing with `badarg`. An *unknown* name returns
-/// `None` so the caller raises `badarg`, matching OTP, which accepts only the
-/// `KNOWN_ALLOCATOR_NAMES` set.
+/// the Rust global allocator -- so every name in [`FALSE_ALLOCATOR_NAMES`]
+/// reports as a disabled allocator (`false`), the OTP-valid answer for a
+/// disabled allocator and the exact shape `recon_alloc:allocators/0` filters
+/// out (`Allocs =/= false`): the ops tooling degrades to an empty allocator
+/// breakdown instead of crashing.
+///
+/// Every other name -- including `erts_mmap` and any genuinely-unknown name
+/// (`mtrace`, `instr`, garbage atoms) -- returns `None` so the caller raises
+/// `badarg`, matching OTP. For `erts_mmap` specifically, that `badarg` is what
+/// `recon_alloc:allocators/0`'s `try ... catch error:badarg -> []` expects (see
+/// [`FALSE_ALLOCATOR_NAMES`]).
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::system_info_1` `am_allocator`
 /// / `am_allocator_sizes` -> `erts_allocator_info_term`.
 pub(crate) fn allocator_tuple_info(name: &str) -> Option<Term> {
-    KNOWN_ALLOCATOR_NAMES
+    FALSE_ALLOCATOR_NAMES
         .contains(&name)
         .then(|| Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("atom")))
 }
@@ -1674,18 +1688,25 @@ mod tests {
     }
 
     // `{allocator, A}` / `{allocator_sizes, A}` must report `false` for every
-    // known allocator name and `None` (-> badarg) for an unknown one.
+    // disabled alloc_util / sys / mseg allocator name, and `None` (-> badarg)
+    // for `erts_mmap` and any genuinely-unknown name.
     //
-    // OTP 29.0.1 probe:
-    //   erlang:system_info({allocator, sys_alloc})  -> false  (disabled here)
-    //   erlang:system_info({allocator, ets_alloc})  -> [{instance,N,...}|...]
+    // OTP 29.0.1 probe (these are config-dependent; the values below are the
+    // disabled-allocator answers a node with no alloc_util reports):
+    //   erlang:system_info({allocator, sys_alloc})  -> false  (when disabled)
+    //   erlang:system_info({allocator, ets_alloc})  -> false  (when disabled)
     //   erlang:system_info({allocator, mtrace})     -> badarg
-    // DREAM has no alloc_util allocator, so every KNOWN name is the OTP-valid
-    // disabled answer (`false`), which `recon_alloc:allocators/0` filters out
-    // (`Allocs =/= false`) rather than crashing on a badarg.
+    //
+    // `erts_mmap` is the load-bearing case for the real `recon` ops library:
+    // `recon_alloc:allocators/0` wraps the `{allocator, erts_mmap}` probe in
+    // `try ... catch error:badarg -> [] end`, so DREAM MUST raise `badarg`
+    // (return `None`) for it. Returning `false` leaked a malformed
+    // `{{erts_mmap, 0}, false}` entry into `recon_alloc:allocators/0` (the
+    // `false` is not a props list), which the end-to-end recon differential
+    // (`scripts/recon_probe.sh`) caught. This test pins the corrected contract.
     #[test]
-    fn allocator_tuple_known_names_are_false_unknown_is_none() {
-        for name in super::KNOWN_ALLOCATOR_NAMES {
+    fn allocator_tuple_false_names_unknown_and_erts_mmap_are_none() {
+        for name in super::FALSE_ALLOCATOR_NAMES {
             let v = super::allocator_tuple_info(name)
                 .unwrap_or_else(|| panic!("{{allocator,{name}}} must be Some(false), got None"));
             match v.view() {
@@ -1697,12 +1718,22 @@ mod tests {
                 other => panic!("{{allocator,{name}}} must be the atom `false`, got {other:?}"),
             }
         }
-        // Unknown allocator names OTP rejects -> None (caller raises badarg).
-        for name in ["mtrace", "instr", "nonexistent_alloc", "ets_allocx"] {
+        // `erts_mmap` is NOT an alloc_util allocator. OTP raises badarg for it
+        // when the super-carrier mmap allocator is unconfigured (always DREAM's
+        // case), and recon_alloc:allocators/0's `try/catch error:badarg` relies
+        // on that. Unknown names OTP also rejects -> None (caller raises badarg).
+        for name in [
+            "erts_mmap",
+            "mtrace",
+            "instr",
+            "nonexistent_alloc",
+            "ets_allocx",
+        ] {
             assert_eq!(
                 super::allocator_tuple_info(name),
                 None,
-                "{{allocator,{name}}} must be None (-> badarg); OTP only accepts the known set"
+                "{{allocator,{name}}} must be None (-> badarg); only the disabled \
+                 alloc_util / sys / mseg set returns `false`"
             );
         }
     }
