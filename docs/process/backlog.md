@@ -892,15 +892,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   `#[ignore]`d on it). Clean follow-on: wire the TLS reader
   (`dreamvm-bif-ssl::spawn_tls_socket_reader`) to the same `SocketDeliveryWaker`
   the gen_tcp reader uses.
-- **`Vm::call` cross-module-closure `undef` (genuine open bug).** The
-  single-process `Vm::call` path (`call_function`/`call_function_with_policy`)
-  never seeds `process.module_table`, so applying a CROSS-MODULE closure (e.g.
-  `lists:foldr/foldl/map(F, ..)` where `F` is a closure from the caller's module)
-  raises `undef` where OTP runs it. Same-module closure apply and the scheduler
-  path both work; the gap is the no-scheduler convenience entry lacking an
-  `Arc<DreamModule>` table to resolve the closure's defining module. Fix is
-  invasive (Vm stores `DreamModule` by value, would need an Arc-table) -- hot-path
-  sensitive.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and
