@@ -1357,6 +1357,34 @@ Items the design deliberately does NOT own (kept here):
   -- an acceptance-harness item (heavy + flaky, belongs with the
   cluster/Phoenix acceptance suite), not an os_mon-backend gap. Candidate
   when the acceptance harness grows a LiveDashboard page-render probe.
+- **Boot / escript main-process `initial_call` is `undefined`, not
+  `{erlang, apply, 2}`.** `process_info(self(), initial_call)` on the
+  escript main process (and likely the shell/daemon root process) returns
+  `{initial_call, undefined}`; OTP returns `{initial_call, {erlang,
+  apply, 2}}` because the runtime spawns the entry process via
+  `spawn`/`apply`. The fun-spawn BIF path is fixed (fun spawns now report
+  `{erlang, apply, 2}`); this residual lives in the root/boot
+  process-creation path (the process the escript/shell/daemon harness
+  creates directly, not via `spawn/1`), which a fun-spawn BIF change does
+  not reach. recon/observer iterate `processes()`, so the root process
+  shows `undefined` in those tools. Repro (OTP 29.0.1, `escript`):
+  `main(_) -> io:format("~p~n",[erlang:process_info(self(),
+  initial_call)]).` -- DREAM: `{initial_call,undefined}`; OTP:
+  `{initial_call,{erlang,apply,2}}`. Fix: seed the root/boot process's
+  `Process::initial_call` to `{erlang, apply, 2}` at creation in the
+  escript/shell/daemon harness (`dreamvm-cli` / `dreamvm-host-runtime`).
+- **`spawn({M, F})` (legacy 2-tuple form) PANICS the interpreter.**
+  `spawn({mymod, worker})` hits a `try_case` invariant violation
+  (`lib.rs::try_case entered with a live X[0]`) and writes a crashdump
+  instead of degrading. OTP 29 no longer accepts the bare `{M, F}` form
+  for `spawn/1` (the spawned process errors out cleanly), so the
+  BEAM-correct behaviour is a clean child-exit, NOT a host panic. This is
+  a resilience bug (a crashing VM on user bytecode), separable from the
+  introspection lane. Repro (`escript`): `main(_) -> spawn({?MODULE,
+  worker}).` -- DREAM panics + crashdumps; OTP: the spawned proc exits.
+  The `{M, F}` shape is currently accepted by `bif_spawn_1` /
+  `bif_spawn_opt_2`; align it with OTP's modern rejection (clean exit, no
+  panic).
 
 ## Daemon lifecycle + systemd
 
