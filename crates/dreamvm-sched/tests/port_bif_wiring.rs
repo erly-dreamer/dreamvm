@@ -84,17 +84,31 @@ fn drive_with_tokio(dir: &Path, caller: &str) -> Term {
         },
         SpawnOpts::default(),
     );
-    for _ in 0..5_000 {
+    // A tail-position `port_command` traps into a tokio task; under heavy
+    // parallel load (a full-workspace test run) that task can be slow to
+    // resolve, so `run_one` transiently reports `Drained` (the only process is
+    // parked `TrapWaiting`) before the trap re-queues it. Tolerate that: yield
+    // to the runtime and retry, and only treat the drain as terminal after a
+    // generous wall-clock budget -- the test still fails if the trap genuinely
+    // never resumes.
+    let mut drained_retries = 0u32;
+    for _ in 0..50_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => return value,
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
-            RunResult::Drained => panic!("scheduler drained with no exit"),
-            _ => {}
+            RunResult::Drained => {
+                drained_retries += 1;
+                if drained_retries > 400 {
+                    panic!("scheduler drained with no exit");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            _ => drained_retries = 0,
         }
     }
-    panic!("entry did not terminate in 5000 slots")
+    panic!("entry did not terminate in 50000 slots")
 }
 
 /// `erlang:open_port/2` returns a Port term when called via the interpreter
