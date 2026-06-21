@@ -1592,6 +1592,19 @@ static G7_BRUTAL_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g7_brutal_sup.bea
 static G7_SHUTDOWN_ORDER_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/g7_shutdown_order_driver.beam");
 
+// Supervision-tree graceful-shutdown probe: an `:infinity`-shutdown child that
+// traps exits and is parked in `gen_tcp:accept` (a never-resolving async-I/O
+// BIF trap) when the supervisor stops it. The minimal shrink of the
+// ThousandIsland/Bandit `application:stop/1` hang -- an exit signal must abort
+// the trap-parked blocking BIF so the child terminates and the supervisor's
+// `terminate_children` (with `shutdown => infinity`, no kill fallback) returns.
+static SUP_INFINITY_ACCEPT_CHILD_BEAM: &[u8] =
+    include_bytes!("../fixtures/sup_infinity_accept_child.beam");
+static SUP_INFINITY_ACCEPT_SUP_BEAM: &[u8] =
+    include_bytes!("../fixtures/sup_infinity_accept_sup.beam");
+static SUP_INFINITY_ACCEPT_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/sup_infinity_accept_driver.beam");
+
 // gss: the COMPOSED gen_server / sys / proc_lib stress battery. A feature-rich
 // worker (gss_worker), its supervised+registered variant (gss_worker_named),
 // a one_for_one supervisor (gss_sup), and the interleaved-sequence driver
@@ -1942,6 +1955,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g7_order_sup" => G7_ORDER_SUP_BEAM,
         "g7_brutal_sup" => G7_BRUTAL_SUP_BEAM,
         "g7_shutdown_order_driver" => G7_SHUTDOWN_ORDER_DRIVER_BEAM,
+        "sup_infinity_accept_child" => SUP_INFINITY_ACCEPT_CHILD_BEAM,
+        "sup_infinity_accept_sup" => SUP_INFINITY_ACCEPT_SUP_BEAM,
+        "sup_infinity_accept_driver" => SUP_INFINITY_ACCEPT_DRIVER_BEAM,
         "gss_worker" => GSS_WORKER_BEAM,
         "gss_worker_named" => GSS_WORKER_NAMED_BEAM,
         "gss_sup" => GSS_SUP_BEAM,
@@ -2394,6 +2410,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "statem_state_timeout_postpone",
         "statistics_profile_probe",
         "string_differential",
+        "sup_infinity_accept_child",
+        "sup_infinity_accept_driver",
+        "sup_infinity_accept_sup",
         "system_monitor_large_heap",
         "system_monitor_long_gc",
         "system_monitor_long_message_queue",

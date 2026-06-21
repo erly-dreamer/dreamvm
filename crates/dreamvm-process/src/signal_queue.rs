@@ -485,6 +485,64 @@ impl SignalQueue {
         false
     }
 
+    /// Returns `true` if a queued exit signal would be *observed* by the owner
+    /// when it drains -- i.e. it either terminates the process or (with
+    /// `trap_exit`) becomes an `{'EXIT', From, Reason}` message. A `normal` exit
+    /// to a non-trapping owner is silently consumed and so is NOT observed.
+    ///
+    /// Used by the scheduler to decide whether to interrupt a trap-parked
+    /// (`TrapWaiting`) process. A process blocked inside an async-I/O BIF trap
+    /// (e.g. `gen_tcp:accept` at `infinity`) has no Erlang-level `receive`
+    /// boundary to absorb a signal, and its trap future may never resolve (the
+    /// listen socket is being torn down, so no connection ever arrives). An
+    /// observable exit signal can therefore NEVER be acted on while the process
+    /// stays parked, deadlocking a supervisor that waits for the child to
+    /// terminate. OTP has no such gap: `gen_tcp:accept` there sits in an Erlang
+    /// `receive`, so `erts_proc_notify_new_sig` schedules the process and the
+    /// signal is drained at the receive. DREAM models the blocking BIF as a
+    /// Rust-level trap, so it must abandon the trap and resume the process when an
+    /// observable exit signal lands -- mirroring OTP's "an exit signal aborts a
+    /// blocking BIF" semantics. Non-exit signals (Down/Monitor/Link/...) and a
+    /// silently-consumed `normal` exit stay subject to the K1 contract: they are
+    /// delivered/consumed without a premature wake; the process sees any message
+    /// at its next receive after the trap resolves normally.
+    ///
+    /// The fatal-vs-trapped decision mirrors [`Self::pending_fatal_exit`]'s
+    /// table; this predicate additionally returns `true` for a *trapped* exit
+    /// (one that becomes a message), which `pending_fatal_exit` excludes. A
+    /// silently-consumed `normal` exit (non-trapping owner, no `normal_kills`)
+    /// is drained without effect, so the scan continues past it -- a later exit
+    /// in drain order may still be observable.
+    pub fn has_pending_observable_exit(&self, trap_exit: bool) -> bool {
+        for sig in self.high_prio.iter().chain(self.inner.iter()) {
+            if let Signal::Exit {
+                reason,
+                normal_kills,
+                ..
+            } = sig
+            {
+                match reason {
+                    // Normal: observed only as the `exit(self, normal)` suicide
+                    // against a non-trapping owner, or as a message when trapping.
+                    // Otherwise silently consumed -- keep scanning.
+                    ExitReason::Normal => {
+                        // `(normal_kills && !trap_exit) || trap_exit`
+                        // simplifies (boolean absorption) to the below.
+                        if *normal_kills || trap_exit {
+                            return true;
+                        }
+                    }
+                    // Abnormal / kill: always observed (terminates, or with
+                    // trap_exit becomes a message). A fatal one would kill the
+                    // process before any later signal, so this is also the last
+                    // signal that matters -- returning here is correct.
+                    ExitReason::Abnormal(_) | ExitReason::Kill => return true,
+                }
+            }
+        }
+        false
+    }
+
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`.
     ///
     /// Called by `demonitor(Ref, [flush])` to scrub an in-flight

@@ -2261,6 +2261,20 @@ impl Process {
         !self.signal_queue.is_empty()
     }
 
+    /// Returns `true` if a queued exit signal would be observed by this process
+    /// when it drains (terminate, or `{'EXIT', ...}` message), given its current
+    /// `trap_exit` flag.
+    ///
+    /// Used by the scheduler to decide whether a trap-parked (`TrapWaiting`)
+    /// process must be interrupted: an observable exit can never be acted on
+    /// while the process is parked on a never-resolving async-I/O trap, so it
+    /// must abandon the trap and resume. See
+    /// [`SignalQueue::has_pending_observable_exit`].
+    pub fn has_pending_observable_exit(&self) -> bool {
+        self.signal_queue
+            .has_pending_observable_exit(self.flags.trap_exit)
+    }
+
     /// Snapshot the layer-6 GC counters for
     /// `process_info(Pid, garbage_collection_info)` (observability O4c).
     ///

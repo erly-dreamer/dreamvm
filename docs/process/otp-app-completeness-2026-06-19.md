@@ -319,15 +319,20 @@ request/answer + DPR teardown spine the test now pins is the load-bearing peer
 runtime; the watchdog/failover depths are deferred, not claimed.
 
 **Separate, orthogonal nuance (NOT a peer-state-machine divergence):** after the
-diameter supervision tree tears down, DREAM's `escript` `halt(0)` currently
-races the run-queue drain and the process exits non-zero (`run queue drained
-while boot driver still alive`) where OTP exits 0. This is a `dream escript`
-shutdown-ordering item independent of the peer runtime (a trivial escript that
-`application:ensure_all_started(diameter)` + spawns a lingering proc + `halt(0)`
-exits 0 cleanly; only the full multi-service teardown trips it). The session
-test therefore asserts on the operational transcript (byte-identical), not the
-exit code. Filed as a `dream escript`/`halt`-with-lingering-supervision-tree
-follow-on, not a diameter gap.
+diameter supervision tree tears down, DREAM's `escript` `halt(0)` raced the
+run-queue drain and the process exited non-zero (`run queue drained while boot
+driver still alive`) where OTP exits 0. ROOT CAUSE FOUND + FIXED: this was the
+same wedge as the Bandit/ThousandIsland `application:stop/1` hang -- a supervised
+child trap-parked in a never-resolving async-I/O BIF (`gen_tcp:accept` / `recv`)
+that traps exits never observed the supervisor's `exit(Pid, shutdown)`, because
+the scheduler skipped `TrapWaiting` processes on ALL signals (the K1 contract).
+The fix interrupts the trap on an observable exit signal (abort the blocking BIF
+the way OTP does), so the graceful multi-service teardown completes and
+`halt(0)` / `application:stop` return cleanly. See `dreamvm-sched`
+`interrupt_trap_with_exit_signal` and the
+`supervisor_stop_interrupts_infinity_child_parked_in_accept` regression test. (If
+a residual diameter-specific exit-code race remains after this fix, re-file with
+a fresh transcript; the supervision-tree-teardown class is closed.)
 
 ## Blocker detail: `debugger` (`int:i/1`)
 

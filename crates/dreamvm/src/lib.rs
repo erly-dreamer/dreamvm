@@ -3391,6 +3391,44 @@ mod tests {
         assert_pass(&vm, "g7_shutdown_order_driver");
     }
 
+    #[test]
+    fn supervisor_stop_interrupts_infinity_child_parked_in_accept() {
+        // Regression for the ThousandIsland/Bandit `application:stop/1` HANG: a
+        // supervised `:infinity`-shutdown child that traps exits and is parked
+        // inside a never-resolving `gen_tcp:accept` async-I/O BIF trap when the
+        // supervisor stops it.
+        //
+        // The supervisor sends `exit(Child, shutdown)`; because the child traps
+        // exits and is trap-parked in `accept` (no Erlang receive boundary to
+        // absorb the signal, and the accept future never resolves -- no client
+        // ever connects), DREAM must ABORT the blocking BIF so the child sees the
+        // signal, runs `terminate/2`, and exits. With `shutdown => infinity` the
+        // supervisor's `terminate_children` has no kill fallback, so a VM that
+        // does not interrupt the trap-parked child hangs FOREVER and this test
+        // wedges (or times out).
+        //
+        // OTP 29.0.1 oracle (erl -eval): sup_infinity_accept_driver:run/0 -> pass
+        // (verified directly; an exit signal aborts a process blocked in a BIF).
+        //
+        // Pre-fix: the scheduler's `TrapWaiting` wakeup arms skipped trap-parked
+        // processes for ALL signals (the K1 contract), so the exit never woke the
+        // child -> deadlock. Fix: interrupt the trap on an OBSERVABLE exit signal.
+        let mut vm = build_supervisor_vm();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "sup_infinity_accept_child",
+        ))
+        .expect("sup_infinity_accept_child.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "sup_infinity_accept_sup",
+        ))
+        .expect("sup_infinity_accept_sup.beam must load");
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "sup_infinity_accept_driver",
+        ))
+        .expect("sup_infinity_accept_driver.beam must load");
+        assert_pass(&vm, "sup_infinity_accept_driver");
+    }
+
     // -----------------------------------------------------------------------
     // configure_code_path: lazy cross-module resolution via D1b auto-load.
     //

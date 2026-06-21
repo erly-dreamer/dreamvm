@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-21T18:29:18Z"
-git_commit   = "019e0968c794d7e08270294ca69ed26b302cd499"
+generated_at = "2026-06-21T23:44:23Z"
+git_commit   = "a5dc4fe7e19be75dc0a42a1aaf70a746a87f4119"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -235,6 +235,9 @@ statem_hibernate_slots = "a02f4e5fd4b8fda1ced588b601a86d793558f4e52a4b7f627aa175
 statem_state_timeout_postpone = "ff75f85b18489bc8df2dd03dc55600864a2a7eab59b01676db3f9fe5860a0312"
 statistics_profile_probe = "bc609d08d559c23424f4fa4c6c9746ea488a336db7c2caf71421366b44708d55"
 string_differential = "67f3e65ac86b494b0ba725c0ee612171a76df0ecb9d21436c183c34cc63d3bc1"
+sup_infinity_accept_child = "06e06d0ac65ba976df521d2a8b33c917bbba661cdfee9fc26aefa5e837add115"
+sup_infinity_accept_driver = "85495fb60d57124fe71aebe616c4da5871ed14fd1459068187797810621b6776"
+sup_infinity_accept_sup = "dba0c15bd8bf6deb79b8dd5310cb0264c65b226ef9d4409231ef08373f75cc0e"
 supervisor_bridge_driver = "3f2ad6b05f2784f5779ef1cf8a981ccb6b979c88062bf9b52fc9f2c8c629c425"
 sys_adv_driver = "cbc81a1ce9a3dca3881d8f9d59ceace6b5e220de1e7cda3ed54e48cb0dfe58a6"
 sys_adv_srv = "b41625b64c6dc51aaafbc0e7dca528024bfce3f972e2a9649852d3b531a43a85"

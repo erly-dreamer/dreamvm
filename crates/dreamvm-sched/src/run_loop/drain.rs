@@ -133,10 +133,36 @@ impl Scheduler {
                     self.sync_task_priority(&pid);
                     self.pool.wake(pid);
                 }
+                Some(ProcessStatus::TrapWaiting) => {
+                    // K1 contract: a trap-parked process must NOT wake on an
+                    // ordinary message/DOWN -- it resumes only when its trap
+                    // future resolves (`resume_completed_traps`). An EXIT signal
+                    // is the exception: the process is blocked inside an async-I/O
+                    // BIF (e.g. `gen_tcp:accept` at `infinity`) whose future may
+                    // never resolve (the listen socket is being torn down), so the
+                    // exit could never be observed while parked. That deadlocks a
+                    // supervisor that waits for the child to terminate (the
+                    // ThousandIsland/Bandit `application:stop` hang). OTP has no
+                    // such gap: an exit signal aborts the blocking BIF. Mirror
+                    // that here -- abandon the trap and resume the process with
+                    // the same `{error, closed}` result a cancelled trap yields
+                    // (`dreamvm-bif-inet/src/trap.rs`), so the BIF returns, the
+                    // process re-enters its loop, and the exit signal is drained
+                    // at its next receive (where the up-to-date `trap_exit` flag
+                    // decides terminate-vs-message, per A.15).
+                    let interrupt = self
+                        .table
+                        .get(&pid)
+                        .map(|p| p.has_pending_observable_exit())
+                        .unwrap_or(false);
+                    if interrupt {
+                        self.interrupt_trap_with_exit_signal(&pid);
+                    }
+                    // No pending exit: honour the K1 skip (non-exit signal was
+                    // delivered to the mailbox; the process sees it post-resume).
+                }
                 // Running: already in a slot -- signal will be drained at its
                 //   next LoopRec boundary; no re-enqueue needed.
-                // TrapWaiting: K1 contract -- must NOT wake prematurely.
-                //   Only resume_completed_traps exits this state.
                 // Created: spawn-intent drain handles this.
                 // Exited: already removed from table -- wake is a no-op.
                 // None (not in table): process exited; drop the wakeup.
@@ -2593,6 +2619,48 @@ impl Scheduler {
                 }
             }
         }
+    }
+
+    /// Abandon a trap-parked process's pending async-I/O trap and resume it so
+    /// it can observe a queued exit signal.
+    ///
+    /// A `TrapWaiting` process blocked inside an async-I/O BIF (`gen_tcp:accept`,
+    /// `recv`, ...) has no Erlang-level receive boundary to absorb a signal, and
+    /// its trap future may never resolve. When an exit signal lands in its queue
+    /// (the supervisor-shutdown `exit(Pid, shutdown)` to a child) the only way it
+    /// can ever be observed is to abort the BIF -- the same thing OTP does, where
+    /// an exit signal interrupts a blocking BIF.
+    ///
+    /// Resume mirrors the cancelled-trap path in `dreamvm-bif-inet/src/trap.rs`:
+    /// the abandoned BIF returns `{error, closed}` (the shape a real socket close
+    /// yields), so user code on its `{error, _}` clause handles it without a
+    /// special case. The process re-enters its loop, hits its next `receive`, and
+    /// drains the exit signal there -- where the up-to-date `trap_exit` flag
+    /// decides terminate-vs-message (A.15). `Term::tuple`/`Term::atom` build
+    /// heap-independent `Box`-RAII terms, so the result is safe to hand to the
+    /// resuming process under the C4 flip without an arena copy.
+    pub(super) fn interrupt_trap_with_exit_signal(&mut self, pid: &ErlPid) {
+        let Some(proc) = self.table.get_mut(pid) else {
+            return;
+        };
+        // Drop the pending trap future: its tokio JoinHandle is dropped, which
+        // cancels the spawned I/O task (the same cleanup the kill arm of
+        // `deliver_exit_signal` performs).
+        proc.pending_trap = None;
+        proc.status = ProcessStatus::Runnable;
+
+        let atom =
+            |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom fits"));
+        let result = Term::tuple(vec![atom(b"error"), atom(b"closed")]);
+        if let Some(task) = self.pool.get_task_mut(pid) {
+            task.interp.x_regs[0] = result;
+        }
+        self.sync_task_priority(pid);
+        tracing::trace!(
+            target: "dreamvm_sched::trap_resume",
+            "trap_interrupted_by_exit_signal",
+        );
+        self.pool.wake(pid.clone());
     }
 
     /// Append `msg` to `pid`'s mailbox (if it is live) and wake it when parked.

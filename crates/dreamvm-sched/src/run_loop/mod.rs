@@ -1352,17 +1352,34 @@ impl Scheduler {
         // transitions the receiving process from `Waiting` to `Runnable` if it
         // is parked in a receive.
         for wake_pid in signal_wakeups {
-            if self
-                .table
-                .get(&wake_pid)
-                .map(|p| p.status == ProcessStatus::Waiting)
-                .unwrap_or(false)
-            {
-                if let Some(proc) = self.table.get_mut(&wake_pid) {
-                    proc.status = ProcessStatus::Runnable;
+            let status = self.table.get(&wake_pid).map(|p| p.status.clone());
+            match status {
+                Some(ProcessStatus::Waiting) => {
+                    if let Some(proc) = self.table.get_mut(&wake_pid) {
+                        proc.status = ProcessStatus::Runnable;
+                    }
+                    self.sync_task_priority(&wake_pid);
+                    self.pool.wake(wake_pid);
                 }
-                self.sync_task_priority(&wake_pid);
-                self.pool.wake(wake_pid);
+                Some(ProcessStatus::TrapWaiting) => {
+                    // A trap-parked process (blocked in an async-I/O BIF, e.g. a
+                    // supervised acceptor in `gen_tcp:accept`) cannot reach a
+                    // receive boundary, and its trap future may never resolve.
+                    // An EXIT signal (the supervisor-shutdown
+                    // `exit(Pid, shutdown)`) must still be observed, so abort the
+                    // BIF and resume -- the same way OTP's exit signal interrupts
+                    // a blocking BIF. Non-exit signals keep the K1 skip. Mirrors
+                    // the `TrapWaiting` arm of `drain_table_signal_wakeups`.
+                    let interrupt = self
+                        .table
+                        .get(&wake_pid)
+                        .map(|p| p.has_pending_observable_exit())
+                        .unwrap_or(false);
+                    if interrupt {
+                        self.interrupt_trap_with_exit_signal(&wake_pid);
+                    }
+                }
+                _ => {}
             }
         }
 
