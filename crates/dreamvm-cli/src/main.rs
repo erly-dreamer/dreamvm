@@ -316,6 +316,28 @@ fn elixir_erl_flags(user_args: Vec<String>) -> Vec<String> {
     flags
 }
 
+/// CB-3: assemble the `erl_flags` vector for an `elixirc` invocation -- the
+/// batch-compiler variant of `elixir`.
+///
+/// `bin/elixirc` is literally `exec elixir +elixirc "$@"`: the `+elixirc` mode
+/// word switches `bin/elixir`'s `MODE` to the compiler, then the user's compiler
+/// switches and `.ex` files follow. Verified against the real launcher's
+/// `ELIXIR_CLI_DRY_RUN=1` output:
+///
+/// ```text
+/// erl -noshell -elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin \
+///     -s elixir start_cli -extra +elixirc -o <dir> foo.ex
+/// ```
+///
+/// So this is `elixir_erl_flags` with `+elixirc` prepended to the user args
+/// (`+elixirc` lands after `-extra` as a plain arg the `:elixir` CLI reads; the
+/// flag parser already classifies it C=1, mode word, copied).
+fn elixirc_erl_flags(user_args: Vec<String>) -> Vec<String> {
+    let mut args = vec!["+elixirc".to_string()];
+    args.extend(user_args);
+    elixir_erl_flags(args)
+}
+
 /// CB-3: assemble the `erl_flags` vector for an `iex` invocation -- the
 /// interactive-shell variant of `elixir` (ADR 0012, consume Elixir's `.beam`).
 ///
@@ -929,6 +951,21 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Batch-compile Elixir source with Elixir's own runtime (CB-3).
+    ///
+    /// A faithful `elixirc`: the compiler variant of `elixir`. `bin/elixirc` is
+    /// `elixir +elixirc <args>`, so this assembles the same `-noshell
+    /// -elixir_root ... -s elixir start_cli -extra +elixirc` prefix and forwards
+    /// the user's compiler switches (`-o <dir>`, `--no-docs`,
+    /// `--ignore-module-conflict`, ...) and `.ex` files. Per ADR 0012, DREAM
+    /// runs Elixir's own `.beam` set -- it does not reimplement the compiler.
+    /// Equivalent to invoking the `elixirc` symlink to `dream`.
+    Elixirc {
+        /// The elixirc arguments, forwarded verbatim after `+elixirc` (e.g.
+        /// `-o _build foo.ex`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
     /// Start the IEx interactive shell with Elixir's own runtime (CB-3).
     ///
     /// A faithful `iex`: the interactive variant of `elixir` (`-user elixir
@@ -1064,6 +1101,15 @@ fn main() -> ExitCode {
         return daemon_cmd::run_as_erl_tool("elixir", elixir_erl_flags(user_args));
     }
 
+    // CB-3: `elixirc` launcher. The batch-compiler variant of `elixir`
+    // (`elixir +elixirc <args>`).
+    if let Some(argv0) = std::env::args().next()
+        && argv0_basename(&argv0) == "elixirc"
+    {
+        let user_args: Vec<String> = std::env::args().skip(1).collect();
+        return daemon_cmd::run_as_erl_tool("elixirc", elixirc_erl_flags(user_args));
+    }
+
     // CB-3: `iex` launcher. The interactive-shell variant of `elixir`
     // (`-user elixir +iex`).
     if let Some(argv0) = std::env::args().next()
@@ -1144,6 +1190,9 @@ fn main() -> ExitCode {
         }
         Command::Typer { args } => daemon_cmd::run_as_erl_tool("typer", typer_erl_flags(args)),
         Command::Elixir { args } => daemon_cmd::run_as_erl_tool("elixir", elixir_erl_flags(args)),
+        Command::Elixirc { args } => {
+            daemon_cmd::run_as_erl_tool("elixirc", elixirc_erl_flags(args))
+        }
         Command::Iex { args } => daemon_cmd::run_as_erl_tool("iex", iex_erl_flags(args)),
         Command::Mix { args } => daemon_cmd::run_as_erl_tool("mix", mix_erl_flags(args)),
     }
@@ -2444,6 +2493,33 @@ mod unit_tests {
         let flags = elixir_erl_flags(vec!["-e".into(), "IO.puts(:ok)".into()]);
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
         assert_eq!(&flags[extra + 1..], &["-e", "IO.puts(:ok)"]);
+    }
+
+    #[test]
+    fn elixirc_erl_flags_prepends_elixirc_mode_word_after_extra() {
+        // `bin/elixirc` is `elixir +elixirc "$@"`: the `+elixirc` mode word is the
+        // first plain arg past `-extra`, ahead of the user's compiler switches.
+        // Verified against `ELIXIR_CLI_DRY_RUN=1 elixirc -o /tmp/out foo.ex`:
+        //   ... -s elixir start_cli -extra +elixirc -o /tmp/out foo.ex
+        let flags = elixirc_erl_flags(vec!["-o".into(), "ebin".into(), "foo.ex".into()]);
+        // Same emulator prefix as `elixir` (it IS `elixir +elixirc`).
+        assert_eq!(flags[0], "-noshell");
+        assert_eq!(flags[1], "-boot");
+        assert_eq!(flags[2], "no_dot_erlang");
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra - 3..extra], &["-s", "elixir", "start_cli"]);
+        assert_eq!(&flags[extra + 1..], &["+elixirc", "-o", "ebin", "foo.ex"]);
+    }
+
+    #[test]
+    fn elixirc_erl_flags_is_elixir_flags_with_elixirc_prepended() {
+        // The canonical definition: `elixirc <args>` == `elixir +elixirc <args>`.
+        let args = vec!["-o".into(), "ebin".into(), "foo.ex".into()];
+        let via_elixirc = elixirc_erl_flags(args.clone());
+        let mut elixir_args = vec!["+elixirc".to_string()];
+        elixir_args.extend(args);
+        let via_elixir = elixir_erl_flags(elixir_args);
+        assert_eq!(via_elixirc, via_elixir);
     }
 
     #[test]

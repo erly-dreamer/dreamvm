@@ -396,7 +396,7 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
     // are consumed by the `:elixir` CLI from the post-`-extra` plain args. Run the
     // Elixir-CLI classifier over that tail for the Elixir family so a recognised
     // unimplemented Elixir flag raises + records rather than silently mis-running.
-    if matches!(tool, "elixir" | "iex" | "mix")
+    if matches!(tool, "elixir" | "elixirc" | "iex" | "mix")
         && let Some(extra) = erl_flags.iter().position(|t| t == "-extra")
         && let Err(DaemonError { code, message }) =
             check_elixir_cli_flag_support(tool, &erl_flags[extra + 1..])

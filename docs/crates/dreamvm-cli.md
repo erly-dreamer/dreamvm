@@ -566,6 +566,12 @@ surface is still future work.
   - `elixir` -- dedicated launcher (`elixir_erl_flags`): prepends `-noshell
     -boot no_dot_erlang -elixir_root <root>/lib -pa <root>/lib/elixir/ebin
     -s elixir start_cli -extra`.
+  - `elixirc` -- dedicated launcher (`elixirc_erl_flags`), the batch-compiler
+    variant: `elixir +elixirc <args>`, i.e.
+    `elixir_erl_flags(["+elixirc"] + user_args)`. Byte-equivalent to the real
+    `bin/elixirc` (which `exec`s `elixir +elixirc "$@"`; verified via
+    `ELIXIR_CLI_DRY_RUN=1`). Needed so doctests have a compiled `.beam` with
+    its `Docs` chunk (an in-memory `.exs` cannot surface `@doc`).
   - `iex`: dedicated launcher (`iex_erl_flags`), the interactive variant
     (`-user elixir +iex`). Regression coverage pins `dream iex --version`
     exiting successfully through the real Elixir user-shell path.
