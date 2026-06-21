@@ -1,0 +1,25 @@
+%% gizmo: a small but realistic Erlang/OTP application fixture.
+%%
+%% Exercises the full application-resource surface a real rebar3 app uses:
+%% a `mod` callback, kernel/stdlib deps, and an `env` proplist read back at
+%% runtime via application:get_env/2,3. This is the integration fixture for
+%% the Erlang/OTP release-boot consumer path (vs the Elixir mix fixtures).
+{application, gizmo,
+ [{description, "Gizmo: differential OTP-application integration fixture"},
+  {vsn, "0.1.0"},
+  {registered, [gizmo_sup, gizmo_server, gizmo_state, gizmo_events]},
+  {mod, {gizmo_app, [boot_arg]}},
+  {applications, [kernel, stdlib]},
+  {env, [{greeting, "smeg"},
+         {max_widgets, 42},
+         {feature_flags, [warp, stasis]}]},
+  {modules, [gizmo_app,
+             gizmo_sup,
+             gizmo_workers_sup,
+             gizmo_worker,
+             gizmo_server,
+             gizmo_state,
+             gizmo_events,
+             gizmo_event_logger,
+             gizmo]}
+ ]}.
