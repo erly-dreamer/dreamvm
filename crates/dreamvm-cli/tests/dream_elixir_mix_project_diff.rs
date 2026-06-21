@@ -273,17 +273,49 @@ fn deps_get_offline(elixir_root: &Path, otp_root: &Path, project_dir: &Path) -> 
 #[test]
 #[ignore = "heavy: deps.get + mix compile + mix test on OTP and DREAM"]
 fn dream_mix_test_telemock_matches_oracle() {
+    assert_dep_mix_suite_matches_oracle("telemock", "dream_telemock");
+}
+
+/// The supervised-application fixture: a one running OTP system that exercises
+/// the whole supervision + process stack at once.
+///
+/// `tests/fixtures/fleet` is a mix project whose suite drives, in ONE booted
+/// application, a `rest_for_one` top `Supervisor`, a `DynamicSupervisor`
+/// spawning workers on demand, both a `:unique` and a `:duplicate` `Registry`,
+/// GenServers with `handle_continue` / idle timeouts / `terminate`, a
+/// `:gen_statem` (state_enter callback mode), `Task.Supervisor.async_stream`,
+/// an `Agent`, `:telemetry` (cached hex dep) handler attach + assert, ETS-backed
+/// caches, `:persistent_term` config, `:counters` metrics, and a protocol +
+/// behaviour + struct + `defstep` macro. The supervision tests crash a
+/// DynamicSupervisor child and assert it restarts with reset state, exercise
+/// `rest_for_one` partial restart, and assert graceful shutdown.
+///
+/// This is the integration fixture for the `is_process_alive/1` signal-order
+/// divergence pinned at the unit level in
+/// `dreamvm-process` (`observed_alive_is_false_for_a_queued_fatal_link_exit`):
+/// before the fix, a child linked to an exiting ExUnit test process read
+/// `Process.alive? == true` while a `:shutdown` link-exit sat undrained in its
+/// queue, so `on_exit(fn -> if Process.alive?(pid), do: stop(pid) end)` raced
+/// the late exit and the gen_statem suite was 11/14 on DREAM while 14/14 on OTP.
+#[test]
+#[ignore = "heavy: deps.get + mix compile + mix test on OTP and DREAM"]
+fn dream_mix_test_fleet_matches_oracle() {
+    assert_dep_mix_suite_matches_oracle("fleet", "dream_fleet");
+}
+
+/// Shared driver for a hex-dep mix fixture: resolve `:telemetry` from the
+/// offline cache, run `mix test --seed 0` on both the pinned OTP+Elixir oracle
+/// and DREAM, and assert the ExUnit summary lines match exactly. Each side runs
+/// in its own scratch dir so `_build`/`deps` never collide.
+fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str) {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: dream_mix_test_telemock_matches_oracle requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
+        eprintln!("skip: {scratch_prefix} requires mise OTP 29.0.1 + Elixir 1.20.0-rc.6-otp-29");
         return;
     };
 
-    let scratch = std::env::temp_dir().join(format!("dream_telemock_{}", std::process::id()));
+    let scratch = std::env::temp_dir().join(format!("{scratch_prefix}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
-    let fixture = fixture_root_named("telemock");
+    let fixture = fixture_root_named(fixture_name);
 
     // --- oracle: pinned Elixir + OTP ---
     let oracle_dir = scratch.join("oracle");
@@ -314,12 +346,12 @@ fn dream_mix_test_telemock_matches_oracle() {
     let oracle = run_bounded(oracle_cmd, Duration::from_secs(120));
     assert!(
         !oracle.timed_out,
-        "oracle telemock mix test timed out after {:?}; stderr:\n{}",
+        "oracle {fixture_name} mix test timed out after {:?}; stderr:\n{}",
         oracle.elapsed, oracle.stderr
     );
     assert_eq!(
         oracle.code, 0,
-        "oracle telemock mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        "oracle {fixture_name} mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
         oracle.code, oracle.stdout, oracle.stderr
     );
     let oracle_result = ex_unit_result_line(&oracle.stdout)
@@ -351,12 +383,12 @@ fn dream_mix_test_telemock_matches_oracle() {
 
     assert!(
         !dream.timed_out,
-        "dream telemock mix test timed out after {:?}; stderr:\n{}\nstdout:\n{}",
+        "dream {fixture_name} mix test timed out after {:?}; stderr:\n{}\nstdout:\n{}",
         dream.elapsed, dream.stderr, dream.stdout
     );
     assert_eq!(
         dream.code, 0,
-        "dream telemock mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        "dream {fixture_name} mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
         dream.code, dream.stdout, dream.stderr
     );
     let dream_result = ex_unit_result_line(&dream.stdout)
@@ -364,7 +396,7 @@ fn dream_mix_test_telemock_matches_oracle() {
 
     assert_eq!(
         dream_result, oracle_result,
-        "DREAM telemock ExUnit summary must match the pinned OTP+Elixir oracle\n\
+        "DREAM {fixture_name} ExUnit summary must match the pinned OTP+Elixir oracle\n\
          DREAM stdout:\n{}\nOracle stdout:\n{}",
         dream.stdout, oracle.stdout
     );
