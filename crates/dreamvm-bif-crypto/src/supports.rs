@@ -47,7 +47,8 @@
 //! | `macs`         | hmac                                                                       |
 //! | `public_keys`  | ecdh, ecdsa, eddsa, rsa                                                    |
 //! | `curves`       | secp256r1, secp384r1, secp521r1, x25519, ed25519                           |
-//! | `rsa_opts`     | rsa_pkcs1_padding, rsa_pkcs1_pss_padding                                   |
+//! | `rsa_opts`     | rsa_pkcs1_padding, rsa_pkcs1_pss_padding, rsa_pkcs1_oaep_padding,          |
+//! |                | rsa_no_padding, rsa_oaep_md, rsa_mgf1_md, rsa_oaep_label, rsa_pss_saltlen  |
 //! | `kems`         | []                                                                         |
 //!
 //! `crypto:supports/0` returns a proplist of `{Category, Atoms}` tuples
@@ -296,12 +297,52 @@ fn curve_atoms() -> Vec<Term> {
 }
 
 fn rsa_opt_atoms() -> Vec<Term> {
-    static A: OnceLock<Atom> = OnceLock::new();
-    static B: OnceLock<Atom> = OnceLock::new();
-    vec![
-        Term::atom(cached_atom(&A, "rsa_pkcs1_padding")),
-        Term::atom(cached_atom(&B, "rsa_pkcs1_pss_padding")),
-    ]
+    // OTP 29.0.1 (probed live, mise-pinned) returns:
+    //   [rsa_pkcs1_pss_padding, rsa_pss_saltlen, rsa_mgf1_md,
+    //    rsa_pkcs1_oaep_padding, rsa_oaep_label, rsa_oaep_md,
+    //    signature_md, rsa_pkcs1_padding, rsa_x931_padding, rsa_no_padding]
+    //
+    // DREAM wires these in pubkey.rs (every advertised opt is backed):
+    // - rsa_pkcs1_padding:       all RSA encrypt/decrypt directions (default)
+    // - rsa_pkcs1_pss_padding:   sign/verify PSS path
+    // - rsa_pkcs1_oaep_padding:  public_encrypt/private_decrypt OAEP path
+    // - rsa_no_padding:          raw RSA primitive, both directions
+    // - rsa_oaep_md:             OAEP digest override
+    // - rsa_mgf1_md:             MGF1 digest override (PSS and OAEP)
+    // - rsa_oaep_label:          OAEP label bytes
+    // - rsa_pss_saltlen:         PSS sign/verify salt length
+    //
+    // Honest-absent (NOT advertised):
+    // - rsa_x931_padding:   raises notsup (no backend)
+    // - signature_md:       not wired in sign/verify paths
+    //
+    // OTP source: lib/crypto/src/crypto.erl:supports/1 (rsa_opts arm),
+    //             lib/crypto/c_src/pkey.c:get_pkey_crypt_options.
+    static SLOTS: [OnceLock<Atom>; 8] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let names: [&str; 8] = [
+        "rsa_pkcs1_padding",
+        "rsa_pkcs1_pss_padding",
+        "rsa_pkcs1_oaep_padding",
+        "rsa_no_padding",
+        "rsa_oaep_md",
+        "rsa_mgf1_md",
+        "rsa_oaep_label",
+        "rsa_pss_saltlen",
+    ];
+    names
+        .iter()
+        .zip(SLOTS.iter())
+        .map(|(n, slot)| Term::atom(cached_atom(slot, n)))
+        .collect()
 }
 
 fn kem_atoms() -> Vec<Term> {
