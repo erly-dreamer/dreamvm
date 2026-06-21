@@ -114,19 +114,28 @@ fn build_sched() -> (Scheduler, DreamModule) {
 /// reads during dispatch).
 fn install_pattern(sched: &Scheduler, ms_term: Term) {
     let vm = sched.vm_registries();
-    let mut map = vm.trace.write().unwrap();
-    let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
-    reg.patterns.insert(
-        MfaKey {
-            module: "trace_matchspec".to_string(),
-            function: "classify".to_string(),
-            arity: 1,
-        },
-        MatchSpecValue::MatchSpec(ms_term),
-    );
-    // Bump the per-VM "sessions with patterns" fast-path counter so
-    // `call_trace_active` does the pattern lookup instead of trace-all.
-    dreamvm_bif_erlang::trace::session_pattern_count_delta(1);
+    {
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
+        reg.patterns.insert(
+            MfaKey {
+                module: "trace_matchspec".to_string(),
+                function: "classify".to_string(),
+                arity: 1,
+            },
+            MatchSpecValue::MatchSpec(ms_term),
+        );
+    }
+    // Bump the "sessions with patterns" fast-path counter ON THIS SCHEDULER'S
+    // VM. We must write to `sched.vm_registries()` directly rather than via the
+    // `session_pattern_count_delta` helper: that helper targets the
+    // slot-scoped `CURRENT_VM`, which is unset here (we run off-slot), so it
+    // would land on the process-wide fallback VM instead of the scheduler VM
+    // the interpreter reads during dispatch. With patterns installed but the
+    // counter on the wrong VM, `call_trace_active` takes its
+    // `sessions_with_patterns == 0` fast-path and traces nothing.
+    vm.sessions_with_patterns
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Run `trace_matchspec:run_classify/0` with TRACE_CALLS + the given pattern,

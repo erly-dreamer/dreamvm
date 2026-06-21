@@ -2828,37 +2828,21 @@ pub fn emit_call_event_ms_silent(
                     continue; // Process not registered with this session.
                 };
 
-            // Look up the pattern for this MFA in this session (probe order:
-            // exact -> arity-wildcard -> func-wildcard -> catch-all).
+            // Look up the call-trace pattern (breakpoint) for this MFA in this
+            // session (probe order: exact -> arity-wildcard -> func-wildcard ->
+            // catch-all). `registry_mfa_pattern` always returns `Some`; when no
+            // pattern covers the MFA -- including a session with no call-trace
+            // patterns at all (e.g. a breakpoint-only `call_count`/`call_time`
+            // profiling session, or a process that has the `call` flag set but
+            // no `dbg:tpl` pattern installed yet) -- it returns
+            // `Some(Disable)`, so no call message is emitted. Call-trace
+            // patterns are a strict whitelist (OTP semantics): a function
+            // without an installed breakpoint is never traced.
             let decision = match registry_mfa_pattern(reg, module, function, arity) {
-                // No call-MESSAGE pattern covers this MFA on this session.
-                //
-                // Two sub-cases:
-                //   (a) the session is a breakpoint-only profiling session
-                //       (`call_count`/`call_time` patterns, e.g. eprof/cprof):
-                //       the `call` flag drives the breakpoint accounting, NOT a
-                //       call-MESSAGE. OTP emits no `{trace,_,call,_}` here
-                //       (`trace_info(MFA, traced)` is `{traced,false}` for a
-                //       `[call_time]`/`[call_count]` pattern). eprof relies on
-                //       this -- its gen_server has no `call`-message clause, so
-                //       a spurious emit crashes it. Suppress.
-                //   (b) the session has no patterns of any kind: DREAM's
-                //       documented trace-all simplification -- the TRACE_CALLS
-                //       flag alone traces every call (the dbg/recon path).
-                None => {
-                    if !reg.call_count_enabled.is_empty()
-                        || !reg.call_count_paused.is_empty()
-                        || !reg.call_time_enabled.is_empty()
-                        || !reg.call_time_paused.is_empty()
-                    {
-                        // (a) breakpoint-only session: no call message.
-                        continue;
-                    }
-                    // (b) flag alone, no patterns: trace all calls.
-                    CallTraceDecision::emit()
-                }
-                // An explicit pattern matched.
-                Some(MatchSpecValue::Disable) => continue,
+                // No breakpoint covers this MFA on this session -- suppress.
+                // (`registry_mfa_pattern` returns `Some(Disable)`, never `None`,
+                // for the no-coverage case; the `None` arm is defensive.)
+                None | Some(MatchSpecValue::Disable) => continue,
                 Some(MatchSpecValue::Enable) => CallTraceDecision::emit(),
                 // A real match-spec: evaluate it against the args via the
                 // interpreter-supplied evaluator (the shared ETS engine).
@@ -3311,24 +3295,33 @@ pub fn process_trace_pair(table: &ProcessTable, pid: &ErlPid) -> (u32, Option<Er
 /// Check whether a call to `(module, function, arity)` should generate a
 /// trace event for the process identified by `process_pid`.
 ///
-/// Walks ALL sessions in the `SessionMap`.  For each session, checks:
-///   1. The calling process is in that session's `tracees` map with
-///      `TRACE_CALLS` set.
-///   2. The session has a pattern that matches the MFA (or no pattern at
-///      all, which means "trace all calls").
+/// Walks ALL sessions in the `SessionMap`.  For each session, checks whether
+/// the session has a call-trace pattern (a breakpoint) that matches the MFA.
 ///
-/// Returns `true` if ANY session satisfies both conditions.
+/// Returns `true` if ANY session has a matching, non-disabled pattern.
+///
+/// **Trace patterns are a strict whitelist** (OTP semantics). The `call`
+/// process flag enables call tracing, but a `{trace,_,call,_}` message is
+/// only emitted for functions that carry a trace breakpoint -- i.e. an MFA
+/// for which `erlang:trace_pattern/3` (or `trace:function/4`) installed a
+/// pattern. A process with the `call` flag set but NO pattern covering the
+/// called MFA traces NOTHING. This is what `dbg:p(Pid, call)` followed by
+/// `dbg:tpl(M, F, A)` relies on: only `M:F/A` is traced, not every function
+/// the process happens to call (`dbg` calls dozens of its own internals
+/// between arming the flag and installing the pattern).
 ///
 /// **Fast-paths:**
-///   - If `process_trace_flags & TRACE_CALLS == 0`: no session can be
-///     tracing calls for this process (the PCB flag is the union of all
-///     sessions' flags), return `false` immediately without locking.
-///   - If `SESSIONS_WITH_PATTERNS == 0`: no session has a pattern-gated
-///     check; the TRACE_CALLS flag alone is sufficient (trace all calls).
+///   - If `process_trace_flags & TRACE_CALLS == 0`: call tracing is off for
+///     this process, return `false` immediately without locking.
+///   - If `SESSIONS_WITH_PATTERNS == 0`: no session has any call-trace
+///     pattern, so no MFA carries a breakpoint -- nothing is traced. Returns
+///     `false` without acquiring the `SessionMap` lock (the common case when
+///     only the `call` flag was set, e.g. mid-`dbg:p`).
 ///
-/// OTP analog: `erts_call_trace_enabled` in `erl_trace.c`, which iterates
-/// the `ErtsTracerRef` list on the process and checks each session's
-/// breakpoint state.
+/// OTP analog: `erts_call_trace_enabled` / the per-function `GenericBp`
+/// breakpoint lookup in `erl_trace.c` / `beam_bp.c`, which requires a
+/// breakpoint to be installed for the called function before any call trace
+/// message is generated.
 pub fn call_trace_active(
     process_trace_flags: u32,
     module: &str,
@@ -3339,24 +3332,24 @@ pub fn call_trace_active(
         return false;
     }
 
-    // Fast-path: if no session has any pattern registered, the TRACE_CALLS
-    // flag alone means "trace all calls" -- no pattern check needed.
-    // Reads the per-VM counter; avoids acquiring the SessionMap read lock
-    // in the common case where no pattern has been set.
+    // Fast-path: if no session has any call-trace pattern, no MFA carries a
+    // breakpoint, so no call trace message can fire -- the `call` flag alone
+    // traces nothing (OTP whitelist semantics). Reads the per-VM counter;
+    // avoids acquiring the SessionMap read lock in the common case where the
+    // process has the `call` flag but no pattern has been installed yet.
     if trace_vm().sessions_with_patterns.load(Ordering::Relaxed) == 0 {
-        return true;
+        return false;
     }
 
     let vm = trace_vm();
     let map = vm.trace.read().unwrap();
 
-    // Walk all sessions.  For each, check if the process has TRACE_CALLS in
-    // that session AND the MFA is not explicitly disabled.
+    // Walk all sessions.  For each, check if a non-disabled pattern covers
+    // this MFA (the per-function breakpoint).
     //
     // Note: we intentionally do NOT require that the calling pid be present
     // in session.tracees here -- `call_trace_active` is called with only
     // the PCB flags, not the pid, to keep the interpreter hot-path cheap.
-    // The check is: does ANY session have a non-disabled pattern for this MFA?
     // The PCB `TRACE_CALLS` flag is the union of all sessions, so it being
     // set guarantees at least one session has the process marked.
     //
@@ -3364,14 +3357,6 @@ pub fn call_trace_active(
     // have the pid and iterate sessions anyway.
     for reg in map.0.values() {
         if registry_mfa_trace_active(reg, module, function, arity) {
-            return true;
-        }
-    }
-
-    // No session has an active (non-Disable) pattern -- but if any session
-    // has NO patterns at all, TRACE_CALLS is sufficient.  Check for that.
-    for reg in map.0.values() {
-        if reg.patterns.is_empty() {
             return true;
         }
     }
@@ -3388,13 +3373,12 @@ pub fn call_trace_active(
 /// `reg`, using the same probe order as [`registry_mfa_trace_active`]:
 /// exact MFA -> arity-wildcard -> function-wildcard -> catch-all.
 ///
-/// `None` means "no pattern covers this MFA". When the registry has NO
-/// patterns at all, `None` is also returned -- the caller treats that as
-/// "trace all calls" (the `TRACE_CALLS` flag alone is sufficient). When the
-/// registry has patterns but none cover this MFA, `None` is likewise returned
-/// and the caller must NOT trace (explicit patterns are whitelists); the
-/// caller distinguishes the two cases via `reg.patterns.is_empty()` upstream
-/// (it has already passed the `tracees` TRACE_CALLS gate).
+/// Always returns `Some`: when no installed pattern covers this MFA (including
+/// the case where the session has no call-trace patterns at all), returns
+/// `Some(&DISABLE_SENTINEL)` so the caller's `Some(Disable) => continue` arm
+/// fires and no call message is emitted. Call-trace patterns are a strict
+/// whitelist -- a function without a breakpoint is never traced, even when the
+/// process carries the `call` flag (OTP semantics).
 ///
 /// OTP: the per-function breakpoint lookup in `erts_call_trace` /
 /// `erts_bif_trace_pattern_helper`.
@@ -3405,8 +3389,9 @@ fn registry_mfa_pattern<'a>(
     arity: u32,
 ) -> Option<&'a MatchSpecValue> {
     if reg.patterns.is_empty() {
-        // No patterns: TRACE_CALLS alone traces everything -> caller emits.
-        return None;
+        // No call-trace pattern -> no breakpoint -> the `call` flag traces
+        // nothing for this session (OTP whitelist semantics).
+        return Some(&DISABLE_SENTINEL);
     }
     let exact = MfaKey {
         module: module.to_string(),
@@ -3456,8 +3441,9 @@ fn registry_mfa_trace_active(
     arity: u32,
 ) -> bool {
     if reg.patterns.is_empty() {
-        // No patterns set on this session -- TRACE_CALLS flag alone enables tracing.
-        return true;
+        // No call-trace pattern in this session -- no MFA carries a breakpoint,
+        // so the `call` flag alone traces nothing (OTP whitelist semantics).
+        return false;
     }
 
     let exact = MfaKey {
@@ -3690,28 +3676,61 @@ mod tests {
         ));
     }
 
-    /// `call_trace_active` with no pattern and TRACE_CALLS returns true (trace-all
-    /// semantics); without TRACE_CALLS always returns false.
+    /// Call-trace patterns are a strict whitelist. With the TRACE_CALLS flag
+    /// set but NO pattern installed for the called MFA, `call_trace_active`
+    /// returns false -- the `call` flag alone traces nothing. Without the
+    /// TRACE_CALLS flag it always returns false.
     ///
-    /// OTP: `erts_call_trace_enabled` -- when no call trace pattern is installed
-    /// for a session that has the process registered, the process-level TRACE_CALLS
-    /// flag alone is sufficient to generate call trace events.
+    /// OTP: a `{trace,_,call,_}` message is emitted only for functions carrying
+    /// a trace breakpoint (installed by `erlang:trace_pattern/3`). The `call`
+    /// process flag enables call tracing but is not, by itself, sufficient.
+    /// This is what `dbg:p(Pid, call)` then `dbg:tpl(M,F,A)` relies on: only
+    /// `M:F/A` is traced, not every function the process happens to call.
     ///
-    /// OTP source: `erts/emulator/beam/erl_trace.c:erts_call_trace`.
+    /// OTP source: `erts/emulator/beam/beam_bp.c` (`erts_generic_breakpoint`),
+    /// `erts/emulator/beam/erl_trace.c` (`erts_call_trace`).
     #[test]
-    fn call_trace_active_no_pattern_needs_call_flag() {
+    fn call_trace_active_requires_a_pattern() {
         // Fresh VM: no patterns in any session, so sessions_with_patterns == 0.
         let _vm = VmGuard::new();
         // Without the TRACE_CALLS flag, nothing is traced.
         assert!(!call_trace_active(0, "lists", "reverse_test_unique", 1));
-        // With TRACE_CALLS and no pattern anywhere, all calls are traced
-        // (flag alone is sufficient -- OTP semantics).
-        assert!(call_trace_active(
+        // With TRACE_CALLS but no pattern covering the MFA, the call flag alone
+        // traces nothing (whitelist semantics -- OTP).
+        assert!(!call_trace_active(
             TRACE_CALLS,
             "lists",
             "reverse_test_unique",
             1
         ));
+    }
+
+    /// With an explicit pattern installed for an MFA, `call_trace_active`
+    /// returns true for that MFA when the process carries TRACE_CALLS, and
+    /// false for an MFA the pattern does not cover (whitelist).
+    #[test]
+    fn call_trace_active_fires_only_for_patterned_mfa() {
+        let _vm = VmGuard::new();
+        {
+            let vm = trace_vm();
+            let mut map = vm.trace.write().unwrap();
+            let reg = map.get_or_default_mut(SESSION_DEFAULT);
+            reg.patterns.insert(
+                MfaKey {
+                    module: "mymod".to_string(),
+                    function: "traced".to_string(),
+                    arity: 1,
+                },
+                MatchSpecValue::Enable,
+            );
+            session_pattern_count_delta(1);
+        }
+        // The patterned MFA is traced.
+        assert!(call_trace_active(TRACE_CALLS, "mymod", "traced", 1));
+        // A sibling MFA with no pattern is NOT traced (strict whitelist).
+        assert!(!call_trace_active(TRACE_CALLS, "mymod", "untraced", 1));
+        // Clean up the global counter so other tests stay isolated.
+        session_pattern_count_delta(-1);
     }
 
     #[test]

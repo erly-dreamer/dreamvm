@@ -304,6 +304,14 @@ fn run_matchspec(ms_term: Term) -> Vec<String> {
     let tracer = spawn_parked(&mut sched);
 
     // Install the pattern on classify/1 in the default session.
+    //
+    // Bump the "sessions with patterns" fast-path counter ON THIS SCHEDULER'S
+    // VM directly (not via `session_pattern_count_delta`, which targets the
+    // slot-scoped `CURRENT_VM` -- unset here, so it would land on the
+    // process-wide fallback VM rather than the scheduler VM the interpreter
+    // reads during dispatch). With the counter on the wrong VM,
+    // `call_trace_active` takes its `sessions_with_patterns == 0` fast-path and
+    // traces nothing.
     {
         let vm = sched.vm_registries();
         let mut map = vm.trace.write().unwrap();
@@ -316,7 +324,8 @@ fn run_matchspec(ms_term: Term) -> Vec<String> {
             },
             MatchSpecValue::MatchSpec(ms_term),
         );
-        dreamvm_bif_erlang::trace::session_pattern_count_delta(1);
+        vm.sessions_with_patterns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     let run_fn = sched.atom_table().intern("run_classify").expect("intern");
@@ -330,9 +339,6 @@ fn run_matchspec(ms_term: Term) -> Vec<String> {
     );
     install_tracee(&mut sched, &tracee, trace_flags::TRACE_CALLS, &tracer);
     drive_until_exit(&mut sched, &tracee);
-
-    // Decrement the global pattern counter so scenarios stay isolated.
-    dreamvm_bif_erlang::trace::session_pattern_count_delta(-1);
 
     render_mailbox(&mut sched, &tracer)
 }

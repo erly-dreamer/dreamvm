@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-21T02:15:49Z"
-git_commit   = "3926047f8bfcadb21fc2e20dd7803bf3371de281"
+generated_at = "2026-06-21T04:18:36Z"
+git_commit   = "df1368671b7acda134a9a174697d015581374d1a"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -247,6 +247,7 @@ timetrap_SUITE = "f579d6eb7056962ba08649c7a07fc1c0a19091b761f884c49665f84694dea7
 tls_acceptor_failed_handshake_liveness = "37f1478f4b8c2af57a3ee3db04004b7f5741f428f3e42fdb48a912f157d5e3b1"
 tpl_bare_local = "71d1e3ca1a6f97a3e771e4fd4b815f7aaa97d7440b4bc221f87cb954ebb21f42"
 tpl_tail_call = "fe8cae188892f242c5dcad53825253863f69a59a35783d0ce9faa1acfaa3fb44"
+tpl_whitelist = "1cae2606ac2a32d6df455f7f11903a1b8b3be7aa191bfe717c1bcbae4d6abb2b"
 tpl_xmod_callee = "9bab2d6bf47951ef781bfd64db0da7fbf5a862f59c91609d7480b23435dc9269"
 tpl_xmod_driver = "70e64fa475d30cea950407207feb352231c67b3775399334016ea6ed04c52f9b"
 tprof_driver = "e39060cfbedc433d8c98e56b684e2bc49174beef154a716e2ffe42e53b6e1a38"

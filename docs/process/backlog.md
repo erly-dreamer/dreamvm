@@ -1195,18 +1195,35 @@ Items the design deliberately does NOT own (kept here):
   (`session_id_from_term` accepts strong-handle + weak-ref forms); the
   `trace_session_smoke` fixture pins the shape in real bytecode.
 
-  RESIDUAL (investigate-first): the FULL `dbg:tpl(M,F,[])` flow still crashes
-  the dbg server (`{'EXIT', dbg_server_crash}` at the `dbg:tp`/`do_tp` step),
-  which `:dbg`/`:recon`/iex call-tracing depend on. Every individual primitive
-  the dbg server uses was verified working in isolation against OTP 29.0.1:
-  `dbg:tracer/0,2`, session-scoped `erts_internal:trace/4` +
-  `trace_pattern/4` (return 1), `process_info(Pid, [{dictionary, Key}])`,
-  `rpc:call(node(), trace, function, [S, MFA, [], [local]])` (returns 1),
-  `trace:function/4` with an empty match-spec list. The crash only manifests
-  inside the live `dbg` server `loop/4` -- a state/control-flow interaction not
-  yet isolated piecemeal (needs in-server tracing or a scheduler-side trace).
-  `et:trace_me/5` collection rides on the same dbg/session path. OTP source:
-  `lib/runtime_tools/src/dbg.erl` (`do_tp`/`save_pattern`/`do_tp_on_nodes`),
+  The call-trace WHITELIST divergence behind the `do_tp` flood is FIXED. OTP
+  treats call-trace patterns as a strict whitelist: a `{trace,_,call,_}` message
+  fires only for a function carrying a trace breakpoint (one installed by
+  `erlang:trace_pattern/3` / `trace:function/4`). DREAM previously implemented a
+  "trace-all when no pattern" simplification -- the `call` flag alone traced
+  every call -- so the live `dbg` server flooded its own tracer with traces of
+  its OWN internals (`dbg:do_tp`, `dbg:req`, `lists:foreach`, `rpc:call`, ...)
+  called in the window between `dbg:p(self(), call)` and `do_tp`'s pattern
+  install, drowning the real `M:F/A` event. `call_trace_active` /
+  `registry_mfa_pattern` / `registry_mfa_trace_active` now return suppress/false
+  when no pattern covers the MFA (incl. the no-pattern session); the
+  `sessions_with_patterns == 0` fast-path returns false (perf-neutral, no extra
+  lock). The VM call-trace path is byte-exact vs OTP 29.0.1 end-to-end:
+  `erlang:trace_pattern(MFA,[{'_',[],[]}],[local])` + `erlang:trace(W,true,
+  [call,{tracer,T}])` delivers exactly `{trace, W, call, {M,F,Args}}` (no flood)
+  on a separate worker, matching `erl`. Regression-guarded by the
+  `tpl_whitelist` fixture/oracle in `dreamvm-sched` (failing-first vs main).
+
+  RESIDUAL (investigate-first; NARROWER): when call tracing is driven through
+  the live OTP `dbg` server, the VM emits the call trace correctly to the
+  `dbg`-registered tracer pid, but that pid (dbg's relay/handler process) does
+  not forward the message to the user handler installed via `dbg:tracer(process,
+  {Fun, ok})` (custom-fun handler gets nothing) or print via dbg's default
+  formatter. The VM half is proven correct (direct `erlang:trace_pattern` +
+  `erlang:trace` end-to-end matches OTP); the gap is in the BEAM-level `dbg`
+  relay/session plumbing -- how `dbg:tracer/2` wires its handler process to the
+  session tracer, and how parked tracees pick up a session-scoped `dbg:p(W,...)`
+  trace flag. `et:trace_me/5` collection rides the same dbg/session path. OTP
+  source: `lib/runtime_tools/src/dbg.erl` (`tracer`/`do_tp`/`do_tp_on_nodes`),
   `lib/kernel/src/trace.erl`. Owner: interp + dreamvm-bif-erlang. Note:
   `erlang:match_spec_test/3` (the `dbg:lint_tp` / `ets:test_ms` validation BIF,
   and the prior et `trace_global` crash) is IMPLEMENTED (interp

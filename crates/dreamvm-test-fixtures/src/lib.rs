@@ -1000,6 +1000,7 @@ static DBG_TRACE_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/dbg_trace_smoke
 static TRACE_SESSION_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/trace_session_smoke.beam");
 static TRACE_INFO_READBACK_BEAM: &[u8] = include_bytes!("../fixtures/trace_info_readback.beam");
 static TPL_TAIL_CALL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_tail_call.beam");
+static TPL_WHITELIST_BEAM: &[u8] = include_bytes!("../fixtures/tpl_whitelist.beam");
 static TPL_BARE_LOCAL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_bare_local.beam");
 static TPL_XMOD_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tpl_xmod_driver.beam");
 static TPL_XMOD_CALLEE_BEAM: &[u8] = include_bytes!("../fixtures/tpl_xmod_callee.beam");
@@ -1877,6 +1878,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "trace_info_readback" => TRACE_INFO_READBACK_BEAM,
         // dbg:tpl local-TAIL-call trace regression (observability O5).
         "tpl_tail_call" => TPL_TAIL_CALL_BEAM,
+        // dbg:tpl call-trace pattern whitelist: `call` flag without a pattern
+        // traces nothing; only the patterned MFA fires (observability O5).
+        "tpl_whitelist" => TPL_WHITELIST_BEAM,
         // bare `trace_pattern(MFA, true, [local])` non-tail call-msg delivery (O5).
         "tpl_bare_local" => TPL_BARE_LOCAL_BEAM,
         // dbg:tpl cross-module-TAIL-call trace regression (observability O5).
@@ -2302,6 +2306,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "timetrap_SUITE",
         "tpl_bare_local",
         "tpl_tail_call",
+        "tpl_whitelist",
         "tpl_xmod_callee",
         "tpl_xmod_driver",
         "tprof_driver",
