@@ -415,11 +415,24 @@ Pure value transforms (no socket, no I/O) -- OTP's `inet_parse` family:
   against OTP 29.0.1.
 - `inet:parse_ipv4_address/1`, `inet:parse_ipv6_address/1`,
   `inet:parse_address/1` -- the non-strict forms. IPv4 adds OTP's abbreviated
-  grammar (`a.b.c` -> `{a,b,0,c}`, `a` -> `{0,0,0,a}`, leading zeros allowed);
-  IPv6 has no abbreviation over the strict form so it delegates to the strict
-  parser.
+  grammar (`a.b.c` -> `{a,b,0,c}`, `a` -> `{0,0,0,a}`, leading zeros allowed).
+  `parse_ipv6_address/1` is NOT a pass-through to the strict v6 parser: OTP's
+  `inet_parse:ipv6_address/1` (`inet_parse.erl:608`) tries the **relaxed IPv4**
+  grammar FIRST and, on a hit, returns the IPv4-mapped IPv6 address
+  `{0,0,0,0,0,16#ffff,(D1<<8)|D2,(D3<<8)|D4}` -- including the abbreviated forms
+  (`"1.2.3"` -> `{0,0,0,0,0,16#ffff,258,3}`). Only on an IPv4 miss does it fall
+  through to the strict v6 grammar. (A prior implementation delegated straight
+  to Rust's strict `Ipv6Addr` parser and answered `{error,einval}` for a bare
+  IPv4 string -- fixed via `parse_ipv4_relaxed` + `Ipv4Addr::to_ipv6_mapped`.)
 - `inet:ntoa/1` -- the inverse (4-/8-tuple -> canonical RFC 5952 string).
   Returns `{error, einval}` (does NOT raise) on a malformed tuple, matching OTP.
+- `inet:ip/1` -- a valid IPv4 4-tuple short-circuits to `{ok, Tuple}`; every
+  other shape (string / atom / IPv6 8-tuple) routes through `gethostbyname/1`
+  and yields the first resolved address (`inet.erl:2722`). Intercepted as a
+  whole BIF for the same reason `gethostbyname/3` is: OTP's `ip(Name)` reaches
+  `gethostbyname/1` via a *local* call that bypasses BIF dispatch, so the real
+  `ip/1` bytecode crashed `{could_not_start_server,inet_gethost_native}` on
+  every string/atom Name under the default `[native]` lookup.
 
 **Motivation**: `uri_string`'s host classification
 (`validate_ipv4_address/1` / `validate_ipv6_address/1` ->

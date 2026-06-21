@@ -303,11 +303,24 @@ pub fn bif_parse_ipv4_address_1(arg: Term) -> Result<Term, Exception> {
 
 /// `inet:parse_ipv6_address(String) -> {ok, ip6()} | {error, einval}`
 ///
-/// The IPv6 non-strict grammar adds no abbreviation over the strict form
-/// (RFC 5952 already covers `::` compression + embedded IPv4), so this
-/// delegates to Rust's `Ipv6Addr` parser -- verified equal to OTP's
-/// `inet_parse:ipv6_address/1` on the embedded-IPv4 (`::ffff:1.2.3.4`) and
-/// compression cases.
+/// OTP's `inet_parse:ipv6_address/1` (`inet_parse.erl:608`) FIRST tries the
+/// relaxed `ipv4_address/1` and, on success, returns an IPv4-mapped IPv6
+/// address `{0,0,0,0,0,16#ffff,(D1<<8)|D2,(D3<<8)|D4}`:
+///
+/// ```erlang
+/// ipv6_address(Cs) ->
+///     case ipv4_address(Cs) of
+///         {ok,{D1,D2,D3,D4}} ->
+///             {ok,{0,0,0,0,0,16#ffff,(D1 bsl 8) bor D2,(D3 bsl 8) bor D4}};
+///         _ -> ipv6strict_address(Cs)
+///     end.
+/// ```
+///
+/// So a bare IPv4 string -- including the abbreviated forms (`"1.2.3"`,
+/// `"1.2"`, `"1"`) -- parses as a v4-mapped IPv6, NOT `einval`. Only if the
+/// relaxed IPv4 grammar fails does it fall through to the strict IPv6 parser
+/// (RFC 4291: `::` compression + embedded IPv4). `Ipv4Addr::to_ipv6_mapped`
+/// produces exactly OTP's `::ffff:a.b.c.d` segment layout.
 #[dreamvm_bif_macro::bif(module = "inet", name = "parse_ipv6_address", arity = 1, cost = 3)]
 pub fn bif_parse_ipv6_address_1(arg: Term) -> Result<Term, Exception> {
     // Bare parser (routes through the `is_list/1`-guarded `ipv4_address/1` then
@@ -317,6 +330,10 @@ pub fn bif_parse_ipv6_address_1(arg: Term) -> Result<Term, Exception> {
         ArgShape::String(s) => s,
         other => return bare_reject(other),
     };
+    // OTP tries the relaxed IPv4 grammar first; a hit becomes a v4-mapped v6.
+    if let Some(v4) = parse_ipv4_relaxed(&s) {
+        return Ok(ok_tuple(ipv6_tuple(v4.to_ipv6_mapped())));
+    }
     Ok(match s.parse::<Ipv6Addr>() {
         Ok(a) => ok_tuple(ipv6_tuple(a)),
         Err(_) => einval(),
@@ -496,6 +513,27 @@ mod tests {
                 "{bad:?} must be einval (strict v6)"
             );
         }
+    }
+
+    #[test]
+    fn ipv6_relaxed_maps_bare_ipv4_like_otp() {
+        // OTP 29.0.1: the *non-strict* `inet:parse_ipv6_address/1` tries the
+        // relaxed IPv4 grammar first and, on a hit, returns the v4-mapped IPv6
+        // address `{0,0,0,0,0,16#ffff,(D1<<8)|D2,(D3<<8)|D4}` -- including the
+        // abbreviated forms. (The strict variant rejects all of these.)
+        let f = |s: &str| ok_ints(&bif_parse_ipv6_address_1_inner(cl(s)).unwrap());
+        assert_eq!(f("1.2.3.4"), vec![0, 0, 0, 0, 0, 65535, 258, 772]);
+        assert_eq!(f("1.2.3"), vec![0, 0, 0, 0, 0, 65535, 258, 3]);
+        assert_eq!(f("1.2"), vec![0, 0, 0, 0, 0, 65535, 256, 2]);
+        assert_eq!(f("1"), vec![0, 0, 0, 0, 0, 65535, 0, 1]);
+        // A real v6 literal still parses as itself.
+        assert_eq!(f("::1"), vec![0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(f("::ffff:1.2.3.4"), vec![0, 0, 0, 0, 0, 65535, 258, 772]);
+        // An out-of-range v4 string fails the relaxed grammar AND the v6
+        // grammar -> einval (OTP 29.0.1).
+        assert!(is_einval(
+            &bif_parse_ipv6_address_1_inner(cl("256.1.1.1")).unwrap()
+        ));
     }
 
     #[test]
