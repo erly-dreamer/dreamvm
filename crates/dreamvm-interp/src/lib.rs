@@ -6208,8 +6208,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Return the entire process dictionary as a proper list of `{Key, Value}`
     /// tuples.
     ///
-    /// OTP: `erts/emulator/beam/bif.c` `get_0`. The list element order is the
-    /// internal storage order; OTP makes no ordering guarantee either.
+    /// OTP: `erts/emulator/beam/bif.c` `get_0` ->
+    /// `erl_process_dict.c` `pd_hash_get_all`. The list element order is the
+    /// internal storage order. OTP iterates its open-addressed hash table in
+    /// bucket order (a `make_internal_hash`-derived layout), which differs from
+    /// DREAM's insertion-order `Vec`; matching it bit-for-bit is deliberately
+    /// declined. `erlang:get/0`'s contract documents the order as undefined --
+    /// "The items in the returned list can be in any order"
+    /// (`erts/preloaded/src/erlang.erl`), and the `erase/0` doc example sorts
+    /// with `lists:sort/1` -- so no correct program depends on it.
     pub fn pdict_to_list(&self) -> Term {
         let mut list = Term::nil();
         for (k, v) in self.pdict.iter().rev() {

@@ -1355,6 +1355,20 @@ Items the design deliberately does NOT own (kept here):
   a top `{erlang,error,[X],[]}` frame OTP omits; absent once the call sits in a
   compiled function, so it is an erl_eval-internal apply-frame detail, recorded
   here for completeness.)
+- **escript boot-tail stacktrace fidelity (low; `dreamvm-cli` escript shim).**
+  The escript-main process's stacktrace tail carries
+  `{dreamvm_boot_driver,handle_apply,3,...}` + `{dreamvm_boot_driver,eval_script,1,...}`
+  where C BEAM carries `{init,start_it,1,[]}` + `{init,start_em,1,[]}` +
+  `{init,do_boot,3,[]}`. The escript analogue of the `-eval` bottom-frame entry
+  above; surfaces only in a stacktrace captured at the top level of `main/1`
+  (e.g. a `sys:replace_state` crashing-fun `{'EXIT',{_,St}}` the script inspects,
+  or the *client* stacktrace in a `gen_server` crash report whose caller is the
+  escript main process). Bounded: escript-main process only -- any `proc_lib`-
+  spawned OTP process (the whole supervision tree) already shows the correct
+  `{proc_lib,init_p_do_apply,3,...}` / `{proc_lib,init_p,...}` tail byte-for-byte
+  (verified on a fresh worktree binary vs OTP 29.0.1). Same synthetic-boot-frame
+  family as the `-eval` entry; the faithful fix mirrors `init:start_it`/`do_boot`
+  through the escript boot path. No crash, never observed by spawned processes.
 - **Trace-tool attach (`:dbg`, `:recon`/`:redbug`, `:tprof`, `:fprof`/
   `:eprof`/`:msacc`/`:cprof`, `:lcnt`, `observer_cli`/`etop`) -- all
   classified in ADR 0016 / the observability design** (roadmap O1-O8):
