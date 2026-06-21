@@ -212,6 +212,11 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   - `ets:give_away/3` -- ownership transfer; returns ETS-TRANSFER message.
   - `ets:update_element/3` -- atomic in-place update of one or more tuple
     fields; `{Pos, Value}` or `[{Pos, Value}]` form. Set/ordered_set only.
+  - `ets:update_element/4` -- same as `/3` with a default object inserted
+    when the key is absent (the default tuple's key element is overridden by
+    the lookup key, exactly as `update_counter/4`), then the update applies and
+    returns `true`. Both `/3` and `/4` are pure NIFs in OTP
+    (`erl_db.c::ets_update_element_{3,4}`); there is no `ets.beam` fallback.
   - `ets:update_counter/3` -- atomic counter increment/decrement; plain
     integer, `{Pos, Incr}`, `{Pos, Incr, Threshold, WarpTo}`, or list form.
     Incr, stored counter fields, threshold, and warp-to values all accept
@@ -228,10 +233,16 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   - `ets:take/2` -- atomic remove + return for a key; equivalent to
     `lookup/2` + `delete/2` in one step. Empty list on missing key.
     OTP: `erl_db.c::ets_take_2` (OTP 18.0+).
-  - `ets:safe_fixtable/2` -- no-op in DREAM's single-scheduler model;
-    validates inputs (Fix must be `true`/`false`; table must be accessible)
-    and returns `true`. Real fixation deferred to multi-scheduler (Chain S).
-    OTP: `erl_db.c::ets_safe_fixtable_2`.
+  - `ets:safe_fixtable/2` -- traversal is fixation-FREE in DREAM (the
+    `select`/`match`/`foldl` family snapshots up front), so fixing never changes
+    how a traversal runs. The *logical* fixation state is still tracked per
+    table (a `(Pid, Count)` list plus first-fix mono/now timestamps; see
+    `table.rs::Fixation`) so `ets:info/2`'s `fixed`, `safe_fixed`, and
+    `safe_fixed_monotonic_time` keys match OTP's observable contract -- real
+    code reads `safe_fixed` and pattern-matches its `{Time, [{Pid,Cnt}]}` tuple,
+    which would crash on a bare `false` while fixed. A process's fixes are
+    cleared on its exit (`handle_owner_exit`). OTP:
+    `erl_db.c::ets_safe_fixtable_2`.
   - `ets:setopts/2` -- mutate table options post-creation. OTP accepts ONLY
     `{heir, none}`, `{heir, Pid}`, `{heir, Pid, Data}`, and
     `{protection, public|protected|private}`; the concurrency options
@@ -387,11 +398,11 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   scheduler drives the call site.
 - Heir/give_away protocol: `give_away/3` returns the ETS-TRANSFER 4-tuple for
   the scheduler to deliver; `{heir, Pid, Data}` option handled on owner exit.
-- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 49 regular
+- **BIF dispatch note**: `EtsBifTable` and `EtsHoBifTable` wire the 55 regular
   `ets:*/N` MFAs and the 2 higher-order MFAs (`foldl/3`, `foldr/3`) into the
   interpreter's `ProcessBifCtx` fallback chain. Both tables are constructed at
   `Scheduler::new` and live for the scheduler's lifetime. Interpreted Erlang
-  bytecode can call all 51 wired ETS BIFs via the `call_ext` / `call_ext_only`
+  bytecode can call all 57 wired ETS BIFs via the `call_ext` / `call_ext_only`
   dispatch path (A5 fix-pass; wired in `dreamvm-sched`). The B5 chunk added
   `select/3`, `select/1`, `select_delete/2`, `match_delete/2`. The v0.6 ETS
   BIF surface chunk added `select_count/2`, `rename/2`, `take/2`,
@@ -400,7 +411,10 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   combined iterate+lookup family (`first_lookup/1`, `last_lookup/1`,
   `next_lookup/2`, `prev_lookup/2`) and `delete_all_objects/1`. The
   paginated-match follow-up added the continuation variants `match/3`,
-  `match/1`, `match_object/3`, `match_object/1`, and `select_replace/2`.
+  `match/1`, `match_object/3`, `match_object/1`, and `select_replace/2`. The
+  advanced-ETS differential sweep added the default-object forms
+  `update_element/4` and `update_counter/4` (both pure NIFs in OTP, previously
+  missing -> `{error,undef}`).
 - Differential oracle entries in `tests/oracles/ets_oracle.toml` and
   `tests/oracle.rs` (all green). The v0.6 ETS BIF surface chunk added 22
   oracle entries and 24 new oracle tests covering the

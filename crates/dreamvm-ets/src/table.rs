@@ -51,7 +51,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use num_bigint::BigInt as NumBigInt;
 
@@ -572,6 +572,106 @@ pub struct Table {
     /// OTP source: per-table `rwlock` field in `DbTable`; acquired by
     /// `db_lock_take(tb, LCK_READ)` or `db_lock_take(tb, LCK_WRITE)`.
     pub(crate) inner: RwLock<TableBackend>,
+
+    /// Logical `safe_fixtable/2` fixation state.
+    ///
+    /// DREAM's `select`/`match`/`foldl` traversals snapshot up front, so they
+    /// are fixation-FREE -- `safe_fixtable` never changes how a traversal runs.
+    /// But OTP exposes the fixation state through `ets:info/2`
+    /// (`fixed` / `safe_fixed` / `safe_fixed_monotonic_time`), and real code
+    /// reads those keys (and pattern-matches the tuple shape), so the *observable*
+    /// state must still be tracked. This records who has the table fixed and how
+    /// many times, plus the monotonic time of the first fix, mirroring OTP's
+    /// `DbTableCommon.fixing_procs` + `time.monotonic`.
+    pub(crate) fixation: Mutex<Fixation>,
+}
+
+/// Per-table `safe_fixtable/2` bookkeeping. Empty when no process holds a fix.
+#[derive(Debug, Default)]
+pub(crate) struct Fixation {
+    /// `(Pid, Count)` pairs for every process that currently holds a fix, in
+    /// first-fix order (OTP keeps insertion order in `fixing_procs`).
+    procs: Vec<(ErlPid, u64)>,
+    /// Monotonic time (nanoseconds) of the transition from unfixed to fixed,
+    /// reported by `safe_fixed_monotonic_time`. `None` while unfixed.
+    fixed_at_mono_ns: Option<i64>,
+    /// `os:timestamp()`-style `{MegaSec, Sec, MicroSec}` captured at the same
+    /// transition, reported (as the first element) by `safe_fixed`.
+    fixed_at_now_us: Option<u128>,
+}
+
+impl Fixation {
+    /// Record a `safe_fixtable(Tab, true)` by `pid`. On the first fix of a
+    /// previously-unfixed table, capture the fixation timestamps.
+    pub(crate) fn fix(&mut self, pid: &ErlPid) {
+        if self.procs.is_empty() {
+            self.fixed_at_mono_ns = Some(mono_now_ns());
+            self.fixed_at_now_us = Some(now_micros());
+        }
+        match self.procs.iter_mut().find(|(p, _)| p == pid) {
+            Some((_, count)) => *count += 1,
+            None => self.procs.push((pid.clone(), 1)),
+        }
+    }
+
+    /// Record a `safe_fixtable(Tab, false)` by `pid`. Decrements the process's
+    /// fix count, dropping it at zero; clears the timestamps when the last fix
+    /// is released. A `false` from a process that never fixed is a no-op
+    /// (matching OTP, which silently ignores an unbalanced unfix).
+    pub(crate) fn unfix(&mut self, pid: &ErlPid) {
+        if let Some(idx) = self.procs.iter().position(|(p, _)| p == pid) {
+            self.procs[idx].1 -= 1;
+            if self.procs[idx].1 == 0 {
+                self.procs.remove(idx);
+            }
+        }
+        if self.procs.is_empty() {
+            self.fixed_at_mono_ns = None;
+            self.fixed_at_now_us = None;
+        }
+    }
+
+    /// Drop all fixes held by `pid` (called when the process exits). OTP clears
+    /// a process's `fixing_procs` entry on its death.
+    pub(crate) fn drop_proc(&mut self, pid: &ErlPid) {
+        self.procs.retain(|(p, _)| p != pid);
+        if self.procs.is_empty() {
+            self.fixed_at_mono_ns = None;
+            self.fixed_at_now_us = None;
+        }
+    }
+
+    fn is_fixed(&self) -> bool {
+        !self.procs.is_empty()
+    }
+
+    /// `[{Pid, Count}, ...]` term for the fixing-process list, or `[]`.
+    fn procs_list_term(&self) -> Term {
+        let mut list = Term::nil();
+        for (p, c) in self.procs.iter().rev() {
+            let pair = Term::tuple(vec![pid_term(p.clone()), Term::int(*c as i64)]);
+            list = Term::cons(pair, list);
+        }
+        list
+    }
+}
+
+/// Monotonic clock in nanoseconds, matching `erlang:monotonic_time(nanosecond)`
+/// shape (a signed integer that only moves forward within a VM session).
+fn mono_now_ns() -> i64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_nanos() as i64
+}
+
+/// `os:timestamp()`-style wall-clock microseconds since the Unix epoch.
+fn now_micros() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros())
+        .unwrap_or(0)
 }
 
 impl Table {
@@ -589,6 +689,7 @@ impl Table {
             owner,
             options: opts,
             inner: RwLock::new(backend),
+            fixation: Mutex::new(Fixation::default()),
         }
     }
 
@@ -1657,19 +1758,48 @@ impl Table {
     /// `info/2`-only items: OTP's `ets:info/1` proplist
     /// (`erl_db.c::ets_info_1` `fields[]` array) does not include them, so
     /// they are resolved here rather than in `info_items()` (which feeds the
-    /// `info/1` proplist). DREAM's `safe_fixtable/2` is a documented no-op
-    /// (the snapshot-based traversal in `select/3`/`foldl/3` is fixation-free,
-    /// see `registry.rs::safe_fixtable`), so a DREAM table is never fixed and
-    /// all three honestly report `false`:
+    /// `info/1` proplist).
     ///
-    /// - `fixed` -> `false` (OTP `am_fixed`: `true` iff fixated by any process).
-    /// - `safe_fixed` -> `false` (OTP `am_safe_fixed`: `{FixTime, [{Pid,Cnt}]}`
-    ///   when fixed, else `false`).
-    /// - `safe_fixed_monotonic_time` -> `false` (OTP `am_safe_fixed_monotonic_time`:
-    ///   the monotonic fixation time when fixed, else `false`).
+    /// DREAM's `safe_fixtable/2` does not change how a traversal runs (the
+    /// snapshot-based `select/3`/`foldl/3` is fixation-free), but the *logical*
+    /// fixation state is still tracked (see [`Fixation`]) so these introspection
+    /// keys match OTP's observable contract -- real code reads `safe_fixed` and
+    /// pattern-matches its `{Time, [{Pid,Cnt}]}` tuple, which would crash on a
+    /// bare `false` while the table is fixed:
+    ///
+    /// - `fixed` -> `true` iff any process holds a fix, else `false`
+    ///   (OTP `am_fixed`).
+    /// - `safe_fixed` -> `{{MegaSec,Sec,MicroSec}, [{Pid,Cnt}]}` when fixed,
+    ///   else `false` (OTP `am_safe_fixed`: `os:timestamp()`-style first time).
+    /// - `safe_fixed_monotonic_time` -> `{MonotonicTime, [{Pid,Cnt}]}` when
+    ///   fixed, else `false` (OTP `am_safe_fixed_monotonic_time`).
     pub(crate) fn info_item(&self, key: &str) -> Option<Term> {
         match key {
-            "fixed" | "safe_fixed" | "safe_fixed_monotonic_time" => Some(atom_term("false")),
+            "fixed" => {
+                let fixed = self.fixation.lock().unwrap().is_fixed();
+                Some(atom_term(if fixed { "true" } else { "false" }))
+            }
+            "safe_fixed" => {
+                let fx = self.fixation.lock().unwrap();
+                Some(match fx.fixed_at_now_us {
+                    Some(us) => {
+                        let mega = (us / 1_000_000_000_000) as i64;
+                        let sec = ((us / 1_000_000) % 1_000_000) as i64;
+                        let micro = (us % 1_000_000) as i64;
+                        let now =
+                            Term::tuple(vec![Term::int(mega), Term::int(sec), Term::int(micro)]);
+                        Term::tuple(vec![now, fx.procs_list_term()])
+                    }
+                    None => atom_term("false"),
+                })
+            }
+            "safe_fixed_monotonic_time" => {
+                let fx = self.fixation.lock().unwrap();
+                Some(match fx.fixed_at_mono_ns {
+                    Some(ns) => Term::tuple(vec![Term::int(ns), fx.procs_list_term()]),
+                    None => atom_term("false"),
+                })
+            }
             _ => self
                 .info_items()
                 .into_iter()

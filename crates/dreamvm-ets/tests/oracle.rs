@@ -561,7 +561,7 @@ fn oracle_select_match_all() {
             .unwrap();
     }
     let head = tuple(vec![atom_term("_"), atom_term("_")]);
-    let clause = tuple(vec![head, nil(), atom_term("$_")]);
+    let clause = tuple(vec![head, nil(), list(vec![atom_term("$_")])]);
     let spec = list(vec![clause]);
     let result = reg.select(&tid, &owner, &spec).unwrap();
     let items = term_to_list_vec(&result);
@@ -585,7 +585,7 @@ fn oracle_select_with_guard_filters() {
     }
     let head = tuple(vec![atom_term("$1"), atom_term("_")]);
     let guard = tuple(vec![atom_term(">"), atom_term("$1"), int(3)]);
-    let clause = tuple(vec![head, list(vec![guard]), atom_term("$_")]);
+    let clause = tuple(vec![head, list(vec![guard]), list(vec![atom_term("$_")])]);
     let spec = list(vec![clause]);
     let result = reg.select(&tid, &owner, &spec).unwrap();
     let items = term_to_list_vec(&result);
@@ -629,7 +629,7 @@ fn oracle_select_map_pattern_subset_match_and_body_construct() {
     ]);
     let head = tuple(vec![atom_term("$1"), map_pat]);
     let body = tuple(vec![tuple(vec![atom_term("$1"), atom_term("$2")])]);
-    let clause = tuple(vec![head, nil(), body]);
+    let clause = tuple(vec![head, nil(), list(vec![body])]);
     let result = reg.select(&tid, &owner, &list(vec![clause])).unwrap();
 
     let mut items = term_to_list_vec(&result);
@@ -687,7 +687,7 @@ fn oracle_select_is_integer_guard_matches_bignum() {
     .unwrap();
     let head = tuple(vec![atom_term("$1"), atom_term("_")]);
     let guard = tuple(vec![atom_term("is_integer"), atom_term("$1")]);
-    let clause = tuple(vec![head, list(vec![guard]), atom_term("$_")]);
+    let clause = tuple(vec![head, list(vec![guard]), list(vec![atom_term("$_")])]);
     let spec = list(vec![clause]);
     let result = reg.select(&tid, &owner, &spec).unwrap();
     let items = term_to_list_vec(&result);
@@ -719,7 +719,7 @@ fn oracle_select_is_number_guard_matches_bignum() {
     .unwrap();
     let head = tuple(vec![atom_term("$1"), atom_term("_")]);
     let guard = tuple(vec![atom_term("is_number"), atom_term("$1")]);
-    let clause = tuple(vec![head, list(vec![guard]), atom_term("$_")]);
+    let clause = tuple(vec![head, list(vec![guard]), list(vec![atom_term("$_")])]);
     let spec = list(vec![clause]);
     let result = reg.select(&tid, &owner, &spec).unwrap();
     let items = term_to_list_vec(&result);

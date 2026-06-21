@@ -846,6 +846,36 @@ fn shim_update_counter_3(
         .map_err(|e| e.into_exception())
 }
 
+fn shim_update_element_4(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .update_element_default(&args[0], caller, args[1].clone(), &args[2], args[3].clone())
+        .map_err(|e| e.into_exception())
+}
+
+fn shim_update_counter_4(
+    caller: &ErlPid,
+    args: &[Term],
+    ets: &RwLock<EtsRegistry>,
+) -> Result<Term, Exception> {
+    debug_assert_eq!(args.len(), 4);
+    ets.read()
+        .expect("ets registry lock poisoned")
+        .update_counter(
+            &args[0],
+            caller,
+            args[1].clone(),
+            &args[2],
+            Some(args[3].clone()),
+        )
+        .map_err(|e| e.into_exception())
+}
+
 fn shim_select_count_2(
     caller: &ErlPid,
     args: &[Term],
@@ -1727,6 +1757,20 @@ pub static ETS_BIF_REGISTRY: &[EtsBifEntry] = &[
     },
     EtsBifEntry {
         module: "ets",
+        function: "update_element",
+        arity: 4,
+        cost: 5,
+        func: shim_update_element_4,
+    },
+    EtsBifEntry {
+        module: "ets",
+        function: "update_counter",
+        arity: 4,
+        cost: 5,
+        func: shim_update_counter_4,
+    },
+    EtsBifEntry {
+        module: "ets",
         function: "whereis",
         arity: 1,
         cost: 5,
@@ -2090,8 +2134,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn registry_has_exactly_55_entries() {
-        // 55 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
+    fn registry_has_exactly_57_entries() {
+        // 57 BIFs: new/2, insert/2, insert_new/2, all/0, lookup/2,
         // delete/1, delete/2, delete_object/2, member/2, tab2list/1,
         // first/1, next/2, last/1, prev/2, first_lookup/1, last_lookup/1,
         // next_lookup/2, prev_lookup/2, delete_all_objects/1, info/1,
@@ -2099,14 +2143,15 @@ mod tests {
         // select_reverse/3, select_reverse/1, slot/2, select_delete/2,
         // match_delete/2, match_object/2, match_object/3, match_object/1,
         // match/2, match/3, match/1, select_replace/2, lookup_element/3,
-        // lookup_element/4, give_away/3, update_element/3, update_counter/3,
-        // whereis/1, select_count/2, rename/2, take/2, safe_fixtable/2,
-        // setopts/2, match_spec_compile/1, is_compiled_ms/1, match_spec_run/2,
-        // repair_continuation/2, tab2file/2, tab2file/3, file2tab/1.
+        // lookup_element/4, give_away/3, update_element/3, update_element/4,
+        // update_counter/3, update_counter/4, whereis/1, select_count/2,
+        // rename/2, take/2, safe_fixtable/2, setopts/2, match_spec_compile/1,
+        // is_compiled_ms/1, match_spec_run/2, repair_continuation/2,
+        // tab2file/2, tab2file/3, file2tab/1.
         assert_eq!(
             ETS_BIF_REGISTRY.len(),
-            55,
-            "ETS_BIF_REGISTRY must contain exactly 55 entries"
+            57,
+            "ETS_BIF_REGISTRY must contain exactly 57 entries"
         );
     }
 

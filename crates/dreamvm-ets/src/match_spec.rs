@@ -1793,8 +1793,14 @@ fn compile_body(t: &Term) -> Result<Expr, String> {
                 .expect("non-empty checked above");
             compile_expr(&last)
         }
-        // Bare-Expr form: kept for internal callers that build specs directly.
-        _ => compile_expr(t),
+        // A non-list body is illegal in both ETS and trace dialects: OTP's
+        // `db_match_compile` requires the body to be a proper list of
+        // expressions (`erl_db_util.c` -- the body is iterated as a list and a
+        // non-list term yields a compile error -> `badarg`). A bare atom,
+        // integer, or tuple here is malformed user input, not a 1-element body.
+        // Verified against OTP 29.0.1: `ets:select(T, [{'_',[],not_a_list}])`,
+        // `[{'_',[],5}]`, and `[{'_',[],{{ok}}}]` all raise `error:badarg`.
+        _ => Err("match-spec body must be a list of expressions".to_string()),
     }
 }
 
@@ -3560,6 +3566,16 @@ mod tests {
 
     // Build a match spec term: [{Head, Guards, Body}]
     fn build_spec(head: Term, guards: Vec<Term>, body: Term) -> Term {
+        // OTP match-spec bodies are always `[Expr]` lists. For test readability
+        // many call sites pass a bare expression (e.g. `atom("$1")`); wrap it so
+        // the resulting spec is the OTP-legal single-element-body form. A body
+        // that is already a list (cons or nil) is passed through unchanged so
+        // tests exercising the literal `[]` / `[E1,E2]` / improper-list cases
+        // keep their exact shape.
+        let body = match body.view() {
+            ReprView::Cons(_, _) | ReprView::Nil => body,
+            _ => list(vec![body]),
+        };
         let guards_list = list(guards);
         let clause = tuple(vec![head, guards_list, body]);
         list(vec![clause])
@@ -3986,9 +4002,9 @@ mod tests {
     #[test]
     fn first_matching_clause_wins() {
         let head1 = tuple(vec![int(1)]);
-        let clause1 = tuple(vec![head1, nil(), int(100)]);
+        let clause1 = tuple(vec![head1, nil(), list(vec![int(100)])]);
         let head2 = tuple(vec![atom("_")]);
-        let clause2 = tuple(vec![head2, nil(), int(999)]);
+        let clause2 = tuple(vec![head2, nil(), list(vec![int(999)])]);
         let spec_term = list(vec![clause1, clause2]);
         let spec = compile_match_spec(&spec_term).unwrap();
 

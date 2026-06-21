@@ -449,6 +449,15 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::db_proc_dead`
     /// (lines 1550-1650), called from the process exit path.
     pub fn handle_owner_exit(&mut self, owner: &ErlPid) -> Vec<(ErlPid, Term)> {
+        // A `safe_fixtable/2` fix may be held by ANY process, not just the
+        // owner, and OTP clears a process's fixes when it dies. This hook fires
+        // on every process exit, so drop the exiting pid's fixes from every
+        // table before the owner-transfer/destroy pass below.
+        for arc in self.tables.values() {
+            let t = arc.read().unwrap();
+            t.fixation.lock().unwrap().drop_proc(owner);
+        }
+
         let owned_ids: Vec<TableId> = self
             .tables
             .iter()
@@ -1504,6 +1513,44 @@ impl EtsRegistry {
         }
     }
 
+    /// `ets:update_element/4` -- like `/3`, but when the key is absent the
+    /// `default` tuple is inserted first (its key-element overridden by the
+    /// lookup `key`, exactly as `update_counter/4` does) and the update then
+    /// applies to it, always returning atom `true`.
+    ///
+    /// Raises `error:badarg` if the table is a `bag`/`duplicate_bag`, any
+    /// position is out of range or equals the key position, the default is not
+    /// a tuple, or the default tuple is too short to hold the key position.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_db.c::ets_update_element_4` ->
+    /// `do_update_element`. The default object is inserted with its key element
+    /// overridden by the lookup key (the default tuple's own key value is
+    /// irrelevant), matching `update_counter/4`. Verified against OTP 29.0.1:
+    ///   ets:update_element(T, k, {2,a}, {other,x,y,z}) -> true, tab=[{k,a,y,z}]
+    pub fn update_element_default(
+        &self,
+        tid: &Term,
+        caller: &ErlPid,
+        key: Term,
+        pos_val: &Term,
+        default: Term,
+    ) -> Result<Term, EtsError> {
+        let updates = parse_pos_val_list(pos_val)?;
+        let arc = self.resolve(tid)?;
+        let t = arc.read().unwrap();
+        t.check_write(caller)?;
+        if !t.member(&key) {
+            let keyed_default = default_with_key(&default, key.clone(), t.options.keypos)?;
+            t.insert_one(keyed_default)?;
+        }
+        // The key now exists, so update_element returns `true` (or raises a
+        // position badarg, matching OTP's validation against the inserted row).
+        match t.update_element(&key, &updates)? {
+            true => Ok(atom_term("true")),
+            false => Ok(atom_term("false")),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // ets:update_counter/3 and ets:update_counter/4
     // -----------------------------------------------------------------------
@@ -1907,15 +1954,25 @@ impl EtsRegistry {
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_read(caller)?;
-        drop(t);
 
         // Validate: Fix must be true or false.
-        match atom_name_str(fix).as_deref() {
-            Some("true") | Some("false") => {}
+        let do_fix = match atom_name_str(fix).as_deref() {
+            Some("true") => true,
+            Some("false") => false,
             _ => return Err(EtsError::BadArg),
-        }
+        };
 
-        // No-op: DREAM's snapshot-based traversal is fixation-free.
+        // DREAM's snapshot-based traversal is fixation-FREE, so fixing has no
+        // effect on how a traversal runs. But OTP exposes the fixation state
+        // through `ets:info/2` (`fixed`/`safe_fixed`/`safe_fixed_monotonic_time`)
+        // and real code reads + pattern-matches those keys, so the logical state
+        // is tracked here to keep the introspection contract OTP-identical.
+        let mut fixation = t.fixation.lock().unwrap();
+        if do_fix {
+            fixation.fix(caller);
+        } else {
+            fixation.unfix(caller);
+        }
         Ok(atom_term("true"))
     }
 
@@ -2670,15 +2727,19 @@ fn build_match_delete_spec(pattern: &Term) -> Term {
 /// Build a match spec term `[{Pattern, [], '$$'}]`.
 fn build_dollar_dollar_spec(pattern: &Term) -> Term {
     use crate::match_spec::vec_to_list;
-    let body = atom_term("$$");
+    // OTP `ms_from_pattern('$$', Pattern)` builds `[{Pattern, [], ['$$']}]` --
+    // the body is a single-element LIST, not a bare atom. See `ets:match/2`.
+    let body = vec_to_list(vec![atom_term("$$")]);
     let clause = Term::tuple(vec![pattern.clone(), Term::nil(), body]);
     vec_to_list(vec![clause])
 }
 
-/// Build a match spec term `[{Pattern, [], '$_'}]`.
+/// Build a match spec term `[{Pattern, [], ['$_']}]`.
 fn build_dollar_underscore_spec(pattern: &Term) -> Term {
     use crate::match_spec::vec_to_list;
-    let body = atom_term("$_");
+    // OTP `ms_from_pattern('$_', Pattern)` builds `[{Pattern, [], ['$_']}]`.
+    // See `ets:match_object/2`.
+    let body = vec_to_list(vec![atom_term("$_")]);
     let clause = Term::tuple(vec![pattern.clone(), Term::nil(), body]);
     vec_to_list(vec![clause])
 }
@@ -3718,7 +3779,7 @@ mod tests {
             .unwrap();
         // Match spec: [{{'_','_'}, [], '$_'}] -- match all 2-tuples, return object.
         let head = tuple(vec![atom("_"), atom("_")]);
-        let clause = tuple(vec![head, Term::nil(), atom("$_")]);
+        let clause = tuple(vec![head, Term::nil(), list_term(vec![atom("$_")])]);
         let spec = list_term(vec![clause]);
         let result = reg.select(&tid, &owner, &spec).unwrap();
         let list = term_to_list(&result).unwrap();
@@ -3740,7 +3801,11 @@ mod tests {
         // Match spec: [{{'$1','_'}, [{'>', '$1', 3}], '$_'}] -- key > 3.
         let head = tuple(vec![atom("$1"), atom("_")]);
         let guard = tuple(vec![atom(">"), atom("$1"), int(3)]);
-        let clause = tuple(vec![head, list_term(vec![guard]), atom("$_")]);
+        let clause = tuple(vec![
+            head,
+            list_term(vec![guard]),
+            list_term(vec![atom("$_")]),
+        ]);
         let spec = list_term(vec![clause]);
         let result = reg.select(&tid, &owner, &spec).unwrap();
         let list = term_to_list(&result).unwrap();
@@ -4864,7 +4929,11 @@ mod tests {
         let tid = id.to_term();
         // Match-all spec with body `true`.
         let head = tuple(vec![atom("_"), atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![atom("true")]),
+        ])]);
         let result = reg.select_count(&tid, &owner, &spec).unwrap();
         assert!(
             matches!(result.view(), ReprView::Int(0)),
@@ -4886,7 +4955,11 @@ mod tests {
                 .unwrap();
         }
         let head = tuple(vec![atom("_"), atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![atom("true")]),
+        ])]);
         let result = reg.select_count(&tid, &owner, &spec).unwrap();
         assert!(
             matches!(result.view(), ReprView::Int(4)),
@@ -5214,7 +5287,11 @@ mod tests {
     fn match_spec_compile_valid_spec_returns_reference() {
         let mut reg = EtsRegistry::new();
         let head = tuple(vec![atom("$1"), atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("$1")])]);
+        let spec = list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![atom("$1")]),
+        ])]);
         let compiled = reg.match_spec_compile(&spec).unwrap();
         assert!(
             matches!(compiled.view(), ReprView::Ref(_)),
@@ -5323,7 +5400,11 @@ mod tests {
         let mut reg = EtsRegistry::new();
         let caller = make_pid(1);
         let head = tuple(vec![atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![atom("true")]),
+        ])]);
         let compiled = reg.match_spec_compile(&spec).unwrap();
         let result = reg
             .match_spec_run(&Term::nil(), &caller, &compiled)
@@ -5368,7 +5449,11 @@ mod tests {
         }
         // Build a continuation via select/3 with limit 2.
         let head = tuple(vec![atom("_"), atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("$_")])]);
+        let spec = list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![atom("$_")]),
+        ])]);
         let select_result = reg.select3(&tid, &owner, &spec, 2).unwrap();
         // select/3 returns {[...], Continuation}.
         let ReprView::Tuple(pair) = select_result.view() else {
@@ -5390,7 +5475,11 @@ mod tests {
     fn repair_continuation_end_of_table_passthrough() {
         let reg = EtsRegistry::new();
         let head = tuple(vec![atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![atom("true")]),
+        ])]);
         let eot = atom("$end_of_table");
         let result = reg.repair_continuation(&eot, &spec).unwrap();
         assert!(
@@ -5404,7 +5493,11 @@ mod tests {
     fn repair_continuation_malformed_cont_raises_badarg() {
         let reg = EtsRegistry::new();
         let head = tuple(vec![atom("_")]);
-        let spec = list_term(vec![tuple(vec![head, Term::nil(), atom("true")])]);
+        let spec = list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![atom("true")]),
+        ])]);
         let bad_cont = atom("not_a_continuation");
         let result = reg.repair_continuation(&bad_cont, &spec);
         assert_eq!(result, Err(EtsError::BadArg));
@@ -5445,7 +5538,11 @@ mod tests {
     /// Build a `'$_'` match-all spec for 2-tuple objects.
     fn match_all_spec_2() -> Term {
         let head = tuple(vec![atom("$1"), atom("$2")]);
-        list_term(vec![tuple(vec![head, Term::nil(), atom("$_")])])
+        list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![atom("$_")]),
+        ])])
     }
 
     /// `select_reverse/2` on `ordered_set` returns objects in descending key
