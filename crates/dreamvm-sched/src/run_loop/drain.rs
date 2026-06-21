@@ -2944,7 +2944,20 @@ impl Scheduler {
                         // this in `rp->u.initial` at spawn time
                         // (`erts/emulator/beam/erl_bif_info.c`
                         // `ERTS_PI_IX_INITIAL_CALL`).
-                        proc.initial_call = Some(initial_call_mfa);
+                        //
+                        // A fun spawn (`spawn/1`, `spawn_opt(F, _)`,
+                        // `spawn_monitor/1`) pre-seeds `initial_call` to
+                        // `{erlang, apply, 2}` at the BIF site -- OTP lowers
+                        // those to `spawn(erlang, apply, [F, []])` and records
+                        // `{erlang, apply, 2}`, NOT the closure's own
+                        // `{Mod, '-fun-name-', 0}`. The direct-dispatch
+                        // SpawnIntent::Mfa here carries the closure MFA so the
+                        // child lands on the fun body, so only adopt the
+                        // dispatch MFA when no OTP-visible initial_call was
+                        // pre-seeded.
+                        if proc.initial_call.is_none() {
+                            proc.initial_call = Some(initial_call_mfa);
+                        }
                     }
                     // Enqueue at the FRONT of the priority sub-queue so the
                     // child runs before any process that was already runnable

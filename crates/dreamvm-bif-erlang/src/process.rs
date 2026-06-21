@@ -1455,6 +1455,8 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(intent);
     }
+    // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
+    seed_fun_initial_call(table, &child_erl);
 
     // set_on_spawn / set_on_first_spawn: propagate parent trace flags + tracer.
     // No link here, so set_on_link does not apply (`link = false`).
@@ -1512,6 +1514,30 @@ fn fun_apply_mfa(fun_or_mf: &Term) -> (Term, Term, Term) {
     // args = [Fun, []]
     let mfa_args = Term::cons(fun_or_mf.clone(), Term::cons(Term::nil(), Term::nil()));
     (mfa_mod, mfa_fun, mfa_args)
+}
+
+/// Pre-seed `process_info(Pid, initial_call)` to `{erlang, apply, 2}` for a
+/// fun-form spawn (`spawn/1`, `spawn_link/1`, `spawn_opt/2`, `spawn_monitor/1`).
+///
+/// OTP lowers `spawn(F)` -> `spawn(erlang, apply, [F, []])` and records
+/// `{erlang, apply, 2}` in `rp->u.initial`, NOT the closure's defining
+/// `{Mod, '-fun-name-', 0}`. DREAM dispatches the closure body directly via a
+/// `SpawnIntent::Mfa` carrying the closure MFA, so without this pre-seed the
+/// scheduler's drain would record the closure MFA -- a divergence recon /
+/// observer_cli / the shell's `i()` observe when identifying a fun-spawned
+/// process. `drain_spawn_intents` only adopts the dispatch MFA when
+/// `initial_call` is still unset, so this pre-seed wins.
+///
+/// OTP source: `erts/preloaded/src/erlang.erl` `spawn/1` (lowering rule) +
+/// `erts/emulator/beam/erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL`.
+fn seed_fun_initial_call(table: &mut ProcessTable, child: &ErlPid) {
+    if let (Ok(m), Ok(f)) = (
+        table.atom_table().intern("erlang"),
+        table.atom_table().intern("apply"),
+    ) && let Some(proc) = table.get_mut(child)
+    {
+        proc.initial_call = Some((m, f, 2));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1632,6 +1658,8 @@ fn bif_spawn_link_1(
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(SpawnIntent::mfa(mod_idx, fun_idx, env));
     }
+    // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
+    seed_fun_initial_call(table, &child_erl);
 
     // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link, the
     // spawn links): propagate parent trace flags + tracer to the child.
@@ -2234,6 +2262,8 @@ fn bif_spawn_opt_2(
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(intent);
     }
+    // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
+    seed_fun_initial_call(table, &child_erl);
 
     // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
     // the `link` option is present): propagate parent trace flags + tracer.

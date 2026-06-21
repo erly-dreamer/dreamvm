@@ -634,6 +634,64 @@ fn spawn_opt_2_return_shape_bare_pid_vs_monitor_pair() {
     assert_pid_ref_pair(&monitored);
 }
 
+// `process_info(Child, initial_call)` for a fun spawn must be `{erlang,
+// apply, 2}` -- NOT the closure's own `{Mod, '-fun-name-', 0}`.
+//
+// OTP 29.0.1 probe:
+//   P = spawn(fun() -> receive stop -> ok end end),
+//   process_info(P, initial_call) -> {initial_call, {erlang, apply, 2}}
+//
+// OTP lowers `spawn(F)` / `spawn_opt(F, _)` -> `spawn(erlang, apply, [F, []])`
+// and records `{erlang, apply, 2}` in `rp->u.initial`
+// (`erl_bif_info.c::ERTS_PI_IX_INITIAL_CALL`). recon / observer_cli / the
+// shell's `i()` read this to identify a process; the earlier DREAM divergence
+// surfaced the closure's lowered `{Mod, '-spawned-0-', 0}` instead, which would
+// mislabel every fun-spawned worker in those tools. `spawn/3` (an explicit MFA)
+// still reports the literal `{M, F, A}` -- covered by `process_bifs.rs`.
+#[test]
+fn process_info_initial_call_for_fun_spawn_is_erlang_apply_2() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    let child = call_proc(
+        &bt,
+        "spawn_opt",
+        2,
+        &p,
+        &[zero_arity_fun(), Term::nil()],
+        &mut pt,
+    )
+    .expect("spawn_opt/2 []");
+    assert_is_pid(&child);
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[child.clone(), atom_term("initial_call")],
+        &mut pt,
+    )
+    .expect("process_info initial_call must not raise");
+
+    // {initial_call, {erlang, apply, 2}}
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(outer) if outer.len() == 2 => {
+            assert_eq!(outer[0], atom_term("initial_call"));
+            match outer[1].view() {
+                ReprView::Tuple(mfa) if mfa.len() == 3 => {
+                    assert_eq!(mfa[0], atom_term("erlang"), "module must be erlang");
+                    assert_eq!(mfa[1], atom_term("apply"), "function must be apply");
+                    assert_eq!(mfa[2], int(2), "arity must be 2 (apply/2)");
+                }
+                other => panic!("initial_call value must be {{erlang, apply, 2}}, got {other:?}"),
+            }
+        }
+        other => panic!("expected {{initial_call, MFA}}, got {other:?}"),
+    }
+}
+
 // OTP 29.0.1 probe:
 //   spawn_opt(F, [{monitor, [{alias, demonitor}]}]) -> {<0.87.0>, #Ref<>}
 //   spawn_opt(F, [{monitor, []}])                   -> {Pid, Ref}
