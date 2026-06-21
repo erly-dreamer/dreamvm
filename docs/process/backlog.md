@@ -925,9 +925,14 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   read straddling the active-once re-arm), not a framing/crypto fault. Tracked
   with the escalated Gate-2 dispatch-cliff item; do NOT re-open as a
   crypto/negotiation bug (`dream_ssh_client_handshakes_against_otp_daemon` stays
-  `#[ignore]`d on it). Clean follow-on: wire the TLS reader
-  (`dreamvm-bif-ssl::spawn_tls_socket_reader`) to the same `SocketDeliveryWaker`
-  the gen_tcp reader uses.
+  `#[ignore]`d on it). NOTE: the active-mode reader-waker seam itself is wired
+  and verified -- the TLS reader (`dreamvm-bif-ssl::spawn_tls_socket_reader`)
+  pokes the same per-VM `SocketDeliveryWaker` the gen_tcp reader does, and an
+  idle-parked `{active, once}` owner is woken promptly under the real
+  `Scheduler::run_entry` loop (regression
+  `crates/dreamvm/tests/tcp_active_idle_park_liveness.rs`, OTP 29.0.1
+  differential `{delivered, ~800}`). So the residual ssh stall is the
+  single-scheduler dispatch-cliff above, NOT a missing active-mode delivery wake.
 - **Ranch echo round-trip probe** -- static investigation complete;
   B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
   ordered blockers. Once both land, un-ignore the ranch probe and

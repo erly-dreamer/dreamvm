@@ -1160,6 +1160,18 @@ static HTTPD_CGI_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_cgi_probe
 static TCP_ACTIVE_ONCE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/tcp_active_once_probe.beam");
 
 // ---------------------------------------------------------------------------
+// tcp_active_idle_park_liveness: active-mode delivery when the owner genuinely
+// parks idle. The peer delays ~800 ms before sending, so the owner (armed
+// {active, once} and blocked in receive) drains the run queue and the
+// scheduler parks idle. Pins the active-mode reader-waker seam under the real
+// `Scheduler::run_entry` loop -- the idle path that exposed the TLS-acceptor
+// liveness bug, which `BootExecutor`'s has_trap_waiting re-poll masks.
+// Source: sources/tcp_active_idle_park_liveness.erl.
+// ---------------------------------------------------------------------------
+static TCP_ACTIVE_IDLE_PARK_LIVENESS_BEAM: &[u8] =
+    include_bytes!("../fixtures/tcp_active_idle_park_liveness.beam");
+
+// ---------------------------------------------------------------------------
 // tcp_active_controlling_process_probe: controlling_process + active-mode.
 // Tests the acceptor -> handler ownership transfer + {active, once} path.
 // Source: sources/tcp_active_controlling_process_probe.erl.
@@ -1889,6 +1901,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "httpd_cgi_probe" => HTTPD_CGI_PROBE_BEAM,
         // Isolated active-mode socket delivery probe.
         "tcp_active_once_probe" => TCP_ACTIVE_ONCE_PROBE_BEAM,
+        "tcp_active_idle_park_liveness" => TCP_ACTIVE_IDLE_PARK_LIVENESS_BEAM,
         // controlling_process + active-mode probe.
         "tcp_active_controlling_process_probe" => TCP_ACTIVE_CONTROLLING_PROCESS_PROBE_BEAM,
         // connect/4 + send + {active, once} + receive probe (httpc_handler scenario).
@@ -2275,6 +2288,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // loader registry-determinism test see two fixtures for one module.
         // Access its bytes via fixture_bytes("systools_relup_mod_v2").
         "tcp_active_controlling_process_probe",
+        "tcp_active_idle_park_liveness",
         "tcp_active_once_probe",
         "tcp_active_wait_infinity_probe",
         "tcp_active_with_trap_waiting",

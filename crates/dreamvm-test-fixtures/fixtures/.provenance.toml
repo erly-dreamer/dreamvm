@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-21T00:43:47Z"
-git_commit   = "47dfae3a5e9bef9d95d183ac7bbc0245855c5c41"
+generated_at = "2026-06-21T02:15:49Z"
+git_commit   = "3926047f8bfcadb21fc2e20dd7803bf3371de281"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -235,6 +235,7 @@ systools_relup_extra = "dca14db6db18c4821529a04baf82da37e843df713b4e157e4722d166
 systools_relup_mod = "390739d2db059503d99b7880bce7db40ccbbcbffbe60b51942d07c829cf1bf9e"
 systools_relup_mod_v2 = "e8aa4d4194bda105b4479b5f4d107b9cf4a5bcf60538af54bda600db8fa2a282"
 tcp_active_controlling_process_probe = "bd154dc281fd6ecd98490ba57b734a8d59a46bd749f0a8e43f952614bd568aab"
+tcp_active_idle_park_liveness = "ad0e509b44c4281b82c31f446767ee8546bcbb027e02aa0c3a156667519ce9b2"
 tcp_active_once_probe = "9f3f95b0cb03b7830f583fbeb6d212ba241dbd9c564f7f45a154defb11f40b9c"
 tcp_active_wait_infinity_probe = "5240e01dc46a36becd51b0d261a30726317e3dc7d617980e4c8ef4e823cb21a2"
 tcp_active_with_trap_waiting = "f2dbc955ec6aedc0c8d88eda245bd7ef4b352aae0851936b1616b53bc5f9fc40"
