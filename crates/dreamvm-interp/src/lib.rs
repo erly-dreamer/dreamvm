@@ -3398,6 +3398,45 @@ fn dispatch_file_bif(
         bif_table: &dreamvm_bif_erlang::BifTable,
     ) -> Option<Result<Term, Exception>> {
         let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+        // Copy-onto-self: OTP's file_server copy handler opens the source
+        // `[read,binary]`, then opens the dest `[write,binary]` -- the dest
+        // open truncates the file to empty BEFORE any bytes are read. When
+        // source and dest are the same file this empties it and copies 0
+        // bytes, so `file:copy(F, F)` yields `{ok, 0}` and leaves `F` empty
+        // (true for /2 and /3, any ByteCount; probed OTP 29.0.1). DREAM's
+        // fast-path reads the source first, so it would otherwise preserve
+        // the content -- a silent BEAM divergence. Detect the same-file case
+        // by canonicalising both paths and, when they match, truncate the
+        // dest and return `{ok, 0}` to mirror OTP exactly. Distinct-path
+        // copies (the ct_logs consumer) skip this branch entirely.
+        //
+        // OTP source: lib/kernel/src/file_server.erl handle_call({copy,...}).
+        if let (Some(src_path), Some(dst_path)) = (term_to_string(source), term_to_string(dest))
+            && let (Ok(src_canon), Ok(dst_canon)) = (
+                std::fs::canonicalize(&src_path),
+                std::fs::canonicalize(&dst_path),
+            )
+            && src_canon == dst_canon
+        {
+            // Same file: mirror OTP's open-dest-for-write truncation.
+            return match std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&dst_canon)
+            {
+                Ok(_) => Some(Ok(Term::tuple(vec![atom("ok"), Term::from(0i64)]))),
+                // Dest unwritable (e.g. read-only): OTP's `[write]` open fails
+                // the same way -- `{error, eacces}` etc.
+                Err(e) => {
+                    let reason = match e.kind() {
+                        std::io::ErrorKind::PermissionDenied => "eacces",
+                        std::io::ErrorKind::NotFound => "enoent",
+                        _ => "eio",
+                    };
+                    Some(Ok(Term::tuple(vec![atom("error"), atom(reason)])))
+                }
+            };
+        }
         let bytes = match delegate(bif_table, "read_file", std::slice::from_ref(source)) {
             Some(Ok(t)) => match t.view() {
                 ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
@@ -32267,6 +32306,139 @@ mod tests {
         );
         let written = std::fs::read(&dst).expect("read dst");
         assert_eq!(written, content);
+    }
+
+    // Build a unique temp path under /tmp keyed on pid + nanos, so parallel
+    // test runs never collide on a shared fixed filename.
+    fn unique_temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "dream_copy_self_{}_{}_{:?}.bin",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    // Copy-onto-self: file:copy(F, F) must match OTP 29.0.1 -- the dest is
+    // opened `[write]` (truncating) before the source is read, so the file is
+    // EMPTIED and the result is {ok, 0}. DREAM's read-first fast-path used to
+    // preserve the content + return {ok, N} (silent BEAM divergence). This is
+    // the failing-first differential: it fails on the pre-fix fast-path and
+    // passes once the same-file truncate branch lands.
+    //
+    // OTP oracle (escript, OTP 29.0.1):
+    //   write "abcdefgh"; file:copy(F, F) -> {ok, 0}; file:read_file(F) = {ok, <<>>}
+    #[test]
+    fn dispatch_file_bif_copy2_onto_self_truncates_to_zero_like_otp() {
+        let bif_table = BifTable::new();
+        let content = b"abcdefgh";
+        let f = unique_temp_path("c2");
+        std::fs::write(&f, content).expect("write src");
+
+        let path_term = || -> Term { Term::binary(f.to_str().unwrap().as_bytes().to_vec()) };
+        let args = vec![path_term(), path_term()];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 2);
+
+        let Some(Ok(term)) = result else {
+            panic!("expected Some(Ok(_)), got {result:?}");
+        };
+        let ReprView::Tuple(elems) = term.view() else {
+            panic!("expected tuple, got {term:?}");
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "first element must be ok, got {:?}",
+            elems[0]
+        );
+        assert!(
+            matches!(elems[1].view(), ReprView::Int(0)),
+            "copy-onto-self byte count must be 0 (OTP truncates dest first), got {:?}",
+            elems[1]
+        );
+        // The file must be EMPTY, matching OTP's open-truncate-then-read order.
+        let after = std::fs::read(&f).expect("read after copy");
+        assert!(
+            after.is_empty(),
+            "copy-onto-self must leave the file empty like OTP, got {after:?}"
+        );
+        let _ = std::fs::remove_file(&f);
+    }
+
+    // Copy-onto-self via /3 with a byte limit: OTP still returns {ok, 0} and
+    // empties the file (the dest-write truncation happens regardless of the
+    // ByteCount). Probed OTP 29.0.1: file:copy(F, F, 3) -> {ok, 0}, file empty.
+    #[test]
+    fn dispatch_file_bif_copy3_onto_self_truncates_to_zero_like_otp() {
+        let bif_table = BifTable::new();
+        let content = b"abcdefgh";
+        let f = unique_temp_path("c3");
+        std::fs::write(&f, content).expect("write src");
+
+        let path_term = || -> Term { Term::binary(f.to_str().unwrap().as_bytes().to_vec()) };
+        let args = vec![path_term(), path_term(), Term::from(3i64)];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 3);
+
+        let Some(Ok(term)) = result else {
+            panic!("expected Some(Ok(_)), got {result:?}");
+        };
+        let ReprView::Tuple(elems) = term.view() else {
+            panic!("expected tuple, got {term:?}");
+        };
+        assert!(
+            matches!(elems[1].view(), ReprView::Int(0)),
+            "copy/3-onto-self byte count must be 0 regardless of limit, got {:?}",
+            elems[1]
+        );
+        let after = std::fs::read(&f).expect("read after copy");
+        assert!(
+            after.is_empty(),
+            "copy/3-onto-self must leave the file empty like OTP, got {after:?}"
+        );
+        let _ = std::fs::remove_file(&f);
+    }
+
+    // Regression: distinct source/dest copy must STILL preserve the full
+    // content + byte count (the ct_logs priv-file consumer depends on this).
+    // The same-file truncate branch must not touch this path.
+    #[test]
+    fn dispatch_file_bif_copy2_distinct_paths_preserves_content() {
+        let bif_table = BifTable::new();
+        let content = b"abcdefgh";
+        let src = unique_temp_path("dist_src");
+        let dst = unique_temp_path("dist_dst");
+        std::fs::write(&src, content).expect("write src");
+        let _ = std::fs::remove_file(&dst);
+
+        let mk =
+            |p: &std::path::Path| -> Term { Term::binary(p.to_str().unwrap().as_bytes().to_vec()) };
+        let args = vec![mk(&src), mk(&dst)];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 2);
+
+        let Some(Ok(term)) = result else {
+            panic!("expected Some(Ok(_)), got {result:?}");
+        };
+        let ReprView::Tuple(elems) = term.view() else {
+            panic!("expected tuple, got {term:?}");
+        };
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "first element must be ok, got {:?}",
+            elems[0]
+        );
+        assert!(
+            matches!(elems[1].view(), ReprView::Int(n) if n == content.len() as i64),
+            "distinct-path copy byte count must be {}, got {:?}",
+            content.len(),
+            elems[1]
+        );
+        let written = std::fs::read(&dst).expect("read dst");
+        assert_eq!(written, content, "distinct-path copy must preserve content");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
     }
 
     // -----------------------------------------------------------------------
