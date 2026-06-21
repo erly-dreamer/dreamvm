@@ -895,6 +895,65 @@ Deferred:
   via `load_report/2` with pre-built term). Fix tracks the Gate-2
   dispatch lever.
 
+### Headless observability data backends: observer_backend / etop / os_mon (2026-06-21)
+
+Deep differential sweep of the observer/etop/os_mon DATA collection
+paths vs OTP 29.0.1. Differential test: `dream_observer_backend_osmon_diff`
+(3 test functions, all green).
+
+Surfaces swept:
+- **`observer_backend:procs_info/1`** -- CLEAN. Chunk-delivery protocol
+  correct; reassembled list non-empty.
+- **`observer_backend:etop_collect/1`** -- CLEAN. `#etop_info` record
+  (9-element tuple, tag + 8 fields) and `#etop_proc_info` (8-element
+  tuple) match OTP exactly on arity, field types, and memi key set
+  (`total`/`processes`/`ets`/`atom`/`code`/`binary`).
+- **`observer_backend:fetch_stats/2`** -- CLEAN. Periodic stats loop
+  delivers `{stats, 1, SchedWallTime, {{input,In},{output,Out}}, MemList}`
+  matching OTP message shape.
+- **`os_mon` application** -- CLEAN. `application:ensure_all_started(os_mon)`
+  starts cleanly (DREAM's `os_mon:init/1` intercept returns an empty
+  child list so the supervisor boots with no C-port children);
+  `application:stop(os_mon)` stops cleanly.
+- **`memsup:get_memory_data/0`** (with os_mon running) -- KNOWN
+  DOCUMENTED DEVIATION. OTP returns `{Total, Alloc, {WorstPid, Bytes}}`
+  from a live process scan; DREAM returns `{Total, Alloc, undefined}`
+  (system-only shape). The triple arity + Total/Alloc plausibility are
+  asserted; Worst is not compared. Tracked in backlog
+  (`## Known deviations` section of `docs/crates/dreamvm-bif-os-mon.md`).
+- **`memsup:get_system_memory_data/0`** -- CLEAN. All required keys
+  present (`total_memory`, `free_memory`, `system_total_memory`, plus
+  `available_memory`, `buffered_memory`, `cached_memory`, `total_swap`,
+  `free_swap`); `system_total_memory == total_memory` on Linux.
+- **`memsup:get_os_wordsize/0`** -- CLEAN. Returns 64 on x86_64.
+- **`memsup:get_check_interval/0`, `get_sysmem_high_watermark/0`,
+  `get_procmem_high_watermark/0`, `get_helper_timeout/0`** -- CLEAN.
+  All return OTP default-config integers.
+- **`disksup:get_disk_data/0`** -- CLEAN. Non-empty list of
+  `{Id::string(), KiBTotal, Capacity%}` with root mount `"/"` present.
+- **`disksup:get_disk_info/0`** -- CLEAN. Non-empty list of
+  `{Id, KiBTotal, KiBAvailable, Capacity%}` with `KiBAvailable <= KiBTotal`.
+- **`disksup:get_disk_info/1`** (single path) -- CLEAN. Returns a
+  single-entry list for a valid path.
+- **`disksup:get_check_interval/0`, `get_almost_full_threshold/0`** --
+  CLEAN. Return `1_800_000` and `80` respectively.
+- **`cpu_sup:avg1/0`, `avg5/0`, `avg15/0`, `nprocs/0`** -- CLEAN.
+  Non-negative integers (sunify-scaled for avgs; total-process-count
+  for nprocs).
+- **`cpu_sup:util/0`** -- CLEAN. Returns a float in `0.0..100.0`.
+- **`cpu_sup:util/1` with `[]`** -- CLEAN. Returns `{all, Busy::float(),
+  NonBusy::float(), []}` with `Busy + NonBusy ~= 100.0`.
+- **`cpu_sup:util/1` with `[detailed]`** -- CLEAN. Returns
+  `{[CPUIDs], [{State::atom(), Pct::float()}], [{State::atom(), Pct::float()}], []}`.
+  CPU IDs list is NOT the atom `all`; it is the list of integer CPU
+  indices (verified against OTP source and live oracle).
+- **`cpu_sup:util/1` with `[per_cpu]`** -- CLEAN. Returns
+  `[{CPUId::int(), Busy::float(), NonBusy::float(), []}]`.
+- **`etop:start/1` text report** (sort=memory, sort=reductions) -- CLEAN.
+  Column header line contains `Pid`, `Reds`, `Memory`, `MsgQ`, `Current`;
+  separator and report-header lines match OTP format. Sort ordering
+  confirmed correct (highest-memory / most-reductions process at top).
+
 ### Stdlib data-structure differential sweep (2026-06-14)
 
 Empirical differential sweep of the collection/data-structure surface
