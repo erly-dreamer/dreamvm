@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-20T21:57:41Z"
-git_commit   = "864b90085a0646325f69eb8382f4fced2e26cbba"
+generated_at = "2026-06-21T00:43:47Z"
+git_commit   = "47dfae3a5e9bef9d95d183ac7bbc0245855c5c41"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -243,6 +243,7 @@ tcp_two_active_sockets_probe = "aed4f934c9000d9ac1a3a3b19d44243f1ce6501d37e491c1
 telemetry_attach_many_probe = "52d18e9ac5a8c267db57a24203f3e9d9ee15dd103c59ed774bc0630f314e4295"
 telemetry_handler_fire_probe = "f85b3ff03156b7c089ade28217a6f28e088c4b967e70c1c860d1d7216faaf70a"
 timetrap_SUITE = "f579d6eb7056962ba08649c7a07fc1c0a19091b761f884c49665f84694dea787"
+tls_acceptor_failed_handshake_liveness = "37f1478f4b8c2af57a3ee3db04004b7f5741f428f3e42fdb48a912f157d5e3b1"
 tpl_tail_call = "fe8cae188892f242c5dcad53825253863f69a59a35783d0ce9faa1acfaa3fb44"
 tpl_xmod_callee = "9bab2d6bf47951ef781bfd64db0da7fbf5a862f59c91609d7480b23435dc9269"
 tpl_xmod_driver = "70e64fa475d30cea950407207feb352231c67b3775399334016ea6ed04c52f9b"

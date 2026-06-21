@@ -2858,8 +2858,19 @@ impl Scheduler {
             // that create a Scheduler without tokio). We only take the async
             // path when a runtime is already active so we never accidentally
             // block_on from inside another async context (which would panic).
+            //
+            // Trap-completion extension: a process parked `TrapWaiting` on an
+            // async-I/O BIF (`ssl:transport_accept`/`recv`, `gen_tcp:connect`)
+            // owns no port and may own no active-mode socket registration (a
+            // passive acceptor never arms `{active, _}`), so neither gate above
+            // fires and the park would blind-`thread::sleep` to the timer
+            // deadline, never noticing the trap resolve. `trap_io` pokes
+            // `socket_delivery_notify` the instant its future resolves, so also
+            // enter the async select (and listen on that notify) whenever a trap
+            // is in flight -- this is the persistent-TLS-acceptor liveness fix.
             let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
-            if (!self.io.port_table.is_empty() || has_sockets)
+            let has_traps = self.has_pending_traps();
+            if (!self.io.port_table.is_empty() || has_sockets || has_traps)
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let port_notify = Arc::clone(self.io.port_table.data_notify());
@@ -2942,7 +2953,15 @@ impl Scheduler {
         // the unit-level fix for the idle-scheduler `{active, once}` stall that
         // blocks ssh handshakes.
         let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
-        if (!self.io.port_table.is_empty() || multi_sched || has_sockets)
+        // Trap-completion wakeup: a process parked `TrapWaiting` on an async-I/O
+        // BIF may own neither a port nor an active-mode socket registration (a
+        // passive TLS acceptor never arms `{active, _}`). `trap_io` pokes
+        // `socket_delivery_notify` when its future resolves, so also take the
+        // async-select path -- and listen on that notify -- whenever a trap is
+        // in flight, instead of blind-`thread::sleep`ing out `max_wait_ms` (the
+        // persistent-TLS-acceptor liveness fix).
+        let has_traps = self.has_pending_traps();
+        if (!self.io.port_table.is_empty() || multi_sched || has_sockets || has_traps)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let port_notify = Arc::clone(self.io.port_table.data_notify());

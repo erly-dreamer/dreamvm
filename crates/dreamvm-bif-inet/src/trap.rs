@@ -37,6 +37,7 @@ use std::pin::Pin;
 
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_resources::async_bif;
+use dreamvm_resources::socket_delivery;
 use dreamvm_term::Term;
 
 /// Drive a blocking-I/O future as an async-BIF trap.
@@ -77,7 +78,32 @@ where
         // In-scheduler slot: spawn the I/O work as a tokio task and wrap the
         // JoinHandle. The JoinHandle is already-ready by the time the
         // scheduler polls the trap future with a noop waker (Q1 closure).
-        let join_handle = handle.spawn(fut);
+        //
+        // Trap-completion wake (the persistent-acceptor liveness fix): the
+        // scheduler only re-polls `pending_trap` futures at the top of a
+        // `run_one` slot. When the run queue drains with the only live work
+        // parked `TrapWaiting` AND a `receive ... after T` timer is pending, the
+        // scheduler parks in `park_until_next_timer` / `do_park_until_next_timer`
+        // -- whose select (and `thread::sleep` fallback) waits on port-data and
+        // socket-delivery notifies but NOT on trap completion. A trap that
+        // resolves mid-park would then go unnoticed until the timer deadline
+        // fires (multi-second `transport_accept`/`recv` timeouts), so a
+        // persistent TLS acceptor whose handshake just failed never re-runs its
+        // next `transport_accept` -- the listener goes deaf. Reuse the socket-
+        // delivery wakeup seam (the same `socket_delivery_notify` those parks
+        // already select on): fire the registry's fan-out waker the instant the
+        // I/O future resolves, BEFORE the JoinHandle becomes ready, so every
+        // parked scheduler wakes and its next `resume_completed_traps` poll sees
+        // the now-ready handle. Captured on-slot (the registry is installed in
+        // this slot); the handle is `Send + Sync` and shares the registry's
+        // waker list, so a scheduler that installs its notify later is still
+        // woken. An empty waker list (bare-unit / off-slot) is a no-op.
+        let wake = socket_delivery::waker();
+        let join_handle = handle.spawn(async move {
+            let result = fut.await;
+            wake.wake();
+            result
+        });
         let trap_future: Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>> =
             Box::pin(async move {
                 match join_handle.await {

@@ -1188,6 +1188,12 @@ static RANCH_ACCEPTOR_MODEL_ECHO_BEAM: &[u8] =
     include_bytes!("../fixtures/ranch_acceptor_model_echo.beam");
 
 // ---------------------------------------------------------------------------
+// sources/tls_acceptor_failed_handshake_liveness.erl.
+// ---------------------------------------------------------------------------
+static TLS_ACCEPTOR_FAILED_HANDSHAKE_LIVENESS_BEAM: &[u8] =
+    include_bytes!("../fixtures/tls_acceptor_failed_handshake_liveness.beam");
+
+// ---------------------------------------------------------------------------
 // tcp_active_wait_infinity_probe: tests {active, once} with 'after infinity'.
 // Mirrors the gen_server loop's 'after infinity' receive path.
 // Source: sources/tcp_active_wait_infinity_probe.erl.
@@ -1890,6 +1896,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // ranch 2.2.0 acceptor model over gen_tcp (accept + controlling_process
         // handoff + passive recv/send echo loop).
         "ranch_acceptor_model_echo" => RANCH_ACCEPTOR_MODEL_ECHO_BEAM,
+        // Persistent TLS acceptor liveness after a failed handshake: the loop
+        // must keep accepting new connections after a client is rejected.
+        "tls_acceptor_failed_handshake_liveness" => TLS_ACCEPTOR_FAILED_HANDSHAKE_LIVENESS_BEAM,
         // {active, once} with 'after infinity' receive (gen_server loop scenario).
         "tcp_active_wait_infinity_probe" => TCP_ACTIVE_WAIT_INFINITY_PROBE_BEAM,
         // Two simultaneous active-mode sockets (httpc_handler + httpd_request_handler).
