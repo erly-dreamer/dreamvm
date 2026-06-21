@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-21T04:18:36Z"
-git_commit   = "df1368671b7acda134a9a174697d015581374d1a"
+generated_at = "2026-06-21T05:19:23Z"
+git_commit   = "d8f4df54ad54f8f3529d4bf182e9599f3bcba315"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -156,6 +156,7 @@ inets_with_active_check = "b25b4f1687693c374eff760649fbf364e18d8d8c5a7a3ae655e99
 json_decode_unicode = "4607d2d9d73db41abc3996ce0244e41931d9387b0d153067df6c7cac35f56750"
 json_differential = "c05050020f9b6ac79d9c69090adf609e07af396d0acdd5cb44721df9a66003f4"
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
+kill_uncatchable_in_receive = "af3ac07d48610a03061966240f605615133dfbdedb91144ccc4c53d448e760ff"
 logger_calls = "c73d6a0eae8fe41d861abca97b93ba54377961e15947ee7e80cf88ef98531c22"
 logger_olp_probe = "96c254663e9c15dd2be144cc7438f475a04037dcc08642231b01376c974116e1"
 mailbox_cap_fifo_intact = "794fd2c8594967072d208fb297d883cf2e6ef6f1d29869ed14ad4cd731156467"

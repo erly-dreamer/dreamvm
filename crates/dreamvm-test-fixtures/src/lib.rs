@@ -821,6 +821,14 @@ static UNLINK_ACK_PROTOCOL_BEAM: &[u8] = include_bytes!("../fixtures/unlink_ack_
 /// exit-signal handler: `unlinking` link -> `ignore = destroy = 1`.
 static UNLINK_KILL_SEVER_BEAM: &[u8] = include_bytes!("../fixtures/unlink_kill_sever.beam");
 
+/// kill_uncatchable_in_receive: an `exit(Child, kill)` to a process parked in a
+/// `receive` (with or without `after`) must terminate it UNTRAPPABLY -- never as
+/// a catchable `exit:killed` an enclosing `try` can swallow. The supervisor
+/// force-kill escalation path. OTP `erl_proc_sig_queue.c:4768-4782`:
+/// `erts_set_self_exiting(c_p, killed)`, bypassing the catch stack (EXF_PANIC).
+static KILL_UNCATCHABLE_IN_RECEIVE_BEAM: &[u8] =
+    include_bytes!("../fixtures/kill_uncatchable_in_receive.beam");
+
 /// error_handler flag: set process_flag(error_handler, M); call undefined function.
 /// OTP `bif.c::process_flag_2` am_error_handler arm; `beam_common.c::call_error_handler`.
 static ERROR_HANDLER_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/error_handler_flag.beam");
@@ -1741,6 +1749,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "unicode_conv_wrapper" => UNICODE_CONV_WRAPPER_BEAM,
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
         "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
+        "kill_uncatchable_in_receive" => KILL_UNCATCHABLE_IN_RECEIVE_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
         "process_info_cross_stacktrace" => PROCESS_INFO_CROSS_STACKTRACE_BEAM,
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
@@ -2201,6 +2210,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "json_decode_unicode",
         "json_differential",
         "jump_test",
+        "kill_uncatchable_in_receive",
         "logger_calls",
         "logger_olp_probe",
         "mailbox_cap_fifo_intact",
