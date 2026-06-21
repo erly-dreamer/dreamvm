@@ -176,18 +176,27 @@ pub struct ListenerState {
     /// accepted descriptor inherits the listen socket's options). `inets`'
     /// httpd acceptor relies on this: it opens its listen socket with `binary`
     /// and reads each accepted connection as a binary without re-setting mode.
-    binary_mode: bool,
+    ///
+    /// The full open-time soft-option set the listen socket was created with.
+    /// Every socket this listener `accept`s inherits the whole set (`{mode, _}`,
+    /// `{packet, _}`, `{header, _}`, `{buffer, _}`, ...), matching OTP's
+    /// accepted-descriptor option inheritance: `ranch`/`cowboy` and `inets`
+    /// httpd open the listen socket with `{packet, _}` / `binary` and read each
+    /// accepted connection without re-setting those options. DREAM previously
+    /// inherited only `{mode, _}`, so an accepted socket under a `{packet, N}`
+    /// listener stayed raw and never reassembled framed messages.
+    soft_opts: SoftOpts,
 }
 
 impl ListenerState {
     /// Wrap a `TcpListener` in `ListenerState`, recording the owning pid and the
-    /// `binary | list` mode the listen socket was opened with (inherited by
-    /// every socket this listener `accept`s).
+    /// full open-time soft-option set the listen socket was created with
+    /// (inherited by every socket this listener `accept`s).
     ///
     /// `owner` is the process that called `gen_tcp:listen/2` (captured from the
     /// scheduler slot via `async_bif::current_pid()`). `None` for off-slot
     /// construction (unit tests).
-    pub fn new(listener: TcpListener, owner: Option<Pid>, binary_mode: bool) -> Self {
+    pub fn new(listener: TcpListener, owner: Option<Pid>, soft_opts: SoftOpts) -> Self {
         let local_addr = listener
             .local_addr()
             .expect("TcpListener::local_addr must succeed on a bound listener");
@@ -196,14 +205,13 @@ impl ListenerState {
             local_addr,
             owner: std::sync::Mutex::new(owner),
             async_ref: std::sync::atomic::AtomicU16::new(0),
-            binary_mode,
+            soft_opts,
         }
     }
 
-    /// The `binary | list` mode (`true` == binary) the listen socket was opened
-    /// with; the mode each accepted socket inherits.
-    pub(crate) fn binary_mode(&self) -> bool {
-        self.binary_mode
+    /// The full open-time soft-option set every accepted socket inherits.
+    pub(crate) fn soft_opts(&self) -> SoftOpts {
+        self.soft_opts.clone()
     }
 
     /// Mint the next async-operation reference for *this* listener.
@@ -400,6 +408,111 @@ pub(crate) struct SocketInner {
     /// each binary-mode payload into a list prefix. `http`/`http_bin` payloads
     /// are tuples and unaffected.
     pub(crate) header: Arc<std::sync::atomic::AtomicU32>,
+    /// Live byte / packet counters backing `inet:getstat/1,2`.
+    ///
+    /// Lives on `SocketInner` (not `SocketState`) because both the passive
+    /// `recv`/`send` BIFs and the off-thread active-mode reader hold only a
+    /// `SocketInner` clone; the counters must be reachable from every delivery
+    /// path. OTP keeps the equivalent counters per descriptor
+    /// (`erts/emulator/drivers/common/inet_drv.c`: `recv_oct`, `recv_cnt`,
+    /// `recv_max`, `send_oct`, `send_cnt`, `send_max`).
+    pub(crate) stats: Arc<SocketStats>,
+}
+
+/// Per-socket byte / packet counters backing `inet:getstat/1,2`.
+///
+/// All fields are monotonic since the socket was opened. `*_oct` is the total
+/// byte count, `*_cnt` the call count, `*_max` the largest single transfer.
+/// Updated under `Relaxed` ordering: the counters are advisory statistics, not
+/// a synchronisation point, so the cheapest atomic ordering is correct (a read
+/// racing a concurrent transfer may observe either the pre- or post-increment
+/// value, exactly as OTP's lock-free `getstat` snapshot does).
+#[derive(Debug, Default)]
+pub(crate) struct SocketStats {
+    pub(crate) recv_oct: std::sync::atomic::AtomicU64,
+    pub(crate) recv_cnt: std::sync::atomic::AtomicU64,
+    pub(crate) recv_max: std::sync::atomic::AtomicU64,
+    pub(crate) send_oct: std::sync::atomic::AtomicU64,
+    pub(crate) send_cnt: std::sync::atomic::AtomicU64,
+    pub(crate) send_max: std::sync::atomic::AtomicU64,
+}
+
+/// An immutable snapshot of a socket's [`SocketStats`] counters, taken for one
+/// `inet:getstat` call. Derived fields (`*_avg`) are computed from the raw
+/// counters at snapshot time; `recv_dvi` / `send_pend` are reported as `0`
+/// (DREAM does not model the inet driver's mean-deviation estimator or a
+/// userspace send queue -- `write_all` flushes synchronously, so nothing pends).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StatsSnapshot {
+    pub(crate) recv_oct: u64,
+    pub(crate) recv_cnt: u64,
+    pub(crate) recv_max: u64,
+    pub(crate) send_oct: u64,
+    pub(crate) send_cnt: u64,
+    pub(crate) send_max: u64,
+}
+
+impl StatsSnapshot {
+    /// `recv_avg` = `recv_oct / recv_cnt` (integer division, 0 when no receives),
+    /// matching OTP's running-average rounding closely enough for the snapshot.
+    pub(crate) fn recv_avg(&self) -> u64 {
+        if self.recv_cnt == 0 {
+            0
+        } else {
+            self.recv_oct / self.recv_cnt
+        }
+    }
+
+    /// `send_avg` = `send_oct / send_cnt` (integer division, 0 when no sends).
+    pub(crate) fn send_avg(&self) -> u64 {
+        if self.send_cnt == 0 {
+            0
+        } else {
+            self.send_oct / self.send_cnt
+        }
+    }
+}
+
+impl SocketStats {
+    /// Take an immutable snapshot of every counter for one `getstat` call.
+    pub(crate) fn snapshot(&self) -> StatsSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        StatsSnapshot {
+            recv_oct: self.recv_oct.load(Relaxed),
+            recv_cnt: self.recv_cnt.load(Relaxed),
+            recv_max: self.recv_max.load(Relaxed),
+            send_oct: self.send_oct.load(Relaxed),
+            send_cnt: self.send_cnt.load(Relaxed),
+            send_max: self.send_max.load(Relaxed),
+        }
+    }
+
+    /// Record one completed receive of `n` bytes: bump `recv_oct` by `n`,
+    /// `recv_cnt` by one, and raise `recv_max` to `n` if larger. A zero-byte
+    /// transfer (EOF) is not counted, matching OTP's `recv_cnt` (incremented
+    /// only on a non-empty delivery).
+    pub(crate) fn record_recv(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = n as u64;
+        self.recv_oct.fetch_add(n, Relaxed);
+        self.recv_cnt.fetch_add(1, Relaxed);
+        self.recv_max.fetch_max(n, Relaxed);
+    }
+
+    /// Record one completed send of `n` bytes. Symmetric to [`Self::record_recv`].
+    pub(crate) fn record_send(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = n as u64;
+        self.send_oct.fetch_add(n, Relaxed);
+        self.send_cnt.fetch_add(1, Relaxed);
+        self.send_max.fetch_max(n, Relaxed);
+    }
 }
 
 /// Packet-framing mode for the `packet` inet option.
@@ -649,6 +762,7 @@ impl SocketState {
                 // Default list, mirroring SoftOpts::default().binary_mode (OTP
                 // gen_tcp defaults to list mode; `binary` flips it true).
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                stats: Arc::new(SocketStats::default()),
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
@@ -660,23 +774,26 @@ impl SocketState {
         }
     }
 
-    /// Set the `{mode, binary | list}` flag on a freshly-created socket,
-    /// honouring the `binary` / `list` / `{mode, _}` option passed to
-    /// `gen_tcp:connect/3,4` (and inherited from the listen socket by `accept`).
+    /// Replace the whole soft-option set on a freshly-created socket, honouring
+    /// the full open-time option list (`{mode, _}`, `{packet, _}`, `{header, _}`,
+    /// ...) passed to `gen_tcp:connect/3,4` -- or inherited from the listen
+    /// socket by `accept`.
     ///
     /// OTP applies the open-time option list to the new descriptor before any
     /// data flows; DREAM's `connect`/`accept` create the `SocketState` with the
-    /// list-mode default (matching `gen_tcp`) and then call this to apply an
-    /// explicit `binary`. Required for real consumers: `inets` opens its httpc
-    /// client and httpd acceptor sockets with `binary` at connect/listen time
-    /// (`http_transport:connect/4`, `lib/inets/.../http_transport.erl:70`) and
-    /// never re-sets the mode via a later `setopts`, so a dropped open-time
-    /// `binary` makes httpc parse the response as a charlist and fail.
+    /// defaults (list mode, raw packet, matching `gen_tcp`) and then call this to
+    /// seed the open-time set. Required for real consumers: `inets` opens its
+    /// httpc client and httpd acceptor sockets with `binary` at connect/listen
+    /// time (`http_transport:connect/4`, `lib/inets/.../http_transport.erl:70`)
+    /// and `ranch`/`cowboy` open the listen socket with `{packet, _}`; neither
+    /// re-sets those via a later `setopts`, so a dropped open-time option makes
+    /// the socket misparse the stream.
     ///
-    /// Goes through [`Self::update_soft_opts`] so the `soft_opts` store and the
-    /// reader-visible [`SocketInner::binary_mode`] mirror stay in lock-step.
-    pub(crate) fn set_binary_mode(&self, binary: bool) {
-        self.update_soft_opts(|so| so.binary_mode = binary);
+    /// Routes through [`Self::update_soft_opts`] so the `soft_opts` store and the
+    /// reader-visible mirrors (`packet_mode`, `binary_mode`, `header`) stay in
+    /// lock-step.
+    pub(crate) fn set_soft_opts(&self, opts: SoftOpts) {
+        self.update_soft_opts(|so| *so = opts);
     }
 
     /// Clone the inner socket handles so the caller can drive async operations
@@ -923,6 +1040,10 @@ pub fn spawn_socket_reader(
                     break;
                 }
                 Ok(n) => {
+                    // Count the wire bytes read for `inet:getstat` (OTP counts
+                    // at the driver read level, before framing). One read event
+                    // == one `recv_cnt` increment, matching the driver.
+                    inner.stats.record_recv(n);
                     // Frame the freshly-read bytes the same way passive `recv`
                     // does, so the active-mode message payload is byte-identical
                     // to the passive result. The current packet mode is read
@@ -1209,7 +1330,12 @@ pub async fn socket_send(inner: &SocketInner, data: Vec<u8>) -> Result<(), std::
     use tokio::io::AsyncWriteExt;
     let mut wh = inner.write_half.lock().await;
     match &mut *wh {
-        Some(s) => s.write_all(&data).await,
+        Some(s) => {
+            let n = data.len();
+            s.write_all(&data).await?;
+            inner.stats.record_send(n);
+            Ok(())
+        }
         None => Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
             "socket is closed",
@@ -1264,10 +1390,12 @@ pub async fn socket_recv(inner: &SocketInner, length: usize) -> Result<Vec<u8>, 
                         Err(_elapsed) => break,      // No more immediately-ready bytes.
                     }
                 }
+                inner.stats.record_recv(out.len());
                 Ok(out)
             } else {
                 let mut buf = vec![0u8; length];
                 s.read_exact(&mut buf).await?;
+                inner.stats.record_recv(buf.len());
                 Ok(buf)
             }
         }
@@ -1611,6 +1739,7 @@ pub async fn socket_recv_framed(
                 "connection closed",
             ));
         }
+        inner.stats.record_recv(n);
         leftover.extend_from_slice(&chunk[..n]);
         if let Some(frame) = try_extract_frame(&mut leftover, &mode) {
             return Ok(frame);
@@ -1667,6 +1796,7 @@ pub(crate) async fn socket_recv_http(
                     "connection closed",
                 ));
             }
+            inner.stats.record_recv(n);
             leftover.extend_from_slice(&chunk[..n]);
             if let Some(l) = try_extract_line(&mut leftover) {
                 break l;

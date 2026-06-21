@@ -33,7 +33,11 @@ BIF list:
 - `gen_tcp:listen/2` -- create a listening TCP socket.
 - `gen_tcp:accept/1,2` -- accept an inbound connection.
 - `gen_tcp:connect/3,4` -- outbound TCP connect.
-- `gen_tcp:send/2` -- send bytes on a connected socket.
+- `gen_tcp:send/2` -- send bytes on a connected socket. Under `{packet, 1|2|4}`
+  the payload is framed with an N-byte big-endian length header (matching OTP's
+  `inet_drv` `tcp_send`); the named modes (`line`, `sunrm`, ...) and raw send
+  unframed. Over-width payloads truncate the length to the header width rather
+  than erroring (OTP `300 & 0xFF` for `{packet, 1}`).
 - `gen_tcp:recv/2,3` -- receive bytes from a connected socket.
 - `gen_tcp:shutdown/2`, half-close read, write, or both directions.
 - `gen_tcp:close/1` -- close a socket.
@@ -45,7 +49,26 @@ BIF list:
   `{error, einval}`). The ssl sibling aligns (A7 hygiene: it wraps the same
   einval in `{options, {socket_options, Entry, einval}}`).
 - `inet:getopts/2` -- get socket options.
+- `inet:getstat/1,2` -- live per-socket byte/packet counters (`recv_oct`,
+  `recv_cnt`, `recv_max`, `send_oct`, `send_cnt`, `send_max`; `recv_avg`/
+  `send_avg` derived; `recv_dvi`/`send_pend` reported as `0`). Intercepted as a
+  BIF because OTP's `inet:getstat` delegates to `prim_inet:getstat`, guarded
+  `when is_port(S)` -- DREAM sockets are resources (`is_port/1` is `false`), so
+  the prim_inet clause never matches and the call would otherwise crash with
+  `function_clause`. A listen socket reports all-zero (never transfers); a
+  closed socket or unknown stat name yields `{error, einval}`.
 - `inet:peername/1`, `inet:sockname/1` -- address info.
+
+Open-time soft options (`{mode, _}`, `{packet, _}`, `{header, _}`, ...) passed
+to `connect/3,4` and `listen/2` are applied to the descriptor before any data
+flows (OTP `inet:con_opt/tcp_opt`). The listen socket records its full open-time
+soft-option set on `ListenerState`, and every `accept`ed socket inherits it --
+so a `{packet, line}` / `{packet, 2}` listener hands each accepted connection a
+correctly-framed socket without a later `setopts`, matching OTP's
+accepted-descriptor option inheritance (ranch/cowboy and inets httpd rely on
+this). The open-time option list is folded into an owned `SoftOpts` on the
+scheduler thread (the caller's `opts` term must not be walked from the
+off-thread connect/accept trap task).
 
 This covers the surface exercised by Cowboy/Bandit HTTP accept loops
 and Phoenix Channels WebSocket upgrades.

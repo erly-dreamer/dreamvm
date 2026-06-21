@@ -537,25 +537,48 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
 /// list, applying OTP's left-to-right / last-write-wins ordering.
 ///
 /// `binary` / `list` are aliases for `{mode, binary}` / `{mode, list}`
-/// (`inet:con_add`, `inet.erl:3130`). Returns `true` for binary, `false` for
-/// list. The default is **list** -- OTP's `gen_tcp` default mode -- so an opts
-/// list with no mode option yields `false`. Non-list/garbage opts (handled
-/// elsewhere with a `badarg`) leave the default in place here.
+/// Fold an open-time option list into a [`SoftOpts`], applying every soft
+/// inet-driver entry (`{mode, _}`, `{packet, _}`, `{header, _}`, `{buffer, _}`,
+/// ...) in list order (last write wins per key) onto the defaults.
 ///
-/// Honoured at open time because consumers set mode on the open call and never
-/// re-set it: `inets`' `http_transport:connect/4` prepends `binary` to the
-/// connect opts (`lib/inets/src/http_lib/http_transport.erl:70`) and reads the
-/// response as a binary without a later `setopts({mode, _})`.
-fn binary_mode_from_opts(opts: &Term) -> bool {
-    let mut mode = false; // OTP gen_tcp default: list.
+/// Honoured at open time because consumers set these on the open call and never
+/// re-set them: a `gen_tcp:connect(_, _, [binary, {packet, 4}])` socket frames
+/// every send/recv with a 4-byte length prefix from the first byte (OTP applies
+/// the open-time option list to the descriptor before any data flows), and
+/// `inets`' `http_transport:connect/4` prepends `binary` and reads the response
+/// without a later `setopts({mode, _})`. DREAM previously applied only
+/// `{mode, _}` at open time, so an open-time `{packet, N}` was silently dropped
+/// and the socket stayed raw -- breaking every length-prefixed protocol that
+/// frames on the connect/accept/listen option list rather than a later
+/// `setopts`.
+///
+/// Called on the scheduler thread (the caller's `opts` is a process-heap term
+/// and must not be walked from an off-thread trap task); the returned owned
+/// `SoftOpts` is what gets moved into the connect/accept driver future or stored
+/// on the `ListenerState` for accepted-socket inheritance.
+///
+/// OTP: `inet:con_opt/3` / `inet:tcp_opt/4` apply the full option list to the
+/// descriptor at `connect`/`listen`/`accept` time (`lib/kernel/src/inet.erl`).
+fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
+    let mut built = crate::resource::SoftOpts::default();
     let mut current = opts;
     while let ReprView::Cons(cell_h, cell_t) = current.view() {
-        if let Ok(SetoptsEntry::Soft(SoftOptSet::BinaryMode(b))) = parse_setopts_entry(cell_h) {
-            mode = b;
+        if let Ok(SetoptsEntry::Soft(set)) = parse_setopts_entry(cell_h) {
+            match &set {
+                SoftOptSet::BinaryMode(b) => built.binary_mode = *b,
+                SoftOptSet::Packet(p) => built.packet = p.clone(),
+                SoftOptSet::Buffer(n) => built.buffer = *n,
+                SoftOptSet::DelaySend(b) => built.delay_send = *b,
+                SoftOptSet::PacketSize(n) => built.packet_size = *n,
+                SoftOptSet::Header(n) => built.header = *n,
+                SoftOptSet::Deliver(b) => built.deliver_term = *b,
+                SoftOptSet::HighWatermark(n) => built.high_watermark = *n,
+                SoftOptSet::LowWatermark(n) => built.low_watermark = *n,
+            }
         }
         current = cell_t;
     }
-    mode
+    built
 }
 
 /// Resolve the active-mode a `gen_tcp:connect/3,4` opt list arms the connected
@@ -692,7 +715,10 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "listen", arity = 2, cost = 20)]
 pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     let port: u16 = resolve_port(&port_term)?;
-    let binary_mode = binary_mode_from_opts(&opts);
+    // Capture the full open-time soft-option set so every accepted socket
+    // inherits it (OTP accepted-descriptor option inheritance), not just the
+    // `{mode, _}` flag.
+    let listen_soft_opts = soft_opts_from_opts(&opts);
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
 
@@ -721,7 +747,7 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
             // from the scheduler slot) so the owner-EOL sweep can release the
             // listen fd if this process exits without `gen_tcp:close/1`.
             let owner = async_bif::owning_pid_attribution();
-            let state = Resource::new(ListenerState::new(listener, owner, binary_mode));
+            let state = Resource::new(ListenerState::new(listener, owner, listen_soft_opts));
             let (_key, rref) = register_listener(state);
             Ok(ok_tuple(Term::resource(rref)))
         }
@@ -760,10 +786,10 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
         None => return Err(badarg()),
     };
     // Clone the listener cell inside with_value; drive async outside the closure.
-    // Capture the listener's `binary | list` mode at the same time -- the
-    // accepted socket inherits it (OTP option inheritance).
-    let (cell, binary_mode) = listener_res
-        .with_value(|ls| (ls.clone_inner(), ls.binary_mode()))
+    // Capture the listener's full open-time soft-option set at the same time --
+    // the accepted socket inherits it (OTP option inheritance).
+    let (cell, soft_opts) = listener_res
+        .with_value(|ls| (ls.clone_inner(), ls.soft_opts()))
         .map_err(|_| badarg())?;
 
     // Capture the accepting process pid here, on the scheduler slot, before the
@@ -779,7 +805,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
         match listener_accept(&cell).await {
             Ok((stream, _peer)) => {
                 let state = SocketState::new(stream, owner);
-                state.set_binary_mode(binary_mode);
+                state.set_soft_opts(soft_opts);
                 let (_key, rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
@@ -813,8 +839,8 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
         }
         None => return Err(badarg()),
     };
-    let (cell, binary_mode) = listener_res
-        .with_value(|ls| (ls.clone_inner(), ls.binary_mode()))
+    let (cell, soft_opts) = listener_res
+        .with_value(|ls| (ls.clone_inner(), ls.soft_opts()))
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot (see accept/1).
@@ -835,7 +861,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
         match result {
             Ok((stream, _peer)) => {
                 let state = SocketState::new(stream, owner);
-                state.set_binary_mode(binary_mode);
+                state.set_soft_opts(soft_opts);
                 let (_key, rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
@@ -957,8 +983,8 @@ pub fn bif_prim_inet_async_accept_2(
     // per-descriptor `op_ref`); minting here -- on the scheduler thread, before
     // spawning -- means the caller gets the value synchronously, exactly as
     // OTP's driver does.
-    let (cell, async_ref, binary_mode): (_, u16, bool) = listener_res
-        .with_value(|ls| (ls.clone_inner(), ls.next_async_ref(), ls.binary_mode()))
+    let (cell, async_ref, soft_opts): (_, u16, crate::resource::SoftOpts) = listener_res
+        .with_value(|ls| (ls.clone_inner(), ls.next_async_ref(), ls.soft_opts()))
         .map_err(|_| badarg())?;
 
     // Require a tokio runtime: the spawned accept task needs one. On failure
@@ -1035,7 +1061,7 @@ pub fn bif_prim_inet_async_accept_2(
         let result_elem = match accept_result {
             Ok((stream, _peer)) => {
                 let state = SocketState::new(stream, owner);
-                state.set_binary_mode(binary_mode);
+                state.set_soft_opts(soft_opts);
                 let (_key, accepted_rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(accepted_rref))
             }
@@ -1091,10 +1117,14 @@ pub fn bif_connect_3(host_term: Term, port_term: Term, opts: Term) -> Result<Bif
         _ => return Err(badarg()),
     };
 
-    // Honour the open-time `{mode, binary | list}` option (default list, the
-    // OTP gen_tcp default). inets' httpc opens with `binary` at connect and
-    // never re-sets mode (`http_transport:connect`), so this must apply here.
-    let binary_mode = binary_mode_from_opts(&opts);
+    // Fold the open-time soft options (`{mode, _}`, `{packet, _}`, `{header, _}`,
+    // ...) into a plain `SoftOpts` value HERE, on the scheduler thread: `opts` is
+    // a tagged pointer into the caller's process heap and must not be
+    // dereferenced from the off-thread trap task below (the heap may move/GC).
+    // The resulting owned value is moved into the closure. inets' httpc opens
+    // with `binary` at connect and never re-sets mode (`http_transport:connect`),
+    // so the open-time mode must apply here.
+    let open_soft_opts = soft_opts_from_opts(&opts);
 
     // OTP's `inet:connect_options/2` defaults a connected socket to
     // `{active, true}` (`inet.erl:3087`), so the connecting process receives
@@ -1157,7 +1187,7 @@ pub fn bif_connect_3(host_term: Term, port_term: Term, opts: Term) -> Result<Bif
         match result {
             Ok(stream) => {
                 let state = SocketState::new(stream, owner.clone());
-                state.set_binary_mode(binary_mode);
+                state.set_soft_opts(open_soft_opts);
                 register_and_arm_connected_socket(state, owner, active_mode)
             }
             Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
@@ -1207,10 +1237,12 @@ pub fn bif_connect_4(
         _ => return Err(badarg()),
     };
 
-    // Honour the open-time `{mode, binary | list}` option (default list). This
-    // is the 4-arg form httpc_handler uses (`http_transport:connect/4`, which
-    // prepends `binary`); the mode is set once here and never re-set.
-    let binary_mode = binary_mode_from_opts(&opts);
+    // Fold the open-time soft options into an owned `SoftOpts` HERE, on the
+    // scheduler thread -- `opts` is a process-heap term and must not be walked
+    // from the off-thread trap task below (see `connect/3`). This subsumes the
+    // open-time `{mode, binary | list}` (`http_transport:connect/4` prepends
+    // `binary`); the whole set is applied once and never re-set.
+    let open_soft_opts = soft_opts_from_opts(&opts);
 
     // Connect default `{active, true}` (OTP `connect_options/2`); explicit
     // `{active, _}` overrides. See `connect/3` and
@@ -1271,7 +1303,7 @@ pub fn bif_connect_4(
         match result {
             Ok(stream) => {
                 let state = SocketState::new(stream, owner.clone());
-                state.set_binary_mode(binary_mode);
+                state.set_soft_opts(open_soft_opts);
                 register_and_arm_connected_socket(state, owner, active_mode)
             }
             Err(ConnectError::NxDomain) => error_tuple(Term::atom(crate::atoms::atom_nxdomain())),
@@ -1404,16 +1436,41 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Excep
         Some(res) => res,
         None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
     };
-    // Read both the inner handles and the timeout settings in one with_value call.
-    let (inner_arc, send_timeout_ms, send_timeout_close) = socket_res
+    // Read both the inner handles, the timeout settings, and the framing mode in
+    // one with_value call.
+    let (inner_arc, send_timeout_ms, send_timeout_close, packet) = socket_res
         .with_value(|ss| {
+            let packet = ss.soft_opts().packet;
             (
                 ss.clone_inner(),
                 ss.send_timeout_ms(),
                 ss.send_timeout_close(),
+                packet,
             )
         })
         .map_err(|_| badarg())?;
+
+    // `{packet, 1 | 2 | 4}` frames every send with an N-byte big-endian length
+    // header, matching OTP's `inet_drv` `tcp_send` (the `TCP_PB_1/2/4` write
+    // path). The named modes (`line`, `sunrm`, `cdr`, `asn1`, ...) send raw --
+    // their framing is a read-side concern -- so only `LenPrefix` prepends here.
+    // OTP truncates the length to the header width rather than erroring on
+    // overflow (a 300-byte `{packet, 1}` payload writes length byte `300 & 0xFF`
+    // = 44; probed against OTP 29.0.1), so we take the low N bytes of the
+    // big-endian length.
+    //
+    // OTP source: `erts/emulator/drivers/common/inet_drv.c` `tcp_send` ->
+    // `packet_header_len(desc->packet, len, ...)`.
+    let data = if let Some(FrameMode::LenPrefix(n)) = FrameMode::from_packet_mode(&packet) {
+        let len_be = (data.len() as u32).to_be_bytes();
+        let header = &len_be[len_be.len() - n as usize..];
+        let mut framed = Vec::with_capacity(header.len() + data.len());
+        framed.extend_from_slice(header);
+        framed.extend_from_slice(&data);
+        framed
+    } else {
+        data
+    };
 
     // K1: trap. A send can block on socket write backpressure (a slow peer +
     // full send buffer), so it parks like the other blocking BIFs.
@@ -3010,6 +3067,130 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         .rev()
         .fold(Term::nil(), |tail, head| Term::cons(head, tail));
     Ok(ok_tuple(list))
+}
+
+// ---------------------------------------------------------------------------
+// inet:getstat/1,2
+// ---------------------------------------------------------------------------
+
+/// The default stat key set `inet:getstat/1` reports, in OTP's order.
+///
+/// OTP: `inet:stats/0` (`lib/kernel/src/inet.erl`) -> the `?INET_REQ_GETSTAT`
+/// reply decoded by `prim_inet:decode_stats/1`.
+const DEFAULT_STAT_KEYS: &[&str] = &[
+    "recv_oct",
+    "recv_cnt",
+    "recv_max",
+    "recv_avg",
+    "recv_dvi",
+    "send_oct",
+    "send_cnt",
+    "send_max",
+    "send_avg",
+    "send_pend",
+];
+
+/// `inet:getstat(Socket) -> {ok, [{Stat, Value}]} | {error, Reason}`.
+///
+/// Intercepted as a DREAM BIF because OTP's `inet:getstat/1` delegates to
+/// `prim_inet:getstat/2` guarded `when is_port(S)`, and DREAM sockets are
+/// resources (`is_port/1` is `false`), so the prim_inet clause never matched
+/// and the call crashed with `function_clause`. The full default key set is
+/// returned, matching OTP `inet:getstat/1` -> `getstat(S, stats())`.
+///
+/// OTP: `lib/kernel/src/inet.erl:getstat/1`.
+#[dreamvm_bif_macro::bif(module = "inet", name = "getstat", arity = 1, cost = 3)]
+pub fn bif_getstat_1(socket_term: Term) -> Result<Term, Exception> {
+    let names = DEFAULT_STAT_KEYS
+        .iter()
+        .rev()
+        .fold(Term::nil(), |tail, name| {
+            Term::cons(Term::atom(name.parse().expect("static stat atom")), tail)
+        });
+    getstat_impl(socket_term, names)
+}
+
+/// `inet:getstat(Socket, What) -> {ok, [{Stat, Value}]} | {error, Reason}`.
+///
+/// `What` is a list of stat-name atoms; the reply preserves their order. An
+/// unrecognised name or a closed socket yields `{error, einval}`, matching
+/// OTP's `prim_inet:getstat` (`encode_stats` -> `{error, einval}` on an unknown
+/// stat, and the closed-port `ctl_cmd` failure).
+///
+/// OTP: `lib/kernel/src/inet.erl:getstat/2` -> `prim_inet:getstat/2`.
+#[dreamvm_bif_macro::bif(module = "inet", name = "getstat", arity = 2, cost = 3)]
+pub fn bif_getstat_2(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
+    getstat_impl(socket_term, names_term)
+}
+
+/// Shared body for `inet:getstat/1` and `/2`: resolve the socket's counters and
+/// build the `{ok, [{Stat, Value}]}` reply in the order `names_term` requests.
+fn getstat_impl(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r,
+        _ => return Err(badarg()),
+    };
+
+    // Resolve the live counters. A connected socket carries real counters; a
+    // listen socket never transfers data so reports all-zero (matching OTP). A
+    // handle absent from both tables is closed -> {error, einval}.
+    let snapshot = if let Some(res) = lookup_socket(rref) {
+        res.with_value(|ss| ss.clone_inner().stats.snapshot())
+            .map_err(|_| badarg())?
+    } else if lookup_listener(rref).is_some() {
+        crate::resource::StatsSnapshot::default()
+    } else {
+        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+    };
+
+    // Build the reply in the requested order. Any unrecognised stat name aborts
+    // with {error, einval}, matching OTP's encode_stats throw.
+    let mut pairs: Vec<Term> = Vec::new();
+    let mut current = &names_term;
+    loop {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                let name = match cell_h.view() {
+                    ReprView::Atom(a) => a.atom().as_str().to_string(),
+                    _ => return Ok(error_tuple(Term::atom(crate::atoms::atom_einval()))),
+                };
+                let Some(value) = stat_value(&name, &snapshot) else {
+                    return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                };
+                pairs.push(Term::tuple(vec![cell_h.clone(), Term::from(value as i64)]));
+                current = cell_t;
+            }
+            _ => return Err(badarg()),
+        }
+    }
+
+    let list = pairs
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, head| Term::cons(head, tail));
+    Ok(ok_tuple(list))
+}
+
+/// Resolve one stat-name atom to its counter value, or `None` if the name is
+/// not a recognised `inet:getstat` statistic. `recv_dvi` (mean deviation) and
+/// `send_pend` (userspace send-queue depth) are always `0`: DREAM does not
+/// model the inet driver's deviation estimator, and `socket_send`'s `write_all`
+/// flushes synchronously so nothing pends.
+fn stat_value(name: &str, snap: &crate::resource::StatsSnapshot) -> Option<u64> {
+    Some(match name {
+        "recv_oct" => snap.recv_oct,
+        "recv_cnt" => snap.recv_cnt,
+        "recv_max" => snap.recv_max,
+        "recv_avg" => snap.recv_avg(),
+        "recv_dvi" => 0,
+        "send_oct" => snap.send_oct,
+        "send_cnt" => snap.send_cnt,
+        "send_max" => snap.send_max,
+        "send_avg" => snap.send_avg(),
+        "send_pend" => 0,
+        _ => return None,
+    })
 }
 
 /// Render a boolean as the `true` / `false` atom term.
@@ -6219,7 +6400,11 @@ mod tests {
             })
             .expect("bind ephemeral listener");
         let port = listener.local_addr().expect("local_addr").port();
-        let state = Resource::new(ListenerState::new(listener, Some(owner), false));
+        let state = Resource::new(ListenerState::new(
+            listener,
+            Some(owner),
+            crate::resource::SoftOpts::default(),
+        ));
         let (_key, rref) = register_listener(state);
         (Term::resource(rref), port)
     }
@@ -8556,7 +8741,11 @@ mod tests {
             std::net::TcpListener::bind("127.0.0.1:0").expect("bind throwaway listener");
         std_listener.set_nonblocking(true).expect("set_nonblocking");
         let listener = TcpListener::from_std(std_listener).expect("from_std");
-        let state = Resource::new(ListenerState::new(listener, None, false));
+        let state = Resource::new(ListenerState::new(
+            listener,
+            None,
+            crate::resource::SoftOpts::default(),
+        ));
         Term::resource(state.as_resource_ref())
     }
 

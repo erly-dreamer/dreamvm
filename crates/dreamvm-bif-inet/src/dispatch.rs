@@ -25,10 +25,11 @@ use crate::resolve::{
 };
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
-    bif_controlling_process_2_shim, bif_getopts_2_shim, bif_inet_cancel_monitor_1_shim,
-    bif_inet_close_1_shim, bif_inet_info_1_shim, bif_inet_monitor_1_shim, bif_listen_2_shim,
-    bif_peername_1_shim, bif_port_1_shim, bif_prim_inet_async_accept_2_shim, bif_recv_2_shim,
-    bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_shutdown_2_shim, bif_sockname_1_shim,
+    bif_controlling_process_2_shim, bif_getopts_2_shim, bif_getstat_1_shim, bif_getstat_2_shim,
+    bif_inet_cancel_monitor_1_shim, bif_inet_close_1_shim, bif_inet_info_1_shim,
+    bif_inet_monitor_1_shim, bif_listen_2_shim, bif_peername_1_shim, bif_port_1_shim,
+    bif_prim_inet_async_accept_2_shim, bif_recv_2_shim, bif_recv_3_shim, bif_send_2_shim,
+    bif_setopts_2_shim, bif_shutdown_2_shim, bif_sockname_1_shim,
 };
 use crate::udp::{
     bif_gethostbyname_1_shim, bif_gethostbyname_2_shim, bif_gethostbyname_3_shim,
@@ -245,6 +246,20 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 5,
         func: bif_getopts_2_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "getstat",
+        arity: 1,
+        cost: 3,
+        func: bif_getstat_1_shim,
+    },
+    BifEntry {
+        module: "inet",
+        function: "getstat",
+        arity: 2,
+        cost: 3,
+        func: bif_getstat_2_shim,
     },
     BifEntry {
         module: "inet",
