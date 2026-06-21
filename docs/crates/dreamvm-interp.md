@@ -105,6 +105,19 @@ bytecode -- NOT a qlc-engine bug and NOT a new lever. The fixture compiles with
 `erlc` (the real-world qlc usage: apps ship compiled `.beam`) to isolate the
 engine; closing the source-compile latency is the same JIT/dispatch work tracked
 above. No separate action item.
+>
+> Localized (2026-06-21, fresh-binary re-sweep). `qlc_pt:parse_transform/2`
+> alone is ~170-350x C BEAM (5 clauses 3.26s vs 19ms; 10 clauses 8.5s vs 26ms;
+> the ratio *rises* with clause count because qlc_pt's per-clause work grows).
+> `eprof` over one transform attributes **57% of total time to a single BIF,
+> `lists:member/2`** (the other ~40 functions are each <=1%). It is not an
+> algorithmic regression: a controlled microbench shows DREAM's `lists:member/2`
+> is *linear* but ~31x slower *per element* (~38ns vs ~1.2ns), so qlc_pt's
+> repeated `lists:member` over growing var-accumulator lists compounds into the
+> compile cliff. Same dispatch/BIF constant-factor residual, now with a named
+> hot BIF -- a future perf push can target `lists:member/2` (and the equality
+> path it leans on) specifically. Still NOT a qlc-engine bug; no new action item
+> beyond the dispatch work above.
 
 ## v0.5 K1 -- blocking-I/O BIF trapping + reduction charging
 

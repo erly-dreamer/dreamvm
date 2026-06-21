@@ -23,7 +23,11 @@
 //! rewrite (ETS key constrained to a join variable -> `ets:lookup`), an
 //! explicit `{join, merge}`, three-way, and duplicate-key joins. Options:
 //! `{unique, _}`, `{cache, _}`, `{join, merge}`. `qlc:sort/1,2` (asc / desc /
-//! `{unique, true}`), `qlc:keysort/2,3` (stability + descending).
+//! `{unique, true}` / a custom `{order, Fun}` comparator / the disk-merge-sort
+//! spill path via `{size, 1}` incl. the `{compressed, true}` variant),
+//! `qlc:keysort/2,3` (stability + descending). `qlc:info/2` `{format, string}`
+//! (the optimized plan rendered as Erlang source -- the whole compiled
+//! match-spec reproduced as text).
 //! `qlc:fold/3,4`. Cursors: `qlc:cursor/1,2`, `qlc:next_answers/2` (paging,
 //! exact-boundary empty tail, overshoot, `all_remaining`),
 //! `qlc:delete_cursor/1`, and a cursor driven from a separate process.
@@ -109,6 +113,8 @@ main() ->
     three_way_join(),
     join_merge(),
     sort_ops(),
+    sort_order_fun(),
+    sort_disk_merge(),
     keysort_ops(),
     fold_ops(),
     cursor_paging(),
@@ -185,6 +191,27 @@ sort_ops() ->
     p("sort_asc", qlc:e(qlc:sort(H))),
     p("sort_desc", qlc:e(qlc:sort(H, [{order, descending}]))),
     p("sort_unique", qlc:e(qlc:sort(qlc:q([X || X <- [3,1,2,3,1,2]]), [{unique, true}]))).
+
+%% Custom comparator via {order, Fun}: Fun(A,B) returns true when A should sort
+%% before B. Here `>=` produces a descending order, exercising the user-supplied
+%% comparator path (distinct from the ascending/descending atom orders above).
+sort_order_fun() ->
+    H = qlc:q([X || X <- [5,3,8,1,9,2,7]]),
+    p("sort_order_fun_desc", qlc:e(qlc:sort(H, [{order, fun(A,B) -> A >= B end}]))).
+
+%% The disk-merge sort path: `{size, 1}` forces qlc:sort to spill to a temp file
+%% (the merge-sort-on-disk branch) instead of sorting in memory, and `{compressed,
+%% true}` exercises the compressed temp-file variant. Both must produce the same
+%% fully-ordered result as the in-memory sort. The input is a deterministic
+%% shuffle of 1..200 so the answer is exactly lists:seq(1,200); we assert the
+%% boolean to keep the line node-independent and short.
+sort_disk_merge() ->
+    Shuf = [X || {_, X} <- lists:sort([{erlang:phash2(N, 1000), N} || N <- lists:seq(1, 200)])],
+    H = qlc:q([X || X <- Shuf]),
+    Expected = lists:seq(1, 200),
+    p("sort_disk_size1", qlc:e(qlc:sort(H, [{size, 1}, {tmpdir, "/tmp"}])) =:= Expected),
+    p("sort_disk_compressed",
+      qlc:e(qlc:sort(H, [{size, 1}, {compressed, true}, {tmpdir, "/tmp"}])) =:= Expected).
 
 keysort_ops() ->
     L = [{3,a,z},{1,b,y},{2,c,x},{1,d,w}],
@@ -328,7 +355,13 @@ info_ops() ->
     ets:delete(T),
     %% exact simple plan text (printable-integer list renders as a string)
     HS = qlc:q([X || X <- [1,2,3]]),
-    p("info_exact", lists:flatten(qlc:info(HS))).
+    p("info_exact", lists:flatten(qlc:info(HS))),
+    %% {format, string} renders the optimized plan as an Erlang-source string;
+    %% the ets:match_spec_run/ets:match_spec_compile rewrite over a printable
+    %% list must be byte-identical to OTP. This is the highest-yield exactness
+    %% spot for qlc:info: the entire compiled match-spec is reproduced as text.
+    HF = qlc:q([X || X <- [1,2,3,4,5], X > 2]),
+    p("info_format_string", lists:flatten(qlc:info(HF, [{format, string}]))).
 
 dets_gen() ->
     F = "/tmp/dream_qlc_dets_g_" ++ os:getpid() ++ ".dets",
@@ -495,7 +528,7 @@ fn dream_qlc_engine_matches_otp() {
     // set of result lines. An empty / short result means the driver broke.
     let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &runner, &otp_root);
     assert!(
-        otp_lines.len() >= 45,
+        otp_lines.len() >= 50,
         "sanity: OTP 29.0.1 qlc battery emitted too few lines ({}); the driver \
          likely failed before completing -- output:\n{}",
         otp_lines.len(),
