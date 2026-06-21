@@ -2560,10 +2560,24 @@ fn fun_info_value(closure: &dreamvm_term::FunClosure, key: &str) -> Option<Term>
                 undefined()
             }
         }
-        "pid" => match (is_local, &closure.creator) {
-            (true, Some(pid)) => Term::pid(pid.clone()),
-            _ => undefined(),
-        },
+        "pid" => {
+            if is_local {
+                // OTP `erl_bif_info.c` line 3943-3946:
+                //   case am_pid:
+                //     val = is_local_fun(funp) ? erts_init_process_id : am_undefined;
+                // `erts_init_process_id` is the PID of the OTP `init` process,
+                // always <0.0.0> (nonode@nohost, id=0, serial=0, creation=0).
+                // DREAM returns the same constant regardless of which process
+                // created the fun; the actual `creator` field is for ETF
+                // encoding (NEW_FUN_EXT) only, not for fun_info/2.
+                let nonode = erly_symbols::Atom::from_utf8(b"nonode@nohost")
+                    .expect("nonode@nohost is a valid atom literal");
+                let init_pid = erly_symbols::Pid::new(nonode, 0, 0, 0);
+                Term::pid(dreamvm_term::Pid::new(init_pid))
+            } else {
+                undefined()
+            }
+        }
         // OTP `fun_info_2` case `am_refc`: a local fun reports a constant
         // refcount of 1 (`make_small(1)`); external funs report `undefined`.
         // The value is a fixed placeholder in OTP -- it does not expose the
