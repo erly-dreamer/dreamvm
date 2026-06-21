@@ -80,6 +80,31 @@ fn await_events(events: &PgHostEvents, tries: usize) -> Vec<HostEvent> {
     events.drain()
 }
 
+/// Poll the event receiver until at least `want` events have ACCUMULATED, or
+/// `tries` short sleeps elapse. Returns everything drained so far.
+///
+/// `await_events` returns the moment ANY event arrives -- correct when exactly
+/// one event is expected, but a flake source when several are expected and they
+/// arrive across separate async-task service cycles (the first drain captures
+/// one, the rest are still in flight). Under the full-workspace parallel test
+/// load that staggering widens, so a caller asserting on `len() == N` can
+/// observe `N-1`. This helper waits for the full count before returning while
+/// staying intent-preserving: if the events genuinely never arrive, the budget
+/// expires and the caller's `len() == N` assertion still fails on the short
+/// count -- only the transient staggering is tolerated, not a real miss.
+fn await_n_events(events: &PgHostEvents, want: usize, tries: usize) -> Vec<HostEvent> {
+    let mut acc = Vec::new();
+    for _ in 0..tries {
+        acc.extend(events.drain());
+        if acc.len() >= want {
+            return acc;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    acc.extend(events.drain());
+    acc
+}
+
 /// Decode a `{Ref, join|leave, Group, [Pid...]}` notification into its parts.
 fn decode(term: &EtfTerm) -> (String, EtfTerm, Vec<ErlPid>) {
     let EtfTerm::Tuple(elems) = term else {
@@ -466,14 +491,20 @@ fn dead_member_fires_leave_notifications_to_subscribers() {
     handle.join(group("g1"), vec![member.clone()]).expect("g1");
     handle.join(group("g2"), vec![member.clone()]).expect("g2");
     // Drain the two join notifications so we observe only the death's leaves.
-    let joins = await_events(&events, 50);
+    // Both joins must accumulate before we proceed -- under parallel load they
+    // can arrive across separate service cycles, so wait for the full count
+    // (generous budget) rather than returning on the first.
+    let joins = await_n_events(&events, 2, 200);
     assert_eq!(joins.len(), 2, "two join notifications first: {joins:?}");
 
     handle.member_down(member.clone()).expect("member_down");
 
-    let mut drained = await_events(&events, 50);
-    // A second poll in case the two leaves arrive across service cycles.
-    drained.extend(await_events(&events, 10));
+    // The death fires one leave per group (two total). They can arrive across
+    // separate async service cycles, widened under the full-workspace parallel
+    // load, so accumulate until both are in hand or a generous wall-clock budget
+    // (~2s) elapses. The `len() == 2` assertion below still fails if a leave
+    // genuinely never arrives -- only the transient staggering is tolerated.
+    let drained = await_n_events(&events, 2, 200);
     assert_eq!(
         drained.len(),
         2,
