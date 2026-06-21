@@ -85,6 +85,58 @@ pub(crate) fn dispatch_code_loading_bif(
             }))
         }
 
+        // erlang:loaded() -> [module()]
+        //
+        // The list of every currently-loaded module. OTP:
+        // `erts/emulator/beam/beam_bif_load.c::erts_bif_loaded` walks the code
+        // index and returns one atom per module with a current generation.
+        // `code:all_loaded/0` is the kernel-side `[{Module, Loaded}]` wrapper;
+        // `erlang:loaded/0` is the bare atom list.
+        //
+        // Consumers: `IEx.Autocomplete.match_modules/2` calls `:erlang.loaded()`
+        // to enumerate Erlang modules for TAB completion. Without it the BIF
+        // raised `nif_error(undefined)`, crashing the iex group's expand_fun.
+        //
+        // DREAM mirrors `module_loaded/1`'s union: the dispatch `module_table`
+        // (the callable set, a strict superset of the code-server registry --
+        // it carries preloaded modules that never reach the code server) plus
+        // the code server's current generation (modules reachable via the
+        // auto-load hook). Ordering is unspecified in OTP (code-index hash
+        // order); we de-duplicate and emit a stable list.
+        ("loaded", 0) => {
+            use std::collections::BTreeSet;
+            // Collect module name strings so the union de-duplicates across the
+            // sources regardless of AtomIndex vs Atom identity.
+            let mut names: BTreeSet<String> = BTreeSet::new();
+            // Preloaded modules are dispatched natively via the BIF surface and
+            // never land in `module_table` / the code server, yet OTP reports
+            // them in `erlang:loaded/0`. Mirror `erlang:pre_loaded/0`.
+            for pre in ["erl_prim_loader", "init", "erts_internal", "erlang"] {
+                names.insert(pre.to_string());
+            }
+            if let Some(mt) = ctx.module_table.as_ref() {
+                for key in mt.keys() {
+                    names.insert(key.atom().as_str().to_string());
+                }
+            }
+            if let Some(server) = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap()) {
+                for (name, entry) in server.iter() {
+                    if entry.curr.is_some() {
+                        names.insert(name.as_str().to_string());
+                    }
+                }
+            }
+            let mut acc = Term::nil();
+            // BTreeSet iterates ascending; reverse-cons yields ascending order.
+            for name in names.into_iter().rev() {
+                let m = Term::atom(
+                    erly_symbols::Atom::from_utf8(name.as_bytes()).expect("module atom"),
+                );
+                acc = Term::cons(m, acc);
+            }
+            Some(Ok(acc))
+        }
+
         // erlang:get_module_info(Module) -> [Info]
         // erlang:get_module_info(Module, Key) -> Value
         //

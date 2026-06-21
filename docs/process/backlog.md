@@ -1240,39 +1240,52 @@ Items the design deliberately does NOT own (kept here):
   than half-starting a driver it cannot bring up.
   **PRIORITIZED 2026-06-20 (Daniel): an interactive `iex` is UNUSABLE on DREAM
   -- two concrete blockers in this stack:**
-  - **TAB auto-completion FREEZES the VM.** Pressing TAB in `iex` locks DREAM
-    up (a hang). ROOT-CAUSE NARROWED (2026-06-20 iex lane, before it wedged --
-    its trace of the group process is the authority): the freeze is NOT in the
-    expand_fun / completion logic and NOT a missing setopts forward (both were
-    early hypotheses, since DISPROVEN): `dream erl` TAB on no-completion input
-    correctly emits the `\x07` beep and recovers (so the group's no/beep path
-    works), and `IEx.Autocomplete.expand` returns `{:no,[],[]}` fine when called
-    in a spawned task. The group-process trace shows the last calls before the
-    freeze are `edlin:edit/5` -> `string:to_graphemes/1` -- i.e. the freeze is
-    in the GROUP's LINE-EDITOR REDRAW / edit_line path, and it is IEX-SPECIFIC
-    (erl's same path recovers). Strong candidate: an infinite loop / unbounded
-    wait in `edlin:edit` + `string:to_graphemes` when re-drawing the line under
-    iex's specific terminal mode after the expand returns (likely shared with
-    the output-formatting bug below -- `string:to_graphemes` is grapheme
-    processing for the redraw). NEXT: continue from the group-process trace
-    (`edlin:edit/5`/`string:to_graphemes/1`); compare DREAM vs OTP on exactly
-    that redraw under the same tty mode; a PTY-driving repro harness exists in
-    the (now-removed) iex worktree's approach -- rebuild a BOUNDED one (`timeout`
-    on every iex spawn -- this is what wedged the lane). SEPARATE (real but NOT
-    the freeze): `io:setopts/1` does not forward `{setopts,Opts}` to the
-    interactive group leader, so `expand_fun` is not installed in the group's
-    `#state` -- an OTP divergence worth fixing on its own, but it does not cause
-    the freeze (the default `edlin_expand` beep path recovers in erl).
-  - **Output formatting (whitespace / newlines) is broken** -- iex renders
-    weird whitespace + newlines, making it unusable even without completion.
-    Likely the tty line-editor's cursor/redraw + `\r\n` handling (the
-    `prim_tty` put_chars/move/insert ops, the prompt redraw, multi-line result
-    rendering) or the io_request `put_chars` formatting through the interactive
-    group. Differential the exact byte stream `iex` writes to the tty on DREAM
-    vs OTP for a simple expression + prompt.
-  These two make `iex` (the primary Elixir developer REPL) unusable, so this is
-  the top user-facing interactive-stack priority. Investigate the deadlock +
-  the tty rendering together (they share the `prim_tty`/io_server/group seam).
+  - **TAB auto-completion FREEZE -- FIXED 2026-06-21.** The prior lane's
+    `edlin:edit/5` -> `string:to_graphemes/1` trace was a RED HERRING: the
+    line-editor redraw path matches OTP byte-for-byte on every input (verified
+    by replaying `edlin:edit_line`/`string:to_graphemes` with iex's terminal
+    state on DREAM vs OTP -- no hang). The real cause was a BIF-surface gap that
+    the prior lane explicitly mis-ruled-out: `io:setopts([{expand_fun, F}])`
+    was NOT forwarded to the group leader. iex installs `IEx.Autocomplete` via
+    `:io.setopts(expand_fun: ...)` (`iex/server.ex:134`); DREAM's per-process
+    opt-store shim swallowed it, so the interactive `group.erl` kept its default
+    `fun edlin_expand:expand/2`. On TAB the default expander calls
+    `shell:get_state()`, which sends `{shell_state, self()}` to the iex shell
+    and blocks in a no-timeout `receive` forever (iex's shell does not speak
+    that protocol) -- THAT `receive` was the freeze. Fix:
+    `io:setopts/1` + `io:setopts(standard_io, _)` (and the `getopts` siblings)
+    now resolve the `standard_io`/default device to `group_leader()` and forward
+    the `{io_request, _, _, {setopts, Opts}}` to a live distinct GL io_server
+    (`crates/dreamvm-bif-erlang/src/io_format.rs::forward_setopts_to_gl_or_store`
+    / `gl_io_server_target`); `standard_error`/`user` keep the per-process shim
+    (forwarding THEIR setopts to the GL deadlocks user_drv at boot). A second
+    gap surfaced once the expander reached the group:
+    `erlang:loaded/0` was unimplemented (`nif_error(undefined)`), crashing
+    `IEx.Autocomplete.match_modules/2` -- now implemented as the union of the
+    dispatch module_table, the code-server current generation, and the
+    preloaded set (`dispatch::runtime_code_loading`). Both are pinned by the
+    no-PTY differential `crates/dreamvm-cli/tests/dream_iex_tab_setopts_diff.rs`
+    (failing-first verified). iex TAB on `Enum` now renders
+    `Enum  Enumerable` identical to OTP over a real pty.
+  - **Output formatting -- NARROWED 2026-06-21 (residual, separate bug).** With
+    the freeze gone, iex rendering now matches OTP almost exactly over a pty
+    (prompt redraw, ANSI color, the result line's `\r\n` all byte-match). ONE
+    residual divergence remains: the newline written immediately BEFORE a fresh
+    prompt is emitted as bare `\n` on DREAM where OTP emits `\r\n`
+    (banner-to-prompt and result-to-next-prompt). In a real terminal this
+    staircases the prompt left-margin. The result line itself IS cooked to
+    `\r\n` correctly, so this is NOT the general `prim_tty` redraw -- it is the
+    specific prompt-preceding newline taking an output path that skips the
+    `\n`->`\r\n` cooking (`prim_tty.erl` cooks via `<<Bin/binary,13,10>>` at
+    line 736 + the `["\r\n",...]` joins; the banner/prompt newline appears to
+    reach DREAM's `prim_tty:write_nif` raw-stdout path uncooked). NEXT: trace
+    which `prim_tty` write op emits the pre-prompt `\n` and confirm whether
+    DREAM's `prim_tty` NIF write path needs the ONLCR-equivalent cooking that
+    OTP's does in `.beam`. Bounded repro: the pty driver in
+    `dream_iex_tab_setopts_diff`'s sibling investigation (type `1 + 1`<Enter>,
+    diff the raw byte stream vs OTP iex).
+  iex's TAB freeze (the #1 blocker) is resolved; the residual prompt-CR is the
+  remaining interactive-stack item and shares the `prim_tty` output seam.
 - **LiveDashboard OS-data page full web-boot acceptance smoke.** The
   `os_mon` native backend + the `:os_mon` application no-op are closed
   (O-1..O-6; the `os_mon_callback/0` MFA sequence returns real data

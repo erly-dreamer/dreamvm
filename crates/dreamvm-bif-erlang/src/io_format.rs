@@ -177,6 +177,41 @@ fn resolve_gl_device(caller: &Pid, table: &ProcessTable) -> Device {
     }
 }
 
+/// Resolve the caller's group leader as an io_request *forwarding target* for
+/// the `standard_io` / default-device `setopts`/`getopts` paths.
+///
+/// OTP's `io:setopts/1` and `io:setopts(standard_io, Opts)` both resolve the
+/// device to `group_leader()` and send the `{io_request, _, _, {setopts, Opts}}`
+/// to that io_server (`lib/stdlib/src/io.erl::request/3` ->
+/// `standard_io -> group_leader()`). DREAM's per-process opt store is a shim
+/// for the headless case where the group leader is the process itself (no real
+/// io_server). When the caller has a *distinct, live, local* group leader -- the
+/// interactive `group.erl` io_server, or any user-installed io_server -- the
+/// request MUST reach it: that is where `expand_fun`, `echo`, `encoding`, ...
+/// actually live for an interactive shell.
+///
+/// Returns `Some(gl_pid_term)` only when the group leader is a separate live
+/// local process; `None` when the GL is self, absent, dead, or remote (the
+/// per-process store fast-path then applies, preserving the headless
+/// `getopts`-after-`setopts` round-trip).
+fn gl_io_server_target(caller: &Pid, table: &ProcessTable) -> Option<Term> {
+    let caller_erl = caller.inner();
+    let gl = table.get(caller_erl).and_then(|p| p.group_leader.clone())?;
+    // GL == self => no real io_server; use the per-process store.
+    if &gl == caller_erl {
+        return None;
+    }
+    // Only forward to a live local process. A remote / dead GL falls back to
+    // the per-process store (matching the dead-io_server handling elsewhere).
+    if gl.node() != table.local_node() {
+        return None;
+    }
+    if !table.is_alive(&gl) {
+        return None;
+    }
+    Some(Term::pid(Pid::new(gl)))
+}
+
 /// Resolve the device for `io:format/3`.
 ///
 /// `standard_io` is OTP's alias for `group_leader()` (per
@@ -1133,7 +1168,12 @@ pub fn bif_io_setopts_2(
         return send_io_request_to_pid(caller, &io, request, false, table);
     }
     match resolve_io_device(&io, table) {
-        // Recognised local device: store opts on the caller (fast-path).
+        // `standard_io` = group_leader(): a live interactive io_server
+        // (group.erl) must receive the request so that `expand_fun` / `echo` /
+        // `encoding` land on its `#state{}`. Per-process store only when there
+        // is no real GL.
+        IoDeviceTarget::GroupLeader => forward_setopts_to_gl_or_store(caller, opts, table),
+        // `standard_error` / `user` / local fd: per-process store (shim).
         IoDeviceTarget::LocalStore => apply_setopts(caller, &opts, table).map(BifReturn::Term),
         // Registered name: forward the io_request to the resolved process.
         IoDeviceTarget::Pid(pid) => {
@@ -1163,8 +1203,8 @@ pub fn bif_io_setopts_1(
     caller: &Pid,
     opts: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    apply_setopts(caller, &opts, table)
+) -> Result<BifReturn, Exception> {
+    forward_setopts_to_gl_or_store(caller, opts, table)
 }
 
 /// `io:getopts/1` -- read back the io-server's options.
@@ -1200,7 +1240,10 @@ pub fn bif_io_getopts_1(
         return send_io_request_to_pid(caller, &io, term_atom("getopts"), true, table);
     }
     match resolve_io_device(&io, table) {
-        // Recognised local device: return the caller's stored getopts.
+        // `standard_io` = group_leader(): read from the GL io_server when one
+        // is live, else fall back to the caller's per-process store.
+        IoDeviceTarget::GroupLeader => forward_getopts_to_gl_or_store(caller, table),
+        // `standard_error` / `user` / local fd: per-process store (shim).
         IoDeviceTarget::LocalStore => Ok(BifReturn::Term(build_getopts_reply(caller, table))),
         // Registered name: forward the getopts request to the resolved process.
         IoDeviceTarget::Pid(pid) => {
@@ -1222,11 +1265,48 @@ pub fn bif_io_getopts_1(
     cost = 1,
     wants_process = true
 )]
-pub fn bif_io_getopts_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
-    Ok(build_getopts_reply(caller, table))
+pub fn bif_io_getopts_0(caller: &Pid, table: &mut ProcessTable) -> Result<BifReturn, Exception> {
+    forward_getopts_to_gl_or_store(caller, table)
 }
 
 // --- setopts / getopts helpers ----------------------------------------------
+
+/// `io:setopts` against the `standard_io` / default device: forward the
+/// `{setopts, Opts}` io_request to the caller's group leader when it is a real
+/// io_server, else store on the caller's per-process options.
+///
+/// This is the OTP `setopts(standard_io, Opts) -> request(group_leader(), ...)`
+/// behaviour: an interactive `group.erl` leader holds `expand_fun` / `echo` /
+/// `encoding` on its own state, so the request has to reach it. Without this,
+/// iex's `io:setopts([{expand_fun, _}])` is silently swallowed and the group
+/// keeps the default `edlin_expand:expand/2`, whose `shell:get_state()` blocks
+/// forever against an iex shell -- the TAB-completion freeze.
+fn forward_setopts_to_gl_or_store(
+    caller: &Pid,
+    opts: Term,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    if let Some(gl) = gl_io_server_target(caller, table) {
+        let request = Term::tuple(vec![term_atom("setopts"), opts]);
+        return send_io_request_to_pid(caller, &gl, request, false, table);
+    }
+    apply_setopts(caller, &opts, table).map(BifReturn::Term)
+}
+
+/// `io:getopts` against the `standard_io` / default device: forward `getopts`
+/// to the caller's group-leader io_server when present, else return the
+/// caller's per-process stored options. Mirrors `forward_setopts_to_gl_or_store`
+/// so a `getopts` after a forwarded `setopts` observes the io_server's state
+/// (OTP: both resolve `standard_io -> group_leader()`).
+fn forward_getopts_to_gl_or_store(
+    caller: &Pid,
+    table: &mut ProcessTable,
+) -> Result<BifReturn, Exception> {
+    if let Some(gl) = gl_io_server_target(caller, table) {
+        return send_io_request_to_pid(caller, &gl, term_atom("getopts"), true, table);
+    }
+    Ok(BifReturn::Term(build_getopts_reply(caller, table)))
+}
 
 /// Apply a parsed opts list to the caller's `Process::io_opts`.
 ///
@@ -1382,6 +1462,13 @@ fn term_atom(name: &str) -> Term {
 /// `{file_descriptor, prim_file, _}` fd tuple, but must not treat an arbitrary
 /// atom as a silent local store.
 enum IoDeviceTarget {
+    /// `standard_io` -- OTP's alias for `group_leader()`. Resolve to the
+    /// caller's group-leader io_server (forward when it is a live distinct
+    /// process; per-process store fallback otherwise). Distinct from the other
+    /// local devices because `standard_error` / `user` are NOT the group
+    /// leader -- forwarding their `setopts` to the GL deadlocks the interactive
+    /// driver during boot (user_drv calls `io:setopts(standard_error, ...)`).
+    GroupLeader,
     /// A recognised local device: read/write the caller's per-process options.
     LocalStore,
     /// An atom name registered to a live process: forward the io_request to it.
@@ -1393,9 +1480,11 @@ enum IoDeviceTarget {
 /// Classify a non-`Pid` `io` device for the `setopts`/`getopts` fast path.
 fn resolve_io_device(io: &Term, table: &ProcessTable) -> IoDeviceTarget {
     match io.view() {
-        // The standard devices map to the caller's per-process option store.
+        // `standard_io` is OTP's alias for `group_leader()`.
+        ReprView::Atom(a) if a.atom().as_str() == "standard_io" => IoDeviceTarget::GroupLeader,
+        // The other standard devices keep the per-process option store shim.
         ReprView::Atom(a) => match a.atom().as_str() {
-            "standard_io" | "standard_error" | "user" => IoDeviceTarget::LocalStore,
+            "standard_error" | "user" => IoDeviceTarget::LocalStore,
             // Any other atom is a registered-name reference: resolve via
             // whereis. A live process forwards; an unregistered name is an
             // error, matching OTP's request/3 -> whereis/1 -> {error, arguments}.
@@ -2330,7 +2419,7 @@ mod phase4_iter_tests {
     #[test]
     fn io_setopts_1_stores_and_returns_ok() {
         let (mut table, caller) = make_table_with_caller();
-        let r = bif_io_setopts_1_inner(&caller, Term::nil(), &mut table).unwrap();
+        let r = unwrap_term(bif_io_setopts_1_inner(&caller, Term::nil(), &mut table));
         assert_eq!(r, atom("ok"));
     }
 
@@ -2338,7 +2427,7 @@ mod phase4_iter_tests {
     fn setopts_then_getopts_round_trips() {
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![Term::tuple(vec![atom("binary"), atom("true")])]);
-        bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap();
+        unwrap_term(bif_io_setopts_1_inner(&caller, opts, &mut table));
         let reply = unwrap_term(bif_io_getopts_1_inner(
             &caller,
             atom("standard_io"),
@@ -2354,7 +2443,7 @@ mod phase4_iter_tests {
     #[test]
     fn getopts_returns_otp_defaults_with_no_setopts() {
         let (mut table, caller) = make_table_with_caller();
-        let reply = bif_io_getopts_0_inner(&caller, &mut table).unwrap();
+        let reply = unwrap_term(bif_io_getopts_0_inner(&caller, &mut table));
         // OTP-29 `-noshell` non-tty defaults (differential vs C BEAM's
         // `io:getopts()`): echo/line_history/terminal/stdin/stdout/stderr are
         // all `false`; encoding is latin1; log is none.
@@ -2377,8 +2466,8 @@ mod phase4_iter_tests {
         // `{binary, true}` before storage.
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![atom("binary")]);
-        bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap();
-        let reply = bif_io_getopts_0_inner(&caller, &mut table).unwrap();
+        unwrap_term(bif_io_setopts_1_inner(&caller, opts, &mut table));
+        let reply = unwrap_term(bif_io_getopts_0_inner(&caller, &mut table));
         assert_eq!(lookup_opt(&reply, "binary"), Some(atom("true")));
     }
 
@@ -2389,10 +2478,10 @@ mod phase4_iter_tests {
         let (mut table, caller) = make_table_with_caller();
         // First set binary -> true, then `list` should flip it back to false.
         let opts1 = elist(vec![Term::tuple(vec![atom("binary"), atom("true")])]);
-        bif_io_setopts_1_inner(&caller, opts1, &mut table).unwrap();
+        unwrap_term(bif_io_setopts_1_inner(&caller, opts1, &mut table));
         let opts2 = elist(vec![atom("list")]);
-        bif_io_setopts_1_inner(&caller, opts2, &mut table).unwrap();
-        let reply = bif_io_getopts_0_inner(&caller, &mut table).unwrap();
+        unwrap_term(bif_io_setopts_1_inner(&caller, opts2, &mut table));
+        let reply = unwrap_term(bif_io_getopts_0_inner(&caller, &mut table));
         assert_eq!(lookup_opt(&reply, "binary"), Some(atom("false")));
     }
 
@@ -2401,8 +2490,8 @@ mod phase4_iter_tests {
         // `expand_encoding([latin1])` -> `[{encoding, latin1}]`.
         let (mut table, caller) = make_table_with_caller();
         let opts = elist(vec![atom("unicode")]);
-        bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap();
-        let reply = bif_io_getopts_0_inner(&caller, &mut table).unwrap();
+        unwrap_term(bif_io_setopts_1_inner(&caller, opts, &mut table));
+        let reply = unwrap_term(bif_io_getopts_0_inner(&caller, &mut table));
         assert_eq!(lookup_opt(&reply, "encoding"), Some(atom("unicode")));
     }
 
