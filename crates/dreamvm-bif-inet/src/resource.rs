@@ -185,7 +185,11 @@ pub struct ListenerState {
     /// accepted connection without re-setting those options. DREAM previously
     /// inherited only `{mode, _}`, so an accepted socket under a `{packet, N}`
     /// listener stayed raw and never reassembled framed messages.
-    soft_opts: SoftOpts,
+    ///
+    /// Interior-mutable: `inet:setopts` on the listen socket mutates the
+    /// inherited set (a later `accept` then carries the updated options), and the
+    /// `buffer` recbuf-tracking is updated here on a `{recbuf, _}` setopts.
+    soft_opts: std::sync::Mutex<SoftOpts>,
 }
 
 impl ListenerState {
@@ -205,13 +209,25 @@ impl ListenerState {
             local_addr,
             owner: std::sync::Mutex::new(owner),
             async_ref: std::sync::atomic::AtomicU16::new(0),
-            soft_opts,
+            soft_opts: std::sync::Mutex::new(soft_opts),
         }
     }
 
-    /// The full open-time soft-option set every accepted socket inherits.
+    /// The current soft-option set every accepted socket inherits.
     pub(crate) fn soft_opts(&self) -> SoftOpts {
-        self.soft_opts.clone()
+        self.soft_opts
+            .lock()
+            .expect("listener soft_opts mutex poisoned")
+            .clone()
+    }
+
+    /// Mutate the inherited soft-option set under the lock (a `setopts` on the
+    /// listen socket; the change is carried by every later `accept`).
+    pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut SoftOpts)) {
+        f(&mut self
+            .soft_opts
+            .lock()
+            .expect("listener soft_opts mutex poisoned"))
     }
 
     /// Mint the next async-operation reference for *this* listener.
@@ -255,6 +271,14 @@ impl ListenerState {
     /// outside a `Resource::with_value` closure boundary.
     pub(crate) fn clone_inner(&self) -> ListenerCell {
         Arc::clone(&self.inner)
+    }
+
+    /// Read the listener's live kernel options off its own fd, if still open.
+    /// Briefly locks the cell to clone the `Arc<TcpListener>` (no `.await`), then
+    /// runs synchronous `getsockopt` reads against the borrowed fd.
+    pub(crate) fn kernel_opts(&self) -> Option<KernelOptSnapshot> {
+        let listener = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        listener.map(|l| read_kernel_opts(&*l))
     }
 }
 
@@ -563,11 +587,31 @@ pub struct SoftOpts {
     pub packet: PacketMode,
     /// `{buffer, N}` -- the inet driver's userspace read-buffer size. cowboy's
     /// dynamic-buffer logic resizes this at runtime via `setopts`. DREAM reads
-    /// into tokio's own buffers, so this is store-only. Default 1460 matches the
-    /// inet driver's `INET_LOPT_BUFFER` default (`inet_drv.c`).
+    /// into tokio's own buffers, so this is store-only. Default 9216 matches the
+    /// inet driver's `INET_BUFFER_TCP_DEFAULT` / `INET_BUFFER_UDP_DEFAULT`
+    /// (`inet_drv.c:1050,1053`).
+    ///
+    /// The driver auto-tracks this off `recbuf`: setting `{recbuf, N}` bumps
+    /// `buffer` to `N` when `buffer` was *not* explicitly set and `N > buffer`
+    /// (`inet_drv.c:7325` -- `desc->bufsz = ival` under `!INET_FLG_BUFFER_SET`).
+    /// `buffer_explicit` records whether the user pinned it, mirroring
+    /// `INET_FLG_BUFFER_SET`.
     ///
     /// OTP: `prim_inet:type_opt_1(buffer)` -> `int` (`prim_inet.erl:1740`).
     pub buffer: u32,
+    /// Whether `{buffer, N}` was set explicitly (mirrors `INET_FLG_BUFFER_SET`).
+    /// While `false`, a `{recbuf, N}` set may auto-bump `buffer` to track it.
+    pub buffer_explicit: bool,
+    /// `{priority, N}` -- `SO_PRIORITY`. socket2 0.5 does not surface
+    /// `SO_PRIORITY`, so DREAM store-models it rather than reaching for raw
+    /// libc / `unsafe` FFI for a low-yield option: the value round-trips through
+    /// `getopts` and is inherited by accepted sockets (via `SoftOpts`
+    /// inheritance), matching OTP's observable behaviour. ranch / cowboy pass
+    /// `{priority, _}` among their transport options, so `setopts` must accept
+    /// it. Default 0.
+    ///
+    /// OTP: `prim_inet:type_opt_1(priority)` -> `int` (`prim_inet.erl:1721`).
+    pub priority: u32,
     /// `{delay_send, Bool}` -- queue-then-send hint. A driver-local flag with no
     /// kernel syscall; store-only against a tokio stream. Default false.
     ///
@@ -623,7 +667,9 @@ impl Default for SoftOpts {
             // version-exchange banner read, so the default must be list to match.
             binary_mode: false,
             packet: PacketMode::Size(0),
-            buffer: 1460,
+            buffer: 9216,
+            buffer_explicit: false,
+            priority: 0,
             delay_send: false,
             packet_size: 0,
             header: 0,
@@ -1858,60 +1904,44 @@ pub fn socket_shutdown(inner: &SocketInner, how: std::net::Shutdown) -> std::io:
 // Socket-option helpers via socket2
 // ---------------------------------------------------------------------------
 //
-// `socket2::SockRef::from(fd)` borrows the `OwnedFd` via its `AsFd` impl
-// and gives access to the full POSIX socket option API without unsafe code.
+// `socket2::SockRef::from(fd)` borrows any `AsFd` handle (the connected
+// socket's `OwnedFd`, but equally a `tokio::net::TcpListener` /
+// `tokio::net::UdpSocket` reference) and gives access to the full POSIX socket
+// option API without unsafe code. The helpers are generic over `AsFd` so a
+// listener / UDP socket can read its live kernel options the same way a
+// connected socket does -- `getopts` must report the OS-negotiated values, not
+// a cached default. These are synchronous `getsockopt`/`setsockopt` syscalls
+// (no `.await`), so they run directly off a borrowed fd, never via
+// `Handle::block_on` (which would freeze the scheduler thread).
+
+use std::os::fd::AsFd;
 
 /// Apply `TCP_NODELAY` to the underlying TCP socket.
 ///
 /// OTP: `prim_inet:setopts` option `nodelay` -> `IPPROTO_TCP / TCP_NODELAY`.
-pub fn socket_set_nodelay(fd: &OwnedFd, val: bool) {
-    let _ = socket2::SockRef::from(fd).set_nodelay(val);
-}
-
-/// Read `TCP_NODELAY` from the underlying TCP socket.
-pub fn socket_get_nodelay(fd: &OwnedFd) -> bool {
-    socket2::SockRef::from(fd).nodelay().unwrap_or(false)
+pub fn socket_set_nodelay(fd: impl AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_nodelay(val);
 }
 
 /// Apply `SO_KEEPALIVE` to the underlying TCP socket.
 ///
 /// OTP: `prim_inet:setopts` option `keepalive` -> `SOL_SOCKET / SO_KEEPALIVE`.
-pub fn socket_set_keepalive(fd: &OwnedFd, val: bool) {
-    let _ = socket2::SockRef::from(fd).set_keepalive(val);
-}
-
-/// Read `SO_KEEPALIVE` from the underlying TCP socket.
-pub fn socket_get_keepalive(fd: &OwnedFd) -> bool {
-    socket2::SockRef::from(fd).keepalive().unwrap_or(false)
+pub fn socket_set_keepalive(fd: impl AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_keepalive(val);
 }
 
 /// Apply `SO_RCVBUF` (receive buffer size) to the underlying TCP socket.
 ///
 /// OTP: `prim_inet:setopts` option `recbuf` -> `SOL_SOCKET / SO_RCVBUF`.
-pub fn socket_set_recbuf(fd: &OwnedFd, size: usize) {
-    let _ = socket2::SockRef::from(fd).set_recv_buffer_size(size);
-}
-
-/// Read `SO_RCVBUF` from the underlying TCP socket.
-/// Note: Linux doubles the value and clamps to `net.core.rmem_max`.
-pub fn socket_get_recbuf(fd: &OwnedFd) -> usize {
-    socket2::SockRef::from(fd)
-        .recv_buffer_size()
-        .unwrap_or(4096)
+pub fn socket_set_recbuf(fd: impl AsFd, size: usize) {
+    let _ = socket2::SockRef::from(&fd).set_recv_buffer_size(size);
 }
 
 /// Apply `SO_SNDBUF` (send buffer size) to the underlying TCP socket.
 ///
 /// OTP: `prim_inet:setopts` option `sndbuf` -> `SOL_SOCKET / SO_SNDBUF`.
-pub fn socket_set_sndbuf(fd: &OwnedFd, size: usize) {
-    let _ = socket2::SockRef::from(fd).set_send_buffer_size(size);
-}
-
-/// Read `SO_SNDBUF` from the underlying TCP socket.
-pub fn socket_get_sndbuf(fd: &OwnedFd) -> usize {
-    socket2::SockRef::from(fd)
-        .send_buffer_size()
-        .unwrap_or(4096)
+pub fn socket_set_sndbuf(fd: impl AsFd, size: usize) {
+    let _ = socket2::SockRef::from(&fd).set_send_buffer_size(size);
 }
 
 /// Apply `SO_REUSEADDR` to the underlying socket.
@@ -1924,13 +1954,17 @@ pub fn socket_get_sndbuf(fd: &OwnedFd) -> usize {
 /// On an already-bound/connected fd `SO_REUSEADDR` no longer affects the bind,
 /// but the syscall still succeeds and `getsockopt` round-trips the value -- which
 /// matches OTP, where `setopts` on a live socket likewise just stores the flag.
-pub fn socket_set_reuseaddr(fd: &OwnedFd, val: bool) {
-    let _ = socket2::SockRef::from(fd).set_reuse_address(val);
+pub fn socket_set_reuseaddr(fd: impl AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_reuse_address(val);
 }
 
-/// Read `SO_REUSEADDR` from the underlying socket.
-pub fn socket_get_reuseaddr(fd: &OwnedFd) -> bool {
-    socket2::SockRef::from(fd).reuse_address().unwrap_or(false)
+/// Apply `IP_TOS` (IPv4 type-of-service / DSCP) to the underlying socket.
+///
+/// OTP: `prim_inet:setopts` option `tos` -> `?INET_OPT_TOS`
+/// (`prim_inet.erl:1553`), type `int` (`prim_inet.erl:1722`), which the driver
+/// maps to `IPPROTO_IP / IP_TOS`. ranch / cowboy transports pass `{tos, _}`.
+pub fn socket_set_tos(fd: impl AsFd, tos: u32) {
+    let _ = socket2::SockRef::from(&fd).set_tos(tos);
 }
 
 /// Apply `SO_LINGER` to the underlying socket.
@@ -1940,20 +1974,48 @@ pub fn socket_get_reuseaddr(fd: &OwnedFd) -> bool {
 /// driver maps to `SOL_SOCKET / SO_LINGER`. `onoff` is the boolean; `seconds` is
 /// the linger time. ranch lists `{linger, {boolean(), N}}` among its accepted
 /// transport options.
-pub fn socket_set_linger(fd: &OwnedFd, onoff: bool, seconds: u32) {
+pub fn socket_set_linger(fd: impl AsFd, onoff: bool, seconds: u32) {
     let dur = if onoff {
         Some(std::time::Duration::from_secs(seconds as u64))
     } else {
         None
     };
-    let _ = socket2::SockRef::from(fd).set_linger(dur);
+    let _ = socket2::SockRef::from(&fd).set_linger(dur);
 }
 
-/// Read `SO_LINGER` from the underlying socket as `(onoff, seconds)`.
-pub fn socket_get_linger(fd: &OwnedFd) -> (bool, u32) {
-    match socket2::SockRef::from(fd).linger() {
-        Ok(Some(dur)) => (true, dur.as_secs() as u32),
-        _ => (false, 0),
+/// A one-shot read of every live kernel socket option `getopts` reports.
+///
+/// `getopts` cannot hold a borrowed listener / UDP fd across its per-key loop
+/// (the fd lives behind an `Arc<Mutex<..>>`), so it reads the whole live set
+/// once -- via a single borrowed fd, with synchronous `getsockopt` syscalls --
+/// and answers each requested key from this snapshot. Connected TCP sockets use
+/// the same path so all three socket kinds report identical, OS-negotiated
+/// values rather than a cached default.
+#[derive(Clone, Copy)]
+pub struct KernelOptSnapshot {
+    pub recbuf: usize,
+    pub sndbuf: usize,
+    pub nodelay: bool,
+    pub keepalive: bool,
+    pub reuseaddr: bool,
+    pub linger: (bool, u32),
+    pub tos: u32,
+}
+
+/// Read the full live kernel-option set off one borrowed fd.
+pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
+    let sock = socket2::SockRef::from(&fd);
+    KernelOptSnapshot {
+        recbuf: sock.recv_buffer_size().unwrap_or(4096),
+        sndbuf: sock.send_buffer_size().unwrap_or(4096),
+        nodelay: sock.nodelay().unwrap_or(false),
+        keepalive: sock.keepalive().unwrap_or(false),
+        reuseaddr: sock.reuse_address().unwrap_or(false),
+        linger: match sock.linger() {
+            Ok(Some(dur)) => (true, dur.as_secs() as u32),
+            _ => (false, 0),
+        },
+        tos: sock.tos().unwrap_or(0),
     }
 }
 

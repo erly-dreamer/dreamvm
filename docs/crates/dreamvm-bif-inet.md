@@ -47,8 +47,27 @@ BIF list:
   `{error, einval}` as a VALUE (not a raised `badarg`, not a silent drop),
   matching OTP `prim_inet:setopts` (`enc_opt_val` -> `throw(einval)` ->
   `{error, einval}`). The ssl sibling aligns (A7 hygiene: it wraps the same
-  einval in `{options, {socket_options, Entry, einval}}`).
-- `inet:getopts/2` -- get socket options.
+  einval in `{options, {socket_options, Entry, einval}}`). An **unrecognised
+  option name** likewise returns `{error, einval}` (OTP's `type_opt(set, _)` ->
+  `undefined` -> `enc_opt_val` `throw(einval)`); the accept/reject boundary
+  mirrors OTP's full `prim_inet:type_opt` name set (`otp_known_set_opt`), so
+  genuinely-invalid names (`backlog` via setopts, typos) reject while
+  valid-but-unmodelled ones (`tos`, `ipv6_v6only`, `tclass`, `ttl`, ...) still
+  pass. `{recbuf, N}` / `{sndbuf, N}` / `{nodelay, _}` / `{keepalive, _}` /
+  `{reuseaddr, _}` / `{linger, _}` / `{tos, _}` are applied live to the kernel
+  fd (`setsockopt` via `socket2::SockRef`) on connected, listen, AND UDP
+  sockets; `{priority, N}` is store-modeled (socket2 0.5 has no `SO_PRIORITY`).
+  A `setopts` on the LISTEN socket applies to the listener fd, so each later
+  `accept(2)` inherits the change.
+- `inet:getopts/2` -- get socket options. The kernel options (`recbuf`/`sndbuf`/
+  `nodelay`/`keepalive`/`reuseaddr`/`linger`/`tos`) are read LIVE via a single
+  `getsockopt` snapshot off the socket's own fd -- connected, listen, and UDP
+  alike -- so the OS-negotiated buffer sizes (Linux doubles `SO_RCVBUF`/
+  `SO_SNDBUF`) round-trip exactly as OTP reports them, not a cached default.
+  `{buffer, N}` follows the inet driver: default 9216, and a `{recbuf, N}` set
+  bumps it to `N` when `buffer` was not set explicitly (`inet_drv.c:7325`).
+  `{priority, N}` round-trips the store-modeled value. Differential-locked
+  against OTP 29.0.1 in `dreamvm-cli/tests/dream_inet_socket_opts_diff.rs`.
 - `inet:getstat/1,2` -- live per-socket byte/packet counters (`recv_oct`,
   `recv_cnt`, `recv_max`, `send_oct`, `send_cnt`, `send_max`; `recv_avg`/
   `send_avg` derived; `recv_dvi`/`send_pend` reported as `0`). Intercepted as a
@@ -86,8 +105,10 @@ All implementation lives in `crates/dreamvm-bif-inet/src/udp.rs`.
 - `gen_udp:open/1` -- bind UDP socket to port (0 = OS-assigned).
 - `gen_udp:open/2` -- bind with options: `{ip, IpAddr}`, `{active, Mode}`,
   `{mode, binary | list}` (+ bare `binary` / `list` aliases),
-  `{recbuf, N}` (accept-and-ignore), `{sndbuf, N}` (accept-and-ignore),
-  `{broadcast, Bool}`, `inet6`. **Default `{active, true}`** when no
+  `{recbuf, N}` (open-time accept; not yet applied to the fd -- see backlog),
+  `{sndbuf, N}`, `{broadcast, Bool}`, `inet6`. Post-open `inet:setopts` applies
+  `recbuf`/`sndbuf`/`tos` live to the UDP fd and `getopts` reads them back via
+  `getsockopt`. **Default `{active, true}`** when no
   `{active, _}` is given (OTP `udp_opts` defaults to `[{active, true}]`,
   `inet_int.hrl`); **default mode `list`** (OTP `gen_udp` default).
 - `gen_udp:close/1` -- close socket, deregister active-mode delivery, `ok`.

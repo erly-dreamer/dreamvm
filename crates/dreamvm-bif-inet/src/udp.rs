@@ -110,11 +110,22 @@ pub struct UdpSocketState {
     /// Connected peer set by `gen_udp:connect/3`. When `Some`, `gen_udp:send/2`
     /// targets it. OTP stores this in the driver as the default send address.
     connected: Mutex<Option<SocketAddr>>,
+    /// The store-only inet-driver soft options (`buffer`, `priority`, the
+    /// recbuf-tracking flag, `{mode, _}`, ...). UDP sockets have no TCP
+    /// `SocketState`, so `inet:getopts` reads these from here. The `binary_mode`
+    /// here mirrors the live `inner.binary_mode` atomic (the atomic stays
+    /// authoritative for the reader task; this copy keeps `getopts` coherent
+    /// without the atomic load when the snapshot path is taken).
+    soft_opts: Mutex<crate::resource::SoftOpts>,
 }
 
 impl UdpSocketState {
     pub fn with_mode(socket: UdpSocket, owner: Option<Pid>, binary_mode: bool) -> Self {
         let local_addr = socket.local_addr().ok();
+        let soft_opts = crate::resource::SoftOpts {
+            binary_mode,
+            ..Default::default()
+        };
         Self {
             inner: UdpInner {
                 socket: Arc::new(TokioMutex::new(Some(Arc::new(socket)))),
@@ -125,7 +136,21 @@ impl UdpSocketState {
             owner: Mutex::new(owner),
             delivery_id: Mutex::new(None),
             connected: Mutex::new(None),
+            soft_opts: Mutex::new(soft_opts),
         }
+    }
+
+    /// Snapshot the soft-option store (for `inet:getopts`).
+    pub(crate) fn soft_opts(&self) -> crate::resource::SoftOpts {
+        self.soft_opts
+            .lock()
+            .expect("udp soft_opts poisoned")
+            .clone()
+    }
+
+    /// Mutate the soft-option store under the lock.
+    pub(crate) fn update_soft_opts(&self, f: impl FnOnce(&mut crate::resource::SoftOpts)) {
+        f(&mut self.soft_opts.lock().expect("udp soft_opts poisoned"))
     }
 
     pub(crate) fn clone_inner(&self) -> UdpInner {
@@ -158,6 +183,7 @@ impl UdpSocketState {
         self.inner
             .binary_mode
             .store(binary, std::sync::atomic::Ordering::Relaxed);
+        self.update_soft_opts(|so| so.binary_mode = binary);
     }
 
     pub(crate) fn connected_peer(&self) -> Option<SocketAddr> {
@@ -243,6 +269,29 @@ pub(crate) fn try_udp_active_mode(rref: &dreamvm_term::ResourceRef) -> Option<Ac
 pub(crate) fn try_udp_binary_mode(rref: &dreamvm_term::ResourceRef) -> Option<bool> {
     let res = lookup_udp(rref)?;
     res.with_value(|us| us.binary_mode()).ok()
+}
+
+/// Snapshot the UDP socket's soft-option store for `inet:getopts`, or `None` if
+/// the ref does not identify a live UDP socket. Carries `buffer`, `priority`,
+/// the watermarks, and `{mode, _}`.
+pub(crate) fn try_udp_soft_opts(
+    rref: &dreamvm_term::ResourceRef,
+) -> Option<crate::resource::SoftOpts> {
+    let res = lookup_udp(rref)?;
+    res.with_value(|us| us.soft_opts()).ok()
+}
+
+/// Read the live kernel options off a UDP socket's fd, or `None` if the ref does
+/// not identify a live UDP socket (or the fd is momentarily locked by the
+/// active-mode reader). Briefly `try_lock`s to clone the `Arc<UdpSocket>` (no
+/// `.await`), then runs synchronous `getsockopt` reads against the borrowed fd.
+pub(crate) fn try_udp_kernel_opts(
+    rref: &dreamvm_term::ResourceRef,
+) -> Option<crate::resource::KernelOptSnapshot> {
+    let res = lookup_udp(rref)?;
+    let inner = res.with_value(|us| us.clone_inner()).ok()?;
+    let sock = inner.socket.try_lock().ok()?.clone()?;
+    Some(crate::resource::read_kernel_opts(&*sock))
 }
 
 /// Return the controlling-process pid for a live UDP resource ref, or `None`
@@ -1522,6 +1571,23 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
         match current.view() {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
+                // Mirror the inet-driver soft options into the UDP store and
+                // reject genuinely-unknown option names, sharing the exact same
+                // parse + accept/reject machinery as the TCP path so the two
+                // socket kinds agree on the OTP `type_opt` boundary. The kernel
+                // SO_* + multicast writes happen in `apply_udp_setopts_opt`.
+                match crate::tcp::parse_setopts_entry(cell_h)? {
+                    crate::tcp::SetoptsEntry::Reject => {
+                        return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                    }
+                    crate::tcp::SetoptsEntry::Soft(set) => {
+                        res.with_value(|us| {
+                            us.update_soft_opts(|so| crate::tcp::apply_soft_opt(so, &set))
+                        })
+                        .map_err(|_| badarg())?;
+                    }
+                    _ => {}
+                }
                 if let Some(err_term) = apply_udp_setopts_opt(cell_h, &inner)? {
                     return Ok(Some(err_term));
                 }
@@ -1620,6 +1686,18 @@ fn parse_active_entry_opt(opt: &Term) -> Result<Option<BadOrMode>, Exception> {
     }
 }
 
+/// Run a synchronous `setsockopt` against the UDP socket's fd. Briefly
+/// `try_lock`s to clone the `Arc<UdpSocket>` (no `.await`); a momentarily-locked
+/// socket (active-mode reader between datagrams) is a best-effort skip, matching
+/// the multicast option paths above.
+fn udp_apply_kernel(inner: &UdpInner, f: impl FnOnce(&UdpSocket)) {
+    if let Ok(guard) = inner.socket.try_lock()
+        && let Some(sock) = guard.clone()
+    {
+        f(&sock);
+    }
+}
+
 /// Apply a single setopts option to the UDP socket inner state.
 /// Returns `Some(error_term)` if the option application failed.
 /// Returns `None` if the option was handled or ignored.
@@ -1713,6 +1791,38 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         && let Err(e) = sock.set_multicast_loop_v4(on)
                     {
                         return Ok(Some(error_tuple(io_error_term(&e))));
+                    }
+                    Ok(None)
+                }
+                // `{recbuf, N}` / `{sndbuf, N}` -> SO_RCVBUF / SO_SNDBUF, applied
+                // live to the UDP fd. `recbuf` also bumps the soft `buffer` when
+                // `buffer` was not set explicitly (inet_drv.c:7325).
+                "recbuf" => {
+                    if let ReprView::Int(n) = elems[1].view()
+                        && n > 0
+                    {
+                        udp_apply_kernel(inner, |fd| {
+                            crate::resource::socket_set_recbuf(fd, n as usize)
+                        });
+                    }
+                    Ok(None)
+                }
+                "sndbuf" => {
+                    if let ReprView::Int(n) = elems[1].view()
+                        && n > 0
+                    {
+                        udp_apply_kernel(inner, |fd| {
+                            crate::resource::socket_set_sndbuf(fd, n as usize)
+                        });
+                    }
+                    Ok(None)
+                }
+                // `{tos, N}` -> IP_TOS, applied live to the UDP fd.
+                "tos" => {
+                    if let ReprView::Int(n) = elems[1].view()
+                        && n >= 0
+                    {
+                        udp_apply_kernel(inner, |fd| crate::resource::socket_set_tos(fd, n as u32));
                     }
                     Ok(None)
                 }

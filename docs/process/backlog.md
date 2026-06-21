@@ -1001,26 +1001,30 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   + mailbox flush. Requires caller-pid threading into the BIF
   dispatch surface (cross-cutting change touching every BIF crate's
   `BifFn` type).
-- **inet getopts/setopts residuals on listen sockets + buffer sizes
-  (differential sweep 2026-06-21).** Three lower-yield divergences left
-  open after the packet-framing / getstat / open-opt-inheritance fixes:
-  (1) `inet:getopts(L, [nodelay|keepalive|reuseaddr|linger|recbuf|sndbuf])`
-  on a LISTEN socket returns defaults, not the live kernel values --
-  `setopts`/`getopts` read kernel options only via `lookup_socket` (connected
-  sockets); listeners have no `socket_fd` plumbed (`ListenerState` carries no
-  fd). Soft opts (mode/packet) on listeners ARE now correct via the inherited
-  `SoftOpts`; only the kernel-syscall options (SO_*) are stale. (2)
-  `getopts([buffer|recbuf|sndbuf])` returns hardcoded defaults (1460/4096) on
-  BOTH TCP and UDP rather than the real OS-normalized socket-buffer sizes (OTP
-  reports e.g. 9216/131072/16384) -- the fd is available on connected sockets
-  (`socket_get_recbuf` exists) but `buffer` is a pure soft-opt default. (3)
-  `getopts([priority])` returns `{ok,[]}` (drops the key) and bad/unknown
-  `setopts` entries return `ok` instead of `{error, einval}` (the
-  `SetoptsEntry::Other => {}` silent-accept branch). Strict-validation (3) is
-  risky -- many options DREAM does not model are still VALID in OTP (tos,
-  ipv6_v6only, ...) so "unknown -> einval" must distinguish genuinely-invalid
-  from unmodelled-but-valid; do not blanket-reject. Repro: `inet:getopts` on a
-  fresh listen socket vs OTP 29.0.1.
+- **inet `setopts({raw, P, O, B})` 4-tuple raises badarg, not ok
+  (observed during the 2026-06-21 socket-opts sweep).** OTP 29.0.1
+  accepts `inet:setopts(S, [{raw, Proto, OptNum, ValBin}])` and returns
+  `ok` (`prim_inet:enc_opt_val` has a dedicated `{raw,P,O,B}` clause ->
+  `setsockopt(Proto, OptNum, ValBin)`); DREAM's `parse_setopts_entry`
+  only matches 2-tuples and falls to the `_ => Err(badarg())` arm, so a
+  4-tuple `raw` option raises `badarg` rather than applying. This is a
+  pre-existing gap (not introduced by the getopts/setopts kernel-read
+  fix) and low-yield -- `{raw, _, _, _}` is rarely set by stdlib
+  consumers. Repro: `inet:setopts(C, [{raw,1,9,<<1:32/native>>}])`
+  vs OTP. Fix: add a 4-tuple `raw` arm to `parse_setopts_entry` +
+  `inet_apply_kernel_opt` (needs a raw `setsockopt(level, optname,
+  bytes)` via `socket2`/`libc` -- socket2 0.5 has no raw setter, so
+  this is the one option that genuinely needs raw FFI behind the
+  per-crate unsafe gate, ADR 0009).
+- **UDP open-time `{recbuf, N}` is parsed but not applied to the socket
+  fd (observed 2026-06-21).** `bif_udp_open_impl` parses `recbuf` into
+  `OpenOpts` then discards it (`let _ = recbuf;`), so a
+  `gen_udp:open(0, [{recbuf, N}])` does not set `SO_RCVBUF`. Setting it
+  afterward via `inet:setopts` now works (live `getsockopt` round-trips
+  correctly). Low-yield -- most consumers set recbuf via setopts or at
+  open and never read it back at open time. Fix: route the open-time
+  recbuf/sndbuf through the same `udp_apply_kernel` path `try_udp_setopts`
+  uses.
 - TLS session resumption (correctness-acceptable today; perf
   CONTINGENT).
 - SNI server-side `{sni_fun, F}` callback -- rejected at `ssl:listen`

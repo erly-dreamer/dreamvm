@@ -61,12 +61,10 @@ use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 use crate::http_parser::{HttpParsed, HttpUri};
 use crate::resource::{
     FrameMode, ListenerCell, ListenerState, PacketMode, SocketInner, SocketState,
-    bytes_to_charlist, listener_accept, listener_close, socket_close, socket_get_keepalive,
-    socket_get_linger, socket_get_nodelay, socket_get_recbuf, socket_get_reuseaddr,
-    socket_get_sndbuf, socket_local_addr, socket_peer_addr, socket_recv, socket_recv_framed,
-    socket_recv_http, socket_send, socket_set_keepalive, socket_set_linger, socket_set_nodelay,
-    socket_set_recbuf, socket_set_reuseaddr, socket_set_sndbuf, socket_shutdown,
-    spawn_socket_reader,
+    bytes_to_charlist, listener_accept, listener_close, socket_close, socket_local_addr,
+    socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_send,
+    socket_set_keepalive, socket_set_linger, socket_set_nodelay, socket_set_recbuf,
+    socket_set_reuseaddr, socket_set_sndbuf, socket_set_tos, socket_shutdown, spawn_socket_reader,
 };
 use crate::trap::trap_io;
 
@@ -564,17 +562,7 @@ fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
     let mut current = opts;
     while let ReprView::Cons(cell_h, cell_t) = current.view() {
         if let Ok(SetoptsEntry::Soft(set)) = parse_setopts_entry(cell_h) {
-            match &set {
-                SoftOptSet::BinaryMode(b) => built.binary_mode = *b,
-                SoftOptSet::Packet(p) => built.packet = p.clone(),
-                SoftOptSet::Buffer(n) => built.buffer = *n,
-                SoftOptSet::DelaySend(b) => built.delay_send = *b,
-                SoftOptSet::PacketSize(n) => built.packet_size = *n,
-                SoftOptSet::Header(n) => built.header = *n,
-                SoftOptSet::Deliver(b) => built.deliver_term = *b,
-                SoftOptSet::HighWatermark(n) => built.high_watermark = *n,
-                SoftOptSet::LowWatermark(n) => built.low_watermark = *n,
-            }
+            apply_soft_opt(&mut built, &set);
         }
         current = cell_t;
     }
@@ -743,6 +731,18 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
 
     match listener_result {
         Ok(listener) => {
+            // Apply the open-time KERNEL options (SO_RCVBUF/SO_SNDBUF, TCP_NODELAY,
+            // SO_KEEPALIVE, SO_REUSEADDR, SO_LINGER, IP_TOS) to the listener's own
+            // fd. Two reasons: `getopts` on the listen socket must read these back
+            // live (not a cached default), and Linux `accept(2)` copies them onto
+            // each accepted socket -- so this is how the accepted descriptor
+            // inherits the listen-time kernel options, matching OTP. `SockRef`
+            // borrows the `TcpListener` fd; the calls are synchronous setsockopt.
+            let mut cur = &opts;
+            while let ReprView::Cons(cell_h, cell_t) = cur.view() {
+                inet_apply_kernel_opt(cell_h, &listener);
+                cur = cell_t;
+            }
             // Record the owning pid (the process calling `listen/2`, captured
             // from the scheduler slot) so the owner-EOL sweep can release the
             // listen fd if this process exits without `gen_tcp:close/1`.
@@ -2436,6 +2436,25 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok());
 
+    // A listen socket has no connected `SocketState`, so its soft-option store
+    // and live fd are reached through the `ListenerState` instead. `setopts` on a
+    // listener is real (ranch/cowboy/ssh set options on the listen socket and
+    // every accepted socket inherits them via `accept(2)` + the inherited
+    // `SoftOpts`), so route both the soft mutations and the kernel writes here
+    // when the connected path is absent.
+    let listener_res_opt = if socket_res_opt.is_none() {
+        if let ReprView::Resource(r) = socket_term.view() {
+            lookup_listener(r)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let listener_cell = listener_res_opt
+        .as_ref()
+        .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok());
+
     // Accumulators for the options we care about.
     // OTP applies opts in-order; last write wins for each key.
     let mut active_set: Option<ParsedActiveOpt> = None;
@@ -2468,24 +2487,30 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                     SetoptsEntry::Soft(set) => {
                         if let Some(res) = socket_res_opt.as_ref() {
                             let _ = res.with_value(|ss| {
-                                ss.update_soft_opts(|so| match &set {
-                                    SoftOptSet::BinaryMode(b) => so.binary_mode = *b,
-                                    SoftOptSet::Packet(p) => so.packet = p.clone(),
-                                    SoftOptSet::Buffer(n) => so.buffer = *n,
-                                    SoftOptSet::DelaySend(b) => so.delay_send = *b,
-                                    SoftOptSet::PacketSize(n) => so.packet_size = *n,
-                                    SoftOptSet::Header(n) => so.header = *n,
-                                    SoftOptSet::Deliver(b) => so.deliver_term = *b,
-                                    SoftOptSet::HighWatermark(n) => so.high_watermark = *n,
-                                    SoftOptSet::LowWatermark(n) => so.low_watermark = *n,
-                                })
+                                ss.update_soft_opts(|so| apply_soft_opt(so, &set))
+                            });
+                        } else if let Some(res) = listener_res_opt.as_ref() {
+                            let _ = res.with_value(|ls| {
+                                ls.update_soft_opts(|so| apply_soft_opt(so, &set))
                             });
                         }
                     }
                     SetoptsEntry::Other => {}
+                    // OTP rejects the whole `setopts` call on the first
+                    // unrecognised option (prim_inet:enc_opt_val -> throw(einval)).
+                    SetoptsEntry::Reject => {
+                        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                    }
                 }
+                // Apply the kernel `setsockopt` to whichever live fd this is: the
+                // connected socket, or the listen socket (its fd, so a later
+                // `accept(2)` inherits the change).
                 if let Some(ref fd) = socket_fd_opt {
                     inet_apply_kernel_opt(cell_h, fd.as_ref());
+                } else if let Some(ref listener) = listener_cell
+                    && let Some(l) = listener.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                {
+                    inet_apply_kernel_opt(cell_h, &**l);
                 }
                 current = cell_t;
             }
@@ -2559,8 +2584,11 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
 /// Apply one kernel socket option from an `inet:setopts` entry.
 ///
 /// Only options that map to `setsockopt` calls are handled; all others pass
-/// through silently. Matches OTP's `prim_inet:setopts` dispatch.
-fn inet_apply_kernel_opt(opt: &Term, fd: &std::os::unix::io::OwnedFd) {
+/// through silently. Matches OTP's `prim_inet:setopts` dispatch. Generic over
+/// `AsFd` so it serves the connected socket's `OwnedFd`, a borrowed listener
+/// fd, and a borrowed UDP fd alike (a synchronous `setsockopt`, never
+/// `block_on`).
+fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) {
     if let ReprView::Tuple(elems) = opt.view()
         && elems.len() == 2
         && let ReprView::Atom(key) = elems[0].view()
@@ -2611,13 +2639,24 @@ fn inet_apply_kernel_opt(opt: &Term, fd: &std::os::unix::io::OwnedFd) {
                     socket_set_linger(fd, onoff.atom().as_str() == "true", secs as u32);
                 }
             }
+            // `{tos, N}` -> IP_TOS. OTP: prim_inet.erl:1553, type int
+            // (prim_inet.erl:1722). Applied to the kernel fd so an accepted
+            // socket inherits it (Linux `accept(2)` copies IP_TOS). ranch /
+            // cowboy transports pass `{tos, _}`.
+            "tos" => {
+                if let ReprView::Int(n) = elems[1].view()
+                    && n >= 0
+                {
+                    socket_set_tos(fd, n as u32);
+                }
+            }
             _ => {}
         }
     }
 }
 
 /// The parsed active option value for `setopts`.
-enum ParsedActiveOpt {
+pub(crate) enum ParsedActiveOpt {
     /// Direct mode switch from a non-integer value: `false` | `true` | `once`.
     /// (Integer `{active, N}` is always [`Self::Delta`] -- OTP accumulates it.)
     Mode(ActiveMode),
@@ -2627,7 +2666,7 @@ enum ParsedActiveOpt {
 }
 
 /// The outcome of parsing one `setopts` list entry.
-enum SetoptsEntry {
+pub(crate) enum SetoptsEntry {
     /// `{active, _}` carried a value OTP rejects (`enc_opt_val` -> einval).
     BadActive,
     /// `{active, _}` parsed to a recognised value.
@@ -2648,8 +2687,12 @@ enum SetoptsEntry {
     /// `delay_send`, `packet_size`) that DREAM stores on the `SocketState` and
     /// round-trips via `getopts`, but does not act on against its tokio stream.
     Soft(SoftOptSet),
-    /// Any other (accepted-and-ignored or kernel-applied) option entry.
+    /// A recognised-by-OTP but DREAM-unmodelled option entry: accepted (either
+    /// kernel-applied in `inet_apply_kernel_opt` or accepted-and-ignored).
     Other,
+    /// An option name OTP's `type_opt` does not recognise: `inet:setopts`
+    /// rejects the whole call with `{error, einval}` (prim_inet.erl:2424).
+    Reject,
 }
 
 /// A parsed mutation to a socket's soft inet-driver options.
@@ -2657,13 +2700,19 @@ enum SetoptsEntry {
 /// Each variant carries the new value for one `INET_LOPT_*` field. Applied to
 /// the `SoftOpts` store; round-tripped by `getopts`. See [`crate::resource::SoftOpts`]
 /// for the per-field OTP citations and the rationale for store-only handling.
-enum SoftOptSet {
+pub(crate) enum SoftOptSet {
     /// `{mode, binary|list}` / bare `binary` / bare `list`. `true` == binary.
     BinaryMode(bool),
     /// `{packet, _}` framing mode.
     Packet(PacketMode),
-    /// `{buffer, N}`.
+    /// `{buffer, N}` -- explicit user set (pins `buffer`, sets `buffer_explicit`).
     Buffer(u32),
+    /// `{recbuf, N}` -- mirrored into `SoftOpts` so an unset `buffer` tracks it
+    /// (`inet_drv.c:7325`). The kernel `SO_RCVBUF` write is applied separately in
+    /// `inet_apply_kernel_opt`; this variant only carries the buffer-tracking.
+    RecbufHint(u32),
+    /// `{priority, N}` -- `SO_PRIORITY` (store-modeled; see `SoftOpts::priority`).
+    Priority(u32),
     /// `{delay_send, Bool}`.
     DelaySend(bool),
     /// `{packet_size, N}`.
@@ -2678,13 +2727,48 @@ enum SoftOptSet {
     LowWatermark(u32),
 }
 
+/// Apply one parsed [`SoftOptSet`] mutation to a [`SoftOpts`] store.
+///
+/// Shared by `inet:setopts` and the `gen_tcp:listen` open-option builder so the
+/// `buffer` auto-tracking (`{recbuf, N}` bumping an unset `buffer`) and the
+/// `buffer_explicit` pin behave identically on both paths -- matching the inet
+/// driver, where the same `inet_set_opts` code runs at open and at setopts.
+pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSet) {
+    match set {
+        SoftOptSet::BinaryMode(b) => so.binary_mode = *b,
+        SoftOptSet::Packet(p) => so.packet = p.clone(),
+        // Explicit `{buffer, N}` pins the value and sets the
+        // `INET_FLG_BUFFER_SET` mirror (`inet_drv.c:8100`). The driver clamps to
+        // `INET_BUFFER_MIN` (1).
+        SoftOptSet::Buffer(n) => {
+            so.buffer = (*n).max(1);
+            so.buffer_explicit = true;
+        }
+        // `{recbuf, N}`: when `buffer` was not explicitly set and `N > buffer`,
+        // the driver bumps `buffer` to `N` (`inet_drv.c:7325`). The kernel
+        // `SO_RCVBUF` write happens separately in `inet_apply_kernel_opt`.
+        SoftOptSet::RecbufHint(n) => {
+            if !so.buffer_explicit && *n > so.buffer {
+                so.buffer = *n;
+            }
+        }
+        SoftOptSet::Priority(n) => so.priority = *n,
+        SoftOptSet::DelaySend(b) => so.delay_send = *b,
+        SoftOptSet::PacketSize(n) => so.packet_size = *n,
+        SoftOptSet::Header(n) => so.header = *n,
+        SoftOptSet::Deliver(b) => so.deliver_term = *b,
+        SoftOptSet::HighWatermark(n) => so.high_watermark = *n,
+        SoftOptSet::LowWatermark(n) => so.low_watermark = *n,
+    }
+}
+
 /// Parse one `setopts` list entry into a [`SetoptsEntry`].
 ///
 /// Raises `badarg` only on a structurally malformed entry (neither an atom
 /// nor a 2-tuple). Bad VALUES for recognised options produce the corresponding
 /// error variant (e.g. `BadActive` for an out-of-range `{active, Val}`), not a
 /// raised exception, matching OTP's `prim_inet:setopts` error model.
-fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
+pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
     match opt.view() {
         // Bare-atom options. `binary` / `list` are aliases for `{mode, binary}` /
         // `{mode, list}` (OTP `inet:con_add` line 3130-3132). Other bare atoms
@@ -2774,6 +2858,26 @@ fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
                     ReprView::Int(n) if n >= 0 => SetoptsEntry::Soft(SoftOptSet::Buffer(n as u32)),
                     _ => SetoptsEntry::Other,
                 }),
+                // `{recbuf, N}` -> SO_RCVBUF (applied to the kernel fd in
+                // `inet_apply_kernel_opt`). Also mirrored into `SoftOpts` so an
+                // unset `buffer` tracks it, matching the inet driver
+                // (`inet_drv.c:7325`). OTP: type_opt_1(recbuf) -> int
+                // (prim_inet.erl:1551).
+                "recbuf" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n > 0 => {
+                        SetoptsEntry::Soft(SoftOptSet::RecbufHint(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                // `{priority, N}` -> SO_PRIORITY (store-modeled; see
+                // `SoftOpts::priority`). OTP: type_opt_1(priority) -> int
+                // (prim_inet.erl:1721).
+                "priority" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if n >= 0 => {
+                        SetoptsEntry::Soft(SoftOptSet::Priority(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
                 // `{delay_send, Bool}`. OTP: type_opt_1(delay_send) -> bool
                 // (prim_inet.erl:1778). Listed among ranch's transport options.
                 "delay_send" => Ok(match elems[1].view() {
@@ -2826,11 +2930,110 @@ fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
                     }
                     _ => SetoptsEntry::Other,
                 }),
-                _ => Ok(SetoptsEntry::Other), // {Key, Val} other: accepted, ignored
+                // A `{Key, Val}` entry DREAM does not model specially: accept it
+                // (kernel-applied in `inet_apply_kernel_opt`, or accepted-ignored)
+                // iff OTP recognises the name. OTP's `prim_inet:enc_opt_val` runs
+                // every entry through `type_opt(set, Key)` -> `type_opt_1`; an
+                // unrecognised atom yields `undefined` and `type_value` then
+                // `throw(einval)` (prim_inet.erl:2424). So a genuinely-unknown
+                // option must reject, while a valid-but-unmodelled one
+                // (`tos`, `ipv6_v6only`, `tclass`, ...) still passes.
+                _ if otp_known_set_opt(key.as_str()) => Ok(SetoptsEntry::Other),
+                _ => Ok(SetoptsEntry::Reject),
             }
         }
         _ => Err(badarg()),
     }
+}
+
+/// Whether `name` is an option `prim_inet:type_opt(set, _)` recognises (the
+/// `type_opt_1` clause set, `erts/preloaded/src/prim_inet.erl:1711-1894`). An
+/// unrecognised name reaches `type_opt_1(O) -> undefined`, which drives
+/// `enc_opt_val` to `throw(einval)`, so `inet:setopts` rejects it. This mirror
+/// keeps DREAM's accept/reject boundary identical to OTP without modelling each
+/// option: names DREAM does not act on (e.g. `tclass`, `ipv6_v6only`, `ttl`)
+/// are still *valid* and accepted, while a typo like `some_bogus_opt` rejects.
+///
+/// The entries DREAM parses explicitly above (`active`, `mode`, `packet`,
+/// `buffer`, `recbuf`, `priority`, `nodelay`, `linger`, the watermarks, ...) are
+/// intentionally also listed for completeness; the catch-all only consults this
+/// for names that fell through the explicit arms.
+pub(crate) fn otp_known_set_opt(name: &str) -> bool {
+    matches!(
+        name,
+        // SOL_SOCKET / IP / TCP kernel options (prim_inet type_opt_1).
+        "reuseaddr"
+            | "reuseport"
+            | "reuseport_lb"
+            | "exclusiveaddruse"
+            | "keepalive"
+            | "dontroute"
+            | "linger"
+            | "broadcast"
+            | "sndbuf"
+            | "recbuf"
+            | "priority"
+            | "tos"
+            | "tclass"
+            | "recvtos"
+            | "recvtclass"
+            | "pktoptions"
+            | "ttl"
+            | "recvttl"
+            | "nodelay"
+            | "nopush"
+            | "ipv6_v6only"
+            | "multicast_ttl"
+            | "multicast_loop"
+            | "multicast_if"
+            | "add_membership"
+            | "drop_membership"
+            | "bind_to_device"
+            // inet-driver local (INET_LOPT_*) options.
+            | "header"
+            | "buffer"
+            | "active"
+            | "packet"
+            | "line_delimiter"
+            | "mode"
+            | "deliver"
+            | "exit_on_close"
+            | "low_watermark"
+            | "high_watermark"
+            | "low_msgq_watermark"
+            | "high_msgq_watermark"
+            | "send_timeout"
+            | "send_timeout_close"
+            | "delay_send"
+            | "packet_size"
+            | "read_packets"
+            | "netns"
+            | "show_econnreset"
+            | "read_ahead"
+            | "non_block_send"
+            | "keepcnt"
+            | "keepidle"
+            | "keepintvl"
+            | "user_timeout"
+            | "debug"
+            | "raw"
+            // SCTP options (prim_inet type_opt_1, SCTP block).
+            | "sctp_rtoinfo"
+            | "sctp_associnfo"
+            | "sctp_initmsg"
+            | "sctp_autoclose"
+            | "sctp_nodelay"
+            | "sctp_disable_fragments"
+            | "sctp_i_want_mapped_v4_addr"
+            | "sctp_maxseg"
+            | "sctp_primary_addr"
+            | "sctp_set_peer_primary_addr"
+            | "sctp_adaptation_layer"
+            | "sctp_peer_addr_params"
+            | "sctp_default_send_param"
+            | "sctp_events"
+            | "sctp_delayed_ack_time"
+    )
 }
 
 /// An `active` option value parsed from a `setopts` call.
@@ -3011,9 +3214,35 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
     } else {
         None
     };
-    let socket_fd_opt = socket_res_opt
+    // Read every live kernel option ONCE, off whichever socket kind this is:
+    // connected TCP (its `socket_fd`), a listen socket (its `TcpListener` fd), or
+    // a UDP socket (its `UdpSocket` fd). `getopts` then answers each requested
+    // SO_* key from this snapshot rather than a cached default -- so the
+    // OS-negotiated buffer sizes (Linux doubles SO_RCVBUF/SO_SNDBUF) and the
+    // inherited listen-time options read back correctly on all three kinds.
+    let kernel_opts: Option<crate::resource::KernelOptSnapshot> = socket_res_opt
         .as_ref()
-        .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok());
+        .and_then(|res| {
+            res.with_value(|ss| ss.clone_inner().socket_fd.clone())
+                .ok()
+                .map(|fd| crate::resource::read_kernel_opts(&*fd))
+        })
+        .or_else(|| {
+            // Listen socket: read off the live `TcpListener` fd.
+            if let ReprView::Resource(r) = socket_term.view()
+                && let Some(lres) = lookup_listener(r)
+            {
+                return lres.with_value(|ls| ls.kernel_opts()).ok().flatten();
+            }
+            None
+        })
+        .or_else(|| {
+            // UDP socket: read off the live `UdpSocket` fd.
+            if let ReprView::Resource(r) = socket_term.view() {
+                return crate::udp::try_udp_kernel_opts(r);
+            }
+            None
+        });
     let send_timeout_ms = socket_res_opt
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.send_timeout_ms()).ok())
@@ -3026,13 +3255,31 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.exit_on_close()).ok())
         .unwrap_or(true); // default true per OTP
+    // The soft-option store (`buffer`, `priority`, watermarks, `{mode, _}`, ...).
+    // Resolve from whichever kind owns one: connected TCP, the listen socket
+    // (its open-time inherited set), or the UDP socket (its own `SoftOpts`).
     let mut soft_opts = socket_res_opt
         .as_ref()
         .and_then(|res| res.with_value(|ss| ss.soft_opts()).ok())
+        .or_else(|| {
+            if let ReprView::Resource(r) = socket_term.view()
+                && let Some(lres) = lookup_listener(r)
+            {
+                return lres.with_value(|ls| ls.soft_opts()).ok();
+            }
+            None
+        })
+        .or_else(|| {
+            if let ReprView::Resource(r) = socket_term.view() {
+                return crate::udp::try_udp_soft_opts(r);
+            }
+            None
+        })
         .unwrap_or_default();
 
-    // UDP sockets have no TCP `soft_opts` record, so their `{mode, _}` lives on
-    // the UDP resource. Reflect it so `getopts([mode])` reports the real mode.
+    // UDP `{mode, _}` also lives on a live atomic shared with the reader task;
+    // reflect it so `getopts([mode])` reports the current (possibly mid-stream
+    // re-set) mode even if the `SoftOpts` snapshot lagged.
     if let ReprView::Resource(r) = socket_term.view()
         && let Some(binary) = crate::udp::try_udp_binary_mode(r)
     {
@@ -3048,7 +3295,7 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                 if let Some(pair) = getopts_pair(
                     cell_h,
                     active,
-                    socket_fd_opt.as_deref(),
+                    kernel_opts.as_ref(),
                     send_timeout_ms,
                     send_timeout_close,
                     exit_on_close_val,
@@ -3206,7 +3453,7 @@ fn bool_term(b: bool) -> Term {
 fn getopts_pair(
     name: &Term,
     active: ActiveMode,
-    fd: Option<&std::os::unix::io::OwnedFd>,
+    kernel: Option<&crate::resource::KernelOptSnapshot>,
     send_timeout_ms: Option<u64>,
     send_timeout_close: bool,
     exit_on_close: bool,
@@ -3232,22 +3479,8 @@ fn getopts_pair(
                 Term::atom(crate::atoms::atom_list())
             }
         }
-        "nodelay" => {
-            let val = fd.map(socket_get_nodelay).unwrap_or(false);
-            if val {
-                Term::atom(crate::atoms::atom_true())
-            } else {
-                Term::atom(crate::atoms::atom_false())
-            }
-        }
-        "keepalive" => {
-            let val = fd.map(socket_get_keepalive).unwrap_or(false);
-            if val {
-                Term::atom(crate::atoms::atom_true())
-            } else {
-                Term::atom(crate::atoms::atom_false())
-            }
-        }
+        "nodelay" => bool_term(kernel.map(|k| k.nodelay).unwrap_or(false)),
+        "keepalive" => bool_term(kernel.map(|k| k.keepalive).unwrap_or(false)),
         // `{packet, _}` -- the stored framing mode (default raw == 0).
         "packet" => match &soft_opts.packet {
             PacketMode::Size(n) => Term::from(*n as i64),
@@ -3261,6 +3494,11 @@ fn getopts_pair(
         },
         "packet_size" => Term::from(soft_opts.packet_size as i64),
         "buffer" => Term::from(soft_opts.buffer as i64),
+        // `{priority, N}` -- store-modeled SO_PRIORITY (socket2 0.5 has no
+        // getter; see `SoftOpts::priority`). Round-trips the set value; default 0.
+        "priority" => Term::from(soft_opts.priority as i64),
+        // `{tos, N}` -- IP_TOS read live (default 0).
+        "tos" => Term::from(kernel.map(|k| k.tos).unwrap_or(0) as i64),
         "delay_send" => bool_term(soft_opts.delay_send),
         // `{header, N}` -- binary-mode leading-list size (default 0).
         "header" => Term::from(soft_opts.header as i64),
@@ -3276,14 +3514,17 @@ fn getopts_pair(
         "high_watermark" => Term::from(soft_opts.high_watermark as i64),
         "low_watermark" => Term::from(soft_opts.low_watermark as i64),
         // `{reuseaddr, Bool}` read live from SO_REUSEADDR (default false).
-        "reuseaddr" => bool_term(fd.map(socket_get_reuseaddr).unwrap_or(false)),
+        "reuseaddr" => bool_term(kernel.map(|k| k.reuseaddr).unwrap_or(false)),
         // `{linger, {OnOff, Seconds}}` read live from SO_LINGER.
         "linger" => {
-            let (onoff, secs) = fd.map(socket_get_linger).unwrap_or((false, 0));
+            let (onoff, secs) = kernel.map(|k| k.linger).unwrap_or((false, 0));
             Term::tuple(vec![bool_term(onoff), Term::from(secs as i64)])
         }
-        "recbuf" => Term::from(fd.map(socket_get_recbuf).unwrap_or(4096) as i64),
-        "sndbuf" => Term::from(fd.map(socket_get_sndbuf).unwrap_or(4096) as i64),
+        // `{recbuf, N}` / `{sndbuf, N}` read live from SO_RCVBUF / SO_SNDBUF.
+        // Linux doubles + clamps these, so the value is the OS-negotiated size,
+        // matching OTP (both VMs share the kernel).
+        "recbuf" => Term::from(kernel.map(|k| k.recbuf).unwrap_or(4096) as i64),
+        "sndbuf" => Term::from(kernel.map(|k| k.sndbuf).unwrap_or(4096) as i64),
         "send_timeout" => match send_timeout_ms {
             Some(ms) => Term::from(ms as i64),
             None => Term::atom(crate::atoms::atom_infinity()),
@@ -5189,22 +5430,24 @@ mod tests {
         let _ = bif_close_1_inner(listener);
     }
 
-    /// The full Thousand Island listen option list (minus the addressing opts)
-    /// is accepted in one setopts call without error -- the real regression this
-    /// chunk closes. Previously `backlog`/`reuseaddr` were silently dropped (and
-    /// still accepted), but `reuseaddr` now actually applies.
+    /// The Thousand Island *runtime* option list (the ones it sets per-socket via
+    /// `inet:setopts`) is accepted in one call without error. `backlog` is NOT in
+    /// this list: it is a `gen_tcp:listen` listen-option, and OTP 29.0.1
+    /// *rejects* `{backlog, _}` via `inet:setopts` with `{error, einval}` (its
+    /// name is absent from `prim_inet:type_opt`). Asserted as a companion below
+    /// so the accept/reject boundary matches OTP rather than DREAM's prior
+    /// silent-accept-everything behaviour.
     #[test]
     fn setopts_accepts_thousand_island_listen_options() {
         let rt = rt();
         let _g = rt.enter();
         let (sock, listener) = connected_server_socket();
 
-        // mode: :binary, active: false, backlog: 1024, nodelay: true,
-        // send_timeout: 30_000, send_timeout_close: true, reuseaddr: true
+        // mode: :binary, active: false, nodelay: true, send_timeout: 30_000,
+        // send_timeout_close: true, reuseaddr: true (the per-socket setopts set).
         let opts = list(vec![
             atom_term("binary"),
             Term::tuple(vec![atom_term("active"), atom_term("false")]),
-            Term::tuple(vec![atom_term("backlog"), int(1024)]),
             Term::tuple(vec![atom_term("nodelay"), atom_term("true")]),
             Term::tuple(vec![atom_term("send_timeout"), int(30_000)]),
             Term::tuple(vec![atom_term("send_timeout_close"), atom_term("true")]),
@@ -5212,6 +5455,17 @@ mod tests {
         ]);
         let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
         assert!(is_ok_atom(&r), "setopts must return ok, got {r:?}");
+
+        // `{backlog, _}` via setopts rejects with {error, einval}, matching OTP
+        // 29.0.1 (verified live: `inet:setopts(C, [{backlog,1024}]) ->
+        // {error,einval}` on both connected and listen sockets).
+        let backlog = list(vec![Term::tuple(vec![atom_term("backlog"), int(1024)])]);
+        let rb = bif_setopts_2_inner(sock.clone(), backlog).expect("setopts must not raise");
+        assert_eq!(
+            expect_error_atom(rb),
+            "einval",
+            "setopts({{backlog, _}}) must reject with {{error, einval}}"
+        );
 
         let _ = bif_close_1_inner(sock);
         let _ = bif_close_1_inner(listener);
