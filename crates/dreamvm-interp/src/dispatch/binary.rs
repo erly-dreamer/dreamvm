@@ -325,26 +325,24 @@ fn run_command(
                 unreachable!("get_utf32 never returns a float-only error")
             }
         },
-        // get_tail: bind the remaining bits as a sub-binary into dst.
+        // get_tail: bind the remaining bits as a sub-binary into dst WITHOUT
+        // advancing the context position. OTP's `get_tail` `bs_match` command
+        // builds the tail from `start..end` and never mutates `start`
+        // (`erts_build_sub_bitstring`), so a later read of the SAME committed
+        // context -- e.g. Elixir `URI.unpercent/3`, which binds the tail and
+        // then continues reading the two hex bytes via a follow-on
+        // `bs_get_integer2` -- still observes the unconsumed bits. Advancing
+        // here committed an end-of-binary position and made every `%XX`
+        // escape decode fail; the standalone `bs_get_tail` opcode already
+        // mirrored OTP (see `get_tail` below), this command form did not.
         BsMatchCommand::GetTail { unit, dst, .. } => {
             // The tail length must be a multiple of unit (BEAM checks this via
             // an ensure command before get_tail, but verify defensively).
             if *unit > 1 && !ctx.bits_remaining().is_multiple_of(*unit as usize) {
                 return Ok(CommandOutcome::Fail);
             }
-            match ctx.get_tail() {
-                Ok(term) => {
-                    writes.push((*dst, term));
-                    Ok(CommandOutcome::Continue)
-                }
-                Err(BitExtractError::NotEnoughBits) => Ok(CommandOutcome::Fail),
-                Err(BitExtractError::InvalidUtf8) => {
-                    unreachable!("get_tail never returns InvalidUtf8")
-                }
-                Err(BitExtractError::InvalidFloatSize) | Err(BitExtractError::NonFiniteFloat) => {
-                    unreachable!("get_tail never returns a float-only error")
-                }
-            }
+            writes.push((*dst, ctx.tail_binary()));
+            Ok(CommandOutcome::Continue)
         }
     }
 }

@@ -392,6 +392,23 @@ impl BinaryMatchContext {
         Ok(term)
     }
 
+    /// Build a sub-binary from all remaining bits WITHOUT advancing the
+    /// position, mirroring OTP's `get_tail` `bs_match` command and the
+    /// standalone `bs_get_tail` opcode (`erts_build_sub_bitstring` over
+    /// `start..end`; `get_bs_get_tail_shared` in the JIT). Neither OTP form
+    /// mutates the match context's `start` offset.
+    ///
+    /// This matters when a `bs_match` command list runs `get_tail` and the
+    /// SAME match-context register is read again afterwards -- e.g. Elixir's
+    /// `URI.unpercent/3`, whose `%XX` clause binds the tail and then continues
+    /// reading the two hex bytes from the same context via a later
+    /// `bs_get_integer2`. Advancing here would commit an end-of-binary
+    /// position and make every follow-on read fail.
+    pub fn tail_binary(&self) -> Term {
+        let remaining = self.bits_remaining();
+        self.slice_bits(self.bit_pos, remaining)
+    }
+
     /// Extract one UTF-8-encoded Unicode code point and advance the position.
     ///
     /// OTP analogue: `erts_bs_get_utf8` (`erts/emulator/beam/erl_bits.c:2115`),
@@ -1382,5 +1399,53 @@ mod tests {
         let v: f64 = t.try_into().expect("float");
         assert_eq!(v, 1.0);
         assert_eq!(c.bit_pos(), 16);
+    }
+
+    #[test]
+    fn tail_binary_does_not_advance_position() {
+        // OTP's `get_tail` builds the tail from `start..end` without moving
+        // `start`. `tail_binary` must mirror that: position unchanged, and the
+        // result is the whole remaining slice.
+        let mut c = ctx(b"%20b");
+        // Peel the leading '%' as Elixir's URI.unpercent does.
+        assert_eq!(
+            c.get_integer(8, FieldFlags::default()).unwrap(),
+            Term::int(37)
+        );
+        let pos_before = c.bit_pos();
+        let tail = c.tail_binary();
+        assert_eq!(tail, Term::binary(b"20b".to_vec()));
+        assert_eq!(
+            c.bit_pos(),
+            pos_before,
+            "tail_binary must not advance the match-context position"
+        );
+        // The exact URI.unpercent shape: after binding the tail, the SAME
+        // context continues reading the two hex bytes. With a non-advancing
+        // tail_binary these reads succeed; the advancing get_tail would have
+        // left the position at end-of-binary and both reads would fail.
+        assert_eq!(
+            c.get_integer(8, FieldFlags::default()).unwrap(),
+            Term::int(0x32)
+        ); // '2'
+        assert_eq!(
+            c.get_integer(8, FieldFlags::default()).unwrap(),
+            Term::int(0x30)
+        ); // '0'
+        assert_eq!(c.tail_binary(), Term::binary(b"b".to_vec()));
+    }
+
+    #[test]
+    fn get_tail_still_advances_to_end() {
+        // The advancing `get_tail` (used by the standalone bs_get_tail opcode
+        // on an independent owned context) keeps its end-consuming semantics.
+        let mut c = ctx(&[1, 2, 3]);
+        assert_eq!(
+            c.get_integer(8, FieldFlags::default()).unwrap(),
+            Term::int(1)
+        );
+        let tail = c.get_tail().unwrap();
+        assert_eq!(tail, Term::binary(vec![2, 3]));
+        assert_eq!(c.bits_remaining(), 0);
     }
 }
