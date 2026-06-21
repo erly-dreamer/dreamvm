@@ -3929,6 +3929,19 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
+            // Sticky-directory guard, `load_file/1` only. OTP's `load_file/1`
+            // forces a (re)load and so hits `code_server.erl`'s sticky check,
+            // returning `{error, sticky_directory}` for a sticky, already-loaded
+            // module. `ensure_loaded/1` does NOT reload an already-loaded module
+            // (it short-circuits to `{module, M}`) and therefore never errors on
+            // stickiness -- so the guard is scoped to `load_file`. `is_sticky` is
+            // `module_loaded andalso flagged`; a first load of a flagged-but-
+            // unloaded module is still allowed (differential-verified OTP 29.0.1).
+            // Checked before acquiring the code-server lock: `module_is_sticky`
+            // takes the same lock internally.
+            if func_name == "load_file" && module_is_sticky(ctx, &m) {
+                return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
+            }
             let atom_table = ctx.atom_table;
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
@@ -4306,6 +4319,14 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Ok(dm) => dm,
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             };
+            // Sticky-directory guard (see `load_binary/3`): OTP's `load_abs/1`
+            // funnels through the same `do_load_binary/4` sticky check and
+            // returns `{error, sticky_directory}` for a sticky, already-loaded
+            // module. Checked before the lock: `module_is_sticky` takes the same
+            // code-server lock internally.
+            if module_is_sticky(ctx, &module_atom_val) {
+                return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
+            }
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
@@ -4573,6 +4594,21 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             // graceful single-tenant degradation, not a crash. The live-frame
             // hard-kill belongs to the trapping `code:purge/1` orchestration; a
             // synchronous BIF arm cannot run the cross-process frame scan.
+            // Sticky-directory guard. OTP's `code_server.erl` `do_load_binary/4`
+            // checks `is_sticky(Mod, Db)` before the load and answers
+            // `{error, sticky_directory}` for a sticky-flagged, already-loaded
+            // module -- the mechanism that stops a runtime reload from clobbering
+            // a kernel/stdlib module (their ebins are stuck during code_server
+            // init) or any module a user stuck with `code:stick_dir/1` /
+            // `code:stick_mod/1`. `is_sticky` is `module_loaded andalso flagged`,
+            // so the FIRST load of a sticky-flagged-but-unloaded module is still
+            // allowed (differential-verified on OTP 29.0.1). Without this guard
+            // DREAM silently reloaded sticky modules (`{module, M}` where OTP
+            // returns `{error, sticky_directory}`). Checked before the lock:
+            // `module_is_sticky` takes the same code-server lock internally.
+            if module_is_sticky(ctx, &m) {
+                return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
+            }
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
@@ -5010,13 +5046,45 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 // is `function_clause`, not `badarg`.
                 return Some(Err(Exception::function_clause_no_interner()));
             };
-            let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
-            let server = server_guard.as_deref().unwrap();
-            Some(Ok(if server.is_sticky(&m) {
+            Some(Ok(if module_is_sticky(ctx, &m) {
                 atom("true")
             } else {
                 atom("false")
             }))
+        }
+
+        // code:stick_mod(Module) / code:unstick_mod(Module) -> true
+        //
+        // OTP: `code.erl::stick_mod/1` (and `unstick_mod/1`) guard `is_atom(Mod)`
+        // (a non-atom is `function_clause`), then call the `code_server` to set
+        // (or clear) the per-module `{sticky, M}` record in `?moddb`. Both always
+        // return `true` (`code_server.erl::handle_call({stick_mod | unstick_mod,
+        // Mod})`).
+        //
+        // These MUST be intercepted natively rather than left to the Erlang
+        // `code.erl`: DREAM's native `code:is_sticky/1` and load-path intercepts
+        // (`load_binary/3`, `load_file/1`, `load_abs/1`) read the Rust
+        // `CodeServer.sticky_modules` set -- the SAME store `code:stick_dir/1`
+        // writes. If `stick_mod` fell through to `code.erl` it would write the
+        // Erlang `code_server` gen_server's ETS `?moddb` instead, a store the
+        // native intercepts never read, so `code:stick_mod(M)` would report
+        // `true` yet `code:is_sticky(M)` (and the load-path guard) would still see
+        // an unstuck module. Routing both to `CodeServer::stick_module` /
+        // `unstick_module` keeps the single Rust store authoritative.
+        ("stick_mod", 1) | ("unstick_mod", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                // `is_atom(Mod)` guard in `code.erl` -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
+            };
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref_mut().unwrap();
+            if func_name == "stick_mod" {
+                server.stick_module(m);
+            } else {
+                server.unstick_module(&m);
+            }
+            Some(Ok(atom("true")))
         }
 
         // code:stick_dir(Dir) / code:unstick_dir(Dir) -> ok | error | {error, _}
@@ -7283,6 +7351,42 @@ fn splice_module_table(
 /// `loaded_modules` into `Scheduler::module_table` at slot end; without
 /// the drain, a cross-slot first-touch re-autoloads). The empirical-loop
 /// has surfaced both shapes; the helper documents the contract.
+/// Whether `m` is sticky in OTP's sense: `module_loaded(M) andalso flagged`.
+///
+/// OTP's `code_server.erl::is_sticky/2` AND-s the per-module sticky flag with
+/// the global `module_loaded` predicate. DREAM's registry-level
+/// [`CodeServer::is_sticky`] only sees the code-server `curr` slot, which misses
+/// preloaded / auto-loaded stdlib modules (`lists`, ...) that are callable via
+/// the interpreter's flat dispatch `module_table` yet were never registered in
+/// `curr`. This helper reproduces the wider `module_loaded/1` union (module_table
+/// OR code-server current) AND-ed with the registry's flag-only
+/// [`CodeServer::is_flagged_sticky`], so `code:is_sticky/1` and the sticky
+/// load-path guards agree with OTP for those modules too.
+fn module_is_sticky(ctx: &ProcessBifCtx<'_>, m: &erly_symbols::Atom) -> bool {
+    let flagged = ctx
+        .code_server
+        .as_deref()
+        .map(|mu| mu.lock().unwrap())
+        .as_deref()
+        .is_some_and(|server| server.is_flagged_sticky(m));
+    if !flagged {
+        return false;
+    }
+    // module_loaded/1 union: dispatch module_table OR code-server current.
+    let in_module_table = ctx.module_table.as_ref().is_some_and(|mt| {
+        ctx.atom_table
+            .intern(m.as_str())
+            .is_ok_and(|idx| mt.contains_key(&idx))
+    });
+    let in_code_server = ctx
+        .code_server
+        .as_deref()
+        .map(|mu| mu.lock().unwrap())
+        .as_deref()
+        .is_some_and(|server| server.is_loaded(m));
+    in_module_table || in_code_server
+}
+
 fn splice_and_track_loaded(ctx: &mut ProcessBifCtx<'_>, dm: Arc<DreamModule>) {
     splice_module_table(&mut ctx.module_table, Arc::clone(&dm));
     // Register exports on the per-Scheduler `function_exported?/3` lookup

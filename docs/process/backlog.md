@@ -970,6 +970,25 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
 - Cover-compiled module support.
+- Default-boot stickiness of the OTP lib dirs. OTP's `code_server`
+  init sticks every `$ROOT/lib/*/ebin` (kernel, stdlib, compiler,
+  ...) so a fresh node reports `code:is_sticky(lists) => true` and
+  refuses a runtime reload of a stdlib module. DREAM starts with an
+  empty `CodeServer.sticky_modules` set: `code:is_sticky(lists)` is
+  `false` at boot and an explicit `code:load_binary(lists, ...)`
+  succeeds where OTP returns `{error, sticky_directory}`. The
+  user-driven sticky path (`code:stick_dir/1`, `code:stick_mod/1`)
+  and the load-path guards (`load_binary/3`, `load_file/1`,
+  `load_abs/1` -> `{error, sticky_directory}`) now match OTP; only the
+  default-boot flagging of system dirs is missing. Repro (DREAM vs
+  `mise exec erlang -- escript`):
+  `code:is_sticky(lists)` -> DREAM `false`, OTP `true`;
+  `code:load_binary(lists, "lists.beam", element(2, code:get_object_code(lists)))`
+  -> DREAM `{module, lists}`, OTP `{error, sticky_directory}`.
+  Fix: stick the resolved `$ROOT/lib/*/ebin` dirs during code-server
+  boot (`crates/dreamvm-code-server/src/boot.rs`), modulo OTP's
+  exclude list. Low runtime risk (clobbering stdlib at runtime is
+  rare), but a real parity gap.
 
 ## Application / OTP
 

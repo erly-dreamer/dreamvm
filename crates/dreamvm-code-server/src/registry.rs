@@ -654,6 +654,21 @@ impl CodeServer {
         self.is_loaded(name) && self.sticky_modules.contains(name)
     }
 
+    /// Whether `name` carries the sticky flag, IGNORING whether it is loaded.
+    ///
+    /// OTP's `is_sticky/2` is `module_loaded(M) andalso flagged`. The registry's
+    /// own [`is_sticky`](Self::is_sticky) AND-s the flag with this registry's
+    /// `curr`-slot view of "loaded", which misses modules that are callable via
+    /// the interpreter's flat dispatch `module_table` but were never registered
+    /// in the code-server `curr` slot (preloaded / auto-loaded stdlib modules
+    /// like `lists`). Callers that have the wider `module_loaded/1` union in hand
+    /// combine this flag-only check with that union to reproduce OTP's exact
+    /// `is_sticky` semantics for those modules. Used by the interp-level
+    /// `code:is_sticky/1` and sticky load-path guards.
+    pub fn is_flagged_sticky(&self, name: &Atom) -> bool {
+        self.sticky_modules.contains(name)
+    }
+
     /// Flag `name` as sticky.
     ///
     /// OTP: `code:stick_dir/1` inserts one `{{sticky, M}, true}` record per
