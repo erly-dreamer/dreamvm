@@ -935,6 +935,21 @@ pub fn bif_zlib_inflate_init_3(
 /// Uses the default `none` flush (auto-finish when enough data is available).
 ///
 /// OTP source: `erts/preloaded/src/zlib.erl` `inflate/2`.
+///
+/// ## Dictionary protocol (Z_NEED_DICT)
+///
+/// When the zlib codec signals `Z_NEED_DICT` during inflate, OTP's NIF puts
+/// the unconsumed input back into its input queue and raises
+/// `error:{need_dictionary, Adler32}`. The caller calls
+/// `inflateSetDictionary/2` and then calls `inflate(Z, <<>>)` to resume.
+///
+/// DREAM preserves the same invariant: bytes not yet consumed by the codec
+/// when `Z_NEED_DICT` fires are stored back into `is.pending` so the
+/// follow-up `inflate(Z, <<>>)` can drain them after the dictionary is set.
+///
+/// OTP source: `erts/emulator/nifs/common/zlib_nif.c` `zlib_codec` inflate
+/// path -- the input queue is not drained on `Z_NEED_DICT`; only the header
+/// bytes consumed by `inflate()` are gone.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "inflate", arity = 2, cost = 20)]
 pub fn bif_zlib_inflate_2(z: Term, data: Term) -> Result<Term, Exception> {
     let input = flatten_iodata(&data)?;
@@ -944,14 +959,28 @@ pub fn bif_zlib_inflate_2(z: Term, data: Term) -> Result<Term, Exception> {
             StreamState::Inflate(is) => {
                 is.pending.extend_from_slice(&input);
                 let full_input = std::mem::take(&mut is.pending);
-                let (out, eos) = decompress_with_dec(&mut is.dec, &full_input, is.mode)?;
-                // Track whether the decompressor reached Z_STREAM_END so that
-                // inflateEnd can raise data_error on incomplete streams, matching
-                // OTP's NIF contract (zlib_nif.c:921-923).
-                if eos {
-                    is.eos = true;
+                let total_in_before = is.dec.total_in() as usize;
+
+                match decompress_with_dec_need_dict(&mut is.dec, &full_input, is.mode) {
+                    Ok((out, eos)) => {
+                        // Track Z_STREAM_END so inflateEnd can enforce the
+                        // data_error contract on incomplete streams.
+                        if eos {
+                            is.eos = true;
+                        }
+                        Ok(binary_term(out))
+                    }
+                    Err(InflateError::NeedDict(adler)) => {
+                        // Restore unconsumed bytes to pending so the follow-up
+                        // inflate(Z, <<>>) after inflateSetDictionary sees them.
+                        let consumed = is.dec.total_in() as usize - total_in_before;
+                        if consumed < full_input.len() {
+                            is.pending = full_input[consumed..].to_vec();
+                        }
+                        Err(need_dictionary_error_2(adler))
+                    }
+                    Err(InflateError::Other(e)) => Err(e),
                 }
-                Ok(binary_term(out))
             }
             StreamState::Uninit => Err(not_initialized()),
             StreamState::Closed => Err(badarg()),
@@ -1256,33 +1285,31 @@ pub fn bif_zlib_inflate_reset(z: Term) -> Result<Term, Exception> {
 
 /// `zlib:deflateParams(Z, Level, Strategy) -> ok`
 ///
-/// Dynamically change the compression level and strategy mid-stream. If there
-/// is buffered output from previous `deflate` calls, that data is flushed
-/// (using `FlushCompress::Sync`) before the parameters change -- matching OTP's
-/// NIF contract which calls `deflate` with `Z_SYNC_FLUSH` before changing
-/// parameters.
+/// Dynamically change the compression level and strategy. If there is buffered
+/// input from previous `deflate(Z, Data, none)` calls, that data is sync-
+/// flushed before the parameter change -- matching OTP's NIF contract which
+/// calls `deflate` with `Z_SYNC_FLUSH` before changing parameters.
 ///
-/// **Strategy note**: `flate2`'s public API exposes `set_level` (available with
-/// the `zlib-rs` feature, which is DREAM's backend) but does not expose a
-/// `set_strategy` method. The strategy argument is validated (must be one of
-/// `default | filtered | huffman_only | rle`) but not forwarded to the codec.
-/// This matches OTP's observable behaviour for the compression output (correct
-/// zlib stream) while differing in internal strategy selection. Deferred to
-/// backlog as a low-priority gap; no known real consumer requires mid-stream
-/// strategy change other than Phoenix's websocket negotiation, which only
-/// changes level.
+/// **Known limitation (stream continuity)**: OTP's NIF calls `deflateParams`
+/// on the live `z_stream`, preserving the running stream so that
+/// `deflate(sync)` + `deflateParams` + `deflate(finish)` produces ONE
+/// inflatable stream. DREAM instead resets the encoder at the new level after
+/// flushing, so the pre- and post-params output chunks are independent zlib
+/// streams that CANNOT be inflated as a single unit. This is a real divergence
+/// from OTP. Fixing it requires either switching to the `zlib-rs` flate2
+/// backend (which supports `Compress::set_level` post-flush) or adding direct
+/// FFI calls to `deflateParams` with a temporary output buffer. Deferred to
+/// backlog -- `flate2` with the C `zlib` feature returns `Z_STREAM_ERROR`
+/// from `deflateParams` when `next_out` is NULL (which is the state after
+/// every `compress_vec` call in the C backend).
+///
+/// **Strategy note**: the strategy argument is validated (must be one of
+/// `default | filtered | huffman_only | rle`) but not forwarded, since
+/// `flate2` has no `set_strategy`. Deferred to backlog.
 ///
 /// OTP source: `erts/preloaded/src/zlib.erl` `deflateParams/3` ->
 /// `deflateParams_nif/3`; NIF calls `deflateParams` on the underlying
 /// `z_stream`.
-///
-/// OTP probe (OTP 29.0.1):
-/// ```text
-/// Z = zlib:open(), zlib:deflateInit(Z, default),
-/// _ = zlib:deflate(Z, <<"data before">>, sync),
-/// ok = zlib:deflateParams(Z, best_compression, default),
-/// _ = zlib:deflate(Z, <<"data after">>, finish).
-/// ```
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateParams", arity = 3, cost = 10)]
 pub fn bif_zlib_deflate_params(z: Term, level: Term, strategy: Term) -> Result<Term, Exception> {
     let compression = parse_level(&level)?;
@@ -1316,17 +1343,9 @@ pub fn bif_zlib_deflate_params(z: Term, level: Term, strategy: Term) -> Result<T
                     let to_flush = std::mem::take(&mut ds.pending);
                     let _ = compress_sync_flush(&mut ds.enc, &to_flush)?;
                 }
-                // DREAM's deflate implementation uses FlushCompress::Finish for
-                // sync/full flushes (see `compress_all_with_enc`), which closes
-                // the current zlib stream. After a flush, set_level on a finished
-                // stream fails; we therefore reset the encoder and re-initialise
-                // it at the new level. This preserves OTP's observable contract
-                // for the common pattern (flush → deflateParams → deflate(finish)):
-                // each post-params deflate(finish) produces a valid independent
-                // zlib stream. A true mid-stream level change without a prior
-                // finish flush is not supported; see backlog "deflateParams mid-
-                // stream continuity" for the fix (requires live Sync/Full flushes
-                // in the base streaming implementation).
+                // Reset the encoder at the new level. The pre-params and
+                // post-params outputs are independent streams. See the Known
+                // limitation note in the doc comment above.
                 let zlib_header = ds.mode != ZlibMode::Raw;
                 *ds.enc = Compress::new(compression, zlib_header);
                 ds.level = compression;
@@ -1443,7 +1462,7 @@ fn compress_all_with_enc(
             // multiple `deflate/2` calls) the per-call offset must index this
             // call's `input` by the DELTA since entry, not by the cumulative
             // total (which would exceed `input.len()` and panic). Mirrors the
-            // inflate fix in `decompress_with_dec`.
+            // inflate fix in `decompress_with_dec_need_dict`.
             let consumed_before_call = enc.total_in() as usize;
             let mut offset = 0usize;
             loop {
@@ -1505,55 +1524,34 @@ fn compress_sync_flush(enc: &mut Compress, input: &[u8]) -> Result<Vec<u8>, Exce
     Ok(out)
 }
 
-/// Decompress `input` using the live decoder.
+// ---------------------------------------------------------------------------
+// Typed inflate-error for the need_dict split (used by inflate/2)
+// ---------------------------------------------------------------------------
+
+/// Internal result for decompress operations that must distinguish Z_NEED_DICT
+/// from generic decode failures without losing the adler32 value.
+enum InflateError {
+    /// Z_NEED_DICT: the Adler-32 of the required preset dictionary.
+    NeedDict(u32),
+    /// Any other decode failure (maps to `error:data_error`).
+    Other(Exception),
+}
+
+/// Variant of `decompress_with_dec` that returns `InflateError::NeedDict`
+/// instead of an Exception on `Z_NEED_DICT`, so the caller can restore
+/// pending input before propagating the error.
 ///
-/// Returns `Ok((output, eos_seen))` where `eos_seen` is `true` iff the codec
-/// reached `Z_STREAM_END` during this call. The caller uses this to update
-/// `InflateStream::eos`, which `inflateEnd` then checks to enforce OTP's
-/// `data_error` contract on incomplete streams.
-///
-/// For `Gzip` mode a one-shot `GzDecoder` is used (gzip streams are not
-/// supported for `safeInflate`; the HPACK consumer uses raw/zlib mode). A
-/// successfully-completed gzip decode implies `eos_seen = true`.
-///
-/// `decompress_vec` only fills the spare capacity of the output vec (does not
-/// grow it), so we loop with increasing allocations until `StreamEnd`.
-///
-/// Termination is driven by codec *progress*, not by input exhaustion: zlib's
-/// `inflate` buffers decompressed output internally, so even after the whole
-/// input is consumed (`total_in == input.len()`) a call that returned
-/// `Status::Ok` because the output buffer filled may still have bytes to flush.
-/// Breaking on `offset >= input.len()` (the old bug) truncated any stream whose
-/// decompressed size exceeded the working buffer -- e.g. 5400 bytes truncated at
-/// 4096 -- because the loop exited with input consumed but output incomplete.
-/// We instead loop until `Status::StreamEnd` or the codec makes no forward
-/// progress (neither `total_in` nor `total_out` advances across an iteration
-/// that had spare output capacity), matching OTP `zlib:inflate/2,3`, which loops
-/// the driver until all output is flushed for the given input
-/// (`erts/emulator/nifs/common/zlib_nif.c` `zlib_codec` inflate path /
-/// `erts/preloaded/src/zlib.erl` `inflate_loop`).
-///
-/// Returns `Err` with a `{need_dictionary, Adler32}` exception when the stream
-/// requires a preset dictionary (mirrors OTP `inflate/2,3` error contract:
-/// `error:{need_dictionary, Adler32}`).
-fn decompress_with_dec(
+/// For Gzip mode there is no dictionary protocol; the only possible inflate
+/// error is a plain decode failure (returned as `InflateError::Other`).
+fn decompress_with_dec_need_dict(
     dec: &mut Decompress,
     input: &[u8],
     mode: ZlibMode,
-) -> Result<(Vec<u8>, bool), Exception> {
+) -> Result<(Vec<u8>, bool), InflateError> {
     match mode {
         ZlibMode::Zlib | ZlibMode::Raw => {
             let chunk = 4096.max(input.len() * 4);
             let mut out = Vec::with_capacity(chunk);
-            // `Decompress::total_in` is cumulative over the codec's whole
-            // lifetime, not per-call. On a REUSED stream (one `inflate_init`
-            // then multiple `inflate/2` calls feeding separate compressed
-            // chunks, as `prim_zip` does for multi-member archives), the
-            // cumulative counter already covers earlier calls' input, so the
-            // per-call offset must be measured RELATIVE to this call's `input`
-            // -- the delta since entry -- not from the cumulative total (which
-            // would index past `input.len()` and panic). The codec's counters
-            // keep advancing across calls; only our slice index is per-call.
             let consumed_before_call = dec.total_in() as usize;
             let mut offset = 0usize;
             let mut eos_seen = false;
@@ -1567,10 +1565,9 @@ fn decompress_with_dec(
                     .decompress_vec(&input[offset..], &mut out, FlushDecompress::Finish)
                     .map_err(|e| {
                         if let Some(adler) = e.needs_dictionary() {
-                            // OTP: inflate/2,3 raises error:{need_dictionary, Adler32}.
-                            need_dictionary_error_2(adler)
+                            InflateError::NeedDict(adler)
                         } else {
-                            data_error()
+                            InflateError::Other(data_error())
                         }
                     })?;
                 offset = dec.total_in() as usize - consumed_before_call;
@@ -1578,12 +1575,6 @@ fn decompress_with_dec(
                     eos_seen = true;
                     break;
                 }
-                // Forward progress: bytes consumed from input OR bytes produced
-                // into output. As long as either advances, keep flushing -- even
-                // with input exhausted, zlib may still have buffered output to
-                // emit into the freshly reserved capacity. Stall on both means
-                // there is nothing more this input can yield (e.g. a truncated
-                // stream); break to avoid spinning.
                 let made_progress = dec.total_in() != in_before || dec.total_out() != out_before;
                 if !made_progress {
                     break;
@@ -1594,9 +1585,9 @@ fn decompress_with_dec(
         ZlibMode::Gzip => {
             let mut decoder = GzDecoder::new(input);
             let mut out = Vec::new();
-            decoder.read_to_end(&mut out).map_err(|_| data_error())?;
-            // GzDecoder::read_to_end succeeds only when the gzip stream is fully
-            // consumed, which implies Z_STREAM_END was reached.
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|_| InflateError::Other(data_error()))?;
             Ok((out, true))
         }
     }
@@ -2137,9 +2128,10 @@ mod tests {
         bif_zlib_deflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
 
-        // The overall stream must be decompressible.
-        // Note: only "data after params" is in this stream since the flush
-        // before params discarded the earlier data.
+        // The post-params deflate(finish) output is a valid non-empty binary.
+        // Note: the pre- and post-params outputs are independent streams
+        // (encoder reset at new level); see the Known limitation in the
+        // deflateParams doc comment.
         assert!(matches!(compressed.view(), ReprView::Binary(b) if !b.is_empty()));
     }
 
@@ -2530,7 +2522,7 @@ mod tests {
     // GAP-R1: zlib:inflate must not truncate output at the working-buffer
     // boundary (~4096 bytes). Differential against OTP 29.0.1.
     //
-    // The bug: decompress_with_dec broke its inflate loop on `offset >=
+    // The bug: the inflate loop broke on `offset >=
     // input.len()` (all INPUT consumed), but zlib's inflate buffers
     // decompressed output internally -- when the output buffer fills while
     // input is exhausted, decompress_vec returns Status::Ok (not StreamEnd)

@@ -824,8 +824,13 @@ OPEN gaps:
   with the failing-first oracle `tests/mnesia_dist.rs`.
 - **`zlib:set_controlling_process/2`** -- needs scheduler pid context
   (BIFs do not receive pid); low priority, deferred until a consumer.
-- **`zlib:deflateParams/3` mid-stream continuity** -- true in-stream
-  level change needs live Sync/Full flush in the base streaming impl.
+- **`zlib:deflateParams/3` stream continuity** -- OTP's NIF calls the live
+  `deflateParams` on the `z_stream` so pre- and post-params chunks form one
+  inflatable stream. DREAM resets the encoder, producing independent streams.
+  `flate2` with C zlib returns `Z_STREAM_ERROR` from `deflateParams` when
+  `next_out` is NULL (post-`compress_vec` state). Fix requires switching to
+  `flate2` with the `zlib-rs` feature (its `set_level` works post-flush) or
+  adding FFI to provide a temp output buffer before the call.
 - **`re` `{offset, N}` option** (latent) -- `run_inner` does not advance
   the scan to N (re-scans from 0); only matters if the `re.beam` `grun2`
   dispatch path is ever activated (DREAM handles `global` natively).

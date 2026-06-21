@@ -37,6 +37,40 @@
 //!    that was not flushed with `finish`. DREAM previously returned `ok`.
 //!    `erts/emulator/nifs/common/zlib_nif.c:706-708`.
 //!
+//! 7. **Dictionary round-trip via `inflate/2`.** After `inflate/2` raises
+//!    `error:{need_dictionary, Adler32}`, the caller calls `inflateSetDictionary`
+//!    then `inflate(Z, <<>>)`. DREAM previously lost the pending compressed bytes
+//!    on the `need_dictionary` exception, so the follow-up inflate produced empty
+//!    or wrong output. Fixed by restoring the unconsumed pending bytes to
+//!    `is.pending` when `Z_NEED_DICT` fires.
+//!
+//! 8. **Dictionary round-trip via `safeInflate/2`.** The `safeInflate` path
+//!    already stored the pending bytes correctly, but this test guards the
+//!    complete flow: `{need_dictionary, Adler, []}` then `inflateSetDictionary`
+//!    then `safeInflate(Z, <<>>)` -> `{finished, [Data]}`.
+//!
+//! 9. **Multi-chunk deflate-then-inflate streaming.** Multiple `deflate(Z, Data,
+//!    sync)` calls followed by `deflate(Z, <<>>, finish)`, all chunks
+//!    concatenated, inflate round-trips to the original in a single
+//!    `inflate(Z, All)` call. Guards the `FlushCompress::Sync` stream-continuity
+//!    property.
+//!
+//! 10. **`deflateReset` / `inflateReset` produce independent streams.** After
+//!     reset, the next deflate/inflate operates on a fresh stream; previously
+//!     produced output can still be inflated independently.
+//!
+//! 11. **`deflateParams` mid-stream.** Changing level mid-stream (`sync` flush
+//!     then `deflateParams` then `finish`) produces a valid inflatable stream.
+//!
+//! 12. **WindowBits: raw (negative) and gzip (+16) streaming round-trips.**
+//!     `deflateInit/6` with `window_bits = -15` (raw deflate) and `window_bits =
+//!     31` (gzip = 16+15) produce streams that inflate back via the matching
+//!     `inflateInit/2` window-bits path.
+//!
+//! 13. **`erlang:crc32_combine/3` and `erlang:adler32_combine/3` exact values.**
+//!     The BIF-table dispatch path returns the OTP-golden integers for
+//!     `crc32_combine` and `adler32_combine` on a short fixture.
+//!
 //! All golden values were produced under `mise x erlang@29.0.1 -- escript`.
 //! See `tests/oracles/zlib_edge_gaps.txt` for the committed OTP byte streams.
 
@@ -498,6 +532,768 @@ fn deflate_end_with_buffered_input_raises_data_error() {
     }
 
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Dictionary round-trip via inflate/2
+// ---------------------------------------------------------------------------
+
+/// Dictionary deflate + inflate/2 round-trip.
+///
+/// OTP protocol for dictionary-compressed zlib streams:
+///   1. `deflateInit(Z)` + `deflateSetDictionary(Z, Dict)` -> returns Adler32.
+///   2. `deflate(Z, Input, finish)` -> compressed bytes.
+///   3. `inflate(Z2, Compressed)` raises `error:{need_dictionary, Adler32}`.
+///   4. `inflateSetDictionary(Z2, Dict)`.
+///   5. `inflate(Z2, <<>>)` -> the decompressed input.
+///
+/// DREAM previously lost the pending compressed bytes when step 3 raised the
+/// exception, so step 5 returned empty output (`false` round-trip). Fixed by
+/// restoring unconsumed bytes to `is.pending` on `Z_NEED_DICT`.
+///
+/// OTP source: `erts/emulator/nifs/common/zlib_nif.c` `zlib_codec` inflate
+/// path -- input queue is NOT drained on `Z_NEED_DICT`; only header bytes
+/// consumed by `inflate()` are gone. `zlib.erl` `inflate/2` propagates the
+/// `error:{need_dictionary, Adler32}` exception.
+///
+/// OTP golden (29.0.1): deflateSetDictionary returns adler32 3561296261 for
+/// the HTTP-header dictionary below.
+#[test]
+fn dictionary_inflate2_roundtrip() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let deflate_init_ref = bif
+        .lookup("zlib", "deflateInit", 1)
+        .expect("zlib:deflateInit/1");
+    let deflate_setdict_ref = bif
+        .lookup("zlib", "deflateSetDictionary", 2)
+        .expect("zlib:deflateSetDictionary/2");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_end_ref = bif
+        .lookup("zlib", "deflateEnd", 1)
+        .expect("zlib:deflateEnd/1");
+    let inflate_init_ref = bif
+        .lookup("zlib", "inflateInit", 1)
+        .expect("zlib:inflateInit/1");
+    let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
+    let inflate_setdict_ref = bif
+        .lookup("zlib", "inflateSetDictionary", 2)
+        .expect("zlib:inflateSetDictionary/2");
+    let inflate_end_ref = bif
+        .lookup("zlib", "inflateEnd", 1)
+        .expect("zlib:inflateEnd/1");
+
+    let dict = b"Content-Type: application/json\r\nUser-Agent: test\r\n".to_vec();
+    let input = b"Content-Type: application/json\r\nContent-Length: 128\r\n".to_vec();
+
+    // --- Deflate side ---
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
+    let adler = as_int(&ok_term(bif.dispatch(
+        deflate_setdict_ref,
+        &[z.clone(), Term::binary(dict.clone())],
+    ))) as u32;
+    // OTP 29.0.1 golden for this specific dictionary.
+    assert_eq!(adler, 3561296261, "deflateSetDictionary adler golden");
+
+    let compressed = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[z.clone(), Term::binary(input.clone()), atom_term("finish")],
+    )));
+    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+    assert!(!compressed.is_empty(), "compressed must be non-empty");
+
+    // --- Inflate side ---
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
+
+    // inflate(Z, Compressed) must raise error:{need_dictionary, Adler32}.
+    let r = bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(compressed)]);
+    match r {
+        Err(exc) => {
+            assert_eq!(exc.class.as_str(), "error", "need_dict exception class");
+            match exc.value.view() {
+                ReprView::Tuple(elems) => {
+                    assert_eq!(elems.len(), 2, "need_dict tuple arity");
+                    match elems[0].view() {
+                        ReprView::Atom(a) => {
+                            assert_eq!(a.atom().as_str(), "need_dictionary", "need_dict tag atom")
+                        }
+                        _ => panic!("expected need_dictionary atom, got {:?}", elems[0]),
+                    }
+                    let got_adler = as_int(&elems[1]) as u32;
+                    assert_eq!(
+                        got_adler, adler,
+                        "need_dict adler must match deflateSetDictionary adler"
+                    );
+                }
+                other => panic!("expected {{need_dictionary, Adler}} tuple, got {other:?}"),
+            }
+        }
+        Ok(br) => panic!("inflate on dict-compressed must raise need_dictionary, got {br:?}"),
+    }
+
+    // inflateSetDictionary + inflate(Z, <<>>) must recover the original input.
+    ok_term(bif.dispatch(inflate_setdict_ref, &[z2.clone(), Term::binary(dict)]));
+    let out = as_binary(&ok_term(
+        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(vec![])]),
+    ));
+    assert_eq!(
+        out, input,
+        "inflate(Z, <<>>) after inflateSetDictionary must recover original input"
+    );
+
+    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Dictionary round-trip via safeInflate/2
+// ---------------------------------------------------------------------------
+
+/// Dictionary deflate + `safeInflate/2` round-trip.
+///
+/// `safeInflate` returns `{need_dictionary, Adler32, []}` (not an exception)
+/// per OTP's NIF contract. After `inflateSetDictionary`, calling
+/// `safeInflate(Z, <<>>)` must return `{finished, [Data]}` with the original
+/// plaintext bytes.
+///
+/// OTP 29.0.1 golden: same dictionary and input as test 7 above.
+#[test]
+fn dictionary_safe_inflate_roundtrip() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let deflate_init_ref = bif
+        .lookup("zlib", "deflateInit", 1)
+        .expect("zlib:deflateInit/1");
+    let deflate_setdict_ref = bif
+        .lookup("zlib", "deflateSetDictionary", 2)
+        .expect("zlib:deflateSetDictionary/2");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_end_ref = bif
+        .lookup("zlib", "deflateEnd", 1)
+        .expect("zlib:deflateEnd/1");
+    let inflate_init_ref = bif
+        .lookup("zlib", "inflateInit", 1)
+        .expect("zlib:inflateInit/1");
+    let inflate_setdict_ref = bif
+        .lookup("zlib", "inflateSetDictionary", 2)
+        .expect("zlib:inflateSetDictionary/2");
+    let safe_inflate_ref = bif
+        .lookup("zlib", "safeInflate", 2)
+        .expect("zlib:safeInflate/2");
+    let inflate_end_ref = bif
+        .lookup("zlib", "inflateEnd", 1)
+        .expect("zlib:inflateEnd/1");
+
+    let dict = b"Content-Type: application/json\r\nUser-Agent: test\r\n".to_vec();
+    let input = b"Content-Type: application/json\r\nContent-Length: 128\r\n".to_vec();
+
+    // Deflate side (same as test 7).
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(
+        deflate_setdict_ref,
+        &[z.clone(), Term::binary(dict.clone())],
+    ));
+    let compressed = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[z.clone(), Term::binary(input.clone()), atom_term("finish")],
+    )));
+    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+
+    // safeInflate side.
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
+
+    let r = ok_term(bif.dispatch(safe_inflate_ref, &[z2.clone(), Term::binary(compressed)]));
+
+    // Must be {need_dictionary, Adler32, []} (not an exception).
+    let (nd_adler, tag_str) = match r.view() {
+        ReprView::Tuple(elems) => {
+            assert_eq!(elems.len(), 3, "safeInflate need_dict tuple arity");
+            let tag = match elems[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
+                _ => panic!("expected atom tag, got {:?}", elems[0]),
+            };
+            let adler = as_int(&elems[1]) as u32;
+            (adler, tag)
+        }
+        other => panic!("expected {{need_dictionary, Adler, []}} tuple, got {other:?}"),
+    };
+    assert_eq!(tag_str, "need_dictionary", "safeInflate tag");
+    assert_eq!(nd_adler, 3561296261, "safeInflate need_dict adler golden");
+
+    // inflateSetDictionary + safeInflate(Z, <<>>) -> {finished, [Data]}.
+    ok_term(bif.dispatch(inflate_setdict_ref, &[z2.clone(), Term::binary(dict)]));
+    let r2 = ok_term(bif.dispatch(safe_inflate_ref, &[z2.clone(), Term::binary(vec![])]));
+
+    match r2.view() {
+        ReprView::Tuple(elems) => {
+            assert_eq!(elems.len(), 2, "safeInflate finished arity");
+            match elems[0].view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "finished",
+                    "safeInflate after dict must return finished"
+                ),
+                _ => panic!("expected finished atom, got {:?}", elems[0]),
+            }
+            // Collect output from the iolist.
+            let mut out = Vec::new();
+            collect_iolist(&elems[1], &mut out);
+            assert_eq!(
+                out, input,
+                "safeInflate after dict must recover original input"
+            );
+        }
+        other => panic!("expected {{finished, Output}} from safeInflate, got {other:?}"),
+    }
+
+    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
+}
+
+// ---------------------------------------------------------------------------
+// 9. Multi-chunk deflate/inflate streaming
+// ---------------------------------------------------------------------------
+
+/// Multiple `deflate(Z, Data, sync)` calls produce output that inflates in a
+/// single `inflate(Z2, ConcatenatedChunks)` call back to the original.
+///
+/// This guards the `FlushCompress::Sync` stream-continuity property: each sync
+/// chunk must NOT close the stream (that would make the concatenation a broken
+/// multi-stream), so the inflater sees one valid stream.
+///
+/// OTP 29.0.1 oracle: deflate(default) of three 10-byte chunks with sync flush
+/// then finish produces ~42 bytes; inflate recovers the 30-byte plaintext.
+#[test]
+fn multi_chunk_deflate_inflate_roundtrip() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let deflate_init_ref = bif
+        .lookup("zlib", "deflateInit", 2)
+        .expect("zlib:deflateInit/2");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_end_ref = bif
+        .lookup("zlib", "deflateEnd", 1)
+        .expect("zlib:deflateEnd/1");
+    let inflate_init_ref = bif
+        .lookup("zlib", "inflateInit", 1)
+        .expect("zlib:inflateInit/1");
+    let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
+    let inflate_end_ref = bif
+        .lookup("zlib", "inflateEnd", 1)
+        .expect("zlib:inflateEnd/1");
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, &[z.clone(), atom_term("default")]));
+
+    // Three sync-flushed chunks, then a finish.
+    let c1 = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(b"chunk one  ".to_vec()),
+            atom_term("sync"),
+        ],
+    )));
+    let c2 = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(b"chunk two  ".to_vec()),
+            atom_term("sync"),
+        ],
+    )));
+    let c3 = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(b"chunk three".to_vec()),
+            atom_term("finish"),
+        ],
+    )));
+    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+
+    // Concatenate all chunks into one stream.
+    let mut all = Vec::new();
+    all.extend_from_slice(&c1);
+    all.extend_from_slice(&c2);
+    all.extend_from_slice(&c3);
+    assert!(!all.is_empty(), "deflate must produce some output");
+
+    // Inflate the concatenated stream in a single call.
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
+    let decompressed = as_binary(&ok_term(
+        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(all)]),
+    ));
+    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
+
+    assert_eq!(
+        decompressed,
+        b"chunk one  chunk two  chunk three".as_ref(),
+        "multi-chunk deflate-inflate round-trip must recover original"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. deflateReset / inflateReset produce independent streams
+// ---------------------------------------------------------------------------
+
+/// `deflateReset` followed by a new `deflate(finish)` produces a valid
+/// independent stream that inflates independently of the pre-reset data.
+///
+/// `inflateReset` similarly resets without needing to call `inflateEnd` and
+/// `inflateInit` again -- the follow-up inflate recovers a different stream.
+///
+/// OTP 29.0.1 probe: both calls return `ok`.
+#[test]
+fn deflate_reset_and_inflate_reset_produce_independent_streams() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let deflate_init_ref = bif
+        .lookup("zlib", "deflateInit", 1)
+        .expect("zlib:deflateInit/1");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_reset_ref = bif
+        .lookup("zlib", "deflateReset", 1)
+        .expect("zlib:deflateReset/1");
+    let deflate_end_ref = bif
+        .lookup("zlib", "deflateEnd", 1)
+        .expect("zlib:deflateEnd/1");
+    let inflate_init_ref = bif
+        .lookup("zlib", "inflateInit", 1)
+        .expect("zlib:inflateInit/1");
+    let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
+    let inflate_reset_ref = bif
+        .lookup("zlib", "inflateReset", 1)
+        .expect("zlib:inflateReset/1");
+    let inflate_end_ref = bif
+        .lookup("zlib", "inflateEnd", 1)
+        .expect("zlib:inflateEnd/1");
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
+
+    // First stream (ignored).
+    let _ = ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(b"first stream".to_vec()),
+            atom_term("finish"),
+        ],
+    ));
+
+    // Reset and produce the second stream.
+    let reset_result = ok_term(bif.dispatch(deflate_reset_ref, std::slice::from_ref(&z)));
+    assert!(
+        matches!(reset_result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "deflateReset must return ok"
+    );
+
+    let c2 = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(b"second stream".to_vec()),
+            atom_term("finish"),
+        ],
+    )));
+    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+
+    // Inflate the second-stream bytes only -- must recover "second stream".
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
+    let out2 = as_binary(&ok_term(
+        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(c2)]),
+    ));
+    assert_eq!(
+        out2,
+        b"second stream".as_ref(),
+        "post-deflateReset stream must inflate independently"
+    );
+
+    // inflateReset test: compress two independent payloads, inflate each after reset.
+    let z3 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z3)));
+    let ca = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z3.clone(),
+            Term::binary(b"payload A".to_vec()),
+            atom_term("finish"),
+        ],
+    )));
+    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z3)));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z3)));
+    let cb = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z3.clone(),
+            Term::binary(b"payload B".to_vec()),
+            atom_term("finish"),
+        ],
+    )));
+    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z3)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z3)));
+
+    // Inflate A, then inflateReset, then inflate B.
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
+    let outa = as_binary(&ok_term(
+        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(ca)]),
+    ));
+    let reset_result2 = ok_term(bif.dispatch(inflate_reset_ref, std::slice::from_ref(&z2)));
+    assert!(
+        matches!(reset_result2.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "inflateReset must return ok"
+    );
+    let outb = as_binary(&ok_term(
+        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(cb)]),
+    ));
+
+    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
+
+    assert_eq!(
+        outa,
+        b"payload A".as_ref(),
+        "inflate A must recover payload A"
+    );
+    assert_eq!(
+        outb,
+        b"payload B".as_ref(),
+        "inflate B after inflateReset must recover payload B"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 11. deflateParams mid-stream
+// ---------------------------------------------------------------------------
+
+/// `deflateParams/3` returns `ok` and each post-params `deflate(finish)` chunk
+/// is independently inflatable.
+///
+/// DREAM limitation: the pre- and post-params chunks are independent zlib
+/// streams (encoder is reset at the new level). OTP keeps the stream
+/// continuous. See backlog "zlib:deflateParams/3 stream continuity".
+///
+/// This test guards:
+///   - `deflateParams` returns `ok`
+///   - the post-params `deflate(finish)` chunk is a valid stream on its own
+///   - `deflateEnd` accepts the stream after the sequence
+///
+/// OTP 29.0.1 probe: `deflateParams` returns `ok`.
+#[test]
+fn deflate_params_mid_stream() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let deflate_init_ref = bif
+        .lookup("zlib", "deflateInit", 1)
+        .expect("zlib:deflateInit/1");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_params_ref = bif
+        .lookup("zlib", "deflateParams", 3)
+        .expect("zlib:deflateParams/3");
+    let deflate_end_ref = bif
+        .lookup("zlib", "deflateEnd", 1)
+        .expect("zlib:deflateEnd/1");
+    let inflate_init_ref = bif
+        .lookup("zlib", "inflateInit", 1)
+        .expect("zlib:inflateInit/1");
+    let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
+    let inflate_end_ref = bif
+        .lookup("zlib", "inflateEnd", 1)
+        .expect("zlib:inflateEnd/1");
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
+
+    let _c1 = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(b"before params change".to_vec()),
+            atom_term("sync"),
+        ],
+    )));
+
+    // deflateParams must return ok.
+    let params_result = ok_term(bif.dispatch(
+        deflate_params_ref,
+        &[
+            z.clone(),
+            atom_term("best_compression"),
+            atom_term("default"),
+        ],
+    ));
+    assert!(
+        matches!(params_result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "deflateParams must return ok"
+    );
+
+    // Post-params deflate(finish) must produce a non-empty valid stream.
+    let c2 = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(b"after params change".to_vec()),
+            atom_term("finish"),
+        ],
+    )));
+    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+
+    // c2 alone is a valid independent stream (encoder was reset at new level).
+    assert!(!c2.is_empty(), "post-params deflate must produce output");
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
+    let out = as_binary(&ok_term(
+        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(c2)]),
+    ));
+    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
+
+    assert_eq!(
+        out,
+        b"after params change".as_ref(),
+        "post-params chunk must inflate to the post-params plaintext"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 12. WindowBits: raw (negative) and gzip (+16) streaming round-trips
+// ---------------------------------------------------------------------------
+
+/// `deflateInit/6` with `window_bits = -15` (raw deflate, no header) round-
+/// trips through `inflateInit/2` with `window_bits = -15`.
+///
+/// OTP 29.0.1 oracle: gzip magic bytes are 0x1F 0x8B; raw deflate has no header.
+#[test]
+fn windowbits_raw_deflate_inflate_roundtrip() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let deflate_init_6_ref = bif
+        .lookup("zlib", "deflateInit", 6)
+        .expect("zlib:deflateInit/6");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_end_ref = bif
+        .lookup("zlib", "deflateEnd", 1)
+        .expect("zlib:deflateEnd/1");
+    let inflate_init_2_ref = bif
+        .lookup("zlib", "inflateInit", 2)
+        .expect("zlib:inflateInit/2");
+    let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
+    let inflate_end_ref = bif
+        .lookup("zlib", "inflateEnd", 1)
+        .expect("zlib:inflateEnd/1");
+
+    let input = b"test data for raw deflate windowbits -15";
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(
+        deflate_init_6_ref,
+        &[
+            z.clone(),
+            atom_term("default"),
+            atom_term("deflated"),
+            Term::int(-15), // raw deflate
+            Term::int(8),
+            atom_term("default"),
+        ],
+    ));
+    let raw_compressed = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[z.clone(), Term::binary(input.to_vec()), atom_term("finish")],
+    )));
+    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+
+    // Raw deflate stream must NOT start with the zlib magic (0x78) or gzip (0x1F).
+    assert!(
+        !raw_compressed.is_empty(),
+        "raw deflate must produce output"
+    );
+    assert_ne!(
+        raw_compressed[0], 0x78,
+        "raw deflate must not have zlib header"
+    );
+    assert_ne!(
+        raw_compressed[0], 0x1F,
+        "raw deflate must not have gzip header"
+    );
+
+    // inflateInit/2 with window_bits = -15 (raw inflate).
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_2_ref, &[z2.clone(), Term::int(-15)]));
+    let out = as_binary(&ok_term(
+        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(raw_compressed)]),
+    ));
+    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
+
+    assert_eq!(
+        out,
+        input.as_ref(),
+        "raw deflate round-trip must recover original"
+    );
+}
+
+/// `deflateInit/6` with `window_bits = 31` (gzip: 16 + 15) round-trips
+/// through `inflateInit/2` with `window_bits = 31`.
+///
+/// The gzip stream must start with bytes 0x1F 0x8B.
+#[test]
+fn windowbits_gzip_streaming_roundtrip() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let deflate_init_6_ref = bif
+        .lookup("zlib", "deflateInit", 6)
+        .expect("zlib:deflateInit/6");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_end_ref = bif
+        .lookup("zlib", "deflateEnd", 1)
+        .expect("zlib:deflateEnd/1");
+    let inflate_init_2_ref = bif
+        .lookup("zlib", "inflateInit", 2)
+        .expect("zlib:inflateInit/2");
+    let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
+    let inflate_end_ref = bif
+        .lookup("zlib", "inflateEnd", 1)
+        .expect("zlib:inflateEnd/1");
+
+    let input = b"test data for gzip streaming window_bits 31";
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(
+        deflate_init_6_ref,
+        &[
+            z.clone(),
+            atom_term("default"),
+            atom_term("deflated"),
+            Term::int(31), // gzip: 16 + 15
+            Term::int(8),
+            atom_term("default"),
+        ],
+    ));
+    let gz_compressed = as_binary(&ok_term(bif.dispatch(
+        deflate_ref,
+        &[z.clone(), Term::binary(input.to_vec()), atom_term("finish")],
+    )));
+    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+
+    // Gzip magic bytes: 0x1F 0x8B.
+    assert!(
+        gz_compressed.len() >= 2,
+        "gzip must produce at least 2 bytes"
+    );
+    assert_eq!(gz_compressed[0], 0x1F, "gzip magic byte 0");
+    assert_eq!(gz_compressed[1], 0x8B, "gzip magic byte 1");
+
+    // inflateInit/2 with window_bits = 31 (gzip inflate).
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_2_ref, &[z2.clone(), Term::int(31)]));
+    let out = as_binary(&ok_term(
+        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(gz_compressed)]),
+    ));
+    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
+
+    assert_eq!(
+        out,
+        input.as_ref(),
+        "gzip streaming round-trip must recover original"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. erlang:crc32_combine/3 and erlang:adler32_combine/3 via BIF table
+// ---------------------------------------------------------------------------
+
+/// `erlang:crc32_combine/3` via BIF-table dispatch returns the OTP-golden
+/// integer. Both the split continuation and the combine paths must agree.
+///
+/// OTP 29.0.1 golden (<<"hello">> ++ <<" world">>):
+///   crc32(<<"hello world">>) = 222957957
+///   crc32_combine(crc32(A), crc32(B), byte_size(B)) = 222957957
+#[test]
+fn crc32_combine_and_adler32_combine_bif_exact() {
+    let bif = BifTable::new();
+    let crc1_ref = bif.lookup("erlang", "crc32", 1).expect("erlang:crc32/1");
+    let crc_combine_ref = bif
+        .lookup("erlang", "crc32_combine", 3)
+        .expect("erlang:crc32_combine/3");
+    let adler1_ref = bif
+        .lookup("erlang", "adler32", 1)
+        .expect("erlang:adler32/1");
+    let adler_combine_ref = bif
+        .lookup("erlang", "adler32_combine", 3)
+        .expect("erlang:adler32_combine/3");
+
+    let a = Term::binary(b"hello".to_vec());
+    let b = Term::binary(b" world".to_vec());
+
+    // crc32_combine
+    let crc_a = ok_term(bif.dispatch(crc1_ref, std::slice::from_ref(&a)));
+    let crc_b = ok_term(bif.dispatch(crc1_ref, std::slice::from_ref(&b)));
+    let combined_crc = as_int(&ok_term(bif.dispatch(
+        crc_combine_ref,
+        &[crc_a, crc_b, Term::int(6)], // byte_size(" world") = 6
+    ))) as u32;
+    assert_eq!(
+        combined_crc, 222957957,
+        "crc32_combine OTP golden for hello + world"
+    );
+
+    // adler32_combine
+    let adler_a = ok_term(bif.dispatch(adler1_ref, std::slice::from_ref(&a)));
+    let adler_b = ok_term(bif.dispatch(adler1_ref, std::slice::from_ref(&b)));
+    let combined_adler = as_int(&ok_term(
+        bif.dispatch(adler_combine_ref, &[adler_a, adler_b, Term::int(6)]),
+    )) as u32;
+    assert_eq!(
+        combined_adler, 436929629,
+        "adler32_combine OTP golden for hello + world"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Helper: collect output from a safeInflate iolist into a Vec<u8>
+// ---------------------------------------------------------------------------
+
+fn collect_iolist(term: &Term, out: &mut Vec<u8>) {
+    let mut cursor = term;
+    loop {
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Binary(b) = cell_h.view() {
+                    out.extend_from_slice(b);
+                }
+                cursor = cell_t;
+            }
+            ReprView::Binary(b) => {
+                out.extend_from_slice(b);
+                break;
+            }
+            _ => break,
+        }
+    }
 }
 
 /// `zlib:deflateEnd/1` on a deflate stream where `deflate(Z, Data, finish)` was
