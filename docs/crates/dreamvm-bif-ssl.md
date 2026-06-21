@@ -457,6 +457,37 @@ options:
   was never armed and a `receive {ssl, S, _}` blocked forever (DREAM delivered
   nothing where OTP delivers `{ssl, S, Data}` + `{ssl_closed, S}`).
 
+- `{depth, N}` -- maximum number of non-self-issued intermediate certificates
+  that may follow the peer cert in a valid path. Default `1` (OTP). rustls'
+  `WebPkiServerVerifier` has no path-length knob, so DREAM wraps it in
+  `DepthLimitedVerifier`, which rejects a presented chain whose intermediate
+  count exceeds `depth` before delegating to webpki. A chain that exceeds the
+  limit fails the handshake with a `{tls_alert, {handshake_failure, _}}` --
+  matching OTP 29.0.1's `{bad_cert, max_path_length_reached}` handshake_failure
+  (loopback-verified: `{depth, 0}` rejects a 1-intermediate chain, accepts a
+  direct CA-signed cert; `{depth, 1}` accepts the 1-intermediate chain). The
+  depth-limited verifier is cached keyed by (root set, depth) on the resumption
+  path so depth enforcement and session resumption coexist. Covered by
+  `depth_limited_verifier_rejects_overlong_chain` +
+  `parse_connect_opts_depth_is_recorded`.
+
+**Client `{verify_fun, {Fun, State}}` -- honest option error.** OTP calls the
+fun per cert in the SERVER's chain to OVERRIDE the default decision (it can both
+accept an untrusted cert AND reject a WebPki-valid one). rustls'
+`ServerCertVerifier` hook runs on a tokio worker with no path back to the Erlang
+scheduler to invoke the fun, so `ssl:connect` with `{verify_fun, _}` returns
+`{error, {options, verify_fun}}` BEFORE any connect -- rather than silently
+ignoring the fun and running default WebPki validation. The differential found
+the silent-ignore divergence in BOTH directions (loopback-verified against OTP
+29.0.1: a `{fail, _}` fun made DREAM connect where OTP rejects; a `{valid, _}`
+override made DREAM reject where OTP accepts). The honest error matches the
+server-side `verify_fun` + `sni_fun` precedent. Covered by
+`connect_with_verify_fun_returns_options_error`. (`{partial_chain, _}`,
+`{crl_check, _}`, and `{customize_hostname_check, _}` are currently accepted and
+ignored; on the realistic happy path they converge with OTP, and they only alter
+outcomes on narrow chains rustls' webpki validates differently -- a lower-yield
+silent-ignore left as a backlog note.)
+
 Mutual TLS (`{certfile, ...}` + `{keyfile, ...}` for client cert) deferred
 (see Deferred section).
 
@@ -528,6 +559,14 @@ cipher suite list for the given TLS version as OTP-compatible
 Supported versions: `tlsv1.3` (3 suites), `tlsv1.2` (6 suites).
 Unsupported versions (`tlsv1.1`, `tlsv1`) return `[]`.
 `anonymous` description always returns `[]` (no anonymous suites in rustls).
+
+`ssl:cipher_suites(Description, Version, StringType)` (the `/3` rfc / openssl
+form) returns `[string()]` -- each suite name is a **charlist**, NOT a binary.
+OTP's spec is `cipher_suites/3 -> [string()]` and
+`ssl_cipher_format:suite_map_to_str/1` builds names with `atom_to_list ++ ...`.
+A prior implementation emitted `[binary()]`, which `is_list/1` rejected -- a
+silent BEAM divergence on the element type. Fixed; pinned by
+`cipher_suites_3_string_form_returns_charlists_not_binaries`.
 
 `ssl:filter_cipher_suites(Suites, Filters)` applies each `{Key, Fun}` entry
 in `Filters` against the corresponding key in each suite's `erl_cipher_suite()`

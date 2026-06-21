@@ -287,6 +287,67 @@ impl rustls::client::danger::ServerCertVerifier for VerifyNone {
     }
 }
 
+/// A `ServerCertVerifier` that enforces OTP's `{depth, N}` path-length limit
+/// before delegating to an inner verifier (a `WebPkiServerVerifier`).
+///
+/// rustls's webpki verifier has no path-length knob, so DREAM counts the
+/// intermediates rustls presents in `verify_server_cert`. OTP's `depth` is "the
+/// maximum number of non-self-issued intermediate certificates that can follow
+/// the peer certificate" -- exactly the length of rustls's `intermediates`
+/// slice (the certs between the end-entity and the trust anchor). A chain with
+/// more intermediates than `depth` is rejected with a `rustls::Error::General`,
+/// which DREAM maps to OTP's `handshake_failure` alert (OTP surfaces this as
+/// `{tls_alert, {handshake_failure, "... {bad_cert, max_path_length_reached}"}}`).
+///
+/// The signature-verification delegations pass straight through to the inner
+/// verifier -- depth only constrains the chain, not the signatures.
+#[derive(Debug)]
+struct DepthLimitedVerifier {
+    inner: SharedServerVerifier,
+    depth: usize,
+}
+
+impl rustls::client::danger::ServerCertVerifier for DepthLimitedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if intermediates.len() > self.depth {
+            return Err(rustls::Error::General(format!(
+                "max_path_length_reached: chain has {} intermediate certificate(s), \
+                 exceeds {{depth, {}}}",
+                intermediates.len(),
+                self.depth
+            )));
+        }
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// Process-global shared `VerifyNone` for the resumption path. See `VerifyNone`.
 static SHARED_VERIFY_NONE: OnceLock<SharedServerVerifier> = OnceLock::new();
 
@@ -336,27 +397,39 @@ type SharedServerVerifier = Arc<dyn rustls::client::danger::ServerCertVerifier>;
 static VERIFY_PEER_VERIFIERS: OnceLock<StdMutex<HashMap<Vec<u8>, SharedServerVerifier>>> =
     OnceLock::new();
 
-/// Return a shared `WebPkiServerVerifier` `Arc` for `root_store`, building and
-/// caching one keyed by the root set's DER bytes on first use. `None` if the
-/// root store is empty or the verifier cannot be built (caller falls back to
-/// the default per-connect path, i.e. resumption simply won't engage).
+/// Return a shared depth-limited `WebPkiServerVerifier` `Arc` for `root_store`,
+/// building and caching one keyed by the root set's DER bytes *and* the `{depth,
+/// N}` limit on first use. `None` if the root store is empty or the verifier
+/// cannot be built (caller falls back to the default per-connect path, i.e.
+/// resumption simply won't engage).
+///
+/// The cache key folds in `depth` so that the SAME `Arc` is handed out across
+/// connects with the same root set and depth -- preserving rustls resumption
+/// (`compatible_config` does a `Weak::ptr_eq` on the verifier `Arc`) while still
+/// enforcing OTP's `{depth, N}` path-length limit (default 1) on every connect.
 fn shared_verify_peer(
     root_store: &rustls::RootCertStore,
     key: &[u8],
+    depth: usize,
 ) -> Option<SharedServerVerifier> {
     if root_store.is_empty() {
         return None;
     }
+    // Extend the root-set key with the depth so depth-distinct verifiers do not
+    // collide in the cache (and each depth keeps a stable `Arc` for resumption).
+    let mut cache_key = key.to_vec();
+    cache_key.extend_from_slice(&(depth as u64).to_le_bytes());
+
     let cache = VERIFY_PEER_VERIFIERS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut guard = cache.lock().ok()?;
-    if let Some(v) = guard.get(key) {
+    if let Some(v) = guard.get(&cache_key) {
         return Some(v.clone());
     }
-    let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store.clone()))
+    let webpki = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store.clone()))
         .build()
         .ok()?;
-    let dyn_v: SharedServerVerifier = verifier;
-    guard.insert(key.to_vec(), dyn_v.clone());
+    let dyn_v = depth_limited(webpki, depth);
+    guard.insert(cache_key, dyn_v.clone());
     Some(dyn_v)
 }
 
@@ -1201,7 +1274,7 @@ fn apply_server_ticketer(config: &mut ServerConfig) {
 
 /// Build a `rustls::ServerConfig::builder()` honouring an optional
 /// `{versions, [...]}` constraint, mirroring the client-side
-/// `versioned_client_builder_with_roots`.
+/// `versioned_client_builder`.
 ///
 /// `VersionFilter::Both` (the default) uses the version-agnostic builder so
 /// rustls offers TLS 1.2 + 1.3. A `Tls13Only` / `Tls12Only` filter pins the
@@ -2814,6 +2887,25 @@ fn bif_connect_inner(
     };
     let host_str = extract_host_string(&host_term)?;
     let connect_opts = parse_connect_opts(&opts_term);
+
+    // Reject a client-side `{verify_fun, _}`. OTP calls this fun per cert in the
+    // SERVER's chain to OVERRIDE the default chain-verification decision -- it
+    // can both accept an otherwise-untrusted server cert AND reject a WebPki-
+    // valid one. rustls's `ServerCertVerifier` hook runs on a tokio worker with
+    // no path back to the Erlang scheduler to invoke the fun. Silently ignoring
+    // it would run DEFAULT WebPki server-cert validation while the caller
+    // believes their predicate is in force -- a silent, security-relevant
+    // divergence (verified against OTP 29.0.1: a `{fail, _}` fun is ignored and
+    // DREAM connects where OTP rejects; a `{valid, _}` override is ignored and
+    // DREAM rejects where OTP accepts). An honest option error is required,
+    // matching the server-side `verify_fun` + `sni_fun` precedent.
+    // OTP: `{verify_fun, {Fun, State}}`, `lib/ssl/src/ssl.erl` `verify_fun`.
+    if opt_key_present(&opts_term, "verify_fun") {
+        return Ok(BifReturn::Term(options_error(Term::atom(
+            erly_symbols::Atom::from_utf8(b"verify_fun").expect("static atom"),
+        ))));
+    }
+
     // Payload mode: OTP's `ssl` default is `list`; `binary` / `{mode, binary}`
     // flips it to binary (the OTP HTTPS-client idiom passes `binary`).
     let binary_mode = parse_mode_opt(&opts_term).unwrap_or(false);
@@ -3066,6 +3158,20 @@ struct TlsConnectOpts {
     /// `{session_tickets, _}` (TLS 1.3) and `{reuse_sessions, _}` (TLS 1.2).
     /// See `ResumptionPolicy` for the per-value mapping.
     resumption: ResumptionPolicy,
+    /// `{depth, N}` -- the maximum number of non-self-issued intermediate
+    /// certificates that may follow the peer certificate in a valid
+    /// certification path. `None` means the option was not supplied (OTP's
+    /// default of `1` applies). Only enforced under `{verify, verify_peer}`.
+    ///
+    /// rustls's `WebPkiServerVerifier` does not expose a path-length limit, so
+    /// DREAM wraps it in `DepthLimitedVerifier`, which rejects a presented chain
+    /// whose intermediate count exceeds `depth` BEFORE delegating to webpki --
+    /// matching OTP, which rejects the chain with a `handshake_failure` alert
+    /// (`{bad_cert, max_path_length_reached}`).
+    ///
+    /// OTP: `{depth, integer()}`, default `1` -- `lib/ssl/src/ssl.erl`
+    /// `common_option/0`; enforced in `ssl_handshake:path_validation/...`.
+    depth: Option<usize>,
 }
 
 /// How `ssl:connect/3,4` should configure rustls's resumption store from the
@@ -3364,6 +3470,18 @@ fn parse_connect_opts(opts: &Term) -> TlsConnectOpts {
                             }
                             result.versions = Some(vers);
                         }
+                        // `{depth, N}` -- maximum intermediate-cert path length
+                        // under `{verify, verify_peer}`. OTP default is 1.
+                        // Negative or non-integer values are ignored (OTP would
+                        // reject at option validation; DREAM falls back to the
+                        // default rather than crashing on a malformed option).
+                        "depth" => {
+                            if let ReprView::Int(n) = elems[1].view()
+                                && n >= 0
+                            {
+                                result.depth = Some(n as usize);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -3488,27 +3606,29 @@ fn parse_version_filter(versions: &[String]) -> VersionFilter {
     }
 }
 
-/// Build a `rustls::ClientConfig::builder()` for the given version filter and root store.
-///
-/// Using the protocol-versions builder when a constraint is requested, falling
-/// back to the default builder otherwise.
-fn versioned_client_builder_with_roots(
+/// A `ClientConfig` builder at the `WantsVerifier` stage (no roots applied yet),
+/// honouring the `{versions, [...]}` filter. The caller installs a custom
+/// certificate verifier via `.dangerous().with_custom_certificate_verifier(_)`.
+fn versioned_client_builder(
     filter: &VersionFilter,
-    root_store: rustls::RootCertStore,
-) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert> {
+) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
     match filter {
         VersionFilter::Tls13Only => {
             static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
             rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
-                .with_root_certificates(root_store)
         }
         VersionFilter::Tls12Only => {
             static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
             rustls::ClientConfig::builder_with_protocol_versions(TLS12_ONLY)
-                .with_root_certificates(root_store)
         }
-        VersionFilter::Both => rustls::ClientConfig::builder().with_root_certificates(root_store),
+        VersionFilter::Both => rustls::ClientConfig::builder(),
     }
+}
+
+/// Wrap a server-cert verifier so OTP's `{depth, N}` path-length limit is
+/// enforced. See `DepthLimitedVerifier`.
+fn depth_limited(inner: SharedServerVerifier, depth: usize) -> SharedServerVerifier {
+    Arc::new(DepthLimitedVerifier { inner, depth })
 }
 
 /// Build a `rustls::ClientConfig`.
@@ -3662,7 +3782,10 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
     let want_resumption = opts.resumption.to_rustls().is_some();
     let shared_verifier = if want_resumption && client_cert_material.is_none() {
         let key = root_set_key(&root_ders);
-        shared_verify_peer(&root_store, &key)
+        // OTP's `{depth, N}` default is 1; the cached verifier is depth-limited
+        // and keyed by (root set, depth) so resumption AND depth enforcement
+        // both hold (see `shared_verify_peer`).
+        shared_verify_peer(&root_store, &key, opts.depth.unwrap_or(1))
     } else {
         None
     };
@@ -3687,7 +3810,15 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
             .with_custom_certificate_verifier(verifier)
             .with_client_cert_resolver(shared_no_client_auth())
     } else {
-        let builder = versioned_client_builder_with_roots(&version_filter_vp, root_store);
+        // Build the webpki verifier explicitly so it can be wrapped in
+        // `DepthLimitedVerifier` to enforce OTP's `{depth, N}` (default 1).
+        let webpki = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store))
+            .build()
+            .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
+        let verifier = depth_limited(webpki, opts.depth.unwrap_or(1));
+        let builder = versioned_client_builder(&version_filter_vp)
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
         match client_cert_material {
             None => builder.with_no_client_auth(),
             Some((certs, key)) => builder
@@ -4551,8 +4682,11 @@ fn cipher_suites_as_strings(version: &str, description: &str, form: CipherString
         .filter(|cs| matches_version_and_desc(cs, version, description))
         .filter_map(|cs| {
             cipher_desc(cs).map(|d| match form {
-                CipherStringForm::Rfc => Term::binary(d.rfc_name.as_bytes().to_vec()),
-                CipherStringForm::OpenSsl => Term::binary(d.openssl_name.as_bytes().to_vec()),
+                // OTP's `ssl:cipher_suites/3` is spec'd `-> [string()]` and
+                // `ssl_cipher_format:suite_map_to_str/1` builds the name with
+                // `atom_to_list/1 ++ ...`, i.e. a charlist -- NOT a binary.
+                CipherStringForm::Rfc => charlist(d.rfc_name),
+                CipherStringForm::OpenSsl => charlist(d.openssl_name),
             })
         })
         .rev()
@@ -9514,11 +9648,25 @@ mod tests {
         }
     }
 
-    // Helper: extract binary content from a Binary Term as a String.
-    fn binary_str(t: &Term) -> String {
-        match t.view() {
-            ReprView::Binary(b) => String::from_utf8(b.to_vec()).expect("binary must be UTF-8"),
-            other => panic!("not a binary: {other:?}"),
+    // Helper: extract a charlist (string()) Term as a String. OTP's
+    // `ssl:cipher_suites/3` returns `[string()]`, so each suite name is a
+    // proper list of codepoints, not a binary.
+    fn cipher_name_str(t: &Term) -> String {
+        let mut out = String::new();
+        let mut cur = t.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => return out,
+                ReprView::Cons(h, tail) => {
+                    let cp = match h.view() {
+                        ReprView::Int(n) => n,
+                        other => panic!("charlist element not an int: {other:?}"),
+                    };
+                    out.push(char::from_u32(u32::try_from(cp).expect("codepoint")).expect("char"));
+                    cur = tail.clone();
+                }
+                other => panic!("not a charlist: {other:?}"),
+            }
         }
     }
 
@@ -9712,7 +9860,7 @@ mod tests {
         let result =
             bif_cipher_suites_3_inner(atom_term("default"), atom_term("tlsv1.3"), atom_term("rfc"))
                 .expect("cipher_suites/3 rfc form must not raise");
-        let names: Vec<String> = list_to_vec(&result).iter().map(binary_str).collect();
+        let names: Vec<String> = list_to_vec(&result).iter().map(cipher_name_str).collect();
         assert_eq!(names.len(), 3, "TLS 1.3 has 3 suites: {names:?}");
         assert!(
             names.contains(&"TLS_AES_128_GCM_SHA256".to_string()),
@@ -9728,6 +9876,39 @@ mod tests {
         );
     }
 
+    /// `ssl:cipher_suites/3` returns `[string()]` -- each suite name is a
+    /// charlist (proper list of codepoints), NOT a binary. OTP spec at
+    /// `lib/ssl/src/ssl.erl:2941` (`-> [string()]`) and
+    /// `ssl_cipher_format:suite_map_to_str/1` (built with `atom_to_list ++`).
+    ///
+    /// Regression guard: DREAM previously emitted `Term::binary(...)`, which
+    /// `is_list/1` rejected -- a `[binary()]` where OTP returns `[string()]`.
+    #[test]
+    fn cipher_suites_3_string_form_returns_charlists_not_binaries() {
+        for (version, form) in [
+            ("tlsv1.3", "rfc"),
+            ("tlsv1.3", "openssl"),
+            ("tlsv1.2", "rfc"),
+            ("tlsv1.2", "openssl"),
+        ] {
+            let result = bif_cipher_suites_3_inner(
+                atom_term("default"),
+                atom_term(version),
+                atom_term(form),
+            )
+            .expect("cipher_suites/3 must not raise");
+            for name in list_to_vec(&result) {
+                match name.view() {
+                    ReprView::Cons(_, _) | ReprView::Nil => {}
+                    other => panic!(
+                        "{version}/{form}: suite name must be a charlist (string()), \
+                         got {other:?} -- OTP returns [string()], not [binary()]"
+                    ),
+                }
+            }
+        }
+    }
+
     /// `ssl:cipher_suites/3` with `rfc` form for TLS 1.2.
     ///
     /// Verified against OTP `ssl_cipher_format:suite_map_to_str/1`.
@@ -9736,7 +9917,7 @@ mod tests {
         let result =
             bif_cipher_suites_3_inner(atom_term("default"), atom_term("tlsv1.2"), atom_term("rfc"))
                 .expect("cipher_suites/3 rfc form must not raise");
-        let names: Vec<String> = list_to_vec(&result).iter().map(binary_str).collect();
+        let names: Vec<String> = list_to_vec(&result).iter().map(cipher_name_str).collect();
         assert_eq!(names.len(), 6, "TLS 1.2 has 6 suites: {names:?}");
         for expected in [
             "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
@@ -9793,7 +9974,7 @@ mod tests {
             atom_term("openssl"),
         )
         .expect("cipher_suites/3 openssl form must not raise");
-        let names: Vec<String> = list_to_vec(&result).iter().map(binary_str).collect();
+        let names: Vec<String> = list_to_vec(&result).iter().map(cipher_name_str).collect();
         assert_eq!(names.len(), 6, "TLS 1.2 has 6 suites: {names:?}");
         for expected in [
             "ECDHE-RSA-AES128-GCM-SHA256",
@@ -10948,6 +11129,42 @@ mod tests {
         );
     }
 
+    /// SECURITY-CRITICAL differential: client `ssl:connect` with
+    /// `{verify_fun, {Fun, State}}` returns `{error, {options, verify_fun}}`
+    /// rather than SILENTLY IGNORING the fun and running default WebPki
+    /// validation.
+    ///
+    /// OTP 29.0.1 loopback (verified): a `verify_fun` returning `{fail, _}` on a
+    /// CA-valid server cert makes OTP REJECT the handshake, while DREAM (ignoring
+    /// the fun) connected -- accepting where OTP rejects. Conversely a
+    /// `{valid, _}` override on an untrusted self-signed server cert makes OTP
+    /// ACCEPT, while DREAM rejected. Both are silent divergences in opposite
+    /// directions. DREAM cannot call the fun from the rustls handshake task
+    /// (tokio worker, no path to the scheduler), so the honest option error is
+    /// required -- matching the server-side `verify_fun` + `sni_fun` precedent.
+    /// The error must surface BEFORE any TCP/TLS connect.
+    #[test]
+    fn connect_with_verify_fun_returns_options_error() {
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
+            Term::tuple(vec![
+                atom_term("verify_fun"),
+                Term::tuple(vec![atom_term("some_fun"), nil()]),
+            ]),
+        ]);
+        // Port 1 is unreachable; the option error must return before any connect
+        // is attempted (so the test never touches the network).
+        let result = term_of(
+            bif_connect_3_inner(binary(b"127.0.0.1"), int(1), opts)
+                .expect("connect must not raise"),
+        );
+        assert_eq!(
+            result,
+            options_error(atom_term("verify_fun")),
+            "connect with verify_fun must return {{error, {{options, verify_fun}}}}, got: {result:?}"
+        );
+    }
+
     /// `parse_sni_fun_present` finds `{sni_fun, _}` in a proplist.
     #[test]
     fn parse_sni_fun_present_finds_key() {
@@ -11216,6 +11433,123 @@ mod tests {
 
         let _ = t_close_1(server_socket);
         let _ = t_close_1(lref);
+    }
+
+    // -----------------------------------------------------------------------
+    // Certificate path-length: {depth, N}  (OTP differential)
+    // -----------------------------------------------------------------------
+
+    /// `parse_connect_opts` records `{depth, N}` for non-negative integers and
+    /// leaves it `None` (OTP default 1 applies) when absent. Differential:
+    /// OTP 29.0.1 `ssl:connect` accepts `{depth, integer()}`, default 1
+    /// (`lib/ssl/src/ssl.erl` `common_option/0`).
+    #[test]
+    fn parse_connect_opts_depth_is_recorded() {
+        let parsed = parse_connect_opts(&list(vec![Term::tuple(vec![atom_term("depth"), int(0)])]));
+        assert_eq!(parsed.depth, Some(0), "{{depth, 0}} must parse to Some(0)");
+
+        let parsed3 =
+            parse_connect_opts(&list(vec![Term::tuple(vec![atom_term("depth"), int(3)])]));
+        assert_eq!(parsed3.depth, Some(3));
+
+        let absent = parse_connect_opts(&list(vec![]));
+        assert_eq!(
+            absent.depth, None,
+            "absent depth stays None (default applies)"
+        );
+    }
+
+    /// SECURITY-CRITICAL differential: under `{verify, verify_peer}` with
+    /// `{depth, N}`, a presented chain with MORE than `N` intermediate
+    /// certificates must be REJECTED -- DREAM must not accept where OTP rejects.
+    ///
+    /// OTP 29.0.1 loopback (verified): a 2-cert chain (leaf <- intermediate <-
+    /// CA) presented to a client with `{depth, 0}` fails the handshake with
+    /// `{error, {tls_alert, {handshake_failure, "... {bad_cert,
+    /// max_path_length_reached}"}}}`; the same chain with `{depth, 1}` succeeds.
+    ///
+    /// Before the fix DREAM ignored `{depth, N}` entirely (rustls'
+    /// `WebPkiServerVerifier` has no path-length knob), so `{depth, 0}` ACCEPTED
+    /// a 1-intermediate chain -- a silent security divergence. This test drives
+    /// `DepthLimitedVerifier::verify_server_cert` directly with a real rcgen
+    /// chain so the enforcement is exercised without a full handshake.
+    #[test]
+    fn depth_limited_verifier_rejects_overlong_chain() {
+        use rcgen::{CertificateParams, KeyPair};
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // CA -> intermediate -> leaf(localhost).
+        let ca_kp = KeyPair::generate().expect("ca kp");
+        let mut ca_params =
+            CertificateParams::new(vec!["depth-ca".to_string()]).expect("ca params");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_kp).expect("ca self-sign");
+
+        let int_kp = KeyPair::generate().expect("int kp");
+        let mut int_params =
+            CertificateParams::new(vec!["depth-int".to_string()]).expect("int params");
+        int_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let int_cert = int_params
+            .signed_by(&int_kp, &ca_cert, &ca_kp)
+            .expect("int sign");
+
+        let leaf_kp = KeyPair::generate().expect("leaf kp");
+        let leaf_params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("leaf params");
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_kp, &int_cert, &int_kp)
+            .expect("leaf sign");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca_cert.der().to_vec()))
+            .expect("add ca root");
+        let webpki = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .expect("webpki verifier");
+
+        let leaf_der = CertificateDer::from(leaf_cert.der().to_vec());
+        let int_der = CertificateDer::from(int_cert.der().to_vec());
+        let server_name = ServerName::try_from("localhost").expect("server name");
+        let now = UnixTime::now();
+
+        // depth 0: one intermediate present -> must be rejected (the security
+        // case). We assert on the rejection + that it maps to OTP's
+        // `handshake_failure` alert atom, not on webpki's own verdict.
+        let v0 = depth_limited(webpki.clone(), 0);
+        let err = v0
+            .verify_server_cert(
+                &leaf_der,
+                std::slice::from_ref(&int_der),
+                &server_name,
+                &[],
+                now,
+            )
+            .expect_err("{{depth, 0}} must reject a 1-intermediate chain");
+        let io_err = std::io::Error::other(err);
+        let reason = tls_alert_reason(&io_err).expect("depth violation must map to a tls_alert");
+        match reason.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => match outer[1].view() {
+                ReprView::Tuple(inner) if inner.len() == 2 => match inner[0].view() {
+                    ReprView::Atom(a) => assert_eq!(
+                        a.atom().as_str(),
+                        "handshake_failure",
+                        "depth violation must surface as OTP's handshake_failure alert"
+                    ),
+                    other => panic!("alert atom expected, got {other:?}"),
+                },
+                other => panic!("{{Atom, Desc}} expected, got {other:?}"),
+            },
+            other => panic!("{{tls_alert, _}} expected, got {other:?}"),
+        }
+
+        // depth 1: one intermediate is within the limit -> delegates to webpki,
+        // which accepts the well-formed chain.
+        let v1 = depth_limited(webpki, 1);
+        v1.verify_server_cert(&leaf_der, &[int_der], &server_name, &[], now)
+            .expect("{{depth, 1}} must accept a 1-intermediate chain");
     }
 
     // -----------------------------------------------------------------------
