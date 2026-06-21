@@ -26,6 +26,17 @@
 //! 4. **`zlib:close/1` double-close.** A second `close/1` on an already-closed
 //!    stream raises `error:not_initialized` (the resource is gone), not `ok`.
 //!
+//! 5. **`inflateEnd` on incomplete streams raises `data_error`.** OTP's NIF
+//!    raises `Z_DATA_ERROR` when `inflateEnd` is called on a stream that has not
+//!    seen `Z_STREAM_END` (i.e., the stream was never used or was only partially
+//!    inflated). DREAM previously returned `ok` for these cases.
+//!    `erts/emulator/nifs/common/zlib_nif.c:919-923`.
+//!
+//! 6. **`deflateEnd` with buffered (unfinished) input raises `data_error`.** OTP
+//!    raises `Z_DATA_ERROR` from `deflateEnd` when there is still buffered input
+//!    that was not flushed with `finish`. DREAM previously returned `ok`.
+//!    `erts/emulator/nifs/common/zlib_nif.c:706-708`.
+//!
 //! All golden values were produced under `mise x erlang@29.0.1 -- escript`.
 //! See `tests/oracles/zlib_edge_gaps.txt` for the committed OTP byte streams.
 
@@ -317,4 +328,220 @@ fn close_twice_raises_not_initialized() {
         }
         Ok(br) => panic!("double-close must raise, got {br:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 5. inflateEnd on incomplete streams raises data_error
+// ---------------------------------------------------------------------------
+
+/// `zlib:inflateEnd/1` on a stream that has not seen `Z_STREAM_END` must raise
+/// `error:data_error`. OTP NIF source:
+///
+/// ```c
+/// if(res == Z_OK && (!d->eos_seen || enif_ioq_size(d->input_queue) > 0)) {
+///     res = Z_DATA_ERROR;
+/// }
+/// ```
+/// (`erts/emulator/nifs/common/zlib_nif.c:921-923`)
+///
+/// Two cases that OTP treats as incomplete:
+/// - The stream was `inflateInit`'d but never had any data inflated through it.
+/// - The stream was partially inflated (less than the full compressed input was
+///   consumed and `Z_STREAM_END` was not reached).
+///
+/// A stream that WAS fully inflated (saw `Z_STREAM_END`) returns `ok`.
+#[test]
+fn inflate_end_on_never_used_stream_raises_data_error() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let inflate_init_ref = bif
+        .lookup("zlib", "inflateInit", 1)
+        .expect("zlib:inflateInit/1");
+    let inflate_end_ref = bif
+        .lookup("zlib", "inflateEnd", 1)
+        .expect("zlib:inflateEnd/1");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+
+    // inflateInit followed immediately by inflateEnd: data_error.
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z)));
+
+    match bif.dispatch(inflate_end_ref, std::slice::from_ref(&z)) {
+        Err(exc) => {
+            assert_eq!(
+                exc.class.as_str(),
+                "error",
+                "inflateEnd on never-used stream: wrong exception class"
+            );
+            match exc.value.view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "data_error",
+                    "inflateEnd on never-used stream must raise data_error, got {:?}",
+                    a.atom().as_str()
+                ),
+                other => panic!("inflateEnd on never-used stream: non-atom reason: {other:?}"),
+            }
+        }
+        Ok(br) => {
+            panic!("inflateEnd on never-used stream must raise data_error but returned {br:?}")
+        }
+    }
+
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+}
+
+/// `zlib:inflateEnd/1` on a COMPLETE inflate stream (saw `Z_STREAM_END`) returns
+/// `ok`. Regression guard: ensure the fix does not break the happy path.
+#[test]
+fn inflate_end_on_complete_stream_returns_ok() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let inflate_init_ref = bif
+        .lookup("zlib", "inflateInit", 1)
+        .expect("zlib:inflateInit/1");
+    let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
+    let inflate_end_ref = bif
+        .lookup("zlib", "inflateEnd", 1)
+        .expect("zlib:inflateEnd/1");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let compress_ref = bif.lookup("zlib", "compress", 1).expect("zlib:compress/1");
+
+    let input = Term::binary(b"inflate end complete stream test".to_vec());
+    let compressed = ok_term(bif.dispatch(compress_ref, std::slice::from_ref(&input)));
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(inflate_ref, &[z.clone(), compressed]));
+
+    let end_result = bif.dispatch(inflate_end_ref, std::slice::from_ref(&z));
+    match end_result {
+        Ok(BifReturn::Term(t)) => assert!(
+            matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "inflateEnd after complete inflate must return ok, got {t:?}"
+        ),
+        Ok(other) => panic!("inflateEnd after complete inflate: unexpected return {other:?}"),
+        Err(e) => panic!(
+            "inflateEnd after complete inflate must return ok, raised {:?}:{:?}",
+            e.class, e.value
+        ),
+    }
+
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+}
+
+// ---------------------------------------------------------------------------
+// 6. deflateEnd with buffered (unfinished) input raises data_error
+// ---------------------------------------------------------------------------
+
+/// `zlib:deflateEnd/1` when there is buffered input that was never flushed with
+/// `finish` raises `error:data_error`. OTP NIF source:
+///
+/// ```c
+/// if(res == Z_OK && enif_ioq_size(d->input_queue) > 0) {
+///     res = Z_DATA_ERROR;
+/// }
+/// ```
+/// (`erts/emulator/nifs/common/zlib_nif.c:706-708`)
+///
+/// The data is "buffered" in OTP's input queue when `deflate(Z, Data, none)` is
+/// called (flush=none does not consume from the input queue). Calling
+/// `deflateEnd` in this state leaves the pending data permanently unflushed.
+#[test]
+fn deflate_end_with_buffered_input_raises_data_error() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let deflate_init_ref = bif
+        .lookup("zlib", "deflateInit", 1)
+        .expect("zlib:deflateInit/1");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_end_ref = bif
+        .lookup("zlib", "deflateEnd", 1)
+        .expect("zlib:deflateEnd/1");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
+
+    // deflate with flush=none: buffers input, does not produce output.
+    let none_atom = atom_term("none");
+    ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(b"buffered data".to_vec()),
+            none_atom,
+        ],
+    ));
+
+    // deflateEnd while data is buffered (no finish flush): data_error.
+    match bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)) {
+        Err(exc) => {
+            assert_eq!(
+                exc.class.as_str(),
+                "error",
+                "deflateEnd with buffered input: wrong exception class"
+            );
+            match exc.value.view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "data_error",
+                    "deflateEnd with buffered input must raise data_error, got {:?}",
+                    a.atom().as_str()
+                ),
+                other => panic!("deflateEnd with buffered input: non-atom reason: {other:?}"),
+            }
+        }
+        Ok(br) => {
+            panic!("deflateEnd with buffered input must raise data_error but returned {br:?}")
+        }
+    }
+
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+}
+
+/// `zlib:deflateEnd/1` on a deflate stream where `deflate(Z, Data, finish)` was
+/// already called returns `ok`. Regression guard.
+#[test]
+fn deflate_end_after_finish_returns_ok() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let deflate_init_ref = bif
+        .lookup("zlib", "deflateInit", 1)
+        .expect("zlib:deflateInit/1");
+    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
+    let deflate_end_ref = bif
+        .lookup("zlib", "deflateEnd", 1)
+        .expect("zlib:deflateEnd/1");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
+
+    // deflate with flush=finish: completes the stream.
+    let finish_atom = atom_term("finish");
+    ok_term(bif.dispatch(
+        deflate_ref,
+        &[
+            z.clone(),
+            Term::binary(b"finished data".to_vec()),
+            finish_atom,
+        ],
+    ));
+
+    // deflateEnd after finish: ok.
+    let end_result = bif.dispatch(deflate_end_ref, std::slice::from_ref(&z));
+    match end_result {
+        Ok(BifReturn::Term(t)) => assert!(
+            matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "deflateEnd after finish must return ok, got {t:?}"
+        ),
+        Ok(other) => panic!("deflateEnd after finish: unexpected return {other:?}"),
+        Err(e) => panic!(
+            "deflateEnd after finish must return ok, raised {:?}:{:?}",
+            e.class, e.value
+        ),
+    }
+
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
 }

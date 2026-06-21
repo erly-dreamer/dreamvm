@@ -674,8 +674,6 @@ remaining work items.
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
 - `prim_tty:isatty/1`: intercept in place; real check deferred.
-- `zlib:*` -- verify full OTP `zlib.beam` coverage on the next
-  consumer touch (the common surface is implemented via flate2).
 - **`peer` module substrate.** `peer:start(#{connection => standard_io})`
   spawns a child node, but `peer:call` does not round-trip. NOTE: a first attempt
   at the self-spawn argv[0] routing (`is_peer_self_spawn` -> `run_as_erl`) was
@@ -767,6 +765,10 @@ Modules confirmed gap-free / pure-Erlang-auto-load: `math`, `lists`,
 (`mnesia`/`inet_db`/`dets`/`logger`/`file`/`re`/
 `zlib`/`unicode`/`net_kernel` swept this campaign; `dialyzer`/`typer` drop-in
 verified.)
+(`zip`/`erl_tar` confirmed clean; `zlib` full BIF surface re-swept -- 2
+divergences fixed: `inflateEnd` data_error on incomplete stream, `deflateEnd`
+data_error on buffered input; `safeInflate` need_dictionary now returns value
+not exception per OTP contract.)
 
 ### stdlib runtime_tools / observer / sasl sweep (2026-06-21)
 

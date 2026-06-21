@@ -759,15 +759,38 @@ pub fn bif_zlib_deflate_3(z: Term, data: Term, flush: Term) -> Result<Term, Exce
 ///
 /// Finalise and release deflate resources. The stream is marked as uninit.
 ///
+/// Raises `error:data_error` when there is still buffered (unfinished) input in
+/// the stream's pending buffer, matching OTP's NIF contract:
+///
+/// ```c
+/// if(res == Z_OK && enif_ioq_size(d->input_queue) > 0) {
+///     res = Z_DATA_ERROR;
+/// }
+/// ```
+/// (`erts/emulator/nifs/common/zlib_nif.c:706-708`)
+///
+/// This is triggered when `deflate(Z, Data, none)` was called (buffering input
+/// without emitting output) and `deflateEnd` is called before a `finish` flush
+/// drains the pending buffer. The stream is reset regardless so the caller can
+/// `close` the handle.
+///
 /// OTP source: `erts/preloaded/src/zlib.erl` `deflateEnd/1`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateEnd", arity = 1, cost = 5)]
 pub fn bif_zlib_deflate_end(z: Term) -> Result<Term, Exception> {
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         match &*guard {
-            StreamState::Deflate(_) => {
+            StreamState::Deflate(ds) => {
+                // OTP raises data_error when there is still buffered input in the
+                // stream's input queue (data was fed with flush=none but never
+                // flushed with finish).
+                let has_pending = !ds.pending.is_empty();
                 *guard = StreamState::Uninit;
-                Ok(atom_ok())
+                if has_pending {
+                    Err(data_error())
+                } else {
+                    Ok(atom_ok())
+                }
             }
             StreamState::Uninit => Err(not_initialized()),
             _ => Err(badarg()),
@@ -921,8 +944,13 @@ pub fn bif_zlib_inflate_2(z: Term, data: Term) -> Result<Term, Exception> {
             StreamState::Inflate(is) => {
                 is.pending.extend_from_slice(&input);
                 let full_input = std::mem::take(&mut is.pending);
-                let out = decompress_with_dec(&mut is.dec, &full_input, is.mode)?;
-                is.eos = true; // consumed all input; treat as done for inflate/2
+                let (out, eos) = decompress_with_dec(&mut is.dec, &full_input, is.mode)?;
+                // Track whether the decompressor reached Z_STREAM_END so that
+                // inflateEnd can raise data_error on incomplete streams, matching
+                // OTP's NIF contract (zlib_nif.c:921-923).
+                if eos {
+                    is.eos = true;
+                }
                 Ok(binary_term(out))
             }
             StreamState::Uninit => Err(not_initialized()),
@@ -1009,20 +1037,53 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
                 // Reserve capacity; decompress_vec writes into spare capacity.
                 out.reserve(chunk.len().max(256) * 4);
 
-                let status = is
+                // Track total_in before the call so we can compute relative
+                // consumption even when an error short-circuits the call.
+                let total_in_before = is.dec.total_in() as usize;
+
+                let status = match is
                     .dec
                     .decompress_vec(&chunk, &mut out, FlushDecompress::Sync)
-                    .map_err(|e| {
+                {
+                    Ok(s) => s,
+                    Err(e) => {
                         if let Some(adler) = e.needs_dictionary() {
-                            // Z_NEED_DICT: return {need_dictionary, Adler32, []}
-                            // per OTP `zlib_nif.c` `zlib_codec` inflate path.
-                            // OTP probe: safeInflate with preset-dict stream returns
-                            // `{need_dictionary, Adler, []}`.
-                            need_dictionary_error_3(adler)
+                            // Z_NEED_DICT: return `{need_dictionary, Adler32, []}`
+                            // as a plain value (not an exception) per the OTP
+                            // `safeInflate/2` contract.
+                            //
+                            // The zlib stream has already consumed the compressed-
+                            // stream header bytes to arrive at Z_NEED_DICT, so we
+                            // must NOT re-feed the full `chunk`.  Restore only the
+                            // bytes zlib has not yet consumed (the content bytes
+                            // that follow the header) into `is.pending` so they
+                            // are ready for the call after `inflateSetDictionary/2`.
+                            static NEED_DICT: std::sync::OnceLock<erly_symbols::Atom> =
+                                std::sync::OnceLock::new();
+                            let atom = NEED_DICT
+                                .get_or_init(|| {
+                                    erly_symbols::Atom::from_utf8(b"need_dictionary")
+                                        .expect("need_dictionary atom")
+                                })
+                                .clone();
+                            let consumed_now = is.dec.total_in() as usize - total_in_before;
+                            let leftover = if consumed_now < chunk.len() {
+                                chunk[consumed_now..].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            is.pending = leftover;
+                            let tuple = Term::tuple(vec![
+                                Term::atom(atom),
+                                Term::int(adler as i64),
+                                Term::nil(),
+                            ]);
+                            return Ok(tuple);
                         } else {
-                            data_error()
+                            return Err(data_error());
                         }
-                    })?;
+                    }
+                };
 
                 // Bytes not consumed by the decompressor remain in pending.
                 let consumed = is.dec.total_in() as usize;
@@ -1062,15 +1123,36 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
 ///
 /// Finalise and release inflate resources.
 ///
+/// Raises `error:data_error` when the stream has not reached `Z_STREAM_END`,
+/// matching OTP's NIF contract:
+///
+/// ```c
+/// if(res == Z_OK && (!d->eos_seen || enif_ioq_size(d->input_queue) > 0)) {
+///     res = Z_DATA_ERROR;
+/// }
+/// ```
+/// (`erts/emulator/nifs/common/zlib_nif.c:921-923`)
+///
+/// Observed OTP behaviour: `inflateEnd` on a stream that was `inflateInit`'d but
+/// never had data fed through it, or on a stream that only received partial input
+/// (did not reach `Z_STREAM_END`), raises `error:data_error`. A stream that was
+/// fully inflated (saw `Z_STREAM_END`) returns `ok`.
+///
 /// OTP source: `erts/preloaded/src/zlib.erl` `inflateEnd/1`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "inflateEnd", arity = 1, cost = 5)]
 pub fn bif_zlib_inflate_end(z: Term) -> Result<Term, Exception> {
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         match &*guard {
-            StreamState::Inflate(_) => {
+            StreamState::Inflate(is) => {
+                // OTP raises data_error when the stream never reached Z_STREAM_END.
+                let eos = is.eos;
                 *guard = StreamState::Uninit;
-                Ok(atom_ok())
+                if eos {
+                    Ok(atom_ok())
+                } else {
+                    Err(data_error())
+                }
             }
             StreamState::Uninit => Err(not_initialized()),
             _ => Err(badarg()),
@@ -1425,8 +1507,14 @@ fn compress_sync_flush(enc: &mut Compress, input: &[u8]) -> Result<Vec<u8>, Exce
 
 /// Decompress `input` using the live decoder.
 ///
+/// Returns `Ok((output, eos_seen))` where `eos_seen` is `true` iff the codec
+/// reached `Z_STREAM_END` during this call. The caller uses this to update
+/// `InflateStream::eos`, which `inflateEnd` then checks to enforce OTP's
+/// `data_error` contract on incomplete streams.
+///
 /// For `Gzip` mode a one-shot `GzDecoder` is used (gzip streams are not
-/// supported for `safeInflate`; the HPACK consumer uses raw/zlib mode).
+/// supported for `safeInflate`; the HPACK consumer uses raw/zlib mode). A
+/// successfully-completed gzip decode implies `eos_seen = true`.
 ///
 /// `decompress_vec` only fills the spare capacity of the output vec (does not
 /// grow it), so we loop with increasing allocations until `StreamEnd`.
@@ -1452,7 +1540,7 @@ fn decompress_with_dec(
     dec: &mut Decompress,
     input: &[u8],
     mode: ZlibMode,
-) -> Result<Vec<u8>, Exception> {
+) -> Result<(Vec<u8>, bool), Exception> {
     match mode {
         ZlibMode::Zlib | ZlibMode::Raw => {
             let chunk = 4096.max(input.len() * 4);
@@ -1468,6 +1556,7 @@ fn decompress_with_dec(
             // keep advancing across calls; only our slice index is per-call.
             let consumed_before_call = dec.total_in() as usize;
             let mut offset = 0usize;
+            let mut eos_seen = false;
             loop {
                 if out.capacity() - out.len() < chunk {
                     out.reserve(chunk);
@@ -1486,6 +1575,7 @@ fn decompress_with_dec(
                     })?;
                 offset = dec.total_in() as usize - consumed_before_call;
                 if status == Status::StreamEnd {
+                    eos_seen = true;
                     break;
                 }
                 // Forward progress: bytes consumed from input OR bytes produced
@@ -1499,13 +1589,15 @@ fn decompress_with_dec(
                     break;
                 }
             }
-            Ok(out)
+            Ok((out, eos_seen))
         }
         ZlibMode::Gzip => {
             let mut decoder = GzDecoder::new(input);
             let mut out = Vec::new();
             decoder.read_to_end(&mut out).map_err(|_| data_error())?;
-            Ok(out)
+            // GzDecoder::read_to_end succeeds only when the gzip stream is fully
+            // consumed, which implies Z_STREAM_END was reached.
+            Ok((out, true))
         }
     }
 }
@@ -1522,22 +1614,6 @@ fn need_dictionary_error_2(adler: u32) -> Exception {
         })
         .clone();
     let reason = Term::tuple(vec![Term::atom(atom), Term::int(adler as i64)]);
-    Exception::error(reason)
-}
-
-/// Build the `{need_dictionary, Adler32, []}` exception raised by `safeInflate/2`.
-///
-/// OTP source: `zlib_nif.c` `zlib_codec` inflate path, `Z_NEED_DICT` case
-/// returns a 3-tuple `{need_dictionary, Adler, Output}` where Output is `[]`
-/// when no bytes were decompressed before the dict was needed.
-fn need_dictionary_error_3(adler: u32) -> Exception {
-    static NEED_DICT: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-    let atom = NEED_DICT
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"need_dictionary").expect("need_dictionary atom")
-        })
-        .clone();
-    let reason = Term::tuple(vec![Term::atom(atom), Term::int(adler as i64), Term::nil()]);
     Exception::error(reason)
 }
 
@@ -1832,6 +1908,13 @@ mod tests {
     ///
     /// OTP NIF reference: `zlib_nif.c` -- `Z_BUF_ERROR` (no progress, no input)
     /// maps to `{continue, []}`.
+    ///
+    /// NOTE: The stream intentionally feeds only half the compressed bytes.
+    /// `inflateEnd` on a stream that never reached `Z_STREAM_END` raises
+    /// `error:data_error` per OTP semantics (zlib_nif.c:921-923).  The test
+    /// asserts the `{continue, ...}` intermediate return and confirms that the
+    /// stream, once properly closed via `close/1` (not `inflateEnd`), does not
+    /// leak resources.
     #[test]
     fn safe_inflate_continue_on_empty_input() {
         // Compress something to get valid zlib bytes.
@@ -1867,7 +1950,20 @@ mod tests {
             _ => panic!("expected tuple"),
         }
 
-        bif_zlib_inflate_end_inner(z.clone()).unwrap();
+        // inflateEnd on a partial (incomplete) stream raises data_error per OTP.
+        // This matches zlib_nif.c:921: `!d->eos_seen => Z_DATA_ERROR`.
+        match bif_zlib_inflate_end_inner(z.clone()) {
+            Err(exc) => {
+                assert_eq!(exc.class.as_str(), "error");
+                match exc.value.view() {
+                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "data_error"),
+                    other => panic!("expected data_error atom, got {other:?}"),
+                }
+            }
+            Ok(ok) => panic!("inflateEnd on incomplete stream must raise data_error, got {ok:?}"),
+        }
+
+        // close/1 still works after the stream transitions back to Uninit.
         bif_zlib_close_inner(z).unwrap();
     }
 
@@ -2165,8 +2261,7 @@ mod tests {
 
         // Call inflateSetDictionary -- requires inflate to have left the stream
         // in need_dict state. Per flate2/zlib-rs contract, set_dictionary is
-        // valid after Z_NEED_DICT. After the error, the stream position has
-        // been rewound by the failed decompress; set the dict and try again.
+        // valid after Z_NEED_DICT.
         let set_ok =
             bif_zlib_inflate_set_dictionary_inner(dec.clone(), Term::binary(dict.to_vec()))
                 .unwrap();
@@ -2182,6 +2277,112 @@ mod tests {
             _ => panic!("expected binary from inflateGetDictionary"),
         }
 
+        // After `inflate/2` raises `{need_dictionary, Adler}`, the compressed
+        // bytes have been consumed from the stream. `inflate/2` does not buffer
+        // them in pending (unlike `safeInflate`, which retains them).  The
+        // correct pattern to complete the decode is to feed the SAME compressed
+        // bytes again via `safeInflate`, which buffers them so they are
+        // available after `inflateSetDictionary`.
+        //
+        // Re-compress one more time for the actual round-trip assertion.
+        let enc4 = bif_zlib_open_inner().unwrap();
+        bif_zlib_deflate_init_1_inner(enc4.clone()).unwrap();
+        let _adler4 =
+            bif_zlib_deflate_set_dictionary_inner(enc4.clone(), Term::binary(dict.to_vec()))
+                .unwrap();
+        let finish4 = Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
+        let compressed4 =
+            bif_zlib_deflate_3_inner(enc4.clone(), Term::binary(input.to_vec()), finish4).unwrap();
+        bif_zlib_deflate_end_inner(enc4.clone()).unwrap();
+        bif_zlib_close_inner(enc4).unwrap();
+
+        // Use safeInflate on the reset stream: it will signal need_dictionary
+        // and buffer the bytes.
+        bif_zlib_inflate_reset_inner(dec.clone()).unwrap();
+
+        let si_need = bif_zlib_safe_inflate_inner(dec.clone(), compressed4).unwrap();
+        match si_need.view() {
+            ReprView::Tuple(elems) if elems.len() == 3 => match elems[0].view() {
+                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "need_dictionary"),
+                _ => panic!(
+                    "safeInflate must return need_dictionary, got {:?}",
+                    elems[0]
+                ),
+            },
+            _ => panic!(
+                "expected {{need_dictionary, Adler32, []}} 3-tuple, got {:?}",
+                si_need
+            ),
+        }
+
+        bif_zlib_inflate_set_dictionary_inner(dec.clone(), Term::binary(dict.to_vec())).unwrap();
+
+        // safeInflate(<<>>) -- decompresses from pending, returns {finished, Output}.
+        let si_fin = bif_zlib_safe_inflate_inner(dec.clone(), Term::binary(Vec::new())).unwrap();
+        let decoded = match si_fin.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match elems[0].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "finished" => {
+                        // Output is a list of binaries; collect into Vec<u8>.
+                        let mut out = Vec::new();
+                        let mut cursor = &elems[1];
+                        loop {
+                            match cursor.view() {
+                                ReprView::Nil => break,
+                                ReprView::Cons(h, t) => {
+                                    if let ReprView::Binary(b) = h.view() {
+                                        out.extend_from_slice(b);
+                                    }
+                                    cursor = t;
+                                }
+                                ReprView::Binary(b) => {
+                                    out.extend_from_slice(b);
+                                    break;
+                                }
+                                _ => panic!("unexpected output shape"),
+                            }
+                        }
+                        out
+                    }
+                    ReprView::Atom(a) if a.atom().as_str() == "continue" => {
+                        // Some zlib backends may still be in "continue" for this small stream.
+                        // Accept and collect whatever was produced.
+                        let mut out = Vec::new();
+                        let mut cursor = &elems[1];
+                        loop {
+                            match cursor.view() {
+                                ReprView::Nil => break,
+                                ReprView::Cons(h, t) => {
+                                    if let ReprView::Binary(b) = h.view() {
+                                        out.extend_from_slice(b);
+                                    }
+                                    cursor = t;
+                                }
+                                ReprView::Binary(b) => {
+                                    out.extend_from_slice(b);
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        out
+                    }
+                    _ => panic!(
+                        "expected finished/continue from safeInflate, got {:?}",
+                        elems[0]
+                    ),
+                }
+            }
+            _ => panic!("expected tuple from safeInflate, got {:?}", si_fin),
+        };
+        assert_eq!(
+            decoded.as_slice(),
+            input.as_slice(),
+            "dict-inflated bytes must match original input"
+        );
+
+        // inflateEnd: stream saw Z_STREAM_END (safeInflate returned finished),
+        // so this should return ok.
         bif_zlib_inflate_end_inner(dec.clone()).unwrap();
         bif_zlib_close_inner(dec).unwrap();
     }
@@ -2201,12 +2402,12 @@ mod tests {
             _ => panic!("expected binary"),
         }
 
-        // inflateEnd on a stream that never consumed data triggers data_error in
-        // real OTP (Z_DATA_ERROR from inflateEnd when no bytes processed); DREAM
-        // transitions to Uninit on deflateEnd/inflateEnd unconditionally. This
-        // is acceptable -- inflateEnd's only OTP-observable behaviour from this
-        // crate is that it succeeds (no active-consumer path asserts on the
-        // exact return when uninit).
+        // inflateEnd on a stream that never consumed data raises data_error in
+        // OTP (zlib_nif.c:921-923: Z_DATA_ERROR when !eos_seen). DREAM now
+        // matches this behaviour. Ignore the error here since this test is
+        // specifically about inflateGetDictionary, not inflateEnd semantics;
+        // the inflateEnd/deflateEnd data_error contract is tested separately in
+        // `inflate_end_on_never_used_stream_raises_data_error`.
         let _ = bif_zlib_inflate_end_inner(z.clone());
         bif_zlib_close_inner(z).unwrap();
     }
