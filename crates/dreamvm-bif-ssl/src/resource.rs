@@ -586,6 +586,16 @@ pub struct TlsSocketState {
     /// `dreamvm_resources::socket_delivery`, once a reader task is armed. See
     /// the matching field on `dreamvm_bif_inet`'s `SocketState`.
     delivery_id: std::sync::Mutex<Option<u64>>,
+    /// A connect-time active-mode arm parked for the scheduler to apply on-slot.
+    ///
+    /// `ssl:connect` honours `{active, true | once | N}` passed at connect time,
+    /// but the connect trap future runs on a tokio worker thread where the per-VM
+    /// `socket_delivery` registry is not installed -- arming there lands on an
+    /// unrelated fallback registry the scheduler never drains. So the connect
+    /// future parks the mode here; the scheduler arms it on-slot when the trap
+    /// resumes (see `tls::arm_pending_connect_active`, mirroring the gen_tcp
+    /// `dreamvm_bif_inet` path). `None` for a passive (or absent-active) connect.
+    pending_active: std::sync::Mutex<Option<dreamvm_resources::socket_delivery::ActiveMode>>,
     /// Per-socket byte/packet counters for `ssl:getstat/1,2`.
     ///
     /// `Arc` so the counters survive the `TlsSocketInner` clone given to the
@@ -656,6 +666,7 @@ impl TlsSocketState {
             session_info,
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
+            pending_active: std::sync::Mutex::new(None),
             counters,
         }
     }
@@ -719,6 +730,7 @@ impl TlsSocketState {
             session_info,
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
+            pending_active: std::sync::Mutex::new(None),
             counters,
         }
     }
@@ -770,6 +782,28 @@ impl TlsSocketState {
     /// Record the active-mode delivery registration id (first arming only).
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
+    }
+
+    /// Park a connect-time active mode for the scheduler to arm on-slot.
+    ///
+    /// Called from the `ssl:connect` trap future (off-slot tokio worker), which
+    /// cannot arm the reader itself; see the `pending_active` field doc.
+    pub(crate) fn set_pending_active(&self, mode: dreamvm_resources::socket_delivery::ActiveMode) {
+        *self
+            .pending_active
+            .lock()
+            .expect("pending_active mutex poisoned") = Some(mode);
+    }
+
+    /// Take (and clear) the parked connect-time active mode, if any. The
+    /// scheduler calls this on-slot via `tls::arm_pending_connect_active`.
+    pub(crate) fn take_pending_active(
+        &self,
+    ) -> Option<dreamvm_resources::socket_delivery::ActiveMode> {
+        self.pending_active
+            .lock()
+            .expect("pending_active mutex poisoned")
+            .take()
     }
 
     /// Return a clone of the counters `Arc` for reading stats.

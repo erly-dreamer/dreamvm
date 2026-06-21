@@ -87,6 +87,10 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, SslHoBifTable};
 // Owner-EOL cleanup: closes TLS sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tls::close_owned_sockets_for_owner;
+// Connect-time active-mode arm: applies a `{active, _}` parked by an `ssl:connect`
+// trap on-slot (mirrors `dreamvm_bif_inet::arm_pending_connect_active`). Called
+// from the scheduler's trap-resume path for an `{ok, Socket}` result.
+pub use tls::arm_pending_connect_active;
 // Process-context BIF registry: `ssl:controlling_process/2` with mailbox flush.
 // The interpreter must register these entries alongside `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`
 // to enable the full OTP-faithful mailbox-flush behaviour on owner transfer.

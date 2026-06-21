@@ -33,7 +33,14 @@ HTTPS transport and WebSocket upgrade path.
 
 BIF list (all in module `ssl`):
 
-- `ssl:listen/2` -- bind a TLS listening socket (cert + key from file).
+- `ssl:listen/2` -- bind a TLS listening socket (cert + key from file). The
+  server-side `{versions, ['tlsv1.3'] | ['tlsv1.2']}` restriction is honoured:
+  the listener pins rustls's supported-versions list so a ClientHello requesting
+  only the other version is rejected with a `protocol_version` alert, matching
+  OTP. Absent (or both versions listed) -> rustls default (TLS 1.2 + 1.3).
+  Differential-loopback verified against OTP 29.0.1; before this wiring the
+  listener ignored `{versions, ...}` and a TLS-1.3-only server silently
+  negotiated TLS 1.2 (a security-relevant divergence).
 - `ssl:transport_accept/1` -- accept TCP connection and drive TLS handshake.
 - `ssl:transport_accept/2` -- the OTP 21+ accept-with-timeout idiom
   (`transport_accept(ListenSocket, Timeout)`). Delegates to the `accept/2`
@@ -441,6 +448,14 @@ options:
 - `{alpn_advertised_protocols, [Binary]}` -- client-side ALPN protocol list
   (the server-side counterpart is `{alpn_preferred_protocols, _}` on
   `ssl:listen/2`; see the ALPN section below).
+- `{active, true | once | N}` / `{versions, [tls_version()]}` -- honoured at
+  connect time. The active-mode arm is parked on the socket and applied on-slot
+  by the scheduler (`arm_pending_connect_active`, mirroring the gen_tcp connect
+  path), because the connect trap future runs on a tokio worker where the
+  socket-delivery registry is not installed. Differential-loopback verified
+  against OTP 29.0.1; before this an `ssl:connect(... [{active, once}])` socket
+  was never armed and a `receive {ssl, S, _}` blocked forever (DREAM delivered
+  nothing where OTP delivers `{ssl, S, Data}` + `{ssl_closed, S}`).
 
 Mutual TLS (`{certfile, ...}` + `{keyfile, ...}` for client cert) deferred
 (see Deferred section).

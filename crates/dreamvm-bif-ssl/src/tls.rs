@@ -1103,6 +1103,48 @@ fn parse_listen_alpn(opts: &Term) -> Vec<Vec<u8>> {
     Vec::new()
 }
 
+/// Parse the server-side `{versions, [tls_version()]}` option from an
+/// `ssl:listen/2` options list into a `VersionFilter`.
+///
+/// Reuses `parse_version_filter` (the same atom classification the client path
+/// uses), so `['tlsv1.3']` -> `Tls13Only`, `['tlsv1.2']` -> `Tls12Only`, both /
+/// neither / absent -> `Both` (rustls default TLS 1.2 + 1.3). Unrecognised
+/// atoms are skipped so future OTP version atoms do not break option lists.
+///
+/// OTP: `ssl:listen/2` `{versions, Versions}` server option,
+/// `lib/ssl/src/ssl.erl` `tls_option()`.
+fn parse_listen_versions(opts: &Term) -> VersionFilter {
+    let mut current = opts;
+    loop {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Tuple(elems) = cell_h.view()
+                    && elems.len() == 2
+                    && let ReprView::Atom(k) = elems[0].view()
+                    && k.atom().as_str() == "versions"
+                {
+                    let mut vers = Vec::new();
+                    let mut cur = &elems[1];
+                    while let ReprView::Cons(c_h, c_t) = cur.view() {
+                        if let ReprView::Atom(a) = c_h.view() {
+                            let s = a.atom().as_str();
+                            if s == "tlsv1.3" || s == "tlsv1.2" {
+                                vers.push(s.to_string());
+                            }
+                        }
+                        cur = c_t;
+                    }
+                    return parse_version_filter(&vers);
+                }
+                current = cell_t;
+            }
+            _ => break,
+        }
+    }
+    VersionFilter::Both
+}
+
 /// Whether an `ssl:listen/2` options list requests TLS 1.3 session-ticket
 /// issuance, so a resuming client can perform an abbreviated handshake.
 ///
@@ -1157,11 +1199,39 @@ fn apply_server_ticketer(config: &mut ServerConfig) {
     }
 }
 
+/// Build a `rustls::ServerConfig::builder()` honouring an optional
+/// `{versions, [...]}` constraint, mirroring the client-side
+/// `versioned_client_builder_with_roots`.
+///
+/// `VersionFilter::Both` (the default) uses the version-agnostic builder so
+/// rustls offers TLS 1.2 + 1.3. A `Tls13Only` / `Tls12Only` filter pins the
+/// server's supported-versions list so a ClientHello requesting only the other
+/// version is rejected with a `protocol_version` alert -- matching OTP's
+/// `{versions, ['tlsv1.3']}` / `['tlsv1.2']` server behaviour.
+///
+/// OTP: `ssl:listen/2` `{versions, [tls_version()]}` server option.
+fn versioned_server_builder(
+    filter: &VersionFilter,
+) -> rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier> {
+    match filter {
+        VersionFilter::Tls13Only => {
+            static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+            ServerConfig::builder_with_protocol_versions(TLS13_ONLY)
+        }
+        VersionFilter::Tls12Only => {
+            static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+            ServerConfig::builder_with_protocol_versions(TLS12_ONLY)
+        }
+        VersionFilter::Both => ServerConfig::builder(),
+    }
+}
+
 fn load_server_config(
     cert_path: &str,
     key_path: &str,
     client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     alpn_protocols: &[Vec<u8>],
+    version_filter: &VersionFilter,
 ) -> Result<ServerConfig, Term> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -1189,7 +1259,7 @@ fn load_server_config(
         .flatten()
         .ok_or_else(|| error_tuple(Term::atom(atom_einval())))?;
 
-    let builder = ServerConfig::builder();
+    let builder = versioned_server_builder(version_filter);
     let mut config = match client_verifier {
         Some(v) => builder.with_client_cert_verifier(v),
         None => builder.with_no_client_auth(),
@@ -1240,6 +1310,7 @@ fn load_server_config_sni(
     default_cert_key: Option<(String, String)>,
     client_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     alpn_protocols: &[Vec<u8>],
+    version_filter: &VersionFilter,
 ) -> Result<ServerConfig, Term> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -1268,7 +1339,7 @@ fn load_server_config_sni(
         let _ = resolver.add("default.invalid", ck);
     }
 
-    let builder = ServerConfig::builder();
+    let builder = versioned_server_builder(version_filter);
     let mut config = match client_verifier {
         Some(v) => builder.with_client_cert_verifier(v),
         None => builder.with_no_client_auth(),
@@ -1571,12 +1642,25 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     // OTP: server option `lib/ssl/src/ssl.erl:1805`.
     let alpn_protocols = parse_listen_alpn(&opts_term);
 
+    // Server-side `{versions, [tls_version()]}`. A `['tlsv1.3']` /  `['tlsv1.2']`
+    // restriction pins the supported-versions list so the server rejects a
+    // ClientHello requesting only the other version with a `protocol_version`
+    // alert -- matching OTP. Absent (or both) -> rustls default (TLS 1.2 + 1.3).
+    // OTP: server option `lib/ssl/src/ssl.erl` `tls_option()` `versions`.
+    let version_filter = parse_listen_versions(&opts_term);
+
     // Build the ServerConfig. If `sni_hosts` is non-empty, use the SNI
     // resolver path; otherwise fall back to the single-cert path.
     let mut server_config = if !sni_hosts.is_empty() {
         // Optional default cert alongside sni_hosts.
         let default_ck = extract_certkey_paths(&opts_term).ok();
-        match load_server_config_sni(sni_hosts, default_ck, client_verifier, &alpn_protocols) {
+        match load_server_config_sni(
+            sni_hosts,
+            default_ck,
+            client_verifier,
+            &alpn_protocols,
+            &version_filter,
+        ) {
             Ok(cfg) => cfg,
             Err(err_term) => return Ok(err_term),
         }
@@ -1586,7 +1670,13 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
             Ok(pair) => pair,
             Err(err_term) => return Ok(err_term),
         };
-        match load_server_config(&cert_path, &key_path, client_verifier, &alpn_protocols) {
+        match load_server_config(
+            &cert_path,
+            &key_path,
+            client_verifier,
+            &alpn_protocols,
+            &version_filter,
+        ) {
             Ok(cfg) => cfg,
             Err(err_term) => return Ok(err_term),
         }
@@ -2728,6 +2818,26 @@ fn bif_connect_inner(
     // flips it to binary (the OTP HTTPS-client idiom passes `binary`).
     let binary_mode = parse_mode_opt(&opts_term).unwrap_or(false);
 
+    // Active-mode delivery requested at connect time (`{active, true | once | N}`).
+    // OTP arms the `{ssl, Sock, Data}` / `{ssl_closed, Sock}` delivery loop
+    // immediately when `active` is passed to `ssl:connect`, not only via a later
+    // `setopts/2`. The last `{active, _}` entry in the list wins. A bad value is
+    // surfaced as the OTP `{options, {socket_options, _, _}}` error before the
+    // (expensive) handshake. OTP: `lib/ssl/src/ssl.erl` connect option processing.
+    let connect_active: Option<ActiveMode> = {
+        let mut active = None;
+        let mut cur = &opts_term;
+        while let ReprView::Cons(head, tail) = cur.view() {
+            match parse_active_entry(head) {
+                Ok(Some(mode)) => active = Some(mode),
+                Ok(None) => {}
+                Err(err_term) => return Ok(BifReturn::Term(err_term)),
+            }
+            cur = tail;
+        }
+        active
+    };
+
     // Warn once if the operator requested OCSP stapling. The knob is parsed
     // (TlsConnectOpts::stapling) but the rustls integration is deferred.
     // OTP: `{stapling, staple | no_staple | map()}` --
@@ -2808,16 +2918,87 @@ fn bif_connect_inner(
         // The SNI we sent is `sni_hostname` (either the `server_name_indication`
         // override or the host string). This is what OTP would return for the
         // `sni_hostname` connection_information key on the client side.
-        let state = Resource::new(TlsSocketState::new_client(
+        let inner_state = TlsSocketState::new_client(
             tls_stream,
             peer_addr,
             owner,
             Some(sni_hostname),
             binary_mode,
-        ));
-        let (_key, rref) = register_tls_socket(state);
+        );
+        // Park a connect-time `{active, true | once | N}` arm for the scheduler
+        // to apply on-slot. The trap future runs on a tokio worker thread where
+        // the per-VM `socket_delivery` registry is not installed, so arming here
+        // would land on a fallback registry the scheduler never drains (the same
+        // constraint the gen_tcp connect path handles via `set_pending_active` +
+        // `arm_pending_connect_active`). A passive/absent active option leaves it
+        // parked-None so the socket stays in recv/2,3 polling mode.
+        if let Some(mode) = connect_active
+            && mode.is_active()
+        {
+            inner_state.set_pending_active(mode);
+        }
+
+        let (_key, rref) = register_tls_socket(Resource::new(inner_state));
         ok_tuple(Term::resource(rref))
     })
+}
+
+/// Arm a freshly-connected TLS socket's parked active-mode reader, if it carries
+/// one. Called by the scheduler on the slot thread (where the per-VM
+/// `socket_delivery` registry is installed) right after an `ssl:connect` trap
+/// resumes with `{ok, Socket}`.
+///
+/// `ssl:connect` honours `{active, true | once | N}` passed at connect time, but
+/// the connect trap future runs on a tokio worker thread with no installed
+/// registry, so it parks the desired mode on the `TlsSocketState`
+/// (`set_pending_active`). This consumes it and performs the arm-first-time
+/// sequence `apply_active_mode` uses (register + spawn reader). A socket with no
+/// parked arm (a passive connect, an accepted server socket, or any non-TLS-socket
+/// resource term) is a no-op. Mirrors `dreamvm_bif_inet::arm_pending_connect_active`.
+///
+/// Returns `true` if a reader was armed (for the scheduler's trace), `false`
+/// otherwise.
+pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return false,
+    };
+    let Some(res) = lookup_tls_socket(&rref) else {
+        return false;
+    };
+    let Ok((pending, owner, existing_id, inner)) = res.with_value(|ss| {
+        (
+            ss.take_pending_active(),
+            ss.owner(),
+            ss.delivery_id(),
+            ss.clone_inner(),
+        )
+    }) else {
+        return false;
+    };
+    let Some(mode) = pending else {
+        return false;
+    };
+    // Already armed (e.g. a setopts beat us to it): just re-arm by id.
+    if let Some(id) = existing_id {
+        if let Some(owner) = owner {
+            socket_delivery::arm(id, mode, owner, None);
+            return true;
+        }
+        return false;
+    }
+    let Some(owner) = owner else {
+        return false;
+    };
+    let Ok(handle) = tokio_handle() else {
+        return false;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Ssl);
+    socket_delivery::arm(id, mode, owner, Some(rx));
+    spawn_tls_socket_reader(inner, tx, socket_delivery::waker(), &handle);
+    let _ = res.with_value(|ss| ss.set_delivery_id(id));
+    true
 }
 
 /// Client certificate credential -- either PEM files on disk or raw DER bytes.
@@ -6430,6 +6611,129 @@ mod tests {
         (ready_rx, data_tx, done_rx)
     }
 
+    /// Build `ssl:listen/2` opts with cert/key, `binary`, and an explicit
+    /// `{versions, [Version]}` restriction (e.g. `'tlsv1.3'`).
+    fn listen_opts_versions(cert_path: &str, key_path: &str, versions: &[&str]) -> Term {
+        let certfile_opt = Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]);
+        let keyfile_opt = Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]);
+        let vers_list = list(versions.iter().map(|v| atom_term(v)).collect());
+        let versions_opt = Term::tuple(vec![atom_term("versions"), vers_list]);
+        list(vec![
+            certfile_opt,
+            keyfile_opt,
+            atom_term("binary"),
+            versions_opt,
+        ])
+    }
+
+    /// Spawn a TLS client pinned to a single protocol version that attempts a
+    /// handshake against `port`, then reports the rustls handshake result to the
+    /// returned channel (`Ok(())` on success, `Err(String)` on handshake error).
+    ///
+    /// Used by the server-side `{versions, ...}` enforcement test: a TLS-1.2-only
+    /// client against a TLS-1.3-only listener must see a handshake failure.
+    fn spawn_tls_client_version_probe(
+        port: u16,
+        tls13: bool,
+    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        use tokio_rustls::TlsConnector;
+
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let base = insecure_client_config_versions(tls13);
+
+        std::thread::spawn(move || {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("client thread runtime");
+            rt.block_on(async move {
+                let addr = std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    port,
+                );
+                let tcp = match tokio::net::TcpStream::connect(addr).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        res_tx.send(Err(format!("tcp: {e}"))).ok();
+                        return;
+                    }
+                };
+                let connector = TlsConnector::from(base);
+                let server_name = rustls::pki_types::ServerName::try_from("localhost")
+                    .expect("valid server name");
+                match connector.connect(server_name, tcp).await {
+                    Ok(_stream) => {
+                        res_tx.send(Ok(())).ok();
+                    }
+                    Err(e) => {
+                        res_tx.send(Err(format!("{e:?}"))).ok();
+                    }
+                }
+            });
+        });
+
+        res_rx
+    }
+
+    /// `insecure_client_config` pinned to a single protocol version.
+    fn insecure_client_config_versions(tls13: bool) -> std::sync::Arc<rustls::ClientConfig> {
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+
+        #[derive(Debug)]
+        struct NoVerifier;
+        impl ServerCertVerifier for NoVerifier {
+            fn verify_server_cert(
+                &self,
+                _e: &CertificateDer<'_>,
+                _i: &[CertificateDer<'_>],
+                _n: &ServerName<'_>,
+                _o: &[u8],
+                _t: UnixTime,
+            ) -> Result<ServerCertVerified, Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _m: &[u8],
+                _c: &CertificateDer<'_>,
+                _d: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _m: &[u8],
+                _c: &CertificateDer<'_>,
+                _d: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                rustls::crypto::ring::default_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        let versions: &[&rustls::SupportedProtocolVersion] = if tls13 {
+            &[&rustls::version::TLS13]
+        } else {
+            &[&rustls::version::TLS12]
+        };
+        std::sync::Arc::new(
+            rustls::ClientConfig::builder_with_protocol_versions(versions)
+                .dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(NoVerifier))
+                .with_no_client_auth(),
+        )
+    }
+
     /// Extract the local port from a `{ok, ListenSocket}` term.
     fn listener_port(listener_rref_t: &Term) -> u16 {
         let listener_rref = match listener_rref_t.view() {
@@ -6605,6 +6909,100 @@ mod tests {
         assert!(is_ok_atom(&close_server), "close server must return ok");
         let close_listener = t_close_1(listener_rref_t).expect("close listener must not raise");
         assert!(is_ok_atom(&close_listener), "close listener must return ok");
+    }
+
+    // -----------------------------------------------------------------------
+    // Server-side `{versions, [...]}` enforcement.
+    //
+    // Differential against OTP 29.0.1 (real-TLS loopback): a server created with
+    // `ssl:listen(0, [{versions, ['tlsv1.3']}, ...])` rejects a TLS-1.2-only
+    // ClientHello with a `protocol_version` fatal alert; a server pinned to
+    // `['tlsv1.2']` rejects a TLS-1.3-only client likewise. DREAM's listener
+    // formerly ignored `{versions, ...}` entirely (always offered TLS 1.2 + 1.3),
+    // so a TLS-1.3-only server happily negotiated TLS 1.2 -- a silent,
+    // security-relevant BEAM divergence (probed: DREAM `{ok, Socket}` +
+    // `{protocol, 'tlsv1.2'}`, OTP `{error, {tls_alert, {protocol_version, _}}}`).
+    // -----------------------------------------------------------------------
+
+    /// A TLS-1.3-only DREAM listener must refuse a TLS-1.2-only client.
+    ///
+    /// Failing-first: before `parse_listen_versions` + `versioned_server_builder`
+    /// were wired into `bif_listen_2`, the listener offered both versions and the
+    /// TLS-1.2 client handshake SUCCEEDED, so `probe_res` would be `Ok(())`.
+    #[test]
+    fn listen_versions_tls13_only_rejects_tls12_client() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-v13", &cert_pem);
+        let key_path = write_temp_pem("key-v13", &key_pem);
+        let opts = listen_opts_versions(&cert_path, &key_path, &["tlsv1.3"]);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert!(is_ok_tuple(&listen_result), "listen: {listen_result:?}");
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+
+        // TLS-1.2-only client probe.
+        let probe_rx = spawn_tls_client_version_probe(port, /* tls13 */ false);
+
+        // Server-side accept: the handshake fails, so accept must return an error
+        // (DREAM surfaces the handshake alert through transport_accept/accept).
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
+        assert!(
+            !is_ok_tuple(&accept_result),
+            "TLS-1.3-only listener must reject a TLS-1.2 client at accept, got {accept_result:?}"
+        );
+
+        // The client side must also see a handshake failure, NOT a completed
+        // handshake. This is the security-critical assertion.
+        let probe = probe_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("client probe must report within timeout");
+        assert!(
+            probe.is_err(),
+            "TLS-1.2 client handshake against a TLS-1.3-only listener must fail, got {probe:?}"
+        );
+
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    /// A TLS-1.2-only DREAM listener accepts a TLS-1.2 client (positive control
+    /// that the version restriction is honoured, not blanket-rejecting).
+    #[test]
+    fn listen_versions_tls12_only_accepts_tls12_client() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-v12", &cert_pem);
+        let key_path = write_temp_pem("key-v12", &key_pem);
+        let opts = listen_opts_versions(&cert_path, &key_path, &["tlsv1.2"]);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert!(is_ok_tuple(&listen_result), "listen: {listen_result:?}");
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+
+        let probe_rx = spawn_tls_client_version_probe(port, /* tls13 */ false);
+
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
+        assert!(
+            is_ok_tuple(&accept_result),
+            "TLS-1.2-only listener must accept a TLS-1.2 client, got {accept_result:?}"
+        );
+
+        let probe = probe_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("client probe must report within timeout");
+        assert!(
+            probe.is_ok(),
+            "TLS-1.2 client handshake against a TLS-1.2-only listener must succeed, got {probe:?}"
+        );
+
+        let _ = t_close_1(rref_term(&accept_result));
+        let _ = t_close_1(listener_rref_t);
     }
 
     // -----------------------------------------------------------------------
@@ -7619,6 +8017,141 @@ mod tests {
         let server_rref_t = rref_term(&accept_result);
         ready_rx.recv().expect("client must signal ready");
         (listener_rref_t, server_rref_t, data_tx)
+    }
+
+    /// Drive a real loopback handshake where BOTH sides are DREAM BIFs: a
+    /// `ssl:listen` server accepts while `ssl:connect` connects with the given
+    /// connect opts. Returns `(listener_rref, server_rref, client_rref)`.
+    ///
+    /// The server accept runs on a helper thread (the connect BIF blocks the
+    /// calling thread via `trap_io`'s synchronous off-slot fallback, so both
+    /// halves cannot run on one thread). All resource registrations for the
+    /// client socket happen on the calling (test) thread.
+    fn dream_loopback_pair(connect_opts: Term) -> (Term, Term, Term) {
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-lp", &cert_pem);
+        let key_path = write_temp_pem("key-lp", &key_pem);
+        let listen_result =
+            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+
+        // Accept on a helper thread: the accept also traps, and its synchronous
+        // off-slot fallback would otherwise deadlock against the connect below.
+        let listener_for_accept = listener_rref_t.clone();
+        let (srv_tx, srv_rx) = std::sync::mpsc::channel::<()>();
+        let accept_handle = std::thread::spawn(move || {
+            let _enter = rt().enter();
+            let r = t_accept_1(listener_for_accept).expect("accept must not raise");
+            srv_tx.send(()).ok();
+            r
+        });
+
+        // Give the acceptor a beat to reach its await before connecting.
+        let _ = srv_rx; // handshake completion is observed via the join below.
+        let connect_result =
+            bif_connect_3_inner(binary(b"127.0.0.1"), int(port as i64), connect_opts)
+                .map(term_of)
+                .expect("connect must not raise");
+        assert!(
+            is_ok_tuple(&connect_result),
+            "ssl:connect loopback must succeed: {connect_result:?}"
+        );
+        let client_rref_t = rref_term(&connect_result);
+
+        let server_rref_t = rref_term(&accept_handle.join().expect("accept thread"));
+        (listener_rref_t, server_rref_t, client_rref_t)
+    }
+
+    /// `ssl:connect` with `{active, once}` parks the arm; the scheduler's
+    /// `arm_pending_connect_active` then delivers exactly one `{ssl, S, Data}`.
+    ///
+    /// Failing-first: before the connect path parked an active arm and
+    /// `arm_pending_connect_active` was wired into the scheduler trap-resume, a
+    /// socket connected with `{active, once}` was never armed -- a process in
+    /// `receive {ssl, S, _}` blocked forever (OTP delivers immediately). The test
+    /// asserts the parked mode is present after connect AND that arming delivers.
+    #[test]
+    fn connect_active_once_parks_and_arms_one_delivery() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            atom_term("binary"),
+            Term::tuple(vec![atom_term("active"), atom_term("once")]),
+        ]);
+        let (listener, server, client) = dream_loopback_pair(opts);
+
+        // The connect path must have parked the `{active, once}` arm.
+        let ReprView::Resource(cref) = client.view() else {
+            panic!("client must be a TLS socket resource");
+        };
+        let parked_present = lookup_tls_socket(cref)
+            .expect("client socket registered")
+            .with_value(|ss| {
+                // Peek without consuming: take then immediately re-park.
+                let m = ss.take_pending_active();
+                if let Some(mode) = m {
+                    ss.set_pending_active(mode);
+                }
+                m.is_some()
+            })
+            .expect("resource open");
+        assert!(
+            parked_present,
+            "ssl:connect with {{active, once}} must park a pending active arm"
+        );
+
+        // The client socket's owner is the connecting process; off-slot tests
+        // record None. Set one directly so the scheduler-arm path has a delivery
+        // target (controlling_process/2 would also arm, masking the path we test).
+        let worker = pid_term(4242);
+        let ReprView::Pid(worker_pid) = worker.view() else {
+            unreachable!()
+        };
+        lookup_tls_socket(cref)
+            .unwrap()
+            .with_value(|ss| ss.set_owner(worker_pid.clone()))
+            .unwrap();
+
+        let armed = arm_pending_connect_active(&client);
+        assert!(
+            armed,
+            "arm_pending_connect_active must arm the parked once mode"
+        );
+
+        // The server sends one application record to the client.
+        let so = term_of(
+            bif_send_2_inner(server.clone(), binary(b"hello-active")).expect("server send"),
+        );
+        assert!(is_ok_atom(&so), "server send: {so:?}");
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        let deliveries: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|d| {
+                let ReprView::Pid(w) = worker.view() else {
+                    return false;
+                };
+                d.owner.inner() == w.inner()
+            })
+            .collect();
+        assert_eq!(
+            deliveries.len(),
+            1,
+            "active:once over a connect-armed client socket must deliver exactly one message"
+        );
+        assert!(
+            matches!(&deliveries[0].message, socket_delivery::SocketMessage::Data(b) if b == b"hello-active"),
+            "delivery payload must be the bytes the server sent: {:?}",
+            deliveries[0].message
+        );
+
+        let _ = t_close_1(client);
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
     }
 
     #[test]
@@ -8650,8 +9183,9 @@ mod tests {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-sweep", &cert_pem);
         let key_path = write_temp_pem("key-sweep", &key_pem);
-        let server_config = load_server_config(&cert_path, &key_path, None, &[])
-            .expect("server config from self-signed");
+        let server_config =
+            load_server_config(&cert_path, &key_path, None, &[], &VersionFilter::Both)
+                .expect("server config from self-signed");
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
         let listener = rt()

@@ -3316,7 +3316,12 @@ fn arm_connect_active_if_pending(result: &Term) {
     if tag.atom().as_str() != "ok" {
         return;
     }
+    // Both arms are safe to call: each looks the socket up in its own resource
+    // table and no-ops on a foreign resource term (a gen_tcp socket is not in the
+    // TLS table and vice-versa), so a `{ok, Socket}` from either connect path
+    // arms exactly one reader.
     dreamvm_bif_inet::arm_pending_connect_active(&elems[1]);
+    dreamvm_bif_ssl::arm_pending_connect_active(&elems[1]);
 }
 
 /// Build the `Reply` term for a `ram_file_drv` `{Port, {data, Reply}}` message.
