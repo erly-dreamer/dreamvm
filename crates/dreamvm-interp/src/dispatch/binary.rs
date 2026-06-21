@@ -37,7 +37,7 @@ use dreamvm_ir::{
 };
 use dreamvm_term::{
     BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags,
-    ReprOwned, ReprView, Term,
+    ReprOwned, ReprView, Term, ValueFail,
 };
 
 use crate::{
@@ -508,9 +508,14 @@ pub(crate) fn create_bin<P: SchedulingPolicy>(
     for seg in segments {
         // `Ok(None)` => segment appended; `Ok(Some(e))` => a BEAM-level build
         // failure (badarg/system_limit/unaligned); `Err` => a true interpreter
-        // error (e.g. a register out of bounds).
+        // error (e.g. a register out of bounds). The `Segment` field of OTP's
+        // `format_bs_fail` `cause` tuple is the compiler-baked source-level
+        // segment number (`seg.seg()`), NOT a position computed from the
+        // post-merge segment list -- adjacent literals merge, so a positional
+        // count would under-report (`<<"a", 1, X::binary>>` reports segment 3
+        // for a bad `X`, but the merged list has only 2 segments).
         if let Some(build_err) = apply_segment(process, &mut builder, seg)? {
-            return finish_build_error(process, module, fail, build_err);
+            return finish_build_error(process, module, fail, seg.seg() as usize, build_err);
         }
     }
 
@@ -1186,9 +1191,14 @@ fn apply_segment<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     builder: &mut BinaryBuilder,
     seg: &BsConstructSegment,
-) -> Result<Option<BuildError>, InterpError> {
+) -> Result<Option<SegmentFail>, InterpError> {
+    // The segment's OTP `Type` atom for the EEP-54 `cause` tuple. A `:size`
+    // failure (bad size operand) keeps the segment's own type atom -- e.g.
+    // `<<X::binary-size(N)>>` with a bad `N` reports `{_, binary, size, N}`.
+    let type_atom = segment_type_atom(seg);
     let outcome = match seg {
         BsConstructSegment::Integer {
+            seg: _,
             flags,
             size,
             unit,
@@ -1196,35 +1206,59 @@ fn apply_segment<P: SchedulingPolicy>(
         } => {
             let num_bits = match segment_bits(process, size, *unit)? {
                 Ok(n) => n,
-                Err(e) => return Ok(Some(e)),
+                Err(e) => return Ok(Some(e.into_fail(type_atom))),
             };
             let value = eval_operand(value, process)?;
-            builder.push_integer(&value, num_bits, build_flags(*flags))
+            builder
+                .push_integer(&value, num_bits, build_flags(*flags))
+                .map_err(|e| SegmentFail::from_build_error(e, type_atom, value))
         }
-        BsConstructSegment::Binary { size, unit, value } => {
+        BsConstructSegment::Binary {
+            seg: _,
+            size,
+            unit,
+            value,
+        } => {
             let size_bits = match size {
                 None => None,
                 Some(s) => match segment_bits(process, s, *unit)? {
                     Ok(n) => Some(n),
-                    Err(e) => return Ok(Some(e)),
+                    Err(e) => return Ok(Some(e.into_fail(type_atom))),
                 },
             };
             let value = eval_operand(value, process)?;
-            builder.push_binary(&value, size_bits, *unit)
+            builder
+                .push_binary(&value, size_bits, *unit)
+                .map_err(|e| SegmentFail::from_build_error(e, type_atom, value))
         }
-        BsConstructSegment::Utf8 { value } => {
+        BsConstructSegment::Utf8 { seg: _, value } => {
             let value = eval_operand(value, process)?;
-            builder.push_utf8(&value)
+            builder
+                .push_utf8(&value)
+                .map_err(|e| SegmentFail::from_build_error(e, type_atom, value))
         }
-        BsConstructSegment::Utf16 { flags, value } => {
+        BsConstructSegment::Utf16 {
+            seg: _,
+            flags,
+            value,
+        } => {
             let value = eval_operand(value, process)?;
-            builder.push_utf16(&value, build_flags(*flags))
+            builder
+                .push_utf16(&value, build_flags(*flags))
+                .map_err(|e| SegmentFail::from_build_error(e, type_atom, value))
         }
-        BsConstructSegment::Utf32 { flags, value } => {
+        BsConstructSegment::Utf32 {
+            seg: _,
+            flags,
+            value,
+        } => {
             let value = eval_operand(value, process)?;
-            builder.push_utf32(&value, build_flags(*flags))
+            builder
+                .push_utf32(&value, build_flags(*flags))
+                .map_err(|e| SegmentFail::from_build_error(e, type_atom, value))
         }
         BsConstructSegment::Float {
+            seg: _,
             flags,
             size,
             unit,
@@ -1232,13 +1266,22 @@ fn apply_segment<P: SchedulingPolicy>(
         } => {
             let num_bits = match segment_bits(process, size, *unit)? {
                 Ok(n) => n,
-                Err(e) => return Ok(Some(e)),
+                Err(e) => return Ok(Some(e.into_fail(type_atom))),
             };
             let value = eval_operand(value, process)?;
-            builder.push_float(&value, num_bits, build_flags(*flags))
+            builder
+                .push_float(&value, num_bits, build_flags(*flags))
+                .map_err(|e| SegmentFail::from_build_error(e, type_atom, value))
         }
-        BsConstructSegment::String { bytes } => builder.push_string(bytes),
+        BsConstructSegment::String { seg: _, bytes } => {
+            builder.push_string(bytes).map_err(|e| {
+                // A literal-string segment is byte-aligned bytes; it never
+                // fails in practice, but keep the cause well-formed.
+                SegmentFail::from_build_error(e, type_atom, Term::binary(bytes.to_vec()))
+            })
+        }
         BsConstructSegment::Append {
+            seg: _,
             value,
             unit,
             private,
@@ -1268,17 +1311,31 @@ fn apply_segment<P: SchedulingPolicy>(
             // the clone path returns Badarg in that edge case.
             if *private && let Operand::Register(reg) = value {
                 let taken = take_register(*reg, process)?;
-                match taken.into_repr_owned() {
-                    ReprOwned::Binary(bytes) => {
-                        *builder = BinaryBuilder::from_vec(bytes);
-                        return Ok(None);
+                // Classify the failure before consuming `taken` so the EEP-54
+                // cause can carry the original accumulator value. A sub-byte
+                // (`unit`-violating) bitstring source is OTP `unit`; any other
+                // non-binary source is `type`.
+                let fail = match taken.view() {
+                    ReprView::BitBinary(bb) if !bitstring_fits_unit(bb.bit_len(), *unit) => {
+                        ValueFail::Unit
                     }
-                    ReprOwned::BitBinary(bb) if bitstring_fits_unit(bb.bit_len(), *unit) => {
-                        *builder = BinaryBuilder::from_bitstring(&bb);
-                        return Ok(None);
+                    ReprView::Binary(_) | ReprView::BitBinary(_) => {
+                        // Fits -- proceed with the move/copy below.
+                        match taken.into_repr_owned() {
+                            ReprOwned::Binary(bytes) => {
+                                *builder = BinaryBuilder::from_vec(bytes);
+                                return Ok(None);
+                            }
+                            ReprOwned::BitBinary(bb) => {
+                                *builder = BinaryBuilder::from_bitstring(&bb);
+                                return Ok(None);
+                            }
+                            _ => unreachable!("view matched Binary/BitBinary"),
+                        }
                     }
-                    _ => return Ok(Some(BuildError::Badarg)),
-                }
+                    _ => ValueFail::Type,
+                };
+                return Ok(Some(SegmentFail::from_value_fail(fail, type_atom, taken)));
             }
             let value = eval_operand(value, process)?;
             match value.view() {
@@ -1290,62 +1347,198 @@ fn apply_segment<P: SchedulingPolicy>(
                     *builder = BinaryBuilder::from_bitstring(bb);
                     Ok(())
                 }
-                _ => Err(BuildError::Badarg),
+                ReprView::BitBinary(_) => Err(SegmentFail::from_value_fail(
+                    ValueFail::Unit,
+                    type_atom,
+                    value,
+                )),
+                _ => Err(SegmentFail::from_value_fail(
+                    ValueFail::Type,
+                    type_atom,
+                    value,
+                )),
             }
         }
     };
     Ok(outcome.err())
 }
 
+/// A binary-construction failure with the detail OTP's `format_bs_fail/2`
+/// needs to render "construction of binary failed: segment N of type 'T': ...".
+///
+/// The dispatch loop stamps the 1-based segment number; this struct carries the
+/// per-segment cause: the `Type` atom (`integer`/`binary`/`float`/`utf8`/...),
+/// the `Error` atom (`type`/`size`/`unit`/`short`), and the offending term.
+/// `SystemLimit` is a separate kind -- it raises `error:system_limit` and has
+/// no `cause` tuple.
+enum SegmentFail {
+    /// A value-level `badarg`. Carries the EEP-54 `cause` detail.
+    Badarg {
+        /// The `Type` atom for the segment (`integer`, `binary`, `float`,
+        /// `utf8`, `utf16`, `utf32`).
+        type_atom: &'static str,
+        /// The `Error` atom (`type`, `size`, `unit`, `short`).
+        error_atom: &'static str,
+        /// The offending term: the bad segment value, or the bad size operand.
+        value: Term,
+    },
+    /// A size that exceeds what a binary can hold -- `error:system_limit`.
+    SystemLimit,
+}
+
+impl SegmentFail {
+    /// Build a value-level failure from a [`ValueFail`] classification.
+    fn from_value_fail(fail: ValueFail, type_atom: &'static str, value: Term) -> Self {
+        SegmentFail::Badarg {
+            type_atom,
+            error_atom: value_fail_atom(fail),
+            value,
+        }
+    }
+
+    /// Build a failure from a builder [`BuildError`] plus the segment's type and
+    /// offending value.
+    fn from_build_error(err: BuildError, type_atom: &'static str, value: Term) -> Self {
+        match err {
+            BuildError::Badarg(fail) => SegmentFail::from_value_fail(fail, type_atom, value),
+            BuildError::SystemLimit => SegmentFail::SystemLimit,
+        }
+    }
+}
+
+/// OTP's `Error` atom for a value-level [`ValueFail`].
+fn value_fail_atom(fail: ValueFail) -> &'static str {
+    match fail {
+        ValueFail::Type => "type",
+        ValueFail::Unit => "unit",
+        ValueFail::Short => "short",
+    }
+}
+
+/// The OTP `Type` atom a segment reports in its `cause` tuple.
+fn segment_type_atom(seg: &BsConstructSegment) -> &'static str {
+    match seg {
+        BsConstructSegment::Integer { .. } => "integer",
+        // `binary`, `string`, and `append` segments all report `binary`:
+        // `string` is a literal binary, `append` (`<<Acc/binary, ...>>`) is a
+        // binary source (`erts_bs_append`).
+        BsConstructSegment::Binary { .. }
+        | BsConstructSegment::String { .. }
+        | BsConstructSegment::Append { .. } => "binary",
+        BsConstructSegment::Float { .. } => "float",
+        BsConstructSegment::Utf8 { .. } => "utf8",
+        BsConstructSegment::Utf16 { .. } => "utf16",
+        BsConstructSegment::Utf32 { .. } => "utf32",
+    }
+}
+
+/// A size-resolution failure: a bad size operand (`badarg`, carrying the
+/// offending size term) or an over-large `size * unit` product (`system_limit`).
+enum SizeOutcome {
+    BadSize(Term),
+    SystemLimit,
+}
+
+impl SizeOutcome {
+    /// Promote a size failure to a [`SegmentFail`] for the segment's type. A
+    /// bad size reports `{_, Type, size, BadSizeValue}`.
+    fn into_fail(self, type_atom: &'static str) -> SegmentFail {
+        match self {
+            SizeOutcome::BadSize(value) => SegmentFail::Badarg {
+                type_atom,
+                error_atom: "size",
+                value,
+            },
+            SizeOutcome::SystemLimit => SegmentFail::SystemLimit,
+        }
+    }
+}
+
 /// Resolve a segment's `size * unit` to a bit count.
 ///
 /// `size` is a literal integer or a register holding one. A non-integer or
-/// negative size is `badarg` (OTP raises `badarg` for a bad size operand). The
-/// `size * unit` product is checked for overflow, mapping to `system_limit`.
-/// The outer `Result` carries a true interpreter error from operand eval; the
-/// inner `Result` carries the BEAM-level size validation.
+/// negative size is `badarg` (OTP raises `badarg` for a bad size operand, with
+/// the offending size term in the `cause`). The `size * unit` product is
+/// checked for overflow, mapping to `system_limit`. The outer `Result` carries
+/// a true interpreter error from operand eval.
 fn segment_bits<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     size: &Operand,
     unit: u32,
-) -> Result<Result<usize, BuildError>, InterpError> {
+) -> Result<Result<usize, SizeOutcome>, InterpError> {
     let size_val = eval_operand(size, process)?;
-    let n = match i64::try_from(size_val) {
+    let n = match i64::try_from(size_val.clone()) {
         Ok(n) if n >= 0 => n,
-        _ => return Ok(Err(BuildError::Badarg)),
+        _ => return Ok(Err(SizeOutcome::BadSize(size_val))),
     };
     let bits = match (n as u64).checked_mul(u64::from(unit)) {
         Some(b) => b,
-        None => return Ok(Err(BuildError::SystemLimit)),
+        None => return Ok(Err(SizeOutcome::SystemLimit)),
     };
-    Ok(usize::try_from(bits).map_err(|_| BuildError::SystemLimit))
+    match usize::try_from(bits) {
+        Ok(b) => Ok(Ok(b)),
+        Err(_) => Ok(Err(SizeOutcome::SystemLimit)),
+    }
 }
 
-/// Convert a [`BuildError`] into the right control-flow outcome.
+/// Convert a [`SegmentFail`] into the right control-flow outcome.
 ///
-/// `Badarg` / `SystemLimit` branch to `fail` or, when `fail == NO_FAIL`, raise
-/// the matching exception. There is no longer an unaligned variant: a sub-byte
-/// result is representable as `Repr::BitBinary` (chunk 3).
+/// A value-level `badarg` raises `error:badarg` with an EEP-54 `error_info`
+/// map (`#{cause => {Segment, Type, Error, Value}, function => format_bs_fail,
+/// module => erl_erts_errors}`) stamped on the top stack frame, so OTP's
+/// `erl_erts_errors:format_bs_fail/2` renders the
+/// "construction of binary failed: segment N of type 'T': ..." message
+/// byte-for-byte with C BEAM. `SystemLimit` raises `error:system_limit`. Both
+/// branch to `fail` when `fail != NO_FAIL`.
 fn finish_build_error<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
     fail: Label,
-    err: BuildError,
+    segment: usize,
+    err: SegmentFail,
 ) -> Result<(), InterpError> {
     match err {
-        BuildError::Badarg => raise_or_branch(
-            process,
-            module,
-            fail,
-            dreamvm_error::Exception::badarg_no_interner(),
-        ),
-        BuildError::SystemLimit => raise_or_branch(
+        SegmentFail::Badarg {
+            type_atom,
+            error_atom,
+            value,
+        } => {
+            let exc = dreamvm_error::Exception::badarg_no_interner().with_top_frame_error_info(
+                bs_fail_error_info(segment, type_atom, error_atom, value),
+            );
+            raise_or_branch(process, module, fail, exc)
+        }
+        SegmentFail::SystemLimit => raise_or_branch(
             process,
             module,
             fail,
             dreamvm_error::Exception::system_limit_no_interner(),
         ),
     }
+}
+
+/// Build OTP's EEP-54 binary-construction `error_info` map:
+/// `#{cause => {Segment, Type, Error, Value}, function => format_bs_fail,
+/// module => erl_erts_errors}` (`erl_erts_errors:format_bs_fail/2`).
+fn bs_fail_error_info(
+    segment: usize,
+    type_atom: &'static str,
+    error_atom: &'static str,
+    value: Term,
+) -> Term {
+    let atom =
+        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+    let cause = Term::tuple(vec![
+        Term::int(segment as i64),
+        atom(type_atom),
+        atom(error_atom),
+        value,
+    ]);
+    Term::map_from_pairs(vec![
+        (atom("cause"), cause),
+        (atom("function"), atom("format_bs_fail")),
+        (atom("module"), atom("erl_erts_errors")),
+    ])
 }
 
 /// Branch to `fail`, or raise `exc` directly when `fail == Label::NO_FAIL`.

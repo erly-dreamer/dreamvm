@@ -33,17 +33,43 @@ use crate::{BitBinary, ReprView, Term};
 
 /// Why a binary-construction segment or the final result could not be built.
 ///
-/// `Badarg` maps to an `error:badarg` exception (a segment value of the wrong
-/// type, a bad UTF codepoint, a negative size). `SystemLimit` maps to
-/// `error:system_limit` (a size that exceeds what a binary can hold).
+/// `Badarg(_)` maps to an `error:badarg` exception (a segment value of the
+/// wrong type, a bad UTF codepoint, a source shorter than the requested size).
+/// `SystemLimit` maps to `error:system_limit` (a size that exceeds what a
+/// binary can hold).
+///
+/// The `Badarg` variant carries a [`ValueFail`] that classifies *why* the
+/// segment value was rejected. The dispatch layer combines this with the
+/// segment's position and type to build OTP's EEP-54 `error_info` `cause`
+/// tuple `{Segment, Type, Error, Value}` (`erl_erts_errors:format_bs_fail/2`),
+/// so a failed `<<>>` construction renders the same
+/// "construction of binary failed: segment N of type 'T': ..." message as
+/// C BEAM rather than a bare "argument error".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildError {
-    /// The segment value had the wrong type, the size was negative, or a
-    /// UTF codepoint was out of range. OTP raises `error:badarg`.
-    Badarg,
+    /// The segment value was rejected. OTP raises `error:badarg`; the
+    /// [`ValueFail`] selects the `Error` atom in the `cause` tuple.
+    Badarg(ValueFail),
     /// The requested size exceeds the maximum a binary can hold. OTP raises
     /// `error:system_limit` (`erl_bits.c` `ERTS_SYS_BUILD_BINARY` checks).
     SystemLimit,
+}
+
+/// Classifies a value-level binary-construction failure, mapping to the
+/// `Error` atom in OTP's `format_bs_fail` `cause` tuple
+/// (`erl_erts_errors:do_format_bs_fail/4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueFail {
+    /// The segment value had the wrong type for the segment (e.g. an atom in a
+    /// `/binary` or `/integer` segment, or a non-codepoint in a `/utf8`
+    /// segment). `Error` atom: `type`.
+    Type,
+    /// A `/binary` (`all`) source whose bit length is not a multiple of the
+    /// segment unit. `Error` atom: `unit`.
+    Unit,
+    /// A fixed-size segment requesting more bits than the source holds.
+    /// `Error` atom: `short`.
+    Short,
 }
 
 /// Endianness for an integer/float/utf16/utf32 construction segment.
@@ -231,7 +257,7 @@ impl BinaryBuilder {
         num_bits: usize,
         flags: BuildFlags,
     ) -> Result<(), BuildError> {
-        let raw = integer_value(value).ok_or(BuildError::Badarg)?;
+        let raw = integer_value(value).ok_or(BuildError::Badarg(ValueFail::Type))?;
         self.check_capacity(num_bits as u64)?;
         if num_bits == 0 {
             return Ok(());
@@ -281,7 +307,7 @@ impl BinaryBuilder {
                 bb.bit_offset() as usize,
                 bb.bit_len() as usize,
             ),
-            _ => return Err(BuildError::Badarg),
+            _ => return Err(BuildError::Badarg(ValueFail::Type)),
         };
         let take_bits = match size_bits {
             None => {
@@ -289,7 +315,7 @@ impl BinaryBuilder {
                 // source whose bit length is not a multiple of the segment
                 // unit (a sub-byte source in a `/binary` (unit 8) segment).
                 if unit > 1 && !avail_bits.is_multiple_of(unit as usize) {
-                    return Err(BuildError::Badarg);
+                    return Err(BuildError::Badarg(ValueFail::Unit));
                 }
                 avail_bits
             }
@@ -297,7 +323,7 @@ impl BinaryBuilder {
                 if n > avail_bits {
                     // Requesting more bits than the source holds: badarg, as
                     // OTP's put_binary length check fails.
-                    return Err(BuildError::Badarg);
+                    return Err(BuildError::Badarg(ValueFail::Short));
                 }
                 n
             }
@@ -394,8 +420,8 @@ impl BinaryBuilder {
             // field is NOT a badarg (OTP saturates to f32/f16 +/-inf, e.g.
             // `<<(1 bsl 1023):32/float>>` = <<127,128,0,0>>); that narrowing is
             // handled below by `as f32` / `f64_to_f16_bits`, which saturate.
-            ReprView::BigInt(n) => bigint_to_f64(n).ok_or(BuildError::Badarg)?,
-            _ => return Err(BuildError::Badarg),
+            ReprView::BigInt(n) => bigint_to_f64(n).ok_or(BuildError::Badarg(ValueFail::Type))?,
+            _ => return Err(BuildError::Badarg(ValueFail::Type)),
         };
         let little = flags.resolved_little();
         let bytes: Vec<u8> = match num_bits {
@@ -424,7 +450,7 @@ impl BinaryBuilder {
                     bits.to_be_bytes().to_vec()
                 }
             }
-            _ => return Err(BuildError::Badarg),
+            _ => return Err(BuildError::Badarg(ValueFail::Type)),
         };
         self.push_binary(&Term::binary(bytes), None, 1)
     }
@@ -488,12 +514,12 @@ fn byte_at(magnitude: &NumBigInt, k: usize) -> u8 {
 fn codepoint(value: &Term) -> Result<char, BuildError> {
     let n = match value.view() {
         ReprView::Int(n) => n,
-        _ => return Err(BuildError::Badarg),
+        _ => return Err(BuildError::Badarg(ValueFail::Type)),
     };
     u32::try_from(n)
         .ok()
         .and_then(char::from_u32)
-        .ok_or(BuildError::Badarg)
+        .ok_or(BuildError::Badarg(ValueFail::Type))
 }
 
 /// Lossy conversion of a `BigInt` to `f64` for integer-in-float-segment.
@@ -675,7 +701,7 @@ mod tests {
         let mut b = BinaryBuilder::new();
         assert_eq!(
             b.push_integer(&Term::nil(), 8, BuildFlags::default()),
-            Err(BuildError::Badarg)
+            Err(BuildError::Badarg(ValueFail::Type))
         );
     }
 
@@ -703,7 +729,7 @@ mod tests {
         let mut b = BinaryBuilder::new();
         assert_eq!(
             b.push_binary(&Term::binary(vec![0xDE]), Some(16), 8),
-            Err(BuildError::Badarg)
+            Err(BuildError::Badarg(ValueFail::Short))
         );
     }
 
@@ -796,7 +822,10 @@ mod tests {
             .unwrap();
         let x = bx.finish();
         let mut b = BinaryBuilder::new();
-        assert_eq!(b.push_binary(&x, None, 8), Err(BuildError::Badarg));
+        assert_eq!(
+            b.push_binary(&x, None, 8),
+            Err(BuildError::Badarg(ValueFail::Unit))
+        );
     }
 
     #[test]
@@ -823,7 +852,10 @@ mod tests {
     #[test]
     fn utf8_invalid_codepoint_is_badarg() {
         let mut b = BinaryBuilder::new();
-        assert_eq!(b.push_utf8(&Term::int(0x110000)), Err(BuildError::Badarg));
+        assert_eq!(
+            b.push_utf8(&Term::int(0x110000)),
+            Err(BuildError::Badarg(ValueFail::Type))
+        );
     }
 
     #[test]
@@ -882,7 +914,7 @@ mod tests {
                     width,
                     BuildFlags::default()
                 ),
-                Err(BuildError::Badarg),
+                Err(BuildError::Badarg(ValueFail::Type)),
                 "<<(1 bsl 1024):{width}/float>> must be badarg, not infinity"
             );
         }
@@ -895,7 +927,7 @@ mod tests {
                 64,
                 BuildFlags::default()
             ),
-            Err(BuildError::Badarg),
+            Err(BuildError::Badarg(ValueFail::Type)),
             "<<-(1 bsl 1024):64/float>> must be badarg"
         );
     }

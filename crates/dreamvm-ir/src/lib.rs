@@ -2495,9 +2495,17 @@ impl BsFieldFlags {
 /// construction. The decode mirrors `resolve_bs_create_bin_list`
 /// (`lib/compiler/src/beam_disasm.erl:1444`): the op-list is a flat sequence
 /// of 6-operand groups `[Type, Seg, Unit, Flags, Val, Size]`, where `Type` is
-/// an atom selecting the variant below. `Seg` (a segment index used by the
-/// JIT for type tracking) and `Unit`-vs-`Size` bookkeeping are folded into
-/// the typed fields here.
+/// an atom selecting the variant below. `Unit`-vs-`Size` bookkeeping is folded
+/// into the typed fields here.
+///
+/// `Seg` is the source-level segment number the compiler bakes into the
+/// instruction. It is preserved in [`Self::seg`] (rather than discarded)
+/// because OTP's `erl_erts_errors:format_bs_fail/2` reports it verbatim as the
+/// `Segment` field of the EEP-54 `cause` tuple
+/// (`{Segment, Type, Error, Value}`). The compiler merges adjacent literal
+/// segments (`<<"ab", 1, 2, X::binary>>` becomes one `string` then one
+/// `binary`), so a position computed from the post-merge segment list would
+/// under-count; the baked `Seg` carries the original source position.
 ///
 /// The `signed` flag is intentionally absent: it is meaningless for
 /// construction (two's-complement bit layout is identical) and the compiler
@@ -2506,6 +2514,8 @@ impl BsFieldFlags {
 pub enum BsConstructSegment {
     /// `{integer, ...}` -- put `size * unit` bits of an integer value.
     Integer {
+        /// Source-level segment number (the baked `Seg` operand).
+        seg: u32,
         /// Endianness flags.
         flags: BsFieldFlags,
         /// Field size operand (a literal count or a register holding one).
@@ -2518,6 +2528,8 @@ pub enum BsConstructSegment {
     /// `{binary, ...}` -- put a whole binary, or a fixed `size * unit`-bit
     /// prefix. `size` is `None` for the `all` case.
     Binary {
+        /// Source-level segment number (the baked `Seg` operand).
+        seg: u32,
         /// Field size in units; `None` means "all of the source binary".
         size: Option<Operand>,
         /// Bits per unit.
@@ -2527,11 +2539,15 @@ pub enum BsConstructSegment {
     },
     /// `{utf8, ...}` -- put a UTF-8 encoded codepoint.
     Utf8 {
+        /// Source-level segment number (the baked `Seg` operand).
+        seg: u32,
         /// The codepoint value.
         value: Operand,
     },
     /// `{utf16, ...}` -- put a UTF-16 encoded codepoint.
     Utf16 {
+        /// Source-level segment number (the baked `Seg` operand).
+        seg: u32,
         /// Endianness flags.
         flags: BsFieldFlags,
         /// The codepoint value.
@@ -2539,6 +2555,8 @@ pub enum BsConstructSegment {
     },
     /// `{utf32, ...}` -- put a UTF-32 encoded codepoint.
     Utf32 {
+        /// Source-level segment number (the baked `Seg` operand).
+        seg: u32,
         /// Endianness flags.
         flags: BsFieldFlags,
         /// The codepoint value.
@@ -2546,6 +2564,8 @@ pub enum BsConstructSegment {
     },
     /// `{float, ...}` -- put `size * unit` bits of an IEEE-754 float.
     Float {
+        /// Source-level segment number (the baked `Seg` operand).
+        seg: u32,
         /// Endianness flags.
         flags: BsFieldFlags,
         /// Field size operand (typically the literal 16/32/64).
@@ -2557,6 +2577,8 @@ pub enum BsConstructSegment {
     },
     /// `{string, ...}` -- put a literal string's raw bytes.
     String {
+        /// Source-level segment number (the baked `Seg` operand).
+        seg: u32,
         /// The literal bytes.
         bytes: Vec<u8>,
     },
@@ -2577,6 +2599,8 @@ pub enum BsConstructSegment {
     /// case is emitted when the SSA variable is used exactly once after the
     /// `bs_create_bin` that owns it.
     Append {
+        /// Source-level segment number (the baked `Seg` operand).
+        seg: u32,
         /// The source binary to prepend.
         value: Operand,
         /// Bits per unit. 8 for `<<Acc/binary, ...>>` (the source must be
@@ -2586,6 +2610,24 @@ pub enum BsConstructSegment {
         /// `true` when the OTP compiler proved single-owner (`private_append`).
         private: bool,
     },
+}
+
+impl BsConstructSegment {
+    /// The source-level segment number the compiler baked into this segment
+    /// (the `Seg` operand). Reported verbatim as the `Segment` field of OTP's
+    /// `format_bs_fail` `cause` tuple.
+    pub fn seg(&self) -> u32 {
+        match self {
+            BsConstructSegment::Integer { seg, .. }
+            | BsConstructSegment::Binary { seg, .. }
+            | BsConstructSegment::Utf8 { seg, .. }
+            | BsConstructSegment::Utf16 { seg, .. }
+            | BsConstructSegment::Utf32 { seg, .. }
+            | BsConstructSegment::Float { seg, .. }
+            | BsConstructSegment::String { seg, .. }
+            | BsConstructSegment::Append { seg, .. } => *seg,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
