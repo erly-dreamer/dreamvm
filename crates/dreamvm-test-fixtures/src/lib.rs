@@ -997,6 +997,11 @@ static OS_MON_CALLBACK_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/os_mon_ca
 // Compiled against OTP 29.0.1 (mise-pinned).
 // ---------------------------------------------------------------------------
 static DBG_TRACE_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/dbg_trace_smoke.beam");
+// :dbg empty-match-spec (`dbg:tpl(M, F, [])`) call-trace smoke. Drives the
+// EMPTY match-spec `[]` path -- which OTP treats as the unconditional
+// `[{'_', [], []}]` shortway -- through the real trace BIFs from bytecode.
+// Source: sources/dbg_tpl_empty_ms.erl. Compiled against OTP 29.0.1.
+static DBG_TPL_EMPTY_MS_BEAM: &[u8] = include_bytes!("../fixtures/dbg_tpl_empty_ms.beam");
 static TRACE_SESSION_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/trace_session_smoke.beam");
 static TRACE_INFO_READBACK_BEAM: &[u8] = include_bytes!("../fixtures/trace_info_readback.beam");
 static TPL_TAIL_CALL_BEAM: &[u8] = include_bytes!("../fixtures/tpl_tail_call.beam");
@@ -1872,6 +1877,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "eunit_framework_driver" => EUNIT_FRAMEWORK_DRIVER_BEAM,
         // :dbg / recon-style end-to-end trace smoke (observability O5).
         "dbg_trace_smoke" => DBG_TRACE_SMOKE_BEAM,
+        // :dbg empty-match-spec (`dbg:tpl(M, F, [])`) call-trace smoke.
+        "dbg_tpl_empty_ms" => DBG_TPL_EMPTY_MS_BEAM,
         // OTP 27+ SESSION-SCOPED trace smoke (trace:* / erts_internal:trace/4).
         "trace_session_smoke" => TRACE_SESSION_SMOKE_BEAM,
         // erlang:trace/3 flag validation + trace_info/2 MFA read-back.
@@ -2105,6 +2112,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_try_caller",
         "ct_hooks_cth",
         "ct_util_probe",
+        "dbg_tpl_empty_ms",
         "dbg_trace_smoke",
         "deep_SUITE",
         "dets_probe",

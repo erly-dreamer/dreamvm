@@ -935,7 +935,21 @@ fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
         ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(MatchSpecValue::Disable),
         ReprView::Atom(a) if a.atom().as_str() == "restart" => Ok(MatchSpecValue::Enable),
         ReprView::Atom(a) if a.atom().as_str() == "pause" => Ok(MatchSpecValue::Disable),
-        ReprView::Nil | ReprView::Cons(_, _) => Ok(MatchSpecValue::MatchSpec(ms.clone())),
+        // The EMPTY match-spec list `[]` is the "shortway of specifying
+        // `[{'_', [], []}]`" -- OTP treats it identically to `true`: enable the
+        // call-trace breakpoint with NO match program, so every call to the MFA
+        // emits a `{trace, Pid, call, MFA}` unconditionally. `dbg:tpl(M, F, [])`
+        // and `dbg:tp(M, F, [])` both arrive here with an empty list. Routing
+        // `[]` through `MatchSpec(nil)` (a zero-clause program that matches
+        // nothing) silently suppressed every traced call driven through the live
+        // `dbg` server -- the user handler / formatter received nothing.
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_trace.c::erts_bif_trace_pattern_helper`
+        // -- `if (is_nil(Pattern) || Pattern == am_true) { /* Shortway of
+        // specifying [{'_', [], []}] */ on = 1; }`.
+        ReprView::Nil => Ok(MatchSpecValue::Enable),
+        // A NON-empty list is a real match-spec; compile + run it per-call.
+        ReprView::Cons(_, _) => Ok(MatchSpecValue::MatchSpec(ms.clone())),
         _ => Err(Exception::badarg_no_interner()),
     }
 }

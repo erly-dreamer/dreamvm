@@ -1230,18 +1230,29 @@ Items the design deliberately does NOT own (kept here):
   on a separate worker, matching `erl`. Regression-guarded by the
   `tpl_whitelist` fixture/oracle in `dreamvm-sched` (failing-first vs main).
 
-  RESIDUAL (investigate-first; NARROWER): when call tracing is driven through
-  the live OTP `dbg` server, the VM emits the call trace correctly to the
-  `dbg`-registered tracer pid, but that pid (dbg's relay/handler process) does
-  not forward the message to the user handler installed via `dbg:tracer(process,
-  {Fun, ok})` (custom-fun handler gets nothing) or print via dbg's default
-  formatter. The VM half is proven correct (direct `erlang:trace_pattern` +
-  `erlang:trace` end-to-end matches OTP); the gap is in the BEAM-level `dbg`
-  relay/session plumbing -- how `dbg:tracer/2` wires its handler process to the
-  session tracer, and how parked tracees pick up a session-scoped `dbg:p(W,...)`
-  trace flag. `et:trace_me/5` collection rides the same dbg/session path. OTP
-  source: `lib/runtime_tools/src/dbg.erl` (`tracer`/`do_tp`/`do_tp_on_nodes`),
-  `lib/kernel/src/trace.erl`. Owner: interp + dreamvm-bif-erlang. Note:
+  The live-`dbg`-server residual is FIXED. The two hypotheses on file
+  (dbg relay/handler not forwarding; parked tracees not picking up the
+  session flag) were both WRONG -- a logging-patched `dbg.beam` proved the
+  dbg tracer process received NOTHING (so the relay never had anything to
+  forward), and `trace_info(W, flags)` confirmed the parked worker's `call`
+  flag WAS armed. The real root cause was the EMPTY match-spec: `dbg:tpl(M, F,
+  [])` (and `dbg:tp`) installs the pattern with an empty list `[]`, which OTP
+  treats as the "shortway of specifying `[{'_', [], []}]`" -- enable the call
+  breakpoint with NO match program, tracing unconditionally
+  (`erts/emulator/beam/erl_bif_trace.c::erts_bif_trace_pattern_helper`,
+  `if (is_nil(Pattern) || Pattern == am_true) { on = 1; }`). DREAM's
+  `parse_match_spec` lumped `Nil` with `Cons` and routed `[]` through
+  `MatchSpecValue::MatchSpec(nil)` -- a ZERO-clause match program that matches
+  nothing, so the per-call match-spec evaluation returned `emit = false` and
+  silently suppressed every traced call. The non-empty-MS smoke
+  (`dbg_trace_smoke`) never caught it because it installs a real match-spec.
+  Fix: `parse_match_spec` maps the empty list `[]` to `MatchSpecValue::Enable`
+  (a non-empty list stays a real per-call match-spec). This unblocks `:dbg`,
+  `:recon_trace`, `observer_cli` call tracing, and `et` end-to-end. Regression-
+  guarded failing-first by the `dbg_tpl_empty_ms` fixture +
+  `dbg_tpl_empty_ms_oracle` in dreamvm-sched (OTP 29.0.1-matched: the tracer
+  receives exactly one `{trace, W, call, {M,F,[7]}}`; returns `[]` on main).
+  Owner: dreamvm-bif-erlang. Note:
   `erlang:match_spec_test/3` (the `dbg:lint_tp` / `ets:test_ms` validation BIF,
   and the prior et `trace_global` crash) is IMPLEMENTED (interp
   `runtime_match_spec`, reusing the dreamvm-ets match-spec engine, byte-exact vs
