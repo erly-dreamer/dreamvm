@@ -518,11 +518,19 @@ swaps (the old-version-retention property). The single-threaded
     by `ensure_loaded` at load time. `is_loaded` dispatch returns `{file, AbsPath}`
     for disk-loaded modules and `{file, preloaded}` for in-memory-loaded modules
     (load_binary, preloaded). OTP: `lib/kernel/src/code.erl:744-756`.
-  - `code:root_dir/0` derives the root from `$DREAM_ROOT` env var or from the
-    code path. A stable answer requires an installer convention setting
-    `$DREAM_ROOT`; without it, callers that compute `code:root_dir() ++ "/lib"`
-    get the best-effort code-path-derived value (see `resolve_dream_root` in
-    `dreamvm-interp::lib`).
+  - `code:root_dir/0` resolves the OTP install root from `$DREAM_ROOT` (explicit
+    override), then `$DREAM_OTP_ROOT` (the launcher-resolved OTP root, the
+    authoritative answer when DREAM runs the pinned OTP/Elixir `.beam` set), then
+    a code-path heuristic, then the CWD (see `resolve_dream_root` in
+    `dreamvm-interp::lib`). `$DREAM_OTP_ROOT` must beat the code-path heuristic:
+    a mix project's own `_build/<env>/lib/<app>/ebin` matches the OTP layout the
+    heuristic scans for, so the heuristic alone mis-derived the root as
+    `_build/<env>` and `code:lib_dir/0` returned `_build/<env>/lib`. That broke
+    `Mix.Compilers.Protocol` (it drops `:code.get_path()` entries under
+    `:code.lib_dir()`), so the current app's own ebin was filtered out and
+    project-local protocols were never consolidated -- `Protocol.consolidated?/1`
+    returned `false` on DREAM where OTP returns `true`. Pinned end to end by
+    `dream_protocol_consolidation_matches_otp` (`dreamvm-cli`).
   - `code:atomic_load/1` does not check for `on_load` hooks and does not raise
     `on_load_not_allowed` (OTP raises this when a module in the batch has an
     `on_load` function, since atomic_load cannot satisfy the on_load protocol

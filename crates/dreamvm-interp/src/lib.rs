@@ -5364,32 +5364,48 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
 /// Resolution order:
 ///   1. `$DREAM_ROOT` environment variable -- set by the installer or deployment
 ///      tooling, gives the exact root without heuristics.
-///   2. Code-path derivation -- scan the code path for the first entry in an
+///   2. `$DREAM_OTP_ROOT` environment variable -- the OTP install root the
+///      launcher already resolves (from the same env var, an explicit
+///      `--otp-root`, or the `erl` on PATH). `code:root_dir/0` is the OTP
+///      *install* root, so this is the authoritative answer when DREAM runs the
+///      pinned OTP/Elixir `.beam` set. It MUST win over the code-path heuristic:
+///      a mix project's own `_build/<env>/lib/<app>/ebin` matches the OTP layout
+///      the heuristic scans for, so without this the heuristic mis-derives the
+///      root as `_build/<env>` and `code:lib_dir/0` returns `_build/<env>/lib`.
+///      That broke `Mix.Compilers.Protocol`, which drops `:code.get_path()`
+///      entries under `:code.lib_dir()`: the project's own ebin was filtered out
+///      and project-local protocols were never consolidated.
+///   3. Code-path derivation -- scan the code path for the first entry in an
 ///      OTP-layout `<root>/lib/<app>/ebin/` directory and return `<root>`.
 ///      This is the same heuristic `derive_otp_root_from_code_path` uses for
 ///      `init:get_argument(root)`.
-///   3. Current working directory -- last resort; avoids a crash when neither
-///      `$DREAM_ROOT` is set nor the code path has an OTP-layout entry. This
-///      happens with `cargo run` and ad-hoc test invocations.
+///   4. Current working directory -- last resort; avoids a crash when neither
+///      env var is set nor the code path has an OTP-layout entry. This happens
+///      with `cargo run` and ad-hoc test invocations.
 ///
-/// Design note: DREAM does not have a fixed install root at v0.6. Until an
-/// `$DREAM_ROOT` installer convention is established, callers that compute
-/// paths via `code:root_dir() ++ "/lib"` will get a best-effort answer from
-/// the code-path heuristic. See `docs/crates/dreamvm-code-server.md`.
+/// See `docs/crates/dreamvm-code-server.md`.
 fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> String {
-    // Priority 1: explicit env var.
+    // Priority 1: explicit DREAM root override.
     if let Ok(root) = std::env::var("DREAM_ROOT")
         && !root.is_empty()
     {
         return root;
     }
-    // Priority 2: derive from the code path.
+    // Priority 2: the launcher-resolved OTP install root. This is the OTP
+    // `root_dir` proper; it must beat the code-path heuristic, which a mix
+    // project's `_build/<env>/lib/<app>/ebin` layout fools (see doc above).
+    if let Ok(root) = std::env::var("DREAM_OTP_ROOT")
+        && !root.is_empty()
+    {
+        return root;
+    }
+    // Priority 3: derive from the code path.
     if let Some(path) = code_path
         && let Some(root) = derive_otp_root_from_code_path(path)
     {
         return root;
     }
-    // Priority 3: current working directory.
+    // Priority 4: current working directory.
     std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "/".to_owned())

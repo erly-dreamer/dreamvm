@@ -1070,6 +1070,35 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   boot (`crates/dreamvm-code-server/src/boot.rs`), modulo OTP's
   exclude list. Low runtime risk (clobbering stdlib at runtime is
   rare), but a real parity gap.
+- Boot-preloaded protocol modules are not tracked in the code-server
+  registry, so `code:is_loaded/1` reports `false` and `code:delete/1`
+  is a no-op for them -- which breaks reconsolidation. `Inspect` and
+  `Enumerable` are loaded during DREAM's boot (used while starting
+  Elixir) into a not-registered resident slot. When Elixir's
+  `Mix.Compilers.Protocol` writes the consolidated beam and calls its
+  `reload/1` (= `:code.purge/1` + `:code.delete/1`) before re-querying
+  the protocol, DREAM's `delete` returns `false` (no registry entry),
+  the stale pre-consolidation copy stays resident, and
+  `Protocol.consolidated?(Inspect)` reads `false` where OTP reads
+  `true`. INVISIBLE to dispatch -- `inspect` output is byte-identical
+  to OTP (the protocol corpus + `dream_elixir_stdlib_diff` confirm);
+  only the consolidation-metadata query diverges. The lib-dir half of
+  the consolidation divergence is FIXED (`resolve_dream_root` now
+  honours `$DREAM_OTP_ROOT`, so `code:lib_dir/0` is correct and
+  project-local + post-boot stdlib protocols consolidate); this entry
+  is the remaining boot-module registry gap. Repro (mix project,
+  DREAM vs `mise exec elixir`, after `mix compile`):
+  `:code.is_loaded(Inspect)` -> DREAM `false`, OTP
+  `{file, ".../consolidated/Elixir.Inspect.beam"}`;
+  `:code.delete(Inspect)` -> DREAM `false`, OTP `true`;
+  `Protocol.consolidated?(Inspect)` -> DREAM `false`, OTP `true`.
+  Fix: register the boot-preloaded module set in the code-server
+  registry (`curr` slot with the loaded-from path) at boot so
+  `is_loaded` / `delete` / reload-on-consolidation behave like OTP.
+  Pinned at the lib-dir level by
+  `dream_protocol_consolidation_matches_otp` (`dreamvm-cli`), which
+  asserts the FIXED contract and deliberately omits the two
+  boot-preloaded protocols.
 
 ## Application / OTP
 
