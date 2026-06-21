@@ -22,6 +22,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{
     BootInstruction, BootScript, KernelProcessEntry as CsKernelProcessEntry,
 };
+use dreamvm_config::BootMode;
 use dreamvm_sched::{BootExecError, BootExecutor, Scheduler};
 use erly_symbols::Atom;
 
@@ -112,6 +113,14 @@ fn phase2_executor_drives_prim_load_and_apply_end_to_end() {
 
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.clone());
+    // Embedded mode keeps the post-`kernel_load_completed` `primLoad` eager
+    // (mirroring `init.erl::eval_script`'s `prim_load = (Mode == embedded)`).
+    // This pins the executor's force-load path: in embedded mode autoload is
+    // OFF, so the module MUST be made callable by the `primLoad` itself, not
+    // by an on-demand load triggered by the subsequent `apply`. (Interactive
+    // mode's lazy-load-after-skip is covered by
+    // `phase2_executor_cross_module_closure_after_autoload`.)
+    sched.set_boot_mode(BootMode::Embedded);
 
     let script = make_script(vec![
         BootInstruction::PreLoaded(vec![]),

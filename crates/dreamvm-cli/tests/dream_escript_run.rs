@@ -520,3 +520,96 @@ fn dream_escript_interactive_boot_and_crypto_start_match_otp() {
         dream.code, otp.code
     );
 }
+
+/// Boot-resident set must match OTP's interactive-mode loading: stdlib modules
+/// that the boot script `primLoad`s *after* `{kernel_load_completed}` are NOT
+/// loaded at boot -- they load lazily on first reference, exactly as
+/// `init.erl::eval_script` does (`prim_load = (Mode == embedded)`).
+///
+/// Before the fix, DREAM's `BootExecutor` eager-loaded every `primLoad`
+/// instruction regardless of the `{kernel_load_completed}` marker, leaving ~92
+/// more stdlib modules resident than C BEAM. That made
+/// `erlang:function_exported(timer, apply_after, 2)` and `code:is_loaded(M)`
+/// report `true` for not-yet-used modules where OTP reports `false`/`false`,
+/// breaking the `function_exported(M,F,A) andalso M:F(...)` feature-detection
+/// idiom, hot-reload probes, and every `code:is_loaded`/`all_loaded` consumer.
+///
+/// This is a differential test: the SAME script runs through OTP 29's `escript`
+/// and DREAM's `escript`, and the load-status `RES:` lines must match. On the
+/// pre-fix binary the DREAM lines read `loaded=true` where OTP reads
+/// `loaded=false`, so the test reds. The trailing `loaded_after_use=true`
+/// assertion proves the lazy-load path still works (the modules ARE callable;
+/// they just are not resident until first use).
+#[test]
+fn dream_escript_boot_resident_set_matches_otp_lazy_loading() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_escript_boot_resident_set_matches_otp_lazy_loading \
+             requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("resident.escript");
+    // Probe a representative slice of the post-`kernel_load_completed` stdlib
+    // (`timer`, `math`, `re`, `dict`) plus the headline `function_exported`
+    // case. Each load-bearing line is prefixed `RES:` so it sifts cleanly from
+    // any surrounding boot noise. `loaded_after_use` confirms the lazy path
+    // still loads `timer` once it is actually called.
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         main(_) ->\n\
+         \x20\x20io:format(\"RES:fexp_timer=~p~n\", \
+         [erlang:function_exported(timer, apply_after, 2)]),\n\
+         \x20\x20io:format(\"RES:is_loaded_timer=~p~n\", [code:is_loaded(timer) =/= false]),\n\
+         \x20\x20io:format(\"RES:is_loaded_math=~p~n\", [code:is_loaded(math) =/= false]),\n\
+         \x20\x20io:format(\"RES:is_loaded_re=~p~n\", [code:is_loaded(re) =/= false]),\n\
+         \x20\x20io:format(\"RES:is_loaded_dict=~p~n\", [code:is_loaded(dict) =/= false]),\n\
+         \x20\x20_ = timer:hms(0, 0, 1),\n\
+         \x20\x20io:format(\"RES:loaded_after_use=~p~n\", \
+         [code:is_loaded(timer) =/= false]),\n\
+         \x20\x20halt(0).\n",
+    )
+    .expect("write resident escript");
+
+    let result_lines = |run: &Run| -> Vec<String> {
+        run.stdout
+            .lines()
+            .filter(|l| l.starts_with("RES:"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let otp = run_otp_escript(&otp_root, &script, &[]);
+    let dream = run_dream_escript(&otp_root, &script, &[]);
+    let otp_lines = result_lines(&otp);
+    let dream_lines = result_lines(&dream);
+
+    // OTP is the oracle. Pin the expected lines so an OTP drift is loud, and so
+    // a DREAM binary that produced NO lines (a boot crash) reds rather than
+    // silently passing an empty-vs-empty compare.
+    assert_eq!(
+        otp_lines,
+        vec![
+            "RES:fexp_timer=false".to_string(),
+            "RES:is_loaded_timer=false".to_string(),
+            "RES:is_loaded_math=false".to_string(),
+            "RES:is_loaded_re=false".to_string(),
+            "RES:is_loaded_dict=false".to_string(),
+            "RES:loaded_after_use=true".to_string(),
+        ],
+        "OTP 29.0.1 oracle drifted -- regenerate the expected result lines"
+    );
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM boot-resident set diverged from OTP interactive loading:\n\
+         dream={dream_lines:?}\notp={otp_lines:?}\n\
+         (pre-fix DREAM eager-loaded post-kernel_load_completed primLoads, so \
+         not-yet-used stdlib modules report loaded=true where OTP reports false)"
+    );
+    assert_eq!(
+        dream.code, otp.code,
+        "exit code diverged: dream={} otp={}",
+        dream.code, otp.code
+    );
+}

@@ -1757,32 +1757,6 @@ direction already settled.
 
 ### BEAM-compat divergences (v0.6-IN)
 
-- **Boot eagerly loads ~92 more stdlib modules than OTP -> `code:is_loaded/1`
-  + `erlang:function_exported/3` + `code:all_loaded/0` diverge for any
-  not-yet-used module.** On escript boot DREAM has 249 modules resident vs
-  OTP 29.0.1's 157. Modules OTP loads lazily on first use (`timer`, `math`,
-  `re`, `dict`, `array`, `base64`, ...) are already in DREAM's `curr`
-  generation at boot, so `code:is_loaded(timer)` returns `{file,Path}` where
-  OTP returns `false`, and `erlang:function_exported(timer, apply_after, 2)`
-  returns `true` where OTP returns `false`. The BIFs themselves are faithful
-  (`CodeServer::is_loaded` only reports a real `curr` generation; the export
-  registry is populated only by `register_module`) -- they honestly report
-  DREAM's true loaded set. The divergence is the eager preload: DREAM's
-  boot/escript path registers far more stdlib modules than OTP's lazy
-  on-demand loader does. Blast radius is the feature-detection idiom
-  (`function_exported(M,F,A) andalso M:F(...)`), hot-reload probes, and any
-  `code:is_loaded`/`all_loaded` consumer. NOTE the set is principled, not
-  "everything resolvable": `crypto`/`ssl`/`xmerl`/`Elixir.Enum`/an absent
-  module all correctly report `false` on DREAM, and OTP loads a few DREAM
-  does not (`zlib`). Fix is OTP-style lazy loading of the stdlib at boot
-  (don't eager-register modules that have not been called); cross-cutting
-  boot-substrate change spanning code-server + the boot/escript loader, so
-  it needs a dedicated lane rather than a timer-lane drive-by. REPRO
-  (escript): `[io:format("~p loaded=~p~n",[M,code:is_loaded(M)=/=false]) ||
-  M <- [timer,math,re,dict,crypto,zlib]]` -- DREAM marks timer/math/re/dict
-  loaded, OTP only marks (its own boot set, e.g. zlib). Found by the timer
-  differential sweep (2026-06-21); the `erlang:` timer BIFs and the `timer`
-  module behaviour are otherwise fully OTP-faithful.
 - **`fun erlang:halt/0` via a native HO BIF skips the flush-drain.**
   The normal `halt` flush-drain landed (the three dynamic-apply sites);
   the gap is a `fun erlang:halt/0` dispatched by a *native* HO BIF (e.g.

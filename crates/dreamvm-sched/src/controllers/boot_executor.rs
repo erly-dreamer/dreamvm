@@ -473,11 +473,45 @@ fn build_script_term(scheduler: &Scheduler, script: &BootScript) -> Result<Term,
     };
     let intern_owned = |a: &Atom| intern(a.as_str());
     let mut items: Vec<Term> = Vec::with_capacity(script.instructions.len());
+
+    // Mirror `init.erl::eval_script`'s `prim_load` flag. The boot script's
+    // `{kernel_load_completed}` marker separates the kernel bootstrap set
+    // (everything before it, always force-loaded) from the stdlib remainder
+    // (everything after it). Before the marker `prim_load` is true; at the
+    // marker it flips to `(Mode == embedded)`:
+    //
+    //     eval_script([{kernel_load_completed}|T], #es{load_mode=Mode}=Es) ->
+    //         eval_script(T, Es#es{prim_load=(Mode == embedded)});
+    //     eval_script([{primLoad,Mods}|T], #es{prim_load=PrimLoad}=Es) ->
+    //         case PrimLoad of
+    //             true  -> load_modules(Mods, Init);
+    //             false -> ok  %% code_server loads dynamically on first use
+    //         end, ...
+    //
+    // In interactive mode (the OTP default, and what `escript`/`erlc`/the
+    // Elixir launchers boot with) the post-marker `primLoad`s are SKIPPED and
+    // loaded lazily by the `ModuleNotLoaded` auto-load hook on first call.
+    // Eager-loading them was the cause of DREAM's boot-resident set carrying
+    // ~92 more stdlib modules than C BEAM (`timer`, `dets`, `inet_tcp`, `pg`,
+    // ...), which broke `code:is_loaded/1`, `erlang:function_exported/3`, and
+    // `code:all_loaded/0` for any not-yet-used module. In embedded mode the
+    // flag stays true, so every `primLoad` force-loads exactly as before.
+    let embedded = scheduler.env.boot_mode.get() == dreamvm_config::BootMode::Embedded;
+    let mut prim_load = true;
+
     for instr in &script.instructions {
         match instr {
             BootInstruction::PrimLoad(modules) => {
-                let list = proper_list(modules.iter().map(&intern_owned).collect());
-                items.push(tuple(vec![intern("prim_load"), list]));
+                if prim_load {
+                    let list = proper_list(modules.iter().map(&intern_owned).collect());
+                    items.push(tuple(vec![intern("prim_load"), list]));
+                }
+                // else: deferred to the on-demand code-server load path,
+                // exactly as `init.erl` does in interactive mode.
+            }
+            BootInstruction::KernelLoadCompleted => {
+                // Flip to embedded-only loading for the remainder of the script.
+                prim_load = embedded;
             }
             BootInstruction::KernelProcess(entry) => {
                 let mfa = build_mfa_term(&atom_table, &entry.module, &entry.function, &entry.args)?;
@@ -493,8 +527,7 @@ fn build_script_term(scheduler: &Scheduler, script: &BootScript) -> Result<Term,
             }
             BootInstruction::PreLoaded(_)
             | BootInstruction::Progress(_)
-            | BootInstruction::Path(_)
-            | BootInstruction::KernelLoadCompleted => {
+            | BootInstruction::Path(_) => {
                 // informational; nothing for the driver to do
             }
         }
