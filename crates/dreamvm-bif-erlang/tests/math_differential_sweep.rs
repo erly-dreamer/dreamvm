@@ -616,3 +616,173 @@ fn binary_to_float_grammar() {
         "badarg",
     );
 }
+
+// ===========================================================================
+// erlang: int/float ordering -- arithmetic comparison (not total term order).
+//
+// OTP's `<`, `>`, `=<`, `>=` use ARITHMETIC comparison (`erts_cmp(a,b,0,0)`).
+// For numerically equal integer/float pairs the arithmetic result is EQUAL
+// (not less-than or greater-than), so `1 < 1.0` and `1 > 1.0` are both false.
+//
+// This is the observable BIF contract. The total term order (used by
+// `lists:sort`, `term_to_binary`, and `=:=` comparisons) additionally applies
+// an integer-before-float tie-break, but that is a different surface.
+//
+// OTP source: `erts/emulator/beam/erl_bif_op.c` `slt_2`/`sgt_2` call
+// `erts_cmp(a, b, /*exact=*/0, /*eq_only=*/0)`; exact=0 means arithmetic
+// comparison, not total-order comparison. Verified live on OTP 29.0.1:
+//   `1 < 1.0` -> false, `1 > 1.0` -> false, `1 =< 1.0` -> true.
+// ===========================================================================
+
+fn true_term_cmp() -> Term {
+    atom("true")
+}
+
+fn false_term_cmp() -> Term {
+    atom("false")
+}
+
+#[test]
+fn int_float_equal_value_arithmetic_comparison() {
+    // OTP 29.0.1: 1 < 1.0 -> false, 1 > 1.0 -> false, 1 =< 1.0 -> true, 1 >= 1.0 -> true.
+    // Arithmetic comparison treats equal-value int and float as equal, not ordered.
+    let one_int = int(1);
+    let one_float = float(1.0);
+
+    assert_eq!(
+        call("erlang", "<", 2, &[one_int.clone(), one_float.clone()]).unwrap(),
+        false_term_cmp(),
+        "1 < 1.0 must be false (arithmetic comparison)"
+    );
+    assert_eq!(
+        call("erlang", ">", 2, &[one_int.clone(), one_float.clone()]).unwrap(),
+        false_term_cmp(),
+        "1 > 1.0 must be false (arithmetic comparison)"
+    );
+    assert_eq!(
+        call("erlang", "=<", 2, &[one_int.clone(), one_float.clone()]).unwrap(),
+        true_term_cmp(),
+        "1 =< 1.0 must be true (arithmetic comparison)"
+    );
+    assert_eq!(
+        call("erlang", ">=", 2, &[one_int.clone(), one_float.clone()]).unwrap(),
+        true_term_cmp(),
+        "1 >= 1.0 must be true (arithmetic comparison)"
+    );
+
+    // Symmetric: 1.0 < 1 also false.
+    assert_eq!(
+        call("erlang", "<", 2, &[one_float.clone(), one_int.clone()]).unwrap(),
+        false_term_cmp(),
+        "1.0 < 1 must be false (arithmetic comparison)"
+    );
+    assert_eq!(
+        call("erlang", ">", 2, &[one_float.clone(), one_int.clone()]).unwrap(),
+        false_term_cmp(),
+        "1.0 > 1 must be false (arithmetic comparison)"
+    );
+
+    // Zero: 0 < 0.0 -> false.
+    assert_eq!(
+        call("erlang", "<", 2, &[int(0), float(0.0)]).unwrap(),
+        false_term_cmp(),
+        "0 < 0.0 must be false"
+    );
+    assert_eq!(
+        call("erlang", ">", 2, &[int(0), float(0.0)]).unwrap(),
+        false_term_cmp(),
+        "0 > 0.0 must be false"
+    );
+
+    // Negative: -1 == -1.0 arithmetically.
+    assert_eq!(
+        call("erlang", "<", 2, &[int(-1), float(-1.0)]).unwrap(),
+        false_term_cmp(),
+        "-1 < -1.0 must be false"
+    );
+    assert_eq!(
+        call("erlang", ">", 2, &[int(-1), float(-1.0)]).unwrap(),
+        false_term_cmp(),
+        "-1 > -1.0 must be false"
+    );
+}
+
+#[test]
+fn int_float_distinct_value_comparison() {
+    // OTP: 1 < 2.0 -> true, 2.0 < 1 -> false; confirms the arithmetic path
+    // does distinguish values, only equal-value pairs are tricky.
+    assert_eq!(
+        call("erlang", "<", 2, &[int(1), float(2.0)]).unwrap(),
+        true_term_cmp(),
+        "1 < 2.0 must be true"
+    );
+    assert_eq!(
+        call("erlang", ">", 2, &[int(2), float(1.0)]).unwrap(),
+        true_term_cmp(),
+        "2 > 1.0 must be true"
+    );
+}
+
+// ===========================================================================
+// erlang: is_number/1, is_float/1  --  confirm against OTP contract.
+// ===========================================================================
+
+#[test]
+fn is_number_accepts_int_float_bignum_rejects_others() {
+    use num_bigint::BigInt as NumBigInt;
+    // OTP: is_number(1) -> true, is_number(1.0) -> true, is_number(foo) -> false.
+    assert_eq!(
+        call("erlang", "is_number", 1, &[int(42)]).unwrap(),
+        true_term_cmp(),
+        "is_number(42) must be true"
+    );
+    assert_eq!(
+        call("erlang", "is_number", 1, &[float(2.5)]).unwrap(),
+        true_term_cmp(),
+        "is_number(2.5) must be true"
+    );
+    // BigInt is also a number.
+    let big = Term::bigint_or_int(NumBigInt::from(1u64) << 100u32);
+    assert_eq!(
+        call("erlang", "is_number", 1, &[big]).unwrap(),
+        true_term_cmp(),
+        "is_number(2^100) must be true"
+    );
+    // Non-numbers.
+    let foo = atom("foo");
+    assert_eq!(
+        call("erlang", "is_number", 1, &[foo]).unwrap(),
+        false_term_cmp(),
+        "is_number(foo) must be false"
+    );
+    assert_eq!(
+        call("erlang", "is_number", 1, &[nil()]).unwrap(),
+        false_term_cmp(),
+        "is_number([]) must be false"
+    );
+}
+
+#[test]
+fn is_float_accepts_float_rejects_int() {
+    // OTP: is_float(1.0) -> true, is_float(1) -> false.
+    assert_eq!(
+        call("erlang", "is_float", 1, &[float(1.0)]).unwrap(),
+        true_term_cmp(),
+        "is_float(1.0) must be true"
+    );
+    assert_eq!(
+        call("erlang", "is_float", 1, &[float(-0.0)]).unwrap(),
+        true_term_cmp(),
+        "is_float(-0.0) must be true"
+    );
+    assert_eq!(
+        call("erlang", "is_float", 1, &[int(1)]).unwrap(),
+        false_term_cmp(),
+        "is_float(1) must be false"
+    );
+    assert_eq!(
+        call("erlang", "is_float", 1, &[atom("ok")]).unwrap(),
+        false_term_cmp(),
+        "is_float(ok) must be false"
+    );
+}

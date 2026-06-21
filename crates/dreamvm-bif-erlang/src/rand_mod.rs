@@ -4180,6 +4180,111 @@ mod tests {
 
     // ---- round-trip: decode(encode(state)) reproduces the stream ----
 
+    // -----------------------------------------------------------------------
+    // OTP 29.0.1 bit-exact normal distribution parity
+    //
+    // Reference values captured from OTP 29.0.1 via:
+    //   S0 = rand:seed_s(exsss, {1,2,3}),
+    //   {N, S1} = rand:normal_s(S0), ...
+    // Bit encodings: <<F/float>> -> binary:decode_unsigned/1.
+    // -----------------------------------------------------------------------
+
+    /// Helper: advance the normal_s/1 stream N times and assert bit-exact
+    /// agreement with OTP 29.0.1 for each draw.
+    fn assert_normal_s1_bits(alg: &str, expected_bits: &[u64]) {
+        let seed = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
+        let mut s = bif_rand_seed_s_2_inner(atom_named(alg), seed).expect("seed_s/2");
+        for (i, &bits) in expected_bits.iter().enumerate() {
+            let r = bif_rand_normal_s_1_inner(s).expect("normal_s/1");
+            let ReprOwned::Tuple(parts) = r.into_repr_owned() else {
+                panic!("normal_s/1 draw {i} not a tuple")
+            };
+            let ReprOwned::Float(got) = parts[0].clone().into_repr_owned() else {
+                panic!("normal_s/1 draw {i} not a float")
+            };
+            s = parts[1].clone();
+            assert_eq!(
+                got.to_bits(),
+                bits,
+                "{alg} normal draw {i}: DREAM={got:?} (bits={:#018x}), OTP bits={bits:#018x}",
+                got.to_bits(),
+            );
+        }
+    }
+
+    #[test]
+    fn otp_parity_normal_s1_exsss_seed_1_2_3() {
+        // OTP 29.0.1 reference (rand:seed_s(exsss,{1,2,3}), 5 normal_s draws):
+        //   floats: [1.3701979225129497, -0.4791401670399548, 0.6374730107805405,
+        //            -0.2501880404299785, 0.5727512609749593]
+        //   bits: [4608849642025900060, 13825675078683639239, 4603917065972896397,
+        //          13821550643835293751, 4603334104276282033]
+        assert_normal_s1_bits(
+            "exsss",
+            &[
+                4608849642025900060,
+                13825675078683639239,
+                4603917065972896397,
+                13821550643835293751,
+                4603334104276282033,
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_parity_normal_s1_exrop_seed_1_2_3() {
+        // OTP 29.0.1 reference (rand:seed_s(exrop,{1,2,3}), 4 normal_s draws):
+        //   floats: [-0.8274681199562238, 0.16516407765801933,
+        //            2.3252137639207056, 0.21027351649844472]
+        //   bits: [13829000426633443853, 4595118683319300604,
+        //          4612418334720392427, 4596743922134921660]
+        assert_normal_s1_bits(
+            "exrop",
+            &[
+                13829000426633443853,
+                4595118683319300604,
+                4612418334720392427,
+                4596743922134921660,
+            ],
+        );
+    }
+
+    #[test]
+    fn otp_parity_normal_s3_exsss_mean5_var2_seed_1_2_3() {
+        // OTP 29.0.1 reference (rand:seed_s(exsss,{1,2,3}),
+        //   5x normal_s(5.0, 2.0, State)):
+        //   floats: [6.937752485153252, 4.322393477494385, 5.90152297749265,
+        //            4.646180680080376, 5.809992601137079]
+        //   bits: [4619497233304119134, 4616552600841035998, 4618330542597976484,
+        //          4616917152822264399, 4618227488555764476]
+        let seed = Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]);
+        let mut s = bif_rand_seed_s_2_inner(atom_named("exsss"), seed).expect("seed_s/2");
+        let expected_bits: &[u64] = &[
+            4619497233304119134,
+            4616552600841035998,
+            4618330542597976484,
+            4616917152822264399,
+            4618227488555764476,
+        ];
+        for (i, &bits) in expected_bits.iter().enumerate() {
+            let r = bif_rand_normal_s_3_inner(Term::float(5.0), Term::float(2.0), s)
+                .expect("normal_s/3");
+            let ReprOwned::Tuple(parts) = r.into_repr_owned() else {
+                panic!("normal_s/3 draw {i} not a tuple")
+            };
+            let ReprOwned::Float(got) = parts[0].clone().into_repr_owned() else {
+                panic!("normal_s/3 draw {i} not a float")
+            };
+            s = parts[1].clone();
+            assert_eq!(
+                got.to_bits(),
+                bits,
+                "exsss normal/3 draw {i}: DREAM={got:?} (bits={:#018x}), OTP bits={bits:#018x}",
+                got.to_bits(),
+            );
+        }
+    }
+
     #[test]
     fn ring_state_round_trips_through_seed_s_1() {
         // Encode exs1024s state -> tuple, feed back through seed_s/1, and
