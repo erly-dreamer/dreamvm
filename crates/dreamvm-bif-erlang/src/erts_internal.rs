@@ -3532,10 +3532,37 @@ mod tests {
 
     // ---- trace session lifecycle (task #106) ----
 
+    /// `erts_internal:trace_session_create/3` returns the OTP `session()`
+    /// strong handle `{StrongRef, {Name, Index}}` (`kernel/src/trace.erl`),
+    /// NOT a bare resource. dbg / :recon / trace:process|function all
+    /// pattern-match this 2-tuple shape; a bare resource crashed the dbg
+    /// server (`dbg_server_crash`) and broke iex call tracing.
     #[test]
-    fn trace_session_create_returns_resource() {
-        let r = bif_erts_internal_trace_session_create_inner(nil(), nil(), nil()).unwrap();
-        assert!(matches!(r.view(), ReprView::Resource(_)));
+    fn trace_session_create_returns_otp_strong_handle() {
+        // Name `s` (atom), Index 0 for the first custom session in this VM.
+        let name = Term::atom(erly_symbols::Atom::from_utf8(b"s").unwrap());
+        let r = bif_erts_internal_trace_session_create_inner(name, nil(), nil()).unwrap();
+        let ReprView::Tuple(elems) = r.view() else {
+            panic!("session_create must return a 2-tuple, got {r:?}");
+        };
+        assert_eq!(elems.len(), 2, "session() is {{StrongRef, WeakRef}}");
+        // Strong ref slot carries the DREAM session-id resource.
+        assert!(
+            matches!(elems[0].view(), ReprView::Resource(_)),
+            "strong-ref slot is the session resource"
+        );
+        // Weak ref is `{Name, Index}` -- {s, <int>}.
+        let ReprView::Tuple(weak) = elems[1].view() else {
+            panic!("weak ref must be a 2-tuple, got {:?}", elems[1]);
+        };
+        assert_eq!(weak.len(), 2);
+        assert!(matches!(weak[0].view(), ReprView::Atom(a) if a.atom().as_str() == "s"));
+        assert!(matches!(weak[1].view(), ReprView::Int(_)));
+        // The strong handle round-trips back to a session id.
+        assert!(
+            crate::trace::session_id_from_term(&r).is_some(),
+            "session_id_from_term must resolve the strong handle"
+        );
     }
 
     /// `session_destroy` returns `true` when given a real session handle.

@@ -1162,21 +1162,35 @@ Items the design deliberately does NOT own (kept here):
   non-tail position (erlang_runtime_bifs.rs already uses arithmetic
   pins; the rest of the tree is unaudited).
 
-- **`local` call-trace delivery (`dbg:tpl` / `[local]` flag).** Found in
-  the scheduler-monitoring/runtime_tools sweep: `erlang:trace_pattern({M,F,'_'},
-  true, [local])` + `erlang:trace(Pid, true, [call])` does NOT deliver a
-  `{trace, Pid, call, {M,F,Args}}` message to the tracer in DREAM (differential:
-  OTP delivers 1, DREAM 0 on the minimal repro). This is the mechanism behind
-  `dbg:tpl/2,3` and `et_collector:start_link([{trace_global, true}, ...])`: the
-  et backend now *starts* and validates patterns (the `match_spec_test/3` crash
-  is fixed -- see below), but `et:trace_me/5` calls are not collected because the
-  `local` call trace on `et:trace_me` never fires. DREAM's trace registry serves
-  `global`/`meta`/call-count/call-time patterns; the per-process `local`
-  call-trace-message delivery path to a process tracer is the gap. OTP source:
-  `erts/emulator/beam/erl_bif_trace.c::trace_pattern_3` (`local` flag) +
-  `erl_trace.c` call-trace message emit. Owner: interp + dreamvm-trace. Note:
+- **`dbg`-server boot crash on `dbg:tpl`/`dbg:tp` (residual; iex/recon
+  call-tracing blocker).** The chartered bare `[local]` call-trace MESSAGE
+  emit is FIXED -- `erlang:trace_pattern({M,F,'_'}, true, [local])` +
+  `erlang:trace(Pid, true, [call])` now delivers `{trace, Pid, call,
+  {M,F,Args}}` (regression-guarded by the `tpl_bare_local` fixture/oracle in
+  `dreamvm-sched`, OTP 29.0.1-matched; the prior tail-call gap closed earlier).
+  A SEPARATE root-cause divergence was also fixed:
+  `erts_internal:trace_session_create/3` returned a bare resource, but OTP's
+  `session()` is `{StrongRef, {Name, Index}}` (`kernel/src/trace.erl`); dbg /
+  :recon / `trace:process|function` pattern-match that 2-tuple, so the bare
+  resource crashed `trace:session_create/3`. Now returns the OTP-shaped tuple
+  (`session_id_from_term` accepts strong-handle + weak-ref forms); the
+  `trace_session_smoke` fixture pins the shape in real bytecode.
+
+  RESIDUAL (investigate-first): the FULL `dbg:tpl(M,F,[])` flow still crashes
+  the dbg server (`{'EXIT', dbg_server_crash}` at the `dbg:tp`/`do_tp` step),
+  which `:dbg`/`:recon`/iex call-tracing depend on. Every individual primitive
+  the dbg server uses was verified working in isolation against OTP 29.0.1:
+  `dbg:tracer/0,2`, session-scoped `erts_internal:trace/4` +
+  `trace_pattern/4` (return 1), `process_info(Pid, [{dictionary, Key}])`,
+  `rpc:call(node(), trace, function, [S, MFA, [], [local]])` (returns 1),
+  `trace:function/4` with an empty match-spec list. The crash only manifests
+  inside the live `dbg` server `loop/4` -- a state/control-flow interaction not
+  yet isolated piecemeal (needs in-server tracing or a scheduler-side trace).
+  `et:trace_me/5` collection rides on the same dbg/session path. OTP source:
+  `lib/runtime_tools/src/dbg.erl` (`do_tp`/`save_pattern`/`do_tp_on_nodes`),
+  `lib/kernel/src/trace.erl`. Owner: interp + dreamvm-bif-erlang. Note:
   `erlang:match_spec_test/3` (the `dbg:lint_tp` / `ets:test_ms` validation BIF,
-  and the prior et `trace_global` crash) is now IMPLEMENTED (interp
+  and the prior et `trace_global` crash) is IMPLEMENTED (interp
   `runtime_match_spec`, reusing the dreamvm-ets match-spec engine, byte-exact vs
   OTP 29.0.1 for table/trace/error/return_trace/message shapes).
 - **Dispatch-trace residuals.** `trace_send_bif` is sprinkled at six

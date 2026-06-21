@@ -208,18 +208,48 @@ pub fn session_pattern_count_delta(delta: i64) {
 pub fn trace_session_allocate(tracer: Option<ErlPid>, name: Option<String>) -> Term {
     let id = next_session_id();
     // Pre-insert an empty registry so the session is visible immediately,
-    // seeding the session-level tracer and name.
-    {
+    // seeding the session-level tracer and name. Compute the OTP weak-ref
+    // `Index` (the session's 0-based rank among live custom sessions) while we
+    // hold the write lock, so the `{Name, Index}` weak ref is consistent with
+    // `trace:session_info/1`'s reported index.
+    let (index, name_atom) = {
         let vm = trace_vm();
         let mut map = vm.trace.write().unwrap();
+        // Rank = number of already-live custom sessions with a smaller id.
+        let rank = map
+            .0
+            .keys()
+            .filter(|&&k| k != SESSION_DEFAULT && k < id)
+            .count() as i64;
         let reg = map.0.entry(id).or_default();
         reg.session_tracer = tracer;
-        reg.name = name;
-    }
+        reg.name = name.clone();
+        let name_atom = match &name {
+            Some(s) => atom_named(s),
+            // OTP seeds an unnamed session's weak ref with the placeholder
+            // atom `session` (mirrors `SessionMap::session_name`).
+            None => atom_named("session"),
+        };
+        (rank, name_atom)
+    };
+
+    // OTP `trace:session_create/3` returns the strong session handle
+    // `{session_strong_ref(), session_weak_ref()}` -- a 2-tuple of
+    // `{reference(), {Name, Index}}` (`kernel/src/trace.erl` `-type session()`).
+    // pure-BEAM consumers (`dbg`, `:recon`, `trace:process/4`,
+    // `trace:function/4`) pattern-match and pass this tuple opaquely; they never
+    // inspect the strong ref's type. DREAM carries the internal session id in a
+    // `TraceSessionHandle` resource in the strong-ref slot so the id round-trips
+    // through `session_id_from_term` without a side table. The `{Name, Index}`
+    // weak ref matches OTP exactly. (The one observable nuance vs OTP:
+    // `is_reference/1` on the strong-ref slot returns `false` in DREAM; no
+    // OTP-side consumer of `session()` relies on that being a real reference.)
     let handle = Arc::new(TraceSessionHandle { id });
     let erased: Arc<dyn ErasedResource> = handle;
     let res = ResourceRef::from_erased(erased, std::any::type_name::<TraceSessionHandle>());
-    Term::resource(res)
+    let strong_ref = Term::resource(res);
+    let weak_ref = Term::tuple(vec![name_atom, Term::int(index)]);
+    Term::tuple(vec![strong_ref, weak_ref])
 }
 
 /// Destroy a session by removing its entry from the current VM's `SessionMap`.
@@ -243,16 +273,60 @@ pub fn trace_session_free(session_term: &Term) -> bool {
 
 /// Extract the session ID from an Erlang session handle term.
 ///
-/// The session handle is a `Repr::Resource` whose inner type is
-/// `TraceSessionHandle`.  Returns `None` for any other term (including
-/// a `nil()` placeholder used by the legacy path stubs).
+/// Accepts the OTP `session()` shapes (`kernel/src/trace.erl` `-type
+/// session()`):
+///   - The strong handle `{StrongRef, {Name, Index}}` returned by
+///     `trace:session_create/3` -- the id lives in the `TraceSessionHandle`
+///     resource carried in the strong-ref slot (element 0).
+///   - The bare weak ref `{Name, Index}` (`session_weak_ref()`) -- the id is
+///     recovered from `Index`, the session's rank among live custom sessions.
+///   - A bare `TraceSessionHandle` resource -- the pre-OTP-shape form DREAM
+///     returned before; kept so any in-flight resource handle still resolves.
+///
+/// Returns `None` for any other term (including a `nil()` placeholder used by
+/// the legacy default-session path stubs).
 pub fn session_id_from_term(term: &Term) -> Option<u64> {
-    if let ReprView::Resource(r) = term.view()
-        && let Some(h) = r.as_erased_any().downcast_ref::<TraceSessionHandle>()
-    {
-        return Some(h.id);
+    match term.view() {
+        // Bare strong-ref resource (legacy DREAM shape).
+        ReprView::Resource(r) => r
+            .as_erased_any()
+            .downcast_ref::<TraceSessionHandle>()
+            .map(|h| h.id),
+        ReprView::Tuple(elems) => match elems.len() {
+            // Strong handle `{StrongRef, WeakRef}`: pull the id from the
+            // resource in the strong-ref slot.
+            2 if matches!(elems[0].view(), ReprView::Resource(_)) => {
+                session_id_from_term(&elems[0])
+            }
+            // Weak ref `{Name, Index}`: resolve the rank `Index` back to the
+            // live custom session id with that rank.
+            2 => match (elems[0].view(), elems[1].view()) {
+                (ReprView::Atom(_), ReprView::Int(index)) if index >= 0 => {
+                    session_id_for_index(index as u64)
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
     }
-    None
+}
+
+/// Resolve a weak-ref `Index` (a session's rank among live custom sessions) to
+/// its session id. Mirrors the rank computed in [`trace_session_allocate`] and
+/// `SessionMap::custom_session_index`. Returns `None` if no live custom session
+/// has that rank.
+fn session_id_for_index(index: u64) -> Option<u64> {
+    let vm = trace_vm();
+    let map = vm.trace.read().unwrap();
+    let mut ids: Vec<u64> = map
+        .0
+        .keys()
+        .copied()
+        .filter(|&k| k != SESSION_DEFAULT)
+        .collect();
+    ids.sort_unstable();
+    ids.get(index as usize).copied()
 }
 
 /// Per-VM trace registry accessor (task #39d).

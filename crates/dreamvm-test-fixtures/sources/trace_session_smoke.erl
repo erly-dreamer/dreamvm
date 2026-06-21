@@ -76,6 +76,15 @@ run() ->
     %% trace:session_create-style: a session bound to the dedicated Tracer.
     S = erts_internal:trace_session_create(smoke_session, Tracer, []),
 
+    %% OTP `session()` shape: a `{StrongRef, {Name, Index}}` 2-tuple
+    %% (`kernel/src/trace.erl` -type session()). dbg / :recon / trace:* all
+    %% pattern-match this tuple; a bare opaque handle crashed the dbg server.
+    %% Pin the weak-ref `{Name, Index}` so a regression to the old bare-handle
+    %% shape fails here in real bytecode.
+    true = is_tuple(S),
+    2 = tuple_size(S),
+    {_StrongRef, {smoke_session, _Index}} = S,
+
     %% trace:function-style: a session-scoped call pattern for compute/1.
     1 = erts_internal:trace_pattern(S, {?MODULE, compute, 1}, true, [local]),
 
