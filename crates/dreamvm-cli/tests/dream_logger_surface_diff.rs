@@ -40,6 +40,24 @@
 //! report probes that would expose it use single-key maps / keylists, keeping
 //! the assertion on shape and routing rather than on a non-portable order.
 //!
+//! ## Second battery: `logger_formatter` edge cases (`dream_logger_formatter_edges_match_otp`)
+//!
+//! The first battery proves the *common* template + routing path. The second
+//! pins the high-yield formatter edges that real apps hit and that the first
+//! battery does not exercise: `depth` / `chars_limit` / `max_size` truncation,
+//! `time_designator` / `time_offset` rendering, `single_line` true/false on a
+//! multiline `{string,_}` and on a `{report,_}` (the `\n` -> `, ` collapse and
+//! the report indent), `report_cb/1` vs `report_cb/2` (and the default report
+//! formatting for a map vs a keyword list), template metadata-key access
+//! (present / missing / nested `{Key,[Sub],Default}` / if-present
+//! `{Key,IfExist,Else}`), and the `logger_filters:domain/2`
+//! (`sub` / `super` / `equal` semantics + no-domain `ignore`),
+//! `logger_filters:level/2` (`lt` / `gteq`), and `logger_filters:progress/2`
+//! return values. Every probe row is chosen to stay clear of the atom-keyed
+//! small-map print-order `known_divergence`: no multi-key map is `~p`-printed,
+//! and the filter probes assert the `log`/`stop`/`ignore`/`got_event` return
+//! rather than the echoed event map.
+//!
 //! Skips cleanly when the mise-pinned OTP 29.0.1 is absent.
 
 use std::path::{Path, PathBuf};
@@ -182,17 +200,152 @@ supervisor_report() ->
     sync().
 "#;
 
+/// Second probe: the `logger_formatter` truncation / time / `single_line` /
+/// `report_cb` / template-metadata edges plus the extra `logger_filters`. Every
+/// row is a deterministic `KEY=...` (no pid, no wall-clock time, no multi-key
+/// map `~p`), so each must match OTP byte-for-byte. `time` metadata is pinned
+/// (`#{time => T}`) and `time_offset` is forced so the rendered timestamps are
+/// fixed regardless of host TZ.
+const EDGES_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+-export([rcb1/1, rcb2/2]).
+
+main(_) ->
+    truncation(),
+    time_fmt(),
+    single_line_multi(),
+    report_cb(),
+    metadata_keys(),
+    metadata_precedence(),
+    filters_extra(),
+    halt(0).
+
+p(Label, Fun) ->
+    R = try Fun() catch C:E -> {caught, C, E} end,
+    io:format("~s=~p~n", [Label, R]).
+
+base() -> #{meta => #{time => 0}}.
+fmt(M, Cfg) -> lists:flatten(logger_formatter:format(M, Cfg)).
+
+%% --- truncation: chars_limit, depth, max_size -------------------------------
+truncation() ->
+    Big = lists:seq(1, 50),
+    M = (base())#{level => info, msg => {"~p", [Big]}},
+    p("depth5",  fun() -> fmt(M, #{depth => 5, single_line => true, template => [msg]}) end),
+    p("chars20", fun() -> fmt(M, #{chars_limit => 20, single_line => true, template => [msg]}) end),
+    p("maxsz30", fun() -> fmt(M, #{max_size => 30, single_line => true, template => [msg]}) end),
+    Rep = (base())#{level => info, msg => {report, #{a => Big}}},
+    p("rdepth4", fun() -> fmt(Rep, #{depth => 4, single_line => true, template => [msg]}) end).
+
+%% --- time formatting: time_designator, time_offset --------------------------
+time_fmt() ->
+    %% 2021-06-01T12:34:56.000000 UTC = 1622550896000000 us
+    T = 1622550896000000,
+    M = (base())#{level => info, msg => {string, "x"}, meta => #{time => T}},
+    p("t_default", fun() -> fmt(M, #{template => [time], time_offset => "Z"}) end),
+    p("t_desig",   fun() -> fmt(M, #{template => [time], time_designator => $\s, time_offset => "Z"}) end),
+    p("t_off_z",   fun() -> fmt(M, #{template => [time], time_offset => 0}) end),
+    p("t_off_pos", fun() -> fmt(M, #{template => [time], time_offset => "+02:00"}) end).
+
+%% --- single_line: collapse newlines + report indent -------------------------
+single_line_multi() ->
+    M = (base())#{level => info, msg => {string, "line1\nline2\nline3"}},
+    p("sl_true",  fun() -> fmt(M, #{single_line => true, template => [msg]}) end),
+    p("sl_false", fun() -> fmt(M, #{single_line => false, template => [msg]}) end),
+    Rep = (base())#{level => info, msg => {report, #{k1 => v1}}},
+    p("sl_rep_t", fun() -> fmt(Rep, #{single_line => true, template => [msg]}) end),
+    p("sl_rep_f", fun() -> fmt(Rep, #{single_line => false, template => [msg]}) end).
+
+%% --- report_cb/1 and report_cb/2 --------------------------------------------
+rcb1(#{cnt := N}) -> {"report1 count=~p", [N]}.
+rcb2(#{cnt := N}, Opts) ->
+    Depth = maps:get(depth, Opts, nodepth),
+    io_lib:format("report2 count=~p depth=~p", [N, Depth]).
+
+report_cb() ->
+    R1 = (base())#{level => info, msg => {report, #{cnt => 7}},
+                   meta => #{time => 0, report_cb => fun ?MODULE:rcb1/1}},
+    p("rcb1", fun() -> fmt(R1, #{single_line => true, template => [msg]}) end),
+    R2 = (base())#{level => info, msg => {report, #{cnt => 9}},
+                   meta => #{time => 0, report_cb => fun ?MODULE:rcb2/2}},
+    p("rcb2", fun() -> fmt(R2, #{single_line => true, template => [msg]}) end),
+    %% default report formatting: single-key map and single-pair keylist keep
+    %% the atom-keyed map-order known_divergence out of the assert.
+    R3 = (base())#{level => info, msg => {report, #{onlyk => onlyv}}},
+    p("rcb_def", fun() -> fmt(R3, #{single_line => true, template => [msg]}) end),
+    R4 = (base())#{level => info, msg => {report, [{kk, vv}]}},
+    p("rcb_kw", fun() -> fmt(R4, #{single_line => true, template => [msg]}) end).
+
+%% --- template metadata-key access -------------------------------------------
+metadata_keys() ->
+    M = (base())#{level => info, msg => {string, "m"},
+                  meta => #{time => 0, mykey => from_event, custom => evt}},
+    p("md_keys",     fun() -> fmt(M, #{single_line => true, template => [mykey, "|", custom]}) end),
+    p("md_missing",  fun() -> fmt(M, #{single_line => true, template => [absent]}) end),
+    M2 = (base())#{level => info, msg => {string, "m"}, meta => #{time => 0, a => #{b => deep}}},
+    p("md_nested",   fun() -> fmt(M2, #{single_line => true, template => [{a, [b], []}]}) end),
+    p("md_ifelse_p", fun() -> fmt(M, #{single_line => true, template => [{mykey, ["has:", mykey], ["none"]}]}) end),
+    p("md_ifelse_a", fun() -> fmt(M, #{single_line => true, template => [{absent, ["has"], ["none"]}]}) end).
+
+%% --- metadata merge precedence: primary < handler < process < log-call ------
+%% Drives the live logger chain so the merge is the real one. The capturing
+%% handler renders three single-atom-valued keys, so the output never depends on
+%% atom-keyed map print order. `set/update/get_process_metadata` are exercised
+%% directly. The DREAM child shares the chain, so `dream == otp` per row proves
+%% the precedence and the process-dict round-trip match.
+metadata_precedence() ->
+    logger:remove_handler(default),
+    logger:add_handler(mdcap, logger_std_h,
+        #{config => #{type => standard_io}, level => all, filter_default => log,
+          formatter => {logger_formatter,
+              #{single_line => true, template => ["MD:", k1, "|", k2, "|", k3, "\n"]}}}),
+    logger:set_primary_config(level, all),
+    logger:update_primary_config(#{metadata => #{k1 => prim, k2 => prim, k3 => prim}}),
+    logger:update_handler_config(mdcap, metadata, #{k2 => hand, k3 => hand}),
+    logger:set_process_metadata(#{k3 => proc}),
+    p("md_get", fun() -> logger:get_process_metadata() end),
+    logger:update_process_metadata(#{k3b => upd}),
+    p("md_upd_k3b", fun() -> maps:get(k3b, logger:get_process_metadata(), missing) end),
+    %% log-call metadata is highest precedence (k3 => call).
+    logger:notice("x", [], #{k3 => call}),
+    logger_std_h:filesync(mdcap),
+    timer:sleep(120),
+    logger:remove_handler(mdcap).
+
+%% --- extra filters: domain, level, progress ---------------------------------
+filters_extra() ->
+    EvP = #{level => info, msg => {string, "p"}, meta => #{}},
+    EvD = #{level => info, msg => {string, "d"}, meta => #{domain => [otp, sasl]}},
+    %% domain/2 returns the event on a match -- assert `log` (matched) by mapping
+    %% the echoed event to a stable token, never `~p`-printing the map.
+    M = fun(R) -> case R of E when is_map(E) -> log; X -> X end end,
+    p("flt_dom_sub_log",  fun() -> M(logger_filters:domain(EvD, {log, sub, [otp]})) end),
+    p("flt_dom_sub_stop", fun() -> logger_filters:domain(EvD, {stop, sub, [otp, sasl, extra]}) end),
+    p("flt_dom_super",    fun() -> M(logger_filters:domain(EvD, {log, super, [otp, sasl, more]})) end),
+    p("flt_dom_equal",    fun() -> M(logger_filters:domain(EvD, {log, equal, [otp, sasl]})) end),
+    p("flt_dom_nd",       fun() -> logger_filters:domain(EvP, {log, sub, [otp]}) end),
+    p("flt_lvl_lt",       fun() -> M(logger_filters:level(EvP, {log, lt, error})) end),
+    p("flt_lvl_gteq",     fun() -> logger_filters:level(EvP, {stop, gteq, info}) end),
+    PEv = #{level => info, msg => {report, #{label => {supervisor, progress}}}, meta => #{}},
+    p("flt_prog",    fun() -> M(logger_filters:progress(PEv, log)) end),
+    p("flt_prog_np", fun() -> logger_filters:progress(EvP, stop) end).
+"#;
+
 fn write_probe() -> PathBuf {
+    write_probe_text(PROBE, "surface")
+}
+
+fn write_probe_text(text: &str, tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     p.push(format!(
-        "dream-logger-surface-{}-{nanos}.escript",
+        "dream-logger-{tag}-{}-{nanos}.escript",
         std::process::id()
     ));
-    std::fs::write(&p, PROBE).expect("write probe escript");
+    std::fs::write(&p, text).expect("write probe escript");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -405,5 +558,118 @@ fn dream_logger_surface_matches_otp() {
         "error|Supervisor: {local,sr_sup}. Context: child_terminated. \
          Reason: deliberate_boom. Offender: id=worker,pid=<0.PID.0>.",
         "OTP 29.0.1 supervisor_report baseline changed:\n{otp}"
+    );
+}
+
+/// The `(key, expected-OTP-value)` baselines for the edges probe. Each row is
+/// deterministic across runs and host TZ, so it is pinned to its exact OTP
+/// 29.0.1 string -- this both proves DREAM matches OTP *and* guards against a
+/// broken reference passing a vacuous `dream == otp`.
+const EDGE_BASELINES: &[(&str, &str)] = &[
+    // truncation
+    ("depth5", "depth5=\"[1,2,3,4|...]\""),
+    ("chars20", "chars20=\"[1,2,3,4,5,6,7,8|...]\""),
+    ("maxsz30", "maxsz30=\"[1,2,3,4,5,6,7,8,9,10,11,12...\""),
+    ("rdepth4", "rdepth4=\"a: [1,2,3,4|...]\""),
+    // time formatting
+    ("t_default", "t_default=\"2021-06-01T12:34:56.000000Z\""),
+    ("t_desig", "t_desig=\"2021-06-01 12:34:56.000000Z\""),
+    ("t_off_z", "t_off_z=\"2021-06-01T12:34:56.000000+00:00\""),
+    (
+        "t_off_pos",
+        "t_off_pos=\"2021-06-01T14:34:56.000000+02:00\"",
+    ),
+    // single_line + report indent
+    ("sl_true", "sl_true=\"line1, line2, line3\""),
+    ("sl_false", "sl_false=\"line1\\nline2\\nline3\""),
+    ("sl_rep_t", "sl_rep_t=\"k1: v1\""),
+    ("sl_rep_f", "sl_rep_f=\"    k1: v1\""),
+    // report_cb/1, report_cb/2, default map + keylist
+    ("rcb1", "rcb1=\"report1 count=7\""),
+    ("rcb2", "rcb2=\"report2 count=9 depth=unlimited\""),
+    ("rcb_def", "rcb_def=\"onlyk: onlyv\""),
+    ("rcb_kw", "rcb_kw=\"kk: vv\""),
+    // template metadata-key access
+    ("md_keys", "md_keys=\"from_event|evt\""),
+    ("md_missing", "md_missing=[]"),
+    ("md_nested", "md_nested=[]"),
+    ("md_ifelse_p", "md_ifelse_p=\"has:from_event\""),
+    ("md_ifelse_a", "md_ifelse_a=\"none\""),
+    // metadata: set/update/get_process_metadata round-trip
+    ("md_get", "md_get=#{k3 => proc}"),
+    ("md_upd_k3b", "md_upd_k3b=upd"),
+    // logger_filters: domain / level / progress
+    ("flt_dom_sub_log", "flt_dom_sub_log=log"),
+    ("flt_dom_sub_stop", "flt_dom_sub_stop=ignore"),
+    ("flt_dom_super", "flt_dom_super=log"),
+    ("flt_dom_equal", "flt_dom_equal=log"),
+    ("flt_dom_nd", "flt_dom_nd=ignore"),
+    ("flt_lvl_lt", "flt_lvl_lt=log"),
+    ("flt_lvl_gteq", "flt_lvl_gteq=stop"),
+    ("flt_prog", "flt_prog=log"),
+    ("flt_prog_np", "flt_prog_np=ignore"),
+];
+
+#[test]
+fn dream_logger_formatter_edges_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_logger_formatter_edges_match_otp requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe_text(EDGES_PROBE, "edges");
+
+    // TZ is pinned on both children for parity; the probe also forces
+    // `time_offset` so the rendered timestamps are zone-independent anyway.
+    let otp = run(
+        Command::new(otp_bin(&otp_root, "escript"))
+            .arg(&script)
+            .env("TZ", "UTC"),
+        "OTP escript",
+    );
+    let dream = run(
+        Command::new(dream_bin())
+            .arg("escript")
+            .arg(&script)
+            .env("TZ", "UTC")
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off"),
+        "dream escript",
+    );
+
+    let _ = std::fs::remove_file(&script);
+
+    for (key, expected) in EDGE_BASELINES {
+        let o = line_value(&otp, key)
+            .unwrap_or_else(|| panic!("OTP missing edge row {key}:\nOTP:\n{otp}"));
+        // Guard against a broken reference: OTP must produce the pinned baseline.
+        assert_eq!(
+            o, *expected,
+            "OTP 29.0.1 logger_formatter edge `{key}` baseline changed:\n  \
+             got={o}\n  pinned={expected}\n--- OTP ---\n{otp}"
+        );
+        let d = line_value(&dream, key)
+            .unwrap_or_else(|| panic!("DREAM missing edge row {key}:\nDREAM:\n{dream}"));
+        assert_eq!(
+            d, o,
+            "logger_formatter edge `{key}` diverges from OTP 29.0.1:\n  \
+             dream={d}\n  otp={o}\n--- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
+        );
+    }
+
+    // The metadata-precedence merge renders one handler line through the live
+    // chain. primary `k1`/`k2`/`k3`=prim, handler overrides `k2`/`k3`, process
+    // overrides `k3`, and the log-call (`k3 => call`) is highest -- OTP's merge
+    // result is `prim|prim|call` (handler/process do not override the primary
+    // `k1`/`k2` that the log-call did not touch, but the log-call's `k3` wins).
+    // Pin OTP and require DREAM to render it too.
+    const MD_LINE: &str = "MD:prim|prim|call";
+    assert!(
+        otp.lines().any(|l| l == MD_LINE),
+        "OTP did not render the metadata-precedence line `{MD_LINE}`:\n{otp}"
+    );
+    assert!(
+        dream.lines().any(|l| l == MD_LINE),
+        "DREAM metadata-precedence merge diverges (expected `{MD_LINE}`):\n--- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
     );
 }
