@@ -90,9 +90,24 @@ run(Script) ->
 %% failure swallowed (the `socket` surface then stays at its
 %% pre-initialisation behaviour, which is no worse than before).
 init_static_nifs() ->
-    init_static_nif(prim_socket),
-    init_static_nif(prim_net),
-    ok.
+    %% Idempotency guard. In real ERTS `erl_init:start/2` runs this block
+    %% exactly once, before the boot script. DREAM's boot path can re-enter
+    %% `run/1` (interactive kernel boot then the escript/-eval run), and
+    %% `prim_socket:on_load/0` spawns the `socket_registry` system process
+    %% *unconditionally* (it has no internal guard -- it relies on being
+    %% called once). Re-running it would spawn duplicate registries that
+    %% immediately crash on `erlang:register(socket_registry, _)` (name
+    %% already taken), emitting a spurious emulator crash report on every
+    %% boot. `whereis(socket_registry)` is the registry's liveness signal:
+    %% once the first `on_load` registered it, skip the whole block.
+    case erlang:whereis(socket_registry) of
+        undefined ->
+            init_static_nif(prim_socket),
+            init_static_nif(prim_net),
+            ok;
+        _Pid ->
+            ok
+    end.
 
 init_static_nif(Mod) ->
     try

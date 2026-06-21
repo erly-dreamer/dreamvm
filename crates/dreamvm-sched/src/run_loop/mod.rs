@@ -50,6 +50,77 @@ impl Scheduler {
         }
     }
 
+    /// Emit the emulator-level uncaught-error crash report for a dying process.
+    ///
+    /// Mirrors C BEAM's `beam_common.c::terminate_proc`: when a process dies
+    /// with an uncaught *error*-class exception (the `EXF_LOG` flag), the
+    /// emulator sends an `=ERROR REPORT====` to the process's group leader
+    /// formatted as `"Error in process ~p with exit value:~n~p~n"` with args
+    /// `[Pid, Reason]` (`erts_send_error_term_to_logger`). DREAM reaches the
+    /// same rendering through `error_logger:error_msg/2` -> `logger:log/3` ->
+    /// the default handler, which produces byte-identical output (verified
+    /// against OTP 29.0.1).
+    ///
+    /// The report is enqueued as a fresh internal process running
+    /// `error_logger:error_msg/2`; the dying process's heap is about to be
+    /// reclaimed, so `pid_term` and `reason_term` (already off-heap-independent
+    /// at the call site -- see the C4 copy of `reason_term`) are placed in the
+    /// spawned process's argument vector.
+    ///
+    /// A no-op when `error_logger` is not loaded (the bare-VM unit-test path
+    /// without a kernel boot): there is no logger to route to, matching the
+    /// graceful-degradation posture for an unwired logging subsystem.
+    fn emit_uncaught_error_report(&mut self, erl_pid: &ErlPid, reason_term: &Term) {
+        // Resolve `error_logger`; absent without a kernel boot -> nothing to do.
+        let Some(error_logger_idx) = self.env.atom_table.intern("error_logger").ok() else {
+            return;
+        };
+        let module_arc = self
+            .env
+            .modules
+            .read()
+            .unwrap()
+            .get(&error_logger_idx)
+            .map(Arc::clone);
+        let Some(module) = module_arc else {
+            return;
+        };
+
+        // The dying process's pid term (the `~p` first arg).
+        let Some(pid_term) = self.table.get(erl_pid).map(|p| Term::from(p.pid.clone())) else {
+            return;
+        };
+
+        // Format string as an Erlang charlist, matching the C emulator's
+        // `"Error in process ~p with exit value:~n~p~n"`.
+        const FORMAT: &str = "Error in process ~p with exit value:~n~p~n";
+        let format_term = FORMAT
+            .bytes()
+            .rev()
+            .fold(Term::nil(), |tail, b| Term::cons(Term::int(b as i64), tail));
+
+        // Args list `[Pid, Reason]` for `error_logger:error_msg(Format, Args)`.
+        let args_list = Term::cons(pid_term, Term::cons(reason_term.clone(), Term::nil()));
+
+        let error_msg_idx = self
+            .env
+            .atom_table
+            .intern("error_msg")
+            .expect("atom table cap exceeded for 'error_msg'");
+
+        // Enqueue the report emitter. `spawn` only registers + enqueues a Task;
+        // it does not re-enter the run loop, so this is safe inside the exiting
+        // process's slot-tail handling.
+        self.spawn(
+            (*module).clone(),
+            EntryPoint {
+                function: error_msg_idx,
+                args: vec![format_term, args_list],
+            },
+            SpawnOpts::default(),
+        );
+    }
+
     /// Spawn a new process that will execute `entry` against `module`.
     ///
     /// The process is registered in the `ProcessTable` and enqueued on the
@@ -2501,10 +2572,35 @@ impl Scheduler {
                 // `exc.captured_stack` is present (set by `raise_exception`
                 // at the uncaught-raise site for `Class::Error`), the
                 // propagated reason is `{value, stack}`; otherwise the bare
-                // value (Throw / Exit class, or no stack captured).
+                // value (Exit class, or no stack captured).
+                //
+                // An uncaught `throw` is promoted HERE, at the termination
+                // boundary, to `error:{nocatch, V}` -- exactly C BEAM's
+                // `terminate_proc` (`beam_common.c:512-515`): the propagated
+                // reason is `{{nocatch, V}, Stack}`, and the process now
+                // reports + propagates as an error class (so linked /
+                // monitoring processes see `{{nocatch, V}, Stack}`, not the
+                // bare thrown value). The class stayed `throw` up to this
+                // point (the oracle / re-raise layers observe the unpromoted
+                // throw); from here it is error-class for the report gate
+                // below.
+                let promoted_to_error = exc.class == ExceptionClass::Throw;
                 let reason_term = match (&exc.class, exc.captured_stack.as_deref()) {
                     (ExceptionClass::Error, Some(stack)) => {
                         dreamvm_term::Term::tuple(vec![exc.value.clone(), stack.clone()])
+                    }
+                    (ExceptionClass::Throw, stack) => {
+                        let nocatch = dreamvm_term::Term::atom_indexed(
+                            self.env
+                                .atom_table
+                                .intern("nocatch")
+                                .expect("atom table cap exceeded for 'nocatch'"),
+                        );
+                        let value = dreamvm_term::Term::tuple(vec![nocatch, exc.value.clone()]);
+                        match stack {
+                            Some(stack) => dreamvm_term::Term::tuple(vec![value, stack.clone()]),
+                            None => value,
+                        }
                     }
                     _ => exc.value.clone(),
                 };
@@ -2546,6 +2642,24 @@ impl Scheduler {
                     }
                     RunResult::Exited(erl_pid, ExitReason::Normal, reason_term)
                 } else {
+                    // Emulator crash report. C BEAM's `beam_common.c::
+                    // terminate_proc` emits an `=ERROR REPORT====` to the dying
+                    // process's group leader when the primary exception flag
+                    // `EXF_LOG` is set -- i.e. the *error* class only (a `throw`
+                    // that escaped all catch frames is promoted to
+                    // `error:{nocatch, V}`, so it carries `EXF_LOG` too). The
+                    // `exit`-class family (`exit(Reason)`) does NOT carry
+                    // `EXF_LOG` and stays quiet. proc_lib processes (gen_server,
+                    // supervisor) never reach here with `EXF_LOG`: they trap
+                    // their own crash, log the SASL report, and re-exit with an
+                    // `exit`-class `{Reason, Stack}`. So gating on the error
+                    // class matches OTP exactly -- one report for an uncaught
+                    // plain-`spawn` error, none for the OTP-process path.
+                    // `promoted_to_error` covers the uncaught throw promoted to
+                    // `error:{nocatch, V}` just above.
+                    if exc.class == ExceptionClass::Error || promoted_to_error {
+                        self.emit_uncaught_error_report(&erl_pid, &reason_term);
+                    }
                     // B1b: an abnormal master exit takes the node down for
                     // permanent/transient apps (the start-type policy).
                     let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);

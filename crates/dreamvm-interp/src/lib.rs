@@ -20960,10 +20960,29 @@ fn raise_exception<P: SchedulingPolicy>(
         // and builds the final exit reason there -- which keeps the wrap
         // idempotent across re-throws.
         //
-        // Throw and Exit classes propagate without a stack-wrap, matching
-        // OTP: throw / exit reasons are user-controlled and not augmented
-        // with the call site.
-        if exc.class == dreamvm_error::Class::Error && exc.captured_stack.is_none() {
+        // Exit class propagates without a stack-wrap, matching OTP: exit
+        // reasons are user-controlled and not augmented with the call site.
+        //
+        // The Error class captures the call-site stack here (at the raise site,
+        // while the stack is live) so the scheduler can build the propagated
+        // exit reason `{Reason, Stack}` at termination.
+        //
+        // An uncaught `throw` ALSO captures the stack here, even though its
+        // class stays `throw` at this layer: C BEAM promotes an uncaught throw
+        // to `error:{nocatch, V}` only at the *process termination* boundary
+        // (`terminate_proc`, `beam_common.c:512-515`) -- one layer above the
+        // function-return exception this fn surfaces, so a caller that inspects
+        // the raw exception (the interp oracle, or an `apply_fun` barrier that
+        // re-raises into an outer catch) still sees `throw`, exactly as the
+        // emulator does before termination. The captured stack rides along so
+        // the scheduler can build `{{nocatch, V}, Stack}` at the seam without a
+        // dead call stack. (`Class::Exit` is excluded -- exit reasons carry no
+        // stack.)
+        let captures_stack = matches!(
+            exc.class,
+            dreamvm_error::Class::Error | dreamvm_error::Class::Throw
+        );
+        if captures_stack && exc.captured_stack.is_none() {
             // UNCAUGHT path: this trace becomes the value-visible propagated
             // exit reason `{Reason, Stack}` that the scheduler hands to linked
             // / monitoring processes (`{'EXIT', P, R}` / `{'DOWN', ...}`). It
