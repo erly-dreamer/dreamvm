@@ -12,17 +12,18 @@
 //!   `.erl` source bytes. This lets the freshness check detect when a
 //!   source has been edited without re-running gen-fixtures.
 //!
-//! ## Idempotency (post-mortem #16)
+//! ## Idempotency
 //!
-//! The `generated_at`, `git_commit`, and all `[sources]` entries are
-//! rewritten when ANY of the following differ from the last-written
-//! provenance: a source sha256 (`.erl` or `.S`), the pinned OTP version, or
-//! the current git commit. Running `gen-fixtures` twice on an unchanged tree
-//! at the same commit and OTP pin produces identical `.provenance.toml` bytes
-//! -- the second run detects no drift and leaves the file untouched. An OTP
-//! pin bump or a commit change refreshes provenance even when every source
-//! byte is identical, so `otp_version`/`generated_at`/`git_commit` never go
-//! stale (BC F-0001).
+//! Provenance is rewritten (and `.erl` sources recompiled) only when a source
+//! sha256 (`.erl` or `.S`) or the pinned OTP version changes. The `git_commit`
+//! field is informational -- it is written alongside `generated_at` on any
+//! rewrite but does NOT trigger a rewrite by itself. This is the fix for the
+//! "recurring unrelated-fixture churn" bug: any new commit to the repo would
+//! previously cause a provenance-only rewrite on the next `gen-fixtures` run
+//! (commit_changed was in the provenance_stale guard), dirtying every provenance
+//! file even when no source or OTP version changed. Running `gen-fixtures` on a
+//! clean tree with no source or OTP changes produces zero git diff. An OTP pin
+//! bump triggers both recompilation and a fresh provenance write (BC F-0001).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -227,29 +228,45 @@ fn gen_one_location(
 
     let hashes_changed = source_hashes_changed(&existing_hashes, &source_hashes);
 
-    // Provenance must also be rewritten when the pinned OTP version or the git
-    // commit differs from what was last recorded, even if every source byte is
-    // identical (BC F-0001). An OTP pin bump regenerates the `.beam` bytes
-    // without touching the `.erl`/`.S` sources, so guarding solely on source
-    // hashes would leave `otp_version`/`generated_at`/`git_commit` stale.
+    // Provenance is rewritten when source hashes or the pinned OTP version
+    // changes. The git_commit field is INFORMATIONAL only -- it is updated
+    // whenever a rewrite happens for another reason, but it does NOT trigger
+    // a rewrite by itself. Using commit_changed as a trigger caused every
+    // new commit to the repo to dirty all provenance files even when no source
+    // or OTP version changed (the original "recurring unrelated-fixture churn"
+    // bug). BC F-0001 required provenance to stay fresh on OTP bumps, which
+    // otp_changed still handles correctly.
     let recorded_otp = read_otp_version_from_provenance(&provenance_path);
-    let recorded_commit = read_git_commit_from_provenance(&provenance_path);
     let current_commit = current_git_commit(workspace_root)?;
 
     let otp_changed = recorded_otp.as_deref() != Some(otp_version);
-    let commit_changed = recorded_commit.as_deref() != Some(current_commit.as_str());
 
-    let provenance_stale = hashes_changed || otp_changed || commit_changed;
+    // A source-hash change or an OTP version change both require recompilation.
+    // A pure OTP change with identical source bytes still needs a full recompile
+    // (different compiler version -> different .beam bytes).
+    let need_compile = hashes_changed || otp_changed;
+    let provenance_stale = need_compile;
 
     let mut compiled = 0usize;
-    for source in &erl_sources {
-        let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+    if need_compile {
+        // Recompile every .erl source because either the OTP compiler changed
+        // (otp_changed) or at least one source hash changed. When sources are
+        // identical and OTP is unchanged we skip compilation entirely, which
+        // makes a no-op gen-fixtures run produce zero git diff.
+        for source in &erl_sources {
+            let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+            eprintln!(
+                "gen-fixtures [{label}]: compiling {stem}.erl ...",
+                label = loc.label
+            );
+            compile_erl(source, &loc.sources_dir, &loc.fixtures_dir)?;
+            compiled += 1;
+        }
+    } else {
         eprintln!(
-            "gen-fixtures [{label}]: compiling {stem}.erl ...",
+            "gen-fixtures [{label}]: sources and OTP unchanged -- skipping recompilation",
             label = loc.label
         );
-        compile_erl(source, &loc.sources_dir, &loc.fixtures_dir)?;
-        compiled += 1;
     }
 
     if provenance_stale {
@@ -277,11 +294,10 @@ fn gen_one_location(
         );
         std::fs::write(&provenance_path, &provenance)
             .map_err(|e| format!("writing {}: {e}", provenance_path.display()))?;
-        let reason = match (hashes_changed, otp_changed, commit_changed) {
-            (true, _, _) => "source hashes changed",
-            (false, true, _) => "OTP version changed",
-            (false, false, true) => "git commit changed",
-            (false, false, false) => "stale", // unreachable given provenance_stale
+        let reason = if hashes_changed {
+            "source hashes changed"
+        } else {
+            "OTP version changed"
         };
         eprintln!(
             "gen-fixtures [{label}]: provenance updated ({reason})",
@@ -289,7 +305,7 @@ fn gen_one_location(
         );
     } else {
         eprintln!(
-            "gen-fixtures [{label}]: provenance unchanged (sources, OTP, and commit all match)",
+            "gen-fixtures [{label}]: provenance unchanged (sources and OTP match)",
             label = loc.label
         );
     }
@@ -1092,9 +1108,11 @@ fn source_hashes_changed(
 
 /// Read the `git_commit` field from an existing `.provenance.toml`.
 ///
-/// Returns `None` if the file does not exist or the field is absent. Used by
-/// `gen-fixtures` to detect a commit change that should refresh provenance even
-/// when source bytes are unchanged (BC F-0001).
+/// Returns `None` if the file does not exist or the field is absent.
+/// The `git_commit` field is informational only -- it is written on every
+/// provenance rewrite but does NOT trigger rewrites (see idempotency note at
+/// the top of this module). This reader is used in tests.
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_git_commit_from_provenance(provenance_path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(provenance_path).ok()?;
     let table: toml::Value = toml::from_str(&text).ok()?;
