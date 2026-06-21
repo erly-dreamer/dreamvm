@@ -1134,6 +1134,13 @@ fn apply_trace_pattern_body(
     // `ERTS_BPF_COUNT` too (beam_bp.c:2224 vs erts_clear_count_break).
     // `cprof:pause/0` relies on the preserved-and-readable semantics.
     let is_pause = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "pause");
+    // `restart` is the match_spec atom (second arg to trace_pattern/3), not a flag.
+    // OTP: `erts_bif_trace.c::erts_bif_trace_pattern_helper` routes `restart` as
+    // `ERTS_BPF_COUNT` with a zero-and-reenable: `erts_reset_count_break`.
+    // The `reset_flag` in PatternFlags comes from the flag LIST (third arg having
+    // the `reset` atom), but the canonical reset is the `restart` match_spec.
+    let is_restart =
+        matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "restart");
     let had_call_count = !reg.call_count_enabled.is_empty();
     if call_count_flag {
         match &msv {
@@ -1150,8 +1157,9 @@ fn apply_trace_pattern_body(
                 reg.call_counts.remove(&key);
             }
             MatchSpecValue::Enable => {
-                if reset_flag {
-                    // restart + call_count: reset counter and re-enable.
+                if is_restart || reset_flag {
+                    // restart + call_count: reset counter to 0 and re-enable.
+                    // OTP: erts_reset_count_break -> erts_atomic_set_nob(acount, 0).
                     reg.call_counts.insert(key.clone(), 0);
                 }
                 reg.call_count_paused.remove(&key);
@@ -1190,8 +1198,6 @@ fn apply_trace_pattern_body(
     // `trace_info(Mfa, call_time)` (`tools/src/eprof.erl:482,628`). The pause-
     // preserves / false-clears contract is exactly what cprof relies on for
     // call_count.
-    let is_restart =
-        matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "restart");
     let had_call_time = !reg.call_time_enabled.is_empty();
     if call_time_flag {
         match &msv {
@@ -2635,19 +2641,29 @@ fn call_memory_flush_cursor(reg: &mut TraceRegistry, pid: &ErlPid, now_words: u6
 /// is allocator-shaped (DREAM's term layout is not OTP's flat-word layout), so it
 /// is asserted non-zero / structurally, not byte-for-byte against C BEAM.
 ///
-/// **Fast-path:** returns immediately when `sessions_with_call_memory == 0`.
+/// **`process_trace_flags` gate:** OTP only fires the call_memory breakpoint when
+/// the calling process has `F_TRACE_CALLS` set (same `do_session_breakpoint` mask
+/// as `call_time`). Pass the process PCB's `trace_flags` field here.
+///
+/// **Fast-path:** returns immediately when `sessions_with_call_memory == 0` or
+/// the process has no call trace flag.
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c::erts_trace_call_acc` with the
 /// `ERTS_PSD_CALL_MEMORY_BP` slot; the per-process accounting trap is installed
 /// by `erts_set_memory_trace_bif`.
 pub fn maybe_increment_call_memory(
     pid: &ErlPid,
+    process_trace_flags: u32,
     now_words: u64,
     module: &str,
     function: &str,
     arity: u32,
 ) {
     if !any_call_memory_active() {
+        return;
+    }
+    // OTP: call_memory only fires when the process has F_TRACE_CALLS.
+    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
         return;
     }
     let concrete = MfaKey {
@@ -2797,11 +2813,30 @@ fn call_time_flush_cursor(reg: &mut TraceRegistry, pid: &ErlPid, now: u64) {
 /// interpreter's tail-call machinery). The COUNT is matched against OTP exactly;
 /// the microseconds are wall-volatile (asserted present, never by value).
 ///
-/// **Fast-path:** returns immediately when no session has `call_time` active.
+/// **`process_trace_flags` gate:** OTP only fires the call_time breakpoint when
+/// the calling process has `F_TRACE_CALLS` set (`beam_bp.c::do_session_breakpoint`:
+/// `ERTS_BPF_TIME_TRACE_ACTIVE` is masked off if `!IS_SESSION_TRACED_FL(ref,
+/// F_TRACE_CALLS)`). Pass the process PCB's `trace_flags` field here; when it
+/// does not have `TRACE_CALLS` set, this function is a no-op.
+///
+/// **Fast-path:** returns immediately when no session has `call_time` active
+/// or the process has no call trace flag.
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c::erts_trace_call_acc`.
-pub fn call_time_enter(pid: &ErlPid, module: &str, function: &str, arity: u32) {
+pub fn call_time_enter(
+    pid: &ErlPid,
+    process_trace_flags: u32,
+    module: &str,
+    function: &str,
+    arity: u32,
+) {
     if !any_call_time_active() {
+        return;
+    }
+    // OTP: call_time only fires when the process has F_TRACE_CALLS.
+    // beam_bp.c::do_session_breakpoint strips ERTS_BPF_TIME_TRACE_ACTIVE when
+    // !IS_SESSION_TRACED_FL(ref, F_TRACE_CALLS).
+    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
         return;
     }
     let now = monotonic_micros();
@@ -4440,7 +4475,13 @@ mod tests {
 
         let pid = test_pid(10);
         for _ in 0..3 {
-            call_time_enter(&pid, "ct_mod_count", "go", 0);
+            call_time_enter(
+                &pid,
+                dreamvm_trace::flags::TRACE_CALLS,
+                "ct_mod_count",
+                "go",
+                0,
+            );
             call_time_return(&pid);
         }
 
@@ -4475,11 +4516,23 @@ mod tests {
         let p1 = test_pid(1);
         let p2 = test_pid(2);
         for _ in 0..2 {
-            call_time_enter(&p1, "ct_mod_multi", "go", 1);
+            call_time_enter(
+                &p1,
+                dreamvm_trace::flags::TRACE_CALLS,
+                "ct_mod_multi",
+                "go",
+                1,
+            );
             call_time_return(&p1);
         }
         for _ in 0..5 {
-            call_time_enter(&p2, "ct_mod_multi", "go", 1);
+            call_time_enter(
+                &p2,
+                dreamvm_trace::flags::TRACE_CALLS,
+                "ct_mod_multi",
+                "go",
+                1,
+            );
             call_time_return(&p2);
         }
 
@@ -4518,11 +4571,23 @@ mod tests {
         apply_trace_pattern_body(&wild, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
 
         let pid = test_pid(7);
-        call_time_enter(&pid, "ct_wild", "go", 1);
+        call_time_enter(&pid, dreamvm_trace::flags::TRACE_CALLS, "ct_wild", "go", 1);
         call_time_return(&pid);
-        call_time_enter(&pid, "ct_wild", "helper", 2);
+        call_time_enter(
+            &pid,
+            dreamvm_trace::flags::TRACE_CALLS,
+            "ct_wild",
+            "helper",
+            2,
+        );
         call_time_return(&pid);
-        call_time_enter(&pid, "ct_wild", "helper", 2);
+        call_time_enter(
+            &pid,
+            dreamvm_trace::flags::TRACE_CALLS,
+            "ct_wild",
+            "helper",
+            2,
+        );
         call_time_return(&pid);
 
         let go = trace_info_body(
@@ -4563,14 +4628,14 @@ mod tests {
 
         let pid = test_pid(3);
         for _ in 0..4 {
-            call_time_enter(&pid, "ct_pause", "go", 0);
+            call_time_enter(&pid, dreamvm_trace::flags::TRACE_CALLS, "ct_pause", "go", 0);
             call_time_return(&pid);
         }
 
         // pause: counting stops, count of 4 stays readable.
         apply_trace_pattern_body(&mfa, &atom("pause"), &call_time_list(), SESSION_DEFAULT).unwrap();
-        // Inert while paused.
-        call_time_enter(&pid, "ct_pause", "go", 0);
+        // Inert while paused (TRACE_CALLS set, but pattern is paused so no increment).
+        call_time_enter(&pid, dreamvm_trace::flags::TRACE_CALLS, "ct_pause", "go", 0);
         call_time_return(&pid);
 
         let paused = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
@@ -4678,7 +4743,14 @@ mod tests {
         // Cumulative allocated-word counts at each instrumented call-enter: each
         // call allocated 2 words before the next enter (a cons cell).
         for words in [0u64, 2, 4] {
-            maybe_increment_call_memory(&pid, words, "cm_mod_count", "go", 0);
+            maybe_increment_call_memory(
+                &pid,
+                dreamvm_trace::flags::TRACE_CALLS,
+                words,
+                "cm_mod_count",
+                "go",
+                0,
+            );
         }
         // Close the last open interval (the third enter's words are charged on
         // return), final cumulative count 6. No caller to re-arm onto here.
@@ -4716,14 +4788,28 @@ mod tests {
 
         let pid = test_pid(7);
         for words in 0..4u64 {
-            maybe_increment_call_memory(&pid, words, "cm_pause_mod", "fun_pause", 0);
+            maybe_increment_call_memory(
+                &pid,
+                dreamvm_trace::flags::TRACE_CALLS,
+                words,
+                "cm_pause_mod",
+                "fun_pause",
+                0,
+            );
         }
 
         // pause: counting stops, but the count of 4 stays readable.
         apply_trace_pattern_body(&mfa, &atom("pause"), &call_memory_list(), SESSION_DEFAULT)
             .unwrap();
         for words in 4..14u64 {
-            maybe_increment_call_memory(&pid, words, "cm_pause_mod", "fun_pause", 0);
+            maybe_increment_call_memory(
+                &pid,
+                dreamvm_trace::flags::TRACE_CALLS,
+                words,
+                "cm_pause_mod",
+                "fun_pause",
+                0,
+            );
         }
 
         let paused = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
