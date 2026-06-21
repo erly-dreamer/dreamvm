@@ -1286,6 +1286,28 @@ Items the design deliberately does NOT own (kept here):
   real tty), which the responder does NOT implement -- it intentionally
   answers `{error, enotsup}` for any non-`noshell` initial shell rather
   than half-starting a driver it cannot bring up.
+  **PRIORITIZED 2026-06-21 (Daniel): iex Ctrl+C has no ERTS BREAK menu --
+  hard to exit the shell.** The single-TAB freeze, output formatting, and
+  double-TAB listing are all FIXED. New distinct interactive bug: pressing
+  Ctrl+C in iex does NOT raise the OTP ERTS break menu; DREAM prints
+  `** (EXIT) interrupted` and returns to the prompt, with no way to abort/halt
+  the VM (subsequent keys are read as code). Captured differential (PTY harness
+  `/tmp/iex_ctrlc.py`; OTP ref via `/tmp/otp_iex_wrap`):
+  - DREAM, Ctrl+C: `\x1b[31m** (EXIT) interrupted\x1b[0m\r\niex(1)> ` (the SGR-red
+    interrupt is delivered as an `interrupted` EXIT to the shell evaluator
+    process; the VM keeps running and stays at the prompt).
+  - OTP, Ctrl+C: `\r\nBREAK: (a)bort (A)bort with dump (c)ontinue (p)roc info
+    (i)nfo\r\n  (l)oaded (v)ersion (k)ill (D)b-tables (d)istribution\r\n` -- the
+    ERTS break handler menu, where `a` HALTS the VM, `c` continues. OTP routes
+    SIGINT to the break handler (`erts/emulator/sys/unix/sys.c` SIGINT ->
+    `erl_sys_schedule`/`break.c::process_break`), NOT to the shell process.
+  Root gap: DREAM has no ERTS break-menu handler; it converts the interrupt into
+  a process exit signal to the current shell evaluator. NEXT: implement the break
+  handler (Ctrl+C -> render the BREAK menu, read one key, dispatch a=halt/abort,
+  c=continue, others per OTP), wired at the signal/`user_drv` layer rather than as
+  a shell-process exit. ALSO verify the Ctrl+G JCL "user switch command" menu
+  (`-->` with (c)ontinue/(q)uit/(s)tart/(j)obs) -- the other OTP exit path -- is
+  wired; together they are how a user exits iex. HARD `timeout` on every iex spawn.
 - **LiveDashboard OS-data page full web-boot acceptance smoke.** The
   `os_mon` native backend + the `:os_mon` application no-op are closed
   (O-1..O-6; the `os_mon_callback/0` MFA sequence returns real data
