@@ -347,6 +347,52 @@ fn function_clause_uses_args_not_arity() {
 }
 
 // ---------------------------------------------------------------------------
+// Pure-Erlang stdlib functions DREAM registers as #[bif] (lists:nth/2, ...).
+// OTP faults them as ordinary calls, so the TOP frame names the stdlib
+// function itself with its ACTUAL arg list -- {lists, nth, [0,[a]]} -- NOT the
+// caller. A faulting BIF that raised function_clause with no synthesised frame
+// would drop this top frame entirely (the missing-frame divergence the rpc /
+// erpc differential sweep surfaced: an rpc:call to a callee that hits
+// lists:nth(0,L) reported a stacktrace whose head was the callee, not lists).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lists_nth_function_clause_top_frame() {
+    assert_triple(
+        "c_lists_nth_fc",
+        triple(
+            "error",
+            atom("function_clause"),
+            frame("lists", "nth", list(vec![int(0), list(vec![atom("a")])])),
+        ),
+    );
+}
+
+#[test]
+fn lists_nthtail_function_clause_top_frame() {
+    assert_triple(
+        "c_lists_nthtail_fc",
+        triple(
+            "error",
+            atom("function_clause"),
+            frame("lists", "nthtail", list(vec![int(0), atom("not_a_list")])),
+        ),
+    );
+}
+
+#[test]
+fn lists_last_function_clause_top_frame() {
+    assert_triple(
+        "c_lists_last_fc",
+        triple(
+            "error",
+            atom("function_clause"),
+            frame("lists", "last", list(vec![list(vec![])])),
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
 // maps:get/2 inlines to the map_get BIF: {erlang, map_get, [Key, Map]}.
 // ---------------------------------------------------------------------------
 

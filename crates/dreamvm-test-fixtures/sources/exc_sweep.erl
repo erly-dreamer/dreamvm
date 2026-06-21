@@ -44,7 +44,10 @@
     c_tuple_to_list_badarg/0,
     c_hd_badarg/0,
     c_element_badarg/0,
-    c_setelement_badarg/0
+    c_setelement_badarg/0,
+    c_lists_nth_fc/0,
+    c_lists_nthtail_fc/0,
+    c_lists_last_fc/0
 ]).
 
 %% Capture {Class, Reason, {M, F, ArgsOrArity}} from a 0-arity boom fun.
@@ -94,6 +97,14 @@ c_tuple_to_list_badarg() -> cap(fun() -> tuple_to_list(not_a_tuple) end).
 c_hd_badarg() -> cap(fun() -> hd(not_a_list) end).
 c_element_badarg() -> cap(fun() -> element(5, {a, b}) end).
 c_setelement_badarg() -> cap(fun() -> setelement(5, {a, b}, x) end).
+%% Pure-Erlang stdlib functions DREAM registers as #[bif] for performance.
+%% OTP faults them as ordinary interpreted calls, so the TOP frame names the
+%% stdlib function itself ({lists, nth, [0,[a]]}, ...), NOT the caller. A BIF
+%% that raised function_clause with no synthesised frame would drop this top
+%% frame entirely (visible as a missing entry in rpc/erpc error stacktraces).
+c_lists_nth_fc() -> cap(fun() -> lists:nth(0, [a]) end).
+c_lists_nthtail_fc() -> cap(fun() -> lists:nthtail(0, not_a_list) end).
+c_lists_last_fc() -> cap(fun() -> lists:last([]) end).
 
 %% Bytecode-raise helpers: each names its own top frame (Module, Fun, Arity).
 plus_boom(A, B) -> A + B.

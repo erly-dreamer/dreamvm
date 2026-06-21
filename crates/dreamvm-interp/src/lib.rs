@@ -9465,28 +9465,46 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return exc;
         }
         // OTP `save_stacktrace` per-module `format_module` mapping
-        // (beam_common.c:937-988). Modules outside the switch get NO error_info,
-        // and DREAM synthesises no frame for them (see fn-level doc).
+        // (beam_common.c:937-988). A module outside the switch is not a known
+        // OTP error-formatting module: DREAM synthesises no frame for it, since
+        // the dispatch path for native-Rust helper BIFs that do not correspond
+        // to a user-visible OTP call site would otherwise grow a spurious frame
+        // (see fn-level doc).
         let Some(format_module) = bif_format_module(view.module) else {
             return exc;
         };
-        // Non-`erlang` mapped modules mix genuine C BIFs (arglist + error_info
-        // top frame) with pure-Erlang functions DREAM registers as `#[bif]`
-        // (ordinary call frame -- no BIF shape). Only genuine `bif.tab` entries
-        // get the synthetic frame; `erlang` is faithful unconditionally.
-        if view.module != "erlang" && !is_genuine_otp_bif(view.module, view.function, view.arity) {
-            return exc;
-        }
         let atom =
             |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
+        // Every faulting call in a mapped OTP module names ITSELF as the top
+        // frame -- `{Mod, F, Args, Loc}` -- whether reached as a direct call or
+        // an apply. DREAM registers many pure-Erlang stdlib functions as
+        // `#[bif]` for performance; when such a shim faults (e.g.
+        // `lists:nth(0, L)` -> function_clause), OTP's top frame is still
+        // `{lists, nth, [0, L], [{file, ...}, {line, ...}]}` -- the stdlib
+        // function, NOT the caller. A bare BIF exception with no synthesised
+        // frame dropped that top frame entirely, leaving the CALLER at the head
+        // of the trace (a divergence the rpc / erpc differential sweep
+        // surfaced: an `rpc:call` to a callee that hit `lists:nth(0, L)`
+        // reported a stacktrace headed by the callee, not `lists`). So
+        // synthesise the `{Mod, F, Args}` frame for every mapped-module BIF.
         let exc = exc.with_synthetic_top_frame(
             atom(view.module),
             atom(view.function),
             args_list_from_slice(args),
         );
-        // Reuse the BIF's own error_info (e.g. `term_to_binary/2`) if it set
-        // one; otherwise stamp the module-appropriate `format_module` default.
-        if exc.top_frame_error_info.is_some() {
+        // The `error_info` proplist element is the genuine-C-BIF marker: OTP's
+        // `save_stacktrace` attaches `[{error_info, #{module => FormatModule}}]`
+        // only to `bif.tab` entries (`maps:get/2`, `ets:lookup/2`, ...). The
+        // pure-Erlang stdlib functions DREAM registers as `#[bif]`
+        // (`lists:nth/2`, ...) fault as ordinary calls in OTP -- their `Loc`
+        // carries `[{file, ...}, {line, ...}]` (which DREAM cannot reconstruct
+        // for a native BIF, leaving the OTP-faithful `[]` empty-loc), never an
+        // `error_info` map. So stamp `error_info` only for genuine BIFs;
+        // `erlang` is faithful unconditionally. Reuse a BIF's own `error_info`
+        // (e.g. `term_to_binary/2`) when it set one.
+        let is_genuine_bif =
+            view.module == "erlang" || is_genuine_otp_bif(view.module, view.function, view.arity);
+        if exc.top_frame_error_info.is_some() || !is_genuine_bif {
             exc
         } else {
             exc.with_top_frame_error_info(Term::map_from_pairs(vec![(
@@ -13309,17 +13327,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             module_name == "erlang" && matches!(func_name, "error" | "exit" | "throw");
 
         // Mapped-module BIF fault (Finding 1): OTP names the BIF as the top
-        // frame -- `{Mod, F, Args, [{error_info, #{module => FormatModule}}]}`
-        // -- whether reached by a direct call or via apply. Synthesise it, and
-        // stamp the module-appropriate `format_module` unless the BIF already
-        // supplied its own error_info (e.g. `term_to_binary/2`). Non-`erlang`
-        // mapped modules must be genuine `bif.tab` BIFs (not pure-Erlang shims
-        // DREAM registers as `#[bif]`); `erlang` is faithful unconditionally.
-        let is_genuine_bif_frame = module_name == "erlang"
-            || is_genuine_otp_bif(module_name, func_name, args.len() as u32);
+        // frame -- `{Mod, F, Args, Loc}` -- whether reached by a direct call or
+        // via apply, for EVERY function in a known OTP error-formatting module.
+        // Synthesise that frame.
+        //
+        // The genuine-C-BIF vs pure-Erlang-shim distinction governs the `Loc`
+        // (4th) element, NOT whether the frame exists:
+        //   * Genuine `bif.tab` entries (`maps:get/2`, `ets:lookup/2`, ...) get
+        //     `[{error_info, #{module => FormatModule}}]` (EEP-54) so
+        //     `erl_error` can print the `*** argument N: ...` hint.
+        //   * Pure-Erlang stdlib functions DREAM registers as `#[bif]` for
+        //     performance (`lists:nth/2`, `lists:last/1`, ...) fault as ordinary
+        //     interpreted calls in OTP: their `Loc` is `[{file, ...}, {line,
+        //     ...}]` (DREAM cannot reconstruct the `.erl` line for a native BIF,
+        //     leaving the OTP-faithful `[]` empty-loc), never an `error_info`.
+        //
+        // A bare BIF exception with no synthesised frame dropped the top frame
+        // entirely for the pure-Erlang shims, leaving the CALLER at the head of
+        // the trace -- a divergence the rpc / erpc differential sweep surfaced
+        // (an `rpc:call` to a callee that hit `lists:nth(0, L)` reported a
+        // stacktrace headed by the callee, not `lists`).
         if is_error_class
             && !is_reason_bif
-            && is_genuine_bif_frame
             && let Some(format_module) = bif_format_module(module_name)
         {
             let atom = |s: &str| {
@@ -13330,7 +13359,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 atom(func_name),
                 args_list_from_slice(args),
             );
-            return if exc.top_frame_error_info.is_some() {
+            let is_genuine_bif_frame = module_name == "erlang"
+                || is_genuine_otp_bif(module_name, func_name, args.len() as u32);
+            return if exc.top_frame_error_info.is_some() || !is_genuine_bif_frame {
                 exc
             } else {
                 exc.with_top_frame_error_info(Term::map_from_pairs(vec![(
