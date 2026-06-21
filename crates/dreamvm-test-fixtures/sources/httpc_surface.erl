@@ -1,11 +1,12 @@
 %% httpc_surface.erl -- deep differential probe of the httpc HTTP client.
 %%
-%% Drives httpc:request through GET/POST/HEAD/DELETE, the
+%% Drives httpc:request through GET/POST/PUT/HEAD/DELETE, the
 %% {{Version, Code, Reason}, Headers, Body} result shape, the request-with-
-%% headers/content-type/body form, the body_format option (string vs binary),
-%% the full_result option, the async {sync,false} form, content-length and
-%% chunked transfer-encoding bodies, and the {error, Reason} shapes for
-%% connection-refused.
+%% headers/content-type/body form, query strings, custom request headers,
+%% the body_format option (string vs binary), the full_result option, the
+%% async {sync,false} form, content-length and chunked transfer-encoding
+%% bodies, the {timeout,_} -> {error, timeout} contract, and the
+%% {error, Reason} shapes for connection-refused.
 %%
 %% Discipline: every httpc result is matched against the EXACT value C BEAM
 %% produces (verified by running this fixture under the mise-pinned OTP via
@@ -38,11 +39,15 @@ run() ->
     ok = t_get_body_format_binary(Base),
     ok = t_head(Base),
     ok = t_post(Base),
+    ok = t_put(Base),
     ok = t_delete(Base),
+    ok = t_query_string(Base),
+    ok = t_request_header(Base),
     ok = t_full_result(Base),
     ok = t_chunked(Base),
     ok = t_404(Base),
     ok = t_async(Base),
+    ok = t_timeout(Base),
     ok = t_conn_refused(),
 
     io:format("httpc_surface: PASS (all httpc surface assertions matched)~n"),
@@ -88,12 +93,42 @@ t_post(Base) ->
     "got:12" = Body,
     ok.
 
+%% PUT with content-type + body -> 200 OK, server echoes the body length.
+%% Exercises the request-serialisation path for an idempotent body method
+%% (httpc_request:send must emit the PUT request line + content-length + body).
+t_put(Base) ->
+    Url = Base ++ "/res",
+    ReqBody = "putbody",
+    {ok, {{"HTTP/1.1", 200, "OK"}, _Headers, Body}} =
+        httpc:request(put, {Url, [], "text/plain", ReqBody}, [], []),
+    "put-got:7" = Body,
+    ok.
+
 %% DELETE -> 204 No Content, empty body.
 t_delete(Base) ->
     Url = Base ++ "/item",
     {ok, {{"HTTP/1.1", 204, "No Content"}, _Headers, Body}} =
         httpc:request(delete, {Url, [], "text/plain", ""}, [], []),
     [] = Body,
+    ok.
+
+%% Query string -> httpc sends the raw "?a=1&b=two" target verbatim in the
+%% request line; the responder keys off the full target and answers "q-ok".
+t_query_string(Base) ->
+    Url = Base ++ "/q?a=1&b=two",
+    {ok, {{"HTTP/1.1", 200, "OK"}, _Headers, Body}} =
+        httpc:request(get, {Url, []}, [], []),
+    "q-ok" = Body,
+    ok.
+
+%% Custom request header -> the {Url, Headers} request form serialises the
+%% caller's header into the wire request. The responder looks for the
+%% lowercased "x-custom: myval" line and answers "yes".
+t_request_header(Base) ->
+    Url = Base ++ "/hdr",
+    {ok, {{"HTTP/1.1", 200, "OK"}, _Headers, Body}} =
+        httpc:request(get, {Url, [{"X-Custom", "myval"}]}, [], []),
+    "yes" = Body,
     ok.
 
 %% full_result=false -> {ok, {StatusCode, Body}} two-tuple shape.
@@ -139,6 +174,15 @@ t_async(Base) ->
     after 10000 ->
         error(async_timeout)
     end.
+
+%% Request timeout: the responder for /slow sleeps well past the 500ms
+%% {timeout, _} budget; httpc must abandon the in-flight request and surface
+%% the bare {error, timeout} tuple (NOT failed_connect -- the connect
+%% succeeded; the RESPONSE was late). C BEAM verified, OTP 29.0.1.
+t_timeout(Base) ->
+    Url = Base ++ "/slow",
+    {error, timeout} = httpc:request(get, {Url, []}, [{timeout, 500}], []),
+    ok.
 
 %% Connection refused -> {error, {failed_connect, _}} (no listener on that port).
 t_conn_refused() ->
@@ -224,9 +268,47 @@ route(<<"POST">>, <<"/echo">>, Req) ->
      <<"content-length: ", (integer_to_binary(byte_size(Resp)))/binary, "\r\n">>,
      <<"connection: close\r\n\r\n">>,
      Resp];
+route(<<"PUT">>, <<"/res">>, Req) ->
+    %% Reply 200 with "put-got:<N>" where N is the request body length.
+    Body = post_body(Req),
+    Resp = <<"put-got:", (integer_to_binary(byte_size(Body)))/binary>>,
+    [<<"HTTP/1.1 200 OK\r\n">>,
+     <<"content-type: text/plain\r\n">>,
+     <<"content-length: ", (integer_to_binary(byte_size(Resp)))/binary, "\r\n">>,
+     <<"connection: close\r\n\r\n">>,
+     Resp];
 route(<<"DELETE">>, <<"/item">>, _Req) ->
     [<<"HTTP/1.1 204 No Content\r\n">>,
      <<"connection: close\r\n\r\n">>];
+route(<<"GET">>, <<"/q?a=1&b=two">>, _Req) ->
+    %% The full query-string target arrives verbatim in the request line.
+    Body = <<"q-ok">>,
+    [<<"HTTP/1.1 200 OK\r\n">>,
+     <<"content-type: text/plain\r\n">>,
+     <<"content-length: 4\r\n">>,
+     <<"connection: close\r\n\r\n">>,
+     Body];
+route(<<"GET">>, <<"/hdr">>, Req) ->
+    %% Echo whether the caller's custom request header reached the wire.
+    Lower = string:lowercase(Req),
+    Body = case binary:match(Lower, <<"x-custom: myval">>) of
+               nomatch -> <<"no">>;
+               _ -> <<"yes">>
+           end,
+    [<<"HTTP/1.1 200 OK\r\n">>,
+     <<"content-type: text/plain\r\n">>,
+     <<"content-length: ", (integer_to_binary(byte_size(Body)))/binary, "\r\n">>,
+     <<"connection: close\r\n\r\n">>,
+     Body];
+route(<<"GET">>, <<"/slow">>, _Req) ->
+    %% Sleep past the client's request timeout, then (futilely) reply. The
+    %% client has already given up; this just keeps the responder honest.
+    timer:sleep(3000),
+    [<<"HTTP/1.1 200 OK\r\n">>,
+     <<"content-type: text/plain\r\n">>,
+     <<"content-length: 4\r\n">>,
+     <<"connection: close\r\n\r\n">>,
+     <<"late">>];
 route(<<"GET">>, <<"/chunked">>, _Req) ->
     %% Classic RFC chunked example payload "Wikipedia in\r\n\r\nchunks."
     [<<"HTTP/1.1 200 OK\r\n">>,
