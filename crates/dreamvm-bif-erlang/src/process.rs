@@ -3044,6 +3044,15 @@ pub fn do_exit_2(
         });
         // Add to signal_wakeups so the scheduler wakes the target.
         signal_wakeups.push(target.clone());
+        // Self-targeted exit: OTP applies it synchronously inside the BIF
+        // (`exit2_suicide`), so the caller dies (or traps) at the call rather
+        // than after running more straight-line code. Arm the one-shot so the
+        // interpreter drains the caller's own signal queue immediately after
+        // this instruction. `normal_kills` is exactly the self-target
+        // predicate (`caller.inner() == target`).
+        if normal_kills {
+            table.pending_self_signal_drain = true;
+        }
     }
     // Dead target: silently ignore (exit/2 always returns true).
     Ok(cached_atom!("true"))

@@ -1018,6 +1018,24 @@ pub struct ProcessTable {
     /// process next runs (its own slot boundary, its own intact roots).
     pub pending_self_gc: bool,
 
+    /// One-shot: the running process just queued a self-targeted exit signal
+    /// (`exit(self(), Reason)`) and must drain its own signal queue before the
+    /// next instruction.
+    ///
+    /// OTP applies a self-targeted exit signal SYNCHRONOUSLY inside the
+    /// `exit/2` BIF (`erl_proc_sig_send_exit` for an `op == EXIT` signal to
+    /// self forces the process exiting; the `exit2_suicide` path). DREAM
+    /// otherwise drains signals only at receive / yield / termination
+    /// boundaries, so straight-line code after `exit(self(), normal)` would
+    /// keep running until the next boundary -- observably diverging from OTP,
+    /// where the process dies at the call. `do_exit_2` arms this flag for the
+    /// self case; `dreamvm-interp` drains self-signals immediately after the
+    /// instruction (mirroring [`ProcessTable::pending_self_gc`]), so the
+    /// suicide takes effect before any following opcode runs.
+    ///
+    /// Drained via [`ProcessTable::take_pending_self_signal_drain`].
+    pub pending_self_signal_drain: bool,
+
     /// Pending outbound distribution sends accumulated by `bif_send` /
     /// `bif_send_3` when the routed target lives on a remote node.
     ///
@@ -1312,6 +1330,7 @@ impl ProcessTable {
             atom_table,
             pending_wakeups: Vec::new(),
             pending_self_gc: false,
+            pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
             pending_dist_demonitors: Vec::new(),
@@ -1360,6 +1379,7 @@ impl ProcessTable {
             atom_table,
             pending_wakeups: Vec::new(),
             pending_self_gc: false,
+            pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
             pending_dist_demonitors: Vec::new(),
@@ -1426,6 +1446,18 @@ impl ProcessTable {
     /// live frame intact (see [`ProcessTable::pending_self_gc`]).
     pub fn take_pending_self_gc(&mut self) -> bool {
         std::mem::replace(&mut self.pending_self_gc, false)
+    }
+
+    /// Consume the one-shot "drain my own signal queue now" request armed by
+    /// `do_exit_2` for a self-targeted `exit(self(), Reason)`.
+    ///
+    /// Returns `true` exactly once per request and clears the flag. The
+    /// interpreter calls this after each instruction; on `true` it drains the
+    /// running process's signals immediately so a self-exit takes effect
+    /// before the following opcode runs (see
+    /// [`ProcessTable::pending_self_signal_drain`]).
+    pub fn take_pending_self_signal_drain(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_self_signal_drain, false)
     }
 
     /// Drain pending outbound distribution sends accumulated by `bif_send`

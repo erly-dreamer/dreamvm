@@ -8183,6 +8183,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // firing a no-op yield on the next process to run.
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
             ctx.table.pending_self_gc = false;
+            // Same defensive reset for the self-exit signal-drain one-shot: it
+            // is armed by `exit/2` on a self target during this slot and
+            // drained on the next instruction, so it must never survive a slot
+            // boundary onto an unrelated process.
+            ctx.table.pending_self_signal_drain = false;
         }
 
         // Drain any exception that was stashed on the process before this slot
@@ -8342,6 +8347,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return Err(InterpError::Yielded {
                             resume_ip: self.process.ip,
                         });
+                    }
+                    // Synchronous self-exit: `exit(self(), Reason)` armed the
+                    // one-shot in `do_exit_2`. Drain the running process's own
+                    // signal queue NOW so the self-targeted exit takes effect
+                    // before the following opcode -- OTP applies it inside the
+                    // BIF (`exit2_suicide`), so straight-line code after the
+                    // call never runs. A lethal pending signal surfaces as
+                    // `Err(InterpError::Exception)` (the process's exit reason);
+                    // a trapped self-`normal` converts to a mailbox message and
+                    // drains harmlessly. The flag read is a single bool on
+                    // `ctx.table` (no per-pid lookup), set only by `exit/2` on a
+                    // self target, so the common path pays one false branch.
+                    let self_signal_drain = self
+                        .proc_ctx
+                        .as_deref_mut()
+                        .is_some_and(|ctx| ctx.table.take_pending_self_signal_drain());
+                    if self_signal_drain && let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                        let caller_erl_pid = self.process.pid.inner().clone();
+                        drain_signals(ctx, &caller_erl_pid)?;
                     }
                     continue;
                 }
