@@ -697,6 +697,42 @@ remaining work items.
   report formatter, not a logger bug. The
   `dream_logger_surface_diff` battery keeps report probes single-key to stay
   clear of it.
+- **standard_io / standard_error default encoding is always `latin1`; OTP 29
+  flips to `unicode` under a VALID UTF-8 locale (v0.6-IN, high-impact).**
+  Discovered 2026-06-21 during the IO/Path/System/File differential sweep.
+  `io:getopts(standard_io)`/`getopts(standard_error)` report `encoding ->
+  latin1` on DREAM in every locale; OTP 29.0.1 reports `unicode` when the
+  process locale is a *valid, installed* UTF-8 locale and `latin1` otherwise.
+  Locale-sweep on this box (no `+fnu`/`+fnl`, fresh worktree binary):
+  `LANG=C.UTF-8` (installed) -> OTP `unicode`, DREAM `latin1` (DIVERGE);
+  `LANG=en_US.UTF-8` (NOT installed, `setlocale` fails) -> both `latin1`
+  (match); `LANG=POSIX`/`C`/empty -> both `latin1` (match). So DREAM already
+  matches OTP in the default POSIX environment and under `+fnu` (which forces
+  latin1 for *both* -- the existing `dream_elixir_*_diff` batteries pin `+fnu`
+  precisely for this reason and are NOT affected). The divergence is the
+  UTF-8-locale auto-flip only. Consequence under a valid UTF-8 locale: every
+  non-Latin1 codepoint written via `io:put_chars`/`io:format ~ts`/`IO.puts`
+  is down-coded to latin1 bytes (0-255) or escaped `\x{HEX}` (>255) instead of
+  UTF-8 encoded -- so `:io.put_chars([0x2502,10])` prints `\x{2502}` on DREAM
+  vs the UTF-8 bytes `\xe2\x94\x82` on OTP; `"résumé"`/CJK/emoji and the Elixir
+  compiler's own diagnostic box-drawing frames (`│ └ ─`) all diverge the same
+  way. Root cause: `default_getopts()` + `caller_output_encoding()` in
+  `crates/dreamvm-bif-erlang/src/io_format.rs` hardcode `latin1`. OTP keys
+  this off `prim_tty:unicode/1`, which calls `setlocale(LC_CTYPE,"")` +
+  `nl_langinfo(CODESET)` -- it reflects whether the locale is an *installed*
+  UTF-8 codeset, NOT just whether the `LANG` string contains "UTF-8". Fix:
+  default standard_io/standard_error encoding to `unicode` iff the live locale
+  resolves to a real UTF-8 codeset, keeping `latin1` otherwise. NOTE the
+  existing `dreamvm-bif-file::encoding::resolve_native_name_encoding` only
+  substring-matches the `LC_ALL`/`LC_CTYPE`/`LANG` *strings* for "UTF-8", so it
+  would wrongly flip on the uninstalled `en_US.UTF-8` -- the io-encoding fix
+  needs the stricter `setlocale`-validated check (or to share a corrected
+  one). Keep `io:printable_range/0` reporting `latin1` (already matches OTP).
+  Cross-cutting io-subsystem change touching getopts/setopts defaults + the
+  `encode_for_device` down-coding path; needs a broad io-test validation pass
+  (diagnostics, shell, logger) to avoid regressing the latin1-device
+  round-trip. Filed not fixed in the File.cp sweep to keep that commit a clean
+  leaf fix.
 - **ETS `set` / `bag` iteration order is NOT a BEAM-compat bug (do not
   chase) -- same class as the map-order entry above.** A `set`-backed ETS
   table iterates (`first`/`next`, `tab2list`, `select`, `match`, `foldl`) in

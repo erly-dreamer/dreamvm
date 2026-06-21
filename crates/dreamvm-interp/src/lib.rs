@@ -3560,10 +3560,15 @@ fn dispatch_file_bif(
         //             file.erl:2028-2060 (copy_int filenames branch),
         //             file.erl:2001-2026 (copy_int Pid io-loop branch).
         ("copy", 2) => {
-            // Pid source or dest: fall through to file.beam's io-loop.
-            if matches!(args[0].view(), ReprView::Pid(_))
-                || matches!(args[1].view(), ReprView::Pid(_))
-            {
+            // The fast path only handles bare-filename -> bare-filename copies.
+            // Pids (open file handles), #file_descriptor{} resources, and the
+            // `{Filename, Modes}` tuple form (file.erl's `copy_int` accepts all
+            // of these for either argument) must fall through to file.beam,
+            // which opens the handles / applies the modes and drives the real
+            // copy machinery. Returning a bare-filename badarg here would
+            // diverge from OTP, which copies `file:copy(Src, {Dst, [exclusive]})`
+            // happily (probed OTP 29.0.1).
+            if !is_bare_filename(&args[0]) || !is_bare_filename(&args[1]) {
                 return None;
             }
             copy_path_to_path(&args[0], &args[1], None, bif_table)
@@ -3577,15 +3582,16 @@ fn dispatch_file_bif(
         //             for path inputs the slice approach is equivalent and avoids
         //             the round-trip cost.
         //
-        // Pid source or dest: fall through to file.beam in all cases.
+        // Non-bare-filename source or dest (Pid, #file_descriptor{},
+        // `{Filename, Modes}` tuple): fall through to file.beam in all cases.
         //
         // OTP source: file.erl:1972-1973 (copy/3 -> copy_int/3 with N),
-        //             file.erl:2001-2026 (copy_int Pid io-loop branch).
+        //             file.erl:2001-2026 (copy_int Pid io-loop branch),
+        //             file.erl copy_int `{Name, Opts}` -> file_server branch.
         ("copy", 3) => {
-            // Pid source or dest: fall through to file.beam's io-loop.
-            if matches!(args[0].view(), ReprView::Pid(_))
-                || matches!(args[1].view(), ReprView::Pid(_))
-            {
+            // See copy/2 above: only bare-filename -> bare-filename copies take
+            // the fast path; everything else falls through to file.beam.
+            if !is_bare_filename(&args[0]) || !is_bare_filename(&args[1]) {
                 return None;
             }
             let byte_limit = match args[2].view() {
@@ -3912,6 +3918,25 @@ fn term_to_path_string(term: &Term) -> Option<String> {
         ReprView::Nil | ReprView::Cons(_, _) => term_to_string(term),
         _ => None,
     }
+}
+
+/// Is `term` a *bare filename* -- a plain `name_all()` that DREAM's
+/// path-to-path copy fast path can read/write directly?
+///
+/// OTP's `file:copy/2,3` accepts each of Source/Destination as one of:
+/// a filename (`name_all()`: binary, charlist, atom, or deep iolist of
+/// these), an `io_device()` Pid, a `#file_descriptor{}` record, or a
+/// `{Filename, Modes}` tuple. The DREAM intercept only short-circuits the
+/// bare-filename -> bare-filename case; the Pid / fd / `{Name, Opts}` forms
+/// must fall through to `file.beam`, which opens the handles (applying the
+/// requested modes, e.g. `exclusive`) and drives the real copy loop.
+///
+/// OTP source: lib/kernel/src/file.erl `copy_int/3` clause set.
+fn is_bare_filename(term: &Term) -> bool {
+    matches!(
+        term.view(),
+        ReprView::Binary(_) | ReprView::Atom(_) | ReprView::Nil | ReprView::Cons(_, _)
+    )
 }
 
 /// Intercept a `code:Func/Arity` external call and route it into the
@@ -32365,6 +32390,67 @@ mod tests {
         assert!(
             result.is_none(),
             "file:copy/2 with Pid dest must fall through to file.beam (None), got {result:?}"
+        );
+    }
+
+    // F2: file:copy(Path, {Path, Modes}) -> falls through (None) so file.beam's
+    // copy_int routes the `{Name, Opts}` form through the file_server. Probed
+    // OTP 29.0.1: `:file.copy(Src, {Dst, [:exclusive]})` returns `{ok, N}`,
+    // never `{error, badarg}`. The intercept previously fed the tuple straight
+    // into prim_file:read_file, which yields `{error, badarg}` -- a silent
+    // BEAM divergence that broke Elixir's `File.cp/cp!/cp_r`.
+    #[test]
+    fn dispatch_file_bif_copy2_tuple_dest_falls_through() {
+        let bif_table = BifTable::new();
+        let src_term = Term::binary(b"/tmp/dream_copy_src".to_vec());
+        let modes = Term::cons(
+            Term::atom(erly_symbols::Atom::from_utf8(b"exclusive").unwrap()),
+            Term::nil(),
+        );
+        let dest_tuple = Term::tuple(vec![Term::binary(b"/tmp/dream_copy_dst".to_vec()), modes]);
+        let args = vec![src_term, dest_tuple];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 2);
+        assert!(
+            result.is_none(),
+            "file:copy/2 with {{Name, Modes}} dest must fall through to file.beam (None), got {result:?}"
+        );
+    }
+
+    // F2: file:copy({Path, Modes}, Path) -> falls through (None).
+    #[test]
+    fn dispatch_file_bif_copy2_tuple_source_falls_through() {
+        let bif_table = BifTable::new();
+        let modes = Term::cons(
+            Term::atom(erly_symbols::Atom::from_utf8(b"read").unwrap()),
+            Term::nil(),
+        );
+        let src_tuple = Term::tuple(vec![Term::binary(b"/tmp/dream_copy_src".to_vec()), modes]);
+        let dest_term = Term::binary(b"/tmp/dream_copy_dst".to_vec());
+        let args = vec![src_tuple, dest_term];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 2);
+        assert!(
+            result.is_none(),
+            "file:copy/2 with {{Name, Modes}} source must fall through to file.beam (None), got {result:?}"
+        );
+    }
+
+    // F3: file:copy({Path, Modes}, {Path, Modes}, infinity) -> falls through.
+    #[test]
+    fn dispatch_file_bif_copy3_tuple_args_fall_through() {
+        let bif_table = BifTable::new();
+        let mk_tuple = || {
+            let modes = Term::cons(
+                Term::atom(erly_symbols::Atom::from_utf8(b"read").unwrap()),
+                Term::nil(),
+            );
+            Term::tuple(vec![Term::binary(b"/tmp/dream_copy".to_vec()), modes])
+        };
+        let infinity = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
+        let args = vec![mk_tuple(), mk_tuple(), infinity];
+        let result = dispatch_file_bif(&args, &bif_table, "copy", 3);
+        assert!(
+            result.is_none(),
+            "file:copy/3 with {{Name, Modes}} args must fall through to file.beam (None), got {result:?}"
         );
     }
 
