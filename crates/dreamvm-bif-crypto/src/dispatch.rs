@@ -42,7 +42,9 @@ use crate::pubkey::{
     bif_private_encrypt_4_shim, bif_public_decrypt_4_shim, bif_public_encrypt_4_shim,
     bif_sign_4_shim, bif_sign_5_shim, bif_verify_5_shim, bif_verify_6_shim,
 };
-use crate::rand::bif_strong_rand_bytes_1_shim;
+use crate::rand::{
+    bif_rand_uniform_2_shim, bif_strong_rand_bytes_1_shim, bif_strong_rand_range_1_shim,
+};
 use crate::streaming::{
     bif_hash_final_1_shim, bif_hash_final_xof_2_shim, bif_hash_init_1_shim, bif_hash_update_2_shim,
 };
@@ -257,6 +259,26 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: CRYPTO_RAND_COST,
         func: bif_strong_rand_bytes_1_shim,
+    },
+    // crypto:strong_rand_range/1 -- uniform random in [0, N).
+    // New in OTP 29 as the recommended replacement for rand_uniform/2.
+    // OTP source: lib/crypto/src/crypto.erl:strong_rand_range/1.
+    BifEntry {
+        module: "crypto",
+        function: "strong_rand_range",
+        arity: 1,
+        cost: CRYPTO_RAND_COST,
+        func: bif_strong_rand_range_1_shim,
+    },
+    // crypto:rand_uniform/2 -- deprecated since OTP 29 but still exported.
+    // Used by SSH key exchange and older crypto code.
+    // OTP source: lib/crypto/src/crypto.erl:rand_uniform/2.
+    BifEntry {
+        module: "crypto",
+        function: "rand_uniform",
+        arity: 2,
+        cost: CRYPTO_RAND_COST,
+        func: bif_rand_uniform_2_shim,
     },
     // crypto:supports/0 + supports/1 -- TLS-1.3 discovery surface.
     // Required by ssl:versions/0 which Bandit invokes during HTTPS

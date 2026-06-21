@@ -362,6 +362,14 @@ fn poly1305_rfc8439_matches_otp() {
 /// `error:badarg` on a zero modulus (probed: `mod_pow(4,13,0)` raises). An
 /// earlier DREAM version returned `<<0>>` and the atom `error` respectively --
 /// both BEAM-compat divergences from OTP 29.0.1.
+///
+/// Extended KAT table probed against OTP 29.0.1 (`crypto:mod_pow(B,E,M)`):
+/// - 2^10 mod 1000 = 24 = <<24>>
+/// - 3^13 mod 17   = 12 = <<12>>
+/// - 65537^65537 mod 0xfffffffd = 0xcfc7d1f4 = <<0xcf, 0xc7, 0xd1, 0xf4>>
+/// - 0^5 mod 7     = 0  = <<>>
+/// - 5^0 mod 7     = 1  = <<1>>
+/// - 5^3 mod 1     = 0  = <<>>
 #[test]
 fn mod_pow_result_encoding_matches_otp() {
     let table = BifTable::new();
@@ -396,4 +404,181 @@ fn mod_pow_result_encoding_matches_otp() {
     )
     .expect_err("mod_pow with zero modulus must raise");
     assert_eq!(error_reason(&err), "badarg");
+}
+
+/// Extended byte-exact KAT table for `crypto:mod_pow/3` vs OTP 29.0.1.
+///
+/// Each vector is `(base, exponent, modulus, expected_hex)` captured from
+/// `crypto:mod_pow/3` on OTP 29.0.1 with `binary:encode_hex/2`.
+#[test]
+fn mod_pow_extended_kats_match_otp() {
+    type Kat = (i64, i64, i64, &'static str);
+    const KATS: &[Kat] = &[
+        // 2^10 mod 1000 = 1024 mod 1000 = 24 = <<24>>
+        (2, 10, 1000, "18"),
+        // 3^13 mod 17 = 1594323 mod 17 = 12 = <<0c>>
+        (3, 13, 17, "0c"),
+        // base=0, exp=5, mod=7 -> 0 mod 7 = 0 -> <<>>
+        (0, 5, 7, ""),
+        // base=5, exp=0, mod=7 -> 1 mod 7 = 1 -> <<01>>
+        (5, 0, 7, "01"),
+        // base=5, exp=3, mod=1 -> 125 mod 1 = 0 -> <<>>
+        (5, 3, 1, ""),
+        // base=2, exp=10, mod=1024 -> 0 (since 2^10 == 1024) -> <<>>
+        (2, 10, 1024, ""),
+        // Binary key_integer() form: same result.
+        // (verified inline via the integer form above; binary form tested below)
+    ];
+
+    let table = BifTable::new();
+    for (b, e, m, expected) in KATS {
+        let result = call(
+            &table,
+            "mod_pow",
+            &[Term::int(*b), Term::int(*e), Term::int(*m)],
+        )
+        .unwrap_or_else(|err| panic!("mod_pow({b},{e},{m}) failed: {err:?}"));
+        let got = hex(&term_bytes(&result));
+        assert_eq!(
+            got, *expected,
+            "mod_pow({b},{e},{m}) expected {expected} got {got}"
+        );
+    }
+
+    // 65537^65537 mod 0xfffffffd = 0xcfc7d1f4 (OTP 29.0.1 live capture).
+    let r = call(
+        &table,
+        "mod_pow",
+        &[
+            Term::int(65537),
+            Term::int(65537),
+            Term::int(0xffff_fffd_i64),
+        ],
+    )
+    .expect("65537^65537 mod 0xfffffffd");
+    assert_eq!(
+        hex(&term_bytes(&r)),
+        "cfc7d1f4",
+        "65537^65537 mod 0xfffffffd byte mismatch vs OTP 29.0.1"
+    );
+}
+
+/// Binary `key_integer()` form: `mod_pow/3` also accepts binaries (big-endian
+/// unsigned) for all three arguments. OTP 29.0.1 probed.
+#[test]
+fn mod_pow_binary_key_integer_form_matches_otp() {
+    let table = BifTable::new();
+    // 2^10 mod 1000 = 24, using binary args (big-endian unsigned).
+    let base = bin(&[2u8]);
+    let exp = bin(&[10u8]);
+    let modulus = bin(&[3u8, 232u8]); // 1000 = 0x03e8
+    let result = call(&table, "mod_pow", &[base, exp, modulus]).expect("mod_pow binary form");
+    assert_eq!(
+        hex(&term_bytes(&result)),
+        "18",
+        "mod_pow binary form 2^10 mod 1000 expected 24 (0x18)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// rand_uniform/2 and strong_rand_range/1 -- contract battery
+//
+// These are non-deterministic so we assert the distribution contract rather
+// than byte-exact output. Probed against OTP 29.0.1 for error shape.
+// ---------------------------------------------------------------------------
+
+/// `crypto:strong_rand_range(N)` returns a non-negative integer in [0, N).
+/// The result is always an integer (not a binary) when the input is an integer.
+/// Contract probed against OTP 29.0.1.
+#[test]
+fn strong_rand_range_contract_matches_otp() {
+    let table = BifTable::new();
+    let srr = table
+        .lookup("crypto", "strong_rand_range", 1)
+        .expect("strong_rand_range/1 must be registered");
+
+    // OTP: strong_rand_range(N) -> 0 <= X < N, for any pos_integer() N.
+    for n in [1i64, 2, 10, 100, 1_000_000] {
+        let result = table.dispatch(srr, &[Term::int(n)]).expect("dispatch ok");
+        let v = match result {
+            dreamvm_error::BifReturn::Term(t) => t,
+            _ => panic!("expected Term"),
+        };
+        let x = match v.view() {
+            ReprView::Int(i) => i,
+            ReprView::BigInt(b) => {
+                use num_traits::ToPrimitive;
+                b.to_i64().unwrap()
+            }
+            other => panic!("expected integer, got {other:?}"),
+        };
+        assert!(
+            x >= 0 && x < n,
+            "strong_rand_range({n}) = {x}, expected [0,{n})"
+        );
+    }
+
+    // Range=0 -> badarg (OTP: error(badarg, [Range])).
+    let err = table
+        .dispatch(srr, &[Term::int(0)])
+        .expect_err("range 0 must fail");
+    assert_eq!(
+        error_reason(&err),
+        "badarg",
+        "strong_rand_range(0) must be error:badarg"
+    );
+
+    // Negative -> badarg.
+    let err2 = table
+        .dispatch(srr, &[Term::int(-1)])
+        .expect_err("negative range must fail");
+    assert_eq!(error_reason(&err2), "badarg");
+}
+
+/// `crypto:rand_uniform(Lo, Hi)` returns an integer in [Lo, Hi).
+/// Raises error:badarg when Lo >= Hi. Probed against OTP 29.0.1.
+#[test]
+fn rand_uniform_contract_matches_otp() {
+    let table = BifTable::new();
+    let ru = table
+        .lookup("crypto", "rand_uniform", 2)
+        .expect("rand_uniform/2 must be registered");
+
+    // OTP: rand_uniform(Lo, Hi) -> Lo <= X < Hi.
+    for (lo, hi) in [(0i64, 1), (0, 100), (5, 15), (-10, 10)] {
+        let result = table
+            .dispatch(ru, &[Term::int(lo), Term::int(hi)])
+            .expect("dispatch ok");
+        let v = match result {
+            dreamvm_error::BifReturn::Term(t) => t,
+            _ => panic!("expected Term"),
+        };
+        let x = match v.view() {
+            ReprView::Int(i) => i,
+            ReprView::BigInt(b) => {
+                use num_traits::ToPrimitive;
+                b.to_i64().unwrap()
+            }
+            other => panic!("expected integer, got {other:?}"),
+        };
+        assert!(
+            x >= lo && x < hi,
+            "rand_uniform({lo},{hi}) = {x}, expected [{lo},{hi})"
+        );
+    }
+
+    // Lo >= Hi -> badarg. OTP: rand_uniform_pos(From, To) when From >= To -> error(badarg).
+    let err = table
+        .dispatch(ru, &[Term::int(10), Term::int(5)])
+        .expect_err("lo > hi must fail");
+    assert_eq!(error_reason(&err), "badarg", "lo > hi must be error:badarg");
+
+    let err2 = table
+        .dispatch(ru, &[Term::int(7), Term::int(7)])
+        .expect_err("lo == hi must fail");
+    assert_eq!(
+        error_reason(&err2),
+        "badarg",
+        "lo == hi must be error:badarg"
+    );
 }
