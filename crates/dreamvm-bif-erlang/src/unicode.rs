@@ -519,6 +519,32 @@ pub fn bif_characters_to_binary_2(data: Term, in_encoding: Term) -> Result<Term,
     Ok(utf8_binary_result(codepoints, conv))
 }
 
+/// Encode chardata to a UTF-8 binary, treating the input as `unicode`-encoded
+/// (the `Enc =:= unicode` arm of OTP `io.erl`'s `io_request/2` put_chars
+/// conversion, `unicode:characters_to_binary(Chars, unicode)`).
+///
+/// Returns `Some(bytes)` only when the whole input converts cleanly (OTP's
+/// `Binary when is_binary(Binary)` branch). On an `error`/`incomplete` result
+/// -- or any non-binary input -- returns `None`, mirroring OTP's
+/// `try ... catch _:_ -> Request0`: the caller then forwards the raw chardata
+/// to the io_server unchanged, letting the server do its own conversion.
+///
+/// This is the io-server forwarding encoder; it differs from the raw
+/// host-stdio / fd path (`iodata_to_bytes`), which collapses a charlist to
+/// latin1 bytes. The `{put_chars, unicode, Binary}` payload an io_server
+/// receives must be UTF-8 so the server's `characters_to_binary(Binary,
+/// unicode, DeviceEnc)` decodes it correctly.
+pub(crate) fn chardata_to_unicode_utf8(data: &Term) -> Option<Vec<u8>> {
+    match data.view() {
+        ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
+        _ => return None,
+    }
+    match convert_chardata(data, InEnc::Utf8) {
+        Ok((codepoints, Conversion::Complete)) => Some(codepoints_to_utf8(&codepoints)),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // unicode:bin_is_7bit/1
 // ---------------------------------------------------------------------------

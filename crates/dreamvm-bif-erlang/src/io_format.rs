@@ -741,10 +741,30 @@ fn format_to_io_pid(
     send_io_request_to_pid(caller, io_pid_term, request, false, table)
 }
 
-/// Forward already-rendered IoData `bytes` to an io_server `Pid` device as a
-/// `{put_chars, unicode, Binary}` io_request, trapping for the reply.
+/// Build the third element of a `{put_chars, unicode, _}` io_request from the
+/// caller's chardata, mirroring OTP `io.erl::io_request(Pid, {put_chars,
+/// unicode, Chars})` (the local-node arm).
 ///
-/// Shared by `io:format/3`, `io:fwrite/3`, `io:put_chars/{2,3}`, and
+/// OTP encodes the chardata to a UTF-8 binary with
+/// `unicode:characters_to_binary(Chars, unicode)` and ships
+/// `{put_chars, unicode, Binary}` when that yields a clean binary; on any
+/// error/incomplete (or a non-list `Chars`) it ships the original `Chars`
+/// unchanged and lets the io_server convert. The UTF-8 step is what makes a
+/// non-Latin-1 codepoint (e.g. `[16#E9]` -> `<<195,169>>`) reach an encoded
+/// `file_io_server` correctly; the raw host-stdio path's Latin-1 byte collapse
+/// (`iodata_to_bytes`) would send `<<233>>`, which the server then fails to
+/// decode as UTF-8, dropping the write.
+fn put_chars_payload(chars: &Term) -> Term {
+    match crate::unicode::chardata_to_unicode_utf8(chars) {
+        Some(bytes) => Term::binary(bytes),
+        None => chars.clone(),
+    }
+}
+
+/// Forward IoData `chars` to an io_server `Pid` device as a
+/// `{put_chars, unicode, Binary | Chars}` io_request, trapping for the reply.
+///
+/// Shared by `io:format/3`, `io:fwrite/3`, `io:put_chars/2`, and
 /// `io:write/2` when the device argument is a pid.
 ///
 /// OTP source: `lib/stdlib/src/io.erl::io_request(Pid, {put_chars,Enc,Chars})`
@@ -753,13 +773,13 @@ fn format_to_io_pid(
 fn put_chars_to_io_pid(
     caller: &Pid,
     io_pid_term: &Term,
-    bytes: Vec<u8>,
+    chars: &Term,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     let request = Term::tuple(vec![
         term_atom("put_chars"),
         term_atom("unicode"),
-        Term::binary(bytes),
+        put_chars_payload(chars),
     ]);
     // put_chars/format always return ok regardless of the io_server reply
     // body, so use the discard-reply future (passthrough_reply = false).
@@ -1048,9 +1068,8 @@ pub fn bif_io_put_chars_1(
 ) -> Result<BifReturn, Exception> {
     match resolve_gl_device(caller, table) {
         Device::IoServer(gl_pid) => {
-            let bytes = iodata_to_bytes(&chars)?;
             let gl_term = Term::pid(Pid::new(gl_pid));
-            put_chars_to_io_pid(caller, &gl_term, bytes, table)
+            put_chars_to_io_pid(caller, &gl_term, &chars, table)
         }
         device => put_chars_to(device, &chars).map(BifReturn::Term),
     }
@@ -1102,64 +1121,27 @@ pub fn bif_io_put_chars_2(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     if matches!(device.view(), ReprView::Pid(_)) {
-        let bytes = iodata_to_bytes(&chars)?;
-        return put_chars_to_io_pid(caller, &device, bytes, table);
+        return put_chars_to_io_pid(caller, &device, &chars, table);
     }
     match resolve_put_chars_device(&device, caller, table) {
         // A standard / registered device that resolves to a live io_server:
         // forward through the io_protocol so the server applies its device
         // encoding (the latin1 down-coding the raw fast path skips).
         Device::IoServer(server_pid) => {
-            let bytes = iodata_to_bytes(&chars)?;
             let server_term = Term::pid(Pid::new(server_pid));
-            put_chars_to_io_pid(caller, &server_term, bytes, table)
+            put_chars_to_io_pid(caller, &server_term, &chars, table)
         }
         device => put_chars_to(device, &chars).map(BifReturn::Term),
     }
 }
 
-/// `io:put_chars/3` -- write IoData to Device with explicit Encoding.
-///
-/// The Encoding argument (`unicode` or `latin1`) is accepted but treated as
-/// `unicode` -- DREAM's host stdio is bytewise and the iolist walker already
-/// matches OTP's byte semantics. Validates the encoding shape so a `.beam`
-/// caller passing a typo'd encoding atom still raises.
-///
-/// OTP source: `lib/stdlib/src/io.erl` `put_chars/3 -> o_request(put_chars,
-/// [Io, Encoding, Chars])`.
-///
-/// A Pid device routes through the io_protocol (see `bif_io_put_chars_2`).
-#[dreamvm_bif_macro::bif(
-    module = "io",
-    name = "put_chars",
-    arity = 3,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_io_put_chars_3(
-    caller: &Pid,
-    device: Term,
-    encoding: Term,
-    chars: Term,
-    table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
-    match encoding.view() {
-        ReprView::Atom(a) if matches!(a.atom().as_str(), "unicode" | "latin1") => {}
-        _ => return Err(Exception::badarg_no_interner()),
-    }
-    if matches!(device.view(), ReprView::Pid(_)) {
-        let bytes = iodata_to_bytes(&chars)?;
-        return put_chars_to_io_pid(caller, &device, bytes, table);
-    }
-    match resolve_put_chars_device(&device, caller, table) {
-        Device::IoServer(server_pid) => {
-            let bytes = iodata_to_bytes(&chars)?;
-            let server_term = Term::pid(Pid::new(server_pid));
-            put_chars_to_io_pid(caller, &server_term, bytes, table)
-        }
-        device => put_chars_to(device, &chars).map(BifReturn::Term),
-    }
-}
+// NOTE: there is deliberately no `io:put_chars/3`. OTP's `io` module
+// (`lib/stdlib/src/io.erl`) exports only `put_chars/1` and `put_chars/2`;
+// `io:put_chars/3` does not exist and a call to it raises `undef` on C BEAM.
+// DREAM must not export the extra arity (BEAM-compat: an exported function OTP
+// lacks is a silent divergence). The encoding-tagged form lives only at the
+// wire level as the `{put_chars, Enc, Chars}` io_protocol message, not as a
+// user-facing `io` function.
 
 // ---------------------------------------------------------------------------
 // io:setopts / io:getopts -- io-server option BIFs (per-process storage)
@@ -4298,22 +4280,25 @@ mod pid_device_routing_tests {
     }
 
     #[test]
-    fn io_put_chars_3_to_pid_device_sends_put_chars_io_request() {
+    fn io_put_chars_2_to_pid_device_utf8_encodes_non_ascii_codepoints() {
+        // OTP's io.erl io_request/2 encodes the put_chars chardata to a UTF-8
+        // binary (`unicode:characters_to_binary(Chars, unicode)`) before sending
+        // `{put_chars, unicode, Binary}` to the io_server. A non-Latin-1
+        // codepoint must therefore arrive UTF-8-encoded: `[16#E9]` (`é`) ->
+        // <<195,169>>, NOT the Latin-1 byte collapse <<233>> that the raw
+        // host-stdio path would produce. Without the fix the encoded
+        // file_io_server fails to decode <<233>> as UTF-8 and drops the write.
         let (mut table, caller, device) = make_table_caller_and_device();
         let device_term = Term::pid(device.clone());
 
-        let ret = bif_io_put_chars_3_inner(
-            &caller,
-            device_term,
-            atom("unicode"),
-            Term::binary(b"bytes".to_vec()),
-            &mut table,
-        )
-        .expect("put_chars/3 to a live device pid must not error");
-
+        // [16#41, 16#E9, 16#20AC] = "A", "é", "€".
+        let chars = elist(vec![Term::int(0x41), Term::int(0xE9), Term::int(0x20AC)]);
+        let ret = bif_io_put_chars_2_inner(&caller, device_term, chars, &mut table)
+            .expect("put_chars to a live device pid must not error");
         assert!(matches!(ret, BifReturn::Trap(_)), "live device pid -> Trap");
+
         let msg = take_device_msg(&mut table, &device);
-        assert_put_chars_io_request(&msg, &caller, b"bytes");
+        assert_put_chars_io_request(&msg, &caller, &[0x41, 0xC3, 0xA9, 0xE2, 0x82, 0xAC]);
     }
 
     #[test]

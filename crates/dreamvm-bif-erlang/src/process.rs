@@ -111,8 +111,7 @@ use crate::io_format::{
     bif_io_format_1_shim, bif_io_format_2_shim, bif_io_format_3_shim, bif_io_fwrite_1_shim,
     bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_io_get_chars_2_shim, bif_io_get_chars_3_shim,
     bif_io_get_line_1_shim, bif_io_get_line_2_shim, bif_io_getopts_0_shim, bif_io_getopts_1_shim,
-    bif_io_put_chars_1_shim, bif_io_put_chars_2_shim, bif_io_put_chars_3_shim,
-    bif_io_setopts_1_shim, bif_io_setopts_2_shim,
+    bif_io_put_chars_1_shim, bif_io_put_chars_2_shim, bif_io_setopts_1_shim, bif_io_setopts_2_shim,
 };
 use crate::rand_mod::{
     bif_rand_bytes_1_shim, bif_rand_export_seed_0_shim, bif_rand_jump_0_shim,
@@ -9482,13 +9481,6 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 2,
         cost: crate::io_format::IO_FORMAT_COST,
         func: bif_io_put_chars_2_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "put_chars",
-        arity: 3,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_put_chars_3_shim,
     },
     // --- io:setopts / io:getopts (per-process opts storage, v0.5 Phase 4) ---
     //
