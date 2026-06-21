@@ -1257,17 +1257,29 @@ Items the design deliberately does NOT own (kept here):
   than half-starting a driver it cannot bring up.
   **PRIORITIZED 2026-06-20 (Daniel): an interactive `iex` is UNUSABLE on DREAM
   -- two concrete blockers in this stack:**
-  - **TAB auto-completion FREEZES the VM.** Pressing TAB in `iex` to trigger
-    completion locks DREAM up (a hang/deadlock, not a wrong result). TAB drives
-    the shell's expand path: the tty line-editor (`edlin`/`prim_tty`) sends an
-    expand request to the group's `expand_fun` (Elixir's `IEx.Autocomplete`),
-    which queries the running system. The freeze is almost certainly a
-    deadlock in the interactive io_server / group-leader expand request/response
-    cycle (same CLASS as the etop/eunit GL wedges -- a GL not servicing an
-    `io_request`, or the expand reply never delivered so the reader parks
-    forever). Repro: launch `iex` on DREAM, type a partial name, press TAB.
-    Root-cause the deadlock point (the expand `io_request` op, the
-    `prim_tty:read`/`edlin_expand` round-trip, the reader-park-vs-reply seam).
+  - **TAB auto-completion FREEZES the VM.** Pressing TAB in `iex` locks DREAM
+    up (a hang). ROOT-CAUSE NARROWED (2026-06-20 iex lane, before it wedged --
+    its trace of the group process is the authority): the freeze is NOT in the
+    expand_fun / completion logic and NOT a missing setopts forward (both were
+    early hypotheses, since DISPROVEN): `dream erl` TAB on no-completion input
+    correctly emits the `\x07` beep and recovers (so the group's no/beep path
+    works), and `IEx.Autocomplete.expand` returns `{:no,[],[]}` fine when called
+    in a spawned task. The group-process trace shows the last calls before the
+    freeze are `edlin:edit/5` -> `string:to_graphemes/1` -- i.e. the freeze is
+    in the GROUP's LINE-EDITOR REDRAW / edit_line path, and it is IEX-SPECIFIC
+    (erl's same path recovers). Strong candidate: an infinite loop / unbounded
+    wait in `edlin:edit` + `string:to_graphemes` when re-drawing the line under
+    iex's specific terminal mode after the expand returns (likely shared with
+    the output-formatting bug below -- `string:to_graphemes` is grapheme
+    processing for the redraw). NEXT: continue from the group-process trace
+    (`edlin:edit/5`/`string:to_graphemes/1`); compare DREAM vs OTP on exactly
+    that redraw under the same tty mode; a PTY-driving repro harness exists in
+    the (now-removed) iex worktree's approach -- rebuild a BOUNDED one (`timeout`
+    on every iex spawn -- this is what wedged the lane). SEPARATE (real but NOT
+    the freeze): `io:setopts/1` does not forward `{setopts,Opts}` to the
+    interactive group leader, so `expand_fun` is not installed in the group's
+    `#state` -- an OTP divergence worth fixing on its own, but it does not cause
+    the freeze (the default `edlin_expand` beep path recovers in erl).
   - **Output formatting (whitespace / newlines) is broken** -- iex renders
     weird whitespace + newlines, making it unusable even without completion.
     Likely the tty line-editor's cursor/redraw + `\r\n` handling (the

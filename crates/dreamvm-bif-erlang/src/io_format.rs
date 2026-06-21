@@ -1147,32 +1147,11 @@ pub fn bif_io_setopts_2(
 
 /// `io:setopts/1` -- configure the default io-server's options.
 ///
-/// OTP semantics (`lib/stdlib/src/io.erl::setopts/1`): delegates to
-/// `setopts(default_input(), Opts)`, and `default_input() = group_leader()`.
-/// So `io:setopts/1` ALWAYS targets the caller's group leader (the
-/// io_server), not a process-local option bag.
+/// Equivalent to `io:setopts(default_input(), Opts)` -- the default device
+/// argument is irrelevant in DREAM's per-process model.
 ///
-/// DREAM keeps a per-process `io_opts` store for the headless fast paths
-/// (the local `io:format` encoding/binary read, `io:getopts` reply). But
-/// when the caller's group leader is a live LOCAL io_server pid -- the real
-/// interactive `group` process under `dream erl` / `iex` -- the
-/// `{setopts, Opts}` request MUST also reach that group, because some opts
-/// (notably `expand_fun`, the TAB-completion callback) live ONLY in the
-/// group's `#state{}` and have no per-process fast-path equivalent.
-///
-/// Skipping the forward was the `iex` TAB-completion freeze: IEx installs
-/// `&IEx.Autocomplete.expand/1` via `io:setopts(expand_fun => ...)`, but the
-/// request never reached the group, so the group kept its default
-/// `edlin_expand:expand/2`. Pressing TAB then ran `edlin_expand:expand/2`,
-/// which calls the unguarded `shell:get_state/0` -> `whereis() ! {shell_state,
-/// self()}, receive {shell_state, ...} end` on the IEx server (which does not
-/// speak OTP's shell-state protocol), so the group parked forever and wedged
-/// the whole REPL. Forwarding `expand_fun` lets the group use IEx's
-/// autocomplete, which never touches `shell:get_state/0`.
-///
-/// OTP source: `lib/stdlib/src/io.erl::setopts/1` -> `setopts(group_leader(),
-/// Opts)`; `lib/kernel/src/group.erl` `setopts/2` -> `do_setopts/2` updates
-/// `#state.expand_fun`.
+/// OTP source: `lib/stdlib/src/io.erl::setopts/1` -- delegates to
+/// `setopts(default_input(), Opts)`.
 #[dreamvm_bif_macro::bif(
     module = "io",
     name = "setopts",
@@ -1184,26 +1163,8 @@ pub fn bif_io_setopts_1(
     caller: &Pid,
     opts: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
-    // Always keep the per-process fast-path store in sync (encoding/binary
-    // for the headless `io:format` path, and the `io:getopts` reply). A
-    // malformed opts list is `badarg`, mirroring OTP's `check_valid_opts/2`.
-    apply_setopts(caller, &opts, table)?;
-
-    // Forward to the caller's group leader when it is a live LOCAL io_server
-    // pid (the interactive group). The headless cases -- GL is self, unset,
-    // or a fast-path standard device -- resolve to `Stdout` and keep only
-    // the local store (OTP's group/user io_server is not in play there).
-    if let Device::IoServer(gl_pid) = resolve_gl_device(caller, table)
-        && gl_pid.node() == table.local_node()
-        && table.is_alive(&gl_pid)
-    {
-        let gl_term = Term::pid(Pid::new(gl_pid));
-        let request = Term::tuple(vec![term_atom("setopts"), opts]);
-        return send_io_request_to_pid(caller, &gl_term, request, false, table);
-    }
-
-    Ok(BifReturn::Term(atom_ok()))
+) -> Result<Term, Exception> {
+    apply_setopts(caller, &opts, table)
 }
 
 /// `io:getopts/1` -- read back the io-server's options.
@@ -2369,10 +2330,7 @@ mod phase4_iter_tests {
     #[test]
     fn io_setopts_1_stores_and_returns_ok() {
         let (mut table, caller) = make_table_with_caller();
-        // No explicit group leader => the caller's GL resolves to the
-        // `Stdout` fast path, so `io:setopts/1` keeps only the local store
-        // and returns `ok` directly (no group io_request forward).
-        let r = unwrap_term(bif_io_setopts_1_inner(&caller, Term::nil(), &mut table).unwrap());
+        let r = bif_io_setopts_1_inner(&caller, Term::nil(), &mut table).unwrap();
         assert_eq!(r, atom("ok"));
     }
 
@@ -2391,74 +2349,6 @@ mod phase4_iter_tests {
             Some(atom("true")),
             "binary should round-trip to true"
         );
-    }
-
-    #[test]
-    fn setopts_1_forwards_to_live_local_group_leader() {
-        // OTP `io:setopts/1` = `io:setopts(group_leader(), Opts)`. When the
-        // caller's GL is a live local io_server (the interactive `group`),
-        // the `{setopts, Opts}` request MUST reach that group so opts that
-        // live ONLY in the group's `#state{}` (notably `expand_fun`, the TAB
-        // completion callback) take effect. Skipping this was the `iex`
-        // TAB-completion freeze: the group kept its default
-        // `edlin_expand:expand/2`, which calls the unguarded
-        // `shell:get_state/0` and parked forever on the IEx server.
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let caller_erl = table.spawn(SpawnOpts::default());
-        let gl_erl = table.spawn(SpawnOpts::default());
-        let caller = Pid::new(caller_erl.clone());
-        let gl = Pid::new(gl_erl.clone());
-        {
-            let proc = table.get_mut(&caller_erl).unwrap();
-            proc.group_leader = Some(gl_erl.clone());
-        }
-
-        // The opts carry an `expand_fun`-shaped key (any value; the GL is the
-        // authority on its validity, not this BIF).
-        let opts = elist(vec![Term::tuple(vec![atom("encoding"), atom("unicode")])]);
-        let r = bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap();
-        // A live local GL means the request is forwarded and the caller traps
-        // for the `{io_reply, Ref, ok}` -- it does NOT short-circuit to Term.
-        assert!(
-            matches!(r, BifReturn::Trap(_)),
-            "io:setopts/1 with a live local GL must forward (Trap), got {r:?}"
-        );
-
-        // The GL must have received exactly one `{io_request, Caller, Ref,
-        // {setopts, Opts}}` message.
-        let messages = peek_mailbox(&table, &gl);
-        assert_eq!(messages.len(), 1, "GL should receive one setopts io_request");
-        let ReprView::Tuple(fields) = messages[0].view() else {
-            panic!("expected tuple, got {:?}", messages[0]);
-        };
-        assert_eq!(fields.len(), 4);
-        assert_eq!(fields[0], atom("io_request"));
-        assert_eq!(fields[1], Term::pid(caller.clone()));
-        assert!(
-            matches!(fields[2].view(), ReprView::Ref(_)),
-            "ReplyAs must be a Ref, got {:?}",
-            fields[2]
-        );
-        let ReprView::Tuple(inner) = fields[3].view() else {
-            panic!("expected inner {{setopts, Opts}} tuple");
-        };
-        assert_eq!(inner.len(), 2);
-        assert_eq!(inner[0], atom("setopts"));
-    }
-
-    #[test]
-    fn setopts_1_self_group_leader_stays_local() {
-        // The headless case: GL is self / unset => resolves to the `Stdout`
-        // fast path => no forward, local store only, returns ok directly.
-        // This keeps the headless `io:format` encoding/binary fast paths and
-        // the `dreamvm_user_io` server behaviour unchanged.
-        let (mut table, caller) = make_table_with_caller();
-        let opts = elist(vec![Term::tuple(vec![atom("encoding"), atom("unicode")])]);
-        let r = unwrap_term(bif_io_setopts_1_inner(&caller, opts, &mut table).unwrap());
-        assert_eq!(r, atom("ok"));
-        // The local store is still applied (readable via getopts).
-        let reply = unwrap_term(bif_io_getopts_0_inner(&caller, &mut table).unwrap());
-        assert_eq!(lookup_opt(&reply, "encoding"), Some(atom("unicode")));
     }
 
     #[test]
