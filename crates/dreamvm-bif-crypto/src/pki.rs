@@ -2566,6 +2566,19 @@ fn encode_algorithm_identifier(rec: &Term) -> Result<Vec<u8>, Exception> {
         {
             enc_oid_term(&p[1], &mut body)?;
         }
+        // `{asn1_OPENTYPE, <<DerBytes>>}` -- raw DER params verbatim. Used by the
+        // PKCS-10 codec for AlgorithmIdentifier in CertificationRequestInfo /
+        // CertificationRequest (e.g. `{asn1_OPENTYPE, <<5,0>>}` for NULL params).
+        ReprView::Tuple(p)
+            if p.len() == 2
+                && matches!(p[0].view(), ReprView::Atom(a) if a.atom().as_str() == "asn1_OPENTYPE") =>
+        {
+            if let ReprView::Binary(b) = p[1].view() {
+                body.extend_from_slice(b);
+            } else {
+                return Err(bad());
+            }
+        }
         _ => return Err(bad()),
     }
     let mut out = Vec::new();
@@ -2601,6 +2614,428 @@ fn encode_spki_raw(rec: &Term) -> Result<Vec<u8>, Exception> {
     let mut out = Vec::new();
     enc_tlv(0x30, &body, &mut out);
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Name (rdnSequence) encoder -- shared by CertificationRequestInfo encoder
+// ---------------------------------------------------------------------------
+
+/// Encode a `{utf8String, Value}` / `{printableString, Value}` CHOICE or
+/// a bare charlist (for countryName etc.) into the appropriate DER string TLV.
+///
+/// Encoding rules:
+///   - `{utf8String, Binary}` or `{utf8String, Charlist}` -> UTF8String (0x0c)
+///   - `{printableString, Charlist}` -> PrintableString (0x13)
+///   - `{ia5String, Charlist}` -> IA5String (0x16)
+///   - bare charlist (Erlang string) -> PrintableString (0x13) -- covers
+///     countryName / emailAddress / etc. that OTP keeps as bare charlists
+///   - `{asn1_OPENTYPE, <<Tag, ...>>}` -> raw DER bytes verbatim
+fn enc_atav_value(val: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    match val.view() {
+        // {utf8String, Value} -- Value may be a binary or a charlist.
+        ReprView::Tuple(f)
+            if f.len() == 2
+                && matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "utf8String") =>
+        {
+            let bytes = term_to_latin1_bytes(&f[1]).ok_or_else(bad)?;
+            enc_tlv(0x0c, &bytes, buf);
+            Ok(())
+        }
+        // {printableString, Value}
+        ReprView::Tuple(f)
+            if f.len() == 2
+                && matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "printableString") =>
+        {
+            let bytes = term_to_latin1_bytes(&f[1]).ok_or_else(bad)?;
+            enc_tlv(0x13, &bytes, buf);
+            Ok(())
+        }
+        // {ia5String, Value}
+        ReprView::Tuple(f)
+            if f.len() == 2
+                && matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ia5String") =>
+        {
+            let bytes = term_to_latin1_bytes(&f[1]).ok_or_else(bad)?;
+            enc_tlv(0x16, &bytes, buf);
+            Ok(())
+        }
+        // {teletexString, Value}
+        ReprView::Tuple(f)
+            if f.len() == 2
+                && matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "teletexString") =>
+        {
+            let bytes = term_to_latin1_bytes(&f[1]).ok_or_else(bad)?;
+            enc_tlv(0x14, &bytes, buf);
+            Ok(())
+        }
+        // {asn1_OPENTYPE, <<DerBytes>>} -- raw verbatim DER.
+        ReprView::Tuple(f)
+            if f.len() == 2
+                && matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "asn1_OPENTYPE") =>
+        {
+            if let ReprView::Binary(b) = f[1].view() {
+                buf.extend_from_slice(b);
+                Ok(())
+            } else {
+                Err(bad())
+            }
+        }
+        // bare charlist (e.g. countryName "US") -> PrintableString
+        _ => {
+            let bytes = term_to_latin1_bytes(val).ok_or_else(bad)?;
+            enc_tlv(0x13, &bytes, buf);
+            Ok(())
+        }
+    }
+}
+
+/// Convert an Erlang charlist or binary term to its byte representation.
+/// Returns `None` for non-string, non-binary terms.
+fn term_to_latin1_bytes(t: &Term) -> Option<Vec<u8>> {
+    match t.view() {
+        ReprView::Binary(b) => Some(b.to_vec()),
+        _ => {
+            // Try to extract as a charlist (list of non-negative small integers).
+            let mut result = Vec::new();
+            let mut cur = t.clone();
+            loop {
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(h, tl) => {
+                        match h.view() {
+                            ReprView::Int(n) if (0..=255).contains(&n) => result.push(n as u8),
+                            _ => return None,
+                        }
+                        cur = tl.clone();
+                    }
+                    _ => return None,
+                }
+            }
+            Some(result)
+        }
+    }
+}
+
+/// Encode a single `{AttributeTypeAndValue, OID, Value}` into DER
+/// `SEQUENCE { OID, Value }`.
+fn enc_atav(atav: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = atav.view() else {
+        return Err(bad());
+    };
+    if f.len() != 3
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "AttributeTypeAndValue")
+    {
+        return Err(bad());
+    }
+    let mut body = Vec::new();
+    enc_oid_term(&f[1], &mut body)?;
+    enc_atav_value(&f[2], &mut body)?;
+    enc_tlv(0x30, &body, buf);
+    Ok(())
+}
+
+/// Encode a `{rdnSequence, [[ATAV, ...], ...]}` Name into
+/// `SEQUENCE OF SET OF SEQUENCE { OID, Value }`.
+///
+/// Each inner list becomes a `SET OF` (tag 0x31). The overall SEQUENCE (0x30)
+/// wraps the result. OTP produces `SEQUENCE OF SET`, so the outer wrapper is
+/// always present.
+///
+/// OTP source: `PKIX1Explicit-2009:enc_Name`, `enc_RDNSequence`,
+/// `enc_RelativeDistinguishedName`.
+fn enc_name(name: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(parts) = name.view() else {
+        return Err(bad());
+    };
+    if parts.len() != 2
+        || !matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "rdnSequence")
+    {
+        return Err(bad());
+    }
+    // parts[1] is a list of RDNs; each RDN is a list of ATAVs.
+    let mut seq_body = Vec::new();
+    let mut rdns_cur = parts[1].clone();
+    loop {
+        match rdns_cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                // head is a list of ATAVs
+                let mut set_body = Vec::new();
+                let mut atav_cur = head.clone();
+                loop {
+                    match atav_cur.view() {
+                        ReprView::Nil => break,
+                        ReprView::Cons(ah, at) => {
+                            enc_atav(ah, &mut set_body)?;
+                            atav_cur = at.clone();
+                        }
+                        _ => return Err(bad()),
+                    }
+                }
+                enc_tlv(0x31, &set_body, &mut seq_body);
+                rdns_cur = tail.clone();
+            }
+            _ => return Err(bad()),
+        }
+    }
+    enc_tlv(0x30, &seq_body, out);
+    Ok(())
+}
+
+/// Encode a `CertificationRequestInfo` record into DER.
+///
+/// Input shape: `{'CertificationRequestInfo', Version, Subject, SPKI, Attributes}`
+/// where:
+///   - `Version` = `0` (integer) or `v1` (atom)
+///   - `Subject` = `{rdnSequence, [[ATAV]]}`
+///   - `SPKI` = `{'SubjectPublicKeyInfo', AlgId, KeyDer}` (raw SPKI record, same as `der_encode/2` input)
+///   - `Attributes` = `[]` (empty list, encoded as empty SET `[0]`)
+///
+/// Output: DER SEQUENCE { version INTEGER, subject Name, subjectPKInfo SPKI, attributes [0] SET }
+///
+/// OTP source: `PKCS-10:enc_CertificationRequestInfo`.
+fn encode_certification_request_info(rec: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = rec.view() else {
+        return Err(bad());
+    };
+    if f.len() != 5
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "CertificationRequestInfo")
+    {
+        return Err(bad());
+    }
+    let mut body = Vec::new();
+
+    // version INTEGER (0 or v1 atom)
+    match f[1].view() {
+        ReprView::Int(0) => enc_tlv(0x02, &[0x00], &mut body),
+        ReprView::Atom(a) if a.atom().as_str() == "v1" => enc_tlv(0x02, &[0x00], &mut body),
+        _ => return Err(bad()),
+    }
+
+    // subject Name
+    enc_name(&f[2], &mut body)?;
+
+    // subjectPKInfo SubjectPublicKeyInfo
+    let spki_der = encode_spki_raw(&f[3])?;
+    body.extend_from_slice(&spki_der);
+
+    // attributes [0] IMPLICIT SET OF Attribute
+    // When empty ([] or empty list), encode as `[0]` (tag 0xa0, length 0).
+    let attrs_is_empty = matches!(f[4].view(), ReprView::Nil)
+        || matches!(f[4].view(), ReprView::Tuple(t) if t.is_empty());
+    if attrs_is_empty {
+        // [0] context-tagged IMPLICIT empty SET
+        enc_tlv(0xa0, &[], &mut body);
+    } else {
+        return Err(bad()); // non-empty attributes not supported
+    }
+
+    let mut out = Vec::new();
+    enc_tlv(0x30, &body, &mut out);
+    Ok(out)
+}
+
+/// Encode a `CertificationRequest` record into DER.
+///
+/// Input shape:
+/// `{'CertificationRequest', TBSRecord, SigAlgRecord, <<SigBytes>>}`
+/// where `TBSRecord` is a `CertificationRequestInfo` record and
+/// `SigAlgRecord` is an `AlgorithmIdentifier` record (same shape as
+/// `enc_algorithm_identifier` input).
+///
+/// OTP source: `PKCS-10:enc_CertificationRequest`.
+fn encode_certification_request(rec: &Term) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let ReprView::Tuple(f) = rec.view() else {
+        return Err(bad());
+    };
+    if f.len() != 4
+        || !matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "CertificationRequest")
+    {
+        return Err(bad());
+    }
+
+    // certificationRequestInfo
+    let tbs_der = encode_certification_request_info(&f[1])?;
+
+    // signatureAlgorithm AlgorithmIdentifier
+    let alg_der = encode_algorithm_identifier(&f[2])?;
+
+    // signature BIT STRING
+    let ReprView::Binary(sig_bytes) = f[3].view() else {
+        return Err(bad());
+    };
+    let mut sig_bitstr = Vec::with_capacity(sig_bytes.len() + 1);
+    sig_bitstr.push(0x00); // unused bits
+    sig_bitstr.extend_from_slice(sig_bytes);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&tbs_der);
+    body.extend_from_slice(&alg_der);
+    enc_tlv(0x03, &sig_bitstr, &mut body);
+
+    let mut out = Vec::new();
+    enc_tlv(0x30, &body, &mut out);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// CertificationRequest / CertificationRequestInfo DER decoder
+// ---------------------------------------------------------------------------
+
+/// Decode a `CertificationRequest` DER into the OTP ASN.1-generated record
+/// shape produced by `'PKCS-10':decode('CertificationRequest', Der)`:
+///
+/// ```erlang
+/// {'CertificationRequest',
+///  {'CertificationRequestInfo', v1,
+///    {rdnSequence, [[{'AttributeTypeAndValue', OID, Value}]]},
+///    {'CertificationRequestInfo_subjectPKInfo',
+///      {'CertificationRequestInfo_subjectPKInfo_algorithm', OID, {asn1_OPENTYPE, <<Params>>}},
+///      <<KeyDer>>},
+///    []},
+///  {'CertificationRequest_signatureAlgorithm', OID, {asn1_OPENTYPE, <<Params>>}},
+///  <<SigBytes>>}
+/// ```
+///
+/// OTP source: `PKCS-10:decode/2`, generated by `asn1ct` from `PKCS-10.asn1`.
+fn decode_certification_request(der: &[u8]) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    // CertificationRequest ::= SEQUENCE { tbs, sigAlg, sig }
+    let body = der_seq(der).map_err(|_| bad())?;
+
+    // certificationRequestInfo SEQUENCE
+    let tbs_tlv = der_tlv(body).map_err(|_| bad())?;
+    if tbs_tlv.tag != 0x30 {
+        return Err(bad());
+    }
+    let tbs_term = decode_csr_tbs_info(tbs_tlv.content).map_err(|_| bad())?;
+    let after_tbs = tbs_tlv.total;
+
+    // signatureAlgorithm AlgorithmIdentifier
+    let alg_tlv = der_tlv(&body[after_tbs..]).map_err(|_| bad())?;
+    if alg_tlv.tag != 0x30 {
+        return Err(bad());
+    }
+    let sig_alg =
+        decode_csr_alg_identifier("CertificationRequest_signatureAlgorithm", alg_tlv.content)
+            .map_err(|_| bad())?;
+    let after_alg = after_tbs + alg_tlv.total;
+
+    // signature BIT STRING
+    let (sig_bytes, _) = der_bit_str(&body[after_alg..]).map_err(|_| bad())?;
+
+    Ok(Term::tuple(vec![
+        Term::atom(Atom::from_utf8(b"CertificationRequest").expect("ascii")),
+        tbs_term,
+        sig_alg,
+        Term::binary(sig_bytes.to_vec()),
+    ]))
+}
+
+/// Decode a `CertificationRequestInfo` SEQUENCE body into the OTP record shape.
+fn decode_csr_tbs_info(body: &[u8]) -> Result<Term, DerErr> {
+    let mut pos = 0;
+
+    // version INTEGER (0 -> v1)
+    let ver_tlv = der_tlv(&body[pos..])?;
+    if ver_tlv.tag != 0x02 {
+        return Err(DerErr);
+    }
+    let version_term = Term::atom(Atom::from_utf8(b"v1").expect("ascii"));
+    pos += ver_tlv.total;
+
+    // subject Name (SEQUENCE OF)
+    let name_tlv = der_tlv(&body[pos..])?;
+    if name_tlv.tag != 0x30 {
+        return Err(DerErr);
+    }
+    let subject_term = name_term(name_tlv.content)?;
+    pos += name_tlv.total;
+
+    // subjectPKInfo SubjectPublicKeyInfo
+    let spki_tlv = der_tlv(&body[pos..])?;
+    if spki_tlv.tag != 0x30 {
+        return Err(DerErr);
+    }
+    let spki_term = decode_csr_spki(spki_tlv.content)?;
+    pos += spki_tlv.total;
+
+    // attributes [0] IMPLICIT SET -- may be absent or empty.
+    // OTP returns an empty list `[]` for the attributes field.
+    let _pos = pos; // consumed above; remaining bytes are attributes (ignored)
+
+    Ok(Term::tuple(vec![
+        Term::atom(Atom::from_utf8(b"CertificationRequestInfo").expect("ascii")),
+        version_term,
+        subject_term,
+        spki_term,
+        Term::nil(),
+    ]))
+}
+
+/// Decode the SubjectPublicKeyInfo inside a CertificationRequestInfo into the
+/// OTP shape `{'CertificationRequestInfo_subjectPKInfo', AlgRecord, <<KeyDer>>}`.
+fn decode_csr_spki(spki_body: &[u8]) -> Result<Term, DerErr> {
+    // AlgorithmIdentifier SEQUENCE
+    let alg_tlv = der_tlv(spki_body)?;
+    if alg_tlv.tag != 0x30 {
+        return Err(DerErr);
+    }
+    let alg_term = decode_csr_alg_identifier(
+        "CertificationRequestInfo_subjectPKInfo_algorithm",
+        alg_tlv.content,
+    )?;
+    let after_alg = alg_tlv.total;
+
+    // subjectPublicKey BIT STRING -> raw bytes (unused-bits stripped)
+    let (key_bytes, _) = der_bit_str(&spki_body[after_alg..])?;
+
+    Ok(Term::tuple(vec![
+        Term::atom(Atom::from_utf8(b"CertificationRequestInfo_subjectPKInfo").expect("ascii")),
+        alg_term,
+        Term::binary(key_bytes.to_vec()),
+    ]))
+}
+
+/// Decode an AlgorithmIdentifier inside a CSR into
+/// `{RecordName, OID, {asn1_OPENTYPE, <<ParamsDer>>}}`.
+///
+/// The PKCS-10 generated code wraps all parameters as `{asn1_OPENTYPE, <<_>>}`,
+/// even for the common `NULL` case (OTP verifies this: `{asn1_OPENTYPE, <<5,0>>}`
+/// for RSA/SHA algorithms). This differs from the cert path where the same
+/// AlgorithmIdentifier is decoded using OTP-PKIX which unwraps NULL.
+fn decode_csr_alg_identifier(record_name: &str, body: &[u8]) -> Result<Term, DerErr> {
+    // OID
+    let oid_tlv = der_tlv(body)?;
+    if oid_tlv.tag != 0x06 {
+        return Err(DerErr);
+    }
+    let oid_term = oid_bytes_to_term(oid_tlv.content);
+    let after_oid = oid_tlv.total;
+
+    // Parameters (optional) -- keep raw DER as {asn1_OPENTYPE, <<_>>}
+    let params_term = if after_oid < body.len() {
+        let params_tlv = der_tlv(&body[after_oid..])?;
+        let raw_bytes: Vec<u8> = body[after_oid..after_oid + params_tlv.total].to_vec();
+        Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"asn1_OPENTYPE").expect("ascii")),
+            Term::binary(raw_bytes),
+        ])
+    } else {
+        Term::atom(Atom::from_utf8(b"asn1_NOVALUE").expect("ascii"))
+    };
+
+    Ok(Term::tuple(vec![
+        Term::atom(Atom::from_utf8(record_name.as_bytes()).expect("ascii atom")),
+        oid_term,
+        params_term,
+    ]))
 }
 
 // ---------------------------------------------------------------------------
@@ -2641,6 +3076,12 @@ pub fn bif_der_encode_2(asn1_type: Term, record: Term) -> Result<Term, Exception
         // (`ssh_transport:sign/.../der_encode('ECDSA-Sig-Value', Sval)`,
         // ssh_transport.erl:1719). Inverse of the decode above.
         "ECDSA-Sig-Value" => encode_ecdsa_sig_value(&record)?,
+        // PKCS#10 CSR types -- delegated to pure-Rust DER encoders rather than
+        // the ASN.1-generated `PKCS-10.beam` module that OTP uses (DREAM
+        // intercepts `public_key:der_encode/2` as a Rust BIF so the Erlang
+        // delegation path is unavailable).
+        "CertificationRequestInfo" => encode_certification_request_info(&record)?,
+        "CertificationRequest" => encode_certification_request(&record)?,
         _ => {
             return Err(Exception::error(Term::tuple(vec![
                 Term::atom(atom_badarg().clone()),
@@ -3656,6 +4097,9 @@ pub fn bif_der_decode_2(asn1_type: Term, der_bin: Term) -> Result<Term, Exceptio
         // (`ssh_transport:verify/.../der_decode('ECDSA-Sig-Value', Sig)`,
         // ssh_transport.erl:1691). Returns `{'ECDSA-Sig-Value', R, S}`.
         "ECDSA-Sig-Value" => decode_ecdsa_sig_value(&der),
+        // PKCS#10 CSR type -- pure-Rust decoder returning the OTP ASN.1-generated
+        // record shape from `'PKCS-10':decode('CertificationRequest', Der)`.
+        "CertificationRequest" => decode_certification_request(&der),
         _ => Err(Exception::error(Term::tuple(vec![
             Term::atom(atom_badarg().clone()),
             Term::tuple(vec![
