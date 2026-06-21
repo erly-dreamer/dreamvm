@@ -11974,16 +11974,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // OTP: `erlang.erl:12109` -> `erts_internal:port_close/1` (NIF).
                 // `erts_internal.erl:202`.
                 ("port_close", 1) => {
+                    // The `erlang:port_close/1` BIF (`erts_internal:port_close/1`)
+                    // does NOT deliver `{Port, closed}` to the owner: OTP calls
+                    // `erts_port_exit(BIF_P, 0, ...)` with the bang-op flag clear
+                    // (`erl_bif_port.c::erts_internal_port_close_1`), and the
+                    // `{Port, closed}` message is only sent on the `send_closed`
+                    // (bang-op) path (`io.c::terminate_port` ->
+                    // `deliver_result(..., am_closed)` guarded by
+                    // `ERTS_PORT_SFLG_SEND_CLOSED`, set only when
+                    // `call_deliver_port_exit` is reached with `bang_op != 0`).
+                    // The `{Port, closed}` ack belongs solely to the bang-op
+                    // `Port ! {Owner, close}` form, handled in `handle_port_bang`.
+                    // `closed_info` here only gates the already-closed -> badarg
+                    // check inside `port_close`; we discard it and send nothing.
                     match dreamvm_port::ops::port_close(args[0].clone(), port_table, &handle) {
-                        Ok((result_term, closed_info)) => {
-                            // Deliver {Port, closed} to the owner mailbox if the
-                            // port was open. OTP delivers this synchronously.
-                            if let Some((port_id, owner_pid)) = closed_info {
-                                let closed_msg = dreamvm_port::ops::port_closed_message(&port_id);
-                                ctx.table.send(&owner_pid, closed_msg);
-                                // Wake the owner if it was waiting on a message.
-                                ctx.wakeups.push(owner_pid);
-                            }
+                        Ok((result_term, _closed_info)) => {
                             Ok(dreamvm_error::BifReturn::Term(result_term))
                         }
                         Err(exc) => Err(exc),
