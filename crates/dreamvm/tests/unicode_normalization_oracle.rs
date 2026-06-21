@@ -898,3 +898,398 @@ fn casefold_folds_ligature_and_capital_sharp_s() {
         "casefold(capital-sharp-s) diverged from OTP"
     );
 }
+
+// ---------------------------------------------------------------------------
+// NFKC/NFKD additional compatibility cases
+// ---------------------------------------------------------------------------
+
+/// NFKC of ff ligature (U+FB00) decomposes to "ff".
+/// OTP 29.0.1: `unicode:characters_to_nfkc_list([16#FB00])` -> `[102,102]`.
+#[test]
+fn nfkc_ff_ligature_to_ff() {
+    let vm = build_vm();
+    assert_norm(
+        &vm,
+        "nfkc_ff",
+        "unicode",
+        "characters_to_nfkc_list",
+        &[cps(&[0xFB00])],
+        list(&[102, 102]),
+    );
+}
+
+/// NFKC of ffl ligature (U+FB03) decomposes to "ffl".
+/// OTP 29.0.1: `unicode:characters_to_nfkc_list([16#FB03])` -> `[102,102,105]`.
+#[test]
+fn nfkc_ffl_ligature_to_ffl() {
+    let vm = build_vm();
+    assert_norm(
+        &vm,
+        "nfkc_ffl",
+        "unicode",
+        "characters_to_nfkc_list",
+        &[cps(&[0xFB03])],
+        list(&[102, 102, 105]),
+    );
+}
+
+/// NFKD of O with double acute (U+0150): compatibility decomposition yields
+/// O (U+004F) + combining double acute (U+030B, ccc=230).
+/// OTP 29.0.1: `unicode:characters_to_nfkd_list([16#0150])` -> `[79,779]`.
+#[test]
+fn nfkd_o_double_acute_decomposes() {
+    let vm = build_vm();
+    assert_norm(
+        &vm,
+        "nfkd_o_dbl_acute",
+        "unicode",
+        "characters_to_nfkd_list",
+        &[cps(&[0x0150])],
+        list(&[79, 779]),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// unicode:bom_to_encoding/1 and encoding_to_bom/1
+// ---------------------------------------------------------------------------
+//
+// Pure-Erlang functions in the loaded `unicode.beam`; driven via
+// `run_scheduled` which enters the bytecode directly (no BIF shadowing
+// involved -- the C BIF table does not export these).
+//
+// OTP 29.0.1 source: `lib/stdlib/src/unicode.erl` `bom_to_encoding/1` and
+// `encoding_to_bom/1`.
+
+/// UTF-8 BOM: `<<239,187,191>>` -> `{utf8, 3}`.
+/// OTP 29.0.1: `unicode:bom_to_encoding(<<239,187,191>>)` -> `{utf8,3}`.
+#[test]
+fn bom_to_encoding_utf8_bom() {
+    let vm = build_vm();
+    let got = vm
+        .run_scheduled(
+            "unicode",
+            "bom_to_encoding",
+            &[Term::binary(vec![239, 187, 191])],
+        )
+        .expect("bom_to_encoding utf8 BOM");
+    match got.view() {
+        ReprView::Tuple(e) if e.len() == 2 => {
+            assert_eq!(to_expect(&e[0]), Expect::Atom("utf8".to_owned()));
+            assert_eq!(to_expect(&e[1]), Expect::Int(3));
+        }
+        other => panic!("bom_to_encoding utf8: expected {{utf8,3}}, got {other:?}"),
+    }
+}
+
+/// UTF-32 big-endian BOM: `<<0,0,254,255>>` -> `{{utf32,big}, 4}`.
+/// OTP 29.0.1: `unicode:bom_to_encoding(<<0,0,254,255>>)` -> `{{utf32,big},4}`.
+#[test]
+fn bom_to_encoding_utf32_be() {
+    let vm = build_vm();
+    let got = vm
+        .run_scheduled(
+            "unicode",
+            "bom_to_encoding",
+            &[Term::binary(vec![0, 0, 254, 255])],
+        )
+        .expect("bom_to_encoding utf32-be");
+    match got.view() {
+        ReprView::Tuple(e) if e.len() == 2 => {
+            // Inner tuple: {utf32, big}
+            match e[0].view() {
+                ReprView::Tuple(inner) if inner.len() == 2 => {
+                    assert_eq!(to_expect(&inner[0]), Expect::Atom("utf32".to_owned()));
+                    assert_eq!(to_expect(&inner[1]), Expect::Atom("big".to_owned()));
+                }
+                other => {
+                    panic!("bom_to_encoding utf32-be inner: expected {{utf32,big}}, got {other:?}")
+                }
+            }
+            assert_eq!(to_expect(&e[1]), Expect::Int(4));
+        }
+        other => panic!("bom_to_encoding utf32-be: expected 2-tuple, got {other:?}"),
+    }
+}
+
+/// UTF-32 little-endian BOM: `<<255,254,0,0>>` -> `{{utf32,little}, 4}`.
+/// OTP 29.0.1: `unicode:bom_to_encoding(<<255,254,0,0>>)` -> `{{utf32,little},4}`.
+#[test]
+fn bom_to_encoding_utf32_le() {
+    let vm = build_vm();
+    let got = vm
+        .run_scheduled(
+            "unicode",
+            "bom_to_encoding",
+            &[Term::binary(vec![255, 254, 0, 0])],
+        )
+        .expect("bom_to_encoding utf32-le");
+    match got.view() {
+        ReprView::Tuple(e) if e.len() == 2 => {
+            match e[0].view() {
+                ReprView::Tuple(inner) if inner.len() == 2 => {
+                    assert_eq!(to_expect(&inner[0]), Expect::Atom("utf32".to_owned()));
+                    assert_eq!(to_expect(&inner[1]), Expect::Atom("little".to_owned()));
+                }
+                other => panic!(
+                    "bom_to_encoding utf32-le inner: expected {{utf32,little}}, got {other:?}"
+                ),
+            }
+            assert_eq!(to_expect(&e[1]), Expect::Int(4));
+        }
+        other => panic!("bom_to_encoding utf32-le: expected 2-tuple, got {other:?}"),
+    }
+}
+
+/// UTF-16 big-endian BOM: `<<254,255>>` -> `{{utf16,big}, 2}`.
+/// OTP 29.0.1: `unicode:bom_to_encoding(<<254,255>>)` -> `{{utf16,big},2}`.
+#[test]
+fn bom_to_encoding_utf16_be() {
+    let vm = build_vm();
+    let got = vm
+        .run_scheduled(
+            "unicode",
+            "bom_to_encoding",
+            &[Term::binary(vec![254, 255])],
+        )
+        .expect("bom_to_encoding utf16-be");
+    match got.view() {
+        ReprView::Tuple(e) if e.len() == 2 => {
+            match e[0].view() {
+                ReprView::Tuple(inner) if inner.len() == 2 => {
+                    assert_eq!(to_expect(&inner[0]), Expect::Atom("utf16".to_owned()));
+                    assert_eq!(to_expect(&inner[1]), Expect::Atom("big".to_owned()));
+                }
+                other => {
+                    panic!("bom_to_encoding utf16-be inner: expected {{utf16,big}}, got {other:?}")
+                }
+            }
+            assert_eq!(to_expect(&e[1]), Expect::Int(2));
+        }
+        other => panic!("bom_to_encoding utf16-be: expected 2-tuple, got {other:?}"),
+    }
+}
+
+/// UTF-16 little-endian BOM: `<<255,254>>` -> `{{utf16,little}, 2}`.
+/// OTP 29.0.1: `unicode:bom_to_encoding(<<255,254>>)` -> `{{utf16,little},2}`.
+#[test]
+fn bom_to_encoding_utf16_le() {
+    let vm = build_vm();
+    let got = vm
+        .run_scheduled(
+            "unicode",
+            "bom_to_encoding",
+            &[Term::binary(vec![255, 254])],
+        )
+        .expect("bom_to_encoding utf16-le");
+    match got.view() {
+        ReprView::Tuple(e) if e.len() == 2 => {
+            match e[0].view() {
+                ReprView::Tuple(inner) if inner.len() == 2 => {
+                    assert_eq!(to_expect(&inner[0]), Expect::Atom("utf16".to_owned()));
+                    assert_eq!(to_expect(&inner[1]), Expect::Atom("little".to_owned()));
+                }
+                other => panic!(
+                    "bom_to_encoding utf16-le inner: expected {{utf16,little}}, got {other:?}"
+                ),
+            }
+            assert_eq!(to_expect(&e[1]), Expect::Int(2));
+        }
+        other => panic!("bom_to_encoding utf16-le: expected 2-tuple, got {other:?}"),
+    }
+}
+
+/// No BOM: `<<65,66,67>>` -> `{latin1, 0}`.
+/// OTP 29.0.1: `unicode:bom_to_encoding(<<"ABC">>)` -> `{latin1,0}`.
+#[test]
+fn bom_to_encoding_no_bom_returns_latin1_zero() {
+    let vm = build_vm();
+    let got = vm
+        .run_scheduled(
+            "unicode",
+            "bom_to_encoding",
+            &[Term::binary(b"ABC".to_vec())],
+        )
+        .expect("bom_to_encoding no bom");
+    match got.view() {
+        ReprView::Tuple(e) if e.len() == 2 => {
+            assert_eq!(to_expect(&e[0]), Expect::Atom("latin1".to_owned()));
+            assert_eq!(to_expect(&e[1]), Expect::Int(0));
+        }
+        other => panic!("bom_to_encoding no-bom: expected {{latin1,0}}, got {other:?}"),
+    }
+}
+
+/// Empty binary: `<<>>` -> `{latin1, 0}`.
+/// OTP 29.0.1: `unicode:bom_to_encoding(<<>>)` -> `{latin1,0}`.
+#[test]
+fn bom_to_encoding_empty_returns_latin1_zero() {
+    let vm = build_vm();
+    let got = vm
+        .run_scheduled("unicode", "bom_to_encoding", &[Term::binary(vec![])])
+        .expect("bom_to_encoding empty");
+    match got.view() {
+        ReprView::Tuple(e) if e.len() == 2 => {
+            assert_eq!(to_expect(&e[0]), Expect::Atom("latin1".to_owned()));
+            assert_eq!(to_expect(&e[1]), Expect::Int(0));
+        }
+        other => panic!("bom_to_encoding empty: expected {{latin1,0}}, got {other:?}"),
+    }
+}
+
+/// `encoding_to_bom/1` for all standard encodings.
+///
+/// OTP 29.0.1:
+///   `encoding_to_bom(utf8)` -> `<<239,187,191>>`
+///   `encoding_to_bom(unicode)` -> `<<239,187,191>>`
+///   `encoding_to_bom(utf16)` -> `<<254,255>>`
+///   `encoding_to_bom({utf16,big})` -> `<<254,255>>`
+///   `encoding_to_bom({utf16,little})` -> `<<255,254>>`
+///   `encoding_to_bom(utf32)` -> `<<0,0,254,255>>`
+///   `encoding_to_bom({utf32,big})` -> `<<0,0,254,255>>`
+///   `encoding_to_bom({utf32,little})` -> `<<255,254,0,0>>`
+///   `encoding_to_bom(latin1)` -> `<<>>`
+#[test]
+fn encoding_to_bom_all_encodings() {
+    let vm = build_vm();
+    fn atom(s: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
+    }
+    fn enc_tuple(tag: &str, end: &str) -> Term {
+        Term::tuple(vec![atom(tag), atom(end)])
+    }
+
+    let cases: &[(&str, Term, &[u8])] = &[
+        ("utf8", atom("utf8"), &[239, 187, 191]),
+        ("unicode", atom("unicode"), &[239, 187, 191]),
+        ("utf16", atom("utf16"), &[254, 255]),
+        ("utf16-big", enc_tuple("utf16", "big"), &[254, 255]),
+        ("utf16-little", enc_tuple("utf16", "little"), &[255, 254]),
+        ("utf32", atom("utf32"), &[0, 0, 254, 255]),
+        ("utf32-big", enc_tuple("utf32", "big"), &[0, 0, 254, 255]),
+        (
+            "utf32-little",
+            enc_tuple("utf32", "little"),
+            &[255, 254, 0, 0],
+        ),
+        ("latin1", atom("latin1"), &[]),
+    ];
+
+    for (label, enc_term, expected_bytes) in cases {
+        let got = vm
+            .run_scheduled("unicode", "encoding_to_bom", std::slice::from_ref(enc_term))
+            .unwrap_or_else(|e| panic!("encoding_to_bom({label}) raised: {e:?}"));
+        assert_eq!(
+            to_expect(&got),
+            Expect::Bin(expected_bytes.to_vec()),
+            "encoding_to_bom({label}) diverged from OTP 29.0.1"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// unicode_util:is_whitespace/1 -- full whitespace category matrix
+// ---------------------------------------------------------------------------
+
+/// Extended `unicode_util:is_whitespace/1` matrix covering all the Unicode
+/// whitespace categories.
+///
+/// OTP 29.0.1 (Unicode 17.0): codepoints in categories Zs/Zl/Zp plus ASCII
+/// control whitespace (0009-000D) and NEL (0085) are whitespace. FEFF (BOM /
+/// ZWNBSP) and ZWSP (200B) are NOT whitespace even though they are
+/// space-adjacent in tables.
+///
+/// OTP probe: `unicode_util:is_whitespace(CP)` for each codepoint below.
+#[test]
+fn is_whitespace_extended_matrix() {
+    let vm = build_vm();
+    let cases: &[(i64, bool)] = &[
+        (0x0009, true),  // HT
+        (0x000A, true),  // LF
+        (0x000B, true),  // VT
+        (0x000C, true),  // FF
+        (0x000D, true),  // CR
+        (0x0020, true),  // SPACE
+        (0x0085, true),  // NEL
+        (0x00A0, true),  // NO-BREAK SPACE
+        (0x1680, true),  // OGHAM SPACE MARK
+        (0x2000, true),  // EN QUAD
+        (0x2001, true),  // EM QUAD
+        (0x2002, true),  // EN SPACE
+        (0x2003, true),  // EM SPACE
+        (0x2028, true),  // LINE SEPARATOR
+        (0x2029, true),  // PARAGRAPH SEPARATOR
+        (0x202F, true),  // NARROW NO-BREAK SPACE
+        (0x205F, true),  // MEDIUM MATHEMATICAL SPACE
+        (0x3000, true),  // IDEOGRAPHIC SPACE
+        (0xFEFF, false), // BOM / ZERO WIDTH NO-BREAK SPACE -- NOT whitespace
+        (0x200B, false), // ZERO WIDTH SPACE -- NOT whitespace
+        (0x0041, false), // LATIN CAPITAL LETTER A
+    ];
+    for &(cp, expected) in cases {
+        let got = vm
+            .run_scheduled("unicode_util", "is_whitespace", &[Term::int(cp)])
+            .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
+        let got_bool = matches!(to_expect(&got), Expect::Atom(ref s) if s == "true");
+        assert_eq!(
+            got_bool, expected,
+            "is_whitespace({cp:#x}) diverged from OTP 29.0.1 (expected {expected})"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// unicode_util:uppercase/lowercase -- Greek sigma context
+// ---------------------------------------------------------------------------
+
+/// Greek lowercase sigma (U+03C3) uppercases to uppercase sigma (U+03A3 = 931).
+/// Final sigma (U+03C2) also uppercases to U+03A3 (no context sensitivity in
+/// `unicode_util:uppercase/1`; context mapping is caller's responsibility).
+/// OTP 29.0.1: `uppercase([16#03C3])` -> `[931]`;
+///   `uppercase([16#03C2])` -> `[931]`.
+#[test]
+fn uppercase_greek_sigma_variants() {
+    let vm = build_vm();
+    let got = flatten_cps(
+        &vm.run_scheduled("unicode_util", "uppercase", &[cps(&[0x03C3])])
+            .expect("uppercase sigma"),
+    );
+    assert_eq!(got, vec![931], "uppercase(sigma U+03C3) diverged from OTP");
+
+    let got = flatten_cps(
+        &vm.run_scheduled("unicode_util", "uppercase", &[cps(&[0x03C2])])
+            .expect("uppercase final-sigma"),
+    );
+    assert_eq!(
+        got,
+        vec![931],
+        "uppercase(final-sigma U+03C2) diverged from OTP"
+    );
+}
+
+/// Greek uppercase sigma (U+03A3 = 931) lowercases to lowercase sigma (U+03C3 = 963).
+/// OTP 29.0.1: `lowercase([16#03A3])` -> `[963]`.
+#[test]
+fn lowercase_greek_capital_sigma() {
+    let vm = build_vm();
+    let got = flatten_cps(
+        &vm.run_scheduled("unicode_util", "lowercase", &[cps(&[0x03A3])])
+            .expect("lowercase SIGMA"),
+    );
+    assert_eq!(got, vec![963], "lowercase(SIGMA U+03A3) diverged from OTP");
+}
+
+/// Casefold of uppercase sigma -> lowercase sigma (not final sigma).
+/// OTP 29.0.1: `casefold([16#03A3])` -> `[963]`.
+#[test]
+fn casefold_uppercase_sigma_to_lowercase() {
+    let vm = build_vm();
+    let got = flatten_cps(
+        &vm.run_scheduled("unicode_util", "casefold", &[cps(&[0x03A3])])
+            .expect("casefold SIGMA"),
+    );
+    assert_eq!(
+        got,
+        vec![963],
+        "casefold(SIGMA U+03A3) diverged from OTP: must fold to lowercase sigma, not final"
+    );
+}

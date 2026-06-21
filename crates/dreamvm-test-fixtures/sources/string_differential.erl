@@ -71,7 +71,17 @@
     prefix_nomatch/0,
     replace_all/0,
     reverse_combining/0,
-    dynamic_apply_loaded_module/0
+    dynamic_apply_loaded_module/0,
+    uppercase_sigma/0,
+    lowercase_sigma_upper/0,
+    uppercase_final_sigma/0,
+    casefold_final_sigma/0,
+    uppercase_dz_digraph/0,
+    find_after_emoji/0,
+    find_after_combining/0,
+    replace_all_result_shape/0,
+    equal_nfc_decomposed/0,
+    equal_nfd_decomposed/0
 ]).
 
 %% --- dynamic apply into a loaded BEAM module (apply-opcode regression) ---
@@ -255,3 +265,54 @@ replace_all() -> string:replace(<<"a.b.c">>, <<".">>, <<"-">>, all).
 
 %% OTP 29.0.1: [[769,97]]  (reverse keeps grapheme clusters intact, reordered)
 reverse_combining() -> string:reverse([$a, 16#301]).
+
+%% --- additional case mapping: Greek sigma ---
+
+%% OTP 29.0.1: <<206,163>>  (sigma U+03C3 -> uppercase sigma U+03A3)
+uppercase_sigma() ->
+    string:uppercase(unicode:characters_to_binary([16#03C3])).
+
+%% OTP 29.0.1: <<207,131>>  (uppercase sigma U+03A3 -> lowercase sigma U+03C3)
+lowercase_sigma_upper() ->
+    string:lowercase(unicode:characters_to_binary([16#03A3])).
+
+%% OTP 29.0.1: <<206,163>>  (final sigma U+03C2 uppercases to U+03A3, same as U+03C3)
+uppercase_final_sigma() ->
+    string:uppercase(unicode:characters_to_binary([16#03C2])).
+
+%% OTP 29.0.1: <<207,131>>  (casefold final sigma -> lowercase sigma, NOT final sigma)
+casefold_final_sigma() ->
+    string:casefold(unicode:characters_to_binary([16#03C2])).
+
+%% OTP 29.0.1: <<199,132>>  (DZ digraph U+01C6 uppercases to DZ U+01C4 = <<199,132>>)
+uppercase_dz_digraph() ->
+    string:uppercase(unicode:characters_to_binary([16#01C6])).
+
+%% --- string:find on grapheme/codepoint boundaries ---
+
+%% OTP 29.0.1: <<120,121,122>>  (find "xy" after an emoji codepoint)
+find_after_emoji() ->
+    Str = unicode:characters_to_binary([16#1F600, $x, $y, $z]),
+    string:find(Str, <<"xy">>).
+
+%% OTP 29.0.1: <<98,99>>  (find "bc" after a combining-mark grapheme)
+find_after_combining() ->
+    Str = unicode:characters_to_binary([16#0061, 16#0301, $b, $c]),
+    string:find(Str, <<"bc">>).
+
+%% --- string:replace result shape ---
+
+%% OTP 29.0.1: [<<"a">>,<<"-">>,<<"b">>,<<"-">>,<<"c">>]
+%%   (replace all commas; result is a list of binaries)
+replace_all_result_shape() ->
+    string:replace(<<"a,b,c">>, <<",">>, <<"-">>, all).
+
+%% --- string:equal/4 with NFC/NFD normalization ---
+
+%% OTP 29.0.1: true  (a+acute NFC == precomposed a-acute)
+equal_nfc_decomposed() ->
+    string:equal(<<97,204,129>>, <<195,161>>, false, nfc).
+
+%% OTP 29.0.1: true  (same pair, NFD normalization)
+equal_nfd_decomposed() ->
+    string:equal(<<97,204,129>>, <<195,161>>, false, nfd).

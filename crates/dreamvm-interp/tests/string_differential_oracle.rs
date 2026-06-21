@@ -313,3 +313,54 @@ fn split_lexemes_find_prefix_replace() {
     // reverse keeps each grapheme cluster intact; one cluster here -> [[97,769]]
     check(&h, "reverse_combining", list(vec![ints(&[97, 769])]));
 }
+
+// ---------------------------------------------------------------------------
+// Greek sigma case mapping: uppercase/lowercase/casefold context
+// ---------------------------------------------------------------------------
+
+#[test]
+fn greek_sigma_case_mapping() {
+    let h = harness();
+    // U+03C3 lowercase sigma -> uppercase U+03A3 = <<206,163>>.
+    check(&h, "uppercase_sigma", bin_bytes(&[206, 163]));
+    // U+03A3 uppercase sigma -> lowercase U+03C3 = <<207,131>>.
+    check(&h, "lowercase_sigma_upper", bin_bytes(&[207, 131]));
+    // U+03C2 final sigma -> uppercase U+03A3 (no context distinction here).
+    check(&h, "uppercase_final_sigma", bin_bytes(&[206, 163]));
+    // U+03C2 casefold -> lowercase sigma U+03C3 (not final sigma).
+    check(&h, "casefold_final_sigma", bin_bytes(&[207, 131]));
+    // U+01C6 DZ digraph uppercases to DZ U+01C4 = <<199,132>>.
+    check(&h, "uppercase_dz_digraph", bin_bytes(&[199, 132]));
+}
+
+// ---------------------------------------------------------------------------
+// string:find on grapheme / codepoint boundaries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn find_on_grapheme_boundaries() {
+    let h = harness();
+    // find "xy" starting after emoji codepoint (4-byte UTF-8 prefix).
+    check(&h, "find_after_emoji", bin("xyz"));
+    // find "bc" starting after a+combining-acute grapheme cluster.
+    check(&h, "find_after_combining", bin("bc"));
+}
+
+// ---------------------------------------------------------------------------
+// string:replace result shape and string:equal/4 normalization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn replace_result_shape_and_equal_normalization() {
+    let h = harness();
+    // replace/4 all commas: result is a list of binaries.
+    check(
+        &h,
+        "replace_all_result_shape",
+        list(vec![bin("a"), bin("-"), bin("b"), bin("-"), bin("c")]),
+    );
+    // equal/4 with nfc: a + combining acute == precomposed a-acute.
+    check(&h, "equal_nfc_decomposed", atom("true"));
+    // equal/4 with nfd: same pair, NFD normalization path.
+    check(&h, "equal_nfd_decomposed", atom("true"));
+}
