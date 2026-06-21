@@ -29,10 +29,15 @@
 //! - A **closed** descriptor returns `{error, einval}` (the NIF's CLOSED state
 //!   arm), matching the `sync`/`datasync`/`write` shims here.
 //!
-//! So DREAM raises `badarg` (the `Exception`) only for a non-integer offset/
-//! length or a malformed fd term, and returns the value `{error, einval}` for
-//! the negative / unknown-advise / closed cases. Genuine syscall failures map
-//! the errno to its posix atom.
+//! The wrapper's `catch error:badarg -> {error, badarg}` means a non-integer
+//! offset/length is the **value** `{error, badarg}`, NOT a raised exception:
+//! raising would crash the calling `file_io_server` gen_server before it
+//! delivers the reply (the caller would see `{error, terminated}` and a dead
+//! handle). So DREAM returns `{error, badarg}` as a value for a non-integer
+//! offset/length, `{error, einval}` for the negative / unknown-advise / closed
+//! cases, and reserves a raised `badarg` for a malformed fd term only (which
+//! never reaches this layer through the io_server). Genuine syscall failures
+//! map the errno to its posix atom.
 //!
 //! ## Async dispatch
 //!
@@ -96,10 +101,16 @@ pub(crate) fn advise(
     length_term: &Term,
     advise_term: &Term,
 ) -> Result<BifReturn, Exception> {
-    // Non-integer Offset/Length raises badarg (the NIF's `enif_is_number`
-    // check, demoted to `{error, badarg}` by the wrapper's catch).
-    let offset = signed_offset_arg(offset_term).ok_or_else(Exception::badarg_no_interner)?;
-    let length = signed_offset_arg(length_term).ok_or_else(Exception::badarg_no_interner)?;
+    // Non-integer Offset/Length -> the VALUE {error, badarg} (the NIF's
+    // `enif_is_number` check, demoted to `{error, badarg}` by the wrapper's
+    // catch). Returning a value, not raising, keeps the io_server alive to
+    // deliver the reply.
+    let (Some(offset), Some(length)) = (
+        signed_offset_arg(offset_term),
+        signed_offset_arg(length_term),
+    ) else {
+        return Ok(BifReturn::Term(badarg_value()));
+    };
 
     // Negative Offset/Length -> {error, einval} (value, not exception).
     if offset < 0 || length < 0 {
@@ -154,10 +165,13 @@ pub(crate) fn allocate(
     offset_term: &Term,
     length_term: &Term,
 ) -> Result<BifReturn, Exception> {
-    // Non-integer Offset/Length raises badarg (the NIF's `enif_is_number`
-    // check, demoted to `{error, badarg}` by the wrapper's catch).
-    let offset = signed_offset_arg(offset_term).ok_or_else(Exception::badarg_no_interner)?;
-    let length = signed_offset_arg(length_term).ok_or_else(Exception::badarg_no_interner)?;
+    // Non-integer Offset/Length -> the VALUE {error, badarg} (see advise).
+    let (Some(offset), Some(length)) = (
+        signed_offset_arg(offset_term),
+        signed_offset_arg(length_term),
+    ) else {
+        return Ok(BifReturn::Term(badarg_value()));
+    };
 
     // Negative Offset/Length -> {error, einval} (value, not exception).
     if offset < 0 || length < 0 {
@@ -264,6 +278,14 @@ fn atom_einval() -> Atom {
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
     Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
+}
+
+/// The `{error, badarg}` VALUE returned by `prim_file:advise/4` / `allocate/3`
+/// on a non-integer offset/length. OTP's wrappers catch the NIF's badarg and
+/// return it as a value (`prim_file.erl:274-289`); raising would crash the
+/// calling `file_io_server` before it delivers the reply.
+fn badarg_value() -> Term {
+    error_term(Atom::from_utf8(b"badarg").expect("static atom"))
 }
 
 /// Map a `rustix::io::Errno` to a posix `Atom`.
@@ -422,12 +444,22 @@ mod tests {
     }
 
     #[test]
-    fn advise_non_integer_offset_raises_badarg() {
+    fn advise_non_integer_offset_is_badarg_value_not_raise() {
+        // OTP's prim_file:advise/4 wrapper catches the NIF badarg and returns
+        // the VALUE {error, badarg} (`prim_file.erl:274`). It must NOT raise:
+        // raising crashes the calling file_io_server before it delivers the
+        // reply, so the caller sees {error, terminated} and a dead handle.
         let _guard = rt().enter();
         let (fd, _tmp) = open_temp_fd();
-        let err = advise(&fd, &atom("not_an_int"), &int(0), &atom("normal"))
-            .expect_err("non-integer offset must raise");
-        assert!(is_badarg(&err), "non-integer offset -> badarg");
+        let result = unwrap_bif(
+            advise(&fd, &atom("not_an_int"), &int(0), &atom("normal"))
+                .expect("non-integer offset must return a value, not raise"),
+        );
+        assert_eq!(
+            result,
+            error_term(Atom::from_utf8(b"badarg").expect("atom")),
+            "non-integer offset -> {{error, badarg}} value"
+        );
     }
 
     #[test]
@@ -512,12 +544,21 @@ mod tests {
     }
 
     #[test]
-    fn allocate_non_integer_length_raises_badarg() {
+    fn allocate_non_integer_length_is_badarg_value_not_raise() {
+        // OTP's prim_file:allocate/3 wrapper catches the NIF badarg and returns
+        // the VALUE {error, badarg} (`prim_file.erl:282`). Raising would crash
+        // the calling file_io_server before it delivers the reply.
         let _guard = rt().enter();
         let (fd, _tmp) = open_temp_fd();
-        let err =
-            allocate(&fd, &int(0), &atom("not_an_int")).expect_err("non-integer length must raise");
-        assert!(is_badarg(&err), "non-integer length -> badarg");
+        let result = unwrap_bif(
+            allocate(&fd, &int(0), &atom("not_an_int"))
+                .expect("non-integer length must return a value, not raise"),
+        );
+        assert_eq!(
+            result,
+            error_term(Atom::from_utf8(b"badarg").expect("atom")),
+            "non-integer length -> {{error, badarg}} value"
+        );
     }
 
     #[test]

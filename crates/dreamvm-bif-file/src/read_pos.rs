@@ -51,9 +51,11 @@ use erly_symbols::Atom;
 /// the OTP NIF shim; the NIF-boundary contract is the plain read semantics
 /// DREAM implements here.
 pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<BifReturn, Exception> {
+    // A malformed Size (non-integer, negative) is the VALUE {error, badarg},
+    // not a raise -- OTP's prim_file:read/2 catches badarg. See badarg_value.
     let size: usize = match size_term.view() {
         ReprView::Int(n) if n >= 0 => n as usize,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Ok(BifReturn::Term(badarg_value())),
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
@@ -114,7 +116,16 @@ fn blocking_read(file: &File, size: usize) -> Term {
 /// - atom `cur` or `{cur, N}` -> seek relative to current position.
 /// - atom `eof` or `{eof, N}` -> seek relative to end of file.
 pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn, Exception> {
-    let seek_from = parse_location(location_term)?;
+    // OTP's `prim_file:position/2` wraps the seek in `try ... catch
+    // error:badarg -> {error, badarg}` (`prim_file.erl:306-320`): a malformed
+    // `Location` (bad mark atom, non-integer offset, wrong shape) is returned
+    // as the VALUE `{error, badarg}`, never raised. Raising here would crash
+    // the calling `file_io_server` gen_server, so every later op on the handle
+    // sees `{error, terminated}` -- a silent BEAM divergence. Keep the badarg
+    // as a value.
+    let Some(seek_from) = parse_location(location_term) else {
+        return Ok(BifReturn::Term(badarg_value()));
+    };
 
     let handle = crate::handles::extract_handle(fd_term)?;
     let file = {
@@ -152,7 +163,13 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn
 /// cast; we'll get `EINVAL` if the value is negative") so the kernel produces
 /// the same `EINVAL`. Rejecting it here with `badarg` instead crashed the
 /// io-server -- the caller observed `{error, terminated}`.
-fn parse_location(loc: &Term) -> Result<rustix::fs::SeekFrom, Exception> {
+///
+/// Returns `None` for a malformed `Location` (bad mark atom, non-integer
+/// offset, wrong shape). The caller turns that into the VALUE `{error, badarg}`
+/// rather than raising, matching OTP's `try ... catch error:badarg ->
+/// {error, badarg}` wrapper (`prim_file.erl:306-320`): a `badarg` raise here
+/// would crash the `file_io_server` and the handle would go `terminated`.
+fn parse_location(loc: &Term) -> Option<rustix::fs::SeekFrom> {
     match loc.view() {
         // bare integer: absolute seek (`position(Fd, N)` -> `position(Fd, {bof, N})`).
         // The offset may exceed the i61 immediate range (boxed bignum); OTP
@@ -160,34 +177,33 @@ fn parse_location(loc: &Term) -> Result<rustix::fs::SeekFrom, Exception> {
         // bignum-aware extractor rather than matching only ReprView::Int.
         // A negative N flows through as a wrapped `u64` -> EINVAL at lseek.
         ReprView::Int(_) | ReprView::BigInt(_) => {
-            let n = crate::signed_offset_arg(loc).ok_or_else(Exception::badarg_no_interner)?;
-            Ok(rustix::fs::SeekFrom::Start(n as u64))
+            let n = crate::signed_offset_arg(loc)?;
+            Some(rustix::fs::SeekFrom::Start(n as u64))
         }
         // {bof, N} or {cur, N} or {eof, N}
         ReprView::Tuple(elems) if elems.len() == 2 => {
             let ReprView::Atom(mark_atom) = elems[0].view() else {
-                return Err(Exception::badarg_no_interner());
+                return None;
             };
             let mark = mark_atom.atom().as_str();
-            let offset =
-                crate::signed_offset_arg(&elems[1]).ok_or_else(Exception::badarg_no_interner)?;
+            let offset = crate::signed_offset_arg(&elems[1])?;
             match mark {
                 // A negative `bof` offset is forwarded to lseek (-> EINVAL),
                 // matching OTP -- not rejected here as badarg.
-                "bof" => Ok(rustix::fs::SeekFrom::Start(offset as u64)),
-                "cur" => Ok(rustix::fs::SeekFrom::Current(offset)),
-                "eof" => Ok(rustix::fs::SeekFrom::End(offset)),
-                _ => Err(Exception::badarg_no_interner()),
+                "bof" => Some(rustix::fs::SeekFrom::Start(offset as u64)),
+                "cur" => Some(rustix::fs::SeekFrom::Current(offset)),
+                "eof" => Some(rustix::fs::SeekFrom::End(offset)),
+                _ => None,
             }
         }
         // bare atom: bof, cur, eof
         ReprView::Atom(a) => match a.atom().as_str() {
-            "bof" => Ok(rustix::fs::SeekFrom::Start(0)),
-            "cur" => Ok(rustix::fs::SeekFrom::Current(0)),
-            "eof" => Ok(rustix::fs::SeekFrom::End(0)),
-            _ => Err(Exception::badarg_no_interner()),
+            "bof" => Some(rustix::fs::SeekFrom::Start(0)),
+            "cur" => Some(rustix::fs::SeekFrom::Current(0)),
+            "eof" => Some(rustix::fs::SeekFrom::End(0)),
+            _ => None,
         },
-        _ => Err(Exception::badarg_no_interner()),
+        _ => None,
     }
 }
 
@@ -304,6 +320,17 @@ fn atom_ok() -> Term {
 
 fn atom_eof() -> Term {
     Term::atom(Atom::from_utf8(b"eof").expect("static atom"))
+}
+
+/// The `{error, badarg}` VALUE returned by `prim_file` ops on malformed args.
+///
+/// OTP's `prim_file:read/2`, `position/2`, `pread/2,3`, `pwrite/2,3` all wrap
+/// their body in `try ... catch error:badarg -> {error, badarg}`
+/// (`prim_file.erl`), so a malformed argument is a RETURNED value, never a
+/// raised exception. Raising would crash the calling `file_io_server`
+/// gen_server, leaving the handle `terminated` -- a silent BEAM divergence.
+pub(crate) fn badarg_value() -> Term {
+    error_term(Atom::from_utf8(b"badarg").expect("static atom"))
 }
 
 /// The closed-descriptor error reason.
@@ -543,6 +570,46 @@ mod tests {
             assert_eq!(term_tag(&elems[1]), "einval", "{result:?}");
         } else {
             panic!("expected {{error, einval}} tuple, got {result:?}");
+        }
+    }
+
+    #[test]
+    fn position_bad_location_is_badarg_value_not_raise() {
+        // OTP's `prim_file:position/2` wraps the seek in `try ... catch
+        // error:badarg -> {error, badarg}` (`prim_file.erl:306-320`): a
+        // malformed Location returns the VALUE `{error, badarg}`, it does NOT
+        // raise. Raising would crash the calling file_io_server gen_server, so
+        // `file:position(Fd, {bogus,0})` would surface `{error, terminated}`
+        // and the handle would be dead. Probed on OTP 29.0.1:
+        // `file:position(Fd, {bogus,0})` -> `{error, badarg}` and the handle
+        // still works afterward.
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+
+        let bad_specs = [
+            // {bogus, 0} -- unknown mark atom
+            Term::tuple(vec![
+                Term::atom(Atom::from_utf8(b"bogus").expect("atom")),
+                Term::from(0i64),
+            ]),
+            // {bof, not_int} -- non-integer offset
+            Term::tuple(vec![
+                Term::atom(Atom::from_utf8(b"bof").expect("atom")),
+                Term::atom(Atom::from_utf8(b"not_int").expect("atom")),
+            ]),
+            // bare bad atom
+            Term::atom(Atom::from_utf8(b"bogus_atom").expect("atom")),
+        ];
+        for loc in &bad_specs {
+            let result = unwrap_bif(
+                position(&fd, loc).expect("position must return a value, never raise badarg"),
+            );
+            if let ReprView::Tuple(elems) = result.view() {
+                assert_eq!(term_tag(&elems[0]), "error", "{loc:?} -> {result:?}");
+                assert_eq!(term_tag(&elems[1]), "badarg", "{loc:?} -> {result:?}");
+            } else {
+                panic!("expected {{error, badarg}} tuple for {loc:?}, got {result:?}");
+            }
         }
     }
 

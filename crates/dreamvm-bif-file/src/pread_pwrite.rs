@@ -57,11 +57,18 @@ pub(crate) fn pread3(
     // large integer offset (ADR 0013). Size stays Int-only: a read size beyond
     // i61 is an unallocatable >1 EB request that both OTP (system_limit) and
     // DREAM reject -- never a real value.
-    let offset: u64 =
-        crate::unsigned_offset_arg(offset_term).ok_or_else(Exception::badarg_no_interner)?;
+    // A malformed Offset/Size is the VALUE {error, badarg}, not a raise -- OTP's
+    // prim_file:pread/3 catches badarg (see badarg_value). A *negative* integer
+    // offset is NOT badarg: it casts to a large u64 and the pread(2) syscall
+    // returns EINVAL -> {error, einval}, matching position/2 (probed OTP 29.0.1:
+    // prim_file:pread(Fd, -1, 2) -> {error, einval}).
+    let Some(offset) = crate::signed_offset_arg(offset_term) else {
+        return Ok(BifReturn::Term(badarg_value()));
+    };
+    let offset = offset as u64;
     let size: usize = match size_term.view() {
         ReprView::Int(n) if n >= 0 => n as usize,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return Ok(BifReturn::Term(badarg_value())),
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
@@ -113,9 +120,12 @@ fn blocking_pread_once(file: &File, offset: u64, size: usize) -> Term {
 /// Each `{Offset, Size}` pair is read independently; individual EOF becomes
 /// the atom `eof` in the result list; the first I/O error aborts the call.
 pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<BifReturn, Exception> {
-    // Parse the [{Offset, Size}] list eagerly to catch shape errors before
-    // the async task runs (consistent with OTP's `catch error:badarg` guard).
-    let pairs = parse_loc_nums(loc_nums_term)?;
+    // Parse the [{Offset, Size}] list eagerly to catch shape errors before the
+    // async task runs. A bad shape is the VALUE {error, badarg}, not a raise --
+    // OTP's prim_file:pread/2 catches badarg (see badarg_value).
+    let Some(pairs) = parse_loc_nums(loc_nums_term) else {
+        return Ok(BifReturn::Term(badarg_value()));
+    };
 
     let handle = crate::handles::extract_handle(fd_term)?;
     let Some(file) = clone_file(handle)? else {
@@ -130,7 +140,10 @@ pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<BifReturn, 
 }
 
 /// Parse `[{Offset :: non_neg_integer(), Size :: non_neg_integer()}]`.
-fn parse_loc_nums(term: &Term) -> Result<Vec<(u64, usize)>, Exception> {
+///
+/// Returns `None` on any shape error; the caller turns that into the VALUE
+/// `{error, badarg}` rather than raising (OTP's `catch error:badarg` guard).
+fn parse_loc_nums(term: &Term) -> Option<Vec<(u64, usize)>> {
     let mut pairs = Vec::new();
     let mut cur = term;
     loop {
@@ -138,24 +151,23 @@ fn parse_loc_nums(term: &Term) -> Result<Vec<(u64, usize)>, Exception> {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
                 let ReprView::Tuple(elems) = cell_h.view() else {
-                    return Err(Exception::badarg_no_interner());
+                    return None;
                 };
                 if elems.len() != 2 {
-                    return Err(Exception::badarg_no_interner());
+                    return None;
                 }
-                let offset = crate::unsigned_offset_arg(&elems[0])
-                    .ok_or_else(Exception::badarg_no_interner)?;
+                let offset = crate::unsigned_offset_arg(&elems[0])?;
                 let size = match elems[1].view() {
                     ReprView::Int(n) if n >= 0 => n as usize,
-                    _ => return Err(Exception::badarg_no_interner()),
+                    _ => return None,
                 };
                 pairs.push((offset, size));
                 cur = cell_t;
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            _ => return None,
         }
     }
-    Ok(pairs)
+    Some(pairs)
 }
 
 /// Execute the pread list: each pair independently; first error aborts.
@@ -212,9 +224,18 @@ pub(crate) fn pwrite3(
     offset_term: &Term,
     data_term: &Term,
 ) -> Result<BifReturn, Exception> {
-    let offset: u64 =
-        crate::unsigned_offset_arg(offset_term).ok_or_else(Exception::badarg_no_interner)?;
-    let data = flatten_iolist(data_term).ok_or_else(Exception::badarg_no_interner)?;
+    // A malformed Offset/Data is the VALUE {error, badarg}, not a raise -- OTP's
+    // prim_file:pwrite/3 catches badarg (see badarg_value). A *negative* integer
+    // offset is NOT badarg: it casts to a large u64 and the pwrite(2) syscall
+    // returns EINVAL -> {error, einval} (probed OTP 29.0.1:
+    // prim_file:pwrite(Fd, -1, <<"x">>) -> {error, einval}).
+    let Some(offset) = crate::signed_offset_arg(offset_term) else {
+        return Ok(BifReturn::Term(badarg_value()));
+    };
+    let offset = offset as u64;
+    let Some(data) = flatten_iolist(data_term) else {
+        return Ok(BifReturn::Term(badarg_value()));
+    };
 
     let handle = crate::handles::extract_handle(fd_term)?;
     let Some(file) = clone_file(handle)? else {
@@ -266,7 +287,11 @@ fn blocking_pwrite_loop(file: &File, mut offset: u64, data: &[u8]) -> Term {
 /// Failure shape: `{error, {SuccessCount, Reason}}` where `SuccessCount` is
 /// the number of pairs that succeeded before the failure.
 pub(crate) fn pwrite2(fd_term: &Term, loc_bytes_term: &Term) -> Result<BifReturn, Exception> {
-    let pairs = parse_loc_bytes(loc_bytes_term)?;
+    // A bad [{Offset, IOData}] shape is the VALUE {error, badarg}, not a raise
+    // -- OTP's prim_file:pwrite/2 catches badarg (see badarg_value).
+    let Some(pairs) = parse_loc_bytes(loc_bytes_term) else {
+        return Ok(BifReturn::Term(badarg_value()));
+    };
 
     let handle = crate::handles::extract_handle(fd_term)?;
     let Some(file) = clone_file(handle)? else {
@@ -281,7 +306,10 @@ pub(crate) fn pwrite2(fd_term: &Term, loc_bytes_term: &Term) -> Result<BifReturn
 }
 
 /// Parse `[{Offset, IOData}]`, flattening IOData eagerly.
-fn parse_loc_bytes(term: &Term) -> Result<Vec<(u64, Vec<u8>)>, Exception> {
+///
+/// Returns `None` on any shape error; the caller turns that into the VALUE
+/// `{error, badarg}` rather than raising (OTP's `catch error:badarg` guard).
+fn parse_loc_bytes(term: &Term) -> Option<Vec<(u64, Vec<u8>)>> {
     let mut pairs = Vec::new();
     let mut cur = term;
     loop {
@@ -289,21 +317,20 @@ fn parse_loc_bytes(term: &Term) -> Result<Vec<(u64, Vec<u8>)>, Exception> {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
                 let ReprView::Tuple(elems) = cell_h.view() else {
-                    return Err(Exception::badarg_no_interner());
+                    return None;
                 };
                 if elems.len() != 2 {
-                    return Err(Exception::badarg_no_interner());
+                    return None;
                 }
-                let offset = crate::unsigned_offset_arg(&elems[0])
-                    .ok_or_else(Exception::badarg_no_interner)?;
-                let data = flatten_iolist(&elems[1]).ok_or_else(Exception::badarg_no_interner)?;
+                let offset = crate::unsigned_offset_arg(&elems[0])?;
+                let data = flatten_iolist(&elems[1])?;
                 pairs.push((offset, data));
                 cur = cell_t;
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            _ => return None,
         }
     }
-    Ok(pairs)
+    Some(pairs)
 }
 
 /// Execute the pwrite list: each pair in order; first error aborts with
@@ -590,6 +617,17 @@ fn error_term(reason: Atom) -> Term {
     Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
 }
 
+/// The `{error, badarg}` VALUE returned by `prim_file:pread/pwrite` on a
+/// malformed argument (bad offset, non-integer size, bad `[{Off, _}]` shape).
+///
+/// OTP's `prim_file:pread/2,3` and `pwrite/2,3` wrap their body in
+/// `try ... catch error:badarg -> {error, badarg}` (`prim_file.erl`): the
+/// badarg is a RETURNED value, never a raise. Raising would crash the calling
+/// `file_io_server` gen_server and the handle would go `terminated`.
+fn badarg_value() -> Term {
+    error_term(Atom::from_utf8(b"badarg").expect("static atom"))
+}
+
 fn ok_binary(bytes: Vec<u8>) -> Term {
     Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
@@ -776,15 +814,56 @@ mod tests {
     }
 
     #[test]
-    fn pwrite3_negative_offset_is_badarg() {
-        // parse fails before I/O -- no runtime needed.
+    fn pwrite3_negative_offset_is_einval_value_not_raise() {
+        // A negative integer offset is NOT badarg: it casts to a large u64 and
+        // the pwrite(2) syscall returns EINVAL -> {error, einval} as a VALUE
+        // (probed OTP 29.0.1: prim_file:pwrite(Fd, -1, <<"x">>) -> {error,
+        // einval}). It must NOT raise -- raising would crash the file_io_server.
+        let _guard = rt().enter();
         let (fd, _tmp) = open_temp_fd();
         let offset = Term::from(-1i64);
         let data = Term::binary(b"x".to_vec());
-        assert!(
-            pwrite3(&fd, &offset, &data).is_err(),
-            "negative offset must be badarg"
-        );
+        let result = unwrap_bif(pwrite3(&fd, &offset, &data).expect("must return a value"));
+        if let ReprView::Tuple(elems) = result.view() {
+            assert_eq!(term_tag(&elems[0]), "error", "{result:?}");
+            assert_eq!(term_tag(&elems[1]), "einval", "{result:?}");
+        } else {
+            panic!("expected {{error, einval}} value, got {result:?}");
+        }
+    }
+
+    #[test]
+    fn pwrite3_non_integer_offset_is_badarg_value_not_raise() {
+        // A non-integer offset IS badarg, but as a VALUE {error, badarg}, not a
+        // raise -- OTP's prim_file:pwrite/3 catches badarg. Raising crashes the
+        // calling file_io_server (handle -> terminated).
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+        let offset = Term::atom(Atom::from_utf8(b"not_int").expect("atom"));
+        let data = Term::binary(b"x".to_vec());
+        let result = unwrap_bif(pwrite3(&fd, &offset, &data).expect("must return a value"));
+        if let ReprView::Tuple(elems) = result.view() {
+            assert_eq!(term_tag(&elems[0]), "error", "{result:?}");
+            assert_eq!(term_tag(&elems[1]), "badarg", "{result:?}");
+        } else {
+            panic!("expected {{error, badarg}} value, got {result:?}");
+        }
+    }
+
+    #[test]
+    fn pread3_non_integer_size_is_badarg_value_not_raise() {
+        // A non-integer Size is the VALUE {error, badarg}, never a raise.
+        let _guard = rt().enter();
+        let (fd, _tmp) = open_temp_fd();
+        let offset = Term::from(0i64);
+        let size = Term::atom(Atom::from_utf8(b"not_int").expect("atom"));
+        let result = unwrap_bif(pread3(&fd, &offset, &size).expect("must return a value"));
+        if let ReprView::Tuple(elems) = result.view() {
+            assert_eq!(term_tag(&elems[0]), "error", "{result:?}");
+            assert_eq!(term_tag(&elems[1]), "badarg", "{result:?}");
+        } else {
+            panic!("expected {{error, badarg}} value, got {result:?}");
+        }
     }
 
     #[test]
