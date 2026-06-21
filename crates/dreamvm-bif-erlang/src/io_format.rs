@@ -131,10 +131,19 @@ enum Device {
 /// Use [`classify_device_3`] for the arity-3 form (which also handles the
 /// `standard_io`/`user` -> GL alias) and `resolve_gl_device` for arity-1/2.
 fn classify_device(device: &Term) -> Device {
-    if let ReprView::Atom(a) = device.view()
-        && a.atom().as_str() == "standard_error"
-    {
-        return Device::Stderr;
+    if let ReprView::Atom(a) = device.view() {
+        match a.atom().as_str() {
+            "standard_error" => return Device::Stderr,
+            // DREAM-private sentinels: `dreamvm_user_io`'s headless io_server
+            // uses these as its host sink so its own `io:put_chars` writes the
+            // already-down-coded bytes straight to fd 1 / fd 2 without
+            // re-entering the `standard_io` -> group_leader resolution (which
+            // would route the server's write back through the io_protocol and
+            // dead-lock). They never appear in user code.
+            "dreamvm_host_stdout" => return Device::Stdout,
+            "dreamvm_host_stderr" => return Device::Stderr,
+            _ => {}
+        }
     }
     // Detect {file_descriptor, prim_file, _}: the tuple shape returned by
     // DREAM's prim_file:open/2 BIF. Route writes directly to the underlying
@@ -225,6 +234,46 @@ fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Devic
         && a.atom().as_str() == "standard_io"
     {
         return resolve_gl_device(caller, table);
+    }
+    classify_device(device)
+}
+
+/// Resolve a `io:put_chars/2` device argument, mirroring OTP's `io:request/3`
+/// (`lib/stdlib/src/io.erl`): `standard_io` aliases `group_leader()` and any
+/// other atom name is resolved via `whereis/1`, forwarding the write to that
+/// registered io_server. Routing through the io_server matters because the
+/// server applies the device's encoding -- on a `latin1` device (the
+/// `-noshell` default for both `standard_io` and `standard_error`) it
+/// down-codes a unicode payload to single bytes / `\x{HEX}` escapes. The raw
+/// host-stdout/stderr fast path in [`put_chars_to`] bypasses that down-coding,
+/// so `standard_io` / `standard_error` MUST resolve to their io_server pids.
+///
+/// Returns the `Device::IoServer` variant when the device names a live local
+/// io_server; otherwise falls back to [`classify_device`] (a `{file_descriptor,
+/// prim_file, _}` fd tuple, or a non-registered device that has no server to
+/// down-code through).
+fn resolve_put_chars_device(device: &Term, caller: &Pid, table: &ProcessTable) -> Device {
+    if let ReprView::Atom(a) = device.view() {
+        // `standard_io` is OTP's alias for `group_leader()`.
+        if a.atom().as_str() == "standard_io" {
+            return resolve_gl_device(caller, table);
+        }
+        // Any other atom is a registered-name reference (`standard_error`,
+        // `user`, a custom io_server). Resolve via whereis and forward to a
+        // live local process so it applies its device encoding. A remote /
+        // dead / unregistered name falls through to the raw classification.
+        if let Some(dreamvm_process::RegName::Pid(p)) = table.whereis_name(a)
+            && p.node() == table.local_node()
+            && table.is_alive(&p)
+            // OTP's `execute_request(Pid, ...) when Pid =:= self()` refuses to
+            // send an io_request to self (`{ErrorTag, calling_self}`). An
+            // io_server resolving its OWN registered name must not message
+            // itself; fall through to the raw host write of its already-encoded
+            // bytes instead.
+            && &p != caller.inner()
+        {
+            return Device::IoServer(p);
+        }
     }
     classify_device(device)
 }
@@ -1056,7 +1105,17 @@ pub fn bif_io_put_chars_2(
         let bytes = iodata_to_bytes(&chars)?;
         return put_chars_to_io_pid(caller, &device, bytes, table);
     }
-    put_chars_to(classify_device(&device), &chars).map(BifReturn::Term)
+    match resolve_put_chars_device(&device, caller, table) {
+        // A standard / registered device that resolves to a live io_server:
+        // forward through the io_protocol so the server applies its device
+        // encoding (the latin1 down-coding the raw fast path skips).
+        Device::IoServer(server_pid) => {
+            let bytes = iodata_to_bytes(&chars)?;
+            let server_term = Term::pid(Pid::new(server_pid));
+            put_chars_to_io_pid(caller, &server_term, bytes, table)
+        }
+        device => put_chars_to(device, &chars).map(BifReturn::Term),
+    }
 }
 
 /// `io:put_chars/3` -- write IoData to Device with explicit Encoding.
@@ -1092,7 +1151,14 @@ pub fn bif_io_put_chars_3(
         let bytes = iodata_to_bytes(&chars)?;
         return put_chars_to_io_pid(caller, &device, bytes, table);
     }
-    put_chars_to(classify_device(&device), &chars).map(BifReturn::Term)
+    match resolve_put_chars_device(&device, caller, table) {
+        Device::IoServer(server_pid) => {
+            let bytes = iodata_to_bytes(&chars)?;
+            let server_term = Term::pid(Pid::new(server_pid));
+            put_chars_to_io_pid(caller, &server_term, bytes, table)
+        }
+        device => put_chars_to(device, &chars).map(BifReturn::Term),
+    }
 }
 
 // ---------------------------------------------------------------------------

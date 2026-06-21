@@ -129,13 +129,13 @@ ensure_kernel_io() ->
 
 -spec start() -> pid().
 start() ->
-    Pid = spawn(?MODULE, loop, [?DEFAULT_OPTS, standard_io]),
+    Pid = spawn(?MODULE, loop, [?DEFAULT_OPTS, dreamvm_host_stdout]),
     register(user, Pid),
     Pid.
 
 -spec start_link() -> {ok, pid()}.
 start_link() ->
-    Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS, standard_io]),
+    Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS, dreamvm_host_stdout]),
     register(user, Pid),
     {ok, Pid}.
 
@@ -151,13 +151,13 @@ start_link() ->
 %% (`register(standard_error, self())`).
 -spec start_standard_error() -> pid().
 start_standard_error() ->
-    Pid = spawn(?MODULE, loop, [?DEFAULT_OPTS, standard_error]),
+    Pid = spawn(?MODULE, loop, [?DEFAULT_OPTS, dreamvm_host_stderr]),
     register(standard_error, Pid),
     Pid.
 
 -spec start_standard_error_link() -> {ok, pid()}.
 start_standard_error_link() ->
-    Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS, standard_error]),
+    Pid = spawn_link(?MODULE, loop, [?DEFAULT_OPTS, dreamvm_host_stderr]),
     register(standard_error, Pid),
     {ok, Pid}.
 
@@ -269,7 +269,7 @@ effective_terminal_mode(Mode, _IsTTY) -> Mode.
 %% Main receive loop. Opts is a proplist of current io_server options; Device
 %% is the host sink (`standard_io` -> stdout, `standard_error` -> stderr) every
 %% put_chars routes to.
--spec loop([{atom(), term()}], standard_io | standard_error) -> no_return().
+-spec loop([{atom(), term()}], dreamvm_host_stdout | dreamvm_host_stderr) -> no_return().
 loop(Opts, Device) ->
     receive
         %% -- output requests --------------------------------------------------
@@ -410,17 +410,20 @@ reply(From, ReplyAs, Reply) ->
 
 %% Write IoData (binary, charlist, iolist) to the configured host sink.
 %%
-%% DREAM is headless: there is no real TTY driver. The fastest path to the
-%% host's stdout/stderr is `io:put_chars/2` with the `standard_io` /
-%% `standard_error` device atom -- DREAM's io_format BIF intercept
-%% short-circuits both to `std::io::stdout` / `std::io::stderr` without a
-%% further io_server round-trip (`classify_device` in io_format.rs).
+%% DREAM is headless: there is no real TTY driver. `Device` is one of the
+%% DREAM-private sentinels `dreamvm_host_stdout` / `dreamvm_host_stderr`, which
+%% `classify_device` (io_format.rs) maps straight to `std::io::stdout` /
+%% `std::io::stderr`.
 %%
-%% No self-loop: `io:put_chars(standard_error, _)` is a BIF intercept that
-%% writes straight to host fd 2; it does NOT resolve `whereis(standard_error)`
-%% and re-enter this server. The `standard_io` device resolves to this
-%% process's group leader, which is self (a registered server has no explicit
-%% GL), so DREAM takes the fast path straight to host stdout.
+%% No self-loop: `io:put_chars/2` on a *named device* (`standard_io`,
+%% `standard_error`, `user`) now resolves through the io_protocol -- `standard_io`
+%% aliases `group_leader()` and the others resolve via `whereis/1` -- so writing
+%% this server's host output via those names would route the request back into
+%% an io_server (this one, or its GL) and dead-lock. The private sentinels are
+%% NOT registered names and are NOT the `standard_io` alias, so they bypass the
+%% resolution and reach the raw host fd directly. The `Bytes` have already been
+%% down-coded to the device encoding by `encode_for_device`, so the raw write is
+%% byte-correct.
 write_chars(Device, Chars, Encoding) ->
     Bytes = encode_for_device(Chars, Encoding),
     try io:put_chars(Device, Bytes) catch _:_ -> ok end,

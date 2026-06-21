@@ -22,10 +22,12 @@
 //! ## Encoding discipline
 //!
 //! Both VMs run with `ELIXIR_ERL_OPTIONS=+fnu` so the source file and the I/O
-//! device agree on UTF-8. The battery deliberately compares unicode *values*
-//! as codepoint lists rather than relying on `inspect`'s latin1-device escape
-//! rendering, which is a terminal-write artifact (DREAM emits valid UTF-8 where
-//! a latin1 device would escape) -- not an Elixir-stdlib value divergence.
+//! device agree on UTF-8. The battery compares unicode *values* as codepoint
+//! lists (`String.to_charlist`) so each assertion pins the stdlib result
+//! directly rather than going through `inspect`'s latin1-device escape render.
+//! (DREAM's device write path now down-codes to the latin1 standard_io device
+//! byte-for-byte with OTP -- see `dream_elixir_io_latin1_diff` -- so the render
+//! would match too; codepoint lists keep the failure message legible.)
 //!
 //! ## Why `#[ignore]`
 //!
