@@ -314,6 +314,12 @@ fn normalize(stdout: &str) -> String {
 /// drained while boot driver still alive"); that shutdown-ordering nuance is a
 /// separate, documented item orthogonal to the peer state machine, which this
 /// test proves is byte-faithful.
+// Heavy (~40-50s) SCTP/TCP diameter peer-session differential that boots a full
+// supervision tree and an OTP oracle node. Under the default `cargo test
+// --workspace` sweep it contends with the other daemon/socket tests and
+// intermittently times out (passes reliably in isolation). Gate it to the heavy
+// acceptance path (`just acceptance`) so it does not flake the default validation.
+#[ignore = "heavy diameter daemon differential; run via just acceptance"]
 #[test]
 fn dream_diameter_peer_session_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
