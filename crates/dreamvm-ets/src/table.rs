@@ -554,7 +554,11 @@ pub struct Table {
     /// atom.
     pub(crate) id: u64,
 
-    /// Optional atom name (only set when `named_table` option was given).
+    /// The table's creation-name: the `ets:new/2` first arg, recorded for
+    /// EVERY table as the `ets:info(T, name)` value (updated by `rename/2`).
+    /// This is metadata only -- by-name LOOKUP lives in `EtsRegistry::named`,
+    /// populated solely for `named_table` tables. `None` only for the
+    /// registry's own unit-test tables that build a `Table` directly.
     pub(crate) name: Option<Term>,
 
     /// The owning process's canonical PID.
@@ -1669,11 +1673,14 @@ impl Table {
             AccessMode::Protected => "protected",
             AccessMode::Private => "private",
         };
-        // `ets:info(T, name)` returns the table's name atom (the new/2 name for
-        // named tables, the most recent `rename/2` name otherwise). DREAM only
-        // stores a name for named and renamed tables today; a never-renamed
-        // unnamed table reports `undefined` (it does not retain its new/2 name).
-        // OTP source: `erl_db.c::ets_info_2` `am_name` case.
+        // `ets:info(T, name)` returns the table's name atom: the `ets:new/2`
+        // creation-name for EVERY table (named or not), updated by `rename/2`.
+        // OTP `erl_db.c::ets_info_2` `am_name` reads `tb->common.the_name`,
+        // which `ets_new_2` sets from the first arg unconditionally -- so an
+        // unnamed `ets:new(myname, [])` reports `myname` here even though it is
+        // not reachable by that name. Every table built via `new_table` carries
+        // a `Some(name)`; the `undefined` fallback covers only the registry's
+        // own unit-test tables that construct a `Table` with `None` directly.
         let name_term = self.name.clone().unwrap_or_else(|| atom_term("undefined"));
         // `ets:info(T, heir)` -- the heir pid or `none` (erl_db.c am_heir case).
         let heir_term = match &self.options.heir {

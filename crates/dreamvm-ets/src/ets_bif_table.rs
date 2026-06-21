@@ -1094,9 +1094,12 @@ fn tab2file_write(
         .tab2file_meta(tab, caller)
         .map_err(|e| e.into_exception())?;
 
-    // Header name: the table's name atom for named tables, else `undefined`
-    // (DREAM does not retain an unnamed table's new/2 name, matching
-    // ets:info(T, name) -> undefined for never-renamed unnamed tables).
+    // Header name: the table's creation-name atom, carried for EVERY table
+    // (named or not), matching `ets:info(T, name)` and OTP's tab2file header
+    // (the dump header is the `ets:info(Tab)` proplist, whose `name` is the
+    // creation-name even for an unnamed table). `file2tab` restores it as the
+    // creation-name of an unnamed table when `named_table` is absent. Verified
+    // live against OTP 29.0.1.
     let name_atom = match meta.name.as_ref().map(dreamvm_term::Term::view) {
         Some(ReprView::Atom(idx)) => idx.atom().clone(),
         _ => undefined_atom(),
@@ -3001,11 +3004,12 @@ mod tests {
         assert_eq!(header.protection, erly_ets_snapshot::EtsProtection::Public);
         assert_eq!(header.keypos, 1);
         assert_eq!(header.size, 3);
-        // DREAM does not retain an unnamed table's new/2 name, so the header
-        // name is `undefined` (matching ets:info(T, name) for an unnamed
-        // table). A `named_table` dump would carry the atom name; see
-        // tab2file_named_table_round_trips below.
-        assert_eq!(header.name.as_str(), "undefined");
+        // The header carries the table's creation-name even for an unnamed
+        // table (the fixture's `ets:new(dream_test_table, ...)`), matching OTP's
+        // tab2file header `name` and `ets:info(T, name)`. The `named_table` flag
+        // (asserted in tab2file_named_table_round_trips below) is what
+        // distinguishes a genuinely-named dump; the name atom is always present.
+        assert_eq!(header.name.as_str(), "dream_test_table");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

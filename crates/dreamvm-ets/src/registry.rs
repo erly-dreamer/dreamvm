@@ -51,8 +51,10 @@ fn callback_requested_halt<P: BifProcess + ?Sized>(
 /// registry depending on any ETF/snapshot crate.
 #[derive(Debug, Clone)]
 pub struct Tab2FileMeta {
-    /// The table's name atom term, when it was created `named_table` (or
-    /// renamed); `None` for an unnamed table.
+    /// The table's creation-name atom term (the `ets:new/2` first arg, or the
+    /// `rename/2` name), carried for every table to match OTP's tab2file header
+    /// `name`. `None` only for a registry built without a creation-name (the
+    /// unit-test tables).
     pub name: Option<Term>,
     /// The table type (`set` / `bag` / `duplicate_bag` / `ordered_set`).
     pub table_type: TableType,
@@ -279,12 +281,15 @@ impl EtsRegistry {
         let id = TableId(self.next_id);
         self.next_id += 1;
 
-        let name_term = if opts.named_table {
-            Some(name.clone())
-        } else {
-            None
-        };
-        let table = Table::new(id.0, name_term, owner, opts.clone());
+        // The creation-name (the `ets:new/2` first arg) is stored as table
+        // METADATA for EVERY table -- named or not. `ets:info(T, name)` reports
+        // it (OTP `erl_db.c::ets_info_2` `am_name` reads `tb->common.the_name`,
+        // which `ets_new_2` sets from BIF_ARG_1 unconditionally). It is distinct
+        // from the by-name LOOKUP registry (`self.named`), which is populated
+        // ONLY for `named_table` tables below: an unnamed table records `myname`
+        // for `ets:info` but is NOT reachable as `ets:lookup(myname, K)`.
+        // Verified live against OTP 29.0.1.
+        let table = Table::new(id.0, Some(name.clone()), owner, opts.clone());
         let arc = Arc::new(RwLock::new(table));
 
         if opts.named_table {
@@ -377,9 +382,18 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_1`.
     pub fn delete_table(&mut self, id: TableId) -> Result<(), EtsError> {
         let arc = self.tables.remove(&id).ok_or(EtsError::NoSuchTable)?;
-        // Remove from named index if applicable.
+        // Remove from the by-name LOOKUP registry only for `named_table` tables.
+        // EVERY table now carries a `name` term as `ets:info(T, name)` metadata,
+        // but only a `named_table` was ever inserted into `self.named`. Gating on
+        // `name.is_some()` here would evict a *different* live named table that
+        // happens to share this unnamed table's creation-name -- the exact
+        // collision that broke mnesia disc_copies creation (mnesia makes many
+        // unnamed tables, several sharing a first-arg name with a real named
+        // table). The `name` field is the right key for a genuinely-named table
+        // (rename/2 keeps `name` and the `self.named` entry in lockstep).
         let table = arc.read().unwrap();
-        if let Some(name) = &table.name
+        if table.options.named_table
+            && let Some(name) = &table.name
             && let Some(s) = atom_name_str(name)
         {
             self.named.remove(&s);
@@ -624,9 +638,14 @@ impl EtsRegistry {
         let mut out = Vec::with_capacity(self.tables.len());
         for arc in self.tables.values() {
             let t = arc.read().unwrap();
+            // Crashdump display: a named table shows its atom name; an unnamed
+            // table shows its numeric tid. Gate on `named_table`, not on
+            // `name.is_some()` -- every table now carries a creation-name as
+            // metadata, but the crashdump identifier for an unnamed table is its
+            // tid (mirrors OTP's crashdump `=ets:` slot).
             let name = match &t.name {
-                Some(n) => format!("{n}"),
-                None => format!("{}", t.id),
+                Some(n) if t.options.named_table => format!("{n}"),
+                _ => format!("{}", t.id),
             };
             let owner = format!("{}", t.owner);
             let table_type = match t.options.table_type {
@@ -2245,14 +2264,25 @@ impl EtsRegistry {
     ///
     /// Returns `'$end_of_table'` unchanged when the continuation is exhausted.
     ///
+    /// `ms` may be EITHER a raw (uncompiled) match-spec list OR a compiled-MS
+    /// reference from `ets:match_spec_compile/1`. OTP accepts both forms as the
+    /// second argument (verified live on OTP 29.0.1); a compiled-MS ref is an
+    /// opaque handle, NOT a compilable spec term, so it must be recognised
+    /// directly rather than passed through `compile_match_spec` (which would
+    /// reject the ref as malformed).
+    ///
     /// Raises `error:badarg` if:
-    /// - `ms` is not a valid compilable match-spec.
+    /// - `ms` is neither a compiled-MS ref nor a valid compilable match-spec.
     /// - `cont` is neither a valid DREAM continuation nor `'$end_of_table'`.
     ///
     /// OTP source: `lib/stdlib/src/ets.erl::repair_continuation/2` (line 2348).
     pub fn repair_continuation(&self, cont: &Term, ms: &Term) -> Result<Term, EtsError> {
-        // Validate the match-spec (badarg on malformed spec).
-        compile_match_spec(ms).map_err(|_| EtsError::BadArg)?;
+        // Validate the match-spec. A compiled-MS ref (`match_spec_compile/1`
+        // result) is an opaque handle and is accepted as-is; only a raw spec
+        // list is run through `compile_match_spec` to reject malformed input.
+        if !self.is_compiled_ms(ms) {
+            compile_match_spec(ms).map_err(|_| EtsError::BadArg)?;
+        }
 
         // '$end_of_table' is a valid exhausted continuation; pass through.
         if atom_name_str(cont).as_deref() == Some("$end_of_table") {
@@ -5513,6 +5543,143 @@ mod tests {
         // A bare atom is not a valid match-spec list; must raise badarg.
         let result = reg.repair_continuation(&cont, &atom("not_a_spec"));
         assert_eq!(result, Err(EtsError::BadArg));
+    }
+
+    /// `repair_continuation/2` accepts a COMPILED match-spec ref (the
+    /// `ets:match_spec_compile/1` result) as its second argument, not only a
+    /// raw spec list. Failing-first: before the fix the code ran
+    /// `compile_match_spec` directly on the opaque ref, which rejected it as a
+    /// malformed spec and raised badarg. OTP accepts both forms (verified live
+    /// on OTP 29.0.1: `ets:repair_continuation(Cont, ets:match_spec_compile(MS))`
+    /// succeeds and `ets:select/1` on the result yields the next batch).
+    #[test]
+    fn repair_continuation_accepts_compiled_ms_ref() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("rc_cms_tab"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(0)]))
+                .unwrap();
+        }
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let spec = list_term(vec![tuple(vec![
+            head,
+            Term::nil(),
+            list_term(vec![atom("$_")]),
+        ])]);
+        let select_result = reg.select3(&tid, &owner, &spec, 2).unwrap();
+        let ReprView::Tuple(pair) = select_result.view() else {
+            panic!("select3 must return a tuple, got {select_result:?}");
+        };
+        let cont = pair[1].clone();
+
+        // Compile the same spec into an opaque ref and repair with THAT.
+        let compiled = reg.match_spec_compile(&spec).unwrap();
+        assert!(
+            reg.is_compiled_ms(&compiled),
+            "match_spec_compile must yield a compiled-MS ref"
+        );
+        let repaired = reg
+            .repair_continuation(&cont, &compiled)
+            .expect("repair_continuation must accept a compiled-MS ref");
+        assert_eq!(
+            format!("{repaired:?}"),
+            format!("{cont:?}"),
+            "repair_continuation must return the continuation unchanged"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:info(T, name) + by-name access for UNNAMED tables.
+    //
+    // OTP `ets:new(myname, [])` (no `named_table`) records `myname` as the
+    // table's creation-name: `ets:info(T, name)` returns `myname`, BUT the
+    // name is NOT registered for by-name access -- `ets:lookup(myname, K)` and
+    // `myname ! ...` fail. The creation-name is METADATA; the by-name LOOKUP
+    // registry (`self.named`) is populated only for `named_table`. Verified
+    // live on OTP 29.0.1. (This is the metadata-vs-lookup-registry distinction
+    // a prior fix conflated, which broke mnesia by registering unnamed-table
+    // creation-names in the global by-name index.)
+    // -----------------------------------------------------------------------
+
+    /// An UNNAMED table records its `ets:new/2` creation-name as the
+    /// `ets:info(T, name)` value. Failing-first: before the fix an unnamed
+    /// table stored `name = None`, so `ets:info(T, name)` reported `undefined`.
+    #[test]
+    fn unnamed_table_info_name_returns_creation_name() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("myname"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        let name = reg.info_item(&tid, &owner, "name").unwrap();
+        assert!(
+            matches!(name.view(), ReprView::Atom(a) if a.atom().as_str() == "myname"),
+            "ets:info(T, name) for an unnamed ets:new(myname, []) must be `myname`, got {name:?}"
+        );
+    }
+
+    /// An UNNAMED table is NOT reachable by its creation-name: the by-name
+    /// LOOKUP registry stays empty for it, so resolving the bare name atom
+    /// raises (OTP: `ets:lookup(myname, K)` on the unnamed table is badarg).
+    /// Guards against the prior regression that registered unnamed-table names
+    /// in the global by-name index.
+    #[test]
+    fn unnamed_table_is_not_by_name_accessible() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        reg.new_table(atom("myname"), default_opts(), owner.clone())
+            .unwrap();
+        // The by-name index must not carry the unnamed table's creation-name.
+        assert!(
+            reg.get_by_name("myname").is_none(),
+            "unnamed table must not be registered for by-name lookup"
+        );
+        // Resolving the bare name atom must fail (no such named table).
+        let result = reg.lookup(&atom("myname"), &owner, int(1));
+        assert_eq!(
+            result,
+            Err(EtsError::NoSuchTable),
+            "lookup by the creation-name atom must fail for an unnamed table"
+        );
+    }
+
+    /// Two UNNAMED tables sharing a creation-name coexist, and deleting one
+    /// does not evict a genuinely-named table that shares that name. This is
+    /// the exact shape that broke mnesia: mnesia creates many unnamed tables,
+    /// several sharing a first-arg name with a real named table.
+    #[test]
+    fn unnamed_tables_sharing_name_do_not_corrupt_named_index() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        // A genuinely-named table claims `shared` in the by-name index.
+        let mut named_opts = default_opts();
+        named_opts.named_table = true;
+        let named_id = reg
+            .new_table(atom("shared"), named_opts, owner.clone())
+            .unwrap();
+        // Two unnamed tables created with the SAME first-arg name.
+        let u1 = reg
+            .new_table(atom("shared"), default_opts(), owner.clone())
+            .unwrap();
+        let u2 = reg
+            .new_table(atom("shared"), default_opts(), owner.clone())
+            .unwrap();
+        // The by-name index still resolves to the named table only.
+        assert!(reg.get_by_name("shared").is_some());
+        // Deleting an unnamed table must NOT evict the named table's index entry.
+        reg.delete_table(u1).unwrap();
+        reg.delete_table(u2).unwrap();
+        assert!(
+            reg.get_by_name("shared").is_some(),
+            "deleting unnamed tables must not evict the named table from the by-name index"
+        );
+        // And the named table is still resolvable by name.
+        assert!(reg.get_by_id(named_id).is_some());
     }
 
     // -----------------------------------------------------------------------
