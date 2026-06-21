@@ -53,6 +53,21 @@ fn mise_elixir_root() -> Option<PathBuf> {
         .then_some(root)
 }
 
+/// PATH pinned to the explicit OTP 29.0.1 + Elixir 1.20.0-rc.6 install bins.
+///
+/// The pinned `bin/elixir` resolves `erl` from PATH (ERL_EXEC="erl"), so the
+/// oracle must front-load the pinned `erl`. Without this the oracle silently
+/// inherits whatever `erl`/`elixir` the ambient mise context resolves -- and
+/// `mise exec elixir` from outside the project tree falls back to a GLOBAL
+/// default (Elixir 1.19.4 / OTP 28), the WRONG oracle. Pin explicitly so no
+/// ambient-PATH drift can swap the reference version under us.
+fn oracle_path(otp_root: &Path, elixir_root: &Path) -> std::ffi::OsString {
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut parts = vec![otp_root.join("bin"), elixir_root.join("bin")];
+    parts.extend(std::env::split_paths(&existing));
+    std::env::join_paths(parts).expect("join pinned PATH")
+}
+
 fn dream_bin() -> PathBuf {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
     assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
@@ -125,7 +140,9 @@ fn elixir_io_latin1_downcoding_matches_otp() {
 
     // Reference: pinned OTP + Elixir.
     let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
-    sys.arg(&script_path).env("ELIXIR_ERL_OPTIONS", "+fnu");
+    sys.arg(&script_path)
+        .env("PATH", oracle_path(&otp_root, &elixir_root))
+        .env("ELIXIR_ERL_OPTIONS", "+fnu");
     let reference = run_bounded(sys, Duration::from_secs(20));
     assert!(!reference.timed_out, "system elixir timed out");
     assert_eq!(

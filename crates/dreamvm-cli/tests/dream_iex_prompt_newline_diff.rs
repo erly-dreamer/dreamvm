@@ -43,6 +43,26 @@ fn otp_iex() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// PATH front-loaded with the pinned OTP 29.0.1 + Elixir 1.20.0-rc.6 bins.
+///
+/// The pinned `bin/iex` resolves `erl` from PATH (ERL_EXEC="erl"), so the
+/// oracle must front-load the pinned `erl`. Without this it silently inherits
+/// whatever `erl` the ambient mise context resolves -- and `mise exec elixir`
+/// from outside the project tree falls back to a GLOBAL default (Elixir 1.19.4
+/// / OTP 28), the WRONG oracle. Pin explicitly so no ambient-PATH drift can
+/// swap the reference version under us.
+fn pinned_path() -> std::ffi::OsString {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let base = Path::new(&home).join(".local/share/mise/installs");
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut parts = vec![
+        base.join("erlang/29.0.1/bin"),
+        base.join("elixir/1.20.0-rc.6-otp-29/bin"),
+    ];
+    parts.extend(std::env::split_paths(&existing));
+    std::env::join_paths(parts).expect("join pinned PATH")
+}
+
 fn dream_bin() -> PathBuf {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
     assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
@@ -155,6 +175,7 @@ fn capture_post_input_hex(
         .arg(py)
         .arg(driver)
         .arg(&target)
+        .env("PATH", pinned_path())
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn pty driver");
