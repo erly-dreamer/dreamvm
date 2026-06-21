@@ -892,23 +892,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   `#[ignore]`d on it). Clean follow-on: wire the TLS reader
   (`dreamvm-bif-ssl::spawn_tls_socket_reader`) to the same `SocketDeliveryWaker`
   the gen_tcp reader uses.
-- **Persistent TLS acceptor wedges after a client aborts the handshake
-  (genuine open liveness bug, found 2026-06-20 httpc-https-verify sweep).** A
-  server that loops `ssl:transport_accept/2` -> `ssl:handshake/2` and keeps
-  serving WEDGES after one client aborts the handshake on a verify_peer reject
-  (`unknown_ca`/`bad_certificate` alert): the acceptor's next `transport_accept`
-  trap never resumes, and a concurrent `ssl:connect` parked behind it never
-  resumes either, so the run queue drains with both processes `TrapWaiting`.
-  Repro (single VM, loopback): `ssl:connect` ok -> `ssl:connect` wrong-CA
-  (rejects) -> `ssl:connect` ok-again HANGS; OTP runs all three. A FRESH
-  single-shot acceptor per connect does NOT wedge -- only the PERSISTENT loop
-  does, pointing at the trap-resume / scheduler re-drive after a failed-handshake
-  trap (the verdicts + error shapes are all C-BEAM-correct). Almost certainly the
-  SAME idle-wake seam as the TLS-reader-waker item above: a completed tokio trap
-  task does not poke the scheduler's `SocketDeliveryWaker`, so a parked acceptor
-  whose trap resolved is never re-driven. Fix: ensure `trap_io`-armed TLS futures
-  (handshake/accept) wake the scheduler on completion like the gen_tcp reader.
-  SECURITY-clear: no bad cert is ever accepted; availability/liveness only.
 - **`Vm::call` cross-module-closure `undef` (genuine open bug).** The
   single-process `Vm::call` path (`call_function`/`call_function_with_policy`)
   never seeds `process.module_table`, so applying a CROSS-MODULE closure (e.g.
