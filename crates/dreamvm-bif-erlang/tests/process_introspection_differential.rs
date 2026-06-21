@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BIF_REGISTRY, ProcessBifTable};
-use dreamvm_process::{ProcessTable, SpawnOpts};
+use dreamvm_process::{ProcessStatus, ProcessTable, SpawnOpts};
 use dreamvm_term::{FunClosure, FunKind, Pid, ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
@@ -1136,4 +1136,268 @@ fn process_info_deep_key_sweep_never_badargs_or_hangs() {
         deep_keys.len(),
         "list form returns one {{Key, Value}} per requested key (ALWAYS_WRAP)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Hibernated process: current_function must be {erlang, hibernate, 3}
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   Pid = spawn(fun() -> receive go -> hibernate(erlang, id, [ok]) end end),
+//   Pid ! go,
+//   timer:sleep(50),
+//   process_info(Pid, current_function) -> {current_function, {erlang, hibernate, 3}}
+//
+// OTP sets `c_p->current = BIF_TRAP_EXPORT(3)` (bif.c hibernate_3) before
+// suspending the process.  DREAM mirrors this by checking
+// `ProcessStatus::Hibernated` in the cross-process `current_function` arm.
+#[test]
+fn process_info_hibernated_current_function_is_hibernate_3() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    // Spawn a target and manually put it into Hibernated status to simulate
+    // the state the interpreter leaves after running erlang:hibernate/3.
+    let target = spawn_in(&mut pt);
+    pt.get_mut(target.inner()).unwrap().status = ProcessStatus::Hibernated;
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &caller,
+        &[Term::pid(target.clone()), atom_term("current_function")],
+        &mut pt,
+    )
+    .expect("process_info current_function on hibernated target must not raise");
+
+    // Expected: {current_function, {erlang, hibernate, 3}}
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(outer) if outer.len() == 2 => {
+            assert_eq!(outer[0], atom_term("current_function"));
+            match outer[1].clone().into_repr_owned() {
+                ReprOwned::Tuple(mfa) if mfa.len() == 3 => {
+                    assert_eq!(mfa[0], atom_term("erlang"), "module must be erlang");
+                    assert_eq!(mfa[1], atom_term("hibernate"), "function must be hibernate");
+                    assert_eq!(mfa[2], Term::from(3_i64), "arity must be 3");
+                }
+                other => panic!("inner value must be {{erlang, hibernate, 3}}, got {other:?}"),
+            }
+        }
+        other => panic!("expected {{current_function, ...}} tuple, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spawn_opt heap options: message_queue_data, max_heap_size, fullsweep_after
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   Pid = spawn_opt(fun() -> receive after infinity -> ok end end,
+//                   [{message_queue_data, off_heap}]),
+//   {message_queue_data, off_heap} = process_info(Pid, message_queue_data).
+//
+//   Pid2 = spawn_opt(fun() -> receive after infinity -> ok end end,
+//                    [{max_heap_size, 100000}]),
+//   {max_heap_size, #{size := 100000, kill := true, error_logger := true}} =
+//       process_info(Pid2, max_heap_size).
+//
+//   Pid3 = spawn_opt(fun() -> receive after infinity -> ok end end,
+//                    [{fullsweep_after, 5}]),
+//   {garbage_collection, GC} = process_info(Pid3, garbage_collection),
+//   5 = proplists:get_value(fullsweep_after, GC).
+
+/// `spawn_opt [{message_queue_data, off_heap}]` must produce a child whose
+/// `message_queue_data` is `off_heap`.
+#[test]
+fn spawn_opt_message_queue_data_off_heap_applied() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    // Spawn via spawn_opt/4 with [{message_queue_data, off_heap}].
+    let opts = Term::cons(
+        Term::tuple(vec![atom_term("message_queue_data"), atom_term("off_heap")]),
+        Term::nil(),
+    );
+    let child_term = call_proc(
+        &bt,
+        "spawn_opt",
+        4,
+        &caller,
+        &[atom_term("erlang"), atom_term("apply"), Term::nil(), opts],
+        &mut pt,
+    )
+    .expect("spawn_opt/4 [{message_queue_data, off_heap}] must not raise");
+    let child_pid = match child_term.view() {
+        ReprView::Pid(p) => Pid::new(p.inner().clone()),
+        _ => panic!("spawn_opt must return a pid, got {child_term:?}"),
+    };
+
+    // Check message_queue_data on the child.
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &caller,
+        &[Term::pid(child_pid), atom_term("message_queue_data")],
+        &mut pt,
+    )
+    .expect("process_info message_queue_data must not raise");
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("message_queue_data"));
+            assert_eq!(
+                elems[1],
+                atom_term("off_heap"),
+                "off_heap spawn_opt must set message_queue_data to off_heap; \
+                 OTP probe: process_info(Pid, message_queue_data) -> {{message_queue_data, off_heap}}"
+            );
+        }
+        other => panic!("expected {{message_queue_data, _}} tuple, got {other:?}"),
+    }
+}
+
+/// `spawn_opt [{max_heap_size, N}]` must produce a child whose
+/// `max_heap_size` process flag reflects `N`.
+#[test]
+fn spawn_opt_max_heap_size_applied() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let opts = Term::cons(
+        Term::tuple(vec![atom_term("max_heap_size"), Term::from(100_000_i64)]),
+        Term::nil(),
+    );
+    let child_term = call_proc(
+        &bt,
+        "spawn_opt",
+        4,
+        &caller,
+        &[atom_term("erlang"), atom_term("apply"), Term::nil(), opts],
+        &mut pt,
+    )
+    .expect("spawn_opt/4 [{max_heap_size, 100000}]");
+    let child_pid = match child_term.view() {
+        ReprView::Pid(p) => Pid::new(p.inner().clone()),
+        _ => panic!("spawn_opt must return a pid"),
+    };
+
+    // process_info(Pid, max_heap_size) -> {max_heap_size, #{size => 100000, ...}}
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &caller,
+        &[Term::pid(child_pid.clone()), atom_term("max_heap_size")],
+        &mut pt,
+    )
+    .expect("process_info max_heap_size");
+
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("max_heap_size"));
+            // Value is a map #{size => N, kill => true, error_logger => true, ...}
+            // Verify the `size` key is 100000.
+            let map_pairs = proplist_from_map(&elems[1]);
+            let size_val = map_pairs
+                .iter()
+                .find(|(k, _)| k == "size")
+                .map(|(_, v)| v.clone())
+                .expect("max_heap_size map must have a `size` key");
+            assert_eq!(
+                size_val,
+                Term::from(100_000_i64),
+                "OTP probe: max_heap_size map `size` key must equal the spawn_opt value"
+            );
+        }
+        other => panic!("expected {{max_heap_size, Map}} tuple, got {other:?}"),
+    }
+}
+
+/// `spawn_opt [{fullsweep_after, N}]` must produce a child whose
+/// `garbage_collection` proplist reflects `fullsweep_after = N`.
+#[test]
+fn spawn_opt_fullsweep_after_applied() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    let opts = Term::cons(
+        Term::tuple(vec![atom_term("fullsweep_after"), Term::from(5_i64)]),
+        Term::nil(),
+    );
+    let child_term = call_proc(
+        &bt,
+        "spawn_opt",
+        4,
+        &caller,
+        &[atom_term("erlang"), atom_term("apply"), Term::nil(), opts],
+        &mut pt,
+    )
+    .expect("spawn_opt/4 [{fullsweep_after, 5}]");
+    let child_pid = match child_term.view() {
+        ReprView::Pid(p) => Pid::new(p.inner().clone()),
+        _ => panic!("spawn_opt must return a pid"),
+    };
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &caller,
+        &[Term::pid(child_pid), atom_term("garbage_collection")],
+        &mut pt,
+    )
+    .expect("process_info garbage_collection");
+
+    let gc_pairs = match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("garbage_collection"));
+            proplist_pairs(&elems[1])
+        }
+        other => panic!("expected {{garbage_collection, List}} tuple, got {other:?}"),
+    };
+
+    let fsa = gc_pairs
+        .iter()
+        .find(|(k, _)| k == "fullsweep_after")
+        .map(|(_, v)| v.clone())
+        .expect("garbage_collection must include fullsweep_after key");
+    assert_eq!(
+        fsa,
+        Term::from(5_i64),
+        "OTP probe: spawn_opt [{{fullsweep_after, 5}}] -> \
+         process_info(Pid, garbage_collection) fullsweep_after = 5"
+    );
+}
+
+/// Collect key-value pairs from a map term (Map or HamtMap) into a Vec.
+/// Used to inspect `max_heap_size` map contents in tests.
+fn proplist_from_map(map: &Term) -> Vec<(String, Term)> {
+    let mut out = Vec::new();
+    match map.view() {
+        ReprView::Map(m) => {
+            for (k, v) in m.iter() {
+                let key = match k.view() {
+                    ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                    other => format!("{other:?}"),
+                };
+                out.push((key, v.clone()));
+            }
+        }
+        ReprView::HamtMap(h) => {
+            for (k, v) in h.iter() {
+                let key = match k.view() {
+                    ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                    other => format!("{other:?}"),
+                };
+                out.push((key, v.clone()));
+            }
+        }
+        other => panic!("expected a map term, got {other:?}"),
+    }
+    out
 }

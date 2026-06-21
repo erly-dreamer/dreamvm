@@ -2022,6 +2022,7 @@ fn bif_spawn_opt_4(
     // Parse SpawnOpts list.
     let mut do_link = false;
     let mut do_monitor = false;
+    let mut spawn_opts = SpawnOpts::default();
     let mut cur = &opts_term;
     loop {
         match cur.view() {
@@ -2032,8 +2033,9 @@ fn bif_spawn_opt_4(
                     do_link = true;
                 } else if opt_is_monitor_request(head) {
                     do_monitor = true;
+                } else {
+                    parse_heap_spawn_opt(head, &mut spawn_opts)?;
                 }
-                // Other options silently accepted for OTP-lib compatibility.
                 cur = pair_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
@@ -2043,7 +2045,7 @@ fn bif_spawn_opt_4(
     // Spawn the child.
     let caller_erl = caller.inner().clone();
     let child_erl = if do_link {
-        match table.try_spawn_link(&caller_erl, SpawnOpts::default()) {
+        match table.try_spawn_link(&caller_erl, spawn_opts) {
             Ok(Some(pid)) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
             Ok(None) => return Err(Exception::badarg_no_interner()),
@@ -2051,7 +2053,7 @@ fn bif_spawn_opt_4(
     } else {
         // No link, but the spawner is still recorded so the child inherits
         // the caller's group leader (OTP `erl_create_process`).
-        match table.try_spawn_from(&caller_erl, SpawnOpts::default()) {
+        match table.try_spawn_from(&caller_erl, spawn_opts) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
         }
@@ -2202,10 +2204,11 @@ fn bif_spawn_opt_2(
         None => return Err(Exception::badarg_no_interner()),
     };
 
-    // Parse opts -- same surface as spawn_opt/4 (link, monitor; others
-    // silently accepted for OTP-lib compat).
+    // Parse opts -- same surface as spawn_opt/4 (link, monitor; heap opts;
+    // others silently accepted for OTP-lib compat).
     let mut do_link = false;
     let mut do_monitor = false;
+    let mut spawn_opts = SpawnOpts::default();
     let mut cur = &opts_term;
     loop {
         match cur.view() {
@@ -2216,6 +2219,8 @@ fn bif_spawn_opt_2(
                     do_link = true;
                 } else if opt_is_monitor_request(head) {
                     do_monitor = true;
+                } else {
+                    parse_heap_spawn_opt(head, &mut spawn_opts)?;
                 }
                 cur = pair_t;
             }
@@ -2225,7 +2230,7 @@ fn bif_spawn_opt_2(
 
     let caller_erl = caller.inner().clone();
     let child_erl = if do_link {
-        match table.try_spawn_link(&caller_erl, SpawnOpts::default()) {
+        match table.try_spawn_link(&caller_erl, spawn_opts) {
             Ok(Some(pid)) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
             Ok(None) => return Err(Exception::badarg_no_interner()),
@@ -2233,7 +2238,7 @@ fn bif_spawn_opt_2(
     } else {
         // No link, but the spawner is still recorded so the child inherits
         // the caller's group leader (OTP `erl_create_process`).
-        match table.try_spawn_from(&caller_erl, SpawnOpts::default()) {
+        match table.try_spawn_from(&caller_erl, spawn_opts) {
             Ok(pid) => pid,
             Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
         }
@@ -4726,10 +4731,24 @@ fn bif_process_info(
         //
         // OTP: returns `{current_function, {M, F, A}}` /
         // `{current_location, {M, F, A, Loc}}`. The target's saved execution
-        // state is layer 7; stub returns `undefined`, matching the OTP fallback
-        // for a process that has not yet entered identifiable user code.
+        // state is layer 7; stub returns `undefined` for most states, matching
+        // the OTP fallback for a process that has not yet entered identifiable
+        // user code.
         //
-        // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_function`.
+        // Exception: a hibernated process is at `{erlang, hibernate, 3}` by
+        // OTP contract -- the process was suspended inside the hibernate/3 BIF
+        // and OTP reports the BIF's own MFA as `current_function`.
+        //
+        // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_function`
+        // arm; `bif.c::hibernate_3` sets `c_p->current = BIF_TRAP_EXPORT(3)`.
+        if proc.status == ProcessStatus::Hibernated {
+            let mfa = Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"erlang").expect("static atom")),
+                Term::atom(erly_symbols::Atom::from_utf8(b"hibernate").expect("static atom")),
+                Term::int(3),
+            ]);
+            return Ok(Term::tuple(vec![key, mfa]));
+        }
         Ok(Term::tuple(vec![key, cached_atom!("undefined")]))
     } else if is_atom_named(&key, "dictionary") {
         // OTP: `process_info(Pid, dictionary)` returns
@@ -7836,6 +7855,116 @@ fn opt_is_monitor_request(opt: &Term) -> bool {
         return is_list_or_nil(&elems[1]);
     }
     false
+}
+
+/// Parse a single heap-related `spawn_opt` option into `opts`.
+///
+/// Handles: `{min_heap_size, N}`, `{fullsweep_after, N}`,
+/// `{min_bin_vheap_size, N}`, `{message_queue_data, off_heap | on_heap}`,
+/// `{max_heap_size, N | #{size=>N, kill=>Bool, error_logger=>Bool}}`,
+/// `{priority, normal | high | low | max}`.
+///
+/// Unrecognised options are silently accepted (OTP-lib compat).
+/// A well-formed but invalid value (negative int, bad atom) returns `badarg`.
+///
+/// OTP source: `bif.c` `spawn_opt_4` option-parsing loop.
+fn parse_heap_spawn_opt(opt: &Term, out: &mut SpawnOpts) -> Result<(), Exception> {
+    let (key, val) = match opt.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+        // Atom options other than `link`/`monitor` are silently accepted.
+        ReprView::Atom(_) => return Ok(()),
+        _ => return Ok(()),
+    };
+
+    if is_atom_named(&key, "min_heap_size") {
+        // OTP: `{min_heap_size, N}` -- initial heap size in words.
+        // OTP source: `bif.c` spawn_opt loop `am_min_heap_size`.
+        match val.view() {
+            ReprView::Int(n) if n >= 0 => {
+                out.min_heap_size = Some(n as usize);
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    } else if is_atom_named(&key, "fullsweep_after") {
+        // OTP: `{fullsweep_after, N}` -- major GC after N minor GCs.
+        // OTP source: `bif.c` spawn_opt loop `am_fullsweep_after`.
+        match val.view() {
+            ReprView::Int(n) if n >= 0 => {
+                out.fullsweep_after = Some(n as u32);
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    } else if is_atom_named(&key, "min_bin_vheap_size") {
+        // OTP: `{min_bin_vheap_size, N}` -- minimum binary virtual heap size.
+        // OTP source: `bif.c` spawn_opt loop `am_min_bin_vheap_size`.
+        match val.view() {
+            ReprView::Int(n) if n >= 0 => {
+                out.min_bin_vheap_size = Some(n as usize);
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    } else if is_atom_named(&key, "message_queue_data") {
+        // OTP: `{message_queue_data, off_heap | on_heap}`.
+        // OTP source: `bif.c` spawn_opt loop `am_message_queue_data`.
+        if is_atom_named(&val, "off_heap") {
+            out.message_queue_data_off_heap = Some(true);
+        } else if is_atom_named(&val, "on_heap") {
+            out.message_queue_data_off_heap = Some(false);
+        } else {
+            return Err(Exception::badarg_no_interner());
+        }
+    } else if is_atom_named(&key, "max_heap_size") {
+        // OTP: `{max_heap_size, N | #{size=>N, kill=>Bool, error_logger=>Bool}}`.
+        // `0` means "no limit".
+        // OTP source: `bif.c` spawn_opt loop `am_max_heap_size`.
+        match val.view() {
+            ReprView::Int(n) if n >= 0 => {
+                out.max_heap_size = if n == 0 { None } else { Some(n as usize) };
+            }
+            ReprView::Map(map) => {
+                // Small (sorted-vec) map: `#{size => N, kill => Bool, error_logger => Bool}`.
+                for (k, v) in map.iter() {
+                    if is_atom_named(k, "size") {
+                        match v.view() {
+                            ReprView::Int(n) if n >= 0 => {
+                                out.max_heap_size = if n == 0 { None } else { Some(n as usize) };
+                            }
+                            _ => return Err(Exception::badarg_no_interner()),
+                        }
+                    } else if is_atom_named(k, "kill") {
+                        out.max_heap_size_kill = Some(is_atom_named(v, "true"));
+                    } else if is_atom_named(k, "error_logger") {
+                        out.max_heap_size_error_logger = Some(is_atom_named(v, "true"));
+                    }
+                    // `include_shared_binaries` accepted but not acted on.
+                }
+            }
+            ReprView::HamtMap(hamt) => {
+                // Large HAMT map: same keys, different representation.
+                for (k, v) in hamt.iter() {
+                    if is_atom_named(k, "size") {
+                        match v.view() {
+                            ReprView::Int(n) if n >= 0 => {
+                                out.max_heap_size = if n == 0 { None } else { Some(n as usize) };
+                            }
+                            _ => return Err(Exception::badarg_no_interner()),
+                        }
+                    } else if is_atom_named(k, "kill") {
+                        out.max_heap_size_kill = Some(is_atom_named(v, "true"));
+                    } else if is_atom_named(k, "error_logger") {
+                        out.max_heap_size_error_logger = Some(is_atom_named(v, "true"));
+                    }
+                }
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    } else if is_atom_named(&key, "priority") {
+        // OTP: `{priority, Level}` -- initial scheduling priority.
+        // OTP source: `bif.c` spawn_opt loop `am_priority`.
+        out.priority = Some(term_to_priority(&val)?);
+    }
+    // All other `{Key, Value}` options silently accepted for OTP-lib compat.
+    Ok(())
 }
 
 /// Returns `true` if `term` is an atom with the given name.
