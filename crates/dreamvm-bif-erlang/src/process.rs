@@ -139,6 +139,11 @@ use crate::erts_internal::bif_erts_internal_trace_info_3_shim;
 // live in `crate::term_to_binary` and are wired into PROCESS_BIF_REGISTRY here
 // so the BIFs are reachable from BEAM bytecode.
 use crate::term_to_binary::{bif_binary_to_term_1_shim, bif_binary_to_term_2_shim};
+// `erlang:system_flag/2` is `wants_process = true`: the
+// `reset_seq_trace` arm walks the whole process table to clear every seq_trace
+// token (`seq_trace:reset_trace/0` -> `system_flag(reset_seq_trace, true)`).
+// Its shim lives in `crate::stdlib` and is wired into PROCESS_BIF_REGISTRY here.
+use crate::stdlib::bif_system_flag_2_shim;
 use dreamvm_process::{
     ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, NodeTypeOpt, ProcessPriority,
     ProcessStatus, ProcessTable, RegName, Signal, SignalDispatch, SpawnIntent, SpawnLimitError,
@@ -9108,6 +9113,16 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 0,
         cost: SELF_COST,
         func: bif_self_shim,
+    },
+    // erlang:system_flag/2 is wants_process so the `reset_seq_trace` arm can
+    // clear every process's seq_trace token (`seq_trace:reset_trace/0`). All
+    // other flags are pure; the table is only touched on that one arm.
+    ProcessBifEntry {
+        module: "erlang",
+        function: "system_flag",
+        arity: 2,
+        cost: 2,
+        func: bif_system_flag_2_shim,
     },
     // erlang:node/0 reads the live local node atom from ProcessTable; was
     // previously a plain BIF returning the hardcoded `nonode@nohost`

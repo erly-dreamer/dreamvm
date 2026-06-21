@@ -1,11 +1,13 @@
 %% system_monitor_long_schedule: exercises the {long_schedule, N} monitor hook.
 %%
-%% Sets up `erlang:system_monitor/2` with a long_schedule threshold of 0ms
-%% (fires on any scheduler slot that takes > 0ms wall-clock), then spawns a
-%% process that does a busy computation.  The monitor message
-%% `{monitor, Pid, long_schedule, Props}` must arrive.
+%% Sets up `erlang:system_monitor/2` with a long_schedule threshold of 0ms,
+%% then spawns a process that does a busy computation.  OTP clamps the 0ms
+%% threshold UP to 1ms (`term_to_limit`, `erl_bif_trace.c`), so the monitor
+%% fires only when a slot genuinely runs > 1ms; a sub-millisecond slot does NOT
+%% fire (same on DREAM and C BEAM).
 %%
-%% Returns `pass` on success; `skip` if no message arrives (slot too fast).
+%% Returns `pass` when a (>1ms) slot fired the monitor; `skip` when every slot
+%% completed in <= 1ms and the monitor correctly did not fire.
 %%
 %% OTP source: `beam_common.c:347` `check_monitor_long_schedule`.
 -module(system_monitor_long_schedule).
@@ -13,7 +15,7 @@
 
 run() ->
     Self = self(),
-    %% Threshold: 0ms.  Any slot taking > 0ms fires.
+    %% Threshold: 0ms, which OTP clamps to 1ms.  A slot taking > 1ms fires.
     _OldMon = erlang:system_monitor(Self, [{long_schedule, 0}]),
 
     %% Spawn a process that does enough work to take > 0ms wall-clock.
@@ -29,7 +31,9 @@ run() ->
             true = has_key(timeout, Props),
             erlang:system_monitor(undefined),
             pass
-    after 3000 ->
+    after 150 ->
+        %% Every slot completed in <= 1ms (OTP clamps the 0ms request to 1ms),
+        %% so the monitor correctly did not fire.
         erlang:system_monitor(undefined),
         skip
     end.

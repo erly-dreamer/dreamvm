@@ -249,7 +249,7 @@ fn busy_port_options_round_trip_without_badarg() {
     // the same option list (probed: read-back is
     // `[busy_dist_port, busy_port, {long_message_queue, {2,5}}]`).
     use dreamvm_bif_erlang::trace::{
-        get_system_monitor_snapshot, set_system_monitor, validate_system_monitor_opts,
+        canonicalize_system_monitor_opts, get_system_monitor_snapshot, set_system_monitor,
     };
     use erly_symbols::Pid as ErlPid;
 
@@ -272,10 +272,11 @@ fn busy_port_options_round_trip_without_badarg() {
         ),
     );
 
-    // Validation must accept this list (no badarg).
-    validate_system_monitor_opts(&opts).expect("valid options must not badarg");
+    // Canonicalisation must accept this list (no badarg) and store the
+    // OTP-fixed-order read-back form.
+    let canon = canonicalize_system_monitor_opts(&opts).expect("valid options must not badarg");
 
-    set_system_monitor(Some(mon_pid), opts);
+    set_system_monitor(Some(mon_pid), canon);
     let snap = get_system_monitor_snapshot();
     assert!(snap.busy_port, "busy_port flag must parse true");
     assert!(snap.busy_dist_port, "busy_dist_port flag must parse true");
@@ -290,7 +291,7 @@ fn busy_port_options_round_trip_without_badarg() {
 fn long_message_queue_invalid_watermark_pair_is_badarg() {
     // OTP 29.0.1 (probed): `{long_message_queue, {5, 5}}` (Off >= On) is badarg;
     // `{long_message_queue, false}` is valid (disables).
-    use dreamvm_bif_erlang::trace::validate_system_monitor_opts;
+    use dreamvm_bif_erlang::trace::canonicalize_system_monitor_opts;
 
     let off_eq_on = Term::cons(
         Term::tuple(vec![
@@ -300,7 +301,7 @@ fn long_message_queue_invalid_watermark_pair_is_badarg() {
         Term::nil(),
     );
     assert!(
-        validate_system_monitor_opts(&off_eq_on).is_err(),
+        canonicalize_system_monitor_opts(&off_eq_on).is_err(),
         "Off >= On must badarg"
     );
 
@@ -311,7 +312,7 @@ fn long_message_queue_invalid_watermark_pair_is_badarg() {
         ]),
         Term::nil(),
     );
-    validate_system_monitor_opts(&disable).expect("{long_message_queue, false} must be valid");
+    canonicalize_system_monitor_opts(&disable).expect("{long_message_queue, false} must be valid");
 }
 
 #[test]

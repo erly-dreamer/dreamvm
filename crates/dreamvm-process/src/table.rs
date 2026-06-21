@@ -2780,6 +2780,26 @@ impl ProcessTable {
         self.processes.is_empty()
     }
 
+    /// Clear every process's seq_trace token, resetting the node-wide
+    /// sequential trace state. Drops each live process's installed token and
+    /// the token attached to every queued mailbox message (keeping the
+    /// positional `mailbox_tokens` lockstep with `mailbox`).
+    ///
+    /// Backs `erlang:system_flag(reset_seq_trace, true)` (what
+    /// `seq_trace:reset_trace/0` calls). OTP's `bif.c::system_flag_2`
+    /// `am_reset_seq_trace` arm walks the whole process table setting
+    /// `seq_trace_token = NIL`, zeroing `seq_trace_clock` / `seq_trace_lastcnt`,
+    /// and calling `erts_proc_sig_clear_seq_trace_tokens` to drop the tokens
+    /// queued on in-flight messages.
+    pub fn clear_all_seq_trace_tokens(&mut self) {
+        for proc in self.processes.values_mut() {
+            proc.flags.seq_trace_token = None;
+            for slot in proc.mailbox_tokens.iter_mut() {
+                *slot = None;
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Send
     // -----------------------------------------------------------------------

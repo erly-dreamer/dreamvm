@@ -27,17 +27,23 @@
 
 run() ->
     Self = self(),
-    %% Threshold in DREAM heap-term units. The child keeps >threshold distinct
-    %% terms live across the GC, so post-GC `young + old` exceeds it.
-    Threshold = 20,
+    %% OTP clamps `large_heap` to a minimum of 16384 words (`term_to_limit`,
+    %% `erl_bif_trace.c`), so a sub-16384 threshold is rounded UP. We request a
+    %% small number; the effective threshold is 16384. The child keeps far more
+    %% than 16384 words live across the GC so post-GC `young + old` exceeds it
+    %% on both DREAM and C BEAM (verified against OTP 29.0.1).
+    Threshold = 16384,
     _OldMon = erlang:system_monitor(Self, [{large_heap, Threshold}]),
 
     %% Spawn a child that allocates many distinct live terms, forces GC while
     %% they are still live, then consumes them (proving they survived).
     _Child = spawn(fun() ->
-        %% A list of 60 distinct tagged tuples. Each element is a separate
-        %% heap term; binding the whole list keeps them all reachable.
-        Live = build_terms(60),
+        %% A list of 40000 distinct tagged tuples kept live across the GC. The
+        %% post-GC old-heap retains well above the 16384-word clamped threshold
+        %% (measured ~22k words on DREAM), so `large_heap` fires on both DREAM
+        %% and C BEAM. Each element is a separate heap term; binding the whole
+        %% list keeps them all reachable.
+        Live = build_terms(40000),
         %% Force GC at slot boundary -- the list is live (used below).
         erlang:garbage_collect(),
         %% Consume the live terms AFTER the GC so the compiler must keep them
@@ -63,10 +69,15 @@ has_key(_Key, []) -> false;
 has_key(Key, [{Key, _} | _]) -> true;
 has_key(Key, [_ | Rest]) -> has_key(Key, Rest).
 
-%% Build a list of N distinct tagged tuples without using any OTP module calls.
-build_terms(0) -> [];
-build_terms(N) -> [{tag, N, [N, N]} | build_terms(N - 1)].
+%% Build a list of N distinct tagged tuples without any OTP module calls.
+%% Tail-recursive (accumulator) so a large N does not blow the native call
+%% stack -- the accumulated list stays heap-resident and fully live.
+build_terms(N) -> build_terms(N, []).
+build_terms(0, Acc) -> Acc;
+build_terms(N, Acc) -> build_terms(N - 1, [{tag, N, [N, N]} | Acc]).
 
 %% Sum the integer tag of every element -- forces the list to stay live.
-sum_tags([]) -> 0;
-sum_tags([{tag, N, _} | Rest]) -> N + sum_tags(Rest).
+%% Tail-recursive for the same reason.
+sum_tags(L) -> sum_tags(L, 0).
+sum_tags([], Acc) -> Acc;
+sum_tags([{tag, N, _} | Rest], Acc) -> sum_tags(Rest, Acc + N).

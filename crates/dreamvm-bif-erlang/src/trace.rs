@@ -2029,6 +2029,73 @@ pub fn bif_system_profile_0() -> Result<Term, Exception> {
     }
 }
 
+/// Parse + validate + canonicalise a `system_profile` options list into OTP's
+/// fixed read-back order, raising `badarg` on the cases OTP rejects.
+///
+/// OTP's `system_profile_2` parses the list into four activity flags
+/// (`runnable_procs` / `runnable_ports` / `exclusive` / `scheduler`) plus an
+/// internal timestamp-type, then `system_profile_get` rebuilds the read-back
+/// list in a FIXED order by `CONS`-prepending `runnable_ports, runnable_procs,
+/// scheduler, exclusive` -- so the final list is the reverse:
+/// `[exclusive, scheduler, runnable_procs, runnable_ports]`, omitting any
+/// activity not requested. The timestamp options (`timestamp` /
+/// `monotonic_timestamp` / `strict_monotonic_timestamp`) set the ts-type but
+/// are NOT echoed in the read-back. An unrecognised option is `badarg`.
+///
+/// OTP source: `erl_bif_trace.c::system_profile_2` (parse) and
+/// `system_profile_get` (fixed read-back order).
+fn canonicalize_system_profile_opts(opts: &Term) -> Result<Term, Exception> {
+    let mut runnable_procs = false;
+    let mut runnable_ports = false;
+    let mut exclusive = false;
+    let mut scheduler = false;
+    let mut cur = opts.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(boxed_h, boxed_t) => {
+                let (head, tail) = (boxed_h, boxed_t);
+                match head.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
+                        "runnable_procs" => runnable_procs = true,
+                        "runnable_ports" => runnable_ports = true,
+                        "exclusive" => exclusive = true,
+                        "scheduler" => scheduler = true,
+                        // Timestamp options set the ts-type; they are NOT
+                        // echoed by `system_profile_get`.
+                        "timestamp" | "monotonic_timestamp" | "strict_monotonic_timestamp" => {}
+                        _ => return Err(Exception::badarg_no_interner()),
+                    },
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail.clone();
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    // Build in OTP's CONS-prepend order (runnable_ports, runnable_procs,
+    // scheduler, exclusive); folding `cons` from the tail reverses it into the
+    // read-back display order `[exclusive, scheduler, runnable_procs,
+    // runnable_ports]`.
+    let mut elems: Vec<Term> = Vec::new();
+    if runnable_ports {
+        elems.push(atom_named("runnable_ports"));
+    }
+    if runnable_procs {
+        elems.push(atom_named("runnable_procs"));
+    }
+    if scheduler {
+        elems.push(atom_named("scheduler"));
+    }
+    if exclusive {
+        elems.push(atom_named("exclusive"));
+    }
+    Ok(elems
+        .into_iter()
+        .fold(term_nil(), |acc, t| Term::cons(t, acc)))
+}
+
 /// `erlang:system_profile(ProfilerPid, Options) -> PrevSettings`.
 ///
 /// OTP source: `erlang.erl::system_profile/2`.
@@ -2039,12 +2106,20 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
         None => atom_undefined(),
         Some((pid, opts)) => Term::tuple(vec![Term::pid(DreamPid::new(pid.clone())), opts.clone()]),
     };
+    // OTP `system_profile_2`: `profiler == undefined` OR an EMPTY option list
+    // both CLEAR the profiler (the `am_undefined || list == NIL` arm).
+    let clears = matches!(options.view(), ReprView::Nil)
+        || matches!(profiler_pid.view(), ReprView::Atom(a) if a.atom().as_str() == "undefined");
+    if clears {
+        *guard = None;
+        return Ok(prev);
+    }
     match profiler_pid.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
-            *guard = None;
-        }
         ReprView::Pid(p) => {
-            *guard = Some((p.inner().clone(), options));
+            // Validate + canonicalise BEFORE committing so a bad option leaves
+            // the prior profiler untouched (OTP commits only on success).
+            let canon = canonicalize_system_profile_opts(&options)?;
+            *guard = Some((p.inner().clone(), canon));
         }
         _ => return Err(Exception::badarg_no_interner()),
     }
@@ -2193,44 +2268,155 @@ fn term_as_u64(t: &Term) -> Option<u64> {
     }
 }
 
-/// Validate a `system_monitor` options list, raising `badarg` on the cases OTP
-/// rejects. Currently this validates only the `long_message_queue` watermark
-/// pair (the one new option with a non-trivial constraint); the legacy
-/// `large_heap`/`long_gc`/`long_schedule` thresholds are not validated here,
-/// matching the pre-existing DREAM behaviour for those tags.
-///
-/// `{long_message_queue, false}` is valid (disables). `{long_message_queue,
-/// {Off, On}}` requires `Off >= 0`, `On > 0`, and `Off < On`; anything else is
-/// `badarg`.
-///
-/// OTP source: `erl_bif_trace.c:3677-3697` -- the `am_long_message_queue` arm:
-/// `if (want.long_msgq_off < 0 || want.limits[...] <= 0 || want.long_msgq_off
-/// >= want.limits[...]) goto error;`.
-pub fn validate_system_monitor_opts(opts: &Term) -> Result<(), Exception> {
-    let mut cur = opts.clone();
-    while let ReprView::Cons(boxed_h, boxed_t) = cur.view() {
-        let (head, tail) = (boxed_h, boxed_t);
-        if let ReprView::Tuple(elems) = head.view()
-            && elems.len() == 2
-            && let ReprView::Atom(tag) = elems[0].view()
-            && tag.atom().as_str() == "long_message_queue"
-        {
-            match elems[1].view() {
-                // `false` disables -- always valid.
-                ReprView::Atom(a) if a.atom().as_str() == "false" => {}
-                // `{Off, On}` must satisfy 0 <= Off < On and On > 0.
-                ReprView::Tuple(pair) if pair.len() == 2 => {
-                    match (term_as_u64(&pair[0]), term_as_u64(&pair[1])) {
-                        (Some(off), Some(on)) if on > 0 && off < on => {}
-                        _ => return Err(Exception::badarg_no_interner()),
-                    }
-                }
-                _ => return Err(Exception::badarg_no_interner()),
-            }
-        }
-        cur = tail.clone();
+/// The threshold limits + flags + watermark a `system_monitor` option list
+/// resolves to, in OTP's `struct system_monitor` shape. A limit of `0` means
+/// the option is OFF (not emitted by the canonical read-back), matching OTP's
+/// `term_to_limit(false) -> 0` and `make_list`'s `limit != 0` guard.
+#[derive(Default)]
+struct SysmonWant {
+    long_gc: u64,
+    long_schedule: u64,
+    large_heap: u64,
+    busy_port: bool,
+    busy_dist_port: bool,
+    /// `Some((off, on))` when `long_message_queue` is armed; `None` when off.
+    long_msgq: Option<(u64, u64)>,
+}
+
+/// A threshold value: a non-negative integer (clamped up to `min`), or the atom
+/// `false` -> `0` (off). OTP's `term_to_limit` (`erl_bif_trace.c`); anything
+/// else is `badarg`.
+fn sysmon_term_to_limit(t: &Term, min: u64) -> Result<u64, Exception> {
+    match t.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(0),
+        _ => match term_as_u64(t) {
+            Some(n) => Ok(n.max(min)),
+            None => Err(Exception::badarg_no_interner()),
+        },
     }
-    Ok(())
+}
+
+/// A boolean flag value: the atoms `true` / `false` (OTP's `term_to_boolean`);
+/// anything else is `badarg`.
+fn sysmon_term_to_boolean(t: &Term) -> Result<bool, Exception> {
+    match t.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(Exception::badarg_no_interner()),
+        },
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Parse + validate + canonicalise a `system_monitor` options list into OTP's
+/// fixed read-back order, raising `badarg` on the cases OTP rejects.
+///
+/// OTP does NOT echo the caller's list verbatim. `system_monitor_2` parses the
+/// list into a `struct system_monitor` (clamping `large_heap` to a minimum of
+/// `16384` words and `long_gc` / `long_schedule` to `1`, treating a `false`
+/// threshold value as remove), then `system_monitor_make_list` rebuilds the
+/// read-back list in a FIXED order by `CONS`-prepending
+/// `long_message_queue, long_gc, long_schedule, large_heap, busy_port,
+/// busy_dist_port` -- so the final list is the reverse:
+/// `[busy_dist_port, busy_port, {large_heap, _}, {long_schedule, _},
+/// {long_gc, _}, {long_message_queue, {Off, On}}]`, omitting any off option.
+///
+/// A bare atom in the list is OTP's `{Atom, true}` shortcut (only meaningful
+/// for `busy_port` / `busy_dist_port`). An unrecognised tag, a non-2-tuple
+/// non-atom element, or a bad value is `badarg`; the prior monitor is left
+/// untouched because the caller only commits the returned canonical term.
+///
+/// `{long_message_queue, false}` disables; `{long_message_queue, {Off, On}}`
+/// requires `Off >= 0`, `On > 0`, `Off < On`.
+///
+/// OTP source: `erl_bif_trace.c::system_monitor_2` (parse + clamp) and
+/// `system_monitor_make_list` (fixed read-back order).
+pub fn canonicalize_system_monitor_opts(opts: &Term) -> Result<Term, Exception> {
+    let mut want = SysmonWant::default();
+    let mut cur = opts.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(boxed_h, boxed_t) => {
+                let (head, tail) = (boxed_h, boxed_t);
+                // A bare atom is OTP's `{Atom, true}` shortcut.
+                let (tag, val): (String, Term) = match head.view() {
+                    ReprView::Atom(a) => (a.atom().as_str().to_string(), atom_named("true")),
+                    ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
+                        ReprView::Atom(a) => (a.atom().as_str().to_string(), elems[1].clone()),
+                        _ => return Err(Exception::badarg_no_interner()),
+                    },
+                    _ => return Err(Exception::badarg_no_interner()),
+                };
+                match tag.as_str() {
+                    "long_gc" => want.long_gc = sysmon_term_to_limit(&val, 1)?,
+                    "long_schedule" => want.long_schedule = sysmon_term_to_limit(&val, 1)?,
+                    "large_heap" => want.large_heap = sysmon_term_to_limit(&val, 16384)?,
+                    "busy_port" => want.busy_port = sysmon_term_to_boolean(&val)?,
+                    "busy_dist_port" => want.busy_dist_port = sysmon_term_to_boolean(&val)?,
+                    "long_message_queue" => match val.view() {
+                        ReprView::Atom(a) if a.atom().as_str() == "false" => {
+                            want.long_msgq = None;
+                        }
+                        ReprView::Tuple(pair) if pair.len() == 2 => {
+                            match (term_as_u64(&pair[0]), term_as_u64(&pair[1])) {
+                                (Some(off), Some(on)) if on > 0 && off < on => {
+                                    want.long_msgq = Some((off, on));
+                                }
+                                _ => return Err(Exception::badarg_no_interner()),
+                            }
+                        }
+                        _ => return Err(Exception::badarg_no_interner()),
+                    },
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail.clone();
+            }
+            // A non-proper / non-list arg is badarg.
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+
+    // Build in OTP's CONS-prepend order: long_message_queue, long_gc,
+    // long_schedule, large_heap, busy_port, busy_dist_port. Folding `cons` from
+    // the tail reverses it into the read-back display order
+    // `[busy_dist_port, busy_port, {large_heap, _}, {long_schedule, _},
+    // {long_gc, _}, {long_message_queue, _}]`. Only non-off options are emitted.
+    let mut elems: Vec<Term> = Vec::new();
+    if let Some((off, on)) = want.long_msgq {
+        elems.push(Term::tuple(vec![
+            atom_named("long_message_queue"),
+            Term::tuple(vec![Term::int(off as i64), Term::int(on as i64)]),
+        ]));
+    }
+    if want.long_gc != 0 {
+        elems.push(Term::tuple(vec![
+            atom_named("long_gc"),
+            Term::int(want.long_gc as i64),
+        ]));
+    }
+    if want.long_schedule != 0 {
+        elems.push(Term::tuple(vec![
+            atom_named("long_schedule"),
+            Term::int(want.long_schedule as i64),
+        ]));
+    }
+    if want.large_heap != 0 {
+        elems.push(Term::tuple(vec![
+            atom_named("large_heap"),
+            Term::int(want.large_heap as i64),
+        ]));
+    }
+    if want.busy_port {
+        elems.push(atom_named("busy_port"));
+    }
+    if want.busy_dist_port {
+        elems.push(atom_named("busy_dist_port"));
+    }
+    Ok(elems
+        .into_iter()
+        .fold(term_nil(), |acc, t| Term::cons(t, acc)))
 }
 
 /// `erlang:system_monitor() -> undefined | {MonitorPid, Options}`.
@@ -2252,11 +2438,8 @@ pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
         }
         ReprView::Tuple(elems) if elems.len() == 2 => {
             if let ReprView::Pid(p) = elems[0].view() {
-                validate_system_monitor_opts(&elems[1])?;
-                Ok(set_system_monitor(
-                    Some(p.inner().clone()),
-                    elems[1].clone(),
-                ))
+                let canon = canonicalize_system_monitor_opts(&elems[1])?;
+                Ok(set_system_monitor(Some(p.inner().clone()), canon))
             } else {
                 Err(Exception::badarg_no_interner())
             }
@@ -2272,8 +2455,8 @@ pub fn bif_system_monitor_1(arg: Term) -> Result<Term, Exception> {
 pub fn bif_system_monitor_2(monitor_pid: Term, options: Term) -> Result<Term, Exception> {
     match monitor_pid.view() {
         ReprView::Pid(p) => {
-            validate_system_monitor_opts(&options)?;
-            Ok(set_system_monitor(Some(p.inner().clone()), options))
+            let canon = canonicalize_system_monitor_opts(&options)?;
+            Ok(set_system_monitor(Some(p.inner().clone()), canon))
         }
         _ => Err(Exception::badarg_no_interner()),
     }
@@ -5230,5 +5413,131 @@ mod tests {
         } else {
             panic!("expected tuple, got {:?}", result);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // system_monitor / system_profile canonicalisation (vs OTP 29.0.1)
+    // -----------------------------------------------------------------------
+
+    /// Render a canonicalised option list as the `~p`-style atom/tuple tokens so
+    /// the assertions read like the OTP read-back.
+    fn render_opts(t: &Term) -> Vec<String> {
+        list_to_vec(t)
+            .iter()
+            .map(|e| match e.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_string(),
+                ReprView::Tuple(elems) if elems.len() == 2 => {
+                    let tag = match elems[0].view() {
+                        ReprView::Atom(a) => a.atom().as_str().to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    format!("{{{tag},{}}}", render_val(&elems[1]))
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn render_val(t: &Term) -> String {
+        match t.view() {
+            ReprView::Int(n) => n.to_string(),
+            ReprView::Tuple(elems) => {
+                let inner: Vec<String> = elems.iter().map(render_val).collect();
+                format!("{{{}}}", inner.join(","))
+            }
+            ReprView::Atom(a) => a.atom().as_str().to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// `system_monitor` settings come back in OTP's FIXED order (not the
+    /// caller's), with `large_heap` clamped to a minimum of `16384` and
+    /// `long_gc` / `long_schedule` to `1`. Proved against OTP 29.0.1
+    /// (`system_monitor(Self, [{long_gc,100},{large_heap,1000},busy_port,
+    /// busy_dist_port])` reads back
+    /// `[busy_dist_port,busy_port,{large_heap,16384},{long_gc,100}]`).
+    #[test]
+    fn system_monitor_canonical_order_and_clamps() {
+        // [{long_gc,100},{large_heap,1000},busy_port,busy_dist_port]
+        let input = Term::cons(
+            Term::tuple(vec![atom("long_gc"), Term::int(100)]),
+            Term::cons(
+                Term::tuple(vec![atom("large_heap"), Term::int(1000)]),
+                Term::cons(atom("busy_port"), Term::cons(atom("busy_dist_port"), nil())),
+            ),
+        );
+        let canon = canonicalize_system_monitor_opts(&input).unwrap();
+        assert_eq!(
+            render_opts(&canon),
+            vec![
+                "busy_dist_port",
+                "busy_port",
+                "{large_heap,16384}",
+                "{long_gc,100}",
+            ],
+            "fixed order + large_heap clamped to 16384"
+        );
+    }
+
+    /// A `false` threshold value removes the option; `{long_gc, 0}` clamps to
+    /// `1`. Proved against OTP 29.0.1 (`{large_heap, false}` -> `[]`,
+    /// `{long_gc, 0}` -> `[{long_gc, 1}]`).
+    #[test]
+    fn system_monitor_false_removes_and_zero_clamps() {
+        let lh_false = Term::cons(Term::tuple(vec![atom("large_heap"), atom("false")]), nil());
+        assert!(
+            render_opts(&canonicalize_system_monitor_opts(&lh_false).unwrap()).is_empty(),
+            "{{large_heap, false}} removes the option"
+        );
+
+        let gc_zero = Term::cons(Term::tuple(vec![atom("long_gc"), Term::int(0)]), nil());
+        assert_eq!(
+            render_opts(&canonicalize_system_monitor_opts(&gc_zero).unwrap()),
+            vec!["{long_gc,1}"],
+            "{{long_gc, 0}} clamps to 1"
+        );
+    }
+
+    /// An unrecognised `system_monitor` option is `badarg`. Proved against OTP
+    /// 29.0.1 (`system_monitor(Self, [bogus])` -> `error:badarg`).
+    #[test]
+    fn system_monitor_unknown_option_is_badarg() {
+        let bad = Term::cons(atom("bogus"), nil());
+        assert!(canonicalize_system_monitor_opts(&bad).is_err());
+        // A non-boolean busy flag value is also badarg.
+        let bad_bool = Term::cons(Term::tuple(vec![atom("busy_port"), Term::int(1)]), nil());
+        assert!(canonicalize_system_monitor_opts(&bad_bool).is_err());
+    }
+
+    /// `system_profile` settings come back in OTP's FIXED order
+    /// `[exclusive, scheduler, runnable_procs, runnable_ports]` and DROP the
+    /// timestamp options from the read-back. Proved against OTP 29.0.1.
+    #[test]
+    fn system_profile_canonical_order_drops_timestamp() {
+        // [runnable_procs, scheduler, runnable_ports, exclusive, timestamp]
+        let input = Term::cons(
+            atom("runnable_procs"),
+            Term::cons(
+                atom("scheduler"),
+                Term::cons(
+                    atom("runnable_ports"),
+                    Term::cons(atom("exclusive"), Term::cons(atom("timestamp"), nil())),
+                ),
+            ),
+        );
+        let canon = canonicalize_system_profile_opts(&input).unwrap();
+        assert_eq!(
+            render_opts(&canon),
+            vec!["exclusive", "scheduler", "runnable_procs", "runnable_ports"],
+            "fixed order, timestamp dropped"
+        );
+    }
+
+    /// An unrecognised `system_profile` option is `badarg`. Proved against OTP
+    /// 29.0.1 (`system_profile(Self, [bogus])` -> `error:badarg`).
+    #[test]
+    fn system_profile_unknown_option_is_badarg() {
+        let bad = Term::cons(atom("bogus_opt"), nil());
+        assert!(canonicalize_system_profile_opts(&bad).is_err());
     }
 }

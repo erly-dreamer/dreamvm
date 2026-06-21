@@ -1,0 +1,272 @@
+//! Differential test for the BEAM *observability* surface -- `seq_trace`,
+//! `erlang:system_monitor/0,1,2`, `erlang:system_profile/0,2`, and
+//! `erlang:trace_delivered/1` -- run end-to-end through the `dream` binary
+//! against OTP-29's own `escript`.
+//!
+//! These BIFs power `recon` / `observer` / `dbg` / OpenTelemetry-style tooling.
+//! The settings round-trip is the contract those tools depend on: when they set
+//! a monitor / profiler and read it back (or read the *previous* settings the
+//! set call returns), the term must be byte-identical to C BEAM's, because the
+//! tool pattern-matches on it. This battery pins DREAM's stdout to OTP's, line
+//! for line, per probe.
+//!
+//! ## What it covers (and the DREAM bugs it guards)
+//!
+//! - **`system_monitor/2` settings canonicalisation.** OTP rebuilds the option
+//!   list in a FIXED order (`system_monitor_make_list`, `erl_bif_trace.c`):
+//!   `[busy_dist_port, busy_port, {large_heap, _}, {long_schedule, _},
+//!   {long_gc, _}, {long_message_queue, _}]` -- it does NOT echo the caller's
+//!   list verbatim. It also CLAMPS thresholds (`term_to_limit`): `large_heap`
+//!   to a minimum of `16384` words, `long_gc` / `long_schedule` to a minimum of
+//!   `1`. The atom `false` as a threshold value REMOVES that option. An option
+//!   the parser does not recognise raises `badarg` and leaves the prior monitor
+//!   untouched. DREAM used to store the caller's list verbatim, so the order,
+//!   the clamps, the `false`-removal, and the bad-option rejection all diverged.
+//! - **`system_profile/2` settings canonicalisation.** OTP's
+//!   `system_profile_get` rebuilds the activity list in the FIXED order
+//!   `[exclusive, scheduler, runnable_procs, runnable_ports]` and reports ONLY
+//!   the four activity flags -- the timestamp options (`timestamp` /
+//!   `monotonic_timestamp` / `strict_monotonic_timestamp`) set the internal
+//!   ts-type but are NOT echoed in the read-back. An empty option list CLEARS
+//!   the profiler (`list == NIL` arm of `system_profile_2`); an unrecognised
+//!   option raises `badarg`. DREAM stored the caller's list verbatim.
+//! - **`seq_trace:reset_trace/0`** (which calls
+//!   `erlang:system_flag(reset_seq_trace, true)`): OTP clears every process's
+//!   seq_trace token and returns `true`. DREAM's `system_flag/2` did not handle
+//!   `reset_seq_trace`, so `reset_trace/0` crashed with `badarg`.
+//! - **`seq_trace` token set/get round-trip + the system-tracer registry**:
+//!   the label/serial/flag prior-value contract and `set/get_system_tracer/0`.
+//! - **`trace_delivered/1`** (`all` and a concrete pid): delivers a
+//!   `{trace_delivered, Tracee, Ref}` message.
+//!
+//! Each probe collapses to a stable, value-free token (no pids / refs /
+//! timestamps), so the comparison is on BEHAVIOUR.
+//!
+//! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The `mise`-pinned OTP install root. `None` when not installed.
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
+    otp_root.join("bin").join(name)
+}
+
+/// The DREAM binary under test, invoked as the `escript` subcommand.
+fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
+    bin
+}
+
+/// Probe script body. `clean/1` strips the monitor / profiler pid from the
+/// settings tuple so the comparison is on the OPTION LIST -- the part that is
+/// canonicalised and the part tools pattern-match.
+const PROBE_BODY: &str = r#"
+    Pr = fun(K, V) -> io:format("~s=~p~n", [K, V]) end,
+    Clean = fun({_Pid, Opts}) -> {pid, Opts}; (X) -> X end,
+
+    %% ===== system_monitor: canonical order + clamps + removal + badarg =====
+    Pr("sm_init", erlang:system_monitor()),
+    SmOld = erlang:system_monitor(self(),
+        [{long_gc, 100}, {large_heap, 1000}, busy_port, busy_dist_port]),
+    Pr("sm_set_prior", SmOld),
+    %% Canonical read-back: sorted order, large_heap clamped to 16384.
+    Pr("sm_get", Clean(erlang:system_monitor())),
+    %% set returns the PREVIOUS (already-canonicalised) settings.
+    SmOld2 = erlang:system_monitor(self(), [{long_schedule, 50}]),
+    Pr("sm_replace_prior", Clean(SmOld2)),
+    Pr("sm_get2", Clean(erlang:system_monitor())),
+    SmCleared = erlang:system_monitor(undefined),
+    Pr("sm_clear_prior", Clean(SmCleared)),
+    Pr("sm_after_clear", erlang:system_monitor()),
+    %% large_heap clamp boundary: below 16384 -> 16384, above -> kept.
+    erlang:system_monitor(self(), [{large_heap, 4096}]),
+    Pr("sm_lh_4096", Clean(erlang:system_monitor())),
+    erlang:system_monitor(self(), [{large_heap, 20000}]),
+    Pr("sm_lh_20000", Clean(erlang:system_monitor())),
+    erlang:system_monitor(undefined),
+    %% long_gc minimum is 1: {long_gc, 0} -> {long_gc, 1}.
+    erlang:system_monitor(self(), [{long_gc, 0}]),
+    Pr("sm_long_gc_0", Clean(erlang:system_monitor())),
+    erlang:system_monitor(undefined),
+    %% {large_heap, false} REMOVES the option -> empty list.
+    erlang:system_monitor(self(), [{large_heap, false}]),
+    Pr("sm_lh_false_get", Clean(erlang:system_monitor())),
+    erlang:system_monitor(undefined),
+    %% An unrecognised option is badarg and leaves the prior monitor untouched.
+    Pr("sm_unknown",
+       try erlang:system_monitor(self(), [bogus]) catch Cm:Em -> {Cm, Em} end),
+    Pr("sm_after_unknown", erlang:system_monitor()),
+
+    %% ===== system_profile: canonical order, ts dropped, empty clears, badarg =====
+    Pr("sp_init", erlang:system_profile()),
+    SpOld = erlang:system_profile(self(),
+        [runnable_procs, scheduler, runnable_ports, exclusive, timestamp]),
+    Pr("sp_set_prior", SpOld),
+    %% Canonical read-back: fixed order, timestamp option NOT echoed.
+    Pr("sp_get", Clean(erlang:system_profile())),
+    %% Empty option list CLEARS the profiler (returns prior, then undefined).
+    SpEmptyPrior = erlang:system_profile(self(), []),
+    Pr("sp_set_empty_prior", Clean(SpEmptyPrior)),
+    Pr("sp_after_empty", erlang:system_profile()),
+    %% Unrecognised option -> badarg, profiler unchanged (still cleared).
+    Pr("sp_unknown",
+       try erlang:system_profile(self(), [bogus_opt]) catch Cp:Ep -> {Cp, Ep} end),
+    Pr("sp_after_unknown", erlang:system_profile()),
+
+    %% ===== seq_trace token round-trip =====
+    %% A fresh process answers the DEFAULT prior (label 0 / flag false /
+    %% serial {0,0}) before the materialised token, never []. Serial values are
+    %% perturbed by every message send (io:format sends to the group leader), so
+    %% the round-trip is captured WITHOUT an intervening Pr send: set + read back
+    %% within one tuple so the serial is deterministic ({3,9} verbatim, no
+    %% increment between set and get because no send happens in between).
+    Pr("st_label_prior", seq_trace:set_token(label, 42)),
+    Pr("st_label_get", seq_trace:get_token(label)),
+    %% set + get in ONE tuple so no message send increments the serial between
+    %% them -- get_token returns {3,9} verbatim. The set's PRIOR value is NOT
+    %% printed: it is perturbed by boot-time sends and so non-deterministic.
+    Pr("st_serial_get",
+       element(2, {seq_trace:set_token(serial, {3, 9}), seq_trace:get_token(serial)})),
+    Pr("st_send_flag_prior", seq_trace:set_token(send, true)),
+
+    %% ===== seq_trace:reset_trace/0 -> true, token cleared =====
+    Pr("reset_trace_ret", seq_trace:reset_trace()),
+    Pr("after_reset_label", seq_trace:get_token(label)),
+    Pr("after_reset_token", seq_trace:get_token()),
+
+    %% ===== system tracer get/set =====
+    Pr("st_sys_tracer_init", seq_trace:get_system_tracer()),
+    StPrev = seq_trace:set_system_tracer(self()),
+    Pr("st_set_sys_tracer_prior", StPrev),
+    Pr("st_get_sys_tracer_is_self", seq_trace:get_system_tracer() =:= self()),
+    Pr("st_sys_tracer_clear_prior_is_self",
+       seq_trace:set_system_tracer(false) =:= self()),
+    Pr("st_sys_tracer_cleared", seq_trace:get_system_tracer()),
+
+    %% ===== trace_delivered/1 =====
+    DRef = erlang:trace_delivered(all),
+    Pr("trace_delivered_all",
+       receive {trace_delivered, all, DRef} -> ok after 1000 -> timeout end),
+    DRef2 = erlang:trace_delivered(self()),
+    Pr("trace_delivered_self",
+       receive {trace_delivered, _, DRef2} -> ok after 1000 -> timeout end),
+
+    halt(0).
+"#;
+
+/// Write the probe escript and `chmod +x` it.
+fn write_probe_escript() -> PathBuf {
+    let mut p = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    p.push(format!(
+        "dream-trace-obs-{}-{nanos}.escript",
+        std::process::id()
+    ));
+    let src = format!(
+        "#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->{}\n",
+        PROBE_BODY
+    );
+    std::fs::write(&p, src).expect("write probe escript");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&p, perm).expect("chmod escript");
+    }
+    p
+}
+
+/// Keep only the deterministic `key=value` probe lines, in order.
+fn probe_lines(stdout: &str) -> String {
+    let mut out = String::new();
+    for line in stdout.lines() {
+        if let Some((key, _)) = line.split_once('=')
+            && !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn run_otp(otp_root: &Path, script: &Path) -> String {
+    let out = Command::new(otp_bin(otp_root, "escript"))
+        .arg(script)
+        .output()
+        .expect("spawn OTP escript");
+    probe_lines(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn run_dream(otp_root: &Path, script: &Path) -> String {
+    let out = Command::new(dream_bin())
+        .arg("escript")
+        .arg(script)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn dream escript");
+    probe_lines(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The observability-surface battery: DREAM's stdout must equal OTP-29's, line
+/// for line.
+#[test]
+fn dream_trace_observability_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_trace_observability requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe_escript();
+
+    let otp = run_otp(&otp_root, &script);
+    // Sanity: the oracle exercised the canonicalisation contracts (guards a
+    // silently-empty oracle).
+    assert!(
+        otp.contains("sm_get={pid,[busy_dist_port,busy_port,{large_heap,16384},{long_gc,100}]}\n"),
+        "OTP sanity: system_monitor settings must come back canonicalised + \
+         clamped; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_get={pid,[exclusive,scheduler,runnable_procs,runnable_ports]}\n"),
+        "OTP sanity: system_profile settings must come back in fixed order \
+         without the timestamp option; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_after_empty=undefined\n"),
+        "OTP sanity: system_profile(Pid, []) clears the profiler; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("reset_trace_ret=true\n"),
+        "OTP sanity: seq_trace:reset_trace/0 returns true; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sm_unknown={error,badarg}\n"),
+        "OTP sanity: a bad system_monitor option must raise badarg; got:\n{otp}"
+    );
+
+    let dream = run_dream(&otp_root, &script);
+    let _ = std::fs::remove_file(&script);
+
+    assert_eq!(
+        dream, otp,
+        "DREAM observability surface (seq_trace / system_monitor / \
+         system_profile / trace_delivered) diverged from OTP-29.\n\
+         --- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
+    );
+}

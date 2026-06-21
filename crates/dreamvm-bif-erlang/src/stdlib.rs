@@ -1196,8 +1196,19 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 /// unknown flags.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::system_flag_2`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "system_flag", arity = 2, cost = 2)]
-pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "system_flag",
+    arity = 2,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_system_flag_2(
+    _caller: &dreamvm_term::Pid,
+    flag: Term,
+    value: Term,
+    table: &mut dreamvm_process::ProcessTable,
+) -> Result<Term, Exception> {
     use std::sync::{Mutex, OnceLock};
 
     static SYSTEM_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
@@ -1460,6 +1471,23 @@ pub fn bif_system_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
                         Some(pid) => Term::pid(dreamvm_term::Pid::new(pid)),
                         None => atom_false(),
                     })
+                }
+
+                // ----------------------------------------------------------
+                // reset_seq_trace -- clear every process's seq_trace token.
+                //
+                // `seq_trace:reset_trace/0` calls
+                // `erlang:system_flag(reset_seq_trace, true)`. OTP walks the
+                // whole process table, sets each `seq_trace_token = NIL`, zeros
+                // the serial clock/lastcnt, and drops the tokens queued on
+                // in-flight messages, then returns `true`. The flag value is
+                // ignored (OTP does not type-check arg 2 on this arm).
+                //
+                // OTP source: `bif.c::system_flag_2` `am_reset_seq_trace`.
+                // ----------------------------------------------------------
+                "reset_seq_trace" => {
+                    table.clear_all_seq_trace_tokens();
+                    Ok(atom_true())
                 }
 
                 // ----------------------------------------------------------
@@ -6380,6 +6408,18 @@ mod phase4_iter_tests {
     fn atom(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
     }
+    /// Call `erlang:system_flag/2` from a unit test. The BIF became
+    /// `wants_process = true` for the `reset_seq_trace` arm (which walks the
+    /// process table); the other flags ignore the table. Spin up a throwaway
+    /// caller pid + table so the existing pure-flag tests keep their
+    /// two-argument call shape.
+    fn sysflag(flag: Term, value: Term) -> Result<Term, Exception> {
+        use std::sync::Arc;
+        let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let pid = table.spawn(dreamvm_process::SpawnOpts::default());
+        bif_system_flag_2_inner(&dreamvm_term::Pid::new(pid), flag, value, &mut table)
+    }
     fn bin(s: &str) -> Term {
         Term::binary(s.as_bytes().to_vec())
     }
@@ -7487,7 +7527,7 @@ mod phase4_iter_tests {
 
         // Set a known value; prior must equal the original.
         let a1 = atom("fullsweep_after");
-        let prior = bif_system_flag_2_inner(a1.clone(), Term::int(42)).unwrap();
+        let prior = sysflag(a1.clone(), Term::int(42)).unwrap();
         assert_eq!(
             prior,
             Term::int(original as i64),
@@ -7495,11 +7535,11 @@ mod phase4_iter_tests {
         );
 
         // A second set must return the value we just wrote.
-        let prior2 = bif_system_flag_2_inner(a1.clone(), Term::int(100)).unwrap();
+        let prior2 = sysflag(a1.clone(), Term::int(100)).unwrap();
         assert_eq!(prior2, Term::int(42), "prior != 42 on second set");
 
         // Values beyond u16::MAX are clamped to u16::MAX (65535).
-        let prior3 = bif_system_flag_2_inner(a1.clone(), Term::int(999_999)).unwrap();
+        let prior3 = sysflag(a1.clone(), Term::int(999_999)).unwrap();
         assert_eq!(prior3, Term::int(100), "prior != 100 on third set");
         let after_clamp = dreamvm_process::SpawnDefaults::get().fullsweep_after;
         assert_eq!(
@@ -7509,12 +7549,12 @@ mod phase4_iter_tests {
         );
 
         // Restore.
-        let _ = bif_system_flag_2_inner(a1, Term::int(original as i64));
+        let _ = sysflag(a1, Term::int(original as i64));
     }
 
     #[test]
     fn system_flag_fullsweep_after_rejects_negative() {
-        let r = bif_system_flag_2_inner(atom("fullsweep_after"), Term::int(-1));
+        let r = sysflag(atom("fullsweep_after"), Term::int(-1));
         assert!(r.is_err(), "negative fullsweep_after must be badarg");
     }
 
@@ -7525,23 +7565,23 @@ mod phase4_iter_tests {
         let original = dreamvm_process::SpawnDefaults::get().min_heap_size;
         let a = atom("min_heap_size");
 
-        let prior = bif_system_flag_2_inner(a.clone(), Term::int(512)).unwrap();
+        let prior = sysflag(a.clone(), Term::int(512)).unwrap();
         assert_eq!(
             prior,
             Term::int(original as i64),
             "prior must equal original"
         );
 
-        let prior2 = bif_system_flag_2_inner(a.clone(), Term::int(1024)).unwrap();
+        let prior2 = sysflag(a.clone(), Term::int(1024)).unwrap();
         assert_eq!(prior2, Term::int(512), "prior must be 512 after first set");
 
         // Restore.
-        let _ = bif_system_flag_2_inner(a, Term::int(original as i64));
+        let _ = sysflag(a, Term::int(original as i64));
     }
 
     #[test]
     fn system_flag_min_heap_size_rejects_negative() {
-        let r = bif_system_flag_2_inner(atom("min_heap_size"), Term::int(-1));
+        let r = sysflag(atom("min_heap_size"), Term::int(-1));
         assert!(r.is_err(), "negative min_heap_size must be badarg");
     }
 
@@ -7552,23 +7592,23 @@ mod phase4_iter_tests {
         let original = dreamvm_process::SpawnDefaults::get().min_bin_vheap_size;
         let a = atom("min_bin_vheap_size");
 
-        let prior = bif_system_flag_2_inner(a.clone(), Term::int(256)).unwrap();
+        let prior = sysflag(a.clone(), Term::int(256)).unwrap();
         assert_eq!(
             prior,
             Term::int(original as i64),
             "prior must equal original"
         );
 
-        let prior2 = bif_system_flag_2_inner(a.clone(), Term::int(512)).unwrap();
+        let prior2 = sysflag(a.clone(), Term::int(512)).unwrap();
         assert_eq!(prior2, Term::int(256), "prior must be 256 after first set");
 
         // Restore.
-        let _ = bif_system_flag_2_inner(a, Term::int(original as i64));
+        let _ = sysflag(a, Term::int(original as i64));
     }
 
     #[test]
     fn system_flag_min_bin_vheap_size_rejects_negative() {
-        let r = bif_system_flag_2_inner(atom("min_bin_vheap_size"), Term::int(-1));
+        let r = sysflag(atom("min_bin_vheap_size"), Term::int(-1));
         assert!(r.is_err(), "negative min_bin_vheap_size must be badarg");
     }
 
@@ -7579,7 +7619,7 @@ mod phase4_iter_tests {
         let original = dreamvm_process::SpawnDefaults::get().backtrace_depth;
         let a = atom("backtrace_depth");
 
-        let prior = bif_system_flag_2_inner(a.clone(), Term::int(16)).unwrap();
+        let prior = sysflag(a.clone(), Term::int(16)).unwrap();
         assert_eq!(
             prior,
             Term::int(original as i64),
@@ -7587,18 +7627,18 @@ mod phase4_iter_tests {
         );
 
         // Values above 128 (MAX_BACKTRACE_SIZE) must be capped.
-        let prior2 = bif_system_flag_2_inner(a.clone(), Term::int(200)).unwrap();
+        let prior2 = sysflag(a.clone(), Term::int(200)).unwrap();
         assert_eq!(prior2, Term::int(16), "prior must be 16");
         let after_cap = dreamvm_process::SpawnDefaults::get().backtrace_depth;
         assert_eq!(after_cap, 128, "depth above 128 must be capped at 128");
 
         // Restore.
-        let _ = bif_system_flag_2_inner(a, Term::int(original as i64));
+        let _ = sysflag(a, Term::int(original as i64));
     }
 
     #[test]
     fn system_flag_backtrace_depth_rejects_negative() {
-        let r = bif_system_flag_2_inner(atom("backtrace_depth"), Term::int(-1));
+        let r = sysflag(atom("backtrace_depth"), Term::int(-1));
         assert!(r.is_err(), "negative backtrace_depth must be badarg");
     }
 
@@ -7609,7 +7649,7 @@ mod phase4_iter_tests {
         // DREAM is single-scheduler; the initial prior is always 1.
         // We set 1 (the only valid value for a single-scheduler VM),
         // which returns the previous stored value.
-        let prior = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(1)).unwrap();
+        let prior = sysflag(atom("schedulers_online"), Term::int(1)).unwrap();
         match prior.view() {
             ReprView::Int(n) => assert!(n >= 1, "prior must be a positive integer"),
             _ => panic!("prior must be an integer, got {:?}", prior),
@@ -7618,19 +7658,19 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_schedulers_online_rejects_zero() {
-        let r = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(0));
+        let r = sysflag(atom("schedulers_online"), Term::int(0));
         assert!(r.is_err(), "schedulers_online=0 must be badarg");
     }
 
     #[test]
     fn system_flag_schedulers_online_rejects_negative() {
-        let r = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(-1));
+        let r = sysflag(atom("schedulers_online"), Term::int(-1));
         assert!(r.is_err(), "schedulers_online=-1 must be badarg");
     }
 
     #[test]
     fn system_flag_schedulers_online_rejects_atom() {
-        let r = bif_system_flag_2_inner(atom("schedulers_online"), atom("bad"));
+        let r = sysflag(atom("schedulers_online"), atom("bad"));
         assert!(r.is_err(), "schedulers_online=atom must be badarg");
     }
 
@@ -7640,12 +7680,12 @@ mod phase4_iter_tests {
         // ERTS_SCHDLR_SSPND_EINVAL -> badarg when N > erts_no_schedulers.
         // DREAM is single-scheduler, so any N > 1 must raise badarg rather
         // than being silently accepted.
-        let r = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(2));
+        let r = sysflag(atom("schedulers_online"), Term::int(2));
         assert!(
             r.is_err(),
             "schedulers_online > 1 must be badarg on a single-scheduler VM"
         );
-        let r = bif_system_flag_2_inner(atom("schedulers_online"), Term::int(64));
+        let r = sysflag(atom("schedulers_online"), Term::int(64));
         assert!(
             r.is_err(),
             "schedulers_online=64 must be badarg on a single-scheduler VM"
@@ -7657,7 +7697,7 @@ mod phase4_iter_tests {
     #[test]
     fn system_flag_cpu_topology_accepts_any_term_and_returns_prior() {
         // First call: prior is `undefined` (the initial default).
-        let prior = bif_system_flag_2_inner(atom("cpu_topology"), atom("undefined")).unwrap();
+        let prior = sysflag(atom("cpu_topology"), atom("undefined")).unwrap();
         // We can't know the exact prior if tests run in any order, but it must
         // be an atom (either `undefined` or whatever a prior test left).
         assert!(
@@ -7667,12 +7707,12 @@ mod phase4_iter_tests {
         );
 
         // Setting a list value must work too (OTP accepts cpu-topology lists).
-        let prior2 = bif_system_flag_2_inner(atom("cpu_topology"), Term::nil()).unwrap();
+        let prior2 = sysflag(atom("cpu_topology"), Term::nil()).unwrap();
         // Prior must be whatever we just set.
         drop(prior2); // just verify it doesn't panic / error
 
         // Restore to `undefined`.
-        let _ = bif_system_flag_2_inner(atom("cpu_topology"), atom("undefined"));
+        let _ = sysflag(atom("cpu_topology"), atom("undefined"));
     }
 
     // -- microstate_accounting --
@@ -7680,7 +7720,7 @@ mod phase4_iter_tests {
     #[test]
     fn system_flag_microstate_accounting_returns_bool_prior() {
         // Disable (or no-op if already false) and read prior.
-        let prior = bif_system_flag_2_inner(atom("microstate_accounting"), atom("false")).unwrap();
+        let prior = sysflag(atom("microstate_accounting"), atom("false")).unwrap();
         assert!(
             matches!(prior.view(), ReprView::Atom(_)),
             "microstate_accounting prior must be a boolean atom, got {:?}",
@@ -7688,11 +7728,11 @@ mod phase4_iter_tests {
         );
 
         // Enable: prior must be false (we just set it to false above).
-        let prior2 = bif_system_flag_2_inner(atom("microstate_accounting"), atom("true")).unwrap();
+        let prior2 = sysflag(atom("microstate_accounting"), atom("true")).unwrap();
         assert_eq!(prior2, atom("false"), "prior must be false after disable");
 
         // `reset` keeps current state (true) and returns prior (true).
-        let prior3 = bif_system_flag_2_inner(atom("microstate_accounting"), atom("reset")).unwrap();
+        let prior3 = sysflag(atom("microstate_accounting"), atom("reset")).unwrap();
         assert_eq!(
             prior3,
             atom("true"),
@@ -7700,12 +7740,12 @@ mod phase4_iter_tests {
         );
 
         // Restore to false.
-        let _ = bif_system_flag_2_inner(atom("microstate_accounting"), atom("false"));
+        let _ = sysflag(atom("microstate_accounting"), atom("false"));
     }
 
     #[test]
     fn system_flag_microstate_accounting_rejects_invalid_value() {
-        let r = bif_system_flag_2_inner(atom("microstate_accounting"), atom("maybe"));
+        let r = sysflag(atom("microstate_accounting"), atom("maybe"));
         assert!(
             r.is_err(),
             "invalid microstate_accounting value must be badarg"
@@ -7714,7 +7754,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_microstate_accounting_rejects_integer() {
-        let r = bif_system_flag_2_inner(atom("microstate_accounting"), Term::int(1));
+        let r = sysflag(atom("microstate_accounting"), Term::int(1));
         assert!(
             r.is_err(),
             "integer microstate_accounting value must be badarg"
@@ -7733,18 +7773,18 @@ mod phase4_iter_tests {
     fn system_flag_scheduler_wall_time_returns_prior_bool() {
         let _g = SWT_GUARD.lock().unwrap();
         // Disable first; prior is some boolean atom.
-        let prior = bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("false")).unwrap();
+        let prior = sysflag(atom("scheduler_wall_time"), atom("false")).unwrap();
         assert!(
             matches!(prior.view(), ReprView::Atom(_)),
             "scheduler_wall_time prior must be a boolean atom, got {prior:?}"
         );
 
         // Enable: prior must be false (just set to false above).
-        let prior2 = bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("true")).unwrap();
+        let prior2 = sysflag(atom("scheduler_wall_time"), atom("true")).unwrap();
         assert_eq!(prior2, atom("false"), "prior must be false after disable");
 
         // Disable again: prior must be true (we just enabled).
-        let prior3 = bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("false")).unwrap();
+        let prior3 = sysflag(atom("scheduler_wall_time"), atom("false")).unwrap();
         assert_eq!(prior3, atom("true"), "prior must be true after enable");
     }
 
@@ -7752,30 +7792,60 @@ mod phase4_iter_tests {
     fn system_flag_scheduler_wall_time_rejects_non_boolean() {
         let _g = SWT_GUARD.lock().unwrap();
         assert!(
-            bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("maybe")).is_err(),
+            sysflag(atom("scheduler_wall_time"), atom("maybe")).is_err(),
             "non-boolean atom value must be badarg"
         );
         assert!(
-            bif_system_flag_2_inner(atom("scheduler_wall_time"), Term::int(1)).is_err(),
+            sysflag(atom("scheduler_wall_time"), Term::int(1)).is_err(),
             "integer value must be badarg"
         );
         // Leave the flag disabled for sibling tests.
-        let _ = bif_system_flag_2_inner(atom("scheduler_wall_time"), atom("false"));
+        let _ = sysflag(atom("scheduler_wall_time"), atom("false"));
     }
 
     // -- unknown flag --
 
     #[test]
     fn system_flag_unknown_flag_is_badarg() {
-        let r = bif_system_flag_2_inner(atom("no_such_flag_xyz"), Term::int(0));
+        let r = sysflag(atom("no_such_flag_xyz"), Term::int(0));
         assert!(r.is_err(), "unknown system_flag must be badarg");
     }
 
     #[test]
     fn system_flag_integer_flag_is_badarg() {
         // Flag must be an atom; an integer flag raises badarg.
-        let r = bif_system_flag_2_inner(Term::int(42), Term::int(0));
+        let r = sysflag(Term::int(42), Term::int(0));
         assert!(r.is_err(), "integer flag must be badarg");
+    }
+
+    /// `erlang:system_flag(reset_seq_trace, true)` (what
+    /// `seq_trace:reset_trace/0` calls) clears every process's seq_trace token
+    /// and returns `true`. OTP `bif.c::system_flag_2` `am_reset_seq_trace`.
+    #[test]
+    fn system_flag_reset_seq_trace_clears_tokens_and_returns_true() {
+        use std::sync::Arc;
+        let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let pid = table.spawn(dreamvm_process::SpawnOpts::default());
+
+        // Install a token on the process directly.
+        table.get_mut(&pid).unwrap().flags.seq_trace_token =
+            Some(dreamvm_process::SeqTraceToken::default());
+
+        // reset_seq_trace -> true, token cleared. The flag VALUE is ignored by
+        // OTP on this arm, so any value works.
+        let ret = bif_system_flag_2_inner(
+            &dreamvm_term::Pid::new(pid.clone()),
+            atom("reset_seq_trace"),
+            atom("true"),
+            &mut table,
+        )
+        .unwrap();
+        assert_eq!(ret, atom("true"), "reset_seq_trace returns true");
+        assert!(
+            table.get(&pid).unwrap().flags.seq_trace_token.is_none(),
+            "every process's seq_trace token must be cleared"
+        );
     }
 
     // ---- erlang:delete_element/2 ----
