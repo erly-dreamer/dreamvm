@@ -2725,6 +2725,36 @@ mod tests {
     }
 
     #[test]
+    fn g6_statem_adv_stop_and_reply_replies_then_terminates() {
+        // {stop_and_reply, normal, [{reply, From, stopping}], Data} answers the
+        // pending call AND terminates the state machine: the caller gets
+        // `stopping`, terminate/3 runs with `normal`, and the server is gone.
+        // OTP-29: Reply=stopping, terminate trace=[{terminate,normal}],
+        // is_process_alive=false.
+        let vm = build_g6_statem_vm("g6_statem_adv_stop_and_reply");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_stop_and_reply");
+    }
+
+    #[test]
+    fn g6_statem_adv_enter_loop_anon_and_named() {
+        // gen_statem:enter_loop/4,5 turns a proc_lib process into a live state
+        // machine with NO init/1 call -- anonymous (enter_loop/4) and
+        // {local, Name}-registered (enter_loop/5). Both answer
+        // gen_statem:call(_, where) -> st_a. OTP-29: both legs return st_a.
+        let vm = build_g6_statem_vm("g6_statem_adv_enter_loop");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_enter_loop");
+    }
+
+    #[test]
+    fn g6_statem_adv_format_status_redacts_secret() {
+        // Map-form format_status/1 scrubs a secret from the Data section of
+        // sys:get_status/1: the report shows the 'GONE' marker, never the live
+        // "TOPSECRET" value. OTP-29: status contains "GONE", not "TOPSECRET".
+        let vm = build_g6_statem_vm("g6_statem_adv_format_status");
+        assert_probe_returns_pass(&vm, "g6_statem_adv_format_status");
+    }
+
+    #[test]
     fn phx_channel_stress_composed_event_sequence_matches_otp() {
         // Phoenix-Channel-like gen_statem driven through ONE interleaved event
         // sequence that COMPOSES the advanced features (vs the single-feature
