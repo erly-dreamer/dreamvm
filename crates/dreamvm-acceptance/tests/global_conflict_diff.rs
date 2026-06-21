@@ -294,6 +294,13 @@ fn decode_charlist(rendered: &str) -> Option<String> {
 // The differential
 // ---------------------------------------------------------------------------
 
+// Daemon-heavy 2-node-plus-OTP-oracle differential: spins up multiple DREAM
+// daemons + OTP nodes over EPMD. Run via the heavy acceptance path (`just
+// acceptance`), NOT the default `cargo test --workspace` sweep -- under that
+// sweep it contends with the other daemon acceptance tests (EPMD seed races)
+// and flakes sibling cluster tests. The in-process substrate paths already
+// cover nodeup/nodedown/global convergence in the default sweep.
+#[ignore = "daemon-heavy cluster differential; run via just acceptance"]
 #[test]
 fn global_name_conflict_matches_c_beam() {
     let Some(otp_root) = mise_otp_root() else {
