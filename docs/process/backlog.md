@@ -597,16 +597,6 @@ remaining work items.
 - **Tracer side, still open**: IP-tracer port wiring. `call_time` /
   `call_memory` per-MFA accumulators are now implemented and `eprof` /
   `cprof` run correctly (differential-tested vs OTP 29.0.1).
-- **`trace_pattern` wildcard count mismatch.** `erlang:trace_pattern({M,'_','_'}, true, [call_count])` returns the
-  count of functions it matched (OTP enumerates the module's exported and
-  local functions and returns the actual count, e.g. 25 for `ordsets`).
-  DREAM stores the wildcard pattern without enumerating and returns 1.
-  Root cause: `apply_trace_pattern_body` stores the pattern as-is; the
-  return value should be derived by walking the code server's function list
-  for that module and counting matches. `cprof`'s per-MFA counts are
-  correct (the wildcard fires at each call site correctly); only the
-  return value of `trace_pattern/3` itself and `cprof` module totals are
-  affected. Promote when per-module total parity is required.
 - **`fprof` trace-event surface**: `fprof` runs as the real OTP module
   but needs `return_to` events + the `{cp, CP}` caller annotation on
   `call` events (the `{trace_ts, Pid, call, {M,F,Arity}, {cp, CP}, TS}`

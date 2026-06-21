@@ -210,7 +210,9 @@ fn preload_embedded_modules(
             .intern(repr.name.as_str())
             .unwrap_or_else(|_| panic!("atom table cap exceeded interning {label}"));
         // Register exports so `erlang:function_exported/3` returns `true`
-        // for functions in preloaded user modules (e.g. `dream_log_handler:log/2`).
+        // for functions in preloaded user modules (e.g. `dream_log_handler:log/2`),
+        // and the full function set so `trace_pattern({M,'_','_'}, ...)` can
+        // enumerate the match count.
         {
             let mod_name = module.name.atom().as_str();
             let exports: Vec<(&str, u32)> = module
@@ -220,6 +222,12 @@ fn preload_embedded_modules(
                 .map(|(f, a): &(AtomIndex, u32)| (f.atom().as_str(), *a))
                 .collect();
             export_registry.register_module_exports(mod_name, &exports);
+            let functions: Vec<(&str, u32)> = module
+                .functions
+                .iter()
+                .map(|f| (f.name.atom().as_str(), f.arity))
+                .collect();
+            export_registry.register_module_functions_str(mod_name, &functions);
         }
         map.insert(name_idx, Arc::new(module));
     }

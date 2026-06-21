@@ -7536,6 +7536,17 @@ fn splice_and_track_loaded(ctx: &mut ProcessBifCtx<'_>, dm: Arc<DreamModule>) {
             .map(|(f, a)| (f.atom().clone(), *a))
             .collect();
         lookup.register_module_exports(&module_atom, &exports);
+        // Mirror the export registration for the full function set so a
+        // same-slot `trace_pattern({Mod,'_','_'}, ...)` enumerates the
+        // just-loaded module's `[local]` functions too (the canonical
+        // `Scheduler::register_module` populates this at slot-end drain for
+        // cross-slot consumers).
+        let functions: Vec<(erly_symbols::Atom, u32)> = dm
+            .functions
+            .iter()
+            .map(|f| (f.name.atom().clone(), f.arity))
+            .collect();
+        lookup.register_module_functions(&module_atom, &functions);
     }
     ctx.loaded_modules.push(dm);
 }

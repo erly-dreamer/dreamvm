@@ -52,6 +52,16 @@ concrete types.
 pub trait ExportLookup: Send + Sync {
     fn is_exported(&self, module: &Atom, function: &Atom, arity: u32) -> bool;
     fn register_module_exports(&self, module: &Atom, exports: &[(Atom, u32)]);
+    // Full function set (exported + local), the source for trace_pattern/3's
+    // match count. Default no-op / 0 so empty + mock impls need not track it.
+    fn register_module_functions(&self, module: &Atom, functions: &[(Atom, u32)]) {}
+    fn count_matching_functions(
+        &self,
+        module: &Atom,
+        function: Option<&Atom>, // None = {M,'_','_'}
+        arity: Option<u32>,      // None = {M,F,'_'}
+        include_locals: bool,    // false = global (exported), true = local/all
+    ) -> usize { 0 }
 }
 
 pub trait BifProcess {
@@ -83,11 +93,14 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
 ```
 
 `ExportLookup` is the per-Scheduler view of the loaded-module export
-table that `erlang:function_exported/3` queries. It lives here (layer
-5) so `dreamvm-process` (layer 6) can hold an `Arc<dyn ExportLookup>`
-without depending on `dreamvm-bif-erlang` (a same-layer dep that the
-layer rule forbids); `dreamvm-bif-erlang::ExportRegistry` is the
-concrete impl.
+table that `erlang:function_exported/3` queries, and (via the
+`*_functions` methods) the full function set `erlang:trace_pattern/3`
+enumerates for its match COUNT -- the exported subset for the default
+`global` scope, all functions for `[local]` / `[call_count]`. It lives
+here (layer 5) so `dreamvm-process` (layer 6) can hold an
+`Arc<dyn ExportLookup>` without depending on `dreamvm-bif-erlang` (a
+same-layer dep that the layer rule forbids);
+`dreamvm-bif-erlang::ExportRegistry` is the concrete impl.
 
 `BifProcess` is the per-call hook surface the macro-generated wrapper
 invokes around the user body: `charge_reductions` runs *before* the

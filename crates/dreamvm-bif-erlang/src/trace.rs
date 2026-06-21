@@ -1005,14 +1005,32 @@ fn parse_pattern_flag_list(flag_list: &Term) -> PatternFlags {
     out
 }
 
-/// `session_id` identifies which per-session registry to update.
-/// Legacy `/3` callers pass `SESSION_DEFAULT`; session-scoped `/4` callers
-/// pass the ID extracted from the `TraceSessionHandle` resource.
+/// Thin wrapper preserving the legacy 4-arg signature used by the unit tests
+/// (which have no `ProcessTable` and therefore no export lookup). The match
+/// count falls back to 1 in that case; the real BIF entry points call
+/// [`apply_trace_pattern_body_with_exports`] with the live lookup so cprof /
+/// dbg / direct `erlang:trace_pattern/3` get OTP's true match count.
+#[cfg(test)]
 fn apply_trace_pattern_body(
     mfa: &Term,
     match_spec: &Term,
     flag_list: &Term,
     session_id: u64,
+) -> Result<Term, Exception> {
+    apply_trace_pattern_body_with_exports(mfa, match_spec, flag_list, session_id, None)
+}
+
+/// `session_id` identifies which per-session registry to update.
+/// Legacy `/3` callers pass `SESSION_DEFAULT`; session-scoped `/4` callers
+/// pass the ID extracted from the `TraceSessionHandle` resource. `exports` is
+/// the loaded-module function table the match-count enumeration walks (`None`
+/// only for the `#[cfg(test)]` wrapper above).
+fn apply_trace_pattern_body_with_exports(
+    mfa: &Term,
+    match_spec: &Term,
+    flag_list: &Term,
+    session_id: u64,
+    exports: Option<&std::sync::Arc<dyn dreamvm_bif_traits::ExportLookup>>,
 ) -> Result<Term, Exception> {
     let (m_opt, f_opt, a_opt) = parse_mfa_spec(mfa)?;
     let msv = parse_match_spec(match_spec)?;
@@ -1035,6 +1053,27 @@ fn apply_trace_pattern_body(
     let call_time_flag = pflags.call_time;
     let call_memory_flag = pflags.call_memory;
     let reset_flag = pflags.reset;
+
+    // `trace_pattern/3` returns the count of functions the pattern matched. OTP
+    // enumerates the target module's code-info function table (the exported
+    // subset for the default `global` scope; ALL functions for `[local]` and
+    // for the `[call_count]`/`[call_time]`/`[call_memory]` breakpoint flags --
+    // confirmed against OTP 29.0.1: `trace_pattern({ordsets,'_','_'}, true, [])`
+    // -> 23 exported, `[local]` and `[call_count]` -> 25 all) and applies the
+    // breakpoint to each match. DREAM stores the wildcard once (the per-call
+    // dispatch matches it correctly at every covered call site) and derives the
+    // return value here from the loaded-module function table.
+    //
+    // Scope (`include_locals`): `[local]` or any breakpoint flag counts all
+    // functions; the default `global` scope counts only exports.
+    let include_locals = pflags.local || call_count_flag || call_time_flag || call_memory_flag;
+    let match_count = compute_trace_pattern_count(
+        exports,
+        m_opt.as_deref(),
+        f_opt.as_deref(),
+        a_opt,
+        include_locals,
+    );
 
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
@@ -1303,7 +1342,66 @@ fn apply_trace_pattern_body(
         reg.call_counts.insert(key, 0);
     }
 
-    Ok(Term::int(1))
+    Ok(Term::int(match_count as i64))
+}
+
+/// Count the functions a `trace_pattern/3` MFA-spec matches, the integer the
+/// BIF returns. Cold path: runs once at pattern-INSTALL time, never per call.
+///
+/// - Fully concrete `{M,F,A}`: 1 when the function is loaded (in the right
+///   scope), else 0.
+/// - `{M,F,'_'}`: every arity of `F` in `M`.
+/// - `{M,'_','_'}`: every function in `M`.
+/// - `{'_','_','_'}`: every function across all loaded modules (bounded note
+///   below).
+///
+/// `include_locals` selects the scope: `false` (default `global`) counts only
+/// exports; `true` (`[local]` / breakpoint flags) counts all functions.
+///
+/// When the export lookup is unavailable (the legacy no-process callers below),
+/// falls back to 1 -- the prior behaviour -- so those paths do not regress to 0.
+fn compute_trace_pattern_count(
+    exports: Option<&std::sync::Arc<dyn dreamvm_bif_traits::ExportLookup>>,
+    module: Option<&str>,
+    function: Option<&str>,
+    arity: Option<u32>,
+    include_locals: bool,
+) -> usize {
+    let Some(exports) = exports else {
+        // No process-table seam (legacy `erts_internal:trace_pattern/3,4` body
+        // callers): keep the pre-enumeration return of 1 rather than report a
+        // misleading 0. The public `erlang:*` + cprof/dbg paths thread the
+        // lookup and get the true count.
+        return 1;
+    };
+
+    let Some(module) = module else {
+        // `{'_','_','_'}` global wildcard: OTP returns the total function count
+        // across every loaded module. eprof/tprof install this and only observe
+        // the per-MFA `trace_info` reads, not the install return value, so an
+        // exact global total is not load-bearing for any current consumer.
+        // Enumerating every module on the cold install path is unbounded work;
+        // per the brief's bound we report 0 (no per-module enumeration) rather
+        // than spin. The per-call breakpoint still fires correctly everywhere.
+        return 0;
+    };
+
+    let Ok(module_atom) = erly_symbols::Atom::from_utf8(module.as_bytes()) else {
+        return 0;
+    };
+    let f_atom = match function {
+        Some(f) => match erly_symbols::Atom::from_utf8(f.as_bytes()) {
+            Ok(a) => Some(a),
+            Err(_) => return 0,
+        },
+        None => None,
+    };
+
+    // One unified count over the scope-appropriate function table:
+    //   `{M,F,A}`   -> arity-filtered, 0 or 1.
+    //   `{M,F,'_'}` -> every arity of F.
+    //   `{M,'_','_'}` -> every function in M.
+    exports.count_matching_functions(&module_atom, f_atom.as_ref(), arity, include_locals)
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,13 +1413,27 @@ fn apply_trace_pattern_body(
 /// Session-less legacy form.  Operates on `SESSION_DEFAULT`.
 ///
 /// OTP source: `erl_bif_trace.c::erts_internal_trace_pattern_3`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "trace_pattern", arity = 3, cost = 4)]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace_pattern",
+    arity = 3,
+    cost = 4,
+    wants_process = true
+)]
 pub fn bif_erts_internal_trace_pattern_3(
+    _caller: &DreamPid,
     mfa: Term,
     match_spec: Term,
     flag_list: Term,
+    table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    apply_trace_pattern_body(&mfa, &match_spec, &flag_list, SESSION_DEFAULT)
+    apply_trace_pattern_body_with_exports(
+        &mfa,
+        &match_spec,
+        &flag_list,
+        SESSION_DEFAULT,
+        table.export_lookup(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,22 +1453,53 @@ pub fn bif_erts_internal_trace_pattern_3(
 ///
 /// Equivalent to `trace_pattern(MFAorEvent, MatchSpec, [])`.
 /// OTP source: `erlang.erl:10292` -> `erts_internal:trace_pattern(MFA, MS, [])`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "trace_pattern", arity = 2, cost = 4)]
-pub fn bif_erlang_trace_pattern_2(mfa: Term, match_spec: Term) -> Result<Term, Exception> {
-    apply_trace_pattern_body(&mfa, &match_spec, &Term::nil(), SESSION_DEFAULT)
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "trace_pattern",
+    arity = 2,
+    cost = 4,
+    wants_process = true
+)]
+pub fn bif_erlang_trace_pattern_2(
+    _caller: &DreamPid,
+    mfa: Term,
+    match_spec: Term,
+    table: &mut ProcessTable,
+) -> Result<Term, Exception> {
+    apply_trace_pattern_body_with_exports(
+        &mfa,
+        &match_spec,
+        &Term::nil(),
+        SESSION_DEFAULT,
+        table.export_lookup(),
+    )
 }
 
 /// `erlang:trace_pattern(MFAorEvent, MatchSpec, FlagList) -> integer()`.
 ///
 /// The public `:dbg:tpl` / `recon_trace` pattern surface.
 /// OTP source: `erlang.erl:10340` -> `erts_internal:trace_pattern(MFA, MS, Flags)`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "trace_pattern", arity = 3, cost = 4)]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "trace_pattern",
+    arity = 3,
+    cost = 4,
+    wants_process = true
+)]
 pub fn bif_erlang_trace_pattern_3(
+    _caller: &DreamPid,
     mfa: Term,
     match_spec: Term,
     flag_list: Term,
+    table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    apply_trace_pattern_body(&mfa, &match_spec, &flag_list, SESSION_DEFAULT)
+    apply_trace_pattern_body_with_exports(
+        &mfa,
+        &match_spec,
+        &flag_list,
+        SESSION_DEFAULT,
+        table.export_lookup(),
+    )
 }
 
 /// `erlang:trace(PidPortSpec, How, FlagList) -> integer()`.
@@ -1412,15 +1555,29 @@ pub fn bif_erlang_trace_3(
 /// when the session term is not a valid handle.
 ///
 /// OTP source: `kernel/src/trace.erl:950`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "trace_pattern", arity = 4, cost = 4)]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace_pattern",
+    arity = 4,
+    cost = 4,
+    wants_process = true
+)]
 pub fn bif_erts_internal_trace_pattern_4_impl(
+    _caller: &DreamPid,
     session: Term,
     mfa: Term,
     match_spec: Term,
     flag_list: Term,
+    table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let session_id = session_id_from_term(&session).unwrap_or(SESSION_DEFAULT);
-    apply_trace_pattern_body(&mfa, &match_spec, &flag_list, session_id)
+    apply_trace_pattern_body_with_exports(
+        &mfa,
+        &match_spec,
+        &flag_list,
+        session_id,
+        table.export_lookup(),
+    )
 }
 
 // ---------------------------------------------------------------------------

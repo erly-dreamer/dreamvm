@@ -96,7 +96,10 @@ impl ModuleRegistry {
     /// old snapshot. The export-registry update is in-place (the
     /// `ExportRegistry` is interior-mutable).
     pub fn register(&mut self, module: Arc<DreamModule>) {
-        // Populate exports so `erlang:function_exported/3` sees them.
+        // Populate exports so `erlang:function_exported/3` sees them, and the
+        // full function set so `trace_pattern({M,'_','_'}, ...)` can enumerate
+        // the match count (exported subset for `global`, all for `local` /
+        // `call_count`).
         {
             let mod_name = module.name.atom().as_str();
             let exports: Vec<(&str, u32)> = module
@@ -107,6 +110,13 @@ impl ModuleRegistry {
                 .collect();
             self.export_registry
                 .register_module_exports(mod_name, &exports);
+            let functions: Vec<(&str, u32)> = module
+                .functions
+                .iter()
+                .map(|f| (f.name.atom().as_str(), f.arity))
+                .collect();
+            self.export_registry
+                .register_module_functions_str(mod_name, &functions);
         }
         let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.dispatch_table).clone();
         map.insert(module.name.clone(), module);

@@ -45,9 +45,20 @@ use erly_symbols::Atom;
 /// `is_exported` reads. v0.5 is single-scheduler so contention is none in
 /// practice; the lock is in place so a future multi-scheduler runtime can
 /// share one registry across cooperating schedulers without redesign.
+///
+/// Beyond `function_exported/3`, this also serves `trace_pattern/3`'s
+/// match-count enumeration: `entries` (exported) answers the `global` scope
+/// and `all_functions` (exported + local) answers the `local` / `call_count`
+/// scope.
 #[derive(Default)]
 pub struct ExportRegistry {
     entries: RwLock<HashSet<(Atom, Atom, u32)>>,
+    /// The COMPLETE function set (exported + local) per loaded module, the
+    /// enumeration source for `trace_pattern/3`'s match count. `entries` is the
+    /// exported subset used by `function_exported/3` and the default `global`
+    /// trace scope; this set adds the locals the `[local]` / `[call_count]`
+    /// scope counts. Populated alongside `entries` at module-load time.
+    all_functions: RwLock<HashSet<(Atom, Atom, u32)>>,
 }
 
 impl ExportRegistry {
@@ -76,6 +87,25 @@ impl ExportRegistry {
             guard.insert((module_atom.clone(), function_atom.clone(), *arity));
         }
     }
+
+    /// Register the COMPLETE function set (exported + local) for a loaded
+    /// module, the `&str` analogue of the trait method below. Called from the
+    /// scheduler's preload path, which works in `&str`s.
+    pub fn register_module_functions_str(&self, module: &str, functions: &[(&str, u32)]) {
+        let Ok(module_atom) = Atom::from_utf8(module.as_bytes()) else {
+            return;
+        };
+        let mut guard = self
+            .all_functions
+            .write()
+            .expect("export_registry RwLock poisoned");
+        for (function, arity) in functions {
+            let Ok(function_atom) = Atom::from_utf8(function.as_bytes()) else {
+                continue;
+            };
+            guard.insert((module_atom.clone(), function_atom.clone(), *arity));
+        }
+    }
 }
 
 impl ExportLookup for ExportRegistry {
@@ -95,5 +125,43 @@ impl ExportLookup for ExportRegistry {
         for (function, arity) in exports {
             guard.insert((module.clone(), function.clone(), *arity));
         }
+    }
+
+    fn register_module_functions(&self, module: &Atom, functions: &[(Atom, u32)]) {
+        let mut guard = self
+            .all_functions
+            .write()
+            .expect("export_registry RwLock poisoned");
+        for (function, arity) in functions {
+            guard.insert((module.clone(), function.clone(), *arity));
+        }
+    }
+
+    fn count_matching_functions(
+        &self,
+        module: &Atom,
+        function: Option<&Atom>,
+        arity: Option<u32>,
+        include_locals: bool,
+    ) -> usize {
+        // `global` scope counts only the exported subset; `local` /
+        // `call_count` scope counts the full function set. OTP enumerates the
+        // module's code-info function table and applies the breakpoint to each
+        // match, returning the count (erl_bif_trace.c::erts_bif_trace_pattern_
+        // helper -> erts_set_trace_pattern). DREAM mirrors that count here.
+        let table = if include_locals {
+            &self.all_functions
+        } else {
+            &self.entries
+        };
+        let guard = table.read().expect("export_registry RwLock poisoned");
+        guard
+            .iter()
+            .filter(|(m, f, a)| {
+                m == module
+                    && function.is_none_or(|want| f == want)
+                    && arity.is_none_or(|want| *a == want)
+            })
+            .count()
     }
 }

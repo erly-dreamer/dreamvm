@@ -963,6 +963,12 @@ static MAILBOX_CAP_FIFO_INTACT_BEAM: &[u8] =
 // Chain B trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
 static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam");
 
+// `erlang:trace_pattern/3` wildcard MATCH-COUNT differential: a module-wildcard
+// pattern returns the number of functions matched (exported for `global`, all
+// for `[local]` / `[call_count]`), not a constant 1. Driven by
+// trace_pattern_count_oracle.rs (full-boot harness, fixture traces itself).
+static TRACE_PATTERN_COUNT_BEAM: &[u8] = include_bytes!("../fixtures/trace_pattern_count.beam");
+
 // Observability O1: trace match-spec EVALUATION (guard gating, return_trace,
 // message). Driven by the O1 differential trace oracle.
 static TRACE_MATCHSPEC_BEAM: &[u8] = include_bytes!("../fixtures/trace_matchspec.beam");
@@ -2024,6 +2030,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // OTP behaviour modules (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
         "seq_trace_events" => SEQ_TRACE_EVENTS_BEAM,
         "trace_events" => TRACE_EVENTS_BEAM,
+        "trace_pattern_count" => TRACE_PATTERN_COUNT_BEAM,
         "trace_matchspec" => TRACE_MATCHSPEC_BEAM,
         "trace_o2_events" => TRACE_O2_EVENTS_BEAM,
         "trace_sol_events" => TRACE_SOL_EVENTS_BEAM,
@@ -2420,6 +2427,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "trace_info_readback",
         "trace_matchspec",
         "trace_o2_events",
+        "trace_pattern_count",
         "trace_session_smoke",
         "trace_sol_events",
         "trace_sos_events",

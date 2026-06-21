@@ -46,6 +46,44 @@ pub trait ExportLookup: Send + Sync {
     /// silently dropped from the supervision tree, leaving the WS
     /// channel-join with a nil socket-supervisor lookup.
     fn register_module_exports(&self, module: &Atom, exports: &[(Atom, u32)]);
+
+    /// Register the COMPLETE function set (exported + local) of a loaded
+    /// module so `trace_pattern/3` can enumerate it.
+    ///
+    /// `erlang:trace_pattern({M,'_','_'}, ...)` returns the count of functions
+    /// the breakpoint matched. With `[local]` (or a `[call_count]` breakpoint)
+    /// the match covers ALL functions in the module; the default `global`
+    /// scope covers only the exported subset (which `register_module_exports`
+    /// already tracks). The full set is needed for the local/`call_count`
+    /// enumeration and for `{M,F,'_'}` arity-wildcard counts over locals.
+    ///
+    /// Default no-op so the empty / mock registries need not track it.
+    fn register_module_functions(&self, _module: &Atom, _functions: &[(Atom, u32)]) {}
+
+    /// Count the functions a `trace_pattern` MFA-spec matches in `module`,
+    /// the value `erlang:trace_pattern/3` returns.
+    ///
+    /// - `function = None` matches every function (`{M,'_','_'}`).
+    /// - `function = Some(f), arity = None` matches every arity of `f`
+    ///   (`{M,f,'_'}`).
+    /// - `function = Some(f), arity = Some(a)` matches the single `{M,f,a}`
+    ///   (0 or 1).
+    /// - `include_locals = false` (the default `global` scope) counts only
+    ///   exported functions; `true` (the `[local]` scope, also what
+    ///   `[call_count]`/`[call_time]`/`[call_memory]` breakpoints use) counts
+    ///   all functions.
+    ///
+    /// Returns `0` for a module that is not loaded, matching OTP.
+    /// Default `0` so the empty / mock registries report no matches.
+    fn count_matching_functions(
+        &self,
+        _module: &Atom,
+        _function: Option<&Atom>,
+        _arity: Option<u32>,
+        _include_locals: bool,
+    ) -> usize {
+        0
+    }
 }
 
 /// Hooks the `#[bif]`-generated wrapper invokes on the per-process

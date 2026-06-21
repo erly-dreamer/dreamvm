@@ -125,8 +125,11 @@ use crate::rand_mod::{
 // OTP source: `erts_internal:trace/{3,4}` delegate path for `erlang:trace/3`
 // and `kernel:trace:process/4` (OTP 27+).
 use crate::trace::{
-    bif_erlang_trace_3_shim, bif_erlang_trace_info_shim, bif_erts_internal_trace_3_shim,
-    bif_erts_internal_trace_4_shim, bif_erts_internal_trace_info_2_shim, bif_trace_delivered_shim,
+    bif_erlang_trace_3_shim, bif_erlang_trace_info_shim, bif_erlang_trace_pattern_2_shim,
+    bif_erlang_trace_pattern_3_shim, bif_erts_internal_trace_3_shim,
+    bif_erts_internal_trace_4_shim, bif_erts_internal_trace_info_2_shim,
+    bif_erts_internal_trace_pattern_3_shim, bif_erts_internal_trace_pattern_4_impl_shim,
+    bif_trace_delivered_shim,
 };
 // `erts_internal:trace_info/3` is `wants_process = true` and lives in
 // `crate::erts_internal` (not `crate::trace`) because it delegates to
@@ -9814,6 +9817,45 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         arity: 4,
         cost: 4,
         func: bif_erts_internal_trace_4_shim,
+    },
+    // --- trace_pattern/{2,3,4} --- the call-trace / breakpoint pattern surface.
+    //
+    // `wants_process = true` so the body can reach `ProcessTable::export_lookup`
+    // and enumerate the target module's function table for the match COUNT that
+    // `trace_pattern/3` returns (exported subset for `global`, all functions for
+    // `[local]` / `[call_count]`). The per-call dispatch is unaffected -- the
+    // enumeration runs once at pattern-install time. Wired here (not auto-
+    // registered by `#[bif]`) for the same reason as `erlang:trace/3` above.
+    //
+    // OTP source: `erlang.erl:10292/10340` -> `erts_internal:trace_pattern/3`;
+    //             `kernel/src/trace.erl:950` -> `erts_internal:trace_pattern/4`.
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "trace_pattern",
+        arity: 3,
+        cost: 4,
+        func: bif_erts_internal_trace_pattern_3_shim,
+    },
+    ProcessBifEntry {
+        module: "erts_internal",
+        function: "trace_pattern",
+        arity: 4,
+        cost: 4,
+        func: bif_erts_internal_trace_pattern_4_impl_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "trace_pattern",
+        arity: 2,
+        cost: 4,
+        func: bif_erlang_trace_pattern_2_shim,
+    },
+    ProcessBifEntry {
+        module: "erlang",
+        function: "trace_pattern",
+        arity: 3,
+        cost: 4,
+        func: bif_erlang_trace_pattern_3_shim,
     },
     // --- erlang:trace/3 --- the public process-trace API forwarder.
     //
