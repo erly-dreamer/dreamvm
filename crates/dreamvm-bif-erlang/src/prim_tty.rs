@@ -522,18 +522,46 @@ pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> 
 
 /// `prim_tty:tty_window_size(TTY) -> {ok, {Cols, Rows}} | {error, Reason}`.
 ///
-/// OTP source: `prim_tty_nif.c::tty_window_size_nif`.
-///
-/// Wraps `ioctl(TIOCGWINSZ)` via `rustix::termios::tcgetwinsize`. On a
-/// non-tty fd this returns `{error, enotsup}` -- matching the OTP NIF.
+/// OTP source: `prim_tty_nif.c::tty_window_size_nif`. The C NIF tries
+/// `ioctl(TIOCGWINSZ)` on the input fd first, then the output fd as a
+/// fallback, and -- crucially -- only adopts a dimension when it is
+/// strictly positive (`ws_col > 0` / `ws_row > 0`), seeding both at
+/// `-1`. If neither dimension is available it returns `{error,
+/// enotsup}`, NOT `{ok, {0, 0}}`. That distinction matters: on a PTY
+/// created without a window size (e.g. `pty.fork()` with no
+/// `TIOCSWINSZ`), the ioctl succeeds but reports `0x0`; OTP's `> 0`
+/// filter turns that into `enotsup`, which lets `prim_tty:window_size/1`
+/// fall back to its `{cols, rows}` defaults (80x24) so completion
+/// listings still render. Returning `{ok, {0, 0}}` instead breaks the
+/// fallback and `edlin_expand:format_matches/2` is handed `Width = 0`,
+/// collapsing the multi-column listing to an empty `"\n"`.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_window_size", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_window_size(tty: Term) -> Result<Term, Exception> {
-    with_state(&tty, |state| match termios::tcgetwinsize(state.fd_out()) {
-        Ok(ws) => Ok(ok_tuple(Term::tuple(vec![
-            Term::int(ws.ws_col as i64),
-            Term::int(ws.ws_row as i64),
-        ]))),
-        Err(_) => Ok(err_tuple(atom_enotsup())),
+    with_state(&tty, |state| {
+        // Seed at -1; adopt a dimension only when the ioctl reports it
+        // strictly positive. Try the input fd first, then fall back to
+        // the output fd -- mirroring prim_tty_nif.c::tty_window_size_nif.
+        let mut width: i64 = -1;
+        let mut height: i64 = -1;
+        for fd in [state.fd_in(), state.fd_out()] {
+            if let Ok(ws) = termios::tcgetwinsize(fd) {
+                if ws.ws_col > 0 {
+                    width = ws.ws_col as i64;
+                }
+                if ws.ws_row > 0 {
+                    height = ws.ws_row as i64;
+                }
+                // The C NIF stops after the first ioctl that succeeds.
+                break;
+            }
+        }
+        if width == -1 && height == -1 {
+            return Ok(err_tuple(atom_enotsup()));
+        }
+        Ok(ok_tuple(Term::tuple(vec![
+            Term::int(width),
+            Term::int(height),
+        ])))
     })
 }
 

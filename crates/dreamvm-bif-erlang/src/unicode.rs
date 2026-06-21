@@ -151,6 +151,14 @@ fn codepoints_to_list(codepoints: &[i64]) -> Term {
 struct Stop {
     is_error: bool,
     rest: Term,
+    /// The stop was caused by a leaf of the wrong TYPE (a tuple / atom / float /
+    /// pid / ... where chardata permits only integers, lists, and binaries).
+    /// OTP raises `badarg` for a type mismatch but returns `{error, ..}` for a
+    /// valid-typed-but-invalid VALUE (an out-of-range codepoint, a malformed
+    /// UTF-8 byte). Threaded out so the BIF can raise instead of returning an
+    /// error tuple. (`erl_unicode.c`: a non-list/-int/-bin leaf is a `BIF_ERROR
+    /// badarg`, whereas an invalid codepoint/byte flows through `*err = 1`.)
+    type_error: bool,
 }
 
 /// Walk one chardata `term` (mirroring a single `do_build_utf8` descent),
@@ -172,6 +180,7 @@ fn walk(term: &Term, enc: InEnc, w: &mut Walker) -> Result<(), Stop> {
                 return Err(Stop {
                     is_error: true,
                     rest: term.clone(),
+                    type_error: false,
                 });
             }
             if codepoint_in_range(cp) {
@@ -181,6 +190,7 @@ fn walk(term: &Term, enc: InEnc, w: &mut Walker) -> Result<(), Stop> {
                 Err(Stop {
                     is_error: true,
                     rest: term.clone(),
+                    type_error: false,
                 })
             }
         }
@@ -190,14 +200,17 @@ fn walk(term: &Term, enc: InEnc, w: &mut Walker) -> Result<(), Stop> {
                 return Err(Stop {
                     is_error: s.is_error,
                     rest: Term::cons(s.rest, (*tail).clone()),
+                    type_error: s.type_error,
                 });
             }
             walk(tail, enc, w)
         }
-        // Any other leaf (atom, float, tuple, pid, ...) is a hard type error.
+        // Any other leaf (atom, float, tuple, pid, ...) is a hard TYPE error:
+        // OTP raises `badarg` here (not an errors-as-values `{error, ..}`).
         _ => Err(Stop {
             is_error: true,
             rest: term.clone(),
+            type_error: true,
         }),
     }
 }
@@ -250,6 +263,7 @@ fn walk_binary(term: &Term, bytes: &[u8], enc: InEnc, w: &mut Walker) -> Result<
                 return Err(Stop {
                     is_error: true,
                     rest: term.clone(),
+                    type_error: false,
                 });
             }
         }
@@ -273,6 +287,7 @@ fn walk_binary(term: &Term, bytes: &[u8], enc: InEnc, w: &mut Walker) -> Result<
                 return Err(Stop {
                     is_error: true,
                     rest: sub_binary(bytes, i),
+                    type_error: false,
                 });
             }
         }
@@ -357,9 +372,19 @@ fn decode_one(src: &[u8]) -> DecodeOne {
 /// `leftover` at the end of a fully-walked input is resolved here: a still-valid
 /// prefix becomes `Incomplete`, an already-malformed one becomes `Error`
 /// (mirroring `build_utf8_return`'s `check_leftovers` arm).
-fn convert_chardata(data: &Term, enc: InEnc) -> (Vec<i64>, Conversion) {
+fn convert_chardata(data: &Term, enc: InEnc) -> Result<(Vec<i64>, Conversion), Exception> {
     let mut w = Walker::new();
     match walk(data, enc, &mut w) {
+        Err(stop) if stop.type_error => {
+            // A wrong-typed leaf (tuple / atom / float / pid / ...) is a hard
+            // type error -- OTP raises `badarg`, it is NOT an errors-as-values
+            // `{error, ..}`. (`characters_to_output/1` in `prim_tty.erl` relies
+            // on this: it wraps `characters_to_binary` in `try .. catch
+            // error:badarg`, expecting a tuple element to RAISE so the catch
+            // arm can re-encode `{ansi, _}` markers. A returned error tuple
+            // silently corrupts the io buffer.)
+            Err(Exception::badarg_no_interner())
+        }
         Err(stop) => {
             // A partial-UTF-8 leftover still pending at an error point is
             // prepended to the rest as `[leftover_bin, Rest]` -- OTP
@@ -379,11 +404,11 @@ fn convert_chardata(data: &Term, enc: InEnc) -> (Vec<i64>, Conversion) {
             } else {
                 Conversion::Incomplete(rest)
             };
-            (w.encoded, conv)
+            Ok((w.encoded, conv))
         }
         Ok(()) => {
             if w.leftover.is_empty() {
-                (w.encoded, Conversion::Complete)
+                Ok((w.encoded, Conversion::Complete))
             } else {
                 let rest = Term::binary(w.leftover.clone());
                 let conv = if leftover_is_incomplete(&w.leftover) {
@@ -391,7 +416,7 @@ fn convert_chardata(data: &Term, enc: InEnc) -> (Vec<i64>, Conversion) {
                 } else {
                     Conversion::Error(rest)
                 };
-                (w.encoded, conv)
+                Ok((w.encoded, conv))
             }
         }
     }
@@ -431,7 +456,7 @@ pub fn bif_characters_to_list_1(data: Term) -> Result<Term, Exception> {
         ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let (codepoints, conv) = convert_chardata(&data, InEnc::Utf8);
+    let (codepoints, conv) = convert_chardata(&data, InEnc::Utf8)?;
     Ok(list_result(codepoints, conv))
 }
 
@@ -459,7 +484,7 @@ pub fn bif_characters_to_list_2(data: Term, encoding: Term) -> Result<Term, Exce
         _ => return Err(Exception::badarg_no_interner()),
     }
     let enc = parse_in_enc(&encoding)?;
-    let (codepoints, conv) = convert_chardata(&data, enc);
+    let (codepoints, conv) = convert_chardata(&data, enc)?;
     Ok(list_result(codepoints, conv))
 }
 
@@ -477,7 +502,7 @@ pub fn bif_characters_to_binary_1(data: Term) -> Result<Term, Exception> {
         ReprView::Nil | ReprView::Cons(_, _) | ReprView::Binary(_) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
-    let (codepoints, conv) = convert_chardata(&data, InEnc::Utf8);
+    let (codepoints, conv) = convert_chardata(&data, InEnc::Utf8)?;
     Ok(utf8_binary_result(codepoints, conv))
 }
 
@@ -490,7 +515,7 @@ pub fn bif_characters_to_binary_2(data: Term, in_encoding: Term) -> Result<Term,
         _ => return Err(Exception::badarg_no_interner()),
     }
     let enc = parse_in_enc(&in_encoding)?;
-    let (codepoints, conv) = convert_chardata(&data, enc);
+    let (codepoints, conv) = convert_chardata(&data, enc)?;
     Ok(utf8_binary_result(codepoints, conv))
 }
 
@@ -568,7 +593,7 @@ pub fn bif_characters_to_binary_3(
         },
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let (codepoints, conv) = convert_chardata(&data, in_enc);
+    let (codepoints, conv) = convert_chardata(&data, in_enc)?;
     if out_utf8 {
         Ok(utf8_binary_result(codepoints, conv))
     } else {
@@ -780,6 +805,108 @@ mod tests {
         assert_eq!(
             r,
             Term::tuple(vec![atom("error"), Term::nil(), list(&[0xD800])])
+        );
+    }
+
+    /// A wrong-TYPE element nested in a chardata list raises `badarg` -- it is
+    /// NOT an errors-as-values `{error, ..}`. OTP distinguishes a type mismatch
+    /// (a tuple / atom / float / pid where chardata permits only integers,
+    /// lists, and binaries -> `badarg`) from a valid-typed-but-invalid VALUE (an
+    /// out-of-range codepoint or malformed UTF-8 byte -> `{error, ..}`).
+    ///
+    /// OTP 29.0.1:
+    ///   `unicode:characters_to_binary([$a, {x}, $b])` -> raises `badarg`
+    ///   `unicode:characters_to_binary([$a, foo, $b])` -> raises `badarg`
+    ///   `unicode:characters_to_binary([$a, 1.5, $b])` -> raises `badarg`
+    ///
+    /// Regression guard for the iex double-TAB completion-listing crash:
+    /// `prim_tty.erl::characters_to_output/1` wraps `characters_to_binary` in a
+    /// `try .. catch error:badarg` and relies on the RAISE to re-encode its
+    /// `{ansi, _}` buffer markers. When DREAM returned an `{error, ..}` tuple
+    /// instead, the catch never fired and the error tuple corrupted the io
+    /// buffer, crashing `iolist_to_iovec` in the user_drv driver.
+    #[test]
+    fn characters_to_binary_tuple_element_raises_badarg() {
+        let input = Term::cons(
+            Term::int(b'a' as i64),
+            Term::cons(
+                Term::tuple(vec![atom("x")]),
+                Term::cons(Term::int(b'b' as i64), Term::nil()),
+            ),
+        );
+        let r = bif_characters_to_binary_1_inner(input);
+        assert!(
+            r.is_err(),
+            "a tuple list-element must raise badarg, got {r:?}"
+        );
+    }
+
+    /// A wrapped `{ansi, Binary}` marker -- the exact shape `prim_tty.erl`
+    /// builds for SGR escape sequences in the completion listing -- must raise
+    /// `badarg` (a 2-tuple is not chardata), so `characters_to_output/1`'s
+    /// `catch error:badarg` re-encodes it.
+    #[test]
+    fn characters_to_binary_ansi_marker_tuple_raises_badarg() {
+        // [{ansi, <<27,91,52,54,109>>}, $a, $b, {ansi, <<27,40,66>>}]
+        let ansi = |bytes: &[u8]| Term::tuple(vec![atom("ansi"), Term::binary(bytes.to_vec())]);
+        let input = Term::cons(
+            ansi(&[27, 91, 52, 54, 109]),
+            Term::cons(
+                Term::int(b'a' as i64),
+                Term::cons(
+                    Term::int(b'b' as i64),
+                    Term::cons(ansi(&[27, 40, 66]), Term::nil()),
+                ),
+            ),
+        );
+        let r = bif_characters_to_binary_1_inner(input);
+        assert!(
+            r.is_err(),
+            "an {{ansi, _}} marker tuple must raise badarg, got {r:?}"
+        );
+    }
+
+    /// An atom element raises badarg (the `characters_to_list` form too).
+    #[test]
+    fn characters_to_list_atom_element_raises_badarg() {
+        let input = Term::cons(
+            Term::int(b'a' as i64),
+            Term::cons(atom("foo"), Term::cons(Term::int(b'b' as i64), Term::nil())),
+        );
+        let r = bif_characters_to_list_1_inner(input);
+        assert!(
+            r.is_err(),
+            "an atom list-element must raise badarg, got {r:?}"
+        );
+    }
+
+    /// A genuinely-invalid VALUE -- an out-of-range codepoint -- must STILL be
+    /// errors-as-values (`{error, ..}`), NOT badarg. Guards against the
+    /// type-error fix over-reaching into the value-error path.
+    ///
+    /// OTP 29.0.1: `unicode:characters_to_binary([$a, 16#110000, $b])`
+    /// -> `{error, <<"a">>, [16#110000, $b]}`.
+    #[test]
+    fn characters_to_binary_out_of_range_codepoint_stays_error_value() {
+        let input = Term::cons(
+            Term::int(b'a' as i64),
+            Term::cons(
+                Term::int(0x110000),
+                Term::cons(Term::int(b'b' as i64), Term::nil()),
+            ),
+        );
+        let r =
+            bif_characters_to_binary_1_inner(input).expect("must be errors-as-values, not raise");
+        assert_eq!(
+            r,
+            Term::tuple(vec![
+                atom("error"),
+                bin(b"a"),
+                Term::cons(
+                    Term::int(0x110000),
+                    Term::cons(Term::int(b'b' as i64), Term::nil())
+                ),
+            ])
         );
     }
 

@@ -1246,28 +1246,6 @@ Items the design deliberately does NOT own (kept here):
   real tty), which the responder does NOT implement -- it intentionally
   answers `{error, enotsup}` for any non-`noshell` initial shell rather
   than half-starting a driver it cannot bring up.
-  **PRIORITIZED 2026-06-21 (Daniel): iex double-TAB completion-LISTING is
-  broken + races into a crash.** The single-TAB freeze and the prompt-newline
-  formatting are both FIXED (commits 57f40bf8 + c3ebe73f). New distinct bug:
-  pressing TAB TWICE (the "display all matches" path) does NOT render the
-  completion list. Repro (PTY harnesses on disk: `/tmp/iex_doubletab.py`,
-  `/tmp/iex_dt_raw.py`; OTP reference via `/tmp/otp_iex_wrap`): type `Enum.`
-  then TAB TAB. OTP iex prints the paged multi-column listing
-  (`all?/1  all?/2 ... rows 1 to 7 of 35` + a `more`-style pager). DREAM prints
-  NOTHING -- it only redraws the prompt line (`iex(1)> Enum.` a few times with
-  cursor ops), the completion list never appears. INTERMITTENTLY (timing race)
-  it instead raises an exception whose stacktrace runs through
-  `IEx.Server.__parse__/3` -> `io_lib:get_until/4` -> `group:xterm/3` ->
-  `gen_statem:loop_state_callback/11`. `group:xterm/3` is the column/paging
-  formatter for the match listing AND the crash site, so that is the broken
-  path: DREAM's `group:xterm/3` (or the `edlin_expand` format-matches ->
-  `io:put_chars` listing it drives, plus the pager's `io_lib:get_until/4`
-  read-back) does not render the listing and races on the get_until. Empty-input
-  double-TAB recovers OK (lists nothing material), so the bug needs actual
-  candidate matches (`Enum.`/`List.`/`:erlang.`). NEXT: differential DREAM vs
-  OTP on `group:xterm/3` + the expand-listing format path under iex's tty mode,
-  with a HARD `timeout` on every iex spawn. Fix the listing render first, then
-  the get_until race.
 - **LiveDashboard OS-data page full web-boot acceptance smoke.** The
   `os_mon` native backend + the `:os_mon` application no-op are closed
   (O-1..O-6; the `os_mon_callback/0` MFA sequence returns real data
