@@ -3154,3 +3154,43 @@ function = "transcode_pct"
 args = []
 expected_value = "[37,67,51,37,65,57]"
 scheduled = true
+
+[[entries]]
+name = "uri_percent_decode_invalid_utf8"
+fixture = "uri_string_differential"
+function = "percent_decode_invalid_utf8"
+args = []
+expected_value = "{error,invalid_utf8,<<233>>}"
+scheduled = true
+
+[[entries]]
+name = "uri_percent_decode_euro"
+fixture = "uri_string_differential"
+function = "percent_decode_euro"
+args = []
+expected_value = "[8364]"
+scheduled = true
+
+[[entries]]
+name = "uri_compose_query_latin1_byte"
+fixture = "uri_string_differential"
+function = "compose_query_latin1_byte"
+args = []
+expected_value = "[107,61,118,97,108,37,67,51,37,56,51,37,67,50,37,65,57]"
+scheduled = true
+
+[[entries]]
+name = "uri_dissect_query_flag"
+fixture = "uri_string_differential"
+function = "dissect_query_flag"
+args = []
+expected_value = "[{[102,108,97,103],true}]"
+scheduled = true
+
+[[entries]]
+name = "uri_normalize_host_case_bin"
+fixture = "uri_string_differential"
+function = "normalize_host_case_bin"
+args = []
+expected_value = "<<104,116,116,112,58,47,47,104,111,115,116,47,112,97,116,104>>"
+scheduled = true

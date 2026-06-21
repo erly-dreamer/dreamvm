@@ -41,7 +41,12 @@
     unquote_pct/0,
     compose_query_basic/0,
     dissect_query_plus/0,
-    transcode_pct/0
+    transcode_pct/0,
+    percent_decode_invalid_utf8/0,
+    percent_decode_euro/0,
+    compose_query_latin1_byte/0,
+    dissect_query_flag/0,
+    normalize_host_case_bin/0
 ]).
 
 %% Flatten a uri_string component map into a sorted {atom, Value} proplist so
@@ -156,3 +161,34 @@ dissect_query_plus() ->
 %% OTP 29.0.1: "%C3%A9"
 transcode_pct() ->
     uri_string:transcode("%C3%A9", [{in_encoding, utf8}, {out_encoding, utf8}]).
+
+%% ---- additional percent_decode / compose_query / dissect_query / normalize ----
+
+%% Invalid UTF-8 sequence after percent-decoding.
+%% OTP 29.0.1: {error,invalid_utf8,<<233>>}
+percent_decode_invalid_utf8() ->
+    uri_string:percent_decode("%E9").
+
+%% Euro sign as percent-encoded UTF-8 bytes (U+20AC = 0xE2 0x82 0xAC).
+%% OTP 29.0.1: [8364]
+percent_decode_euro() ->
+    uri_string:percent_decode("%e2%82%ac").
+
+%% compose_query with a value containing two latin-1 bytes (0xC3, 0xA9).
+%% OTP treats the input as a codepoint list: 0xC3=195, 0xA9=169.  Each is
+%% > 127, so compose_query percent-encodes them as UTF-8 -- the double-encode
+%% you see below is correct OTP 29 behaviour.
+%% OTP 29.0.1: [107,61,118,97,108,37,67,51,37,56,51,37,67,50,37,65,57]
+%%             i.e. "k=val%C3%83%C2%A9"
+compose_query_latin1_byte() ->
+    uri_string:compose_query([{"k", "val\xc3\xa9"}]).
+
+%% dissect_query on a bare flag (no '=' sign).
+%% OTP 29.0.1: [{"flag",true}]
+dissect_query_flag() ->
+    uri_string:dissect_query("flag").
+
+%% normalize/1 on a binary URI: uppercase host + default port removal.
+%% OTP 29.0.1: <<"http://host/path">>
+normalize_host_case_bin() ->
+    uri_string:normalize(<<"http://HOST:80/path">>).
