@@ -1817,24 +1817,6 @@ specific v0.6 use case + wire-up location.
   `dreamvm-host-runtime` should pick it up rather than reinventing
   the wire codec.
 
-## Erly-side BEAM-compat fixes DREAM needs (erly agent-pool work)
-
-- **`erly-io-lib` stubs local funs as `#Fun<...>`.** The Rust
-  `io_lib:write`/`~p`/`~w` fast-path (`erly-io-lib::write::write_term`,
-  the `Term::NewFun(_)` arm) emits the literal `#Fun<...>` instead of
-  OTP's `#Fun<module.old_index.old_uniq>`. Any DREAM program that prints
-  a closure through the Rust format fast-path diverges from C BEAM.
-  Repro (compile + run on DREAM `run`, not escript -- the escript path
-  uses a different formatter and is already correct):
-  `clop:run/0` where `run() -> N=3, F=fun(X)->X+N end,
-  io:format("~p~n",[F]).` -> DREAM prints `#Fun<...>`, OTP prints
-  `#Fun<clop.0.28945025>`. `erly_etf::NewFun` already carries `module`,
-  `old_index`, `old_uniq`; mirror the `Term::Export` arm just above it.
-  `dreamvm-term`'s own `Display` (term.rs `ReprView::Fun`) is already
-  faithful -- only the `erly-io-lib` ETF-Term formatter is wrong. Land
-  via the erly agent-pool (`~/projects/erly/.claude/agent-pool/slot-N`),
-  not a DREAM worktree.
-
 ## Erly crates NOT to consume (preempting future questions)
 
 - `erly-node-blocking`, `erly-erldist-blocking`,
