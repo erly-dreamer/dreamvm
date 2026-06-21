@@ -19125,9 +19125,22 @@ fn drain_signals(
                     false
                 };
                 if died {
-                    return Err(InterpError::Exception(dreamvm_error::Exception::exit(
-                        reason_term,
-                    )));
+                    // A death caused by an exit *signal* is UNCATCHABLE: OTP
+                    // routes it through `erts_set_self_exiting` directly, never
+                    // through `handle_error`/`c_p->catches`
+                    // (`erl_proc_sig_queue.c:4768-4782`). Mark the exception
+                    // `EXF_PANIC` so `raise_exception` bypasses every enclosing
+                    // catch/try frame. Without this, a `kill` (or any abnormal
+                    // exit to a non-trapping process) drained at a `LoopRec` /
+                    // `Wait` / `WaitTimeout` boundary would surface as an
+                    // ordinary `exit:Reason` exception that a `try` around the
+                    // `receive` could catch -- so a force-killed process would
+                    // refuse to die. Contrast a synchronous `erlang:exit/1` BIF
+                    // CALL, which is a normal catchable exit (it does not come
+                    // through this signal-drain path).
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::exit(reason_term).with_panic(),
+                    ));
                 }
             }
             Some(Signal::Down {
@@ -20709,6 +20722,16 @@ fn raise_exception<P: SchedulingPolicy>(
     module: &DreamModule,
     exc: dreamvm_error::Exception,
 ) -> Result<(usize, Arc<DreamModule>), InterpError> {
+    // EXF_PANIC: an exit-signal-induced death (a `kill` that bypassed
+    // `trap_exit`, or any abnormal exit signal that kills a non-trapping
+    // process -- set in `drain_signals`) is UNCATCHABLE. OTP terminates such a
+    // process via `erts_set_self_exiting` without ever consulting the catch
+    // stack (`erl_proc_sig_queue.c:4768-4782`). Propagate it straight to
+    // termination, ignoring every enclosing catch/try frame -- so a `try`
+    // wrapped around a `receive` cannot swallow a `kill`.
+    if exc.is_panic() {
+        return Err(InterpError::Exception(exc));
+    }
     if let Some(frame) = process.catch_stack.last() {
         // Check whether unwinding to this catch frame would cross an
         // `apply_fun` barrier. The barrier is the `APPLY_FUN_RETURN_SENTINEL`
