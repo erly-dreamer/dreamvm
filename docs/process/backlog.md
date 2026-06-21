@@ -1572,13 +1572,6 @@ Items the design deliberately does NOT own (kept here):
   and add a memory estimate (`erts_port_data_size` analogue:
   links + monitors + queue + linebuf bytes). OTP:
   `erl_bif_info.c::erts_bld_port_info` `am_links` / `am_memory`.
-## Daemon lifecycle + systemd
-
-- **`logger_disk_log_h` file handler** -- OTP's rotating file log
-  backend (`max_no_bytes` + `max_no_files`). Required for file-
-  based logging (vs stderr-only). Dependency: `disk_log:*` + file
-  write.
-
 ## Cgroup + NUMA + resource awareness
 
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity.

@@ -33,6 +33,18 @@
 //! 4. **`logger_disk_log_h` wrap log.** A `type => wrap` disk_log handler
 //!    writes 20 events; the `dl.1` / `dl.idx` / `dl.siz` file set + sizes and
 //!    the resolved `config.type` are diffed (OTP's `disk_log` running on DREAM).
+//! 5. **`logger_disk_log_h` halt log.** A `type => halt` single-file handler
+//!    writes 10 events; the resulting `halt` file size + resolved `config.type`
+//!    are diffed (the non-wrapping disk_log path).
+//! 6. **`logger_disk_log_h` wrap-log content read-back.** The wrap files are
+//!    opened `{format,external}`, so the `wc.N` data files hold the raw
+//!    formatted lines; after the handler closes its log they are read back as
+//!    plain text and the line count + each line are diffed byte-for-byte (the
+//!    formatted-content contract, not just file sizes).
+//! 7. **`logger_disk_log_h` config-map shape.** `get_handler_config` on a
+//!    minimally-configured handler exposes the full defaulted disk_log +
+//!    overload-protection key set; the sorted key set and the resolved values
+//!    (sync/drop/flush qlens, filesync interval, max_no_*) are diffed.
 //!
 //! The overload-protection mode machinery (`logger_olp` sync/drop/flush under a
 //! burst) is exercised by `crates/dreamvm-logging/tests/logger_olp_smoke.rs`
@@ -88,6 +100,9 @@ main([Dir]) ->
     std_h_file(Dir),
     std_h_rotation(Dir),
     disk_log_h(Dir),
+    disk_log_h_halt(Dir),
+    disk_log_h_content(Dir),
+    disk_log_h_config_shape(Dir),
     halt(0).
 
 %% --- 1. custom handler (this escript module is the callback module) ----------
@@ -183,6 +198,68 @@ disk_log_h(Dir) ->
     {ok, C} = logger:get_handler_config(dl),
     io:format("DL_TYPE=~p~n", [maps:get(type, maps:get(config, C))]),
     logger:remove_handler(dl).
+
+%% --- 5. logger_disk_log_h halt log (single growing file) --------------------
+disk_log_h_halt(Dir) ->
+    File = filename:join(Dir, "halt"),
+    Cfg = #{config => #{file => File, type => halt, max_no_bytes => 1048576},
+            formatter => {logger_formatter, #{single_line => true, template => [msg, "\n"]}},
+            level => all},
+    io:format("HALT_ADD=~p~n", [logger:add_handler(hl, logger_disk_log_h, Cfg)]),
+    [ logger:notice("halt ~p", [N]) || N <- lists:seq(1, 10) ],
+    timer:sleep(300), logger_disk_log_h:filesync(hl), timer:sleep(200),
+    Files = lists:sort(filelib:wildcard(File ++ "*")),
+    [ io:format("HALTFILE ~s ~p~n", [filename:basename(F), filelib:file_size(F)])
+      || F <- Files ],
+    {ok, C} = logger:get_handler_config(hl),
+    io:format("HALT_TYPE=~p~n", [maps:get(type, maps:get(config, C))]),
+    logger:remove_handler(hl).
+
+%% --- 6. logger_disk_log_h wrap-log formatted CONTENT read-back --------------
+%% The disk_log is opened {format,external}, so the wrap files hold the raw
+%% formatted lines. After the handler closes its log (remove_handler), the
+%% `wc.N` data files are plain text; assert the lines byte-for-byte.
+disk_log_h_content(Dir) ->
+    File = filename:join(Dir, "wc"),
+    Cfg = #{config => #{file => File, type => wrap, max_no_bytes => 4096, max_no_files => 3},
+            formatter => {logger_formatter, #{single_line => true, template => [msg, "\n"]}},
+            level => all},
+    logger:add_handler(wc, logger_disk_log_h, Cfg),
+    [ logger:notice("payload-~4..0b", [N]) || N <- lists:seq(1, 8) ],
+    timer:sleep(300), logger_disk_log_h:filesync(wc), timer:sleep(200),
+    logger:remove_handler(wc), timer:sleep(100),
+    DataFiles = [ F || F <- lists:sort(filelib:wildcard(File ++ ".*")),
+                       not lists:suffix(".idx", F), not lists:suffix(".siz", F) ],
+    lists:foreach(
+      fun(F) ->
+          {ok, Bin} = file:read_file(F),
+          Lines = [ L || L <- binary:split(Bin, <<"\n">>, [global]), L =/= <<>> ],
+          io:format("WCNLINES ~s ~w~n", [filename:basename(F), length(Lines)]),
+          [ io:format("WCLINE ~s ~s~n", [filename:basename(F), binary_to_list(L)])
+            || L <- Lines ]
+      end, DataFiles).
+
+%% --- 7. logger_disk_log_h resolved config-map shape -------------------------
+%% The defaulted disk_log + overload-protection key set the handler exposes via
+%% get_handler_config. Pins that DREAM defaults every key OTP does, same values.
+disk_log_h_config_shape(Dir) ->
+    File = filename:join(Dir, "shape"),
+    Cfg = #{config => #{file => File, type => wrap, max_no_files => 5, max_no_bytes => 8192},
+            formatter => {logger_formatter, #{single_line => true}},
+            level => info},
+    logger:add_handler(sh, logger_disk_log_h, Cfg),
+    {ok, C} = logger:get_handler_config(sh),
+    Inner = maps:get(config, C),
+    io:format("SHAPE_TOPKEYS ~w~n", [lists:sort(maps:keys(C))]),
+    io:format("SHAPE_CFGKEYS ~w~n", [lists:sort(maps:keys(Inner))]),
+    io:format("SHAPE_MAXFILES ~w~n", [maps:get(max_no_files, Inner, undef)]),
+    io:format("SHAPE_MAXBYTES ~w~n", [maps:get(max_no_bytes, Inner, undef)]),
+    io:format("SHAPE_SYNCQLEN ~w~n", [maps:get(sync_mode_qlen, Inner, undef)]),
+    io:format("SHAPE_DROPQLEN ~w~n", [maps:get(drop_mode_qlen, Inner, undef)]),
+    io:format("SHAPE_FLUSHQLEN ~w~n", [maps:get(flush_qlen, Inner, undef)]),
+    io:format("SHAPE_FSYNCINT ~w~n", [maps:get(filesync_repeat_interval, Inner, undef)]),
+    io:format("SHAPE_LEVEL ~w~n", [maps:get(level, C, undef)]),
+    logger:remove_handler(sh).
 "#;
 
 fn write_probe() -> PathBuf {
@@ -261,6 +338,11 @@ fn observable_rows(out: &str) -> Vec<String> {
                 || l.starts_with("ROTFILE ")
                 || l.starts_with("DL_")
                 || l.starts_with("DLFILE ")
+                || l.starts_with("HALT_")
+                || l.starts_with("HALTFILE ")
+                || l.starts_with("WCNLINES ")
+                || l.starts_with("WCLINE ")
+                || l.starts_with("SHAPE_")
         })
         .map(str::to_string)
         .collect()
@@ -338,6 +420,23 @@ fn dream_logger_handler_runtime_matches_otp() {
     assert!(
         otp.iter().any(|l| l == "DL_TYPE=wrap") && otp.iter().any(|l| l == "DLFILE dl.idx 18"),
         "OTP reference: logger_disk_log_h wrap-log file set changed:\n{otp:#?}"
+    );
+    assert!(
+        otp.iter().any(|l| l == "HALT_TYPE=halt") && otp.iter().any(|l| l == "HALTFILE halt 71"),
+        "OTP reference: logger_disk_log_h halt-log file set / type changed:\n{otp:#?}"
+    );
+    assert!(
+        otp.iter().any(|l| l == "WCLINE wc.1 payload-0001")
+            && otp.iter().any(|l| l == "WCNLINES wc.1 8"),
+        "OTP reference: logger_disk_log_h wrap-log formatted content changed:\n{otp:#?}"
+    );
+    assert!(
+        otp.iter().any(|l| l
+            == "SHAPE_CFGKEYS [burst_limit_enable,burst_limit_max_count,\
+                burst_limit_window_time,drop_mode_qlen,file,filesync_repeat_interval,flush_qlen,\
+                max_no_bytes,max_no_files,overload_kill_enable,overload_kill_mem_size,\
+                overload_kill_qlen,overload_kill_restart_after,sync_mode_qlen,type]"),
+        "OTP reference: logger_disk_log_h resolved config-map key set changed:\n{otp:#?}"
     );
 
     // The full set of handler-runtime observables must match OTP, row for row,
