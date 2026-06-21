@@ -1,0 +1,273 @@
+//! Differential regression for the interactive `iex` Ctrl+C ERTS BREAK menu.
+//!
+//! Symptom (filed top-priority in `docs/process/backlog.md`): pressing Ctrl+C
+//! at the `iex` prompt should raise the ERTS break handler menu --
+//!
+//! ```text
+//! BREAK: (a)bort (A)bort with dump (c)ontinue (p)roc info (i)nfo
+//!        (l)oaded (v)ersion (k)ill (D)b-tables (d)istribution
+//! ```
+//!
+//! -- where `a` HALTS the VM and `c` continues. OTP routes SIGINT to the ERTS
+//! break handler (`erts/emulator/beam/break.c::do_break`), NOT to the shell
+//! process. DREAM instead delivered an `interrupted` EXIT to the shell evaluator
+//! (`** (EXIT) interrupted`), left the VM running, and read subsequent keys as
+//! code -- so the user could not abort/exit the shell.
+//!
+//! Root cause: DREAM's `prim_tty:tty_init/2` applied `cfmakeraw()`, which clears
+//! `ISIG`. With `ISIG` off, the kernel never generates SIGINT for Ctrl+C; the
+//! `0x03` byte flowed to OTP's `user_drv` as ordinary data, whose
+//! `contains_ctrl_g_or_ctrl_c/1` clause fired `exit(current_group, interrupt)`.
+//! OTP's `tty_set_nif` (`prim_tty_nif.c`) does NOT `cfmakeraw`: it clears only
+//! `ISTRIP`/`ICRNL`/`ICANON`/`ECHO`/`OPOST` and leaves `ISIG` ON, so the kernel
+//! delivers SIGINT and the ERTS C-level handler renders the break menu.
+//!
+//! The fix (a) matches OTP's termios mask (leave `ISIG` on) so Ctrl+C generates
+//! SIGINT, and (b) installs an ERTS break handler in the interactive-shell path
+//! that renders the menu, reads ONE key, and dispatches `a`=halt / `c`=continue
+//! / the info keys.
+//!
+//! This is a BYTE-LEVEL differential over a real PTY. The PTY plumbing lives in
+//! an embedded Python `pty` driver -- forking with a controlling terminal needs
+//! `unsafe` in Rust, which this crate forbids (ADR 0009); Python is pinned in
+//! `mise.toml` alongside the OTP reference. Hard wall-clock caps wrap every
+//! spawn so a hung shell cannot wedge the test.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+/// The mise-pinned Elixir `iex` launcher (OTP reference). `None` when the
+/// pinned Elixir is not installed -- the test then skips.
+fn otp_iex() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let p = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29/bin/iex");
+    p.is_file().then_some(p)
+}
+
+fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
+    bin
+}
+
+fn python3() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PYTHON3") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("command -v python3")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn tempdir(tag: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    p.push(format!(
+        "dream-iex-ctrlc-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&p).expect("create tempdir");
+    p
+}
+
+/// A self-contained PTY driver: boot `iex` over a pty, wait for the first
+/// prompt, send Ctrl+C (`\x03`), capture the response, then send `a` (abort)
+/// and report whether the child halted. Output lines:
+///   `MENU_HEX=<hex>`  -- bytes written in response to the first Ctrl+C
+///   `HALTED=<0|1>`    -- 1 if the child process exited after the `a` key
+/// Hard wall-clock caps everywhere so the harness itself can never hang.
+const PTY_DRIVER: &str = r#"
+import os, sys, pty, select, time, signal, errno
+CMD = sys.argv[1:]
+HARD_CAP = 50.0
+PROMPT_WAIT = 40.0
+start = time.time()
+pid, fd = pty.fork()
+if pid == 0:
+    env = dict(os.environ); env["TERM"] = "xterm-256color"
+    os.execvpe(CMD[0], CMD, env); os._exit(127)
+def alive():
+    try:
+        w, _ = os.waitpid(pid, os.WNOHANG); return w == 0
+    except OSError:
+        return False
+def drain(t):
+    got = b""; dl = time.time() + t
+    while time.time() < dl:
+        if time.time() - start > HARD_CAP: break
+        r,_,_ = select.select([fd], [], [], 0.2)
+        if fd in r:
+            try: ch = os.read(fd, 8192)
+            except OSError as e:
+                if e.errno == errno.EIO: break
+                raise
+            if not ch: break
+            got += ch
+    return got
+def kill():
+    try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+    except OSError: pass
+buf = b""
+dl = start + PROMPT_WAIT
+while b"iex(1)>" not in buf:
+    if time.time() > dl or time.time() - start > HARD_CAP:
+        sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
+    buf += drain(1.0)
+# First Ctrl+C: should raise the BREAK menu.
+os.write(fd, b"\x03")
+menu = drain(4.0)
+# Then 'a' (abort) at the menu: should HALT the VM.
+try:
+    os.write(fd, b"a")
+except OSError:
+    pass
+drain(4.0)
+# Give the process a beat to exit, then poll liveness.
+halted = 0
+for _ in range(20):
+    if not alive():
+        halted = 1
+        break
+    time.sleep(0.2)
+kill()
+sys.stdout.write("MENU_HEX=" + menu.hex() + "\n")
+sys.stdout.write("HALTED=" + str(halted) + "\n")
+"#;
+
+struct CtrlcResult {
+    menu_hex: String,
+    halted: bool,
+}
+
+/// Run the embedded PTY driver against an `iex` argv. DREAM keys the iex tool
+/// off argv[0]'s basename, so it is symlinked through a per-run dir named
+/// `iex`; OTP's iex is the launcher directly.
+fn capture_ctrlc(
+    py: &Path,
+    driver: &Path,
+    bin: &Path,
+    via_argv0: bool,
+    dir: &Path,
+) -> Option<CtrlcResult> {
+    let target: PathBuf = if via_argv0 {
+        let link = dir.join("iex");
+        let _ = std::fs::remove_file(&link);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
+        link
+    } else {
+        bin.to_path_buf()
+    };
+
+    let out = Command::new("timeout")
+        .arg("70")
+        .arg(py)
+        .arg(driver)
+        .arg(&target)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn pty driver");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let menu_hex = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("MENU_HEX=").map(str::to_owned))?;
+    let halted = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("HALTED=").map(str::to_owned))?
+        == "1";
+    Some(CtrlcResult { menu_hex, halted })
+}
+
+/// The break-menu fix, end to end. After Ctrl+C at the `iex` prompt, DREAM must
+/// render the ERTS BREAK menu (the exact OTP text) and `a` must HALT the VM --
+/// matching OTP. Pre-fix DREAM emitted `** (EXIT) interrupted` and stayed alive.
+#[test]
+fn iex_ctrlc_raises_break_menu_and_a_halts() {
+    let (Some(_otp_root), Some(otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3()) else {
+        eprintln!(
+            "skip: iex_ctrlc_raises_break_menu_and_a_halts needs the mise-pinned OTP 29.0.1 + \
+             Elixir + python3 (run `mise install`)"
+        );
+        return;
+    };
+
+    let dir = tempdir("break");
+    let driver = dir.join("pty_driver.py");
+    let mut f = std::fs::File::create(&driver).expect("write pty driver");
+    f.write_all(PTY_DRIVER.as_bytes())
+        .expect("write driver body");
+    drop(f);
+
+    // OTP oracle: render the menu, halt on `a`.
+    let otp = capture_ctrlc(&py, &driver, &otp_iex, false, &dir)
+        .expect("OTP iex produced no MENU_HEX/HALTED lines (oracle failed to reach a prompt)");
+
+    // The break menu text is the load-bearing contract. OTP renders it via
+    // break.c::do_break. Confirm the oracle really did so (not an empty stream).
+    //
+    // NOTE on `a`-halts and the PTY oracle: OTP's `do_break` reads the abort key
+    // via `sys_get_key` (a direct `read(0)`) while ERTS has blocked thread
+    // progress, so the `user_drv` reader thread is paused and cannot steal the
+    // byte. Over this `pty.fork()` harness the OTP reader is NOT paused (no human
+    // pacing), so the `a` byte races the reader and OTP does not reliably halt on
+    // `a` here -- it halts on a SECOND Ctrl+C instead. DREAM's break handler
+    // pauses the BEAM tty reader for the duration of the break (mirroring OTP's
+    // thread-progress block), so DREAM DOES halt cleanly on `a`. We therefore
+    // assert the menu text against OTP (the byte-level contract) and assert the
+    // `a`-halts behaviour against DREAM (the user-visible "can I exit?" contract,
+    // and the exact thing broken on main, where Ctrl+C printed `** (EXIT)
+    // interrupted` and the VM stayed alive).
+    let menu_marker = hex::encode("BREAK: (a)bort (A)bort with dump (c)ontinue");
+    assert!(
+        otp.menu_hex.contains(&menu_marker),
+        "OTP oracle did not render the BREAK menu; got:\n{}",
+        otp.menu_hex
+    );
+
+    // DREAM under test.
+    let dream = capture_ctrlc(&py, &driver, &dream_bin(), true, &dir)
+        .expect("DREAM iex produced no MENU_HEX/HALTED lines (failed to reach a prompt)");
+
+    assert!(
+        dream.menu_hex.contains(&menu_marker),
+        "DREAM iex did not render the ERTS BREAK menu on Ctrl+C.\n--- OTP   ---\n{}\n--- DREAM ---\n{}",
+        otp.menu_hex,
+        dream.menu_hex
+    );
+    assert!(
+        dream.halted,
+        "DREAM iex did not HALT on `a` at the BREAK menu (the VM stayed alive -- \
+         the user cannot abort the shell)."
+    );
+}
+
+/// Minimal local hex helpers (the crate has no `hex` dev-dependency).
+mod hex {
+    pub fn encode(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() * 2);
+        for b in s.as_bytes() {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+}

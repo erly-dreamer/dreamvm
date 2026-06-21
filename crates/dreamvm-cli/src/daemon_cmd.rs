@@ -6139,8 +6139,23 @@ async fn handle_accept_join(
     }
 }
 
-/// Resolve when SIGTERM or SIGINT (Ctrl-C) is received. On non-unix platforms,
-/// resolves on Ctrl-C alone.
+/// Resolve when SIGTERM or SIGINT (Ctrl-C) is received -- the orderly-shutdown
+/// trigger. On non-unix platforms, resolves on Ctrl-C alone.
+///
+/// Interactive-shell exception: when SIGINT arrives while a raw interactive tty
+/// REPL is up ([`dreamvm_bif_erlang::prim_tty::raw_tty_active`] -- `dream erl`,
+/// `iex`, an Elixir `-user` shell), it does NOT resolve this future. Instead it
+/// raises the ERTS break handler (the `BREAK:` menu) the way OTP does -- the
+/// menu's `c`ontinue returns to the prompt (so we keep waiting), and its
+/// `a`bort halts the VM directly (the process exits inside the handler, so this
+/// future never resumes). SIGTERM always resolves (a daemon-style shutdown),
+/// matching OTP where Ctrl+C is a break but SIGTERM still terminates the node.
+///
+/// The raw-tty check is made WHEN the signal arrives, not up front: the tty is
+/// not put into raw mode until `user_drv` starts well after boot, so the
+/// routing decision must be dynamic. When no raw tty is up (daemon, `-noshell`
+/// pipe, non-tty), SIGINT resolves and drives the orderly drain exactly as
+/// before -- the daemon shutdown path is unchanged.
 async fn wait_for_shutdown() {
     #[cfg(unix)]
     {
@@ -6148,20 +6163,168 @@ async fn wait_for_shutdown() {
         let mut term = match signal(SignalKind::terminate()) {
             Ok(s) => s,
             Err(_) => {
-                // No SIGTERM handler available: fall back to Ctrl-C only.
-                let _ = tokio::signal::ctrl_c().await;
+                // No SIGTERM handler available: fall back to Ctrl-C only, still
+                // honouring the break-menu routing when a raw tty is up.
+                loop {
+                    let _ = tokio::signal::ctrl_c().await;
+                    if dreamvm_bif_erlang::prim_tty::raw_tty_active() {
+                        handle_break_signal();
+                        continue;
+                    }
+                    return;
+                }
+            }
+        };
+        let mut intr = match signal(SignalKind::interrupt()) {
+            Ok(s) => s,
+            Err(_) => {
+                // No dedicated SIGINT stream: plain shutdown-on-signal.
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
                 return;
             }
         };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
+        loop {
+            tokio::select! {
+                _ = term.recv() => return,
+                _ = intr.recv() => {
+                    // SIGINT while a raw interactive tty REPL is up -> ERTS break
+                    // menu (loop; `c`ontinue returns to the prompt, `a`bort exits
+                    // the process inside the handler). Otherwise it is a shutdown.
+                    if dreamvm_bif_erlang::prim_tty::raw_tty_active() {
+                        handle_break_signal();
+                    } else {
+                        return;
+                    }
+                }
+            }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+/// Render the ERTS `BREAK:` menu, read ONE key, and dispatch it -- DREAM's
+/// equivalent of `erts/emulator/beam/break.c::do_break`. OTP routes SIGINT to
+/// this handler (not to the shell process); the menu lets the user abort,
+/// continue, or inspect the VM.
+///
+/// Called only in interactive-shell mode (see [`wait_for_shutdown`]). The tty
+/// is in raw mode (VMIN=1) owned by `user_drv`'s `prim_tty` reader; we set the
+/// break-active gate (`prim_tty::set_break_active`) around the read so the BEAM
+/// reader yields and does not steal the menu keystroke -- the analogue of OTP
+/// blocking thread progress during `do_break`.
+///
+/// Dispatch (matching OTP `do_break`):
+///   `a` / `q` / `*`  -> halt the VM, exit code 0 (abort)
+///   `A`              -> halt with crash-dump request (exit code 1 here; a full
+///                       crash dump is the documented follow-up)
+///   `c`              -> continue: return to the shell
+///   `\n`             -> reprint nothing, read again (OTP loops on newline)
+///   any other key    -> reprint the menu and read again
+///
+/// The richer info keys (`p`/`i`/`l`/`v`/`d`/`D`/`k`) are filed as a follow-up
+/// in `docs/process/backlog.md`; `a` (halt) and `c` (continue) are the
+/// must-haves (that is how a user exits or resumes the shell). An unrecognised
+/// key falls through to OTP's "Invalid option" reprint, so those keys are never
+/// silently swallowed -- they reprint the menu rather than acting as code.
+#[cfg(unix)]
+fn handle_break_signal() {
+    use rustix::stdio::{stdin, stdout};
+
+    // OTP's `do_break` clears the screen below the cursor on a tty (the shell's
+    // tab-completion may have written there) then prints the help. We mirror the
+    // observed OTP byte stream: leading `\r\n`, `ESC [ J` (clear-to-end), the
+    // two help lines with CR-LF endings.
+    const MENU: &[u8] = b"\r\n\x1b[JBREAK: (a)bort (A)bort with dump (c)ontinue (p)roc info (i)nfo\r\n       (l)oaded (v)ersion (k)ill (D)b-tables (d)istribution\r\n";
+
+    // Gate the BEAM tty reader for the duration of the menu so it cannot consume
+    // the abort keystroke (OTP blocks thread progress; we set a flag the
+    // `prim_tty` reader honours).
+    dreamvm_bif_erlang::prim_tty::set_break_active(true);
+
+    let write_all = |bytes: &[u8]| {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match rustix::io::write(stdout(), rest) {
+                Ok(0) => break,
+                Ok(n) => rest = &rest[n..],
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+        }
+    };
+
+    write_all(MENU);
+
+    // Read one key at a time and dispatch. The tty is in VMIN=1 raw mode, but
+    // `tty_init` set O_NONBLOCK on stdin for the async reader, so a `read` may
+    // return EAGAIN before the keystroke lands. Poll for readiness, bounded so a
+    // wedged terminal cannot hang the handler.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            // No key within the bound: behave as `c`ontinue (do not strand the
+            // VM). Clear the gate and return to the shell.
+            break;
+        }
+        let mut byte = [0u8; 1];
+        match rustix::io::read(stdin(), &mut byte) {
+            Ok(0) => {
+                // EOF on stdin: OTP's `sys_get_key` returns <= 0 -> `erts_exit(0)`.
+                halt_from_break(0);
+            }
+            Ok(_) => match byte[0] {
+                // a / q / * -> abort (halt the VM, exit 0).
+                b'a' | b'q' | b'*' => halt_from_break(0),
+                // A -> abort with crash dump. A full dump is a follow-up; halt
+                // with a non-zero code so the abort-with-dump request is visible.
+                b'A' => {
+                    write_all(b"Crash dump requested by user\r\n");
+                    halt_from_break(1);
+                }
+                // c -> continue: return to the shell.
+                b'c' => break,
+                // newline: OTP loops without reprinting.
+                b'\n' | b'\r' => continue,
+                // Anything else: OTP reprints "Invalid option" + the menu.
+                other => {
+                    let msg = format!(
+                        "Invalid option '{}'. Please enter one of the following:\r\n",
+                        other as char
+                    );
+                    write_all(msg.as_bytes());
+                    write_all(MENU);
+                }
+            },
+            Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
+                // Not yet readable (O_NONBLOCK) or interrupted: brief backoff,
+                // then retry. The deadline above bounds the total wait.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            Err(_) => {
+                // Hard read error: treat as continue rather than strand the VM.
+                break;
+            }
+        }
+    }
+
+    // Continue path: release the reader gate so the shell resumes normally.
+    dreamvm_bif_erlang::prim_tty::set_break_active(false);
+}
+
+/// Halt the VM from the break handler. Clears the break gate, then exits the
+/// process with `code` -- OTP's `do_break` calls `erts_exit`, which terminates
+/// the emulator immediately (no orderly app drain; the user asked to abort).
+#[cfg(unix)]
+fn halt_from_break(code: i32) -> ! {
+    dreamvm_bif_erlang::prim_tty::set_break_active(false);
+    std::process::exit(code);
 }
 
 /// Drain `pending_dist_sends` accumulated by `bif_send` / `bif_send_3` and

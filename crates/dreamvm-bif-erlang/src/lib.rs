@@ -64,7 +64,7 @@ mod numeric;
 pub mod os_info;
 mod phash2;
 mod prim_buffer;
-mod prim_tty;
+pub mod prim_tty;
 pub mod process;
 mod rand_mod;
 mod re;

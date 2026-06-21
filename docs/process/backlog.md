@@ -1286,28 +1286,24 @@ Items the design deliberately does NOT own (kept here):
   real tty), which the responder does NOT implement -- it intentionally
   answers `{error, enotsup}` for any non-`noshell` initial shell rather
   than half-starting a driver it cannot bring up.
-  **PRIORITIZED 2026-06-21 (Daniel): iex Ctrl+C has no ERTS BREAK menu --
-  hard to exit the shell.** The single-TAB freeze, output formatting, and
-  double-TAB listing are all FIXED. New distinct interactive bug: pressing
-  Ctrl+C in iex does NOT raise the OTP ERTS break menu; DREAM prints
-  `** (EXIT) interrupted` and returns to the prompt, with no way to abort/halt
-  the VM (subsequent keys are read as code). Captured differential (PTY harness
-  `/tmp/iex_ctrlc.py`; OTP ref via `/tmp/otp_iex_wrap`):
-  - DREAM, Ctrl+C: `\x1b[31m** (EXIT) interrupted\x1b[0m\r\niex(1)> ` (the SGR-red
-    interrupt is delivered as an `interrupted` EXIT to the shell evaluator
-    process; the VM keeps running and stays at the prompt).
-  - OTP, Ctrl+C: `\r\nBREAK: (a)bort (A)bort with dump (c)ontinue (p)roc info
-    (i)nfo\r\n  (l)oaded (v)ersion (k)ill (D)b-tables (d)istribution\r\n` -- the
-    ERTS break handler menu, where `a` HALTS the VM, `c` continues. OTP routes
-    SIGINT to the break handler (`erts/emulator/sys/unix/sys.c` SIGINT ->
-    `erl_sys_schedule`/`break.c::process_break`), NOT to the shell process.
-  Root gap: DREAM has no ERTS break-menu handler; it converts the interrupt into
-  a process exit signal to the current shell evaluator. NEXT: implement the break
-  handler (Ctrl+C -> render the BREAK menu, read one key, dispatch a=halt/abort,
-  c=continue, others per OTP), wired at the signal/`user_drv` layer rather than as
-  a shell-process exit. ALSO verify the Ctrl+G JCL "user switch command" menu
-  (`-->` with (c)ontinue/(q)uit/(s)tart/(j)obs) -- the other OTP exit path -- is
-  wired; together they are how a user exits iex. HARD `timeout` on every iex spawn.
+- **ERTS break-menu (Ctrl+C) info keys.** The Ctrl+C ERTS BREAK menu is
+  wired (`dreamvm-cli::daemon_cmd::handle_break_signal`, differential-pinned
+  by `dream_iex_ctrlc_break_diff`): Ctrl+C on an interactive tty REPL renders
+  OTP's exact `BREAK:` menu, `a`/`q`/`*` HALT the VM (exit 0), `A` halts with
+  an abort-with-dump notice (exit 1), and `c` continues back to the prompt.
+  Root cause was `prim_tty:tty_init/2` using `cfmakeraw` (clears `ISIG`), so the
+  kernel never raised SIGINT and the `0x03` byte reached `user_drv` as data
+  (`exit(group, interrupt)` -> `** (EXIT) interrupted`); now the termios mask
+  matches OTP (leaves `ISIG` on) and the cli SIGINT handler renders the menu.
+  Ctrl+G JCL `q`(uit) also halts cleanly now (`erlang:system_info(break_ignored)`
+  returns `false` instead of raising, which had crashed `user_drv:switch_cmd/3`).
+  RESIDUAL: the info/inspection keys are not yet wired -- `a`/`c` (the exit/resume
+  must-haves) are. An unrecognised key reprints the menu (OTP's "Invalid option"
+  path) rather than acting, so nothing is silently swallowed. To match OTP fully,
+  add: `p` -> proc info, `i` -> system info, `l` -> loaded modules, `v` -> emulator
+  version, `d` -> distribution info, `D` -> db-tables, `k` -> process killer
+  (`erts/emulator/beam/break.c::do_break` dispatch). Cheap first: `v` (a fixed
+  version line) and `l`/`i` (existing introspection BIFs).
 - **LiveDashboard OS-data page full web-boot acceptance smoke.** The
   `os_mon` native backend + the `:os_mon` application no-op are closed
   (O-1..O-6; the `os_mon_callback/0` MFA sequence returns real data

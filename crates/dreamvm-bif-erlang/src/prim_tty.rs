@@ -156,6 +156,36 @@ fn ok_tuple(value: Term) -> Term {
 /// drops a line without returning the cursor to column 0.
 static TTY_RAW_OUTPUT: AtomicBool = AtomicBool::new(false);
 
+/// True while the ERTS break handler owns the tty (the `BREAK:` menu is up,
+/// waiting for one key). OTP runs `do_break` with thread-progress blocked, so
+/// the `user_drv` reader thread is paused and cannot steal the abort keystroke.
+/// DREAM has no global thread-progress block, so the break handler (in
+/// `dreamvm-cli`) sets this flag and the prim_tty `read_nif` below yields an
+/// empty read (re-arming its select) while it is set -- the reader bounces back
+/// into its receive instead of consuming the menu keystroke. Cleared by the
+/// break handler before it returns control to the shell (the `c`ontinue path).
+static BREAK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Set/clear the break-active gate. Called by the ERTS break handler in
+/// `dreamvm-cli` around the menu-key read so the BEAM tty reader does not race
+/// it for the abort keystroke (OTP achieves the same by blocking thread
+/// progress during `do_break`).
+pub fn set_break_active(active: bool) {
+    BREAK_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+/// True when an interactive tty REPL is up: `tty_init/2` applied raw mode to a
+/// real terminal and has not yet restored it (close / Drop). This is the gate
+/// the `dreamvm-cli` SIGINT handler uses to decide between the ERTS break menu
+/// (raw tty REPL present -- `dream erl`, `iex`, an Elixir `-user` shell) and the
+/// plain orderly-shutdown path (daemon, `-noshell` pipe, non-tty). It is keyed
+/// on the actual tty state rather than `args.shell` because the Elixir `iex`
+/// shell boots via `-noshell -user elixir`, where DREAM's own `args.shell` is
+/// false but a raw interactive terminal is nonetheless live.
+pub fn raw_tty_active() -> bool {
+    TTY_RAW_OUTPUT.load(Ordering::Relaxed)
+}
+
 /// Translate `\n` -> `\r\n` for bytes written directly to host stdout while
 /// the output tty is in raw mode (OPOST cleared). A `\n` already preceded by
 /// `\r` is left untouched, mirroring the terminal `ONLCR` map (NL -> CR-NL)
@@ -408,13 +438,22 @@ pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception
 
         if input_mode == "raw" {
             let mut new_termios = current.clone();
-            // cfmakeraw equivalent: turn off input processing, signals,
-            // canonical mode, echo. OTP's tty_init_nif clears OPOST
-            // explicitly (so `\n` writes do NOT get translated to `\r\n`);
-            // DREAM mirrors that. With OPOST left on, cursor positioning
-            // in an interactive REPL would be misaligned (v6 F2).
-            new_termios.make_raw();
-            new_termios.output_modes &= !rustix::termios::OutputModes::OPOST;
+            // Match OTP's `tty_set_nif` termios mask EXACTLY -- and crucially
+            // NOT `cfmakeraw`. OTP (erts/emulator/nifs/common/prim_tty_nif.c)
+            // clears only ISTRIP, ICRNL (input), ICANON, ECHO (local), and OPOST
+            // (output); it deliberately LEAVES ISIG ON. With ISIG on the kernel
+            // still generates SIGINT on Ctrl+C (VINTR), which ERTS's break
+            // handler turns into the `BREAK:` menu -- the user's way to abort the
+            // shell. `cfmakeraw` clears ISIG, which routed the raw `0x03` byte to
+            // `user_drv` as data; its `contains_ctrl_g_or_ctrl_c/1` clause then
+            // fired `exit(group, interrupt)` (the `** (EXIT) interrupted` symptom)
+            // and the VM had no break menu. OPOST is cleared explicitly so `\n`
+            // writes do NOT get NL->CR-NL translated (cursor positioning in the
+            // REPL would misalign otherwise, v6 F2).
+            use rustix::termios::{InputModes, LocalModes, OutputModes};
+            new_termios.input_modes &= !(InputModes::ISTRIP | InputModes::ICRNL);
+            new_termios.local_modes &= !(LocalModes::ICANON | LocalModes::ECHO);
+            new_termios.output_modes &= !OutputModes::OPOST;
             new_termios.special_codes[rustix::termios::SpecialCodeIndex::VMIN] = 1;
             new_termios.special_codes[rustix::termios::SpecialCodeIndex::VTIME] = 0;
 
@@ -785,6 +824,16 @@ pub fn bif_prim_tty_read_nif(tty: Term, reader_ref: Term, n: Term) -> Result<Ter
     };
 
     let fd_in_raw = with_state(&tty, |state| Ok(state.fd_in))?;
+
+    // Break handler owns the tty: yield an empty read + re-arm so the BEAM
+    // reader bounces back into its receive without consuming the menu keystroke
+    // (see `BREAK_ACTIVE`). Mirrors OTP's thread-progress block during
+    // `do_break`, where the reader thread is paused.
+    if BREAK_ACTIVE.load(Ordering::SeqCst) {
+        arm_select_watcher(&tty, &reader_ref);
+        return Ok(ok_tuple(Term::binary(Vec::new())));
+    }
+
     let (result, rearm) = read_once(std_borrowed_fd(fd_in_raw), n_req);
     if rearm {
         arm_select_watcher(&tty, &reader_ref);

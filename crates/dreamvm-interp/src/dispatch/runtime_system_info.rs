@@ -357,6 +357,18 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c::system_info_1` `am_microstate_accounting`.
         "microstate_accounting" => Some(atom("undefined")),
 
+        // `break_ignored` -- whether the ERTS break handler (Ctrl+C / SIGINT) is
+        // ignored. OTP source: `erl_bif_info.c::system_info_1` `am_break_ignored`
+        // -> `ignore_break` (set by the `+Bi` emulator flag). The default is
+        // `false` (Ctrl+C raises the break menu). DREAM's break handler is wired
+        // in `dreamvm-cli` and is NOT ignored by default, so this is `false`.
+        //
+        // Read by OTP's `user_drv:switch_cmd/3` (the Ctrl+G JCL `q` -- quit) and
+        // `list_commands/0`: a missing key here raised `badarg`, which crashed
+        // the JCL `q`-to-quit dispatch partway. Returning the OTP default lets
+        // `q` reach its clean `halt()` branch.
+        "break_ignored" => Some(atom("false")),
+
         // Dirty-scheduler keys. OTP ALWAYS has dirty schedulers -- they are
         // mandatory (the `--disable-dirty-schedulers` build flag was removed;
         // `erl_process.c::erts_init_scheduling` asserts
@@ -1075,6 +1087,19 @@ mod tests {
             panic!("message_queue_data must be Atom");
         };
         assert_eq!(a.atom().as_str(), "on_heap");
+    }
+
+    #[test]
+    fn break_ignored_is_false() {
+        // The ERTS break handler (Ctrl+C / SIGINT) is NOT ignored by default
+        // (no `+Bi`). OTP 29.0.1 returns `false`. `user_drv:switch_cmd/3` reads
+        // this for the Ctrl+G JCL `q`(uit) command; a missing key raised badarg
+        // and crashed that quit path. Verified vs OTP 29.0.1.
+        let t = si("break_ignored").expect("break_ignored must be Some");
+        let ReprView::Atom(a) = t.view() else {
+            panic!("break_ignored must be Atom");
+        };
+        assert_eq!(a.atom().as_str(), "false");
     }
 
     #[test]
