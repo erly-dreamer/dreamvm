@@ -86,6 +86,43 @@ fn scheduler() -> Scheduler {
     Scheduler::new(AtomTable::default(), BifTable::new())
 }
 
+/// Drive the scheduler until the owner mailbox is non-empty or a generous
+/// wall-clock budget expires.
+///
+/// The real-port delivery tests spawn an actual OS process (`/bin/echo`,
+/// `/bin/sh`, `/bin/true`) whose stdout is read by a tokio reader task and
+/// funnelled through a channel into the per-slot port drain. Under a
+/// full-workspace parallel test run -- dozens of competing process spawns and
+/// CPU contention -- that pipeline (fork/exec + pipe read + tokio task wakeup +
+/// channel hand-off) can take well past the old fixed `sleep(150ms)` window,
+/// and the old tight `for _ in 0..50 { run_one() }` follow-up burned through 50
+/// slots in microseconds with no backoff. So the owner could still be empty
+/// when the assertion ran -- a transient-timing flake.
+///
+/// This poll-with-backoff keeps slotting (the spinner needs `run_one` to keep
+/// the per-slot drain firing) and yields between passes so the reader task gets
+/// CPU, returning the moment the message lands. It stays intent-preserving: if
+/// the message genuinely never arrives, the budget expires and the caller's
+/// `.expect(...)` on the message still fails -- only the staggered delivery is
+/// tolerated, not a real miss.
+fn pump_until_owner_mail(sched: &mut Scheduler, owner: &erly_symbols::Pid) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        sched.run_one();
+        let got = sched
+            .process_table()
+            .get(owner)
+            .map(|p| !p.mailbox.is_empty())
+            .unwrap_or(false);
+        if got || std::time::Instant::now() >= deadline {
+            return;
+        }
+        // Yield so the tokio reader task and the OS pipe make progress; the
+        // spinner re-enters run_one on the next pass.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 fn term_pid(owner: &erly_symbols::Pid) -> dreamvm_term::Pid {
     dreamvm_term::Pid::new(owner.clone())
 }
@@ -401,18 +438,7 @@ fn port_stdout_delivered_to_owner_mailbox() {
         SpawnOpts::default(),
     );
 
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    for _ in 0..50 {
-        sched.run_one();
-        let got = sched
-            .process_table()
-            .get(&owner)
-            .map(|p| !p.mailbox.is_empty())
-            .unwrap_or(false);
-        if got {
-            break;
-        }
-    }
+    pump_until_owner_mail(&mut sched, &owner);
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
@@ -487,18 +513,7 @@ fn port_line_mode_delivers_eol_wrapped_data() {
         SpawnOpts::default(),
     );
 
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    for _ in 0..50 {
-        sched.run_one();
-        let got = sched
-            .process_table()
-            .get(&owner)
-            .map(|p| !p.mailbox.is_empty())
-            .unwrap_or(false);
-        if got {
-            break;
-        }
-    }
+    pump_until_owner_mail(&mut sched, &owner);
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
@@ -579,18 +594,7 @@ fn port_stdout_default_mode_delivered_as_byte_list() {
         SpawnOpts::default(),
     );
 
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    for _ in 0..50 {
-        sched.run_one();
-        let got = sched
-            .process_table()
-            .get(&owner)
-            .map(|p| !p.mailbox.is_empty())
-            .unwrap_or(false);
-        if got {
-            break;
-        }
-    }
+    pump_until_owner_mail(&mut sched, &owner);
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
@@ -667,18 +671,7 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
         SpawnOpts::default(),
     );
 
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    for _ in 0..50 {
-        sched.run_one();
-        let got = sched
-            .process_table()
-            .get(&owner)
-            .map(|p| !p.mailbox.is_empty())
-            .unwrap_or(false);
-        if got {
-            break;
-        }
-    }
+    pump_until_owner_mail(&mut sched, &owner);
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     let exit_msg = proc.mailbox.peek_all().into_iter().find(|m| {
