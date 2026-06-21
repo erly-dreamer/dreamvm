@@ -1168,6 +1168,15 @@ fn take_register<P: SchedulingPolicy>(
     }
 }
 
+/// Whether a sub-byte source of `bit_len` bits may seed an `append` segment of
+/// the given `unit`. OTP's `erts_bs_append` requires the source bit length to
+/// be a multiple of the unit (erl_bits.c:1297); a unit of 0 or 1 imposes no
+/// constraint (`<<Acc/bitstring, ...>>`). Mirrors the `EnsureAtLeast` /
+/// `put_binary_all` unit checks elsewhere in this module.
+fn bitstring_fits_unit(bit_len: u64, unit: u32) -> bool {
+    unit <= 1 || bit_len.is_multiple_of(u64::from(unit))
+}
+
 /// Append one construction segment to `builder`.
 ///
 /// Returns `Ok(None)` on success, `Ok(Some(err))` on a BEAM-level build
@@ -1229,9 +1238,24 @@ fn apply_segment<P: SchedulingPolicy>(
             builder.push_float(&value, num_bits, build_flags(*flags))
         }
         BsConstructSegment::String { bytes } => builder.push_string(bytes),
-        BsConstructSegment::Append { value, private } => {
+        BsConstructSegment::Append {
+            value,
+            unit,
+            private,
+        } => {
             // `append` is always the first segment in OTP output, so the
             // builder is empty here; reseed it from the source binary.
+            //
+            // A sub-byte source (`Repr::BitBinary`) is valid only when its bit
+            // length is a multiple of the segment unit. OTP's `erts_bs_append`
+            // applies the same `size % unit != 0 -> badarg` check the
+            // fixed/`all` binary segments use (erl_bits.c:1297). `<<Acc/binary,
+            // ...>>` lowers to unit 8, so a sub-byte (non-byte-aligned)
+            // accumulator raises `badarg`; `<<Acc/bitstring, ...>>` lowers to
+            // unit 1, accepting any length; `<<Acc/binary-unit:4, ...>>` (the
+            // decode_hex nibble builder) lowers to unit 4, accepting a 4-bit
+            // accumulator. A `Repr::Binary` source is byte-aligned and divides
+            // every supported unit (1/4/8), so only the BitBinary arm checks.
             //
             // Fast path (`private_append` + register operand): the compiler
             // proved no other binding aliases this register, so TAKE the Vec
@@ -1240,10 +1264,8 @@ fn apply_segment<P: SchedulingPolicy>(
             // placeholder (`<<>>`) until create_bin writes the result back.
             //
             // Slow path (`append`, or `private_append` on a literal): clone
-            // the bytes with from_prefix. A sub-byte accumulator
-            // (`<<Acc/bitstring, ...>>`, where Acc is a Repr::BitBinary) seeds
-            // via from_bitstring. Literals are always non-bitstring, so the
-            // clone path returns Badarg in that edge case.
+            // the bytes with from_prefix. Literals are always non-bitstring, so
+            // the clone path returns Badarg in that edge case.
             if *private && let Operand::Register(reg) = value {
                 let taken = take_register(*reg, process)?;
                 match taken.into_repr_owned() {
@@ -1251,7 +1273,7 @@ fn apply_segment<P: SchedulingPolicy>(
                         *builder = BinaryBuilder::from_vec(bytes);
                         return Ok(None);
                     }
-                    ReprOwned::BitBinary(bb) => {
+                    ReprOwned::BitBinary(bb) if bitstring_fits_unit(bb.bit_len(), *unit) => {
                         *builder = BinaryBuilder::from_bitstring(&bb);
                         return Ok(None);
                     }
@@ -1264,7 +1286,7 @@ fn apply_segment<P: SchedulingPolicy>(
                     *builder = BinaryBuilder::from_prefix(bytes);
                     Ok(())
                 }
-                ReprView::BitBinary(bb) => {
+                ReprView::BitBinary(bb) if bitstring_fits_unit(bb.bit_len(), *unit) => {
                     *builder = BinaryBuilder::from_bitstring(bb);
                     Ok(())
                 }

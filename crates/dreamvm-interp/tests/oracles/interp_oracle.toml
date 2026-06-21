@@ -1704,6 +1704,10 @@ expected_value = "{rest,3}"
 # sub-byte field to a whole binary (append_bit). pad_to_byte + pad_is_binary
 # are the canonical-demote control: a byte-multiple construction comes back as
 # Repr::Binary (is_binary true), proving byte-aligned construction is unchanged.
+# subbyte_into_binary_seg / subbyte_then_byte_into_binary are the NEGATIVE
+# control: a sub-byte source in a `/binary` (unit 8) segment must raise badarg
+# (the append-alignment contract), while subbyte_into_bitstring_seg proves the
+# matching `/bitstring` (unit 1) segment still accepts it.
 #
 # OTP source: erts/emulator/beam/erl_bits.c:1019 (erts_bs_put_integer),
 # erl_bits.c:1271 (erts_bs_put_binary -- accepts any is_bitstring source),
@@ -1757,6 +1761,39 @@ fixture = "bin_construct_bits"
 function = "pad_is_binary"
 args = ["5"]
 expected_value = "true"
+
+# Sub-byte source in a `/binary` (unit 8) segment -> badarg. This is the
+# append-alignment contract: OTP's erts_bs_append rejects a source whose bit
+# length is not a multiple of the segment unit (erl_bits.c:1297,
+# erts_bs_put_binary_all: size % unit != 0 -> badarg). DREAM previously dropped
+# the unit from the `append` IR segment and silently appended the partial bits
+# (`<<X/binary>>` with X = <<5:3>> returned <<5:3>> instead of raising). The
+# fixture catches the badarg and returns the atom so the oracle pins it.
+[[entries]]
+name = "bin_construct_bits_subbyte_into_binary_seg"
+fixture = "bin_construct_bits"
+function = "subbyte_into_binary_seg"
+args = ["3", "5"]
+expected_value = "badarg"
+
+# The companion: a `/bitstring` (unit 1) segment ACCEPTS the same sub-byte
+# source. bit_size of the result is the source width (3). Proves the fix is
+# unit-gated, not a blanket reject.
+[[entries]]
+name = "bin_construct_bits_subbyte_into_bitstring_seg"
+fixture = "bin_construct_bits"
+function = "subbyte_into_bitstring_seg"
+args = ["3", "5"]
+expected_value = "3"
+
+# A sub-byte source followed by a whole byte in a `/binary` segment is still
+# badarg: the alignment check applies regardless of later segments.
+[[entries]]
+name = "bin_construct_bits_subbyte_then_byte_into_binary"
+fixture = "bin_construct_bits"
+function = "subbyte_then_byte_into_binary"
+args = ["7", "1"]
+expected_value = "badarg"
 
 # ---------------------------------------------------------------------------
 # bs_test_tail2_fixture: opcode 121 (bs_test_tail2) -- standalone tail-size

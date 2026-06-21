@@ -2579,6 +2579,10 @@ pub enum BsConstructSegment {
     Append {
         /// The source binary to prepend.
         value: Operand,
+        /// Bits per unit. 8 for `<<Acc/binary, ...>>` (the source must be
+        /// byte-aligned -- a sub-byte source raises `badarg`); 1 for
+        /// `<<Acc/bitstring, ...>>` (any bit length is accepted).
+        unit: u32,
         /// `true` when the OTP compiler proved single-owner (`private_append`).
         private: bool,
     },

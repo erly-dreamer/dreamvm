@@ -52,7 +52,10 @@
     concat/2,
     append_bit/2,
     pad_to_byte/1,
-    pad_is_binary/1
+    pad_is_binary/1,
+    subbyte_into_binary_seg/2,
+    subbyte_into_bitstring_seg/2,
+    subbyte_then_byte_into_binary/2
 ]).
 
 %% A single 3-bit integer field: `<<X:3>>` -- the minimal sub-byte result.
@@ -126,3 +129,35 @@ pad_is_binary(N) ->
     S = <<N:3>>,
     R = <<S/bitstring, 0:5>>,
     is_binary(R).
+
+%% Build an N-bit sub-byte source from a runtime integer. Lives behind a
+%% function boundary so the source reaches the segment as a runtime BitBinary
+%% (the compiler cannot constant-fold it and emit a compile-time badarg).
+mk(N, V) -> <<V:N>>.
+
+%% A sub-byte source in a `/binary` (unit 8) segment must raise `badarg`, not
+%% silently append the partial bits. OTP's `erts_bs_append` rejects a source
+%% whose bit length is not a multiple of the segment unit
+%% (erl_bits.c:1297 erts_bs_put_binary_all, size % unit != 0 -> badarg). The
+%% catch returns the atom `badarg` so the oracle pins the exception as a value.
+%% N is the sub-byte width (e.g. 3); a non-multiple-of-8 width must fail.
+%% OTP 29.0.1: subbyte_into_binary_seg(3, 5) = badarg
+subbyte_into_binary_seg(N, V) ->
+    try _ = <<(mk(N, V))/binary>>, ok
+    catch error:badarg -> badarg end.
+
+%% The companion contract: a `/bitstring` (unit 1) segment ACCEPTS the same
+%% sub-byte source (any bit length is valid). The result's bit_size is the
+%% source width, proving the bits landed. This is the boundary that must stay
+%% open while the `/binary` path closes.
+%% OTP 29.0.1: subbyte_into_bitstring_seg(3, 5) = 3
+subbyte_into_bitstring_seg(N, V) ->
+    R = <<(mk(N, V))/bitstring>>,
+    bit_size(R).
+
+%% A sub-byte source followed by a whole byte in a `/binary` segment is still
+%% `badarg`: the unit-8 alignment check applies regardless of later segments.
+%% OTP 29.0.1: subbyte_then_byte_into_binary(7, 1) = badarg
+subbyte_then_byte_into_binary(N, V) ->
+    try _ = <<(mk(N, V))/binary, 9>>, ok
+    catch error:badarg -> badarg end.

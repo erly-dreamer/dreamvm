@@ -3086,10 +3086,12 @@ fn lower_bs_create_bin_segments(
             }
             "private_append" => BsConstructSegment::Append {
                 value,
+                unit,
                 private: true,
             },
             "append" => BsConstructSegment::Append {
                 value,
+                unit,
                 private: false,
             },
             other => {
