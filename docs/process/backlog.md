@@ -1471,6 +1471,20 @@ Items the design deliberately does NOT own (kept here):
   -- an acceptance-harness item (heavy + flaky, belongs with the
   cluster/Phoenix acceptance suite), not an os_mon-backend gap. Candidate
   when the acceptance harness grows a LiveDashboard page-render probe.
+- **`port_info` `links` / `memory` items are reporting stubs.**
+  `erlang:port_info(Port, links)` returns `[]` and
+  `port_info(Port, memory)` returns `0`, where OTP reports the linked
+  owner pid (`[<0.X.0>]`) and a real byte count (~48 for a fresh spawn
+  port). This is purely a *reporting* gap, not a behavioural one: the
+  port<->owner link itself IS wired -- a trapping owner already receives
+  `{'EXIT', Port, Reason}` when the port terminates (verified
+  differentially against OTP 29.0.1: an `exit_status` child delivers
+  `{exit_status, N}` then `{'EXIT', Port, normal}` on both VMs). To close
+  the reporting gap, surface the port's owner-link set in
+  `dreamvm_port::ops::port_info_item` `links` (`crates/dreamvm-port/src/ops.rs`)
+  and add a memory estimate (`erts_port_data_size` analogue:
+  links + monitors + queue + linebuf bytes). OTP:
+  `erl_bif_info.c::erts_bld_port_info` `am_links` / `am_memory`.
 ## Daemon lifecycle + systemd
 
 - **`logger_disk_log_h` file handler** -- OTP's rotating file log

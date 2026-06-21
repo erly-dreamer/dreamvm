@@ -835,11 +835,19 @@ pub fn port_command(
 ///
 /// Returns `true`.  Raises `error:badarg` if the port is unknown.
 ///
-/// The `{Port, closed}` message is delivered to the owner mailbox by the
-/// caller after this function returns, using the returned `(ErlPort, ErlPid)`
-/// from `PortTable::close_port`.
+/// The returned `(ErlPort, ErlPid)` from `PortTable::close_port` identifies the
+/// closed port and its owner; the BIF caller uses it only to distinguish an
+/// open port from an already-closed one (the `None` -> badarg gate above).
+/// The `erlang:port_close/1` BIF does NOT deliver a `{Port, closed}` message:
+/// OTP reaches `terminate_port` with the bang-op flag clear, so the
+/// `ERTS_PORT_SFLG_SEND_CLOSED`-guarded `deliver_result(..., am_closed)` is
+/// skipped.  The `{Port, closed}` ack is sent only on the bang-op
+/// `Port ! {Owner, close}` path (`io.c::erts_port_exit` with
+/// `ERTS_PORT_SIG_FLG_BANG_OP`).
 ///
-/// OTP: `erlang:port_close(Port)` -- `erts/preloaded/src/erlang.erl` line 12105.
+/// OTP: `erlang:port_close(Port)` -- `erts/preloaded/src/erlang.erl` line 12105;
+/// `erts_internal_port_close_1` (`erl_bif_port.c`) calls
+/// `erts_port_exit(BIF_P, 0, ...)` -- bang-op flag clear.
 pub fn port_close(
     port_term: Term,
     table: &mut PortTable,
@@ -1046,6 +1054,18 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         // OTP: `erl_bif_info.c` line 3895.
         _ => return Ok(atom_term("undefined")),
     };
+
+    // `registered_name` is the one item that is NOT wrapped in an
+    // `{Item, Value}` tuple when the port has no registered name: OTP returns
+    // the bare `NIL` (`[]`).  Only when a name IS registered does it return
+    // `{registered_name, Name}`.  This mirrors the `process_info` quirk.
+    // OTP: `erl_bif_info.c` `erts_bld_port_info` `am_registered_name` branch --
+    // `if (reg) res = {registered_name, reg->name}; else return NIL;`.
+    // DREAM has no per-port name registry yet, so an unnamed port always hits
+    // the bare-`[]` path.
+    if item_str == "registered_name" {
+        return Ok(value);
+    }
 
     Ok(info_pair(&item_str, value))
 }
@@ -2743,23 +2763,23 @@ mod tests {
     }
 
     #[test]
-    fn port_info_2_registered_name_returns_empty_list_when_unregistered() {
-        // `registered_name` -- returns `[]` when the port has no registered name.
-        // OTP: `erl_bif_info.c` line 3820: `return NIL` when `reg == NULL`.
+    fn port_info_2_registered_name_returns_bare_nil_when_unregistered() {
+        // `registered_name` is the one `port_info/2` item that is NOT wrapped in
+        // an `{Item, Value}` tuple when the port has no registered name: OTP
+        // returns the bare `NIL` (`[]`), matching the `process_info` quirk. Only
+        // a *named* port returns `{registered_name, Name}`.
+        // OTP: `erl_bif_info.c::erts_bld_port_info` `am_registered_name` branch
+        // -- `if (!reg) return NIL`.
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("registered_name"), &table);
         assert!(result.is_ok());
-        let t = result.unwrap();
-        let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
-            panic!("port_info registered_name must return a tuple");
-        };
-        assert_eq!(elems.len(), 2);
         assert!(
-            matches!(elems[1].view(), ReprView::Nil),
-            "registered_name must be empty list when unregistered"
+            matches!(result.unwrap().view(), ReprView::Nil),
+            "registered_name on an unnamed port must be a bare [] (NIL), \
+             not a {{registered_name, []}} tuple"
         );
     }
 
