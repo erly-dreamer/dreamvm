@@ -1046,6 +1046,24 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   *inside* the host task offloads to the tokio blocking pool via
   `BifReturn::Trap`, as the current streaming `prim_file` ops already do.)
 
+- `file:copy/2,3` onto itself diverges from OTP (copy a file onto its own
+  path). OTP's `file_server` copy handler
+  (`lib/kernel/src/file_server.erl` `handle_call({copy, ...})`) opens the
+  source `[read,binary]`, then opens the dest `[write,binary]` -- which
+  truncates the file to empty BEFORE the read -- then `prim_file:copy`s.
+  When source == dest this yields `{ok, 0}` and leaves the file **empty**.
+  DREAM's native `file:copy` fast-path in `dispatch_file_bif`
+  (`dreamvm-interp::lib.rs`, `copy_path_to_path`) reads the whole source
+  into memory FIRST, then writes the dest, so copy-onto-self returns
+  `{ok, N}` and **preserves** the content. Repro (escript, OTP 29.0.1):
+  write `"abcdefgh"` to `f`, then `file:copy("f","f")` -> OTP `{ok,0}` +
+  `file:read_file("f")` = `{ok,<<>>}`; DREAM `{ok,8}` + content intact.
+  The fast-path exists for a real consumer (ct_logs copying priv files);
+  the fix must preserve that path -- either special-case same-inode
+  source/dest to replicate OTP's open-truncate-then-read ordering, or
+  drop the fast-path and route `file:copy` filename->filename through
+  `file_server_2`. Failing-first differential is a copy-onto-self escript.
+
 ## Code loading
 
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
