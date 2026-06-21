@@ -5626,6 +5626,35 @@ fn dispatch_erlang_runtime_bif(
             // atom keys and specific tuple keys like {wordsize, internal|external}.
             let key = match args[0].view() {
                 ReprView::Atom(a) => a.atom().as_str().to_string(),
+                // `{allocator, A}` / `{allocator_sizes, A}` -- recon_alloc /
+                // observer_cli read these. OTP returns a per-instance info list
+                // for an enabled allocator, `false` for a disabled one, and
+                // `badarg` for any name outside the known set. DREAM has no
+                // alloc_util allocator, so every known name is `false`; an
+                // unknown name falls through to badarg. The second element must
+                // be an atom in `KNOWN_ALLOCATOR_NAMES`; anything else (non-atom
+                // or unknown atom) is badarg, matching OTP.
+                ReprView::Tuple(elems)
+                    if elems.len() == 2
+                        && matches!(
+                            elems[0].view(),
+                            ReprView::Atom(a)
+                                if a.atom().as_str() == "allocator"
+                                    || a.atom().as_str() == "allocator_sizes"
+                        ) =>
+                {
+                    return match elems[1].view() {
+                        ReprView::Atom(name) => {
+                            match dispatch::runtime_system_info::allocator_tuple_info(
+                                name.atom().as_str(),
+                            ) {
+                                Some(v) => Some(Ok(v)),
+                                None => Some(Err(Exception::badarg_no_interner())),
+                            }
+                        }
+                        _ => Some(Err(Exception::badarg_no_interner())),
+                    };
+                }
                 ReprView::Tuple(elems) if !elems.is_empty() => {
                     // Synthesise a string key from the tuple shape so
                     // `system_info_value` can handle it with a single match arm.

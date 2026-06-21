@@ -61,6 +61,55 @@ fn charlist_from_str(s: &str) -> Term {
     acc
 }
 
+/// The ERTS allocator names DREAM recognises for the `{allocator, A}` /
+/// `{allocator_sizes, A}` tuple keys.
+///
+/// This is the OTP-29 `alloc_util_allocators` set plus the three non-`alloc_util`
+/// allocators OTP also accepts as the second tuple element (`sys_alloc`,
+/// `mseg_alloc`, `erts_mmap`). OTP returns an instance-info list for an
+/// *enabled* allocator, `false` for a *disabled* one, and raises `badarg`
+/// for any name outside this set (e.g. `mtrace`, `instr`, garbage atoms).
+///
+/// Authority: `erlang:system_info(alloc_util_allocators)` (OTP 29.0.1) +
+/// the `sys_alloc`/`mseg_alloc`/`erts_mmap` probe;
+/// `erl_bif_info.c::erts_allocator_info` / `erts_allocator_options`.
+const KNOWN_ALLOCATOR_NAMES: [&str; 13] = [
+    "temp_alloc",
+    "sl_alloc",
+    "std_alloc",
+    "ll_alloc",
+    "eheap_alloc",
+    "ets_alloc",
+    "fix_alloc",
+    "literal_alloc",
+    "binary_alloc",
+    "driver_alloc",
+    "sys_alloc",
+    "mseg_alloc",
+    "erts_mmap",
+];
+
+/// Handle the `{allocator, A}` and `{allocator_sizes, A}` tuple keys of
+/// `erlang:system_info/1`. `recon_alloc:memory/1,2` and `observer_cli`'s
+/// allocator panel read these.
+///
+/// DREAM has no ERTS `alloc_util` allocator -- every allocation goes through
+/// the Rust global allocator -- so every *known* allocator name reports as a
+/// disabled allocator (`false`), which is the OTP-valid answer for a disabled
+/// allocator and the exact shape `recon_alloc:allocators/0` filters out
+/// (`Allocs =/= false`): the ops tooling degrades to an empty allocator
+/// breakdown instead of crashing with `badarg`. An *unknown* name returns
+/// `None` so the caller raises `badarg`, matching OTP, which accepts only the
+/// `KNOWN_ALLOCATOR_NAMES` set.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::system_info_1` `am_allocator`
+/// / `am_allocator_sizes` -> `erts_allocator_info_term`.
+pub(crate) fn allocator_tuple_info(name: &str) -> Option<Term> {
+    KNOWN_ALLOCATOR_NAMES
+        .contains(&name)
+        .then(|| Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("atom")))
+}
+
 /// Return the value for a recognised `erlang:system_info/1` key. Returns
 /// `None` for an unrecognised key so the dispatch loop falls through to the
 /// bif_table (which raises `undef`).
@@ -1622,6 +1671,40 @@ mod tests {
             names, expected,
             "alloc_util_allocators must match OTP 29 default list (erl_bif_info.c:3039)"
         );
+    }
+
+    // `{allocator, A}` / `{allocator_sizes, A}` must report `false` for every
+    // known allocator name and `None` (-> badarg) for an unknown one.
+    //
+    // OTP 29.0.1 probe:
+    //   erlang:system_info({allocator, sys_alloc})  -> false  (disabled here)
+    //   erlang:system_info({allocator, ets_alloc})  -> [{instance,N,...}|...]
+    //   erlang:system_info({allocator, mtrace})     -> badarg
+    // DREAM has no alloc_util allocator, so every KNOWN name is the OTP-valid
+    // disabled answer (`false`), which `recon_alloc:allocators/0` filters out
+    // (`Allocs =/= false`) rather than crashing on a badarg.
+    #[test]
+    fn allocator_tuple_known_names_are_false_unknown_is_none() {
+        for name in super::KNOWN_ALLOCATOR_NAMES {
+            let v = super::allocator_tuple_info(name)
+                .unwrap_or_else(|| panic!("{{allocator,{name}}} must be Some(false), got None"));
+            match v.view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "false",
+                    "{{allocator,{name}}} must be the atom `false` (disabled allocator)"
+                ),
+                other => panic!("{{allocator,{name}}} must be the atom `false`, got {other:?}"),
+            }
+        }
+        // Unknown allocator names OTP rejects -> None (caller raises badarg).
+        for name in ["mtrace", "instr", "nonexistent_alloc", "ets_allocx"] {
+            assert_eq!(
+                super::allocator_tuple_info(name),
+                None,
+                "{{allocator,{name}}} must be None (-> badarg); OTP only accepts the known set"
+            );
+        }
     }
 
     // DREAM-EXTRA-1: system_info(backtrace_depth) must raise badarg (return None).
