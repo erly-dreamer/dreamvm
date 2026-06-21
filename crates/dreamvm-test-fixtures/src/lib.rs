@@ -1390,6 +1390,29 @@ static SYS_ADV_SRV_BEAM: &[u8] = include_bytes!("../fixtures/sys_adv_srv.beam");
 static PROC_LIB_ADV_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/proc_lib_adv_driver.beam");
 
 // ---------------------------------------------------------------------------
+// proc_lib EXTENDED differential: start/3 init-failure, start/4 timeout,
+// set_label/get_label (self + cross-process), hibernate/3, stop/1.
+// Source: sources/proc_lib_ext_driver.erl + proc_lib_ext_gs.erl, OTP 29.0.1.
+// ---------------------------------------------------------------------------
+static PROC_LIB_EXT_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/proc_lib_ext_driver.beam");
+static PROC_LIB_EXT_GS_BEAM: &[u8] = include_bytes!("../fixtures/proc_lib_ext_gs.beam");
+
+// ---------------------------------------------------------------------------
+// gen:call/4 error-shape differential: noproc and timeout exit reasons.
+// Source: sources/gen_call_error_driver.erl, OTP 29.0.1.
+// ---------------------------------------------------------------------------
+static GEN_CALL_ERROR_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/gen_call_error_driver.beam");
+
+// ---------------------------------------------------------------------------
+// supervisor_bridge:start_link/2 differential: bridge a non-OTP process under
+// a supervisor. Source: sources/sb_bridge_cb.erl + supervisor_bridge_driver.erl,
+// OTP 29.0.1.
+// ---------------------------------------------------------------------------
+static SB_BRIDGE_CB_BEAM: &[u8] = include_bytes!("../fixtures/sb_bridge_cb.beam");
+static SUPERVISOR_BRIDGE_DRIVER_BEAM: &[u8] =
+    include_bytes!("../fixtures/supervisor_bridge_driver.beam");
+
+// ---------------------------------------------------------------------------
 // R3 install_release end-to-end fixtures (release-handling design doc §4 R3).
 //
 // A two-version OTP application (`r3_relup_app`) whose supervised gen_server
@@ -1828,6 +1851,14 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "proc_lib_adv_driver" => PROC_LIB_ADV_DRIVER_BEAM,
         "sys_adv_driver" => SYS_ADV_DRIVER_BEAM,
         "sys_adv_srv" => SYS_ADV_SRV_BEAM,
+        // proc_lib EXTENDED differential: start/3 init-fail / timeout / set_label+get_label / hibernate / stop.
+        "proc_lib_ext_driver" => PROC_LIB_EXT_DRIVER_BEAM,
+        "proc_lib_ext_gs" => PROC_LIB_EXT_GS_BEAM,
+        // gen:call/4 error-shape: noproc and timeout exits.
+        "gen_call_error_driver" => GEN_CALL_ERROR_DRIVER_BEAM,
+        // supervisor_bridge differential.
+        "sb_bridge_cb" => SB_BRIDGE_CB_BEAM,
+        "supervisor_bridge_driver" => SUPERVISOR_BRIDGE_DRIVER_BEAM,
         // R3 install_release end-to-end fixtures.
         "r3_install_release_driver" => R3_INSTALL_RELEASE_DRIVER_BEAM,
         "r3_relup_server" => R3_RELUP_SERVER_BEAM,

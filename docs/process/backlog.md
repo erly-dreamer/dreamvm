@@ -1373,6 +1373,13 @@ Items the design deliberately does NOT own (kept here):
   (verified on a fresh worktree binary vs OTP 29.0.1). Same synthetic-boot-frame
   family as the `-eval` entry; the faithful fix mirrors `init:start_it`/`do_boot`
   through the escript boot path. No crash, never observed by spawned processes.
+  Synthetic-frame injection into the caught `Stack` term in `handle_apply`
+  was investigated and ruled out: the issue is the *real BEAM call stack* of
+  the escript-main process, not the error term. Injecting into the error term
+  would not affect `erlang:process_info(self(), current_stacktrace)` or
+  `erlang:get_stacktrace()` calls from user code. The faithful fix requires
+  routing the escript main through OTP's own `init:start_it` / `do_boot`
+  call chain, which is a non-trivial boot-infrastructure refactor.
 - **Trace-tool attach (`:dbg`, `:recon`/`:redbug`, `:tprof`, `:fprof`/
   `:eprof`/`:msacc`/`:cprof`, `:lcnt`, `observer_cli`/`etop`) -- all
   classified in ADR 0016 / the observability design** (roadmap O1-O8):

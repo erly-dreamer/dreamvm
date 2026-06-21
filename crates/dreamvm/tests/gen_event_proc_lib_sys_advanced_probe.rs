@@ -25,6 +25,12 @@
 //! |                         | proc_lib:format/1 crash-report path             |
 //! | `sys_adv_driver`        | replace_state/2; statistics/2,3; log/2,3;       |
 //! |                         | get_state/2; get_status/2; no_debug/1           |
+//! | `proc_lib_ext_driver`   | start/3 init-failure; start/4 timeout;          |
+//! |                         | set_label/get_label (self + cross-process);      |
+//! |                         | hibernate/3; stop/1                              |
+//! | `gen_call_error_driver` | gen:call/4 noproc exit; gen:call/4 timeout exit |
+//! | `supervisor_bridge_     | supervisor_bridge:start_link/2; bridge child    |
+//!    driver`               | in which_children; bridge process alive          |
 //!
 //! Skips cleanly when OTP 29.0.1 is not installed (the same convention as the
 //! sibling probes).
@@ -253,6 +259,62 @@ fn sys_advanced_introspection_round_trip() {
             "sys_adv_driver",
             r,
             "replace_state / statistics / log / get_state-2 / get_status-2 / no_debug",
+        ),
+    }
+}
+
+/// proc_lib extended: start/3 init failure, start/4 timeout, set_label/get_label
+/// (self + cross-process), hibernate/3, and stop/1 on a gen_server.
+///
+/// OTP-confirmed: all six surfaces produce the expected values on OTP 29.0.1.
+#[test]
+fn proc_lib_extended_surfaces() {
+    match run_driver("proc_lib_ext_driver", &["proc_lib_ext_gs"]) {
+        Err(e) if e == "skip" => {
+            eprintln!("skipping proc_lib_ext_driver: mise OTP 29.0.1 not installed.");
+        }
+        r => assert_ok(
+            "proc_lib_ext_driver",
+            r,
+            "start/3 init-failure / start/4 timeout / set_label+get_label (self+cross) \
+             / hibernate/3 / stop/1",
+        ),
+    }
+}
+
+/// gen:call/4 error shapes: noproc and timeout both raise exit/1 with the
+/// correct reason atom.
+///
+/// OTP-confirmed: noproc -> exit(noproc), timeout -> exit(timeout) on OTP 29.0.1.
+#[test]
+fn gen_call_error_shapes() {
+    match run_driver("gen_call_error_driver", &[]) {
+        Err(e) if e == "skip" => {
+            eprintln!("skipping gen_call_error_driver: mise OTP 29.0.1 not installed.");
+        }
+        r => assert_ok(
+            "gen_call_error_driver",
+            r,
+            "gen:call/4 noproc exit / gen:call/4 timeout exit",
+        ),
+    }
+}
+
+/// supervisor_bridge:start_link/2: bridge a non-OTP plain process under a
+/// one_for_one supervisor; verify the bridge child appears in which_children
+/// as a live supervisor-type child.
+///
+/// OTP-confirmed: supervisor_bridge works correctly on OTP 29.0.1.
+#[test]
+fn supervisor_bridge_plain_process() {
+    match run_driver("supervisor_bridge_driver", &["sb_bridge_cb"]) {
+        Err(e) if e == "skip" => {
+            eprintln!("skipping supervisor_bridge_driver: mise OTP 29.0.1 not installed.");
+        }
+        r => assert_ok(
+            "supervisor_bridge_driver",
+            r,
+            "supervisor_bridge:start_link/2 / which_children bridge entry / bridge alive",
         ),
     }
 }
