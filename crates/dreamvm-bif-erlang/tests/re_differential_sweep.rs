@@ -26,10 +26,35 @@
 //! 4. `re:inspect(MP, namelist)` -- OTP/PCRE2 reports names SORTED; DREAM had
 //!    reported them in declaration order. (`inspect_namelist_is_sorted`)
 //!
+//! A second deep-PCRE sweep round found and FIXED six more divergences:
+//!
+//! 5. `global` empty-match advance -- a zero-width match directly after a
+//!    non-empty match was SUPPRESSED by `fancy_regex::captures_iter` (Rust's
+//!    skip-adjacent-empty rule); OTP/PCRE report it.
+//!    (`run_global_empty_match_advance`)
+//! 6. `re:replace` `global` had the same empty-match suppression bug.
+//!    (`replace_global_empty_match_advance`)
+//! 7. `re:split` `group` option was unsupported (raised `badarg`); now wraps
+//!    each split element + its sub-captures into a sublist. (`split_group_option`)
+//! 8. `extended` (`/x`) dropped ESCAPED whitespace and rejected class
+//!    whitespace (the `regex`-crate `ignore_whitespace` flag diverges from
+//!    PCRE); DREAM now strips whitespace/comments itself.
+//!    (`run_extended_whitespace_and_comments`)
+//! 9. A genuinely bad inline pattern in `re:run/3` degraded to `nomatch`; OTP
+//!    raises `error:badarg`. (`run_bad_inline_pattern_is_badarg`)
+//! 10. `re:compile/2` with an unknown option returned `{error, badopt}`; OTP
+//!     raises `error:badarg`. (`compile_error_shapes`)
+//!
 //! Two divergences are bounded + documented in `re.rs` (not "fixed"): the
 //! `anchored`+`global` re-anchor behaviour, and a named `\g{name}` ref in a
 //! `re:replace` REPLACEMENT (OTP crashes there; DREAM does not). They are
 //! asserted at their DREAM-defined values below with an OTP-evidence comment.
+//!
+//! Engine-limitation residue (filed in `docs/process/backlog.md`, NOT fixed):
+//! `{newline, crlf|anycrlf|cr|any}` (the `lf` default is correct, but
+//! `fancy-regex` hardcodes `\n`); and PCRE2 compile-error MESSAGE wording /
+//! exact byte positions (the `{error, {Charlist, Pos}}` SHAPE matches, but a
+//! non-PCRE2 engine cannot reproduce PCRE2's exact strings).
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::BifReturn;
@@ -1340,12 +1365,33 @@ fn compile_error_shapes() {
             _ => panic!("{label}: expected {{error, _}}, got {r:?}"),
         }
     }
-    // Unknown compile option -> {error, badopt}. (DREAM-shaped; OTP raises on
-    // truly unknown options, but DREAM's compile contract returns the tuple.)
-    let r = compile(&t, bin("a"), list(vec![atom("totally_bogus_option")]));
-    assert!(
-        matches!(r.view(), ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "error") && is_atom(&es[1], "badopt")),
-        "expected {{error, badopt}}, got {r:?}"
+    // Unknown compile option -> error:badarg (NOT a `{error, badopt}` tuple).
+    // OTP's `re:compile/2` is a NIF whose C BIF rejects unknown options by
+    // raising (probed OTP 29.0.1: `re:compile(<<"a">>,[bogus])` ->
+    // `error:badarg`; `re.erl` throws `badopt` -> `badarg_with_cause`). The
+    // `{error, _}` shape is reserved for a real PATTERN error, never an option
+    // error. (Was `{error, badopt}` before the differential-sweep fix.)
+    assert_badarg(
+        call(
+            &t,
+            "re",
+            "compile",
+            2,
+            &[bin("a"), list(vec![atom("totally_bogus_option")])],
+        ),
+        "compile_unknown_option_is_badarg",
+    );
+    // A bad *tuple* option likewise raises (probed OTP 29.0.1:
+    // `re:compile(<<"a">>,[{bogus,1}])` -> `error:badarg`).
+    assert_badarg(
+        call(
+            &t,
+            "re",
+            "compile",
+            2,
+            &[bin("a"), list(vec![tup(vec![atom("bogus"), int(1)])])],
+        ),
+        "compile_unknown_tuple_option_is_badarg",
     );
 }
 
@@ -1430,4 +1476,218 @@ fn replace_named_ref_does_not_crash() {
         matches!(term.view(), ReprView::Binary(_)),
         "expected a binary result, got {term:?}"
     );
+}
+
+// ===========================================================================
+// Differential-sweep regressions (round 2): empty-match GLOBAL semantics,
+// `re:split` `group`, `extended` whitespace/comment handling, and the
+// run/compile bad-input contracts. Each value was probed against OTP 29.0.1.
+// ===========================================================================
+
+/// `global` reports a zero-width match that sits directly after a non-empty
+/// match -- the PCRE/OTP empty-match advance rule. DREAM's previous
+/// `fancy_regex::captures_iter` path SUPPRESSED these (Rust's deliberate
+/// "skip the empty match adjacent to a real one" rule), dropping every `{N,0}`
+/// that followed a non-empty span. Probed OTP 29.0.1:
+///   re:run("aaa","a*",[global,{capture,all,index}]) -> [[{0,3}],[{3,0}]]
+///   re:run("abc","a*",[global,{capture,all,index}]) -> [[{0,1}],[{1,0}],[{2,0}],[{3,0}]]
+///   re:run("a,b,","[^,]*",[global,...]) -> [[{0,1}],[{1,0}],[{2,1}],[{3,0}],[{4,0}]]
+#[test]
+fn run_global_empty_match_advance() {
+    let t = BifTable::new();
+    let cap = capture(atom("all"), "index");
+    assert_global_spans(
+        run(
+            &t,
+            bin("aaa"),
+            bin("a*"),
+            list(vec![atom("global"), cap.clone()]),
+        ),
+        "global_aaa_astar",
+        &[vec![(0, 3)], vec![(3, 0)]],
+    );
+    assert_global_spans(
+        run(
+            &t,
+            bin("abc"),
+            bin("a*"),
+            list(vec![atom("global"), cap.clone()]),
+        ),
+        "global_abc_astar",
+        &[vec![(0, 1)], vec![(1, 0)], vec![(2, 0)], vec![(3, 0)]],
+    );
+    assert_global_spans(
+        run(
+            &t,
+            bin("a,b,"),
+            bin("[^,]*"),
+            list(vec![atom("global"), cap.clone()]),
+        ),
+        "global_csv_emptyish",
+        &[
+            vec![(0, 1)],
+            vec![(1, 0)],
+            vec![(2, 1)],
+            vec![(3, 0)],
+            vec![(4, 0)],
+        ],
+    );
+    // `notempty` still suppresses the zero-width whole-matches but keeps
+    // advancing to the later non-empty ones (OTP `[notempty,global]`).
+    assert_global_spans(
+        run(
+            &t,
+            bin("a,b,"),
+            bin("[^,]*"),
+            list(vec![atom("notempty"), atom("global"), cap]),
+        ),
+        "global_csv_notempty",
+        &[vec![(0, 1)], vec![(2, 1)]],
+    );
+}
+
+/// `re:replace` with `global` inserts the replacement at a zero-width match
+/// that follows a non-empty match, matching OTP's `[global]` empty-match rule
+/// (the replace path had the same `captures_iter` suppression bug as run).
+/// Probed OTP 29.0.1:
+///   re:replace("xax","a*","-",[global,{return,binary}]) -> <<"-x--x-">>
+///   re:replace("aaa","a*","-",[global,{return,binary}]) -> <<"--">>
+#[test]
+fn replace_global_empty_match_advance() {
+    let t = BifTable::new();
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("xax"),
+            bin("a*"),
+            bin("-"),
+            list(vec![atom("global"), ret("binary")]),
+        ),
+        "replace_xax_astar",
+        b"-x--x-",
+    );
+    assert_replace_bytes(
+        replace(
+            &t,
+            bin("aaa"),
+            bin("a*"),
+            bin("-"),
+            list(vec![atom("global"), ret("binary")]),
+        ),
+        "replace_aaa_astar",
+        b"--",
+    );
+}
+
+/// `re:split` with `group` wraps each split element (the kept text + that
+/// match's sub-captures) into a sublist; the trailing remainder is its own
+/// singleton sublist. Probed OTP 29.0.1:
+///   re:split("a1b2c","(\\d)",[{return,binary},group]) ->
+///       [[<<"a">>,<<"1">>],[<<"b">>,<<"2">>],[<<"c">>]]
+///   re:split("a1b2c","\\d",[{return,binary},group]) ->
+///       [[<<"a">>],[<<"b">>],[<<"c">>]]
+#[test]
+fn split_group_option() {
+    let t = BifTable::new();
+    let to_nested = |o: Outcome, label: &str| -> Vec<Vec<Vec<u8>>> {
+        let term = term_of(o, label);
+        proper_list(&term)
+            .iter()
+            .map(|sub| proper_list(sub).iter().map(decode_bin).collect())
+            .collect()
+    };
+    let got = to_nested(
+        split(
+            &t,
+            bin("a1b2c"),
+            bin(r"(\d)"),
+            list(vec![ret("binary"), atom("group")]),
+        ),
+        "split_group_captures",
+    );
+    assert_eq!(
+        got,
+        vec![
+            vec![b"a".to_vec(), b"1".to_vec()],
+            vec![b"b".to_vec(), b"2".to_vec()],
+            vec![b"c".to_vec()],
+        ],
+        "split group with captures"
+    );
+    let got = to_nested(
+        split(
+            &t,
+            bin("a1b2c"),
+            bin(r"\d"),
+            list(vec![ret("binary"), atom("group")]),
+        ),
+        "split_group_no_captures",
+    );
+    assert_eq!(
+        got,
+        vec![
+            vec![b"a".to_vec()],
+            vec![b"b".to_vec()],
+            vec![b"c".to_vec()],
+        ],
+        "split group without captures"
+    );
+}
+
+/// `extended` (`/x`) whitespace + comment handling matches PCRE2 exactly:
+/// escaped whitespace is literal, whitespace inside a class is literal, `#`
+/// outside a class is a line comment, and `(?#...)` comment groups survive.
+/// DREAM does the stripping itself (the `regex`-crate `ignore_whitespace`
+/// flag drops escaped spaces and rejects class whitespace). Probed OTP 29.0.1:
+///   re:run("a b","a\\ b",[extended])      -> {match,[<<"a b">>]}
+///   re:run("a b","a[ ]b",[extended])      -> {match,[<<"a b">>]}
+///   re:run("ab","a # c\nb",[extended])    -> {match,[<<"ab">>]}
+///   re:run("a#b","a\\#b",[extended])      -> {match,[<<"a#b">>]}
+///   re:run("ab","a(?# note )b",[extended])-> {match,[<<"ab">>]}
+#[test]
+fn run_extended_whitespace_and_comments() {
+    let t = BifTable::new();
+    let ext = || list(vec![atom("extended"), capture(atom("all"), "binary")]);
+    assert_binaries(
+        run(&t, bin("a b"), bin(r"a\ b"), ext()),
+        "ext_escaped_space",
+        &[b"a b"],
+    );
+    assert_binaries(
+        run(&t, bin("a b"), bin("a[ ]b"), ext()),
+        "ext_class_space",
+        &[b"a b"],
+    );
+    assert_binaries(
+        run(&t, bin("ab"), bin("a # c\nb"), ext()),
+        "ext_line_comment",
+        &[b"ab"],
+    );
+    assert_binaries(
+        run(&t, bin("a#b"), bin(r"a\#b"), ext()),
+        "ext_escaped_hash",
+        &[b"a#b"],
+    );
+    assert_binaries(
+        run(&t, bin("ab"), bin("a(?# note )b"), ext()),
+        "ext_paren_comment",
+        &[b"ab"],
+    );
+}
+
+/// A genuinely bad inline pattern raises `error:badarg` from `re:run/3`, NOT
+/// `nomatch`. OTP compiles the pattern with the same entry point as
+/// `re:compile/2`, so a compile failure propagates as a raised `badarg`
+/// (probed OTP 29.0.1: `re:run("abc","(unclosed",[])` -> `error:badarg`,
+/// matching `re:replace`/`re:split`). DREAM previously degraded to `nomatch`.
+#[test]
+fn run_bad_inline_pattern_is_badarg() {
+    let t = BifTable::new();
+    for (label, pat) in [
+        ("run_unbalanced_paren", "(unclosed"),
+        ("run_bad_class_range", "[z-a]"),
+        ("run_double_star", "a**"),
+    ] {
+        assert_badarg(run(&t, bin("abc"), bin(pat), list(vec![])), label);
+    }
 }

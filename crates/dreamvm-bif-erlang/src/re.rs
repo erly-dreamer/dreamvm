@@ -430,7 +430,7 @@ pub fn bif_re_compile_1(pattern: Term) -> Result<Term, Exception> {
 /// PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_anycrlf`,
 /// `bsr_unicode`, `ucp`) are accepted and discarded with a `tracing::warn!`.
 ///
-/// Unrecognised options return `{error, badopt}`.
+/// Unrecognised options raise `error:badarg` (OTP's C BIF rejects them).
 #[dreamvm_bif_macro::bif(module = "re", name = "compile", arity = 2, cost = 10)]
 pub fn bif_re_compile_2(pattern: Term, options: Term) -> Result<Term, Exception> {
     compile_inner(&pattern, &options)
@@ -474,8 +474,8 @@ struct CompileFlags {
 
 /// Parse `re:compile/2` options into [`CompileFlags`].
 ///
-/// Returns `None` if an unrecognised option is encountered (caller should
-/// return `{error, badopt}` to the caller).
+/// Returns `None` if an unrecognised option is encountered (caller raises
+/// `error:badarg`, matching OTP's C BIF).
 ///
 /// PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_anycrlf`,
 /// `bsr_unicode`, `ucp`) are accepted and silently discarded after a
@@ -839,6 +839,94 @@ fn posix_class_end(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
+/// Apply PCRE2 `extended` (`/x`) whitespace + comment stripping, faithful to
+/// `PCRE2_EXTENDED`. DREAM does this itself instead of using the `regex`
+/// crate's `ignore_whitespace` flag, which diverges from PCRE in two ways: it
+/// drops an ESCAPED space (`a\ b` becomes `ab`) and it rejects literal
+/// whitespace inside a character class.
+///
+/// PCRE `extended` rules (`pcre2pattern(3)`, "EXTENDED PATTERN SYNTAX"):
+/// - Unescaped whitespace (space, tab, `\n`, `\r`, `\f`, vertical tab) OUTSIDE
+///   a character class is removed.
+/// - `#` outside a class introduces a comment to the next newline (removed).
+/// - Whitespace and `#` INSIDE a character class `[...]` are literal (kept).
+/// - `\ ` -> literal space, `\#` -> literal `#` (the backslash is consumed and
+///   the character re-emitted via `escape_regex_meta` so the engine sees a
+///   plain literal, not whitespace it might itself ignore).
+/// - Other escapes (`\t`, `\d`, `\1`, ...) pass through verbatim.
+///
+/// Probed OTP 29.0.1: `re:run("a b","a\\ b",[extended])` -> `{match,[{0,3}]}`;
+/// `re:run("a b","a[ ]b",[extended])` -> `{match,[{0,3}]}`;
+/// `re:run("ab","a # c\nb",[extended])` -> `{match,[{0,2}]}`.
+fn translate_extended(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars().peekable();
+    let mut in_class = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                // `\ ` / `\#`: PCRE makes these literal. Re-emit escaped so the
+                // engine treats them as plain characters (a bare ` ` could be
+                // re-stripped; a bare `#` is harmless but escaping is uniform).
+                Some(c @ (' ' | '#')) if !in_class => escape_regex_meta(c, &mut out),
+                // Any other escape: pass backslash + target verbatim.
+                Some(c) => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                None => out.push('\\'),
+            },
+            '[' if !in_class => {
+                in_class = true;
+                out.push('[');
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(']');
+            }
+            // Inside a class everything (incl. whitespace and `#`) is literal.
+            _ if in_class => out.push(ch),
+            // `(?#...)` comment group: NOT line-based -- it runs to the next
+            // unescaped `)`. Pass it through verbatim so the `#` inside is not
+            // mistaken for a line comment and the whole group stays intact for
+            // the engine (fancy-regex strips it). PCRE keeps `(?#...)` working
+            // under `extended` (probed OTP 29.0.1: `re:run("ab","a(?# c )b",
+            // [extended])` -> `{match,[{0,2}]}`).
+            '(' if chars.peek() == Some(&'?') => {
+                out.push('(');
+                // Look past `(` to see if this is a `(?#...)` comment.
+                let mut clone = chars.clone();
+                clone.next(); // the '?'
+                if clone.peek() == Some(&'#') {
+                    // Consume `?#`, then copy verbatim up to and including `)`.
+                    out.push(chars.next().unwrap()); // '?'
+                    out.push(chars.next().unwrap()); // '#'
+                    for c in chars.by_ref() {
+                        out.push(c);
+                        if c == ')' {
+                            break;
+                        }
+                    }
+                }
+                // Otherwise it is a normal `(?...)` group; the `?` and the rest
+                // are handled by subsequent loop iterations as usual.
+            }
+            // Outside a class: drop unescaped whitespace.
+            ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' => {}
+            // Outside a class: `#` starts a comment to end-of-line.
+            '#' => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Translate PCRE backreference syntaxes that `fancy-regex` does not read as
 /// backreferences into the `\k<...>` form it does.
 ///
@@ -1114,6 +1202,22 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     // misread the quoted literal text as metaconstructs. OTP/PCRE support
     // `\Q...\E`; fancy-regex parse-errors on `\Q`.
     let pattern_str = &translate_quote_blocks(pattern_str);
+    // `extended` (PCRE2 `PCRE2_EXTENDED`): strip unescaped whitespace and
+    // `#`-to-EOL comments OUTSIDE character classes, and turn `\ ` into a
+    // literal space. DREAM does this itself rather than via the engine's
+    // `ignore_whitespace` flag: the `regex`-crate flag drops even an ESCAPED
+    // space (`a\ b` -> `ab`, a silent mismatch) and rejects whitespace inside a
+    // class (`a[ ]b` -> compile error), neither of which is PCRE behaviour
+    // (probed OTP 29.0.1: `re:run("a b","a\\ b",[extended])` -> `{match,...}`;
+    // `re:run("a b","a[ ]b",[extended])` -> `{match,...}`). Runs after `\Q...\E`
+    // expansion so quoted whitespace stays literal.
+    let extended_owned;
+    let pattern_str: &str = if flags.ignore_whitespace {
+        extended_owned = translate_extended(pattern_str);
+        &extended_owned
+    } else {
+        pattern_str
+    };
     // Honest-error guard: reject PCRE2 constructs fancy-regex would silently
     // mismatch (whole-pattern recursion `(?R)`). Run AFTER quote expansion so a
     // quoted literal `\Q(?R)\E` (which OTP matches as the text `(?R)`) is not
@@ -1165,7 +1269,8 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     builder.case_insensitive(flags.case_insensitive);
     builder.multi_line(flags.multi_line);
     builder.dot_matches_new_line(flags.dot_matches_new_line);
-    builder.ignore_whitespace(flags.ignore_whitespace);
+    // `extended` is handled by `translate_extended` above (the engine's
+    // `ignore_whitespace` flag diverges from PCRE), so it is NOT set here.
     // `unicode` is the default and a no-op (see `compile_inner`).
     let _ = flags.unicode;
     builder.build().map_err(RegexError::from)
@@ -1207,9 +1312,15 @@ fn extract_compile_flags(options: &Term) -> CompileFlags {
 }
 
 fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
+    // An unrecognised option raises `error:badarg` -- NOT a `{error, badopt}`
+    // tuple. OTP's `re:compile/2` is a NIF whose C BIF rejects unknown options
+    // by raising (probed OTP 29.0.1: `re:compile(<<"a">>,[bogus])` ->
+    // `error:badarg`; `re.erl` throws `badopt` -> `badarg_with_cause`, lines
+    // 1144/1435). The `{error, _}` shape is reserved for a real PATTERN error
+    // (`{ErrString, Position}`), never an option error.
     let flags = match parse_compile_options(options) {
         Some(f) => f,
-        None => return Ok(error_tuple(atom_named("badopt"))),
+        None => return Err(Exception::badarg_no_interner()),
     };
     // OTP accepts an `iodata()` pattern (re.erl:283), not just a UTF-8
     // string/charlist: flatten + latin1-decode like the subject path. With
@@ -1447,11 +1558,20 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
 
     // Path B: `re` is a raw pattern. OTP accepts `iodata()` here (re.erl:283),
     // so flatten + latin1-decode like the subject path -- not just a UTF-8
-    // string/charlist. Compile on the fly (OTP supports this shape). A bad
-    // pattern degrades to `nomatch` per OTP's `re:run` contract; but an
-    // invalid-UTF-8 raw pattern under `unicode` raises `badarg`, matching the
-    // subject path (probed OTP 29.0.1: `re:run(<<"ab">>,<<255,97>>,[unicode])`
-    // -> `badarg`).
+    // string/charlist. Compile on the fly (OTP supports this shape).
+    //
+    // A GENUINELY bad inline pattern raises `error:badarg` -- NOT `nomatch`
+    // (probed OTP 29.0.1: `re:run("abc","(unclosed",[])` -> `error:badarg`;
+    // likewise `[z-a]`, `a**`). OTP's `re:run/3` compiles the pattern with the
+    // same C entry point as `re:compile/2`, so a compile failure propagates as
+    // a raised `badarg`, identical to `re:replace`/`re:split` (which already
+    // raise here). The single exception is DREAM's HONEST-rejection of a
+    // PCRE2-only construct it cannot match faithfully (`(?R)` whole-pattern
+    // recursion, `RegexError::Unsupported`): on the run path that degrades to
+    // `nomatch` rather than a wrong match, a deliberate additive-resilience
+    // choice (see the module-level honest-error note + `reject_unsupported_pcre`).
+    // An invalid-UTF-8 raw pattern under `unicode` also raises `badarg`,
+    // matching the subject path (`re:run(<<"ab">>,<<255,97>>,[unicode])`).
     if let Some(raw) = term_to_bytes(re, unicode)
         && !unicode_bytes_ok(&raw, unicode)
     {
@@ -1466,7 +1586,10 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     let flags = extract_compile_flags(options);
     let regex = match build_regex_with_flags(&pattern_str, &flags) {
         Ok(r) => r,
-        Err(_) => return Ok(atom_named("nomatch")),
+        // A real compile error -> `badarg` (OTP); an honest unsupported-PCRE
+        // rejection -> `nomatch` (no wrong match) on the run path only.
+        Err(RegexError::Unsupported(_, _)) => return Ok(atom_named("nomatch")),
+        Err(RegexError::Fancy(_)) => return Err(Exception::badarg_no_interner()),
     };
     Ok(run_with_regex(&regex, &subj, &opts))
 }
@@ -1515,20 +1638,7 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
         notempty: opts_in.notempty,
     };
     if opts.global {
-        let mut matches: Vec<Term> = Vec::new();
-        // `captures_iter` yields `Result<Captures, _>`; a runtime error
-        // (e.g. backtrack-limit) stops iteration -- treat remaining input
-        // as non-matching, consistent with OTP's bounded-match contract.
-        for caps in regex.captures_iter(&subj.text).flatten() {
-            // `notempty` rejects an empty whole-match span; `captures_iter`
-            // still advances past it, so the later non-empty matches are
-            // preserved (OTP `re:run("a,b,","[^,]*",[notempty,global])`
-            // skips the empties between separators).
-            if opts.notempty && whole_match_is_empty(&caps) {
-                continue;
-            }
-            matches.push(build_captures_term(&caps, subj, opts));
-        }
+        let matches = global_matches(regex, subj, opts);
         if matches.is_empty() {
             atom_named("nomatch")
         } else {
@@ -1553,9 +1663,62 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
     }
 }
 
-/// Does this match's whole-match (group 0) span cover zero characters?
-fn whole_match_is_empty(caps: &Captures<'_>) -> bool {
-    caps.get(0).map(|m| m.start() == m.end()).unwrap_or(true)
+/// Collect every match for a `global` (`g`) run, faithful to PCRE2/OTP's
+/// empty-match advancement rule -- the discipline `re.erl::grun2` drives via
+/// the `internal_run/4` continuation loop.
+///
+/// `fancy_regex::captures_iter` cannot be used here: the `regex`-crate
+/// iterator it delegates to SUPPRESSES an empty match that is adjacent to the
+/// previous match's end (Rust's deliberate "don't report the zero-width match
+/// right after a real one" rule). PCRE/OTP do the opposite -- after a match
+/// ending at position `E`, the search resumes AT `E`, and a zero-width match
+/// found there IS reported (probed OTP 29.0.1:
+/// `re:run("aaa","a*",[global])` -> `[[{0,3}],[{3,0}]]`;
+/// `re:run("a,b,","[^,]*",[global])` ->
+/// `[[{0,1}],[{1,0}],[{2,1}],[{3,0}],[{4,0}]]`). Using `captures_iter` dropped
+/// every `{N,0}` that sat directly after a non-empty match.
+///
+/// The loop therefore drives the position manually:
+/// - search forward from `pos` with `captures_from_pos`;
+/// - record the match (unless `notempty` rejects a zero-width whole-match);
+/// - on a NON-empty match advance `pos` to the match end;
+/// - on a ZERO-WIDTH match advance `pos` by one character past it (so the next
+///   iteration makes progress), stopping once `pos` runs past the subject.
+///
+/// `notempty` keeps its OTP semantics: a zero-width whole-match is NOT
+/// reported, but the scan still advances and continues looking for later
+/// non-empty matches (probed OTP 29.0.1:
+/// `re:run("a,b,","[^,]*",[notempty,global])` -> `[[{0,1}],[{2,1}]]`).
+///
+/// An engine error (e.g. a backtrack-limit hit) stops iteration with whatever
+/// matched so far, consistent with OTP's bounded-match contract and the
+/// single-match path's degrade-to-`nomatch` behaviour.
+fn global_matches(regex: &Regex, subj: &Subject, opts: &RunOptions) -> Vec<Term> {
+    let text = &subj.text;
+    let mut matches: Vec<Term> = Vec::new();
+    let mut pos = 0usize;
+    // `captures_from_pos` yields `Ok(Some)` for a match, `Ok(None)` for no
+    // match, and `Err` for an engine error (e.g. backtrack-limit). The two
+    // latter both terminate the scan with whatever matched so far.
+    while let Ok(Some(caps)) = regex.captures_from_pos(text, pos) {
+        let Some(m) = caps.get(0) else { break };
+        let (start, end) = (m.start(), m.end());
+        let empty = start == end;
+        if !(empty && opts.notempty) {
+            matches.push(build_captures_term(&caps, subj, opts));
+        }
+        if empty {
+            // Advance one character past the zero-width match so the next
+            // search makes progress; stop when there is no next character.
+            match text[end..].chars().next() {
+                Some(c) => pos = end + c.len_utf8(),
+                None => break,
+            }
+        } else {
+            pos = end;
+        }
+    }
+    matches
 }
 
 /// Find the first match, honouring `notempty`. Without `notempty` this is
@@ -2086,25 +2249,44 @@ fn replace_inner(
     let do_replace = |regex: &Regex| -> Option<ReplaceSegments> {
         let mut segs = ReplaceSegments::default();
         if opts.global {
-            // Collect all match spans (Result -> flatten: an engine error
-            // stops the scan, leaving the remaining input unreplaced).
-            let matches: Vec<Captures<'_>> = regex.captures_iter(&subj.text).flatten().collect();
-            if matches.is_empty() {
+            // Walk matches with a manual position drive (NOT `captures_iter`),
+            // faithful to OTP's `[global]` replace empty-match semantics. The
+            // `regex`-crate iterator suppresses a zero-width match adjacent to a
+            // prior match end; OTP reports it, inserting the replacement there
+            // (probed OTP 29.0.1: `re:replace("xax","a*","-",[global])` ->
+            // `<<"-x--x-">>` -- the empty match after `x` IS replaced;
+            // `re:replace("aaa","a*","-",[global])` -> `<<"--">>`). `pos` is the
+            // running scan cursor; `seg_start` is where the current untouched
+            // prefix begins (== previous match end), so a zero-width match that
+            // steps `pos` one char forward still keeps that char in the prefix.
+            let mut pos = 0usize;
+            let mut seg_start = 0usize;
+            let mut matched = false;
+            // `Ok(None)`/`Err` both end the scan (the remaining tail is appended
+            // unreplaced below).
+            while let Ok(Some(caps)) = regex.captures_from_pos(&subj.text, pos) {
+                let full = caps.get(0).expect("group 0 always present");
+                let (mstart, mend) = (full.start(), full.end());
+                matched = true;
+                segs.prefixes.push(text[seg_start..mstart].to_vec());
+                segs.replacements
+                    .push(expand_replacement(&repl_bytes, text, &caps));
+                seg_start = mend;
+                if mstart == mend {
+                    // Zero-width match: step one char forward so the scan makes
+                    // progress; that char stays in the next untouched prefix.
+                    match subj.text[mend..].chars().next() {
+                        Some(c) => pos = mend + c.len_utf8(),
+                        None => break,
+                    }
+                } else {
+                    pos = mend;
+                }
+            }
+            if !matched {
                 return None;
             }
-            let mut pos = 0usize;
-            for caps in &matches {
-                let full = caps.get(0).unwrap();
-                // The untouched span `text[pos..start]` carries the bytes
-                // between matches (incl. the char "stepped over" after a
-                // zero-width match, since `captures_iter` advances on its own
-                // and never re-yields a zero-width position). `pos = end`.
-                segs.prefixes.push(text[pos..full.start()].to_vec());
-                segs.replacements
-                    .push(expand_replacement(&repl_bytes, text, caps));
-                pos = full.end();
-            }
-            segs.tail = text[pos..].to_vec();
+            segs.tail = text[seg_start..].to_vec();
             Some(segs)
         } else {
             match regex.captures(&subj.text) {
@@ -2257,6 +2439,13 @@ struct SplitOptions {
     return_type: ReturnType,
     parts: PartsLimit,
     trim: bool,
+    /// `group` -- wrap each split element (the text before a match) together
+    /// with that match's sub-captures into a sublist; the trailing remainder
+    /// is its own singleton sublist. OTP `do_split`'s `Group` flag
+    /// (`stdlib/src/re.erl:1222-1241`). Probed OTP 29.0.1:
+    /// `re:split("a1b2c","(\\d)",[{return,binary},group])` ->
+    /// `[[<<"a">>,<<"1">>],[<<"b">>,<<"2">>],[<<"c">>]]`.
+    group: bool,
 }
 
 impl Default for SplitOptions {
@@ -2265,6 +2454,7 @@ impl Default for SplitOptions {
             return_type: ReturnType::Binary,
             parts: PartsLimit::Unlimited,
             trim: false,
+            group: false,
         }
     }
 }
@@ -2280,6 +2470,7 @@ fn parse_split_options(options: &Term) -> Option<SplitOptions> {
                 match head.view() {
                     ReprView::Atom(a) => match a.atom().as_str() {
                         "trim" => out.trim = true,
+                        "group" => out.group = true,
                         // Compile-time options are forwarded to on-the-fly compile; skip.
                         "unicode" | "caseless" | "multiline" | "dotall" | "extended"
                         | "ungreedy" | "anchored" | "no_auto_capture" | "firstline"
@@ -2357,10 +2548,10 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
     let subj = Subject::decode(&subject_bytes);
     let text = subj.text.as_bytes();
 
-    let do_split = |regex: &Regex| -> Vec<Vec<u8>> {
+    let do_split = |regex: &Regex| -> Vec<SplitPart> {
         // OTP `do_split` (stdlib/src/re.erl:1208-1241) walks the matches from
         // `re:run(..., [global])` with the DEFAULT `{capture, all}`, so each
-        // match carries its sub-captures. For every match it emits:
+        // match carries its sub-captures. For every match it emits a part:
         //   1. `Keep` -- the untouched text before the match (`text[pos..start]`).
         //   2. each capturing group's matched text, in group-number order
         //      (an unmatched group -> empty `<<>>`/`""`); see `dig_subpatterns`.
@@ -2369,28 +2560,42 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
         //
         // OTP's `{0,true,0}` special case (line 1228): a zero-width match with
         // an empty `Keep` AND all-empty sub-captures is skipped entirely (no
-        // part, no groups). `captures_iter` advances past zero-width positions
-        // on its own and never re-yields one, so `text[pos..start]` keeps the
-        // bytes between matches (e.g. `re:split("a1b2c3","(?<=\\d)")` keeps
-        // `b`/`c`).
+        // part, no groups).
+        //
+        // The scan drives position manually with `captures_from_pos` (NOT
+        // `captures_iter`) for the same reason `global_matches` does: the
+        // `regex`-crate iterator suppresses a zero-width match adjacent to a
+        // prior match end, whereas OTP's `[global]` run -- which `do_split`
+        // consumes -- reports it. The `{0,true,0}` rule then discards the
+        // truly-degenerate empties, leaving the meaningful ones (e.g. a
+        // lookbehind split `re:split("a1b2c3","(?<=\\d)")` keeps `b`/`c`).
         let max_splits = match opts.parts {
             PartsLimit::Unlimited => usize::MAX,
             // N parts = N-1 splits; the Nth part is whatever remains.
             PartsLimit::Max(n) => n.saturating_sub(1),
         };
 
-        let mut parts: Vec<Vec<u8>> = Vec::new();
+        let mut parts: Vec<SplitPart> = Vec::new();
+        // `pos` is the forward scan cursor; `seg_start` is the base of the
+        // current untouched segment (== the end of the last EMITTED match).
+        // They diverge after a degenerate zero-width match is skipped: the
+        // cursor must advance to make progress, but the kept text still spans
+        // from the last real split point (so `re:split("abc","")` keeps
+        // `a`/`b`/`c`, not just the final empty tail).
         let mut pos = 0usize;
+        let mut seg_start = 0usize;
         let mut split_count = 0usize;
 
-        // `captures_iter` yields `Result<Captures, _>`; flatten so an engine
-        // error terminates the scan (remainder becomes the final part).
-        for caps in regex.captures_iter(&subj.text).flatten() {
-            if split_count >= max_splits {
-                break;
-            }
+        while split_count < max_splits {
+            let caps = match regex.captures_from_pos(&subj.text, pos) {
+                Ok(Some(c)) => c,
+                // No more matches, or an engine error -- the remainder becomes
+                // the final part below.
+                Ok(None) | Err(_) => break,
+            };
             let full = caps.get(0).expect("group 0 always present in a match");
-            let kept = &text[pos..full.start()];
+            let (mstart, mend) = (full.start(), full.end());
+            let kept = &text[seg_start..mstart];
 
             // Gather group 1..N contents (or empty for an unmatched group).
             let group_count = caps.len().saturating_sub(1);
@@ -2408,30 +2613,49 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
                 }
             }
 
-            // OTP `{KeptLen, empty_sub, MainL} =:= {0, true, 0}` -> skip.
-            if kept.is_empty() && all_groups_empty && full.start() == full.end() {
-                pos = full.end();
-                continue;
+            // OTP `{KeptLen, empty_sub, MainL} =:= {0, true, 0}` -> skip. A
+            // degenerate match emits no part and does NOT move `seg_start`, so
+            // its kept text rolls into the next emitted segment.
+            let degenerate = kept.is_empty() && all_groups_empty && mstart == mend;
+            if !degenerate {
+                parts.push(SplitPart {
+                    keep: kept.to_vec(),
+                    groups,
+                });
+                split_count += 1;
+                seg_start = mend;
             }
 
-            parts.push(kept.to_vec());
-            parts.extend(groups);
-            pos = full.end();
-            split_count += 1;
+            // Advance the scan cursor: a zero-width match steps one char forward
+            // so the next search makes progress (mirrors `global_matches`); a
+            // non-empty match resumes at its end.
+            if mstart == mend {
+                match subj.text[mend..].chars().next() {
+                    Some(c) => pos = mend + c.len_utf8(),
+                    None => break,
+                }
+            } else {
+                pos = mend;
+            }
         }
-        // Remainder (or the whole subject if no matches).
-        parts.push(text[pos..].to_vec());
+        // Remainder (or the whole subject if no matches): a part with no groups.
+        parts.push(SplitPart {
+            keep: text[seg_start..].to_vec(),
+            groups: Vec::new(),
+        });
 
         if opts.trim {
-            // Drop trailing empty parts.
-            while parts.last().map(|p| p.is_empty()).unwrap_or(false) {
+            // OTP `do_backstrip_empty`: drop trailing parts whose every element
+            // is empty. Without `group` a part is its keep + groups; with
+            // `group` the same emptiness test applies per sublist.
+            while parts.last().map(SplitPart::is_all_empty).unwrap_or(false) {
                 parts.pop();
             }
         }
         parts
     };
 
-    let parts: Vec<Vec<u8>> = if let Some(p) = with_regex(re, do_split) {
+    let parts: Vec<SplitPart> = if let Some(p) = with_regex(re, do_split) {
         p
     } else {
         // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
@@ -2450,14 +2674,54 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
         do_split(&regex)
     };
 
-    let list = parts
-        .into_iter()
-        .map(|chunk| bytes_to_term(&chunk, opts.return_type))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |acc, t| Term::cons(t, acc));
+    // Assemble the result. `group` wraps each part (keep + its sub-captures)
+    // into a sublist; the flat form splices keep + groups into one list.
+    let chunk_term = |bytes: &[u8]| bytes_to_term(bytes, opts.return_type);
+    let list = if opts.group {
+        parts
+            .into_iter()
+            .map(|part| {
+                let mut elems = Vec::with_capacity(1 + part.groups.len());
+                elems.push(chunk_term(&part.keep));
+                elems.extend(part.groups.iter().map(|g| chunk_term(g)));
+                elems
+                    .into_iter()
+                    .rev()
+                    .fold(Term::nil(), |acc, t| Term::cons(t, acc))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |acc, t| Term::cons(t, acc))
+    } else {
+        let mut flat: Vec<Term> = Vec::new();
+        for part in &parts {
+            flat.push(chunk_term(&part.keep));
+            flat.extend(part.groups.iter().map(|g| chunk_term(g)));
+        }
+        flat.into_iter()
+            .rev()
+            .fold(Term::nil(), |acc, t| Term::cons(t, acc))
+    };
     Ok(list)
+}
+
+/// One `re:split` output unit: the text kept before a match (`keep`) plus that
+/// match's sub-capture contents (`groups`, group 1..N in order, empty for an
+/// unmatched group). The trailing remainder is a `keep` with no `groups`.
+/// `group` mode emits each as a sublist `[keep | groups]`; the flat mode
+/// splices `keep` then `groups` into the result list.
+struct SplitPart {
+    keep: Vec<u8>,
+    groups: Vec<Vec<u8>>,
+}
+
+impl SplitPart {
+    /// OTP `do_backstrip_empty`'s per-part emptiness test for `trim`: a part is
+    /// "empty" when its keep AND every sub-capture is empty.
+    fn is_all_empty(&self) -> bool {
+        self.keep.is_empty() && self.groups.iter().all(Vec::is_empty)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4347,13 +4611,21 @@ mod tests {
 
     #[test]
     fn backref_k_brace_numeric_is_rejected_like_otp() {
-        // PCRE rejects a NUMERIC `\k{N}` (only `\g{N}` is numeric); OTP raises
-        // badarg, so DREAM must NOT match. The run path degrades a bad pattern
-        // to nomatch (not badarg), but the key contract is: it does not
-        // silently match where OTP errors.
-        assert_eq!(
-            run_list_captures("abcabc", r"(abc)\k{1}", vec![cap_list_first()]),
-            None
+        // PCRE rejects a NUMERIC `\k{N}` (only `\g{N}` is numeric); OTP RAISES
+        // `error:badarg` (probed OTP 29.0.1: `re:run("abcabc","(abc)\\k{1}",
+        // [...])` -> `error:badarg`). DREAM's run path raises `badarg` on a
+        // genuinely bad inline pattern too (it does not silently match, nor
+        // degrade to `nomatch`, where OTP errors).
+        let err = bif_re_run_3_inner(
+            bin("abcabc"),
+            bin(r"(abc)\k{1}"),
+            list(vec![cap_list_first()]),
+        )
+        .expect_err("a numeric \\k{N} is a bad pattern -- must raise");
+        assert!(
+            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "expected badarg, got {:?}",
+            err.value
         );
     }
 

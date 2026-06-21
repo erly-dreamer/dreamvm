@@ -693,6 +693,23 @@ remaining work items.
   stdlib / Elixir / Phoenix. Close (with a fresh ADR + a real trigger,
   per ADR 0009 for any C-FFI/libpcre2 route) only when a real consumer
   reaches one of these constructs.
+- **`re` `{newline, Type}` non-`lf` conventions (engine limitation).**
+  The DEFAULT `lf` convention is correct (verified against OTP 29.0.1:
+  `re:run("a\nb",".+")` -> `{0,1}`; `re:run("a\nb","a$",[multiline])` ->
+  `{0,1}`). But `fancy-regex`/`regex` hardcodes `\n` as the sole line
+  terminator and exposes no per-pattern newline-convention setting, so
+  `{newline, crlf|anycrlf|cr|any}` -- which change what `.` excludes and
+  what `$`/`^` (multiline) match against `\r` -- silently diverge when
+  the subject contains a bare `\r`. Probed OTP 29.0.1:
+  `re:run("a\r\nb",".+",[{newline,crlf}])` -> `{0,1}` (`.` stops at `\r`),
+  DREAM -> `{0,2}`; `re:run("a\r\nb","a$",[multiline,{newline,anycrlf}])`
+  -> `{0,1}`, DREAM -> `nomatch`. A faithful fix needs either a different
+  engine or a `.`/anchor rewrite that excludes the chosen newline set
+  (fragile across classes, escapes, and `dotall`). Subjects with bare
+  `\r` under an explicit non-`lf` convention are rare in OTP stdlib /
+  Elixir / Phoenix (all use `\n`). Close with the same C-FFI/libpcre2
+  ADR trigger as the residue above, or a `.`/anchor-rewrite pass if a
+  real consumer needs it.
 - **Retire the `put_chars`/`setopts`/`getopts` intercepts** that
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
