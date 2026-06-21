@@ -984,6 +984,26 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   + mailbox flush. Requires caller-pid threading into the BIF
   dispatch surface (cross-cutting change touching every BIF crate's
   `BifFn` type).
+- **inet getopts/setopts residuals on listen sockets + buffer sizes
+  (differential sweep 2026-06-21).** Three lower-yield divergences left
+  open after the packet-framing / getstat / open-opt-inheritance fixes:
+  (1) `inet:getopts(L, [nodelay|keepalive|reuseaddr|linger|recbuf|sndbuf])`
+  on a LISTEN socket returns defaults, not the live kernel values --
+  `setopts`/`getopts` read kernel options only via `lookup_socket` (connected
+  sockets); listeners have no `socket_fd` plumbed (`ListenerState` carries no
+  fd). Soft opts (mode/packet) on listeners ARE now correct via the inherited
+  `SoftOpts`; only the kernel-syscall options (SO_*) are stale. (2)
+  `getopts([buffer|recbuf|sndbuf])` returns hardcoded defaults (1460/4096) on
+  BOTH TCP and UDP rather than the real OS-normalized socket-buffer sizes (OTP
+  reports e.g. 9216/131072/16384) -- the fd is available on connected sockets
+  (`socket_get_recbuf` exists) but `buffer` is a pure soft-opt default. (3)
+  `getopts([priority])` returns `{ok,[]}` (drops the key) and bad/unknown
+  `setopts` entries return `ok` instead of `{error, einval}` (the
+  `SetoptsEntry::Other => {}` silent-accept branch). Strict-validation (3) is
+  risky -- many options DREAM does not model are still VALID in OTP (tos,
+  ipv6_v6only, ...) so "unknown -> einval" must distinguish genuinely-invalid
+  from unmodelled-but-valid; do not blanket-reject. Repro: `inet:getopts` on a
+  fresh listen socket vs OTP 29.0.1.
 - TLS session resumption (correctness-acceptable today; perf
   CONTINGENT).
 - SNI server-side `{sni_fun, F}` callback -- rejected at `ssl:listen`
