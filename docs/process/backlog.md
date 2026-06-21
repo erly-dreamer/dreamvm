@@ -761,11 +761,47 @@ OPEN gaps:
 Modules confirmed gap-free / pure-Erlang-auto-load: `math`, `lists`,
 `maps` (HO paths deferred separately), `calendar`, `proplists`, `dict`,
 `sets`, `ordsets`, `gb_trees`, `gb_sets`, `queue`, `io_lib`, `filename`,
-`string` (unicode API). NOT-YET-SWEPT at per-BIF resolution (research
-thread; mostly Chain-A-blocked pure Erlang): `sasl`/`release_handler`,
-`observer`, `runtime_tools`. (`mnesia`/`inet_db`/`dets`/`logger`/`file`/`re`/
+`string` (unicode API), `sasl`/`release_handler`, `observer`
+(`observer_backend` headless data path), `runtime_tools` (`dbg`,
+`scheduler`, `msacc`, `system_information`).
+(`mnesia`/`inet_db`/`dets`/`logger`/`file`/`re`/
 `zlib`/`unicode`/`net_kernel` swept this campaign; `dialyzer`/`typer` drop-in
 verified.)
+
+### stdlib runtime_tools / observer / sasl sweep (2026-06-21)
+
+Per-BIF differential sweep of the previously NOT-YET-SWEPT surfaces vs
+OTP 29.0.1. Differential test: `dream_stdlib_runtime_tools_diff`
+(6 test functions, all green).
+
+Findings:
+
+- **`observer_backend:sys_info/0`** -- CLEAN. 39-key proplist matches OTP.
+- **`observer_backend:get_table_list/2`, `vsn/0`, `get_port_list/0`,
+  `get_socket_list/0`** -- CLEAN. Byte-identical to OTP.
+- **`observer_backend:socket_info/0`** -- NOT a divergence. Calls
+  `socket:info()` which requires the `prim_socket` NIF (esock). Both
+  DREAM and an esock-disabled OTP crash on `maps:take(counters, ...)` --
+  OTP-faithful. Excluded from test.
+- **`dbg` lifecycle** (start/tracer/p/tp/tpl/ltp/ln/ctp/ctpl/stop) --
+  CLEAN.
+- **`scheduler:sample/0`, `sample_all/0`, `utilization/1,2`,
+  `get_sample/0`** -- CLEAN. Shape matches OTP (values vary).
+- **`msacc:available/0`** -- `false` in DREAM (no NIF) vs `true` in
+  OTP. Expected. `start/stop/reset` shape (boolean) matches OTP.
+- **`release_handler:which_releases/0,1`** -- CLEAN after sasl start.
+- **`system_information:sanity_check/0`** -- CLEAN.
+- **`system_information:load_report/2` (pre-built data)** -- CLEAN.
+  The zero-arg form deferred (see below).
+
+Deferred:
+- **`system_information:load_report/0`** -- crashes DREAM's boot-driver
+  watchdog. Root cause: `erl_parse:parse_term/1` on the ~158K-token
+  `system_information` dump takes ~14s in DREAM vs ~34ms in OTP (400x
+  slower). Manifestation of the known Gate-2 dispatch perf wall
+  (`erl_scan`/`erl_parse` hot path). The gen_server path works (tested
+  via `load_report/2` with pre-built term). Fix tracks the Gate-2
+  dispatch lever.
 
 ### Stdlib data-structure differential sweep (2026-06-14)
 
@@ -2235,8 +2271,14 @@ coverage gaps (2026-06-12)` above. The 2026-06-20 campaign swept
 `file`/`unicode`/`re`/`zlib`/`net_kernel`/`mnesia` (+ binary, string,
 math, ETF, integer/bitop, term-ordering, ets, bit-syntax, lists, maps,
 crypto, ssl, timer, decode_packet, inet_db, dets, logger, eldap, snmp,
-diameter, megaco, ftp, tftp, xref, dialyzer, json, etc.). Modules not yet
-swept at per-BIF resolution: `filename`, `sasl`, `observer`, `runtime_tools`.
+diameter, megaco, ftp, tftp, xref, dialyzer, json, etc.). The 2026-06-21
+campaign swept `filename`, `sasl`/`release_handler`, `observer`
+(`observer_backend` headless path), `runtime_tools` (`dbg`, `scheduler`,
+`msacc`, `system_information`). All clean; one deferred:
+`system_information:load_report/0` crashes the boot-driver watchdog
+(Gate-2 perf wall -- `erl_parse` 400x slower than OTP JIT; gen_server
+path itself works). No modules remain NOT-YET-SWEPT at per-BIF
+resolution in this thread.
 
 ## 2. Tooling persona empirical loop
 Install DREAM via mise. Run a BEAM developer's first-day flow:
