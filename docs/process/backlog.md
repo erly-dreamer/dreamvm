@@ -530,6 +530,42 @@ remaining work items.
   accepts flags that DREAM stores but does not fully act on
   (`priority`, `async_dist`, `message_queue_data`). Re-audit
   periodically.
+- **Newly-spawned process can starve >30ms under run-queue load
+  (scheduler fairness tail).** Surfaced by the 2026-06-21 Elixir
+  concurrency differential sweep (`Task`/`GenServer`/`Supervisor` etc;
+  all *semantics* matched OTP exactly). A trivially-short
+  `Task.async(fn -> exit(:bye) end)` task, when ~200 other (sleeping)
+  processes are on the node, occasionally has NOT been scheduled to run
+  at all ~30ms after spawn -- `Process.alive?(t.pid)` still returns
+  `true` and no exit signals have been delivered. OTP runs the new
+  process promptly every time. Reproducible at ~1/200 (0.5%), stable
+  across runs. Pure-primitive repro (no Task internals):
+
+  ```elixir
+  {:ok, sup} = Task.Supervisor.start_link()
+  for _ <- 1..200, do: Task.Supervisor.start_child(sup, fn -> Process.sleep(3000) end)
+  Process.flag(:trap_exit, true)
+  outcomes = for _ <- 1..200 do
+    t = Task.async(fn -> exit(:bye) end)
+    Process.sleep(30)
+    {Process.alive?(t.pid), elem(Process.info(self(), :messages), 1) |> length()}
+  end
+  Enum.frequencies(outcomes)
+  # OTP:   %{{false, 2} => 200}
+  # DREAM: %{{false, 2} => 199, {true, 0} => 1}  -- the {true,0} is the bug
+  ```
+
+  Not a signal-delivery-correctness bug: an isolated `spawn_link` +
+  `Process.monitor` of an `exit(:bye)` process delivers both
+  `{:EXIT,_,:bye}` and `{:DOWN,_,_,_,:bye}` 100/100 once the child has
+  actually run. The defect is purely run-queue fairness: a freshly
+  runnable process is not guaranteed a slot within a bounded window
+  when the queue is deep. Belongs to the multi-scheduler run-queue work
+  (`docs/design/multi-scheduler-runtime.md`); the single-effective-
+  scheduler run-queue ordering should still admit new arrivals
+  promptly. `dream_elixir_concurrency_diff.rs`'s `task.shutdown_exit`
+  probe sidesteps it by awaiting the link-exit deterministically rather
+  than sleeping.
 
 ## BIF surface gap-fill (erlang module)
 
