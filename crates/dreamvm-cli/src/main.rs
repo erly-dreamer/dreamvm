@@ -388,7 +388,7 @@ fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
 fn elixir_root_flags() -> Vec<String> {
     match discover_elixir_root() {
         Some(root) => {
-            let lib = root.join("lib");
+            let lib = elixir_root_lib(&root);
             let elixir_ebin = lib.join("elixir").join("ebin");
             vec![
                 "-elixir_root".to_string(),
@@ -399,6 +399,28 @@ fn elixir_root_flags() -> Vec<String> {
         }
         None => Vec::new(),
     }
+}
+
+/// The Elixir `-elixir_root` lib directory for an install root, in the EXACT
+/// un-expanded `<root>/bin/../lib` shape the real `bin/elixir` launcher uses
+/// (`SCRIPT_PATH=dirname(readlink_f bin/elixir)`, then `$SCRIPT_PATH/../lib`).
+///
+/// The `bin/..` prefix is load-bearing, not cosmetic. `elixir:start/2` adds the
+/// sibling app ebins (`eex`, `ex_unit`, `iex`, `logger`, `mix`, `elixir`) to the
+/// code path as `<elixir_root>/<app>/ebin` -- so with this shape they are stored
+/// verbatim as `.../bin/../lib/<app>/ebin`. Mix's `compile.all` prunes "non
+/// builtin" paths via `Code.delete_paths/1`, which `Path.expand`s each target to
+/// `.../lib/<app>/ebin` (collapsing the `..`) before `code:del_path/1`. Because
+/// `code:del_path/1` matches a stored entry only by exact string OR by extracted
+/// app-name, the expanded `.../lib/eex/ebin` does NOT match the stored
+/// `.../bin/../lib/eex/ebin`, so `eex` (which is not in Mix's builtin set)
+/// survives the prune -- exactly as on C BEAM. Collapsing the root to a bare
+/// `<root>/lib` here makes the stored and expanded forms identical, so Mix's
+/// prune wrongly deletes `eex/ebin`, breaking `mix release` (whose CLI template
+/// calls `EEx.Engine.fetch_assign!/2`). Verified against
+/// `ELIXIR_CLI_DRY_RUN=1 elixir -e ...`, whose `-elixir_root` is `<root>/bin/../lib`.
+fn elixir_root_lib(root: &Path) -> PathBuf {
+    root.join("bin").join("..").join("lib")
 }
 
 /// Resolve the Elixir install root (the directory containing `lib/elixir/ebin`,
@@ -2375,6 +2397,27 @@ mod unit_tests {
     // no_dot_erlang` head, the `-s elixir start_cli` (elixir) / `-user elixir`
     // (iex) dispatch, and the user args reaching `init:get_plain_arguments/0`
     // verbatim after `-extra`.
+
+    #[test]
+    fn elixir_root_lib_keeps_the_bin_dotdot_lib_shape() {
+        // The `bin/..` prefix is load-bearing: it makes the sibling-app ebins
+        // (`eex`, `ex_unit`, ...) join the code path as `.../bin/../lib/<app>/ebin`,
+        // so Mix's `compile.all` prune -- `Code.delete_paths/1`, which `Path.expand`s
+        // each target to `.../lib/<app>/ebin` before `code:del_path/1` -- cannot
+        // string-match and delete `eex` (not in Mix's builtin set), exactly as on
+        // C BEAM. A bare `<root>/lib` here collapses the stored and expanded forms
+        // together, letting Mix wrongly prune `eex/ebin` and break `mix release`.
+        // Regression guard for the `mix release` -> `EEx.Engine` divergence.
+        let lib = elixir_root_lib(Path::new("/opt/elixir"));
+        assert_eq!(
+            lib,
+            Path::new("/opt/elixir/bin/../lib"),
+            "elixir_root_lib must mirror bin/elixir's $SCRIPT_PATH/../lib; the \
+             un-expanded `bin/..` is what keeps eex on the path under Mix's prune"
+        );
+        // Specifically NOT the expanded form -- that is the bug shape.
+        assert_ne!(lib, Path::new("/opt/elixir/lib"));
+    }
 
     #[test]
     fn elixir_erl_flags_head_is_noshell_no_dot_erlang_boot() {

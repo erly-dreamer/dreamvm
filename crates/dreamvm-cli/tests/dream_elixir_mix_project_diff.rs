@@ -229,6 +229,106 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+/// `mix` must keep `eex/ebin` on the code path so `EEx.Engine` resolves.
+///
+/// Regression guard for a launcher divergence: DREAM's `mix` shim passed
+/// `-elixir_root <root>/lib` (expanded), whereas the real `bin/elixir` passes
+/// `<root>/bin/../lib`. `elixir:start/2` adds the sibling app ebins as
+/// `<elixir_root>/<app>/ebin`, so the shape leaks into every stored path entry.
+/// Mix's `compile.all` prune (`Code.delete_paths/1`) `Path.expand`s each target
+/// to `.../lib/<app>/ebin` before `code:del_path/1`; `del_path` matches a stored
+/// entry only by exact string OR extracted app-name. With the launcher's
+/// `bin/../lib` shape the expanded target never string-matches the stored
+/// `.../bin/../lib/eex/ebin`, so `eex` (not in Mix's builtin set) survives --
+/// exactly as on C BEAM. With the expanded `<root>/lib` shape the stored and
+/// expanded forms collapse together and Mix wrongly prunes `eex/ebin`, so
+/// `EEx.Engine` becomes `:non_existing` and `mix release` crashes with
+/// `EEx.Engine.fetch_assign!/2 is undefined` from its CLI template.
+///
+/// This is the cheap (`mix run` only) unit-of-divergence pin; the full
+/// `mix release` parity is exercised by the heavier oracle tests above.
+#[test]
+#[ignore = "heavy: shells out to mix run on OTP and DREAM"]
+fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
+        eprintln!(
+            "skip: dream_mix_keeps_eex_on_code_path_matching_oracle requires mise OTP 29.0.1 + \
+             Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+
+    // `proto_cons` is a dependency-free mix project; copying it gives both sides a
+    // hermetic `mix.exs` to run `mix run` against without a hex cache.
+    let scratch = std::env::temp_dir().join(format!("dream_eex_path_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let fixture = fixture_root_named("proto_cons");
+
+    // The probe asserts `EEx.Engine` resolves (it is in eex/ebin, NOT in Mix's
+    // builtin app set, so it is the canary for the prune divergence). The marker
+    // line is grep-stable across DREAM's banner and Elixir's locale warning.
+    let probe = "IO.puts(\"EEX_WHICH=\" <> inspect(:code.which(:\"Elixir.EEx.Engine\")))";
+
+    let run_mix_run = |project: &std::path::Path, dream: bool| -> Run {
+        copy_tree(&fixture, project);
+        if dream {
+            let mut cmd = Command::new(dream_bin());
+            cmd.args(["mix", "run", "-e", probe])
+                .current_dir(project)
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAM_ELIXIR_ROOT", &elixir_root)
+                .env("ELIXIR_ERL_OPTIONS", "+fnu")
+                .env("RUST_LOG", "off");
+            run_bounded(cmd, Duration::from_secs(90))
+        } else {
+            let elixir_bin = elixir_root.join("bin");
+            let mut cmd = Command::new(elixir_bin.join("elixir"));
+            cmd.arg(elixir_bin.join("mix"))
+                .args(["run", "-e", probe])
+                .current_dir(project)
+                .env(
+                    "PATH",
+                    prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
+                )
+                .env("ELIXIR_ERL_OPTIONS", "+fnu");
+            run_bounded(cmd, Duration::from_secs(90))
+        }
+    };
+
+    let oracle = run_mix_run(&scratch.join("oracle"), false);
+    assert!(!oracle.timed_out, "oracle mix run timed out");
+    assert_eq!(
+        oracle.code, 0,
+        "oracle mix run failed:\nstdout:\n{}\nstderr:\n{}",
+        oracle.stdout, oracle.stderr
+    );
+    assert!(
+        oracle.stdout.contains("EEX_WHICH=") && !oracle.stdout.contains("EEX_WHICH=:non_existing"),
+        "oracle must resolve EEx.Engine; output:\n{}",
+        oracle.stdout
+    );
+
+    let dream = run_mix_run(&scratch.join("dream"), true);
+    assert!(
+        !dream.timed_out,
+        "dream mix run timed out; stderr:\n{}\nstdout:\n{}",
+        dream.stderr, dream.stdout
+    );
+    assert_eq!(
+        dream.code, 0,
+        "dream mix run failed:\nstdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+    assert!(
+        dream.stdout.contains("EEX_WHICH=") && !dream.stdout.contains("EEX_WHICH=:non_existing"),
+        "DREAM must keep eex/ebin on the code path under `mix` like C BEAM, so \
+         EEx.Engine resolves (mix release depends on it). Got:\n{}",
+        dream.stdout
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// Build a `PATH` value with `prefixes` (in order) ahead of the inherited one.
 fn prepend_path(prefixes: &[PathBuf]) -> std::ffi::OsString {
     let mut joined: Vec<PathBuf> = prefixes.to_vec();
