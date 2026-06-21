@@ -1182,6 +1182,37 @@ pub struct SpawnOpts {
 
     /// Initial priority. Stored in `ProcessFlags`; no scheduling effect at v0.2.
     pub priority: Option<ProcessPriority>,
+
+    /// Per-spawn `max_heap_size` limit in words.  When `Some`, overrides the
+    /// VM-wide default.  `0` means disabled.
+    ///
+    /// OTP `spawn_opt` option `{max_heap_size, N | #{size=>N,...}}`.
+    pub max_heap_size: Option<usize>,
+
+    /// Per-spawn `max_heap_size_kill` flag.  `None` = use default (true).
+    ///
+    /// Only relevant when `max_heap_size` is `Some`.
+    pub max_heap_size_kill: Option<bool>,
+
+    /// Per-spawn `max_heap_size_error_logger` flag.  `None` = use default (true).
+    ///
+    /// Only relevant when `max_heap_size` is `Some`.
+    pub max_heap_size_error_logger: Option<bool>,
+
+    /// Per-spawn `fullsweep_after` limit -- major GC trigger after N minor GCs.
+    ///
+    /// OTP `spawn_opt` option `{fullsweep_after, N}`.
+    pub fullsweep_after: Option<u32>,
+
+    /// Per-spawn minimum binary virtual heap size.
+    ///
+    /// OTP `spawn_opt` option `{min_bin_vheap_size, N}`.
+    pub min_bin_vheap_size: Option<usize>,
+
+    /// Per-spawn message queue data mode (off_heap vs on_heap).
+    ///
+    /// OTP `spawn_opt` option `{message_queue_data, off_heap | on_heap}`.
+    pub message_queue_data_off_heap: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2040,18 +2071,22 @@ impl Process {
         // subsequent spawns, matching OTP's `H_MIN_SIZE` behaviour.
         let defaults = SpawnDefaults::get();
         let initial_heap = opts.min_heap_size.unwrap_or(defaults.min_heap_size);
-        // Wire the VM-wide fullsweep_after default to the process heap.
+        // Per-spawn `fullsweep_after` takes precedence over the VM-wide default.
         //
         // OTP sets `p->max_gen_gcs = so->max_gen_gcs` at spawn time
         // (`erl_process.c:12564`); `so->max_gen_gcs` is initialised from
         // `erts_max_gen_gcs` (the VM-wide default written by
-        // `system_flag(fullsweep_after, N)`) at `erl_process.c:12247`.
+        // `system_flag(fullsweep_after, N)`) at `erl_process.c:12247`, but
+        // a per-spawn `{fullsweep_after, N}` opt overrides it.
         // u16::MAX is the "no override" sentinel; when the default is
         // u16::MAX the GC heap's own default already matches, so skip the
         // call to avoid a redundant write.
+        let effective_fsa = opts.fullsweep_after.or_else(|| {
+            (defaults.fullsweep_after != u16::MAX as u32).then_some(defaults.fullsweep_after)
+        });
         let mut heap = ProcessHeap::with_capacity(initial_heap);
-        if defaults.fullsweep_after != u16::MAX as u32 {
-            heap.set_max_minor_gcs(defaults.fullsweep_after.min(u16::MAX as u32) as u16);
+        if let Some(fsa) = effective_fsa {
+            heap.set_max_minor_gcs(fsa.min(u16::MAX as u32) as u16);
         }
         Self {
             pid,
@@ -2067,15 +2102,21 @@ impl Process {
             name_monitors_in: HashMap::new(),
             flags: ProcessFlags {
                 min_heap_size: initial_heap,
-                min_bin_vheap_size: defaults.min_bin_vheap_size,
-                fullsweep_after: if defaults.fullsweep_after == u16::MAX as u32 {
-                    // u16::MAX is the "no override" sentinel -- leave as None
-                    // so the GC heap's own default applies.
-                    None
-                } else {
-                    Some(defaults.fullsweep_after)
-                },
+                // Per-spawn min_bin_vheap_size takes precedence over VM-wide default.
+                min_bin_vheap_size: opts
+                    .min_bin_vheap_size
+                    .unwrap_or(defaults.min_bin_vheap_size),
+                fullsweep_after: effective_fsa,
                 priority: opts.priority.unwrap_or(ProcessPriority::Normal),
+                // Per-spawn max_heap_size: defaults to None (disabled) unless set.
+                // OTP `spawn_opt` `{max_heap_size, N}` sets the limit; the
+                // kill/error_logger flags default to true when a limit is given
+                // (matching `process_flag(max_heap_size, N)` integer-form defaults).
+                max_heap_size: opts.max_heap_size,
+                max_heap_size_kill: opts.max_heap_size_kill.unwrap_or(true),
+                max_heap_size_error_logger: opts.max_heap_size_error_logger.unwrap_or(true),
+                // Per-spawn message_queue_data: off_heap if explicitly requested.
+                message_queue_data_off_heap: opts.message_queue_data_off_heap.unwrap_or(false),
                 ..Default::default()
             },
             status: ProcessStatus::Created,
