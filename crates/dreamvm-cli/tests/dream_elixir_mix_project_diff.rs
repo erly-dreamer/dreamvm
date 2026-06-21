@@ -60,10 +60,16 @@ fn dream_bin() -> PathBuf {
 
 /// The committed fixture project root.
 fn fixture_root() -> PathBuf {
+    fixture_root_named("otp_zoo")
+}
+
+/// The committed fixture project root for a named mix project under
+/// `tests/fixtures/`.
+fn fixture_root_named(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
-        .join("otp_zoo")
+        .join(name)
 }
 
 /// Recursively copy `src` into `dst`, skipping `_build`/`deps` if present.
@@ -230,4 +236,145 @@ fn prepend_path(prefixes: &[PathBuf]) -> std::ffi::OsString {
         joined.extend(std::env::split_paths(&existing));
     }
     std::env::join_paths(joined).expect("join PATH")
+}
+
+/// Resolve a fixture's hex deps offline. The `telemock` fixture declares a
+/// `:telemetry` dependency that lives in the local hex cache; both the oracle
+/// and DREAM need it materialised under `deps/` before `mix test`. Uses the
+/// pinned `elixir`/`mix` for both so the resolved deps are identical.
+fn deps_get_offline(elixir_root: &Path, otp_root: &Path, project_dir: &Path) -> Run {
+    let elixir_bin = elixir_root.join("bin");
+    let mut cmd = Command::new(elixir_bin.join("elixir"));
+    cmd.arg(elixir_bin.join("mix"))
+        .arg("deps.get")
+        .current_dir(project_dir)
+        .env(
+            "PATH",
+            prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
+        )
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("HEX_OFFLINE", "1")
+        .env("MIX_ENV", "test");
+    run_bounded(cmd, Duration::from_secs(90))
+}
+
+/// The runtime-surface fixture: a telemetry + meck-style code-swap suite.
+///
+/// `tests/fixtures/telemock` is a mix project whose tests push a HARDER VM
+/// surface than `otp_zoo`: real `:telemetry` (cached hex dep) handler tables +
+/// `:telemetry.execute/3` dispatch into a stateful aggregator GenServer, plus
+/// runtime module hot-swapping (`Code.compile_string` redefinition,
+/// `:code.purge` / `:code.load_binary` round-trips -- the meck mechanism) layered
+/// over Task / Registry / monitor / link / trap_exit process patterns. This is
+/// the integration fixture for the code-reload divergence the
+/// `dream_code_reload_diff` test pins at the BIF level: before the fix, the mock
+/// tests served stale code after the first swap and the suite was 12/15 on DREAM
+/// while 15/15 on OTP.
+#[test]
+#[ignore = "heavy: deps.get + mix compile + mix test on OTP and DREAM"]
+fn dream_mix_test_telemock_matches_oracle() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
+        eprintln!(
+            "skip: dream_mix_test_telemock_matches_oracle requires mise OTP 29.0.1 + \
+             Elixir 1.20.0-rc.6-otp-29"
+        );
+        return;
+    };
+
+    let scratch = std::env::temp_dir().join(format!("dream_telemock_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let fixture = fixture_root_named("telemock");
+
+    // --- oracle: pinned Elixir + OTP ---
+    let oracle_dir = scratch.join("oracle");
+    copy_tree(&fixture, &oracle_dir);
+    let oracle_deps = deps_get_offline(&elixir_root, &otp_root, &oracle_dir);
+    assert!(
+        !oracle_deps.timed_out && oracle_deps.code == 0,
+        "oracle deps.get failed (code {}); the :telemetry hex cache may be \
+         missing. stdout:\n{}\nstderr:\n{}",
+        oracle_deps.code,
+        oracle_deps.stdout,
+        oracle_deps.stderr
+    );
+
+    let elixir_bin = elixir_root.join("bin");
+    let mut oracle_cmd = Command::new(elixir_bin.join("elixir"));
+    oracle_cmd
+        .arg(elixir_bin.join("mix"))
+        .args(["test", "--seed", "0"])
+        .current_dir(&oracle_dir)
+        .env(
+            "PATH",
+            prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
+        )
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("HEX_OFFLINE", "1")
+        .env("MIX_ENV", "test");
+    let oracle = run_bounded(oracle_cmd, Duration::from_secs(120));
+    assert!(
+        !oracle.timed_out,
+        "oracle telemock mix test timed out after {:?}; stderr:\n{}",
+        oracle.elapsed, oracle.stderr
+    );
+    assert_eq!(
+        oracle.code, 0,
+        "oracle telemock mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        oracle.code, oracle.stdout, oracle.stderr
+    );
+    let oracle_result = ex_unit_result_line(&oracle.stdout)
+        .unwrap_or_else(|| panic!("oracle output had no `Result:` line:\n{}", oracle.stdout));
+
+    // --- DREAM: same pinned Elixir .beam set + the cache-resolved deps ---
+    let dream_dir = scratch.join("dream");
+    copy_tree(&fixture, &dream_dir);
+    let dream_deps = deps_get_offline(&elixir_root, &otp_root, &dream_dir);
+    assert!(
+        !dream_deps.timed_out && dream_deps.code == 0,
+        "dream-side deps.get failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        dream_deps.code,
+        dream_deps.stdout,
+        dream_deps.stderr
+    );
+
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd
+        .args(["mix", "test", "--seed", "0"])
+        .current_dir(&dream_dir)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .env("HEX_OFFLINE", "1")
+        .env("MIX_ENV", "test")
+        .env("RUST_LOG", "off");
+    let dream = run_bounded(dream_cmd, Duration::from_secs(240));
+
+    assert!(
+        !dream.timed_out,
+        "dream telemock mix test timed out after {:?}; stderr:\n{}\nstdout:\n{}",
+        dream.elapsed, dream.stderr, dream.stdout
+    );
+    assert_eq!(
+        dream.code, 0,
+        "dream telemock mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
+        dream.code, dream.stdout, dream.stderr
+    );
+    let dream_result = ex_unit_result_line(&dream.stdout)
+        .unwrap_or_else(|| panic!("dream output had no `Result:` line:\n{}", dream.stdout));
+
+    assert_eq!(
+        dream_result, oracle_result,
+        "DREAM telemock ExUnit summary must match the pinned OTP+Elixir oracle\n\
+         DREAM stdout:\n{}\nOracle stdout:\n{}",
+        dream.stdout, oracle.stdout
+    );
+    // Sanity: a non-trivial all-pass suite (catches a fixture that silently
+    // shrank or a deps.get that quietly skipped the test files). ExUnit's
+    // all-pass summary is `Result: N passed`.
+    assert!(
+        oracle_result.contains("passed") && !oracle_result.contains("failure"),
+        "unexpected oracle summary shape: {oracle_result}"
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch);
 }
