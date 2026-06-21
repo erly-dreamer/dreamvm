@@ -257,6 +257,7 @@ pub fn lower(
         line_map,
         function_index: std::sync::OnceLock::new(),
         lambda_index: std::sync::OnceLock::new(),
+        exported_function_index: std::sync::OnceLock::new(),
     })
 }
 

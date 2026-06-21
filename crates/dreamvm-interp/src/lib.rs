@@ -6608,9 +6608,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
 
             // Resolve the export by name + arity (external funs carry no
-            // label). A missing export -> sync path (raises OTP `undef`).
+            // label). Export-gated: a `fun M:F/A` external fun reaches only
+            // EXPORTED functions -- `fun M:Priv/A` invoked raises OTP `undef`,
+            // exactly like a remote call (a LOCAL `fun secret/1` capture goes
+            // via the lambda label, not here, so it stays reachable). A
+            // missing export -> sync path (raises OTP `undef`).
             let Some(entry_ip) =
-                find_function_entry_ip(&target_module, &closure.function, closure.arity)
+                target_module.resolve_exported_function(&closure.function, closure.arity)
             else {
                 return Ok(None);
             };
@@ -7050,7 +7054,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 }
             };
-            let entry_ip = find_function_entry_ip(&target_module, &closure.function, closure.arity);
+            // Export-gated: a `fun M:F/A` external fun reaches only EXPORTED
+            // functions; `fun M:Priv/A` invoked raises undef, exactly like a
+            // remote call (a LOCAL `fun secret/1` capture resolves via the
+            // lambda label, not here, so it stays reachable).
+            let entry_ip =
+                target_module.resolve_exported_function(&closure.function, closure.arity);
             let Some(entry_ip) = entry_ip else {
                 // OTP semantics: external fun `fun M:F/A` whose target M.F/A
                 // doesn't exist after autoload raises `undef`, not `badfun`.
@@ -7780,8 +7789,13 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
                 eff_arity,
             });
         };
-        let entry =
-            find_function_entry_ip(&target, &closure.function, eff_arity).ok_or_else(|| {
+        // Export-gated: a `fun M:F/A` external fun reaches only EXPORTED
+        // functions; a private target raises undef, exactly like a remote
+        // call (a LOCAL `fun secret/1` capture resolves via the lambda
+        // label, not here, so it stays reachable).
+        let entry = target
+            .resolve_exported_function(&closure.function, eff_arity)
+            .ok_or_else(|| {
                 // OTP semantics: `fun M:F/A` invoked when M.F/A doesn't exist
                 // raises `undef`, not `badfun`. The autoload check above
                 // already gave the loader a chance to fetch M; reaching here
@@ -12254,7 +12268,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .and_then(|mt| mt.get(&m_idx).cloned())
                     });
                 let dispatched = if let Some(target_mod) = target_mod {
-                    if let Some(entry_ip) = find_function_entry_ip(&target_mod, &f_idx, eff_arity) {
+                    // Export-gated: `apply/3` is cross-module, so it reaches
+                    // only EXPORTED functions -- a private target raises
+                    // undef exactly as the C BEAM resolves apply through the
+                    // export table (e.g. `Float.round/3`, a private helper).
+                    if let Some(entry_ip) = target_mod.resolve_exported_function(&f_idx, eff_arity)
+                    {
                         trace_dispatch(
                             trace_label,
                             &target_mod_name,
@@ -14383,7 +14402,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // per-call `functions.iter().find(...)` linear
                     // scan: a module-load / cross-module-call storm
                     // no longer pays O(functions) on every call in.
-                    match target_mod.resolve_function(&dest.function, dest.arity) {
+                    // Export-gated: `call_ext` is cross-module, so it
+                    // reaches only EXPORTED functions (private targets
+                    // raise undef, as on the C BEAM).
+                    match target_mod.resolve_exported_function(&dest.function, dest.arity) {
                         Some(entry_ip) => {
                             trace_dispatch(
                                 "CallExt",
@@ -14626,7 +14648,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(target_mod) = mt.get(&dest.module).cloned() {
                     // O(1) MFA -> entry_ip resolution (per-module
                     // lazy cache); replaces the per-call linear scan.
-                    match target_mod.resolve_function(&dest.function, dest.arity) {
+                    // Export-gated: cross-module `call_ext` reaches only
+                    // EXPORTED functions (private -> undef, as on C BEAM).
+                    match target_mod.resolve_exported_function(&dest.function, dest.arity) {
                         Some(entry_ip) => {
                             trace_dispatch(
                                 "CallExt",
@@ -14754,7 +14778,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(target_mod) = mt.get(&dest.module) {
                     // O(1) MFA -> entry_ip resolution (per-module
                     // lazy cache); replaces the per-call scan.
-                    match target_mod.resolve_function(&dest.function, dest.arity) {
+                    // Export-gated: cross-module `call_ext_only` reaches
+                    // only EXPORTED functions (private -> undef, C BEAM).
+                    match target_mod.resolve_exported_function(&dest.function, dest.arity) {
                         Some(entry_ip) => {
                             trace_dispatch(
                                 "CallExtOnly",
@@ -14928,7 +14954,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(target_mod) = mt.get(&dest.module).cloned() {
                     // O(1) MFA -> entry_ip resolution (per-module lazy
                     // cache); replaces the per-call linear scan.
-                    match target_mod.resolve_function(&dest.function, dest.arity) {
+                    // Export-gated: cross-module `call_ext_only` reaches
+                    // only EXPORTED functions (private -> undef, C BEAM).
+                    match target_mod.resolve_exported_function(&dest.function, dest.arity) {
                         Some(entry_ip) => {
                             trace_dispatch(
                                 "CallExtOnly",
@@ -17745,8 +17773,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
                         if let Some(ref mt) = ctx.module_table {
                             if let Some(target_mod) = mt.get(&closure.module) {
+                                // Export-gated: an external `fun M:F/A`
+                                // reaches only EXPORTED functions (private ->
+                                // undef, as on the C BEAM).
                                 let entry =
-                                    find_function_entry_ip(target_mod, &closure.function, arity);
+                                    target_mod.resolve_exported_function(&closure.function, arity);
                                 if let Some(ip) = entry {
                                     trace_dispatch(
                                         label,
@@ -17989,7 +18020,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(target_mod_arc) = target_mod_arc {
                     // O(1) MFA -> entry_ip resolution (per-module lazy cache);
                     // replaces the per-apply `functions.iter().find(...)` scan.
-                    match target_mod_arc.resolve_function(&fun_idx, *arity) {
+                    // Export-gated: the `Apply` opcode is a cross-module
+                    // dispatch, so it reaches only EXPORTED functions even
+                    // when applying to self (`apply(?MODULE, Priv, A)` raises
+                    // undef on the C BEAM -- apply always goes via exports).
+                    match target_mod_arc.resolve_exported_function(&fun_idx, *arity) {
                         Some(entry_ip) => {
                             trace_dispatch(
                                 "Apply",
@@ -18175,7 +18210,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
                 // O(1) MFA -> entry_ip resolution (per-module lazy cache);
                 // replaces the per-apply `functions.iter().find(...)` scan.
-                match target_mod_arc.resolve_function(&fun_idx, *arity) {
+                // Export-gated: `apply_last` is cross-module, so it reaches
+                // only EXPORTED functions even when applying to self
+                // (`apply(?MODULE, Priv, A)` raises undef on the C BEAM).
+                match target_mod_arc.resolve_exported_function(&fun_idx, *arity) {
                     Some(entry_ip) => {
                         trace_dispatch(
                             "ApplyLast",

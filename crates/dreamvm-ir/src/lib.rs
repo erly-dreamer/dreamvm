@@ -2710,6 +2710,24 @@ pub struct DreamModule {
     /// per-module FunT keying without threading the MD5 through every entry.
     /// See [`DreamModule::resolve_lambda`].
     lambda_index: std::sync::OnceLock<std::collections::HashMap<(u32, u32), (AtomIndex, u32)>>,
+    /// Lazily-built export-gated `(name, arity) -> entry_ip` resolution map.
+    ///
+    /// The cross-module dispatch family (`call_ext`, `call_ext_only`,
+    /// `apply`, `apply_last`, `call_fun` on an external fun) must reach only
+    /// EXPORTED functions, exactly as the C BEAM resolves a remote call
+    /// through the module's export table -- a private (non-exported) function
+    /// is reachable only via an intra-module `call`/`call_only` (label-based,
+    /// never an MFA lookup). [`function_index`](Self::function_index) keys on
+    /// every loaded function (it backs `function_at_ip` reflection and the
+    /// local helpers), so resolving remote calls against it lets an external
+    /// caller reach a private function -- a silent BEAM-compat divergence
+    /// (real Elixir hits it: `Float.round/3` is a PRIVATE helper, so
+    /// `Float.round(x, p, mode)` raises `undef` on OTP but returned a value
+    /// on the pre-fix DREAM). This map is the export-gated sibling: it holds
+    /// only the `metadata.exports` subset. See
+    /// [`DreamModule::resolve_exported_function`].
+    exported_function_index:
+        std::sync::OnceLock<std::collections::HashMap<(AtomIndex, u32), usize>>,
 }
 
 impl DreamModule {
@@ -2742,6 +2760,7 @@ impl DreamModule {
             line_map: LineMap::default(),
             function_index: std::sync::OnceLock::new(),
             lambda_index: std::sync::OnceLock::new(),
+            exported_function_index: std::sync::OnceLock::new(),
         }
     }
 
@@ -2781,6 +2800,53 @@ impl DreamModule {
                     // relied on.
                     map.entry((func.name.clone(), func.arity))
                         .or_insert(entry_ip);
+                }
+            }
+            map
+        });
+        index.get(&(name.clone(), arity)).copied()
+    }
+
+    /// Resolve a target `(name, arity)` to its entry offset, gated on the
+    /// module's export table -- the resolver for CROSS-MODULE dispatch.
+    ///
+    /// In the C BEAM a remote call (`Mod:Fun(...)` / `apply/3` / the
+    /// `call_ext` family) resolves through the module's export table, so it
+    /// can reach only EXPORTED functions; a private function is reachable
+    /// only via an intra-module `call`/`call_only` (label-based, no MFA
+    /// lookup). DREAM mirrors that: the cross-module sites call THIS method,
+    /// not [`resolve_function`](Self::resolve_function) (which keys on every
+    /// loaded function and backs reflection / local helpers). Without the
+    /// gate an external caller reached private functions -- e.g.
+    /// `Float.round/3` (a private helper) returned a value instead of the
+    /// `undef` OTP raises.
+    ///
+    /// O(1) after the first cross-module call into the module: the first
+    /// invocation builds the export-gated index (O(exports), paid once).
+    ///
+    /// Fallback: a module with an EMPTY `metadata.exports` is treated as
+    /// "export metadata not preserved" and resolves against the full table.
+    /// Real `.beam` loads always populate exports (every module exports
+    /// `module_info/0,1`); only hand-synthesised test modules
+    /// ([`DreamModule::with_defaults`]) have empty exports, and those rely on
+    /// the unguarded resolution to dispatch across synthesised modules.
+    pub fn resolve_exported_function(&self, name: &AtomIndex, arity: u32) -> Option<usize> {
+        // Export metadata absent (hand-synthesised module): no gate.
+        if self.metadata.exports.is_empty() {
+            return self.resolve_function(name, arity);
+        }
+        let index = self.exported_function_index.get_or_init(|| {
+            let exported: std::collections::HashSet<(AtomIndex, u32)> =
+                self.metadata.exports.iter().cloned().collect();
+            let mut map: std::collections::HashMap<(AtomIndex, u32), usize> =
+                std::collections::HashMap::with_capacity(self.metadata.exports.len());
+            for func in &self.functions {
+                let key = (func.name.clone(), func.arity);
+                if exported.contains(&key)
+                    && let Some(&entry_ip) = self.label_offsets.get(&func.entry)
+                {
+                    // First-wins, matching `resolve_function`.
+                    map.entry(key).or_insert(entry_ip);
                 }
             }
             map

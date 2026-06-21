@@ -146,6 +146,12 @@ static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle
 // Source: sources/exc_sweep.erl.
 static EXC_SWEEP_BEAM: &[u8] = include_bytes!("../fixtures/exc_sweep.beam");
 static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
+// Cross-module dispatch must honour the export table: a remote call /
+// apply can reach only EXPORTED functions; a private function is reachable
+// only via an intra-module `call`. Drives a private target via apply/3 and
+// the `?MODULE:fn` (call_ext) form (both must raise undef) plus an exported
+// target via apply (must return its value). Source: sources/export_table_gate.erl.
+static EXPORT_TABLE_GATE_BEAM: &[u8] = include_bytes!("../fixtures/export_table_gate.beam");
 // Stacktrace fidelity: {file, line} location slots on caught frames + the
 // erlang:raise/3 verbatim-trace round-trip. Compiled WITH line info (erlc
 // default) so the Line chunk threads through to the frame locations.
@@ -1662,6 +1668,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "conv_bif_oracle" => CONV_BIF_ORACLE_BEAM,
         "exc_sweep" => EXC_SWEEP_BEAM,
         "exceptions" => EXCEPTIONS_BEAM,
+        "export_table_gate" => EXPORT_TABLE_GATE_BEAM,
         "stacktrace_fidelity" => STACKTRACE_FIDELITY_BEAM,
         "ssh_kexinit_decode" => SSH_KEXINIT_DECODE_BEAM,
         "cross_module_try_caller" => CROSS_MODULE_TRY_CALLER_BEAM,
@@ -2215,6 +2222,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "eunit_framework_driver",
         "exc_sweep",
         "exceptions",
+        "export_table_gate",
         "factorial",
         "fairness_balanced",
         "fairness_producer_consumer",

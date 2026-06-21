@@ -3697,3 +3697,46 @@ function = "dec3_rest_trailing"
 args = []
 expected_value = "<<32,114,101,115,116>>"
 scheduled = true
+
+# ---------------------------------------------------------------------------
+# export_table_gate fixture: cross-module dispatch honours the export table.
+#
+# A remote call / apply can reach only EXPORTED functions; a private
+# (non-exported) function is reachable only via an intra-module `call`.
+# Pre-fix DREAM resolved every cross-module MFA against the FULL function
+# table, so an external caller could reach a private function -- a silent
+# BEAM-compat divergence (real Elixir hits it: `Float.round/3` is a PRIVATE
+# helper, so `Float.round(x, p, mode)` raises undef on OTP).
+#
+# dyn_priv/2 (apply/3) and dyn_remote/2 (`M:F(...)`) reach a resident
+# private `secret/1` via DYNAMIC cross-module forms (runtime-bound F/M, so
+# erlc cannot fold them to a local call) and must raise undef (caught ->
+# the atom `undef`); via_export/0 reaches the EXPORTED `public/1` and
+# returns its value (51 + 1).
+#
+# OTP 29.0.1 oracle (verified live, erlc + erl -noshell):
+#   dyn_priv(secret,[41]) -> undef
+#   dyn_remote(export_table_gate,secret) -> undef
+#   via_export/0 -> 52
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "export_gate_dyn_apply_private_raises_undef"
+fixture = "export_table_gate"
+function = "dyn_priv"
+args = ["secret", "[41]"]
+expected_value = "undef"
+
+[[entries]]
+name = "export_gate_dyn_remote_private_raises_undef"
+fixture = "export_table_gate"
+function = "dyn_remote"
+args = ["export_table_gate", "secret"]
+expected_value = "undef"
+
+[[entries]]
+name = "export_gate_exported_target_reachable"
+fixture = "export_table_gate"
+function = "via_export"
+args = []
+expected_value = "52"
