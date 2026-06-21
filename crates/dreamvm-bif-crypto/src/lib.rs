@@ -59,6 +59,7 @@ mod exor;
 mod generate_key;
 mod hash;
 mod hash_equals;
+mod info;
 mod mac;
 mod mlkem;
 mod pbkdf2;

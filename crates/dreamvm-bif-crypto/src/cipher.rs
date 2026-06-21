@@ -88,6 +88,40 @@ type Aes192Ctr = Ctr128BE<aes::Aes192>;
 type Aes256Ctr = Ctr128BE<aes::Aes256>;
 
 // ---------------------------------------------------------------------------
+// AES block encrypt helper (used by CFB/OFB/CCM)
+// ---------------------------------------------------------------------------
+
+/// Encrypt a single 16-byte AES block in-place using the given key.
+fn aes_ecb_encrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<(), ()> {
+    use aes::cipher::generic_array::GenericArray;
+    match key.len() {
+        16 => {
+            use aes::cipher::KeyInit;
+            let c = aes::Aes128::new_from_slice(key).map_err(|_| ())?;
+            let mut ga = GenericArray::clone_from_slice(block.as_slice());
+            c.encrypt_block(&mut ga);
+            block.copy_from_slice(ga.as_slice());
+        }
+        24 => {
+            use aes::cipher::KeyInit;
+            let c = aes::Aes192::new_from_slice(key).map_err(|_| ())?;
+            let mut ga = GenericArray::clone_from_slice(block.as_slice());
+            c.encrypt_block(&mut ga);
+            block.copy_from_slice(ga.as_slice());
+        }
+        32 => {
+            use aes::cipher::KeyInit;
+            let c = aes::Aes256::new_from_slice(key).map_err(|_| ())?;
+            let mut ga = GenericArray::clone_from_slice(block.as_slice());
+            c.encrypt_block(&mut ga);
+            block.copy_from_slice(ga.as_slice());
+        }
+        _ => return Err(()),
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // CipherStateInner
 // ---------------------------------------------------------------------------
 
@@ -267,6 +301,111 @@ impl Clone for ChaCha20State {
     }
 }
 
+/// CFB8 state (1-byte segment CFB).
+///
+/// NIST SP 800-38A Section 6.3: the shift register is 16 bytes; each step
+/// encrypts the register, takes the high byte, XORs with 1 plaintext/cipher
+/// byte, and shifts the register left by 1 byte (appending the new output).
+/// This is the standard AES-CFB8 mode OTP exposes via OpenSSL EVP_aes_*_cfb8.
+#[derive(Clone)]
+struct Cfb8State {
+    key: Vec<u8>,
+    /// 16-byte shift register.
+    sr: [u8; 16],
+    encrypt: bool,
+}
+
+impl Cfb8State {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
+        let mut out = Vec::with_capacity(data.len());
+        for &b in data {
+            let mut enc = self.sr;
+            aes_ecb_encrypt_block(&self.key, &mut enc)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            let ks_byte = enc[0];
+            let out_byte = b ^ ks_byte;
+            // Shift register left by 1, append the byte fed back.
+            self.sr.rotate_left(1);
+            self.sr[15] = if self.encrypt { out_byte } else { b };
+            out.push(out_byte);
+        }
+        Ok(out)
+    }
+}
+
+/// CFB128 state (16-byte segment CFB, also known as CFB-full-block).
+///
+/// NIST SP 800-38A Section 6.3 with s=128 (one full block per step): encrypt
+/// the 16-byte IV, XOR with 16 plaintext bytes to get 16 ciphertext bytes,
+/// then feed the ciphertext block back as the next IV.
+/// OTP: EVP_aes_*_cfb128.
+#[derive(Clone)]
+struct Cfb128State {
+    key: Vec<u8>,
+    iv: [u8; 16],
+    encrypt: bool,
+}
+
+impl Cfb128State {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
+        if !data.len().is_multiple_of(16) {
+            return Err(Exception::error(Term::atom(atom_badarg().clone())));
+        }
+        let mut out = Vec::with_capacity(data.len());
+        for block in data.chunks(16) {
+            let mut enc = self.iv;
+            aes_ecb_encrypt_block(&self.key, &mut enc)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            let mut out_block = [0u8; 16];
+            for i in 0..16 {
+                out_block[i] = block[i] ^ enc[i];
+            }
+            // Next IV is the ciphertext block (encrypt) or the input block (decrypt).
+            self.iv = if self.encrypt {
+                out_block
+            } else {
+                block.try_into().unwrap()
+            };
+            out.extend_from_slice(&out_block);
+        }
+        Ok(out)
+    }
+}
+
+/// OFB state (Output Feedback Mode).
+///
+/// NIST SP 800-38A Section 6.4: encrypt IV each step to get an output block,
+/// XOR with plaintext, and the encrypted output (NOT the ciphertext) is the
+/// next IV. Symmetric: encrypt and decrypt use the same keystream.
+/// OTP: EVP_aes_*_ofb.
+#[derive(Clone)]
+struct OfbState {
+    key: Vec<u8>,
+    iv: [u8; 16],
+}
+
+impl OfbState {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
+        if !data.len().is_multiple_of(16) {
+            return Err(Exception::error(Term::atom(atom_badarg().clone())));
+        }
+        let mut out = Vec::with_capacity(data.len());
+        for block in data.chunks(16) {
+            let mut ks = self.iv;
+            aes_ecb_encrypt_block(&self.key, &mut ks)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            // Feed the keystream block (not ciphertext) back as the next IV.
+            self.iv = ks;
+            let mut out_block = [0u8; 16];
+            for i in 0..16 {
+                out_block[i] = block[i] ^ ks[i];
+            }
+            out.extend_from_slice(&out_block);
+        }
+        Ok(out)
+    }
+}
+
 // `CtrState` carries the full AES key schedule, so the enum is large. It lives
 // behind an `Arc<Mutex<>>` resource and is allocated once per cipher state;
 // boxing the variant would add indirection without a real win.
@@ -278,6 +417,9 @@ enum CipherStateInner {
     Ctr(CtrState),
     Ecb(EcbState),
     ChaCha20(ChaCha20State),
+    Cfb8(Cfb8State),
+    Cfb128(Cfb128State),
+    Ofb(OfbState),
 }
 
 impl CipherStateInner {
@@ -288,6 +430,9 @@ impl CipherStateInner {
             Self::Ctr(s) => Ok(s.update(data)),
             Self::Ecb(s) => s.update(data),
             Self::ChaCha20(s) => Ok(s.update(data)),
+            Self::Cfb8(s) => s.update(data),
+            Self::Cfb128(s) => s.update(data),
+            Self::Ofb(s) => s.update(data),
         }
     }
 }
@@ -457,7 +602,19 @@ enum CipherKind {
     /// Standalone ChaCha20 stream cipher (RFC 8439 / OpenSSL EVP_chacha20).
     /// 32-byte key, 16-byte IV = `[32-bit counter LE][96-bit nonce]`.
     ChaCha20,
-    /// AEAD ciphers (GCM / ChaCha20-Poly1305). Recognised only so the streaming
+    /// CFB8: 1-byte segment cipher feedback (NIST SP 800-38A, s=8).
+    Aes128Cfb8,
+    Aes192Cfb8,
+    Aes256Cfb8,
+    /// CFB128: 16-byte segment (full-block) cipher feedback (NIST SP 800-38A, s=128).
+    Aes128Cfb128,
+    Aes192Cfb128,
+    Aes256Cfb128,
+    /// OFB: Output Feedback Mode (NIST SP 800-38A Section 6.4).
+    Aes128Ofb,
+    Aes192Ofb,
+    Aes256Ofb,
+    /// AEAD ciphers (GCM / CCM / ChaCha20-Poly1305). Recognised only so the streaming
     /// (`crypto_init`) and one-shot (`crypto_one_time`) paths can reject them
     /// with `badarg`, matching OTP's `AEAD_CIPHER` guard. AEAD operations run
     /// through the dedicated `crypto_one_time_aead/{6,7}` BIFs.
@@ -498,9 +655,41 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
         // shorthand (`lib/crypto/src/crypto.erl`); both resolve to the same
         // 24-byte-key 3DES-CBC primitive `beam_lib` uses.
         "des_ede3_cbc" | "des3_cbc" => Ok(CipherKind::DesEde3Cbc),
-        "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "chacha20_poly1305" => {
-            Ok(CipherKind::Aead)
-        }
+        // CFB8: 1-byte segment cipher feedback.
+        "aes_128_cfb8" => Ok(CipherKind::Aes128Cfb8),
+        "aes_192_cfb8" => Ok(CipherKind::Aes192Cfb8),
+        "aes_256_cfb8" => Ok(CipherKind::Aes256Cfb8),
+        "aes_cfb8" => match key_len {
+            16 => Ok(CipherKind::Aes128Cfb8),
+            24 => Ok(CipherKind::Aes192Cfb8),
+            32 => Ok(CipherKind::Aes256Cfb8),
+            _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        },
+        // CFB128: 16-byte segment (full-block) cipher feedback.
+        "aes_128_cfb128" => Ok(CipherKind::Aes128Cfb128),
+        "aes_192_cfb128" => Ok(CipherKind::Aes192Cfb128),
+        "aes_256_cfb128" => Ok(CipherKind::Aes256Cfb128),
+        "aes_cfb128" => match key_len {
+            16 => Ok(CipherKind::Aes128Cfb128),
+            24 => Ok(CipherKind::Aes192Cfb128),
+            32 => Ok(CipherKind::Aes256Cfb128),
+            _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        },
+        // OFB: Output Feedback Mode.
+        "aes_128_ofb" => Ok(CipherKind::Aes128Ofb),
+        "aes_192_ofb" => Ok(CipherKind::Aes192Ofb),
+        "aes_256_ofb" => Ok(CipherKind::Aes256Ofb),
+        "aes_ofb" => match key_len {
+            16 => Ok(CipherKind::Aes128Ofb),
+            24 => Ok(CipherKind::Aes192Ofb),
+            32 => Ok(CipherKind::Aes256Ofb),
+            _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        },
+        // AEAD ciphers (GCM + CCM + ChaCha20-Poly1305). The streaming paths
+        // (`crypto_init` / `crypto_one_time`) reject these with `badarg`
+        // (OTP's `AEAD_CIPHER` guard). AEAD runs through `crypto_one_time_aead`.
+        "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "aes_128_ccm"
+        | "aes_192_ccm" | "aes_256_ccm" | "aes_ccm" | "chacha20_poly1305" => Ok(CipherKind::Aead),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }
@@ -602,6 +791,59 @@ fn build_cipher_state(
                 nonce,
                 init_counter,
             )))
+        }
+        // CFB8: key (16/24/32 bytes), IV = 16 bytes, 1-byte segment.
+        CipherKind::Aes128Cfb8 | CipherKind::Aes192Cfb8 | CipherKind::Aes256Cfb8 => {
+            let expected_key = match kind {
+                CipherKind::Aes128Cfb8 => 16,
+                CipherKind::Aes192Cfb8 => 24,
+                _ => 32,
+            };
+            if key.len() != expected_key || iv.len() != 16 {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            let mut sr = [0u8; 16];
+            sr.copy_from_slice(iv);
+            Ok(CipherStateInner::Cfb8(Cfb8State {
+                key: key.to_vec(),
+                sr,
+                encrypt,
+            }))
+        }
+        // CFB128: key (16/24/32 bytes), IV = 16 bytes, 16-byte segment.
+        CipherKind::Aes128Cfb128 | CipherKind::Aes192Cfb128 | CipherKind::Aes256Cfb128 => {
+            let expected_key = match kind {
+                CipherKind::Aes128Cfb128 => 16,
+                CipherKind::Aes192Cfb128 => 24,
+                _ => 32,
+            };
+            if key.len() != expected_key || iv.len() != 16 {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            let mut iv_arr = [0u8; 16];
+            iv_arr.copy_from_slice(iv);
+            Ok(CipherStateInner::Cfb128(Cfb128State {
+                key: key.to_vec(),
+                iv: iv_arr,
+                encrypt,
+            }))
+        }
+        // OFB: key (16/24/32 bytes), IV = 16 bytes. Symmetric (no direction flag needed).
+        CipherKind::Aes128Ofb | CipherKind::Aes192Ofb | CipherKind::Aes256Ofb => {
+            let expected_key = match kind {
+                CipherKind::Aes128Ofb => 16,
+                CipherKind::Aes192Ofb => 24,
+                _ => 32,
+            };
+            if key.len() != expected_key || iv.len() != 16 {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            let mut iv_arr = [0u8; 16];
+            iv_arr.copy_from_slice(iv);
+            Ok(CipherStateInner::Ofb(OfbState {
+                key: key.to_vec(),
+                iv: iv_arr,
+            }))
         }
         // AEAD ciphers never reach the streaming state machine: `crypto_init`
         // and `crypto_one_time` reject them with `badarg` (OTP's `AEAD_CIPHER`
@@ -914,6 +1156,57 @@ fn aead_impl(
             tag_or_len,
             encrypt,
         ),
+        "aes_128_ccm" => ccm_op::<aes::Aes128>(
+            &key_bytes,
+            &iv_bytes,
+            &data_bytes,
+            &aad_bytes,
+            tag_or_len,
+            encrypt,
+        ),
+        "aes_192_ccm" => ccm_op::<aes::Aes192>(
+            &key_bytes,
+            &iv_bytes,
+            &data_bytes,
+            &aad_bytes,
+            tag_or_len,
+            encrypt,
+        ),
+        "aes_256_ccm" => ccm_op::<aes::Aes256>(
+            &key_bytes,
+            &iv_bytes,
+            &data_bytes,
+            &aad_bytes,
+            tag_or_len,
+            encrypt,
+        ),
+        "aes_ccm" => match key_bytes.len() {
+            16 => ccm_op::<aes::Aes128>(
+                &key_bytes,
+                &iv_bytes,
+                &data_bytes,
+                &aad_bytes,
+                tag_or_len,
+                encrypt,
+            ),
+            24 => ccm_op::<aes::Aes192>(
+                &key_bytes,
+                &iv_bytes,
+                &data_bytes,
+                &aad_bytes,
+                tag_or_len,
+                encrypt,
+            ),
+            32 => ccm_op::<aes::Aes256>(
+                &key_bytes,
+                &iv_bytes,
+                &data_bytes,
+                &aad_bytes,
+                tag_or_len,
+                encrypt,
+            ),
+            _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        },
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }
@@ -1085,6 +1378,245 @@ fn chacha20_poly1305_op(
             Ok(pt) => Ok(Term::binary(pt)),
             // Tag mismatch: OTP returns the atom `error` as a value.
             Err(_) => Ok(aead_decrypt_error_term()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AES-CCM (Counter with CBC-MAC, NIST SP 800-38C)
+// ---------------------------------------------------------------------------
+
+/// Generic AES-CCM encrypt/decrypt for OTP-compatible CCM.
+///
+/// OTP uses OpenSSL's EVP_aes_*_ccm with the default L=3 (nonce length 12
+/// means L = 15 - 12 = 3, max message 2^24 bytes). The tag length is variable
+/// (OTP accepts 4..16 in even steps; DREAM matches any caller-supplied length).
+///
+/// Construction (NIST SP 800-38C):
+/// 1. CBC-MAC over the formatted input (Flags || Nonce || len, AAD block, data blocks).
+/// 2. AES-CTR encryption starting at counter A_0 (flags+nonce+0000...00).
+/// 3. Tag = first `tag_len` bytes of CTR-encrypt(CBC-MAC) with A_0.
+/// 4. Ciphertext = CTR-encrypt(plaintext) starting at A_1.
+fn ccm_op<C>(
+    key: &[u8],
+    nonce: &[u8],
+    data: &[u8],
+    aad: &[u8],
+    tag_or_len: Term,
+    encrypt: bool,
+) -> Result<Term, Exception>
+where
+    C: aes::cipher::BlockEncrypt + aes::cipher::KeyInit + Clone,
+{
+    use aes::cipher::generic_array::GenericArray;
+
+    let badarg = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    // OTP supports nonce lengths 7..=13 (L in 2..=8); 12-byte nonce (L=3)
+    // is the default and the common case.
+    let n_len = nonce.len();
+    if !(7..=13).contains(&n_len) {
+        return Err(badarg());
+    }
+    let l: usize = 15 - n_len; // length field size in bytes
+
+    let (tag_len, tag_input) = if encrypt {
+        let tl = match tag_or_len.view() {
+            ReprView::Int(n) if n > 0 => n as usize,
+            _ => return Err(badarg()),
+        };
+        (tl, None)
+    } else {
+        let tb = match tag_or_len.view() {
+            ReprView::Binary(b) => b.to_vec(),
+            _ => return Err(badarg()),
+        };
+        let tl = tb.len();
+        (tl, Some(tb))
+    };
+
+    // Validate tag_len: CCM requires even values 4, 6, 8, 10, 12, 14, 16.
+    if !(4..=16).contains(&tag_len) || tag_len % 2 != 0 {
+        return Err(badarg());
+    }
+
+    let msg_len = data.len();
+
+    // -----------------------------------------------------------------------
+    // Step 1: Build the initial CBC-MAC block B_0 (flags || nonce || Q).
+    //
+    // Flags byte (Adata flag | (t-2)/2 << 3 | (L-1)):
+    //   bit 6: 1 if AAD present
+    //   bits 5:3: (tag_len - 2) / 2  (M encoded)
+    //   bits 2:0: L - 1              (q field)
+    // -----------------------------------------------------------------------
+    let q = l; // length-of-length field
+    let has_aad = !aad.is_empty();
+    let flags_b0: u8 = ((has_aad as u8) << 6) | (((tag_len as u8 - 2) / 2) << 3) | ((q as u8) - 1);
+
+    let mut b0 = [0u8; 16];
+    b0[0] = flags_b0;
+    // Copy nonce into b0[1..1+n_len]
+    b0[1..1 + n_len].copy_from_slice(nonce);
+    // Encode message length in the remaining L bytes (big-endian).
+    let mut q_len = msg_len;
+    for i in (1 + n_len..16).rev() {
+        b0[i] = (q_len & 0xff) as u8;
+        q_len >>= 8;
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 2: CBC-MAC over B_0 || [AAD encoding] || [plaintext, zero-padded].
+    // -----------------------------------------------------------------------
+    let cipher = C::new_from_slice(key).map_err(|_| badarg())?;
+
+    let mut mac = [0u8; 16];
+
+    // Process B_0.
+    for i in 0..16 {
+        mac[i] ^= b0[i];
+    }
+    let mut ga = GenericArray::clone_from_slice(&mac);
+    cipher.encrypt_block(&mut ga);
+    mac.copy_from_slice(ga.as_slice());
+
+    // Process AAD (if present).
+    if has_aad {
+        // Encode AAD length as 2 bytes (NIST SP 800-38C: if aad_len < 2^16 - 2^8).
+        // For longer AADs, a 6-byte or 10-byte encoding is used; DREAM handles
+        // only the common case (<=65279 bytes), matching OTP's typical usage.
+        let aad_len = aad.len();
+        if aad_len >= 0xff00 {
+            // Lengths >= 2^16 - 2^8 require the 6-byte encoding: we do not
+            // commonly encounter these, but fail loudly rather than silently
+            // compute the wrong MAC.
+            return Err(badarg());
+        }
+        // 2-byte length prefix followed by the AAD bytes, zero-padded to
+        // the next block boundary.
+        let aad_header = [(aad_len >> 8) as u8, (aad_len & 0xff) as u8];
+        let mut aad_buf: Vec<u8> = Vec::with_capacity(2 + aad_len + 15);
+        aad_buf.extend_from_slice(&aad_header);
+        aad_buf.extend_from_slice(aad);
+        // Pad to 16-byte boundary.
+        let rem = aad_buf.len() % 16;
+        if rem != 0 {
+            aad_buf.resize(aad_buf.len() + (16 - rem), 0);
+        }
+        for block in aad_buf.chunks(16) {
+            for i in 0..16 {
+                mac[i] ^= block[i];
+            }
+            let mut ga2 = GenericArray::clone_from_slice(&mac);
+            cipher.encrypt_block(&mut ga2);
+            mac.copy_from_slice(ga2.as_slice());
+        }
+    }
+
+    // The plaintext for the CBC-MAC is the raw plaintext (for encrypt) or
+    // the decrypted plaintext. But we compute CBC-MAC on the *plaintext* for
+    // both directions -- for decrypt we need the plaintext first, so we'll
+    // do CTR decrypt first and then verify the MAC.
+    //
+    // For encrypt: CBC-MAC then CTR. For decrypt: CTR then CBC-MAC verify.
+
+    // -----------------------------------------------------------------------
+    // Build the A_0 counter block (for tag encryption/decryption).
+    // Flags_A = (L-1). Counter field = 0.
+    // -----------------------------------------------------------------------
+    let flags_a: u8 = (q as u8) - 1;
+    let mut a0 = [0u8; 16];
+    a0[0] = flags_a;
+    a0[1..1 + n_len].copy_from_slice(nonce);
+    // Counter bytes [1+n_len..16] are already 0 (A_0 counter = 0).
+
+    // Helper: increment the CTR counter portion of a counter block.
+    let incr_ctr = |a: &mut [u8; 16]| {
+        // The counter occupies the last L bytes of the block.
+        for i in (16 - l..16).rev() {
+            a[i] = a[i].wrapping_add(1);
+            if a[i] != 0 {
+                break;
+            }
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // CTR encryption of plaintext / decryption of ciphertext.
+    //
+    // The keystream starts at A_1 (counter = 1).
+    // -----------------------------------------------------------------------
+    let mut a_n = a0;
+    incr_ctr(&mut a_n); // A_1
+
+    let mut ctr_out = Vec::with_capacity(msg_len);
+    for block in data.chunks(16) {
+        let mut ks_block = a_n;
+        let mut ga3 = GenericArray::clone_from_slice(&ks_block);
+        cipher.encrypt_block(&mut ga3);
+        ks_block.copy_from_slice(ga3.as_slice());
+        for (d, k) in block.iter().zip(ks_block.iter()) {
+            ctr_out.push(d ^ k);
+        }
+        incr_ctr(&mut a_n);
+    }
+
+    // For decrypt: ctr_out is the recovered plaintext. Compute CBC-MAC on it.
+    // For encrypt: ctr_out is the ciphertext. Compute CBC-MAC on data (plaintext).
+    let pt_for_mac = if encrypt { data } else { &ctr_out };
+
+    // -----------------------------------------------------------------------
+    // CBC-MAC over the plaintext (padded to 16-byte boundary).
+    // -----------------------------------------------------------------------
+    let mut pt_padded = pt_for_mac.to_vec();
+    let rem2 = pt_padded.len() % 16;
+    if rem2 != 0 {
+        pt_padded.resize(pt_padded.len() + (16 - rem2), 0);
+    }
+    for block in pt_padded.chunks(16) {
+        for i in 0..16 {
+            mac[i] ^= block[i];
+        }
+        let mut ga4 = GenericArray::clone_from_slice(&mac);
+        cipher.encrypt_block(&mut ga4);
+        mac.copy_from_slice(ga4.as_slice());
+    }
+    // mac now holds T (the raw CBC-MAC).
+
+    // -----------------------------------------------------------------------
+    // Encrypt T with A_0 to produce the authentication tag.
+    // -----------------------------------------------------------------------
+    let mut a0_ks = a0;
+    let mut ga5 = GenericArray::clone_from_slice(&a0_ks);
+    cipher.encrypt_block(&mut ga5);
+    a0_ks.copy_from_slice(ga5.as_slice());
+
+    let computed_tag: Vec<u8> = mac
+        .iter()
+        .zip(a0_ks.iter())
+        .map(|(m, k)| m ^ k)
+        .take(tag_len)
+        .collect();
+
+    if encrypt {
+        Ok(Term::tuple(vec![
+            Term::binary(ctr_out),
+            Term::binary(computed_tag),
+        ]))
+    } else {
+        // Constant-time tag comparison.
+        let expected_tag = tag_input.unwrap();
+        if expected_tag.len() != computed_tag.len() {
+            return Ok(aead_decrypt_error_term());
+        }
+        let mismatch: u8 = expected_tag
+            .iter()
+            .zip(computed_tag.iter())
+            .fold(0, |acc, (a, b)| acc | (a ^ b));
+        if mismatch != 0 {
+            Ok(aead_decrypt_error_term())
+        } else {
+            Ok(Term::binary(ctr_out))
         }
     }
 }

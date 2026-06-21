@@ -41,7 +41,9 @@
 //! |----------------|----------------------------------------------------------------------------|
 //! | `hashs`        | sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256,               |
 //! |                | sha3_224, sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, md4           |
-//! | `ciphers`      | aes_gcm, aes_128_gcm, aes_256_gcm, chacha20_poly1305                       |
+//! | `ciphers`      | aes_{128,192,256}_{cbc,ctr,ecb,cfb8,cfb128,ofb},                          |
+//! |                | aes_{128,192,256}_{gcm,ccm}, aes_{gcm,ccm,cbc,ctr,ecb,cfb8,cfb128,ofb},  |
+//! |                | chacha20, chacha20_poly1305, des_ede3_cbc (35 total)                        |
 //! | `macs`         | hmac                                                                       |
 //! | `public_keys`  | ecdh, ecdsa, eddsa, rsa                                                    |
 //! | `curves`       | secp256r1, secp384r1, secp521r1, x25519, ed25519                           |
@@ -131,25 +133,34 @@ fn hash_atoms() -> Vec<Term> {
 }
 
 fn cipher_atoms() -> Vec<Term> {
-    // Backed by dreamvm-bif-crypto cipher.rs (v0.6 streaming cipher):
-    //   aes_128_cbc / aes_192_cbc / aes_256_cbc: CBC mode
-    //   aes_128_ctr / aes_192_ctr / aes_256_ctr: CTR mode
-    //   aes_128_ecb / aes_192_ecb / aes_256_ecb: ECB mode (no IV)
+    // Backed by dreamvm-bif-crypto cipher.rs:
+    //   aes_{128,192,256}_{cbc,ctr,ecb,cfb8,cfb128,ofb}: block + stream modes
     //   chacha20: standalone ChaCha20 stream cipher
-    // AEAD ciphers backed by aes-gcm + chacha20poly1305 crates:
-    //   aes_128_gcm / aes_192_gcm / aes_256_gcm / aes_gcm / chacha20_poly1305
-    // The generic aliases (aes_cbc, aes_ctr, aes_ecb, aes_gcm) are also accepted
-    // by cipher.rs and thus advertised here.
-    // `des_ede3_cbc` is the 3-key Triple-DES CBC cipher `beam_lib` uses for
-    // encrypted debug_info; it is genuinely backed by cipher.rs (the `des3_cbc`
-    // alias resolves to the same primitive but is not separately advertised --
-    // OTP advertises the canonical `des_ede3_cbc` name).
-    // TLS-1.3 gate atom: `aes_gcm` (required by tls_record:sufficient_crypto_support).
-    // 19 wired ciphers (no CCM -- not implemented in cipher.rs). Every atom is
-    // backed by a real crypto_one_time / crypto_one_time_aead path -- a
-    // capability-gated caller that calls the advertised cipher gets a result,
-    // not a notsup.
-    static SLOTS: [OnceLock<Atom>; 19] = [
+    // AEAD (crypto_one_time_aead only):
+    //   aes_{128,192,256}_gcm, aes_gcm, chacha20_poly1305: GCM
+    //   aes_{128,192,256}_ccm, aes_ccm: CCM
+    // Generic key-length aliases: aes_{cbc,ctr,ecb,cfb8,cfb128,ofb,gcm,ccm}
+    // des_ede3_cbc: 3-key Triple-DES CBC for beam_lib debug_info.
+    // TLS-1.3 gate atom: `aes_gcm` (tls_record:sufficient_crypto_support).
+    // 35 wired ciphers. Every atom is backed by a real crypto_one_time /
+    // crypto_one_time_aead path -- no phantom capabilities.
+    static SLOTS: [OnceLock<Atom>; 35] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -170,7 +181,7 @@ fn cipher_atoms() -> Vec<Term> {
         OnceLock::new(),
         OnceLock::new(),
     ];
-    let names = [
+    let names: [&str; 35] = [
         "aes_128_cbc",
         "aes_192_cbc",
         "aes_256_cbc",
@@ -180,15 +191,31 @@ fn cipher_atoms() -> Vec<Term> {
         "aes_128_ecb",
         "aes_192_ecb",
         "aes_256_ecb",
+        "aes_128_cfb8",
+        "aes_192_cfb8",
+        "aes_256_cfb8",
+        "aes_128_cfb128",
+        "aes_192_cfb128",
+        "aes_256_cfb128",
+        "aes_128_ofb",
+        "aes_192_ofb",
+        "aes_256_ofb",
         "chacha20",
         "aes_128_gcm",
         "aes_192_gcm",
         "aes_256_gcm",
         "aes_gcm",
         "chacha20_poly1305",
+        "aes_128_ccm",
+        "aes_192_ccm",
+        "aes_256_ccm",
+        "aes_ccm",
         "aes_cbc",
         "aes_ctr",
         "aes_ecb",
+        "aes_cfb8",
+        "aes_cfb128",
+        "aes_ofb",
         "des_ede3_cbc",
     ];
     names

@@ -28,6 +28,7 @@ use crate::generate_key::{
 };
 use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
 use crate::hash_equals::bif_hash_equals_2_shim;
+use crate::info::{bif_cipher_info_1_shim, bif_hash_info_1_shim};
 use crate::mac::bif_mac_4_shim;
 use crate::mlkem::{bif_decapsulate_key_3_shim, bif_encapsulate_key_2_shim};
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
@@ -283,6 +284,24 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 0,
         cost: CRYPTO_SUPPORTS_COST,
         func: bif_info_fips_0_shim,
+    },
+    // crypto:cipher_info/1 -- algorithm metadata map (type, mode, prop_aead,
+    // key_length, iv_length, block_size). OTP source: api_ng.c:cipher_info_nif.
+    BifEntry {
+        module: "crypto",
+        function: "cipher_info",
+        arity: 1,
+        cost: CRYPTO_SUPPORTS_COST,
+        func: bif_cipher_info_1_shim,
+    },
+    // crypto:hash_info/1 -- hash algorithm metadata map (size, type, block_size).
+    // OTP source: hash.c:hash_info_nif.
+    BifEntry {
+        module: "crypto",
+        function: "hash_info",
+        arity: 1,
+        cost: CRYPTO_SUPPORTS_COST,
+        func: bif_hash_info_1_shim,
     },
     BifEntry {
         module: "crypto",
