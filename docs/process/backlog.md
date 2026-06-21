@@ -614,17 +614,40 @@ remaining work items.
     and integer-keyed maps -- the real-world JSON case -- match byte-for-byte).
 - **Map iteration order in `~p` / `maps:to_list` / `maps:keys` is NOT a
   BEAM-compat bug (do not chase).** DREAM iterates maps in stable term-sorted
-  order; C BEAM iterates atom-keyed flatmaps in an internal order that is
-  *non-deterministic across VM runs* (it depends on per-run atom-table
-  hashing: `#{a=>1,b=>2,c=>3}` printed `c,b,a` in one run and `c,a,b` in
-  another; within a run it is stable regardless of how the map was built).
+  order; C BEAM iterates in an internal order driven by the runtime's own
+  data structures, which has no portable oracle. Two distinct mechanisms,
+  both confirmed against the OTP source:
+  - **Small maps (flatmaps, <=32 entries):** `~p` walks the flatmap in
+    stored-key order. Flatmap keys are sorted by `erts_cmp_flatmap_keys`
+    (`erts/emulator/beam/erl_utils.h:267`), which for two atom keys returns
+    `key_a - key_b` -- the raw `Eterm` value difference, i.e. the
+    **atom-table-index** (interning order), NOT the atom name. So atom-keyed
+    flatmaps print in an order that depends on which atoms the VM interned
+    first (`#{c=>3,a=>1,b=>2}` prints `c,a,b` for the VM-preinterned `a/b/c`,
+    but `#{ztag=>..,atag=>..,mtag=>..}` of fresh atoms prints alphabetically
+    because the compiler's atom-chunk layout happens to be alphabetical).
+    Non-atom flatmap keys (integers, strings, binaries, tuples) fall through
+    to full `erts_cmp` term order and **match DREAM byte-for-byte**.
+  - **Large maps (hashmaps/HAMT, >32 entries):** `~p` walks
+    `erts_internal:map_next(0, Map, ...)` in HAMT hash-bucket order, which is
+    scrambled for **every** key type -- integers, strings, AND binaries all
+    print in hash order (`#{18=>18,4=>4,34=>34,...}`), not DREAM's clean
+    term-sorted order. There is no portable HAMT oracle; matching it would
+    mean forking the exact hash + tree layout (a costume).
   Erlang documents map iteration order as undefined, so no correct program
   may depend on it and there is no deterministic oracle to match -- DREAM's
   stable order is acceptable and arguably preferable. The only consequence is
-  that exact-`~p`-byte differential comparisons of atom-keyed maps must
-  normalise key order (or compare `maps:to_list` after a sort), which is a
-  test-oracle-curation point, not a runtime fix. Verified against pinned OTP
-  29.0.1, 2026-06-18. ALSO surfaces in `logger_formatter` `{report, Map}`
+  that exact-`~p`-byte differential comparisons of maps must normalise key
+  order (or compare `maps:to_list` after a sort) for: any large (>32) map,
+  and any atom-keyed small map. Small maps keyed only by integers/strings/
+  binaries/tuples compare byte-for-byte. This is a test-oracle-curation
+  point, not a runtime fix. Re-verified against pinned OTP 29.0.1 (down to
+  the `erts_cmp_flatmap_keys` C source) plus a full pretty-printer
+  differential corpus (wide-term wrapping, `~P`/`~W` depth truncation,
+  floats, binaries, bitstrings, the printable-string heuristic, atom
+  quoting, bignums, improper lists, `~ts`/`~tp` unicode, integer bases --
+  all byte-identical; map order was the *only* divergence), 2026-06-21.
+  ALSO surfaces in `logger_formatter` `{report, Map}`
   output: a multi-key atom-keyed report renders its `k: v, ...` pairs in
   DREAM's term-sorted order vs OTP's atom-table order (confirmed 2026-06-20
   during the logger/sasl sweep). The `logger` surface itself is byte-faithful
