@@ -236,11 +236,34 @@ pub struct PendingPurgeScan {
     /// `true` for a hard `purge` (kills processes with live old frames); `false`
     /// for a `soft_purge` (refuses if any live old frame exists).
     pub is_hard: bool,
+    /// Whether the calling BIF wants the bare `boolean()` shape (`code:purge/1`,
+    /// `code:soft_purge/1`) or the `{WasOld, DidKill}` 2-tuple
+    /// (`erts_code_purger:purge/1`). `WasOld` reflects whether an old generation
+    /// existed when the purge started. Soft purge has no tuple form: both
+    /// `code:soft_purge/1` and `erts_code_purger:soft_purge/1` return `boolean()`.
+    pub return_shape: PurgeReturnShape,
+    /// Whether an old generation existed when the scan was fanned out. Captured
+    /// at fan-out time because the resume path removes the old generation before
+    /// it can be re-observed; `erts_code_purger:purge/1`'s `WasOld` element
+    /// reports it.
+    pub had_old: bool,
     /// One `(pid, reply-cell)` per candidate process the scan was fanned out to.
     /// Each cell is filled with a boolean `Term` by the target's serve point.
     /// The trapped purge BIF resumes once every cell is filled and reads the
     /// verdicts here.
     pub replies: Vec<(Pid, dreamvm_resources::cross_sched::IntrospectReply)>,
+}
+
+/// The result shape a purge orchestration must produce: a bare `boolean()` for
+/// the `code:*` entry points, or the `{WasOld, DidKill}` 2-tuple for
+/// `erts_code_purger:purge/1` (which `code_server::do_purge/1` calls directly
+/// during a code-load to free the old generation before installing a new one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeReturnShape {
+    /// `code:purge/1` / `code:soft_purge/1`: a single `true`/`false` atom.
+    Boolean,
+    /// `erts_code_purger:purge/1`: `{WasOld :: boolean(), DidKill :: boolean()}`.
+    HardPurgeTuple,
 }
 
 /// A point-in-time snapshot of the layer-6 GC counters

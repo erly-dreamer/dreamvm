@@ -287,9 +287,33 @@ pub(crate) fn dispatch_code_loading_bif(
                 return Some(Ok(Term::tuple(vec![atom("error"), err_list])));
             }
 
-            // All modules lowered successfully -- commit to CodeServer.
             let mut server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
+
+            // BEAM-compat: `erlang:finish_loading/1` is all-or-nothing. A module
+            // whose `old` generation is still occupied cannot load until it is
+            // purged; OTP returns `{not_purged, [Mod, ...]}` and commits NONE
+            // (`erts/emulator/beam/beam_load.c`; the shape is documented in
+            // `erts/preloaded/src/erlang.erl` finish_loading/1's spec). Returning
+            // `ok` here (the prior behaviour) silently dropped the new code while
+            // telling `code_server` the load succeeded -- so `do_purge` never
+            // fired and every SECOND in-place reload served stale code. Probe all
+            // modules first; if any would be `NotPurged`, abort with the BEAM
+            // shape before mutating the registry.
+            let not_purged: Vec<erly_symbols::Atom> = lowered
+                .iter()
+                .filter(|(_, repr)| !server.can_load(&repr.name))
+                .map(|(_, repr)| repr.name.clone())
+                .collect();
+            if !not_purged.is_empty() {
+                let mut mod_list = Term::nil();
+                for name in not_purged.into_iter().rev() {
+                    mod_list = Term::cons(Term::atom(name), mod_list);
+                }
+                return Some(Ok(Term::tuple(vec![atom("not_purged"), mod_list])));
+            }
+
+            // All modules can load -- commit to CodeServer atomically.
             for (dm, repr) in lowered {
                 server.load_module(Arc::new(dm), Arc::new(repr));
             }

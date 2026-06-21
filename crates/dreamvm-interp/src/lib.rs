@@ -4550,14 +4550,42 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 Ok(dm) => dm,
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             };
-            // Register in the two-version model. Returns NotPurged when old slot
-            // is occupied (OTP: `{error, not_purged}`).
+            // Register in the two-version model.
+            //
+            // `code:load_binary/3` calls `code:load_module(Mod, File, Bin,
+            // Purge=true)` (`lib/kernel/src/code.erl:670`). OTP's `code_server`
+            // honours that `Purge=true` flag by running `do_purge(Mod)` BEFORE
+            // the load whenever the module is already loaded
+            // (`code_server.erl:323-329`): it frees the OLD generation so the
+            // demote-current-to-old load can proceed. Without that step the
+            // SECOND in-place reload of a module would hit `NotPurged` (both
+            // generation slots full) and OTP would never get there -- so DREAM
+            // must mirror the auto-purge here. Previously this arm skipped it and
+            // returned `{error, not_purged}`, which silently broke every repeated
+            // reload (meck-style mocking, `Code.compile_string` redefinition,
+            // ExUnit's per-test module swaps): the new code never installed and
+            // dispatch kept serving the stale generation.
+            //
+            // The purge is a HARD purge in OTP (it kills processes lingering in
+            // the old code). DREAM drops the old generation; a process still
+            // executing it holds its own `Arc<DreamModule>` frame, so it runs to
+            // completion on the orphaned code rather than being killed -- a
+            // graceful single-tenant degradation, not a crash. The live-frame
+            // hard-kill belongs to the trapping `code:purge/1` orchestration; a
+            // synchronous BIF arm cannot run the cross-process frame scan.
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref_mut().unwrap();
+            if !server.can_load(&m) {
+                // Both slots full: free the old generation (OTP `do_purge`),
+                // then the load demotes current -> old and installs the new code.
+                server.remove_old(&m);
+            }
             if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
                 == dreamvm_code_server::LoadResult::NotPurged
             {
+                // Unreachable after the `remove_old` above, but keep the
+                // BEAM-faithful return shape as a defensive floor.
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
             }
             // Record the advisory filename (term type preserved) so that
@@ -10347,9 +10375,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "code" {
-            return None;
-        }
+        // `erts_code_purger:purge/1` + `:soft_purge/1` are the registered-process
+        // entry points OTP code (`code_server::do_purge/1`, called inline by every
+        // `code:load_binary`/`load_file` that must free an old generation before
+        // installing a new one) reaches by sending `{purge, Mod, self(), Ref}` to
+        // the `erts_code_purger` system process and blocking on the reply
+        // (`erts_code_purger.erl:112-118`). DREAM runs no such registered process,
+        // so that send dead-letters and the caller hangs -- which silently broke
+        // the SECOND in-place reload of any module (the old generation never got
+        // purged, so `finish_loading` kept returning the stale current). Route
+        // these to the SAME live-frame orchestrator as `code:purge/1`; the only
+        // difference is the return shape (`{WasOld, DidKill}` vs `boolean()`).
+        let purge_intercept = match (module_name, func_name, arity) {
+            ("code", "purge", 1) => Some((true, dreamvm_process::PurgeReturnShape::Boolean)),
+            ("code", "soft_purge", 1) => Some((false, dreamvm_process::PurgeReturnShape::Boolean)),
+            ("erts_code_purger", "purge", 1) => {
+                Some((true, dreamvm_process::PurgeReturnShape::HardPurgeTuple))
+            }
+            ("erts_code_purger", "soft_purge", 1) => {
+                Some((false, dreamvm_process::PurgeReturnShape::Boolean))
+            }
+            _ => None,
+        };
         // O4d: `soft_purge/1` and `purge/1` cannot answer synchronously whether
         // any process holds a live frame in the OLD instance of the module --
         // every candidate's frames live in its own layer-7 `ProcessImpl`,
@@ -10357,9 +10404,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // a per-process `check_process_code` scan, traps, collects, and acts. It
         // intercepts BEFORE the synchronous `dispatch_code_bif` (whose
         // `spawn_intent`-proxy purge is the audit FALSE NEGATIVE this replaces).
-        if (func_name == "soft_purge" || func_name == "purge")
-            && arity == 1
-            && let Some(res) = self.try_purge_orchestrate(func_name == "purge", is_tail)
+        if let Some((is_hard, return_shape)) = purge_intercept
+            && let Some(res) = self.try_purge_orchestrate(is_hard, return_shape, is_tail)
         {
             trace_dispatch(
                 if is_tail { "CallExtOnly" } else { "CallExt" },
@@ -10369,6 +10415,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 DispatchOutcome::Intercept,
             );
             return Some(res);
+        }
+        // Past the cross-module purge intercept, only `code:*` BIFs are served
+        // here. `erts_code_purger:*` non-purge calls (none reach this point in
+        // practice) fall through to the normal autoload + dispatch path.
+        if module_name != "code" {
+            return None;
         }
         let code_result = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_code_bif(self.process, ctx, func_name, arity, self.bif_table)
@@ -10420,12 +10472,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn try_purge_orchestrate(
         &mut self,
         is_hard: bool,
+        return_shape: dreamvm_process::PurgeReturnShape,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
+        use dreamvm_process::PurgeReturnShape;
         use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
 
         let atom = |s: &str| {
             Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
+        };
+        // `erts_code_purger:purge/1` reports `{WasOld :: boolean(), DidKill ::
+        // boolean()}`; `code:purge/1` reports a bare `boolean()`. Build the
+        // shape-appropriate result from the two booleans the scan resolves.
+        let shaped = move |was_old: bool, did_kill: bool| -> Term {
+            let b = |v: bool| {
+                Term::atom(
+                    erly_symbols::Atom::from_utf8(if v { b"true" } else { b"false" })
+                        .expect("static atom is valid"),
+                )
+            };
+            match return_shape {
+                PurgeReturnShape::Boolean => b(did_kill),
+                PurgeReturnShape::HardPurgeTuple => Term::tuple(vec![b(was_old), b(did_kill)]),
+            }
         };
 
         // Pass 2: resuming with collected verdicts. The in-flight scan state is
@@ -10460,7 +10529,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             guard.entry(&module_name).is_some_and(|e| e.old.is_some())
         };
         if !has_old {
-            let value = if is_hard { atom("false") } else { atom("true") };
+            // Nothing to purge. Hard purge: no kill, no old gen -> `false`
+            // (`{false, false}` for the tuple shape). Soft purge: succeeds
+            // vacuously -> `true`.
+            let value = if is_hard {
+                shaped(false, false)
+            } else {
+                atom("true")
+            };
             return Some(self.finish_intercept_value(value, is_tail));
         }
 
@@ -10511,6 +10587,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             proc.pending_purge_scan = Some(dreamvm_process::PendingPurgeScan {
                 module: module_term,
                 is_hard,
+                return_shape,
+                had_old: true,
                 replies,
             });
         }
@@ -10551,6 +10629,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Pass 2 of the purge orchestration: collect the per-process verdicts and
     /// act (observability O4d). See [`Self::try_purge_orchestrate`].
     fn finish_purge_orchestrate(&mut self, is_tail: bool) -> Result<DispatchStep, InterpError> {
+        use dreamvm_process::PurgeReturnShape;
         let atom = |s: &str| {
             Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
         };
@@ -10569,6 +10648,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             None => {
                 let value = atom("false");
                 return self.finish_intercept_value(value, is_tail);
+            }
+        };
+        // Build the hard-purge return in the caller's expected shape:
+        // `erts_code_purger:purge/1` -> `{WasOld, DidKill}`; `code:purge/1` ->
+        // bare `DidKill` boolean. `WasOld` is fixed: a scan is only parked when
+        // an old generation existed (`had_old`).
+        let return_shape = scan.return_shape;
+        let shaped = move |was_old: bool, did_kill: bool| -> Term {
+            let b = |v: bool| {
+                Term::atom(
+                    erly_symbols::Atom::from_utf8(if v { b"true" } else { b"false" })
+                        .expect("static atom is valid"),
+                )
+            };
+            match return_shape {
+                PurgeReturnShape::Boolean => b(did_kill),
+                PurgeReturnShape::HardPurgeTuple => Term::tuple(vec![b(was_old), b(did_kill)]),
             }
         };
 
@@ -10621,7 +10717,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             None => {
                 // No resolvable name: nothing to remove; safe answer.
                 let value = if scan.is_hard {
-                    atom("false")
+                    shaped(scan.had_old, false)
                 } else {
                     atom("true")
                 };
@@ -10631,8 +10727,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let value = if scan.is_hard {
             // Hard purge: kill the processes holding live old frames, then
-            // remove the old generation. Returns `true` if any process was
-            // killed (OTP `{true, true}` -> `true`).
+            // remove the old generation. `code:purge/1` returns `true` iff a
+            // process was killed; `erts_code_purger:purge/1` returns
+            // `{WasOld, DidKill}`.
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                 dreamvm_code_server::kill_pids_in_old(ctx.table, &pids_in_old);
                 for pid in &pids_in_old {
@@ -10643,11 +10740,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let mut guard = server.lock().expect("code server lock poisoned");
                 guard.remove_old(&name);
             }
-            if pids_in_old.is_empty() {
-                atom("false")
-            } else {
-                atom("true")
-            }
+            shaped(scan.had_old, !pids_in_old.is_empty())
         } else {
             // Soft purge: refuse (`false`) iff any process holds a live old
             // frame; otherwise remove the old generation and return `true`.

@@ -63,7 +63,8 @@ pub use pid_gen::PidGenerator;
 pub use process::{
     CodePin, DebugFuture, ExitStatusReason, GcInfoSnapshot, MonitorNodesOpts, NodeTypeOpt,
     PendingApplyFun, PendingIntrospect, PendingPurgeScan, Process, ProcessFlags, ProcessPriority,
-    ProcessStatus, SeqTraceToken, SpawnDefaults, SpawnIntent, SpawnOpts, TrapFuture, WaitSignal,
+    ProcessStatus, PurgeReturnShape, SeqTraceToken, SpawnDefaults, SpawnIntent, SpawnOpts,
+    TrapFuture, WaitSignal,
 };
 pub use signal_queue::{Signal, SignalQueue, SystemTaskKind};
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};
