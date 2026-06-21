@@ -3166,6 +3166,63 @@ pub fn bif_integer_to_binary_2(integer: Term, base: Term) -> Result<Term, Except
 // erlang:float_to_binary/{1,2} + erlang:float_to_list/{1,2}
 // ---------------------------------------------------------------------------
 
+/// The `f64` fixed-notation render with OTP's round-half-away-from-zero, a
+/// direct port of `sys_double_to_chars_fast`'s integer-scaling core (`decimals`
+/// fractional digits, no trailing-zero trimming -- that is layered on top by
+/// [`format_fixed_otp`]).
+///
+/// Mirrors the C exactly: split `af = |f|` into `floor(af)` and a fractional
+/// part scaled by `10^decimals` and rounded with C `round()` (half away from
+/// zero), carrying a fractional overflow into the integer part. The sign is
+/// taken from `signbit(f)` and applied last, so a negative value that rounds to
+/// zero still renders `-0` / `-0.0`, matching OTP.
+///
+/// For `|f| > 2^53` or `decimals >= 19` (OTP's `MAX_FLOAT` / `MAX_DECIMALS`
+/// guards) the f64 carries no fractional precision to round; OTP defers to
+/// `snprintf("%.*f")` there, so we defer to Rust's `format!` (the same
+/// half-to-even glibc behaviour) to stay byte-identical on that path.
+fn format_fixed_round_away(f: f64, decimals: usize) -> String {
+    // OTP: MAX_FLOAT = 1 << 53, MAX_DECIMALS = 19 (length of pow10v).
+    const MAX_FLOAT: f64 = (1u64 << 53) as f64;
+    const MAX_DECIMALS: usize = 19;
+
+    let af = f.abs();
+    if af > MAX_FLOAT || decimals >= MAX_DECIMALS {
+        return format!("{f:.decimals$}");
+    }
+
+    let neg = f.is_sign_negative();
+    let pow10 = 10f64.powi(decimals as i32);
+
+    let int_f = af.floor();
+    let frac_f = ((af - int_f) * pow10).round();
+    let mut int_part = int_f as u64;
+    let mut frac_part = frac_f as u64;
+    if frac_f >= pow10 {
+        // Rounding overflowed the fractional field; carry into the integer.
+        int_part += 1;
+        frac_part = 0;
+    }
+
+    // Build the fractional digits, zero-padded to `decimals` width (the C loop
+    // emits a digit per iteration, so a short frac_part is left-padded with
+    // '0's up to `decimals`).
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    out.push_str(&int_part.to_string());
+    if decimals > 0 {
+        out.push('.');
+        let frac_str = frac_part.to_string();
+        for _ in 0..decimals.saturating_sub(frac_str.len()) {
+            out.push('0');
+        }
+        out.push_str(&frac_str);
+    }
+    out
+}
+
 /// Render an `f64` as OTP's `sys_double_to_chars_fast(f, ..., decimals, compact)`
 /// would: a fixed-notation `[-]int.frac` form with `decimals` fractional
 /// digits, optionally trimming trailing zeroes when `compact` is set.
@@ -3174,8 +3231,23 @@ pub fn bif_integer_to_binary_2(integer: Term, base: Term) -> Result<Term, Except
 /// non-zero digit is hit, then leaves the trailing `.0` if everything
 /// would otherwise be trimmed (matches `find_first_trailing_zero` in
 /// `erl_sys_common_misc.c`).
+///
+/// ## Rounding mode
+///
+/// OTP rounds half **away from zero**, NOT half-to-even -- it operates on the
+/// absolute value `af = |f|` with C's `round()` / `lround()`
+/// (`sys_double_to_chars_fast` in `erl_sys_common_misc.c`), e.g.
+/// `float_to_binary(2.5, [{decimals,0}])` is `"3"`, `(0.25, [{decimals,1}])`
+/// is `"0.3"`, `(-2.5, [{decimals,0}])` is `"-3"`. Rust's `format!("{:.N}")`
+/// rounds half-to-even, so it must NOT be used for the small-value path; we
+/// port OTP's integer-scaling algorithm verbatim instead, using Rust's
+/// `f64::round` (also half-away-from-zero) on the scaled fractional part.
+///
+/// OTP falls back to `snprintf("%.*f")` (glibc, half-to-even) only for values
+/// above `2^53` or `decimals >= 19`, where the f64 has no fractional precision
+/// to round; `format!` matches that path, so it is retained there.
 fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
-    let mut s = format!("{f:.decimals$}");
+    let mut s = format_fixed_round_away(f, decimals);
     if compact && decimals > 0 {
         // Find the last non-zero after the decimal point. If the
         // fractional part is all zeroes, OTP leaves a single trailing
@@ -7005,6 +7077,47 @@ mod phase4_iter_tests {
         ]);
         let r = bif_float_to_binary_2_inner(flt(5.0), opts).unwrap();
         assert_eq!(bin_str(&r), "5.0");
+    }
+
+    /// `float_to_binary(F, [{decimals, N}])` rounds half **away from zero**,
+    /// not half-to-even -- OTP's `sys_double_to_chars_fast` scales the
+    /// fractional part and applies C `round()` / `lround()` on the absolute
+    /// value. Rust's `format!("{:.N}")` rounds half-to-even, which diverged on
+    /// every exact-half case (`2.5 -> "2"` instead of `"3"`). Each expected
+    /// value below is the OTP 29.0.1 result.
+    #[test]
+    fn float_to_binary_2_decimals_rounds_half_away_from_zero() {
+        let cases: &[(f64, i64, &str)] = &[
+            (0.5, 0, "1"),
+            (1.5, 0, "2"),
+            (2.5, 0, "3"),
+            (3.5, 0, "4"),
+            (10.5, 0, "11"),
+            (-0.5, 0, "-1"),
+            (-2.5, 0, "-3"),
+            (0.25, 1, "0.3"),
+            (0.35, 1, "0.4"),
+            (0.15, 1, "0.2"),
+            (0.125, 2, "0.13"),
+            (0.045, 2, "0.05"),
+            // Negative value that rounds to zero keeps the sign (signbit path).
+            (-0.4, 0, "-0"),
+            (-0.04, 1, "-0.0"),
+            // Fractional rounding overflow carries into the integer part.
+            // (9.95 is stored as 9.9499...; it does NOT carry -- the carry
+            // path is exercised by 0.999 and 99.95 which round exactly up.)
+            (0.999, 2, "1.00"),
+            (99.95, 1, "100.0"),
+        ];
+        for &(f, d, expected) in cases {
+            let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(d)])]);
+            let r = bif_float_to_binary_2_inner(flt(f), opts).unwrap();
+            assert_eq!(
+                bin_str(&r),
+                expected,
+                "float_to_binary({f}, [{{decimals, {d}}}])"
+            );
+        }
     }
 
     #[test]
