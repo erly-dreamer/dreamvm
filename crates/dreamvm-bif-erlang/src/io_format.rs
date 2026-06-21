@@ -413,11 +413,15 @@ fn format_and_write(
     let s = format_to_string(format, args)?;
     match device {
         Device::Stdout => {
-            let _ = std::io::stdout().write_all(&encode_for_device(&s, enc));
+            let _ = std::io::stdout().write_all(&crate::prim_tty::cook_stdout_nl(
+                &encode_for_device(&s, enc),
+            ));
             Ok(BifReturn::Term(atom_ok()))
         }
         Device::Stderr => {
-            let _ = std::io::stderr().write_all(&encode_for_device(&s, enc));
+            let _ = std::io::stderr().write_all(&crate::prim_tty::cook_stdout_nl(
+                &encode_for_device(&s, enc),
+            ));
             Ok(BifReturn::Term(atom_ok()))
         }
         Device::PrimFileFd(fd_term) => {
@@ -955,10 +959,10 @@ fn put_chars_to(device: Device, chars: &Term) -> Result<Term, Exception> {
     let bytes = iodata_to_bytes(chars)?;
     match device {
         Device::Stdout | Device::IoServer(_) => {
-            let _ = std::io::stdout().write_all(&bytes);
+            let _ = std::io::stdout().write_all(&crate::prim_tty::cook_stdout_nl(&bytes));
         }
         Device::Stderr => {
-            let _ = std::io::stderr().write_all(&bytes);
+            let _ = std::io::stderr().write_all(&crate::prim_tty::cook_stdout_nl(&bytes));
         }
         Device::PrimFileFd(fd_term) => {
             dreamvm_bif_file::write_prim_file_fd(&fd_term, &bytes)?;

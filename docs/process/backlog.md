@@ -1238,54 +1238,6 @@ Items the design deliberately does NOT own (kept here):
   real tty), which the responder does NOT implement -- it intentionally
   answers `{error, enotsup}` for any non-`noshell` initial shell rather
   than half-starting a driver it cannot bring up.
-  **PRIORITIZED 2026-06-20 (Daniel): an interactive `iex` is UNUSABLE on DREAM
-  -- two concrete blockers in this stack:**
-  - **TAB auto-completion FREEZE -- FIXED 2026-06-21.** The prior lane's
-    `edlin:edit/5` -> `string:to_graphemes/1` trace was a RED HERRING: the
-    line-editor redraw path matches OTP byte-for-byte on every input (verified
-    by replaying `edlin:edit_line`/`string:to_graphemes` with iex's terminal
-    state on DREAM vs OTP -- no hang). The real cause was a BIF-surface gap that
-    the prior lane explicitly mis-ruled-out: `io:setopts([{expand_fun, F}])`
-    was NOT forwarded to the group leader. iex installs `IEx.Autocomplete` via
-    `:io.setopts(expand_fun: ...)` (`iex/server.ex:134`); DREAM's per-process
-    opt-store shim swallowed it, so the interactive `group.erl` kept its default
-    `fun edlin_expand:expand/2`. On TAB the default expander calls
-    `shell:get_state()`, which sends `{shell_state, self()}` to the iex shell
-    and blocks in a no-timeout `receive` forever (iex's shell does not speak
-    that protocol) -- THAT `receive` was the freeze. Fix:
-    `io:setopts/1` + `io:setopts(standard_io, _)` (and the `getopts` siblings)
-    now resolve the `standard_io`/default device to `group_leader()` and forward
-    the `{io_request, _, _, {setopts, Opts}}` to a live distinct GL io_server
-    (`crates/dreamvm-bif-erlang/src/io_format.rs::forward_setopts_to_gl_or_store`
-    / `gl_io_server_target`); `standard_error`/`user` keep the per-process shim
-    (forwarding THEIR setopts to the GL deadlocks user_drv at boot). A second
-    gap surfaced once the expander reached the group:
-    `erlang:loaded/0` was unimplemented (`nif_error(undefined)`), crashing
-    `IEx.Autocomplete.match_modules/2` -- now implemented as the union of the
-    dispatch module_table, the code-server current generation, and the
-    preloaded set (`dispatch::runtime_code_loading`). Both are pinned by the
-    no-PTY differential `crates/dreamvm-cli/tests/dream_iex_tab_setopts_diff.rs`
-    (failing-first verified). iex TAB on `Enum` now renders
-    `Enum  Enumerable` identical to OTP over a real pty.
-  - **Output formatting -- NARROWED 2026-06-21 (residual, separate bug).** With
-    the freeze gone, iex rendering now matches OTP almost exactly over a pty
-    (prompt redraw, ANSI color, the result line's `\r\n` all byte-match). ONE
-    residual divergence remains: the newline written immediately BEFORE a fresh
-    prompt is emitted as bare `\n` on DREAM where OTP emits `\r\n`
-    (banner-to-prompt and result-to-next-prompt). In a real terminal this
-    staircases the prompt left-margin. The result line itself IS cooked to
-    `\r\n` correctly, so this is NOT the general `prim_tty` redraw -- it is the
-    specific prompt-preceding newline taking an output path that skips the
-    `\n`->`\r\n` cooking (`prim_tty.erl` cooks via `<<Bin/binary,13,10>>` at
-    line 736 + the `["\r\n",...]` joins; the banner/prompt newline appears to
-    reach DREAM's `prim_tty:write_nif` raw-stdout path uncooked). NEXT: trace
-    which `prim_tty` write op emits the pre-prompt `\n` and confirm whether
-    DREAM's `prim_tty` NIF write path needs the ONLCR-equivalent cooking that
-    OTP's does in `.beam`. Bounded repro: the pty driver in
-    `dream_iex_tab_setopts_diff`'s sibling investigation (type `1 + 1`<Enter>,
-    diff the raw byte stream vs OTP iex).
-  iex's TAB freeze (the #1 blocker) is resolved; the residual prompt-CR is the
-  remaining interactive-stack item and shares the `prim_tty` output seam.
 - **LiveDashboard OS-data page full web-boot acceptance smoke.** The
   `os_mon` native backend + the `:os_mon` application no-op are closed
   (O-1..O-6; the `os_mon_callback/0` MFA sequence returns real data

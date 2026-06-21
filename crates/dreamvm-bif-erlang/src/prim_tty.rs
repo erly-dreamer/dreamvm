@@ -82,6 +82,7 @@
 
 use std::any::Any;
 use std::os::fd::BorrowedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_error::Exception;
@@ -135,6 +136,55 @@ fn err_tuple(reason: Term) -> Term {
 
 fn ok_tuple(value: Term) -> Term {
     Term::tuple(vec![atom_ok(), value])
+}
+
+// ---------------------------------------------------------------------------
+// Raw-output ONLCR cooking for the direct-to-stdout fast path
+// ---------------------------------------------------------------------------
+
+/// Set once `tty_init/2` puts the output tty into raw mode (clearing
+/// `OPOST`). While true, anything DREAM writes straight to host stdout
+/// (the `io_format` fast path, which bypasses `user_drv`/`prim_tty`) must
+/// translate `\n` -> `\r\n` itself, because the kernel's `ONLCR` is no
+/// longer doing it. Cleared when raw mode is restored on Drop / close.
+///
+/// In OTP the same `\n` -> `\r\n` translation happens inside
+/// `prim_tty:insert_buf` (`lib/kernel/src/prim_tty.erl`, the
+/// `NLCR =:= $\n` clause) because the interactive shell's output flows
+/// through `user_drv` -> `prim_tty`. DREAM's fast path short-circuits that
+/// device, so without this the result/echo lines staircase: every `\n`
+/// drops a line without returning the cursor to column 0.
+static TTY_RAW_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+/// Translate `\n` -> `\r\n` for bytes written directly to host stdout while
+/// the output tty is in raw mode (OPOST cleared). A `\n` already preceded by
+/// `\r` is left untouched, mirroring the terminal `ONLCR` map (NL -> CR-NL)
+/// so an existing `\r\n` is not doubled into `\r\r\n`.
+///
+/// When raw mode is not active (headless daemon, pipes, files, `-noshell`),
+/// the bytes pass through unchanged: either the kernel tty layer still owns
+/// `ONLCR`, or the sink is not a terminal at all and a synthetic `\r` would
+/// corrupt the output.
+pub fn cook_stdout_nl(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    onlcr(bytes, TTY_RAW_OUTPUT.load(Ordering::Relaxed))
+}
+
+/// The pure ONLCR transform, parameterised on `raw` so it is testable without
+/// the process-global flag. `raw == false` is an identity pass-through.
+fn onlcr(bytes: &[u8], raw: bool) -> std::borrow::Cow<'_, [u8]> {
+    if !raw || !bytes.contains(&b'\n') {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 8);
+    let mut prev = 0u8;
+    for &b in bytes {
+        if b == b'\n' && prev != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(b);
+        prev = b;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +267,9 @@ impl ErasedResource for ShellState {
             let _ = termios::tcsetattr(self.fd_out(), OptionalActions::Drain, &t);
         }
         *active = false;
+        // OPOST is restored; the kernel owns NL -> CR-NL again, so the
+        // fast-path stops cooking.
+        TTY_RAW_OUTPUT.store(false, Ordering::Relaxed);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -242,6 +295,7 @@ impl Drop for ShellState {
         };
         if let Some(t) = restore {
             let _ = termios::tcsetattr(self.fd_out(), OptionalActions::Drain, &t);
+            TTY_RAW_OUTPUT.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -383,6 +437,10 @@ pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception
                     rustix::fs::fcntl_setfl(state.fd_in(), flags | rustix::fs::OFlags::NONBLOCK);
             }
             *state.raw_active.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            // OPOST is now cleared on this output fd, so the kernel no longer
+            // maps NL -> CR-NL. The direct-to-stdout fast path must cook `\n`
+            // itself from here on (see `cook_stdout_nl`).
+            TTY_RAW_OUTPUT.store(true, Ordering::Relaxed);
         }
 
         Ok(atom_ok())
@@ -1157,6 +1215,42 @@ mod tests {
         };
         assert_eq!(a.atom().as_str(), "ok");
         &elems[1]
+    }
+
+    #[test]
+    fn onlcr_cooks_bare_newline_when_raw() {
+        // The interactive result/prompt path: a lone `\n` becomes `\r\n` so the
+        // cursor returns to column 0 (no staircase). Mirrors OTP's prim_tty
+        // `insert_buf` NL->CRLF translation that DREAM's fast path bypasses.
+        assert_eq!(onlcr(b"2\n", true).as_ref(), b"2\r\n");
+        assert_eq!(
+            onlcr(b"\x1b[33m2\x1b[0m\n", true).as_ref(),
+            b"\x1b[33m2\x1b[0m\r\n"
+        );
+        // Multiple newlines each get a CR.
+        assert_eq!(onlcr(b"a\nb\nc", true).as_ref(), b"a\r\nb\r\nc");
+    }
+
+    #[test]
+    fn onlcr_does_not_double_existing_crlf() {
+        // An already-cooked `\r\n` (e.g. the key-echo path) must stay `\r\n`,
+        // never become `\r\r\n` -- the ONLCR map leaves a `\n` preceded by `\r`
+        // alone.
+        assert_eq!(onlcr(b"1+1\r\n", true).as_ref(), b"1+1\r\n");
+        assert_eq!(onlcr(b"a\r\nb\n", true).as_ref(), b"a\r\nb\r\n");
+    }
+
+    #[test]
+    fn onlcr_passthrough_when_not_raw() {
+        // Headless daemon / pipes / files / -noshell: the kernel tty layer (or
+        // no tty at all) owns ONLCR, so the fast path must not synthesise a CR.
+        assert_eq!(onlcr(b"2\n", false).as_ref(), b"2\n");
+        assert_eq!(onlcr(b"a\nb\n", false).as_ref(), b"a\nb\n");
+        // No newline at all is a borrowed identity regardless of raw.
+        assert!(matches!(
+            onlcr(b"plain", true),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
