@@ -2411,13 +2411,16 @@ fn bif_spawn_monitor_3(
 /// Same for processes whose signal queue carries an unprocessed exit
 /// signal.
 ///
-/// DREAM has no trap-and-sync primitive at this BIF layer, so we
-/// approximate: a process in `ProcessStatus::Exiting(_)` is treated
-/// as not-alive (returns `false`). The cleanup is in flight; an
-/// observer racing with the exit sees the post-sync answer
-/// immediately rather than the pre-sync one. Matches the practical
-/// observable behaviour OTP exposes to callers, modulo the no-trap
-/// short-cut.
+/// DREAM has no trap-and-sync primitive at this BIF layer, so
+/// `ProcessTable::is_alive_observed` pre-computes the post-drain answer:
+/// a process in `ProcessStatus::Exiting(_)` is not-alive, and -- matching
+/// OTP's signal-order discipline -- a process that is still nominally
+/// runnable but carries an unprocessed *fatal* exit signal in its queue
+/// (the `ERTS_PSFLG_SIG_Q` trap-out branch of `is_process_alive_1`) also
+/// reports `false`, because draining that queued exit kills it before the
+/// alive-request would be answered. This closes the race where an observer
+/// running synchronously after a linked parent exits would otherwise see a
+/// stale-`true` for a process about to die from the parent's link-exit.
 ///
 /// Remote pids (different node) return `false`.  OTP checks if the
 /// remote node is reachable, then performs a synchronous
@@ -2449,7 +2452,7 @@ fn bif_is_process_alive(
         ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let atom_name = if table.is_alive(&pid) {
+    let atom_name = if table.is_alive_observed(&pid) {
         "true"
     } else {
         "false"
@@ -8909,7 +8912,13 @@ fn bif_erts_internal_is_process_alive_2(
         return Err(Exception::badarg_no_interner());
     }
 
-    let alive = table.is_alive(&target_erl);
+    // Observed liveness, not the raw status flag: in OTP this request is
+    // delivered THROUGH the target's signal queue, so an earlier queued exit is
+    // processed first and a doomed target answers `false`
+    // (`erl_bif_info.c:4049` -> `erts_proc_sig_send_is_alive_request`). DREAM
+    // resolves synchronously, so `is_alive_observed` pre-computes that same
+    // post-drain answer (see `ProcessTable::is_alive_observed`).
+    let alive = table.is_alive_observed(&target_erl);
     let result_atom = if alive {
         cached_atom!("true")
     } else {

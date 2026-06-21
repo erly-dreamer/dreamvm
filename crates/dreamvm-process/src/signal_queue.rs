@@ -414,6 +414,77 @@ impl SignalQueue {
         self.high_prio.len() + self.inner.len()
     }
 
+    /// Returns `true` if a queued exit signal would terminate the owner when it
+    /// next drains, given the owner's current `trap_exit` flag.
+    ///
+    /// This models OTP's `is_process_alive/1` signal-order discipline
+    /// (`erl_bif_info.c:4078`): when the inspected process has signals
+    /// enqueued, OTP does not read its liveness flag directly -- it routes the
+    /// alive-request *through* the signal queue so any earlier exit signal is
+    /// processed first. If that exit kills the process, the alive-request that
+    /// follows observes a dead process and the BIF answers `false`.
+    ///
+    /// We do not own a trap-and-sync primitive at the BIF layer, so we
+    /// pre-compute the outcome here: scan the queue in drain order
+    /// (high-priority kills first, then FIFO) for the first `Signal::Exit` and
+    /// decide whether it is fatal. The decision mirrors `deliver_exit_signal`
+    /// (`signal_queue.rs` module table):
+    ///
+    /// | reason     | link_exit | trap_exit | fatal? |
+    /// |------------|-----------|-----------|--------|
+    /// | normal     | any       | false     | no (silently consumed, unless normal_kills) |
+    /// | normal     | any       | true      | no (becomes a message) |
+    /// | abnormal   | any       | false     | YES |
+    /// | abnormal   | any       | true      | no (becomes a message) |
+    /// | kill       | false     | any       | YES (direct kill bypasses trap_exit) |
+    /// | kill       | true      | true      | no (trappable, becomes a message) |
+    /// | kill       | true      | false     | YES |
+    ///
+    /// Only the FIRST exit signal in drain order matters: once it is fatal the
+    /// process is dead before any later signal (or the synthetic alive-request)
+    /// is reached. A non-fatal exit (trapped, or a silently-consumed normal) is
+    /// drained without dying, so the scan continues past it.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_info.c:4078` (the
+    /// `ERTS_PSFLG_SIG_Q` branch of `is_process_alive_1`).
+    pub fn pending_fatal_exit(&self, trap_exit: bool) -> bool {
+        // Drain order: high-priority kills, then the normal FIFO.
+        for sig in self.high_prio.iter().chain(self.inner.iter()) {
+            if let Signal::Exit {
+                reason,
+                link_exit,
+                normal_kills,
+                ..
+            } = sig
+            {
+                match reason {
+                    // Normal exit: only fatal via the `exit(self, normal)`
+                    // suicide quirk (`normal_kills`) against a non-trapping
+                    // owner. Otherwise inert -- keep scanning.
+                    ExitReason::Normal => {
+                        if *normal_kills && !trap_exit {
+                            return true;
+                        }
+                    }
+                    // Abnormal exit: fatal unless trapped.
+                    ExitReason::Abnormal(_) => {
+                        if !trap_exit {
+                            return true;
+                        }
+                    }
+                    // Kill: a direct `exit/2` kill bypasses trap_exit and is
+                    // always fatal; a link-propagated kill is trappable.
+                    ExitReason::Kill => {
+                        if !*link_exit || !trap_exit {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`.
     ///
     /// Called by `demonitor(Ref, [flush])` to scrub an in-flight
@@ -718,6 +789,82 @@ mod tests {
             "link-propagated kill must follow in FIFO order"
         );
         assert!(q.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // pending_fatal_exit: drives is_process_alive/1 observed-liveness
+    // -----------------------------------------------------------------------
+
+    fn exit_sig(reason: ExitReason, link_exit: bool, normal_kills: bool) -> Signal {
+        Signal::Exit {
+            from: make_pid(),
+            reason,
+            link_exit,
+            normal_kills,
+            trace_token: None,
+        }
+    }
+
+    #[test]
+    fn pending_fatal_exit_truth_table() {
+        // (reason, link_exit, normal_kills, trap_exit) -> fatal?
+        // Mirrors the deliver_exit_signal table documented on the method.
+        let int = || ExitReason::Abnormal(Term::from(1i64));
+
+        // abnormal, non-trapping -> fatal
+        let mut q = SignalQueue::new();
+        q.push(exit_sig(int(), true, false));
+        assert!(q.pending_fatal_exit(false));
+        // abnormal, trapping -> not fatal (becomes a message)
+        assert!(!q.pending_fatal_exit(true));
+
+        // normal exit -> never fatal (silently consumed / becomes a message)
+        let mut q = SignalQueue::new();
+        q.push(exit_sig(ExitReason::Normal, true, false));
+        assert!(!q.pending_fatal_exit(false));
+        assert!(!q.pending_fatal_exit(true));
+
+        // normal exit with the exit(self, normal) suicide quirk -> fatal only
+        // against a non-trapping owner.
+        let mut q = SignalQueue::new();
+        q.push(exit_sig(ExitReason::Normal, false, true));
+        assert!(q.pending_fatal_exit(false));
+        assert!(!q.pending_fatal_exit(true));
+
+        // direct kill (link_exit=false) -> fatal regardless of trap_exit
+        let mut q = SignalQueue::new();
+        q.push(exit_sig(ExitReason::Kill, false, false));
+        assert!(q.pending_fatal_exit(false));
+        assert!(q.pending_fatal_exit(true));
+
+        // link-propagated kill -> trappable: fatal only when not trapping
+        let mut q = SignalQueue::new();
+        q.push(exit_sig(ExitReason::Kill, true, false));
+        assert!(q.pending_fatal_exit(false));
+        assert!(!q.pending_fatal_exit(true));
+    }
+
+    #[test]
+    fn pending_fatal_exit_empty_and_non_exit_signals() {
+        // Empty queue: nothing fatal.
+        let q = SignalQueue::new();
+        assert!(!q.pending_fatal_exit(false));
+
+        // A non-Exit signal (e.g. a Link request) does not kill.
+        let mut q = SignalQueue::new();
+        q.push(Signal::Link { from: make_pid() });
+        assert!(!q.pending_fatal_exit(false));
+
+        // A non-fatal normal exit followed by a fatal abnormal exit: the scan
+        // must continue past the inert normal and find the abnormal.
+        let mut q = SignalQueue::new();
+        q.push(exit_sig(ExitReason::Normal, true, false));
+        q.push(exit_sig(
+            ExitReason::Abnormal(Term::from(2i64)),
+            true,
+            false,
+        ));
+        assert!(q.pending_fatal_exit(false));
     }
 
     // -----------------------------------------------------------------------

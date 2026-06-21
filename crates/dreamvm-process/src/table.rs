@@ -2703,6 +2703,32 @@ impl ProcessTable {
         }
     }
 
+    /// Liveness as observed by `erlang:is_process_alive/1`, honouring queued
+    /// exit signals the target has not drained yet.
+    ///
+    /// `is_alive` reads the status flag directly. That is correct for an
+    /// already-`Exiting` process, but it over-reports `true` for a process that
+    /// is still nominally runnable yet carries an unprocessed *fatal* exit
+    /// signal in its queue (e.g. the link-propagated `:shutdown` a just-exited
+    /// parent left behind). OTP's `is_process_alive_1` routes the alive-request
+    /// *through* the target's signal queue precisely so that earlier exit
+    /// signal is processed first; the observer then sees the post-drain answer
+    /// (`false`). We model that without a trap-and-sync primitive: if the target
+    /// is otherwise alive but a queued exit would kill it on its next drain,
+    /// report `false`.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_info.c:4078`
+    /// (`is_process_alive_1`, the `ERTS_PSFLG_SIG_Q` trap-out branch).
+    pub fn is_alive_observed(&self, pid: &ErlPid) -> bool {
+        let Some(proc) = self.get(pid) else {
+            return false;
+        };
+        if !self.is_alive(pid) {
+            return false;
+        }
+        !proc.signal_queue.pending_fatal_exit(proc.flags.trap_exit)
+    }
+
     /// Number of live processes.
     pub fn len(&self) -> usize {
         self.processes.len()
@@ -5315,6 +5341,82 @@ mod tests {
         assert!(
             matches!(t.get(&b).unwrap().status, ProcessStatus::Exiting(_)),
             "b must be Exiting after draining the link-exit"
+        );
+    }
+
+    /// `is_process_alive/1` observed-liveness must honour a queued, undrained
+    /// link-exit. After a linked parent exits abnormally, the child is still
+    /// nominally `Runnable` (the kill is deferred to its next signal drain), so
+    /// the raw `is_alive` flag reads `true`. OTP routes the alive-request
+    /// through the child's signal queue (`erl_bif_info.c:4078`), so the queued
+    /// fatal exit is processed first and the observer sees `false`.
+    /// `is_alive_observed` must report that post-drain answer.
+    ///
+    /// Failing-first: before the fix, `is_process_alive/1` read `is_alive`
+    /// directly and returned `true` for the about-to-die child, so an
+    /// ExUnit `on_exit(fn -> if Process.alive?(pid), do: stop(pid) end)` ran
+    /// `stop` and the late `:shutdown` link-exit raced the stop -- the exact
+    /// divergence the `fleet` integration fixture's statem suite surfaced.
+    #[test]
+    fn observed_alive_is_false_for_a_queued_fatal_link_exit() {
+        let mut t = table();
+        let a = t.spawn(SpawnOpts::default());
+        let b = t.spawn(SpawnOpts::default());
+        t.link(&a, &b);
+
+        // Parent exits :shutdown (non-normal). b gets a queued link-exit but is
+        // not yet Exiting.
+        t.exit_process(
+            &a,
+            ExitReason::Abnormal(Term::atom(
+                erly_symbols::Atom::from_utf8(b"shutdown").unwrap(),
+            )),
+        );
+
+        // Raw status flag still says alive (the kill is deferred).
+        assert!(
+            t.is_alive(&b),
+            "precondition: b is still Runnable with the kill deferred"
+        );
+        assert!(
+            t.get(&b).unwrap().has_pending_signals(),
+            "precondition: b carries the queued link-exit"
+        );
+
+        // Observed liveness must match OTP: b is doomed, so report false.
+        assert!(
+            !t.is_alive_observed(&b),
+            "is_process_alive/1 must observe the queued fatal link-exit as dead"
+        );
+
+        // After draining, raw and observed agree (both dead).
+        assert!(drain_one_exit(&mut t, &b), "b dies on drain");
+        assert!(!t.is_alive(&b));
+        assert!(!t.is_alive_observed(&b));
+    }
+
+    /// The mirror case: a `trap_exit` child survives the same link-exit (it
+    /// becomes an `{'EXIT', ...}` message), so observed-liveness stays `true`.
+    /// This guards against over-reporting `false` -- the fix must only suppress
+    /// liveness for exits that actually kill.
+    #[test]
+    fn observed_alive_is_true_for_a_trapped_link_exit() {
+        let mut t = table();
+        let a = t.spawn(SpawnOpts::default());
+        let b = t.spawn(SpawnOpts::default());
+        t.link(&a, &b);
+        t.get_mut(&b).unwrap().flags.trap_exit = true;
+
+        t.exit_process(&a, ExitReason::Abnormal(Term::from(7i64)));
+
+        assert!(
+            t.get(&b).unwrap().has_pending_signals(),
+            "precondition: b carries the queued link-exit"
+        );
+        // A trapping process turns the exit into a message and lives on.
+        assert!(
+            t.is_alive_observed(&b),
+            "a trapped link-exit must not suppress observed liveness"
         );
     }
 
