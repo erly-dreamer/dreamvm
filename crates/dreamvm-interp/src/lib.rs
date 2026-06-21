@@ -13343,7 +13343,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Non-erlang BIF reached via a dynamic-apply site: synthesise the MFA
         // frame so the apply boundary still names the resolved function (the
         // direct CallExt path keeps its interpreted caller frame as the top).
-        if site.wraps_apply_top_frame() {
+        //
+        // The reason-raisers (`error/1,2,3`, `exit/1`, `throw/1`) are the
+        // exception: OTP's `save_stacktrace` does `goto non_bif_stacktrace` for
+        // them (beam_common.c:907-924), so they never appear in their own
+        // trace -- the top frame is the *caller* (e.g. `erl_eval:do_apply/7`),
+        // not `{erlang, error, [Reason]}`. `error/2`'s arglist substitution
+        // into the caller frame is handled by the EXF_ARGLIST path, not here.
+        if site.wraps_apply_top_frame() && !is_reason_bif {
             let atom = |s: &str| {
                 Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
             };
