@@ -191,10 +191,18 @@ fn interp_oracle_passes() {
         // Some fixtures call into OTP stdlib modules not in the harness baseline
         // (otp/lists and otp/maps). Load extras before the fixture so CallExt
         // dispatch resolves them at call time without a code-path lookup.
-        if fixture_name == "json_decode_unicode" || fixture_name == "json_differential" {
+        if fixture_name == "json_decode_unicode"
+            || fixture_name == "json_differential"
+            || fixture_name == "json_encode2_decode3"
+        {
             harness
                 .load_fixture("otp/json")
                 .expect("otp/json.beam must load for the json fixtures");
+        }
+        if fixture_name == "base64_differential" {
+            harness
+                .load_fixture("otp/base64")
+                .expect("otp/base64.beam must load for the base64_differential fixture");
         }
         // uri_string is pure Erlang (RFC 3986); load it + its pure-Erlang deps
         // (the BIF-backed callees -- erlang/lists/maps/inet -- resolve natively;

@@ -5,8 +5,8 @@
 # stale .beam files can be detected without re-running the OTP compiler.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-21T10:05:42Z"
-git_commit   = "331ebb759d1b7dc290061a4008484db89d11f6f0"
+generated_at = "2026-06-21T12:20:37Z"
+git_commit   = "cec5a7a79962e34a8c9599949216da5bf809cc62"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -20,6 +20,7 @@ b1b_badboot_driver = "a1e8d989ad1eec221bcef2d9fef02f5efc235b3e02c8e02abbc6e64ddc
 b1b_sup_app = "3ddcaea90ae18a8bcaacf9829c0451bb02e6afd58f452dbcef620347a6bcea08"
 b1b_teardown_app = "2a4839c19706df3c22123b4185c7701b304f0c6ee7af60c0ca97fb08fa8c391d"
 b1b_teardown_driver = "7ed3e3aa51ac790a8f3dfb0cc068b63ca5b4bf75a2ae87af7661b66dfa37101d"
+base64_differential = "30a511ea2e14126b0df6176fc5010f473955d541d53fe50db2f557cb0387d2f8"
 bif_reduction_cost = "f963ef515dd5a3e5f0e708372f3fc8b701504d33762c4f0d0c3fe3e4cbfdf415"
 bignum_arith = "920a229614cbbff71c93569badf31b84aad521913db6714e60a029f5be9b07e6"
 bignum_inline = "501051172dd357c6e90d7b8a87c7c59c2d8f1917e2e658be3509099483591f5b"
@@ -158,6 +159,7 @@ inets_probe = "7713bf59700714ce44215ed6e1b4f9659a41074973419bc9fd2214077b704c96"
 inets_with_active_check = "b25b4f1687693c374eff760649fbf364e18d8d8c5a7a3ae655e993491e4491b5"
 json_decode_unicode = "4607d2d9d73db41abc3996ce0244e41931d9387b0d153067df6c7cac35f56750"
 json_differential = "c05050020f9b6ac79d9c69090adf609e07af396d0acdd5cb44721df9a66003f4"
+json_encode2_decode3 = "66f81d920622c5c74d423de7c4112eb3c84e84e334a3f6b9fcf4eb261f0cf356"
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
 kill_uncatchable_in_receive = "af3ac07d48610a03061966240f605615133dfbdedb91144ccc4c53d448e760ff"
 logger_calls = "c73d6a0eae8fe41d861abca97b93ba54377961e15947ee7e80cf88ef98531c22"

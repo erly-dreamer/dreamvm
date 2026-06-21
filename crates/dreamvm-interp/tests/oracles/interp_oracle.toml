@@ -3231,3 +3231,469 @@ function = "normalize_host_case_bin"
 args = []
 expected_value = "<<104,116,116,112,58,47,47,104,111,115,116,47,112,97,116,104>>"
 scheduled = true
+
+# ---------------------------------------------------------------------------
+# base64_differential fixture: OTP `base64` (stdlib, pure Erlang) encode/
+# decode / mime_decode / string-variant / options differential.
+# Sweeps encode/1,2 (urlsafe alphabet + no-padding options), decode/1,2,
+# mime_decode/1, encode_to_string/1, decode_to_string/1,
+# mime_decode_to_string/1, round-trip identity, and the four distinct error
+# shapes (badarg / badarith / function_clause / missing_padding).
+#
+# `otp/base64.beam` (OTP 29.0.1 stdlib-8.0) is pre-loaded by oracle.rs.
+# All values OTP 29.0.1.
+#
+# OTP source: lib/stdlib/src/base64.erl
+#   encode/1,2, decode/1,2, mime_decode/1,2,
+#   encode_to_string/1,2, decode_to_string/1,2, mime_decode_to_string/1,2
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "base64_enc_empty"
+fixture = "base64_differential"
+function = "enc_empty"
+args = []
+expected_value = "<<>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc_1byte"
+fixture = "base64_differential"
+function = "enc_1byte"
+args = []
+expected_value = "<<65,81,61,61>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc_2byte"
+fixture = "base64_differential"
+function = "enc_2byte"
+args = []
+expected_value = "<<65,81,73,61>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc_3byte"
+fixture = "base64_differential"
+function = "enc_3byte"
+args = []
+expected_value = "<<65,81,73,68>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc_hello"
+fixture = "base64_differential"
+function = "enc_hello"
+args = []
+expected_value = "<<97,71,86,115,98,71,56,61>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc_man"
+fixture = "base64_differential"
+function = "enc_man"
+args = []
+expected_value = "<<84,87,70,117>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc_ma"
+fixture = "base64_differential"
+function = "enc_ma"
+args = []
+expected_value = "<<84,87,69,61>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc_m"
+fixture = "base64_differential"
+function = "enc_m"
+args = []
+expected_value = "<<84,81,61,61>>"
+scheduled = true
+
+# Standard alphabet: bytes 251,239 -> "++8=" (the `+` char is byte 43).
+[[entries]]
+name = "base64_enc_std_plus_char"
+fixture = "base64_differential"
+function = "enc_std_plus_char"
+args = []
+expected_value = "<<43,43,56,61>>"
+scheduled = true
+
+# Standard alphabet: bytes 239,255,254 -> "7//+" (the `/` char is byte 47).
+[[entries]]
+name = "base64_enc_std_slash_char"
+fixture = "base64_differential"
+function = "enc_std_slash_char"
+args = []
+expected_value = "<<55,47,47,43>>"
+scheduled = true
+
+# encode/2 urlsafe: `+` -> `-`, `/` -> `_` (bytes 43->45, 47->95).
+# 251,239 in standard is "++8=" (<<43,43,56,61>>); urlsafe is "--8=" (<<45,45,56,61>>).
+[[entries]]
+name = "base64_enc2_urlsafe"
+fixture = "base64_differential"
+function = "enc2_urlsafe"
+args = []
+expected_value = "<<45,45,56,61>>"
+scheduled = true
+
+# encode/2 padding => false: 1-byte input produces 2 output chars (no `=`).
+[[entries]]
+name = "base64_enc2_nopad_1byte"
+fixture = "base64_differential"
+function = "enc2_nopad_1byte"
+args = []
+expected_value = "<<65,81>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc2_nopad_2byte"
+fixture = "base64_differential"
+function = "enc2_nopad_2byte"
+args = []
+expected_value = "<<65,81,73>>"
+scheduled = true
+
+# 3-byte input = full group; no pad even in default mode.
+[[entries]]
+name = "base64_enc2_nopad_3byte"
+fixture = "base64_differential"
+function = "enc2_nopad_3byte"
+args = []
+expected_value = "<<65,81,73,68>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc2_urlsafe_nopad"
+fixture = "base64_differential"
+function = "enc2_urlsafe_nopad"
+args = []
+expected_value = "<<45,45,56>>"
+scheduled = true
+
+# Charlist input; output is still a binary.
+[[entries]]
+name = "base64_enc_string_input"
+fixture = "base64_differential"
+function = "enc_string_input"
+args = []
+expected_value = "<<97,71,86,115,98,71,56,61>>"
+scheduled = true
+
+[[entries]]
+name = "base64_dec_empty"
+fixture = "base64_differential"
+function = "dec_empty"
+args = []
+expected_value = "<<>>"
+scheduled = true
+
+[[entries]]
+name = "base64_dec_aaaa"
+fixture = "base64_differential"
+function = "dec_aaaa"
+args = []
+expected_value = "<<0,0,0>>"
+scheduled = true
+
+[[entries]]
+name = "base64_dec_hello"
+fixture = "base64_differential"
+function = "dec_hello"
+args = []
+expected_value = "<<104,101,108,108,111>>"
+scheduled = true
+
+[[entries]]
+name = "base64_dec_man"
+fixture = "base64_differential"
+function = "dec_man"
+args = []
+expected_value = "<<77,97,110>>"
+scheduled = true
+
+[[entries]]
+name = "base64_dec_ma_pad"
+fixture = "base64_differential"
+function = "dec_ma_pad"
+args = []
+expected_value = "<<77,97>>"
+scheduled = true
+
+[[entries]]
+name = "base64_dec_m_pad"
+fixture = "base64_differential"
+function = "dec_m_pad"
+args = []
+expected_value = "<<77>>"
+scheduled = true
+
+# Charlist input; output is still a binary.
+[[entries]]
+name = "base64_dec_string_input"
+fixture = "base64_differential"
+function = "dec_string_input"
+args = []
+expected_value = "<<104,101,108,108,111>>"
+scheduled = true
+
+# decode/2 urlsafe: "--8=" -> <<251,239>>.
+[[entries]]
+name = "base64_dec2_urlsafe"
+fixture = "base64_differential"
+function = "dec2_urlsafe"
+args = []
+expected_value = "<<251,239>>"
+scheduled = true
+
+# decode/2 no padding: "AQ" (unpadded) -> <<1>>.
+[[entries]]
+name = "base64_dec2_nopad"
+fixture = "base64_differential"
+function = "dec2_nopad"
+args = []
+expected_value = "<<1>>"
+scheduled = true
+
+[[entries]]
+name = "base64_dec2_urlsafe_nopad"
+fixture = "base64_differential"
+function = "dec2_urlsafe_nopad"
+args = []
+expected_value = "<<251,239>>"
+scheduled = true
+
+[[entries]]
+name = "base64_mime_spaces"
+fixture = "base64_differential"
+function = "mime_spaces"
+args = []
+expected_value = "<<104,101,108,108,111>>"
+scheduled = true
+
+[[entries]]
+name = "base64_mime_newline"
+fixture = "base64_differential"
+function = "mime_newline"
+args = []
+expected_value = "<<104,101,108,108,111>>"
+scheduled = true
+
+[[entries]]
+name = "base64_mime_tab"
+fixture = "base64_differential"
+function = "mime_tab"
+args = []
+expected_value = "<<104,101,108,108,111>>"
+scheduled = true
+
+[[entries]]
+name = "base64_mime_empty"
+fixture = "base64_differential"
+function = "mime_empty"
+args = []
+expected_value = "<<>>"
+scheduled = true
+
+[[entries]]
+name = "base64_enc_to_str"
+fixture = "base64_differential"
+function = "enc_to_str"
+args = []
+expected_value = "[97,71,86,115,98,71,56,61]"
+scheduled = true
+
+[[entries]]
+name = "base64_dec_to_str"
+fixture = "base64_differential"
+function = "dec_to_str"
+args = []
+expected_value = "[104,101,108,108,111]"
+scheduled = true
+
+[[entries]]
+name = "base64_mime_dec_to_str"
+fixture = "base64_differential"
+function = "mime_dec_to_str"
+args = []
+expected_value = "[104,101,108,108,111]"
+scheduled = true
+
+[[entries]]
+name = "base64_rt_standard"
+fixture = "base64_differential"
+function = "rt_standard"
+args = []
+expected_value = "true"
+scheduled = true
+
+[[entries]]
+name = "base64_rt_urlsafe"
+fixture = "base64_differential"
+function = "rt_urlsafe"
+args = []
+expected_value = "true"
+scheduled = true
+
+[[entries]]
+name = "base64_rt_nopad"
+fixture = "base64_differential"
+function = "rt_nopad"
+args = []
+expected_value = "true"
+scheduled = true
+
+# Error shapes. All four distinct OTP 29 error reasons pinned.
+
+# Invalid byte at position 0 -> error:badarg.
+[[entries]]
+name = "base64_err_bad_input"
+fixture = "base64_differential"
+function = "err_bad_input"
+args = []
+expected_value = "{error,badarg}"
+scheduled = true
+
+# `A===` (1 char + 3 `=`) -> impossible padding -> error:badarith.
+[[entries]]
+name = "base64_err_bad_padding"
+fixture = "base64_differential"
+function = "err_bad_padding"
+args = []
+expected_value = "{error,badarith}"
+scheduled = true
+
+# Single-char input -> error:function_clause (no valid group to decode).
+[[entries]]
+name = "base64_err_too_short"
+fixture = "base64_differential"
+function = "err_too_short"
+args = []
+expected_value = "{error,function_clause}"
+scheduled = true
+
+# 7-char input (not a multiple of 4, no padding option) -> error:missing_padding.
+[[entries]]
+name = "base64_err_missing_padding"
+fixture = "base64_differential"
+function = "err_missing_padding"
+args = []
+expected_value = "{error,missing_padding}"
+scheduled = true
+
+# ---------------------------------------------------------------------------
+# json_encode2_decode3 fixture: `json:encode/2` (custom encoder callbacks)
+# and `json:decode/3` (custom decoder map callbacks) differential.
+# Extends json_differential.erl to the higher-order surfaces:
+#   encode/2 with custom atom / custom null / key_value_list / nested kv,
+#   decode/3 with proplist object / custom null / custom float / custom string
+#   / custom array / nested object+array / rest-tail shape.
+#
+# `otp/json.beam` (OTP 29.0.1) is pre-loaded by oracle.rs (same block as the
+# json_differential entries). All values OTP 29.0.1.
+#
+# OTP source: lib/stdlib/src/json.erl
+#   encode/2, encode_value/2, encode_key_value_list/2,
+#   decode/3, parse_decoder/3, #decode{} record.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "json_enc2_custom_atom"
+fixture = "json_encode2_decode3"
+function = "enc2_custom_atom"
+args = []
+expected_value = "<<34,104,101,108,108,111,34>>"
+scheduled = true
+
+[[entries]]
+name = "json_enc2_custom_null"
+fixture = "json_encode2_decode3"
+function = "enc2_custom_null"
+args = []
+expected_value = "<<110,117,108,108>>"
+scheduled = true
+
+[[entries]]
+name = "json_enc2_kv_list"
+fixture = "json_encode2_decode3"
+function = "enc2_kv_list"
+args = []
+expected_value = "<<123,34,97,34,58,49,44,34,98,34,58,91,116,114,117,101,93,125>>"
+scheduled = true
+
+[[entries]]
+name = "json_enc2_nested_kv"
+fixture = "json_encode2_decode3"
+function = "enc2_nested_kv"
+args = []
+expected_value = "<<123,34,111,117,116,101,114,34,58,123,34,105,110,110,101,114,34,58,52,50,125,125>>"
+scheduled = true
+
+[[entries]]
+name = "json_enc2_default_passthrough"
+fixture = "json_encode2_decode3"
+function = "enc2_default_passthrough"
+args = []
+expected_value = "<<91,49,44,116,114,117,101,44,110,117,108,108,44,34,120,34,93>>"
+scheduled = true
+
+[[entries]]
+name = "json_dec3_proplist"
+fixture = "json_encode2_decode3"
+function = "dec3_proplist"
+args = []
+expected_value = "[{<<97>>,1},{<<98>>,2}]"
+scheduled = true
+
+[[entries]]
+name = "json_dec3_null_custom"
+fixture = "json_encode2_decode3"
+function = "dec3_null_custom"
+args = []
+expected_value = "undefined"
+scheduled = true
+
+[[entries]]
+name = "json_dec3_float_custom"
+fixture = "json_encode2_decode3"
+function = "dec3_float_custom"
+args = []
+expected_value = "4"
+scheduled = true
+
+[[entries]]
+name = "json_dec3_string_custom"
+fixture = "json_encode2_decode3"
+function = "dec3_string_custom"
+args = []
+expected_value = "[104,101,108,108,111]"
+scheduled = true
+
+[[entries]]
+name = "json_dec3_array_custom"
+fixture = "json_encode2_decode3"
+function = "dec3_array_custom"
+args = []
+expected_value = "[1,2,3]"
+scheduled = true
+
+[[entries]]
+name = "json_dec3_nested"
+fixture = "json_encode2_decode3"
+function = "dec3_nested"
+args = []
+expected_value = "[{<<107>>,[1,2]}]"
+scheduled = true
+
+# decode/3 rest-tail: after decoding an integer, the trailing " rest" bytes
+# are returned as-is in the third tuple element.
+[[entries]]
+name = "json_dec3_rest_trailing"
+fixture = "json_encode2_decode3"
+function = "dec3_rest_trailing"
+args = []
+expected_value = "<<32,114,101,115,116>>"
+scheduled = true
