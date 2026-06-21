@@ -889,6 +889,27 @@ impl Exception {
         }
     }
 
+    /// Marks this exception uncatchable by setting `EXF_PANIC`.
+    ///
+    /// A panic-flagged exception bypasses every enclosing catch / try frame:
+    /// the dispatch loop propagates it straight to process termination. This is
+    /// the DREAM analogue of OTP's `EXF_PANIC` (`error.h`), set on a process
+    /// that an exit *signal* terminates -- a `kill` that bypassed `trap_exit`,
+    /// or any abnormal exit signal that kills a non-trapping process. OTP routes
+    /// those through `erts_set_self_exiting` directly, never consulting
+    /// `c_p->catches` (`erl_proc_sig_queue.c:4768-4782`), so a `try` around a
+    /// `receive` can never swallow the death.
+    #[must_use]
+    pub fn with_panic(mut self) -> Self {
+        self.flags = self.flags.with_bits(ExceptionFlags::FLAG_PANIC);
+        self
+    }
+
+    /// Returns `true` if this exception is marked uncatchable (`EXF_PANIC`).
+    pub fn is_panic(&self) -> bool {
+        self.flags.is_panic()
+    }
+
     // -----------------------------------------------------------------------
     // Conversion helpers
     // -----------------------------------------------------------------------
