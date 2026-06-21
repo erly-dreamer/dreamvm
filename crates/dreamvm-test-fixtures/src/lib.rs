@@ -725,6 +725,14 @@ static G3_STATEM_CC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_statem_cc_
 //   g6_statem_adv_state_enter     -- enter fires on init + state change only,
 //                                    not on keep_state.
 //   g6_statem_adv_repeat_state    -- repeat_state re-fires the enter callback.
+//   g6_statem_adv_stop_and_reply  -- {stop_and_reply, R, Replies, D} answers
+//                                    the call THEN terminates (terminate/3
+//                                    runs, the server is gone after).
+//   g6_statem_adv_enter_loop      -- gen_statem:enter_loop/4,5 turns a
+//                                    proc_lib process into a live state machine
+//                                    (anonymous + {local, Name}-registered).
+//   g6_statem_adv_format_status   -- map-form format_status/1 scrubs a secret
+//                                    from the Data section of sys:get_status/1.
 //
 // Each probe exports run/0 -> pass | <crash>.
 //
@@ -755,6 +763,12 @@ static G6_STATEM_ADV_STATE_ENTER_BEAM: &[u8] =
     include_bytes!("../fixtures/g6_statem_adv_state_enter.beam");
 static G6_STATEM_ADV_REPEAT_STATE_BEAM: &[u8] =
     include_bytes!("../fixtures/g6_statem_adv_repeat_state.beam");
+static G6_STATEM_ADV_STOP_AND_REPLY_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_stop_and_reply.beam");
+static G6_STATEM_ADV_ENTER_LOOP_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_enter_loop.beam");
+static G6_STATEM_ADV_FORMAT_STATUS_BEAM: &[u8] =
+    include_bytes!("../fixtures/g6_statem_adv_format_status.beam");
 
 /// Phoenix-Channel-like gen_statem composed stress probe: drives a single
 /// interleaved event sequence (postponed pushes + postponed await CALLS, a
@@ -1826,6 +1840,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g6_statem_adv_next_event_order" => G6_STATEM_ADV_NEXT_EVENT_ORDER_BEAM,
         "g6_statem_adv_state_enter" => G6_STATEM_ADV_STATE_ENTER_BEAM,
         "g6_statem_adv_repeat_state" => G6_STATEM_ADV_REPEAT_STATE_BEAM,
+        "g6_statem_adv_stop_and_reply" => G6_STATEM_ADV_STOP_AND_REPLY_BEAM,
+        "g6_statem_adv_enter_loop" => G6_STATEM_ADV_ENTER_LOOP_BEAM,
+        "g6_statem_adv_format_status" => G6_STATEM_ADV_FORMAT_STATUS_BEAM,
         // Scenario 1 (DREAM 2PC) rolling-upgrade sentinel.
         // v1: `which/0 -> v1`. v2: same module name, `which/0 -> v2`.
         "dreamvm_rolling_sentinel" => DREAMVM_ROLLING_SENTINEL_BEAM,
@@ -2178,13 +2195,16 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "g6_crash_intensity_driver",
         "g6_crash_intensity_sup",
         "g6_self_crasher",
+        "g6_statem_adv_enter_loop",
         "g6_statem_adv_event_timeout",
+        "g6_statem_adv_format_status",
         "g6_statem_adv_named_timeouts",
         "g6_statem_adv_next_event_order",
         "g6_statem_adv_postpone_order",
         "g6_statem_adv_repeat_state",
         "g6_statem_adv_state_enter",
         "g6_statem_adv_state_timeout",
+        "g6_statem_adv_stop_and_reply",
         "g6_statem_hef",
         "g6_statem_next_event",
         "g6_statem_postpone",
