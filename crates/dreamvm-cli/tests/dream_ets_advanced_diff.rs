@@ -1,0 +1,458 @@
+//! Differential sweep of ETS ADVANCED operations vs OTP 29.0.1.
+//!
+//! ETS runs as DREAM's native registry + match-spec engine (no `ets.beam` --
+//! the stdlib `ets.erl` forms are pure `nif_error(undef)` shims), so every
+//! divergence in the advanced surface routes straight into the DREAM
+//! `dreamvm-ets` BIF / match-spec / table engine. This test drives the whole
+//! stack end-to-end through `dream escript` (real bytecode: the escript body is
+//! compiled by the same toolchain on both sides, then the ETS BIFs execute
+//! natively) and asserts DREAM's printed result for each probe is byte-identical
+//! to OTP 29.0.1's `escript` on the same driver.
+//!
+//! The basic ETS path (new/insert/lookup/delete) is covered elsewhere; this
+//! sweep targets the advanced/edge surface where divergences hide.
+//!
+//! ## Surface covered
+//!
+//! - `update_counter/3,4`: threshold/`SetValue` wrap+clamp (positive and
+//!   negative increment), the `/4` default-object form (key absent -> insert
+//!   default with key overridden, then update), list-of-ops, and badarg shapes.
+//!   The `/4` default form is the regression lock for the missing-NIF gap.
+//! - `update_element/3,4`: single + list updates, the `/4` default-object form
+//!   (regression lock for the missing-NIF gap), keypos/out-of-range badarg.
+//! - `select_replace/2`: atomic CAS via match-spec, key-change badarg,
+//!   `ordered_set` + `bag` behaviour.
+//! - `select/3` + `match/3` + `match_object/3` continuation drain (paged to
+//!   exhaustion); `select_count/2`, `select_delete/2`, `match_delete/2`.
+//! - `ordered_set`: mixed-type term-compare iteration order, `first/last`,
+//!   `next/prev`, partially-bound keys, bound-range select, `select_reverse/2`.
+//! - `bag` / `duplicate_bag`: duplicate insert, `delete_object`, `member`.
+//! - `info/1,2`, `whereis/1`, `rename/2`, `setopts/2`.
+//! - `fun2ms` (compiled via the `ms_transform` parse-transform) feeding
+//!   `select/2` -- the match-spec it produces must run identically.
+//! - Error shapes: malformed match-spec body -> badarg (the regression lock for
+//!   the bare-Expr-body fix), dead-table ops -> badarg, type violations.
+//!
+//! ## Why differential, not golden
+//!
+//! The driver prints one `tag|term` line per probe. OTP runs live as a sanity
+//! gate (a baseline shift fails loudly) and DREAM must emit the identical lines.
+//! Every probe reduces its result to a deterministic, node-independent shape
+//! (lists sorted where order is unspecified, exceptions caught to a normalised
+//! `{error,Reason}`, continuations reduced to their drained page contents -- the
+//! opaque continuation term itself carries a node-local ref and is never
+//! printed).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The `mise`-pinned OTP install root. `None` when not installed (CI without
+/// `mise install` skips rather than fails).
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
+    otp_root.join("bin").join(name)
+}
+
+fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
+    bin
+}
+
+/// The ETS-advanced driver escript. Each probe prints exactly one `<tag>|<term>`
+/// line via `p/2`. The escript is compiled (`-mode(compile)`) so the
+/// `ms_transform` parse-transform expands `ets:fun2ms/1` at compile time on both
+/// VMs. Continuations are drained inside each probe; the opaque continuation
+/// term is never printed (it carries a node-local ref).
+const DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+-mode(compile).
+-include_lib("stdlib/include/ms_transform.hrl").
+
+main(_) ->
+    update_counter(),
+    update_element(),
+    select_replace(),
+    continuations(),
+    select_family(),
+    ordered_set(),
+    bags(),
+    table_info(),
+    fun2ms_select(),
+    errors(),
+    halt(0).
+
+%% Print one normalised result line. Exceptions collapse to {error,Reason}
+%% (the class is dropped: OTP raises error:badarg, the term shape is what we pin).
+p(Tag, F) ->
+    R = try F() catch _:E -> {error, E} end,
+    io:format("~s|~0p~n", [Tag, R]).
+
+%% ---- update_counter/3,4 ----
+update_counter() ->
+    p("uc_threshold_wrap", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {k, 5}),
+        R1 = ets:update_counter(T, k, {2, 10, 12, 0}),  %% 15 > 12 -> 0
+        R2 = ets:update_counter(T, k, {2, 3, 12, 99}),  %% 3 =< 12 -> 3
+        {R1, R2}
+    end),
+    p("uc_threshold_neg", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {k, 5}),
+        ets:update_counter(T, k, {2, -10, -3, 100})     %% -5 < -3 -> 100
+    end),
+    p("uc_default", fun() ->
+        T = ets:new(t, [set]),
+        R = ets:update_counter(T, k, {2, 1}, {k, 0}),   %% absent -> insert default
+        {R, ets:lookup(T, k)}
+    end),
+    p("uc_default_keyoverride", fun() ->
+        T = ets:new(t, [set]),
+        R = ets:update_counter(T, k, {2, 7}, {other, 0}),  %% default key overridden
+        {R, ets:lookup(T, k)}
+    end),
+    p("uc_default_present", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {k, 7}),
+        ets:update_counter(T, k, {2, 1}, {k, 0})        %% present -> default ignored
+    end),
+    p("uc_list_ops", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {k, 1, 2, 3}),
+        R = ets:update_counter(T, k, [{2, 10}, {3, 20}]),
+        {R, ets:lookup(T, k)}
+    end),
+    p("uc_missing_badarg", fun() ->
+        T = ets:new(t, [set]), ets:update_counter(T, missing, {2, 1})
+    end),
+    p("uc_notint_badarg", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {k, notint}),
+        ets:update_counter(T, k, {2, 1})
+    end).
+
+%% ---- update_element/3,4 ----
+update_element() ->
+    p("ue_list", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {k, 1, 2, 3}),
+        R = ets:update_element(T, k, [{2, a}, {4, c}]),
+        {R, ets:lookup(T, k)}
+    end),
+    p("ue_missing", fun() ->
+        T = ets:new(t, [set]), ets:update_element(T, k, {2, a})
+    end),
+    p("ue_default4_absent", fun() ->
+        T = ets:new(t, [set]),
+        R = ets:update_element(T, k, {2, a}, {k, x, y, z}),
+        {R, ets:lookup(T, k)}
+    end),
+    p("ue_default4_keyoverride", fun() ->
+        T = ets:new(t, [set]),
+        R = ets:update_element(T, kk, {2, a}, {other, x, y, z}),
+        {R, ets:lookup(T, kk)}
+    end),
+    p("ue_default4_present", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {p, 1, 2, 3}),
+        R = ets:update_element(T, p, {2, 9}, {p, 0, 0, 0}),
+        {R, ets:lookup(T, p)}
+    end),
+    p("ue_default4_posrange_badarg", fun() ->
+        T = ets:new(t, [set]),
+        ets:update_element(T, q, {5, a}, {q, 1, 2, 3})
+    end),
+    p("ue_keypos_badarg", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {k, 1}),
+        ets:update_element(T, k, {1, newkey})
+    end).
+
+%% ---- select_replace/2 atomic CAS ----
+select_replace() ->
+    p("sr_basic", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, [{a, 1}, {b, 2}, {c, 3}]),
+        N = ets:select_replace(T, [{{'$1', '$2'}, [{'>', '$2', 1}], [{{'$1', {'+', '$2', 100}}}]}]),
+        {N, lists:sort(ets:tab2list(T))}
+    end),
+    p("sr_keychange_badarg", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {a, 1}),
+        ets:select_replace(T, [{{'$1', '$2'}, [], [{{'$2', '$1'}}]}])
+    end),
+    p("sr_ordered", fun() ->
+        T = ets:new(t, [ordered_set]), ets:insert(T, [{1, x}, {2, y}, {3, z}]),
+        N = ets:select_replace(T, [{{'$1', '$2'}, [{'==', '$1', 2}], [{{'$1', replaced}}]}]),
+        {N, ets:tab2list(T)}
+    end),
+    p("sr_bag_badarg", fun() ->
+        T = ets:new(t, [bag]), ets:insert(T, [{a, 1}, {a, 2}]),
+        ets:select_replace(T, [{{'$1', '$2'}, [], [{{'$1', {'+', '$2', 1}}}]}])
+    end).
+
+%% ---- select/3 + match/3 + match_object/3 continuation drain ----
+drain(Init) ->
+    drain(Init, []).
+drain('$end_of_table', Acc) -> lists:reverse(Acc);
+drain({Page, Cont}, Acc) -> drain(ets:select(Cont), [Page | Acc]).
+
+drain_m('$end_of_table', Acc) -> lists:reverse(Acc);
+drain_m({Page, Cont}, Acc) -> drain_m(ets:match(Cont), [Page | Acc]).
+
+drain_mo('$end_of_table', Acc) -> lists:reverse(Acc);
+drain_mo({Page, Cont}, Acc) -> drain_mo(ets:match_object(Cont), [Page | Acc]).
+
+continuations() ->
+    p("sel3_pages", fun() ->
+        T = ets:new(t, [ordered_set]),
+        [ets:insert(T, {N, N * N}) || N <- lists:seq(1, 10)],
+        drain(ets:select(T, [{{'$1', '$2'}, [], ['$_']}], 3))
+    end),
+    p("sel3_eot", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {a, 1}),
+        drain(ets:select(T, [{'_', [], ['$_']}], 5))
+    end),
+    p("match3_pages", fun() ->
+        T = ets:new(t, [ordered_set]),
+        [ets:insert(T, {N, x}) || N <- lists:seq(1, 5)],
+        drain_m(ets:match(T, {'$1', '_'}, 2), [])
+    end),
+    p("match_object3_pages", fun() ->
+        T = ets:new(t, [ordered_set]),
+        [ets:insert(T, {N, x}) || N <- lists:seq(1, 5)],
+        drain_mo(ets:match_object(T, {'$1', '_'}, 2), [])
+    end).
+
+select_family() ->
+    p("select_count", fun() ->
+        T = ets:new(t, [set]),
+        [ets:insert(T, {N, N rem 2}) || N <- lists:seq(1, 10)],
+        ets:select_count(T, [{{'$1', '$2'}, [{'==', '$2', 0}], [true]}])
+    end),
+    p("select_delete", fun() ->
+        T = ets:new(t, [set]),
+        [ets:insert(T, {N, N}) || N <- lists:seq(1, 10)],
+        N = ets:select_delete(T, [{{'$1', '_'}, [{'>', '$1', 5}], [true]}]),
+        {N, lists:sort(ets:tab2list(T))}
+    end),
+    p("match_delete", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, [{a, 1}, {b, 2}, {a, 3}]),
+        ets:match_delete(T, {a, '_'}),
+        lists:sort(ets:tab2list(T))
+    end).
+
+%% ---- ordered_set specifics ----
+ordered_set() ->
+    p("os_order_mixed", fun() ->
+        T = ets:new(t, [ordered_set]),
+        Keys = [3, 1.0, a, "str", <<"bin">>, {tup}, [list], 2, 1],
+        [ets:insert(T, {K, v}) || K <- Keys],
+        [K || {K, _} <- ets:tab2list(T)]
+    end),
+    p("os_first_last", fun() ->
+        T = ets:new(t, [ordered_set]),
+        [ets:insert(T, {N, v}) || N <- [5, 2, 8, 1, 9]],
+        {ets:first(T), ets:last(T)}
+    end),
+    p("os_next_prev", fun() ->
+        T = ets:new(t, [ordered_set]),
+        [ets:insert(T, {N, v}) || N <- [1, 2, 3, 4, 5]],
+        {ets:next(T, 3), ets:prev(T, 3), ets:next(T, 5), ets:prev(T, 1)}
+    end),
+    p("os_partial_key", fun() ->
+        T = ets:new(t, [ordered_set]),
+        [ets:insert(T, {{a, N}, v}) || N <- [1, 2, 3]],
+        [ets:insert(T, {{b, N}, v}) || N <- [1, 2]],
+        ets:select(T, [{{{a, '$1'}, '_'}, [], ['$1']}])
+    end),
+    p("os_range_select", fun() ->
+        T = ets:new(t, [ordered_set]),
+        [ets:insert(T, {N, v}) || N <- lists:seq(1, 20)],
+        ets:select(T, [{{'$1', '_'}, [{'>=', '$1', 5}, {'=<', '$1', 10}], ['$1']}])
+    end),
+    p("os_select_reverse", fun() ->
+        T = ets:new(t, [ordered_set]),
+        [ets:insert(T, {N, v}) || N <- lists:seq(1, 5)],
+        ets:select_reverse(T, [{{'$1', '_'}, [], ['$1']}])
+    end).
+
+%% ---- bag / duplicate_bag ----
+bags() ->
+    p("bag_insert_dup", fun() ->
+        T = ets:new(t, [bag]), ets:insert(T, [{a, 1}, {a, 2}, {a, 1}]),
+        lists:sort(ets:lookup(T, a))
+    end),
+    p("dbag_insert_dup", fun() ->
+        T = ets:new(t, [duplicate_bag]), ets:insert(T, [{a, 1}, {a, 2}, {a, 1}]),
+        ets:lookup(T, a)
+    end),
+    p("bag_delete_object", fun() ->
+        T = ets:new(t, [bag]), ets:insert(T, [{a, 1}, {a, 2}, {a, 3}]),
+        ets:delete_object(T, {a, 2}),
+        lists:sort(ets:lookup(T, a))
+    end),
+    p("bag_member", fun() ->
+        T = ets:new(t, [bag]), ets:insert(T, [{a, 1}, {a, 2}]),
+        {ets:member(T, a), ets:member(T, z)}
+    end).
+
+%% ---- info / whereis / rename / setopts ----
+table_info() ->
+    p("info_set", fun() ->
+        T = ets:new(named_t, [set, named_table, {keypos, 1}, public]),
+        ets:insert(T, [{a, 1}, {b, 2}]),
+        {ets:info(T, size), ets:info(T, type), ets:info(T, keypos),
+         ets:info(T, protection), ets:info(T, named_table),
+         ets:info(T, compressed), is_integer(ets:info(T, memory))}
+    end),
+    p("info_undefined", fun() ->
+        ets:info(nonexistent_table_xyz)
+    end),
+    p("whereis", fun() ->
+        ets:new(wt, [named_table]),
+        {is_reference(ets:whereis(wt)), ets:whereis(no_such_table_abc)}
+    end),
+    p("rename", fun() ->
+        ets:new(oldname, [named_table]), ets:insert(oldname, {x, 1}),
+        New = ets:rename(oldname, newname),
+        {New, ets:lookup(newname, x)}
+    end),
+    p("setopts_heir_none", fun() ->
+        T = ets:new(t, [public]), ets:setopts(T, {heir, none})
+    end),
+    %% safe_fixtable is a no-op for traversal (DREAM snapshots), but the logical
+    %% fixation state must still be visible through info/2. Reduce the
+    %% non-portable pieces (the now/monotonic time + the local pid) to a shape.
+    p("info_fixed_state", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, [{a, 1}]),
+        Unfixed = {ets:info(T, fixed), ets:info(T, safe_fixed),
+                   ets:info(T, safe_fixed_monotonic_time)},
+        ets:safe_fixtable(T, true),
+        FixedShape = case {ets:info(T, fixed), ets:info(T, safe_fixed),
+                           ets:info(T, safe_fixed_monotonic_time)} of
+            {true, {{_, _, _}, [{P, 1}]}, {Mono, [{P, 1}]}}
+              when is_pid(P), is_integer(Mono) -> fixed_ok;
+            Other -> {bad, Other}
+        end,
+        ets:safe_fixtable(T, false),
+        Refixed = {ets:info(T, fixed), ets:info(T, safe_fixed)},
+        {Unfixed, FixedShape, Refixed}
+    end).
+
+%% ---- fun2ms feeding select ----
+fun2ms_select() ->
+    p("fun2ms_guard", fun() ->
+        T = ets:new(t, [set]),
+        [ets:insert(T, {N, N * 2}) || N <- lists:seq(1, 5)],
+        MS = ets:fun2ms(fun({K, V}) when V > 4 -> {K, V} end),
+        lists:sort(ets:select(T, MS))
+    end),
+    p("fun2ms_dollar", fun() ->
+        T = ets:new(t, [ordered_set]),
+        [ets:insert(T, {N, v}) || N <- lists:seq(1, 6)],
+        MS = ets:fun2ms(fun({K, _}) when K rem 2 =:= 0 -> K end),
+        ets:select(T, MS)
+    end).
+
+%% ---- error shapes ----
+errors() ->
+    p("dead_table_badarg", fun() ->
+        T = ets:new(t, [set]), ets:delete(T), ets:insert(T, {a, 1})
+    end),
+    p("bad_matchspec_body_badarg", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {a, 1}),
+        ets:select(T, [{'_', [], not_a_list}])
+    end),
+    p("bad_matchspec_int_badarg", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {a, 1}),
+        ets:select(T, [{'_', [], 5}])
+    end),
+    p("empty_matchspec", fun() ->
+        T = ets:new(t, [set]), ets:insert(T, {a, 1}),
+        ets:select(T, [])
+    end).
+"#;
+
+/// Write the driver to a temp `.escript` and `chmod +x` it.
+fn write_driver() -> PathBuf {
+    let mut p = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    p.push(format!(
+        "dream-ets-adv-{}-{nanos}.escript",
+        std::process::id()
+    ));
+    std::fs::write(&p, DRIVER).expect("write driver escript");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = std::fs::metadata(&p).expect("stat driver").permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&p, perm).expect("chmod driver");
+    }
+    p
+}
+
+/// Run the driver under `bin` (prefixing `escript` for the dream subcommand) and
+/// return the `tag|term` result lines, in driver order. A result line is exactly
+/// `<tag>|<term>` where `<tag>` is a non-empty lowercase / digit / underscore
+/// token, which filters out any boot or compiler chatter.
+fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
+    let out = Command::new(bin)
+        .args(prefix_args)
+        .arg(script)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn ets-advanced driver");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| {
+            l.split_once('|').is_some_and(|(tag, _)| {
+                !tag.is_empty()
+                    && tag
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+        })
+        .map(|l| l.to_string())
+        .collect()
+}
+
+/// Every advanced ETS operation in the driver produces a byte-identical result
+/// on DREAM (`dream escript` -- native `dreamvm-ets` engine) and OTP 29.0.1
+/// (`escript`). OTP runs live as a sanity gate; a baseline drift fails loudly
+/// rather than silently re-pinning.
+///
+/// This is the regression lock for the `update_counter/4` and `update_element/4`
+/// default-object NIF forms (previously `{error,undef}` -- absent from the BIF
+/// table), and for the match-spec body validation fix (a non-list body such as
+/// `not_a_list` / `5` must raise `badarg`, not silently succeed as a bare
+/// expression). It also pins `select_replace/2` atomicity, `update_counter`
+/// threshold wrap/clamp, `ordered_set` mixed-type iteration order, the chunked
+/// `select/3` + `match/3` + `match_object/3` continuation drain, and `fun2ms`
+/// match-spec compilation through `select/2`.
+#[test]
+fn dream_ets_advanced_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_ets_advanced_matches_otp requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_driver();
+
+    let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert!(
+        otp_lines.len() >= 40,
+        "sanity: OTP 29.0.1 ETS driver emitted too few lines ({}); the driver \
+         likely failed before completing -- output:\n{}",
+        otp_lines.len(),
+        otp_lines.join("\n")
+    );
+
+    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    let _ = std::fs::remove_file(&script);
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM ETS advanced-op result diverged from OTP 29.0.1 \
+         (a divergence routes into the DREAM ETS BIF / match-spec / table engine)"
+    );
+}
