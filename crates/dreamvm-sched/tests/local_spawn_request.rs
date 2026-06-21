@@ -456,3 +456,185 @@ fn local_spawn_request_improper_arglist_returns_badarg_atom() {
         "improper arg list must make the BIF return the `badarg` atom, got {value:?}"
     );
 }
+
+/// Resilience + BEAM-compat: the legacy two-tuple `spawn({M, F})` form must
+/// NOT panic the interpreter, and the spawned child must exit with the exact
+/// OTP 29.0.1 reason.
+///
+/// OTP `erlang.erl` lowers `spawn({M,F}=MF) when is_atom(M), is_atom(F)` to
+/// `erlang:spawn(erlang, apply, [MF, []])`, so the child runs
+/// `erlang:apply({M,F}, [])`. A 2-tuple is not a fun, so `apply/2` raises
+/// `error:{badfun, {M,F}}` with the stacktrace `[{erlang, apply, 2, []}]`.
+/// Probed live against OTP 29.0.1 (`spawn_opt({mymod, worker}, [monitor])`):
+///
+/// ```text
+/// {child_down_reason, {{badfun,{mymod,worker}}, [{erlang,apply,2,[]}]}}
+/// ```
+///
+/// Regression guard: DREAM previously accepted `{M,F}` as a direct
+/// `M:F/0` dispatch (`SpawnIntent::mfa(M, F, [])`), which routed the child
+/// into a path that tripped the interpreter's `try_case` debug-assert
+/// (`try_case entered with a live X[0]`) -- a HOST PANIC on user bytecode,
+/// violating the resilience discipline (a crashing VM is worse than a typed
+/// child exit). This test drives the full scheduler in `cargo test` (panics
+/// are not swallowed here), so a regression to the panic path reds loudly.
+///
+/// The parent spawn-monitors the child and parks on the DOWN; the child's
+/// clean `{badfun, ...}` exit must wake it.
+#[test]
+fn spawn_two_tuple_mf_exits_badfun_not_panic() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("spawn_mf_badfun");
+
+    compile(
+        &erlc,
+        &dir,
+        "spawn_mf_badfun",
+        "-module(spawn_mf_badfun).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             %% Legacy 2-tuple spawn form. `mymod:worker` need not exist:\n\
+             %% OTP runs the child as erlang:apply({mymod,worker}, []), which\n\
+             %% raises {badfun, {mymod,worker}} -- a non-fun is not callable.\n\
+             {P, R} = erlang:spawn_opt({mymod, worker}, [monitor]),\n\
+             true = erlang:is_pid(P),\n\
+             true = erlang:is_reference(R),\n\
+             receive\n\
+                 {'DOWN', R, process, P, Why} -> {down, Why}\n\
+             after 2000 -> no_down\n\
+             end.\n",
+    );
+
+    // If `spawn({M,F})` panicked the interpreter, `drive_caller` would never
+    // reach a terminal state (or the scheduler would panic mid-slot). Reaching
+    // this assertion at all proves the VM survived.
+    let value = drive_caller(&dir, "spawn_mf_badfun");
+    let ReprView::Tuple(down) = value.view() else {
+        panic!(
+            "expected {{down, Reason}}, got {value:?} -- the monitoring parent \
+             was not woken by the child's badfun exit (or the VM panicked)"
+        );
+    };
+    assert_eq!(atom_str(&down[0]), "down", "parent must observe the DOWN");
+    assert_badfun_apply_reason(&down[1], "mymod", "worker");
+}
+
+/// Resilience: a `try spawn({M, F}) of ... catch ... end` around the legacy
+/// two-tuple spawn must NOT panic the host.
+///
+/// OTP 29's compiler statically infers `spawn({mymod, worker})` (a literal
+/// 2-tuple of atoms) as `no_return` and FOLDS the `try`'s success
+/// continuation away -- the emitted bytecode is `call_ext erlang:spawn/1`
+/// falling STRAIGHT into `try_case` with no intervening `try_end` + jump-past
+/// (verified via `erlc -S`: `{'try',...}`, `{call_ext,...,spawn,1}`,
+/// `{try_case,...}` with no `try_end`). The inference is wrong at runtime
+/// (the spawn RETURNS a pid), so the caller reaches `try_case` with a live
+/// X[0] -- a shape OTP's RELEASE emulator tolerates (`x(0) = x(3)`; the
+/// `ASSERT(is_non_value(x(0)))` is debug-only).
+///
+/// Regression guard: DREAM's interpreter mirrored that ASSERT with a
+/// `debug_assert!`, so a debug/test build PANICKED the host
+/// (`try_case entered with a live X[0]`) on this OTP-emitted bytecode -- a
+/// crashing VM on user bytecode, violating the resilience discipline. This
+/// test compiles the exact folded shape with the pinned OTP `erlc` and drives
+/// it through the full scheduler in `cargo test` (a debug build: the
+/// `debug_assert` was live), so the old panic reds the test and the
+/// graceful-degrade fix greens it. The assertion is simply that the VM
+/// reaches a terminal state (any value) instead of aborting.
+#[test]
+fn try_around_spawn_two_tuple_mf_does_not_panic_host() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("try_spawn_mf");
+
+    compile(
+        &erlc,
+        &dir,
+        "try_spawn_mf",
+        "-module(try_spawn_mf).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             %% Literal 2-tuple: OTP's compiler folds the success path, so\n\
+             %% `call_ext spawn/1` falls straight into `try_case`. The spawn\n\
+             %% returns a pid at runtime, reaching try_case with a live X[0].\n\
+             try spawn({mymod, worker}) of\n\
+                 P -> {ok, P}\n\
+             catch C:R:S -> {caught, C, R, S}\n\
+             end.\n",
+    );
+
+    // Reaching here at all -- `drive_caller` returning instead of the
+    // scheduler aborting on the interpreter `try_case` debug-assert -- is the
+    // contract. The returned value is the post-fold garbage OTP also produces;
+    // we only require the VM to have survived.
+    let _value = drive_caller(&dir, "try_spawn_mf");
+}
+
+/// Assert a reason matches OTP's `spawn({M,F})` child crash:
+/// `{{badfun, {M, F}}, [{erlang, apply, 2, []}]}`. Verified live against OTP
+/// 29.0.1.
+fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
+    let ReprView::Tuple(outer) = reason.view() else {
+        panic!("reason not a tuple, got {reason:?} -- expected {{{{badfun, {{M,F}}}}, ST}}");
+    };
+    assert_eq!(
+        outer.len(),
+        2,
+        "badfun crash reason is a 2-tuple {{Reason, Stacktrace}}, got {reason:?}"
+    );
+
+    // outer[0] = {badfun, {M, F}}
+    let ReprView::Tuple(bf) = outer[0].view() else {
+        panic!("inner reason not a tuple, got {:?}", outer[0]);
+    };
+    assert_eq!(bf.len(), 2, "badfun is a 2-tuple {{badfun, {{M,F}}}}");
+    assert_eq!(
+        atom_str(&bf[0]),
+        "badfun",
+        "inner reason tag must be `badfun`"
+    );
+    let ReprView::Tuple(mf) = bf[1].view() else {
+        panic!("badfun payload not the {{M,F}} tuple, got {:?}", bf[1]);
+    };
+    assert_eq!(
+        mf.len(),
+        2,
+        "badfun payload is the original {{M,F}} 2-tuple"
+    );
+    assert_eq!(atom_str(&mf[0]), module, "badfun payload module");
+    assert_eq!(atom_str(&mf[1]), function, "badfun payload function");
+
+    // outer[1] = [{erlang, apply, 2, []}]
+    let ReprView::Cons(frame, tail) = outer[1].view() else {
+        panic!("stacktrace not a cons, got {:?}", outer[1]);
+    };
+    assert!(
+        matches!(tail.view(), ReprView::Nil),
+        "stacktrace must be a single-frame list, got extra tail {tail:?}"
+    );
+    let ReprView::Tuple(f) = frame.view() else {
+        panic!("stack frame not a tuple, got {frame:?}");
+    };
+    assert_eq!(
+        f.len(),
+        4,
+        "stack frame is {{erlang, apply, 2, []}}, got {frame:?}"
+    );
+    assert_eq!(atom_str(&f[0]), "erlang", "frame module");
+    assert_eq!(atom_str(&f[1]), "apply", "frame function");
+    assert!(
+        matches!(f[2].view(), ReprView::Int(2)),
+        "frame arity slot must be the integer 2, got {:?}",
+        f[2]
+    );
+    assert!(
+        matches!(f[3].view(), ReprView::Nil),
+        "frame location slot must be [], got {:?}",
+        f[3]
+    );
+}

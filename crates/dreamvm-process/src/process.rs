@@ -1305,6 +1305,26 @@ pub enum SpawnIntent {
         /// inner badarity tuple `{Fun, []}`.
         closure: dreamvm_term::Term,
     },
+    /// Spawn intent recorded by the legacy two-tuple `spawn({M, F})` /
+    /// `spawn_opt({M, F}, _)` form. OTP lowers `spawn({M,F}=MF) when
+    /// is_atom(M), is_atom(F)` to `erlang:spawn(erlang, apply, [MF, []])`
+    /// (`erts/preloaded/src/erlang.erl`), so the child runs
+    /// `erlang:apply({M,F}, [])`. A 2-tuple is not a fun, so `apply/2`
+    /// raises `error:{badfun, {M,F}}`. The scheduler dispatches the child
+    /// to exit with `{{badfun, {M,F}}, [{erlang, apply, 2, []}]}` on its
+    /// first slot (the OTP-exact reason + stacktrace, verified live against
+    /// OTP 29.0.1); the parent has already observed a real pid synchronously.
+    ///
+    /// Recording the intent here -- rather than dispatching `{M, F}` as a
+    /// direct `M:F/0` call -- is what keeps a malformed legacy-spawn from
+    /// routing the child into the interpreter's MFA path, which on a
+    /// resolvable-but-mismatching target tripped the `try_case` debug-assert
+    /// (a host panic on user bytecode).
+    BadFunTuple {
+        /// The original `{M, F}` 2-tuple; surfaces as the `badfun` payload
+        /// (`{badfun, {M, F}}`).
+        tuple: dreamvm_term::Term,
+    },
 }
 
 impl SpawnIntent {
@@ -1346,13 +1366,13 @@ impl SpawnIntent {
 
     /// The module atom this intent targets (when one applies). Used by
     /// the code server's purge orchestration to find processes pending
-    /// dispatch into a soon-to-be-replaced module. `BadArityFun` intents
-    /// have no MFA-level target (the child will exit before dispatch),
-    /// so they return `None`.
+    /// dispatch into a soon-to-be-replaced module. `BadArityFun` and
+    /// `BadFunTuple` intents have no MFA-level target (the child will exit
+    /// before dispatch), so they return `None`.
     pub fn module_atom(&self) -> Option<&dreamvm_term::AtomIndex> {
         match self {
             SpawnIntent::Mfa { module, .. } => Some(module),
-            SpawnIntent::BadArityFun { .. } => None,
+            SpawnIntent::BadArityFun { .. } | SpawnIntent::BadFunTuple { .. } => None,
         }
     }
 }

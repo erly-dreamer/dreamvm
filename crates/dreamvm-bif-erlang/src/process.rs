@@ -1409,29 +1409,13 @@ fn maybe_emit_proc_event(table: &mut ProcessTable, pid: &ErlPid, what: &str, dat
     wants_process = true
 )]
 fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Result<Term, Exception> {
-    // Decompose F into (module, function, env, fun_arity, original_fun_term).
-    // Mirrors `bif_spawn_opt_2`'s decomposition without the link / monitor /
-    // opts plumbing.
-    let (mod_idx, fun_idx, env, fun_arity, fun_term) = match fun_or_mf.view() {
-        ReprView::Fun(closure) => (
-            closure.module.clone(),
-            closure.function.clone(),
-            closure.env.clone(),
-            closure.arity,
-            fun_or_mf.clone(),
-        ),
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            let m = match elems[0].view() {
-                ReprView::Atom(a) => a.clone(),
-                _ => return Err(Exception::badarg_no_interner()),
-            };
-            let f = match elems[1].view() {
-                ReprView::Atom(a) => a.clone(),
-                _ => return Err(Exception::badarg_no_interner()),
-            };
-            (m, f, Vec::new(), 0, fun_or_mf.clone())
-        }
-        _ => return Err(Exception::badarg_no_interner()),
+    // Decompose F into the spawn intent. A fun closure dispatches into its
+    // defining function; the legacy `{M, F}` two-tuple form crashes the child
+    // `{badfun, {M, F}}` (OTP `apply({M,F}, [])` lowering). Anything else is a
+    // `badarg` in the PARENT.
+    let intent = match decompose_spawn_target(&fun_or_mf) {
+        Some(i) => i,
+        None => return Err(Exception::badarg_no_interner()),
     };
 
     // Spawn the child process (no link, no monitor for the 1-arg form).
@@ -1442,16 +1426,6 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
         Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
     };
     let child_pid_term = Term::pid(Pid::new(child_erl.clone()));
-
-    // Arity-0 fun: dispatch directly into the closure's defining function
-    // with the captured environment as the initial argument set. Arity-N
-    // fun: spawn must succeed (parent observes a pid) and the child must
-    // crash with `{badarity, {Fun, []}}` on its first slot.
-    let intent = if fun_arity == 0 {
-        SpawnIntent::mfa(mod_idx, fun_idx, env)
-    } else {
-        SpawnIntent::BadArityFun { closure: fun_term }
-    };
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(intent);
     }
@@ -1496,6 +1470,65 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
     }
 
     Ok(child_pid_term)
+}
+
+/// Decompose a `spawn/1` / `spawn_opt/2` first argument into the [`SpawnIntent`]
+/// the child runs under. The accepted shapes match OTP's preloaded `erlang.erl`
+/// (`spawn/1`, `spawn_opt/2`):
+///
+/// - **Arity-0 fun closure** -> [`SpawnIntent::Mfa`]: the child dispatches
+///   directly into the closure's defining function with its captured
+///   environment as the initial registers.
+/// - **Arity-N (N != 0) fun closure** -> [`SpawnIntent::BadArityFun`]: the
+///   spawn succeeds (parent gets a pid) and the child crashes
+///   `{badarity, {Fun, []}}` on its first slot (OTP `apply(Fun, [])`).
+/// - **`{M, F}` two-tuple of atoms** -> [`SpawnIntent::BadFunTuple`]: OTP
+///   lowers this to `erlang:spawn(erlang, apply, [{M,F}, []])`; the child runs
+///   `apply({M,F}, [])`, and a 2-tuple is not a fun, so it crashes
+///   `{{badfun, {M,F}}, [{erlang, apply, 2, []}]}` (verified live, OTP 29.0.1).
+///   Routing `{M, F}` here -- instead of as a direct `M:F/0` dispatch -- is the
+///   resilience fix that stops a malformed legacy spawn from tripping the
+///   interpreter's `try_case` invariant (a host panic on user bytecode).
+///
+/// Returns `None` for any other shape (e.g. a non-atom tuple element, a tuple of
+/// the wrong size, a non-fun non-tuple); the caller raises `badarg` in the
+/// SPAWNING process, matching OTP's `spawn`/`spawn_opt` guards.
+fn decompose_spawn_target(fun_or_mf: &Term) -> Option<SpawnIntent> {
+    match fun_or_mf.view() {
+        ReprView::Fun(closure) => {
+            if closure.arity == 0 {
+                Some(SpawnIntent::mfa(
+                    closure.module.clone(),
+                    closure.function.clone(),
+                    closure.env.clone(),
+                ))
+            } else {
+                Some(SpawnIntent::BadArityFun {
+                    closure: fun_or_mf.clone(),
+                })
+            }
+        }
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            // Both elements must be atoms; otherwise OTP's `is_atom(M),
+            // is_atom(F)` guard fails and `spawn`/`spawn_opt` raises `badarg`
+            // in the caller (it never reaches the `erlang:apply` lowering).
+            if !matches!(elems[0].view(), ReprView::Atom(_))
+                || !matches!(elems[1].view(), ReprView::Atom(_))
+            {
+                return None;
+            }
+            // Detach the `{M, F}` tuple off-heap: the intent outlives the
+            // spawner's slot (it is drained later, after the spawner's
+            // slot-boundary GC), so an on-arena tuple would be relocated /
+            // reclaimed out from under the still-pending intent under the C4
+            // copying collector. Same boundary discipline `SpawnIntent::mfa`
+            // applies to its args. Flip-OFF, `copy_into` is a plain clone.
+            Some(SpawnIntent::BadFunTuple {
+                tuple: fun_or_mf.copy_into(&mut dreamvm_term::Arena::off_heap()),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Build the `(erlang, apply, [Fun, []])` MFA components OTP reports for the
@@ -2160,37 +2193,14 @@ fn bif_spawn_opt_2(
     opts_term: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    // Decompose F into (module, function, env, fun_arity, original_fun_term).
-    // The original Term is retained so the `fun_arity != 0` path can
-    // build the `{badarity, {F, []}}` exit reason after the spawn.
-    //
-    // Accepted shapes: a fun closure (local or external) and a `{M, F}`
-    // tuple of two atoms (OTP `spawn_opt(MF=...) when is_atom(M),
-    // is_atom(F)`).
-    let (mod_idx, fun_idx, env, fun_arity, fun_term) = match fun_or_mf.view() {
-        ReprView::Fun(closure) => (
-            closure.module.clone(),
-            closure.function.clone(),
-            closure.env.clone(),
-            closure.arity,
-            fun_or_mf.clone(),
-        ),
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            let m = match elems[0].view() {
-                ReprView::Atom(a) => a.clone(),
-                _ => return Err(Exception::badarg_no_interner()),
-            };
-            let f = match elems[1].view() {
-                ReprView::Atom(a) => a.clone(),
-                _ => return Err(Exception::badarg_no_interner()),
-            };
-            // `{M, F}` form: the child will run `M:F()`. No captured env;
-            // the apply arity is implicitly 0 (the tuple shape does not
-            // carry a fun-arity field, and OTP's `apply({M,F}, [])`
-            // dispatches the zero-arity export).
-            (m, f, Vec::new(), 0, fun_or_mf.clone())
-        }
-        _ => return Err(Exception::badarg_no_interner()),
+    // Decompose F into the spawn intent. Accepted shapes: a fun closure
+    // (local or external) and a `{M, F}` tuple of two atoms (OTP
+    // `spawn_opt(MF=...) when is_atom(M), is_atom(F)`). A bad shape is a
+    // `badarg` in the SPAWNING process -- validate BEFORE creating the child
+    // so a rejected target leaves no orphan process.
+    let intent = match decompose_spawn_target(&fun_or_mf) {
+        Some(i) => i,
+        None => return Err(Exception::badarg_no_interner()),
     };
 
     // Parse opts -- same surface as spawn_opt/4 (link, monitor; others
@@ -2243,22 +2253,6 @@ fn bif_spawn_opt_2(
         None
     };
 
-    let intent = if fun_arity == 0 {
-        // Direct dispatch into the closure's defining function with the
-        // captured environment loaded as initial registers. (Or the
-        // `{M, F}` form's `M:F()` direct call.)
-        SpawnIntent::mfa(mod_idx, fun_idx, env)
-    } else {
-        // Arity-mismatched fun: spawn must succeed (return the child pid)
-        // and the child must crash with `{badarity, {Fun, []}}` on its
-        // first scheduling slot. `SpawnIntent::BadArityFun` carries the
-        // original fun term; the scheduler builds the badarity exit
-        // reason when it drains this intent and calls `exit_process`.
-        // BEAM-faithful at the observable level (parent gets a pid; one
-        // slot later, observers see badarity) without depending on
-        // `erlang.beam` autoload.
-        SpawnIntent::BadArityFun { closure: fun_term }
-    };
     if let Some(proc) = table.get_mut(&child_erl) {
         proc.spawn_intent = Some(intent);
     }
@@ -2333,6 +2327,16 @@ fn bif_spawn_monitor_1(
     fun_arg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
+    // OTP guard: `spawn_monitor(F) when is_function(F, 0)` -- ONLY an arity-0
+    // fun is accepted; any other shape (including the legacy `{M, F}` tuple
+    // that `spawn/1` and `spawn_opt/2` DO accept) hits the `badarg_with_info`
+    // fallthrough and raises `error:badarg` in the CALLER. This is narrower
+    // than `spawn_opt/2`, so we cannot blindly delegate `{M, F}` to it.
+    // OTP source: `erts/preloaded/src/erlang.erl` `spawn_monitor/1`.
+    if !matches!(fun_arg.view(), ReprView::Fun(closure) if closure.arity == 0) {
+        return Err(Exception::badarg_no_interner());
+    }
+
     // Build the `[monitor]` opts list as a single-element cons. atom_or
     // helpers aren't in this file's vocabulary; use the same cached_atom
     // pattern as other BIFs.

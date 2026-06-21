@@ -3005,6 +3005,47 @@ impl Scheduler {
                     let reason = dreamvm_term::Term::tuple(vec![badarity_atom, inner]);
                     self.table.exit_process(&pid, ExitReason::Abnormal(reason));
                 }
+                dreamvm_process::SpawnIntent::BadFunTuple { tuple } => {
+                    // Legacy two-tuple `spawn({M, F})` / `spawn_opt({M, F}, _)`:
+                    // OTP lowers it to `erlang:spawn(erlang, apply, [{M,F}, []])`
+                    // (`erts/preloaded/src/erlang.erl`), so the child runs
+                    // `erlang:apply({M,F}, [])`. A 2-tuple is not a fun, so
+                    // `apply/2` raises `error:{badfun, {M,F}}`. Exit the child
+                    // here, on its first scheduling slot, with the OTP-exact
+                    // reason `{{badfun, {M,F}}, [{erlang, apply, 2, []}]}` (the
+                    // `{Reason, Stacktrace}` shape of an uncaught `error`).
+                    // Verified live against OTP 29.0.1.
+                    //
+                    // The parent has already observed a real pid synchronously;
+                    // observers receive EXIT / DOWN through the regular
+                    // propagation path. Building the exit here -- rather than
+                    // dispatching `{M, F}` as a direct `M:F/0` MFA call --
+                    // is the resilience fix: the old direct-dispatch path could
+                    // route the child into the interpreter's `try_case`
+                    // invariant and PANIC the host on user bytecode.
+                    let badfun_atom = dreamvm_term::Term::atom(
+                        erly_symbols::Atom::from_utf8(b"badfun").expect("badfun is a valid atom"),
+                    );
+                    let inner = dreamvm_term::Term::tuple(vec![badfun_atom, tuple]);
+
+                    // Stacktrace `[{erlang, apply, 2, []}]`: the single frame OTP
+                    // attaches to the `apply/2` badfun raise.
+                    let erlang_atom = dreamvm_term::Term::atom(
+                        erly_symbols::Atom::from_utf8(b"erlang").expect("erlang is a valid atom"),
+                    );
+                    let apply_atom = dreamvm_term::Term::atom(
+                        erly_symbols::Atom::from_utf8(b"apply").expect("apply is a valid atom"),
+                    );
+                    let frame = dreamvm_term::Term::tuple(vec![
+                        erlang_atom,
+                        apply_atom,
+                        dreamvm_term::Term::int(2),
+                        dreamvm_term::Term::nil(),
+                    ]);
+                    let stacktrace = dreamvm_term::Term::cons(frame, dreamvm_term::Term::nil());
+                    let reason = dreamvm_term::Term::tuple(vec![inner, stacktrace]);
+                    self.table.exit_process(&pid, ExitReason::Abnormal(reason));
+                }
             }
         }
 

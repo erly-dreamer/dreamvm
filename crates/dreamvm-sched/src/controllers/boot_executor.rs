@@ -304,6 +304,29 @@ impl<'a> BootExecutor<'a> {
             SpawnOpts::default(),
         );
 
+        // Seed the boot/root process's `initial_call` to `{erlang, apply, 2}`.
+        //
+        // OTP starts the `-run`/`-s` boot-MFA and the escript `main/1` entry
+        // through `erlang:apply/2` (init runs the boot entries via `apply`, and
+        // escript's runtime invokes `main/1` via apply), so the root process
+        // reports `process_info(self(), initial_call) = {erlang, apply, 2}` --
+        // observed by recon / observer_cli / the shell's `i()`. DREAM dispatches
+        // the boot driver directly via `Scheduler::spawn` (an MFA entry into
+        // `dreamvm_boot_driver`), which leaves `initial_call` unset -> reported
+        // as `undefined`, diverging from OTP. Pre-seed the OTP value here so the
+        // root process matches. (The fun-spawn BIFs do the equivalent via
+        // `seed_fun_initial_call`; this is the separate root-creation path.)
+        //
+        // OTP source: `erts/preloaded/src/init.erl` (boot entries run via
+        // `apply`) + `erts/emulator/beam/erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL`.
+        if let (Ok(erlang_idx), Ok(apply_idx)) = (
+            scheduler.atom_table().intern("erlang"),
+            scheduler.atom_table().intern("apply"),
+        ) && let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid)
+        {
+            driver_proc.initial_call = Some((erlang_idx, apply_idx, 2));
+        }
+
         // Boot-process group leader == `user`.
         //
         // `Scheduler::spawn` is parentless, so the boot driver lands with no

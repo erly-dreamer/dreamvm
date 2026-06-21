@@ -17376,20 +17376,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if y_idx < y_top {
             self.process.y_stack[y_top - 1 - y_idx] = Term::nil();
         }
-        // `try_case` is only reached through exception unwinding, which sets
-        // X[0] to NON_VALUE; OTP guards this with `ASSERT(is_non_value(x(0)))`
-        // (debug-only). Mirror it with a `debug_assert!`: in a debug/test build
-        // a stray X[0] value here means an interpreter bug routed control into
-        // a handler without unwinding, which the class-atom move below would
-        // silently clobber. Compiled out in release, like OTP's ASSERT.
-        debug_assert!(
-            self.process.x_regs[0].is_non_value(),
-            "try_case entered with a live X[0] ({:?}); only exception unwinding \
-             reaches try_case, and it sets X[0] = NON_VALUE",
-            self.process.x_regs[0]
-        );
-        // Move class atom from X[3] to X[0].
-        // OTP try_case: x(0) = x(3);
+        // `try_case` is normally reached only through exception unwinding,
+        // which sets X[0] to NON_VALUE; OTP guards this with
+        // `ASSERT(is_non_value(x(0)))` (debug-only). It is NOT an absolute
+        // invariant, though: OTP's own compiler can lay out a `try` whose
+        // protected expression is statically inferred to be `no_return` (e.g.
+        // `try spawn({mymod, worker}) of ...`, where the type analysis folds
+        // the success continuation -- the `try_end` + success-body + jump-past
+        // -- away, leaving `call_ext` falling straight into `try_case`). When
+        // that inference is wrong at runtime and the call RETURNS normally,
+        // BEAM reaches `try_case` with a live X[0] (the call's result). OTP's
+        // RELEASE emulator tolerates this -- the ASSERT compiles out and it
+        // simply runs `x(0) = x(3)` -- so the VM does not crash; the process
+        // continues into the (now misfed) handler. Match that: degrade
+        // gracefully rather than panic. A host panic on user bytecode that
+        // OTP's own compiler emits would violate the resilience discipline (a
+        // crashing VM is worse than a quietly-misbehaving process), so this
+        // path must never abort. See `op_try_case` in
+        // `erts/emulator/beam/emu/instrs.tab` (the ASSERT is debug-only;
+        // release is `try_end; x(0) = x(3);`).
+        //
+        // Move class atom from X[3] to X[0]. OTP try_case: x(0) = x(3);
         self.process.x_regs[0] = self.process.x_regs[3].clone();
         self.process.ip += 1;
         Ok(DispatchStep::Continue)

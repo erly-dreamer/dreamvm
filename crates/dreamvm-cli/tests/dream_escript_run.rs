@@ -338,6 +338,42 @@ fn dream_escript_script_name_resolves_like_otp() {
     assert_escript_matches(&otp_root, "script_name", &script, &[]);
 }
 
+/// The escript/boot ROOT process reports `process_info(self(), initial_call) =
+/// {erlang, apply, 2}`, matching OTP.
+///
+/// OTP starts the escript `main/1` entry through `erlang:apply/2`, so the root
+/// process's `initial_call` is `{erlang, apply, 2}` (what recon / observer_cli /
+/// the shell's `i()` surface). DREAM dispatches its boot driver directly via
+/// `Scheduler::spawn`, which left `initial_call` unset -> reported as
+/// `undefined`, diverging from OTP. The boot executor now pre-seeds
+/// `{erlang, apply, 2}` on the root process.
+///
+/// Differential, not golden: assert DREAM's stdout matches OTP's own escript
+/// for the same probe, so the test tracks OTP if it shifts. A regression (the
+/// unset `initial_call`) makes DREAM print `{initial_call,undefined}` where OTP
+/// prints `{initial_call,{erlang,apply,2}}`, reds the byte diff.
+#[test]
+fn dream_escript_root_initial_call_is_erlang_apply_2_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_escript_root_initial_call_is_erlang_apply_2_like_otp \
+             requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("initial_call.escript");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         main(_) ->\n\
+         \x20   io:format(\"ic=~p~n\", [erlang:process_info(self(), initial_call)]),\n\
+         \x20   halt(0).\n",
+    )
+    .expect("write initial_call escript");
+    assert_escript_matches(&otp_root, "root-initial-call", &script, &[]);
+}
+
 /// A stacktrace raised from the interpreted `main/1` carries the script's
 /// `{file, _}` slot VERBATIM -- the absolute path the script was launched with,
 /// directory component intact -- matching OTP.
