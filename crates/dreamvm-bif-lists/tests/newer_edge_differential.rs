@@ -561,3 +561,195 @@ fn flatten_deep_and_improper() {
         "function_clause",
     );
 }
+
+// ---------------------------------------------------------------------------
+// keydelete/3, keyreplace/4, keystore/4, keytake/3 -- invalid-N guard failure.
+//
+// OTP source: lib/stdlib/src/lists.erl.
+// These are pure-Erlang functions with head guards `when is_integer(N), N > 0`
+// (and for keyreplace/keystore also `is_tuple(New)`). When the guard fails,
+// no clause matches -> error:function_clause, NOT badarg.
+//
+// keydelete:  `keydelete(K, N, L) when is_integer(N), N > 0`   OTP line 1393.
+// keyreplace: `keyreplace(K, N, L, New) when is_integer(N), N > 0, is_tuple(New)`
+//             OTP line 1423.
+// keystore:   `keystore(K, N, L, New) when is_integer(N), N > 0, is_tuple(New)`
+//             OTP line 1487.
+// keytake:    `keytake(Key, N, L) when is_integer(N), N > 0`   OTP line ~1476.
+//
+// Contrast with keyfind/3, keysearch/3, keymember/3: those are C BIFs that
+// raise badarg on invalid N. Only the pure-Erlang key-mutation functions raise
+// function_clause.
+//
+// Verified against OTP 29.0.1:
+//   lists:keydelete(a, 0, [{a,1}])               -> error:function_clause
+//   lists:keyreplace(a, 0, [{a,1}], {new})        -> error:function_clause
+//   lists:keyreplace(a, 1, [{a,1}], not_a_tuple)  -> error:function_clause
+//   lists:keystore(a, 0, [{a,1}], {new})          -> error:function_clause
+//   lists:keystore(a, 1, [{a,1}], not_a_tuple)    -> error:function_clause
+//   lists:keytake(a, 0, [{a,1}])                  -> error:function_clause
+// ---------------------------------------------------------------------------
+
+#[test]
+fn keydelete_invalid_n_is_function_clause() {
+    // N = 0 fails the `N > 0` guard.
+    assert_error(
+        "keydelete",
+        vec![
+            atom("a"),
+            int(0),
+            list(vec![tuple(vec![atom("a"), int(1)])]),
+        ],
+        "function_clause",
+    );
+    // N = -1 fails the `N > 0` guard.
+    assert_error(
+        "keydelete",
+        vec![
+            atom("a"),
+            int(-1),
+            list(vec![tuple(vec![atom("a"), int(1)])]),
+        ],
+        "function_clause",
+    );
+    // N is an atom -- fails `is_integer(N)`.
+    assert_error(
+        "keydelete",
+        vec![
+            atom("a"),
+            atom("bad"),
+            list(vec![tuple(vec![atom("a"), int(1)])]),
+        ],
+        "function_clause",
+    );
+}
+
+#[test]
+fn keyreplace_invalid_n_is_function_clause() {
+    let l = list(vec![tuple(vec![atom("a"), int(1)])]);
+    let new = tuple(vec![atom("a"), int(99)]);
+    // N = 0 fails the `N > 0` guard.
+    assert_error(
+        "keyreplace",
+        vec![atom("a"), int(0), l.clone(), new.clone()],
+        "function_clause",
+    );
+    // N = -1.
+    assert_error(
+        "keyreplace",
+        vec![atom("a"), int(-1), l.clone(), new.clone()],
+        "function_clause",
+    );
+}
+
+#[test]
+fn keyreplace_non_tuple_new_is_function_clause() {
+    // `keyreplace(K, N, L, New) when ... is_tuple(New)`: if New is not a tuple,
+    // the head guard fails -> function_clause (not badarg).
+    // Verified OTP 29.0.1: lists:keyreplace(a, 1, [{a,1}], not_a_tuple)
+    //   -> error:function_clause.
+    let l = list(vec![tuple(vec![atom("a"), int(1)])]);
+    assert_error(
+        "keyreplace",
+        vec![atom("a"), int(1), l, atom("not_a_tuple")],
+        "function_clause",
+    );
+}
+
+#[test]
+fn keystore_invalid_n_is_function_clause() {
+    let l = list(vec![tuple(vec![atom("a"), int(1)])]);
+    let new = tuple(vec![atom("z"), int(99)]);
+    // N = 0.
+    assert_error(
+        "keystore",
+        vec![atom("z"), int(0), l.clone(), new.clone()],
+        "function_clause",
+    );
+    // N = -1.
+    assert_error(
+        "keystore",
+        vec![atom("z"), int(-1), l.clone(), new.clone()],
+        "function_clause",
+    );
+}
+
+#[test]
+fn keystore_non_tuple_new_is_function_clause() {
+    // `keystore(K, N, L, New) when ... is_tuple(New)`: non-tuple New ->
+    // function_clause, NOT badarg.
+    // Verified OTP 29.0.1: lists:keystore(a, 1, [{a,1}], not_a_tuple)
+    //   -> error:function_clause.
+    let l = list(vec![tuple(vec![atom("a"), int(1)])]);
+    assert_error(
+        "keystore",
+        vec![atom("a"), int(1), l, atom("not_a_tuple")],
+        "function_clause",
+    );
+}
+
+#[test]
+fn keytake_invalid_n_is_function_clause() {
+    let l = list(vec![tuple(vec![atom("a"), int(1)])]);
+    // N = 0.
+    assert_error(
+        "keytake",
+        vec![atom("a"), int(0), l.clone()],
+        "function_clause",
+    );
+    // N = -1.
+    assert_error(
+        "keytake",
+        vec![atom("a"), int(-1), l.clone()],
+        "function_clause",
+    );
+    // N is an atom.
+    assert_error(
+        "keytake",
+        vec![atom("a"), atom("bad"), l.clone()],
+        "function_clause",
+    );
+}
+
+#[test]
+fn key_mutation_bifs_non_list_is_function_clause() {
+    // All pure-Erlang key-mutation BIFs raise function_clause (not badarg) when
+    // the list argument is not a proper list: their inner recursive helpers
+    // (keydelete3/3, keyreplace3/4, keystore2/4, keytake/4) hit no matching
+    // clause on a non-cons, non-nil tail, producing function_clause.
+    // Verified OTP 29.0.1: all four raise error:function_clause.
+    //
+    // Contrast with keyfind/keysearch/keymember (C BIFs) which raise badarg.
+    let not_list = atom("not_a_list");
+
+    assert_error(
+        "keydelete",
+        vec![atom("a"), int(1), not_list.clone()],
+        "function_clause",
+    );
+    assert_error(
+        "keyreplace",
+        vec![
+            atom("a"),
+            int(1),
+            not_list.clone(),
+            tuple(vec![atom("a"), int(99)]),
+        ],
+        "function_clause",
+    );
+    assert_error(
+        "keystore",
+        vec![
+            atom("a"),
+            int(1),
+            not_list.clone(),
+            tuple(vec![atom("a"), int(99)]),
+        ],
+        "function_clause",
+    );
+    assert_error(
+        "keytake",
+        vec![atom("a"), int(1), not_list.clone()],
+        "function_clause",
+    );
+}

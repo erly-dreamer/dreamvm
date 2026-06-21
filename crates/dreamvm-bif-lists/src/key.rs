@@ -6,6 +6,22 @@
 //! `erts/emulator/beam/erl_bif_lists.c` `key_element_matches` (~line 95):
 //! `CMP_EQ(key, element)` where `CMP_EQ` is BEAM `==` (numeric coercion).
 //! Switched from Rust `==` (which was =:=) in v0.4 A4 per post-mortem #3.
+//!
+//! ## Error class: function_clause, not badarg, on guard failure
+//!
+//! `keydelete/3`, `keyreplace/4`, `keystore/4`, `keytake/3` are pure-Erlang
+//! functions in OTP (`lib/stdlib/src/lists.erl`). Each has a head guard like
+//! `when is_integer(N), N > 0` (and keyreplace/keystore additionally check
+//! `is_tuple(New)`). When the guard fails, NO clause matches, so OTP raises
+//! `error:function_clause` -- NOT `badarg`. This crate's native Rust BIFs must
+//! mirror that behaviour: `extract_key_pos` raises `function_clause` on an
+//! invalid N, and the `NewTuple` checks raise `function_clause` on a non-tuple.
+//!
+//! Contrast with `keyfind/3`, `keysearch/3`, `keymember/3`: those ARE C BIFs
+//! in `bif.tab` that raise `badarg` on invalid N. The pure-Erlang vs C
+//! distinction determines the error class.
+//!
+//! Verified against OTP 29.0.1 (see `tests/newer_edge_differential.rs`).
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
@@ -18,13 +34,19 @@ use crate::construction::{false_term, term_to_vec, value_atom_term, vec_to_list}
 
 /// `lists:keydelete/3` -- remove the first tuple with Nth element == Key.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1413` `keydelete(K, N, L) when is_integer(N), N > 0`.
+/// OTP: `lib/stdlib/src/lists.erl:1393` `keydelete(K, N, L) when is_integer(N), N > 0`.
 /// Returns the list with the first matching tuple removed. If no match,
-/// returns the list unchanged. Raises `badarg` on invalid N or non-list.
+/// returns the list unchanged.
+///
+/// Error class: invalid N or non-list L raises `function_clause` (pure-Erlang
+/// head guard and inner recursion hit no matching clause). Not badarg.
+/// Verified OTP 29.0.1: `lists:keydelete(a, 0, [...])` -> function_clause;
+/// `lists:keydelete(a, 1, not_a_list)` -> function_clause.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keydelete", arity = 3, cost = 3)]
 pub fn bif_keydelete_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
-    let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
+    // Non-list L: OTP's inner `keydelete3` hits no matching clause -> function_clause.
+    let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
     if let Some(pos) = elems.iter().position(|e| match e.view() {
         ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
@@ -40,11 +62,14 @@ pub fn bif_keydelete_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
 
 /// `lists:keyreplace/4` -- replace the first tuple with Nth element == Key.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1442` `keyreplace(K, N, L, New) when
-/// is_integer(N), N > 0, is_tuple(New)`.
+/// OTP: `lib/stdlib/src/lists.erl:1423`
+/// `keyreplace(K, N, L, New) when is_integer(N), N > 0, is_tuple(New)`.
 /// The `NewTuple` replaces the first matching tuple. If no match, returns
-/// the list unchanged. Raises `badarg` if N <= 0, N is not integer, or
-/// `NewTuple` is not a tuple.
+/// the list unchanged.
+///
+/// Error class: when the head guard fails (N <= 0, N not integer, or
+/// NewTuple not a tuple), OTP raises `error:function_clause` because no
+/// pure-Erlang clause matches. NOT badarg.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keyreplace", arity = 4, cost = 3)]
 pub fn bif_keyreplace_4(
     key: Term,
@@ -54,9 +79,11 @@ pub fn bif_keyreplace_4(
 ) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
     if !matches!(new_tuple.view(), ReprView::Tuple(_)) {
-        return Err(Exception::badarg_no_interner());
+        // OTP head guard `is_tuple(New)` fails -> function_clause.
+        return Err(Exception::function_clause_no_interner());
     }
-    let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
+    // Non-list L: OTP's inner `keyreplace3` hits no matching clause -> function_clause.
+    let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
     if let Some(pos) = elems.iter().position(|e| match e.view() {
         ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
@@ -72,17 +99,22 @@ pub fn bif_keyreplace_4(
 
 /// `lists:keystore/4` -- replace or append a tuple with Nth element == Key.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1487` `keystore(K, N, L, New) when
-/// is_integer(N), N > 0, is_tuple(New)`.
+/// OTP: `lib/stdlib/src/lists.erl:1487`
+/// `keystore(K, N, L, New) when is_integer(N), N > 0, is_tuple(New)`.
 /// If found, replaces the first match with `NewTuple`. If not found,
-/// appends `NewTuple`. Raises `badarg` on invalid arguments.
+/// appends `NewTuple`.
+///
+/// Error class: guard failure (N <= 0, N not integer, NewTuple not a tuple)
+/// raises `error:function_clause`, not badarg (pure-Erlang head guard).
 #[dreamvm_bif_macro::bif(module = "lists", name = "keystore", arity = 4, cost = 3)]
 pub fn bif_keystore_4(key: Term, n: Term, list: Term, new_tuple: Term) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
     if !matches!(new_tuple.view(), ReprView::Tuple(_)) {
-        return Err(Exception::badarg_no_interner());
+        // OTP head guard `is_tuple(New)` fails -> function_clause.
+        return Err(Exception::function_clause_no_interner());
     }
-    let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
+    // Non-list L: OTP's inner `keystore2` hits no matching clause -> function_clause.
+    let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
     if let Some(pos) = elems.iter().position(|e| match e.view() {
         ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
@@ -100,13 +132,18 @@ pub fn bif_keystore_4(key: Term, n: Term, list: Term, new_tuple: Term) -> Result
 
 /// `lists:keytake/3` -- remove and return the first matching tuple.
 ///
-/// OTP: `lib/stdlib/src/lists.erl:1476` `keytake(Key, N, L) when is_integer(N), N > 0`.
+/// OTP: `lib/stdlib/src/lists.erl:1456` `keytake(Key, N, L) when is_integer(N), N > 0`.
 /// Returns `{value, Tuple, RestList}` if found; `false` otherwise.
-/// Raises `badarg` on invalid N or non-list.
+///
+/// Error class: invalid N or non-list L raises `function_clause` (pure-Erlang
+/// head guard fails / inner recursion hits no matching clause). Not badarg.
+/// Verified OTP 29.0.1: `lists:keytake(a, 0, [...])` -> function_clause;
+/// `lists:keytake(a, 1, not_a_list)` -> function_clause.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keytake", arity = 3, cost = 3)]
 pub fn bif_keytake_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
-    let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
+    // Non-list L: OTP's inner keytake/4 hits no matching clause -> function_clause.
+    let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
     if let Some(pos) = elems.iter().position(|e| match e.view() {
         ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
         _ => false,
@@ -123,9 +160,15 @@ pub fn bif_keytake_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> 
 // Internal helper
 // ---------------------------------------------------------------------------
 
+/// Extract a valid 1-based tuple-key position from a `Term`.
+///
+/// Returns `Err(function_clause)` on failure: the callers (`keydelete/3`,
+/// `keyreplace/4`, `keystore/4`, `keytake/3`) are pure-Erlang functions
+/// whose head guards `when is_integer(N), N > 0` produce `function_clause`
+/// (not `badarg`) when the guard fails. OTP 29.0.1 verified.
 fn extract_key_pos(n: &Term) -> Result<usize, Exception> {
     match n.view() {
         ReprView::Int(v) if v >= 1 => Ok(v as usize),
-        _ => Err(Exception::badarg_no_interner()),
+        _ => Err(Exception::function_clause_no_interner()),
     }
 }
