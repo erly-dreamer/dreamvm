@@ -309,3 +309,113 @@ fn dream_io_lib_format_sweep_matches_otp() {
         "DREAM io_lib:format diverged from OTP 29.0.1 on a control sequence"
     );
 }
+
+/// A *local closure* (`fun(X) -> X + N end`) printed with `~p`/`~w` via the
+/// BIF-side fast path must render as OTP's `#Fun<Module.OldIndex.OldUniq>` form,
+/// not the placeholder `#Fun<...>`.
+///
+/// ## Why `standard_error`, not `standard_io`
+///
+/// `io:format/2` to the group leader (the escript's default device) forwards the
+/// request UNEVALUATED to the io_server pid, which renders `~p` itself via OTP's
+/// bytecode `io_lib_pretty` -- the erly fast path is never reached. Writing to
+/// `standard_error` routes through `Device::Stderr`, which renders BIF-side via
+/// `erly_io_lib::format` -> `write::print_single_line`/`write_limited` -> the
+/// `Term::NewFun` arm. That is the arm under test, so the case targets it
+/// directly. (Pre-fix, this rendered the literal `#Fun<...>`.)
+///
+/// ## Why a structural assertion, not byte-equality with OTP
+///
+/// The fun's defining-module atom and `OldUniq` are derived from the escript's
+/// auto-generated module name, which DREAM and OTP build with different internal
+/// suffixes -- so the exact bytes are NOT portable across VMs. The contract the
+/// fix establishes is the *shape*: `#Fun<atom.int.int>` (module . OldIndex .
+/// OldUniq), with real numeric fields rather than the `...` placeholder. OTP
+/// runs as a sanity gate that the shape itself is correct for 29.0.1.
+///
+/// OTP source: `erts/emulator/beam/erl_printf_term.c:674-690` (FUN_DEF,
+/// is_local_fun) -- `#Fun<`, module atom, `.`, `old_index`, `.`, `old_uniq`,
+/// `>`. `~p` and `~w` render identically.
+#[test]
+fn dream_local_closure_renders_otp_fun_form() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_local_closure_renders_otp_fun_form requires mise OTP 29.0.1");
+        return;
+    };
+
+    // Capture a free variable so the fun is a genuine local closure (not an
+    // export). Render to standard_error (the BIF fast path) with ~p and ~w.
+    let body = "#!/usr/bin/env escript\n\
+                %%! -noshell\n\
+                main(_) ->\n\
+                \x20   N = 7,\n\
+                \x20   F = fun(X) -> X + N end,\n\
+                \x20   io:format(standard_error, \"P|~p~n\", [F]),\n\
+                \x20   io:format(standard_error, \"W|~w~n\", [F]),\n\
+                \x20   halt(0).\n";
+    let script = write_escript(body);
+
+    // The render is written to stderr; capture stderr, keep the `P|`/`W|` lines.
+    let run = |bin: &Path, prefix: &[&str]| -> Vec<String> {
+        let mut cmd = Command::new(bin);
+        cmd.args(prefix)
+            .arg(&script)
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off");
+        let out = cmd.output().expect("spawn closure escript");
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| l.starts_with("P|") || l.starts_with("W|"))
+            .map(str::to_string)
+            .collect()
+    };
+
+    let otp_lines = run(&otp_bin(&otp_root, "escript"), &[]);
+    let dream_lines = run(&dream_bin(), &["escript"]);
+    let _ = std::fs::remove_file(&script);
+
+    // `#Fun<atom.int.int>`: module atom non-empty, then OldIndex and OldUniq,
+    // each a (possibly negative) integer with at least one digit. rsplitn from
+    // the right yields [uniq, index, module-with-any-dots-in-atom].
+    let is_local_fun_render = |s: &str| -> bool {
+        let Some(inner) = s.strip_prefix("#Fun<").and_then(|s| s.strip_suffix('>')) else {
+            return false;
+        };
+        let parts: Vec<&str> = inner.rsplitn(3, '.').collect();
+        let is_int = |f: &str| {
+            !f.is_empty()
+                && f.bytes().any(|b| b.is_ascii_digit())
+                && f.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        };
+        parts.len() == 3 && !parts[2].is_empty() && is_int(parts[1]) && is_int(parts[0])
+    };
+
+    // Sanity gate: OTP 29.0.1 renders the local-fun shape on both controls.
+    assert_eq!(otp_lines.len(), 2, "OTP stderr output: {otp_lines:?}");
+    for line in &otp_lines {
+        let render = line.split_once('|').expect("Tag|Body").1;
+        assert!(
+            is_local_fun_render(render),
+            "sanity: OTP 29.0.1 closure render not #Fun<atom.int.int>: {render:?}"
+        );
+    }
+
+    // The contract: DREAM renders both controls as a well-formed local-fun
+    // `#Fun<atom.int.int>`, never the `#Fun<...>` placeholder. ~p and ~w match.
+    assert_eq!(dream_lines.len(), 2, "DREAM stderr output: {dream_lines:?}");
+    let dream_renders: Vec<&str> = dream_lines
+        .iter()
+        .map(|l| l.split_once('|').expect("Tag|Body").1)
+        .collect();
+    for render in &dream_renders {
+        assert!(
+            is_local_fun_render(render),
+            "DREAM closure render not #Fun<atom.int.int> (placeholder #Fun<...>?): {render:?}"
+        );
+    }
+    // ~p and ~w render identically (OTP has no print-mode branch for funs).
+    assert_eq!(
+        dream_renders[0], dream_renders[1],
+        "DREAM ~p and ~w closure renders differ: {dream_renders:?}"
+    );
+}
