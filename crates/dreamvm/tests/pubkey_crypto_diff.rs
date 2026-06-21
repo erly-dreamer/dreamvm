@@ -137,6 +137,23 @@ fn expected() -> Vec<(&'static str, &'static str)> {
         // ---- error shapes ----
         ("crypto_hash_sha1_atom_is_badarg", "badarg"),
         ("pk_verify_wrong_sig_is_false_not_exception", "false_ok"),
+        // ---- public_key edge functions (OTP 29.0.1 contract) ----
+        // short_name_hash: SHA-1 based 8-hex-char hash of an rdnSequence name.
+        // Captured from OTP 29.0.1: public_key:short_name_hash(cert_issuer) =:= "90e8f2f0".
+        ("pkix_short_name_hash", "90e8f2f0"),
+        // pkix_dist_points: cert has no CDP extension -> empty list.
+        ("pkix_dist_points_empty", "0"),
+        // generate_key/1 with EC curve: returns ECPrivateKey record.
+        ("pk_generate_key_ec_type", "ECPrivateKey"),
+        ("pk_generate_key_ec_version", "ecPrivkeyVer1"),
+        // generate_key/1 with DH params: returns a binary.
+        ("pk_generate_key_dh_is_binary", "true"),
+        // pem_entry_decode/2 with DES-CBC encrypted PEM: round-trip.
+        ("pem_entry_decode_encrypted_roundtrip", "true"),
+        // crypto:rand_uniform/2 bounds check (cross-validation).
+        ("crypto_rand_uniform_in_bounds", "true"),
+        // crypto:strong_rand_range/1 bounds check (cross-validation).
+        ("crypto_strong_rand_range_in_bounds", "true"),
     ]
 }
 
@@ -399,7 +416,71 @@ do(pk_verify_wrong_sig_is_false_not_exception, Dir) ->
         true  -> <<"wrong_true">>
     catch
         error:_ -> <<"exception">>
-    end.
+    end;
+
+%% ---- public_key edge functions ----
+
+%% public_key:short_name_hash/1 -- OpenSSL-style 8-char lowercase hex hash of
+%% an rdnSequence name. Uses SHA-1 of the canonical DER encoding.
+%% OTP 29.0.1 probed: short_name_hash(cert_issuer) = "90e8f2f0" for cert_rsa.pem.
+do(pkix_short_name_hash, Dir) ->
+    Cert = load_otp_cert(Dir),
+    TBS = Cert#'OTPCertificate'.tbsCertificate,
+    Issuer = TBS#'OTPTBSCertificate'.issuer,
+    list_to_binary(public_key:short_name_hash(Issuer));
+
+%% public_key:pkix_dist_points/1 -- cert with no CDP extension -> empty list.
+%% OTP 29.0.1 probed: pkix_dist_points(cert_rsa_der) =:= [].
+do(pkix_dist_points_empty, Dir) ->
+    [CertEntry] = public_key:pem_decode(read_pem(Dir, "cert_rsa")),
+    {_, DerCert, not_encrypted} = CertEntry,
+    DPs = public_key:pkix_dist_points(DerCert),
+    integer_to_binary(length(DPs));
+
+%% public_key:generate_key/1 with a named EC curve.
+%% Returns an ECPrivateKey record; the type and version atoms are stable.
+do(pk_generate_key_ec_type, _Dir) ->
+    Key = public_key:generate_key({namedCurve, secp256r1}),
+    atom_to_binary(element(1, Key));
+
+do(pk_generate_key_ec_version, _Dir) ->
+    Key = public_key:generate_key({namedCurve, secp256r1}),
+    atom_to_binary(element(2, Key));
+
+%% public_key:generate_key/1 with DHParameter -- returns {PubBin, PrivBin}.
+%% Both elements are binaries. Uses RFC 3526 Group 14 (2048-bit MODP group).
+do(pk_generate_key_dh_is_binary, _Dir) ->
+    P = 16#FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF,
+    G = 2,
+    DHParams = {'DHParameter', P, G, asn1_NOVALUE},
+    {PubKey, PrivKey} = public_key:generate_key(DHParams),
+    bool(is_binary(PubKey) andalso is_binary(PrivKey));
+
+%% pem_entry_decode/2 with an AES-128-CBC encrypted PEM entry + charlist passphrase.
+%% Encode the EC key with AES-128-CBC (16-byte salt), then decode with the correct
+%% passphrase. This exercises the pem_entry_decode/2 path that requires
+%% `is_list(Password)`. AES-128-CBC is chosen over DES-CBC because DREAM supports
+%% aes_128_cbc in crypto_one_time; single-DES is a deferred item.
+do(pem_entry_decode_encrypted_roundtrip, Dir) ->
+    [EcEntry] = public_key:pem_decode(read_pem(Dir, "ec_private_p256")),
+    EcKey = public_key:pem_entry_decode(EcEntry),
+    Salt16 = <<0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15>>,
+    Pass = "diff-sweep-pass",
+    EncEntry = public_key:pem_entry_encode('ECPrivateKey', EcKey, {{"AES-128-CBC", Salt16}, Pass}),
+    EcKeyBack = public_key:pem_entry_decode(EncEntry, Pass),
+    bool(EcKeyBack =:= EcKey);
+
+%% crypto:rand_uniform/2 -- deprecated but still in OTP 29. Bounds check.
+do(crypto_rand_uniform_in_bounds, _Dir) ->
+    Lo = 50, Hi = 100,
+    R = crypto:rand_uniform(Lo, Hi),
+    bool(is_integer(R) andalso R >= Lo andalso R < Hi);
+
+%% crypto:strong_rand_range/1 -- OTP 29 replacement for rand_uniform.
+do(crypto_strong_rand_range_in_bounds, _Dir) ->
+    N = 1000,
+    R = crypto:strong_rand_range(N),
+    bool(is_integer(R) andalso R >= 0 andalso R < N).
 
 %% ---- Helpers ----
 
