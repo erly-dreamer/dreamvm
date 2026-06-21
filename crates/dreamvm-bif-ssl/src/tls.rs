@@ -3445,6 +3445,27 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
             .add(rustls::pki_types::CertificateDer::from(der.clone()))
             .ok();
     }
+    // `verify_peer` (explicit or the OTP-26 client default) requires CA roots.
+    // OTP validates this BEFORE the TCP/TLS connect and fails fast with
+    // `{error, {options, incompatible, [{verify, verify_peer}, {cacerts, undefined}]}}`
+    // rather than attempting a handshake against an empty trust store (which
+    // would otherwise reject every server cert with an `unknown_ca` alert).
+    // The verdict is identical (the connection is refused either way), but the
+    // error SHAPE must match C BEAM: a config-validation error, not a TLS alert.
+    // This mirrors the server-side `ssl:listen/2` check in `resolve_client_verifier`.
+    // OTP: `lib/ssl/src/ssl_config.erl` `opt_cacerts/3`.
+    if root_store.is_empty() {
+        return Err(options_incompatible(vec![
+            Term::tuple(vec![
+                Term::atom(atom_verify()),
+                Term::atom(atom_verify_peer()),
+            ]),
+            Term::tuple(vec![
+                Term::atom(atom_cacerts()),
+                Term::atom(crate::atoms::atom_undefined()),
+            ]),
+        ]));
+    }
     // Apply optional `{versions, [...]}` constraint.
     let version_filter_vp = opts
         .versions
@@ -10517,6 +10538,56 @@ mod tests {
         assert!(
             !parsed.stapling,
             "stapling must default to false when not in opts"
+        );
+    }
+
+    /// Client `ssl:connect` with `{verify, verify_peer}` and NO CA roots must
+    /// fail fast with `{error, {options, incompatible, [{verify, verify_peer},
+    /// {cacerts, undefined}]}}` -- the OTP 29.0.1 config-validation error raised
+    /// BEFORE any TCP/TLS connect -- NOT a TLS `unknown_ca` alert from a
+    /// handshake against an empty trust store. Verified against a live OTP
+    /// 29.0.1 loopback `httpc:request(get, _, [{ssl, [{verify, verify_peer}]}], [])`.
+    #[test]
+    fn build_client_config_verify_peer_without_roots_is_incompatible() {
+        let opts = parse_connect_opts(&list(vec![Term::tuple(vec![
+            atom_term("verify"),
+            atom_term("verify_peer"),
+        ])]));
+        let err = build_client_config(&opts)
+            .expect_err("verify_peer with no roots must reject before connecting");
+        assert_options_incompatible(&err);
+    }
+
+    /// A BARE client `ssl:connect` (no `{verify, _}` option, no CA roots) hits
+    /// the same incompatibility: the OTP-26 client default is `verify_peer`,
+    /// so an option list with neither a verify override nor any trust anchor is
+    /// `{verify, verify_peer}` + `{cacerts, undefined}`. Verified against OTP
+    /// 29.0.1 (BARE and explicit-verify_peer-no-roots yield the identical
+    /// `{options, incompatible, _}` reason).
+    #[test]
+    fn build_client_config_bare_without_roots_is_incompatible() {
+        let opts = parse_connect_opts(&list(vec![]));
+        let err = build_client_config(&opts)
+            .expect_err("bare connect (verify_peer default) with no roots must reject");
+        assert_options_incompatible(&err);
+    }
+
+    /// `{verify, verify_none}` with no roots must NOT trip the incompatibility:
+    /// verify_none skips server-cert verification entirely, so the empty trust
+    /// store is irrelevant. The config builds cleanly.
+    #[test]
+    fn build_client_config_verify_none_without_roots_is_ok() {
+        // The production `bif_connect_inner` installs the ring provider before
+        // calling `build_client_config`; mirror that here (idempotent).
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let opts = parse_connect_opts(&list(vec![Term::tuple(vec![
+            atom_term("verify"),
+            atom_term("verify_none"),
+        ])]));
+        let cfg = build_client_config(&opts);
+        assert!(
+            cfg.is_ok(),
+            "verify_none must build a client config without roots: {cfg:?}"
         );
     }
 

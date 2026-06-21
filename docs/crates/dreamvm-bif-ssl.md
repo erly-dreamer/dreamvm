@@ -445,6 +445,36 @@ options:
 Mutual TLS (`{certfile, ...}` + `{keyfile, ...}` for client cert) deferred
 (see Deferred section).
 
+**Bug fixed (BEAM divergence, httpc-https-verify sweep):** `ssl:connect` with
+`{verify, verify_peer}` (explicit OR the OTP-26 client default) and NO CA roots
+now fails fast with
+`{error, {options, incompatible, [{verify, verify_peer}, {cacerts, undefined}]}}`
+-- the OTP config-validation error raised BEFORE the TCP/TLS connect -- rather
+than attempting a handshake against an empty trust store and returning a
+`{tls_alert, {unknown_ca, _}}` from the rejected handshake. The verdict was
+already correct (the connection is refused either way; no bad cert is accepted),
+but the error SHAPE must match C BEAM: a config error, not a TLS alert. This
+mirrors the server-side `ssl:listen/2` check (`resolve_client_verifier`). The
+check keys on the resolved root store being empty (`root_store.is_empty()` in
+`build_client_config`), so a `cacertfile` that yields zero certs also trips it,
+matching OTP's "cacerts == undefined" semantics. OTP:
+`lib/ssl/src/ssl_config.erl` `opt_cacerts/3`. Covered by
+`build_client_config_verify_peer_without_roots_is_incompatible`,
+`build_client_config_bare_without_roots_is_incompatible`, and
+`build_client_config_verify_none_without_roots_is_ok` (verify_none must NOT trip
+it). The full httpc-https client verify surface (verify_peer accept/reject
+verdicts + the `tls_alert` / `options-incompatible` error shapes, SNI, IP-SAN,
+inline-DER trust anchors, hostname checking, TLS 1.2/1.3 pinning) is pinned
+against OTP 29.0.1 by `crates/dreamvm/tests/httpc_https_verify_diff.rs` (the
+`httpc_https_verify` self-asserting fixture). The `tls_alert` description STRING
+differs between the rustls and OTP backends (e.g. `"invalid peer certificate:
+UnknownIssuer"` vs OTP's `"TLS client: ... Unknown CA\n"`); the alert ATOM
+(`unknown_ca` / `bad_certificate`) and the tuple shape match, and the oracle
+asserts on the atom + shape, not the human-readable string. A documented
+liveness caveat: a PERSISTENT TLS acceptor loop wedges after a client aborts a
+handshake on a verify reject -- see the backlog `Network / TLS` entry; the
+oracle uses single-shot responders to stay green.
+
 The underlying socket is wrapped in `TlsStreamWrapper::Client` and
 registered in `TLS_SOCKET_TABLE`. All post-connect BIFs (send/recv/close/
 setopts/getopts/peercert/connection_information) work on client sockets

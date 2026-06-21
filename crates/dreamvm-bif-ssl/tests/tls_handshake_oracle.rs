@@ -695,8 +695,11 @@ fn tls_handshake_oracle_passes() {
                         ReprView::Tuple(outer) if outer.len() == 2 => {
                             let reason = &outer[1];
                             let tag = match reason.view() {
-                                // {error, {tls_alert, _}}
-                                ReprView::Tuple(inner) if inner.len() == 2 => atom_str(&inner[0]),
+                                // {error, {tls_alert, _}} and {error, {options, incompatible, _}}
+                                // both lead with a tag atom; take the first element.
+                                ReprView::Tuple(inner) if inner.len() == 2 || inner.len() == 3 => {
+                                    atom_str(&inner[0])
+                                }
                                 // {error, atom}
                                 ReprView::Atom(_) => atom_str(reason),
                                 other => panic!(
@@ -746,6 +749,33 @@ fn tls_handshake_oracle_passes() {
                                         entry.name
                                     ),
                                 }
+                            }
+
+                            // `{options, incompatible, Details}` -- the OTP
+                            // config-validation error raised BEFORE connecting
+                            // (e.g. verify_peer with no CA roots). The shape is a
+                            // 3-tuple `{options, incompatible, [{K, V}, ...]}`.
+                            // OTP: lib/ssl/src/ssl_config.erl `option_incompatible/2`.
+                            if tag == "options" {
+                                let inner = match reason.view() {
+                                    ReprView::Tuple(i) if i.len() == 3 => i,
+                                    other => panic!(
+                                        "entry {:?}: options error must be {{options, incompatible, _}}, got {other:?}",
+                                        entry.name
+                                    ),
+                                };
+                                assert_eq!(
+                                    atom_str(&inner[1]),
+                                    "incompatible",
+                                    "entry {:?}: options error sub-tag must be `incompatible`",
+                                    entry.name
+                                );
+                                assert!(
+                                    matches!(inner[2].view(), ReprView::Cons(_, _)),
+                                    "entry {:?}: options incompatible details must be a non-empty list, got {:?}",
+                                    entry.name,
+                                    inner[2]
+                                );
                             }
                         }
                         other => panic!(

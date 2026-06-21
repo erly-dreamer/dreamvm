@@ -107,23 +107,26 @@ expected_outcome = "error"
 expected_error_tag = "tls_alert"
 
 # ---------------------------------------------------------------------------
-# H-0004: verify_peer + no cacertfile -- empty root store, fails
+# H-0004: verify_peer + no cacertfile -- OTP fails fast on the option set.
 #
-# OTP: ssl:connect with {verify, verify_peer} and no {cacertfile, _} uses an
-# empty root store. Self-signed server certs are rejected immediately.
-# OTP: lib/ssl/src/ssl.erl verify_peer + empty CAs -> unknown_ca alert.
+# `ssl:connect` with `{verify, verify_peer}` and no CA roots ({cacertfile, _}
+# nor {cacerts, _}) does NOT attempt a handshake against an empty trust store.
+# OTP validates the option set FIRST and returns the config-validation error
+# `{options, incompatible, [{verify, verify_peer}, {cacerts, undefined}]}`
+# before connecting. Verified against a live OTP 29.0.1 loopback probe
+# (`httpc:request(get, _, [{ssl, [{verify, verify_peer}]}], [])` and a raw
+# `ssl:connect` both yield this exact reason). The pre-fix DREAM behaviour --
+# building an empty-root-store config and returning an `unknown_ca` tls_alert
+# from the rejected handshake -- was a BEAM divergence on the error SHAPE (the
+# verdict, a refused connection, was already correct).
+# OTP: lib/ssl/src/ssl_config.erl `opt_cacerts/3`.
 # ---------------------------------------------------------------------------
 [[entries]]
 name = "H-0004-verify_peer_no_cacertfile"
 server_config = "self_signed"
 connect_opts = "verify_peer_no_ca"
 expected_outcome = "error"
-expected_error_tag = "tls_alert"
-# No expected_alert_atom: the EXACT alert atom for a self-signed cert rejected
-# against an empty trust store is classified library-specifically. rustls
-# reports it as CertificateError::Other(CaUsedAsEndEntity) -> certificate_unknown;
-# OTP's path classifies the same fault as bad_certificate. Both are valid TLS
-# alert atoms; only the {tls_alert, {atom(), string()}} *shape* is a contract.
+expected_error_tag = "options"
 
 # ---------------------------------------------------------------------------
 # H-0005: version constraint tlsv1.3 only -- succeeds, negotiates TLS 1.3
