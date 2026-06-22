@@ -639,6 +639,16 @@ remaining work items.
 
 ## BIF surface gap-fill (erlang module)
 
+- **`decode_packet` unknown-header title-casing (FIXED 2026-06-22, test
+  coverage gap closed).** OTP title-cases the `Name` (3rd) element of
+  `{http_header, Bit, Name, Oname, Value}` for unknown HTTP headers (e.g.,
+  `"AB-CD"` -> `"Ab-Cd"`, `"x-request-id"` -> `"X-Request-Id"`). DREAM was
+  passing the raw wire bytes unchanged. Fixed by adding `http_header_title_case`
+  in `crates/dreamvm-bif-erlang/src/decode_packet.rs` and expanding the
+  `httph_unknown_header` test to cover all-uppercase and all-lowercase wire
+  inputs. Practical impact on Bandit/Plug: absorbed (Bandit immediately
+  `String.downcase/1`s all headers), but a real BEAM-compat defect. Fix
+  committed in this session.
 - **Fabricated-shape sweep for NIF-surface BIFs -- residuals.** The bug
   class: a shipped NIF-surface BIF whose contract was invented (return
   shape or argument acceptance diverges from the C `nif_funcs[]` impl) and
@@ -1615,6 +1625,16 @@ Items the design deliberately does NOT own (kept here):
 ### Crypto API surface
 
 - **Password hashing strategy** (see Crypto cluster).
+- **AES-GCM non-12-byte IV (v0.6-IN).** OTP delegates to OpenSSL which
+  accepts arbitrary-length GCM IVs (`EVP_CTRL_GCM_SET_IVLEN`). DREAM's
+  `aes-gcm` crate is fixed at 12-byte nonces (`NonceSize = U12`); a
+  non-12-byte IV now returns `badarg` (fixed: was a Rust panic in
+  `generic-array`), but correct behaviour is to succeed as OTP does.
+  Full fix requires switching to a lower-level AES-GCM backend (the `aes`
+  + `ghash` crates) that accepts variable nonce sizes. Trigger: any
+  caller using a non-12-byte GCM IV (uncommon in practice; Plug.Crypto
+  uses 12-byte IVs by default). Fix location:
+  `crates/dreamvm-bif-crypto/src/cipher.rs` `gcm_op_with_cipher`.
 
 ### `:public_key` surface
 
@@ -2604,6 +2624,37 @@ differential vs OTP 29.0.1, real app + real `curl` clients, no mocks:
   matches C BEAM (same test).
 Surfaced gaps: the P0 interp bit-match bug (above) and
 `dream elixir <script>` on-the-fly compile (under `## Stdlib BIFs`).
+
+Round 3 landed 2026-06-22. Broad differential sweep (~25 surface categories)
+vs OTP 29.0.1 + Elixir 1.20.0-rc.6, single-node, BIF-level probes. Net-new
+coverage (full probe list in `## BIF surface gap-fill` and `## Crypto API
+surface`):
+- **`decode_packet` unknown-header title-casing (FIXED):** raw wire bytes
+  passed through unchanged instead of title-casing; now fixed with
+  `http_header_title_case`. 4 new tests. (See `## BIF surface gap-fill`.)
+- **AES-GCM non-12-byte IV panics (panic suppressed, divergence tracked):**
+  non-12-byte GCM IVs triggered a Rust `generic-array` assertion panic;
+  now returns `badarg`. Full OTP compatibility (arbitrary IV support) is
+  deferred. (See `## Crypto API surface`.)
+- **PASS -- all other surfaces:** Phoenix.PubSub subscribe/broadcast,
+  Phoenix.Presence track/untrack/list (churn to 20 processes), Phoenix.Channel
+  join/push, Plug query string parsing (duplicate keys, empty values, encoded
+  chars), Plug.Conn header casing, chunked transfer encoding, GenServer,
+  Supervisor, ETS (set/bag/ordered_set, select/match, update_counter), Registry,
+  Task/Task.Supervisor, Process (monitor/link/send_after/trap_exit), Jason
+  encode/decode, `binary.encode_hex/decode_hex`, `base64.encode/decode`,
+  `crypto.hash` (SHA/MD5), `Enum.group_by/chunk_every`, `Map.merge/3`,
+  `:ets.select/2` match specs, `Process.monitor` + `{:DOWN,...}`,
+  `System.system_time/monotonic_time`, `Plug.Crypto.MessageVerifier` (including
+  cross-VM token compatibility), `:erlang.term_to_binary/binary_to_term`
+  round-trips (maps compare equal despite ordering differences), `phash2` of
+  maps (XOR-fold is order-independent, matches OTP exactly).
+- **Known non-bugs confirmed:** Map key iteration order (`Map.keys/1`) differs
+  from OTP for atom-keyed maps (lexicographic vs atom-table-index), but is
+  documented as acceptable in the map-ordering note below and `phash2` is
+  immune. `term_to_binary` of atom-keyed maps produces different bytes from
+  OTP in theory, but Plug.Crypto tokens are cross-VM compatible (the binary
+  encodes order explicitly; decode rebuilds faithfully).
 
 ## 5. OTP-version-bump dry run
 Run all DREAM tests against the next OTP minor; surface every
