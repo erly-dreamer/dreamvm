@@ -3325,15 +3325,47 @@ fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
 /// - `[{decimals, N}]` with optional `compact` -- fixed-notation
 ///   with `N` fractional digits.
 /// - `[{scientific, N}]` -- scientific notation with `N` digits.
+///
+/// ## OTP 256-byte buffer limit
+///
+/// OTP's `do_float_to_charbuf` uses a fixed 256-byte stack buffer and lets
+/// the underlying C `erts_snprintf` drive formatting. When the formatted
+/// output would be >= 256 bytes, `snprintf` returns a value >= buffer_size and
+/// the function returns -1, which the caller converts to a badarg exception.
+/// This cap is observable behaviour: `float_to_list(1.0, [{decimals, 253}])`
+/// succeeds (255 output chars) while `{decimals, 254}` raises badarg (256
+/// chars); similarly `{scientific, 249}` succeeds and `{scientific, 250}`
+/// raises badarg. We enforce the same cap here by checking the formatted
+/// string length after the fact.
+///
+/// ## Negative `N` for `{scientific, N}`
+///
+/// OTP stores the user-supplied N as a C `int` and passes it directly to
+/// `erts_snprintf(..., "%.*e", N, value)`. glibc's `printf` treats a negative
+/// precision as "use default" (6), so `{scientific, -1}` and any other
+/// negative N produce 6-digit scientific output identical to `{scientific, 6}`.
+/// Verified against OTP 29.0.1:
+///   `float_to_list(1.0, [{scientific, -1}])` -> `"1.000000e+00"` (len=12).
+///
+/// `{decimals, N}` with N < 0 is a different path (`sys_double_to_chars_fast`)
+/// which returns -1 for negative input, so it always raises badarg.
 fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
     use dreamvm_term::format_float;
+
+    // OTP's output buffer is 256 bytes (char fbuf[256]). The format call
+    // raises badarg if the formatted string would be >= 256 chars. We mirror
+    // this by checking the formatted result length after the fact.
+    const OTP_BUF_SIZE: usize = 256;
 
     #[derive(Clone, Copy)]
     enum Fmt {
         Legacy,
         Short,
-        Fixed(usize),
-        Scientific(usize),
+        /// Fixed-notation with the given number of fractional digits. N < 0
+        /// is always badarg (OTP's `sys_double_to_chars_fast` rejects it).
+        Fixed(i64),
+        /// Scientific notation. N < 0: glibc treats as default precision (6).
+        Scientific(i64),
     }
     let mut fmt = Fmt::Legacy;
     let mut compact = false;
@@ -3355,8 +3387,9 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
                             ReprView::Atom(a) => a.atom().as_str(),
                             _ => return Err(Exception::badarg_no_interner()),
                         };
+                        // Accept any Erlang integer N (positive or negative).
                         let n = match elems[1].view() {
-                            ReprView::Int(n) if n >= 0 => n as usize,
+                            ReprView::Int(n) => n,
                             _ => return Err(Exception::badarg_no_interner()),
                         };
                         match tag {
@@ -3373,14 +3406,46 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
         }
     }
 
-    Ok(match fmt {
+    let s = match fmt {
         // OTP `bif.c:3372`: SYS_DEFAULT_FLOAT_DECIMALS == 20, and the
         // legacy path calls `sys_double_to_chars_ext`, which is %.20e.
-        Fmt::Legacy => format_float_scientific(f, 20),
-        Fmt::Short => format_float(f),
-        Fmt::Fixed(n) => format_fixed_otp(f, n, compact),
-        Fmt::Scientific(n) => format_float_scientific(f, n),
-    })
+        Fmt::Legacy => return Ok(format_float_scientific(f, 20)),
+        Fmt::Short => return Ok(format_float(f)),
+        Fmt::Fixed(n) => {
+            // Negative decimals always raise badarg (sys_double_to_chars_fast
+            // returns -1 for n < 0).
+            if n < 0 {
+                return Err(Exception::badarg_no_interner());
+            }
+            format_fixed_otp(f, n as usize, compact)
+        }
+        Fmt::Scientific(n) => {
+            // Negative scientific precision: glibc treats as default (6).
+            let effective_n = if n < 0 { 6usize } else { n as usize };
+            format_float_scientific(f, effective_n)
+        }
+    };
+
+    // OTP's 256-byte buffer check: raise badarg if the output would not fit.
+    // The buffer stores the string plus a NUL terminator, so the maximum
+    // output length is 255 chars. OTP's snprintf returns the *written count*
+    // (not counting NUL), and the check is `written >= buffer_size` (256),
+    // which trips when written == 255 + 1 NUL == 256 chars total... actually
+    // OTP returns -1 when `snprintf` returns >= buffer_size (i.e. >= 256),
+    // meaning the *content* length >= 255 is OK, content length == 256 fails.
+    // But the output we compute here does not include the NUL, so we check
+    // `>= OTP_BUF_SIZE` (>= 256) on the content-only length.
+    //
+    // Empirically (OTP 29.0.1):
+    //   {decimals, 253} -> ok (output len = 255)  -- fits in 256-byte buf
+    //   {decimals, 254} -> badarg (output len = 256) -- overflow
+    //   {scientific, 249} -> ok (output len = 255 for 2-digit exp)
+    //   {scientific, 250} -> badarg (output len = 256)
+    if s.len() >= OTP_BUF_SIZE {
+        return Err(Exception::badarg_no_interner());
+    }
+
+    Ok(s)
 }
 
 /// `erlang:float_to_binary/1` -- equivalent to `float_to_binary(F, [{scientific, 20}])`.
@@ -7230,6 +7295,100 @@ mod phase4_iter_tests {
         let opts = list_of(&[atom("short")]);
         let rb = bif_float_to_binary_2_inner(flt(f), opts).unwrap();
         assert_eq!(bin_str(&rb), "33634736149693.312");
+    }
+
+    /// OTP accepts `{scientific, -1}` (and any other negative N): glibc's
+    /// `printf("%.*e", -1, x)` treats a negative precision as the default (6),
+    /// so the output is identical to `{scientific, 6}`. Verified OTP 29.0.1:
+    /// `float_to_list(1.0, [{scientific, -1}])` -> `"1.000000e+00"` (len=12).
+    /// DREAM was incorrectly raising badarg for negative scientific precision.
+    #[test]
+    fn float_to_list_2_scientific_neg1_is_default_precision() {
+        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(-1)])]);
+        let r = bif_float_to_list_2_inner(flt(1.0), opts).unwrap();
+        assert_eq!(charlist_to_string(&r), "1.000000e+00");
+    }
+
+    #[test]
+    fn float_to_binary_2_scientific_neg1_is_default_precision() {
+        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(-1)])]);
+        let r = bif_float_to_binary_2_inner(flt(1.0), opts).unwrap();
+        assert_eq!(bin_str(&r), "1.000000e+00");
+    }
+
+    #[test]
+    fn float_to_list_2_scientific_neg10_is_default_precision() {
+        // Any negative value acts as default-precision (6) in OTP via glibc printf.
+        // Use 2.71 (Euler's number approx) -- not close enough to any named constant.
+        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(-10)])]);
+        let r = bif_float_to_list_2_inner(flt(2.71), opts).unwrap();
+        assert_eq!(charlist_to_string(&r), "2.710000e+00");
+    }
+
+    /// OTP raises badarg for `{decimals, N}` where N >= 254 because the 256-byte
+    /// fixed output buffer in `do_float_to_charbuf` overflows. Verified OTP 29.0.1:
+    /// `float_to_list(1.0, [{decimals, 253}])` -> ok (255 chars);
+    /// `float_to_list(1.0, [{decimals, 254}])` -> badarg.
+    #[test]
+    fn float_to_list_2_decimals_253_is_ok() {
+        let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(253)])]);
+        let r = bif_float_to_list_2_inner(flt(1.0), opts).unwrap();
+        let s = charlist_to_string(&r);
+        // "1." followed by 253 zeros = 255 chars.
+        assert_eq!(s.len(), 255);
+        assert!(s.starts_with("1.000"));
+    }
+
+    #[test]
+    fn float_to_list_2_decimals_254_is_badarg() {
+        let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(254)])]);
+        let r = bif_float_to_list_2_inner(flt(1.0), opts);
+        assert!(
+            r.is_err(),
+            "decimals=254 must raise badarg (OTP 256-byte buffer limit)"
+        );
+    }
+
+    #[test]
+    fn float_to_binary_2_decimals_254_is_badarg() {
+        let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(254)])]);
+        let r = bif_float_to_binary_2_inner(flt(1.0), opts);
+        assert!(
+            r.is_err(),
+            "decimals=254 must raise badarg (OTP 256-byte buffer limit)"
+        );
+    }
+
+    /// OTP raises badarg for `{scientific, N}` where N >= 250. Verified OTP 29.0.1:
+    /// `float_to_list(1.0, [{scientific, 249}])` -> ok (255 chars);
+    /// `float_to_list(1.0, [{scientific, 250}])` -> badarg.
+    #[test]
+    fn float_to_list_2_scientific_249_is_ok() {
+        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(249)])]);
+        let r = bif_float_to_list_2_inner(flt(1.0), opts).unwrap();
+        let s = charlist_to_string(&r);
+        // "1." + 249 zeros + "e+00" = 255 chars.
+        assert_eq!(s.len(), 255);
+    }
+
+    #[test]
+    fn float_to_list_2_scientific_250_is_badarg() {
+        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(250)])]);
+        let r = bif_float_to_list_2_inner(flt(1.0), opts);
+        assert!(
+            r.is_err(),
+            "scientific=250 must raise badarg (OTP 256-byte buffer limit)"
+        );
+    }
+
+    #[test]
+    fn float_to_binary_2_scientific_250_is_badarg() {
+        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(250)])]);
+        let r = bif_float_to_binary_2_inner(flt(1.0), opts);
+        assert!(
+            r.is_err(),
+            "scientific=250 must raise badarg (OTP 256-byte buffer limit)"
+        );
     }
 
     // ---- list_to_float/1 ----
