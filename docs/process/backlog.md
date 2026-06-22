@@ -1110,6 +1110,26 @@ remain divergent.
   diagnosis. The BIF caller surface is `dreamvm-bif-erlang`
   `system_info_1`; the tuple dispatch lives in
   `dreamvm-interp/src/dispatch/runtime_statistics.rs`.
+- **`erlang:system_info(procs)` raises `badarg`** -- OTP returns a UTF-8
+  binary dump of all process state (the `am_procs` arm in
+  `erl_bif_info.c`). DREAM hits an unhandled arm and raises `badarg`.
+  Caller: diagnostic / observer tooling only; no application code uses
+  this directly. Fix: add `"procs"` arm in
+  `dreamvm-interp/src/dispatch/runtime_system_info.rs` that walks the
+  process table and formats a BEAM-compatible proc dump binary. Priority:
+  low; negligible user impact.
+- **`erlang:system_info(check_io)` returns `[]`** -- OTP returns a list
+  of poll-set proplists (one per poll thread, with keys `name`, `primary`,
+  `kernel_poll`, `memory_size`, `total_poll_set_size`, `lazy_updates`,
+  `pending_updates`, `batch_updates`, `concurrent_updates`, `fallback`,
+  `max_fds`, `active_fds`, `poll_threads`). DREAM returns `[]` (the
+  arm exists but emits an empty list). DREAM uses tokio I/O, not ERTS
+  poll sets; the arm should return a single stub proplist that has the
+  correct shape with zeroed counters so recon / observer do not crash on
+  it. Priority: low; observer / recon shape-compat only.
+
+  (Both `procs` and `check_io` found in Round 5 Ecto/data-stack loop
+  2026-06-22.)
 
 ### Stdlib data-structure differential sweep (2026-06-14)
 
@@ -2777,6 +2797,56 @@ Elixir 1.20.0-rc.6, single-node, real hex deps (jason 1.4, decimal 2.1).
 - **Known non-bugs confirmed:** SortedMap atom-key ordering in JSON
   encode (`Jason.encode(%{name: ..., age: ...})` key order differs from
   OTP) -- already documented. String-keyed map output matches OTP.
+
+Round 5 landed 2026-06-22. Ecto/DBConnection/data-stack + broader
+Elixir data/concurrency empirical loop vs OTP 29.0.1 + Elixir
+1.20.0-rc.6 (no SQLite NIF; pure-Elixir surfaces only -- ecto_sqlite3/
+exqlite not in hex cache). 158-test Mix project at /tmp/dream_ecto_loop
+(deps symlinked from jestation); all 158 pass on DREAM after fixes.
+- **PASS -- broad surface:** Ecto.Schema reflection (fields/types/
+  associations/embeds/schema_prefix), Ecto.Changeset (cast, validate_*,
+  traverse_errors, apply_action, put_assoc), Ecto.Query AST (from/where/
+  select/order_by/limit/offset/join/group_by/having/lock/distinct/
+  fragment/subquery/union), Ecto.Multi (append/prepend/merge/error path),
+  DBConnection mock-pool (checkout/checkin/execute/3-tuple return),
+  `:queue` (all BIF ops), `:gb_trees` (balance/insert/lookup/to_list/
+  from_orddict/largest/smallest), `:digraph` + `digraph_utils` (acyclic
+  check, topsort, cyclic components), `:counters` + `:atomics` (inc/dec/
+  add/cas/get/put/info), `:persistent_term` (get/put/get-all/erase/info),
+  large binary message passing (1 MB, 10 MB, 50 MB across process),
+  GenStage producer/consumer backpressure, Decimal arithmetic,
+  Ecto.Type custom casts, `erlang:system_info/1` for garbage_collection
+  / heap_sizes / schedulers / word_size / version / otp_release keys.
+- **FIXED (committed on worktree branch):**
+  - `erlang:system_info(heap_sizes)` returned `undefined` (missing arm);
+    now returns the 137-entry GC table as an integer list matching OTP
+    29.0.1 exactly. Fix: added `heap_sizes_slice()` pub fn to
+    `dreamvm-gc/src/heap.rs`, re-exported, added `"heap_sizes"` arm in
+    `dreamvm-interp/src/dispatch/runtime_system_info.rs`. Unit test added
+    that spot-checks first, middle, and last entries against OTP oracle.
+  - `dreamvm-gc` `NUM_HEAP_SIZES` was 138 (off by one). OTP 29.0.1 on
+    64-bit stops the Fibonacci+20% growth table at `i=137` because
+    `heap_sizes[138]` would exceed `max_heap_size = (1<<53)/8`. Fixed
+    to 137; added `HEAP_SIZE_MAX_WORDS` const; oracle assertions added
+    to existing `heap_sizes_table_matches_otp` test.
+- **Open divergences (new):**
+  - `erlang:system_info(procs)` raises `badarg` on DREAM; OTP returns a
+    UTF-8 binary dump of all process states (`erl_bif_info.c` `am_procs`
+    arm). Priority: low (diagnostic/observer only; no application code
+    calls it). File under BEAM-compat system_info surface.
+  - `erlang:system_info(check_io)` returns `[]` on DREAM; OTP returns a
+    list of poll-set proplists (one per I/O poll thread: poll+epoll x3,
+    with `name`, `primary`, `kernel_poll`, `memory_size`, `max_fds`,
+    `active_fds`, `poll_threads`, etc.). DREAM's tokio I/O is not
+    poll-set visible to the ERTS interface. Priority: low (recon_alloc /
+    observer only). Stub with `[[{name, erts_poll}, {primary, epoll},
+    {kernel_poll, false}, {memory_size, 0}, {total_poll_set_size, 0},
+    {lazy_updates, false}, {pending_updates, 0}, {batch_updates, false},
+    {concurrent_updates, false}, {fallback, false}, {max_fds, 0},
+    {active_fds, 0}, {poll_threads, 0}]]` for shape-compat.
+- **Confirmed pre-existing (not re-filed):** D9 (`schedulers` /
+  `schedulers_online` returns 1); allocator tuple keys (filed in
+  Observability sweep 2026-06-22).
 
 ## 5. OTP-version-bump dry run
 Run all DREAM tests against the next OTP minor; surface every
