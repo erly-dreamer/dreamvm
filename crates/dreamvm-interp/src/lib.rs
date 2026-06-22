@@ -8332,6 +8332,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // pointer compare and re-clone the `Arc` only on an actual switch, not
         // once per instruction.
         let mut module_arc = Arc::clone(&self.cur_module);
+        // STATE-RESIDENCY EXPERIMENT. The two hottest pieces of dispatch state --
+        // `ip` and `fcalls` -- live behind the `self.process: &mut ProcessImpl`
+        // pointer, so the compiler reloads them from `[process + off]` (a double
+        // indirection: `self` itself spills to the stack) at the top of every
+        // iteration and stores `fcalls` back every iteration. Hoist both into
+        // loop-local variables so they can stay register-resident across the loop,
+        // the way LuaJIT/CPython keep PC/reduction-counter register-pinned.
+        //
+        // INVARIANT: the loop-locals are authoritative inside the loop. The
+        // canonical `self.process.ip` / `.fcalls` are kept in sync as follows:
+        //   - `ip` is threaded by `&mut` into `dispatch_instr` and the hot
+        //     handlers, which advance/branch it IN THE LOCAL instead of through
+        //     `[self.process + off]`. At every BOUNDARY where control leaves the
+        //     loop or enters code that reads the canonical field (the cold
+        //     dispatch fallthrough, the guard helpers, the exception/apply/yield
+        //     paths, every return out of `run`), the local is flushed to
+        //     `self.process.ip` first and reloaded after if that path may have
+        //     moved it.
+        //   - `fcalls` is never touched by the TRIVIAL straight-line handlers
+        //     (Label/Line/Move/Allocate/Deallocate/TestHeap), so across those --
+        //     the hottest opcodes -- it stays a pure local, removing a guaranteed
+        //     per-iteration load + saturating-sub + store. The handlers that DO
+        //     charge BIF reductions (`charge_reductions` into
+        //     `self.process.fcalls`) run under `with_canonical_state`, which
+        //     flushes the local in and reloads it out, so the charge is preserved.
+        //     `fcalls` is otherwise flushed to the canonical field only at
+        //     boundaries that observe it (the yield path and any return out of
+        //     `run`).
+        let mut ip: usize = self.process.ip;
+        let mut fcalls: i32 = self.process.fcalls;
         loop {
             // Refresh the loop-local only when an opcode actually switched the
             // active module (cross-module call/return, exception unwind into a
@@ -8340,18 +8370,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if !Arc::ptr_eq(&module_arc, &self.cur_module) {
                 module_arc = Arc::clone(&self.cur_module);
             }
-            let instr = match module_arc.instructions.get(self.process.ip) {
+            let instr = match module_arc.instructions.get(ip) {
                 Some(i) => i,
                 None => {
+                    // Boundary: flush before leaving the loop.
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
                     return Err(InterpError::InstructionPointerOutOfRange {
-                        ip: self.process.ip,
+                        ip,
                         module: module_arc.name.atom().as_str().to_owned(),
                     });
                 }
             };
 
             let cost = P::CostModel::cost(instr);
-            self.process.fcalls = self.process.fcalls.saturating_sub(cost as i32);
+            fcalls = fcalls.saturating_sub(cost as i32);
 
             // K3 alloc-pressure: yield the slot when the reduction budget is
             // spent OR the running process has crossed its young-generation
@@ -8370,21 +8403,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // one predictable, always-false branch per reduction boundary.
             if self.preemptible
                 && P::ALLOW_PREEMPTION
-                && (P::YieldStrategy::should_yield(self.process.fcalls)
-                    || dreamvm_gc::young_alloc_pressure())
+                && (P::YieldStrategy::should_yield(fcalls) || dreamvm_gc::young_alloc_pressure())
             {
+                // Boundary: flush the loop-locals so the signal drain and the
+                // scheduler observe the live position/budget.
+                self.process.ip = ip;
+                self.process.fcalls = fcalls;
                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                     let caller_erl_pid = self.process.pid.inner().clone();
                     drain_signals(ctx, &caller_erl_pid)?;
                 }
                 self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
-                return Err(InterpError::Yielded {
-                    resume_ip: self.process.ip,
-                });
+                return Err(InterpError::Yielded { resume_ip: ip });
             }
 
             let module: &DreamModule = &module_arc;
-            match self.dispatch_instr(instr, module) {
+            match self.dispatch_instr(instr, module, &mut ip, &mut fcalls) {
                 Ok(DispatchStep::Continue) => {
                     // Immediate-yield-on-self-GC: if the instruction just run was
                     // an explicit `erlang:garbage_collect/{0,1}` (self) /
@@ -8419,10 +8453,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .as_deref_mut()
                             .is_some_and(|ctx| ctx.table.take_pending_self_gc());
                     if self_gc {
+                        // Boundary: flush so `resume_ip` is the post-GC-call ip.
+                        self.process.ip = ip;
+                        self.process.fcalls = fcalls;
                         self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
-                        return Err(InterpError::Yielded {
-                            resume_ip: self.process.ip,
-                        });
+                        return Err(InterpError::Yielded { resume_ip: ip });
                     }
                     // Synchronous self-exit: `exit(self(), Reason)` armed the
                     // one-shot in `do_exit_2`. Drain the running process's own
@@ -8439,19 +8474,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .proc_ctx
                         .as_deref_mut()
                         .is_some_and(|ctx| ctx.table.take_pending_self_signal_drain());
-                    if self_signal_drain && let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                        let caller_erl_pid = self.process.pid.inner().clone();
-                        drain_signals(ctx, &caller_erl_pid)?;
+                    if self_signal_drain {
+                        // Boundary: flush so a signal-driven exit/exception
+                        // unwinds from the live position.
+                        self.process.ip = ip;
+                        self.process.fcalls = fcalls;
+                        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                            let caller_erl_pid = self.process.pid.inner().clone();
+                            drain_signals(ctx, &caller_erl_pid)?;
+                        }
                     }
                     continue;
                 }
-                Ok(step) => return self.finalize_step(step),
+                Ok(step) => {
+                    // Boundary: a terminal step leaves the loop. The handler set
+                    // any `resume_ip` it needs inside `step`; flush the locals so
+                    // the canonical fields match before `finalize_step`.
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
+                    return self.finalize_step(step);
+                }
                 Err(InterpError::Exception(exc)) => {
+                    // Boundary: `raise_exception` unwinds against `self.process.ip`
+                    // / y_top / call_stack, so flush the live position first.
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
                     let cur = &*self.cur_module;
                     match raise_exception(self.process, cur, exc) {
                         Ok((handler_ip, handler_mod)) => {
                             self.cur_module = handler_mod;
                             self.process.ip = handler_ip;
+                            // Reload: the handler ip becomes the live local.
+                            ip = handler_ip;
                             continue;
                         }
                         Err(e) => {
@@ -8474,9 +8528,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // stream (out-of-range ip / wrong function). Leave the
                 // setup_closure_entry-set `dispatch_module` intact.
                 Err(e @ InterpError::ApplyFunRequested { .. }) => {
+                    // Boundary: the apply handler already set `self.process.ip` to
+                    // the closure entry directly; flush `fcalls` so the budget is
+                    // accurate for the next slot. (`ip` is owned by the handler
+                    // here, so we do NOT clobber it with the local.)
+                    self.process.fcalls = fcalls;
                     return Err(e);
                 }
                 Err(e) => {
+                    // Boundary: a cold/call handler that returns an Err may have
+                    // set `self.process.ip` itself (cross-module resume targets).
+                    // Flush only `fcalls`; leave the handler's `self.process.ip`.
+                    self.process.fcalls = fcalls;
                     self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
                     return Err(e);
                 }
@@ -9012,6 +9075,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         instr: &Instruction,
         module: &DreamModule,
+        ip: &mut usize,
+        fcalls: &mut i32,
     ) -> Result<DispatchStep, InterpError> {
         // The opcode arms access self.process / self.proc_ctx / self.bif_table /
         // self.cur_module directly. Rust's disjoint-field-borrow rule keeps the
@@ -9022,6 +9087,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // would have collided with them; this direct-self shape lets Stage 2
         // hoist per-opcode arms into their own &mut self methods one at a time
         // with no further textual churn.
+        //
+        // STATE-RESIDENCY EXPERIMENT (see `run`): `ip` / `fcalls` are the
+        // register-resident loop-locals. The trivial straight-line handlers
+        // (Label/Line/Move/Allocate/Deallocate/TestHeap) take `&mut *ip` and
+        // advance it WITHOUT touching `self.process.ip` or `self.process.fcalls`
+        // -- the whole point of the lift, and these are the hottest opcodes.
+        // Every other handler still addresses `self.process.ip` (branch targets,
+        // call/return frames, the cold-path fallthrough, the guard `branch_on`
+        // helper) and may charge BIF reductions into `self.process.fcalls`
+        // (`charge_reductions`), so for those we flush BOTH locals into the
+        // canonical fields, run the unchanged handler, and reload them via
+        // [`Self::with_canonical_state`]. The complex handlers are colder than the
+        // trivial ones, so the flush/reload they pay is off the hottest path.
 
         // HOT opcode set. The dynamic profile of the v0.6 compute-bound bar
         // workloads (fib: Label/Line/Move/GcBif2/SelectVal/Return/Call/IsInteger/
@@ -9030,37 +9108,61 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // both workloads' dispatches. Keep these inline in `run`; route the rest
         // to `dispatch_cold`.
         match instr {
-            Instruction::Label { .. } | Instruction::Line { .. } => self.op_marker(module),
+            // --- trivial straight-line handlers: pure local `*ip += 1` ---
+            Instruction::Label { .. } | Instruction::Line { .. } => {
+                let _ = module;
+                *ip += 1;
+                Ok(DispatchStep::Continue)
+            }
 
-            Instruction::Move { src, dst } => self.op_move(src, dst, module),
-
-            Instruction::Return => self.op_return(module),
-
-            Instruction::Call { arity, label } => self.op_call(arity, label, module),
-
-            Instruction::CallOnly { arity, label } => self.op_call_only(arity, label, module),
-
-            Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
+            Instruction::Move { src, dst } => self.op_move_local(src, dst, ip),
 
             Instruction::Allocate { stack_need, live } => {
-                self.op_allocate(stack_need, live, module)
+                self.op_allocate_local(stack_need, live, ip)
             }
 
-            Instruction::Deallocate { n } => self.op_deallocate(n, module),
+            Instruction::Deallocate { n } => self.op_deallocate_local(n, ip),
 
-            Instruction::IsGe { fail, a, b } => self.op_is_ge(fail, a, b, module),
+            Instruction::TestHeap { live, .. } => self.op_test_heap_local(live, ip),
 
-            Instruction::IsLt { fail, a, b } => self.op_is_lt(fail, a, b, module),
+            // --- handlers that touch canonical `self.process.ip` ---
+            Instruction::Return => self.with_canonical_state(ip, fcalls, |s| s.op_return(module)),
 
-            Instruction::IsInteger { fail, src } => self.op_is_integer(fail, src, module),
+            Instruction::Call { arity, label } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_call(arity, label, module))
+            }
 
-            Instruction::IsNil { fail, src } => self.op_is_nil(fail, src, module),
+            Instruction::CallOnly { arity, label } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_call_only(arity, label, module))
+            }
+
+            Instruction::CallExt { arity, dest } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_call_ext(arity, dest, module))
+            }
+
+            Instruction::IsGe { fail, a, b } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_is_ge(fail, a, b, module))
+            }
+
+            Instruction::IsLt { fail, a, b } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_is_lt(fail, a, b, module))
+            }
+
+            Instruction::IsInteger { fail, src } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_is_integer(fail, src, module))
+            }
+
+            Instruction::IsNil { fail, src } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_is_nil(fail, src, module))
+            }
 
             Instruction::IsNonemptyList { fail, src } => {
-                self.op_is_nonempty_list(fail, src, module)
+                self.with_canonical_state(ip, fcalls, |s| s.op_is_nonempty_list(fail, src, module))
             }
 
-            Instruction::IsNeExact { fail, a, b } => self.op_is_ne_exact(fail, a, b, module),
+            Instruction::IsNeExact { fail, a, b } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_is_ne_exact(fail, a, b, module))
+            }
 
             Instruction::GcBif2 {
                 fail,
@@ -9069,20 +9171,112 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 a,
                 b,
                 dst,
-            } => self.op_gc_bif2(fail, live, bif, a, b, dst, module),
+            } => self.with_canonical_state(ip, fcalls, |s| {
+                s.op_gc_bif2(fail, live, bif, a, b, dst, module)
+            }),
 
             Instruction::SelectVal { src, fail, cases } => {
-                self.op_select_val(src, fail, cases, module)
+                self.with_canonical_state(ip, fcalls, |s| s.op_select_val(src, fail, cases, module))
             }
 
-            Instruction::TestHeap { live, .. } => self.op_test_heap(live, module),
+            Instruction::GetList { src, hd, tl } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_get_list(src, hd, tl, module))
+            }
 
-            Instruction::GetList { src, hd, tl } => self.op_get_list(src, hd, tl, module),
+            Instruction::PutList { head, tail, dst } => {
+                self.with_canonical_state(ip, fcalls, |s| s.op_put_list(head, tail, dst, module))
+            }
 
-            Instruction::PutList { head, tail, dst } => self.op_put_list(head, tail, dst, module),
-
-            _ => self.dispatch_cold(instr, module),
+            _ => self.with_canonical_state(ip, fcalls, |s| s.dispatch_cold(instr, module)),
         }
+    }
+
+    /// Run a handler that operates on the canonical `self.process.ip` /
+    /// `self.process.fcalls`, bridging the loop-locals across it: flush both in,
+    /// run the handler, reload the (possibly handler-moved / reduction-charged)
+    /// values out. This is the residency-experiment adapter for the handlers that
+    /// still address `self.process.ip` directly (branch targets, call/return
+    /// frames, cold dispatch) and/or charge BIF reductions into
+    /// `self.process.fcalls`. `#[inline(always)]` so the flush/reload folds into
+    /// each call site with no extra frame.
+    #[inline(always)]
+    fn with_canonical_state(
+        &mut self,
+        ip: &mut usize,
+        fcalls: &mut i32,
+        f: impl FnOnce(&mut Self) -> Result<DispatchStep, InterpError>,
+    ) -> Result<DispatchStep, InterpError> {
+        self.process.ip = *ip;
+        self.process.fcalls = *fcalls;
+        let r = f(self);
+        *ip = self.process.ip;
+        *fcalls = self.process.fcalls;
+        r
+    }
+
+    /// `move` straight-line handler, residency-local variant: advance `*ip`
+    /// without touching `self.process.ip`.
+    #[inline(always)]
+    fn op_move_local(
+        &mut self,
+        src: &Operand,
+        dst: &Register,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        let v = eval_operand(src, self.process)?;
+        store_register(*dst, v, self.process)?;
+        *ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// `allocate` straight-line handler, residency-local variant. Body identical
+    /// to [`Self::op_allocate`] except the advance writes the loop-local `*ip`.
+    #[inline(always)]
+    fn op_allocate_local(
+        &mut self,
+        stack_need: &u16,
+        live: &u16,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        self.process.record_gc_live(*live as u32);
+        let need = *stack_need as usize;
+        let new_top = self.process.y_top + need;
+        if self.process.y_stack.len() < new_top {
+            self.process.y_stack.resize(new_top, Term::nil());
+        } else {
+            for slot in &mut self.process.y_stack[self.process.y_top..new_top] {
+                *slot = Term::nil();
+            }
+        }
+        self.process.y_top = new_top;
+        *ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// `deallocate` straight-line handler, residency-local variant. Body identical
+    /// to [`Self::op_deallocate`] except the advance writes the loop-local `*ip`.
+    #[inline(always)]
+    fn op_deallocate_local(
+        &mut self,
+        n: &u16,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
+        *ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// `test_heap` straight-line handler, residency-local variant. Body identical
+    /// to [`Self::op_test_heap`] except the advance writes the loop-local `*ip`.
+    #[inline(always)]
+    fn op_test_heap_local(
+        &mut self,
+        live: &u32,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        self.process.record_gc_live(*live);
+        *ip += 1;
+        Ok(DispatchStep::Continue)
     }
 
     /// Cold-path instruction dispatch: every opcode the hot dispatcher does not
