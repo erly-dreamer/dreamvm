@@ -2334,13 +2334,13 @@ pub fn is_sync_input_message(msg: &Term, socket: &Term) -> bool {
 }
 
 /// `true` if `t` is the atom `name`.
-fn is_atom_named(t: &Term, name: &str) -> bool {
+pub(crate) fn is_atom_named(t: &Term, name: &str) -> bool {
     matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
 }
 
 /// `true` if `t` is the 2-tuple `{data, _}` (the payload of the low-level
 /// `{S, {data, Data}}` active-mode message).
-fn is_data_tuple(t: &Term) -> bool {
+pub(crate) fn is_data_tuple(t: &Term) -> bool {
     matches!(t.view(), ReprView::Tuple([tag, _]) if is_atom_named(tag, "data"))
 }
 

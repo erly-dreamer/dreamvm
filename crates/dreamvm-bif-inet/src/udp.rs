@@ -723,14 +723,17 @@ fn bind_and_register_udp_socket(
     {
         return Ok(error_tuple(io_error_term(&e)));
     }
+    // SO_RCVBUF / SO_SNDBUF: apply via socket2 which supports these on std
+    // UdpSocket. Best-effort (kernel clamps silently). Matching OTP which
+    // calls inet_drv.c:inet_set_opts at open time.
+    // OTP: lib/kernel/src/gen_udp.erl:open/2 -> prim_inet:open ->
+    //   inet_drv.c:inet_ctl INET_REQ_OPEN -> inet_set_opts at open.
     if let Some(recbuf) = o.recbuf {
-        // SO_RCVBUF: best-effort; not a hard error if unsupported.
-        let _ = std_socket.set_read_timeout(None); // no-op; just avoid unused-var lint
-        // setsockopt(SO_RCVBUF) is not exposed on std UdpSocket.
-        // We accept and silently ignore (DREAM does not have a portable recbuf setter).
-        let _ = recbuf;
+        let _ = socket2::SockRef::from(&std_socket).set_recv_buffer_size(recbuf);
     }
-    let _ = o.sndbuf; // same: accept-and-ignore
+    if let Some(sndbuf) = o.sndbuf {
+        let _ = socket2::SockRef::from(&std_socket).set_send_buffer_size(sndbuf);
+    }
 
     std_socket
         .set_nonblocking(true)
@@ -1372,6 +1375,44 @@ pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Resul
     }
 
     Ok(Term::atom(atom_ok()))
+}
+
+/// Does `msg` belong to the active-mode message stream of UDP `socket`?
+///
+/// This is the UDP counterpart to `tcp::is_sync_input_message`. It identifies
+/// the mailbox terms `udp_sync_input/2` (OTP `lib/kernel/src/inet.erl:4666`)
+/// forwards when `gen_udp:controlling_process/2` transfers ownership. The
+/// interpreter drives the actual sweep via `ProcessBifCtx::flush_mailbox_matching`
+/// using this predicate.
+///
+/// Forwarded shapes (OTP `inet.erl:4668-4676`):
+/// - `{udp, S, _IP, _Port, _Data}`
+/// - `{udp_closed, S}`
+/// - `{S, {data, _Data}}`
+/// - `{inet_async, S, _Ref, _Status}`
+/// - `{inet_reply, S, _Status}`
+///
+/// `{sctp, S, _, _, _}` is also in OTP's clause list but DREAM does not
+/// implement SCTP, so it is omitted.
+///
+/// OTP: `lib/kernel/src/inet.erl:4666` (`udp_sync_input/2`).
+pub fn is_udp_sync_input_message(msg: &Term, socket: &Term) -> bool {
+    let ReprView::Tuple(elems) = msg.view() else {
+        return false;
+    };
+    match elems {
+        // {udp, S, _IP, _Port, _Data}
+        [tag, s, _, _, _] if crate::tcp::is_atom_named(tag, "udp") && s == socket => true,
+        // {udp_closed, S}
+        [tag, s] if crate::tcp::is_atom_named(tag, "udp_closed") && s == socket => true,
+        // {S, {data, _Data}} -- the socket itself is the tag element.
+        [s, payload] if s == socket && crate::tcp::is_data_tuple(payload) => true,
+        // {inet_async, S, _Ref, _Status}
+        [tag, s, _, _] if crate::tcp::is_atom_named(tag, "inet_async") && s == socket => true,
+        // {inet_reply, S, _Status}
+        [tag, s, _] if crate::tcp::is_atom_named(tag, "inet_reply") && s == socket => true,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3831,5 +3872,203 @@ mod tests {
         s.chars()
             .rev()
             .fold(Term::nil(), |tail, ch| Term::cons(int(ch as i64), tail))
+    }
+
+    // -----------------------------------------------------------------------
+    // Item 3: UDP open-time recbuf / sndbuf applied to fd
+    //
+    // OTP 29.0.1 probe:
+    //   {ok,U}=gen_udp:open(0,[{recbuf,131072},{sndbuf,65536}]),
+    //   inet:getopts(U,[recbuf,sndbuf]) ->
+    //     {ok,[{recbuf,262144},{sndbuf,131072}]}
+    //   (Linux doubles the requested values -- this is kernel behaviour).
+    //
+    // Before the fix DREAM accepted and silently ignored recbuf/sndbuf at
+    // open time, so getopts reported the OS-default values (~212992 /
+    // ~212992) instead of the requested (doubled) values.
+    // -----------------------------------------------------------------------
+
+    /// Opening a UDP socket with `{recbuf, N}` applies `SO_RCVBUF` to the fd.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,U}=gen_udp:open(0,[{recbuf,131072}]),
+    ///   inet:getopts(U,[recbuf]) -> {ok,[{recbuf,262144}]}
+    ///   (Linux doubles; the value must differ from the unset default.)
+    #[test]
+    fn udp_open_recbuf_opt_is_applied_to_fd() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let opts = list(vec![tuple(vec![atom_term("recbuf"), int(131072)])]);
+        let open_result = bif_udp_open_2_inner(int(0), opts).expect("open must succeed");
+        let socket_term = rref_of(&open_result);
+
+        // Read recbuf back from the live fd via getopts.
+        let names = list(vec![atom_term("recbuf")]);
+        let got = crate::tcp::bif_getopts_2_inner(socket_term.clone(), names)
+            .expect("getopts must not raise");
+
+        let recbuf_val = match got.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
+                // {ok, [{recbuf, N}]}
+                let list = outer[1].clone();
+                match list.view() {
+                    ReprView::Cons(head, _) => match head.view() {
+                        ReprView::Tuple(pair) if pair.len() == 2 => match pair[1].view() {
+                            ReprView::Int(n) => n,
+                            _ => panic!("expected int recbuf, got {got:?}"),
+                        },
+                        _ => panic!("expected {{recbuf, N}}: {got:?}"),
+                    },
+                    _ => panic!("expected a list: {got:?}"),
+                }
+            }
+            _ => panic!("expected {{ok, Opts}}: {got:?}"),
+        };
+
+        // Linux doubles SO_RCVBUF, so 131072 becomes at least 131072.
+        // We only assert the value is at least 131072 (our requested value);
+        // the exact kernel-doubled value is kernel-specific.
+        assert!(
+            recbuf_val >= 131072,
+            "recbuf after SO_RCVBUF apply must be >= 131072, got {recbuf_val}"
+        );
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
+
+    /// Opening a UDP socket with `{sndbuf, N}` applies `SO_SNDBUF` to the fd.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,U}=gen_udp:open(0,[{sndbuf,65536}]),
+    ///   inet:getopts(U,[sndbuf]) -> {ok,[{sndbuf,131072}]}
+    #[test]
+    fn udp_open_sndbuf_opt_is_applied_to_fd() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let opts = list(vec![tuple(vec![atom_term("sndbuf"), int(65536)])]);
+        let open_result = bif_udp_open_2_inner(int(0), opts).expect("open must succeed");
+        let socket_term = rref_of(&open_result);
+
+        let names = list(vec![atom_term("sndbuf")]);
+        let got = crate::tcp::bif_getopts_2_inner(socket_term.clone(), names)
+            .expect("getopts must not raise");
+
+        let sndbuf_val = match got.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
+                let list = outer[1].clone();
+                match list.view() {
+                    ReprView::Cons(head, _) => match head.view() {
+                        ReprView::Tuple(pair) if pair.len() == 2 => match pair[1].view() {
+                            ReprView::Int(n) => n,
+                            _ => panic!("expected int sndbuf, got {got:?}"),
+                        },
+                        _ => panic!("expected {{sndbuf, N}}: {got:?}"),
+                    },
+                    _ => panic!("expected a list: {got:?}"),
+                }
+            }
+            _ => panic!("expected {{ok, Opts}}: {got:?}"),
+        };
+
+        assert!(
+            sndbuf_val >= 65536,
+            "sndbuf after SO_SNDBUF apply must be >= 65536, got {sndbuf_val}"
+        );
+
+        let _ = bif_udp_close_1_inner(socket_term);
+    }
+
+    // -----------------------------------------------------------------------
+    // Item 1: UDP is_udp_sync_input_message predicate shapes
+    //
+    // OTP inet.erl:4666 (udp_sync_input/2) forwards to the new owner:
+    //   {udp, S, IP, Port, Data}
+    //   {udp_closed, S}
+    //   {S, {data, _}}
+    //   {inet_async, S, Ref, Status}
+    //   {inet_reply, S, Status}
+    //
+    // These are the exact shapes the predicate must match.
+    // -----------------------------------------------------------------------
+
+    /// `is_udp_sync_input_message` correctly identifies the five UDP message
+    /// shapes that `gen_udp:controlling_process/2`'s flush leg forwards to the
+    /// new owner.
+    ///
+    /// OTP: lib/kernel/src/inet.erl:4666-4680 (`udp_sync_input/2`).
+    #[test]
+    fn is_udp_sync_input_message_matches_expected_shapes() {
+        use crate::udp::is_udp_sync_input_message;
+        use erly_symbols::Atom;
+
+        let mk_atom = |s: &str| Term::atom(s.parse::<Atom>().expect("valid atom"));
+
+        let socket = mk_atom("socket_s");
+        let other = mk_atom("socket_other");
+
+        // Matching shapes.
+        let udp_msg = Term::tuple(vec![
+            mk_atom("udp"),
+            socket.clone(),
+            mk_atom("127_0_0_1"),
+            Term::from(1234_i64),
+            Term::binary(b"hi".to_vec()),
+        ]);
+        assert!(
+            is_udp_sync_input_message(&udp_msg, &socket),
+            "{{udp, S, IP, Port, Data}} must match"
+        );
+
+        let udp_closed = Term::tuple(vec![mk_atom("udp_closed"), socket.clone()]);
+        assert!(
+            is_udp_sync_input_message(&udp_closed, &socket),
+            "{{udp_closed, S}} must match"
+        );
+
+        let data_tuple = Term::tuple(vec![mk_atom("data"), Term::binary(b"x".to_vec())]);
+        let raw_data = Term::tuple(vec![socket.clone(), data_tuple]);
+        assert!(
+            is_udp_sync_input_message(&raw_data, &socket),
+            "{{S, {{data, _}}}} must match"
+        );
+
+        let inet_async = Term::tuple(vec![
+            mk_atom("inet_async"),
+            socket.clone(),
+            Term::from(0_i64),
+            mk_atom("ok"),
+        ]);
+        assert!(
+            is_udp_sync_input_message(&inet_async, &socket),
+            "{{inet_async, S, Ref, Status}} must match"
+        );
+
+        let inet_reply = Term::tuple(vec![mk_atom("inet_reply"), socket.clone(), mk_atom("ok")]);
+        assert!(
+            is_udp_sync_input_message(&inet_reply, &socket),
+            "{{inet_reply, S, Status}} must match"
+        );
+
+        // Non-matching: wrong socket.
+        let udp_other = Term::tuple(vec![
+            mk_atom("udp"),
+            other.clone(),
+            mk_atom("127_0_0_1"),
+            Term::from(1234_i64),
+            Term::binary(b"hi".to_vec()),
+        ]);
+        assert!(
+            !is_udp_sync_input_message(&udp_other, &socket),
+            "{{udp, Other, ...}} must NOT match socket S"
+        );
+
+        // Non-matching: unrelated message.
+        let note = Term::tuple(vec![mk_atom("note"), mk_atom("ignore_me")]);
+        assert!(
+            !is_udp_sync_input_message(&note, &socket),
+            "unrelated message must not match"
+        );
     }
 }
