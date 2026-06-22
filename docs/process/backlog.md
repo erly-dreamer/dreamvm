@@ -838,10 +838,6 @@ remaining work items.
     connects back via epmd, `nodes()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
-- `net_adm:names/0,1` over a real cluster (the multi-node NAMES round-trip,
-  gated on `rpc:call` from the ERLY-OWNED cluster). Single-node `net_adm:ping/1`
-  -> `pang`, the `inet_gethost_native` crash, the `"nodomain"` resolver default,
-  and the `gen_tcp:connect` default-`{active,true}` delivery are all closed (2026-06-20).
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in
@@ -1223,9 +1219,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
     natively by `dispatch_file_bif` and never reach `file_server_2`, so
     the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
     passes WITHOUT the host (its stale `#[ignore]` was removed).
-- **`global_group` module**: cluster partitioning. Base `global`
-  registry convergence is proven by the live 2-daemon gate; `global_group`
-  still needs its own partitioning smoke before treating it as covered.
 - **`global:trans`-serialised concurrent multi-app takeover races.** The
   deeper rolling upgrade across 3 nodes + net partition + heal needs
   cluster-wide `global:trans` serialisation. A future `global`-host (C10)

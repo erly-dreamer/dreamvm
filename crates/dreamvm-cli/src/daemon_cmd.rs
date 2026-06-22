@@ -1890,10 +1890,24 @@ async fn maybe_embed_epmd(
         EpmdMode::External => Ok(None),
         EpmdMode::Auto if external_reachable() => Ok(None),
         EpmdMode::Embedded | EpmdMode::Auto => {
-            // Bind the in-process daemon. In `Embedded` mode a bind failure is
-            // fatal; in `Auto` it means we lost a race for the port (an
-            // external epmd appeared after the probe) -- fall back to external.
-            let host = match EpmdHost::bind(epmd_addr).await {
+            // Bind the in-process daemon on ALL interfaces (`0.0.0.0:port`,
+            // mirroring what the real `epmd` binary does). Binding only on
+            // the configured address (typically `127.0.0.1`) would break
+            // `net_adm:names/0` on machines where `inet:gethostname()` resolves
+            // to a non-loopback address: `erl_epmd:names/1` resolves the local
+            // hostname then connects to `{IP, epmd_port}` -- if the EPMD only
+            // listens on `127.0.0.1`, a hostname that resolves to e.g.
+            // `10.74.0.17` produces `{error, address}`.
+            //
+            // Binding on `0.0.0.0` preserves the configured port (ephemeral
+            // port 0 is pass-through); the node still registers against the
+            // configured `epmd_addr` (127.0.0.1:PORT), which is what other
+            // daemons dial for EPMD lookups.
+            let bind_all = SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                epmd_addr.port(),
+            );
+            let host = match EpmdHost::bind(bind_all).await {
                 Ok(host) => host,
                 Err(err) => {
                     return match mode {
@@ -1907,9 +1921,15 @@ async fn maybe_embed_epmd(
                     };
                 }
             };
-            let bound = host
+            // The actual bound addr is `0.0.0.0:PORT` (or `0.0.0.0:EPHEMERAL`
+            // when the configured port was 0). For the registration address
+            // that the node and its peers use to dial the EPMD, keep the
+            // configured host but swap in the actual bound port (which resolves
+            // the ephemeral-port case where configured port 0 -> real port N).
+            let bound_all = host
                 .local_addr()
                 .map_err(|e| DaemonError::load(format!("embedded EPMD local_addr: {e}")))?;
+            let bound = SocketAddr::new(epmd_addr.ip(), bound_all.port());
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
             let task = tokio::spawn(async move {
                 // Serve until the daemon shuts us down (oneshot fires) or an
@@ -2218,8 +2238,14 @@ async fn run_node(
     // AFTER the `sync_nodes` barrier connects the mandatory peers (see the
     // post-`wait_sync_nodes` call below). On a non-distributed node this list is
     // always empty and boot is byte-identical to the pre-R5b path.
-    let deferred_distributed_apps =
-        run_start_apps(&mut scheduler, &args, &config, boot_script_ran, &env_tuples)?;
+    let deferred_distributed_apps = run_start_apps(
+        &mut scheduler,
+        &args,
+        &config,
+        boot_script_ran,
+        &env_tuples,
+        native_dist_owns,
+    )?;
 
     // Bring up the headless kernel IO process tree (`standard_error` + `user`)
     // before any `-s`/`-run`/`-eval` dispatch. OTP's real `standard_error`
@@ -2503,6 +2529,49 @@ async fn run_node(
         .as_ref()
         .map(EmbeddedEpmd::addr)
         .unwrap_or(configured_epmd_addr);
+
+    // B-DIST / net_adm compat: inject `-epmd_port <port>` into the OTP init
+    // args so `erl_epmd:get_epmd_port/0` reads back the daemon's actual EPMD
+    // port and `net_adm:names/0,1` (and any other OTP code that connects to
+    // EPMD directly) uses the correct address.
+    //
+    // Context: `erl_epmd:get_epmd_port/0` reads `-epmd_port` from
+    // `init:get_argument/1`, falling back to the hard-coded default 4369 when
+    // the flag is absent (`lib/kernel/src/erl_epmd.erl:373-378`).  When the
+    // daemon uses an embedded EPMD on an ephemeral port, `net_adm:names/0`
+    // called via RPC dials 4369 (wrong port) and returns an error or empty
+    // list instead of the node's own registration.
+    //
+    // `configure_init_args` runs before `epmd_addr` is known, so we inject the
+    // flag here, after the final `epmd_addr` is resolved.  Only inject when the
+    // port is non-default: for the standard 4369 case, OTP's own default
+    // applies and an explicit flag would be redundant noise.
+    //
+    // OTP reference: `lib/kernel/src/erl_epmd.erl:373`:
+    //   get_epmd_port() ->
+    //       case init:get_argument(epmd_port) of
+    //           {ok, [[PortStr|_]|_]} -> list_to_integer(PortStr);
+    //           error -> ?erlang_daemon_port  % 4369
+    //       end.
+    if epmd_addr.port() != 4369 {
+        let current = std::sync::Arc::clone(&*scheduler.init_args());
+        let mut flags = current.flags.clone();
+        let mut ordered = current.ordered_flags.clone();
+        let port_str = epmd_addr.port().to_string();
+        flags
+            .entry("epmd_port".to_owned())
+            .or_default()
+            .push(vec![port_str.clone()]);
+        ordered.push(("epmd_port".to_owned(), vec![port_str]));
+        let updated = dreamvm_interp::InitArgs {
+            flags,
+            ordered_flags: ordered,
+            plain_arguments: current.plain_arguments.clone(),
+            interactive_shell: current.interactive_shell,
+        };
+        scheduler.set_init_args(updated);
+    }
+
     let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
         .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
         .with_visibility(true)
@@ -4351,6 +4420,7 @@ fn run_start_apps(
     config: &VmConfig,
     boot_script_ran: bool,
     env_tuples: &[EnvTuple],
+    is_distributed: bool,
 ) -> Result<Vec<String>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
     use dreamvm_sched::{BootExecutor, kernel_app_keys_from_code_path, pack_app_descriptor_etf};
@@ -4597,6 +4667,40 @@ fn run_start_apps(
         instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
             name: Atom::from_utf8(b"dist_ac").expect("static atom"),
             module: Atom::from_utf8(b"dreamvm_dist_ac").expect("static atom"),
+            function: Atom::from_utf8(b"start_link").expect("static atom"),
+            args: vec![],
+        }));
+    }
+
+    // Start the `net_kernel` surrogate when the daemon runs distributed.
+    //
+    // B-DIST background: DREAM withholds `-name`/`-sname` from the OTP init
+    // args so `erl_distribution:start_link/0` returns `ignore` and OTP's real
+    // `net_kernel` gen_server never starts. The consequence is that pure-OTP
+    // code targeting the registered name `net_kernel` directly -- notably
+    // `net_adm:ping/1` -- finds no process and returns `pang` even for live
+    // peers, a BEAM-compat regression.
+    //
+    // `dreamvm_net_kernel:start_link/0` registers under that name and replies
+    // `yes` to the single call OTP peers send (`{is_auth, CallerNode}`). All
+    // other calls and casts are handled with stub responses so no message is
+    // dropped silently.
+    //
+    // Why AFTER dist_ac: the shim must be up before the dist listener binds so
+    // incoming `is_auth` queries from peers that connect immediately can be
+    // answered. It is placed last in the boot-instruction list so that kernel
+    // and any user apps are fully started first, matching OTP's ordering
+    // (kernel.erl brings up the full `net_sup` tree -- auth, net_adm process,
+    // net_kernel -- inside the kernel application start, after kernel_sup starts
+    // all other children).
+    //
+    // OTP references:
+    //   `lib/kernel/src/net_adm.erl:101`    -- `ping/1` sends `{is_auth, node()}`
+    //   `lib/kernel/src/net_kernel.erl:1229` -- `handle_call({is_auth, ...}) -> yes`
+    if is_distributed && !boot_script_ran {
+        instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
+            name: Atom::from_utf8(b"net_kernel").expect("static atom"),
+            module: Atom::from_utf8(b"dreamvm_net_kernel").expect("static atom"),
             function: Atom::from_utf8(b"start_link").expect("static atom"),
             args: vec![],
         }));
@@ -9929,7 +10033,7 @@ mod tests {
         let mut sched = test_scheduler();
         let config = dreamvm_config::VmConfig::default();
 
-        let result = run_start_apps(&mut sched, &args, &config, false, &[]);
+        let result = run_start_apps(&mut sched, &args, &config, false, &[], false);
 
         assert!(
             result.is_err(),

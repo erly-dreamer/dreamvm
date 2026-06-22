@@ -10,6 +10,7 @@
 //! - `dream_log_handler` -- DREAM OTP logger handler.
 //! - `dreamvm_user_io` -- lightweight io_server for `user` + `standard_error`.
 //! - `dreamvm_dist_ac` -- distributed-application controller skeleton.
+//! - `dreamvm_net_kernel` -- net_kernel surrogate for `net_adm:ping/1` + `is_auth`.
 //!
 //! # Parse cache
 //!
@@ -85,6 +86,20 @@ pub const USER_IO_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_user_io.b
 /// init/1 (line 199), handle_info({nodedown, Node}, ...) (line 621).
 pub const DIST_AC_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_dist_ac.beam");
 
+/// DREAM-shipped `net_kernel` surrogate (`dreamvm_net_kernel.beam`).
+///
+/// Pre-registered by `Scheduler::new`. The daemon boot starts it as a
+/// `KernelProcess` (registered under `net_kernel`) when the node runs
+/// distributed, so that `net_adm:ping/1` gets a `yes` reply from the
+/// registered `net_kernel` process on this node (OTP `net_adm.erl:101`
+/// sends `{is_auth, CallerNode}` to `{net_kernel, PeerNode}` and expects
+/// `yes` -- matching `net_kernel.erl:1229`).
+///
+/// DREAM withholds `-name`/`-sname` from `init` args so OTP's own
+/// `net_kernel` gen_server never starts (it would try `prim_inet`-backed
+/// TCP dist, which DREAM stubs out). This shim fills the `is_auth` gap.
+pub const NET_KERNEL_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_net_kernel.beam");
+
 // ---------------------------------------------------------------------------
 // Per-fixture parse caches (OnceLock<Arc<ModuleRepr>>)
 //
@@ -101,6 +116,7 @@ static BOOT_DRIVER_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::n
 static DREAM_LOG_HANDLER_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static USER_IO_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static DIST_AC_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
+static NET_KERNEL_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 
 fn app_master_repr() -> Arc<dreamvm_loader::ModuleRepr> {
     Arc::clone(APP_MASTER_REPR.get_or_init(|| {
@@ -125,6 +141,15 @@ fn dist_ac_repr() -> Arc<dreamvm_loader::ModuleRepr> {
         Arc::new(
             dreamvm_loader::parse_beam(DIST_AC_BEAM)
                 .expect("dreamvm_dist_ac.beam: committed fixture failed to parse"),
+        )
+    }))
+}
+
+pub(crate) fn net_kernel_repr() -> Arc<dreamvm_loader::ModuleRepr> {
+    Arc::clone(NET_KERNEL_REPR.get_or_init(|| {
+        Arc::new(
+            dreamvm_loader::parse_beam(NET_KERNEL_BEAM)
+                .expect("dreamvm_net_kernel.beam: committed fixture failed to parse"),
         )
     }))
 }
@@ -189,6 +214,10 @@ pub fn preload_dream_fixtures(
             // `dreamvm_dist_ac` so boot scripts can start it; it self-
             // registers under `dist_ac` (the OTP name) on start_link.
             ("dreamvm_dist_ac", dist_ac_repr()),
+            // The net_kernel surrogate. Registered as `dreamvm_net_kernel` so
+            // the daemon boot can start it as a KernelProcess under the name
+            // `net_kernel`, letting `net_adm:ping/1` get `yes` for `is_auth`.
+            ("dreamvm_net_kernel", net_kernel_repr()),
         ],
         atom_table,
         bif_table,
