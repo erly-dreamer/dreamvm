@@ -128,7 +128,9 @@ use std::sync::mpsc::Sender as StdSender;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp};
-use dreamvm_process::PidGenerator;
+use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
 use erly_code_host_core::{CodeHost, ModuleEntry};
 use erly_node_substrate::{GenCallEnvelope, SubstrateEvent};
@@ -249,6 +251,71 @@ impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
         let _ = self.inbound_tx.send(msg);
         Vec::new()
     }
+}
+
+/// Install the `code_server` query host (K-C C-4) and return the supervisor pid.
+///
+/// Snapshots the currently-loaded modules from `sched.code_server()` and builds
+/// a point-in-time [`ModuleEntry`] table for the host. For each module entry
+/// that has a `source_path` pointing to a real file, the raw `.beam` bytes are
+/// read from disk and included in the snapshot; entries without a path
+/// (`preloaded` / `cover_compiled` atoms) are omitted -- consistent with OTP's
+/// `get_object_code` returning `error` for those.
+///
+/// The snapshot is frozen at install time: modules loaded AFTER this call are
+/// not visible to the host. The existing BIF-side `CodeServer` (ADR 0010)
+/// remains the authoritative front door for dynamic loading; this host is the
+/// gen_server *query* facade for `get_object_code` / `all_loaded`.
+///
+/// Follows the same 4-step pattern as [`install_file_server_2`] /
+/// [`install_erpc_host`] / [`install_io_host`]: new -> spawn -> start -> settle.
+pub fn install_code_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
+    use dreamvm_code_server::LoadedFilename;
+    use std::path::PathBuf;
+
+    // Snapshot the module table: for each entry with a real file path, read the
+    // raw bytes and build an erly ModuleEntry. Entries without a path (preloaded
+    // / cover_compiled) are omitted -- OTP's code_server returns `error` for
+    // those on `get_object_code` too. Reading the file here (once, at boot) is
+    // acceptable: this is outside any hot path, and the point-in-time snapshot
+    // semantics are documented above.
+    let modules: Vec<ModuleEntry> = sched
+        .code_server()
+        .iter()
+        .filter_map(|(name, entry)| {
+            let LoadedFilename::Path(path) = entry.source_path.as_ref()? else {
+                return None;
+            };
+            let object_code = std::fs::read(path).ok()?;
+            Some(ModuleEntry {
+                module: name.clone(),
+                object_code,
+                source_path: PathBuf::from(path),
+            })
+        })
+        .collect();
+
+    let (supervised, inbound) = SupervisedCodeHost::new();
+    let (supervisor_pid, host) =
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+
+    SupervisedCodeHost::start(
+        supervisor_pid.clone(),
+        inbound,
+        SubstrateWiring {
+            host_op_tx: sched.host_op_sender(),
+            pid_gen: sched.arc_pid_gen(),
+            atom_table: sched.arc_atom_table(),
+            // The code query host is push-only (no authoritative-read hatch;
+            // ADR 0015 C10 gated query path is unused here).
+            query_tx: None,
+        },
+        modules,
+        runtime,
+    );
+
+    sched.install_rust_host(Box::new(host));
+    supervisor_pid
 }
 
 /// The tokio drive loop: owns the erly `CodeHost` + the `DreamSubstrateTx`,

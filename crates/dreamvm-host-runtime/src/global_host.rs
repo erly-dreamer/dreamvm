@@ -76,7 +76,9 @@ use std::sync::mpsc::Sender as StdSender;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, SubstrateQuery};
-use dreamvm_process::PidGenerator;
+use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_global_host_core::GlobalHost;
@@ -193,6 +195,39 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
         let _ = self.inbound_tx.send(msg);
         Vec::new()
     }
+}
+
+/// Install the `global_name_server` local-registry host (K-C C-4) and return
+/// the supervisor pid.
+///
+/// Wires the query hatch (`sched.substrate_query_sender()`) so the global
+/// host's liveness gate (`where/1` dead-pid check) reads the authoritative
+/// `ProcessTable`. The host is additive: it registers the name and runs the
+/// registry protocol, but does NOT interfere with existing `global` usage that
+/// happens to be running through OTP's own gen_server.
+///
+/// Follows the same 4-step pattern as the other host installers.
+pub fn install_global_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
+    let (supervised, inbound) = SupervisedGlobalHost::new();
+    let (supervisor_pid, host) =
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+
+    SupervisedGlobalHost::start(
+        supervisor_pid.clone(),
+        inbound,
+        SubstrateWiring {
+            host_op_tx: sched.host_op_sender(),
+            pid_gen: sched.arc_pid_gen(),
+            atom_table: sched.arc_atom_table(),
+            // The global host requires the authoritative-read query hatch so
+            // its dead-pid-frees-the-name `where/1` semantics work correctly.
+            query_tx: Some(sched.substrate_query_sender()),
+        },
+        runtime,
+    );
+
+    sched.install_rust_host(Box::new(host));
+    supervisor_pid
 }
 
 /// A decoded `global_name_server` registry request (the subset of OTP's

@@ -38,6 +38,12 @@ dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 # install helper is the deliberate exception, since booting a host needs the
 # Scheduler it installs into.
 dreamvm-sched = { path = "../dreamvm-sched" }
+# ADR 0015 C4 code-host install: `install_code_host` snapshots the loaded
+# module set (LoadedFilename / source_path) from the Scheduler's CodeServer to
+# build the host's read-only `get_object_code` / `all_loaded` answer table.
+# Layer 7 -> downward from layer 8; no cycle (code-server does not name
+# host-runtime).
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 # The host scope server being adapted, plus the erly types its API speaks
 # (Node, AsyncMailbox, MailboxEvent / etf::Term / symbols::Pid|Ref|Atom).
 erly-pg-host-tokio = { workspace = true }

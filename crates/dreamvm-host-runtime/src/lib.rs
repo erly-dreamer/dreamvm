@@ -60,7 +60,10 @@ mod io_host;
 mod net_kernel_host;
 mod task;
 
-pub use code_host::{CodeHostInbound, SupervisedCodeHost};
+// ADR 0015 C7: the code_server query host. `install_code_host` is the K-C C-4
+// 4-step boot installer (bare-VM path only; no-collide guard at the daemon call
+// site). The struct exports are for the existing round-trip test.
+pub use code_host::{CodeHostInbound, SupervisedCodeHost, install_code_host};
 pub use command::{HostCommand, HostEvent, PgOutbound};
 // ADR 0015 C9: the erpc spawn-request host. `ErpcCall` is the decoded
 // `erpc:execute_call/4` the consumer's async handler receives; `ErpcHostHandle`
@@ -73,14 +76,18 @@ pub use error::HostRuntimeError;
 pub use file_host::{
     FileDeviceDriver, FileHostInbound, SubstrateWiring, SupervisedFileHost, install_file_server_2,
 };
-pub use global_host::{GlobalHostInbound, SupervisedGlobalHost};
+// ADR 0015 C10: the global_name_server local-registry host. `install_global_host`
+// is the K-C C-4 boot installer with the query hatch wired for the
+// dead-pid-frees-the-name liveness gate.
+pub use global_host::{GlobalHostInbound, SupervisedGlobalHost, install_global_host};
 pub use handle::{PgHostEvents, PgHostHandle, PgOutboundEvents, SupervisedPgHost};
 pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host};
-// ADR 0015 C11: the net_kernel host. The nodeup/nodedown forwarding sentinels
-// the scheduler's `forward_node_event_to_net_kernel` producer must match live on
-// the seam crate (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` /
-// `NODEDOWN_FORWARD_SENTINEL`) so both sides share one contract.
-pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost};
+// ADR 0015 C11: the net_kernel host. `install_net_kernel_host` is the K-C C-4
+// boot installer. The nodeup/nodedown forwarding sentinels the scheduler's
+// `forward_node_event_to_net_kernel` producer must match live on the seam crate
+// (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` / `NODEDOWN_FORWARD_SENTINEL`)
+// so both sides share one contract.
+pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 // Re-export the io sink trait + decoded request enum so consumers can supply a
 // device backend (ADR 0015 C8). `IoSink` is the renderer the io device hands
 // each decoded `IoRequest` to.

@@ -87,7 +87,9 @@ use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{
     DreamSubstrateTx, HostOp, NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL,
 };
-use dreamvm_process::PidGenerator;
+use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SendTarget, SubstrateEvent};
@@ -215,6 +217,56 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
         let _ = self.inbound_tx.send(msg);
         Vec::new()
     }
+}
+
+/// Install the `net_kernel` host (K-C C-4) and return the supervisor pid.
+///
+/// `node_name` is this node's Erlang node name atom (e.g. `dream@host`),
+/// `net_ticktime` is the configured tick time in seconds (OTP default: 60),
+/// and `longnames` records whether this node uses long names.
+///
+/// The host is additive: it registers `net_kernel` and answers the read-only
+/// state-query protocol (`nodename` / `get_state` / `ticktime` / `longnames`),
+/// but does NOT modify the existing dist machinery. Connection control
+/// (`{connect, ...}` / `{disconnect, Node}` / tick management) stays on the
+/// existing Rust dist path and is replied `{error, not_supported}` via the
+/// host -- explicit, never silent.
+///
+/// No-collide contract: if `net_kernel` is already registered (e.g. the
+/// `dreamvm_net_kernel` BEAM shim started it), the caller must NOT call this
+/// function. The daemon's `install_native_net_kernel_host` performs that guard.
+///
+/// Follows the same 4-step pattern as the other host installers.
+pub fn install_net_kernel_host(
+    sched: &mut Scheduler,
+    node_name: Atom,
+    net_ticktime: i32,
+    longnames: bool,
+    runtime: &Handle,
+) -> ErlPid {
+    let (supervised, inbound) = SupervisedNetKernelHost::new();
+    let (supervisor_pid, host) =
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+
+    SupervisedNetKernelHost::start(
+        supervisor_pid.clone(),
+        inbound,
+        SubstrateWiring {
+            host_op_tx: sched.host_op_sender(),
+            pid_gen: sched.arc_pid_gen(),
+            atom_table: sched.arc_atom_table(),
+            // Push-only: the net_kernel host answers from its own state snapshot,
+            // not the authoritative ProcessTable (no query hatch needed).
+            query_tx: None,
+        },
+        node_name,
+        net_ticktime,
+        longnames,
+        runtime,
+    );
+
+    sched.install_rust_host(Box::new(host));
+    supervisor_pid
 }
 
 /// The static net_kernel configuration the host answers state queries from.

@@ -2463,6 +2463,19 @@ async fn run_node(
     // `user`/logger output path is untouched. See `install_io_host`.
     install_native_io_host(&mut scheduler);
 
+    // K-C C-4 (a): install the code_server query host as an ADDITIVE, registered
+    // presence. It serves `get_object_code` / `all_loaded` over the gen_call /
+    // `{code_call, ...}` protocol from a point-in-time module snapshot. Dynamic
+    // loading stays on the existing BIF-side CodeServer (ADR 0010); this host is
+    // the gen_server query front door for the OTP `code_server` protocol. See
+    // `install_native_code_host`.
+    install_native_code_host(&mut scheduler);
+
+    // K-C C-4 (b): install the global_name_server local-registry host as an
+    // ADDITIVE presence. The query hatch is wired (the global host's liveness
+    // gate reads the authoritative ProcessTable). See `install_native_global_host`.
+    install_native_global_host(&mut scheduler);
+
     // Boot complete: hand SIGTERM off from the boot watchdog (exit-immediately
     // semantics) to `wait_for_shutdown` inside `drive_scheduler_until_signal`,
     // which runs the orderly drain. tokio's kernel-level handler stays
@@ -2552,6 +2565,14 @@ async fn run_node(
         daemon_note!("dreamvm daemon: qualified node name {node_name} -> {qualified}");
         qualified
     };
+
+    // K-C C-4 (c): install the net_kernel host now that the qualified node
+    // name is known. Gated on a no-collide check: if the `dreamvm_net_kernel`
+    // BEAM shim (or OTP's real net_kernel) already registered the name, skip
+    // silently -- the shim answers `{is_auth, ...}` and the host would be a
+    // redundant second process. See `install_native_net_kernel_host`.
+    let longnames = args.erl_flags.iter().any(|f| f == "-name");
+    install_native_net_kernel_host(&mut scheduler, &node_name, longnames);
 
     // Cookie: explicit config wins; absent -> read ~/.erlang.cookie (OTP
     // auth.erl semantics); absent and unreadable -> behaviour controlled by
@@ -5350,6 +5371,189 @@ fn install_native_io_host(scheduler: &mut Scheduler) {
     daemon_note!(
         "dreamvm daemon: installed additive io device (group_leader discovery-only, \
          discard sink; supervisor {supervisor_pid:?})"
+    );
+}
+
+/// Install the `code_server` query host (K-C C-4a) as an ADDITIVE, registered
+/// presence.
+///
+/// # Why ADDITIVE
+///
+/// The host answers the `get_object_code` / `all_loaded` gen_server protocol
+/// from a point-in-time snapshot of DREAM's loaded modules. Dynamic loading
+/// and purge operations remain on the existing BIF-side `CodeServer` (ADR 0010)
+/// front door -- this host is the gen_server *query* facade.
+///
+/// No-collide guard: if `code_server` is already registered (e.g. OTP's own
+/// `kernel_sup` `code_server` child on a real `.boot` run), the host is skipped
+/// silently -- installing under the same name would double-register.
+///
+/// # Why this point in boot
+///
+/// Same window as the file/erpc/io installs: after `run_start_apps`, inside the
+/// boot-SIGTERM-watchdog window. Running one scheduler slot drains the
+/// `HostOp::Register` so `whereis(code_server)` resolves immediately.
+fn install_native_code_host(scheduler: &mut Scheduler) {
+    use dreamvm_host_runtime::install_code_host;
+    use dreamvm_term::AtomIndex;
+    use erly_symbols::Atom;
+
+    let name = match Atom::from_utf8(b"code_server") {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let name_index = AtomIndex::pack(name, 0, 0);
+
+    // No-collide guard: skip if OTP's code_server (or any prior install) holds
+    // the name -- installing twice would double-register and destabilise a
+    // working boot.
+    if scheduler
+        .process_table()
+        .whereis_name(&name_index)
+        .is_some()
+    {
+        tracing::info!("code_server already registered; native code query host not installed");
+        return;
+    }
+
+    let runtime = tokio::runtime::Handle::current();
+    let supervisor_pid = install_code_host(scheduler, &runtime);
+
+    // Drain the HostOp::Register so `code_server` resolves to the supervisor.
+    let _ = scheduler.run_one();
+
+    daemon_note!(
+        "dreamvm daemon: installed additive code_server query host (get_object_code / \
+         all_loaded; supervisor {supervisor_pid:?})"
+    );
+}
+
+/// Install the `global_name_server` local-registry host (K-C C-4b) as an
+/// ADDITIVE, registered presence.
+///
+/// # Why ADDITIVE
+///
+/// The host registers `global_name_server` and answers the local-node OTP
+/// registry protocol (`register` / `unregister` / `whereis_name` / `send`).
+/// The cluster-wide distributed-lock protocol is not served (the erly core
+/// defers it; see `global_host.rs` module doc). Wiring the query hatch gives
+/// the host's `where/1` liveness gate an authoritative `ProcessTable` read.
+///
+/// No-collide guard: if `global_name_server` is already registered (e.g. by a
+/// real OTP `global` application), skip -- installing twice is destabilising.
+///
+/// # Why this point in boot
+///
+/// Same window as the other C-4 installs: after `run_start_apps`, before the
+/// boot-SIGTERM-watchdog abort. One scheduler slot settles the registration.
+fn install_native_global_host(scheduler: &mut Scheduler) {
+    use dreamvm_host_runtime::install_global_host;
+    use dreamvm_term::AtomIndex;
+    use erly_symbols::Atom;
+
+    let name = match Atom::from_utf8(b"global_name_server") {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let name_index = AtomIndex::pack(name, 0, 0);
+
+    // No-collide guard: skip if a prior install or OTP's global application
+    // already registered the name.
+    if scheduler
+        .process_table()
+        .whereis_name(&name_index)
+        .is_some()
+    {
+        tracing::info!(
+            "global_name_server already registered; native global registry host not installed"
+        );
+        return;
+    }
+
+    let runtime = tokio::runtime::Handle::current();
+    let supervisor_pid = install_global_host(scheduler, &runtime);
+
+    // Drain the HostOp::Register so `global_name_server` resolves to the supervisor.
+    let _ = scheduler.run_one();
+
+    daemon_note!(
+        "dreamvm daemon: installed additive global_name_server registry host \
+         (local-node registry; supervisor {supervisor_pid:?})"
+    );
+}
+
+/// Install the `net_kernel` query host (K-C C-4c) on the distributed path,
+/// guarded by a no-collide check against the existing `dreamvm_net_kernel` BEAM
+/// shim.
+///
+/// # No-collide contract
+///
+/// When `is_distributed && !boot_script_ran`, `run_start_apps` already started
+/// `dreamvm_net_kernel:start_link/0` as a `KernelProcess` boot instruction,
+/// which registers `net_kernel`. In that case the Rust host is NOT installed
+/// (the shim answers `{is_auth, ...}` and the host would be a redundant second
+/// process). If `boot_script_ran` (real OTP `.boot`), OTP's real `net_kernel`
+/// gen_server is registered instead -- same guard.
+///
+/// On boot paths where neither ran (non-distributed bare-VM, tests with no
+/// kernel), `net_kernel` is unregistered and we install the Rust host.
+///
+/// # Why this point in boot
+///
+/// After node_name is qualified (so we have a valid name to pass) and after
+/// `run_start_apps` (so the BEAM shim is settled if it runs), but still inside
+/// the boot-SIGTERM-watchdog window. One scheduler slot settles the name bind.
+fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str, longnames: bool) {
+    use dreamvm_host_runtime::install_net_kernel_host;
+    use dreamvm_term::AtomIndex;
+    use erly_symbols::Atom;
+
+    let name = match Atom::from_utf8(b"net_kernel") {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let name_index = AtomIndex::pack(name.clone(), 0, 0);
+
+    // No-collide guard: if the dreamvm_net_kernel BEAM shim (or OTP's real
+    // net_kernel) already registered the name, skip -- the shim is the
+    // authoritative front door for `{is_auth, ...}` on the distributed path.
+    if scheduler
+        .process_table()
+        .whereis_name(&name_index)
+        .is_some()
+    {
+        tracing::info!(
+            "net_kernel already registered (dreamvm_net_kernel shim or OTP); \
+             native net_kernel host not installed"
+        );
+        return;
+    }
+
+    let node_name_atom = match Atom::from_utf8(node_name_str.as_bytes()) {
+        Ok(a) => a,
+        Err(_) => {
+            tracing::warn!(
+                "net_kernel host install: node name '{node_name_str}' is not a valid atom; skipped"
+            );
+            return;
+        }
+    };
+
+    // OTP default net_ticktime is 60 seconds (net_kernel.erl TICK_TIME constant).
+    // DREAM does not (yet) parse the `[kernel, {net_ticktime, T}]` sys.config
+    // tuple here; 60 is the correct default for the vast majority of deployments.
+    let net_ticktime: i32 = 60;
+
+    let runtime = tokio::runtime::Handle::current();
+    let supervisor_pid =
+        install_net_kernel_host(scheduler, node_name_atom, net_ticktime, longnames, &runtime);
+
+    // Drain the HostOp::Register so `net_kernel` resolves to the supervisor.
+    let _ = scheduler.run_one();
+
+    daemon_note!(
+        "dreamvm daemon: installed net_kernel query host \
+         (nodename={node_name_str}, longnames={longnames}; supervisor {supervisor_pid:?})"
     );
 }
 
@@ -11187,5 +11391,213 @@ mod tests {
         }
         // Must not panic.
         sd_notify_stopping();
+    }
+
+    // -- K-C C-4 boot-install proof tests ------------------------------------
+    //
+    // Each test runs the install function on a fresh bare Scheduler (no OTP boot,
+    // no prior `run_start_apps`) and asserts that after the install + one
+    // scheduler slot, the OTP registered name resolves to a live pid.
+    //
+    // The no-collide path (name already registered) is also covered: a second
+    // install call must be a silent no-op, not a double-registration.
+    //
+    // A tokio multi-thread runtime is needed because the install functions call
+    // `tokio::runtime::Handle::current()` and the drive tasks spawn tokio futures.
+
+    fn boot_install_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("boot_install_runtime builds")
+    }
+
+    fn bare_scheduler() -> dreamvm_sched::Scheduler {
+        dreamvm_sched::Scheduler::with_node(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm::build_bif_table(),
+            None,
+        )
+    }
+
+    fn assert_registered_live(sched: &dreamvm_sched::Scheduler, name: &str) {
+        use dreamvm_process::RegName;
+        use dreamvm_term::AtomIndex;
+        use erly_symbols::Atom;
+        let atom = Atom::from_utf8(name.as_bytes()).expect("ascii name");
+        let idx = AtomIndex::pack(atom, 0, 0);
+        let pid = match sched.process_table().whereis_name(&idx) {
+            Some(RegName::Pid(p)) => p,
+            other => panic!("{name}: expected a Pid registration after install, got {other:?}"),
+        };
+        assert!(
+            sched.process_table().get(&pid).is_some(),
+            "{name} is registered but the supervisor process is not alive"
+        );
+    }
+
+    /// K-C C-4a proof: `install_native_code_host` registers `code_server` as a
+    /// live supervised pid on the bare-VM path (no OTP kernel boot).
+    #[test]
+    fn kc_c4a_code_host_registers_code_server_on_bare_vm() {
+        let rt = boot_install_runtime();
+        let _guard = rt.enter();
+        let mut sched = bare_scheduler();
+
+        install_native_code_host(&mut sched);
+
+        assert_registered_live(&sched, "code_server");
+    }
+
+    /// K-C C-4a no-collide: a second `install_native_code_host` call when
+    /// `code_server` is already registered must be a silent no-op -- the
+    /// registration count does not change and no process is double-spawned.
+    #[test]
+    fn kc_c4a_code_host_no_collide_skips_when_already_registered() {
+        let rt = boot_install_runtime();
+        let _guard = rt.enter();
+        let mut sched = bare_scheduler();
+
+        // First install: registers code_server.
+        install_native_code_host(&mut sched);
+        let first_pid = {
+            use dreamvm_process::RegName;
+            use dreamvm_term::AtomIndex;
+            use erly_symbols::Atom;
+            let idx = AtomIndex::pack(Atom::from_utf8(b"code_server").unwrap(), 0, 0);
+            match sched.process_table().whereis_name(&idx) {
+                Some(RegName::Pid(p)) => p,
+                other => panic!("first install must register code_server; got {other:?}"),
+            }
+        };
+
+        // Second install: must be a no-op (no panic, no new registration).
+        install_native_code_host(&mut sched);
+
+        let second_pid = {
+            use dreamvm_process::RegName;
+            use dreamvm_term::AtomIndex;
+            use erly_symbols::Atom;
+            let idx = AtomIndex::pack(Atom::from_utf8(b"code_server").unwrap(), 0, 0);
+            match sched.process_table().whereis_name(&idx) {
+                Some(RegName::Pid(p)) => p,
+                other => panic!(
+                    "after second install code_server must still be registered; got {other:?}"
+                ),
+            }
+        };
+
+        assert_eq!(
+            first_pid, second_pid,
+            "no-collide: second install must not replace the existing code_server registration"
+        );
+    }
+
+    /// K-C C-4b proof: `install_native_global_host` registers `global_name_server`
+    /// as a live supervised pid on the bare-VM path.
+    #[test]
+    fn kc_c4b_global_host_registers_global_name_server_on_bare_vm() {
+        let rt = boot_install_runtime();
+        let _guard = rt.enter();
+        let mut sched = bare_scheduler();
+
+        install_native_global_host(&mut sched);
+
+        assert_registered_live(&sched, "global_name_server");
+    }
+
+    /// K-C C-4b no-collide: a second install is a silent no-op.
+    #[test]
+    fn kc_c4b_global_host_no_collide_skips_when_already_registered() {
+        let rt = boot_install_runtime();
+        let _guard = rt.enter();
+        let mut sched = bare_scheduler();
+
+        install_native_global_host(&mut sched);
+        let first_pid = {
+            use dreamvm_process::RegName;
+            use dreamvm_term::AtomIndex;
+            use erly_symbols::Atom;
+            let idx = AtomIndex::pack(Atom::from_utf8(b"global_name_server").unwrap(), 0, 0);
+            match sched.process_table().whereis_name(&idx) {
+                Some(RegName::Pid(p)) => p,
+                other => panic!("first install must register global_name_server; got {other:?}"),
+            }
+        };
+
+        install_native_global_host(&mut sched);
+
+        let second_pid = {
+            use dreamvm_process::RegName;
+            use dreamvm_term::AtomIndex;
+            use erly_symbols::Atom;
+            let idx = AtomIndex::pack(Atom::from_utf8(b"global_name_server").unwrap(), 0, 0);
+            match sched.process_table().whereis_name(&idx) {
+                Some(RegName::Pid(p)) => p,
+                other => panic!("second install must not remove global_name_server; got {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            first_pid, second_pid,
+            "no-collide: second install must not replace the existing global_name_server registration"
+        );
+    }
+
+    /// K-C C-4c proof: `install_native_net_kernel_host` registers `net_kernel` as
+    /// a live supervised pid on the bare-VM path (no `dreamvm_net_kernel` shim).
+    #[test]
+    fn kc_c4c_net_kernel_host_registers_net_kernel_on_bare_vm() {
+        let rt = boot_install_runtime();
+        let _guard = rt.enter();
+        let mut sched = bare_scheduler();
+
+        // On the bare-VM path no shim is installed, so net_kernel is unregistered
+        // and the Rust host should install successfully.
+        install_native_net_kernel_host(&mut sched, "dream@localhost", false);
+
+        assert_registered_live(&sched, "net_kernel");
+    }
+
+    /// K-C C-4c no-collide: if `net_kernel` is already registered (simulating the
+    /// `dreamvm_net_kernel` BEAM shim having run), the install is a silent no-op.
+    #[test]
+    fn kc_c4c_net_kernel_host_no_collide_skips_when_already_registered() {
+        let rt = boot_install_runtime();
+        let _guard = rt.enter();
+        let mut sched = bare_scheduler();
+
+        // First call: installs the Rust host.
+        install_native_net_kernel_host(&mut sched, "dream@localhost", false);
+        let first_pid = {
+            use dreamvm_process::RegName;
+            use dreamvm_term::AtomIndex;
+            use erly_symbols::Atom;
+            let idx = AtomIndex::pack(Atom::from_utf8(b"net_kernel").unwrap(), 0, 0);
+            match sched.process_table().whereis_name(&idx) {
+                Some(RegName::Pid(p)) => p,
+                other => panic!("first install must register net_kernel; got {other:?}"),
+            }
+        };
+
+        // Second call: no-op because net_kernel is already registered.
+        install_native_net_kernel_host(&mut sched, "dream@localhost", false);
+
+        let second_pid = {
+            use dreamvm_process::RegName;
+            use dreamvm_term::AtomIndex;
+            use erly_symbols::Atom;
+            let idx = AtomIndex::pack(Atom::from_utf8(b"net_kernel").unwrap(), 0, 0);
+            match sched.process_table().whereis_name(&idx) {
+                Some(RegName::Pid(p)) => p,
+                other => panic!("second install must not remove net_kernel; got {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            first_pid, second_pid,
+            "no-collide: second install must not replace the existing net_kernel registration"
+        );
     }
 }
