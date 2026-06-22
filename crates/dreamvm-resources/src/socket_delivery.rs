@@ -74,17 +74,18 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 
-// Under `cfg(loom)` the Mutex is replaced by loom's model-checked equivalent
-// so the concurrency harness can explore all interleavings of `register` /
-// `drain` / `arm` calls from concurrent threads. In normal builds this is
-// the standard `std::sync` primitives with zero overhead.
+// Under `cfg(loom)` the Arc + Mutex are replaced by loom's model-checked
+// equivalents so the concurrency harness can explore all interleavings of
+// `register` / `drain` / `arm` calls from concurrent threads. In normal builds
+// these are the standard `std::sync` primitives with zero overhead.
 #[cfg(not(loom))]
 use std::sync::{Arc, Mutex};
-// Under loom, Arc is only used in the external test crate (tests/loom_*.rs)
-// via `loom::sync::Arc`; the production module only needs the loom Mutex to
-// instrument the RegistryInner lock for model-checking.
+// Under loom both the shared `Arc<Mutex<..>>` refcount and the lock must be
+// loom's instrumented types: the registry's `wakers` field is an
+// `Arc<Mutex<..>>` cloned across threads in production code (not just the test
+// crate), so `Arc::clone` here needs loom's `Arc` to model the atomic refcount.
 #[cfg(loom)]
-use loom::sync::Mutex;
+use loom::sync::{Arc, Mutex};
 
 use dreamvm_term::{Pid, Term};
 
