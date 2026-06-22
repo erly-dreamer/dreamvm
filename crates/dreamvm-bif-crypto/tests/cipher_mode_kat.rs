@@ -857,6 +857,59 @@ fn hash_info_unknown_is_badarg() {
 // supports/1 -- ciphers category now includes CFB8/CFB128/OFB/CCM
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// AES-GCM IV length guard: non-12-byte IV must return badarg, not panic.
+//
+// OTP 29.0.1 supports arbitrary-length GCM IVs (via EVP_CTRL_GCM_SET_IVLEN).
+// DREAM's `aes-gcm` crate is fixed at 12-byte nonces; anything else must be
+// rejected with `badarg` rather than hitting the GenericArray assertion
+// (`left != right` panic in generic-array-0.14.7/src/lib.rs).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn aes_gcm_non_12byte_iv_returns_badarg_not_panic() {
+    // OTP returns a successful {CT, Tag} for 8-byte and 16-byte GCM IVs.
+    // DREAM cannot replicate that (structural crate limitation), but MUST
+    // return `badarg` cleanly rather than panicking.
+    //
+    // Divergence from OTP is documented in backlog.md "AES-GCM non-12-byte IV
+    // (v0.6-IN)". This test locks the "at least not a panic" boundary: a
+    // failing `badarg` is a known-acceptable divergence; a panic is not.
+    let table = BifTable::new();
+
+    for &(cipher, key, iv_len) in &[
+        ("aes_128_gcm", K128 as &[u8], 8_usize),
+        ("aes_128_gcm", K128, 16),
+        ("aes_256_gcm", K256 as &[u8], 8_usize),
+        ("aes_256_gcm", K256, 16),
+        ("aes_256_gcm", K256, 24),
+    ] {
+        let iv: Vec<u8> = (0..iv_len).map(|i| i as u8).collect();
+        let err = call(
+            &table,
+            "crypto_one_time_aead",
+            &[
+                atom(cipher),
+                bin(key),
+                bin(&iv),
+                bin(b"plaintext"),
+                bin(b"aad"),
+                Term::int(16),
+                atom("true"),
+            ],
+        )
+        .expect_err(&format!(
+            "{cipher} with {iv_len}-byte IV must return an error (not panic)"
+        ));
+        assert_eq!(
+            error_reason(&err),
+            "badarg",
+            "{cipher} iv_len={iv_len}: non-12-byte IV must raise badarg; got {:?}",
+            err.value
+        );
+    }
+}
+
 #[test]
 fn supports_ciphers_includes_new_modes() {
     let table = BifTable::new();

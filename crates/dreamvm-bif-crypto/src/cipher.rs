@@ -1291,6 +1291,15 @@ fn gcm_op_with_cipher<C>(
 where
     C: aes_gcm::aead::AeadInPlace,
 {
+    // AES-GCM via the `aes-gcm` crate is fixed at 12-byte nonces (the
+    // `AeadInPlace` associated `NonceSize = U12` type). OTP delegates to
+    // OpenSSL which accepts arbitrary IV lengths for GCM via GHASH derivation.
+    // Guard here so a non-12-byte IV returns `badarg` (honest "unsupported")
+    // instead of a Rust panic from GenericArray's `clone_from_slice`.
+    // Tracked as v0.6-IN in `docs/process/backlog.md` "AES-GCM non-12-byte IV".
+    if iv.len() != 12 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
     if encrypt {
         let tag_len = match tag_or_len.view() {
             ReprView::Int(n) if n > 0 => n as usize,
