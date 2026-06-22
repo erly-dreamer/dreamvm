@@ -65,7 +65,7 @@ use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
 use sm3::Sm3;
 
-use crate::hash::{atom_badarg, atom_notsup};
+use crate::hash::atom_badarg;
 
 // ---------------------------------------------------------------------------
 // SHA-1 shim (ring::digest does not implement the RustCrypto Digest trait)
@@ -368,7 +368,7 @@ fn downcast_hash_resource_ref(resource_ref: &ResourceRef) -> Result<&HashStateRe
 /// OTP source: `lib/crypto/src/crypto.erl:hash_init/1`
 /// C NIF:      `lib/crypto/c_src/hash.c:hash_init_nif`
 ///
-/// Raises `error:notsup` for unknown algorithms.
+/// Raises `error:badarg` for unknown algorithms (OTP 29.0.1 parity).
 /// Raises `error:badarg` if Algorithm is not an atom.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_init", arity = 1, cost = 10)]
 pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
@@ -382,7 +382,7 @@ pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
             // `sha1` is NOT an OTP digest atom -- OTP raises error:badarg
             // "Bad digest type" (`lib/crypto/c_src/hash.c:175`; probed live
             // against OTP 29.0.1). Reject the former DREAM alias with badarg
-            // (the unknown-atom fallback raises notsup, which would diverge).
+            // (the unknown-atom fallback also raises badarg, per OTP 29.0.1).
             "sha1" => Err(Exception::error(Term::atom(atom_badarg().clone()))),
             "sha224" => {
                 let arc = HashStateResource::new_fixed(HashStateInner::Sha224(Sha224::new()));
@@ -468,7 +468,11 @@ pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
                 let arc = HashStateResource::new_xof(XofStateInner::Shake256(Shake256::default()));
                 Ok(Term::resource(arc.into_resource_ref()))
             }
-            _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+            // Unknown algorithm atom: badarg, matching OTP 29.0.1.
+            // OTP: `crypto:hash_init(unknown_algo)` raises
+            // `error:{badarg,{"hash.c",175},"Bad digest type"}` (probed live).
+            // OTP source: `lib/crypto/c_src/hash.c:175`, get_digest_type() fail.
+            _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         },
         _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
     }

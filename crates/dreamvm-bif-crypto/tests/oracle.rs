@@ -308,9 +308,13 @@ fn strong_rand_bytes_non_integer_raises_badarg() {
 // hash/2 error cases (direct BIF calls, no oracle file)
 // ---------------------------------------------------------------------------
 
-/// `crypto:hash(blake3, <<>>)` raises `error:notsup` (unknown algorithm).
+/// `crypto:hash(blake3, <<>>)` raises an exception (unknown algorithm).
+///
+/// OTP 29.0.1: raises `error:{badarg,...}` for unrecognised hash atoms.
+/// The exact reason atom is `badarg`; see `error_class_parity.rs` for the
+/// OTP-specific assertion.
 #[test]
-fn hash_unsupported_algo_raises_notsup() {
+fn hash_unsupported_algo_raises_error() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table
         .lookup("crypto", "hash", 2)
@@ -413,10 +417,17 @@ fn hash_shake_via_hash2_returns_default_length_digest() {
 // hash_xof error cases
 // ---------------------------------------------------------------------------
 
-/// `crypto:hash_xof(sha256, <<>>, 256)` raises `error:notsup` (sha256 is
-/// not an XOF algorithm; must be used via `hash/2`).
+/// `crypto:hash_xof(sha256, <<>>, 256)` raises an exception (sha256 is
+/// a fixed-length algorithm; `hash_xof/3` in DREAM rejects non-XOF atoms).
+///
+/// Note: OTP 29.0.1 technically uses EVP_DigestFinalXOF for fixed algos and
+/// may succeed when the output size matches the digest size exactly (undefined
+/// behaviour). DREAM raises `badarg` for non-XOF atoms, which is the safer
+/// and more informative response. OTP raises `badarg` for completely unknown
+/// atoms (e.g. `blake3`); fixed-length-known atoms have OTP-undefined behaviour
+/// in the XOF path. DREAM consistently raises `badarg` for all non-XOF atoms.
 #[test]
-fn hash_xof_with_fixed_algo_raises_notsup() {
+fn hash_xof_with_fixed_algo_raises_error() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table
         .lookup("crypto", "hash_xof", 3)
@@ -428,7 +439,7 @@ fn hash_xof_with_fixed_algo_raises_notsup() {
     let result = bif_table.dispatch(bif_ref, &[algo, data, len]);
     assert!(
         result.is_err(),
-        "hash_xof(sha256, _, 256) must raise notsup"
+        "hash_xof(sha256, _, 256) must raise an exception for non-XOF algorithm"
     );
 }
 
@@ -436,10 +447,13 @@ fn hash_xof_with_fixed_algo_raises_notsup() {
 // mac/4 error cases
 // ---------------------------------------------------------------------------
 
-/// `crypto:mac(cmac, sha256, Key, Data)` raises `error:notsup` (cmac is
-/// not implemented at v0.4; only `hmac` is supported).
+/// `crypto:mac(cmac, sha256, Key, Data)` raises an exception (sha256 is not a
+/// valid CMAC cipher sub-type; CMAC requires an AES cipher atom).
+///
+/// OTP 29.0.1: `error:{badarg,{"mac.c",331},"Unknown cipher"}` (probed live).
+/// The test only checks `is_err()`; the exact reason atom is in `error_class_parity.rs`.
 #[test]
-fn mac_cmac_raises_notsup() {
+fn mac_cmac_sha256_subtype_raises_error() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table
         .lookup("crypto", "mac", 4)
@@ -453,10 +467,15 @@ fn mac_cmac_raises_notsup() {
     assert!(result.is_err(), "mac(cmac, ...) must raise an exception");
 }
 
-/// `crypto:mac(hmac, shake128, Key, Data)` raises `error:notsup` (SHAKE is
+/// `crypto:mac(hmac, shake128, Key, Data)` raises an exception (SHAKE is
 /// not a valid HMAC hash type).
+///
+/// OTP 29.0.1: raises `error:{error,{"mac.c",405},"Couldn't get mac"}` (unusual
+/// OTP error shape -- an OpenSSL error propagated through). DREAM raises
+/// `error:badarg`; the key invariant is that `notsup` is NOT the correct class.
+/// See `error_class_parity.rs` for the OTP-specific assertion.
 #[test]
-fn mac_hmac_shake_raises_notsup() {
+fn mac_hmac_shake_raises_error() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table
         .lookup("crypto", "mac", 4)
@@ -583,13 +602,16 @@ fn streaming_hash_copy_on_update() {
     eprintln!("streaming_hash_copy_on_update: passed");
 }
 
-/// `crypto:hash_init(unknown_atom)` raises `error:notsup`.
+/// `crypto:hash_init(unknown_atom)` raises `error:badarg` (OTP 29.0.1 parity).
+///
+/// OTP: `error:{badarg,{"hash.c",175},"Bad digest type"}` (probed live).
+/// See `error_class_parity.rs` for the full assertion on the reason atom.
 #[test]
-fn hash_init_unknown_algo_raises_notsup() {
+fn hash_init_unknown_algo_raises_error() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
     let result = bif_table.dispatch(bif_ref, &[atom_term("blake3")]);
-    assert!(result.is_err(), "hash_init(blake3) must raise notsup");
+    assert!(result.is_err(), "hash_init(blake3) must raise an exception");
 }
 
 /// `crypto:hash_update(not_a_resource, <<>>)` raises `error:badarg`.
@@ -811,9 +833,13 @@ fn hash_xof_non_atom_algo_raises_badarg() {
     assert_eq!(error_reason(&result), "badarg");
 }
 
-/// `crypto:hash_xof(blake3, <<"abc">>, 256)` raises `error:notsup` (unknown algo).
+/// `crypto:hash_xof(blake3, <<"abc">>, 256)` raises `error:badarg` (unknown algo).
+///
+/// OTP 29.0.1: `error:{badarg,{"hash.c",175},"Bad digest type"}` -- probed live.
+/// Corrected from the earlier DREAM assumption of `notsup`; OTP raises `badarg`
+/// for any unrecognised hash algorithm atom in the XOF path too.
 #[test]
-fn hash_xof_unknown_atom_algo_raises_notsup() {
+fn hash_xof_unknown_atom_algo_raises_badarg() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table.lookup("crypto", "hash_xof", 3).unwrap();
     let result = bif_table.dispatch(
@@ -824,7 +850,7 @@ fn hash_xof_unknown_atom_algo_raises_notsup() {
             Term::int(256),
         ],
     );
-    assert_eq!(error_reason(&result), "notsup");
+    assert_eq!(error_reason(&result), "badarg");
 }
 
 // ---------------------------------------------------------------------------
@@ -899,9 +925,12 @@ fn mac_non_atom_hash_algo_raises_badarg() {
     assert_eq!(error_reason(&result), "badarg");
 }
 
-/// `crypto:mac(hmac, blake3, <<"key">>, <<"data">>)` raises `error:notsup`.
+/// `crypto:mac(hmac, blake3, <<"key">>, <<"data">>)` raises `error:badarg`.
+///
+/// OTP 29.0.1: `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`.
+/// Corrected from the earlier DREAM assumption of `notsup`.
 #[test]
-fn mac_unknown_hash_algo_raises_notsup() {
+fn mac_unknown_hash_algo_raises_badarg() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
     let result = bif_table.dispatch(
@@ -913,7 +942,7 @@ fn mac_unknown_hash_algo_raises_notsup() {
             Term::binary(b"data".to_vec()),
         ],
     );
-    assert_eq!(error_reason(&result), "notsup");
+    assert_eq!(error_reason(&result), "badarg");
 }
 
 // ---------------------------------------------------------------------------

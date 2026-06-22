@@ -201,9 +201,15 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
 
     // `digest_fixed` handles all supported atoms including shake128/shake256
     // (which produce 16 / 32-byte defaults in hash/2, matching OTP 29.0.1).
-    // Any unrecognised atom returns None and maps to notsup here.
+    // Any unrecognised atom returns None and maps to badarg here.
+    //
+    // OTP 29.0.1: `crypto:hash(unknown_foo, <<>>)` raises
+    // `error:{badarg,{"hash.c",111},"Bad digest type"}` -- the reason atom is
+    // `badarg`, NOT `notsup`. Probed live against OTP 29.0.1.
+    // OTP source: `lib/crypto/c_src/hash.c:111`, get_digest_type()
+    // "EVP_get_digestbyname returned NULL" -> "Bad digest type".
     let digest_bytes = digest_fixed(&algo_name, bytes)
-        .ok_or_else(|| Exception::error(Term::atom(atom_notsup().clone())))?;
+        .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
 
     Ok(Term::binary(digest_bytes))
 }
@@ -366,10 +372,17 @@ pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Ter
                 Update::update(&mut hasher, bytes);
                 hasher.finalize_boxed(out_len).to_vec()
             }
-            // All fixed-length algorithms go through hash/2, not hash_xof/3.
-            // Raises notsup for any non-XOF algo passed to hash_xof.
+            // All fixed-length algorithms and unknown atoms: badarg.
+            //
+            // OTP 29.0.1: `crypto:hash_xof(unknown_algo, <<>>, 256)` raises
+            // `error:{badarg,{"hash.c",175},"Bad digest type"}` -- probed live.
+            // Non-XOF fixed-length atoms (sha256, md5, etc.) are unusual: OTP
+            // uses EVP_DigestFinalXOF which may succeed for the exact digest
+            // size but fails or produces garbage for other sizes -- undefined
+            // behaviour. DREAM raises badarg for all non-XOF atoms, which is
+            // the closest atom to OTP's reason tuple and is honest about support.
             _ => {
-                return Err(Exception::error(Term::atom(atom_notsup().clone())));
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
             }
         },
         _ => {
@@ -445,7 +458,9 @@ mod tests {
     }
 
     #[test]
-    fn md4_unknown_algo_raises_notsup() {
+    fn md4_unknown_algo_raises_badarg() {
+        // OTP 29.0.1: crypto:hash(unknown_algo, _) raises error:{badarg,...}.
+        // DREAM raises the bare atom error:badarg.
         let result = bif_hash_2_inner(atom_term("no_such_hash"), binary_term(b"test"));
         assert!(result.is_err(), "unknown hash algo must raise error");
     }

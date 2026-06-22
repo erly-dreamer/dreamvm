@@ -50,7 +50,7 @@ use sm3::Sm3;
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 
-use crate::hash::{atom_badarg, atom_notsup, flatten_iodata};
+use crate::hash::{atom_badarg, flatten_iodata};
 
 /// `crypto:mac(Type, SubType, Key, Data) -> binary()`
 ///
@@ -80,7 +80,11 @@ pub fn bif_mac_4(
         "hmac" => bif_mac_hmac(hash_algo, key, data),
         "cmac" => bif_mac_cmac(hash_algo, key, data),
         "poly1305" => bif_mac_poly1305(key, data),
-        _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        // Unknown mac type: badarg, matching OTP 29.0.1.
+        // OTP: `crypto:mac(unknown_type, sha256, K, D)` raises
+        // `error:{badarg,{"mac.c",251},"Unknown mac algorithm"}` (probed live).
+        // OTP source: `lib/crypto/c_src/mac.c:251`, get_mac_type_no_fips() fail.
+        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
     }
 }
 
@@ -225,12 +229,20 @@ fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exceptio
             "blake2b" => hmac_rfc2104::<Blake2b512>(key_bytes, data_bytes, 128),
             "blake2s" => hmac_rfc2104::<Blake2s256>(key_bytes, data_bytes, 64),
             // SHAKE128/256 are XOF algorithms and are not valid HMAC hash types.
-            // OTP: `hmac_hash_algorithm()` does not include `sha3_xof()`.
+            // OTP 29.0.1: `crypto:mac(hmac, shake128, K, D)` raises
+            // `error:{error,{"mac.c",405},"Couldn't get mac"}` -- an OpenSSL
+            // error propagated through the NIF. DREAM raises badarg (the
+            // standard class for "invalid algorithm argument"), which is closer
+            // to OTP's intent than notsup. The key invariant: NOT notsup.
             "shake128" | "shake256" => {
-                return Err(Exception::error(Term::atom(atom_notsup().clone())));
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
             }
+            // Unknown HMAC hash algorithm: badarg, matching OTP 29.0.1.
+            // OTP: `crypto:mac(hmac, unknown_algo, K, D)` raises
+            // `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`.
+            // OTP source: `lib/crypto/c_src/mac.c:281`, get_mac_type_no_fips() fail.
             _ => {
-                return Err(Exception::error(Term::atom(atom_notsup().clone())));
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
             }
         },
         _ => {
@@ -356,15 +368,13 @@ fn bif_mac_cmac(sub_type: Term, key: Term, data: Term) -> Result<Term, Exception
                 _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
             }
         }
-        // An unrecognised cmac cipher sub-type raises `notsup`. OTP raises the
-        // 3-tuple `error:{badarg, {"mac.c",331}, "Unknown cipher"}` (probed:
-        // `crypto:mac(cmac, sha256, ...)`), but DREAM uses the simpler bare
-        // `notsup` atom for an unknown crypto algorithm throughout (the same
-        // documented additive divergence as `crypto:hash/2`'s
-        // `hash_notsup_unknown_atom` carve-out and the unknown-HMAC-hash path
-        // below). Bare-atom-vs-3-tuple is the convention; pure-BEAM code does
-        // not pattern-match the OTP location/message tuple.
-        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+        // Unknown CMAC cipher sub-type: badarg, matching OTP 29.0.1.
+        // OTP: `crypto:mac(cmac, sha256, K, D)` raises
+        // `error:{badarg,{"mac.c",331},"Unknown cipher"}` (probed live).
+        // DREAM raises the bare atom `badarg` (the common OTP error convention);
+        // the full 3-tuple reason shape is OTP-internal and not pattern-matched
+        // by standard pure-BEAM error handling.
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
     };
 
     Ok(Term::binary(mac_bytes))
