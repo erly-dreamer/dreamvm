@@ -1,0 +1,519 @@
+//! Differential sweep of the `binary` and `unicode` module advanced surfaces
+//! vs OTP 29.0.1.
+//!
+//! Both modules are NIF-backed in OTP.  DREAM supplies native BIF implementations
+//! in `dreamvm-bif-erlang` (`binary_mod.rs` and `unicode.rs`).  This battery
+//! drives an escript through `dream escript` AND the pinned OTP `escript`, then
+//! asserts line-exact equality on every probe's printed value.
+//!
+//! ## Surface covered
+//!
+//! ### binary module
+//!
+//! - `split/2,3`: default, `[global]`, `[trim]`, `[trim_all]`, overlapping
+//!   patterns, `{scope,_}`, multi-pattern list.
+//! - `match/2,3`: found, `nomatch`, `{scope,_}`.
+//! - `matches/2,3`: global, multi-pattern, `{scope,_}`.
+//! - `replace/3,4`: default, `[global]`, `{insert_replaced,Pos}`,
+//!   `{insert_replaced,[Pos]}`, `{scope,_}`, multi-pattern.
+//! - `part/2,3`: positive len, negative len (counts backwards), badarg.
+//! - `bin_to_list/1,2,3`: full, with `{Pos,Len}`, 3-arg, negative Len, badarg.
+//! - `copy/1,2`.
+//! - `encode_unsigned/1,2`, `decode_unsigned/1,2` (big + little endian, zero,
+//!   large bignum).
+//! - `encode_hex/1,2` (uppercase + lowercase), `decode_hex/1` (mixed case, odd
+//!   length badarg, non-hex badarg).
+//! - `longest_common_prefix/1`, `longest_common_suffix/1` (incl. empty-list
+//!   badarg).
+//! - `first/1`, `last/1`, `at/2` -- valid and out-of-range badarg.
+//! - `referenced_byte_size/1`.
+//! - `list_to_bin/1` (iolist).
+//! - `compile_pattern/1`: shape tags `bm`/`ac` (the Resource is opaque --
+//!   shape-asserted, not printed).
+//!
+//! ### unicode module
+//!
+//! - `characters_to_binary/1,2,3`: valid ASCII, multi-byte codepoints, mixed
+//!   iolist, latin1 in, UTF-8 out, and the exact `{error,_,_}` /
+//!   `{incomplete,_,_}` shapes (a known divergence-prone surface).
+//! - `characters_to_list/1,2`: same shape families.
+//! - `bom_to_encoding/1` for all BOM prefixes.
+//! - `encoding_to_bom/1` for `utf8`, `{utf16,big}`, `{utf16,little}`,
+//!   `{utf32,big}`, `{utf32,little}`.
+//! - `bin_is_7bit/1`: true, false, non-binary (OTP quirk: returns `false`).
+//! - `characters_to_nfc_binary/1`, `characters_to_nfd_binary/1`,
+//!   `characters_to_nfkc_binary/1`, `characters_to_nfkd_binary/1`.
+//!
+//! ## Findings
+//!
+//! (Filled in after the first run -- see the test output comment below.)
+//!
+//! ## Why `#[ignore]`
+//!
+//! Each run boots DREAM's full OTP runtime and the pinned OTP oracle.  Too slow
+//! for the default inner loop.  Run explicitly with:
+//!
+//! ```text
+//! cargo test -p dreamvm-cli --test dream_binary_unicode_diff -- --ignored
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------------
+// Harness helpers
+// ---------------------------------------------------------------------------
+
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
+    otp_root.join("bin").join(name)
+}
+
+fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
+    bin
+}
+
+struct Run {
+    stdout: String,
+    stderr: String,
+    code: i32,
+    timed_out: bool,
+}
+
+fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
+    use std::process::Stdio;
+    let start = Instant::now();
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bounded command");
+
+    let mut timed_out = false;
+    loop {
+        match child.try_wait().expect("poll bounded command") {
+            Some(_) => break,
+            None if start.elapsed() >= wall => {
+                let _ = child.kill();
+                timed_out = true;
+                break;
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+
+    let out = child.wait_with_output().expect("collect bounded command");
+    Run {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: out.status.code().unwrap_or(-1),
+        timed_out,
+    }
+}
+
+/// Write a temp escript file, return its path.
+fn write_escript(tag: &str, body: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "dream-binary-unicode-{tag}-{}-{stamp}.escript",
+        std::process::id()
+    ));
+    std::fs::write(&path, body).expect("write escript");
+    path
+}
+
+/// Keep only deterministic `tag=value` lines (lines containing `=`).
+fn probe_lines(stdout: &str) -> String {
+    let mut out = String::new();
+    for line in stdout.lines() {
+        if line.contains('=') {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn run_otp(otp_root: &Path, script: &Path) -> Run {
+    let mut cmd = Command::new(otp_bin(otp_root, "escript"));
+    cmd.arg(script);
+    run_bounded(cmd, Duration::from_secs(30))
+}
+
+fn run_dream(otp_root: &Path, script: &Path) -> Run {
+    let mut cmd = Command::new(dream_bin());
+    cmd.arg("escript")
+        .arg(script)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off");
+    run_bounded(cmd, Duration::from_secs(60))
+}
+
+// ---------------------------------------------------------------------------
+// binary module battery
+// ---------------------------------------------------------------------------
+
+/// The binary module probe escript.
+///
+/// Each probe prints `tag=VALUE` where VALUE is the term rendered with `~0tp`.
+/// Badarg probes catch the exception and print `tag=badarg`.
+/// Shape probes (compile_pattern) print `tag=bm` or `tag=ac` -- the Resource
+/// half is opaque so only the tag atom is compared.
+const BINARY_BATTERY: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+main(_) ->
+    %% Helper: print tag=Value.
+    Pr = fun(Tag, V) -> io:format("~s=~0tp~n", [Tag, V]) end,
+    %% Helper: catch badarg, return the atom 'badarg'.
+    Bg = fun(F) -> try F() catch error:badarg -> badarg end end,
+
+    %% --- binary:split/{2,3} ---
+    Pr("split2_plain",    binary:split(<<"the rain in Spain">>, <<"in">>)),
+    Pr("split2_global",   binary:split(<<"the rain in Spain">>, <<"in">>, [global])),
+    Pr("split2_trim",     binary:split(<<"aXXb">>, <<"X">>, [global, trim])),
+    Pr("split2_trim_all", binary:split(<<"XXaXXbXX">>, <<"X">>, [global, trim_all])),
+    Pr("split_empty_subject", binary:split(<<>>, <<"x">>)),
+    Pr("split_no_match",  binary:split(<<"hello">>, <<"z">>)),
+    Pr("split_multi_pat", binary:split(<<"abcde">>, [<<"b">>, <<"d">>], [global])),
+    Pr("split_scope",     binary:split(<<"aabbcc">>, <<"b">>, [{scope, {1, 4}}, global])),
+    %% Overlapping patterns: longest match wins (POSIX leftmost-longest).
+    Pr("split_overlap",   binary:split(<<"xabcy">>, [<<"ab">>, <<"abc">>], [global])),
+
+    %% --- binary:match/{2,3} ---
+    Pr("match2_found",    binary:match(<<"abcabc">>, <<"bc">>)),
+    Pr("match2_nomatch",  binary:match(<<"abcabc">>, <<"xyz">>)),
+    Pr("match2_empty_sub", binary:match(<<>>, <<"a">>)),
+    Pr("match3_scope",    binary:match(<<"abcabc">>, <<"bc">>, [{scope, {3, 3}}])),
+    Pr("match2_multi",    binary:match(<<"foobar">>, [<<"foo">>, <<"bar">>])),
+
+    %% --- binary:matches/{2,3} ---
+    Pr("matches2",        binary:matches(<<"abcabc">>, <<"bc">>)),
+    Pr("matches2_none",   binary:matches(<<"hello">>, <<"xyz">>)),
+    Pr("matches2_multi",  binary:matches(<<"foobarfoo">>, [<<"foo">>, <<"bar">>])),
+    Pr("matches3_scope",  binary:matches(<<"abcabc">>, <<"bc">>, [{scope, {0, 3}}])),
+    %% Overlapping multi-pattern: longest match at leftmost position.
+    Pr("matches_overlap", binary:matches(<<"xabcy">>, [<<"ab">>, <<"abc">>])),
+
+    %% --- binary:replace/{3,4} ---
+    Pr("replace3_basic",   binary:replace(<<"abcde">>, <<"b">>, <<"X">>)),
+    Pr("replace3_nomatch", binary:replace(<<"hello">>, <<"z">>, <<"X">>)),
+    Pr("replace4_global",  binary:replace(<<"ababab">>, <<"a">>, <<"X">>, [global])),
+    Pr("replace4_multi",   binary:replace(<<"abcde">>, [<<"b">>, <<"d">>], <<"X">>, [global])),
+    Pr("replace4_insert1", binary:replace(<<"abc">>, <<"b">>, <<"[&]">>, [{insert_replaced, 1}])),
+    Pr("replace4_insert_list", binary:replace(<<"abc">>, <<"b">>, <<"123">>, [{insert_replaced, [1, 2]}])),
+    Pr("replace4_global_insert", binary:replace(<<"aXbXc">>, <<"X">>, <<"-&-">>, [global, {insert_replaced, 1}])),
+    Pr("replace4_scope",   binary:replace(<<"aabbcc">>, <<"b">>, <<"X">>, [{scope, {1, 4}}])),
+
+    %% --- binary:part/{2,3} ---
+    Pr("part2",          binary:part(<<"hello world">>, {4, 5})),
+    Pr("part3",          binary:part(<<"hello world">>, 0, 5)),
+    Pr("part_neg",       binary:part(<<"hello world">>, 11, -5)),
+    Pr("part_zero_len",  binary:part(<<"hello">>, 0, 0)),
+    Pr("part_badarg1",   Bg(fun() -> binary:part(<<"hello">>, {0, 100}) end)),
+    Pr("part_badarg2",   Bg(fun() -> binary:part(<<"hello">>, 0, 100) end)),
+    Pr("part_neg_start", Bg(fun() -> binary:part(<<"hello">>, -1, 2) end)),
+
+    %% --- binary:bin_to_list/{1,2,3} ---
+    Pr("b2l1",     binary:bin_to_list(<<"abc">>)),
+    Pr("b2l2",     binary:bin_to_list(<<"abcdef">>, {2, 3})),
+    Pr("b2l3",     binary:bin_to_list(<<"abcdef">>, 2, 3)),
+    Pr("b2l_neg",  binary:bin_to_list(<<"abcdef">>, 5, -3)),
+    Pr("b2l_zero", binary:bin_to_list(<<"hello">>, 0, 0)),
+    Pr("b2l_badarg1", Bg(fun() -> binary:bin_to_list(<<"hi">>, {0, 10}) end)),
+    Pr("b2l_badarg2", Bg(fun() -> binary:bin_to_list(<<"hi">>, 0, 10) end)),
+
+    %% --- binary:copy/{1,2} ---
+    Pr("copy1",   binary:copy(<<"abc">>)),
+    Pr("copy2_3", binary:copy(<<"ab">>, 3)),
+    Pr("copy2_0", binary:copy(<<"ab">>, 0)),
+    Pr("copy2_1", binary:copy(<<"ab">>, 1)),
+
+    %% --- binary:encode_unsigned/{1,2}, decode_unsigned/{1,2} ---
+    Pr("enc_u1_zero",     binary:encode_unsigned(0)),
+    Pr("enc_u1_small",    binary:encode_unsigned(255)),
+    Pr("enc_u1_multi",    binary:encode_unsigned(12345678)),
+    Pr("enc_u_le",        binary:encode_unsigned(12345678, little)),
+    Pr("enc_u_be",        binary:encode_unsigned(12345678, big)),
+    Pr("enc_u_bignum",    binary:encode_unsigned(16#FFFFFFFFFFFFFF01)),
+    Pr("dec_u1_zero",     binary:decode_unsigned(<<0>>)),
+    Pr("dec_u1_small",    binary:decode_unsigned(<<255>>)),
+    Pr("dec_u1_multi",    binary:decode_unsigned(<<0, 188, 97, 78>>)),
+    Pr("dec_u_le",        binary:decode_unsigned(<<78, 97, 188, 0>>, little)),
+    Pr("dec_u_empty",     binary:decode_unsigned(<<>>)),
+    Pr("dec_u_leading0",  binary:decode_unsigned(<<0, 0, 1>>)),
+    Pr("dec_u_bignum",    binary:decode_unsigned(<<16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF>>)),
+
+    %% --- binary:encode_hex/{1,2}, decode_hex/1 ---
+    Pr("enc_hex1",        binary:encode_hex(<<"foo">>)),
+    Pr("enc_hex_upper",   binary:encode_hex(<<"foo">>, uppercase)),
+    Pr("enc_hex_lower",   binary:encode_hex(<<"foo">>, lowercase)),
+    Pr("enc_hex_empty",   binary:encode_hex(<<>>)),
+    Pr("dec_hex_upper",   binary:decode_hex(<<"666F6F">>)),
+    Pr("dec_hex_lower",   binary:decode_hex(<<"666f6f">>)),
+    Pr("dec_hex_mixed",   binary:decode_hex(<<"666F6f">>)),
+    Pr("dec_hex_badarg_odd",  Bg(fun() -> binary:decode_hex(<<"66F">>)    end)),
+    Pr("dec_hex_badarg_nohex",Bg(fun() -> binary:decode_hex(<<"66GG">>)   end)),
+
+    %% --- binary:longest_common_prefix/1, longest_common_suffix/1 ---
+    Pr("lcp_basic",   binary:longest_common_prefix([<<"abc">>, <<"abcd">>, <<"ab">>])),
+    Pr("lcp_none",    binary:longest_common_prefix([<<"abc">>, <<"xyz">>])),
+    Pr("lcp_single",  binary:longest_common_prefix([<<"hello">>])),
+    Pr("lcp_empty_el",binary:longest_common_prefix([<<"abc">>, <<>>, <<"ab">>])),
+    Pr("lcp_badarg",  Bg(fun() -> binary:longest_common_prefix([]) end)),
+    Pr("lcs_basic",   binary:longest_common_suffix([<<"abcde">>, <<"bcde">>, <<"cde">>])),
+    Pr("lcs_none",    binary:longest_common_suffix([<<"abc">>, <<"xyz">>])),
+    Pr("lcs_single",  binary:longest_common_suffix([<<"hello">>])),
+    Pr("lcs_empty_el",binary:longest_common_suffix([<<"abc">>, <<>>, <<"ab">>])),
+    Pr("lcs_badarg",  Bg(fun() -> binary:longest_common_suffix([]) end)),
+
+    %% --- binary:first/1, last/1, at/2 ---
+    Pr("first_ok",    binary:first(<<"abc">>)),
+    Pr("first_badarg",Bg(fun() -> binary:first(<<>>) end)),
+    Pr("last_ok",     binary:last(<<"abc">>)),
+    Pr("last_badarg", Bg(fun() -> binary:last(<<>>) end)),
+    Pr("at_ok",       binary:at(<<"abc">>, 1)),
+    Pr("at_oor",      Bg(fun() -> binary:at(<<"abc">>, 10) end)),
+    Pr("at_neg",      Bg(fun() -> binary:at(<<"abc">>, -1) end)),
+
+    %% --- binary:referenced_byte_size/1 ---
+    Pr("rbs_basic",   binary:referenced_byte_size(<<"hello">>)),
+    Pr("rbs_empty",   binary:referenced_byte_size(<<>>)),
+    Pr("rbs_badarg",  Bg(fun() -> binary:referenced_byte_size(not_a_bin) end)),
+
+    %% --- binary:list_to_bin/1 ---
+    Pr("l2b_basic",   binary:list_to_bin([97, 98, 99])),
+    Pr("l2b_nested",  binary:list_to_bin([97, [98, <<"c">>]])),
+    Pr("l2b_empty",   binary:list_to_bin([])),
+
+    %% --- binary:compile_pattern/1: shape only (tag atom, resource is opaque) ---
+    {bm, _} = binary:compile_pattern(<<"rain">>),
+    Pr("cp_single_tag", bm),
+    {ac, _} = binary:compile_pattern([<<"foo">>, <<"bar">>]),
+    Pr("cp_multi_tag", ac),
+    Pr("cp_empty_badarg", Bg(fun() -> binary:compile_pattern(<<>>) end)),
+    Pr("cp_empty_list_badarg", Bg(fun() -> binary:compile_pattern([]) end)),
+
+    %% --- binary:join/2 ---
+    Pr("join_basic",  binary:join([<<"a">>, <<"b">>, <<"c">>], <<",">>)),
+    Pr("join_empty",  binary:join([], <<",">>)),
+    Pr("join_single", binary:join([<<"only">>], <<",">>)),
+
+    halt(0).
+"#;
+
+// ---------------------------------------------------------------------------
+// unicode module battery
+// ---------------------------------------------------------------------------
+
+/// The unicode module probe escript.
+const UNICODE_BATTERY: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+main(_) ->
+    Pr = fun(Tag, V) -> io:format("~s=~0tp~n", [Tag, V]) end,
+    Bg = fun(F) -> try F() catch error:badarg -> badarg end end,
+
+    %% --- unicode:characters_to_binary/{1,2,3} ---
+    %% Valid inputs.
+    Pr("ctb1_ascii",   unicode:characters_to_binary(<<"hello">>)),
+    Pr("ctb1_list",    unicode:characters_to_binary([72, 101, 108, 108, 111])),
+    Pr("ctb1_utf8_2b", unicode:characters_to_binary(<<195, 169>>)),    %% U+00E9 é
+    Pr("ctb1_iolist",  unicode:characters_to_binary([72, <<"ello">>])),
+    Pr("ctb2_utf8",    unicode:characters_to_binary(<<"hello">>, utf8)),
+    Pr("ctb2_latin1",  unicode:characters_to_binary(<<192, 193>>, latin1)),
+    Pr("ctb2_unicode", unicode:characters_to_binary([16#263A], utf8)),   %% U+263A
+    Pr("ctb3_utf8utf8",unicode:characters_to_binary([72, 101, 108, 108, 111], utf8, utf8)),
+    Pr("ctb3_lat_utf8",unicode:characters_to_binary(<<192, 193>>, latin1, utf8)),
+    %% {error, _EncodedSoFar, Rest} for invalid UTF-8 byte.
+    Pr("ctb_err_inv",  unicode:characters_to_binary(<<128>>, utf8)),
+    Pr("ctb_err_seq",  unicode:characters_to_binary(<<255, 254>>, utf8)),
+    Pr("ctb_err_mid",  unicode:characters_to_binary([104, <<128>>, 105], utf8)),
+    %% {incomplete, _EncodedSoFar, Rest} for truncated multi-byte sequence.
+    Pr("ctb_inc_2b",   unicode:characters_to_binary(<<16#C3>>, utf8)),
+    Pr("ctb_inc_3b",   unicode:characters_to_binary(<<16#E2, 16#82>>, utf8)),
+    Pr("ctb_inc_4b",   unicode:characters_to_binary(<<16#F0, 16#9F>>, utf8)),
+    %% Empty input.
+    Pr("ctb_empty",    unicode:characters_to_binary(<<>>)),
+    Pr("ctb_empty_list",unicode:characters_to_binary([])),
+    %% Badarg for a type-wrong leaf (not chardata).
+    Pr("ctb_badarg_atom",   Bg(fun() -> unicode:characters_to_binary([foo]) end)),
+    Pr("ctb_badarg_tuple",  Bg(fun() -> unicode:characters_to_binary([{x}]) end)),
+
+    %% --- unicode:characters_to_list/{1,2} ---
+    Pr("ctl1_ascii",   unicode:characters_to_list(<<"hello">>)),
+    Pr("ctl1_list",    unicode:characters_to_list([72, 101, 108, 108, 111])),
+    Pr("ctl1_utf8_2b", unicode:characters_to_list(<<195, 169>>)),      %% é
+    Pr("ctl1_iolist",  unicode:characters_to_list([104, <<"ello">>])),
+    Pr("ctl2_utf8",    unicode:characters_to_list(<<"hello">>, utf8)),
+    Pr("ctl2_latin1",  unicode:characters_to_list(<<192, 193>>, latin1)),
+    Pr("ctl_err_inv",  unicode:characters_to_list(<<128>>, utf8)),
+    Pr("ctl_inc_2b",   unicode:characters_to_list(<<16#C3>>, utf8)),
+    Pr("ctl_empty",    unicode:characters_to_list(<<>>)),
+    Pr("ctl_badarg_atom", Bg(fun() -> unicode:characters_to_list([foo]) end)),
+
+    %% --- unicode:bom_to_encoding/1 ---
+    Pr("bom_utf8",     unicode:bom_to_encoding(<<239, 187, 191, 104, 105>>)),
+    Pr("bom_utf16be",  unicode:bom_to_encoding(<<254, 255, 0, 65>>)),
+    Pr("bom_utf16le",  unicode:bom_to_encoding(<<255, 254, 65, 0>>)),
+    Pr("bom_utf32be",  unicode:bom_to_encoding(<<0, 0, 254, 255, 0, 0, 0, 65>>)),
+    Pr("bom_utf32le",  unicode:bom_to_encoding(<<255, 254, 0, 0, 65, 0, 0, 0>>)),
+    Pr("bom_none",     unicode:bom_to_encoding(<<"hello">>)),
+    Pr("bom_empty",    unicode:bom_to_encoding(<<>>)),
+
+    %% --- unicode:encoding_to_bom/1 ---
+    Pr("enc2bom_utf8",    unicode:encoding_to_bom(utf8)),
+    Pr("enc2bom_utf16be", unicode:encoding_to_bom({utf16, big})),
+    Pr("enc2bom_utf16le", unicode:encoding_to_bom({utf16, little})),
+    Pr("enc2bom_utf32be", unicode:encoding_to_bom({utf32, big})),
+    Pr("enc2bom_utf32le", unicode:encoding_to_bom({utf32, little})),
+
+    %% --- unicode:bin_is_7bit/1 ---
+    Pr("b7bit_all7",   unicode:bin_is_7bit(<<1, 2, 127>>)),
+    Pr("b7bit_has8",   unicode:bin_is_7bit(<<1, 2, 128>>)),
+    Pr("b7bit_empty",  unicode:bin_is_7bit(<<>>)),
+    %% Non-binary: OTP NIF returns false (not badarg) -- pin the quirk.
+    Pr("b7bit_atom",   unicode:bin_is_7bit(foo)),
+
+    %% --- normalization: characters_to_nfc/nfd/nfkc/nfkd binary ---
+    %% These are pure-Erlang in unicode.beam using unicode_util tables.
+    %% NFC: e + combining-acute (U+0065 U+0301) -> U+00E9 (one precomposed char).
+    Pr("nfc_e_acute",  unicode:characters_to_nfc_binary([16#65, 16#301])),
+    %% NFD: precomposed U+00E9 -> [U+0065, U+0301].
+    Pr("nfd_e_acute",  unicode:characters_to_nfd_binary(<<195, 169>>)),
+    %% NFKC: Kelvin sign U+212A -> 'K' U+004B.
+    Pr("nfkc_kelvin",  unicode:characters_to_nfkc_binary([16#212A])),
+    %% NFKD: same.
+    Pr("nfkd_kelvin",  unicode:characters_to_nfkd_binary([16#212A])),
+    %% NFC on already-composed: idempotent.
+    Pr("nfc_idem",     unicode:characters_to_nfc_binary(<<195, 169>>)),
+    %% NFD on decomposed: idempotent.
+    Pr("nfd_idem",     unicode:characters_to_nfd_binary([16#65, 16#301])),
+
+    halt(0).
+"#;
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Differential binary module sweep: DREAM vs OTP 29.0.1.
+#[test]
+#[ignore = "boots the full OTP runtime on DREAM; run with --ignored"]
+fn binary_module_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: binary_module_matches_otp requires mise OTP 29.0.1 at \
+             ~/.local/share/mise/installs/erlang/29.0.1"
+        );
+        return;
+    };
+
+    let script = write_escript("binary", BINARY_BATTERY);
+
+    // OTP reference.
+    let otp_run = run_otp(&otp_root, &script);
+    assert!(
+        !otp_run.timed_out,
+        "OTP escript timed out; stderr:\n{}",
+        otp_run.stderr
+    );
+    assert_eq!(
+        otp_run.code, 0,
+        "OTP escript failed; stderr:\n{}\nstdout:\n{}",
+        otp_run.stderr, otp_run.stdout
+    );
+    let otp_lines = probe_lines(&otp_run.stdout);
+    assert!(
+        !otp_lines.is_empty(),
+        "OTP produced no probe lines; raw stdout:\n{}",
+        otp_run.stdout
+    );
+
+    // DREAM.
+    let dream_run = run_dream(&otp_root, &script);
+    let _ = std::fs::remove_file(&script);
+    assert!(
+        !dream_run.timed_out,
+        "dream escript timed out; stderr:\n{}",
+        dream_run.stderr
+    );
+    assert_eq!(
+        dream_run.code, 0,
+        "dream escript failed; stderr:\n{}\nstdout:\n{}",
+        dream_run.stderr, dream_run.stdout
+    );
+    let dream_lines = probe_lines(&dream_run.stdout);
+
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM binary module output diverged from OTP 29.0.1.\n\
+         --- OTP ---\n{otp_lines}\n--- DREAM ---\n{dream_lines}"
+    );
+}
+
+/// Differential unicode module sweep: DREAM vs OTP 29.0.1.
+#[test]
+#[ignore = "boots the full OTP runtime on DREAM; run with --ignored"]
+fn unicode_module_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: unicode_module_matches_otp requires mise OTP 29.0.1 at \
+             ~/.local/share/mise/installs/erlang/29.0.1"
+        );
+        return;
+    };
+
+    let script = write_escript("unicode", UNICODE_BATTERY);
+
+    // OTP reference.
+    let otp_run = run_otp(&otp_root, &script);
+    assert!(
+        !otp_run.timed_out,
+        "OTP escript timed out; stderr:\n{}",
+        otp_run.stderr
+    );
+    assert_eq!(
+        otp_run.code, 0,
+        "OTP escript failed; stderr:\n{}\nstdout:\n{}",
+        otp_run.stderr, otp_run.stdout
+    );
+    let otp_lines = probe_lines(&otp_run.stdout);
+    assert!(
+        !otp_lines.is_empty(),
+        "OTP produced no probe lines; raw stdout:\n{}",
+        otp_run.stdout
+    );
+
+    // DREAM.
+    let dream_run = run_dream(&otp_root, &script);
+    let _ = std::fs::remove_file(&script);
+    assert!(
+        !dream_run.timed_out,
+        "dream escript timed out; stderr:\n{}",
+        dream_run.stderr
+    );
+    assert_eq!(
+        dream_run.code, 0,
+        "dream escript failed; stderr:\n{}\nstdout:\n{}",
+        dream_run.stderr, dream_run.stdout
+    );
+    let dream_lines = probe_lines(&dream_run.stdout);
+
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM unicode module output diverged from OTP 29.0.1.\n\
+         --- OTP ---\n{otp_lines}\n--- DREAM ---\n{dream_lines}"
+    );
+}
