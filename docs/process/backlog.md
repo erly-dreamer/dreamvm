@@ -644,6 +644,63 @@ remaining work items.
   probe sidesteps it by awaiting the link-exit deterministically rather
   than sleeping.
 
+- **v0.6-FIDELITY -- scheduler run-queue ordering: gen:call reply
+  wakes caller before supervisor processes linked EXIT signal.**
+  In OTP, when process P exits via the controlled termination path
+  (`sys:terminate` -> `gen:call` reply-then-exit), the supervisor
+  linked to P processes P's EXIT signal -- and restarts P's child --
+  before the `gen_server:stop(P)` caller unblocks from its monitor
+  DOWN. In DREAM the caller unblocks first.
+
+  Root cause: `sys:handle_system_msg` sends `gen:reply(From, ok)` (to
+  unblock the `sys:terminate` call in `proc_lib:stop`) BEFORE calling
+  `Mod:system_terminate` which exits the process. That reply delivery
+  wakes the caller during P's final slot -- before `exit_process` runs
+  -- pushing the caller to `pending_wakeups` ahead of the supervisor.
+  On the next run_one cycle, the caller is dequeued first, receives the
+  DOWN from its own monitor, `gen_server:stop` returns, and the caller
+  calls `which_children(Sup)` -- all before the supervisor has had a
+  slot to drain its EXIT signal and restart the child.
+
+  Confirmed discriminant (OTP 29.0.1 vs DREAM):
+
+  ```erlang
+  {ok, Sup} = supervisor:start_link(...),  % has permanent child child_a
+  {_, OldPid, _, _} = lists:keyfind(child_a, 1, supervisor:which_children(Sup)),
+  gen_server:stop(OldPid),
+  {_, C, _, _} = lists:keyfind(child_a, 1, supervisor:which_children(Sup)),
+  C =:= OldPid.
+  % OTP:   false  (supervisor already restarted child)
+  % DREAM: true   (supervisor has not yet processed EXIT)
+  ```
+
+  `timer:sleep(0)` between stop and which_children fixes DREAM; the
+  divergence is purely run-queue scheduling order, not signal delivery
+  (signals are in the queue; the supervisor just has not been scheduled
+  yet). `sys:terminate` alone (without gen_server:stop) shows the same
+  divergence; raw `exit(Pid, kill)` + receive DOWN does NOT (both
+  behave identically to OTP when using kill).
+
+  Practical hit: `error_logger:delete_report_handler` + re-add
+  sequence fails on DREAM. `logger_server:call_h_async` spawns a
+  process that calls `gen_event:stop(error_logger)` then
+  `supervisor:delete_child(logger_sup, error_logger)` without yielding;
+  DREAM's `delete_child` finds the child still `running` (supervisor
+  has not processed its EXIT yet) and returns `{error, running}`, so
+  the child spec stays in the supervisor and the subsequent
+  `error_logger:add_report_handler` call fails with `noproc` because
+  the spec references a dead process PID.
+
+  Owner: `dreamvm-sched`. Fix direction: ensure the `gen:call` reply
+  send from the terminating process does NOT schedule the caller ahead
+  of linked-process EXIT propagation. Options: (a) suppress the
+  caller wakeup from the reply-send if the sending process is in
+  its own termination sequence (defer to `exit_process`-driven wakeup
+  where the supervisor appears first in `pending_wakeups`); (b) give
+  `pending_wakeups` entries from `exit_process` link-propagation a
+  priority bump so they are enqueued in front of any wakeup from
+  message delivery in the same slot.
+
 ## BIF surface gap-fill (erlang module)
 
 - **`decode_packet` unknown-header title-casing (FIXED 2026-06-22, test
