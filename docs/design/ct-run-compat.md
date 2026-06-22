@@ -335,6 +335,25 @@ That is a `dreamvm-bif-inet` / dist-boot-wiring gap, not a launcher gap.
 B-DIST clears, since `script_start/0` runs only after the kernel app
 boots distributed.)
 
+**DT-CT-4: comprehensive discovery sweep -- broadest single-suite CT acceptance
+(gate: summary + exit code + per-case names match OTP). [GREEN 2026-06-22.]**
+`discovery_SUITE` (committed fixture, OTP 29.0.1) exercises the *full* CT
+surface in one suite: `all/0` + `suite/0` + `groups/0`; `init/end_per_suite`,
+`init/end_per_group`, `init/end_per_testcase`; a `require`'d config key
+(`discovery_SUITE.cfg` -> `{discovery_key, discovery_val}`); `ct:pal` +
+`ct:log`; `ct:comment`; `ct:fail` (counted Failed); `erlang:error` crash
+(counted Failed); explicit `{skip, _}` return (counted UserSkip); a two-case
+group (`grp_simple`, `grp_nested`) via `groups/0` and `{group, grp}` in
+`all/0`; and a per-testcase timetrap override + the over-budget case
+(`tc_timetrap_exceeds` -- B-CT-TSSPIN regression guard). Captured C BEAM oracle
+(`ct:run_test/1` on the same `discovery_SUITE.beam`): `{5, 3, {1, 0}}` (5 ok,
+3 failed, 1 user-skip, 0 auto-skip of 9 cases) -> exit 1. **DREAM matches
+exactly** (verified live). The `timetrap_exceeds` case correctly reports
+`=result failed: timeout, [{timer,sleep,...}]`, confirming the
+`process_info` list-of-keys cross-process fix. Acceptance:
+`ct_run_discovery_suite_matches_c_beam_oracle` in
+`dreamvm-cli/tests/integration.rs`.
+
 **DT-CT-3: deep-surface differential, one prebuilt suite, full per-case
 surface (gate: summary + exit code + per-case results match OTP). [GREEN
 2026-06-19.]** Building on DT-CT-2 (pass + fail only), `deep_SUITE`
@@ -354,26 +373,20 @@ per-case `=case`/`=result` lines in suite.log are byte-identical to OTP
 The companion `timetrap_SUITE` fixture (one in-budget case + one that exceeds
 a 2s timetrap) exercises the B-CT-TSSPIN regression guard. The counted tally
 matches OTP exactly (`{1, 1, {0, 0}}`, exit 1, ~6s wall -- the parked timetrap
-wakes and fails the case, no busy-spin). **One reason-term divergence remains**
-(does NOT affect the tally): OTP reports the over-budget case as
-`=result failed: timeout` while DREAM reports `failed: {timetrap_timeout,2000,[]}`.
-Root cause traced to `dreamvm-interp`: `test_server:get_loc/1`
-(`lib/common_test/src/test_server.erl:1700`) reads the parked process's stack
-via the **list-of-keys** form `process_info(Pid, [current_stacktrace,
-dictionary])`. DREAM's cross-process `process_info` intercept
-(`try_process_info_cross_intercept`) routes the **single-key** atom form to the
-O4a introspection-signal substrate (correct, matches OTP -- see the
-`process_info_cross_stacktrace` oracle) but the **list form falls through** to
-the layer-6 BIF stub, which returns an empty `current_stacktrace` (`[]`). The
-empty loc makes the timetrap `Trap = {timetrap_timeout, TVal, MFLs}`
-(`test_server_sup.erl:83`) carry `MFLs = []`, and the 3-tuple then leaks past
-`test_server_ctrl`'s 2-tuple `{died,{timetrap_timeout,T}}` rendering arm
-(`test_server_ctrl.erl:3904`) into the generic `{died,Reason}` arm. Fix =
-extend `try_process_info_cross_intercept` to handle the list-of-keys form for
-cross-process targets, mirroring the self-path `process_info_self_list` (an O4
-follow-on in `dreamvm-interp` + `dreamvm-resources`; the O4a substrate already
-serves the single-key form). Filed in `backlog.md`. Not fixed here: it is an
-interp/sched-core protocol extension, deferred to the O4 owner lane.
+wakes and fails the case, no busy-spin). The timetrap reason-term divergence
+that existed at DT-CT-3 filing time -- DREAM reporting
+`failed: {timetrap_timeout,2000,[]}` instead of OTP's `failed: timeout` -- is
+**FIXED**: `try_process_info_cross_intercept` in `dreamvm-interp`
+(`crates/dreamvm-interp/src/lib.rs`, see DT-CT-3 comment at the list-of-keys
+arm) now handles `process_info(Pid, [current_stacktrace, dictionary])` for
+cross-process targets, mirroring the self-path `process_info_self_list`. With a
+non-empty `current_stacktrace`, `test_server:get_loc/1` returns the correct
+`{Mod, Fun, Line}` MFL list, `test_server_sup` builds
+`{timetrap_timeout, T, [MFL|...]}`, and `test_server_ctrl`'s 2-tuple arm
+matches, rendering `failed: timeout`. Verified live: DREAM now reports
+`=result failed: timeout, [{timer,sleep,...}]`, matching OTP. The
+`ct_run_discovery_suite_matches_c_beam_oracle` acceptance (discovery_SUITE,
+oracle `{5,3,{1,0}}`) includes `tc_timetrap_exceeds` as a regression guard.
 
 **DT-CT-2: MVP differential, one prebuilt suite, pass + fail (gate:
 summary + exit code match OTP). [GREEN 2026-06-16.]**

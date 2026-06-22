@@ -1121,6 +1121,14 @@ static HOOKS_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/hooks_SUITE.beam");
 static CT_HOOKS_CTH_BEAM: &[u8] = include_bytes!("../fixtures/ct_hooks_cth.beam");
 static GROUPS_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/groups_SUITE.beam");
 static SKIP_SPLIT_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/skip_split_SUITE.beam");
+// Common Test comprehensive discovery suite: covers all/0, suite/0, groups/0,
+// init/end_per_{suite,group,testcase}, require'd config, ct:pal/ct:log,
+// ct:comment, ct:fail, erlang:error crash, explicit {skip,_} return, a two-case
+// group, and a per-testcase timetrap override + over-budget case. OTP 29.0.1
+// oracle: `ct:run_test/1 -> {5,3,{1,0}}` (5 ok, 3 failed, 1 user-skip of 9
+// cases, exit 1). Source: sources/discovery_SUITE.erl + discovery_SUITE.cfg.
+static DISCOVERY_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/discovery_SUITE.beam");
+static DISCOVERY_SUITE_CFG: &[u8] = include_bytes!("../fixtures/discovery_SUITE.cfg");
 // eunit framework-feature driver: runs eunit:test/2 over generators + setup/
 // foreach fixtures and self-asserts the ok|error result contract plus the
 // ?assert* macro failure-term shapes ({assertEqual,[...]}, {assert,[...]},
@@ -2005,6 +2013,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ct_hooks_cth" => CT_HOOKS_CTH_BEAM,
         "groups_SUITE" => GROUPS_SUITE_BEAM,
         "skip_split_SUITE" => SKIP_SPLIT_SUITE_BEAM,
+        // Common Test comprehensive discovery suite (all CT surfaces).
+        "discovery_SUITE" => DISCOVERY_SUITE_BEAM,
         // eunit framework-feature driver (generators/fixtures/assert shapes).
         "eunit_framework_driver" => EUNIT_FRAMEWORK_DRIVER_BEAM,
         // :dbg / recon-style end-to-end trace smoke (observability O5).
@@ -2123,6 +2133,16 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
 /// O(1): returns a compile-time-embedded `&'static [u8]`.
 pub fn deep_suite_cfg_bytes() -> &'static [u8] {
     DEEP_SUITE_CFG
+}
+
+/// Returns the `.cfg` config file for the `discovery_SUITE` Common Test suite.
+/// Contains `{discovery_key, discovery_val}.` -- the required config entry
+/// exercised by `tc_config_require` via `ct:get_config(discovery_key)`.
+/// Not a `.beam`; a `{Key, Value}.`-term file passed to `ct_run -config <path>`.
+///
+/// O(1): returns a compile-time-embedded `&'static [u8]`.
+pub fn discovery_suite_cfg_bytes() -> &'static [u8] {
+    DISCOVERY_SUITE_CFG
 }
 
 /// Returns the committed R3 `relup` bytes (the `systools:make_relup` output for

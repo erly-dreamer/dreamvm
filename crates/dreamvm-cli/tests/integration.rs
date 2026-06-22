@@ -2156,6 +2156,133 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
     );
 }
 
+/// DT-CT: discovery suite -- the broadest single-suite CT acceptance test.
+/// Covers: all/0 + suite/0 + groups/0; init/end_per_{suite,group,testcase};
+/// a require'd config (ct:get_config); ct:pal + ct:log output routing;
+/// ct:comment; ct:fail (counted Failed); erlang:error crash (counted Failed);
+/// explicit {skip,_} return (counted UserSkip); a two-case group via groups/0;
+/// per-testcase timetrap override + the over-budget case (B-CT-TSSPIN guard).
+///
+/// The captured C BEAM oracle (OTP 29.0.1, `ct:run_test/1` on the same
+/// `discovery_SUITE.beam`) is `{5, 3, {1, 0}}` -- 5 ok, 3 failed, 1 user-skip,
+/// 0 auto-skip of 9 test cases -> `EXIT_STATUS_TEST_CASE_FAILED` (1). DREAM
+/// must match the summary tally, the exit code, and the per-case names in the
+/// suite.log.
+#[cfg(unix)]
+#[test]
+fn ct_run_discovery_suite_matches_c_beam_oracle() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!("skipping DT-CT discovery acceptance: mise OTP 29.0.1 not installed");
+        return;
+    };
+
+    let suite_dir = tempfile::TempDir::new().expect("create CT suite tempdir");
+    let log_dir = tempfile::TempDir::new().expect("create CT log tempdir");
+    std::fs::write(
+        suite_dir.path().join("discovery_SUITE.beam"),
+        dreamvm_test_fixtures::fixture_bytes("discovery_SUITE"),
+    )
+    .expect("write prebuilt discovery_SUITE.beam");
+    // The require in suite/0 makes ct:get_config(discovery_key) return
+    // discovery_val; tc_config_require asserts this.
+    let cfg_path = suite_dir.path().join("discovery_SUITE.cfg");
+    std::fs::write(
+        &cfg_path,
+        dreamvm_test_fixtures::discovery_suite_cfg_bytes(),
+    )
+    .expect("write discovery_SUITE.cfg");
+
+    let node = format!(
+        "ctdisc{}{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let mut command = std::process::Command::new(&bin);
+    command
+        .arg("ct_run")
+        .arg("-sname")
+        .arg(&node)
+        .arg("-no_auto_compile")
+        .arg("-dir")
+        .arg(suite_dir.path())
+        .arg("-suite")
+        .arg("discovery_SUITE")
+        .arg("-config")
+        .arg(&cfg_path)
+        .arg("-logdir")
+        .arg(log_dir.path())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_LOG", "warn")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERLC_EMULATOR");
+
+    // Allow 300 s: the timetrap case adds ~2 s; leave headroom for slow CI.
+    let out = command_output_with_timeout_drained(
+        command,
+        std::time::Duration::from_secs(300),
+        "DREAM ct_run DT-CT discovery_SUITE",
+    );
+    let combined = format!("{}{}", out.stdout, out.stderr);
+
+    // --- oracle: exit 1 (test_case_failed) ---
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "ct_run must use EXIT_STATUS_TEST_CASE_FAILED for failed cases\n\
+         stdout:\n{}\nstderr:\n{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        combined.contains("TEST COMPLETE"),
+        "ct_run must reach the final Common Test summary\n{combined}"
+    );
+    // oracle {5,3,{1,0}}: 5 ok, 3 failed, 1 user-skip of 9 test cases.
+    assert!(
+        combined.contains("5 ok, 3 failed, 1 skipped of 9 test cases"),
+        "ct_run summary must match the captured C BEAM oracle {{5,3,{{1,0}}}}\n{combined}"
+    );
+    assert!(
+        !combined.contains("exceeded slot budget"),
+        "ct_run must not regress to the boot-driver budget spin\n{combined}"
+    );
+
+    // --- per-case names must appear in the suite.log ---
+    let suite_log = find_file_named(log_dir.path(), "suite.log")
+        .expect("CT logdir must contain a per-suite suite.log");
+    let suite_log_text = std::fs::read_to_string(&suite_log)
+        .unwrap_or_else(|e| panic!("read {}: {e}", suite_log.display()));
+    for needle in [
+        "discovery_SUITE:tc_pass",
+        "discovery_SUITE:tc_comment",
+        "discovery_SUITE:tc_ctfail",
+        "discovery_SUITE:tc_crash",
+        "discovery_SUITE:tc_skip_return",
+        "discovery_SUITE:tc_config_require",
+        "discovery_SUITE:grp_simple",
+        "discovery_SUITE:grp_nested",
+        "discovery_SUITE:tc_timetrap_exceeds",
+    ] {
+        assert!(
+            suite_log_text.contains(needle),
+            "suite.log must record {needle}. suite.log:\n{suite_log_text}"
+        );
+    }
+    assert!(
+        suite_log_text.contains("skipped: \"deliberately skipped\""),
+        "suite.log must record the {{skip,_}} return reason. suite.log:\n{suite_log_text}"
+    );
+    assert!(
+        suite_log_text.contains("test_case_failed"),
+        "suite.log must record the ct:fail reason. suite.log:\n{suite_log_text}"
+    );
+}
+
 /// Shared driver for the ct/eunit framework-feature suites: write the prebuilt
 /// suite `.beam` (plus any extra fixtures) into a tempdir, run `dream ct_run`,
 /// and return the combined stdout+stderr plus the exit code. Keeps the three

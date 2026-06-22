@@ -827,9 +827,10 @@ remaining work items.
   Closing the `crlf` residual gap and implementing `cr`/`any` requires a
   different engine or a full pattern rewrite pass. Close with the C-FFI/
   libpcre2 ADR trigger when a real consumer reaches these edge cases.
-- **`rebar3 ct` failure noise: extra `test_server:ts_tc` block printed to
-  stdout on test failure.** When a CT test fails, DREAM prints an extra
-  separator block that OTP suppresses:
+- **`rebar3 ct` failure noise: extra `test_server:ts_tc` separator printed to
+  stdout on test failure (rebar3 only; NOT a standalone `dream ct_run` bug).**
+  Under `rebar3 ct`, when a CT test fails DREAM prints an extra separator block
+  that OTP suppresses:
   ```
   - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
   test_server:ts_tc at test_server.erl:1799 failed
@@ -837,15 +838,17 @@ remaining work items.
   - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
   ```
   Root cause: `ct_framework.erl:1004` calls `io:format(?def_gl, ...)` where
-  `?def_gl = ct_default_gl` (OTP src `ct_util.hrl:28`). In OTP, `ct_default_gl`
-  forwards IO to its `ParentGL` (the rebar3 port connection), which routes it to
-  CT's HTML log and not stdout. In DREAM, `ParentGL` is DREAM's headless `user`
-  IO server which outputs everything to stdout. The fix is either: (a) `ct_default_gl`
-  parent resolution heuristic for DREAM's headless mode (suppress the
-  `ct_error_notify` stream when no TTY), or (b) let `ct_default_gl`'s parent
-  group leader silently drop `ct_error_notify` class output. Test results and
-  exit code are correct; this is cosmetic noise. Root-caused 2026-06-22 via
-  rebar3 discovery loop. (`dreamvm-sched.md` / `dreamvm_user_io.erl`)
+  `?def_gl = ct_default_gl` (OTP src `ct_util.hrl:28`). In OTP under rebar3,
+  `ct_default_gl` forwards IO to its `ParentGL` (the rebar3 port connection),
+  routing it to CT's HTML log and not stdout. In DREAM, `ParentGL` is DREAM's
+  headless `user` IO server which outputs everything to stdout. Verified
+  2026-06-22: in standalone `dream ct_run` both DREAM and OTP print an identical
+  preamble separator block to stdout (not a divergence); the noise is specific to
+  the rebar3 context where OTP's `ParentGL` is a port. The fix is either: (a) a
+  `ct_default_gl` parent resolution heuristic for DREAM's headless mode, or (b)
+  let `ct_default_gl`'s parent group leader silently drop `ct_error_notify` class
+  output when no port ancestor is available. Test results and exit code are
+  correct; this is cosmetic noise. (`dreamvm-sched.md` / `dreamvm_user_io.erl`)
 - **Retire the `put_chars`/`setopts`/`getopts` intercepts** that
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
@@ -893,7 +896,14 @@ remaining work items.
   to `nonode@nohost` with crash report noise). The `net_kernel:start` gap is
   the deeper blocker (already noted at the `peer` entry above); the `node()`
   name gap is a separate escript-arg-parsing bug. Root-caused 2026-06-22 via
-  rebar3 discovery loop. (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
+  rebar3 discovery loop. Downstream CT effects (confirmed 2026-06-22 discovery
+  sweep): `test_server_sup:hoststr()` = `from($@, atom_to_list(node()))` returns
+  empty string when no `@` is present, so CT suite.log `=host` and `=hosts`
+  fields are blank in DREAM's run; `ct_logs:logdir_node_prefix/0` = `"ct_run."
+  ++ atom_to_list(node())` yields `ct_run.ct.<ts>` instead of
+  `ct_run.ct@<host>.<ts>`. These are cosmetic (do not affect tallies or exit
+  codes) but visible in differential log comparisons.
+  (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in
@@ -2725,21 +2735,29 @@ The `ct_run` launcher (DT-CT-1) and the CT runtime blockers it surfaced
 (native dist boot, application_controller `unset_env`, `integer_to_list/2`
 radix-pad, boot-MFA group-leader, top-level/HO-callback trapping tail-call,
 `erlang:append_element/2`, and the `io:format/3` function-form io_request to
-pid devices) are all in place: a real DREAM `ct_run -no_auto_compile -dir
-suites -suite trivial_SUITE` now boots dist, writes the full
-per-suite/per-run HTML log tree, AND enters testcase execution (the 4 cases'
-processes spawn and exit; their `{'DOWN',...,normal}` lands). C BEAM oracle
-re-captured 2026-06-15: `ct:run_test/1` -> `{2,2,{0,0}}` (2 ok / 2 failed of
-4). (The OTP `ct_run` CLI binary itself crashes early in this sandbox -- `***
-Terminating erlang` right after "Common Test starting", a no-tty `-s` shell
-artifact -- so `ct:run_test/1` is the authoritative C BEAM oracle per the
-design doc.) Remaining forward work:
+pid devices) are all in place. C BEAM oracle re-captured 2026-06-15:
+`ct:run_test/1` -> `{2,2,{0,0}}`. (The OTP `ct_run` CLI binary crashes early
+in this sandbox -- `*** Terminating erlang` after "Common Test starting", a
+no-tty `-s` shell artifact -- so `ct:run_test/1` is the authoritative C BEAM
+oracle per the design doc.)
 
-- **DT-CT-3** log/HTML sanity (partly covered by the DT-CT-2 acceptance; next
-  step is per-case HTML/content sanity for pass/fail pages and captured
-  testcase IO), **DT-CT-4** runtime suite compile (shares the `compile:file`
-  source prereq with typer DT-5 / dialyzer DT-2), **DT-CT-5** realistic
-  single-node suite; DT-CT-6 distributed CT / hooks / cover deferred.
+**Discovery sweep (2026-06-22):** DT-CT-1 GREEN, DT-CT-2 GREEN, DT-CT-3 GREEN.
+The comprehensive `discovery_SUITE` (DT-CT-4, `dreamvm-cli` integration,
+oracle `{5,3,{1,0}}`) covers all CT surfaces and confirms: init/end callbacks,
+require'd config, ct:pal/log routing, ct:comment, ct:fail, crash, {skip,_},
+groups, and per-testcase timetrap override + over-budget case. DREAM matches
+OTP exactly. The timetrap reason-term divergence recorded at DT-CT-3 filing
+(`failed: {timetrap_timeout,2000,[]}` vs OTP's `failed: timeout`) is FIXED:
+the `process_info(Pid, [current_stacktrace, dictionary])` list-of-keys
+cross-process form now works. The `ct_default_gl` stdout noise (filed below)
+only manifests under rebar3, NOT in standalone `dream ct_run` -- verified.
+
+Remaining forward work:
+- **DT-CT-5**: runtime suite compile (shares `compile:file` prereq with typer
+  DT-5 / dialyzer DT-2).
+- **DT-CT-6**: distributed CT / hooks / cover -- deferred.
+- Per-case HTML/content sanity (pass/fail pages, captured testcase IO) --
+  not yet asserted in the acceptances.
 
 ## 11. Stress / soak
 Run a representative Phoenix app for N hours under sustained mixed
