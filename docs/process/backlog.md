@@ -1050,6 +1050,54 @@ Surfaces swept:
   separator and report-header lines match OTP format. Sort ordering
   confirmed correct (highest-memory / most-reductions process at top).
 
+### Observability empirical sweep: recon / statistics / system_info allocators (2026-06-22)
+
+Empirical differential loop: real recon 2.5.x + escript probe on DREAM vs
+OTP 29.0.1. All recon data surfaces clean (proc_count, proc_window,
+proc_info, bin_leak, get_state, node_stats, node_stats_print). One fix
+landed (statistics run_queue, see below). Three allocator-info shapes
+remain divergent.
+
+**FIXED (committed):**
+- **`erlang:statistics(run_queue)` returned total process count** -- was
+  returning `process_table.len()` (e.g., 32) instead of the number of
+  processes WAITING in the scheduler run queue (correct: 0 on idle single-
+  scheduler). Caused `recon:node_stats` to print `{run_queue, 32}` and
+  `run_queue_lengths` to display as the charlist `" "` (ASCII 32 = space).
+  Same bug affected `run_queue_lengths`, `run_queue_lengths_all`,
+  `total_run_queue_lengths`, `total_run_queue_lengths_all`, `run_queues`.
+  Fix: return 0 for the full run-queue key family (correct for
+  single-scheduler DREAM where the executing process is running, not
+  waiting). Oracle: `dreamvm-sched/tests/run_queue_oracle.rs` +
+  `run_queue_probe.beam` fixture.
+
+**OPEN:**
+- **`erlang:system_info({allocator, sys_alloc})` returns `false`** -- OTP
+  returns a 3-element proplist: `[{versions, [Vsn]}, {options, [Opts]},
+  {mbcs, [...]}, ...]`. DREAM returns `false` (unrecognised tuple key).
+  `recon_alloc:memory/1` and `recon_alloc:fragmentation/1` both call
+  `system_info({allocator, X})` for each allocator in
+  `alloc_util_allocators`; DREAM crashes them with `{badmatch, false}`.
+  Root: `{allocator, Name}` tuple key is not dispatched in
+  `dreamvm-interp/src/dispatch/runtime_statistics.rs`
+  `system_info_value`. Needs shape research against OTP
+  `erts/emulator/beam/erl_bif_info.c` (`am_allocator` arm) -- the
+  response is a complex per-allocator stats proplist; stub `sys_alloc`
+  and the other `alloc_util_allocators` list with plausible-shape empty
+  blocks first, real values follow.
+- **`erlang:system_info({allocator, mseg_alloc})` returns `false`** --
+  same root cause as `sys_alloc`; OTP returns a different shape (mmap
+  segment allocator stats). Same fix track.
+- **`erlang:system_info({allocator, erts_mmap})` raises `badarg`** -- OTP
+  returns `[{supercarrier, [{...}]}, {default, [{...}]}]` (2-element
+  proplist). DREAM raises `badarg` instead of `false`, suggesting
+  `erts_mmap` hits a different dispatch branch. Same root/fix track.
+
+  Priority: medium. Unblocks `recon_alloc` for any production memory
+  diagnosis. The BIF caller surface is `dreamvm-bif-erlang`
+  `system_info_1`; the tuple dispatch lives in
+  `dreamvm-interp/src/dispatch/runtime_statistics.rs`.
+
 ### Stdlib data-structure differential sweep (2026-06-14)
 
 Empirical differential sweep of the collection/data-structure surface
