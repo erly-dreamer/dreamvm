@@ -2001,6 +2001,376 @@ fn system_flag_dirty_cpu_schedulers_online_stub_returns_zero() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `erlang:system_flag(schedulers_online, N)` end-to-end contract:
+/// (a) returns the PRIOR online count as a positive integer;
+/// (b) `erlang:system_info(schedulers_online)` is consistent after the call;
+/// (c) N = 0 raises badarg; (d) N = 2 raises badarg on DREAM (single-scheduler).
+///
+/// OTP 29.0.1 (on +S 1:1 probe):
+///   schedulers = 1, schedulers_online = 1
+///   system_flag(schedulers_online, 1) => 1  (prior = 1)
+///   system_info(schedulers_online) after set => 1  (consistent)
+///   system_flag(schedulers_online, 0) => badarg
+///   system_flag(schedulers_online, 2) => badarg  (exceeds schedulers)
+///
+/// OTP source: erts/emulator/beam/bif.c::system_flag_2 `am_schedulers_online`;
+/// erl_process.c::erts_set_schedulers_online bounds check (EINVAL -> badarg).
+#[test]
+fn system_flag_schedulers_online_prior_value_and_system_info_consistency() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sys-flag-so");
+
+    // The fixture sets schedulers_online to 1 (the only valid value for DREAM's
+    // single-scheduler substrate), reads the prior via the return value, and reads
+    // back via system_info. It also probes the badarg paths for 0 and 2, trapping
+    // the exceptions so the process does not crash.
+    compile(
+        &erlc,
+        &dir,
+        "sys_flag_schedulers_online",
+        "-module(sys_flag_schedulers_online).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             %% Call system_flag(schedulers_online, 1) and capture the prior.\n\
+             Prior = erlang:system_flag(schedulers_online, 1),\n\
+             %% system_info(schedulers_online) must be consistent.\n\
+             AfterInfo = erlang:system_info(schedulers_online),\n\
+             %% Probe N=0: must raise badarg.\n\
+             Zero = (catch erlang:system_flag(schedulers_online, 0)),\n\
+             %% Probe N=2: must raise badarg (exceeds single-scheduler count).\n\
+             Two = (catch erlang:system_flag(schedulers_online, 2)),\n\
+             {Prior, AfterInfo, Zero, Two}.\n",
+    );
+
+    let value = drive_caller(&dir, "sys_flag_schedulers_online");
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!("expected 4-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 4);
+
+    // Prior: positive integer (OTP returns the previous online count).
+    let ReprView::Int(prior) = elems[0].view() else {
+        panic!(
+            "system_flag(schedulers_online, 1) must return a positive integer prior value; \
+             got {:?}",
+            elems[0]
+        );
+    };
+    assert!(
+        prior >= 1,
+        "system_flag(schedulers_online, 1) prior must be >= 1 (OTP: previous online count); \
+         got {prior}"
+    );
+
+    // AfterInfo: system_info(schedulers_online) must be a positive integer.
+    let ReprView::Int(after_info) = elems[1].view() else {
+        panic!(
+            "system_info(schedulers_online) after system_flag must return a positive integer; \
+             got {:?}",
+            elems[1]
+        );
+    };
+    assert!(
+        after_info >= 1,
+        "system_info(schedulers_online) after set must be >= 1; got {after_info}"
+    );
+    // Consistency: system_info must reflect the new value (1 on DREAM).
+    // OTP: after system_flag(schedulers_online, N), system_info(schedulers_online) = N.
+    assert_eq!(
+        after_info, 1,
+        "system_info(schedulers_online) must equal 1 after system_flag(schedulers_online, 1); \
+         got {after_info}"
+    );
+
+    // Zero (N=0): must be a badarg EXIT tuple (via catch).
+    // OTP: erts_set_schedulers_online returns EINVAL -> badarg for N < 1.
+    match elems[2].view() {
+        ReprView::Tuple(t) if t.len() == 2 => match t[0].view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "EXIT",
+                "system_flag(schedulers_online, 0) must raise badarg; got EXIT-like: {:?}",
+                elems[2]
+            ),
+            _ => panic!(
+                "system_flag(schedulers_online, 0) must raise badarg (EXIT tuple); got {:?}",
+                elems[2]
+            ),
+        },
+        _ => panic!(
+            "system_flag(schedulers_online, 0) must raise badarg (caught as {{EXIT, badarg}}); \
+             got {:?}",
+            elems[2]
+        ),
+    }
+
+    // Two (N=2): must be a badarg EXIT tuple on DREAM (single-scheduler, 2 > 1).
+    // OTP: EINVAL -> badarg when N > erts_no_schedulers (=1 for DREAM).
+    match elems[3].view() {
+        ReprView::Tuple(t) if t.len() == 2 => match t[0].view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "EXIT",
+                "system_flag(schedulers_online, 2) must raise badarg on single-scheduler; \
+                 got EXIT-like: {:?}",
+                elems[3]
+            ),
+            _ => panic!(
+                "system_flag(schedulers_online, 2) must raise badarg (EXIT tuple); got {:?}",
+                elems[3]
+            ),
+        },
+        _ => panic!(
+            "system_flag(schedulers_online, 2) must raise badarg on DREAM \
+             (single-scheduler: 2 > 1); got {:?}",
+            elems[3]
+        ),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:statistics(garbage_collection)` end-to-end shape contract:
+/// `{NumGcs, WordsReclaimed, 0}` -- a 3-tuple whose third element is always 0
+/// and whose first two are non-negative, monotone integers.
+///
+/// This tests the SHAPE through the full VM stack (not just the unit level).
+/// The monotonicity check runs two calls: After >= Before for both counters.
+/// Forcing `erlang:garbage_collect()` between the two calls guarantees at least
+/// one GC fires node-wide, so `NumGcs_after > NumGcs_before` is expected.
+///
+/// OTP 29.0.1:
+///   statistics(garbage_collection) -> {366,443738,0}
+///   statistics(garbage_collection) after gc -> {367,443937,0}  (both counters grew)
+///
+/// OTP source: erts/emulator/beam/erl_bif_info.c::statistics_1 `am_garbage_collection`.
+#[test]
+fn statistics_garbage_collection_shape_and_monotonicity_via_full_vm() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("stats-gc-shape");
+
+    // Snapshot before; allocate to create heap pressure; force GC; snapshot after.
+    // Returns {Before, After} where each is statistics(garbage_collection).
+    compile(
+        &erlc,
+        &dir,
+        "stats_gc_shape",
+        "-module(stats_gc_shape).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Before = erlang:statistics(garbage_collection),\n\
+             _ = lists:seq(1, 2000),\n\
+             erlang:garbage_collect(),\n\
+             After = erlang:statistics(garbage_collection),\n\
+             {Before, After}.\n",
+    );
+
+    let value = drive_caller(&dir, "stats_gc_shape");
+    let ReprView::Tuple(outer) = value.view() else {
+        panic!("expected {{Before, After}} 2-tuple, got {value:?}");
+    };
+    assert_eq!(outer.len(), 2);
+
+    let assert_gc_triple = |snap: &Term, label: &str| -> (i64, i64) {
+        match snap.view() {
+            ReprView::Tuple(t) if t.len() == 3 => {
+                let (n, w, z) = (t[0].view(), t[1].view(), t[2].view());
+                let (ReprView::Int(num_gcs), ReprView::Int(words), ReprView::Int(zero)) = (n, w, z)
+                else {
+                    panic!(
+                        "statistics(garbage_collection) {label} elements must be integers; \
+                         got {:?}",
+                        snap
+                    );
+                };
+                assert!(
+                    num_gcs >= 0,
+                    "statistics(garbage_collection) {label} NumGcs must be >= 0; got {num_gcs}"
+                );
+                assert!(
+                    words >= 0,
+                    "statistics(garbage_collection) {label} WordsReclaimed must be >= 0; \
+                     got {words}"
+                );
+                // OTP: third element is ALWAYS 0 (historically 'calls', now unused).
+                // Authority: erl_bif_info.c::statistics_1 am_garbage_collection.
+                assert_eq!(
+                    zero, 0,
+                    "statistics(garbage_collection) {label} third element must be 0 \
+                     (OTP hard-codes it); got {zero}"
+                );
+                (num_gcs, words)
+            }
+            _ => panic!(
+                "statistics(garbage_collection) {label} must be a 3-tuple \
+                 {{NumGcs, WordsReclaimed, 0}}; got {snap:?}"
+            ),
+        }
+    };
+
+    let (gcs_before, words_before) = assert_gc_triple(&outer[0], "before");
+    let (gcs_after, words_after) = assert_gc_triple(&outer[1], "after");
+
+    // Monotone: counters never decrease.
+    assert!(
+        gcs_after >= gcs_before,
+        "statistics(garbage_collection) NumGcs must be monotone: \
+         after ({gcs_after}) >= before ({gcs_before})"
+    );
+    assert!(
+        words_after >= words_before,
+        "statistics(garbage_collection) WordsReclaimed must be monotone: \
+         after ({words_after}) >= before ({words_before})"
+    );
+    // An explicit garbage_collect/0 must advance the GC count.
+    assert!(
+        gcs_after > gcs_before,
+        "an explicit garbage_collect/0 must advance NumGcs: \
+         after ({gcs_after}) > before ({gcs_before})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:statistics(io)` end-to-end nested-tuple shape contract:
+/// `{{input, In}, {output, Out}}` -- an outer 2-tuple holding two inner 2-tuples,
+/// each tagged with the atom `input` or `output` and a non-negative integer.
+///
+/// OTP 29.0.1 probe:
+///   statistics(io) -> {{input,50},{output,11}}
+///   statistics(io) 2nd call -> {{input,50},{output,11}}  (same -- monotone non-decreasing)
+///
+/// OTP source: erts/emulator/beam/erl_bif_info.c::statistics_1 `am_io`.
+#[test]
+fn statistics_io_nested_shape_and_monotonicity_via_full_vm() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("stats-io-shape");
+
+    // Two successive calls to statistics(io); second must be >= first.
+    compile(
+        &erlc,
+        &dir,
+        "stats_io_shape",
+        "-module(stats_io_shape).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             First = erlang:statistics(io),\n\
+             Second = erlang:statistics(io),\n\
+             {First, Second}.\n",
+    );
+
+    let value = drive_caller(&dir, "stats_io_shape");
+    let ReprView::Tuple(outer) = value.view() else {
+        panic!("expected {{First, Second}} 2-tuple, got {value:?}");
+    };
+    assert_eq!(outer.len(), 2);
+
+    let assert_io_shape = |snap: &Term, label: &str| -> (i64, i64) {
+        match snap.view() {
+            ReprView::Tuple(t) if t.len() == 2 => {
+                // {input, In}
+                let (in_bytes, out_bytes);
+                match t[0].view() {
+                    ReprView::Tuple(inp) if inp.len() == 2 => {
+                        match inp[0].view() {
+                            ReprView::Atom(a) => assert_eq!(
+                                a.atom().as_str(),
+                                "input",
+                                "statistics(io) {label} first nested tuple must be tagged \
+                                 `input`; got {:?}",
+                                inp[0]
+                            ),
+                            _ => panic!(
+                                "statistics(io) {label} inner[0] tag must be `input` atom; \
+                                 got {:?}",
+                                inp[0]
+                            ),
+                        }
+                        in_bytes = match inp[1].view() {
+                            ReprView::Int(n) => {
+                                assert!(n >= 0, "io {label} input bytes must be >= 0; got {n}");
+                                n
+                            }
+                            _ => panic!(
+                                "statistics(io) {label} {{input, N}} N must be integer; got {:?}",
+                                inp[1]
+                            ),
+                        };
+                    }
+                    _ => panic!(
+                        "statistics(io) {label} first element must be {{input, N}}; got {:?}",
+                        t[0]
+                    ),
+                }
+                // {output, Out}
+                match t[1].view() {
+                    ReprView::Tuple(out) if out.len() == 2 => {
+                        match out[0].view() {
+                            ReprView::Atom(a) => assert_eq!(
+                                a.atom().as_str(),
+                                "output",
+                                "statistics(io) {label} second nested tuple must be tagged \
+                                 `output`; got {:?}",
+                                out[0]
+                            ),
+                            _ => panic!(
+                                "statistics(io) {label} inner[1] tag must be `output` atom; \
+                                 got {:?}",
+                                out[0]
+                            ),
+                        }
+                        out_bytes = match out[1].view() {
+                            ReprView::Int(n) => {
+                                assert!(n >= 0, "io {label} output bytes must be >= 0; got {n}");
+                                n
+                            }
+                            _ => panic!(
+                                "statistics(io) {label} {{output, N}} N must be integer; \
+                                 got {:?}",
+                                out[1]
+                            ),
+                        };
+                    }
+                    _ => panic!(
+                        "statistics(io) {label} second element must be {{output, N}}; got {:?}",
+                        t[1]
+                    ),
+                }
+                (in_bytes, out_bytes)
+            }
+            _ => panic!(
+                "statistics(io) {label} must be {{{{input, In}}, {{output, Out}}}}; got {snap:?}"
+            ),
+        }
+    };
+
+    let (in1, out1) = assert_io_shape(&outer[0], "first");
+    let (in2, out2) = assert_io_shape(&outer[1], "second");
+
+    // Counters are monotone non-decreasing (OTP never decrements them).
+    assert!(
+        in2 >= in1,
+        "statistics(io) input bytes must be monotone non-decreasing: \
+         second ({in2}) >= first ({in1})"
+    );
+    assert!(
+        out2 >= out1,
+        "statistics(io) output bytes must be monotone non-decreasing: \
+         second ({out2}) >= first ({out1})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:system_flag(error_logger, silent)` accepts atoms and returns the
 /// previously-stored value.
 ///
