@@ -1971,6 +1971,36 @@ async fn run_node(
         .as_deref()
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
 
+    // D5 fix: qualify a bare node name with the local hostname BEFORE the
+    // scheduler is constructed. `Scheduler::with_node` bakes the node name into
+    // `PidGenerator`, which is what `erlang:node/0` reads via
+    // `ProcessTable::local_node`. Qualifying here (not only in the B-DIST block
+    // below) ensures `node()` returns `name@host` even on a non-distributed
+    // node (escript with `%%! -sname`, `erl -sname -noshell -eval ...`).
+    //
+    // OTP semantics (net_kernel.erl::create_name/3):
+    //   - bare `-sname foo`    -> `foo@<shorthostname>`
+    //   - bare `-name foo`     -> `foo@<fqdn>`
+    //   - `foo@host` form      -> used as-is
+    //   - no name flag         -> nonode@nohost (config.node stays None)
+    //
+    // The B-DIST block below (around `local_hostname_for_node`) remains for
+    // the distribution bring-up path, but after this point `config.node` is
+    // already fully qualified, so it becomes a no-op for the common case.
+    let config = if let Some(ref name) = config.node
+        && !name.contains('@')
+    {
+        let host = local_hostname_for_node(&args.erl_flags);
+        let qualified = format!("{name}@{host}");
+        daemon_note!("dreamvm daemon: qualified node name {name} -> {qualified}");
+        VmConfig {
+            node: Some(qualified),
+            ..config
+        }
+    } else {
+        config
+    };
+
     // The scheduler is the VM substrate: it owns the ProcessTable the node
     // routes incoming dist traffic into and the ac_tab the seeders write.
     //

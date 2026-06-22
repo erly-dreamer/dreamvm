@@ -1939,6 +1939,7 @@ fn find_path_named(
 /// failing cases, no skips, and ct_run's failed-testcase exit status.
 #[cfg(unix)]
 #[test]
+#[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!("skipping DT-CT-2 acceptance: mise OTP 29.0.1 not installed");
@@ -2053,6 +2054,7 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
 /// the suite.log.
 #[cfg(unix)]
 #[test]
+#[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_deep_suite_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!("skipping DT-CT-2 deep acceptance: mise OTP 29.0.1 not installed");
@@ -2170,6 +2172,7 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
 /// suite.log.
 #[cfg(unix)]
 #[test]
+#[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_discovery_suite_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!("skipping DT-CT discovery acceptance: mise OTP 29.0.1 not installed");
@@ -2359,6 +2362,7 @@ fn run_ct_suite(
 /// `{2, 1, {0, 0}}` -- 2 ok, 1 failed of 3 cases -> exit 1.
 #[cfg(unix)]
 #[test]
+#[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_hooks_suite_callback_sequence_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!("skipping ct hooks acceptance: mise OTP 29.0.1 not installed");
@@ -2429,6 +2433,7 @@ fn ct_run_hooks_suite_callback_sequence_matches_c_beam_oracle() {
 /// 29.0.1 oracle is `{7, 0, {0, 0}}` -- all 7 cases pass -> exit 0.
 #[cfg(unix)]
 #[test]
+#[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!("skipping ct groups acceptance: mise OTP 29.0.1 not installed");
@@ -2470,6 +2475,7 @@ fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
 /// tuple shapes.
 #[cfg(unix)]
 #[test]
+#[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_skip_split_suite_auto_vs_user_skip_matches_c_beam_oracle() {
     let Some(otp_root) = mise_otp_root_dir() else {
         eprintln!("skipping ct skip-split acceptance: mise OTP 29.0.1 not installed");
