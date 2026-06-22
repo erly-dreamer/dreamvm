@@ -63,13 +63,31 @@ forward-looking; tombstones belong in git.
 
 ## Classification
 
-Per `docs/stewardship/scope-and-completeness.md`:
+Per `docs/stewardship/scope-and-completeness.md` + ADR 0020 (the
+v0.6 -> v0.9 milestone arc). Every live entry is one of:
 
 - **v0.6-IN (BEAM-compat parity)** -- DREAM's observable behaviour
   diverges from C BEAM on a real `.beam` input. Must fix for v0.6.
-- **v0.6-CONTINGENT** -- DREAM's *result* is BEAM-faithful; the
-  *cost* differs. Lands only if the perf bar in
-  `docs/stewardship/performance-bar.md` measures the gap.
+- **v0.6-FIDELITY** -- a scheduling / ordering / latency-CORRECTNESS gap
+  (ADR 0020): DREAM does a thing OTP never does (a process starves on the
+  run queue, mailbox/signal ordering, a GC-pause latency spike). It violates
+  "feels the same" regardless of throughput, so it is v0.6 even though it
+  smells like perf. NOT to be confused with a throughput RATIO (that is v0.7).
+- **v0.6-CONTINGENT -- ACCEPTABLE AS-IS, fix-on-trigger.** DREAM's behaviour
+  on this input is ALREADY acceptable for v0.6 -- either a *result* that is
+  BEAM-faithful at a different *cost*, or an honest `notsup`/`badarg`/
+  documented-divergence where OTP would do more. These do NOT block v0.6 and
+  are NOT a backlog we must clear; they convert to work only when a real
+  trigger appears (a consumer hits the gap, or the perf bar measures the
+  cost). Most never will. A cold reader should read CONTINGENT as "fine for
+  now," not "owed."
+- **v0.7+ (perf / native-code).** Throughput RATIOS, the dispatch cliff, the
+  type-specializing JIT, NIFs, io_uring, NUMA bind -- the v0.7 perf/native
+  release (ADR 0020). Named here so a cold reader does not mistake them for
+  v0.6 blockers. v0.8 = Erlang<->Rust interop; v0.9 = beyond-BEAM.
+- **NORTHSTAR (post-v0.6, 1.x).** The pure-Rust / erly-`NodeSubstrate`
+  convergence (ADR 0011) + pre-1.0 structural cleanups. Not a numbered
+  milestone; a separate post-v0.6 program.
 - **ERLY-OWNED** -- the primitive belongs in `~/projects/erly/`, but this is
   now **IN SCOPE for us** (2026-06-19 decision): if it can be done on the erly
   side, it is our work too -- we do it. **CRITICAL: all erly-side work happens
@@ -79,7 +97,37 @@ Per `docs/stewardship/scope-and-completeness.md`:
   builds. After an erly merge, update + rebuild dreamvm against it. (Per the
   standing rule, push erly FIRST when authorized.)
 - **v0.6-OUT** -- out of v0.6 scope per the reframe; named here
-  so a cold pickup sees the decline.
+  so a cold pickup sees the decline (multi-tenant, WASM, embedded, the
+  esock/`socket_nif` surface, Rust-native gen_server hosting, `:lcnt`).
+
+## Milestone map (2026-06-22)
+
+Shape of the ~160 live work items (excludes anti-coast Research threads
+and the explicit "do-not-consume" declarations), after the ADR-0020 pass:
+
+- **v0.6 (~115, ~70%)** -- parity + fidelity + usability + acceptance +
+  pre-ship docs. This IS the bulk of the backlog; the v0.6 exit criterion is
+  emptying it. Count != effort: most are small (one BIF, one error shape),
+  but the weeks concentrate in TWO KEYSTONES:
+  - **Chain A** -- booting `file_server_2` + `logger` + `timer` through the
+    *real* kernel supervisor (Application/OTP). Gates a cluster: ~8
+    observability items (SASL reports, `logger_olp`, `user_drv`), several
+    Application/OTP items (AC boot, `Config.Provider`, `mix release
+    --mode embedded`), and the file-I/O front door. Highest-leverage unblock.
+  - **Erly-consumption substrate (~14 crates)** -- `erly-rpc-tokio`,
+    `erly-erpc-host-tokio`, `erly-io-host-core`, the trace/profiling clients.
+    The substrate for the remaining distribution / RPC / observability parity.
+  Plus the headline acceptance: **multi-node Phoenix LiveView + cross-node
+  presence** (pg / `Phoenix.Tracker` items + the acceptance harness).
+- **CONTINGENT (~32, ~20%) -- acceptable as-is, NOT a queue to clear.** Mostly
+  the crypto/`public_key` exotic-curve + PQC tail, `rand` algorithm variants,
+  perf-gated knobs. DREAM's current honest-`notsup`/known-divergence behaviour
+  is fine for "feels the same"; fix-on-trigger only.
+- **v0.7+ (~13, ~8%).** Dispatch-ratio cliff, the JIT, NIFs, io_uring, `+stbt`
+  NUMA bind, rustls-OCSP. See the `# Performance` section + scattered
+  `(v0.7)`-tagged items.
+- **NORTHSTAR (~3).** `dreamvm-etf`/`erly-etf` dedup + pre-1.0 cleanups.
+- **OUT (~12).** Declined; named in the Classification list above.
 
 ---
 
@@ -245,7 +293,7 @@ socket migration (`dreamvm-sched.md`), not the JIT.
   inverse failure is the open **B-CT-TSSPIN** bug (test_server timetrap
   busy-spins instead of parking -- the CT MVP gate). See
   `docs/process/design-review-2026-06-15.md` #2.
-- **Cross-table process migration mid-flight -- the parallelism residual
+- **(v0.7 perf) Cross-table process migration mid-flight -- the parallelism residual
   (ADR 0014 "After R6").** A *running* process is not migrated between
   scheduler tables coherently: migrating a mid-flight I/O-bound process
   (acceptor/handler) stalls its connection, so the serving daemon keeps
@@ -368,7 +416,7 @@ remaining work items.
   BIF like `lists:seq/2` builds its list atomically (mirroring OTP's in-BIF
   `HAlloc`); the dispatch-loop trigger cannot interrupt mid-BIF. See
   `docs/design/reduction-cost-model.md` "Chunk 1 Residual 2".
-- **Live-tagged x_reg root subset.** Both flip states currently root the
+- **(v0.7 perf) Live-tagged x_reg root subset.** Both flip states currently root the
   full allocated X register file; OTP narrows to the `live` operand only,
   so DREAM over-conserves binaries in dead registers. The C12 narrowing
   (`resume_live_x_extent`, narrow to the resume op's live bound) was
@@ -905,7 +953,7 @@ Findings:
   The zero-arg form deferred (see below).
 
 Deferred:
-- **`system_information:load_report/0`** -- crashes DREAM's boot-driver
+- **(v0.7 perf -- dispatch cliff) `system_information:load_report/0`** -- crashes DREAM's boot-driver
   watchdog. Root cause: `erl_parse:parse_term/1` on the ~158K-token
   `system_information` dump takes ~14s in DREAM vs ~34ms in OTP (400x
   slower). Manifestation of the known Gate-2 dispatch perf wall
