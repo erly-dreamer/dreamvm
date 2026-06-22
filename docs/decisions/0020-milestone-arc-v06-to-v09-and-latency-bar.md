@@ -88,6 +88,15 @@ throughput *ratio* is v0.7.
 
 ### 4. The one in-scope v0.6 perf lever to resolve: the state-residency dispatch experiment
 
+> **OUTCOME (2026-06-22): RESOLVED -- landed.** asm confirmed the per-iteration
+> reload; `ip`/`fcalls` hoisted into register-resident loop-locals (writeback at
+> boundaries via an inlined bridge) gave a quiesced-A/B ~5% win on tight dispatch
+> loops (fib28 -4.8%, list-walk -5.3%) with no regression (ring flat, gen_server
+> within variance). Banked for v0.7: x-registers stayed pointer-resident (a
+> `&mut self` borrow conflict) -- the next state-residency lever -- and the
+> remaining large dispatch gap is the JIT's to close. Gate-5 of the exit
+> criterion is met.
+
 Before declaring the interpreter out of road, run ONE more structural
 experiment (the one prior levers did not attack): cache the hot interpreter
 state (`ip`, `fcalls`, x-register base) in loop-local variables, write back

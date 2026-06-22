@@ -13,7 +13,8 @@ and a REPORT not a gate; the dispatch closer (JIT), NIFs, and io_uring
 are v0.7. **v0.6 EXIT criterion (ADR 0020): ships when the OTP-parity
 backlog is empty + the multi-node Phoenix-LiveView demo is clean +
 the symlinked interfaces are drop-in + no open fidelity regressions +
-the state-residency experiment is resolved.** => this differential-parity
+the state-residency experiment is resolved (gate-5 MET 2026-06-22 --
+landed, ~5% tight-loop win).** => this differential-parity
 backlog IS the v0.6 critical path. 1.0 follows v0.6 per ADR 0007. See
 `docs/design/02-roadmap.md`.
 
@@ -25,9 +26,9 @@ backlog IS the v0.6 critical path. 1.0 follows v0.6 per ADR 0007. See
 > RATIOS are v0.7 (the JIT/perf release), NOT a v0.6 task. v0.6's perf bar is
 > **perceptible latency on real interactions** (ADR 0020) -- a REPORT, not a
 > gate -- measured on the Phase-0.5 application rig (which already passes on
-> the real-app classes). The ONE in-scope v0.6 perf lever still open is the
-> **state-residency dispatch experiment** (see the `# Performance` section);
-> resolving it is gate-5 of the v0.6 exit criterion. The fidelity/perf line:
+> the real-app classes). The in-scope state-residency dispatch experiment
+> (gate-5) is RESOLVED -- landed 2026-06-22 with a ~5% tight-loop win, see the
+> `# Performance` section. The fidelity/perf line:
 > scheduling / ordering / latency-CORRECTNESS gaps stay v0.6 FIDELITY (they
 > violate "feels the same"); throughput ratios are v0.7. Analysis +
 > path-to-parity live in the OWNER crate docs (`dreamvm-interp.md`
@@ -2987,17 +2988,18 @@ comparison is interpreter-vs-JIT and 1.5x is structurally unreachable by any
 v0.6-scoped interpreter lever. The dispatch cliff is ~26x/thread saturation,
 ~46x fib. The real dispatch closer (the type-specializing JIT) is v0.7.
 
-- **The state-residency dispatch experiment (the ONE in-scope v0.6 perf
-  lever still open; ADR 0020 decision 4; owner `dreamvm-interp.md`).** Cache
-  the hot interpreter state (`ip`, `fcalls`, x-register base) in loop-local
-  variables, writeback only at boundaries, hot op handlers inlined into the
-  single loop fn -- register-resident state the way LuaJIT/CPython keep
-  PC/SP/reg-base. Prior levers attacked the dispatch MECHANISM; none attacked
-  state RESIDENCY. Run with wall-clock-A/B discipline (NEVER dispatch counts),
-  time-boxed, revert-on-regress, BANK THE RESULT EITHER WAY (a proven-negative
-  converts "JIT is the answer" into an evidence-backed v0.7 mandate).
-  Authoritative A/B must run on a QUIESCED box. Resolving this is gate-5 of
-  the v0.6 exit criterion.
+- **State-residency dispatch (RESOLVED 2026-06-22; gate-5 met; banked for
+  v0.7).** The experiment LANDED (`ip`/`fcalls` hoisted into register-resident
+  loop-locals, writeback at boundaries via an inlined bridge): asm confirmed
+  the per-iteration reload, and a quiesced interleaved wall-clock A/B measured
+  a clean **~5% win on tight dispatch loops** (fib28 -4.8%, list-walk -5.3%,
+  8/8 rounds) with NO regression elsewhere (ring -0.1% flat; gen_server within
+  variance, 4/8 rounds faster). Banked v0.7-facing findings: (a) the
+  interpreter had ~5% more road than "levers exhausted" implied, but (b)
+  x-registers were left POINTER-RESIDENT (a `&mut self` borrow conflict) -- the
+  next state-residency lever, and (c) ring being flat shows the boundary
+  flush/reload bridge is not a general message-passing tax, so the remaining
+  big dispatch gap is still the JIT's to close. Owner `dreamvm-interp.md`.
 - **The dispatch cliff -- other cheap squeezes (owner: `dreamvm-interp.md`
   "Gate-2 dispatch performance").** Opportunistic, narrow, never close: sound
   exact-X-register rootset (~19% sieve, reclaims the C12-revert cost --

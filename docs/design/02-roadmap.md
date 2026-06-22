@@ -177,11 +177,12 @@ compute+GC+JSON+ETS ~0.97x, presence ~1.44x, pingpong ~1.03x). The
 dispatch-isolating synthetic proxies (fib ~45x, sieve ~10x, ring ~54x,
 max-rate saturation ~26-56x) are tracked DIAGNOSTICS, NOT gates: the
 oracle is BeamAsm (a JIT), so the dispatch-bound bar is interpreter-vs-JIT
-and unreachable by any v0.6-scoped interpreter lever. The one in-scope
-perf lever still open is the **state-residency dispatch experiment**
-(hot interp state in loop-locals, register-resident; ADR 0020 decision 4),
-run with wall-clock-A/B discipline and banked either way; resolving it is
-gate-5 of the exit criterion. The real dispatch closer -- the
+and unreachable by any v0.6-scoped interpreter lever. The in-scope
+**state-residency dispatch experiment** (gate-5; hot interp state in
+loop-locals, register-resident; ADR 0020 decision 4) is RESOLVED -- it
+LANDED 2026-06-22 with a quiesced-A/B ~5% win on tight dispatch loops and
+no regression elsewhere; x-registers stay pointer-resident as the next
+(v0.7) state-residency lever. The real dispatch closer -- the
 type-specializing JIT -- is v0.7. Perf is a REPORT for v0.6, not a gate;
 the standing differential-parity sweep IS the v0.6 critical path.
 
