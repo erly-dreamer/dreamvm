@@ -674,20 +674,6 @@ remaining work items.
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
-- **`io_lib:format("~p", [Socket])` raises `badarg` -- resource term has
-  no printable representation.** DREAM sockets / listeners are
-  `dreamvm_bif_inet::resource::ListenerState` resource terms (not OTP
-  ports). `io_lib:format` calls the Erlang pretty-printer; when it
-  encounters a resource term it cannot convert to a string and raises
-  `badarg`. In OTP, sockets are ports and `~p` on a port just prints
-  `#Port<0.3>`. Consequence: any code that does `io:format("~p", [Socket])`
-  -- including `inet_tcp_dist:listen/2` -> `inet:sockname/1` print paths,
-  `io:format("socket: ~p", [LSock])` in application debug code -- crashes on
-  DREAM while OTP prints the port term cleanly. Fix: give resource terms a
-  printable representation (`#Resource<bif_inet::Listener>` or similar) via
-  the term pretty-printer path. OTP reference: `erts/preloaded/src/prim_inet.erl`
-  open/{3,4}; root-caused 2026-06-22 via rebar3 discovery loop.
-  (`dreamvm-bif-inet.md` deferred surface)
 - **Tracer side, still open**: IP-tracer port wiring. `call_time` /
   `call_memory` per-MFA accumulators are now implemented and `eprof` /
   `cprof` run correctly (differential-tested vs OTP 29.0.1).
