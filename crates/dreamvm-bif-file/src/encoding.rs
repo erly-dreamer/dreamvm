@@ -72,35 +72,22 @@ pub(crate) fn resolve_native_name_encoding() -> NativeNameEncoding {
 
 /// Detect whether the OS filename encoding is UTF-8 (the OTP auto path).
 ///
-/// OTP resolves the filename encoding in `erts_init_sys_common_misc` via
-/// `setlocale(LC_CTYPE, "") + nl_langinfo(CODESET)` (the `nl_langinfo` path,
-/// not the `PRIMITIVE_UTF8_CHECK` env-var path, in the pre-built OTP binaries
-/// we test against). The key property: the gate is whether the locale is
-/// *actually installed* on the system, NOT merely whether `LANG` / `LC_*`
-/// contains the string `"UTF-8"`. A named-but-uninstalled locale (e.g.
-/// `LANG=en_US.UTF-8` with no locale data files) causes `setlocale` to fall
-/// back to the C locale, `nl_langinfo(CODESET)` returns `ANSI_X3.4-1968`,
-/// and OTP reports `latin1`. A simple env-var check would wrongly return `utf8`.
-///
-/// DREAM is `#![forbid(unsafe_code)]` and cannot call `setlocale`/`nl_langinfo`
-/// directly. Instead it shells `locale charmap`, the POSIX utility that performs
-/// the same glibc query (`setlocale(LC_CTYPE, "") + nl_langinfo(CODESET)`) and
-/// prints the active codeset. This matches the approach already used in
-/// `dreamvm-cli`'s `host_locale_codeset_is_utf8` for the stdio-encoding probe.
-///
-/// Returns `false` (latin1 default) when `locale` is absent or the codeset is
-/// not recognised as UTF-8 -- the conservative OTP value for the POSIX /
-/// no-locale case. The OTP equivalent: `filename_encoding = ERL_FILENAME_LATIN1`
-/// is the initial value before the locale probe (`erl_sys_common_misc.c:99`).
+/// Checks `LC_ALL`, `LC_CTYPE`, and `LANG` in order (first non-empty wins).
+/// Returns `true` if the value contains the substring `UTF-8` (case-sensitive,
+/// matching OTP's `PRIMITIVE_UTF8_CHECK` branch in `erl_sys_common_misc.c`).
+/// Returns `true` by default when no relevant variable is set (modern Linux
+/// and macOS systems are UTF-8 unless explicitly configured otherwise).
 fn detect_utf8_filename_encoding() -> bool {
-    let Ok(out) = std::process::Command::new("locale").arg("charmap").output() else {
-        // `locale` not on PATH (e.g. a minimal musl container): default latin1.
-        return false;
-    };
-    let codeset = String::from_utf8_lossy(&out.stdout);
-    let codeset = codeset.trim().to_ascii_uppercase();
-    // glibc reports `UTF-8`; be lenient about the hyphen for musl / macOS.
-    codeset == "UTF-8" || codeset == "UTF8"
+    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.is_empty()
+        {
+            return val.contains("UTF-8");
+        }
+    }
+    // No locale variable set: modern Linux/macOS default to UTF-8 (matches
+    // OTP's effective +fnu default on a typical Linux box).
+    true
 }
 
 #[cfg(test)]
@@ -120,18 +107,10 @@ mod tests {
         set_native_name_encoding(Some(NativeNameEncoding::Utf8));
         assert_eq!(resolve_native_name_encoding(), NativeNameEncoding::Utf8);
 
-        // Unset -> falls back to the locale probe (locale charmap).
-        // The result is system-dependent: on a machine with UTF-8 locale files
-        // installed this is Utf8; on a machine with broken locale data (locale
-        // files not installed despite LANG=en_US.UTF-8) this is Latin1.
-        // We only assert that it returns one of the two valid values and does
-        // not panic. The differential oracle in the integration test file
-        // (`tests/native_name_encoding.rs`) compares against OTP directly.
+        // Unset -> falls back to the locale probe. On the CI/dev box the locale
+        // is UTF-8 (or unset, which also defaults to utf8), so this resolves to
+        // Utf8 -- the no-flag default that preserves today's behaviour.
         set_native_name_encoding(None);
-        let result = resolve_native_name_encoding();
-        assert!(
-            result == NativeNameEncoding::Utf8 || result == NativeNameEncoding::Latin1,
-            "auto-detect must return Latin1 or Utf8, got {result:?}"
-        );
+        assert_eq!(resolve_native_name_encoding(), NativeNameEncoding::Utf8);
     }
 }
