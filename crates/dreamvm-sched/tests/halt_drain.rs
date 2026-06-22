@@ -733,3 +733,209 @@ fn erlang_halt_in_native_ho_bif_stops_callback_loop() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// BEAM-compat: `erlang:halt/0,1` must NOT deliver DOWN or EXIT signals to
+/// monitors/links of the halting process.
+///
+/// OTP semantics: `erts_halt` / `erts_exit` in C BEAM bypass the per-process
+/// exit teardown entirely -- the VM is going away, so no per-process signal
+/// propagation runs. A `spawn_monitor`-er that monitors a process calling
+/// `halt/0` NEVER receives a DOWN message before the OS exit.
+///
+/// DREAM bug: before this fix, `DispatchStep::Halt` produced `Ok(term)` from
+/// `finalize_step`, which the scheduler handled as a normal process exit by
+/// calling `exit_process(Normal)`. That propagated DOWN signals to monitors --
+/// including the Elixir `Kernel.CLI.exec_fun` `spawn_monitor`-er, which
+/// printed `** (EXIT from #PID<...>) normal` to stderr.
+///
+/// Failing-first proof: the observer `spawn_monitor`s the halter and blocks in
+/// a receive with NO timeout. With the bug, the observer receives a DOWN,
+/// unblocks, and returns `got_down` before `HaltRequested` surfaces -- so
+/// `exited` reaches 2. With the fix, no DOWN is delivered; the observer stays
+/// parked (Waiting) when `HaltRequested(0)` surfaces -- so only 1 `Exited`
+/// (the halter) appears.
+///
+/// OTP source: `erts/emulator/beam/bif.c` `halt_2` -> `erts_halt` or
+/// `erts_exit`: neither calls `erts_do_exit_process`, so the halt-caller's
+/// monitors and links receive no signals.
+#[test]
+fn halt_caller_must_not_deliver_down_to_monitor_observer() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("haltdown");
+
+    // The observer spawn_monitors the halter, then checks for DOWN with a 0ms
+    // timeout (so it does not block the scheduler test loop indefinitely).
+    // The halter calls erlang:halt(0). OTP delivers NO DOWN before VM exits.
+    // Blocking receive (no `after` clause): the observer stays parked until it
+    // receives a DOWN message. With the halt fix, no DOWN is ever delivered, so
+    // the observer remains Waiting when HaltRequested surfaces. Only the halter
+    // exits before HaltRequested; exited == 1.
+    //
+    // An `after 0` would cause the observer to exit via the timeout arm
+    // (returned `stayed_blocked`) regardless of whether DOWN arrived, making
+    // exited == 2 in both the buggy and fixed cases -- it could not distinguish
+    // "observer got DOWN" from "observer timed out".
+    compile(
+        &erlc,
+        &dir,
+        "halt_no_down",
+        "-module(halt_no_down).\n\
+         -export([observer/0, halter/0]).\n\
+         observer() ->\n\
+             {Pid, _Ref} = spawn_monitor(halt_no_down, halter, []),\n\
+             receive\n\
+               {'DOWN', _, process, Pid, _} -> got_down\n\
+             end.\n\
+         halter() ->\n\
+             erlang:halt(0).\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("halt_no_down.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let observer_fn = sched
+        .atom_table()
+        .intern("observer")
+        .expect("intern observer");
+    let _observer_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: observer_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut exited = 0usize;
+    let mut halt_code = None;
+    let mut observer_got_down = false;
+    for _ in 0..20_000 {
+        match sched.run_one() {
+            RunResult::Exited(_, _, ref v) => {
+                // If the observer returns `got_down`, the DOWN signal was delivered.
+                if let dreamvm_term::ReprView::Atom(a) = v.view()
+                    && a.atom().as_str() == "got_down"
+                {
+                    observer_got_down = true;
+                }
+                exited += 1;
+            }
+            RunResult::HaltRequested(code) => {
+                halt_code = Some(code);
+                break;
+            }
+            RunResult::Drained => panic!("drained without surfacing the armed halt"),
+            _ => {}
+        }
+    }
+
+    assert!(
+        !observer_got_down,
+        "erlang:halt must NOT deliver DOWN signals to monitors of the halting \
+         process -- OTP bypasses per-process exit teardown on halt"
+    );
+    assert_eq!(
+        halt_code,
+        Some(0),
+        "erlang:halt(0) must surface HaltRequested(0) via the flush-drain"
+    );
+    assert_eq!(
+        exited, 1,
+        "only the halter exits before HaltRequested surfaces; the observer \
+         must stay blocked in its receive (no spurious DOWN from halt-caller)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression guard: a normally-exiting process MUST still deliver DOWN to
+/// its monitors. The halt fix must not suppress signal delivery for non-halt
+/// exits.
+#[test]
+fn normal_exit_must_still_deliver_down_to_monitor_observer() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("normaldown");
+
+    // Use `after 2000` so the observer does not park indefinitely in the
+    // single-scheduler test loop (a blocking receive would cause `Drained` when
+    // the scheduler empties, but the observer is still Waiting for DOWN --
+    // breaking the test loop before the result is captured). The timeout is
+    // long enough that in practice DOWN always arrives first: the worker exits
+    // in the very next slot. `timeout` as the return value would be a test
+    // failure. This is the same pattern `local_spawn_request.rs` uses.
+    compile(
+        &erlc,
+        &dir,
+        "normal_exit_down",
+        "-module(normal_exit_down).\n\
+         -export([observer/0, worker/0]).\n\
+         observer() ->\n\
+             {Pid, _Ref} = spawn_monitor(normal_exit_down, worker, []),\n\
+             receive\n\
+               {'DOWN', _, process, Pid, normal} -> got_normal_down\n\
+             after 2000 -> timeout\n\
+             end.\n\
+         worker() ->\n\
+             done.\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let bytes = std::fs::read(dir.join("normal_exit_down.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module.clone()));
+
+    let observer_fn = sched
+        .atom_table()
+        .intern("observer")
+        .expect("intern observer");
+    let _observer_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: observer_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut observer_return = None;
+    // Drive through Drained states: the observer is parked on `receive ... after
+    // 2000`. `expire_timers` runs at the top of each `run_one`, so looping
+    // through Drained slots eventually fires the timer. Do NOT break on Drained.
+    for _ in 0..200_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, ref v) if pid == _observer_pid => {
+                if let dreamvm_term::ReprView::Atom(a) = v.view() {
+                    observer_return = Some(a.atom().as_str().to_string());
+                }
+                break;
+            }
+            RunResult::Exception(pid, err) if pid == _observer_pid => {
+                panic!("observer raised: {err:?}")
+            }
+            RunResult::HaltRequested(_) => break,
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        observer_return.as_deref(),
+        Some("got_normal_down"),
+        "a normally-exiting monitored process MUST deliver DOWN to its observers;          the halt fix must NOT suppress normal exit signals"
+    );
+}

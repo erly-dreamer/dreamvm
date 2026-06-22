@@ -63,7 +63,7 @@ use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 use crate::pid_gen::PidGenerator;
-use crate::process::{Process, ProcessStatus, SeqTraceToken, SpawnOpts};
+use crate::process::{ExitStatusReason, Process, ProcessStatus, SeqTraceToken, SpawnOpts};
 use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
@@ -3803,6 +3803,94 @@ impl ProcessTable {
         // OTP: `erts_continue_exit_process` (erl_process.c) calls
         // `erts_cleanup_offheap` which releases alias monitor nodes; the alias
         // ref itself is removed from the alias hash table at that point.
+        self.alias_table.retain(|_ref, owner| owner != pid);
+
+        // Remove the process from the table.
+        if let Some(proc) = self.processes.get_mut(pid) {
+            proc.status = ProcessStatus::Exited;
+        }
+        self.processes.remove(pid);
+    }
+
+    /// Remove a halt-caller process from the table WITHOUT delivering exit
+    /// signals to its monitors or links.
+    ///
+    /// OTP semantics: `erts_halt` / `erts_exit` bypass `erts_do_exit_process`
+    /// entirely -- the VM is exiting, so no per-process signal propagation runs
+    /// for the halting process. Monitors receive NO DOWN message; linked
+    /// processes receive NO EXIT signal.
+    ///
+    /// This method performs only the housekeeping cleanup that is safe and
+    /// necessary:
+    /// - Symmetric cleanup of `monitors_out` (the halting process was the
+    ///   watcher): removes the dangling `monitors_in` back-references from
+    ///   each monitored target so they do not accumulate stale entries.
+    /// - Unregisters any name held by the halting process.
+    /// - Drains the alias table entries owned by the halting process.
+    /// - Removes the process from the process table.
+    ///
+    /// It does NOT:
+    /// - Push `Signal::Exit` to linked processes.
+    /// - Push `Signal::Down` to monitors-in observers.
+    /// - Set `monitors_in` observer signal wakeups.
+    ///
+    /// Called by the scheduler's `HaltCalled` arm (the halt-path equivalent of
+    /// the `Ok(return_value)` arm that calls `exit_process` for normal exits).
+    pub fn remove_process_halted(&mut self, pid: &ErlPid) {
+        let (monitors_out, monitors_in, suspended_by) = {
+            let proc = match self.processes.get_mut(pid) {
+                Some(p) => p,
+                None => return,
+            };
+            proc.status = ProcessStatus::Exiting(ExitStatusReason { is_normal: true });
+            let monitors_out: Vec<(ErlRef, ErlPid)> = proc
+                .monitors_out
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            // Collect monitors_in (but we will NOT push DOWN signals for them).
+            // We still need to remove this process's monitors_out from each
+            // target's monitors_in to avoid stale back-references.
+            let monitors_in: Vec<ErlRef> = proc.monitors_in.keys().cloned().collect();
+            let suspended_by: Vec<ErlPid> = proc.suspenders.keys().cloned().collect();
+            (monitors_out, monitors_in, suspended_by)
+        };
+
+        // Symmetric cleanup of monitors_out (dying process WAS the watcher):
+        // drop each target's monitors_in entry pointing at this now-dead process
+        // so a later exit on the target does not iterate a stale watcher pid.
+        for (ref_id, target_pid) in &monitors_out {
+            if let Some(target_proc) = self.processes.get_mut(target_pid) {
+                target_proc.monitors_in.remove(ref_id);
+            }
+            self.monitor_tags.remove(ref_id);
+        }
+
+        // Symmetric cleanup of suspend monitors (target half only, same as
+        // exit_process): each suspender's `suspending` set still names this
+        // now-dead pid; drop those entries.
+        self.release_suspends_by(pid);
+        for suspender_pid in &suspended_by {
+            if let Some(suspender_proc) = self.processes.get_mut(suspender_pid) {
+                suspender_proc.suspending.remove(pid);
+            }
+        }
+
+        // Drop the dying process's own monitors_out entries from the
+        // custom-tag registry (same as exit_process does for monitors_out).
+        // The monitors_in refs are now dead (no DOWN will fire); drop any
+        // custom tags associated with them too.
+        for ref_id in &monitors_in {
+            self.monitor_tags.remove(ref_id);
+        }
+
+        // Unregister any name held by the halting process.
+        if let Some(name) = self.id_to_name.remove(&RegName::Pid(pid.clone())) {
+            self.name_to_id.remove(&name);
+        }
+
+        // Drain alias_table entries owned by the halting process (same reason
+        // as in exit_process: prevents stale dead-pid entries accumulating).
         self.alias_table.retain(|_ref, owner| owner != pid);
 
         // Remove the process from the table.

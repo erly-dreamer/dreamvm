@@ -2834,6 +2834,24 @@ impl Scheduler {
                 self.pool.reenqueue(erl_pid.clone());
                 RunResult::Yielded(erl_pid)
             }
+            Err(InterpError::HaltCalled) => {
+                // GAP-12 / BEAM-compat halt-signal fix: the halt-caller process
+                // terminates WITHOUT signal propagation.
+                //
+                // OTP semantics: `erts_halt` / `erts_exit` bypass
+                // `erts_do_exit_process` entirely -- the VM is exiting, so no
+                // per-process signal teardown runs for the halting process. No DOWN
+                // message is delivered to monitors; no EXIT signal is delivered to
+                // linked processes. We still clean up owned OS resources (ports,
+                // sockets, ETS tables) because those are external and must be
+                // released, but the process table removal is done via
+                // `remove_process_halted` which skips signal propagation.
+                self.pool.remove_task(&erl_pid);
+                self.close_owned_ports(&erl_pid);
+                self.cleanup_owned_ets_tables(&erl_pid);
+                self.table.remove_process_halted(&erl_pid);
+                RunResult::Exited(erl_pid, ExitReason::Normal, Term::nil())
+            }
             Err(other_err) => {
                 // Interpreter fault (framework invariant violation).
                 // Fail fast per docs/stewardship/resilience.md.

@@ -1323,6 +1323,28 @@ pub enum InterpError {
         /// The closure's return value (from X[0] at sentinel pop time).
         result: dreamvm_term::Term,
     },
+
+    /// The halt-caller process terminated at the `erlang:halt` site (GAP-12 /
+    /// BEAM-compat halt-signal fix).
+    ///
+    /// Produced by `finalize_step` for `DispatchStep::HaltCaller`. Distinct from
+    /// `Ok(return_value)` (which is produced for normal `DispatchStep::Halt` exits)
+    /// so the scheduler can handle the halt-caller's exit without calling
+    /// `ProcessTable::exit_process`, which would propagate DOWN and EXIT signals
+    /// to the halting process's monitors and links.
+    ///
+    /// OTP semantics: `erts_halt` / `erts_exit` in C BEAM bypass
+    /// `erts_do_exit_process` entirely -- the VM is going away, so no
+    /// per-process signal propagation runs for the halting process.
+    /// `spawn_monitor`-ers receive NO DOWN message; linked processes receive
+    /// NO EXIT signal. Only the VM-level exit (the `HaltRequested` run-result)
+    /// surfaces.
+    ///
+    /// The scheduler handles this by doing resource cleanup (ports, ETS,
+    /// sockets) and removing the process from the table, but skipping the
+    /// `exit_process` call that would fan out signals to monitors and links.
+    #[error("halt-caller terminated at erlang:halt site")]
+    HaltCalled,
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,6 +1367,15 @@ pub enum DispatchStep {
     /// The process executed a `return` with an empty call stack (or popped
     /// the `apply_fun` sentinel): the term in `x_regs[0]` is the final result.
     Halt(Term),
+    /// The `erlang:halt/0,1,2` (flush=true integer path) caller is terminating
+    /// at the halt site WITHOUT signal propagation.
+    ///
+    /// Distinct from `Halt` (which is normal process exit and DOES propagate
+    /// signals): OTP's `erts_halt` bypasses `erts_do_exit_process` entirely,
+    /// so no DOWN signals reach monitors and no EXIT signals reach links.
+    /// Used by `terminate_caller_at_halt_site` and the halt-caller intercept
+    /// sites; the scheduler arm maps it to `Err(InterpError::HaltCalled)`.
+    HaltCaller(Term),
     /// Reduction-boundary yield: the process surrendered its scheduler slot.
     Yield {
         /// IP to resume at on the next scheduler slot.
@@ -8598,12 +8629,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Map a terminal `DispatchStep` to the matching `Result`.
+    ///
+    /// `DispatchStep::Halt` is a normal process exit: maps to `Ok(term)` so the
+    /// scheduler's `Ok(return_value)` arm calls `exit_process(Normal)` to fan
+    /// out DOWN/EXIT signals to monitors/links.
+    ///
+    /// `DispatchStep::HaltCaller` is the `erlang:halt` flush-drain case: maps to
+    /// `Err(InterpError::HaltCalled)` so the scheduler skips `exit_process` and
+    /// does NOT propagate signals (OTP's `erts_halt` bypasses
+    /// `erts_do_exit_process`).
     fn finalize_step(&mut self, step: DispatchStep) -> Result<Term, InterpError> {
         match step {
             DispatchStep::Continue => {
                 unreachable!("finalize_step called with Continue")
             }
             DispatchStep::Halt(term) => Ok(term),
+            DispatchStep::HaltCaller(_term) => Err(InterpError::HaltCalled),
             DispatchStep::Yield { resume_ip } => {
                 self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
                 Err(InterpError::Yielded { resume_ip })
@@ -10932,9 +10973,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(ctx) = self.proc_ctx.as_mut() {
             ctx.halt_caller = false;
         }
-        // `DispatchStep::Halt` finalizes the slot: the scheduler exits the
-        // process Normal. X[0] is irrelevant (the process produces no value).
-        Ok(DispatchStep::Halt(self.process.x_regs[0].clone()))
+        // `DispatchStep::HaltCaller` finalizes the slot WITHOUT signal propagation.
+        // X[0] is irrelevant (the process produces no value).
+        Ok(DispatchStep::HaltCaller(self.process.x_regs[0].clone()))
     }
 
     /// Try the `code:*` intercept (D1b). Returns `None` when the module isn't
@@ -14466,7 +14507,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 };
                 if ctx.halt_caller {
                     ctx.halt_caller = false;
-                    return Handled(Ok(DispatchStep::Halt(self.process.x_regs[0].clone())));
+                    return Handled(Ok(DispatchStep::HaltCaller(self.process.x_regs[0].clone())));
                 }
                 // Drop the ctx borrow before the IP-advance (`&mut self`).
                 self.process.x_regs[0] = value;
@@ -14719,7 +14760,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && ctx.halt_caller
                 {
                     ctx.halt_caller = false;
-                    return Ok(DispatchStep::Halt(self.process.x_regs[0].clone()));
+                    return Ok(DispatchStep::HaltCaller(self.process.x_regs[0].clone()));
                 }
                 self.process.x_regs[0] = value;
                 if is_tail {
