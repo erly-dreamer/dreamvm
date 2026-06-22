@@ -52,16 +52,47 @@ explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
 
 ## Now
 
-**Current front: drop-in compat-binary behaviour (CB-4).** The C4 copying
-collector is default-on and the Chain-A `file_server_2` / release-handler
-path has landed. The substrate arcs (narrow `Term`, multi-scheduler
-runtime, the NodeSubstrate seam, the observability surface) substantially
-landed; the v0.6 readiness audit (`docs/process/v0.6-readiness-audit.md`)
-is the authoritative inventory of what is done vs what remains. The active
-v0.6 priority is the top `backlog.md` item: make `erl` / `erlc` /
-`escript` / `elixir` / `iex` / `mix` behave as drop-in PATH binaries,
-with functional parity before Gate-2 perf polish. The landed keystone
-record remains below for cold context:
+**Front (2026-06-22 reprioritisation): the HARD v0.6 STRUCTURAL KEYSTONES,
+done FIRST -- before any more breadth/differential lanes.** The breadth work
+(small parity items + discovery loops) has been productive but was sidestepping
+the bulk of remaining v0.6 effort, which lives in a few deep keystones. Daniel's
+directive: work the hardest remaining v0.6 problems (and what blocks them) first.
+The differential/discovery grind is paused behind these. Keystones, in priority
+order (K-A/K-B/K-C are independent -> attack in parallel; D/E/F follow):
+
+- **K-A -- Multi-scheduler hardening -> N=CPU default (OTP-FIDELITY).** The
+  N-thread runtime is BUILT (ADR 0014 R1-R6 + M1-M5) but defaults N=1. Running
+  N=1 makes DREAM secretly single-threaded -> parallel-independent-process
+  workloads (ExUnit `async`, `Task.async_stream`, batch fan-out) run ~800x slow
+  on a 32-core box (vs ~26x at N=CPU -- the residual is the v0.7 per-thread
+  dispatch gap). This is a "feels-the-same" FIDELITY gap, not a v0.7 perf ratio.
+  GATED ON concurrency hardening before flipping the default: the 5 owed ADR-0014
+  loom harnesses (work-stealing deque, DistInboxRouter sharding, PortTable notify
+  race, AsyncBifVmState isolation, migration-FIFO flush) + the spawn-time
+  migration race (M6, "breaks serving at scale") + the ~1/200 fairness-starvation
+  tail. THEN: default to `available_parallelism()`, pin DREAM's own deterministic
+  suites to `+S1`, measure contention on real workloads. DROP the D9 reporting
+  hack (reporting N you don't run delivers nothing + is inconsistent). **ACTIVE.**
+- **K-B -- Chain A remainder.** Boot `file_server_2` + `logger` + `timer`
+  through the REAL kernel supervisor (the seam is built; the supervised-boot
+  front door is not). Highest unblock-fan-out: SASL reports, `logger_olp`,
+  `user_drv` full stack, AC proper boot, `Config.Provider`, `mix release
+  --mode embedded`, the file-IO front door.
+- **K-C -- erly-consumption substrate (~14 capability crates).**
+  `erly-rpc-tokio`, `erly-erpc-host-tokio`, `erly-io-host-core`,
+  `erly-dist-pool-tokio`, the trace/profiling clients. Backbone for the
+  remaining distribution / RPC / observability parity. (erly-side work goes
+  through the erly agent-pool worktree discipline.)
+- **K-D -- Observability O5-O8** (IP-tracer port + `:dbg`, `seq_trace` cross-node,
+  trace differential oracle, `dreamvm-trace` extraction). Partly depends on K-B.
+- **K-E -- Phase-0.5 perf rig run** (quiesced-host aggregate-latency measurement;
+  the v0.6 perf REPORT). Depends on K-B + K-A.
+- **K-F -- Hot-upgrade/relup end-to-end + compat-binary tree completion.**
+
+First action: scope/assess K-A (empirical N>1 battery), K-B (Chain A chunk
+breakdown), K-C (erly crate readiness + consumption order) in parallel, then
+implement the scoped chunks hardest-first. The landed keystone record (C4 GC,
+substrate arcs) below is HISTORICAL -- durable detail in the design docs:
 
 1. **C4 copying collector (`docs/design/c4-copying-collector.md`, S0-S5).**
    The cons-cell slab pool (allocation half) is in. The *collection* half --
