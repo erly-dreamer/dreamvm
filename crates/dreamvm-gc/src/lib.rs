@@ -62,7 +62,7 @@ pub use collector::{cheney_collect, evacuate};
 // exported here so `dreamvm-gc` remains the GC-facing surface for both.
 #[cfg(feature = "unsafe-arena")]
 pub use dreamvm_term::arena_kernel::{Region, region_is_empty_via_ptr};
-pub use heap::{DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
+pub use heap::{BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap};
 
 /// Context-OUT: clear the calling scheduler thread's `current_arena` (C4 S3a).
 ///

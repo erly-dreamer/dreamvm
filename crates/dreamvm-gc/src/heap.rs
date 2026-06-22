@@ -79,6 +79,23 @@ use dreamvm_term::arena_kernel::Region;
 /// BEAM "words" to "term slots" at v0.2 (one term per slot).
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
+/// Minimum binary virtual heap size for a fresh process.
+///
+/// Matches BEAM's `BIN_VH_MIN_SIZE` from `erl_init.c:809`:
+///   `BIN_VH_MIN_SIZE = erts_next_heap_size(VH_DEFAULT_SIZE, 0)`
+/// where `VH_DEFAULT_SIZE = 32768` (`erl_vm.h:67`) and the Fibonacci-rounded
+/// result is 46422 on 64-bit OTP 29.0.1.
+///
+/// This is the floor that `process_flag(min_bin_vheap_size, N)` enforces:
+/// any requested value below this constant is clamped to `BIN_VH_MIN_SIZE`.
+/// Verified differentially against OTP 29.0.1 (ADR 0008): setting
+/// `min_bin_vheap_size` to 100 stores 46422, and a fresh process reports
+/// `{min_bin_vheap_size, 46422}` before any explicit flag set.
+///
+/// OTP source: `erts/emulator/beam/erl_init.c:809`;
+/// `erts/emulator/beam/erl_vm.h:67`; `erts/emulator/beam/bif.c:2130-2135`.
+pub const BIN_VH_MIN_SIZE: usize = 46422;
+
 /// Number of entries in [`HEAP_SIZES`] on a 64-bit target.
 ///
 /// OTP computes `num_heap_sizes` at startup by filling the table until the

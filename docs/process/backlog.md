@@ -600,6 +600,13 @@ remaining work items.
   accepts flags that DREAM stores but does not fully act on
   (`priority`, `async_dist`, `message_queue_data`). Re-audit
   periodically.
+- **`process_flag(min_bin_vheap_size, N)` Fibonacci rounding for N >= BIN_VH_MIN_SIZE.**
+  OTP rounds values >= `BIN_VH_MIN_SIZE` (46422) up to the next `erts_next_heap_size`
+  table entry (`erl_gc.c:310-337`). DREAM enforces the floor clamp (values < 46422
+  become 46422) but stores the raw value for N >= 46422, skipping the Fibonacci
+  rounding. OTP probe: `process_flag(min_bin_vheap_size, 50000)` stores 75113;
+  DREAM stores 50000. The clamp (the dominant BEAM-compat constraint) is fixed;
+  the rounding is a secondary fidelity gap with no known consumer today.
 - **Newly-spawned process can starve >30ms under run-queue load
   (scheduler fairness tail).** Surfaced by the 2026-06-21 Elixir
   concurrency differential sweep (`Task`/`GenServer`/`Supervisor` etc;

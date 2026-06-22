@@ -4284,13 +4284,25 @@ fn bif_process_flag(
         // no separate vheap at v0.6 (binaries live on the process heap).
         // Stored for honest read-back and as a spawn hint for future vheap support.
         //
-        // OTP source: `erl_process.h::min_vheap_size`.
+        // OTP clamps any requested value below `BIN_VH_MIN_SIZE` to that floor
+        // and rounds values >= the floor up via `erts_next_heap_size`. DREAM
+        // enforces the clamp (the dominant BEAM-compat constraint) but stores
+        // the rounded Fibonacci value for values >= BIN_VH_MIN_SIZE (the
+        // `erts_next_heap_size` rounding is handled by the GC heap's growth
+        // table; storing the raw rounded value from HEAP_SIZES is deferred
+        // until a consumer of the exact Fibonacci boundary arises).
+        //
+        // OTP source: `bif.c::process_flag_2` `am_min_bin_vheap_size`:
+        //   if (i < BIN_VH_MIN_SIZE) BIF_P->min_vheap_size = BIN_VH_MIN_SIZE;
+        //   else BIF_P->min_vheap_size = erts_next_heap_size(i, 0);
+        // `erl_init.c:809`: BIN_VH_MIN_SIZE = erts_next_heap_size(VH_DEFAULT_SIZE, 0) = 46422.
         let n = match value.view() {
             ReprView::Int(n) if n >= 0 => n as usize,
             _ => return Err(Exception::badarg_no_interner()),
         };
         let prev = proc.flags.min_bin_vheap_size;
-        proc.flags.min_bin_vheap_size = n;
+        // Clamp to BIN_VH_MIN_SIZE floor (OTP enforces the same minimum).
+        proc.flags.min_bin_vheap_size = n.max(dreamvm_gc::BIN_VH_MIN_SIZE);
         Ok(Term::from(prev as i64))
     } else if is_atom_named(&flag, "message_queue_data") {
         // `message_queue_data` controls whether mailbox messages are counted

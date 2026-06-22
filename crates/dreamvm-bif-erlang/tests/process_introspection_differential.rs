@@ -1401,3 +1401,222 @@ fn proplist_from_map(map: &Term) -> Vec<(String, Term)> {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// min_bin_vheap_size default + floor clamp (OTP 29.0.1 probe)
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1: the default `min_bin_vheap_size` for a fresh process is 46422
+// (`BIN_VH_MIN_SIZE = erts_next_heap_size(VH_DEFAULT_SIZE, 0)` where
+// `VH_DEFAULT_SIZE = 32768`, giving 46422 on 64-bit OTP 29).
+//
+// Verified differentially:
+//   process_info(self(), min_bin_vheap_size) -> {min_bin_vheap_size, 46422}
+//   process_flag(min_bin_vheap_size, 0) -> 46422   (default prior value)
+//   process_flag(min_bin_vheap_size, 100) stores 46422 (below floor is clamped)
+//
+// OTP source: `bif.c::process_flag_2` `am_min_bin_vheap_size`:
+//   if (i < BIN_VH_MIN_SIZE) { BIF_P->min_vheap_size = BIN_VH_MIN_SIZE; }
+//   else { BIF_P->min_vheap_size = erts_next_heap_size(i, 0); }
+// `erl_init.c`: BIN_VH_MIN_SIZE = erts_next_heap_size(VH_DEFAULT_SIZE=32768, 0) = 46422.
+
+/// The default `min_bin_vheap_size` for a freshly-spawned process must be 46422.
+///
+/// This is OTP's `BIN_VH_MIN_SIZE = erts_next_heap_size(VH_DEFAULT_SIZE=32768, 0) = 46422`.
+/// DREAM was defaulting to `INITIAL_HEAP_SIZE` (233) which caused every
+/// fresh process's `min_bin_vheap_size` readback to diverge from OTP.
+#[test]
+fn process_info_min_bin_vheap_size_default_is_otp_bin_vh_min_size() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("min_bin_vheap_size")],
+        &mut pt,
+    )
+    .expect("process_info min_bin_vheap_size must not raise");
+
+    match res.into_repr_owned() {
+        dreamvm_term::ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("min_bin_vheap_size"));
+            // OTP 29.0.1 probe: the default is 46422 (BIN_VH_MIN_SIZE).
+            // DREAM was returning 233 (INITIAL_HEAP_SIZE) -- divergence.
+            assert_eq!(
+                elems[1],
+                int(dreamvm_gc::BIN_VH_MIN_SIZE as i64),
+                "default min_bin_vheap_size must be BIN_VH_MIN_SIZE (46422); \
+                 OTP probe: process_info(self(), min_bin_vheap_size) -> \
+                 {{min_bin_vheap_size, 46422}}"
+            );
+        }
+        other => panic!("expected {{min_bin_vheap_size, N}}, got {other:?}"),
+    }
+}
+
+/// `process_flag(min_bin_vheap_size, N)` prior value is the current value (46422 default).
+///
+/// OTP 29.0.1 probe:
+///   process_flag(min_bin_vheap_size, 0) -> 46422   (the default prior)
+#[test]
+fn process_flag_min_bin_vheap_size_returns_prior_starting_from_default() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    // First call: the prior value must be the OTP default (46422).
+    let prior1 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("min_bin_vheap_size"), int(0)],
+        &mut pt,
+    )
+    .expect("process_flag min_bin_vheap_size 0");
+
+    assert_eq!(
+        prior1,
+        int(dreamvm_gc::BIN_VH_MIN_SIZE as i64),
+        "prior min_bin_vheap_size when default must be BIN_VH_MIN_SIZE (46422); \
+         OTP probe: process_flag(min_bin_vheap_size, 0) -> 46422"
+    );
+}
+
+/// Setting `min_bin_vheap_size` below `BIN_VH_MIN_SIZE` clamps to the floor.
+///
+/// OTP 29.0.1 probe:
+///   process_flag(min_bin_vheap_size, 100) -> prior (46422 here)
+///   process_info(self(), min_bin_vheap_size) -> {min_bin_vheap_size, 46422}
+///
+/// OTP source: `bif.c` `am_min_bin_vheap_size`:
+///   `if (i < BIN_VH_MIN_SIZE) BIF_P->min_vheap_size = BIN_VH_MIN_SIZE;`
+#[test]
+fn process_flag_min_bin_vheap_size_below_floor_clamps_to_bin_vh_min_size() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    // Set to a value far below BIN_VH_MIN_SIZE.
+    call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("min_bin_vheap_size"), int(100)],
+        &mut pt,
+    )
+    .expect("process_flag min_bin_vheap_size 100");
+
+    // Readback must show the clamped value, not 100.
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("min_bin_vheap_size")],
+        &mut pt,
+    )
+    .expect("process_info min_bin_vheap_size after setting 100");
+
+    match res.into_repr_owned() {
+        dreamvm_term::ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(
+                elems[1],
+                int(dreamvm_gc::BIN_VH_MIN_SIZE as i64),
+                "setting min_bin_vheap_size=100 must clamp to BIN_VH_MIN_SIZE (46422); \
+                 OTP probe: process_flag(min_bin_vheap_size, 100) stores 46422"
+            );
+        }
+        other => panic!("expected {{min_bin_vheap_size, N}}, got {other:?}"),
+    }
+}
+
+/// `garbage_collection` proplist `min_bin_vheap_size` entry must equal BIN_VH_MIN_SIZE.
+///
+/// OTP 29.0.1 probe:
+///   {garbage_collection, [{..., {min_bin_vheap_size, 46422}, ...}]}
+///
+/// DREAM was returning 233 (INITIAL_HEAP_SIZE default), diverging from OTP.
+#[test]
+fn process_info_garbage_collection_min_bin_vheap_size_is_bin_vh_min_size() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("garbage_collection")],
+        &mut pt,
+    )
+    .expect("process_info garbage_collection");
+
+    let inner = match res.into_repr_owned() {
+        dreamvm_term::ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("garbage_collection"));
+            elems[1].clone()
+        }
+        other => panic!("expected {{garbage_collection, List}}, got {other:?}"),
+    };
+
+    let pairs = proplist_pairs(&inner);
+    let m: std::collections::HashMap<_, _> = pairs.into_iter().collect();
+    assert_eq!(
+        m["min_bin_vheap_size"],
+        int(dreamvm_gc::BIN_VH_MIN_SIZE as i64),
+        "garbage_collection proplist min_bin_vheap_size must be BIN_VH_MIN_SIZE (46422); \
+         OTP probe: {{min_bin_vheap_size, 46422}}"
+    );
+}
+
+/// `garbage_collection_info` `bin_vheap_block_size` must equal `BIN_VH_MIN_SIZE`.
+///
+/// OTP 29.0.1 probe:
+///   {garbage_collection_info, [{..., {bin_vheap_block_size, 46422}, ...}]}
+///
+/// DREAM maps `bin_vheap_block_size` to `flags.min_bin_vheap_size`. Fixing the
+/// default to 46422 also fixes this value.
+#[test]
+fn process_info_garbage_collection_info_bin_vheap_block_size_is_bin_vh_min_size() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("garbage_collection_info")],
+        &mut pt,
+    )
+    .expect("process_info garbage_collection_info");
+
+    let inner = match res.into_repr_owned() {
+        dreamvm_term::ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("garbage_collection_info"));
+            elems[1].clone()
+        }
+        other => panic!("expected {{garbage_collection_info, List}}, got {other:?}"),
+    };
+
+    let pairs = proplist_pairs(&inner);
+    let m: std::collections::HashMap<_, _> = pairs.into_iter().collect();
+    assert_eq!(
+        m["bin_vheap_block_size"],
+        int(dreamvm_gc::BIN_VH_MIN_SIZE as i64),
+        "garbage_collection_info bin_vheap_block_size must be BIN_VH_MIN_SIZE (46422); \
+         OTP probe: {{bin_vheap_block_size, 46422}}"
+    );
+}

@@ -31,6 +31,7 @@ inventory = { workspace = true }
 libm = { workspace = true }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-loader = { path = "../dreamvm-loader" }

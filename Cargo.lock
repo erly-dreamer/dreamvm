@@ -1245,6 +1245,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
+ "dreamvm-gc",
  "dreamvm-loader",
  "dreamvm-mailbox",
  "dreamvm-process",

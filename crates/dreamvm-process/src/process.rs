@@ -1103,7 +1103,12 @@ impl Default for ProcessFlags {
             max_heap_size_kill: true,
             max_heap_size_error_logger: true,
             fullsweep_after: None,
-            min_bin_vheap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
+            // OTP default: BIN_VH_MIN_SIZE = erts_next_heap_size(VH_DEFAULT_SIZE=32768, 0) = 46422.
+            // `erl_init.c:809` sets this at startup; a fresh process inherits the
+            // VM-wide default (see `SpawnDefaults::min_bin_vheap_size`). The prior
+            // `INITIAL_HEAP_SIZE` (233) value was wrong and only survived because the
+            // production spawn path explicitly overwrites this field from `SpawnDefaults`.
+            min_bin_vheap_size: dreamvm_gc::BIN_VH_MIN_SIZE,
             message_queue_data_off_heap: false,
             gc_requested: false,
             save_calls_depth: None,
