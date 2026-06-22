@@ -204,6 +204,31 @@ impl Scheduler {
             priority,
         );
 
+        // Multi-scheduler residency coherence (M3): when a cross-scheduler outbox
+        // is installed (N>1), publish `erl_pid -> my_home` so the pure `pid.id() % N`
+        // home resolver agrees with where this process ACTUALLY lives (this
+        // scheduler), exactly as `drain_spawn_intents` does for BEAM-spawned
+        // children. Without this a process created via the direct `Scheduler::spawn`
+        // API (the boot executor's `-eval`/`-run`/`-s` driver, kernel-process
+        // bring-up, tests) lands on this scheduler but the resolver names
+        // `pid.id() % N` -- so a sibling sending to it routes to the WRONG scheduler
+        // and the message is stranded (the K-A parallel-compute hang: workers stolen
+        // onto siblings sent results to a primary-resident parent whose pid homed,
+        // by the pure resolver, on a sibling).
+        //
+        // Publish ONLY when residency DIVERGES from the pure resolver
+        // (`my_home != pid.id() % N`): when they agree the pure resolver already
+        // routes here, so an override entry is redundant -- the same
+        // `pack_and_route_migration` principle that keeps the directory's
+        // `is_empty()` fast path hot. At N=1 (no outbox -> `cross_sched_home` is
+        // `None`) this is inert and the single-scheduler path is byte-identical.
+        if let Some(my_home) = self.table.cross_sched_home() {
+            let n = self.scheduler_count() as usize;
+            if crate::scheduler_set::home_index(&erl_pid, n) != my_home {
+                self.env.migration_override.set(erl_pid.clone(), my_home);
+            }
+        }
+
         self.pool.enqueue(erl_pid.clone(), task, priority);
         erl_pid
     }

@@ -863,6 +863,21 @@ pub struct ProcessFlags {
     /// `FS_MON_MSGQ_LEN_LOW (1 << 13)`; the toggle lives in
     /// `erl_trace.c::monitor_long_msgq_off`.
     pub msgq_mon_low: bool,
+
+    /// Pin this process to its current scheduler -- steal-on-idle / spawn-placement
+    /// must never migrate it (multi-scheduler K-A). Distinct from `system_process`:
+    /// it carries the same migration pin WITHOUT the `is_system_process/1`
+    /// observability (so a pinned process stays a plain user process to BEAM code).
+    ///
+    /// Set on the boot-executor's `-eval`/`-run`/`-s` DRIVER process: that process
+    /// is the boot driver's `target`, whose terminal state the synchronous
+    /// `drive_until_exit` loop tracks on the driving (primary) scheduler. If steal
+    /// re-homed it onto a sibling, the primary's drive loop could no longer observe
+    /// its exit and would spuriously declare a wedge. Pinning keeps the coordinator
+    /// on the primary while its spawned compute children are freely stolen across
+    /// siblings (the K-A parallel-compute win). No OTP analogue (OTP's init/boot
+    /// process is likewise scheduler-stable); inert at N=1 (no migration path).
+    pub migration_pinned: bool,
 }
 
 /// Per-process seq_trace token state.
@@ -1116,6 +1131,7 @@ impl Default for ProcessFlags {
             seq_trace_token: None,
             msgq_mon_high: false,
             msgq_mon_low: false,
+            migration_pinned: false,
         }
     }
 }
@@ -2067,6 +2083,7 @@ impl Process {
     /// port -- the scheduler enforces the port pin.
     pub fn is_migratable(&self) -> bool {
         !self.flags.system_process
+            && !self.flags.migration_pinned
             && self.status != ProcessStatus::TrapWaiting
             && self.pending_introspect.is_empty()
     }

@@ -344,6 +344,19 @@ impl<'a> BootExecutor<'a> {
             driver_proc.initial_call = Some((erlang_idx, apply_idx, 2));
         }
 
+        // K-A: pin the boot driver to the driving (primary) scheduler. This loop
+        // (`drive_until_exit`) tracks the driver target's terminal state on THIS
+        // scheduler; if steal-on-idle re-homed it onto a sibling at `+S N`, the
+        // drive loop could no longer observe its exit and would spuriously declare a
+        // wedge. Pinning keeps the coordinator local while its spawned compute
+        // children are freely stolen across siblings (the parallel-compute win).
+        // `migration_pinned` carries the pin without the `is_system_process/1`
+        // observability so the driver stays a plain process to BEAM code. Inert at
+        // N=1 (no migration path).
+        if let Some(driver_proc) = scheduler.process_table_mut().get_mut(&driver_pid) {
+            driver_proc.flags.migration_pinned = true;
+        }
+
         // Boot-process group leader == `user`.
         //
         // `Scheduler::spawn` is parentless, so the boot driver lands with no
@@ -636,6 +649,16 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
     // Matches the `park_for_io(10)` idle-poll idiom used by the main scheduler
     // loop in `Scheduler::run`/`run_entry`.
     const SOCKET_POLL_INTERVAL_MS: u64 = 10;
+    // K-A multi-scheduler wait: the wall-clock budget the boot driver waits for
+    // sibling schedulers (steal-on-idle) to deliver a cross-scheduler result back
+    // to a parked target before declaring a wedge. Generous (a heavy parallel
+    // compute legitimately takes a while; the healthy path exits the moment the
+    // target's `receive` is satisfied), but bounded so a genuine all-thread stall
+    // still fails loudly rather than hanging. The park wakes early on a delivery,
+    // so a fast compute does not pay the full interval.
+    const MSCHEDULER_WAIT_BUDGET_MS: u64 = 600_000;
+    const MSCHEDULER_POLL_INTERVAL_MS: u64 = 10;
+    let mut mscheduler_wait_ms_total: u64 = 0;
     let mut retry_sleep_ms_total: u64 = 0;
     // Spawn-rate watchdog: sample the live process count every 64 slots and
     // bail out if it crossed DEFAULT_SPAWN_LOOP_CAP. The check is cheap
@@ -696,6 +719,43 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                 return DriveOutcome::HaltRequested(code);
             }
             RunResult::Drained => {
+                // K-A multi-scheduler retry (must precede the trap/port/timer
+                // branches below): at `+S N` (N>1, `has_cross_sched_outbox`) the
+                // sibling scheduler threads run RUNNABLE processes this driver loop
+                // hands them via steal-on-idle, so the PRIMARY's run queue can
+                // legitimately drain while the boot driver's target is parked in a
+                // `receive` awaiting a result a sibling is still computing. A drained
+                // primary queue is then NOT a wedge -- a sibling is making progress
+                // and will route a message back onto this scheduler's inbox. Park on
+                // cross-scheduler IO (the park wakes on the inbox notify the sibling
+                // pokes after a cross-sched route, and on timers/socket delivery, the
+                // same idle park the main scheduler loop uses) and retry within a
+                // GENEROUS wall-clock budget. This takes precedence over the
+                // single-scheduler trap/port/timer branches so a far-future kernel
+                // timer does not spin the 30 s `retry_sleep` budget to a spurious
+                // wedge while siblings are still computing -- the K-A parallel-compute
+                // hang. A genuine all-thread stall still fails loudly at the budget.
+                if scheduler.process_table().has_cross_sched_outbox()
+                    && scheduler.process_table().get(target).is_some()
+                {
+                    if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
+                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                    }
+                    // Plain `thread::sleep` (NOT `park_for_io_public`): this driver
+                    // runs on the daemon's boot-pump thread, which is ITSELF inside
+                    // `runtime.block_on(run_node(..))`. `park_for_io_public` would
+                    // call `tokio::Handle::block_on` (a runtime-within-runtime panic)
+                    // because a cross-scheduler outbox is installed. A sibling that
+                    // routes a result back enqueues onto this scheduler's inbox; the
+                    // next `run_one` drains the inbox at slot entry and re-enqueues
+                    // the woken target, so a brief sleep + loop is sufficient (the
+                    // wakeup is observed within one poll interval).
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        MSCHEDULER_POLL_INTERVAL_MS,
+                    ));
+                    mscheduler_wait_ms_total += MSCHEDULER_POLL_INTERVAL_MS;
+                    continue;
+                }
                 // When the run queue is empty, check whether any processes are
                 // `TrapWaiting` (parked on a `BifReturn::Trap` async I/O BIF).
                 // If so, sleep briefly to let the tokio blocking thread

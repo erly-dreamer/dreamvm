@@ -2330,11 +2330,35 @@ async fn run_node(
     // above) so `init:get_argument/1` answers correctly. This call dispatches
     // the side-effecting MFA entries that OTP's init.erl would execute via its
     // boot-instruction evaluator.
-    if let Some(exit_code) = run_erl_shim_flags(&mut scheduler, &args, effective_vm_args)? {
+    //
+    // K-A: at `+S N` (N>1) on the NON-distributed path the shim is driven through
+    // the N-thread runtime -- `run_erl_shim_flags_scaled` spawns the N-1 sibling
+    // scheduler threads (steal ON) around the synchronous shim run, so a
+    // `-eval`/`-run`/`-s` workload that spawns independent compute children sees
+    // them stolen onto idle siblings and SCALES. The siblings are returned ALIVE
+    // and handed into the post-boot drive loop (a stolen long-lived process keeps
+    // running -- no process loss). On the distributed path (`config.node` set) the
+    // shim stays single-threaded: that path is served by `run_until_signal` at N=1
+    // (the DistInboxRouter N-shard fan-out is the documented follow-on), so scaling
+    // its shim would build siblings the serve loop cannot reuse. At N=1 it is
+    // byte-identical to a bare `run_erl_shim_flags` call.
+    let shim_scheduler_count = if config.node.is_none() {
+        config.scheduler.scheduler_count.unwrap_or(1).max(1) as usize
+    } else {
+        1
+    };
+    let (shim_exit, shim_siblings) = run_erl_shim_flags_scaled(
+        &mut scheduler,
+        &args,
+        effective_vm_args,
+        shim_scheduler_count,
+    )?;
+    if let Some(exit_code) = shim_exit {
         // erlang:halt / init:stop was called during -eval/-s/-run dispatch.
         // Exit immediately without entering the idle/serve loop. This is the
         // normal exit path for `erl -noshell -eval 'halt().'` and
-        // `erl -noshell -s init stop`.
+        // `erl -noshell -s init stop`. (Any K-A siblings were already torn down
+        // inside `run_erl_shim_flags_scaled` on the halt path.)
         //
         // Cancel the boot-watchdog task (it would otherwise keep the tokio
         // runtime alive until its timeout fires). The abort is best-effort;
@@ -2493,11 +2517,25 @@ async fn run_node(
         // distributed path stays N=1 (the DistInboxRouter N-shard fan-out is the
         // documented follow-on). See ADR 0014 / multi-scheduler-runtime.md (R6).
         let scheduler_count = config.scheduler.scheduler_count.unwrap_or(1).max(1) as usize;
-        let exit_code =
-            drive_scheduler_until_signal(scheduler, scheduler_count, args.shutdown_time).await;
+        // K-A: `shim_siblings` carries the (already-running, steal-wired) sibling
+        // threads the `-eval`/`-run`/`-s` shim spawned (active only at N>1 here);
+        // the drive loop REUSES them so a stolen compute child keeps running into
+        // the serve/idle loop, and winds them down at shutdown.
+        let exit_code = drive_scheduler_until_signal(
+            scheduler,
+            scheduler_count,
+            args.shutdown_time,
+            shim_siblings,
+        )
+        .await;
         daemon_note!("dreamvm daemon: shutdown complete");
         return Ok(exit_code);
     };
+
+    // K-A: the distributed path stays N=1 (the shim was run single-threaded, so
+    // `shim_siblings` is inert here). Wind it down explicitly so the binding is
+    // consumed on this path too -- a no-op for the empty handle.
+    shim_siblings.shutdown();
 
     // B-DIST: qualify a bare node name (`-sname x` / a short `--name x`) into the
     // `name@host` form the native `DreamNode` requires. OTP's `net_kernel`
@@ -3608,6 +3646,182 @@ fn configure_init_args(
 /// The dispatch mechanism is the same `BootExecutor::run` that `run_start_apps`
 /// uses. When the feature is off, `-s`/`-run` are logged-and-skipped rather
 /// than silently ignored.
+/// The N-1 sibling scheduler threads spawned to make the synchronous `-eval`/
+/// `-run`/`-s` shim scale at `+S N` (K-A). The threads are spawned BEFORE the
+/// shim runs (so the shim's spawned compute children are stolen onto them) and
+/// kept ALIVE into the post-boot drive loop -- they are NOT torn down between the
+/// shim and the serve/idle loop, so a process stolen onto a sibling is never
+/// dropped (no silent process loss; correctness preserved). They are wound down
+/// only at final shutdown, by [`ShimSiblings::shutdown`].
+///
+/// Inert (all fields empty) at `N == 1`, on the distributed path, or when the
+/// shim requested halt (the siblings were already torn down).
+struct ShimSiblings {
+    /// Stop flag shared with every sibling thread (set to wind them down).
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Each sibling's cross-scheduler inbox notify, poked on shutdown so a sibling
+    /// parked in `park_for_io` wakes immediately and observes `stop`.
+    inbox_notifies: Vec<std::sync::Arc<tokio::sync::Notify>>,
+    /// The running sibling thread join handles.
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ShimSiblings {
+    /// An inert handle (no siblings) -- the N=1 / dist / halt case.
+    fn none() -> Self {
+        ShimSiblings {
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            inbox_notifies: Vec::new(),
+            handles: Vec::new(),
+        }
+    }
+
+    /// Whether any sibling threads are running.
+    fn is_active(&self) -> bool {
+        !self.handles.is_empty()
+    }
+
+    /// Wind the sibling threads down: set `stop`, poke every inbox notify so a
+    /// parked sibling wakes and returns, then join (bounded -- a genuinely wedged
+    /// sibling must not hang shutdown, so on the deadline we detach and let process
+    /// exit reap it).
+    fn shutdown(self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::Relaxed);
+        for n in &self.inbox_notifies {
+            n.notify_one();
+        }
+        let join_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        for h in self.handles {
+            while !h.is_finished() && std::time::Instant::now() < join_deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// Run the OTP erl-shim flags through the N-thread runtime (K-A scaling path).
+///
+/// The shim itself (`run_erl_shim_flags` -> `BootExecutor::run`) drives the
+/// primary scheduler SYNCHRONOUSLY on this (boot-pump) thread until the eval/run
+/// driver process reaches a terminal state. Without siblings, every process that
+/// driver spawns runs single-threaded -- so `+S N` is a near-no-op for scripted
+/// (`-eval`/`-run`/`-s`) workloads (the K-A root cause #2).
+///
+/// At `N > 1` AND non-distributed this wraps the synchronous run: it builds the
+/// `N-1` sibling schedulers off the (borrowed) primary with steal-on-idle ON,
+/// spawns one OS thread per sibling (each a `run_one` + park loop), then runs the
+/// shim on the primary. A parallel-independent-compute burst spawned by the eval
+/// lands on the primary's run queue; the idle siblings probe it and STEAL
+/// runnable children onto their own threads -- so the work spreads across cores.
+///
+/// The siblings are returned (as a [`ShimSiblings`]) ALIVE so the caller hands
+/// them straight into the post-boot drive loop -- they are NOT torn down between
+/// the shim and the serve/idle loop. A process stolen onto a sibling therefore
+/// keeps running there into the serve loop (no silent process loss for an eval
+/// that starts a long-lived tree and returns). When the shim requested halt the
+/// siblings ARE torn down here (the node is exiting) and an inert handle returns.
+///
+/// At `N <= 1` (or any caller that did not opt in) it is byte-identical to a bare
+/// `run_erl_shim_flags` call: no siblings, no steal state, inert handle returned.
+///
+/// Steal-on-idle is the SAFE lever here: a shim-spawned compute child is a
+/// runnable, CPU-bound process owning no scheduler-pinned in-flight I/O, so
+/// re-homing it is lossless (the case `dreamvm-sched`'s `steal_on_idle` harness
+/// proves). Spawn-placement (M6) stays OFF (it deadlocks pure compute at
+/// +S4/+S8); steal alone delivers the parallel-compute win.
+fn run_erl_shim_flags_scaled(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+    scheduler_count: usize,
+) -> Result<(Option<u8>, ShimSiblings), DaemonError> {
+    use dreamvm_sched::{RunResult, SchedulerSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let n = scheduler_count.max(1);
+    if n <= 1 {
+        // Single-scheduler: no siblings to spawn -- byte-identical to the
+        // pre-K-A synchronous shim path.
+        let exit = run_erl_shim_flags(scheduler, args, effective_vm_args)?;
+        return Ok((exit, ShimSiblings::none()));
+    }
+
+    // Build the N-1 siblings off the borrowed primary with steal-on-idle ON, so
+    // idle siblings pull runnable compute children off the busy primary while the
+    // shim drives it synchronously below.
+    let siblings = SchedulerSet::build_siblings_for(scheduler, n, /* enable_steal */ true);
+
+    // Drive each sibling on its own OS thread (entered into the live tokio runtime
+    // so `park_for_io_public`'s `block_on(sleep)` has a reactor). The thread loops
+    // `run_one` + park-on-idle until `stop` is set; the idle arm's steal probe
+    // fires inside `run_one`, so a sibling with an empty run queue probes the
+    // primary, steals a runnable child, and runs it.
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = tokio::runtime::Handle::current();
+    let inbox_notifies: Vec<Arc<tokio::sync::Notify>> = siblings
+        .iter()
+        .map(|s| s.cross_sched_inbox_notify())
+        .collect();
+    let handles: Vec<std::thread::JoinHandle<()>> = siblings
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut sib)| {
+            let stop_sib = Arc::clone(&stop);
+            let handle = handle.clone();
+            std::thread::Builder::new()
+                .name(format!("dreamvm-scheduler-{}", i + 2))
+                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+                .spawn(move || {
+                    let _guard = handle.enter();
+                    loop {
+                        if stop_sib.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match sib.run_one() {
+                            RunResult::Drained => {
+                                if stop_sib.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                sib.park_for_io_public(10);
+                            }
+                            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .expect("spawn sibling scheduler thread")
+        })
+        .collect();
+
+    let shim_siblings = ShimSiblings {
+        stop,
+        inbox_notifies,
+        handles,
+    };
+
+    // Run the shim synchronously on the primary. The siblings steal its spawned
+    // compute children concurrently.
+    let exit = run_erl_shim_flags(scheduler, args, effective_vm_args)?;
+
+    if exit.is_some() {
+        // Halt requested: the node is exiting. Tear the siblings down now and hand
+        // back an inert handle (any stolen child is being discarded with the VM).
+        shim_siblings.shutdown();
+        return Ok((exit, ShimSiblings::none()));
+    }
+
+    // No halt: keep the siblings ALIVE and hand them to the drive loop, so a
+    // process stolen onto a sibling keeps running into the serve/idle loop.
+    Ok((exit, shim_siblings))
+}
+
 /// Run the OTP erl-shim flags (`-s`, `-run`, `-eval`) that were collected.
 ///
 /// Returns `Ok(None)` on normal completion, `Ok(Some(exit_code))` when
@@ -5525,10 +5739,23 @@ async fn drive_scheduler_until_signal(
     scheduler: Scheduler,
     scheduler_count: usize,
     shutdown_time_ms: Option<u64>,
+    shim_siblings: ShimSiblings,
 ) -> u8 {
     use dreamvm_sched::{RunResult, SchedulerSet};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    // K-A: the `-eval`/`-run`/`-s` shim may have ALREADY built + spawned the N-1
+    // sibling threads (steal ON), wired this primary, and run the shim with the
+    // siblings stealing its compute children. In that case we keep those SAME
+    // running siblings alive into the serve/idle loop (no teardown/re-build gap, so
+    // a process stolen onto a sibling keeps running -- no process loss). So when the
+    // shim handed back active siblings we REUSE them: take the already-wired primary
+    // as-is (a second `SchedulerSet::build` would re-install the outbox/steal state
+    // with FRESH handles the already-running siblings do not share) and skip the
+    // sibling-spawn block below.
+    let n = scheduler_count.max(1);
+    let reused_siblings = shim_siblings.is_active();
 
     // Multi-scheduler R6: build the N-scheduler set over the booted primary's
     // shared Arc<Environment>. At N=1 (the default) the set holds just the
@@ -5539,71 +5766,92 @@ async fn drive_scheduler_until_signal(
     // (index 0, holding the AC + boot fixtures) drives the authoritative
     // shutdown/halt handshake below; the siblings run a minimal run_one loop and
     // wind down via the shared halt cell (R5) + the stop flag.
-    let n = scheduler_count.max(1);
-    let mut set_schedulers = SchedulerSet::build(scheduler, n).into_schedulers();
-    // Multi-scheduler ADR 0014: disable steal-on-idle process MIGRATION on the
-    // serving daemon. Cross-table migration of a *mid-flight I/O-bound* process
-    // (a Phoenix/ThousandIsland acceptor or per-connection handler trapped on
-    // `ssl:transport_accept` / blocked on `{ssl, _, _}`) stalls that connection:
-    // an idle sibling steals the process from the busy primary, but the in-flight
-    // accept/recv work does not resume coherently on the new home, so the request
-    // hangs. Static placement (a process stays on the scheduler it spawned on,
-    // routing kept coherent by the spawn-time override publish in
-    // `drain_spawn_intents`) serves correctly at every `+S`. Spreading serving
-    // work across cores by migrating in-flight processes is the documented
-    // post-R6 follow-on (ADR 0014 "After R6"); it needs migration to preserve a
-    // process's in-flight async I/O, which the current handoff does not. The
-    // migration machinery stays compiled + exercised by the stress harness; only
-    // the daemon's reactive steal trigger is held off. Inert at N=1 (no siblings).
-    for s in set_schedulers.iter_mut() {
-        s.set_steal_enabled(false);
-    }
-    // Multi-scheduler M6 spawn-placement balancing is held OFF on the serving
-    // daemon -- the SAME async-I/O-migration hazard that keeps steal-on-idle off
-    // (above), surfacing at spawn time. The hoped-for safe increment was to
-    // distribute freshly-spawned children across schedulers at their first
-    // enqueue (OTP's emigrate-at-enqueue, `select_enqueue_run_queue` ->
-    // `erts_check_emigration_need`, `erl_process.c:6660`), on the assumption that
-    // a never-run child owns no I/O and so re-homes cleanly. That assumption is
-    // FALSE for the serving connection-handler pattern: ThousandIsland's acceptor
-    // hands the freshly-accepted CONNECTION SOCKET to the handler process it
-    // spawns, so that child is NOT pristine -- it carries a socket resource whose
-    // reactor registration is bound to the acceptor's scheduler. Re-homing it
-    // severs the socket, and the WS upgrade never completes (MEASURED 2026-06-14:
-    // `+S 32` placement-ON => 4/4 clients error, 0 roundtrips; placement-OFF =>
-    // 0 errors, serves correctly). So the daemon keeps STATIC placement: a child
-    // stays on the scheduler it spawned on, routing kept coherent by the
-    // spawn-time override publish in `drain_spawn_intents`. The M6 mechanism is
-    // compiled + proven to spread load by `tests/spawn_placement_balancing.rs`
-    // (a real `SchedulerSet`, fixture children fan out across schedulers), but it
-    // is only safe for workloads whose spawned children own no inherited I/O;
-    // making it safe for serving needs the socket resource to migrate WITH the
-    // process -- the same deep migration work as mid-flight steal-on-idle (ADR
-    // 0014 "After R6"; see `docs/crates/dreamvm-sched.md` the M6 + R6 plan). Inert
-    // at N=1 regardless (no sibling outbox).
-    //
-    // MEASUREMENT ESCAPE HATCH (R6 increment #2, socket-resource migration
-    // investigation). `DREAM_SPAWN_PLACEMENT=1` flips M6 spawn-placement ON for
-    // the serving daemon so the inherited-socket hazard can be RE-MEASURED on the
-    // real rig against the current (post-M6) substrate. Default unset => OFF =>
-    // production behaviour byte-identical to before. This is a diagnostic gate,
-    // not a shipped knob; it stays default-OFF until the +S32 serving scale +
-    // 0-error result proves re-homing is safe (then it folds into the default).
-    let spawn_placement_on = std::env::var_os("DREAM_SPAWN_PLACEMENT")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    for s in set_schedulers.iter_mut() {
-        s.set_spawn_placement_enabled(spawn_placement_on);
-    }
-    if spawn_placement_on {
-        tracing::warn!(
-            target: "dreamvm_cli::daemon",
-            "DREAM_SPAWN_PLACEMENT=1: M6 spawn-placement ON (diagnostic; \
-             inherited-socket re-homing under measurement)"
-        );
-    }
-    let mut scheduler = set_schedulers.remove(0); // primary = index 0
-    let siblings: Vec<Scheduler> = set_schedulers; // the remaining N-1 (empty at N=1)
+    let (mut scheduler, siblings): (Scheduler, Vec<Scheduler>) = if reused_siblings {
+        // REUSE: the shim already built + wired + spawned the siblings. Take the
+        // already-wired primary; the sibling threads keep running (their handles
+        // live in `shim_siblings`). No fresh siblings to drive from here.
+        (scheduler, Vec::new())
+    } else {
+        let mut set_schedulers = SchedulerSet::build(scheduler, n).into_schedulers();
+        // K-A: ENABLE steal-on-idle at N>1 on this (NON-distributed) drive path.
+        //
+        // This is the compute/`-eval`/single-node path. With steal-on-idle on, an
+        // idle sibling pulls RUNNABLE processes off the busy primary's run queue, so
+        // a parallel-independent-compute burst (all spawned on the primary) actually
+        // spreads across the N scheduler threads -- the lever that turns `+S N` from
+        // a near-no-op into real scaling. The migration handoff itself is proven by
+        // `dreamvm-sched`'s `steal_on_idle` + `migration_handoff` harnesses (no loss
+        // / no duplication / bounded migrations).
+        //
+        // Why steal is safe HERE but spawn-PLACEMENT (M6) and the DISTRIBUTED
+        // serving path are not:
+        //   - The ADR 0014 hazard is migrating a process with *in-flight async I/O*
+        //     (a Phoenix/ThousandIsland acceptor blocked on `ssl:transport_accept`,
+        //     or a handler carrying a connection socket whose reactor registration is
+        //     bound to its origin scheduler). Re-homing such a process severs the
+        //     socket and the request hangs. That is the SERVING workload, which runs
+        //     on `run_until_signal` (the distributed path) and stays N=1 by
+        //     construction.
+        //   - On this non-distributed drive path the steal candidate is a RUNNABLE,
+        //     CPU-bound process (a compute child sitting in a run queue). It owns no
+        //     scheduler-pinned in-flight I/O, so re-homing it is lossless -- exactly
+        //     the case the steal harness exercises. Steal-on-idle only ever migrates
+        //     a runnable process probed from a sibling's run queue.
+        //   - Spawn-PLACEMENT (M6) is held OFF below: it re-homes a freshly-spawned
+        //     child at its first enqueue, which DEADLOCKS even pure compute at
+        //     +S4/+S8 (wakeup-loss/livelock in the re-home path) and severs an
+        //     inherited socket for serving. Steal-on-idle gives the parallel-compute
+        //     win WITHOUT it -- the safe lever stands alone.
+        // Inert at N=1 (no siblings, no steal state installed).
+        let steal_on = n > 1;
+        for s in set_schedulers.iter_mut() {
+            s.set_steal_enabled(steal_on);
+        }
+        // Multi-scheduler M6 spawn-placement balancing is held OFF -- the SAME
+        // async-I/O-migration hazard that keeps steal-on-idle off the serving path,
+        // surfacing at spawn time. The hoped-for safe increment was to distribute
+        // freshly-spawned children across schedulers at their first enqueue (OTP's
+        // emigrate-at-enqueue, `select_enqueue_run_queue` ->
+        // `erts_check_emigration_need`, `erl_process.c:6660`), on the assumption that
+        // a never-run child owns no I/O and so re-homes cleanly. That assumption is
+        // FALSE for the serving connection-handler pattern: ThousandIsland's acceptor
+        // hands the freshly-accepted CONNECTION SOCKET to the handler process it
+        // spawns, so that child is NOT pristine -- it carries a socket resource whose
+        // reactor registration is bound to the acceptor's scheduler. Re-homing it
+        // severs the socket, and the WS upgrade never completes (MEASURED 2026-06-14:
+        // `+S 32` placement-ON => 4/4 clients error, 0 roundtrips; placement-OFF =>
+        // 0 errors, serves correctly). Placement-ON also DEADLOCKS pure compute at
+        // +S4/+S8 (K-A scoping). So the daemon keeps STATIC placement: a child stays
+        // on the scheduler it spawned on, routing kept coherent by the spawn-time
+        // override publish in `drain_spawn_intents`. The M6 mechanism is compiled +
+        // proven to spread load by `tests/spawn_placement_balancing.rs`, but it is
+        // only safe for workloads whose spawned children own no inherited I/O and do
+        // not trip the re-home deadlock; making it safe needs the socket resource to
+        // migrate WITH the process plus the deadlock fix (ADR 0014 "After R6"; see
+        // `docs/crates/dreamvm-sched.md` the M6 + R6 plan). Inert at N=1 (no sibling
+        // outbox).
+        //
+        // MEASUREMENT ESCAPE HATCH (R6 increment #2, socket-resource migration
+        // investigation). `DREAM_SPAWN_PLACEMENT=1` flips M6 spawn-placement ON so
+        // the inherited-socket hazard + deadlock can be RE-MEASURED on the real rig.
+        // Default unset => OFF => production behaviour byte-identical to before. This
+        // is a diagnostic gate, not a shipped knob.
+        let spawn_placement_on = std::env::var_os("DREAM_SPAWN_PLACEMENT")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        for s in set_schedulers.iter_mut() {
+            s.set_spawn_placement_enabled(spawn_placement_on);
+        }
+        if spawn_placement_on {
+            tracing::warn!(
+                target: "dreamvm_cli::daemon",
+                "DREAM_SPAWN_PLACEMENT=1: M6 spawn-placement ON (diagnostic; \
+                 inherited-socket re-homing under measurement)"
+            );
+        }
+        let primary = set_schedulers.remove(0); // primary = index 0
+        (primary, set_schedulers) // siblings = the remaining N-1 (empty at N=1)
+    };
 
     // -1 means "no halt requested yet"; i32 because HaltRequested carries i32.
     let halt_code = Arc::new(AtomicI32::new(i32::MIN));
@@ -5955,6 +6203,13 @@ async fn drive_scheduler_until_signal(
         }
         // else: drop(h) detaches -- left for process-exit reaping.
     }
+
+    // K-A: wind down the shim-spawned siblings (the REUSE path). These ran the
+    // `-eval`/`-run`/`-s` compute children and kept running into the serve loop;
+    // tear them down with the same wake-then-bounded-join discipline (and BEFORE
+    // the tokio runtime is dropped). Inert (empty handles) on the BUILD / N=1 / dist
+    // paths -- there `shim_siblings` was already wound down or never populated.
+    shim_siblings.shutdown();
 
     // Return the exit code recorded by the drive thread, or 0 for clean signal.
     let stored = halt_code.load(Ordering::Relaxed);

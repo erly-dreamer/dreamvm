@@ -17012,6 +17012,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // gone); we propagate that as a no-op.
             let caller = self.process.pid.clone();
             let target_was_atom = matches!(to_term.view(), ReprView::Atom(_));
+
+            // Multi-scheduler cross-scheduler route (R2): the BEAM `!` operator
+            // must route to a sibling scheduler the same way `erlang:send/2`
+            // (`route_send`) does. A *local-node* Pid target whose home is a
+            // DIFFERENT local scheduler is not resident in this scheduler's table,
+            // so `deliver_send` below would miss it and silently drop the message.
+            // Without this arm a process stolen onto a sibling that sends back to a
+            // parent on the primary (the K-A parallel-compute join) strands the
+            // result and the parent hangs forever in `receive`.
+            //
+            // Mirror `route_send`: enqueue a `CrossSchedSignal::Send` onto the home
+            // scheduler's inbox (the receiver re-copies into the target's arena on
+            // delivery). The msg is shipped to another scheduler thread, so it must
+            // be HEAP-INDEPENDENT (off-heap `Box`-RAII) -- the sender GCs its own
+            // arena independently; a cross-thread arena ref would dangle (C4 design
+            // section 3.1). At N=1 (no outbox) `home_is_local` is always true and
+            // this arm is never taken -- byte-identical to the pre-R6 path.
+            if let ReprView::Pid(p) = to_term.view() {
+                let target = p.inner();
+                let is_local_node = target.node() == ctx.table.local_node();
+                if is_local_node && !ctx.table.home_is_local(target) {
+                    let routed = ctx.table.try_route_cross_sched(
+                        dreamvm_resources::cross_sched::CrossSchedSignal::Send {
+                            target: (*p).clone(),
+                            msg: msg_term.copy_into(&mut dreamvm_term::Arena::off_heap()),
+                        },
+                    );
+                    if routed {
+                        // Routed to the sibling's inbox; do NOT also deliver
+                        // locally. Return the message per BEAM `!` semantics.
+                        self.process.x_regs[0] = msg_term;
+                        self.process.ip += 1;
+                        return Ok(DispatchStep::Continue);
+                    }
+                }
+            }
+
             let delivered = ctx
                 .table
                 .deliver_send(caller.inner(), &to_term, msg_term.clone(), false)

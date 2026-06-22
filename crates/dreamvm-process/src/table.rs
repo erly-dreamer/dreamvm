@@ -2073,9 +2073,24 @@ impl ProcessTable {
         match &self.cross_sched {
             // N=1: one scheduler owns every local-node pid.
             None => true,
-            // N>1 (or the R2 test): local-node == self-owned only when the pid's
-            // home resolves to this table's own home index.
-            Some(outbox) => (outbox.home_of)(target) == outbox.home,
+            // N>1 (or the R2 test): a pid PHYSICALLY resident in this table is
+            // self-owned regardless of what the pure `pid.id() % N` resolver would
+            // say. This is the authoritative residency check, and it closes the
+            // spawn-then-send race: a freshly-spawned child is inserted into this
+            // scheduler's table synchronously at spawn (`try_spawn_from`), but its
+            // residency override (`child -> my_home`) is not published until the
+            // slot-tail `drain_spawn_intents`. A parent that spawns a child and
+            // sends to it WITHIN the same slot (the ring `Prev ! {next, New}`
+            // pattern) would, on the pure resolver alone, route the message to the
+            // sibling named by `child.id() % N` -- which does not own the child --
+            // and the message would strand. Checking physical residency first makes
+            // that send deliver locally. A migrated-AWAY pid was removed from this
+            // table when packed, so `owns` is false for it and the resolver (now
+            // carrying the published override -> sibling) drives the forward-on-miss
+            // -- residency and the override agree.
+            Some(outbox) => {
+                self.processes.contains_key(target) || (outbox.home_of)(target) == outbox.home
+            }
         }
     }
 
@@ -2184,6 +2199,13 @@ impl ProcessTable {
         let target = signal.target().inner();
         if target.node() != self.local_node() {
             return false; // remote-node: the dist queue handles it, not a sibling.
+        }
+        // Physically resident here: do NOT route away (mirrors the residency-first
+        // check in `home_is_local`). Closes the spawn-then-send race -- a freshly-
+        // spawned child whose override is not yet published lives here and must be
+        // delivered locally, not routed to the sibling its pure-resolver home names.
+        if self.processes.contains_key(target) {
+            return false;
         }
         let home = (outbox.home_of)(target);
         if home == outbox.home {
