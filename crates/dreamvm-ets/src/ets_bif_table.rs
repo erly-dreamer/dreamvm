@@ -3087,4 +3087,99 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // -----------------------------------------------------------------------
+    // ets:info/2 -- unknown key raises badarg (not undefined)
+    //
+    // OTP 29.0.1: `ets:info(T, no_such_key)` raises `error:badarg` when the
+    // table exists but the key is not a valid info key. Previously DREAM was
+    // returning `undefined` for both "no such key" (should be badarg) and
+    // "no such table" (should be undefined). These are distinct cases:
+    //   - table exists + unknown key -> badarg
+    //   - table does not exist -> undefined (already correct, see B2 tests)
+    //
+    // OTP source: `erl_db.c::ets_info_2` -- the BIF switches on a table of
+    // known atoms (`am_type`, `am_size`, `am_id`, ...). Any atom not in that
+    // table falls through to BIF_ERROR(BADARG). Verified on OTP 29.0.1:
+    //   T = ets:new(t,[]), catch ets:info(T, no_such_key)  -> {'EXIT',{badarg,...}}
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn info_2_unknown_key_on_live_table_raises_badarg() {
+        // OTP: ets:info(T, no_such_key) -> badarg when T is a live table.
+        // Before fix: returned `undefined` (wrong -- masked real type errors).
+        // The table is looked up by its reference tid; an unnamed table is not
+        // reachable by atom name so we use the tid returned by ets:new/2.
+        let ets = make_ets();
+        let opts = list_arg(vec![atom_arg("set")]);
+        let tid = shim_new_2(&caller_pid(), &[atom_arg("t"), opts], &ets).expect("create table");
+        let err = shim_info_2(&caller_pid(), &[tid, atom_arg("no_such_key")], &ets)
+            .expect_err("ets:info(T, bad_key) must raise badarg for a live table");
+        assert!(
+            format!("{err:?}").contains("badarg"),
+            "error must be badarg, got {err:?}",
+        );
+    }
+
+    #[test]
+    fn info_2_unknown_key_on_dead_table_returns_undefined() {
+        // OTP: ets:info(DeadRef, unknown_key) -> undefined (table is gone).
+        // Distinguish from the live-table-unknown-key case above.
+        let ets = make_ets();
+        // Return undefined for an atom name that was never registered.
+        let res = shim_info_2(
+            &caller_pid(),
+            &[atom_arg("never_existed_xyz"), atom_arg("no_such_key")],
+            &ets,
+        )
+        .expect("ets:info on missing table must not raise");
+        assert!(
+            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"),
+            "dead-table unknown-key path must return `undefined`, got {res:?}",
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ets:info(T, id) -- returns the reference tid, not an integer
+    //
+    // OTP 27+: the `id` info key returns the same reference term that
+    // `ets:new/2` returned -- a `#Ref<...>` that satisfies `is_reference/1`.
+    // Previously DREAM was returning `Term::int(self.id as i64)` (the internal
+    // numeric `TableId`), so `is_reference(ets:info(T, id))` returned `false`.
+    //
+    // OTP source: `erl_db.c::ets_info_2` `am_id` case: `RETVAL(tb->common.id)`
+    // where `tb->common.id` is the magic-ref tid (the same atom/ref the BIF
+    // returned to the caller). Verified on OTP 29.0.1:
+    //   T = ets:new(t,[]), true = is_reference(ets:info(T, id)), T =:= ets:info(T, id).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn info_2_id_returns_reference_tid_not_integer() {
+        // OTP: ets:info(T, id) =:= T (the same reference) and is_reference/1.
+        // Before fix: returned an integer (the internal numeric table id).
+        let ets = make_ets();
+        let tid = shim_new_2(
+            &caller_pid(),
+            &[atom_arg("t"), list_arg(vec![atom_arg("set")])],
+            &ets,
+        )
+        .expect("ets:new/2 must succeed");
+        // The tid returned by new/2 must be a reference (N5 / magic-ref).
+        assert!(
+            matches!(tid.view(), ReprView::Ref(_)),
+            "ets:new/2 must return a reference tid, got {tid:?}",
+        );
+        let id_info = shim_info_2(&caller_pid(), &[tid.clone(), atom_arg("id")], &ets)
+            .expect("ets:info(T, id) must succeed");
+        // Must be a reference (is_reference(ets:info(T, id)) =:= true).
+        assert!(
+            matches!(id_info.view(), ReprView::Ref(_)),
+            "ets:info(T, id) must return a reference, got {id_info:?}",
+        );
+        // Must be the same reference as the tid (T =:= ets:info(T, id)).
+        assert_eq!(
+            tid, id_info,
+            "ets:info(T, id) must equal the table tid (T =:= ets:info(T, id))",
+        );
+    }
 }

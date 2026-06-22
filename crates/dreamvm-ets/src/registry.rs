@@ -303,7 +303,14 @@ impl EtsRegistry {
         // named-table return is the atom name, handled at the BIF shim).
         let er = mint_local_ref();
         self.ref_to_id.insert(er.clone(), id);
-        self.tid_refs.insert(id, Term::reference(DreamRef::new(er)));
+        let tid_term = Term::reference(DreamRef::new(er));
+        self.tid_refs.insert(id, tid_term.clone());
+
+        // Store the tid reference inside the table so `ets:info(T, id)` can
+        // return it directly. OTP `erl_db.c::ets_info_2` `am_id` case:
+        // `RETVAL(tb->common.id)` -- the same magic ref the BIF returned.
+        let arc = self.tables.get(&id).expect("just inserted");
+        arc.write().unwrap().set_tid_ref(tid_term);
 
         Ok(id)
     }
@@ -1025,13 +1032,22 @@ impl EtsRegistry {
         Ok(vec_to_list(pairs))
     }
 
-    /// Return the value for a specific info key, or atom `undefined`.
+    /// Return the value for a specific info key, or `Err(EtsError::BadArg)` for
+    /// an unknown key on a live table.
     ///
-    /// OTP source: `erl_db.c::ets_info_2`.
+    /// OTP `erl_db.c::ets_info_2` dispatches on a fixed set of known atoms. Any
+    /// atom not in that set falls through to `BIF_ERROR(BADARG)`. Two distinct
+    /// cases:
+    ///   - table does not exist -> `Err(EtsError::NoSuchTable)` (caller maps to
+    ///     atom `undefined`; see `shim_info_2`)
+    ///   - table exists + unknown key -> `Err(EtsError::BadArg)` -> `badarg`
+    ///
+    /// Verified on OTP 29.0.1:
+    ///   T = ets:new(t,[]), catch ets:info(T, no_such_key) -> {'EXIT',{badarg,...}}
     pub fn info_item(&self, tid: &Term, _caller: &ErlPid, key: &str) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
-        Ok(t.info_item(key).unwrap_or_else(|| atom_term("undefined")))
+        t.info_item(key).ok_or(EtsError::BadArg)
     }
 
     // -----------------------------------------------------------------------

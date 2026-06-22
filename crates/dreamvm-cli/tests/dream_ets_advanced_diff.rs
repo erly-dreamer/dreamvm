@@ -368,6 +368,20 @@ errors() ->
     p("empty_matchspec", fun() ->
         T = ets:new(t, [set]), ets:insert(T, {a, 1}),
         ets:select(T, [])
+    end),
+    %% ets:info/2 with an unknown key on a LIVE table must raise badarg.
+    %% OTP `erl_db.c::ets_info_2` switches on a fixed atom set; any atom not
+    %% in that set falls through to BIF_ERROR(BADARG). Regression lock:
+    %% DREAM was previously returning `undefined` (the dead-table sentinel)
+    %% instead of raising badarg.
+    p("info2_bad_key_badarg", fun() ->
+        T = ets:new(t, [set]),
+        ets:info(T, no_such_ets_info_key_xyz)
+    end),
+    %% ets:info/2 on a dead table returns `undefined` (not badarg) for ANY key,
+    %% including unknown ones -- distinct from the live-table case above.
+    p("info2_dead_table_undefined", fun() ->
+        ets:info(no_table_named_like_this_xyz_abc, size)
     end).
 
 %% ---- N5 (ADR 0013 section 3): magic references ----
@@ -395,6 +409,14 @@ magic_refs() ->
     p("compiled_ms_run", fun() ->
         MS = ets:match_spec_compile([{'$1', [{'>', '$1', 1}], ['$1']}]),
         ets:match_spec_run([1, 2, 3], MS)
+    end),
+    %% ets:info(T, id) must return the same reference that ets:new/2 returned
+    %% (OTP 27+: `tb->common.id` is the magic ref). Regression lock: DREAM was
+    %% returning an integer (the internal numeric TableId) instead.
+    p("info_id_is_ref", fun() ->
+        T = ets:new(t, []),
+        Id = ets:info(T, id),
+        {is_reference(Id), Id =:= T}
     end).
 "#;
 
@@ -457,8 +479,10 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 /// `not_a_list` / `5` must raise `badarg`, not silently succeed as a bare
 /// expression). It also pins `select_replace/2` atomicity, `update_counter`
 /// threshold wrap/clamp, `ordered_set` mixed-type iteration order, the chunked
-/// `select/3` + `match/3` + `match_object/3` continuation drain, and `fun2ms`
-/// match-spec compilation through `select/2`.
+/// `select/3` + `match/3` + `match_object/3` continuation drain, `fun2ms`
+/// match-spec compilation through `select/2`, `ets:info/2` bad-key badarg
+/// (live table + unknown key must raise, not return `undefined`), and
+/// `ets:info(T, id)` returning the reference tid (not an integer).
 #[test]
 fn dream_ets_advanced_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {

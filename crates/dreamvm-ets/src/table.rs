@@ -554,6 +554,22 @@ pub struct Table {
     /// atom.
     pub(crate) id: u64,
 
+    /// The externally-visible reference tid.
+    ///
+    /// OTP 27+: the tid returned by `ets:new/2` and by `ets:info(T, id)` is
+    /// a magic reference (`#Ref<...>`), not an integer. `is_reference(T)` is
+    /// `true`; `is_integer(T)` is `false`. `ets:info(T, id)` must return the
+    /// SAME reference as `ets:new/2` returned.
+    ///
+    /// OTP source: `erl_db.c::make_tid` / `ets_info_2` `am_id` case:
+    ///   `RETVAL(tb->common.id)` where `tb->common.id` is the magic-ref.
+    /// Verified on OTP 29.0.1:
+    ///   T = ets:new(t,[]), T =:= ets:info(T, id), is_reference(ets:info(T, id)).
+    ///
+    /// The value is `None` only for tables created directly in unit tests
+    /// (before the registry mint is available). The registry always sets this.
+    pub(crate) tid_ref: Option<Term>,
+
     /// The table's creation-name: the `ets:new/2` first arg, recorded for
     /// EVERY table as the `ets:info(T, name)` value (updated by `rename/2`).
     /// This is metadata only -- by-name LOOKUP lives in `EtsRegistry::named`,
@@ -680,6 +696,12 @@ fn now_micros() -> u128 {
 
 impl Table {
     /// Create a new table with the given id, owner, and options.
+    ///
+    /// `tid_ref` is `None` here; the registry sets it immediately after
+    /// calling `new()` via `Table::set_tid_ref`, once it has minted the
+    /// reference. Unit tests that do not go through the registry leave it
+    /// `None` (the fallback in `info_items` reports the integer id instead,
+    /// which is acceptable for unit-level tests that never call `ets:info`).
     pub(crate) fn new(id: u64, name: Option<Term>, owner: ErlPid, opts: TableOptions) -> Self {
         let backend = match opts.table_type {
             TableType::Set | TableType::Bag | TableType::DuplicateBag => {
@@ -689,12 +711,20 @@ impl Table {
         };
         Self {
             id,
+            tid_ref: None,
             name,
             owner,
             options: opts,
             inner: RwLock::new(backend),
             fixation: Mutex::new(Fixation::default()),
         }
+    }
+
+    /// Store the externally-visible reference tid minted by the registry.
+    ///
+    /// Called once immediately after table creation; see [`Table::tid_ref`].
+    pub(crate) fn set_tid_ref(&mut self, r: Term) {
+        self.tid_ref = Some(r);
     }
 
     // -----------------------------------------------------------------------
@@ -1689,8 +1719,17 @@ impl Table {
         };
         // `ets:info(T, owner)` -- the owning process pid.
         let owner_term = pid_term(self.owner.clone());
-        // `ets:info(T, id)` -- the numeric table identifier.
-        let id_term = Term::int(self.id as i64);
+        // `ets:info(T, id)` -- the externally-visible reference tid.
+        //
+        // OTP 27+: `ets:info(T, id)` returns the same magic reference that
+        // `ets:new/2` returned (`tb->common.id` in `erl_db.c`). It satisfies
+        // `is_reference/1` and compares `=:=` to the tid. DREAM's `tid_ref`
+        // is set by the registry right after table creation; fall back to the
+        // integer id only for unit-test tables that bypass the registry.
+        let id_term = self
+            .tid_ref
+            .clone()
+            .unwrap_or_else(|| Term::int(self.id as i64));
         // `ets:info(T, node)` -- the node the table lives on.
         let node_term = Term::atom(self.owner.node().clone());
         // `ets:info(T, memory)` -- the table's memory footprint in *words*.
