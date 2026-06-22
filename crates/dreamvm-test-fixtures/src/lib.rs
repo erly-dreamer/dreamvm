@@ -345,6 +345,15 @@ static RECV_MARKER_TEST_BEAM: &[u8] = include_bytes!("../fixtures/recv_marker_te
 static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.beam");
 
 // ---------------------------------------------------------------------------
+// N5 (ADR 0013 section 3): magic-reference conformance fixture.
+// Exercises is_reference/1 on the unnamed-table tid and on a compiled
+// match-spec handle (ets:match_spec_compile/1), plus the round-trip that
+// both remain usable for their respective ets:*/N operations.
+// ---------------------------------------------------------------------------
+
+static ETS_MAGIC_REF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_magic_ref_test.beam");
+
+// ---------------------------------------------------------------------------
 // #54 chunk 7: receive-park inside ets:foldl regression pin.
 // The closure does `receive after 0` on every element, exercising the
 // trap+resume substrate (PendingApplyFun + WaitingForTimeout) that replaced
@@ -1790,6 +1799,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "map_enum_tuplekey" => MAP_ENUM_TUPLEKEY_BEAM,
         // v0.4 A5 fix-pass: ETS basic round-trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
+        // N5 (ADR 0013 section 3): unnamed tid + compiled match-spec as references.
+        "ets_magic_ref_test" => ETS_MAGIC_REF_TEST_BEAM,
         // #54 chunk 7: receive-park inside ets:foldl.
         "ets_foldl_receive_park_test" => ETS_FOLDL_RECEIVE_PARK_TEST_BEAM,
         // GAP-11: ets:foldl deep-callback record-accumulator threading.
@@ -2252,6 +2263,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ets_foldl_deep_acc_test",
         "ets_foldl_receive_park_test",
         "ets_foldl_tail_call_resume_test",
+        "ets_magic_ref_test",
         "eunit_framework_driver",
         "exc_sweep",
         "exceptions",

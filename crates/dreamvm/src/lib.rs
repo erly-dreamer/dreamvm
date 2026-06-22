@@ -1814,6 +1814,54 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // N5 (ADR 0013 section 3): magic-reference conformance
+    //
+    // ets:new/2 (unnamed) must return a reference tid (is_reference(T) =:= true).
+    // ets:match_spec_compile/1 must return a reference (is_reference(MS) =:= true)
+    // and ets:is_compiled_ms/1 must return true for the compiled form.
+    // Both must still be usable for all the relevant ets:* operations.
+    //
+    // OTP source: `erts/emulator/beam/erl_db.c::make_tid` (tid as magic ref),
+    // `erl_db.c::ets_match_spec_compile_1` (compiled MS as magic-binary ref).
+    // OTP 29.0.1 verification:
+    //   is_reference(ets:new(t, [])) =:= true
+    //   is_reference(ets:match_spec_compile([{'_',[],[true]}])) =:= true
+    //   ets:is_compiled_ms(ets:match_spec_compile([{'_',[],[true]}])) =:= true
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ets_magic_ref_n5_conformance() {
+        // N5 (ADR 0013 section 3): unnamed tid is a reference; compiled
+        // match-spec is a reference; both are operationally usable.
+        //
+        // The fixture `ets_magic_ref_test:run/0` asserts:
+        //   true  = is_reference(Tid)          -- unnamed tid is a ref
+        //   false = is_integer(Tid)             -- not an integer
+        //   true  = is_reference(CompiledMS)    -- compiled MS is a ref
+        //   true  = ets:is_compiled_ms(CompiledMS)
+        //   false = ets:is_compiled_ms(raw_spec_list)
+        //   [true,true,true] = ets:match_spec_run([1,2,3], CompiledMS)
+        //   (plus insert/lookup/member/delete round-trips via the ref tid)
+        // Returns `pass` on all assertions green; badmatch-crashes otherwise.
+        //
+        // Differential oracle: OTP 29.0.1 returns `pass` for the same source.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ets_magic_ref_test"))
+            .expect("ets_magic_ref_test.beam must load and lower to IR");
+
+        let result = vm
+            .run_scheduled("ets_magic_ref_test", "run", &[])
+            .expect("ets_magic_ref_test:run/0 must complete without error");
+
+        assert_eq!(
+            result,
+            atom_term(&vm, "pass"),
+            "ets_magic_ref_test:run/0 must return `pass`, got: {:?}",
+            result
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // G1b: OTP behaviour end-to-end (gen_server start_link/call/cast/stop)
     //
     // These tests run the full gen_server lifecycle via `Vm::run_scheduled`.

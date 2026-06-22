@@ -85,6 +85,7 @@ main(_) ->
     table_info(),
     fun2ms_select(),
     errors(),
+    magic_refs(),
     halt(0).
 
 %% Print one normalised result line. Exceptions collapse to {error,Reason}
@@ -367,6 +368,33 @@ errors() ->
     p("empty_matchspec", fun() ->
         T = ets:new(t, [set]), ets:insert(T, {a, 1}),
         ets:select(T, [])
+    end).
+
+%% ---- N5 (ADR 0013 section 3): magic references ----
+%% OTP 27+: unnamed ets:new/2 tid is a reference; compiled match-spec from
+%% ets:match_spec_compile/1 is a reference; is_compiled_ms/1 recognises it.
+magic_refs() ->
+    p("tid_is_reference", fun() ->
+        T = ets:new(t, []),
+        {is_reference(T), is_integer(T)}
+    end),
+    p("tid_ref_round_trip", fun() ->
+        T = ets:new(t, [set, public]),
+        ets:insert(T, {k, 99}),
+        [{k, V}] = ets:lookup(T, k),
+        V
+    end),
+    p("compiled_ms_is_reference", fun() ->
+        MS = ets:match_spec_compile([{'_', [], [true]}]),
+        {is_reference(MS), ets:is_compiled_ms(MS)}
+    end),
+    p("compiled_ms_false_for_raw", fun() ->
+        {ets:is_compiled_ms([{'_', [], [true]}]),
+         ets:is_compiled_ms(not_a_compiled_ms)}
+    end),
+    p("compiled_ms_run", fun() ->
+        MS = ets:match_spec_compile([{'$1', [{'>', '$1', 1}], ['$1']}]),
+        ets:match_spec_run([1, 2, 3], MS)
     end).
 "#;
 
