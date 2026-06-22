@@ -2111,6 +2111,65 @@ direction already settled.
 - **Centralize `dreamvm-test-fixtures` dev-dep** in `[workspace.dependencies]`
   (spans 13 crates + root). Mechanical; partial conversion is worse than none.
 
+### Mix/Elixir empirical loop (2026-06-22): dreamvm-cli divergences
+
+- **`elixir -e` / `mix run -e` with embedded newline fails with a
+  forward-compat parse error (D1).** When the shell passes a string
+  containing a literal `\n` as a `-e` argument (e.g. `$'line1\nline2'`),
+  `elixir_erl_flags` places it after `-extra` in the `erl_flags` Vec.
+  `erl_flags_to_vm_args_text` serialises the Vec to line-oriented
+  vm.args text but `vm_args_escape_arg` does NOT escape `\n`, so the
+  value splits across two vm.args lines. `parse_vm_args` then sees the
+  second fragment as a new line's first token -- which doesn't start
+  with `-` or `+` -- and raises `VmArgsError::MalformedFlag`. OTP has
+  no vm.args round-trip here; the flags are kept as a Vec. The correct
+  fix is to bypass the text round-trip: parse `erl_flags` directly as
+  `(flag, values)` pairs for the fields `projected_vm_args` and
+  `configure_init_args` need, or filter to only those flags before
+  serialising. Fix location: `crates/dreamvm-cli/src/daemon_cmd.rs`
+  `erl_flags_to_vm_args_text`/`vm_args_escape_arg` (or the callers:
+  `projected_vm_args`, `configure_init_args`). OTP reference: `erlexec`
+  keeps the argv Vec and does not serialise to vm.args text for this
+  path. Confirmed: `mix run --no-start -e $'IO.puts("line1")\nIO.puts("line2")'`
+  returns exit code 2 on DREAM, 0 on OTP. `crates/dreamvm-cli`.
+- **`erlang:system_info(schedulers)` and `schedulers_online` return 1
+  on DREAM; OTP returns CPU count (D9).** `scheduler_count` defaults to
+  `config.scheduler.scheduler_count.unwrap_or(1)` in `daemon_cmd.rs`.
+  OTP defaults to `nproc` (the host CPU count). Downstream effect:
+  `System.schedulers_online/0` returns 1, ExUnit sets `max_cases: 2`
+  (schedulers * 2) instead of the OTP default `max_cases: 64`, so
+  async test suites run serially and take 10-270x longer. The fix is to
+  read `num_cpus` (or `std::thread::available_parallelism`) when no
+  explicit `+S` flag is present. Fix location: `crates/dreamvm-cli`
+  `SchedulerSet::build` or the `scheduler_count` default in
+  `DaemonConfig`. Note: the `--erl '+S N'` workaround does NOT work
+  because `--erl` args are forwarded after `-extra` and reach the
+  Elixir runtime, not DREAM's VM flag parser.
+- **`erlang:halt/{0,1,2}` delivers DOWN to monitors before VM exits
+  (D28).** When a process calls `erlang:halt(0)` under DREAM's
+  halt-drain model, the calling process is terminated via
+  `DispatchStep::Halt` which exits it with `ExitReason::Normal`. This
+  causes the scheduler to deliver `{DOWN, Ref, process, Pid, normal}`
+  messages to any processes monitoring the caller. In OTP,
+  `erlang:halt` calls `erts_halt` which invokes `erts_exit` directly
+  -- no per-process exit occurs, so no DOWN messages are delivered.
+  Observable symptom: `elixir -e ':erlang.halt(0)'` emits
+  `** (EXIT from #PID<0.53.0>) normal` to stderr. Root cause: Elixir's
+  `Kernel.CLI.exec_fun` spawns a monitor on the eval process; when the
+  eval process exits "normally" via DREAM's halt-drain (instead of the
+  VM hard-exiting), the monitor parent receives `{:DOWN, ref, _, _,
+  :normal}` and calls `print_error({:EXIT, pid}, :normal, [])`.
+  The same prints `:init.stop()` does NOT trigger because `:init.stop`
+  follows the OTP shutdown path (init sends exit signals through the
+  supervision tree) rather than arming the halt-drain on the caller.
+  Fix location: `dreamvm-interp` `terminate_caller_at_halt_site` /
+  `dreamvm-sched` process exit path -- instead of exiting the halt
+  caller as `:normal`, suppress monitor DOWN delivery for the halt
+  path, or route halt through a fast-exit that bypasses the normal
+  monitor-teardown path. This is deeper than GAP-12 (which handles the
+  caller-process slot end); requires the scheduler to recognise that a
+  halt-caller's exit should NOT propagate DOWN to monitors.
+
 ### Cleanups / low
 
 - **Remaining RSA-PSS gaps** (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md, X}`
@@ -2698,6 +2757,26 @@ surface`):
   immune. `term_to_binary` of atom-keyed maps produces different bytes from
   OTP in theory, but Plug.Crypto tokens are cross-VM compatible (the binary
   encodes order explicitly; decode rebuilds faithfully).
+
+Round 4 landed 2026-06-22. Mix/Elixir empirical loop vs OTP 29.0.1 +
+Elixir 1.20.0-rc.6, single-node, real hex deps (jason 1.4, decimal 2.1).
+- **PASS -- broad surface:** `mix deps.get`, `mix compile`, `mix test`
+  (20/20 including async, on_exit, assert_raise, capture_io,
+  capture_log, start_supervised, @tag/@moduletag exclusion, doctests),
+  `mix format --check-formatted`, `mix run -e` (single-line), GenServer/
+  Supervisor/DynamicSupervisor lifecycle (restart, kill/restart),
+  Registry (unique), Application env (put/get/delete/fetch_env!),
+  Stream (filter/map/take/iterate/unfold), Task.async_stream,
+  Process dictionary (put/get/delete/get_keys), :io.format / :io_lib,
+  DateTime/NaiveDateTime, term_to_binary round-trips, binary_to_atom,
+  :code.all_loaded, timeout patterns (receive after, GenServer timeout).
+- **Confirmed divergences (filed above):** D1 (`elixir -e` multiline
+  fails), D9 (`schedulers`/`schedulers_online` returns 1, ExUnit
+  max_cases = 2 not 64), D28 (`erlang:halt` emits spurious
+  `** (EXIT from #PID) normal` to stderr via monitor DOWN delivery).
+- **Known non-bugs confirmed:** SortedMap atom-key ordering in JSON
+  encode (`Jason.encode(%{name: ..., age: ...})` key order differs from
+  OTP) -- already documented. String-keyed map output matches OTP.
 
 ## 5. OTP-version-bump dry run
 Run all DREAM tests against the next OTP minor; surface every
