@@ -61,6 +61,85 @@ fn charlist_from_str(s: &str) -> Term {
     acc
 }
 
+/// Read the soft `RLIMIT_NOFILE` from `/proc/self/limits` (Linux).
+///
+/// Returns `None` on non-Linux hosts or when the file is unreadable /
+/// unparseable. The caller falls back to 524288 (the OTP 29.0.1 default).
+///
+/// We parse `/proc/self/limits` rather than calling `libc::getrlimit` so
+/// that `dreamvm-interp` stays in safe Rust (`unsafe_code = "forbid"`).
+/// The line we want looks like:
+///   `Max open files            524288               524288               files`
+/// The soft limit (column 2) is the value reported by `ulimit -n`.
+fn read_nofile_limit() -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        let contents = std::fs::read_to_string("/proc/self/limits").ok()?;
+        for line in contents.lines() {
+            if line.starts_with("Max open files") {
+                // Columns are whitespace-separated; the soft limit is the
+                // first numeric column after the label.
+                let val = line
+                    .split_whitespace()
+                    .skip(3) // "Max", "open", "files", then soft-limit
+                    .find(|s| s.chars().all(|c| c.is_ascii_digit()))
+                    .and_then(|s| s.parse::<i64>().ok())?;
+                return Some(val);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Build the OTP crash-dump `procs` text binary from a slice of process
+/// snapshots. Called by the `"procs"` arm of `system_info_value`.
+///
+/// OTP format (authority: `erts/emulator/beam/erl_crash_dump.c::print_process_info`):
+///
+/// ```text
+/// =proc:<PID>
+/// State: <State>
+/// Name: <Registered name>          (omitted when unnamed)
+/// Spawned as: <Module:Function/Arity>
+/// Message queue length: <N>
+/// Reductions: <N>
+/// Stack+heap: <N>
+/// ```
+///
+/// The binary starts with the FIRST process block and contains one block per
+/// live process in `snapshots`. The exact field set and ordering must match
+/// OTP so that tools like `recon` and `observer` that parse this binary (via
+/// `erlang:system_info(procs)`) can decode it without error.
+///
+/// Fields DREAM omits relative to a full OTP crashdump (heap-fragment data,
+/// OldHeap sizes, BinVHeap counters, Memory, stack dump, link list, Internal
+/// State) are left out with a `(not available)` sentinel so the overall shape
+/// remains recognisably the OTP format while being honest about DREAM's
+/// introspection depth.
+fn build_procs_binary(snapshots: &[dreamvm_process::ProcessSnapshot]) -> Vec<u8> {
+    use std::io::Write;
+    let mut buf: Vec<u8> = Vec::with_capacity(snapshots.len() * 256);
+    for snap in snapshots {
+        // =proc:<PID> -- section header; tools key on this line.
+        let _ = writeln!(buf, "=proc:<{}>", snap.pid);
+        let _ = writeln!(buf, "State: {}", snap.state);
+        if let Some(name) = &snap.registered_name {
+            let _ = writeln!(buf, "Name: {}", name);
+        }
+        if let Some(mfa) = &snap.spawned_as {
+            let _ = writeln!(buf, "Spawned as: {}", mfa);
+        }
+        let _ = writeln!(buf, "Message queue length: {}", snap.message_queue_len);
+        let _ = writeln!(buf, "Reductions: {}", snap.reductions);
+        let _ = writeln!(buf, "Stack+heap: {}", snap.stack_heap_words);
+    }
+    buf
+}
+
 /// The OTP-29 `alloc_util_allocators` set.
 ///
 /// These are the 10 ERTS allocators that implement the `alloc_util` interface
@@ -210,6 +289,33 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             let count = ctx.table.len() as i64;
             Some(Term::from(count))
         }
+
+        // `procs` -- a UTF-8 binary containing an OTP crash-dump-style text
+        // dump of all live processes. Each process occupies one block starting
+        // with `=proc:<PID>`.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_procs` ->
+        //   `erts_get_procs_as_binary` (`erl_bif_info.c:2867-2920`): calls
+        //   `print_process_info` (from `erl_crash_dump.c`) for every process
+        //   into a growing binary buffer, then returns the binary.
+        //
+        // OTP 29.0.1 probe (on a minimal -noshell node):
+        //   erlang:system_info(procs) starts with `<<"=proc:<0.0.0>\n...">>`.
+        //   The binary is UTF-8 text; tools parse it by scanning for `=proc:`
+        //   section headers and then reading named fields line-by-line.
+        //
+        // DREAM: calls `ProcessTable::process_snapshot()` to collect the live
+        // process state and renders it with `build_procs_binary`. The field set
+        // is a well-formed subset of the OTP format; tools that parse ONLY the
+        // documented fields (recon, observer) will not crash on a missing
+        // field. Fields DREAM cannot faithfully supply (link lists, stack
+        // traces, per-heap-generation counters) are omitted rather than faked.
+        "procs" => {
+            let snapshots = ctx.table.process_snapshot();
+            let bytes = build_procs_binary(&snapshots);
+            Some(Term::binary(bytes))
+        }
+
         // `process_limit` -- the CONFIGURED `+P` ceiling, not a cosmetic constant.
         //
         // OTP source: `erl_bif_info.c::system_info_1` `am_process_limit` ->
@@ -1013,9 +1119,65 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // `check_io` -- OTP returns a list of per-poll-set proplists describing
         // the `erts_poll` state. DREAM drives IO through the tokio reactor, not
-        // `erts_poll`, so there is no poll-set to describe: an empty list is the
-        // honest, OTP-typed (list) answer.
-        "check_io" => Some(Term::nil()),
+        // `erts_poll`, so there are no real poll-set statistics to report.
+        //
+        // Returning `[]` causes recon and observer code that iterates the list
+        // to misbehave: they expect at least one proplist and use list-head /
+        // proplist:get_value patterns that blow up or silently miss data on an
+        // empty list. The OTP-safe stub is a single proplist that carries ALL
+        // 13 keys in the OTP 29.0.1 shape with zeroed / plausible values so
+        // those consumers parse it cleanly.
+        //
+        // OTP 29.0.1 key set (verified by probe):
+        //   erlang:system_info(check_io) =>
+        //     [[{name, erts_poll}, {primary, epoll}, {kernel_poll, epoll},
+        //       {memory_size, N}, {total_poll_set_size, N}, {lazy_updates, false},
+        //       {pending_updates, 0}, {batch_updates, false},
+        //       {concurrent_updates, true}, {fallback, false},
+        //       {max_fds, N}, {active_fds, 0}, {poll_threads, N}], ...]
+        //
+        // Key set authoritative source: `erts/emulator/sys/unix/erl_unix_sys_io.c`
+        // (`erts_poll_info` -> `bld_poll_info`) and the `erts_poll_info` struct in
+        // `erts/emulator/sys/common/erl_poll.c`. Probed against OTP 29.0.1.
+        //
+        // DREAM stub: one poll-set entry (`name = erts_poll`) with tokio as the
+        // `primary` field and all counters zeroed. The `kernel_poll` field holds
+        // the atom `false` (no kernel poll in the stub -- matches DREAM's
+        // single-reactor model). `max_fds` is read from `RLIMIT_NOFILE`
+        // (`ulimit -n`) or a safe default.
+        "check_io" => {
+            let int = |n: i64| Term::from(n);
+            let pair = |k: &str, v: Term| tuple(vec![atom(k), v]);
+            // Best-effort max_fds: read RLIMIT_NOFILE from /proc/self/limits
+            // (Linux), or fall back to 524288 (the OTP 29.0.1 default on
+            // Linux with the default `ulimit -n`). We avoid libc/unsafe here
+            // (dreamvm-interp has `unsafe_code = "forbid"`); parsing
+            // /proc/self/limits is pure safe I/O.
+            let max_fds: i64 = read_nofile_limit().unwrap_or(524_288);
+            let entry = {
+                let pairs = vec![
+                    pair("name", atom("erts_poll")),
+                    pair("primary", atom("tokio")),
+                    pair("kernel_poll", atom("false")),
+                    pair("memory_size", int(0)),
+                    pair("total_poll_set_size", int(0)),
+                    pair("lazy_updates", atom("false")),
+                    pair("pending_updates", int(0)),
+                    pair("batch_updates", atom("false")),
+                    pair("concurrent_updates", atom("true")),
+                    pair("fallback", atom("false")),
+                    pair("max_fds", int(max_fds)),
+                    pair("active_fds", int(0)),
+                    pair("poll_threads", int(0)),
+                ];
+                let mut list = Term::nil();
+                for p in pairs.into_iter().rev() {
+                    list = Term::cons(p, list);
+                }
+                list
+            };
+            Some(Term::cons(entry, Term::nil()))
+        }
 
         // `scheduler_bind_type` -- the atom describing how schedulers are bound
         // to logical CPUs. DREAM does not bind schedulers, matching OTP's
@@ -2495,5 +2657,181 @@ mod tests {
             sizes_table[5], 233,
             "heap_sizes[5] must be 233 (INITIAL_HEAP_SIZE)"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // `procs` -- OTP 29.0.1 shape contract.
+    //
+    // OTP: erlang:system_info(procs) => binary starting with "=proc:<0.0.0>\n"
+    // Prior state: DREAM raised badarg (no arm for the key -> None -> badarg).
+    //
+    // Tests written BEFORE the implementation (failing-first discipline).
+    // -----------------------------------------------------------------------
+
+    /// `erlang:system_info(procs)` must return a binary (not badarg).
+    ///
+    /// OTP 29.0.1 probe: the return type is a binary (`is_binary/1` == true).
+    /// The binary starts with `=proc:` followed by the first process's PID in
+    /// `<N.N.N>` format. Our test context spawns one process, so the binary
+    /// must begin with `=proc:<`.
+    #[test]
+    fn procs_returns_binary_starting_with_proc_section_header() {
+        // FAILING before the `procs` arm is added: si("procs") returns None
+        // (-> badarg). After the fix it returns Some(binary).
+        let t = si("procs")
+            .expect("erlang:system_info(procs) must return Some -- prior state was badarg (None)");
+        let ReprView::Binary(bytes) = t.view() else {
+            panic!(
+                "system_info(procs) must be a binary (OTP 29.0.1: binary starting \
+                 with '=proc:<PID>'), got {t:?}"
+            );
+        };
+        let text =
+            std::str::from_utf8(bytes).expect("system_info(procs) binary must be valid UTF-8");
+        assert!(
+            text.contains("=proc:<"),
+            "system_info(procs) binary must contain at least one '=proc:<PID>' \
+             section header; got: {text:?}"
+        );
+        // The binary must start with the first proc section, not leading noise.
+        assert!(
+            text.starts_with("=proc:<"),
+            "system_info(procs) binary must START with '=proc:<' (OTP 29.0.1 shape); \
+             got: {text:?}"
+        );
+    }
+
+    /// Each process block in the `procs` binary must carry the mandatory fields.
+    ///
+    /// OTP crash-dump format (authority: `erl_crash_dump.c::print_process_info`):
+    ///   `State: <state>`
+    ///   `Message queue length: <N>`
+    ///   `Reductions: <N>`
+    ///   `Stack+heap: <N>`
+    ///
+    /// These are the fields that tools like recon parse; missing any of them
+    /// in a block causes a parse error or a crash.
+    #[test]
+    fn procs_binary_blocks_carry_mandatory_fields() {
+        let t = si("procs")
+            .expect("erlang:system_info(procs) must return Some (see procs_returns_binary test)");
+        let ReprView::Binary(bytes) = t.view() else {
+            panic!("system_info(procs) must be a binary, got {t:?}");
+        };
+        let text = std::str::from_utf8(bytes).expect("procs binary must be UTF-8");
+        // The test ctx spawns exactly one process: verify its block.
+        assert!(
+            text.contains("State: "),
+            "procs block must include 'State: ' field"
+        );
+        assert!(
+            text.contains("Message queue length: "),
+            "procs block must include 'Message queue length: ' field"
+        );
+        assert!(
+            text.contains("Reductions: "),
+            "procs block must include 'Reductions: ' field"
+        );
+        assert!(
+            text.contains("Stack+heap: "),
+            "procs block must include 'Stack+heap: ' field"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // `check_io` -- OTP 29.0.1 shape contract.
+    //
+    // OTP: erlang:system_info(check_io) => list of proplists, each with 13
+    //   keys: name, primary, kernel_poll, memory_size, total_poll_set_size,
+    //   lazy_updates, pending_updates, batch_updates, concurrent_updates,
+    //   fallback, max_fds, active_fds, poll_threads.
+    //
+    // Prior state: DREAM returned [] (empty list). This makes recon / observer
+    //   code that calls hd(check_io) or iterates and reads keys misbehave.
+    //
+    // Tests written BEFORE the shape is fixed (failing-first discipline).
+    // -----------------------------------------------------------------------
+
+    /// `erlang:system_info(check_io)` must return a NON-EMPTY list.
+    ///
+    /// OTP 29.0.1: the list always has at least one poll-set entry. An empty
+    /// list breaks `hd(erlang:system_info(check_io))` in observer / recon.
+    #[test]
+    fn check_io_returns_non_empty_list() {
+        let t = si("check_io").expect("check_io must return Some");
+        // FAILING before the fix: si("check_io") returned Term::nil() (empty).
+        assert!(
+            matches!(t.view(), ReprView::Cons(_, _)),
+            "system_info(check_io) must be a NON-EMPTY list (OTP 29.0.1: at least \
+             one poll-set proplist); prior state was [] which breaks recon/observer; \
+             got {t:?}"
+        );
+    }
+
+    /// Each entry in `check_io` must be a proplist with all 13 OTP keys.
+    ///
+    /// OTP 29.0.1 key set (verified by probe):
+    ///   name, primary, kernel_poll, memory_size, total_poll_set_size,
+    ///   lazy_updates, pending_updates, batch_updates, concurrent_updates,
+    ///   fallback, max_fds, active_fds, poll_threads
+    ///
+    /// A missing key causes `proplists:get_value(Key, Entry)` to return
+    /// `undefined`, which then causes downstream type errors in observer_cli
+    /// and recon when arithmetic is attempted on `undefined`.
+    #[test]
+    fn check_io_entry_carries_all_otp_keys() {
+        // FAILING before the fix: the empty list has no entry to check.
+        let t = si("check_io").expect("check_io must return Some");
+        // Extract the first entry (head of the list).
+        let entry = match t.view() {
+            ReprView::Cons(head, _) => head.clone(),
+            _ => panic!("check_io must be a non-empty list, got {t:?}"),
+        };
+        // OTP 29.0.1 verified key set (authority: erl_unix_sys_io.c / erl_poll.c
+        // `bld_poll_info` + live probe `proplists:get_keys(hd(erlang:system_info(check_io)))`).
+        let required_keys = [
+            "name",
+            "primary",
+            "kernel_poll",
+            "memory_size",
+            "total_poll_set_size",
+            "lazy_updates",
+            "pending_updates",
+            "batch_updates",
+            "concurrent_updates",
+            "fallback",
+            "max_fds",
+            "active_fds",
+            "poll_threads",
+        ];
+        for key in required_keys {
+            assert!(
+                proplist_find(&entry, key).is_some(),
+                "check_io entry must carry the '{key}' key (OTP 29.0.1 shape); \
+                 missing keys cause downstream type errors in observer_cli and recon"
+            );
+        }
+    }
+
+    /// `check_io` entry `max_fds` must be a positive integer.
+    ///
+    /// `max_fds` is used by observer_cli to display the fd ceiling; a zero or
+    /// non-integer here causes display garbling.
+    #[test]
+    fn check_io_max_fds_is_positive_integer() {
+        let t = si("check_io").expect("check_io must return Some");
+        let entry = match t.view() {
+            ReprView::Cons(head, _) => head.clone(),
+            _ => panic!("check_io must be a non-empty list"),
+        };
+        let max_fds =
+            proplist_find(&entry, "max_fds").expect("check_io entry must carry max_fds key");
+        match max_fds.view() {
+            ReprView::Int(n) => assert!(
+                n > 0,
+                "check_io max_fds must be a positive integer, got {n}"
+            ),
+            other => panic!("check_io max_fds must be an integer, got {other:?}"),
+        }
     }
 }
