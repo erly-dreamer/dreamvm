@@ -6,10 +6,48 @@
 //! API the daemon boot path calls. The override is a process-global, so the
 //! whole precedence lifecycle runs inside a single serial test to keep the
 //! ordering deterministic without a mutex.
+//!
+//! ## Differential oracle
+//!
+//! `otp_native_name_encoding()` probes the pinned OTP 29.0.1 binary directly
+//! so the tests can assert DREAM matches OTP rather than hard-coding a value.
+//! The auto-detect path must use `locale charmap` (same path OTP uses via
+//! `setlocale(LC_CTYPE, "") + nl_langinfo(CODESET)`) so that a named-but-
+//! uninstalled locale (e.g. `LANG=en_US.UTF-8` with no locale files) returns
+//! `latin1` rather than `utf8`.
+
+use std::process::Command;
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry, NativeNameEncoding, set_native_name_encoding};
 use dreamvm_error::BifReturn;
 use dreamvm_term::ReprView;
+
+/// What OTP 29.0.1 reports for `file:native_name_encoding/0` on this system.
+///
+/// Runs `erl -noshell -eval 'io:format("~p~n",[file:native_name_encoding()]),halt()'`
+/// via `mise exec erlang --` to use the pinned toolchain. Returns `"utf8"` or
+/// `"latin1"`; panics if the probe fails.
+fn otp_native_name_encoding() -> String {
+    let out = Command::new("mise")
+        .args([
+            "exec",
+            "erlang",
+            "--",
+            "erl",
+            "-noshell",
+            "-eval",
+            "io:format(\"~p~n\",[file:native_name_encoding()]),halt()",
+        ])
+        .output()
+        .expect("mise exec erlang -- erl must be available");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let val = stdout.trim();
+    assert!(
+        val == "utf8" || val == "latin1",
+        "unexpected OTP native_name_encoding output: {stdout:?}"
+    );
+    val.to_owned()
+}
 
 fn lookup(module: &str, function: &str, arity: u32) -> &'static BifEntry {
     BIF_REGISTRY
@@ -32,15 +70,38 @@ fn native_name_encoding() -> String {
     }
 }
 
+/// Differential: `file:native_name_encoding/0` with no `+fn*` flag must match
+/// what OTP 29.0.1 reports on this system.
+///
+/// The auto-detect path must use `locale charmap` (which drives the same glibc
+/// `setlocale(LC_CTYPE, "") + nl_langinfo(CODESET)` path OTP uses) rather than
+/// checking env vars directly. On a system with broken locale files (e.g.
+/// `LANG=en_US.UTF-8` but locale data not installed), `locale charmap` returns
+/// `ANSI_X3.4-1968` and OTP returns `latin1`; an env-var check would wrongly
+/// return `utf8`.
+///
+/// This test is the oracle: if it fails, DREAM's auto-detect diverges from OTP.
 #[test]
-fn native_name_encoding_honours_the_boot_override() {
-    // (a) No flag (override unset) -> utf8 on a UTF-8 / unset Linux locale.
-    // This is the default that preserves DREAM's pre-flag behaviour.
+fn auto_detect_matches_otp_on_this_system() {
+    let expected = otp_native_name_encoding();
     set_native_name_encoding(None);
     assert_eq!(
         native_name_encoding(),
-        "utf8",
-        "no +fn* flag must report utf8 on Linux (unchanged default)"
+        expected,
+        "DREAM auto-detect must match OTP 29.0.1 (no +fn* flag)"
+    );
+}
+
+#[test]
+fn native_name_encoding_honours_the_boot_override() {
+    let otp_auto = otp_native_name_encoding();
+
+    // (a) No flag (override unset) -> matches OTP auto-detect on this system.
+    set_native_name_encoding(None);
+    assert_eq!(
+        native_name_encoding(),
+        otp_auto,
+        "no +fn* flag must report the same value OTP does on this system"
     );
 
     // (b) +fnl -> latin1.
@@ -51,23 +112,27 @@ fn native_name_encoding_honours_the_boot_override() {
     set_native_name_encoding(Some(NativeNameEncoding::Utf8));
     assert_eq!(native_name_encoding(), "utf8", "+fnu must report utf8");
 
-    // (d) +fna (Linux auto) resolves to utf8; the daemon resolves Auto to a
-    // concrete value before installing it, so the override carries Utf8 here.
-    set_native_name_encoding(Some(NativeNameEncoding::Utf8));
+    // (d) +fna (Linux auto) resolves to the same value OTP reports; the daemon
+    // resolves Auto to a concrete value before installing it.
+    set_native_name_encoding(Some(if otp_auto == "utf8" {
+        NativeNameEncoding::Utf8
+    } else {
+        NativeNameEncoding::Latin1
+    }));
     assert_eq!(
         native_name_encoding(),
-        "utf8",
-        "+fna on a UTF-8 Linux locale must report utf8"
+        otp_auto,
+        "+fna must match OTP auto-detect on this system"
     );
 
-    // (e) Precedence: a latin1 override beats the utf8 default; clearing it
-    // restores the default. Proves the override wins over auto-detect.
+    // (e) Precedence: an explicit override beats the auto-detect; clearing
+    // restores the auto-detect default.
     set_native_name_encoding(Some(NativeNameEncoding::Latin1));
     assert_eq!(native_name_encoding(), "latin1");
     set_native_name_encoding(None);
     assert_eq!(
         native_name_encoding(),
-        "utf8",
+        otp_auto,
         "clearing the override restores the auto-detect default"
     );
 }
