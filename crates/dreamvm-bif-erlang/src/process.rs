@@ -4696,10 +4696,12 @@ fn bif_process_info(
         // - `Running` -> `running`
         // - `Waiting` -> `waiting` (parked in receive)
         // - `TrapWaiting` / `ApplyFunWaiting` -> `waiting` (observable: parked)
-        // - `Hibernated` -> `suspended` (closest OTP equivalent; OTP uses `suspended`
-        //   only for explicitly `suspend_process`d processes, but `hibernate` leaves
-        //   the process in a deep-sleep with a minimal heap, which is the same
-        //   visible state as `suspended` from the observer's perspective)
+        // - `Hibernated` -> `waiting` (verified live against OTP 29.0.1: a
+        //   hibernated process reports `{status, waiting}` -- it is a deep-sleep
+        //   variant of waiting, NOT `suspended`. OTP reserves `suspended` for a
+        //   process under an explicit `erlang:suspend_process/1` hold, tracked by
+        //   the distinct `Suspended` arm below.)
+        // - `Suspended` -> `suspended` (an explicit `erlang:suspend_process/1` hold)
         // - `Exiting` / `Exited` -> not reached (process is not alive per `is_alive`
         //   guard at the top of this BIF; a cross-process read that races to reach
         //   here during the very short `Exiting` window returns `exiting`).
@@ -4715,8 +4717,9 @@ fn bif_process_info(
             ProcessStatus::Running => cached_atom!("running"),
             ProcessStatus::Waiting
             | ProcessStatus::TrapWaiting
-            | ProcessStatus::ApplyFunWaiting => cached_atom!("waiting"),
-            ProcessStatus::Hibernated | ProcessStatus::Suspended => cached_atom!("suspended"),
+            | ProcessStatus::ApplyFunWaiting
+            | ProcessStatus::Hibernated => cached_atom!("waiting"),
+            ProcessStatus::Suspended => cached_atom!("suspended"),
             ProcessStatus::Exiting(_) | ProcessStatus::Exited => cached_atom!("exiting"),
         };
         Ok(Term::tuple(vec![key, status_atom]))

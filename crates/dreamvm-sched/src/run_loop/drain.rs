@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use dreamvm_interp::{LatencyPolicy, ProcessImpl, process_has_live_frame_in_old};
+use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_live_frame_in_old};
 use dreamvm_ir::DreamModule;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResponse};
 use dreamvm_port::PortMessage;
@@ -477,21 +477,60 @@ impl Scheduler {
         }
     }
 
-    /// Serve parked `check_process_code` requests from scheduler-owned task
-    /// state.
+    /// Serve parked introspection requests from scheduler-owned task state,
+    /// for requests a target's own dispatch slot will never reach.
     ///
-    /// A process blocked in a trapping BIF cannot run the normal interpreter
-    /// serve point until that trap completes. Purge fan-out still needs its
-    /// frame scan, because the blocked task may hold continuations into an old
-    /// module. The scheduler owns the parked [`Task`] and can read its saved
-    /// [`ProcessImpl`] at the slot boundary, so it answers only
-    /// `CheckProcessCode` requests here and leaves ordinary `process_info`
-    /// introspection on the target-slot path.
+    /// Two classes of parked request are served here rather than at the
+    /// target's slot:
+    ///
+    /// 1. **`CheckProcessCode` (any status).** A process blocked in a trapping
+    ///    BIF cannot run the normal interpreter serve point until that trap
+    ///    completes. Purge fan-out still needs its frame scan, because the
+    ///    blocked task may hold continuations into an old module. The scheduler
+    ///    owns the parked [`Task`] and reads its saved [`ProcessImpl`] at the
+    ///    slot boundary. Served for ANY parked target (a plain `Waiting` target
+    ///    can serve at its own slot, but the purge orchestrator wakes it; the
+    ///    frame scan is status-independent, so answering here is also correct
+    ///    and avoids a wakeup round-trip).
+    ///
+    /// 2. **`process_info` snapshot / list keys for an OFF-SLOT target.** A
+    ///    `process_info(Pid, current_function | current_stacktrace | status |
+    ///    message_queue_len | ...)` (and the list form) on a target parked in
+    ///    `TrapWaiting` / `Hibernated` / `Suspended` would WEDGE the caller: the
+    ///    request is parked onto the target and the target woken, but none of
+    ///    those statuses ever reaches a dispatch slot (`TrapWaiting` is K1-pinned
+    ///    until its trap resolves -- which may be never, e.g. `gen_tcp:accept` at
+    ///    `infinity`; `Hibernated` / `Suspended` sit off the run queue), so the
+    ///    target never serves and the caller traps forever. The scheduler builds
+    ///    the snapshot from the saved task state via
+    ///    [`serve_parked_introspect_from_saved_state`] and serves it here.
+    ///
+    ///    A plain `Waiting` / `Runnable` / `Running` target is LEFT for the
+    ///    normal slot path: it reaches its slot and serves its own live state
+    ///    (the request was woken at park time). Only off-slot statuses are
+    ///    drained here, so the byte-for-byte normal path is unchanged for them.
+    ///
+    /// [`serve_parked_introspect_from_saved_state`]:
+    ///     dreamvm_interp::serve_parked_introspect_from_saved_state
     pub(super) fn serve_parked_check_process_code_requests(&mut self) {
         use dreamvm_resources::cross_sched::IntrospectItems;
 
         let pids: Vec<ErlPid> = self.table.iter_pids().collect();
         for pid in pids {
+            // Read the target's status to decide which non-CPC introspect
+            // requests are served off-slot here vs. left for its own slot. Only
+            // the off-slot statuses (which never reach a dispatch slot) are
+            // served from saved state; `Waiting` / `Runnable` / `Running` keep
+            // the normal target-slot path.
+            let off_slot = matches!(
+                self.table.get(&pid).map(|p| &p.status),
+                Some(
+                    ProcessStatus::TrapWaiting
+                        | ProcessStatus::Hibernated
+                        | ProcessStatus::Suspended
+                )
+            );
+
             let parked = {
                 let Some(proc) = self.table.get_mut(&pid) else {
                     continue;
@@ -503,7 +542,9 @@ impl Scheduler {
                 let mut parked = Vec::new();
                 let mut retained = Vec::new();
                 for req in proc.pending_introspect.drain(..) {
-                    if matches!(req.items, IntrospectItems::CheckProcessCode(_)) {
+                    let serve_here =
+                        matches!(req.items, IntrospectItems::CheckProcessCode(_)) || off_slot;
+                    if serve_here {
                         parked.push(req);
                     } else {
                         retained.push(req);
@@ -514,12 +555,79 @@ impl Scheduler {
             };
 
             for req in parked {
-                let IntrospectItems::CheckProcessCode(module) = &req.items else {
-                    unreachable!("only check_process_code requests are parked here");
+                let result = match &req.items {
+                    IntrospectItems::CheckProcessCode(module) => {
+                        self.check_process_code_from_task(&pid, module)
+                    }
+                    // Off-slot snapshot / list form: build the reply from the
+                    // saved task state without running the target.
+                    items => self.serve_introspect_from_task(&pid, items),
                 };
-                let result = self.check_process_code_from_task(&pid, module);
                 req.reply.deliver(result);
             }
+        }
+    }
+
+    /// Build a `process_info` snapshot / list reply for an OFF-SLOT parked
+    /// target (`TrapWaiting` / `Hibernated` / `Suspended`) from its saved task
+    /// state, via the shared interp builder.
+    ///
+    /// The GC counters and live reductions come from the layer-6 `Process`
+    /// (the same source the in-slot serve point uses). The `hibernated` flag
+    /// routes `current_function` / `current_location` / `current_stacktrace`
+    /// to OTP's `{erlang, hibernate, 3}` / `[]` contract for a hibernated
+    /// target (its saved frame is the resume MFA, not the BIF). A target with
+    /// no live task (a `Suspended` Rust-side process, say) degrades to the
+    /// frame-less fallback -- the same value the layer-6 BIF returns for a
+    /// non-frame-bearing process.
+    fn serve_introspect_from_task(
+        &self,
+        pid: &ErlPid,
+        items: &dreamvm_resources::cross_sched::IntrospectItems,
+    ) -> Term {
+        // DREAM parks `erlang:hibernate/3` as `Waiting`, not as a distinct
+        // status, so a hibernated target is woken and serves at its OWN slot --
+        // it does NOT reach this off-slot drain. The marker lives on the saved
+        // interpreter state (`interp.hibernating`); read it here too so the
+        // contract holds for any future path that routes a hibernated target
+        // through this serve (a `Suspended`-while-hibernated edge, say).
+        let hibernated = self
+            .pool
+            .get_task(pid)
+            .map(|t| t.interp.hibernating)
+            .unwrap_or(false);
+        let (gc_info, live_reductions) = match self.table.get(pid) {
+            Some(p) => {
+                let gc = p.gc_info_snapshot();
+                // Live reductions: cumulative folded counter + in-flight spend
+                // of the current slot (`SLOT_BUDGET - fcalls`, clamped), the
+                // OTP-faithful `erts_current_reductions`. The fcalls come from
+                // the saved task; a task-less target has no in-flight spend.
+                let in_flight = self
+                    .pool
+                    .get_task(pid)
+                    .map(|t| {
+                        (<LatencyPolicy as SchedulingPolicy>::SLOT_BUDGET as i64
+                            - t.interp.fcalls as i64)
+                            .max(0) as u64
+                    })
+                    .unwrap_or(0);
+                (Some(gc), Some(p.reductions.saturating_add(in_flight)))
+            }
+            None => (None, None),
+        };
+
+        match self.pool.get_task(pid) {
+            Some(task) => dreamvm_interp::serve_parked_introspect_from_saved_state(
+                &task.interp,
+                &task.module,
+                items,
+                gc_info.as_ref(),
+                live_reductions,
+                hibernated,
+            ),
+            // No saved task: frame-less fallback (same as the task-less reaper).
+            None => Self::frameless_introspect_reply(items),
         }
     }
 

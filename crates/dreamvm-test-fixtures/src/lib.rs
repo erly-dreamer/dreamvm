@@ -916,6 +916,15 @@ static PROCESS_INFO_TASKLESS_BEAM: &[u8] = include_bytes!("../fixtures/process_i
 static PROCESS_INFO_SELF_LIST_DICT_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_self_list_dict.beam");
 
+/// Cross-process `process_info/2` over OFF-SLOT parked states (HIBERNATED,
+/// SUSPENDED, plain WAITING). A hibernated / suspended target never reaches a
+/// dispatch slot, so its snapshot keys are served from saved task state; this
+/// fixture pins the OTP 29.0.1 values (hibernate -> `{erlang, hibernate, 3}` +
+/// `{status, waiting}`; suspend -> `{status, suspended}` + the parked frame).
+/// See `sources/process_info_blocked_states.erl`.
+static PROCESS_INFO_BLOCKED_STATES_BEAM: &[u8] =
+    include_bytes!("../fixtures/process_info_blocked_states.beam");
+
 /// `soft_purge` / `check_process_code` live-frame correctness oracle
 /// (observability O4d, ADR 0016): a worker parked WITH a live frame in the OLD
 /// instance of a module across a hot reload must keep `code:soft_purge/1` from
@@ -1845,6 +1854,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_cross_list" => PROCESS_INFO_CROSS_LIST_BEAM,
         "process_info_taskless" => PROCESS_INFO_TASKLESS_BEAM,
         "process_info_self_list_dict" => PROCESS_INFO_SELF_LIST_DICT_BEAM,
+        "process_info_blocked_states" => PROCESS_INFO_BLOCKED_STATES_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
         "try_after_reraise_class" => TRY_AFTER_RERAISE_CLASS_BEAM,

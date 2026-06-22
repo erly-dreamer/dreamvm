@@ -5,8 +5,8 @@
 # Post-mortem items #T + #16.
 
 otp_version  = "29.0.1"
-generated_at = "2026-06-21T23:44:23Z"
-git_commit   = "a5dc4fe7e19be75dc0a42a1aaf70a746a87f4119"
+generated_at = "2026-06-22T03:59:06Z"
+git_commit   = "92ba97057c16219a8e029ee6bffb7c4401bba828"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -190,6 +190,7 @@ proc_info_self_my_info = "1c37b576a37e67d5554721c9bde5e82e630307530245e1d3f5f7ce
 proc_lib_adv_driver = "abdd5359926e82a8882453e3b7af93ab57e036e783ddd86d5db8bc379fb7d29c"
 proc_lib_ext_driver = "35f9552b54109b2ab61101141e8581463f2f077bab2b4b71c746577f76126ab3"
 proc_lib_ext_gs = "5871ce480c415e36e37ce89753826607840ed1b2fdbfafd8b914caa111ab1ba6"
+process_info_blocked_states = "959c5db9bfc9c6077043b210724a3c42a797105faeb8cd1e47aa0f65411b36a0"
 process_info_cross_list = "b8125bfe9a4b0f53977a063bfd41fea8ab51d7b843dad6bc545b4a5bd243f81d"
 process_info_cross_o4b = "ddd142f6e2faefb1c2fc5aeed5b4376fc5d31470836d71e1324bde7f01606004"
 process_info_cross_o4c = "6b3eea4ed74993526f84f68321c25e5b55671e5398962994f9a1d5456a7eca25"

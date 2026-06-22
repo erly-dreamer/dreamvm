@@ -1826,6 +1826,28 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// only -- the hot dispatch loop is untouched.
     pub resume_via_sentinel_return: bool,
 
+    /// One-shot: this process is parked at an `erlang:hibernate/3` resume point.
+    ///
+    /// `do_hibernate3` collapses the call stack and points `ip` at the RESUME
+    /// MFA's entry, then the scheduler parks the process `Waiting`. From the
+    /// saved state alone, that is indistinguishable from a process genuinely
+    /// running the resume function -- so a cross-process
+    /// `process_info(HibernatedPid, current_function)` would report the resume
+    /// MFA (e.g. `{Mod, worker, 0}`) instead of OTP's `{erlang, hibernate, 3}`.
+    /// OTP keeps `c_p->current` pointing at the hibernate BIF until the process
+    /// actually resumes and runs (`bif.c::hibernate_3`); this flag is DREAM's
+    /// equivalent marker.
+    ///
+    /// Set by `do_hibernate3`; consulted by the introspection serve points
+    /// (`serve_pending_introspect`, and the off-slot
+    /// `serve_parked_introspect_from_saved_state`) to report the OTP hibernate
+    /// MFA / empty stacktrace. Cleared at slot entry right after the introspect
+    /// serve, the instant before the resumed MFA executes -- so the very slot
+    /// that resumes the process still serves a same-slot introspect with the
+    /// hibernate values, and every later introspect (post-resume) reports the
+    /// real running frame. Default `false`; reset in `ProcessImpl::new`.
+    pub hibernating: bool,
+
     /// Pending higher-order BIF continuation stack (#54 chunks 4-5, #135).
     ///
     /// Entries are pushed by the interp BIF dispatch site when a HO BIF emits
@@ -2562,6 +2584,14 @@ fn do_hibernate3<P: SchedulingPolicy>(
     *cur_module = Arc::clone(&target_mod);
     process.dispatch_module = Some(target_mod);
     process.ip = entry_ip;
+
+    // Mark the hibernate-parked state so a cross-process introspect served
+    // while the process is parked reports OTP's `{erlang, hibernate, 3}` /
+    // empty-stacktrace contract instead of the resume MFA the collapsed frame
+    // now points at. Cleared at the next slot entry, the instant before the
+    // resumed MFA runs (OTP keeps `c_p->current` at the hibernate BIF until the
+    // process actually resumes).
+    process.hibernating = true;
 }
 
 /// `init:*` external-call interception.
@@ -6128,6 +6158,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             failed_autoload: None,
             terminate_on_resume: false,
             resume_via_sentinel_return: false,
+            hibernating: false,
             pending_apply_fun: Vec::new(),
             ho_caller_modules: Vec::new(),
             caught_stacktrace: Term::nil(),
@@ -8208,6 +8239,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // next reduction with a consistent stack". The reply is delivered to the
         // requester's trap cell; the requester resumes at its next slot.
         self.serve_pending_introspect();
+
+        // Clear the hibernate-parked marker the instant before the resumed MFA
+        // executes: a same-slot introspect was already served above WITH the
+        // marker (reporting `{erlang, hibernate, 3}`), and from here the process
+        // runs its resume function, so every later introspect must report the
+        // real running frame. One-shot, checked once per slot entry -- the hot
+        // loop is untouched. (OTP clears `c_p->current`'s hibernate override
+        // when the process resumes execution.)
+        self.process.hibernating = false;
 
         // Defensive: clear any stale `pending_self_gc` one-shot at slot entry.
         // The flag is table-global, set fresh by a self-GC BIF DURING this slot
@@ -12881,15 +12921,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         code_server.as_ref(),
                     )
                 }
-                // DT-CT-3: the LIST form. Fill the layer-7 snapshot slots
-                // against this process's live exec state; the layer-6 slots were
-                // already resolved by the requester (while this process was
-                // parked) and ride along as `Resolved`. Assemble the OTP-ordered
-                // `[{Key, Value}, ...]` list with ALWAYS_WRAP.
-                dreamvm_resources::cross_sched::IntrospectItems::KeyList(list_items) => {
-                    serve_introspect_key_list(list_items, &state)
+                // DT-CT-3 + hibernate: serve the snapshot / LIST form via the
+                // shared hibernate-aware builder. DREAM parks `erlang:hibernate/3`
+                // as `Waiting` at the resume MFA entry, so a hibernated process
+                // is woken to serve at its OWN slot here (not the off-slot
+                // drain); `process.hibernating` makes that serve report OTP's
+                // `{erlang, hibernate, 3}` / `[]` rather than the resume MFA the
+                // collapsed frame points at. For a non-hibernating process this
+                // is exactly the prior `serve_introspect_key_list` /
+                // `serve_introspect_items` behaviour.
+                _ => {
+                    serve_introspect_items_hibernate_aware(&req.items, &state, process.hibernating)
                 }
-                _ => serve_introspect_items(&req.items, &state),
             };
             // Flip-ON arena: the reply term was built from THIS (target)
             // process's young arena cells (pdict / call-stack / layer-6 BIF
@@ -20993,6 +21036,155 @@ fn serve_introspect_key_list(
         list = Term::cons(entry, list);
     }
     list
+}
+
+/// Serve a parked cross-process introspection request from a target's SAVED
+/// task state, rather than at the target's own dispatch slot.
+///
+/// # Why this exists
+///
+/// The normal cross-process serve point ([`Dispatcher::serve_pending_introspect`])
+/// runs INSIDE the target's dispatch slot, where its live `call_stack` / `pdict`
+/// / `ip` are in hand. That is correct for a target that still reaches its slot
+/// (a plain `Waiting` process is woken to serve). But a target parked in
+/// `TrapWaiting` (blocked in an async-I/O BIF -- `gen_tcp:accept`,
+/// `gen_tcp:recv`, ...) NEVER reaches its slot: the K1 contract forbids waking a
+/// trap-parked process except via `resume_completed_traps`, whose future may
+/// never resolve. A `Hibernated` / `Suspended` target likewise sits off the run
+/// queue with no slot to serve from. So the requester would trap forever.
+///
+/// The scheduler owns the parked `Task`'s saved `ProcessImpl` at the slot
+/// boundary and can build the same [`ExecStateSnapshot`] from it without running
+/// the target. This helper is the interp-side builder the scheduler's drain loop
+/// calls for exactly those off-slot statuses; ordinary `Waiting` / `Runnable`
+/// targets keep serving on the normal slot path (this is NOT called for them).
+///
+/// # Hibernate
+///
+/// `erlang:hibernate/3` DISCARDS the call stack and points the saved `ip` at the
+/// RESUME function's entry (`do_hibernate3`). Serving `current_function` from
+/// that frame would report the resume MFA (e.g. `{Mod, worker, 0}`), but OTP
+/// reports the BIF's own MFA: a hibernated process is "at" `{erlang, hibernate,
+/// 3}` with an EMPTY `current_stacktrace` (`bif.c::hibernate_3` sets
+/// `c_p->current = BIF_TRAP_EXPORT(3)`; `erl_bif_info.c` reads it). When
+/// `hibernated` is set, the function / location / stacktrace keys are overridden
+/// to that OTP contract; the remaining keys read from the (already-collapsed)
+/// snapshot -- `stack_size` / `catchlevel` are `0`, `dictionary` is preserved
+/// across hibernation (OTP keeps the process dictionary), exactly matching OTP.
+///
+/// `cur_module` is resolved NON-destructively (`dispatch_module` then `module`
+/// then the task module); the saved state is read, never mutated, so the target
+/// resumes cleanly when its trap completes or its message arrives.
+pub fn serve_parked_introspect_from_saved_state<P: SchedulingPolicy>(
+    interp: &ProcessImpl<P>,
+    task_module: &Arc<DreamModule>,
+    items: &dreamvm_resources::cross_sched::IntrospectItems,
+    gc_info: Option<&dreamvm_process::GcInfoSnapshot>,
+    live_reductions: Option<u64>,
+    hibernated: bool,
+) -> Term {
+    // Non-destructive resolution of the running module: prefer the persisted
+    // cross-module dispatch module (the module the process was actually
+    // executing in when it parked), then its home module, then the task's
+    // entry module. NEVER `.take()` -- that corrupts the saved resume state.
+    let cur_module: &DreamModule = interp
+        .dispatch_module
+        .as_deref()
+        .or(interp.module.as_deref())
+        .unwrap_or(task_module.as_ref());
+    let state = ExecStateSnapshot {
+        cur_module,
+        cur_ip: interp.ip,
+        call_stack: &interp.call_stack,
+        pdict: &interp.pdict,
+        y_top: interp.y_top,
+        catch_depth: interp.catch_stack.len(),
+        gc_info,
+        live_reductions,
+    };
+
+    serve_introspect_items_hibernate_aware(items, &state, hibernated)
+}
+
+/// Serve one introspect request against `state`, applying the OTP hibernate
+/// override when `hibernated` is set.
+///
+/// The shared serve core for BOTH the in-slot serve point
+/// ([`Dispatcher::serve_pending_introspect`], for a hibernated process woken to
+/// serve at its own slot -- DREAM parks hibernate as `Waiting`) AND the off-slot
+/// drain ([`serve_parked_introspect_from_saved_state`], for a `TrapWaiting` /
+/// `Suspended` target). When `hibernated` is false this is exactly the
+/// non-hibernate serve (`serve_introspect_key_list` / `serve_introspect_items`),
+/// so the common path is unchanged.
+///
+/// Hibernate overrides only the function/location/stacktrace keys (to
+/// `{erlang, hibernate, 3}` / `[]`); every other key reads from the collapsed
+/// snapshot, which already matches OTP (`stack_size` / `catchlevel` are `0`,
+/// the dictionary is preserved across hibernation).
+fn serve_introspect_items_hibernate_aware(
+    items: &dreamvm_resources::cross_sched::IntrospectItems,
+    state: &ExecStateSnapshot<'_>,
+    hibernated: bool,
+) -> Term {
+    use dreamvm_resources::cross_sched::{IntrospectItems, KeyListItem};
+    if hibernated {
+        if let Some(reply) = hibernated_introspect_override(items) {
+            return reply;
+        }
+        if let IntrospectItems::KeyList(list_items) = items {
+            let entries: Vec<Term> = list_items
+                .iter()
+                .map(|item| match item {
+                    KeyListItem::Resolved(term) => term.clone(),
+                    KeyListItem::Snapshot(snap) => hibernated_introspect_override(snap)
+                        .unwrap_or_else(|| serve_introspect_items(snap, state)),
+                })
+                .collect();
+            let mut list = Term::nil();
+            for entry in entries.into_iter().rev() {
+                list = Term::cons(entry, list);
+            }
+            return list;
+        }
+    }
+
+    match items {
+        IntrospectItems::KeyList(list_items) => serve_introspect_key_list(list_items, state),
+        other => serve_introspect_items(other, state),
+    }
+}
+
+/// The OTP hibernate override for the function/location/stacktrace keys, or
+/// `None` for any other key (which reads from the collapsed snapshot unchanged).
+///
+/// OTP contract (verified live against OTP 29.0.1): a truly-hibernated process
+/// reports `current_function = {erlang, hibernate, 3}`, `current_location =
+/// {erlang, hibernate, 3, []}`, and `current_stacktrace = []`.
+fn hibernated_introspect_override(
+    items: &dreamvm_resources::cross_sched::IntrospectItems,
+) -> Option<Term> {
+    use dreamvm_resources::cross_sched::IntrospectItems;
+    let atom = |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("ASCII atom"));
+    let hibernate_mfa = || Term::tuple(vec![atom(b"erlang"), atom(b"hibernate"), Term::int(3)]);
+    match items {
+        IntrospectItems::CurrentFunction => Some(Term::tuple(vec![
+            atom(b"current_function"),
+            hibernate_mfa(),
+        ])),
+        IntrospectItems::CurrentLocation => Some(Term::tuple(vec![
+            atom(b"current_location"),
+            Term::tuple(vec![
+                atom(b"erlang"),
+                atom(b"hibernate"),
+                Term::int(3),
+                Term::nil(),
+            ]),
+        ])),
+        IntrospectItems::CurrentStacktrace => {
+            Some(Term::tuple(vec![atom(b"current_stacktrace"), Term::nil()]))
+        }
+        _ => None,
+    }
 }
 
 /// Whether `pid_term` refers to the running process `self_pid` -- the gate for

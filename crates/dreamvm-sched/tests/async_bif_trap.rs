@@ -1115,3 +1115,206 @@ fn hundred_parked_acceptors_do_not_wedge_the_scheduler() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// THE no-wedge proof for cross-process introspection of a TrapWaiting target.
+//
+// `process_info(Pid, current_function | current_stacktrace | status |
+// message_queue_len)` and the LIST form `process_info(Pid, [Key, ...])` on a
+// target parked in `TrapWaiting` (blocked in `gen_tcp:recv` at `infinity`) used
+// to WEDGE the caller forever: the cross-process intercept parks the request
+// onto the target and wakes it, but a `TrapWaiting` target never reaches its
+// dispatch slot (K1: it resumes only when its trap resolves, which may be
+// never), so it never serves the parked request. The scheduler now serves these
+// snapshot keys off-slot from the saved task state, so the caller resumes.
+//
+// This is a HANG regression: the value oracle is the SHAPE (a `{Key, Value}`
+// tuple / a proper list of them) plus the deterministic status mapping
+// (TrapWaiting -> `waiting`, OTP's observable status for a process blocked in a
+// BIF) and an empty mailbox (`message_queue_len = 0`). `drive_until_exit`
+// returning `None` is the failing-first signal (the caller hung).
+// ---------------------------------------------------------------------------
+
+/// Build an introspector module `pi_introspect:probe/2` whose entry args are
+/// `[TargetPid, Key]`: it calls `erlang:process_info(TargetPid, Key)` via
+/// `CallExt` and returns the reply. Two entry args land in X[0]/X[1], exactly
+/// the `process_info/2` argument shape.
+fn process_info_probe_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
+    call_bif_module(
+        atom_table,
+        "pi_introspect",
+        "probe",
+        2,
+        "erlang",
+        "process_info",
+        2,
+    )
+}
+
+/// Decompose a `{Key, Value}` 2-tuple, panicking on the wrong shape.
+fn key_value(term: &Term, what: &str) -> (String, Term) {
+    match term.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => {
+            let k = match elems[0].view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                other => panic!("{what} key must be an atom, got {other:?}"),
+            };
+            (k, elems[1].clone())
+        }
+        other => panic!("{what} must be a {{Key, Value}} 2-tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn process_info_on_trap_parked_target_does_not_wedge() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    // A receiver parked in `gen_tcp:recv` -> TrapWaiting. `client` is held so
+    // the connection (and thus the recv block) stays alive for the whole test;
+    // we never send data, so the target never resumes -- the exact wedge shape.
+    let (mut sched, receiver, _client) = setup_recv_parked();
+    let target_term = Term::pid(dreamvm_term::Pid::new(receiver.clone()));
+
+    // Each snapshot key, probed by its own short-lived introspector. Before the
+    // fix EVERY one of these `drive_until_exit` calls returned `None` (hung).
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    for key in [
+        "current_function",
+        "current_stacktrace",
+        "status",
+        "message_queue_len",
+    ] {
+        let i_atoms = AtomTable::default();
+        let (i_mod, i_fun) = process_info_probe_module(&i_atoms);
+        let probe = sched.spawn(
+            i_mod,
+            EntryPoint {
+                function: i_fun,
+                args: vec![target_term.clone(), atom(key)],
+            },
+            SpawnOpts::default(),
+        );
+        let result = drive_until_exit(&mut sched, &probe, 500).unwrap_or_else(|| {
+            panic!("process_info(TrapWaitingPid, {key}) WEDGED -- the caller never resumed")
+        });
+        let (k, v) = key_value(&result, key);
+        assert_eq!(k, key, "reply key must echo the requested key");
+        match key {
+            // status: a `TrapWaiting` target is observably `waiting` (OTP maps a
+            // process blocked in a BIF to `waiting`).
+            "status" => assert!(
+                matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "waiting"),
+                "TrapWaiting target -> {{status, waiting}}, got {result:?}"
+            ),
+            // message_queue_len: the receiver has drained nothing into its
+            // mailbox, so it is 0.
+            "message_queue_len" => assert!(
+                matches!(v.view(), ReprView::Int(0)),
+                "no pending messages -> {{message_queue_len, 0}}, got {result:?}"
+            ),
+            // current_function: a well-formed `{M, F, A}` of the parked frame.
+            "current_function" => assert!(
+                matches!(v.view(), ReprView::Tuple(t) if t.len() == 3),
+                "current_function -> {{M, F, A}} 3-tuple, got {result:?}"
+            ),
+            // current_stacktrace: a proper list (possibly empty) of frames --
+            // well-formed, not the wedge.
+            "current_stacktrace" => assert!(
+                matches!(v.view(), ReprView::Nil | ReprView::Cons(_, _)),
+                "current_stacktrace -> a list, got {result:?}"
+            ),
+            _ => unreachable!(),
+        }
+
+        // The target must STILL be parked: serving the snapshot off-slot must
+        // not have woken or resumed it (K1 -- only its trap may resume it).
+        assert_eq!(
+            sched
+                .process_table()
+                .get(&receiver)
+                .map(|p| p.status.clone()),
+            Some(ProcessStatus::TrapWaiting),
+            "serving introspection off-slot must NOT wake the trap-parked target"
+        );
+    }
+}
+
+#[test]
+fn process_info_list_form_on_trap_parked_target_does_not_wedge() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let (mut sched, receiver, _client) = setup_recv_parked();
+    let target_term = Term::pid(dreamvm_term::Pid::new(receiver.clone()));
+
+    // The list form `process_info(Pid, [current_function, status,
+    // message_queue_len])` -- the shape `etop` / `observer_backend:procs_info`
+    // sweep with. Before the fix this hung on the TrapWaiting target.
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let keys = vec!["current_function", "status", "message_queue_len"];
+    let key_list = keys
+        .iter()
+        .rev()
+        .fold(Term::nil(), |acc, k| Term::cons(atom(k), acc));
+
+    let i_atoms = AtomTable::default();
+    let (i_mod, i_fun) = process_info_probe_module(&i_atoms);
+    let probe = sched.spawn(
+        i_mod,
+        EntryPoint {
+            function: i_fun,
+            args: vec![target_term, key_list],
+        },
+        SpawnOpts::default(),
+    );
+
+    let result = drive_until_exit(&mut sched, &probe, 500)
+        .expect("list-form process_info on a TrapWaiting target WEDGED -- caller never resumed");
+
+    // A proper list of `{Key, Value}` tuples in request order (ALWAYS_WRAP).
+    let mut entries = Vec::new();
+    let mut cur = result.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                entries.push(head.clone());
+                cur = tail.clone();
+            }
+            other => panic!("list form must return a proper list, got {other:?}"),
+        }
+    }
+    let got_keys: Vec<String> = entries
+        .iter()
+        .map(|e| key_value(e, "list entry").0)
+        .collect();
+    assert_eq!(
+        got_keys, keys,
+        "list form must preserve requested key order with ALWAYS_WRAP"
+    );
+
+    // status rides the off-slot serve as a Resolved layer-6 key -> `waiting`.
+    let status_v = key_value(&entries[1], "status entry").1;
+    assert!(
+        matches!(status_v.view(), ReprView::Atom(a) if a.atom().as_str() == "waiting"),
+        "list-form status of a TrapWaiting target -> waiting, got {result:?}"
+    );
+
+    assert_eq!(
+        sched
+            .process_table()
+            .get(&receiver)
+            .map(|p| p.status.clone()),
+        Some(ProcessStatus::TrapWaiting),
+        "serving the list form off-slot must NOT wake the trap-parked target"
+    );
+}
