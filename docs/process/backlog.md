@@ -587,16 +587,6 @@ remaining work items.
 
 ## Process model + signals
 
-- **`spawn(M, F, A)` into a BIF entry point (residual).** `spawn(erlang, send,
-  [Pid, Msg])` / `spawn(erlang, display, [X])` -- spawning a process whose entry
-  MFA is a BIF rather than a bytecode function -- still does not run the child:
-  `drain_spawn_intents` resolves the entry IP only from a `DreamModule`'s
-  bytecode `functions`, so a BIF entry finds no IP and the child exits `undef`.
-  OTP runs the child through `apply(M, F, A)`, which dispatches the BIF. Narrow
-  (real code spawns into user functions, not BIFs); the common
-  `spawn(M, F, A)` of an unloaded user module now autoloads + runs (fixed
-  2026-06-18, see `drain_spawn_intents`). Fix would route a BIF-entry spawn
-  child through the BIF dispatch on its first slot.
 - **`sequential_trace_token` live 5-tuple not reconstructable cross-process.**
   `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`.
   DREAM now returns `[]` (correct OTP absent-token sentinel). The live
@@ -687,11 +677,12 @@ remaining work items.
   suspension + resume) on top of the existing
   `erts_internal:breakpoint/4` / `notify_breakpoint_hit/3` stubs.
   Promote when a consumer drives it.
-- `erlang:system_flag/2` remaining surface: `schedulers_online`
-  (currently only `system_logger`, `fullsweep_after`, `min_heap_size`,
-  `min_bin_vheap_size`, `backtrace_depth`, `microstate_accounting`,
-  `cpu_topology` handled). `observer` writes `schedulers_online`
-  interactively; substrate gap is single-scheduler.
+- `erlang:system_flag(schedulers_online, N)` -- the single-scheduler
+  contract is handled + pinned (accepts N=1, returns the prior value,
+  `system_info(schedulers_online)` consistent, badarg for N=0/N>schedulers;
+  full-VM test in `dreamvm-sched`). The residual is only the multi-scheduler
+  online-count adjustment (N>1), which is tied to the multi-scheduler runtime
+  (defaults N=1) -- a substrate item, not a BIF-surface gap.
 
 ## Stdlib BIFs
 
@@ -1917,35 +1908,6 @@ direction already settled.
   `apply_fun_interp_fault` cold path to a typed `system_limit` (the fabricated
   `apply_fun_interp_fault:*` atom is a silent-divergence smell). Both are
   non-blocking.
-- **ETS compiled match-spec must be a magic ref -- GOVERNED BY ADR 0013
-  (chunk N5).** `ets:match_spec_compile/1` returns `{'$dream_ms', Spec}`
-  (a tuple); OTP returns a MAGIC REF (`erts_db_make_match_prog_ref`), and
-  `ets:is_compiled_ms/1` checks it. `ets:is_compiled_ms/1` itself now SHIPS
-  against the current tuple repr (recognizes the `{'$dream_ms', Spec}` wrapper
-  whose embedded spec compiles; raw lists / non-MS terms are false) -- what
-  remains in N5 is making the wrapper an UNFORGEABLE magic ref so it answers
-  `is_reference/1`-true and cannot be hand-constructed. Observable via
-  `is_reference/1`. Same
-  representation class as `re:compile`, `binary:compile_pattern`, and zlib
-  stream handles (all `Repr::Resource` where OTP uses `reference()`) -- ONE
-  cross-cutting work item. ADR 0013 folds it into the narrow-Term redesign:
-  the boxed-ref payload gains a magic-payload slot + a `Ref -> program`
-  side table, so these return real `is_reference/1`-true refs. Sequenced as
-  N5, after the boxed-ref variant lands. See ADR 0013 §3.
-- **`ets:new/2` table id must be a reference, not an integer -- SAME N5
-  representation class.** DREAM returns an unnamed table's tid as a
-  `Repr::Int` (`ets_bif_table.rs` renders it `tid:{n}`), so
-  `is_reference(ets:new(t,[]))` is `false` and `is_integer(...)` is `true`.
-  OTP 26+ returns a REFERENCE: `is_reference(Tid) =:= true`
-  (`erl_db.c::ets_new_2` -> `make_tid`, the tid is a magic/ordinary ref since
-  the OTP-26 "ETS tid as reference" change). Verified differentially vs OTP
-  29.0.1, 2026-06-20 (surfaced while sweeping the `logger` surface: `logger`'s
-  internal `logger_config` ETS table id leaks into a `do_log_allowed/5`
-  clause-mismatch backtrace as `#Ref<...>` on OTP vs `1` on DREAM -- internal,
-  not a logger bug). Same boxed-ref/magic-payload machinery as the compiled
-  match-spec item above; fold into N5 (ADR 0013 §3). Until then, named tables
-  (the common case) still work because their id is the table *atom*; only the
-  unnamed-tid `is_reference/1` answer and the printed `#Ref<>` form differ.
 - **Distributed-spawn name/alias exit 2-node daemon differential**
   (residual; the live-path name/alias exit resolution + the monitor arm
   landed, covered by drain/collect-level unit tests only). Add a live
