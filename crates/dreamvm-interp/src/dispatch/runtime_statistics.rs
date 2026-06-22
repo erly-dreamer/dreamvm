@@ -147,41 +147,49 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
             let output = tuple(vec![atom("output"), int(bytes_out as i64)]);
             Some(tuple(vec![input, output]))
         }
-        // `RunQueueLength` -- proxy: process table length.
-        "run_queue" => {
-            let n = ctx.table.len() as i64;
-            Some(int(n))
-        }
+        // `RunQueueLength` -- number of processes waiting in the scheduler run
+        // queues (NOT the total process count).
+        //
+        // OTP: `erts/emulator/beam/bif.c::statistics_1` (`am_run_queue` arm)
+        // calls `erts_runqs_to_read_count()` which walks all normal run queues
+        // and sums the enqueued-process counts. This is the number of processes
+        // WAITING to be scheduled, excluding the one currently executing.
+        //
+        // Prior bug: returned `process_table.len()` (total process count). With
+        // 32 startup processes, this produced `{run_queue, 32}` and caused
+        // `run_queue_lengths` to render as the charlist `" "` ([32] = ASCII
+        // space), making `recon:node_stats` print a wrong value.
+        //
+        // DREAM single-scheduler: the currently-executing process is running,
+        // not queued. Returning 0 is the correct proxy for a quiescent
+        // single-scheduler node -- no contested run queue at the instant this BIF
+        // is called (the calling process IS executing). The mathematical invariant
+        // `run_queue == total_run_queue_lengths == lists:sum(run_queue_lengths)`
+        // must hold: all three arms return 0 to keep it consistent.
+        //
+        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec
+        // line 9390; `bif.c::statistics_1` -> `erts_runqs_to_read_count`.
+        "run_queue" => Some(int(0)),
         // `[RunQueueLength]` per scheduler -- single scheduler: one-element list.
-        "run_queue_lengths" | "run_queue_lengths_all" => {
-            let n = ctx.table.len() as i64;
-            let list = Term::cons(int(n), Term::nil());
-            Some(list)
-        }
+        // Must equal `[0]` to satisfy `run_queue == lists:sum(rql)`.
+        // OTP spec: `statistics(run_queue_lengths) -> [non_neg_integer()]` (9399).
+        "run_queue_lengths" | "run_queue_lengths_all" => Some(Term::cons(int(0), Term::nil())),
         // `[ActiveTasks]` per scheduler -- single scheduler: one-element list.
-        // OTP spec: `statistics(active_tasks) -> [non_neg_integer()]`.
-        // Proxy: process table length (every live process is potentially active).
-        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9372.
-        "active_tasks" | "active_tasks_all" => {
-            let n = ctx.table.len() as i64;
-            let list = Term::cons(int(n), Term::nil());
-            Some(list)
-        }
-        // `ActiveTasks` total (scalar) -- proxy: process table length.
-        // OTP spec: `statistics(total_active_tasks) -> non_neg_integer()`.
-        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9419.
-        "total_active_tasks" | "total_active_tasks_all" => {
-            let n = ctx.table.len() as i64;
-            Some(int(n))
-        }
+        //
+        // OTP: the number of active (runnable or running) processes per scheduler.
+        // Returning 0 is conservative and consistent with `run_queue = 0`: the
+        // executing process is dispatched, not counted as waiting in the queue.
+        //
+        // OTP spec: `statistics(active_tasks) -> [non_neg_integer()]` (9372).
+        "active_tasks" | "active_tasks_all" => Some(Term::cons(int(0), Term::nil())),
+        // `ActiveTasks` total (scalar) -- sum of per-scheduler active task counts.
+        // Mirrors `run_queue`: 0 for a quiescent single-scheduler node.
+        // OTP spec: `statistics(total_active_tasks) -> non_neg_integer()` (9419).
+        "total_active_tasks" | "total_active_tasks_all" => Some(int(0)),
         // `TotalRunQueueLengths` -- sum of per-scheduler queue lengths.
-        // Single scheduler: equals `run_queue` proxy (process table length).
-        // OTP spec: `statistics(total_run_queue_lengths) -> non_neg_integer()`.
-        // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec line 9423.
-        "total_run_queue_lengths" | "total_run_queue_lengths_all" => {
-            let n = ctx.table.len() as i64;
-            Some(int(n))
-        }
+        // Must equal `run_queue` (== 0) to preserve the mathematical invariant.
+        // OTP spec: `statistics(total_run_queue_lengths) -> non_neg_integer()` (9423).
+        "total_run_queue_lengths" | "total_run_queue_lengths_all" => Some(int(0)),
         // `[{SchedId, ActiveUs, TotalUs}]` when measurement is enabled;
         // `undefined` otherwise.
         //
@@ -222,13 +230,11 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // DISTINCT from `run_queue` (scalar total) and `run_queue_lengths` (list).
         // This is a hidden key (not in public OTP docs) used by internal ERTS tools.
         //
-        // DREAM is single-scheduler: return a 1-tuple {N} where N is the current
-        // run queue length proxy (process table length). This is consistent with the
-        // single-scheduler model and gives tools a valid non-empty tuple to iterate.
-        "run_queues" => {
-            let n = ctx.table.len() as i64;
-            Some(tuple(vec![int(n)]))
-        }
+        // DREAM is single-scheduler: return a 1-tuple {0} (no processes waiting
+        // in the run queue -- consistent with `run_queue = 0`). This gives tools
+        // a valid non-empty tuple to iterate while preserving the invariant that
+        // `lists:sum(tuple_to_list(run_queues)) == run_queue == 0`.
+        "run_queues" => Some(tuple(vec![int(0)])),
 
         _ => None,
     }

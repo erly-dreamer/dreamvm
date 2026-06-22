@@ -201,6 +201,9 @@ static ALLOC_PRESSURE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/alloc_pres
 // shape probe for the differential oracle (statistics_profile_oracle.rs).
 static STATISTICS_PROFILE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/statistics_profile_probe.beam");
+// v0.6 observability: run-queue statistics shape + invariant probe
+// (run_queue_oracle.rs in dreamvm-sched/tests/).
+static RUN_QUEUE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/run_queue_probe.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 
@@ -1885,6 +1888,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "mailbox_cap_fifo_intact" => MAILBOX_CAP_FIFO_INTACT_BEAM,
         // v0.6 observability: statistics(gc|io) + system_profile shape probe.
         "statistics_profile_probe" => STATISTICS_PROFILE_PROBE_BEAM,
+        // v0.6 observability: run-queue statistics shape + invariant probe.
+        "run_queue_probe" => RUN_QUEUE_PROBE_BEAM,
         // v0.6 system_monitor production hooks.
         "system_monitor_large_heap" => SYSTEM_MONITOR_LARGE_HEAP_BEAM,
         "system_monitor_long_gc" => SYSTEM_MONITOR_LONG_GC_BEAM,
@@ -2451,6 +2456,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "statem_hibernate_slots",
         "statem_state_timeout_postpone",
         "statistics_profile_probe",
+        "run_queue_probe",
         "string_differential",
         "sup_infinity_accept_child",
         "sup_infinity_accept_driver",
