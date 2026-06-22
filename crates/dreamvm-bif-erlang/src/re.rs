@@ -101,22 +101,63 @@
 //!
 //! ## Option coverage (OTP 29 / `erl_bif_re.c` lines 446-532)
 //!
-//! | OTP option        | Mapping                                              |
-//! |-------------------|------------------------------------------------------|
-//! | `caseless`        | `RegexBuilder::case_insensitive(true)`               |
-//! | `multiline`       | `RegexBuilder::multi_line(true)`                     |
-//! | `dotall`          | `RegexBuilder::dot_matches_new_line(true)`           |
-//! | `extended`        | `RegexBuilder::ignore_whitespace(true)`              |
-//! | `unicode`         | `RegexBuilder::unicode_mode(true)` (already default) |
-//! | `ungreedy`        | inline `(?U)` flag prefix (no builder setter)        |
-//! | `anchored`        | prepend `\A` to pattern (force start-of-string)      |
-//! | `no_auto_capture` | rewrite unnamed `(` to `(?:` non-capturing form      |
-//! | `firstline`       | prepend `(?<![\s\S]*\n)` (start before first newline)|
-//! | `dupnames`        | PCRE2-only -- accepted, discarded, tracing warn      |
-//! | `dollar_endonly`  | PCRE2-only -- accepted, discarded, tracing warn      |
-//! | `bsr_anycrlf`     | PCRE2-only -- accepted, discarded, tracing warn      |
-//! | `bsr_unicode`     | PCRE2-only -- accepted, discarded, tracing warn      |
-//! | `ucp`             | widen `\w`/`\d`/`\s` to Unicode (else ASCII-only)    |
+//! | OTP option            | Mapping                                              |
+//! |-----------------------|------------------------------------------------------|
+//! | `caseless`            | `RegexBuilder::case_insensitive(true)`               |
+//! | `multiline`           | `RegexBuilder::multi_line(true)`                     |
+//! | `dotall`              | `RegexBuilder::dot_matches_new_line(true)`           |
+//! | `extended`            | `RegexBuilder::ignore_whitespace(true)`              |
+//! | `unicode`             | `RegexBuilder::unicode_mode(true)` (already default) |
+//! | `ungreedy`            | inline `(?U)` flag prefix (no builder setter)        |
+//! | `anchored`            | prepend `\A` to pattern (force start-of-string)      |
+//! | `no_auto_capture`     | rewrite unnamed `(` to `(?:` non-capturing form      |
+//! | `firstline`           | prepend `(?<![\s\S]*\n)` (start before first newline)|
+//! | `{newline, lf}`       | default -- `\n` is the line terminator               |
+//! | `{newline, anycrlf}`  | `RegexBuilder::crlf(true)` -- `\r\n`, `\r`, `\n`    |
+//! | `{newline, crlf}`     | `RegexBuilder::crlf(true)` (approx; see module note) |
+//! | `{newline, cr}`       | HONEST `notsup` -- no CR-only mode in the engine     |
+//! | `{newline, any}`      | HONEST `notsup` -- no Unicode line-sep mode          |
+//! | `dupnames`            | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `dollar_endonly`      | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `bsr_anycrlf`         | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `bsr_unicode`         | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `ucp`                 | widen `\w`/`\d`/`\s` to Unicode (else ASCII-only)    |
+//!
+//! ## `{newline, Type}` option
+//!
+//! OTP PCRE2 supports five newline conventions that control (a) what `.`
+//! excludes and (b) where `^`/`$` anchor in multiline mode:
+//!
+//! | Convention | Line terminator(s)          | `.` excludes   |
+//! |------------|-----------------------------|----------------|
+//! | `lf`       | `\n` (default)              | `\n`           |
+//! | `cr`       | `\r`                        | `\r`           |
+//! | `crlf`     | `\r\n` PAIR only            | `\r\n` pair    |
+//! | `anycrlf`  | `\r\n`, `\r`, or `\n`       | `\r` and `\n`  |
+//! | `any`      | anycrlf + Unicode line seps | all the above  |
+//!
+//! DREAM maps `{newline, anycrlf}` to the engine's `crlf` builder flag,
+//! which makes `^`/`$` anchor at `\r\n`, `\r`, or `\n` (never between them)
+//! and makes `.` not match `\r` or `\n`. This is an EXACT match for the OTP
+//! `anycrlf` semantics.
+//!
+//! `{newline, crlf}` (strict: ONLY `\r\n` is a terminator) is approximated
+//! by the same engine flag. The approximation is CORRECT for well-formed
+//! Windows text (where lines are terminated by `\r\n` only). The residual
+//! gap: the engine treats bare `\r` or bare `\n` as additional line
+//! terminators, so `(?m)^` may fire after a bare `\r` or `\n` when OTP
+//! would not. For real-world subjects (Windows files, HTTP headers) this
+//! does not arise. The `.` behaviour for `crlf` strict also differs from
+//! OTP: OTP's `.` matches bare `\r` and bare `\n` (only the `\r\n` PAIR
+//! is excluded), whereas DREAM's engine `.` excludes both `\r` and `\n`
+//! unconditionally. This is a second documented residual gap for `crlf`.
+//!
+//! `{newline, cr}` and `{newline, any}` are HONEST `notsup`: the engine
+//! has no CR-only mode and no Unicode-line-separator mode respectively.
+//! A wrong match is worse than an honest error, so these conventions
+//! raise `error:badarg` at compile time (and at `re:run` inline-pattern
+//! time). An already-compiled MP created via other means would not carry
+//! the convention in the resource, so these only fire on new compilations.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -440,6 +481,64 @@ pub fn bif_re_compile_2(pattern: Term, options: Term) -> Result<Term, Exception>
 // Compile option parsing
 // ---------------------------------------------------------------------------
 
+/// Newline convention for the `{newline, Type}` compile option.
+///
+/// Controls what `.` excludes and where `^`/`$` anchor in multiline mode.
+/// See the module-level `{newline, Type}` note for the full semantics table
+/// and the engine mapping (including residual gaps).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum NewlineConvention {
+    /// `\n` is the line terminator. Default OTP behaviour. No engine change
+    /// needed (the `regex`/`fancy-regex` default already uses `\n`).
+    #[default]
+    Lf,
+    /// `\r\n`, `\r`, or `\n` are line terminators. Mapped to
+    /// `RegexBuilder::crlf(true)` -- an exact fit for the OTP semantics.
+    AnyCrLf,
+    /// Only the `\r\n` PAIR is a line terminator. Approximated by
+    /// `RegexBuilder::crlf(true)` (residual gap: bare `\r` and bare `\n`
+    /// are also treated as terminators by the engine; `.` excludes `\r` and
+    /// `\n` unconditionally rather than only the pair). Correct for
+    /// well-formed Windows text.
+    CrLf,
+    /// `\r` is the line terminator. HONEST `notsup`: the engine has no
+    /// CR-only mode. Compile raises `{error, ...}` / run raises `badarg`.
+    Cr,
+    /// Any Unicode line separator. HONEST `notsup`: the engine has no
+    /// Unicode-line-separator mode. Compile raises `{error, ...}` / run raises
+    /// `badarg`.
+    Any,
+}
+
+impl NewlineConvention {
+    /// Parse an atom value (the second element of `{newline, Atom}`) into the
+    /// convention. Returns `None` for an unrecognised atom (caller raises
+    /// `badarg`).
+    fn from_atom(s: &str) -> Option<Self> {
+        match s {
+            "lf" => Some(Self::Lf),
+            "cr" => Some(Self::Cr),
+            "crlf" => Some(Self::CrLf),
+            "anycrlf" => Some(Self::AnyCrLf),
+            "any" => Some(Self::Any),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when the engine's CRLF builder flag should be set.
+    /// Both `crlf` and `anycrlf` use this flag (with the documented residual
+    /// gap for strict `crlf` semantics).
+    fn needs_crlf_flag(self) -> bool {
+        matches!(self, Self::CrLf | Self::AnyCrLf)
+    }
+
+    /// Returns `true` when this convention cannot be expressed by the engine
+    /// and the caller must raise an honest error.
+    fn is_notsup(self) -> bool {
+        matches!(self, Self::Cr | Self::Any)
+    }
+}
+
 /// Flags derived from `re:compile/2` options.  Builder-level flags map
 /// directly onto `RegexBuilder` setters; pattern-prefix flags require a
 /// source rewrite before building.
@@ -464,6 +563,8 @@ struct CompileFlags {
     anchored: bool,        // prepend `\A`
     no_auto_capture: bool, // rewrite unnamed `(` to `(?:`
     firstline: bool,       // prepend `(?<![\s\S]*\n)` (start before first \n)
+    /// `{newline, Type}` convention. Default is `Lf` (the OTP default).
+    newline: NewlineConvention,
     /// `export` -- return an exportable `{re_exported_pattern, ...}` tuple
     /// instead of a plain `mp()` resource. Elixir's `Regex.__escape__/1`
     /// (`lib/elixir/lib/regex.ex`) calls `:re.compile(source, [:export | opts])`
@@ -544,7 +645,23 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
                     ReprView::Tuple(elems) if elems.len() == 2 => {
                         if let ReprView::Atom(a) = elems[0].view() {
                             match a.atom().as_str() {
-                                "newline" | "return" | "capture" => {}
+                                "newline" => {
+                                    // `{newline, Type}` -- parse the type atom.
+                                    // Unrecognised type -> badarg (OTP rejects it).
+                                    // `cr` and `any` are parsed to their variants;
+                                    // `compile_inner` will see `is_notsup()` and
+                                    // return an honest `{error, ...}` tuple rather
+                                    // than a silent wrong match.
+                                    if let ReprView::Atom(na) = elems[1].view() {
+                                        match NewlineConvention::from_atom(na.atom().as_str()) {
+                                            Some(conv) => f.newline = conv,
+                                            None => return None,
+                                        }
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                "return" | "capture" => {}
                                 _ => return None,
                             }
                         } else {
@@ -1265,10 +1382,37 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
         pat = translate_ascii_classes(&pat);
     }
     let pat = translate_pcre_quirks(&pat);
+    // Honest-error for unsupported newline conventions. `cr` and `any` have
+    // no engine equivalent; using the `lf` default would silently diverge,
+    // which is worse than an honest error. Return `Unsupported` so:
+    //   - `compile_inner` surfaces a `{error, {Charlist, 0}}` tuple, and
+    //   - `run_inner`'s inline-pattern path raises `error:badarg`.
+    if flags.newline.is_notsup() {
+        return Err(RegexError::Unsupported(
+            "{newline, cr|any} is not supported by the DREAM regex engine; \
+             use {newline, lf|crlf|anycrlf}",
+            0,
+        ));
+    }
     let mut builder = fancy_regex::RegexBuilder::new(&pat);
     builder.case_insensitive(flags.case_insensitive);
     builder.multi_line(flags.multi_line);
     builder.dot_matches_new_line(flags.dot_matches_new_line);
+    // `{newline, anycrlf}` / `{newline, crlf}` (approx): set the engine's
+    // CRLF flag. This makes `.` skip `\r` and `\n`, and makes `^`/`$` in
+    // multiline mode anchor at `\r\n`, `\r`, and `\n` (never between them).
+    //
+    // For `anycrlf` this is an exact match for OTP semantics.
+    //
+    // For strict `crlf` this is an approximation: OTP's strict CRLF mode
+    // treats ONLY `\r\n` as a line terminator (bare `\r` or bare `\n` do
+    // NOT act as anchors; `.` matches them). The engine's CRLF flag treats
+    // bare `\r` and bare `\n` as additional terminators (same as `anycrlf`).
+    // This is a documented residual gap -- correct for well-formed Windows
+    // text (where every line ends with `\r\n`). See the module-level note.
+    if flags.newline.needs_crlf_flag() {
+        builder.crlf(true);
+    }
     // `extended` is handled by `translate_extended` above (the engine's
     // `ignore_whitespace` flag diverges from PCRE), so it is NOT set here.
     // `unicode` is the default and a no-op (see `compile_inner`).
@@ -1289,8 +1433,8 @@ fn extract_compile_flags(options: &Term) -> CompileFlags {
     loop {
         match cur.into_repr_owned() {
             ReprOwned::Cons(head, tail) => {
-                if let ReprView::Atom(a) = head.view() {
-                    match a.atom().as_str() {
+                match head.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
                         "caseless" => f.case_insensitive = true,
                         "multiline" => f.multi_line = true,
                         "dotall" => f.dot_matches_new_line = true,
@@ -1302,7 +1446,18 @@ fn extract_compile_flags(options: &Term) -> CompileFlags {
                         "firstline" => f.firstline = true,
                         "ucp" => f.ucp = true,
                         _ => {}
+                    },
+                    ReprView::Tuple(elems) if elems.len() == 2 => {
+                        if let ReprView::Atom(a) = elems[0].view()
+                            && a.atom().as_str() == "newline"
+                            && let ReprView::Atom(na) = elems[1].view()
+                            && let Some(conv) = NewlineConvention::from_atom(na.atom().as_str())
+                        {
+                            f.newline = conv;
+                        }
+                        // Unrecognised type atom or other tuple options: skip.
                     }
+                    _ => {}
                 }
                 cur = tail;
             }

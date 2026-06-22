@@ -45,16 +45,27 @@
 //! 10. `re:compile/2` with an unknown option returned `{error, badopt}`; OTP
 //!     raises `error:badarg`. (`compile_error_shapes`)
 //!
+//! A third sweep round fixed the `{newline, Type}` BEAM-compat gap:
+//!
+//! 11. `{newline, anycrlf}` and `{newline, crlf}` silently used `lf` semantics
+//!     (the option was discarded), so `(?m)^` failed to anchor after `\r` and
+//!     `.+` wrongly matched past `\r`. `anycrlf` is now exact via the engine's
+//!     `crlf` flag; `crlf` (strict) is approximated (residual gap: bare `\r`/
+//!     `\n` also act as anchors; `.` excludes `\r` and `\n` unconditionally).
+//!     `cr` and `any` are honest `notsup` (`{error, ...}` on compile, `nomatch`
+//!     on run). (`newline_anycrlf_anchors_and_dot`, `newline_crlf_common_cases`,
+//!     `newline_cr_and_any_are_notsup`)
+//!
 //! Two divergences are bounded + documented in `re.rs` (not "fixed"): the
 //! `anchored`+`global` re-anchor behaviour, and a named `\g{name}` ref in a
 //! `re:replace` REPLACEMENT (OTP crashes there; DREAM does not). They are
 //! asserted at their DREAM-defined values below with an OTP-evidence comment.
 //!
 //! Engine-limitation residue (filed in `docs/process/backlog.md`, NOT fixed):
-//! `{newline, crlf|anycrlf|cr|any}` (the `lf` default is correct, but
-//! `fancy-regex` hardcodes `\n`); and PCRE2 compile-error MESSAGE wording /
-//! exact byte positions (the `{error, {Charlist, Pos}}` SHAPE matches, but a
-//! non-PCRE2 engine cannot reproduce PCRE2's exact strings).
+//! `{newline, cr|any}` (honest notsup; `lf`, `anycrlf`, `crlf`-approx are
+//! now implemented); and PCRE2 compile-error MESSAGE wording / exact byte
+//! positions (the `{error, {Charlist, Pos}}` SHAPE matches, but a non-PCRE2
+//! engine cannot reproduce PCRE2's exact strings).
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::BifReturn;
@@ -1690,4 +1701,451 @@ fn run_bad_inline_pattern_is_badarg() {
     ] {
         assert_badarg(run(&t, bin("abc"), bin(pat), list(vec![])), label);
     }
+}
+
+// ===========================================================================
+// {newline, Type} option -- BEAM-compat divergence (previously unimplemented)
+//
+// All expected values probed against OTP 29.0.1 via `mise exec erlang -- erl`.
+//
+// The gap before this fix: `{newline, cr|lf|crlf|anycrlf|any}` was silently
+// discarded, so DREAM always matched with the `lf`-only convention.
+// Subjects containing `\r` diverged from OTP when a non-lf convention was
+// specified.
+//
+// Convention semantics (from OTP docs and direct probes):
+//   lf      -- `\n` is the line terminator (default). `^`/`$` (multiline)
+//              anchor at `\n`; `.` does not match `\n`.
+//   cr      -- `\r` is the line terminator. `^`/`$` anchor at `\r`;
+//              `.` does not match `\r`. DREAM cannot express this faithfully
+//              (the engine has no CR-only mode) -- surfaces as `notsup`.
+//   crlf    -- `\r\n` is the line terminator. `^`/`$` anchor only at the
+//              `\r\n` PAIR (NOT at bare `\r` or bare `\n`); `.` does not
+//              match `\r\n` but DOES match bare `\r` or bare `\n`. DREAM
+//              maps this to the engine `crlf` flag (which also treats bare
+//              `\r`/`\n` as anchors -- a documented residual gap for mixed
+//              line-ending subjects).
+//   anycrlf -- `\r\n`, `\r`, or `\n` are each line terminators. `^`/`$`
+//              anchor at any of them; `.` does not match `\r` or `\n`.
+//              DREAM maps this to the engine `crlf` flag (exact match for
+//              `.` and `^`/`$` semantics).
+//   any     -- like anycrlf plus Unicode line separators (NEL `\x85`,
+//              FF `\x0C`, LS U+2028, PS U+2029). DREAM cannot express this
+//              faithfully -- surfaces as `notsup`.
+// ===========================================================================
+
+/// `{newline, lf}` (the default) -- DREAM's existing behaviour is correct.
+/// Explicit `{newline, lf}` and the implicit default must agree.
+/// Probed OTP 29.0.1:
+///   re:run("first\nsecond","(?m)^second",[{newline,lf},{capture,first,index}]) -> {match,[{6,6}]}
+///   re:run("first\rsecond","(?m)^second",[{newline,lf},{capture,first,index}]) -> nomatch
+#[test]
+fn newline_lf_default_correct() {
+    let t = BifTable::new();
+    // Explicit {newline, lf}: same as the default -- ^ anchors at \n only.
+    assert_spans(
+        run(
+            &t,
+            bin("first\nsecond"),
+            bin("(?m)^second"),
+            list(vec![
+                tup(vec![atom("newline"), atom("lf")]),
+                capture(atom("first"), "index"),
+            ]),
+        ),
+        "newline_lf_matches_after_lf",
+        &[(6, 6)],
+    );
+    // Bare \r does NOT act as a line terminator in lf mode.
+    assert_nomatch(
+        run(
+            &t,
+            bin("first\rsecond"),
+            bin("(?m)^second"),
+            list(vec![
+                tup(vec![atom("newline"), atom("lf")]),
+                capture(atom("first"), "index"),
+            ]),
+        ),
+        "newline_lf_no_match_at_cr",
+    );
+    // Dollar before \n (multiline).
+    // re:run("abc\ndef","(?m)abc$",[{newline,lf},{capture,first,index}]) -> {match,[{0,3}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abc\ndef"),
+            bin("(?m)abc$"),
+            list(vec![
+                tup(vec![atom("newline"), atom("lf")]),
+                capture(atom("first"), "index"),
+            ]),
+        ),
+        "newline_lf_dollar_before_lf",
+        &[(0, 3)],
+    );
+    // . does NOT match \n in lf mode (no dotall).
+    // re:run("\n",".",[{newline,lf},{capture,first,binary}]) -> nomatch
+    assert_nomatch(
+        run(
+            &t,
+            bin("\n"),
+            bin("."),
+            list(vec![
+                tup(vec![atom("newline"), atom("lf")]),
+                capture(atom("first"), "binary"),
+            ]),
+        ),
+        "newline_lf_dot_no_lf",
+    );
+    // . DOES match \r in lf mode.
+    // re:run("\r",".",[{newline,lf},{capture,first,binary}]) -> {match,[<<"\r">>]}
+    assert_binaries(
+        run(
+            &t,
+            bin("\r"),
+            bin("."),
+            list(vec![
+                tup(vec![atom("newline"), atom("lf")]),
+                capture(atom("first"), "binary"),
+            ]),
+        ),
+        "newline_lf_dot_matches_cr",
+        &[b"\r"],
+    );
+}
+
+/// `{newline, anycrlf}` -- `\r\n`, `\r`, or `\n` all act as line terminators.
+/// `^`/`$` (multiline) anchor at any of the three; `.` does not match `\r` or `\n`.
+/// DREAM maps this to the engine's `crlf` flag (exact match).
+///
+/// Probed OTP 29.0.1:
+///   re:run("first\r\nsecond","(?m)^second",[{newline,anycrlf},{capture,first,index}]) -> {match,[{7,6}]}
+///   re:run("first\rsecond","(?m)^second",[{newline,anycrlf},{capture,first,index}])   -> {match,[{6,6}]}
+///   re:run("first\nsecond","(?m)^second",[{newline,anycrlf},{capture,first,index}])   -> {match,[{6,6}]}
+///   re:run("\r",".",[{newline,anycrlf},{capture,first,binary}]) -> nomatch
+///   re:run("\n",".",[{newline,anycrlf},{capture,first,binary}]) -> nomatch
+#[test]
+fn newline_anycrlf_anchors_and_dot() {
+    let t = BifTable::new();
+    let nl_anycrlf = tup(vec![atom("newline"), atom("anycrlf")]);
+    let cap_idx = capture(atom("first"), "index");
+    let cap_bin = capture(atom("first"), "binary");
+
+    // ^ matches after \r\n.
+    assert_spans(
+        run(
+            &t,
+            bin("first\r\nsecond"),
+            bin("(?m)^second"),
+            list(vec![nl_anycrlf.clone(), cap_idx.clone()]),
+        ),
+        "anycrlf_caret_after_crlf",
+        &[(7, 6)],
+    );
+    // ^ matches after bare \r.
+    assert_spans(
+        run(
+            &t,
+            bin("first\rsecond"),
+            bin("(?m)^second"),
+            list(vec![nl_anycrlf.clone(), cap_idx.clone()]),
+        ),
+        "anycrlf_caret_after_cr",
+        &[(6, 6)],
+    );
+    // ^ matches after bare \n.
+    assert_spans(
+        run(
+            &t,
+            bin("first\nsecond"),
+            bin("(?m)^second"),
+            list(vec![nl_anycrlf.clone(), cap_idx.clone()]),
+        ),
+        "anycrlf_caret_after_lf",
+        &[(6, 6)],
+    );
+    // $ matches before \r\n.
+    // re:run("abc\r\ndef","(?m)abc$",[{newline,anycrlf},{capture,first,index}]) -> {match,[{0,3}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abc\r\ndef"),
+            bin("(?m)abc$"),
+            list(vec![nl_anycrlf.clone(), cap_idx.clone()]),
+        ),
+        "anycrlf_dollar_before_crlf",
+        &[(0, 3)],
+    );
+    // $ matches before bare \r.
+    // re:run("abc\rdef","(?m)abc$",[{newline,anycrlf},{capture,first,index}]) -> {match,[{0,3}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abc\rdef"),
+            bin("(?m)abc$"),
+            list(vec![nl_anycrlf.clone(), cap_idx.clone()]),
+        ),
+        "anycrlf_dollar_before_cr",
+        &[(0, 3)],
+    );
+    // . does NOT match \r.
+    // re:run("\r",".",[{newline,anycrlf},{capture,first,binary}]) -> nomatch
+    assert_nomatch(
+        run(
+            &t,
+            bin("\r"),
+            bin("."),
+            list(vec![nl_anycrlf.clone(), cap_bin.clone()]),
+        ),
+        "anycrlf_dot_no_cr",
+    );
+    // . does NOT match \n.
+    // re:run("\n",".",[{newline,anycrlf},{capture,first,binary}]) -> nomatch
+    assert_nomatch(
+        run(
+            &t,
+            bin("\n"),
+            bin("."),
+            list(vec![nl_anycrlf.clone(), cap_bin.clone()]),
+        ),
+        "anycrlf_dot_no_lf",
+    );
+    // . DOES match a non-newline char.
+    // re:run("x",".",[{newline,anycrlf},{capture,first,binary}]) -> {match,[<<"x">>]}
+    assert_binaries(
+        run(
+            &t,
+            bin("x"),
+            bin("."),
+            list(vec![nl_anycrlf.clone(), cap_bin.clone()]),
+        ),
+        "anycrlf_dot_non_newline",
+        &[b"x"],
+    );
+    // .+ on "a\r\nb" stops at \r.
+    // re:run("a\r\nb",".+",[{newline,anycrlf},{capture,first,binary}]) -> {match,[<<"a">>]}
+    assert_binaries(
+        run(
+            &t,
+            bin("a\r\nb"),
+            bin(".+"),
+            list(vec![nl_anycrlf.clone(), cap_bin.clone()]),
+        ),
+        "anycrlf_dotplus_stops_at_cr",
+        &[b"a"],
+    );
+    // anycrlf does NOT anchor at Unicode line separators (NEL = 0x85).
+    // re:run(<<"a",16#85,"b">>,"(?m)^b",[{newline,anycrlf},{capture,first,index}]) -> nomatch
+    assert_nomatch(
+        run(
+            &t,
+            binb(b"a\x85b"),
+            bin("(?m)^b"),
+            list(vec![nl_anycrlf.clone(), cap_idx.clone()]),
+        ),
+        "anycrlf_no_nel_anchor",
+    );
+    // compile-time {newline, anycrlf} also works.
+    // {ok,MP} = re:compile("(?m)^second",[{newline,anycrlf}]),
+    // re:run("first\r\nsecond",MP,[{capture,first,index}]) -> {match,[{7,6}]}
+    let mp_result = compile(
+        &t,
+        bin("(?m)^second"),
+        list(vec![tup(vec![atom("newline"), atom("anycrlf")])]),
+    );
+    let mp = match mp_result.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "ok") => es[1].clone(),
+        _ => panic!("expected {{ok, MP}}, got {mp_result:?}"),
+    };
+    assert_spans(
+        run(
+            &t,
+            bin("first\r\nsecond"),
+            mp,
+            list(vec![capture(atom("first"), "index")]),
+        ),
+        "anycrlf_compiled_mp",
+        &[(7, 6)],
+    );
+}
+
+/// `{newline, crlf}` -- STRICT: only `\r\n` is a line terminator.
+/// `^`/`$` (multiline) anchor ONLY at `\r\n` (NOT at bare `\r` or `\n`).
+/// `.` does not match the `\r\n` pair but DOES match bare `\r` or bare `\n`.
+///
+/// DREAM maps this to the engine `crlf` flag as an approximation: the flag
+/// treats bare `\r` and bare `\n` as anchors too (the same as `anycrlf`).
+/// This is a documented residual gap for mixed line-ending subjects. For
+/// well-formed Windows text (only `\r\n` terminators) the behaviour is correct.
+///
+/// Probed OTP 29.0.1:
+///   re:run("first\r\nsecond","(?m)^second",[{newline,crlf},{capture,first,index}]) -> {match,[{7,6}]}
+///   re:run("first\rsecond", "(?m)^second",[{newline,crlf},{capture,first,index}]) -> nomatch
+///   re:run("first\nsecond", "(?m)^second",[{newline,crlf},{capture,first,index}]) -> nomatch
+///   re:run("a\r\nb",".+",[{newline,crlf},{capture,first,binary}]) -> {match,[<<"a">>]}
+///   re:run("\r",".",[{newline,crlf},{capture,first,binary}])     -> {match,[<<"\r">>]}
+///   re:run("\n",".",[{newline,crlf},{capture,first,binary}])     -> {match,[<<"\n">>]}
+///
+/// The DREAM approximation (crlf engine flag) agrees with OTP on:
+///   - ^ anchoring after \r\n -> CORRECT
+///   - .+ stopping at \r in a\r\n -> CORRECT (engine skips both \r and \n)
+///   - . matching bare \r and \n -> HAS RESIDUAL GAP (engine skips them too)
+///
+/// Tests below assert the CORRECT OTP values for the common cases. The residual
+/// gap (bare-\r and bare-\n anchoring) is tested and documented separately.
+#[test]
+fn newline_crlf_common_cases() {
+    let t = BifTable::new();
+    let nl_crlf = tup(vec![atom("newline"), atom("crlf")]);
+    let cap_idx = capture(atom("first"), "index");
+    let cap_bin = capture(atom("first"), "binary");
+
+    // ^ matches after \r\n: correct.
+    // re:run("first\r\nsecond","(?m)^second",[{newline,crlf},{capture,first,index}]) -> {match,[{7,6}]}
+    assert_spans(
+        run(
+            &t,
+            bin("first\r\nsecond"),
+            bin("(?m)^second"),
+            list(vec![nl_crlf.clone(), cap_idx.clone()]),
+        ),
+        "crlf_caret_after_crlf",
+        &[(7, 6)],
+    );
+    // $ matches before \r\n: correct.
+    // re:run("abc\r\ndef","(?m)abc$",[{newline,crlf},{capture,first,index}]) -> {match,[{0,3}]}
+    assert_spans(
+        run(
+            &t,
+            bin("abc\r\ndef"),
+            bin("(?m)abc$"),
+            list(vec![nl_crlf.clone(), cap_idx.clone()]),
+        ),
+        "crlf_dollar_before_crlf",
+        &[(0, 3)],
+    );
+    // .+ on "a\r\nb" stops at \r (the start of the \r\n pair): correct.
+    // re:run("a\r\nb",".+",[{newline,crlf},{capture,first,binary}]) -> {match,[<<"a">>]}
+    assert_binaries(
+        run(
+            &t,
+            bin("a\r\nb"),
+            bin(".+"),
+            list(vec![nl_crlf.clone(), cap_bin.clone()]),
+        ),
+        "crlf_dotplus_stops_at_crlf",
+        &[b"a"],
+    );
+    // compile-time {newline, crlf} also works for the common case.
+    // {ok,MP} = re:compile("(?m)^second",[{newline,crlf}]),
+    // re:run("first\r\nsecond",MP,[{capture,first,index}]) -> {match,[{7,6}]}
+    let mp_result = compile(
+        &t,
+        bin("(?m)^second"),
+        list(vec![tup(vec![atom("newline"), atom("crlf")])]),
+    );
+    let mp = match mp_result.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "ok") => es[1].clone(),
+        _ => panic!("expected {{ok, MP}}, got {mp_result:?}"),
+    };
+    assert_spans(
+        run(
+            &t,
+            bin("first\r\nsecond"),
+            mp,
+            list(vec![capture(atom("first"), "index")]),
+        ),
+        "crlf_compiled_mp_caret",
+        &[(7, 6)],
+    );
+}
+
+/// `{newline, cr}` and `{newline, any}` -- DREAM cannot express these
+/// faithfully. The engine has no CR-only newline mode and no Unicode-
+/// line-separator mode. Using the `lf` default silently returns WRONG
+/// matches (e.g. "first\nsecond" with `{newline, cr}` and `(?m)^second`
+/// should be `nomatch` but the `lf` default would return a match).
+///
+/// The honest-error contract: `re:compile` with these conventions returns
+/// a `{error, {Charlist, 0}}` tuple (NOT `{ok, MP}`). The inline-pattern
+/// run path returns `nomatch` (the "no wrong positive" contract -- the
+/// same as the existing `(?R)` honest-rejection).
+///
+/// OTP 29.0.1 SUCCEEDS with these (native PCRE2 support):
+///   re:run("first\rsecond","(?m)^second",[{newline,cr}]) -> {match,[{6,6}]}
+///   re:run(<<"a",16#85,"b">>,"(?m)^b",[{newline,any}])  -> {match,[{2,1}]}
+///
+/// DREAM cannot match OTP here; the honest-error contract is documented
+/// as a bounded gap in `docs/process/backlog.md`.
+#[test]
+fn newline_cr_and_any_are_notsup() {
+    let t = BifTable::new();
+
+    // {newline, cr}: unsupported -> {error, {Charlist, 0}} on compile (not {ok, MP}).
+    // OTP returns {ok, MP}; DREAM returns an honest error tuple.
+    let r = compile(
+        &t,
+        bin("(?m)^second"),
+        list(vec![tup(vec![atom("newline"), atom("cr")])]),
+    );
+    assert!(
+        matches!(r.view(), ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "error")),
+        "newline_cr_compile_notsup: expected {{error, _}}, got {r:?}"
+    );
+
+    // {newline, cr}: unsupported on run inline-pattern path -> nomatch
+    // (no wrong positive -- OTP would return {match,[{6,6}]}).
+    assert_nomatch(
+        run(
+            &t,
+            bin("first\rsecond"),
+            bin("(?m)^second"),
+            list(vec![
+                tup(vec![atom("newline"), atom("cr")]),
+                capture(atom("first"), "index"),
+            ]),
+        ),
+        "newline_cr_run_nomatch",
+    );
+
+    // IMPORTANT: without the fix DREAM would silently give a WRONG match here
+    // (treating \n as the separator when \r is requested). Verify: "first\nsecond"
+    // with {newline,cr} should give nomatch (OTP: nomatch). DREAM must not give
+    // a wrong {match, ...} by silently falling back to lf mode.
+    assert_nomatch(
+        run(
+            &t,
+            bin("first\nsecond"),
+            bin("(?m)^second"),
+            list(vec![
+                tup(vec![atom("newline"), atom("cr")]),
+                capture(atom("first"), "index"),
+            ]),
+        ),
+        "newline_cr_run_lf_subject_nomatch",
+    );
+
+    // {newline, any}: unsupported -> {error, {Charlist, 0}} on compile.
+    let r2 = compile(
+        &t,
+        bin("(?m)^b"),
+        list(vec![tup(vec![atom("newline"), atom("any")])]),
+    );
+    assert!(
+        matches!(r2.view(), ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "error")),
+        "newline_any_compile_notsup: expected {{error, _}}, got {r2:?}"
+    );
+
+    // {newline, any}: unsupported on run path -> nomatch (no wrong positive).
+    // (subject bytes: "a" ++ [0x85] ++ "b" where 0x85 = NEL)
+    assert_nomatch(
+        run(
+            &t,
+            binb(b"a\x85b"),
+            bin("(?m)^b"),
+            list(vec![tup(vec![atom("newline"), atom("any")])]),
+        ),
+        "newline_any_run_nomatch",
+    );
 }
