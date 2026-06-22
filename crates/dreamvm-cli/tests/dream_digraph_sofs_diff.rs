@@ -17,9 +17,12 @@
 //!   _}}` returns and acyclic cycle + self-loop rejection), labels
 //!   (`vertex/2`, `edge/2`), `out_/in_neighbours`, `out_/in_degree`,
 //!   `get_path/3`, `get_short_path/3` (BFS-shortest), `get_cycle/2`,
-//!   `get_short_cycle/2`, `del_vertex` / `del_edge` / `del_path/3`,
-//!   `no_vertices` / `no_edges`, `private` access from the owning process, and
-//!   the N5 ref-tid shape (the three internal ETS tids are `is_reference`).
+//!   `get_short_cycle/2`, `del_vertex` / `del_edge` / `del_edges/2` /
+//!   `del_path/3`, `no_vertices` / `no_edges`, `private` access from the owning
+//!   process, the N5 ref-tid shape (the three internal ETS tids are
+//!   `is_reference`), `add_vertex/1` auto-id (`['$v'|N]` improper-list keys in
+//!   ETS), `add_edge/3,4` auto-id (`['$e'|N]`), duplicate-vertex label update,
+//!   `del_edge/2` direct, `add_edge/4` (named edge, no label).
 //! - `digraph_utils`: `components`, `strong_components`,
 //!   `cyclic_strong_components`, `reachable` / `reachable_neighbours` /
 //!   `reaching`, `topsort` (validated as a partial order, `false` on a cycle),
@@ -111,6 +114,7 @@ main() ->
     dg_del(),
     dg_access(),
     dg_reftid(),
+    dg_autoid_and_del(),
     du_traversal(),
     du_components(),
     du_topsort(),
@@ -253,6 +257,49 @@ dg_reftid() ->
     p("ntab_is_ref", is_reference(Nt)),
     %% the ref-keyed tables drive a normal query
     p("reftid_path", digraph:get_path(G, a, d)).
+
+%% add_vertex/1 generates auto-id vertices ['$v'|N] (improper lists).
+%% add_edge/3 generates auto-id edges ['$e'|N] (improper lists).
+%% Both use the improper-list form as ETS keys, which exercises DREAM's
+%% term-comparison / ETS-lookup path for improper lists.
+%% Also tests: add_edge/4 (named edge, no label), duplicate vertex re-add
+%% (label update), del_edge/2 direct delete, del_edges/2.
+dg_autoid_and_del() ->
+    G = digraph:new(),
+    %% add_vertex/1 -- auto-id; the returned id is ['$v'|N], an improper list
+    V0 = digraph:add_vertex(G),
+    V1 = digraph:add_vertex(G),
+    p("autoid_v0_is_list", is_list(V0)),
+    p("autoid_v1_is_list", is_list(V1)),
+    p("autoid_v0_ne_v1", V0 =/= V1),
+    %% vertex/2 must round-trip the auto-id back as the key
+    p("autoid_vertex_lookup", element(1, digraph:vertex(G, V0)) =:= V0),
+    %% duplicate vertex re-add: add_vertex/3 on an existing key updates label
+    digraph:add_vertex(G, V0, relabelled),
+    p("autoid_relabelled", digraph:vertex(G, V0)),
+    %% add_edge/3 -- auto-id edge; returned id is ['$e'|N]
+    E0 = digraph:add_edge(G, V0, V1),
+    p("autoid_e0_is_list", is_list(E0)),
+    %% edge/2 round-trip on auto-id edge
+    {E0, V0, V1, []} = digraph:edge(G, E0),
+    p("autoid_edge_roundtrip", ok),
+    %% add_edge/4 (auto-id edge, explicit label) -- label must round-trip
+    digraph:add_vertex(G, v2),
+    digraph:add_vertex(G, v3),
+    E1 = digraph:add_edge(G, v2, v3, my_label),
+    p("add_edge4_is_list", is_list(E1)),
+    {E1, v2, v3, my_label} = digraph:edge(G, E1),
+    p("add_edge4_label_roundtrip", ok),
+    %% del_edge/2 direct -- removes the edge but not the vertices
+    true = digraph:del_edge(G, E0),
+    p("del_edge_gone", digraph:edge(G, E0)),
+    p("del_edge_verts_intact", lists:member(V0, digraph:vertices(G))),
+    %% del_edges/2 bulk delete
+    digraph:add_vertex(G, u), digraph:add_vertex(G, w),
+    Eu = digraph:add_edge(G, u, w),
+    Ew = digraph:add_edge(G, w, u),
+    true = digraph:del_edges(G, [Eu, Ew]),
+    p("del_edges_gone", {digraph:edge(G, Eu), digraph:edge(G, Ew)}).
 
 du_traversal() ->
     G = mk_dag(),
@@ -499,7 +546,7 @@ fn dream_digraph_sofs_matches_otp() {
     // set of result lines. An empty / short result means the driver broke.
     let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &runner, &otp_root);
     assert!(
-        otp_lines.len() >= 70,
+        otp_lines.len() >= 80,
         "sanity: OTP 29.0.1 digraph/sofs battery emitted too few lines ({}); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
