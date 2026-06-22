@@ -60,7 +60,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_error::{BifReturn, Exception};
-use dreamvm_etf::dream_to_etf_unindexed;
+use dreamvm_etf::dream_to_etf_for_format;
 use dreamvm_process::ProcessTable;
 use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
@@ -326,8 +326,16 @@ fn format_string(format: &Term) -> Option<String> {
 
 /// Collect a proper Erlang list into a `Vec<EtfTerm>` for erly-io-lib.
 ///
-/// Returns `None` for an improper list or a shape DREAM cannot serialise.
-/// `Nil` yields the empty vec.
+/// Returns `None` for an improper list. `Nil` yields the empty vec.
+///
+/// Uses [`dream_to_etf_for_format`] instead of [`dream_to_etf_unindexed`] so
+/// that `Repr::Resource` terms (DREAM's model for sockets, listeners, and other
+/// opaque handles) are converted to a synthetic `EtfTerm::Port` rather than
+/// causing the conversion to fail.  The `~p` / `~w` directives must NOT raise
+/// `badarg` for resource terms; OTP's io_lib `write1/4` handles ports (the OTP
+/// analog of DREAM resources) and prints them as `#Port<0.N>`.
+///
+/// OTP source: `lib/stdlib/src/io_lib.erl::write1/4` `is_port` guard.
 fn collect_etf_args(args: &Term) -> Option<Vec<EtfTerm>> {
     let mut out = Vec::new();
     let mut cur = args;
@@ -335,7 +343,7 @@ fn collect_etf_args(args: &Term) -> Option<Vec<EtfTerm>> {
         match cur.view() {
             ReprView::Nil => return Some(out),
             ReprView::Cons(cell_h, cell_t) => {
-                out.push(dream_to_etf_unindexed(cell_h).ok()?);
+                out.push(dream_to_etf_for_format(cell_h));
                 cur = cell_t;
             }
             _ => return None,
@@ -2441,6 +2449,135 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "info [req] 200\n");
+    }
+
+    // --- resource / socket terms ------------------------------------------
+    //
+    // OTP: sockets are ports; `io:format("~p", [Socket])` prints `#Port<0.N>`.
+    // DREAM models sockets as `Repr::Resource`. The printer must NOT raise
+    // badarg -- it must emit a `#Port<N>` shaped string (OTP-faithful) instead
+    // of propagating the ETF-serialisation failure from `dream_to_etf_unindexed`.
+    //
+    // Differential oracle verification:
+    //   `mise exec erlang -- erl -noshell -eval \
+    //    'P=open_port({fd,0,1},[eof]),io:format("~p~n",[P]),erlang:halt().'`
+    //   -> prints `#Port<0.3>`
+    // OTP source: io_lib.erl::write1/4 `is_port` guard ->
+    //   `erlang:port_to_list(Term)` returns "#Port<0.N>".
+
+    #[test]
+    fn tilde_p_on_resource_term_does_not_raise_badarg() {
+        // Failing test (pre-fix): collect_etf_args returns None for a Resource
+        // term because dream_to_etf_unindexed rejects resources as non-ETF.
+        // Post-fix: must succeed and produce a #Port<N>-shaped string.
+        use dreamvm_term::{ErasedResource, ResourceRef};
+        use std::any::Any;
+        use std::sync::Arc;
+
+        struct DummySocket;
+        impl ErasedResource for DummySocket {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let rref = ResourceRef::from_erased(
+            Arc::new(DummySocket) as Arc<dyn ErasedResource>,
+            "dreamvm_bif_inet::resource::DummySocket",
+        );
+        let socket_term = Term::resource(rref);
+
+        // Must not return Err (was: badarg because Resource is not ETF).
+        let result = fmt("~p", vec![socket_term]);
+        assert!(
+            result.is_ok(),
+            "~p on a resource term must not raise badarg; got: {result:?}"
+        );
+
+        let s = result.unwrap();
+        // Must be OTP-shaped: starts with `#Port<` and ends with `>`.
+        assert!(
+            s.starts_with("#Port<") && s.ends_with('>'),
+            "resource printed as `{s}`, expected `#Port<N>` shape"
+        );
+    }
+
+    #[test]
+    fn tilde_w_on_resource_term_does_not_raise_badarg() {
+        // Same contract for ~w (write, non-pretty).
+        use dreamvm_term::{ErasedResource, ResourceRef};
+        use std::any::Any;
+        use std::sync::Arc;
+
+        struct DummySocket;
+        impl ErasedResource for DummySocket {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let rref = ResourceRef::from_erased(
+            Arc::new(DummySocket) as Arc<dyn ErasedResource>,
+            "dreamvm_bif_inet::resource::DummySocket",
+        );
+        let socket_term = Term::resource(rref);
+
+        let result = fmt("~w", vec![socket_term]);
+        assert!(
+            result.is_ok(),
+            "~w on a resource term must not raise badarg; got: {result:?}"
+        );
+        let s = result.unwrap();
+        assert!(
+            s.starts_with("#Port<") && s.ends_with('>'),
+            "resource printed as `{s}`, expected `#Port<N>` shape"
+        );
+    }
+
+    #[test]
+    fn tilde_p_on_resource_in_tuple_does_not_raise_badarg() {
+        // Resource nested inside a tuple (common real-world pattern:
+        // {ok, Socket} where Socket is a resource).
+        use dreamvm_term::{ErasedResource, ResourceRef};
+        use std::any::Any;
+        use std::sync::Arc;
+
+        struct DummySocket;
+        impl ErasedResource for DummySocket {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let rref = ResourceRef::from_erased(
+            Arc::new(DummySocket) as Arc<dyn ErasedResource>,
+            "dreamvm_bif_inet::resource::DummySocket",
+        );
+        let socket_term = Term::resource(rref);
+        let tuple = Term::tuple(vec![atom("ok"), socket_term]);
+
+        let result = fmt("~p", vec![tuple]);
+        assert!(
+            result.is_ok(),
+            "~p on {{ok, Resource}} must not raise badarg; got: {result:?}"
+        );
+        let s = result.unwrap();
+        assert!(
+            s.contains("#Port<"),
+            "tuple with resource printed as `{s}`, expected to contain `#Port<`"
+        );
     }
 
     // --- ~i (ignore) ------------------------------------------------------

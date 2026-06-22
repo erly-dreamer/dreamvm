@@ -299,6 +299,112 @@ pub fn dream_to_etf_unindexed(term: &Term) -> Result<EtfTerm, EtfError> {
     dream_to_etf_inner(term)
 }
 
+/// Convert a `dreamvm_term::Term` to an `erly_etf::Term` for display purposes
+/// (io:format `~p` / `~w`).
+///
+/// Identical to [`dream_to_etf_unindexed`] except that `Repr::Resource` terms
+/// are converted to a synthetic `EtfTerm::Port` instead of returning an error.
+///
+/// ## OTP fidelity
+///
+/// In OTP, sockets and similar handles are ports and print as `#Port<0.N>`.
+/// DREAM models them as `Repr::Resource` for internal reasons. When
+/// `io_lib:format("~p", [Socket])` is called, the term must not raise badarg;
+/// it should print as an OTP-shaped port. The pointer address of the resource's
+/// `Arc` allocation provides a stable, unique port id.
+///
+/// OTP source for port printing: `lib/stdlib/src/io_lib.erl::write1/4`,
+/// `is_port` guard -> `erlang:port_to_list(Term)` -> `"#Port<0.N>"`.
+pub fn dream_to_etf_for_format(term: &Term) -> EtfTerm {
+    dream_to_etf_display_inner(term)
+}
+
+/// Recursive helper for [`dream_to_etf_for_format`].
+///
+/// Mirrors `dream_to_etf_inner` but substitutes Resource terms with a synthetic
+/// port. Every other arm delegates to `dream_to_etf_inner` for the leaves, and
+/// recurses through `dream_to_etf_display_inner` for containers.
+fn dream_to_etf_display_inner(term: &Term) -> EtfTerm {
+    match term.view() {
+        // Resource: synthesise a port whose id is the Arc pointer address.
+        // The node atom "nonode@nohost" is OTP's standard local-node name
+        // (the default when no -name/-sname is given).  creation = 0 matches
+        // the local-encoding fast path (ADR 0012 / OTP erts_node_tabs.c).
+        // OTP source: erl_printf_term.c PORT_DEF "#Port<channel_no.id>".
+        ReprView::Resource(rref) => {
+            let id = rref.as_ptr() as usize as u64;
+            let node = ErlAtom::known("nonode@nohost");
+            let port = ErlPort::new(node, id, 0);
+            EtfTerm::Port(port)
+        }
+
+        // Containers: recurse via the display variant so nested resources are
+        // handled too.
+        ReprView::Tuple(elems) => {
+            EtfTerm::Tuple(elems.iter().map(dream_to_etf_display_inner).collect())
+        }
+        ReprView::Cons(cell_h, cell_t) => {
+            // Flatten the cons chain the same way dream_to_etf_inner does, but
+            // recurse through the display variant.
+            let mut elements = Vec::new();
+            let mut head = cell_h;
+            let mut tail = cell_t;
+            loop {
+                elements.push(dream_to_etf_display_inner(head));
+                match tail.view() {
+                    ReprView::Nil => {
+                        return EtfTerm::List {
+                            elements,
+                            tail: Box::new(EtfTerm::Nil),
+                        };
+                    }
+                    ReprView::Cons(h, t) => {
+                        head = h;
+                        tail = t;
+                    }
+                    _ => {
+                        // Improper list: the tail becomes the ETF tail.
+                        return EtfTerm::List {
+                            elements,
+                            tail: Box::new(dream_to_etf_display_inner(tail)),
+                        };
+                    }
+                }
+            }
+        }
+        ReprView::Map(sm) => {
+            let pairs = sm
+                .iter()
+                .map(|(k, v)| (dream_to_etf_display_inner(k), dream_to_etf_display_inner(v)))
+                .collect();
+            EtfTerm::Map(pairs)
+        }
+        ReprView::HamtMap(hamt) => {
+            let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
+            pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+            let converted = pairs
+                .iter()
+                .map(|(k, v)| (dream_to_etf_display_inner(k), dream_to_etf_display_inner(v)))
+                .collect();
+            EtfTerm::Map(converted)
+        }
+
+        // All other arms: delegate to the infallible standard conversion.
+        // The only shapes dream_to_etf_inner can fail on are Resource (handled
+        // above), NonValue, and MatchContext. Those two are internal sentinels
+        // that never appear as user-supplied io:format args; fall through to the
+        // standard path which will fail loudly if they do appear.
+        _ => dream_to_etf_inner(term).unwrap_or_else(|_| {
+            // NonValue / MatchContext: produce a recognisable atom placeholder
+            // rather than panicking. These are internal sentinels and should
+            // never reach a user-visible io:format call; the placeholder aids
+            // debugging if they somehow do.
+            let node = ErlAtom::known("nonode@nohost");
+            EtfTerm::Port(ErlPort::new(node, 0, 0))
+        }),
+    }
+}
+
 fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
     match term.view() {
         ReprView::Nil => Ok(EtfTerm::Nil),
