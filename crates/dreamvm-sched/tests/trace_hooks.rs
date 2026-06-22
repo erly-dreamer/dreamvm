@@ -491,7 +491,8 @@ fn gc_trace_event_emitted() {
             tag == "gc_minor_start" || tag == "gc_minor_end",
             "tag must be gc_minor_start or gc_minor_end, got {tag}"
         );
-        // Info is a proplist [{heap_size, N}].
+        // Info is a 12-key proplist matching OTP 29.0.1 (wordsize, heap_size,
+        // old_heap_block_size, etc. -- see emit_gc_event for the full key list).
         assert!(
             matches!(elems[3].view(), ReprView::Cons(_, _) | ReprView::Nil),
             "fourth element must be a list (proplist)"

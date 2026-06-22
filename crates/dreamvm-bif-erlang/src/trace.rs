@@ -1671,7 +1671,33 @@ pub(crate) fn trace_info_body(
         }
 
         ReprView::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
-            Ok(Term::tuple(vec![item.clone(), atom_named("false")]))
+            // OTP: only `match_spec` is a valid item for send/receive event
+            // patterns (erl_bif_trace.c:2500 trace_info_event; any other key
+            // is badarg). Return `{match_spec, true|[MS]|false}` -- the atom
+            // `true` for an unconditional pattern (Enable), `false` for
+            // uninstalled, or the match-spec list for a custom MS.
+            //
+            // Proved against OTP 29.0.1:
+            //   trace_info(send, match_spec) -> {match_spec,true}   (after true)
+            //   trace_info(send, match_spec) -> {match_spec,false}  (uninstalled)
+            if item_name != "match_spec" {
+                return Err(Exception::badarg_no_interner());
+            }
+            let event_fn = a.atom().as_str().to_string();
+            let event_key = MfaKey {
+                module: "$event$".to_string(),
+                function: event_fn,
+                arity: 0,
+            };
+            let ms_val = match resolve_mfa_pattern(&event_key, session_id) {
+                // `Enable` (trace_pattern(send|receive, true, [])): OTP returns
+                // the atom `true` -- not `[]` as it does for MFA patterns.
+                Some((MatchSpecValue::Enable, _)) => atom_named("true"),
+                Some((MatchSpecValue::MatchSpec(ms), _)) => ms,
+                // Uninstalled or Disable.
+                Some((MatchSpecValue::Disable, _)) | None => atom_named("false"),
+            };
+            Ok(Term::tuple(vec![atom_named("match_spec"), ms_val]))
         }
 
         ReprView::Atom(_) => Ok(Term::tuple(vec![item.clone(), atom_undefined()])),
@@ -3562,12 +3588,31 @@ pub fn emit_exit_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPi
 /// `what` is one of `"gc_minor_start"`, `"gc_minor_end"`, `"gc_major_start"`,
 /// `"gc_major_end"` -- mirroring OTP's `am_gc_minor_start` etc.
 ///
-/// `heap_size` is the word count of the young generation (heap size proxy;
-/// full `erts_process_gc_info` accounting is not yet available at this layer).
+/// `heap_words` is the word count of the young generation (live-word proxy;
+/// maps to OTP's `wordsize` metric: passed to `trace_gc` as `size`,
+/// which is prepended as `{wordsize, size}` -- `erl_trace.c:1462`).
 ///
-/// `Info` is a proplist `[{heap_size, N}]` matching OTP's minimal shape.
+/// `Info` is a 12-key proplist matching OTP 29.0.1's exact key order and
+/// names (`erts_process_gc_info` output, with `{wordsize, heap_words}`
+/// prepended). Keys whose values DREAM does not yet account for are emitted
+/// as 0 so that tooling pattern-matching on the key names never receives a
+/// truncated list.
 ///
-/// OTP: `trace_gc` in `erl_trace.c:1439`.
+/// OTP source:
+///   `erl_trace.c:1439` (`trace_gc`): calls `erts_process_gc_info` then
+///   prepends `{wordsize, size}`.
+///   `erl_process.c::erts_process_gc_info`: the 12-key list (in reverse
+///   order of the proplist, so `CONS` produces the correct front-to-back
+///   order when reversed): `heap_size`, `old_heap_size`, `stack_size`,
+///   `recent_size`, `mbuf_size`, `heap_block_size`, `old_heap_block_size`,
+///   `bin_vheap_size`, `bin_vheap_block_size`, `bin_old_vheap_size`,
+///   `bin_old_vheap_block_size`.
+///
+/// Verified against OTP 29.0.1:
+///   key order = `[wordsize, old_heap_block_size, heap_block_size, mbuf_size,
+///                 recent_size, stack_size, old_heap_size, heap_size,
+///                 bin_vheap_size, bin_vheap_block_size, bin_old_vheap_size,
+///                 bin_old_vheap_block_size]`
 pub fn emit_gc_event(
     table: &mut ProcessTable,
     tracee: &ErlPid,
@@ -3575,9 +3620,35 @@ pub fn emit_gc_event(
     what: &str,
     heap_words: usize,
 ) {
-    // Build `[{heap_size, N}]`.
-    let kv = Term::tuple(vec![atom_named("heap_size"), Term::int(heap_words as i64)]);
-    let info = Term::cons(kv, Term::nil());
+    // Build the 12-key proplist in the OTP-verified key order.
+    // DREAM does not yet expose full GC accounting at the emit site;
+    // keys other than `wordsize` and `heap_size` are 0 until threaded.
+    let kv = |k: &str, v: i64| Term::tuple(vec![atom_named(k), Term::int(v)]);
+    let n = heap_words as i64;
+    // Build the list tail-first (rightmost cons is the innermost).
+    // OTP key order (verified against 29.0.1):
+    //   wordsize, old_heap_block_size, heap_block_size, mbuf_size,
+    //   recent_size, stack_size, old_heap_size, heap_size,
+    //   bin_vheap_size, bin_vheap_block_size, bin_old_vheap_size,
+    //   bin_old_vheap_block_size
+    let info = [
+        kv("wordsize", n),
+        kv("old_heap_block_size", 0),
+        kv("heap_block_size", 0),
+        kv("mbuf_size", 0),
+        kv("recent_size", 0),
+        kv("stack_size", 0),
+        kv("old_heap_size", 0),
+        kv("heap_size", n),
+        kv("bin_vheap_size", 0),
+        kv("bin_vheap_block_size", 0),
+        kv("bin_old_vheap_size", 0),
+        kv("bin_old_vheap_block_size", 0),
+    ]
+    .into_iter()
+    .rev()
+    .fold(Term::nil(), |tail, h| Term::cons(h, tail));
+
     let ts = tracee_ts_type(table, tracee);
     let msg = finish_trace_message(
         vec![
@@ -4276,10 +4347,80 @@ mod tests {
                 elems[2].view(),
                 ReprView::Atom(a) if a.atom().as_str() == "gc_minor_start"
             ));
-            // elems[3] is the info proplist
+            // elems[3] is the info proplist -- must be a list
             assert!(matches!(elems[3].view(), ReprView::Cons(_, _)));
         } else {
             panic!("expected tuple");
+        }
+    }
+
+    /// The GC info proplist must contain all 12 OTP-verified keys in the
+    /// correct order, matching the OTP 29.0.1 `trace_gc` output exactly.
+    ///
+    /// OTP: `erts_process_gc_info` prepended with `{wordsize, size}` produces:
+    ///   `[{wordsize,N}, {old_heap_block_size,_}, {heap_block_size,_},
+    ///     {mbuf_size,_}, {recent_size,_}, {stack_size,_}, {old_heap_size,_},
+    ///     {heap_size,N}, {bin_vheap_size,_}, {bin_vheap_block_size,_},
+    ///     {bin_old_vheap_size,_}, {bin_old_vheap_block_size,_}]`
+    ///
+    /// Verified against OTP 29.0.1 (gc_info_check.erl).
+    #[test]
+    fn emit_gc_event_info_proplist_has_otp_keys() {
+        let (mut table, tracee, tracer) = make_table_with_two_pids();
+        emit_gc_event(&mut table, &tracee, &tracer, "gc_minor_start", 42);
+        let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
+        let info = match msg.view() {
+            ReprView::Tuple(elems) => {
+                assert_eq!(elems.len(), 4);
+                elems[3].clone()
+            }
+            _ => panic!("expected 4-tuple"),
+        };
+        // Collect the key-value pairs from the proplist.
+        let mut pairs = Vec::new();
+        let mut cur = info.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(h, t) => {
+                    match h.view() {
+                        ReprView::Tuple(kv) if kv.len() == 2 => {
+                            let k = match kv[0].view() {
+                                ReprView::Atom(a) => a.atom().as_str().to_string(),
+                                _ => panic!("key must be atom"),
+                            };
+                            pairs.push(k);
+                        }
+                        _ => panic!("proplist element must be {{K,V}}"),
+                    }
+                    cur = t.clone();
+                }
+                _ => panic!("proplist must be a proper list"),
+            }
+        }
+        let expected_keys = [
+            "wordsize",
+            "old_heap_block_size",
+            "heap_block_size",
+            "mbuf_size",
+            "recent_size",
+            "stack_size",
+            "old_heap_size",
+            "heap_size",
+            "bin_vheap_size",
+            "bin_vheap_block_size",
+            "bin_old_vheap_size",
+            "bin_old_vheap_block_size",
+        ];
+        assert_eq!(
+            pairs.len(),
+            expected_keys.len(),
+            "GC proplist must have {} keys (OTP 29.0.1 shape), got {:?}",
+            expected_keys.len(),
+            pairs
+        );
+        for (got, exp) in pairs.iter().zip(expected_keys.iter()) {
+            assert_eq!(got, exp, "key mismatch: expected {exp}, got {got}");
         }
     }
 
@@ -5782,5 +5923,109 @@ mod tests {
     fn system_profile_unknown_option_is_badarg() {
         let bad = Term::cons(atom("bogus_opt"), nil());
         assert!(canonicalize_system_profile_opts(&bad).is_err());
+    }
+
+    // ---------------------------------------------------------------------------
+    // trace_info(send|receive, match_spec) -- OTP 29.0.1 shape verification
+    //
+    // OTP: erlang:trace_info(send, match_spec) -> {match_spec, false} when no
+    // pattern installed; -> {match_spec, true} when trace_pattern(send, true, []);
+    // -> {match_spec, [MS]} when trace_pattern(send, [{...}], []).
+    //
+    // Proved against OTP 29.0.1:
+    //   erlang:trace_info(send, match_spec) -> {match_spec,true}   (after true)
+    //   erlang:trace_info(send, match_spec) -> {match_spec,false}  (not installed)
+    // (erl_bif_trace.c:2500 trace_info_event -- only match_spec is a valid item)
+    // ---------------------------------------------------------------------------
+
+    /// Before any pattern: `trace_info(send, match_spec)` -> `{match_spec, false}`.
+    ///
+    /// OTP 29.0.1: `erlang:trace_info(send, match_spec)` on a node with no
+    /// send pattern set returns `{match_spec, false}`.
+    #[test]
+    fn trace_info_send_match_spec_returns_false_when_unset() {
+        let _g = VmGuard::new();
+        let result = trace_info_body(None, &atom("send"), &atom("match_spec"), SESSION_DEFAULT)
+            .expect("trace_info(send, match_spec) must not error");
+        match result.view() {
+            ReprView::Tuple(elems) => {
+                assert_eq!(elems.len(), 2, "must be a 2-tuple");
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match_spec"),
+                    "key must be match_spec, got {:?}",
+                    elems[0]
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+                    "value must be false when no pattern installed, got {:?}",
+                    elems[1]
+                );
+            }
+            _ => panic!("expected 2-tuple, got {:?}", result),
+        }
+    }
+
+    /// After `trace_pattern(send, true, [])`: `trace_info(send, match_spec)` ->
+    /// `{match_spec, true}`.
+    ///
+    /// OTP 29.0.1: `erlang:trace_pattern(send, true, [])`,
+    /// `erlang:trace_info(send, match_spec)` -> `{match_spec, true}`.
+    #[test]
+    fn trace_info_send_match_spec_returns_true_after_pattern_true() {
+        let _g = VmGuard::new();
+        // Install the pattern (same path as bif_erts_internal_trace_pattern_3).
+        {
+            let vm = trace_vm();
+            let mut map = vm.trace.write().unwrap();
+            let reg = map.get_or_default_mut(SESSION_DEFAULT);
+            reg.patterns.insert(
+                MfaKey {
+                    module: "$event$".to_string(),
+                    function: "send".to_string(),
+                    arity: 0,
+                },
+                MatchSpecValue::Enable,
+            );
+        }
+        let result = trace_info_body(None, &atom("send"), &atom("match_spec"), SESSION_DEFAULT)
+            .expect("trace_info(send, match_spec) must not error");
+        match result.view() {
+            ReprView::Tuple(elems) => {
+                assert_eq!(elems.len(), 2, "must be a 2-tuple");
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match_spec"),
+                    "key must be match_spec, got {:?}",
+                    elems[0]
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+                    "value must be true when pattern is Enable, got {:?}",
+                    elems[1]
+                );
+            }
+            _ => panic!("expected 2-tuple, got {:?}", result),
+        }
+    }
+
+    /// `trace_info(receive, match_spec)` -> `{match_spec, false}` when unset.
+    #[test]
+    fn trace_info_receive_match_spec_returns_false_when_unset() {
+        let _g = VmGuard::new();
+        let result = trace_info_body(None, &atom("receive"), &atom("match_spec"), SESSION_DEFAULT)
+            .expect("trace_info(receive, match_spec) must not error");
+        match result.view() {
+            ReprView::Tuple(elems) => {
+                assert_eq!(elems.len(), 2);
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match_spec"),
+                    "key must be match_spec"
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+                    "value must be false when no pattern installed"
+                );
+            }
+            _ => panic!("expected 2-tuple"),
+        }
     }
 }
