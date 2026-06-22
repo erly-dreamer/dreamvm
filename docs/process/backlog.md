@@ -664,6 +664,20 @@ remaining work items.
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
+- **`io_lib:format("~p", [Socket])` raises `badarg` -- resource term has
+  no printable representation.** DREAM sockets / listeners are
+  `dreamvm_bif_inet::resource::ListenerState` resource terms (not OTP
+  ports). `io_lib:format` calls the Erlang pretty-printer; when it
+  encounters a resource term it cannot convert to a string and raises
+  `badarg`. In OTP, sockets are ports and `~p` on a port just prints
+  `#Port<0.3>`. Consequence: any code that does `io:format("~p", [Socket])`
+  -- including `inet_tcp_dist:listen/2` -> `inet:sockname/1` print paths,
+  `io:format("socket: ~p", [LSock])` in application debug code -- crashes on
+  DREAM while OTP prints the port term cleanly. Fix: give resource terms a
+  printable representation (`#Resource<bif_inet::Listener>` or similar) via
+  the term pretty-printer path. OTP reference: `erts/preloaded/src/prim_inet.erl`
+  open/{3,4}; root-caused 2026-06-22 via rebar3 discovery loop.
+  (`dreamvm-bif-inet.md` deferred surface)
 - **Tracer side, still open**: IP-tracer port wiring. `call_time` /
   `call_memory` per-MFA accumulators are now implemented and `eprof` /
   `cprof` run correctly (differential-tested vs OTP 29.0.1).
@@ -803,6 +817,25 @@ remaining work items.
   Closing the `crlf` residual gap and implementing `cr`/`any` requires a
   different engine or a full pattern rewrite pass. Close with the C-FFI/
   libpcre2 ADR trigger when a real consumer reaches these edge cases.
+- **`rebar3 ct` failure noise: extra `test_server:ts_tc` block printed to
+  stdout on test failure.** When a CT test fails, DREAM prints an extra
+  separator block that OTP suppresses:
+  ```
+  - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+  test_server:ts_tc at test_server.erl:1799 failed
+  Reason: {test_case_failed, ...}
+  - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+  ```
+  Root cause: `ct_framework.erl:1004` calls `io:format(?def_gl, ...)` where
+  `?def_gl = ct_default_gl` (OTP src `ct_util.hrl:28`). In OTP, `ct_default_gl`
+  forwards IO to its `ParentGL` (the rebar3 port connection), which routes it to
+  CT's HTML log and not stdout. In DREAM, `ParentGL` is DREAM's headless `user`
+  IO server which outputs everything to stdout. The fix is either: (a) `ct_default_gl`
+  parent resolution heuristic for DREAM's headless mode (suppress the
+  `ct_error_notify` stream when no TTY), or (b) let `ct_default_gl`'s parent
+  group leader silently drop `ct_error_notify` class output. Test results and
+  exit code are correct; this is cosmetic noise. Root-caused 2026-06-22 via
+  rebar3 discovery loop. (`dreamvm-sched.md` / `dreamvm_user_io.erl`)
 - **Retire the `put_chars`/`setopts`/`getopts` intercepts** that
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
@@ -838,6 +871,19 @@ remaining work items.
     connects back via epmd, `nodes()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
+- **`node()` returns bare name without `@hostname` when `-sname` is passed
+  via escript `%%!` header.** `escript /tmp/x.erl` with `%%! -sname mynode`
+  produces `node() = mynode` in DREAM vs `node() = mynode@mizu` in OTP
+  (exit 127 if code attempts `string:split(atom_to_list(node()), "@")`).
+  Separately, `net_kernel:start([testdist_manual, shortnames])` fails in DREAM
+  with `eafnosupport` from `prim_inet:open/4` (the deliberate stub in
+  `dreamvm-bif-inet`) -- the distribution socket creation path goes through
+  `inet_tcp_dist:listen` -> `inet_tcp:listen` -> `inet:open_bind` ->
+  `prim_inet:open/4`. Both gaps block `rebar3 shell --sname` (which falls back
+  to `nonode@nohost` with crash report noise). The `net_kernel:start` gap is
+  the deeper blocker (already noted at the `peer` entry above); the `node()`
+  name gap is a separate escript-arg-parsing bug. Root-caused 2026-06-22 via
+  rebar3 discovery loop. (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
 - `stdlib:zstd` (OTP 28+ NIF-backed compression). No Rust impl in
