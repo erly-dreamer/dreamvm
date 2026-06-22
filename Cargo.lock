@@ -1310,6 +1310,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "libc",
  "socket2 0.5.10",
  "tokio",
  "tracing",

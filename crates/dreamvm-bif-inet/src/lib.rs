@@ -71,6 +71,10 @@ mod address;
 mod atoms;
 mod dispatch;
 mod http_parser;
+// `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt pass-through. The
+// single unsafe module in this crate; see its doc comment and Cargo.toml for
+// the rationale and the `#[allow(unsafe_code)]` scope.
+pub(crate) mod raw_sockopt;
 mod resolve;
 mod resource;
 mod tcp;

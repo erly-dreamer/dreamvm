@@ -302,6 +302,23 @@ pub(crate) fn try_udp_owner(rref: &dreamvm_term::ResourceRef) -> Option<Pid> {
     res.with_value(|us| us.owner()).ok().flatten()
 }
 
+/// Run a raw `getsockopt(2)` on a live UDP socket's fd.
+///
+/// Returns `None` if the rref does not identify a live UDP socket, or if the
+/// async lock cannot be acquired. Returns `Some(result)` otherwise.
+/// Used by `inet:getopts/2` for `{raw, P, O, Size}` entries.
+pub(crate) fn try_raw_getsockopt(
+    rref: &dreamvm_term::ResourceRef,
+    level: i32,
+    optname: i32,
+    size: usize,
+) -> Option<Vec<u8>> {
+    let res = lookup_udp(rref)?;
+    let inner = res.with_value(|us| us.clone_inner()).ok()?;
+    let sock = inner.socket.try_lock().ok()?.clone()?;
+    crate::raw_sockopt::raw_getsockopt(&*sock, level, optname, size).ok()
+}
+
 // ---------------------------------------------------------------------------
 // Helpers (shared with tcp.rs via private module visibility)
 // ---------------------------------------------------------------------------
@@ -1626,6 +1643,26 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                             us.update_soft_opts(|so| crate::tcp::apply_soft_opt(so, &set))
                         })
                         .map_err(|_| badarg())?;
+                    }
+                    // `{raw, Protocol, OptNum, ValBin}` -- pass-through to
+                    // setsockopt(2) on the UDP socket fd.
+                    crate::tcp::SetoptsEntry::RawSocket {
+                        level,
+                        optname,
+                        val,
+                    } => {
+                        let guard = inner.socket.try_lock();
+                        let result = match guard.as_ref().ok().and_then(|g| g.as_ref()) {
+                            Some(sock) => {
+                                crate::raw_sockopt::raw_setsockopt(&**sock, level, optname, &val)
+                            }
+                            None => {
+                                return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                            }
+                        };
+                        if result.is_err() {
+                            return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                        }
                     }
                     _ => {}
                 }

@@ -1,0 +1,93 @@
+//! Raw `setsockopt`/`getsockopt` for the `{raw, Protocol, OptNum, ValBin}`
+//! inet option path.
+//!
+//! OTP exposes `{raw, Proto, OptNum, ValBin}` as a pass-through to the kernel
+//! `setsockopt(2)` / `getsockopt(2)` syscalls with an arbitrary byte payload.
+//! No safe Rust abstraction exists for this (socket2 and rustix only expose
+//! typed options). This module wraps the two syscalls with a narrow unsafe
+//! surface: `AsFd` in, `Result<(), io::Error>` / `Result<Vec<u8>, io::Error>`
+//! out.
+//!
+//! The `#[allow(unsafe_code)]` attribute below covers *only* this module.
+//! All other modules in this crate are safe Rust. See `Cargo.toml` for the
+//! `unsafe_code = "deny"` + `#[allow(...)]` pattern (mirrors `dreamvm-gc`).
+//!
+//! OTP citation: `erts/preloaded/src/prim_inet.erl` enc_opt for `raw` ->
+//! `inet_drv.c INET_REQ_SETOPTS` -> `inet_set_opts` -> `setsockopt(2)`.
+#![allow(unsafe_code)]
+
+use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::io::AsRawFd;
+
+/// Apply an arbitrary `setsockopt(2)` call to `fd`.
+///
+/// `level` is the socket option level (e.g. `libc::SOL_SOCKET`),
+/// `optname` is the option name (e.g. `libc::SO_RCVBUF`), and
+/// `val` is the raw option payload bytes.
+///
+/// Returns `Ok(())` on success, `Err(io::Error::last_os_error())` on failure.
+///
+/// # Safety contract (isolated here)
+///
+/// `libc::setsockopt` takes a raw pointer to `val` and its length. The pointer
+/// is valid for the duration of the call (stack-local slice borrow). The fd is
+/// borrowed from `AsFd`, so it is valid and open for the call duration. The
+/// only invariant callers must uphold is that `val` contains a well-formed
+/// value for the given `(level, optname)` pair -- an incorrect value is a
+/// caller bug but not memory-unsafe (the kernel validates the payload and
+/// returns `EINVAL`). DREAM passes the bytes directly from the Erlang binary
+/// term without interpretation, matching OTP's pass-through semantics.
+pub fn raw_setsockopt(fd: impl AsFd, level: i32, optname: i32, val: &[u8]) -> io::Result<()> {
+    // SAFETY: `fd.as_fd()` gives a borrowed fd valid for the call duration.
+    // `val.as_ptr()` is a valid pointer to `val.len()` initialised bytes.
+    // The kernel copies the bytes; no aliasing beyond the call.
+    let ret = unsafe {
+        libc::setsockopt(
+            fd.as_fd().as_raw_fd(),
+            level,
+            optname,
+            val.as_ptr() as *const libc::c_void,
+            val.len() as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Read an arbitrary `getsockopt(2)` value from `fd` into a `Vec<u8>` of
+/// exactly `size` bytes.
+///
+/// `level` is the socket option level, `optname` is the option name, and
+/// `size` is the requested buffer size. On success the vector contains the
+/// bytes the kernel wrote (which may be shorter than `size` if the kernel
+/// truncated).
+///
+/// Returns `Ok(Vec<u8>)` on success, `Err(io::Error::last_os_error())` on failure.
+pub fn raw_getsockopt(fd: impl AsFd, level: i32, optname: i32, size: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; size];
+    let mut optlen = size as libc::socklen_t;
+    // SAFETY: same argument as raw_setsockopt. `buf` is a valid mutable
+    // buffer of `size` bytes; the kernel writes at most `optlen` bytes and
+    // updates `optlen` to the actual length written. No aliasing beyond call.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd.as_fd().as_raw_fd(),
+            level,
+            optname,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut optlen,
+        )
+    };
+    if ret == 0 {
+        // Truncate to the actual length reported by the kernel.
+        let actual = (optlen as usize).min(size);
+        buf.truncate(actual);
+        Ok(buf)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}

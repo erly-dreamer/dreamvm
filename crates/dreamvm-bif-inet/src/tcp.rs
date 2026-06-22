@@ -2501,10 +2501,36 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                     SetoptsEntry::Reject => {
                         return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
                     }
+                    // `{raw, Protocol, OptNum, ValBin}`: pass-through to
+                    // setsockopt(2). OTP returns `{error, einval}` when the
+                    // underlying syscall fails (inet_drv.c inet_set_opts).
+                    SetoptsEntry::RawSocket {
+                        level,
+                        optname,
+                        val,
+                    } => {
+                        let result = if let Some(ref fd) = socket_fd_opt {
+                            crate::raw_sockopt::raw_setsockopt(fd.as_ref(), level, optname, &val)
+                        } else if let Some(ref listener) = listener_cell
+                            && let Some(l) =
+                                listener.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        {
+                            crate::raw_sockopt::raw_setsockopt(&**l, level, optname, &val)
+                        } else {
+                            // No live fd (dead/closed socket): OTP returns einval.
+                            return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                        };
+                        if result.is_err() {
+                            return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                        }
+                    }
                 }
                 // Apply the kernel `setsockopt` to whichever live fd this is: the
                 // connected socket, or the listen socket (its fd, so a later
-                // `accept(2)` inherits the change).
+                // `accept(2)` inherits the change). The `RawSocket` variant
+                // already applied its own syscall above; `inet_apply_kernel_opt`
+                // handles the named (2-tuple) options only and is a no-op for the
+                // raw 4-tuple shape.
                 if let Some(ref fd) = socket_fd_opt {
                     inet_apply_kernel_opt(cell_h, fd.as_ref());
                 } else if let Some(ref listener) = listener_cell
@@ -2693,6 +2719,16 @@ pub(crate) enum SetoptsEntry {
     /// An option name OTP's `type_opt` does not recognise: `inet:setopts`
     /// rejects the whole call with `{error, einval}` (prim_inet.erl:2424).
     Reject,
+    /// `{raw, Protocol, OptNum, ValueBin}` -- pass-through to `setsockopt(2)`.
+    ///
+    /// OTP's prim_inet.erl:1586 `enc_opt(raw) -> ?INET_OPT_RAW`.
+    /// `inet_drv.c` routes this directly to `setsockopt(2)` with the byte
+    /// payload. The BIF receives the 4-tuple and applies it to the live fd.
+    RawSocket {
+        level: i32,
+        optname: i32,
+        val: Vec<u8>,
+    },
 }
 
 /// A parsed mutation to a socket's soft inet-driver options.
@@ -2941,6 +2977,24 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
                 _ if otp_known_set_opt(key.as_str()) => Ok(SetoptsEntry::Other),
                 _ => Ok(SetoptsEntry::Reject),
             }
+        }
+        // `{raw, Protocol, OptNum, ValueBin}` -- 4-tuple pass-through to
+        // setsockopt(2). OTP: prim_inet.erl:1586, inet_drv.c INET_OPT_RAW.
+        // The atom `raw` is the discriminator; Proto and OptNum must be
+        // integers; ValBin must be a binary (not a size-integer, which is
+        // the getopts form -- parse_setopts_entry is called only for setopts).
+        ReprView::Tuple(elems) if elems.len() == 4 => {
+            if matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "raw")
+                && let (ReprView::Int(level), ReprView::Int(optname), ReprView::Binary(val)) =
+                    (elems[1].view(), elems[2].view(), elems[3].view())
+            {
+                return Ok(SetoptsEntry::RawSocket {
+                    level: level as i32,
+                    optname: optname as i32,
+                    val: val.to_vec(),
+                });
+            }
+            Err(badarg())
         }
         _ => Err(badarg()),
     }
@@ -3286,12 +3340,87 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         soft_opts.binary_mode = binary;
     }
 
+    // Resolve a live fd for `{raw, P, O, Size}` getopts entries. Unlike the
+    // typed options above (which read from `KernelOptSnapshot`), raw getopts
+    // calls `getsockopt(2)` live so it can return the exact kernel bytes.
+    // We clone the OwnedFd (cheap, just a dup) for the connected-TCP path;
+    // the listen and UDP paths borrow their fd through the resource lock.
+    let raw_fd_opt: Option<Arc<std::os::fd::OwnedFd>> = socket_res_opt
+        .as_ref()
+        .and_then(|res| res.with_value(|ss| ss.clone_inner().socket_fd.clone()).ok());
+
     let mut pairs: Vec<Term> = Vec::new();
     let mut current = &names_term;
     loop {
         match current.view() {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
+                // `{raw, Protocol, OptNum, Size}` -- 4-tuple raw getsockopt.
+                // OTP: prim_inet.erl dec_opt for raw -> inet_drv.c INET_OPT_RAW
+                // -> getsockopt(2). The entry is the 4-tuple itself; the result
+                // element is `{raw, P, O, <<Bytes>>}`.
+                if let ReprView::Tuple(elems) = cell_h.view()
+                    && elems.len() == 4
+                    && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "raw")
+                    && let ReprView::Int(level) = elems[1].view()
+                    && let ReprView::Int(optname) = elems[2].view()
+                    && let ReprView::Int(size) = elems[3].view()
+                    && size > 0
+                {
+                    let level = level as i32;
+                    let optname = optname as i32;
+                    let size = size as usize;
+                    // Try to call getsockopt on whichever live fd this is.
+                    // A raw getopts on an unknown/closed socket returns
+                    // {error, einval}, matching OTP.
+                    let read_result = if let Some(ref fd) = raw_fd_opt {
+                        Some(crate::raw_sockopt::raw_getsockopt(
+                            fd.as_ref(),
+                            level,
+                            optname,
+                            size,
+                        ))
+                    } else if let ReprView::Resource(r) = socket_term.view()
+                        && let Some(lres) = lookup_listener(r)
+                    {
+                        lres.with_value(|ls| {
+                            let cell = ls.clone_inner();
+                            let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.as_ref().and_then(|l| {
+                                crate::raw_sockopt::raw_getsockopt(&**l, level, optname, size).ok()
+                            })
+                        })
+                        .ok()
+                        .flatten()
+                        .map(Ok)
+                    } else if let ReprView::Resource(r) = socket_term.view() {
+                        crate::udp::try_raw_getsockopt(r, level, optname, size).map(Ok)
+                    } else {
+                        None
+                    };
+                    match read_result {
+                        Some(Ok(bytes)) => {
+                            let result_entry = Term::tuple(vec![
+                                Term::atom(crate::atoms::atom_raw()),
+                                Term::from(level as i64),
+                                Term::from(optname as i64),
+                                Term::binary(bytes),
+                            ]);
+                            pairs.push(result_entry);
+                        }
+                        Some(Err(_)) => {
+                            // Kernel rejected the getsockopt: return {error, einval}.
+                            return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                        }
+                        None => {
+                            // No live fd -- closed socket: return {error, einval}.
+                            return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                        }
+                    }
+                    current = cell_t;
+                    continue;
+                }
+
                 if let Some(pair) = getopts_pair(
                     cell_h,
                     active,
@@ -9945,5 +10074,122 @@ mod tests {
             r.is_err(),
             "inet:info/1 on a non-socket must raise badarg, got {r:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Item 2: `{raw, Protocol, OptNum, ValueBin}` setsockopt/getsockopt
+    //
+    // OTP 29.0.1 probe (Linux, SOL_SOCKET=1, SO_RCVBUF=8):
+    //   {ok,S}=gen_tcp:listen(0,[{reuseaddr,true}]),
+    //   {ok,P}=inet:port(S),
+    //   {ok,C}=gen_tcp:connect("127.0.0.1",P,[]),
+    //   {ok,_}=gen_tcp:accept(S),
+    //   inet:setopts(C,[{raw,1,8,<<8192:32/native>>}]) -> ok
+    //   inet:getopts(C,[{raw,1,8,4}]) -> {ok,[{raw,1,8,<<...>>}]}
+    // -----------------------------------------------------------------------
+
+    /// `inet:setopts/2` with a `{raw, Protocol, OptNum, ValueBin}` 4-tuple
+    /// applies the option via `setsockopt(2)` and returns `ok`.
+    ///
+    /// OTP 29.0.1 probe: `inet:setopts(S, [{raw,1,8,<<8192:32/native>>}]) -> ok`
+    /// (SOL_SOCKET=1, SO_RCVBUF=8).
+    #[test]
+    fn setopts_raw_4tuple_returns_ok() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // SOL_SOCKET = 1, SO_RCVBUF = 8 on Linux.
+        // 8192 in native byte order.
+        let val_bytes: Vec<u8> = (8192_u32).to_ne_bytes().to_vec();
+        let raw_opt = Term::tuple(vec![
+            atom_term("raw"),
+            int(1), // SOL_SOCKET
+            int(8), // SO_RCVBUF
+            binary(&val_bytes),
+        ]);
+        let opts = list(vec![raw_opt]);
+        let r = bif_setopts_2_inner(sock.clone(), opts).expect("setopts must not raise");
+        assert!(
+            is_ok_atom(&r),
+            "setopts {{raw,...}} must return ok, got {r:?}"
+        );
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// `inet:getopts/2` with a `{raw, Protocol, OptNum, BufSize}` 4-tuple reads
+    /// the option back from the fd and returns `{ok, [{raw, P, O, <<...>>}]}`.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   inet:getopts(S,[{raw,1,8,4}]) -> {ok,[{raw,1,8,<<ValBytes>>}]}
+    #[test]
+    fn getopts_raw_4tuple_reads_back_bytes() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // First set a known value.
+        let val_bytes: Vec<u8> = (65536_u32).to_ne_bytes().to_vec();
+        let set_opt = Term::tuple(vec![
+            atom_term("raw"),
+            int(1), // SOL_SOCKET
+            int(8), // SO_RCVBUF
+            binary(&val_bytes),
+        ]);
+        let r =
+            bif_setopts_2_inner(sock.clone(), list(vec![set_opt])).expect("setopts must not raise");
+        assert!(is_ok_atom(&r), "setopts raw must return ok: {r:?}");
+
+        // Read back with size=4 bytes.
+        let get_opt = Term::tuple(vec![
+            atom_term("raw"),
+            int(1), // SOL_SOCKET
+            int(8), // SO_RCVBUF
+            int(4), // read 4 bytes
+        ]);
+        let got =
+            bif_getopts_2_inner(sock.clone(), list(vec![get_opt])).expect("getopts must not raise");
+
+        // Shape must be {ok, [{raw, 1, 8, <<Bytes>>}]}.
+        let pair = match got.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
+                assert!(
+                    matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "getopts raw must return ok: {got:?}"
+                );
+                match outer[1].view() {
+                    ReprView::Cons(h, _) => h.clone(),
+                    _ => panic!("expected a non-empty list: {got:?}"),
+                }
+            }
+            _ => panic!("expected {{ok, List}}: {got:?}"),
+        };
+
+        match pair.view() {
+            ReprView::Tuple(elems) if elems.len() == 4 => {
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "raw"),
+                    "first element must be atom `raw`: {pair:?}"
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Int(1)),
+                    "protocol must be 1 (SOL_SOCKET): {pair:?}"
+                );
+                assert!(
+                    matches!(elems[2].view(), ReprView::Int(8)),
+                    "optnum must be 8 (SO_RCVBUF): {pair:?}"
+                );
+                assert!(
+                    matches!(elems[3].view(), ReprView::Binary(b) if b.len() == 4),
+                    "value must be a 4-byte binary: {pair:?}"
+                );
+            }
+            _ => panic!("expected {{raw, P, O, <<Bytes>>}}, got {pair:?}"),
+        }
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
     }
 }
