@@ -12068,8 +12068,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(ret_term, is_tail))
     }
 
-    /// Intercept `gen_tcp:controlling_process/2` to run the OTP `tcp_sync_input/3`
-    /// flush leg after the native owner-gate + re-target.
+    /// Intercept `gen_tcp:controlling_process/2` / `gen_udp:controlling_process/2`
+    /// to run the OTP `tcp_sync_input/3` / `udp_sync_input/2` flush leg after the
+    /// native owner-gate + re-target.
     ///
     /// DREAM reimplemented inet as a native BIF, so the Erlang-level
     /// `inet:tcp_controlling_process/2` (which runs in the old owner and does a
@@ -12092,7 +12093,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// 1. Run the native BIF (owner-gate, `set_owner`, registry re-target).
     /// 2. On `ok` (the transfer was permitted), sweep the *caller's* mailbox,
     ///    forwarding this socket's queued messages to the new owner via
-    ///    [`ProcessBifCtx::flush_mailbox_matching`] + `is_sync_input_message`.
+    ///    [`ProcessBifCtx::flush_mailbox_matching`] + the protocol's predicate
+    ///    (`is_sync_input_message` for TCP, `is_udp_sync_input_message` for UDP).
     ///    `{error, _}` (not_owner / einval) skips the flush, as OTP does.
     ///
     /// Returns `None` (fall through to the generic BIF path) when there is no
@@ -12100,7 +12102,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// flush is moot, and the native BIF still records the owner.
     ///
     /// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2`),
-    /// `:4622` (`tcp_sync_input/3`).
+    /// `:4622` (`tcp_sync_input/3`); `:4623` (`udp_controlling_process/2`),
+    /// `:4666` (`udp_sync_input/2`).
     fn try_intercept_inet_controlling_process(
         &mut self,
         module_name: &str,
@@ -12108,7 +12111,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "gen_tcp" || func_name != "controlling_process" || arity != 2 {
+        // Both `gen_tcp` and `gen_udp` route here: each has the same
+        // owner-gate + flush shape, differing only in which mailbox terms the
+        // flush predicate forwards (`tcp_sync_input/3` vs `udp_sync_input/2`).
+        let is_udp = match module_name {
+            "gen_tcp" => false,
+            "gen_udp" => true,
+            _ => return None,
+        };
+        if func_name != "controlling_process" || arity != 2 {
             return None;
         }
         // No ProcessBifCtx -> no mailbox to flush. Fall through to the generic
@@ -12125,34 +12136,41 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bif_ref = self
             .bif_table
             .lookup(module_name, func_name, arity)
-            .expect("gen_tcp:controlling_process/2 is registered in the BifTable");
+            .expect("gen_(tcp|udp):controlling_process/2 is registered in the BifTable");
         let args = [socket_term.clone(), new_owner_term.clone()];
         let ret = match self.bif_table.dispatch(bif_ref, &args) {
             Ok(BifReturn::Term(v)) => v,
             Ok(BifReturn::Trap(_)) => {
-                unreachable!("gen_tcp:controlling_process/2 is synchronous, never traps")
+                unreachable!("gen_(tcp|udp):controlling_process/2 is synchronous, never traps")
             }
             Ok(BifReturn::ApplyFunCall { .. }) => {
-                unreachable!("gen_tcp:controlling_process/2 is not a HO BIF")
+                unreachable!("gen_(tcp|udp):controlling_process/2 is not a HO BIF")
             }
             Err(exc) => return Some(Err(InterpError::Exception(exc))),
         };
 
         // Step 2: flush only when the transfer was permitted (`ok`). An
         // `{error, _}` (not_owner / einval) leaves the mailbox untouched, as OTP
-        // does -- `tcp_sync_input` runs only on the success branch.
+        // does -- `{tcp,udp}_sync_input` runs only on the success branch.
         let returned_ok = matches!(ret.view(), ReprView::Atom(a) if a.atom().as_str() == "ok");
         if returned_ok && let ReprView::Pid(new_owner) = new_owner_term.view() {
             let new_owner = new_owner.inner().clone();
             let caller = self.process.pid.inner().clone();
             // Forward this socket's queued active-mode messages to the new
             // owner; everything else stays put. Socket identity is term identity.
+            // The predicate names the shapes OTP forwards: TCP `tcp_sync_input/3`
+            // vs UDP `udp_sync_input/2` (`{udp, S, IP, Port, Data}`, ...).
             let result = self
                 .proc_ctx
                 .as_mut()
                 .expect("ctx checked above")
                 .flush_mailbox_matching(&caller, |msg| {
-                    if dreamvm_bif_inet::is_sync_input_message(msg, &socket_term) {
+                    let matches = if is_udp {
+                        dreamvm_bif_inet::is_udp_sync_input_message(msg, &socket_term)
+                    } else {
+                        dreamvm_bif_inet::is_sync_input_message(msg, &socket_term)
+                    };
+                    if matches {
                         SweepAction::Forward(new_owner.clone())
                     } else {
                         SweepAction::Keep

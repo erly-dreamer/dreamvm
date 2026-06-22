@@ -2244,7 +2244,22 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
             // re-home the listener; the acceptor's `accept` keeps working after
             // the provider exits. OTP: lib/ssh/src/ssh_lsocket.erl
             // (`provide_lsocket` -> `controlling_process` -> provider exit).
+            //
+            // The owner gate applies to a listener exactly as to a connected
+            // socket: OTP's `tcp_controlling_process/2` runs `inet_db::register`
+            // / `lookup_socket` once and gates `{connected, Pid} when Pid =/=
+            // self() -> {error, not_owner}` regardless of socket kind. A
+            // non-owner transferring a live listener gets `{error, not_owner}`
+            // (verified against OTP 29.0.1). Skip the gate only when the owner
+            // or caller is unknown, matching the connected-socket stance below.
             if let Some(listener) = lookup_listener(&rref) {
+                if let (Some(current_owner), Some(caller)) = (
+                    listener.with_value(|ls| ls.owner()).unwrap_or(None),
+                    async_bif::owning_pid_attribution(),
+                ) && current_owner != caller
+                {
+                    return Ok(error_tuple(Term::atom(crate::atoms::atom_not_owner())));
+                }
                 let _ = listener.with_value(|ls| ls.set_owner(new_owner.clone()));
             }
             return Ok(Term::atom(atom_ok()));
@@ -6305,6 +6320,66 @@ mod tests {
         assert!(
             is_ok_atom(&result),
             "controlling_process on a live listener must return ok, got {result:?}"
+        );
+    }
+
+    /// The owner gate applies to a *live listener*, not only a connected
+    /// socket: a non-owner attempting to transfer a listening socket gets
+    /// `{error, not_owner}`, and the listener's owner is unchanged.
+    ///
+    /// OTP 29.0.1 differential:
+    ///   {ok,L} = gen_tcp:listen(0, []),
+    ///   spawn(fun() -> Self ! gen_tcp:controlling_process(L, self()) end)
+    ///   -> {error, not_owner}
+    ///
+    /// (Before this fix DREAM short-circuited the live-listener branch to `ok`
+    /// before the owner gate, so a non-owner could steal a listen socket.)
+    ///
+    /// OTP: lib/kernel/src/inet.erl:4584-4596 (`tcp_controlling_process/2`).
+    #[test]
+    fn controlling_process_listener_by_non_owner_returns_not_owner() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // A listener owned by pid A.
+        let owner_a = pid_term(4201);
+        let (listener, _port) = register_listener_owned(pid_of(&owner_a));
+
+        // A different process (pid B) attempts the transfer while it is the
+        // active caller -> {error, not_owner}.
+        let caller_b = pid_term(4202);
+        dreamvm_resources::async_bif::set_current_pid(pid_of(&caller_b));
+        let result = bif_controlling_process_2_inner(listener.clone(), pid_term(4203));
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        let term = result.expect("controlling_process must not raise");
+        match term.view() {
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                match (elems[0].view(), elems[1].view()) {
+                    (ReprView::Atom(e), ReprView::Atom(r)) => {
+                        assert_eq!(e.atom().as_str(), "error");
+                        assert_eq!(r.atom().as_str(), "not_owner");
+                    }
+                    _ => panic!("expected {{error, not_owner}}, got {term:?}"),
+                }
+            }
+            _ => panic!("expected {{error, not_owner}}, got {term:?}"),
+        }
+
+        // The listener's owner must be unchanged after a rejected transfer.
+        let rref = match listener.view() {
+            ReprView::Resource(r) => r.clone(),
+            _ => unreachable!(),
+        };
+        let recorded = lookup_listener(&rref)
+            .expect("listener registered")
+            .with_value(|ls| ls.owner())
+            .expect("resource open")
+            .expect("owner recorded");
+        assert_eq!(
+            recorded,
+            pid_of(&owner_a),
+            "rejected listener transfer must not retarget"
         );
     }
 
