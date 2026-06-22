@@ -693,18 +693,36 @@ Returns a proplist of negotiated TLS session metadata:
   session id via its public API; OTP returns the real 32-byte id (TLS 1.3) /
   session id (TLS 1.2). Documented gap.
 
-Deliberately NOT returned by `/1` (OTP 29.0.1 omits them too -- the sweep
-removed them as silent extra-key divergences):
+Documented gaps NOT returned by `/1` (OTP does return them; DREAM cannot):
+
+- `{session_data, Binary}` -- OTP returns `term_to_binary(#session{})`, the full
+  internal OTP session record serialised for external cache storage. DREAM has no
+  equivalent internal session record to serialise (rustls manages session state
+  opaquely). Unknown key -> `{ok, []}` on `/2`.
+- The ssl options echo (`{verify, _}`, `{versions, _}`, `{ciphers, _}`,
+  `{session_tickets, _}`, and ~20 more option keys) -- OTP's `ssl_options_list/1`
+  appends the full negotiated options map to `connection_information/1`'s
+  proplist. DREAM does not store the full options map in `TlsSessionInfo` and
+  cannot echo them back. The keys are recognised as unknown and silently dropped
+  by `/2`, matching OTP's behaviour for unrecognised keys -- but `/1` omits them
+  entirely rather than echoing them back as OTP does. This gap is visible to
+  callers that iterate over `/1`'s output and look for option keys. Closing it
+  would require threading the full options proplist through to `TlsSessionInfo`.
+
+Deliberately NOT returned by `/1` (OTP 29.0.1 also omits these):
 
 - `peer_cert` -- reached only via `ssl:peercert/1`; never a
   `connection_information` key in OTP. `connection_information(S, [peer_cert])`
-  now returns `{ok, []}` matching OTP (was a DREAM-only extra key).
+  returns `{ok, []}` matching OTP.
 - `client_random` / `server_random` -- OTP's `security_info/1` set, returned
   only by `/2` with an explicit key list. OTP gives the real 32-byte ClientHello
   / ServerHello randoms; rustls does not expose them via its public API
   (`dangerous_extract_secrets` yields traffic secrets, not the handshake
   randoms), so DREAM's `/2` resolves them to `undefined` (bounded rustls limit)
   and `/1` omits them.
+- `ticket` -- NOT a real OTP 29.0.1 `connection_information` key. Probed
+  against OTP 29.0.1: `connection_information(C, [ticket])` returns `{ok, []}`.
+  `session_data` (above) is the correct key for session serialisation.
 
 `connection_information/2` accepts an item name list and filters to those keys
 (unknown keys silently dropped, matching OTP).
@@ -1159,19 +1177,31 @@ assertions hold. Verified against an OTP 29.0.1 live TLS-1.3 loopback:
 
 | BIF | connected (TLS 1.3) | listener | bad term |
 |---|---|---|---|
-| `renegotiate/1` | `{error, notsup}` (= OTP TLS-1.3; rustls cannot renegotiate at any version) | `{error, enotconn}` | `function_clause` |
+| `renegotiate/1` | `{error, notsup}` (= OTP TLS-1.3; rustls cannot renegotiate; OTP TLS-1.2 returns `ok`) | `{error, enotconn}` | `function_clause` |
 | `update_keys/2` | valid `write`/`read_write` -> `{error, not_supported}` (live conn gone); bad Type -> `{error, {illegal_parameter, Type}}` (= OTP) | `{error, not_supported}` | `{error, not_supported}` (OTP catch-all) |
-| `export_key_materials/4` | `{error, notsup}` (live conn gone) | `{error, enotconn}` | `function_clause` |
-| `prf/5` | `error:badarg` (= OTP TLS-1.3: no TLS-1.2 PRF) | `{error, enotconn}` | `function_clause` |
+| `export_key_materials/4` | `{error, notsup}` (live conn gone; OTP returns `{ok, [Material]}` or `{error, exporter_master_secret_already_consumed}`) | `{error, enotconn}` | `function_clause` |
+| `prf/5` | `{error, notsup}` (live conn gone; OTP returns `{ok, Bytes}` for canonical `master_secret + [client_random, server_random]` form on both TLS 1.2 and 1.3) | `{error, enotconn}` | `function_clause` |
 | `handshake_continue/2,3` | `{error, notsup}` | `{error, notsup}` | `function_clause` |
 | `handshake_cancel/1` | `{error, notsup}` | `{error, notsup}` | `function_clause` |
 
-`renegotiate/1` and `prf/5` on a connected DREAM socket match OTP's TLS-1.3
-behaviour *exactly* (OTP also declines: TLS 1.3 removed renegotiation per RFC
-8446, and `prf/5` is a pre-1.3 primitive). For `update_keys/2`,
-`export_key_materials/4` the would-be-`ok` path degrades to the honest
-`not_supported` / `notsup` -- the only honest answer once the live `Connection`
-is consumed; the `Type`-validation and listener branches match OTP exactly.
+`renegotiate/1` on a TLS-1.3 connected DREAM socket matches OTP's TLS-1.3
+behaviour exactly (`{error, notsup}`: TLS 1.3 removed renegotiation per
+RFC 8446). On a TLS-1.2 socket OTP returns `ok` (the renegotiate completes);
+DREAM returns `{error, notsup}` for TLS-1.2 as well because rustls cannot
+renegotiate at any version. This is an architectural limit, not a fixable gap.
+For `update_keys/2`, `export_key_materials/4`, and `prf/5` the
+would-be-`ok` paths degrade to the honest `{error, notsup}` / `not_supported`
+once the live `Connection` is consumed -- DREAM cannot replicate OTP's successful
+result. The `Type`-validation and listener branches match OTP exactly.
+
+**Correction:** an earlier version of this table stated that `prf/5` on TLS 1.3
+raises `error:badarg` matching OTP. This was incorrect. OTP 29.0.1 routes the
+canonical `(Socket, master_secret, Label, [client_random, server_random], N)`
+form through `export_key_materials/4` internally and returns `{ok, Bytes}` on
+both TLS 1.2 and 1.3. `error:badarg` is raised by OTP only for non-canonical
+secret/seed forms that hit the legacy `prf/4` catch-all clause. DREAM returns
+`{error, notsup}` for any connected socket -- the honest architectural limit
+rather than a false argument-error signal.
 
 `handshake_continue/2,3` + `handshake_cancel/1`: DREAM runs **no
 paused-handshake state machine** -- `ssl:handshake/1,2,3` always completes the
@@ -1184,7 +1214,7 @@ violation) before returning `{error, notsup}`.
 
 Covered by `renegotiate_notsup_connected_enotconn_listener`,
 `update_keys_type_validation_and_honest_notsupported`,
-`export_key_materials_honest_notsup`, `prf_badarg_on_tls13_enotconn_on_listener`,
+`export_key_materials_honest_notsup`, `prf_notsup_connected_enotconn_listener`,
 `handshake_continue_and_cancel_are_honest_notsup` (each drives a real TLS-1.3
 loopback handshake to build the connected-socket resource).
 

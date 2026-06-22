@@ -5528,11 +5528,12 @@ fn term_debug(term: &Term) -> String {
 // into `TlsSessionInfo` at handshake-complete time, before the split.
 //
 // Where rustls / the architecture makes the real result unreachable, the BIF
-// returns OTP's exact honest error for the case OTP itself declines (TLS-1.3
-// `renegotiate` -> notsup; `prf` on TLS-1.3 -> badarg; a listener socket ->
-// enotconn / not_supported). It never silently succeeds. The argument
-// validation (socket-vs-listener-vs-badarg, `update_keys` Type) matches OTP so
-// a caller's error-shape assertions hold.
+// returns the honest architectural-limit error: `{error, notsup}` for cases
+// where OTP succeeds (`prf/5` canonical form, `export_key_materials/4`) but
+// DREAM's Connection is consumed post-split. `renegotiate/1` on TLS-1.3 returns
+// `{error, notsup}` matching OTP's TLS-1.3 behaviour exactly. A listener socket
+// returns `{error, enotconn}`. The argument validation (`update_keys/2` Type)
+// matches OTP so a caller's shape assertions hold.
 // ---------------------------------------------------------------------------
 
 /// Resolve a socket term to one of: a connected TLS socket, a listener, or
@@ -5654,16 +5655,32 @@ pub fn bif_export_key_materials_4(
 /// `ssl:prf(SslSocket, Secret, Label, Seed, WantedLength) ->
 ///   {ok, binary()} | {error, reason()}` (deprecated pre-TLS-1.3 PRF).
 ///
-/// OTP deprecates `prf/5` in favour of `export_key_materials/4`. It is a
-/// pre-TLS-1.3 primitive: on a TLS-1.3 connection OTP raises `error:badarg`
-/// (there is no TLS-1.2-style PRF), and a listener returns `{error, enotconn}`.
-/// DREAM negotiates TLS 1.2/1.3 via rustls, which exposes no PRF primitive at
-/// any version (rustls offers only the RFC 5705 exporter, itself unreachable
-/// post-split). The honest answer is `error:badarg` for a connected socket
-/// (matching OTP's TLS-1.3 path -- the modern default) and `{error, enotconn}`
-/// for a listener; a non-socket term raises `function_clause`.
+/// OTP deprecates `prf/5` in favour of `export_key_materials/4`. The canonical
+/// form `prf(Socket, master_secret, Label, [client_random, server_random], N)`
+/// delegates to `export_key_materials/4` internally and returns `{ok, Bytes}` on
+/// both TLS 1.2 and TLS 1.3 (OTP 29.0.1, verified by loopback probe). A
+/// non-canonical secret or seed form falls through to a legacy clause that
+/// attempts a `connection_information` lookup and raises `error:badarg` when the
+/// pattern fails. A listener returns `{error, enotconn}`.
 ///
-/// OTP: `lib/ssl/src/ssl.erl:prf/5` (lines 3665-3686).
+/// DREAM cannot implement the canonical form: `tokio::io::split` consumes the
+/// rustls `Connection` once the handshake finishes, so
+/// `Connection::export_keying_material/3` is structurally unreachable after the
+/// accept/connect trap returns (the live Connection handle is gone). The honest
+/// answer for a connected DREAM socket is therefore `{error, notsup}` -- not
+/// `error:badarg`, which would falsely imply bad arguments rather than an
+/// architectural limit. A listener returns `{error, enotconn}`; a non-socket
+/// term raises `function_clause`.
+///
+/// Note: this BIF is deprecated in OTP 28 with the note "Use
+/// export_key_materials/4 instead." `export_key_materials/4` has the same
+/// architectural limit on DREAM (see its doc comment) and returns
+/// `{error, notsup}` for the same reason.
+///
+/// OTP: `lib/ssl/src/ssl.erl:prf/5` (lines 3665-3686). The probe that
+/// originally documented `badarg` on TLS 1.3 was incorrect; OTP routes the
+/// canonical `master_secret + [client_random, server_random]` seed through
+/// `export_key_materials` and succeeds.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "prf", arity = 5, cost = 5)]
 pub fn bif_prf_5(
     socket_term: Term,
@@ -5673,8 +5690,11 @@ pub fn bif_prf_5(
     _wanted_length: Term,
 ) -> Result<Term, Exception> {
     match classify_ssl_socket(&socket_term) {
-        // TLS-1.3 (rustls's modern default) has no TLS-1.2 PRF -> badarg, as OTP.
-        SslSocketKind::Connected => Err(badarg()),
+        // OTP returns {ok, Bytes} for the canonical master_secret form (via
+        // export_key_materials). DREAM's live Connection is consumed post-split, so
+        // the PRF is unreachable. {error, notsup} is the honest architectural limit
+        // (not badarg, which would imply argument invalidity rather than capability).
+        SslSocketKind::Connected => Ok(error_tuple(atom_term("notsup"))),
         SslSocketKind::Listener => Ok(error_tuple(atom_term("enotconn"))),
         SslSocketKind::Other => Err(function_clause()),
     }
@@ -12461,26 +12481,37 @@ mod tests {
         );
     }
 
-    /// `ssl:prf/5` (deprecated): OTP raises `error:badarg` on a TLS-1.3
-    /// connection (no TLS-1.2 PRF), `{error, enotconn}` on a listener. DREAM
-    /// negotiates TLS 1.3, so `badarg` on the connected socket matches OTP's
-    /// modern path.
+    /// `ssl:prf/5` (deprecated): OTP returns `{ok, Bytes}` for the canonical
+    /// `(Socket, master_secret, Label, [client_random, server_random], N)` form on
+    /// both TLS 1.2 and TLS 1.3 (routed through `export_key_materials` internally).
+    /// DREAM cannot reach the live rustls Connection post-split, so the BIF returns
+    /// `{error, notsup}` -- the honest architectural limit, not `badarg` (which
+    /// would imply bad arguments rather than a capability gap). A listener returns
+    /// `{error, enotconn}`; a non-socket term raises `function_clause`.
+    ///
+    /// OTP ref: `lib/ssl/src/ssl.erl:prf/5` (lines 3665-3686). The claim that OTP
+    /// raises `badarg` on TLS 1.3 was incorrect; OTP routes the canonical seed form
+    /// through `export_key_materials` and succeeds on both TLS versions.
     #[test]
-    fn prf_badarg_on_tls13_enotconn_on_listener() {
+    fn prf_notsup_connected_enotconn_listener() {
         let rt = rt();
         let _g = rt.enter();
         let (server, listener) = connected_and_listener();
-        assert!(
-            bif_prf_5_inner(
+        // Connected socket: DREAM returns {error, notsup} (architectural limit).
+        // OTP returns {ok, Bytes} for the canonical form; DREAM cannot replicate
+        // this post-split. notsup is the honest architectural-limit answer.
+        assert_error_atom(
+            &bif_prf_5_inner(
                 server,
                 atom_term("master_secret"),
                 binary(b"label"),
-                list(vec![atom_term("client_random")]),
-                int(16)
+                list(vec![atom_term("client_random"), atom_term("server_random")]),
+                int(16),
             )
-            .is_err(),
-            "prf on a TLS-1.3 socket must raise badarg"
+            .unwrap(),
+            "notsup",
         );
+        // Listener: {error, enotconn} -- matches OTP's listener_config clause.
         assert_error_atom(
             &bif_prf_5_inner(
                 listener,
@@ -12491,6 +12522,18 @@ mod tests {
             )
             .unwrap(),
             "enotconn",
+        );
+        // Non-socket term: function_clause.
+        assert!(
+            bif_prf_5_inner(
+                atom_term("not_a_socket"),
+                atom_term("master_secret"),
+                binary(b"label"),
+                list(vec![]),
+                int(16),
+            )
+            .is_err(),
+            "non-socket term must raise function_clause"
         );
     }
 
