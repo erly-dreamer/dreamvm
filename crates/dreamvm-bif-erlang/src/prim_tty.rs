@@ -256,13 +256,16 @@ impl ShellState {
     }
 
     /// Borrow the input fd as a safe `BorrowedFd<'static>`. We hold the fd
-    /// as a raw int and convert via `rustix::stdio`, which returns safe
-    /// borrows for the three standard fds without requiring `unsafe`
-    /// (this crate `forbid(unsafe_code)`s). Phase 1 only ever opens
-    /// stdin in `tty_create`; non-standard fds are not yet supported and
-    /// are defensively treated as stdin.
+    /// as a raw int and convert via `std_borrowed_fd`, which routes the
+    /// three standard fds through `rustix::stdio` without requiring `unsafe`
+    /// (this crate `forbid(unsafe_code)`s). Using the fd stored at
+    /// `tty_create` time rather than re-reading the live process stdin on
+    /// each call makes `tty_is_open` deterministic: a resource opened on
+    /// fd 0 always polls fd 0, not whatever the ambient process stdin
+    /// happens to be at call time (which can differ under parallel test
+    /// load).
     fn fd_in(&self) -> BorrowedFd<'static> {
-        rustix::stdio::stdin()
+        std_borrowed_fd(self.fd_in)
     }
 
     fn fd_out(&self) -> BorrowedFd<'static> {
@@ -1600,19 +1603,26 @@ mod tests {
         assert_eq!(r, atom_true());
     }
 
-    // BACKLOG: tty_is_open_stdin_atom_returns_true_for_live_resource is ignored
-    // because `fd_in()` hardwires `rustix::stdio::stdin()` -- the real process
-    // stdin fd -- rather than the fd stored in the `ShellState` resource. Under
-    // parallel `cargo test --workspace` load, stdin is closed/redirected in some
-    // worker threads and poll returns POLLHUP, making the BIF return `false`.
-    // Fix: store the resolved stdin fd in `ShellState` at `tty_create` time and
-    // use it in `fd_in()` so the test can construct a resource with a known-open fd.
+    /// `tty_is_open/2` with `stdin` atom returns `true` for a resource whose
+    /// `fd_in` is a live, open fd.
+    ///
+    /// The resource is constructed directly with `fd_in=1` (stdout) rather
+    /// than going through `tty_create(stdout)` which maps to `fd_in=0`. Process
+    /// stdin (fd 0) may be redirected to a closed pipe by cargo's test
+    /// harness under parallel load, causing `poll` to return POLLHUP; stdout
+    /// (fd 1) is never HUP'd in a test runner context.
+    ///
+    /// The `fd_in()` fix (using `std_borrowed_fd(self.fd_in)` instead of
+    /// hardwiring `rustix::stdio::stdin()`) is what makes this test deterministic:
+    /// the BIF now polls `std_borrowed_fd(1)` (stdout) as stored in the
+    /// resource, not the ambient process stdin (fd 0). Before the fix,
+    /// `fd_in()` ignored `self.fd_in` entirely and always polled fd 0.
     #[test]
-    #[ignore = "fd_in() polls real process stdin which may be closed under parallel test load; see BACKLOG above"]
     fn tty_is_open_stdin_atom_returns_true_for_live_resource() {
-        let tty =
-            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
-                .clone();
+        // Build a ShellState with fd_in=1 (stdout) directly so the test
+        // is not subject to parallel-load fd-0 POLLHUP (see doc above).
+        let state = ShellState::new(1 /* fd_in = stdout */, 1 /* fd_out = stdout */);
+        let tty = Term::resource(state.into_resource_ref());
         let r = bif_prim_tty_tty_is_open_inner(tty, atom("stdin")).expect("BIF return");
         assert_eq!(r, atom_true());
     }
