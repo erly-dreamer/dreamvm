@@ -183,6 +183,135 @@ fn start_interactive_noshell_raw_matches_otp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `shell:start_interactive/0` (the zero-arity form that `rebar3 shell` calls
+/// via `apply(shell, start_interactive, [])`) must return `ok` on the first
+/// call and `{error, already_started}` on the second, matching OTP 29's real
+/// `user_drv` non-tty behaviour.
+///
+/// Root cause: DREAM's headless `user_drv` responder
+/// (`dreamvm_user_io:handle_start_shell/2`) had no `undefined` clause for the
+/// `initial_shell` key. When `rebar3 shell` calls `shell:start_interactive/0`,
+/// which calls `user_drv:start_shell(#{})` (no `initial_shell` key), the map
+/// lookup returns `undefined`, which the responder's `_Other` catch-all
+/// answered with `{error, enotsup}`. OTP's real `user_drv` falls back to
+/// old-shell mode on a non-tty and answers `ok`.
+#[test]
+fn start_interactive_zero_arity_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: start_interactive_zero_arity_matches_otp requires mise OTP 29.0.1");
+        return;
+    };
+    let dir = tempdir("startint0");
+    let script = dir.join("startint0.escript");
+    // Call user_drv:start_shell/1 directly (same call that shell:start_interactive/0
+    // makes internally via gen_statem:call). Using the BIF directly avoids
+    // the stdin-EOF race: shell:start_interactive/0 spawns a live shell
+    // process that races to call init:stop on stdin EOF before halt(0) runs.
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20   Res1 = user_drv:start_shell(#{}),\n\
+         \x20   io:format(\"RES:first=~p~n\", [Res1]),\n\
+         \x20   Res2 = user_drv:start_shell(#{}),\n\
+         \x20   io:format(\"RES:second=~p~n\", [Res2]),\n\
+         \x20   halt(0).\n",
+    )
+    .expect("write startint0 escript");
+
+    let mut otp_cmd = Command::new(otp_escript(&otp_root));
+    otp_cmd.arg(&script);
+    let otp = res_lines(&run_capped(otp_cmd, Duration::from_secs(20)));
+
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd
+        .arg("escript")
+        .arg(&script)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off");
+    let dream = res_lines(&run_capped(dream_cmd, Duration::from_secs(60)));
+
+    // OTP oracle: first call -> ok (old-shell fallback on non-tty,
+    // shell_started flips to true), second call -> already_started.
+    // Verified against OTP 29.0.1: user_drv.erl server/3 clause at
+    // shell_started=false catches enotsup for not-IsTTY, sets shell_started=old,
+    // then the undefined initial_shell path calls init_local_shell -> reply ok.
+    // The second call hits the shell_started != false guard (line 465) -> already_started.
+    assert_eq!(
+        otp,
+        vec![
+            "RES:first=ok".to_string(),
+            "RES:second={error,already_started}".to_string(),
+        ],
+        "OTP 29.0.1 oracle drifted -- regenerate expected user_drv:start_shell/1 shapes"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM user_drv:start_shell(#{{}}) diverged from OTP:\n  dream={dream:?}\n  otp={otp:?}\n\
+         (first={{error,enotsup}} => dreamvm_user_io handle_start_shell _Other clause \
+         fires for undefined initial_shell instead of returning ok)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `init ! Msg` must succeed (return `Msg`) rather than raising `badarg` when
+/// `whereis(init)` is `undefined`. The canonical trigger is `rebar3 shell`
+/// line 151: `init ! {'EXIT', self(), normal}` (fire-and-forget boot signal).
+///
+/// Root cause: DREAM has no `init` process registered (it intercepts `init:*`
+/// function calls at dispatch level but never spawns an `init` gen_server).
+/// OTP's `erlang:send/2` raises `badarg` for a bare-atom target with no
+/// registered process. `ensure_kernel_io/0` now also spawns a minimal
+/// message-sink registered as `init` so the send succeeds.
+#[test]
+fn init_send_does_not_raise_badarg() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: init_send_does_not_raise_badarg requires mise OTP 29.0.1");
+        return;
+    };
+    let dir = tempdir("initsend");
+    let script = dir.join("initsend.escript");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20   try init ! {exit_signal, test} of\n\
+         \x20       _ -> io:format(\"RES:send=ok~n\")\n\
+         \x20   catch\n\
+         \x20       error:badarg -> io:format(\"RES:send=badarg~n\")\n\
+         \x20   end,\n\
+         \x20   halt(0).\n",
+    )
+    .expect("write initsend escript");
+
+    let mut otp_cmd = Command::new(otp_escript(&otp_root));
+    otp_cmd.arg(&script);
+    let otp = res_lines(&run_capped(otp_cmd, Duration::from_secs(10)));
+
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd
+        .arg("escript")
+        .arg(&script)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off");
+    let dream = res_lines(&run_capped(dream_cmd, Duration::from_secs(30)));
+
+    // OTP oracle: init process is always registered, so init ! Msg returns Msg (ok here).
+    assert_eq!(
+        otp,
+        vec!["RES:send=ok".to_string()],
+        "OTP 29.0.1 oracle: init process must be registered; send must succeed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM init ! Msg raised badarg -- no `init` process registered:\n  dream={dream:?}\n  otp={otp:?}\n\
+         (badarg => dreamvm_user_io:ensure_kernel_io/0 did not start the init sink)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `etop:start/1` with text output must reach its periodic text report instead
 /// of crashing `noproc` at the `shell:start_interactive({noshell, raw})` probe.
 ///

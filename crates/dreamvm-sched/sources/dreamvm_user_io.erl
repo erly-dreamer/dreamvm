@@ -61,7 +61,8 @@
          start_standard_error/0, start_standard_error_link/0,
          ensure_kernel_io/0,
          start_user_drv/0,
-         loop/2, user_drv_loop/1]).
+         start_init_sink/0,
+         loop/2, user_drv_loop/1, init_sink_loop/0]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
 %% server on a non-tty.
@@ -141,6 +142,10 @@ ensure_kernel_io() ->
     case whereis(user_drv) of
         undefined -> _ = start_user_drv(), ok;
         _DrvPid -> ok
+    end,
+    case whereis(init) of
+        undefined -> _ = start_init_sink(), ok;
+        _InitPid -> ok
     end,
     ok.
 
@@ -223,6 +228,53 @@ start_user_drv() ->
     register(user_drv, Pid),
     Pid.
 
+%% --- `init` (message sink) -------------------------------------------------
+%%
+%% OTP's `init` process (PID `<0.0.0>`) is the very first process. It is
+%% started by the runtime, registered under the `init` atom, and handles
+%% requests via `init ! {self(), Req}` / `receive {init, Rep}` (see
+%% `erts/preloaded/src/init.erl`). DREAM has no real `init` process: the
+%% Rust scheduler drives boot directly and all `init:*` function calls are
+%% intercepted at the dispatch level (`dispatch_init` in dreamvm-interp).
+%%
+%% The gap surfaces as `badarg` in `erlang:send/2` whenever Erlang code sends
+%% to the `init` atom directly -- the most common case being `rebar3 shell`'s
+%% boot hack at `rebar_prv_shell.erl:151`:
+%%
+%%   init ! {'EXIT', self(), normal}
+%%
+%% (A fire-and-forget signal intended to unblock `init:get_status/0` from
+%% returning `{starting, started}`; DREAM already returns `{started, started}`
+%% unconditionally from its `init:get_status/0` intercept, so the message is
+%% informationally redundant -- but the send must not crash.)
+%%
+%% This stub registers a minimal message-sink process under `init` so that
+%% `init ! Msg` succeeds (returns `Msg`) without crashing. It discards every
+%% message without replying. Send-then-receive callers (e.g. a stray
+%% `init ! {self(), get_argument}` followed by `receive {init, _}`) will hang
+%% -- but those paths are intercepted at the dispatch level before they reach
+%% the process-message layer, so the sink does not introduce a new hang risk.
+%%
+%% OTP authority: `erts/preloaded/src/init.erl` (PID assignment, registration,
+%% message shapes). OTP 29.0.1.
+-spec start_init_sink() -> pid().
+start_init_sink() ->
+    Pid = spawn(?MODULE, init_sink_loop, []),
+    register(init, Pid),
+    Pid.
+
+%% Discard every message; never exit. The `init` name stays live so that
+%% fire-and-forget sends (`init ! Msg`) succeed. A `{'EXIT', _, _}` from a
+%% linked process must also be silently discarded (no `trap_exit`, so the
+%% default BEAM behaviour is to ignore normal exits and die on abnormal ones;
+%% we never link from this process so no EXIT will arrive).
+-spec init_sink_loop() -> no_return().
+init_sink_loop() ->
+    receive
+        _Any -> ok
+    end,
+    init_sink_loop().
+
 %% `ShellStarted` mirrors OTP's `#state.shell_started` field: `false` while no
 %% real shell has been started (the headless steady state -- repeated
 %% `{noshell, _}` probes keep re-evaluating), or `true` once a real interactive
@@ -272,9 +324,27 @@ handle_start_shell(Args, false) ->
                         false -> {error, enotsup}
                     end,
             {Reply, false};
+        undefined ->
+            %% No `initial_shell` key: the `shell:start_interactive/0` /
+            %% `user_drv:start_shell(#{})` path that `rebar3 shell` uses
+            %% (via `apply(shell, start_interactive, [])`).
+            %%
+            %% OTP's real `user_drv:server/3` (lib/kernel/src/user_drv.erl)
+            %% handles this at the `shell_started = false` clause: on a non-tty
+            %% `not IsTTY andalso StartShell` raises `enotsup`, the catch arm
+            %% sets `shell_started = old`, and then the `undefined` case in the
+            %% `{Result, Reply}` match calls `init_local_shell` and replies `ok`.
+            %% Subsequent calls hit the `shell_started /= false` guard (line 465)
+            %% and reply `{error, already_started}`.
+            %%
+            %% OTP authority: lib/kernel/src/user_drv.erl lines 387-464 (OTP 29.0.1).
+            %%
+            %% Mirror that contract: reply `ok`, flip `ShellStarted` to `true` so
+            %% the next call returns `already_started`.
+            {ok, true};
         _Other ->
-            %% A real interactive shell was requested. The headless responder
-            %% does not implement the tty shell stack; answer enotsup.
+            %% A named or `{remote, Node}` shell was requested. The headless
+            %% responder does not implement the tty shell stack; answer enotsup.
             {{error, enotsup}, false}
     end.
 
