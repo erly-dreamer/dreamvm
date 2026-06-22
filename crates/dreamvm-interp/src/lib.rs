@@ -5785,11 +5785,31 @@ fn dispatch_erlang_runtime_bif(
                 {
                     return match elems[1].view() {
                         ReprView::Atom(name) => {
-                            match dispatch::runtime_system_info::allocator_tuple_info(
-                                name.atom().as_str(),
-                            ) {
-                                Some(v) => Some(Ok(v)),
-                                None => Some(Err(Exception::badarg_no_interner())),
+                            let n = name.atom().as_str();
+                            // alloc_util allocators get synthetic instance data so
+                            // recon_alloc:memory(usage) can compute a non-zero ratio
+                            // (returning `false` collapses both the used and allocated
+                            // sums to 0, causing a badarith 0/0 crash in memory(usage)).
+                            // sys_alloc/mseg_alloc return the `false` disabled sentinel.
+                            // Everything else (erts_mmap, unknown) raises badarg.
+                            if dispatch::runtime_system_info::ALLOC_UTIL_NAMES.contains(&n) {
+                                let used =
+                                    dispatch::runtime_memory::memory_bytes("processes_used", ctx);
+                                // Ensure total is at least used + 1 so the ratio < 1.0
+                                // even when memory tracking is thin.
+                                let total = dispatch::runtime_memory::memory_bytes("total", ctx)
+                                    .max(used + 1);
+                                match dispatch::runtime_system_info::alloc_util_instance(
+                                    n, used, total,
+                                ) {
+                                    Some(v) => Some(Ok(v)),
+                                    None => Some(Err(Exception::badarg_no_interner())),
+                                }
+                            } else {
+                                match dispatch::runtime_system_info::allocator_tuple_info(n) {
+                                    Some(v) => Some(Ok(v)),
+                                    None => Some(Err(Exception::badarg_no_interner())),
+                                }
                             }
                         }
                         _ => Some(Err(Exception::badarg_no_interner())),

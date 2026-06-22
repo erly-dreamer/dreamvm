@@ -61,30 +61,18 @@ fn charlist_from_str(s: &str) -> Term {
     acc
 }
 
-/// The ERTS allocator names DREAM answers with `false` for the
-/// `{allocator, A}` / `{allocator_sizes, A}` tuple keys.
+/// The OTP-29 `alloc_util_allocators` set.
 ///
-/// This is the OTP-29 `alloc_util_allocators` set plus the two non-`alloc_util`
-/// allocators OTP also accepts and returns `false` for when *disabled*
-/// (`sys_alloc`, `mseg_alloc`). DREAM has no ERTS `alloc_util` allocator, so
-/// each of these reports as the OTP-valid *disabled* answer (`false`).
+/// These are the 10 ERTS allocators that implement the `alloc_util` interface
+/// and carry per-instance `{mbcs, ...}` / `{sbcs, ...}` statistics.
+/// `recon_alloc:memory/1` iterates this list and reads `blocks_size` (used)
+/// and `carriers_size` (allocated) from each instance -- if every entry returns
+/// the disabled sentinel `false`, both numerator and denominator collapse to
+/// `lists:sum([]) = 0`, causing a `badarith` (0/0) crash in `memory(usage)`.
 ///
-/// `erts_mmap` is deliberately NOT in this set: OTP raises `badarg` for
-/// `{allocator, erts_mmap}` when the super-carrier mmap allocator is not
-/// configured (which is always DREAM's case), and `recon_alloc:allocators/0`
-/// relies on exactly that -- it wraps the `erts_mmap` probe in
-/// `try ... catch error:badarg -> [] end`. Returning `false` for `erts_mmap`
-/// leaks a malformed `{{erts_mmap, 0}, false}` entry into the
-/// `recon_alloc:allocators/0` result (the `false` is not a props list); raising
-/// `badarg` makes recon's `try/catch` degrade to `[]`, matching OTP's shape.
-/// So `erts_mmap` falls through to the unknown-name `badarg` path.
-///
-/// Authority: `erlang:system_info(alloc_util_allocators)` (OTP 29.0.1) +
-/// the `sys_alloc`/`mseg_alloc` disabled probe + recon_alloc's own
-/// `try ... catch error:badarg` guard around the `erts_mmap` probe
-/// (recon_alloc.erl `allocators/0`, line 372);
-/// `erl_bif_info.c::erts_allocator_info` / `erts_allocator_options`.
-const FALSE_ALLOCATOR_NAMES: [&str; 12] = [
+/// Authority: `erlang:system_info(alloc_util_allocators)` (OTP 29.0.1);
+/// `erl_bif_info.c:3039`.
+pub(crate) const ALLOC_UTIL_NAMES: [&str; 10] = [
     "temp_alloc",
     "sl_alloc",
     "std_alloc",
@@ -95,26 +83,100 @@ const FALSE_ALLOCATOR_NAMES: [&str; 12] = [
     "literal_alloc",
     "binary_alloc",
     "driver_alloc",
-    "sys_alloc",
-    "mseg_alloc",
 ];
 
+/// The non-`alloc_util` allocators OTP accepts and returns `false` for when
+/// *disabled* (`sys_alloc`, `mseg_alloc`).
+///
+/// These are NOT in `alloc_util_allocators` but OTP does answer `{allocator,
+/// sys_alloc}` / `{allocator, mseg_alloc}` with `false` when the allocator is
+/// disabled. `recon_alloc:allocators/0` filters `Allocs =/= false` so `false`
+/// is the correct degraded answer for these.
+///
+/// `erts_mmap` is deliberately NOT in this set: OTP raises `badarg` for
+/// `{allocator, erts_mmap}` when the super-carrier mmap allocator is not
+/// configured (which is always DREAM's case), and `recon_alloc:allocators/0`
+/// relies on exactly that -- it wraps the `erts_mmap` probe in
+/// `try ... catch error:badarg -> [] end`. Returning `false` for `erts_mmap`
+/// leaks a malformed `{{erts_mmap, 0}, false}` entry into the
+/// `recon_alloc:allocators/0` result (the `false` is not a props list); raising
+/// `badarg` makes recon's `try/catch` degrade to `[]`, matching OTP's shape.
+/// So `erts_mmap` falls through to the unknown-name `badarg` path.
+pub(crate) const FALSE_ALLOCATOR_NAMES: [&str; 2] = ["sys_alloc", "mseg_alloc"];
+
+/// Build a synthetic `[{instance, 0, [{mbcs, [{blocks_size, U,U,U},
+/// {carriers_size, T,T,T}, ...]}, {sbcs, [{blocks_size,0,0,0},
+/// {carriers_size,0,0,0}]}]}]` term for an `alloc_util` allocator.
+///
+/// `recon_alloc:memory/1` reads element 2 of each `{blocks_size, C, L, M}` and
+/// `{carriers_size, C, L, M}` 4-tuple (the `CURRENT_POS = 2` constant in
+/// `recon_alloc.hrl`). Providing non-zero values in the `current` slot lets
+/// `memory(used)` and `memory(allocated)` accumulate a real sum and
+/// `memory(usage)` return a plausible ratio rather than 0.0/0.0 (badarith).
+///
+/// Returns `Some(list)` for any name in [`ALLOC_UTIL_NAMES`], `None` otherwise.
+///
+/// OTP shape (OTP 29.0.1 probe):
+///   `erlang:system_info({allocator, eheap_alloc})` ->
+///     `[{instance,0,[{versions,...},{options,...},{mbcs,[...]},{sbcs,[...]},{calls,[...]}]},
+///      {instance,1,[...]},...]`
+///
+/// DREAM synthesises a single instance (N=0) with the mbcs carriers_size set to
+/// `total_bytes` and mbcs blocks_size set to `used_bytes`; sbcs carries zeros
+/// (no single-block carrier in the Rust allocator). The versions/options/calls
+/// sub-lists are omitted -- recon_alloc and observer_cli only read mbcs/sbcs.
+pub(crate) fn alloc_util_instance(name: &str, used_bytes: u64, total_bytes: u64) -> Option<Term> {
+    if !ALLOC_UTIL_NAMES.contains(&name) {
+        return None;
+    }
+    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let int = |n: i64| Term::from(n);
+    // {Key, Current, Last, Max} 4-tuple (the canonical alloc_util stats shape).
+    let stat4 = |key: &str, cur: u64, last: u64, max: u64| {
+        Term::tuple(vec![
+            atom(key),
+            int(cur as i64),
+            int(last as i64),
+            int(max as i64),
+        ])
+    };
+
+    // mbcs = multi-block carrier statistics.
+    //   blocks_size: the used allocation (current = used_bytes)
+    //   carriers_size: the total carrier size (current = total_bytes)
+    let mbcs_stats = Term::cons(
+        stat4("blocks_size", used_bytes, used_bytes, used_bytes),
+        Term::cons(
+            stat4("carriers_size", total_bytes, total_bytes, total_bytes),
+            Term::nil(),
+        ),
+    );
+    let mbcs_pair = Term::tuple(vec![atom("mbcs"), mbcs_stats]);
+
+    // sbcs = single-block carrier statistics.  DREAM has no sbcs; all zeros.
+    let sbcs_stats = Term::cons(
+        stat4("blocks_size", 0, 0, 0),
+        Term::cons(stat4("carriers_size", 0, 0, 0), Term::nil()),
+    );
+    let sbcs_pair = Term::tuple(vec![atom("sbcs"), sbcs_stats]);
+
+    // instance Props list: [{mbcs, [...]}, {sbcs, [...]}]
+    let props = Term::cons(mbcs_pair, Term::cons(sbcs_pair, Term::nil()));
+
+    // {instance, 0, Props}
+    let instance_tuple = Term::tuple(vec![atom("instance"), int(0), props]);
+
+    Some(Term::cons(instance_tuple, Term::nil()))
+}
+
 /// Handle the `{allocator, A}` and `{allocator_sizes, A}` tuple keys of
-/// `erlang:system_info/1`. `recon_alloc:memory/1,2`, `recon_alloc:allocators/0`,
-/// and `observer_cli`'s allocator panel read these.
+/// `erlang:system_info/1` for the non-`alloc_util` names (`sys_alloc`,
+/// `mseg_alloc`).
 ///
-/// DREAM has no ERTS `alloc_util` allocator -- every allocation goes through
-/// the Rust global allocator -- so every name in [`FALSE_ALLOCATOR_NAMES`]
-/// reports as a disabled allocator (`false`), the OTP-valid answer for a
-/// disabled allocator and the exact shape `recon_alloc:allocators/0` filters
-/// out (`Allocs =/= false`): the ops tooling degrades to an empty allocator
-/// breakdown instead of crashing.
-///
-/// Every other name -- including `erts_mmap` and any genuinely-unknown name
-/// (`mtrace`, `instr`, garbage atoms) -- returns `None` so the caller raises
-/// `badarg`, matching OTP. For `erts_mmap` specifically, that `badarg` is what
-/// `recon_alloc:allocators/0`'s `try ... catch error:badarg -> []` expects (see
-/// [`FALSE_ALLOCATOR_NAMES`]).
+/// Returns `Some(false)` for the two disabled non-`alloc_util` allocators,
+/// `None` (-> badarg) for every other name (including `erts_mmap` and
+/// genuinely-unknown names). The caller handles `alloc_util` names separately
+/// via [`alloc_util_instance`].
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::system_info_1` `am_allocator`
 /// / `am_allocator_sizes` -> `erts_allocator_info_term`.
@@ -1687,14 +1749,15 @@ mod tests {
         );
     }
 
-    // `{allocator, A}` / `{allocator_sizes, A}` must report `false` for every
-    // disabled alloc_util / sys / mseg allocator name, and `None` (-> badarg)
-    // for `erts_mmap` and any genuinely-unknown name.
+    // `{allocator, A}` / `{allocator_sizes, A}`:
+    //   - alloc_util names (10): return an instance list (handled by alloc_util_instance)
+    //   - sys_alloc, mseg_alloc: return `false` (handled by allocator_tuple_info)
+    //   - erts_mmap and unknown names: return None (-> badarg)
     //
-    // OTP 29.0.1 probe (these are config-dependent; the values below are the
-    // disabled-allocator answers a node with no alloc_util reports):
+    // OTP 29.0.1 probes:
     //   erlang:system_info({allocator, sys_alloc})  -> false  (when disabled)
-    //   erlang:system_info({allocator, ets_alloc})  -> false  (when disabled)
+    //   erlang:system_info({allocator, mseg_alloc}) -> false  (when disabled)
+    //   erlang:system_info({allocator, ets_alloc})  -> [{instance,...},...] (when enabled)
     //   erlang:system_info({allocator, mtrace})     -> badarg
     //
     // `erts_mmap` is the load-bearing case for the real `recon` ops library:
@@ -1706,6 +1769,7 @@ mod tests {
     // (`scripts/recon_probe.sh`) caught. This test pins the corrected contract.
     #[test]
     fn allocator_tuple_false_names_unknown_and_erts_mmap_are_none() {
+        // sys_alloc and mseg_alloc are the only names that still return `false`.
         for name in super::FALSE_ALLOCATOR_NAMES {
             let v = super::allocator_tuple_info(name)
                 .unwrap_or_else(|| panic!("{{allocator,{name}}} must be Some(false), got None"));
@@ -1717,6 +1781,16 @@ mod tests {
                 ),
                 other => panic!("{{allocator,{name}}} must be the atom `false`, got {other:?}"),
             }
+        }
+        // alloc_util names must NOT go through allocator_tuple_info (they return
+        // None here; the lib.rs dispatch routes them to alloc_util_instance instead).
+        for name in super::ALLOC_UTIL_NAMES {
+            assert_eq!(
+                super::allocator_tuple_info(name),
+                None,
+                "{{allocator,{name}}} must be None from allocator_tuple_info; \
+                 alloc_util names are handled by alloc_util_instance, not this function"
+            );
         }
         // `erts_mmap` is NOT an alloc_util allocator. OTP raises badarg for it
         // when the super-carrier mmap allocator is unconfigured (always DREAM's
@@ -1732,8 +1806,8 @@ mod tests {
             assert_eq!(
                 super::allocator_tuple_info(name),
                 None,
-                "{{allocator,{name}}} must be None (-> badarg); only the disabled \
-                 alloc_util / sys / mseg set returns `false`"
+                "{{allocator,{name}}} must be None (-> badarg); only sys_alloc/mseg_alloc \
+                 return `false` from allocator_tuple_info"
             );
         }
     }
@@ -2069,6 +2143,8 @@ mod tests {
     }
 
     /// Scan a proplist (cons-list of 2-tuples) for a key atom; return its value.
+    /// Find a `{Key, Value}` pair in a proplist and return `Value`.
+    /// Only matches 2-element tuples.
     fn proplist_find(list: &Term, key: &str) -> Option<Term> {
         let mut cur = list.clone();
         loop {
@@ -2083,6 +2159,29 @@ mod tests {
                         return Some(elems[1].clone());
                     }
                     let next = pair_t.clone();
+                    cur = next;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Find a tuple whose first element is the atom `key`, regardless of arity.
+    /// Used for alloc_util sub-lists where entries are 4-tuples like
+    /// `{blocks_size, Current, Last, Max}`.
+    fn tuple_find_by_tag(list: &Term, key: &str) -> Option<Term> {
+        let mut cur = list.clone();
+        loop {
+            match cur.view() {
+                ReprView::Cons(head, tail) => {
+                    if let ReprView::Tuple(elems) = head.view()
+                        && !elems.is_empty()
+                        && let ReprView::Atom(a) = elems[0].view()
+                        && a.atom().as_str() == key
+                    {
+                        return Some(head.clone());
+                    }
+                    let next = tail.clone();
                     cur = next;
                 }
                 _ => return None,
@@ -2200,6 +2299,131 @@ mod tests {
                     cur = next;
                 }
                 _ => return false,
+            }
+        }
+    }
+
+    // recon_alloc div-by-zero guard: alloc_util allocators must return
+    // OTP-shaped [{instance, N, Props}] instance data, NOT the atom `false`.
+    //
+    // If all alloc_util allocators return `false`, recon_alloc:memory(usage)
+    // computes 0.0 / 0.0 (both numerator and denominator are `lists:sum([])`
+    // = 0) and crashes with a badarith exception.
+    //
+    // OTP 29.0.1: `erlang:system_info({allocator, eheap_alloc})` returns a
+    // list of `{instance, N, [{versions,...},{options,...},{mbcs,...},{sbcs,...},{calls,...}]}`
+    // tuples. DREAM must return at least a single such instance with `mbcs` and
+    // `sbcs` carrying non-zero carrier sizes so recon_alloc can compute a
+    // plausible usage ratio.
+    //
+    // The failing state: `allocator_tuple_info("eheap_alloc")` returns the atom
+    // `false` (a disabled-allocator sentinel), not an instance list.
+
+    #[test]
+    fn alloc_util_allocator_returns_instance_list_not_false() {
+        // alloc_util allocators must return `[{instance, N, Props}]`, not
+        // the atom `false`. The `false` sentinel causes recon_alloc:memory(usage)
+        // to crash with badarith (0/0) because every util_alloc entry gets
+        // filtered out, making used=0 and allocated=0.
+        //
+        // OTP 29.0.1 probe:
+        //   erlang:system_info({allocator, eheap_alloc}) ->
+        //     [{instance,0,[{versions,...},{options,...},{mbcs,...},{sbcs,...},{calls,...}]},
+        //      {instance,1,[...]},...]
+        //
+        // DREAM's fix: `alloc_util_instance(name, used_bytes, total_bytes)` returns
+        // one synthetic instance with real memory values so recon_alloc can compute
+        // a plausible non-zero usage ratio.
+        let result = super::alloc_util_instance("eheap_alloc", 1024 * 1024, 4 * 1024 * 1024);
+        assert!(
+            result.is_some(),
+            "alloc_util_instance(eheap_alloc, ...) must return Some, not None"
+        );
+        let v = result.unwrap();
+        // Must be a non-empty list of {instance, N, Props} tuples.
+        match v.view() {
+            ReprView::Cons(head, _) => {
+                // First element must be {instance, N, Props}.
+                let ReprView::Tuple(elems) = head.view() else {
+                    panic!("instance data element must be a tuple, got {head:?}");
+                };
+                assert_eq!(elems.len(), 3, "instance tuple must be 3-element");
+                assert!(
+                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "instance"),
+                    "instance tuple[0] must be atom `instance`, got {:?}",
+                    elems[0].view()
+                );
+                assert!(
+                    matches!(elems[1].view(), ReprView::Int(_)),
+                    "instance tuple[1] must be integer N, got {:?}",
+                    elems[1].view()
+                );
+                // Props must be a list containing mbcs and sbcs.
+                let props = &elems[2];
+                assert!(
+                    matches!(props.view(), ReprView::Cons(_, _) | ReprView::Nil),
+                    "instance Props must be a list"
+                );
+                // Find mbcs key in Props.
+                let mbcs = proplist_find(props, "mbcs");
+                assert!(
+                    mbcs.is_some(),
+                    "instance Props must include mbcs key (recon_alloc fetches it)"
+                );
+                // mbcs value is a list of {Key, Current, Last, Max} 4-tuples.
+                // Use tuple_find_by_tag (not proplist_find) since these are arity-4.
+                let mbcs_val = mbcs.unwrap();
+                let cs = tuple_find_by_tag(&mbcs_val, "carriers_size");
+                assert!(
+                    cs.is_some(),
+                    "mbcs must include carriers_size (recon_alloc:memory(allocated) reads it)"
+                );
+                let bs = tuple_find_by_tag(&mbcs_val, "blocks_size");
+                assert!(
+                    bs.is_some(),
+                    "mbcs must include blocks_size (recon_alloc:memory(used) reads it)"
+                );
+                // OTP uses {carriers_size, Current, Last, Max} 4-tuple.
+                // CURRENT_POS = 2 in recon_alloc (1-indexed Erlang element(2,...)).
+                // In Rust that is index [1]. Must be > 0 so usage ratio is nonzero.
+                let cs_tup = cs.unwrap();
+                match cs_tup.view() {
+                    ReprView::Tuple(cs_elems) if cs_elems.len() == 4 => match cs_elems[1].view() {
+                        ReprView::Int(n) if n > 0 => {}
+                        other => panic!(
+                            "carriers_size current (element 2) must be > 0 \
+                                 (the total_bytes arg), got {other:?}"
+                        ),
+                    },
+                    other => panic!("carriers_size must be a 4-tuple, got {other:?}"),
+                }
+            }
+            other => panic!(
+                "alloc_util instance data must be a non-empty list of \
+                 {{instance,N,Props}} tuples, not {other:?}. \
+                 This is the recon_alloc div-by-zero guard: returning `false` \
+                 causes memory(usage) = 0/0 = badarith crash."
+            ),
+        }
+    }
+
+    #[test]
+    fn sys_alloc_mseg_alloc_still_return_false() {
+        // `sys_alloc` and `mseg_alloc` are NOT in `alloc_util_allocators` but
+        // OTP does accept them and returns `false` when they are disabled. DREAM
+        // must keep returning `false` for these so recon_alloc:allocators/0
+        // can filter them out without crashing (they appear in the Allocators
+        // list but not in util_alloc's ?UTIL_ALLOCATORS set).
+        for name in ["sys_alloc", "mseg_alloc"] {
+            let v = super::allocator_tuple_info(name)
+                .unwrap_or_else(|| panic!("{{allocator,{name}}} must be Some"));
+            match v.view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "false",
+                    "{{allocator,{name}}} must remain the atom `false`"
+                ),
+                other => panic!("{{allocator,{name}}} must be `false`, got {other:?}"),
             }
         }
     }
