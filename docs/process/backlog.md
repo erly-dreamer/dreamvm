@@ -1162,12 +1162,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   ordered blockers. Once both land, un-ignore the ranch probe and
   confirm no additional BIF gaps. See
   `docs/process/ranch-verify-investigation.md`.
-- `inet:controlling_process/2` caller-pid check (`{error, not_owner}`)
-  + mailbox flush. The `is_udp_sync_input_message/2` flush PREDICATE
-  landed (2026-06-22, `dreamvm-bif-inet`, mirrors OTP's `udp_sync_input/2`);
-  the remaining work is wiring the interp-intercept that drives the sweep
-  and threading the caller-pid into the BIF dispatch surface (the
-  cross-cutting `BifFn`-type change, in `dreamvm-interp`).
 - TLS session resumption (correctness-acceptable today; perf
   CONTINGENT).
 - SNI server-side `{sni_fun, F}` callback -- rejected at `ssl:listen`
