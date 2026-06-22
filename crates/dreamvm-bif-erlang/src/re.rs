@@ -1697,6 +1697,13 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     if opts.bad_offset || opts.offset > subject_bytes.len() {
         return Err(Exception::badarg_no_interner());
     }
+    // An unrecognised capture-spec atom (e.g. `named`) raises `badarg`.
+    // OTP `erl_bif_re.c` `build_capture` rejects any atom other than the
+    // five documented values (`all`, `first`, `none`, `all_but_first`,
+    // `all_names`). Probed OTP 29.0.1: `{capture, named, list}` -> `badarg`.
+    if opts.bad_capture_spec {
+        return Err(Exception::badarg_no_interner());
+    }
 
     // Slicing the raw bytes (rather than threading a start-offset into the
     // engine) keeps the latin1 remap table aligned to the sliced subject;
@@ -1790,6 +1797,7 @@ fn run_with_regex(regex: &Regex, subj: &Subject, opts_in: &RunOptions) -> Term {
         global: opts_in.global,
         offset: opts_in.offset,
         bad_offset: opts_in.bad_offset,
+        bad_capture_spec: opts_in.bad_capture_spec,
         notempty: opts_in.notempty,
     };
     if opts.global {
@@ -1932,6 +1940,12 @@ struct RunOptions {
     /// degrade to offset 0. The upper-bound check (`offset > subject length`)
     /// is done in `run_inner` where the flattened subject length is known.
     bad_offset: bool,
+    /// A `{capture, ATOM}` or `{capture, ATOM, Type}` option was present with
+    /// an ATOM that is not one of the recognised capture-spec atoms (`all`,
+    /// `first`, `none`, `all_but_first`, `all_names`). OTP's `erl_bif_re.c`
+    /// `build_capture` raises `badarg` in that case (probed OTP 29.0.1:
+    /// `re:run("hello world", MP, [{capture, named, list}])` -> `badarg`).
+    bad_capture_spec: bool,
     /// `notempty` -- a match whose whole-match (group 0) span is EMPTY is
     /// rejected; the engine keeps scanning forward for the first NON-empty
     /// match (OTP `erl_bif_re.c` maps it to `PCRE2_NOTEMPTY`). Probed against
@@ -1990,7 +2004,10 @@ fn parse_run_options(options: &Term) -> RunOptions {
                         [k, v] => {
                             if let ReprView::Atom(a) = k.view() {
                                 match a.atom().as_str() {
-                                    "capture" => out.capture_spec = parse_capture_spec(v),
+                                    "capture" => match parse_capture_spec(v) {
+                                        Ok(spec) => out.capture_spec = spec,
+                                        Err(()) => out.bad_capture_spec = true,
+                                    },
                                     // `{offset, N}` -- N is a non-negative byte
                                     // offset into the flattened subject. OTP
                                     // raises `badarg` on a negative or non-
@@ -2010,7 +2027,10 @@ fn parse_run_options(options: &Term) -> RunOptions {
                             if let ReprView::Atom(a) = k.view()
                                 && a.atom().as_str() == "capture"
                             {
-                                out.capture_spec = parse_capture_spec(v);
+                                match parse_capture_spec(v) {
+                                    Ok(spec) => out.capture_spec = spec,
+                                    Err(()) => out.bad_capture_spec = true,
+                                }
                                 out.capture_type = parse_capture_type(t);
                             }
                         }
@@ -2025,15 +2045,21 @@ fn parse_run_options(options: &Term) -> RunOptions {
     }
 }
 
-fn parse_capture_spec(term: &Term) -> CaptureSpec {
+/// Parse the capture-spec position of `{capture, SPEC}` / `{capture, SPEC, Type}`.
+///
+/// Returns `Err(())` for an unrecognised atom (e.g. `named`): OTP's
+/// `erl_bif_re.c` `build_capture` raises `badarg` for any atom that is not
+/// one of the five documented values. The error is propagated via
+/// `RunOptions::bad_capture_spec` and checked in `run_inner`.
+fn parse_capture_spec(term: &Term) -> Result<CaptureSpec, ()> {
     match term.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "all" => CaptureSpec::All,
-            "first" => CaptureSpec::First,
-            "none" => CaptureSpec::None,
-            "all_but_first" => CaptureSpec::AllButFirst,
-            "all_names" => CaptureSpec::AllNames,
-            _ => CaptureSpec::All,
+            "all" => Ok(CaptureSpec::All),
+            "first" => Ok(CaptureSpec::First),
+            "none" => Ok(CaptureSpec::None),
+            "all_but_first" => Ok(CaptureSpec::AllButFirst),
+            "all_names" => Ok(CaptureSpec::AllNames),
+            _ => Err(()),
         },
         ReprView::Nil | ReprView::Cons(_, _) => {
             let mut keys = Vec::new();
@@ -2052,9 +2078,9 @@ fn parse_capture_spec(term: &Term) -> CaptureSpec {
                 }
                 cur = tail;
             }
-            CaptureSpec::Named(keys)
+            Ok(CaptureSpec::Named(keys))
         }
-        _ => CaptureSpec::All,
+        _ => Ok(CaptureSpec::All),
     }
 }
 

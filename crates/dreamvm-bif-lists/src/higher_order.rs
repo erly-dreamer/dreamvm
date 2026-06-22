@@ -159,11 +159,28 @@ fn try_setup<P: BifProcess + ?Sized>(
 /// `lists:sort/2` -- sort `List` using `Fun` as the ordering comparator.
 ///
 /// `Fun(A, B)` must return `true` if `A` is less-than-or-equal to `B`.
-/// Raises `error:function_clause` if `Fun` is not a 2-arity function or if
-/// `List` is not a proper list. Raises `error:{case_clause, V}` if `Fun`
-/// returns a non-boolean value.
 ///
-/// OTP source: `lib/stdlib/src/lists.erl` lines 1882-1887.
+/// ## Error semantics (OTP 29.0.1 source: `lib/stdlib/src/lists.erl` lines 1882-1887)
+///
+/// OTP has three head clauses:
+///
+/// ```erlang
+/// sort(Fun, []) when is_function(Fun, 2) -> [];
+/// sort(Fun, [_] = L) when is_function(Fun, 2) -> L;
+/// sort(Fun, [X, Y | T]) ->
+///     case Fun(X, Y) of ...
+/// ```
+///
+/// The empty-list and single-element clauses carry `is_function(Fun, 2)` guards:
+/// a non-function `Fun` fails the guard, no other clause matches, and the BEAM
+/// raises `error:function_clause`.
+///
+/// The two-or-more-element clause has NO guard. If `Fun` is not callable the
+/// runtime attempts `Fun(X, Y)` and raises `error:{badfun, Fun}`.
+///
+/// So the error class depends on the list length:
+/// - 0 or 1 elements + bad Fun -> `function_clause`
+/// - 2+ elements + bad Fun     -> `{badfun, Fun}`
 pub fn lists_sort_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -173,11 +190,21 @@ pub fn lists_sort_2_ho<P: BifProcess + ?Sized>(
     let fun = &args[0];
     let list = &args[1];
 
-    // Guard: is_function(Fun, 2) -- OTP raises function_clause if not.
-    if !is_fun_arity(fun, 2) {
-        return Err(Exception::function_clause_no_interner());
-    }
     let elems = list_arg_to_vec(list)?;
+
+    // Mirror OTP's per-clause guard behaviour:
+    // - Empty / single-element list: the matching clause carries
+    //   `is_function(Fun, 2)`; bad Fun -> `function_clause`.
+    // - Two-or-more-element list: the matching clause has no guard;
+    //   bad Fun -> `{badfun, Fun}` at the call site.
+    if !is_fun_arity(fun, 2) {
+        if elems.len() < 2 {
+            return Err(Exception::function_clause_no_interner());
+        } else {
+            return Err(Exception::badfun_no_interner(fun.clone()));
+        }
+    }
+
     start_resumable_sort(process, &mut ctx, fun, elems, SortPost::Plain)
 }
 
