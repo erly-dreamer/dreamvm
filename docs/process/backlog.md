@@ -705,12 +705,6 @@ remaining work items.
   line/packet framing, timer monotonic-end, the try/after exception-class
   backbone bug). Residual gaps each degrade honestly (notsup/badarg, never a
   silent wrong answer), promote per consumer:
-  - **`rand` 16-word-ring algorithms process-implicit path.** `exs1024s` /
-    `exro928ss` reproduce OTP exactly via the *state-passing* API, but the
-    process-implicit path (`rand:seed(exs1024s)` then `rand:uniform()`) raises
-    `badarg` -- `Process::rand_state` is `Option<[u64;4]>` and cannot hold the
-    16-word state. Fix = widen `rand_state` in `dreamvm-process` (a one-field
-    change in a different tier than `rand_mod`).
   - **Ports: `{fd,_}` / `overlapped_io` / `in` / `out` direction modes** reject
     with `badarg` rather than implementing the semantics (chosen over a silent
     mis-accept). Implemented modes (spawn/spawn_executable, packet 1/2/4, line,
@@ -1091,21 +1085,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   bignum path for `N > 2^58`), `normal/0,2,3`, the `[S0|S1]` improper-list
   state shape, and `export_seed/0` round-trip all byte-match C BEAM. Residual
   gaps, none blocking the named reproducibility bar:
-  - **`exsplus` legacy alias diverges.** DREAM aliases both `exsp` and
-    `exsplus` to the modern xorshift116+ (`exsp`) semantics. `exsp` byte-
-    matches OTP; `rand:seed(exsplus, _)` does NOT -- OTP's legacy `exsplus`
-    is the `max`-based skewed-probability algorithm (`mk_alg(exsplus)`:
-    `max=>?MASK(58)`, no `bits`/`weak_low_bits`) with a different float low
-    bit and a `(V rem N)+1`/scaled integer path. Give `exsplus` its own
-    `max`-based `Alg` variant when an `exsplus`-named consumer surfaces.
-  - **Missing algorithms:** `exro928ss`, `exs1024s`, `exs64`, `exs1024`
-    (and `mwc59`/`dummy`) are not implemented; seeding them raises `badarg`
-    where OTP succeeds. Add per OTP `rand.erl` when a consumer needs them.
-  - **Missing surface:** `uniform_real/0` + `uniform_real_s/1`, `bytes/1` +
-    `bytes_s/2`, and `jump/0,1` are not registered as BIFs. The algorithms
-    are specced in OTP `rand.erl` (`uniform_real_s/1`, `bytes_r/*`,
-    `exsplus_jump`/`exrop_jump` with `?JUMPCONST1/2` / `?JUMP_116`); port
-    them into `rand_mod` against captured OTP streams.
   - **Handler-map closures + `max` key:** DREAM's handler map omits the
     `next`/`uniform`/`uniform_n`/`jump` fun values (cannot build callable
     funs from the BIF surface) and adds a `max` key to the 58-bit algs that
@@ -1155,33 +1134,11 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   confirm no additional BIF gaps. See
   `docs/process/ranch-verify-investigation.md`.
 - `inet:controlling_process/2` caller-pid check (`{error, not_owner}`)
-  + mailbox flush. Requires caller-pid threading into the BIF
-  dispatch surface (cross-cutting change touching every BIF crate's
-  `BifFn` type).
-- **inet `setopts({raw, P, O, B})` 4-tuple raises badarg, not ok
-  (observed during the 2026-06-21 socket-opts sweep).** OTP 29.0.1
-  accepts `inet:setopts(S, [{raw, Proto, OptNum, ValBin}])` and returns
-  `ok` (`prim_inet:enc_opt_val` has a dedicated `{raw,P,O,B}` clause ->
-  `setsockopt(Proto, OptNum, ValBin)`); DREAM's `parse_setopts_entry`
-  only matches 2-tuples and falls to the `_ => Err(badarg())` arm, so a
-  4-tuple `raw` option raises `badarg` rather than applying. This is a
-  pre-existing gap (not introduced by the getopts/setopts kernel-read
-  fix) and low-yield -- `{raw, _, _, _}` is rarely set by stdlib
-  consumers. Repro: `inet:setopts(C, [{raw,1,9,<<1:32/native>>}])`
-  vs OTP. Fix: add a 4-tuple `raw` arm to `parse_setopts_entry` +
-  `inet_apply_kernel_opt` (needs a raw `setsockopt(level, optname,
-  bytes)` via `socket2`/`libc` -- socket2 0.5 has no raw setter, so
-  this is the one option that genuinely needs raw FFI behind the
-  per-crate unsafe gate, ADR 0009).
-- **UDP open-time `{recbuf, N}` is parsed but not applied to the socket
-  fd (observed 2026-06-21).** `bif_udp_open_impl` parses `recbuf` into
-  `OpenOpts` then discards it (`let _ = recbuf;`), so a
-  `gen_udp:open(0, [{recbuf, N}])` does not set `SO_RCVBUF`. Setting it
-  afterward via `inet:setopts` now works (live `getsockopt` round-trips
-  correctly). Low-yield -- most consumers set recbuf via setopts or at
-  open and never read it back at open time. Fix: route the open-time
-  recbuf/sndbuf through the same `udp_apply_kernel` path `try_udp_setopts`
-  uses.
+  + mailbox flush. The `is_udp_sync_input_message/2` flush PREDICATE
+  landed (2026-06-22, `dreamvm-bif-inet`, mirrors OTP's `udp_sync_input/2`);
+  the remaining work is wiring the interp-intercept that drives the sweep
+  and threading the caller-pid into the BIF dispatch surface (the
+  cross-cutting `BifFn`-type change, in `dreamvm-interp`).
 - TLS session resumption (correctness-acceptable today; perf
   CONTINGENT).
 - SNI server-side `{sni_fun, F}` callback -- rejected at `ssl:listen`
