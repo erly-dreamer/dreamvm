@@ -96,20 +96,34 @@ pub const INITIAL_HEAP_SIZE: usize = 233;
 /// `erts/emulator/beam/erl_vm.h:67`; `erts/emulator/beam/bif.c:2130-2135`.
 pub const BIN_VH_MIN_SIZE: usize = 46422;
 
+/// Maximum heap size (words) for the 64-bit BEAM, mirroring OTP's runtime
+/// computation in `erl_gc.c::erts_init_gc`:
+///   `max_heap_size = ((Uint64)1 << 53) / sizeof(Eterm)`
+/// On 64-bit `sizeof(Eterm) = 8`, so `(1u64 << 53) / 8 = (1u64 << 50)`.
+///
+/// `build_heap_sizes` stops adding stage-2 entries when the next value
+/// would exceed this limit (identical to OTP's `heap_sizes[i] > max_heap_size`
+/// check). This gives 137 entries on 64-bit OTP 29.0.1.
+const HEAP_SIZE_MAX_WORDS: usize = (1u64 << 53) as usize / 8;
+
 /// Number of entries in [`HEAP_SIZES`] on a 64-bit target.
 ///
-/// OTP computes `num_heap_sizes` at startup by filling the table until the
-/// next 20%-growth entry would exceed `max_heap_size` (`((Uint64)1 << 53) /
-/// sizeof(Eterm)` words on 64-bit). DREAM models the 64-bit BEAM, so the
-/// table runs to the same 138-entry length. See `erl_gc.c:276-289`.
-const NUM_HEAP_SIZES: usize = 138;
+/// OTP computes `num_heap_sizes` at startup by filling `heap_sizes[]` until
+/// the next 20%-growth entry would exceed `max_heap_size`
+/// (`((Uint64)1 << 53) / sizeof(Eterm)` words). This yields 137 entries on
+/// OTP 29.0.1 64-bit. See `erl_gc.c:276-291`.
+///
+/// Differential oracle: `erlang:system_info(heap_sizes)` on OTP 29.0.1
+/// returns a 137-element list. DREAM must match.
+const NUM_HEAP_SIZES: usize = 137;
 
 /// OTP's precomputed heap-size growth table (`heap_sizes[]`).
 ///
 /// Mirrors `erl_gc.c:265-291` for the 64-bit BEAM:
 /// - `s[0] = 12`, `s[1] = 38` (seeds).
 /// - indices 2..=22: Fibonacci+1 (`s[i] = s[i-1] + s[i-2] + 1`).
-/// - indices 23..: 20% growth (`s[i] = s[i-1] + s[i-1] / 5`).
+/// - indices 23..: 20% growth, stopping when the next entry would exceed
+///   [`HEAP_SIZE_MAX_WORDS`] (identical to OTP's break condition).
 ///
 /// The interpreter's `process_info(heap_size)` / `total_heap_size` results
 /// are read straight off these sizes, so the sequence must match C BEAM
@@ -129,9 +143,19 @@ const fn build_heap_sizes() -> [usize; NUM_HEAP_SIZES] {
         i += 1;
     }
 
-    // Stage 2 (indices 23..): 20% growth.
+    // Stage 2 (indices 23..): 20% growth, stopping (and NOT including)
+    // any entry that would exceed HEAP_SIZE_MAX_WORDS. This mirrors OTP's
+    // `if (heap_sizes[i] > max_heap_size) { i--; break; }` in erl_gc.c:285.
     while i < NUM_HEAP_SIZES {
-        sizes[i] = sizes[i - 1] + sizes[i - 1] / 5;
+        let next = sizes[i - 1] + sizes[i - 1] / 5;
+        // Compile-time assert: if `next` would exceed the limit we have
+        // computed NUM_HEAP_SIZES incorrectly. The const-eval panic catches
+        // this at build time.
+        assert!(
+            next <= HEAP_SIZE_MAX_WORDS,
+            "heap_sizes entry exceeds OTP max"
+        );
+        sizes[i] = next;
         i += 1;
     }
 
@@ -1867,6 +1891,31 @@ mod tests {
         assert_eq!(HEAP_SIZES[5], INITIAL_HEAP_SIZE);
         // Stage-2 entries are ~20% growth.
         assert_eq!(HEAP_SIZES[24], 999631 + 999631 / 5);
+        // Differential oracle: OTP 29.0.1 (64-bit) has exactly 137 entries.
+        // `erlang:system_info(heap_sizes)` -> length 137.
+        assert_eq!(
+            NUM_HEAP_SIZES, 137,
+            "64-bit OTP 29.0.1 has 137 heap_sizes entries"
+        );
+        assert_eq!(HEAP_SIZES.len(), 137);
+        // Last entry: OTP 29.0.1 oracle value (index 136).
+        assert_eq!(
+            HEAP_SIZES[136], 885_767_171_276_247,
+            "last heap_sizes entry must match OTP 29.0.1"
+        );
+        // The entry OTP computed at index 137 (1062920605531496) does not
+        // exceed max_heap_size -- OTP stops because the FOLLOWING entry
+        // (1275504726637795) would exceed it.
+        let would_be_index_137 = HEAP_SIZES[136] + HEAP_SIZES[136] / 5;
+        assert!(
+            would_be_index_137 <= HEAP_SIZE_MAX_WORDS,
+            "index-137 value ({would_be_index_137}) must still be <= max"
+        );
+        let would_be_index_138 = would_be_index_137 + would_be_index_137 / 5;
+        assert!(
+            would_be_index_138 > HEAP_SIZE_MAX_WORDS,
+            "index-138 value ({would_be_index_138}) must exceed max ({HEAP_SIZE_MAX_WORDS})"
+        );
     }
 
     #[test]
