@@ -40,7 +40,8 @@
 //! | Category       | Atoms                                                                      |
 //! |----------------|----------------------------------------------------------------------------|
 //! | `hashs`        | sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256,               |
-//! |                | sha3_224, sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, md4           |
+//! |                | sha3_224, sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, md4,         |
+//! |                | blake2b, blake2s, shake128, shake256                                       |
 //! | `ciphers`      | aes_{128,192,256}_{cbc,ctr,ecb,cfb8,cfb128,ofb},                          |
 //! |                | aes_{128,192,256}_{gcm,ccm}, aes_{gcm,ccm,cbc,ctr,ecb,cfb8,cfb128,ofb},  |
 //! |                | chacha20, chacha20_poly1305, des_ede3_cbc (35 total)                        |
@@ -87,8 +88,15 @@ fn t_pair(key: Term, value: Term) -> Term {
 
 fn hash_atoms() -> Vec<Term> {
     // Mirrors the algorithms wired in `hash::bif_hash_2_inner` + streaming.
-    // v0.6: blake2b, blake2s, and md4 added.
-    static SLOTS: [OnceLock<Atom>; 17] = [
+    // v0.6: blake2b, blake2s, md4, shake128, shake256 added.
+    //
+    // shake128/shake256: OTP 29.0.1 includes both in crypto:supports(hashs).
+    // They are also accepted by crypto:hash/2 (returning 16 / 32-byte defaults)
+    // and by crypto:hash_xof/3 (caller-specified length). Probed live; see
+    // hash.rs `digest_fixed` for the implementation.
+    static SLOTS: [OnceLock<Atom>; 19] = [
+        OnceLock::new(),
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -125,6 +133,8 @@ fn hash_atoms() -> Vec<Term> {
         "md4",
         "blake2b",
         "blake2s",
+        "shake128",
+        "shake256",
     ];
     names
         .iter()

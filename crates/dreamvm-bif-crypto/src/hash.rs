@@ -37,8 +37,8 @@
 //! | `sm3`          | `sm3`        | GM/T 0004-2012; OTP 25+                    |
 //! | `md5`          | `md-5`       | OTP: EVP_md5 (legacy; still TLS-required)  |
 //! | `md4`          | `md4`        | OTP: EVP_md4 (deprecated OTP 24+; RFC 1320)|
-//! | `shake128`     | `sha3`       | XOF; hash_xof/3 only                       |
-//! | `shake256`     | `sha3`       | XOF; hash_xof/3 only                       |
+//! | `shake128`     | `sha3`       | XOF; hash/2 gives 16-byte default; hash_xof/3 for custom length |
+//! | `shake256`     | `sha3`       | XOF; hash/2 gives 32-byte default; hash_xof/3 for custom length |
 //!
 //! OTP citations:
 //!   sha/sha256/sha512: `lib/crypto/c_src/hash.c` `engine_hash_nif`.
@@ -173,9 +173,11 @@ fn badarg() -> Exception {
 /// C NIF:      `lib/crypto/c_src/hash.c:engine_hash_nif`
 ///
 /// Raises `error:badarg` if the second argument is not a binary.
-/// Raises `error:notsup` if the algorithm atom is not a fixed-length algorithm.
-/// Note: SHAKE128/SHAKE256 are XOF algorithms -- they raise `error:notsup` here
-///       and are only accessible via `crypto:hash_xof/3`.
+/// Raises `error:notsup` if the algorithm atom is not recognised.
+/// Note: SHAKE128/SHAKE256 are XOF algorithms with variable-length output. OTP
+///       exposes them in both `crypto:hash/2` (with a default output length: 16
+///       bytes for shake128, 32 bytes for shake256) and `crypto:hash_xof/3`
+///       (caller-specified length). DREAM mirrors this -- see `digest_fixed`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash", arity = 2, cost = 10)]
 pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
     let bytes = flatten_iodata(&data)?;
@@ -197,11 +199,9 @@ pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
 
-    // SHAKE128/256 are XOF algorithms -- variable-length output. OTP uses
-    // crypto:hash_xof/3 for these; crypto:hash/2 raises notsup. Any other
-    // unknown atom is likewise notsup. `digest_fixed` returns None for both;
-    // crypto:hash/2 maps the None to notsup (matching OTP's hash_algorithm()
-    // type, which excludes the XOF set and any unknown atom).
+    // `digest_fixed` handles all supported atoms including shake128/shake256
+    // (which produce 16 / 32-byte defaults in hash/2, matching OTP 29.0.1).
+    // Any unrecognised atom returns None and maps to notsup here.
     let digest_bytes = digest_fixed(&algo_name, bytes)
         .ok_or_else(|| Exception::error(Term::atom(atom_notsup().clone())))?;
 
@@ -281,8 +281,32 @@ pub(crate) fn digest_fixed(algo: &str, bytes: &[u8]) -> Option<Vec<u8>> {
         //   Blake2s256 = 32-byte output (matching OpenSSL EVP defaults).
         "blake2b" => Blake2b512::digest(bytes).to_vec(),
         "blake2s" => Blake2s256::digest(bytes).to_vec(),
-        // SHAKE128/256 are XOF algorithms (crypto:hash_xof/3 only); any other
-        // atom is unrecognised. Both yield None -- the caller decides the class.
+        // SHAKE128/256 via crypto:hash/2: OTP 29.0.1 accepts these atoms in
+        // hash/2 (not just hash_xof/3) and returns a default-length digest:
+        //   crypto:hash(shake128, Data) -> 16 bytes  (= hash_xof(shake128, D, 128))
+        //   crypto:hash(shake256, Data) -> 32 bytes  (= hash_xof(shake256, D, 256))
+        // OTP source: lib/crypto/c_src/hash.c; OpenSSL EVP_shake128 / EVP_shake256
+        // use EVP_DigestFinalXOF with a fixed output length equal to the security
+        // parameter when called from the non-XOF path (128-bit / 256-bit).
+        // Probed live against OTP 29.0.1 (mise-pinned):
+        //   crypto:hash(shake128, <<"abc">>) = <<0x58,0x81,...>> (16 bytes)
+        //   crypto:hash(shake256, <<"abc">>) = <<0x48,0x33,...>> (32 bytes)
+        // Both are in crypto:supports(hashs) in OTP 29.0.1.
+        "shake128" => {
+            use sha3::digest::ExtendableOutput;
+            use sha3::digest::Update;
+            let mut hasher = Shake128::default();
+            Update::update(&mut hasher, bytes);
+            hasher.finalize_boxed(16).to_vec()
+        }
+        "shake256" => {
+            use sha3::digest::ExtendableOutput;
+            use sha3::digest::Update;
+            let mut hasher = Shake256::default();
+            Update::update(&mut hasher, bytes);
+            hasher.finalize_boxed(32).to_vec()
+        }
+        // Any other unrecognised atom yields None -- the caller decides the class.
         _ => return None,
     };
     Some(out)

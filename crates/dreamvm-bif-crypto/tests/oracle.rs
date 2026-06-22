@@ -358,23 +358,54 @@ fn hash_blake2b_returns_correct_digest() {
     assert_eq!(&bytes[..4], &[0xba, 0x80, 0xa5, 0x3f]);
 }
 
-/// `crypto:hash(shake128, <<>>)` raises `error:notsup` from `hash/2`
-/// (SHAKE128 is a XOF algorithm; must be used via `hash_xof/3`).
+/// `crypto:hash(shake128, <<"abc">>)` and `crypto:hash(shake256, <<"abc">>)`
+/// succeed in OTP 29.0.1 and return default-length digests.
+///
+/// ## OTP 29.0.1 parity
+///
+/// Probed live against OTP 29.0.1 (mise-pinned):
+///   `crypto:hash(shake128, <<"abc">>) -> <<88,129,...>>` (16 bytes)
+///   `crypto:hash(shake256, <<"abc">>) -> <<72,51,...>>` (32 bytes)
+///
+/// This corrects the previous assumption that shake atoms raise `notsup` from
+/// `hash/2`. OTP 29.0.1 accepts them and routes to the XOF with the canonical
+/// output size (128 bits for shake128, 256 bits for shake256). Full KAT vectors
+/// are in `tests/shake_in_hash2_kat.rs`.
 #[test]
-fn hash_shake_via_hash2_raises_notsup() {
+fn hash_shake_via_hash2_returns_default_length_digest() {
     let bif_table = BifTable::new();
     let bif_ref = bif_table
         .lookup("crypto", "hash", 2)
         .expect("crypto:hash/2 must be in BifTable");
 
-    for algo_str in ["shake128", "shake256"] {
-        let algo = atom_term(algo_str);
-        let data = Term::binary(b"abc".to_vec());
-        let result = bif_table.dispatch(bif_ref, &[algo, data]);
-        assert!(
-            result.is_err(),
-            "hash({algo_str}, _) must raise notsup (use hash_xof/3 for XOF algorithms)"
-        );
+    // shake128: default 16 bytes (128 bits).
+    let result = unwrap_bif_return(bif_table.dispatch(
+        bif_ref,
+        &[atom_term("shake128"), Term::binary(b"abc".to_vec())],
+    ))
+    .expect("hash(shake128, abc) must succeed (OTP 29.0.1 parity)");
+    match result.view() {
+        ReprView::Binary(b) => assert_eq!(
+            b.len(),
+            16,
+            "shake128 via hash/2 must return 16 bytes (128-bit default)"
+        ),
+        other => panic!("expected Binary, got {other:?}"),
+    }
+
+    // shake256: default 32 bytes (256 bits).
+    let result = unwrap_bif_return(bif_table.dispatch(
+        bif_ref,
+        &[atom_term("shake256"), Term::binary(b"abc".to_vec())],
+    ))
+    .expect("hash(shake256, abc) must succeed (OTP 29.0.1 parity)");
+    match result.view() {
+        ReprView::Binary(b) => assert_eq!(
+            b.len(),
+            32,
+            "shake256 via hash/2 must return 32 bytes (256-bit default)"
+        ),
+        other => panic!("expected Binary, got {other:?}"),
     }
 }
 
