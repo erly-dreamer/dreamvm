@@ -146,6 +146,17 @@ const fn build_heap_sizes() -> [usize; NUM_HEAP_SIZES] {
 /// high default.
 pub const DEFAULT_MAX_MINOR_GCS: u16 = u16::MAX;
 
+/// The OTP heap-size growth table as a slice, for `erlang:system_info(heap_sizes)`.
+///
+/// OTP source: `erl_gc.c::heap_sizes[]` + `erts_next_heap_size/1`.
+/// `system_info(heap_sizes)` returns this table as a list of integers
+/// (`erl_bif_info.c::BIF_RETTYPE system_info_1`).
+///
+/// OTP 29.0.1 (64-bit): 138 entries, starting `[12, 38, 51, 90, 142, ...]`.
+pub fn heap_sizes_slice() -> &'static [usize] {
+    &HEAP_SIZES
+}
+
 // ---------------------------------------------------------------------------
 // ProcessHeap
 // ---------------------------------------------------------------------------

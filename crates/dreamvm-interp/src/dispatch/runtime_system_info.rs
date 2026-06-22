@@ -1089,6 +1089,26 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(list)
         }
 
+        // `heap_sizes` -- the OTP heap-size growth table as a list of integers.
+        //
+        // OTP source: `erl_bif_info.c::system_info_1` `am_heap_sizes`:
+        //   iterates `erts_num_heap_sizes` entries from `heap_sizes[]` and
+        //   builds an Erlang list.
+        //
+        // OTP 29.0.1 (64-bit): 138 entries starting [12, 38, 51, 90, 142, ...].
+        //
+        // Used by observability tools and the OTP `system_information` module.
+        // DREAM's `HEAP_SIZES` table is bit-identical to OTP's (tested in
+        // `dreamvm-gc`); we walk it in reverse to build a proper-headed list.
+        "heap_sizes" => {
+            let sizes = dreamvm_gc::heap_sizes_slice();
+            let mut list = Term::nil();
+            for &sz in sizes.iter().rev() {
+                list = Term::cons(Term::from(sz as i64), list);
+            }
+            Some(list)
+        }
+
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
         // empirical Phase 3 loop will surface specific keys to add.)
@@ -2426,5 +2446,54 @@ mod tests {
                 other => panic!("{{allocator,{name}}} must be `false`, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn heap_sizes_returns_list_matching_gc_table() {
+        // OTP source: `erl_bif_info.c::system_info_1` `am_heap_sizes`:
+        //   iterates `erts_num_heap_sizes` entries from `heap_sizes[]` and
+        //   returns them as a list. OTP 29.0.1 (64-bit): 138 entries.
+        //
+        // Differential oracle: OTP 29.0.1 `erlang:system_info(heap_sizes)`:
+        //   [12, 38, 51, 90, 142, 233, ...]  (verified via OTP erl_gc.c)
+        let t = si("heap_sizes").expect("heap_sizes must return Some");
+        let sizes_table = dreamvm_gc::heap_sizes_slice();
+        // Walk the returned list and check it matches the GC table.
+        let mut cursor = t;
+        let mut idx = 0usize;
+        loop {
+            match cursor.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(head, tail) => {
+                    let ReprView::Int(n) = head.view() else {
+                        panic!(
+                            "heap_sizes element {idx} must be Int, got {:?}",
+                            head.view()
+                        );
+                    };
+                    assert_eq!(
+                        n as usize, sizes_table[idx],
+                        "heap_sizes[{idx}] mismatch: DREAM={} table={}",
+                        n, sizes_table[idx]
+                    );
+                    cursor = tail.clone();
+                    idx += 1;
+                }
+                other => panic!("heap_sizes list element is not cons/nil: {other:?}"),
+            }
+        }
+        assert_eq!(
+            idx,
+            sizes_table.len(),
+            "heap_sizes list length {idx} != GC table length {}",
+            sizes_table.len()
+        );
+        // Spot-check first two entries match OTP 29.0.1 oracle.
+        assert_eq!(sizes_table[0], 12, "heap_sizes[0] must be 12 (OTP 29.0.1)");
+        assert_eq!(sizes_table[1], 38, "heap_sizes[1] must be 38 (OTP 29.0.1)");
+        assert_eq!(
+            sizes_table[5], 233,
+            "heap_sizes[5] must be 233 (INITIAL_HEAP_SIZE)"
+        );
     }
 }
