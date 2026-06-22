@@ -1851,7 +1851,15 @@ pub struct Process {
     /// divergence is narrow: `erlang:get(rand_seed)` returns `undefined`
     /// in DREAM, but the actual random stream is per-process and
     /// migration-safe.
-    pub rand_state: Option<[u64; 4]>,
+    ///
+    /// ## Layout
+    ///
+    /// The boxed slice length encodes the algorithm family:
+    /// - 4 words: two-word 58-bit family (exsss/exrop/exsp/exsplus) or
+    ///   single-word exs64. Layout: `[word0, word1, alg_discriminant, 0]`.
+    /// - 18 words: 16-word ring family (exs1024s, exro928ss). Layout:
+    ///   `[ring_word0..ring_word15, alg_discriminant, ring_pos]`.
+    pub rand_state: Option<Box<[u64]>>,
 
     /// Deferred pdict writes produced by `rand:*` BIFs.
     ///

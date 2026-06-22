@@ -34,10 +34,10 @@
 //!
 //! ## Algorithms
 //!
-//! All seven OTP `rand` algorithms are implemented to byte-stream parity with
-//! the `mise.toml`-pinned OTP (29.0.1). The math follows
-//! `lib/stdlib/src/rand.erl` exactly so a state seeded with the same value
-//! reproduces OTP's draw sequence:
+//! All eight OTP `rand` algorithms (including the `exs1024` legacy alias) are
+//! implemented to byte-stream parity with the `mise.toml`-pinned OTP (29.0.1).
+//! The math follows `lib/stdlib/src/rand.erl` exactly so a state seeded with
+//! the same value reproduces OTP's draw sequence:
 //!
 //! - **`exsss`** (default): Xorshift116** (`?DEFAULT_ALG_HANDLER`).
 //! - **`exrop`**: Xoroshiro116+ (OTP 20+), `weak_low_bits => 1`.
@@ -45,28 +45,29 @@
 //! - **`exsplus`**: the *legacy* Xorshift116+ -- distinct from `exsp`. Shares
 //!   `exsp_next`/`exsplus_seed` but is `max`-based (`max => 2^58-1`, no
 //!   `uniform_n`), so its floats use `V / (Max+1)` and its integers the
-//!   skewed `(V rem N) + 1` / `trunc(V/(Max+1) * N) + 1`. DREAM no longer
-//!   aliases `exsplus` to `exsp`; the two produce different streams.
+//!   skewed `(V rem N) + 1` / `trunc(V/(Max+1) * N) + 1`. DREAM does NOT
+//!   alias `exsplus` to `exsp`; the two produce different integer streams.
 //! - **`exs64`**: Xorshift64* -- single 64-bit `max`-based state.
 //! - **`exs1024s`**: Xorshift1024* -- 16-word 64-bit ring, `weak_low_bits => 3`.
+//! - **`exs1024`**: legacy alias for `exs1024s` (same algorithm, different
+//!   handler `type` atom). OTP `rand.erl` accepts both names; DREAM routes
+//!   both through the `exs1024s` implementation (the handler type emitted is
+//!   `exs1024s`).
 //! - **`exro928ss`**: Xoroshiro928** -- 16-word 58-bit ring.
 //! - **`default`**: alias for `exsss` per OTP.
 //!
 //! All other algorithm atoms raise `badarg`.
 //!
-//! ### Process-implicit storage limit for the ring algorithms
+//! ### Process-implicit storage for the ring algorithms
 //!
-//! `Process::rand_state` is `Option<[u64; 4]>`, which holds the 58-bit
-//! two-word family and the single-word `exs64`, but NOT the 16-word
-//! `exs1024s` / `exro928ss` rings. Those two are therefore supported through
-//! the **state-passing API only** (`seed_s`/`uniform_s`/`uniform_real_s`/
-//! `bytes_s`/... operating on the Term state) -- which is the
-//! reproducibility-critical surface. The process-implicit API
-//! (`seed(exs1024s)` then `uniform()`) raises `badarg` for them. Widening
-//! `Process::rand_state` (a `dreamvm-process` change) would lift this; it is
-//! out of this lane's scope. `jump/0,1` is wired for the Xorshift116 family
-//! and `exrop`; `exs64` has no OTP jump function and the rings are not wired
-//! for jump in this pass (they `badarg`, matching OTP's "no jump" contract).
+//! `Process::rand_state` is `Option<Box<[u64]>>`. The 4-word slice format
+//! serves the 58-bit two-word family and the single-word `exs64`; the 18-word
+//! slice format (16 ring words + discriminant + pos) serves `exs1024s` /
+//! `exro928ss`. All seven algorithms (plus the `exs1024` alias) are supported
+//! on the process-implicit API (`seed/1,2`, `uniform/0,1`, `bytes/1`,
+//! `uniform_real/0`, `normal/0,2`, `jump/0`). `jump/0,1` is wired for the
+//! Xorshift116 family and `exrop`; `exs64` and the ring algorithms have no
+//! OTP jump function (they `badarg`, matching OTP's "no jump" contract).
 //!
 //! ## Byte-stream parity guarantee
 //!
@@ -129,16 +130,17 @@
 //! ## Internal state layout
 //!
 //! The operational state is the in-Rust `RandState` enum. For storage,
-//! `Process::rand_state` is `Option<[u64; 4]>`, packed as:
+//! `Process::rand_state` is `Option<Box<[u64]>>`, with two layouts:
 //!
-//!   - `words[0]`, `words[1]`: the state words (the two 58-bit words for the
-//!     `Small` family; `exs64` uses only `words[0]`).
+//!   **4-word (small family: exsss / exrop / exsp / exsplus / exs64)**:
+//!   - `words[0]`, `words[1]`: state words (exs64 uses only `words[0]`).
 //!   - `words[2]`: algorithm discriminant (the `Alg` enum value).
 //!   - `words[3]`: reserved (always 0).
 //!
-//! This avoids changing the `Process` struct (which would require changes
-//! to `dreamvm-process`). The 16-word ring algorithms do not fit and so are
-//! state-passing-only (see the algorithm note above).
+//!   **18-word (ring family: exs1024s / exro928ss)**:
+//!   - `words[0..16]`: the 16-element ring array.
+//!   - `words[16]`: algorithm discriminant.
+//!   - `words[17]`: ring head position (`pos`).
 //!
 //! ## OTP citations
 //!
@@ -1382,7 +1384,10 @@ impl Alg {
             "exsp" => Some(Alg::Exsp),
             "exsplus" => Some(Alg::ExsplusLegacy),
             "exs64" => Some(Alg::Exs64),
-            "exs1024s" => Some(Alg::Exs1024s),
+            // `exs1024` is the legacy name for `exs1024s` -- same algorithm,
+            // different handler `type` atom. OTP rand.erl aliases them via
+            // the `exs1024_seed/exs1024_next` functions.
+            "exs1024s" | "exs1024" => Some(Alg::Exs1024s),
             "exro928ss" => Some(Alg::Exro928ss),
             _ => None,
         }
@@ -1506,17 +1511,20 @@ impl RandState {
 // Packed state helpers
 // ---------------------------------------------------------------------------
 //
-// `Process::rand_state` is `Option<[u64; 4]>`. Packing:
-//   words[0], words[1] = algorithm state words (exs64 uses only words[0])
-//   words[2]           = Alg discriminant
-//   words[3]           = reserved / 0
+// `Process::rand_state` is `Option<Box<[u64]>>`. The slice length encodes the
+// family:
 //
-// Only algorithms with a <= 128-bit state fit here: the 58-bit two-word
-// family and the single-word exs64. The 16-word ring algorithms cannot be
-// stored on `Process::rand_state` and are reachable through the state-passing
-// API only (see `RandState`).
+//   4 words (small family):
+//     words[0], words[1] = algorithm state words (exs64 uses only words[0])
+//     words[2]           = Alg discriminant
+//     words[3]           = reserved / 0
+//
+//   18 words (ring family -- exs1024s, exro928ss):
+//     words[0..16]       = ring state words (16 u64s)
+//     words[16]          = Alg discriminant
+//     words[17]          = ring head position (pos)
 
-fn alg_of_packed(s: &[u64; 4]) -> Alg {
+fn alg_of_packed_small(s: &[u64]) -> Alg {
     match s[2] {
         1 => Alg::Exrop,
         2 => Alg::Exsp,
@@ -1526,34 +1534,57 @@ fn alg_of_packed(s: &[u64; 4]) -> Alg {
     }
 }
 
-fn pack(words: [u64; 2], alg: Alg) -> [u64; 4] {
-    [words[0], words[1], alg as u64, 0]
+fn pack_small(words: [u64; 2], alg: Alg) -> Box<[u64]> {
+    Box::new([words[0], words[1], alg as u64, 0])
 }
 
-/// Decode a packed `[u64; 4]` into the operational `RandState`.
-fn unpack(s: &[u64; 4]) -> RandState {
-    match alg_of_packed(s) {
-        Alg::Exs64 => RandState::Exs64(s[0]),
-        alg @ (Alg::Exsss | Alg::Exrop | Alg::Exsp | Alg::ExsplusLegacy) => RandState::Small {
-            words: [s[0], s[1]],
-            alg,
-        },
-        // Ring algorithms never reach the packed store; guard anyway.
-        _ => RandState::Small {
-            words: [s[0], s[1]],
-            alg: Alg::Exsss,
-        },
+fn pack_ring(ring: &Ring16, alg: Alg) -> Box<[u64]> {
+    let mut buf = Vec::with_capacity(18);
+    buf.extend_from_slice(&ring.words);
+    buf.push(alg as u64);
+    buf.push(ring.pos as u64);
+    buf.into_boxed_slice()
+}
+
+/// Decode a packed `Box<[u64]>` into the operational `RandState`.
+fn unpack(s: &[u64]) -> RandState {
+    if s.len() == 18 {
+        // Ring family.
+        let alg_disc = s[16];
+        let pos = s[17] as usize;
+        let mut words = [0u64; 16];
+        words.copy_from_slice(&s[0..16]);
+        let ring = Ring16 { words, pos };
+        if alg_disc == Alg::Exro928ss as u64 {
+            RandState::Exro928ss(ring)
+        } else {
+            // Alg::Exs1024s or unknown -- default to exs1024s.
+            RandState::Exs1024s(ring)
+        }
+    } else {
+        // Small family (4-word layout).
+        match alg_of_packed_small(s) {
+            Alg::Exs64 => RandState::Exs64(s[0]),
+            alg @ (Alg::Exsss | Alg::Exrop | Alg::Exsp | Alg::ExsplusLegacy) => RandState::Small {
+                words: [s[0], s[1]],
+                alg,
+            },
+            // Ring discriminants in a 4-word slice should not occur; fall back.
+            _ => RandState::Small {
+                words: [s[0], s[1]],
+                alg: Alg::Exsss,
+            },
+        }
     }
 }
 
-/// Encode an operational `RandState` back into the packed `[u64; 4]`.
-///
-/// Returns `None` for the ring algorithms, which cannot be packed.
-fn repack(state: &RandState) -> Option<[u64; 4]> {
+/// Encode an operational `RandState` back into the packed `Box<[u64]>`.
+fn repack(state: &RandState) -> Box<[u64]> {
     match state {
-        RandState::Small { words, alg } => Some(pack(*words, *alg)),
-        RandState::Exs64(r) => Some([*r, 0, Alg::Exs64 as u64, 0]),
-        RandState::Exs1024s(_) | RandState::Exro928ss(_) => None,
+        RandState::Small { words, alg } => pack_small(*words, *alg),
+        RandState::Exs64(r) => Box::new([*r, 0, Alg::Exs64 as u64, 0]),
+        RandState::Exs1024s(ring) => pack_ring(ring, Alg::Exs1024s),
+        RandState::Exro928ss(ring) => pack_ring(ring, Alg::Exro928ss),
     }
 }
 
@@ -1582,11 +1613,11 @@ fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
     let proc = table
         .get_mut(caller.inner())
         .expect("rand: caller process must exist");
-    if let Some(s) = proc.rand_state {
-        unpack(&s)
+    if let Some(ref s) = proc.rand_state {
+        unpack(s)
     } else {
         let words = exsss_seed_int(default_seed_for(caller));
-        proc.rand_state = Some(pack(words, Alg::Exsss));
+        proc.rand_state = Some(pack_small(words, Alg::Exsss));
         RandState::Small {
             words,
             alg: Alg::Exsss,
@@ -1595,17 +1626,10 @@ fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
 }
 
 /// Persist a `RandState` to `Process::rand_state`.
-///
-/// The 16-word ring algorithms (`exs1024s`, `exro928ss`) cannot be packed
-/// into the `[u64; 4]` store and so are unsupported on the process-implicit
-/// API; `write_state` returns `badarg` for them. The state-passing API
-/// supports every algorithm. See the module-level note.
-fn write_state(caller: &Pid, table: &mut ProcessTable, s: &RandState) -> Result<(), Exception> {
-    let packed = repack(s).ok_or_else(Exception::badarg_no_interner)?;
+fn write_state(caller: &Pid, table: &mut ProcessTable, s: &RandState) {
     if let Some(proc) = table.get_mut(caller.inner()) {
-        proc.rand_state = Some(packed);
+        proc.rand_state = Some(repack(s));
     }
-    Ok(())
 }
 
 /// Queue a `rand_seed` pdict write for the interp to drain after the BIF returns.
@@ -2201,7 +2225,7 @@ pub fn bif_rand_seed_1(
         ReprView::Tuple(_) => decode_state_tuple(&arg)?,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    write_state(caller, table, &state)?;
+    write_state(caller, table, &state);
     let tuple = randstate_to_tuple(&state);
     queue_pdict_rand_seed(caller, table, tuple.clone());
     Ok(tuple)
@@ -2235,7 +2259,7 @@ pub fn bif_rand_seed_2(
         _ => return Err(Exception::badarg_no_interner()),
     };
     let state = parse_seed(alg, &seed)?;
-    write_state(caller, table, &state)?;
+    write_state(caller, table, &state);
     let tuple = randstate_to_tuple(&state);
     queue_pdict_rand_seed(caller, table, tuple.clone());
     Ok(tuple)
@@ -2258,7 +2282,7 @@ pub fn bif_rand_seed_2(
 pub fn bif_rand_uniform_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
     let mut s = read_state(caller, table);
     let f = s.next_float();
-    write_state(caller, table, &s)?;
+    write_state(caller, table, &s);
     let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(Term::float(f))
@@ -2286,7 +2310,7 @@ pub fn bif_rand_uniform_1(
     let n = pos_int_to_biguint(&n).ok_or_else(Exception::badarg_no_interner)?;
     let mut s = read_state(caller, table);
     let result = uniform_n(&n, &mut s);
-    write_state(caller, table, &s)?;
+    write_state(caller, table, &s);
     let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(biguint_to_term(result))
@@ -2314,10 +2338,10 @@ pub fn bif_rand_export_seed_0(caller: &Pid, table: &mut ProcessTable) -> Result<
     let proc = table
         .get_mut(caller.inner())
         .expect("rand: caller process must exist");
-    match proc.rand_state {
+    match proc.rand_state.as_deref() {
         None => Ok(atom_named("undefined")),
         Some(packed) => {
-            let s = unpack(&packed);
+            let s = unpack(packed);
             let alg_atom = atom_named(s.alg().atom_name());
             Ok(Term::tuple(vec![alg_atom, alg_state_term(&s)]))
         }
@@ -2416,7 +2440,7 @@ pub fn bif_rand_uniform_real_s_1(s_term: Term) -> Result<Term, Exception> {
 pub fn bif_rand_uniform_real_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
     let mut s = read_state(caller, table);
     let f = s.uniform_real();
-    write_state(caller, table, &s)?;
+    write_state(caller, table, &s);
     let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(Term::float(f))
@@ -2471,7 +2495,7 @@ pub fn bif_rand_bytes_1(
     let n = non_neg_usize(&n).ok_or_else(Exception::badarg_no_interner)?;
     let mut s = read_state(caller, table);
     let bytes = s.bytes(n);
-    write_state(caller, table, &s)?;
+    write_state(caller, table, &s);
     let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(Term::binary(bytes))
@@ -2506,7 +2530,7 @@ pub fn bif_rand_jump_1(s_term: Term) -> Result<Term, Exception> {
 pub fn bif_rand_jump_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
     let s = read_state(caller, table);
     let jumped = s.jump().ok_or_else(Exception::badarg_no_interner)?;
-    write_state(caller, table, &jumped)?;
+    write_state(caller, table, &jumped);
     let new_state_tuple = randstate_to_tuple(&jumped);
     queue_pdict_rand_seed(caller, table, new_state_tuple.clone());
     Ok(new_state_tuple)
@@ -2668,7 +2692,7 @@ pub fn bif_rand_normal_s_3(mean: Term, variance: Term, s_term: Term) -> Result<T
 pub fn bif_rand_normal_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
     let mut s = read_state(caller, table);
     let x = normal_s_impl(&mut s);
-    write_state(caller, table, &s)?;
+    write_state(caller, table, &s);
     let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(Term::float(x))
@@ -2704,7 +2728,7 @@ pub fn bif_rand_normal_2(
     let mut s = read_state(caller, table);
     let x = normal_s_impl(&mut s);
     let result = mean_f + var_f.sqrt() * x;
-    write_state(caller, table, &s)?;
+    write_state(caller, table, &s);
     let new_state_tuple = randstate_to_tuple(&s);
     queue_pdict_rand_seed(caller, table, new_state_tuple);
     Ok(Term::float(result))
@@ -4328,15 +4352,162 @@ mod tests {
         assert_eq!(first, 20596, "exs64 process-implicit first draw");
     }
 
+    // -----------------------------------------------------------------------
+    // Process-implicit API for ring algorithms (exs1024s, exro928ss, exs1024)
+    //
+    // Reference values from OTP 29.0.1 (fresh seed each case):
+    //
+    //   rand:seed(exs1024s, {1,2,3}),
+    //   [rand:uniform() || _ <- lists:seq(1,3)]
+    //   -> [0.06907625299228148, 0.9812752738326551, 0.2854748458370905]
+    //
+    //   rand:seed(exs1024s, {1,2,3}),  % fresh seed
+    //   [rand:uniform(1000000) || _ <- lists:seq(1,2)]
+    //   -> [430158, 248242]
+    //
+    //   rand:seed(exro928ss, {1,2,3}),
+    //   [rand:uniform() || _ <- lists:seq(1,2)]
+    //   -> [0.8331330592333566, 0.5455598952593053]
+    //
+    //   rand:seed(exs1024, {1,2,3}),
+    //   rand:uniform()
+    //   -> 0.06907625299228148  (same stream as exs1024s)
+    // -----------------------------------------------------------------------
+
     #[test]
-    fn ring_process_implicit_seed_badargs() {
-        // The 16-word algorithms cannot be stored on Process::rand_state, so
-        // the process-implicit seed/2 must badarg rather than silently
-        // corrupt. (State-passing seed_s/2 supports them fully.)
+    fn ring_process_implicit_exs1024s_uniform0() {
         let mut table = make_table();
         let caller = spawn_pid(&mut table);
-        let err = bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table)
-            .unwrap_err();
-        assert_eq!(format!("{:?}", err.class), "Error");
+        bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table).unwrap();
+        let f = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Float(f) => f,
+            other => panic!("expected float: {other:?}"),
+        };
+        assert_eq!(
+            f, 0.06907625299228148,
+            "exs1024s process-implicit first draw"
+        );
+        let f2 = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Float(f) => f,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            f2, 0.9812752738326551,
+            "exs1024s process-implicit second draw"
+        );
+    }
+
+    #[test]
+    fn ring_process_implicit_exs1024s_uniform1() {
+        // Fresh seed, direct uniform/1 calls (no float draws first).
+        // OTP: rand:seed(exs1024s,{1,2,3}), [rand:uniform(1000000) || ...] -> [430158, 248242].
+        let mut table = make_table();
+        let caller = spawn_pid(&mut table);
+        bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table).unwrap();
+        let i1 = match bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Int(v) => v,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(i1, 430158, "exs1024s process-implicit int draw 1");
+        let i2 = match bif_rand_uniform_1_inner(&caller, Term::int(1_000_000), &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Int(v) => v,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(i2, 248242, "exs1024s process-implicit int draw 2");
+    }
+
+    #[test]
+    fn ring_process_implicit_exro928ss_uniform0() {
+        let mut table = make_table();
+        let caller = spawn_pid(&mut table);
+        bif_rand_seed_2_inner(&caller, atom_named("exro928ss"), seed123(), &mut table).unwrap();
+        let f = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Float(f) => f,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            f, 0.8331330592333566,
+            "exro928ss process-implicit first draw"
+        );
+        let f2 = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Float(f) => f,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            f2, 0.5455598952593053,
+            "exro928ss process-implicit second draw"
+        );
+    }
+
+    #[test]
+    fn exs1024_alias_produces_same_stream_as_exs1024s() {
+        // OTP: exs1024 is a legacy name for exs1024s -- same algorithm and
+        // same draw stream, just a different handler `type` atom.
+        let mut table1 = make_table();
+        let p1 = spawn_pid(&mut table1);
+        bif_rand_seed_2_inner(&p1, atom_named("exs1024"), seed123(), &mut table1).unwrap();
+        let f_alias = match bif_rand_uniform_0_inner(&p1, &mut table1)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Float(f) => f,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            f_alias, 0.06907625299228148,
+            "exs1024 alias first draw matches OTP exs1024s"
+        );
+    }
+
+    #[test]
+    fn ring_process_implicit_preserves_stream_across_draws() {
+        // After seeding, two consecutive draws must produce different values
+        // and a re-seed must reproduce the same stream.
+        let mut table = make_table();
+        let caller = spawn_pid(&mut table);
+        bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table).unwrap();
+        let a = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Float(f) => f,
+            other => panic!("{other:?}"),
+        };
+        let b = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Float(f) => f,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(a, b, "consecutive draws must differ");
+        // Re-seed and confirm same first draw.
+        bif_rand_seed_2_inner(&caller, atom_named("exs1024s"), seed123(), &mut table).unwrap();
+        let a2 = match bif_rand_uniform_0_inner(&caller, &mut table)
+            .unwrap()
+            .into_repr_owned()
+        {
+            ReprOwned::Float(f) => f,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(a, a2, "same seed must reproduce same first draw");
     }
 }
