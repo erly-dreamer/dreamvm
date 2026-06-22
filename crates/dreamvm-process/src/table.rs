@@ -2234,6 +2234,22 @@ impl ProcessTable {
     /// victim addresses the thief's inbox explicitly. Returns `false` (handoff not
     /// routed) when no outbox is installed (N=1) or the home is out of range --
     /// neither happens on the live migration path.
+    ///
+    /// Pokes the destination's `wake_home` waker after enqueuing -- the SAME
+    /// always-installed wakeup edge [`Self::try_route_cross_sched`] uses, so a
+    /// parked destination drains the handoff within one loop trip. This is the M6
+    /// spawn-placement deadlock fix: the handoff's wakeup used to be poked by the
+    /// scheduler's OPTIONAL steal state (`self.steal.notify_home`), which is `None`
+    /// when steal-on-idle is disabled. With placement ON + steal OFF (the daemon's
+    /// load-spread-without-socket-migration posture), every re-home handoff landed
+    /// on a sibling's inbox with NO wakeup, so a sibling parked on its inbox notify
+    /// never woke to install + run the migrated child -- a pure-CPU fan-out
+    /// deadlocked (wakeup loss). Routing the wake through the unconditional
+    /// `wake_home` here makes the migration/placement handoff wake its destination
+    /// independent of whether steal is enabled (the enqueue-then-signal order is
+    /// race-free: `Notify` stores a permit if the poke beats the park). The
+    /// scheduler's own post-route `notify_home` poke (when steal IS installed) is
+    /// now redundant but harmless -- `Notify` coalesces.
     pub fn route_migration_to(&self, home: usize, signal: CrossSchedSignal) -> bool {
         let Some(outbox) = &self.cross_sched else {
             return false;
@@ -2242,6 +2258,12 @@ impl ProcessTable {
             return false;
         };
         sender.send(signal);
+        // Wake the destination on the proven, always-installed cross-scheduler edge
+        // (enqueue-then-signal). `wake_home` is `None` only in the R2 routing unit
+        // test (which polls the inbox directly); production (R6) always installs it.
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
         true
     }
 
