@@ -587,6 +587,36 @@ static KNOWN_HTTP_HEADERS: &[&str] = &[
     "Proxy-Connection",    // index 52
 ];
 
+/// Title-case an HTTP header name: first byte and every byte after a `-` are
+/// uppercased (ASCII); all others are lowercased.
+///
+/// OTP applies this transform to the `Name` (3rd) element of
+/// `{http_header, Bit, Name, Oname, Value}` for *unknown* headers
+/// (`erl_bif_port.c` `http_header` branch, `packet_parser.c` `http_hdr_name`).
+/// Known headers are returned as atoms (no transform needed).
+/// The raw wire bytes go into `Oname` (4th element) unchanged.
+///
+/// Examples:
+///   `"AB-CD"` -> `"Ab-Cd"`
+///   `"x-custom-header"` -> `"X-Custom-Header"`
+///   `"TE"` -> `"Te"`
+fn http_header_title_case(name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut after_dash = true;
+    for &b in name {
+        if b == b'-' {
+            out.push(b'-');
+            after_dash = true;
+        } else if after_dash {
+            out.push(b.to_ascii_uppercase());
+            after_dash = false;
+        } else {
+            out.push(b.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 /// Build a string term from raw bytes according to `binary_form`.
 ///
 /// `binary_form` true (http_bin / httph_bin): `Repr::Binary`. false (http /
@@ -942,9 +972,17 @@ fn parse_http_header(bytes: &[u8], opts: &Options, binary_form: bool) -> Term {
     let value = &body[p..];
 
     // {http_header, Bit, Name, Oname, Value}.
+    //
+    // Known headers -> atom from the canonical table; no transform needed.
+    // Unknown headers -> OTP title-cases the Name (3rd) element
+    //   (`erl_bif_port.c` `http_header` branch) while Oname (4th) keeps the
+    //   raw wire bytes.  Apply the same transform here.
     let (bit_term, name_term) = match lookup_known_header(name) {
         Some((idx, canonical)) => (Term::int(idx as i64), atom_named(canonical)),
-        None => (Term::int(0), build_http_string(name, binary_form)),
+        None => {
+            let title_cased = http_header_title_case(name);
+            (Term::int(0), build_http_string(&title_cased, binary_form))
+        }
     };
     let oname_term = build_http_string(name, binary_form);
     let value_term = build_http_string(value, binary_form);

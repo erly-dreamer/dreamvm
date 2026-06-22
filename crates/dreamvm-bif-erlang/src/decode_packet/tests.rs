@@ -922,7 +922,11 @@ fn httph_known_header_with_trailing_byte() {
 
 #[test]
 fn httph_unknown_header() {
-    // Unknown header -> bit 0, name follows binary_form.
+    // Unknown header -> bit 0; Name (3rd element) is title-cased; Oname (4th)
+    // preserves the raw wire bytes.  OTP 29.0.1 applies
+    // `http_header_title_case` (erl_bif_port.c / packet_parser.c) to Name.
+    //
+    // Case 1: already-title-cased input ("X-Custom") -- Name == Oname.
     // OTP 29.0.1:
     expect(
         type_atom("httph_bin"),
@@ -941,6 +945,52 @@ fn httph_unknown_header() {
         b"X-Custom: value\r\nX",
         Term::nil(),
         "{ok,{http_header,0,\"X-Custom\",\"X-Custom\",\"value\"},<<88>>}",
+    );
+
+    // Case 2: all-uppercase wire bytes ("AB-CD") -> Name is title-cased
+    // ("Ab-Cd"), Oname preserves the original ("AB-CD").
+    // OTP 29.0.1 emits Name = <<"Ab-Cd">>, Oname = <<"AB-CD">>.
+    expect(
+        type_atom("httph_bin"),
+        b"AB-CD: test\r\nX",
+        Term::nil(),
+        &format!(
+            "{{ok,{{http_header,0,{},{},{}}},{}}}",
+            bin_text(b"Ab-Cd"),
+            bin_text(b"AB-CD"),
+            bin_text(b"test"),
+            bin_text(b"X")
+        ),
+    );
+
+    // Case 3: all-lowercase wire bytes ("x-request-id") -> Name title-cased.
+    // OTP 29.0.1 emits Name = <<"X-Request-Id">>, Oname = <<"x-request-id">>.
+    expect(
+        type_atom("httph_bin"),
+        b"x-request-id: abc123\r\nY",
+        Term::nil(),
+        &format!(
+            "{{ok,{{http_header,0,{},{},{}}},{}}}",
+            bin_text(b"X-Request-Id"),
+            bin_text(b"x-request-id"),
+            bin_text(b"abc123"),
+            bin_text(b"Y")
+        ),
+    );
+
+    // Case 4: single-word uppercase-only ("TE") -> title-cased ("Te").
+    // OTP 29.0.1 emits Name = <<"Te">>, Oname = <<"TE">>.
+    expect(
+        type_atom("httph_bin"),
+        b"TE: deflate\r\nZ",
+        Term::nil(),
+        &format!(
+            "{{ok,{{http_header,0,{},{},{}}},{}}}",
+            bin_text(b"Te"),
+            bin_text(b"TE"),
+            bin_text(b"deflate"),
+            bin_text(b"Z")
+        ),
     );
 }
 
