@@ -165,11 +165,35 @@ pub(crate) fn dispatch_code_loading_bif(
                 ReprView::Atom(a) => a.atom().clone(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-            // Module lookup mirrors `module_loaded/1`: check the dispatch
-            // module_table first (the live cross-module dispatch surface),
-            // then fall back to the code_server's current generation. A
-            // module visible to `module_loaded` MUST be visible here too;
-            // pre-iter-21-followup the two answers could disagree.
+            // An ERTS preloaded module (`erlang`, `init`, `prim_file`, ...) is
+            // loaded in OTP from a STRIPPED image baked into the emulator at
+            // build time: `get_module_info(Mod, attributes)` and
+            // `(Mod, compile)` are `[]`, but `exports` / `module` are real
+            // (verified OTP 29.0.1). DREAM either dispatches these natively with
+            // no `DreamModule` at all (`erlang`) or has a real `DreamModule` in
+            // the dispatch table (`init`, loaded from disk during boot) whose
+            // on-disk `.beam` still carries the attribute / compile chunks.
+            // Either way OTP's contract is the stripped shape, so handle the
+            // preloaded case uniformly: resolve a `DreamModule` (module table ->
+            // curr slot -> transient disk load) and blank attributes + compile
+            // before answering.
+            //
+            // This is also why the gap matters: a consumer that branches on
+            // `module_loaded/1` (now `true` for preloaded modules, matching OTP)
+            // and then calls `get_module_info` must not get `badarg`. `xref`
+            // with `{builtins, true}` does exactly this -- `xref:get_module_attrs`
+            // reads the `ignore_xref` attribute of `erlang` -- and a `badarg`
+            // crashes the xref gen_server mid-query.
+            let is_preloaded = ctx
+                .code_server
+                .as_deref()
+                .map(|mu| mu.lock().unwrap())
+                .as_deref()
+                .is_some_and(|cs| cs.is_preloaded(&m_atom));
+
+            // Resolve a `DreamModule`: dispatch table first (live cross-module
+            // surface), then the code-server `curr` generation. A module visible
+            // to `module_loaded` MUST be visible here too.
             let module_arc = ctx
                 .module_table
                 .as_ref()
@@ -185,13 +209,28 @@ pub(crate) fn dispatch_code_loading_bif(
                         .map(|mu| mu.lock().unwrap())
                         .as_deref()
                         .and_then(|cs| cs.lookup_current(&m_atom))
+                })
+                // Preloaded-but-native (e.g. `erlang`): no `DreamModule`
+                // anywhere, so read its `.beam` off the code path transiently.
+                .or_else(|| {
+                    is_preloaded
+                        .then(|| load_preloaded_module_transient(&m_atom, ctx, bif_resolver))
+                        .flatten()
                 });
-            let Some(module_arc) = module_arc else {
-                return Some(Err(Exception::badarg_no_interner()));
-            };
 
-            let answer = module_info_answer(&m_atom, &module_arc, arity, args.get(1));
-            Some(answer)
+            if let Some(module_arc) = module_arc {
+                if is_preloaded {
+                    // Reproduce OTP's stripped preloaded image: blank attributes
+                    // + compile, keep the real module / exports / md5.
+                    let mut stripped = (*module_arc).clone();
+                    stripped.metadata.attributes = None;
+                    stripped.metadata.compile = None;
+                    return Some(module_info_answer(&m_atom, &stripped, arity, args.get(1)));
+                }
+                return Some(module_info_answer(&m_atom, &module_arc, arity, args.get(1)));
+            }
+
+            Some(Err(Exception::badarg_no_interner()))
         }
 
         // erlang:finish_loading([PreparedCode]) -> ok | {error, [{Mod, Reason}]}
@@ -504,6 +543,37 @@ pub(crate) fn dispatch_code_loading_bif(
 
 // module_info_answer and extract_prepared_code_bytes live in
 // dispatch::runtime_module_info (imported above).
+
+/// Read, parse, and lower a preloaded module's `.beam` off the code path into a
+/// transient [`DreamModule`] -- WITHOUT registering it in the code server.
+///
+/// ERTS preloaded modules dispatched natively by DREAM (`erlang`,
+/// `erts_internal`, ...) never build a `DreamModule`, so `get_module_info` has
+/// nothing to answer from. OTP has these resident in its code index and answers
+/// `get_module_info(erlang, exports)` etc. with real data. To match OTP without
+/// polluting the code server (which would flip `code:which(erlang)` from
+/// `preloaded` to a path), this loads the `.beam` transiently: parse + lower,
+/// return the `Arc<DreamModule>`, discard.
+///
+/// The caller blanks `attributes` + `compile` to reproduce OTP's stripped
+/// preloaded image (see the `get_module_info` arm); this helper returns the
+/// freshly-lowered module verbatim.
+///
+/// Returns `None` if the module is not resolvable on the code path or fails to
+/// parse/lower -- the caller maps that to `badarg`, the same as an unloaded
+/// module.
+fn load_preloaded_module_transient(
+    module: &erly_symbols::Atom,
+    ctx: &ProcessBifCtx<'_>,
+    bif_resolver: &impl dreamvm_ir::BifResolver,
+) -> Option<Arc<dreamvm_ir::DreamModule>> {
+    let path_arc = ctx.code_path.clone()?;
+    let path_guard = path_arc.read().unwrap();
+    let bytes = path_guard.read_module_bytes(module)?;
+    let repr = dreamvm_loader::parse_beam(&bytes).ok()?;
+    let dm = dreamvm_ir::lower(&repr, &AtomTableLowerer(ctx.atom_table), bif_resolver).ok()?;
+    Some(Arc::new(dm))
+}
 
 /// Decode a flat charlist `Term` into a Rust `String`.
 ///

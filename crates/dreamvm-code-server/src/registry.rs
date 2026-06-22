@@ -102,6 +102,17 @@ pub enum LoadedFilename {
     Atom(String),
 }
 
+impl LoadedFilename {
+    /// A reference to the static `preloaded` atom filename value.
+    ///
+    /// Used by `CodeServer::source_path` to return a borrowed `&LoadedFilename`
+    /// for ERTS preloaded modules that have no heap-allocated `source_path` entry.
+    pub(crate) fn preloaded_ref() -> &'static LoadedFilename {
+        static PRELOADED: std::sync::OnceLock<LoadedFilename> = std::sync::OnceLock::new();
+        PRELOADED.get_or_init(|| LoadedFilename::Atom("preloaded".to_owned()))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ModuleEntry
 // ---------------------------------------------------------------------------
@@ -374,6 +385,21 @@ pub struct CodeServer {
     /// here; `is_sticky/1` is `module_loaded(M) andalso flag_set(M)`
     /// (`code_server.erl::is_sticky/2`).
     sticky_modules: HashSet<Atom>,
+
+    /// Modules that are known to be preloaded in ERTS (i.e. their bytecode is
+    /// embedded in the VM, not loaded from disk).
+    ///
+    /// OTP: `code:is_loaded/1` returns `{file, preloaded}` for these modules
+    /// (`code_server.erl:55`). In DREAM, these are modules whose BIFs are
+    /// dispatched natively without loading a `.beam` file, so they are never
+    /// registered via `load_module/2`. The `preloaded_set` lets
+    /// `is_loaded/1` and `all_loaded/0` faithfully report them.
+    ///
+    /// Populated at startup by `Scheduler` when OTP root is discovered
+    /// (the erts preloaded module list is fixed at compile time per OTP version).
+    /// OTP source: `erts/preloaded/src/*.erl` -- the 22 preloaded modules in
+    /// OTP 29.
+    preloaded_set: HashSet<Atom>,
 }
 
 impl CodeServer {
@@ -382,6 +408,7 @@ impl CodeServer {
         Self {
             modules: HashMap::new(),
             sticky_modules: HashSet::new(),
+            preloaded_set: HashSet::new(),
         }
     }
 
@@ -540,7 +567,15 @@ impl CodeServer {
         F: FnOnce(&ModuleRepr) -> Result<DreamModule, E>,
         E: std::fmt::Display,
     {
-        if self.is_loaded(module) {
+        // Use `is_curr_loaded` (physical `curr` slot only), NOT `is_loaded`:
+        // `is_loaded` includes `preloaded_set` entries that have no `curr` slot,
+        // which would cause `ensure_loaded` to return `AlreadyLoaded` before the
+        // `.beam` is read from disk. The scheduler's `ensure_module_loaded` would
+        // then return `Ok(true)` while `lookup_current` is `None`, failing to
+        // register the module in the dispatch table, and every subsequent dispatch
+        // attempt raises `ModuleNotLoaded` -> infinite loop. See `is_curr_loaded`
+        // doc for the full invariant.
+        if self.is_curr_loaded(module) {
             return Ok(EnsureLoaded::AlreadyLoaded);
         }
 
@@ -619,11 +654,46 @@ impl CodeServer {
         self.modules.contains_key(name)
     }
 
-    /// Whether a module is currently loaded (has a `curr` generation).
+    /// Whether a module is currently loaded (has a `curr` generation OR is a
+    /// known ERTS preloaded module).
     ///
     /// OTP: `code:is_loaded/1` returns `{file, Filename}` or `false`.
     /// DREAM returns a bool; callers reconstruct the OTP tuple above this layer.
+    ///
+    /// The preloaded check covers the 22 ERTS modules (`erlang`, `init`,
+    /// `prim_file`, etc.) that DREAM intercepts natively: they are never
+    /// registered via `load_module/2`, so without the preloaded check
+    /// `code:is_loaded(erlang)` returns `false` where OTP returns
+    /// `{file, preloaded}` (`code_server.erl:75-80`).
+    ///
+    /// NOTE: this is for reporting only (`code:is_loaded/1`, `code:all_loaded/0`,
+    /// `code:is_sticky/1`). The load short-circuit in `ensure_loaded` uses
+    /// `is_curr_loaded` (the physical `curr` slot only) so that preloaded_set
+    /// entries do not prevent the module from being loaded from disk when first
+    /// called -- which would cause a `ModuleNotLoaded` / `ensure_module_loaded`
+    /// infinite loop at the scheduler level (the scheduler returns `Ok(true)` for
+    /// `AlreadyLoaded` but never registers the module in the dispatch table when
+    /// `lookup_current` is `None`).
     pub fn is_loaded(&self, name: &Atom) -> bool {
+        let in_curr = self
+            .modules
+            .get(name)
+            .map(|e| e.curr.is_some())
+            .unwrap_or(false);
+        in_curr || self.preloaded_set.contains(name)
+    }
+
+    /// Whether `name` has a `curr` entry in the module table (physically loaded
+    /// from disk via `load_module/2` or `ensure_loaded`). Does NOT count
+    /// `preloaded_set` entries.
+    ///
+    /// Used as the short-circuit gate in `ensure_loaded` to avoid a wedge where
+    /// a `preloaded_set` module that is not yet physically loaded causes
+    /// `ensure_loaded` to return `AlreadyLoaded` before the `.beam` is read from
+    /// disk, which means `lookup_current` returns `None`, which means the scheduler
+    /// cannot register it in the dispatch table, which means every dispatch attempt
+    /// raises `ModuleNotLoaded` and `ensure_module_loaded` loops forever.
+    pub fn is_curr_loaded(&self, name: &Atom) -> bool {
         self.modules
             .get(name)
             .map(|e| e.curr.is_some())
@@ -691,13 +761,58 @@ impl CodeServer {
     ///
     /// Used by `code:is_loaded/1` and `code:which/1` to return the OTP-faithful
     /// `{file, Filename}` / `Filename` response. Returns `None` if the module is
-    /// not loaded or if no filename was recorded (a boot-preloaded module, which
-    /// surfaces as the atom `preloaded`).
+    /// not loaded or if no filename was recorded (a boot-preloaded module with a
+    /// `curr` entry, which callers interpret as the atom `preloaded`).
+    ///
+    /// For ERTS preloaded modules (in `preloaded_set`) that have no `curr` entry,
+    /// returns `Some(LoadedFilename::Atom("preloaded"))` so callers surface the
+    /// correct OTP term `{file, preloaded}` (`code_server.erl:75-80`).
     pub fn source_path(&self, name: &Atom) -> Option<&LoadedFilename> {
-        self.modules
-            .get(name)
-            .filter(|e| e.curr.is_some())
-            .and_then(|e| e.source_path.as_ref())
+        // A module with a `curr` entry: return its recorded filename (or None
+        // for in-memory-only loads, which callers interpret as `preloaded`).
+        if let Some(entry) = self.modules.get(name).filter(|e| e.curr.is_some()) {
+            return entry.source_path.as_ref();
+        }
+        // An ERTS preloaded module with no `curr` entry surfaces as `preloaded`.
+        // We return a reference to a static value because the borrow must outlive
+        // the returned reference. Callers that need an owned value reconstruct it.
+        if self.preloaded_set.contains(name) {
+            return Some(LoadedFilename::preloaded_ref());
+        }
+        None
+    }
+
+    /// Register `name` as an ERTS preloaded module.
+    ///
+    /// OTP: the 22 modules in `erts/preloaded/src/` are loaded before
+    /// `code_server` starts and reported by `code:all_loaded/0` with
+    /// `{M, preloaded}`. DREAM intercepts their BIFs natively without loading
+    /// a `.beam`, so they are never passed through `load_module/2`. Registering
+    /// them here makes `code:is_loaded/1` and `code:all_loaded/0` faithful.
+    ///
+    /// Calling this for a module that already has a `curr` entry is a no-op
+    /// (the real loaded entry takes precedence).
+    pub fn register_preloaded(&mut self, name: Atom) {
+        self.preloaded_set.insert(name);
+    }
+
+    /// Iterator over all module names registered as ERTS preloaded.
+    ///
+    /// Used by `code:all_loaded/0` to include preloaded modules in the result
+    /// even when they have no `curr` code-server entry.
+    pub fn preloaded_names(&self) -> impl Iterator<Item = &Atom> {
+        self.preloaded_set.iter()
+    }
+
+    /// Whether `name` is registered as an ERTS preloaded module.
+    ///
+    /// Used by `erlang:get_module_info/{1,2}` to answer OTP-faithfully for a
+    /// natively-dispatched preloaded module (`erlang`, `init`, ...) that has no
+    /// `DreamModule` in the module table or `curr` slot: OTP reports
+    /// `module_loaded(erlang)` as `true` and `get_module_info(erlang, _)` as a
+    /// real answer, so DREAM must not raise `badarg` for the same query.
+    pub fn is_preloaded(&self, name: &Atom) -> bool {
+        self.preloaded_set.contains(name)
     }
 
     /// Record a filesystem path as the loaded-from filename for the current

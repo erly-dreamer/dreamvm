@@ -2830,6 +2830,10 @@ fn configure_code_path(
     // this, `-noshell -eval 'io:format(...)'` resolved no `io` module and
     // printed nothing.) A bare `dream daemon` with no erl_flags keeps the
     // old config-only behaviour.
+    // When OTP lib dirs need to be on the code path (shell / boot / erl_flags),
+    // discover them once and hold the list so we can also initialise stickiness
+    // and register preloaded modules below.
+    let mut discovered_otp_lib_ebins: Option<Vec<PathBuf>> = None;
     let needs_otp_libs = args.shell || args.boot.is_some() || !args.erl_flags.is_empty();
     if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
         match discover_otp_lib_ebins() {
@@ -2841,11 +2845,12 @@ fn configure_code_path(
                     root = %root.display(),
                     "using OTP libs from discovered install"
                 );
-                for ebin in ebins {
-                    if !entries.contains(&ebin) {
-                        entries.push(ebin);
+                for ebin in &ebins {
+                    if !entries.contains(ebin) {
+                        entries.push(ebin.clone());
                     }
                 }
+                discovered_otp_lib_ebins = Some(ebins);
             }
             None => {
                 eprintln!(
@@ -2880,7 +2885,80 @@ fn configure_code_path(
             scheduler.code_path().get_path().len()
         );
     }
+
+    // Sticky-dir and preloaded-module initialisation for OTP lib dirs.
+    //
+    // OTP's `code_server` sticks all OTP lib dirs at startup
+    // (`code_server.erl::init/3` calls `stick_dir` for every entry in the
+    // initial code path). Without this, `code:is_sticky(lists)` returns
+    // `false` in DREAM even after `lists` is loaded from the sticky stdlib
+    // dir -- a BEAM-compat divergence (OTP: `code:is_sticky(lists)` => `true`).
+    //
+    // The erts ebin (`erts-*/ebin`) is the source for ERTS preloaded modules
+    // (`erlang`, `init`, `prim_file`, `prim_inet`, ...). OTP reports them via
+    // `code:is_loaded/1` as `{file, preloaded}` and via `code:all_loaded/0`
+    // as `{M, preloaded}`. DREAM dispatches their BIFs natively without loading
+    // a `.beam`, so they are not registered in the code-server. Registering them
+    // via `register_preloaded` lets `is_loaded` and `all_loaded` match OTP.
+    //
+    // OTP source: `lib/kernel/src/code_server.erl::init/3` (stick loop) +
+    // `erts/preloaded/src/` (the 22 preloaded modules as of OTP 29).
+    if let Some(otp_lib_ebins) = discovered_otp_lib_ebins {
+        init_otp_sticky_and_preloaded(scheduler, &otp_lib_ebins);
+    }
+
     Ok(())
+}
+
+/// Mark all modules in `otp_lib_ebins` as sticky in the code-server, and
+/// register modules in the `erts-*` ebin as ERTS preloaded.
+///
+/// Called from `configure_code_path` when OTP lib dirs are discovered and
+/// added to the code path. Mirrors `code_server.erl::init/3`'s stick loop
+/// and the preloaded-module registration that OTP's `primLoad` performs at
+/// boot.
+///
+/// OTP source: `lib/kernel/src/code_server.erl::init/3` (sticky loop) +
+/// `erts/preloaded/src/` (preloaded module sources, OTP 29).
+fn init_otp_sticky_and_preloaded(
+    scheduler: &mut dreamvm_sched::Scheduler,
+    otp_lib_ebins: &[PathBuf],
+) {
+    let mut cs = scheduler.code_server();
+    for ebin_dir in otp_lib_ebins {
+        // Identify the erts ebin by its parent directory name (`erts-<vsn>`).
+        let is_erts = ebin_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("erts-"))
+            .unwrap_or(false);
+
+        let Ok(dir_entries) = std::fs::read_dir(ebin_dir) else {
+            continue;
+        };
+        for entry in dir_entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("beam") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(atom) = erly_symbols::Atom::from_utf8(stem.as_bytes()) else {
+                continue;
+            };
+            // Every module in an OTP lib dir is sticky (OTP sticks all lib
+            // dirs at code_server init).
+            cs.stick_module(atom.clone());
+            // Erts preloaded modules also get a preloaded registration so
+            // `code:is_loaded/1` and `code:all_loaded/0` match OTP's
+            // `{file, preloaded}` / `{M, preloaded}` contract.
+            if is_erts {
+                cs.register_preloaded(atom);
+            }
+        }
+    }
 }
 
 /// True when `path` is an ebin dir of the named OTP application, i.e.

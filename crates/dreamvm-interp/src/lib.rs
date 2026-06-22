@@ -5076,6 +5076,36 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     Term::tuple(vec![mod_term, loaded])
                 })
                 .collect();
+            // Also include ERTS preloaded modules (`erlang`, `init`, `prim_file`,
+            // ...) that were registered via `register_preloaded` but have no `curr`
+            // code-server entry (DREAM dispatches their BIFs natively without loading
+            // a `.beam`).
+            //
+            // OTP: `code:all_loaded/0` includes `{erlang, preloaded}` etc.
+            // (`code_server.erl:354-356`). The ETS select includes all `{M, File}`
+            // records, and the preloaded modules are inserted into `?moddb` at
+            // boot by `primLoad`s before `code_server` starts.
+            //
+            // Skip modules already covered by `curr` entries to avoid duplicates
+            // (a preloaded module that was later replaced by a real `.beam` load
+            // should appear only once, with the real source_path).
+            let covered: std::collections::HashSet<String> = pairs
+                .iter()
+                .filter_map(|t| {
+                    if let dreamvm_term::ReprView::Tuple(es) = t.view()
+                        && let dreamvm_term::ReprView::Atom(a) = es[0].view()
+                    {
+                        return Some(a.atom().as_str().to_owned());
+                    }
+                    None
+                })
+                .collect();
+            for name in server.preloaded_names() {
+                if !covered.contains(name.as_str()) {
+                    let mod_term = Term::atom(name.clone());
+                    pairs.push(Term::tuple(vec![mod_term, atom("preloaded")]));
+                }
+            }
             // Build a proper list from the collected pairs.
             let mut acc = Term::nil();
             for pair in pairs.drain(..).rev() {
@@ -34046,6 +34076,242 @@ mod tests {
         assert_eq!(
             resume_live_x_extent(&Instruction::Apply { arity: 2000 }),
             Some(X_REG_COUNT)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // code:is_loaded/1 -- preloaded ERTS modules (item 2)
+    //
+    // OTP contract (`code_server.erl:75-80`):
+    //   `code:is_loaded(erlang)` => `{file, preloaded}`
+    //   `code:is_loaded(init)`   => `{file, preloaded}`
+    //
+    // DREAM gap before fix: the 22 ERTS preloaded modules (`erlang`, `init`,
+    // `prim_file`, `prim_inet`, etc.) are intercepted natively without being
+    // registered in the code-server, so `code:is_loaded(erlang)` returned
+    // `false`. After fix: `CodeServer::register_preloaded` marks them; the
+    // `is_loaded` dispatch returns `{file, preloaded}`.
+    //
+    // OTP reference (verified against OTP 29.0.1):
+    //   `code:is_loaded(erlang)` => `{file, preloaded}`
+    //   `code:all_loaded/0` includes `{erlang, preloaded}`.
+    // -----------------------------------------------------------------------
+
+    // code:is_loaded on a register_preloaded module returns {file, preloaded}.
+    #[test]
+    fn dispatch_code_bif_is_loaded_returns_preloaded_for_erts_preloaded_module() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+        let init_args = InitArgs::new();
+
+        // Register `erlang` as an ERTS preloaded module.
+        // OTP: `code:is_loaded(erlang)` => `{file, preloaded}`.
+        let erlang_atom = erly_symbols::Atom::from_utf8(b"erlang").expect("atom from utf8: erlang");
+        code_server
+            .lock()
+            .unwrap()
+            .register_preloaded(erlang_atom.clone());
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+        ctx.init_args = Some(Arc::new(init_args));
+
+        process.x_regs[0] = Term::atom(erlang_atom);
+        let result = dispatch_code_bif(&mut process, &mut ctx, "is_loaded", 1, &bif_resolver);
+
+        let Some(Ok(term)) = result else {
+            panic!("dispatch_code_bif must intercept is_loaded/1, got {result:?}");
+        };
+
+        // Expected: {file, preloaded}
+        let ReprOwned::Tuple(elems) = term.into_repr_owned() else {
+            panic!("code:is_loaded(erlang) must return a tuple, got the wrong type");
+        };
+        assert_eq!(
+            elems.len(),
+            2,
+            "is_loaded must return a 2-tuple {{file, Filename}}"
+        );
+        assert!(
+            matches!(elems[0].clone().into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "file"),
+            "first element must be the atom `file`, got {:?}",
+            elems[0]
+        );
+        assert!(
+            matches!(elems[1].clone().into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "preloaded"),
+            "second element must be the atom `preloaded` (OTP: `{{file, preloaded}}`), got {:?}",
+            elems[1]
+        );
+    }
+
+    // code:all_loaded/0 includes register_preloaded modules as {M, preloaded}.
+    //
+    // OTP: `code:all_loaded/0` includes `{erlang, preloaded}` in its result.
+    // DREAM gap: only modules with a `curr` code-server entry appeared; ERTS
+    // preloaded modules (no `.beam` loaded) were omitted.
+    #[test]
+    fn dispatch_code_bif_all_loaded_includes_preloaded_modules() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+        let init_args = InitArgs::new();
+
+        let erlang_atom = erly_symbols::Atom::from_utf8(b"erlang").expect("atom from utf8: erlang");
+        let init_atom = erly_symbols::Atom::from_utf8(b"init").expect("atom from utf8: init");
+        {
+            let mut cs = code_server.lock().unwrap();
+            cs.register_preloaded(erlang_atom);
+            cs.register_preloaded(init_atom);
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+        ctx.init_args = Some(Arc::new(init_args));
+
+        let result = dispatch_code_bif(&mut process, &mut ctx, "all_loaded", 0, &bif_resolver);
+
+        let Some(Ok(list)) = result else {
+            panic!("dispatch_code_bif must intercept all_loaded/0, got {result:?}");
+        };
+
+        // Collect all module names from the list.
+        let mut names: Vec<String> = Vec::new();
+        let mut cur = list;
+        loop {
+            match cur.into_repr_owned() {
+                ReprOwned::Nil => break,
+                ReprOwned::Cons(cell_h, cell_t) => {
+                    // Each element is {Module, Filename}.
+                    let ReprOwned::Tuple(pair) = cell_h.into_repr_owned() else {
+                        panic!("all_loaded element must be a tuple");
+                    };
+                    assert_eq!(pair.len(), 2, "all_loaded element must be a 2-tuple");
+                    let ReprOwned::Atom(a) = pair[0].clone().into_repr_owned() else {
+                        panic!("first element of all_loaded pair must be an atom");
+                    };
+                    // The {erlang, preloaded} and {init, preloaded} entries must
+                    // have atom `preloaded` as the second element.
+                    let name = a.atom().as_str().to_owned();
+                    if name == "erlang" || name == "init" {
+                        assert!(
+                            matches!(
+                                pair[1].clone().into_repr_owned(),
+                                ReprOwned::Atom(b) if b.atom().as_str() == "preloaded"
+                            ),
+                            "all_loaded: {name} must have `preloaded` as filename, got {:?}",
+                            pair[1]
+                        );
+                    }
+                    names.push(name);
+                    cur = cell_t;
+                }
+                other => panic!("unexpected term in all_loaded list: {other:?}"),
+            }
+        }
+
+        assert!(
+            names.contains(&"erlang".to_owned()),
+            "all_loaded must include `erlang` after register_preloaded; got: {names:?}"
+        );
+        assert!(
+            names.contains(&"init".to_owned()),
+            "all_loaded must include `init` after register_preloaded; got: {names:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // code:is_sticky/1 -- OTP lib-dir startup stickiness (item 1)
+    //
+    // OTP contract: all modules in OTP lib dirs (kernel, stdlib, erts, ...)
+    // are flagged sticky at startup. After a module from a sticky dir is
+    // loaded, `code:is_sticky(M)` => true.
+    //
+    // DREAM gap before fix: `configure_code_path` added OTP lib ebins to the
+    // code path but never called `stick_dir` on them. So even after `lists`
+    // is auto-loaded, `code:is_sticky(lists)` returned `false`.
+    //
+    // This unit test validates the combined contract: a module in a directory
+    // that has been stuck (via the code-server's stick-module set, matching
+    // what `configure_code_path` will do after the fix) is reported sticky once
+    // it is loaded. The ERTS preloaded module path is also covered: if `erlang`
+    // is both register_preloaded and stick_module'd, `is_sticky(erlang)` must
+    // be true (OTP: preloaded modules are sticky by default).
+    // -----------------------------------------------------------------------
+
+    // A module that is both flagged sticky AND loaded (via register_preloaded)
+    // is reported sticky by dispatch_code_bif("is_sticky").
+    //
+    // This exercises the module_is_sticky "preloaded_set counts as loaded" path
+    // that the fix adds to module_is_sticky.
+    #[test]
+    fn dispatch_code_bif_is_sticky_true_for_preloaded_and_flagged_module() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+        let init_args = InitArgs::new();
+
+        let erlang_atom = erly_symbols::Atom::from_utf8(b"erlang").expect("atom from utf8: erlang");
+        {
+            let mut cs = code_server.lock().unwrap();
+            // Register as preloaded (counts as "module_loaded").
+            cs.register_preloaded(erlang_atom.clone());
+            // Flag as sticky.
+            cs.stick_module(erlang_atom.clone());
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+        ctx.init_args = Some(Arc::new(init_args));
+
+        process.x_regs[0] = Term::atom(erlang_atom);
+        let result = dispatch_code_bif(&mut process, &mut ctx, "is_sticky", 1, &bif_resolver);
+
+        let Some(Ok(term)) = result else {
+            panic!("dispatch_code_bif must intercept is_sticky/1, got {result:?}");
+        };
+
+        // OTP: `code:is_sticky(erlang)` => `true` (erlang is preloaded + sticky).
+        assert!(
+            matches!(term.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "true"),
+            "code:is_sticky(erlang) must be true when erlang is preloaded + flagged sticky \
+             (OTP: preloaded modules in the erts dir are sticky by default)"
         );
     }
 
