@@ -6415,7 +6415,9 @@ fn getopts_pair(
 
     let value: Term = match name_str.as_str() {
         "active" => active_mode_term(active),
-        "binary" => Term::atom(atom_true()),
+        // NOTE: `binary` is NOT a valid getopts key for ssl either.  OTP returns
+        // `{error, {options, {socket_options, Names, einval}}}`.  Drop through to
+        // the `_ => return None` arm so the caller emits the correct error shape.
         "packet" => Term::from(0i64),
         "nodelay" => {
             let val = fd.map(socket_get_nodelay).unwrap_or(false);
@@ -12572,6 +12574,65 @@ mod tests {
         assert_error_atom(&bif_handshake_cancel_1_inner(server).unwrap(), "notsup");
         assert_error_atom(&bif_handshake_cancel_1_inner(listener).unwrap(), "notsup");
         assert!(bif_handshake_cancel_1_inner(atom_term("x")).is_err());
+    }
+
+    /// OTP 29.0.1: `ssl:getopts(CS, [binary])` returns
+    /// `{error, {options, {socket_options, [binary], einval}}}`.
+    ///
+    /// `binary` is a setopts-only alias for `{mode, binary}`.  It is NOT a
+    /// valid ssl getopts key.  OTP source: `ssl:getopts/2` ->
+    /// `tls_socket:getopts/3` -> error path when inet option unrecognised.
+    /// DREAM was incorrectly returning `{ok, [{binary, true}]}`.
+    ///
+    /// OTP 29.0.1 probe (abridged -- full probe ran during differential sweep):
+    ///   ssl:getopts(CS, [binary]) ->
+    ///   {error,{options,{socket_options,[binary],einval}}}
+    #[test]
+    fn ssl_getopts_binary_key_returns_options_error() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, listener) = connected_and_listener();
+
+        let r = bif_getopts_2_inner(server.clone(), list(vec![atom_term("binary")]))
+            .expect("ssl getopts must not raise");
+
+        // Must be {error, {options, {socket_options, [binary], einval}}},
+        // NOT {ok, [{binary, true}]}.
+        match r.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
+                assert_eq!(atom_str(&outer[0]), "error", "expected error tuple: {r:?}");
+                match outer[1].view() {
+                    ReprView::Tuple(inner) if inner.len() == 2 => {
+                        assert_eq!(
+                            atom_str(&inner[0]),
+                            "options",
+                            "second element must be {{options, ...}}: {r:?}"
+                        );
+                        // inner[1] is {socket_options, Names, einval}
+                        match inner[1].view() {
+                            ReprView::Tuple(det) if det.len() == 3 => {
+                                assert_eq!(
+                                    atom_str(&det[0]),
+                                    "socket_options",
+                                    "detail tag must be socket_options: {r:?}"
+                                );
+                                assert_eq!(
+                                    atom_str(&det[2]),
+                                    "einval",
+                                    "detail error must be einval: {r:?}"
+                                );
+                            }
+                            _ => panic!("expected {{socket_options, Names, einval}}, got {r:?}"),
+                        }
+                    }
+                    _ => panic!("expected {{options, Detail}}, got {r:?}"),
+                }
+            }
+            _ => panic!("expected {{error, ...}}, got {r:?}"),
+        }
+
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
     }
 
     /// Assert a Term is `{error, Atom}` with the given atom name.

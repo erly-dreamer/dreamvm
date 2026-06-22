@@ -3436,7 +3436,11 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                     continue;
                 }
 
-                if let Some(pair) = getopts_pair(
+                // OTP: `prim_inet:getopts/2` returns `{error, einval}` for any
+                // key not recognised by `prim_inet:dec_opt/1`.  A `None` from
+                // `getopts_pair` means the key is unknown (or a set-only alias
+                // like `binary`); propagate as `{error, einval}`, matching OTP.
+                match getopts_pair(
                     cell_h,
                     active,
                     kernel_opts.as_ref(),
@@ -3445,7 +3449,10 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                     exit_on_close_val,
                     &soft_opts,
                 ) {
-                    pairs.push(pair);
+                    Some(pair) => pairs.push(pair),
+                    None => {
+                        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+                    }
                 }
                 current = cell_t;
             }
@@ -3610,11 +3617,11 @@ fn getopts_pair(
 
     let value: Term = match name_str.as_str() {
         "active" => active_mode_term(active),
-        // `binary` is a set-only alias for `{mode, binary}`; OTP getopts does not
-        // recognise it as a query name. DREAM keeps reporting it as a boolean
-        // (derived from the stored mode) for backward compatibility with callers
-        // that probe it -- harmless, since true == binary mode.
-        "binary" => bool_term(soft_opts.binary_mode),
+        // NOTE: `binary` is NOT a valid getopts key.  OTP's `prim_inet:dec_opt(binary)`
+        // returns `undefined`, causing `prim_inet:getopts/2` to return `{error, einval}`.
+        // DREAM drops through to the `_ => return None` arm below, which the caller
+        // converts to `{error, einval}`.  Do NOT add a `"binary"` arm here.
+        //
         // `{mode, binary|list}` -- the canonical query. OTP: dec_opt(mode).
         "mode" => {
             if soft_opts.binary_mode {
@@ -10263,6 +10270,62 @@ mod tests {
             }
             _ => panic!("expected {{raw, P, O, <<Bytes>>}}, got {pair:?}"),
         }
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// OTP 29.0.1: `inet:getopts(S, [binary])` returns `{error, einval}`.
+    ///
+    /// `binary` is a setopts-only alias for `{mode, binary}`.  It is NOT a
+    /// valid getopts key.  OTP source: `prim_inet:dec_opt(binary) ->
+    /// undefined` which causes `prim_inet:getopts/2` to return
+    /// `{error, einval}`.  DREAM was incorrectly returning
+    /// `{ok, [{binary, Bool}]}`.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,L}=gen_tcp:listen(0,[]), {ok,S}=gen_tcp:accept(L) -- skipped,
+    ///   {ok,C}=gen_tcp:connect("127.0.0.1",Port,[]),
+    ///   inet:getopts(C,[binary]) -> {error,einval}
+    #[test]
+    fn getopts_binary_key_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // `binary` as a getopts name must return {error, einval}, NOT
+        // {ok, [{binary, _}]}.
+        let r = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("binary")]))
+            .expect("getopts must not raise");
+        assert_is_einval(&r, "getopts([binary]) must return {error, einval}");
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// OTP 29.0.1: `inet:getopts(S, [unknown_opt])` returns `{error, einval}`.
+    ///
+    /// Any key not recognised by `prim_inet:dec_opt/1` causes
+    /// `prim_inet:getopts/2` to return `{error, einval}`.  DREAM was silently
+    /// omitting unknown keys and returning `{ok, []}` instead.
+    ///
+    /// OTP 29.0.1 probe:
+    ///   {ok,L}=gen_tcp:listen(0,[]), {ok,C}=gen_tcp:connect("127.0.0.1",Port,[]),
+    ///   inet:getopts(C,[totally_unknown_opt]) -> {error,einval}
+    #[test]
+    fn getopts_unknown_key_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // An unknown/fabricated option key must return {error, einval}, NOT
+        // {ok, []}.
+        let r = bif_getopts_2_inner(
+            sock.clone(),
+            list(vec![atom_term("totally_unknown_opt_xyzzy")]),
+        )
+        .expect("getopts must not raise");
+        assert_is_einval(&r, "getopts([unknown_key]) must return {error, einval}");
 
         let _ = bif_close_1_inner(sock);
         let _ = bif_close_1_inner(listener);
