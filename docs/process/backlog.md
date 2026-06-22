@@ -4,26 +4,37 @@ The durable v0.6 queue. The rolling plan -- *Now* plus the
 immediately-next item -- lives in `plan.md`; this doc holds
 everything queued behind it.
 
-v0.6 is the production-grade BEAM replacement milestone: full OTP
-parity, no known incompatibilities, comparable-or-better perf vs
-C BEAM, no DREAM-shaped extensions in scope. 1.0 follows v0.6 per
-ADR 0007. See `docs/design/02-roadmap.md`.
+v0.6 is the "give it a try; it should feel basically the same"
+milestone (ADR 0020): full OTP parity, no known incompatibilities,
+runs anything but NIFs via the symlinked interfaces, multi-node
+Phoenix LiveView with cross-node presence, no DREAM-shaped extensions
+in scope. Perf is a perceptible-LATENCY bar (not a throughput ratio)
+and a REPORT not a gate; the dispatch closer (JIT), NIFs, and io_uring
+are v0.7. **v0.6 EXIT criterion (ADR 0020): ships when the OTP-parity
+backlog is empty + the multi-node Phoenix-LiveView demo is clean +
+the symlinked interfaces are drop-in + no open fidelity regressions +
+the state-residency experiment is resolved.** => this differential-parity
+backlog IS the v0.6 critical path. 1.0 follows v0.6 per ADR 0007. See
+`docs/design/02-roadmap.md`.
 
-> **PRIORITY (2026-06-15): functional parity FIRST; Gate-2 perf drift is
-> DEFERRED.** The remaining work is dominated by Gate-1 functional-parity
-> items (the `# v0.6-IN` section below). The Gate-2 perf residual (the
-> interpreter dispatch cliff + parallelism) is reframed per ADR 0019
-> (adjudicating 0017/0018 -- DECIDED) and **de-prioritised until the
-> functional-parity backlog is clear** -- it is NOT a v0.6-blocking
-> engineering task, EXCEPT the Phase-0.5 aggregate application gate, which
-> ADR 0019 promotes to a hard v0.6 release-readiness gate (see `# v0.6-IN`).
-> Its analysis + the eventual
+> **PRIORITY (2026-06-15, sharpened by ADR 0020 2026-06-22): functional
+> parity FIRST; the dispatch-ratio perf residual is v0.7.** The remaining
+> work is dominated by Gate-1 functional-parity items (the `# v0.6-IN`
+> section below). The Gate-2 perf residual (the interpreter dispatch cliff +
+> parallelism) is reframed per ADR 0019/0020: the dispatch-bound throughput
+> RATIOS are v0.7 (the JIT/perf release), NOT a v0.6 task. v0.6's perf bar is
+> **perceptible latency on real interactions** (ADR 0020) -- a REPORT, not a
+> gate -- measured on the Phase-0.5 application rig (which already passes on
+> the real-app classes). The ONE in-scope v0.6 perf lever still open is the
+> **state-residency dispatch experiment** (see the `# Performance` section);
+> resolving it is gate-5 of the v0.6 exit criterion. The fidelity/perf line:
+> scheduling / ordering / latency-CORRECTNESS gaps stay v0.6 FIDELITY (they
+> violate "feels the same"); throughput ratios are v0.7. Analysis +
 > path-to-parity live in the OWNER crate docs (`dreamvm-interp.md`
 > "Gate-2 dispatch performance", `dreamvm-jit-cranelift.md` "Current
-> state -> Gate-2", `dreamvm-sched.md` "Gate-2 parallelism -- R6") and
-> are summarised in the `# Performance (Gate-2) -- DEFERRED` section at the
-> end of this file + `docs/process/design-review-2026-06-15.md`. Do not
-> pull perf levers ahead of parity work.
+> state -> Gate-2", `dreamvm-sched.md` "Gate-2 parallelism -- R6") and the
+> `# Performance` section at the end of this file. Do not pull dispatch-ratio
+> perf levers ahead of parity work; DO fix latency-correctness fidelity bugs.
 
 > **RULE -- delete-on-completion (no tombstones).** When a chunk
 > LANDS, its backlog entry is **REMOVED** from this file. The durable
@@ -135,17 +146,20 @@ Per `docs/stewardship/scope-and-completeness.md`:
 > DEFERRED`. Do NOT couple the functional drop-in work to the ratio; DO
 > treat the usability floor (CB-4u) as part of it.
 
-## Phase 0.5 -- aggregate application perf gate (ADR 0019, HARD v0.6 gate)
+## Phase 0.5 -- aggregate application latency gate (ADR 0019/0020)
 
-> The production-grade v0.6 perf commitment (ADR 0019): a realistic mixed
-> Phoenix/OTP app (compute + IO + messaging + GC) under MATCHED-`+S` parallel
-> load on a quiesced host, vs OTP 29.0.1 BeamAsm, landing within ~1.5x
-> aggregate with per-workload attribution. Gates v0.6 release-readiness. The
-> dispatch-dominated microbenches (fib, saturation-in-isolation) are NOT the
-> gate -- they are at the interpreter-vs-JIT structural floor (ADR 0018/0019).
-> Design + plan: the rig extends `scripts/perf-phoenix-liveview-load.sh` +
-> `crates/dreamvm-acceptance` (full design in the 2026-06-19 rig-design pass;
-> promote to a design doc when implementation starts).
+> The v0.6 perf commitment (ADR 0020, refining 0019): **perceptible LATENCY
+> on real interactions** on a realistic mixed Phoenix/OTP app (compute + IO +
+> messaging + GC) under MATCHED-`+S` load on a quiesced host, vs OTP 29.0.1
+> BeamAsm. The GATING classes are the real-application ones (http/`/api/work`,
+> presence, pingpong, and PubSub fan-out / GenServer at REALISTIC volumes);
+> the dispatch-isolating synthetic proxies (fib, max-rate saturation) are
+> reported as DIAGNOSTICS, NOT gates -- they are at the interpreter-vs-JIT
+> structural floor (ADR 0018/0019/0020), which the JIT closes in v0.7. v0.6
+> perf is a REPORT; what makes v0.6 ship is the OTP-parity backlog emptying
+> (the exit criterion), with this rig confirming no perceptible-latency
+> regression on real interactions. Design + plan: the rig extends
+> `scripts/perf-phoenix-liveview-load.sh` + `crates/dreamvm-acceptance`.
 
 Prerequisites: BOTH HOLD (verified 2026-06-19). Phoenix.Tracker crash fixed
 (cross-module tail-HO-BIF closure dispatch; the map-comprehension hypothesis
@@ -153,10 +167,14 @@ was exonerated). Multi-scheduler N>1 WS serving CORRECT -- but STATIC (R6
 socket-migration open, `dreamvm-sched.md`), so it does not scale under
 serving; `+S1` is the honest per-thread gate.
 
-Metric (decided): request-weighted GEOMETRIC mean of per-class ratios
-(`r_c` = DREAM/CBEAM p99-latency, or CBEAM/DREAM throughput for the
-saturation class). PASS = (aggregate <= 1.5) AND (no class `r_c` > 3.0,
-the anti-cliff floor) AND (zero request errors), GATED AT `+S1`. `+S{4,32}`
+Metric (decided, anti-cliff scope refined by ADR 0020): request-weighted
+GEOMETRIC mean of per-class ratios (`r_c` = DREAM/CBEAM p99-latency, or
+CBEAM/DREAM throughput for the saturation class). PASS = over the GATING
+real-application classes, (aggregate <= 1.5) AND (no gating class `r_c` >
+3.0, the anti-cliff floor) AND (zero request errors), GATED AT `+S1`. The
+synthetic dispatch-bound proxies (fib, max-rate saturation) are
+report-only DIAGNOSTICS and do NOT fire the anti-cliff (ADR 0020) -- their
+breach is the expected interpreter-vs-JIT floor, closed in v0.7. `+S{4,32}`
 are MANDATORY-to-run + report but inform the R6 scheduler lever, NOT the
 verdict. Attribution is portable in-VM counters
 (`erlang:statistics(scheduler_wall_time | garbage_collection | reductions)`,
@@ -2891,60 +2909,79 @@ Ongoing context; each awaits a forcing function.
 
 ---
 
-# Performance (Gate-2) -- DEFERRED until functional parity
+# Performance (Gate-2) -- dispatch-ratio residual is v0.7; one v0.6 lever open
 
-Per the PRIORITY note at the top + ADR 0018 + `design-review-2026-06-15.md`:
-the Gate-2 perf residual is reframed and de-prioritised behind the
-functional-parity (`# v0.6-IN`) work. This section is the backlog's single
-pointer-home for it; the detailed analysis + path-to-parity live in the
-OWNER crate docs. Do NOT pull these ahead of parity.
+Per the PRIORITY note at the top + ADR 0019/0020: the dispatch-bound
+throughput RATIOS are v0.7 (the JIT/perf release), not a v0.6 task. v0.6's
+perf bar is perceptible latency on real interactions (a REPORT, not a gate).
+This section is the backlog's single pointer-home; detailed analysis +
+path-to-parity live in the OWNER crate docs. Do NOT pull dispatch-ratio
+levers ahead of parity; DO fix latency-correctness fidelity bugs (those are
+v0.6, see the fidelity/perf line below).
 
-> **SCOPE of "deferred": the RATIO, not usability.** What is deferred is
-> *competitiveness* -- being within 1.5x of C BEAM / making the dev tools
-> as FAST as OTP / the fib microbench. What is NOT deferred is the dev-tool
-> *usability floor* (boot completes in tolerable time + memory, no OOM, no
-> hang) -- that is a functional prerequisite of the drop-in compat-binary
-> priority and rides with it (see CB-4u in the v0.6-IN TOP-PRIORITY note).
-> A tool that OOMs is a bug to fix now; a tool that merely runs slower than
-> OTP is the deferred ratio.
+> **SCOPE: the RATIO is v0.7, usability + fidelity are v0.6.** Deferred to
+> v0.7 = *competitiveness* (within 1.5x of C BEAM / dev tools as FAST as OTP
+> / the fib microbench). NOT deferred = (a) the dev-tool *usability floor*
+> (boot completes in tolerable time + memory, no OOM, no hang -- a functional
+> prerequisite of the drop-in compat-binary priority, CB-4u); (b) any
+> scheduling / ordering / latency-CORRECTNESS *fidelity* gap (ADR 0020) --
+> the newly-spawned-process starvation tail, mailbox ordering, monitor/signal
+> timing, GC-pause latency spikes. A tool that OOMs or a scheduler that
+> starves a runnable process is a v0.6 bug; a tool that merely runs slower
+> than OTP is the v0.7 ratio.
 
-**Reframed bar (ADR 0019, adjudicating 0017/0018 -- DECIDED, no longer
-"reserved for Daniel"):** the bar is per-workload-class. The
-dispatch-dominated classes (fib + message-saturation) are gated at
-"best-achievable by the in-scope interpreter" -- the oracle is BeamAsm-JIT
-(`emu_flavor=jit` on the pinned `erl`), so the comparison is
-interpreter-vs-JIT and 1.5x is structurally unreachable by any v0.6-scoped
-interpreter lever. The production commitment is the **aggregate application
-gate (Phase 0.5)**, now a hard v0.6 release-readiness gate (promoted to
-`# v0.6-IN`). The dispatch cliff is ~26x/thread on saturation, ~46x fib.
+**Reframed bar (ADR 0019/0020 -- DECIDED, no longer "reserved for Daniel"):**
+the bar is per-workload-class and v0.6's commitment is perceptible LATENCY on
+the real-application aggregate (Phase 0.5), not the dispatch ratios. The
+dispatch-dominated proxies (fib + message-saturation + sieve + ring) are
+tracked DIAGNOSTICS -- the oracle is BeamAsm-JIT (`emu_flavor=jit`), so the
+comparison is interpreter-vs-JIT and 1.5x is structurally unreachable by any
+v0.6-scoped interpreter lever. The dispatch cliff is ~26x/thread saturation,
+~46x fib. The real dispatch closer (the type-specializing JIT) is v0.7.
 
-- **The dispatch cliff (owner: `dreamvm-interp.md` "Gate-2 dispatch
-  performance").** Cheap squeeze levers (narrow, never close): sound
+- **The state-residency dispatch experiment (the ONE in-scope v0.6 perf
+  lever still open; ADR 0020 decision 4; owner `dreamvm-interp.md`).** Cache
+  the hot interpreter state (`ip`, `fcalls`, x-register base) in loop-local
+  variables, writeback only at boundaries, hot op handlers inlined into the
+  single loop fn -- register-resident state the way LuaJIT/CPython keep
+  PC/SP/reg-base. Prior levers attacked the dispatch MECHANISM; none attacked
+  state RESIDENCY. Run with wall-clock-A/B discipline (NEVER dispatch counts),
+  time-boxed, revert-on-regress, BANK THE RESULT EITHER WAY (a proven-negative
+  converts "JIT is the answer" into an evidence-backed v0.7 mandate).
+  Authoritative A/B must run on a QUIESCED box. Resolving this is gate-5 of
+  the v0.6 exit criterion.
+- **The dispatch cliff -- other cheap squeezes (owner: `dreamvm-interp.md`
+  "Gate-2 dispatch performance").** Opportunistic, narrow, never close: sound
   exact-X-register rootset (~19% sieve, reclaims the C12-revert cost --
   needs an interp-lowering live-X source); reduction/yield-check batching;
-  immediate fast-path tightening; out-of-band superinstructions. EXHAUSTED
-  + proven insufficient (do not re-attempt): IR move-elim (erlc
-  pre-coalesces), operand pre-resolution (done), inline superinstructions
-  (codegen-layout regression), switch->threaded dispatch (NO-GO: nightly +
-  measured regression, see `docs/design/threaded-dispatch-feasibility.md`).
-- **The real ceiling-raiser: the JIT (owner: `dreamvm-jit-cranelift.md`
+  immediate fast-path tightening. EXHAUSTED + proven insufficient (do not
+  re-attempt): IR move-elim (erlc pre-coalesces), operand pre-resolution
+  (done), inline superinstructions (codegen-layout regression),
+  switch->threaded dispatch (NO-GO: nightly + measured regression, see
+  `docs/design/threaded-dispatch-feasibility.md`).
+- **The real ceiling-raiser: the JIT -- v0.7 (owner: `dreamvm-jit-cranelift.md`
   "Current state -> Gate-2").** A tiered cranelift method JIT (GC stack
-  maps, deopt, non-leaf call ABI, reduction accounting) is the only path
-  to ~2-4x. Multi-quarter; a 1.x milestone, NOT v0.6. JIT *correctness*
-  items (reduction accounting / anti-spin) stay v0.6-IN independent of the
-  perf defer.
+  maps, deopt, non-leaf call ABI, reduction accounting) that keeps unboxed
+  values in registers is the only path to ~2-4x and the real dispatch-ratio
+  closer. Multi-quarter; the v0.7 perf/native-code release (with NIFs +
+  io_uring), NOT v0.6. JIT *correctness* items (reduction accounting /
+  anti-spin / `BifReturn::Trap` shim) stay v0.6-IN independent of the perf
+  defer. Design v0.7's NIF native-call ABI as ONE boundary with v0.8's
+  Rust<->BEAM interop (ADR 0020).
 - **Parallelism / R6 (owner: `dreamvm-sched.md` "Gate-2 parallelism").**
   DREAM scales negatively with cores on serving (static placement); R6
   (socket-resource migration so a process keeps in-flight async I/O across
   schedulers) is scaling-hygiene, NOT a per-thread-gap closer. Required
   before any "app workloads pass under parallel load" claim is honest.
-- **Phase 0.5 -- the aggregate application gate.** The HARD v0.6
-  release-readiness gate (ADR 0019). Full design, metric, attribution, and
-  the sequenced work items live in the `## Phase 0.5 -- aggregate application
-  perf gate` section under `# v0.6-IN` (it is the gate, not a deferred item).
-  Decided: geomean-of-per-class-ratios, gated at `+S1`, in-VM counter
-  attribution. Likely fails first on saturation/fanout (the dispatch/
-  scheduler lever) -- the evidence that re-arms substrate-vs-JIT.
+- **Phase 0.5 -- the aggregate application latency rig.** The v0.6
+  perceptible-latency confirmation (ADR 0019/0020) -- a REPORT, not a hard
+  1.5x throughput gate. Full design, metric, attribution, and the sequenced
+  work items live in the `## Phase 0.5 -- aggregate application latency gate`
+  section under `# v0.6-IN`. Decided: geomean-of-per-class-ratios over the
+  GATING real-app classes, gated at `+S1`, in-VM counter attribution; the
+  synthetic dispatch proxies (fib, max-rate saturation) are report-only
+  diagnostics and do not fire the anti-cliff. Their breach is the expected
+  interpreter-vs-JIT floor -- the evidence that the JIT (v0.7) is the closer.
 
 Scattered perf prose elsewhere in this file (the `## Substrate` R6
 entries, the `## GC + reduction model` dispatch-match-tax entry) is

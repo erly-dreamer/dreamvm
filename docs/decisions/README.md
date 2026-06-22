@@ -24,7 +24,8 @@ supersede older ones.
 - [0016 -- BEAM observability surface (scope + commitment)](0016-beam-observability-surface.md) (accepted)
 - [0017 -- JIT Tier 2 scope -- go/no-go for v0.6 (DEFER, substrate-first)](0017-jit-tier2-scope.md) (accepted; amended by 0018, bar-reframed by 0019)
 - [0018 -- JIT Tier 2 trigger re-evaluation after the dispatch-arc audits](0018-jit-tier2-trigger-re-evaluation.md) (accepted; further adjudicated by 0019)
-- [0019 -- Gate-2 perf-bar reframe: per-class floor + application-aggregate gate](0019-gate2-bar-reframe-and-phase05-gate.md) (accepted)
+- [0019 -- Gate-2 perf-bar reframe: per-class floor + application-aggregate gate](0019-gate2-bar-reframe-and-phase05-gate.md) (accepted; milestone arc + latency bar in 0020)
+- [0020 -- Milestone arc v0.6 -> v0.9 + the v0.6 perf bar as perceptible-latency](0020-milestone-arc-v06-to-v09-and-latency-bar.md) (accepted; extends 0019)
 
 ## How to add an ADR
 

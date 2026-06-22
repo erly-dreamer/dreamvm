@@ -32,23 +32,39 @@ end-to-end). v0.5 measured a baseline (~1030ms cold start; no
 throughput measurement yet) and explicitly re-baselined the
 production-grade perf bars to v0.6.
 
-**v0.6 is the production-grade perf gate.** Four workload classes,
-each measured against C BEAM on the pinned OTP. The bar is
-**per-workload-class** (ADR 0019): the realistic-application aggregate
-is the production commitment (within ~1.5x), while the dispatch-dominated
-classes (fib + message-saturation) are gated at best-achievable-by-the-
-in-scope-interpreter, because the oracle is BeamAsm-JIT-compiled and a
-safe-Rust switch interpreter cannot reach 1.5x against a JIT on
-pure-dispatch work. The structural deviation is documented loud, never
-hidden behind a softened number. Ideally all comparable or better.
+**The v0.6 perf bar is PERCEPTIBLE LATENCY on real interactions, not a
+throughput ratio (ADR 0020, refining 0019).** v0.6 is the "give it a try,
+it should feel basically the same" milestone; "feels the same" is a latency
+claim, not a throughput-ratio claim. The bar: the p99 of real
+request/message round-trips stays in the same order of magnitude as C BEAM
+and below human-perception thresholds, measured on the Phase 0.5 realistic-
+application rig. Four workload classes are still measured against C BEAM on
+the pinned OTP, and the bar is **per-workload-class** (ADR 0019): the
+realistic-application aggregate is the commitment, while the
+dispatch-dominated proxies (fib + message-saturation + sieve + ring) are
+DEMOTED from gates to tracked DIAGNOSTICS -- the oracle is BeamAsm-JIT and a
+safe-Rust switch interpreter cannot reach 1.5x against a JIT on pure-dispatch
+work. The structural deviation is documented loud, never hidden behind a
+softened number. The literal benchmark-closing (the type-specializing JIT)
+is v0.7.
 
-**The aggregate application gate (Phase 0.5, ADR 0019).** The actual
-production-grade commitment is a realistic mixed-workload Phoenix/OTP app
+**The fidelity / perf line (ADR 0020).** A scheduling / ordering /
+latency-CORRECTNESS gap is v0.6 FIDELITY (it violates "feels the same"
+regardless of throughput -- the newly-spawned-process starvation tail,
+mailbox ordering, monitor/signal timing, GC-pause latency spikes). A
+throughput RATIO is v0.7 perf. The standing differential-parity sweep is
+the v0.6 critical path; perf numbers are a REPORT for v0.6, not a gate.
+
+**The aggregate application rig (Phase 0.5, ADR 0019/0020).** The v0.6 perf
+commitment is measured on a realistic mixed-workload Phoenix/OTP app
 (compute + IO + messaging + GC) under parallel load on a quiesced host,
 measured against OTP 29.0.1 BeamAsm with per-workload attribution
 (portable in-VM scheduler/GC/reduction counters; OS flamegraph where the
-host permits), landing within ~1.5x aggregate. This Phase-0.5 measurement
-is a hard v0.6 release-readiness gate. It has not yet been run; standing
+host permits). Per ADR 0020 it confirms **no perceptible-latency regression
+on real interactions** -- a REPORT, with a hard anti-cliff only on the
+real-application classes (the synthetic dispatch proxies are diagnostics);
+what makes v0.6 ship is the OTP-parity backlog emptying. It has not yet been
+run; standing
 up the rig is the owed step (its functional prerequisites -- the
 Phoenix.Tracker map-comp crash and the multi-scheduler N>1 WS-serving
 defect -- are fixed). The dispatch-isolating synthetic proxies

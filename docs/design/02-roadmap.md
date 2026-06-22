@@ -136,9 +136,14 @@ deferred to make the tag. The known-but-deferred items become the
 v0.6 backlog. Performance bars (cold-start, throughput vs
 C BEAM) re-baselined to v0.6.
 
-## v0.6 -- production-grade BEAM replacement (current target)
+## v0.6 -- "give it a try; it should feel basically the same" (current target)
 
-The 1.0-eligible milestone. Three gates, all hard:
+The usable, OTP-faithful milestone (ADR 0020): *you can use it, we
+think it should work, maybe not in production yet, but give it a try
+and it should feel basically the same in every way.* "Production-grade"
+here means OTP-fidelity + real-application latency parity, NOT
+microbenchmark throughput parity -- the literal benchmark-closing is
+v0.7 (the JIT). Five gates:
 
 1. **No known incompatibilities.** Every observable divergence
    from C BEAM on a `.beam` input is surfaced and closed. Format
@@ -146,36 +151,39 @@ The 1.0-eligible milestone. Three gates, all hard:
    that real BEAM tooling consumes. The latent "happens to work
    on ASCII," "Phoenix doesn't hit this path," "single-tenant is
    fine" items become real backlog entries and grind to zero.
-2. **Comparable-or-better performance vs C BEAM.** On the named
-   workloads in `docs/stewardship/performance-bar.md`: LiveView
-   IO, compute-bound microbenchmarks (ring, factorial, primes),
-   distribution throughput, process spawn / exit rate, cold-start
-   latency. No workload more than 1.5x slower than C BEAM; ideally
-   all comparable or better. **"C BEAM" here means BeamAsm-enabled
-   C BEAM** (the perf harness oracle is the default JIT build). The
-   path to the bar is the **interpreter** -- narrow `Term` (ADR 0013)
-   + the dispatch-loop wins + multi-scheduler (ADR 0014). JIT Tier 2
-   is a contingent *amplifier*, not the mechanism: BeamAsm is a ~2x
-   template JIT over the OTP interpreter, while DREAM's current gap is
-   17x-1500x (a boxed-`Term` representation cost), so the bar is
-   reached by fixing the interpreter, not by adding a JIT. JIT Tier 2
-   go/no-go is DECIDED (DEFER, substrate-first) in ADR 0017, with the
-   trigger refined post-re-measurement in ADR 0018. **One named
-   exception (ADR 0018):** `fibonacci` is a near-pure-dispatch microbench;
-   after the narrow-`Term` flip its residual is the structural cost a
-   safe-Rust *switch* interpreter pays vs C BEAM's threaded-code
-   interpreter. ~1.5x on fib is not reachable by any v0.6-scoped lever
-   (the interpreter dispatch levers take it toward ~15x-30x, the JIT's
-   ~2x-4x cannot close the rest), so fib is gated at
-   best-achievable-by-the-interpreter, not 1.5x. The aggregate bar across
-   the application + compute-mix workloads is unchanged; the perf risk
-   lives in the GC/messaging/scheduling substrate levers, not the JIT.
-3. **Empty BEAM-shaped backlog.** When v0.6 ships, every
+2. **Runs basically anything except NIFs, via the same interfaces.**
+   The symlinked compat-binary tree (`erl`, `erlc`, `iex`, `elixir`,
+   `mix`, ...) is drop-in. NIFs are v0.7.
+3. **Multi-node Phoenix LiveView with cross-node presence** is the
+   clean headline acceptance.
+4. **No fidelity regressions.** Scheduling / ordering /
+   latency-CORRECTNESS gaps (the newly-spawned-process starvation
+   tail, mailbox ordering, monitor/signal timing, GC-pause latency
+   spikes) are v0.6 fidelity -- "DREAM does a thing OTP never does"
+   violates "feels the same" regardless of throughput. Throughput
+   *ratios* are v0.7 (the perf/JIT release). See ADR 0020 decision 3.
+5. **Empty BEAM-shaped backlog.** When v0.6 ships, every
    BEAM-shaped item in `docs/process/backlog.md` is closed.
    Remaining entries are DREAM-extension (typed mailboxes, native
-   Rust processes), CONTINGENT (gated by perf measurement), or
-   out-of-scope (multi-tenant, WASM, embedded -- documented as
-   such, not as deferred).
+   Rust processes), v0.7+ (JIT/NIFs/perf), or out-of-scope
+   (multi-tenant, WASM, embedded -- documented as such, not deferred).
+
+**v0.6 perf posture (ADR 0020, refining 0019).** The v0.6 perf bar is
+**perceptible latency on real interactions** -- the p99 of real
+request/message round-trips stays in the same order of magnitude as
+C BEAM and below human-perception thresholds, measured on the Phase 0.5
+realistic-application rig (which already passes: HTTP `/api/work`
+compute+GC+JSON+ETS ~0.97x, presence ~1.44x, pingpong ~1.03x). The
+dispatch-isolating synthetic proxies (fib ~45x, sieve ~10x, ring ~54x,
+max-rate saturation ~26-56x) are tracked DIAGNOSTICS, NOT gates: the
+oracle is BeamAsm (a JIT), so the dispatch-bound bar is interpreter-vs-JIT
+and unreachable by any v0.6-scoped interpreter lever. The one in-scope
+perf lever still open is the **state-residency dispatch experiment**
+(hot interp state in loop-locals, register-resident; ADR 0020 decision 4),
+run with wall-clock-A/B discipline and banked either way; resolving it is
+gate-5 of the exit criterion. The real dispatch closer -- the
+type-specializing JIT -- is v0.7. Perf is a REPORT for v0.6, not a gate;
+the standing differential-parity sweep IS the v0.6 critical path.
 
 ### Substrate-buildout progress (against the perf bar)
 
@@ -345,6 +353,29 @@ dispatches a thread before declaring done. The threads
 (empirical-loop driven, persona-driven, parity sweeps,
 OTP-version-bump dry runs, perf bar measurement, observability
 audits) keep finding work that the structured audit missed.
+
+## Post-v0.6 milestone arc (v0.7 -> v0.9)
+
+Per ADR 0020. Items may move between *future* releases as we learn; the
+invariant is the END STATE each milestone names -- by the time we reach
+v0.9, we are where v0.9 says.
+
+- **v0.7 -- the performance + native-code release.** The improved
+  (type-specializing) JIT that keeps unboxed values in registers -- the
+  real closer for the dispatch-bound ratios v0.6 carries as diagnostics;
+  NIFs; larger perf refactorings (e.g. immediate atoms/pids -- the boxed
+  ADR-0013 deviation -- if the state-residency experiment did not already
+  close enough of the gap); platform-specific perf such as io_uring (the
+  named fix for the marginal v0.6 dist-throughput number). **Design note:**
+  v0.7's NIF native-call ABI and v0.8's Rust<->BEAM interop are ONE
+  native-call + native-process boundary (aligned with the existing "native
+  Rust processes" additive seam), built once with the v0.8 ergonomic interop
+  as its known consumer -- not two ABIs.
+- **v0.8 -- Erlang <-> Rust compatibility.** Rust-side support libraries for
+  writing Rust that plays nice with the BEAM: call Elixir from Rust and vice
+  versa, with full BEAM-feature support. The ergonomic layer over v0.7's
+  native-call boundary.
+- **v0.9 -- extended functionality beyond the BEAM.**
 
 ## North star -- pure-Rust DREAM (post-v0.6)
 
