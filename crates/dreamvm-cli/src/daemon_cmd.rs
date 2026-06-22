@@ -411,6 +411,30 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
     // `init:get_argument(boot)` still answers it the way OTP does (erlexec
     // leaves `-boot` in the init args). The last `-boot` wins -- OTP runs a
     // single boot script.
+    //
+    // CB-Gleam: OTP's `erlexec` always boots from a script -- `start.boot` by
+    // default when no `-boot` is specified. `start.boot` starts kernel and
+    // registers `application_controller`. DREAM's lazy-load path skips AC.
+    // Gleam's generated runner (`hello_gleam@@main:run_module/1`) calls
+    // `application:ensure_all_started('hello_gleam')` which routes through
+    // `gen_server:call(application_controller, ...)` and crashes with `{noproc,
+    // ...}` if AC is not running. Form (b) -- the run/test invocation:
+    //   `erl -pa <ebins> -eval hello_gleam@@main:run(hello_gleam) -noshell -extra`
+    // -- arrives without any `-boot` flag. OTP's default `start.boot` gives AC;
+    // DREAM must match. When no `-boot` is present and the flags contain `-eval`,
+    // `-run`, or `-s` (scripting-mode invocations that need AC), inject
+    // `-boot no_dot_erlang` -- the same boot the Elixir family uses. This starts
+    // kernel and AC without evaluating `.erlang` (appropriate for scripting use).
+    // Invocations that already supply an explicit `-boot` (e.g. Gleam's escript
+    // form: `-boot start_clean -run escript start`) are unaffected.
+    let erl_flags =
+        if extract_boot_flag(&erl_flags).is_none() && erl_flags_has_eval_or_run(&erl_flags) {
+            let mut with_boot = vec!["-boot".to_string(), "no_dot_erlang".to_string()];
+            with_boot.extend(erl_flags);
+            with_boot
+        } else {
+            erl_flags
+        };
     let boot = extract_boot_flag(&erl_flags).map(PathBuf::from);
     let args = DaemonArgs {
         config: None,
@@ -3167,6 +3191,16 @@ fn path_candidates(name: &str) -> Vec<PathBuf> {
         .map(|dir| dir.join(name))
         .filter(|candidate| candidate.is_file())
         .collect()
+}
+
+/// Return `true` if the flag token stream contains any scripting-mode entry
+/// (`-eval`, `-run`, or `-s`) before `-extra`. Used by the CB-Gleam boot
+/// injection in `run_as_erl_tool` to decide whether kernel/AC is needed.
+fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .take_while(|t| t.as_str() != "-extra")
+        .any(|t| matches!(t.as_str(), "-eval" | "-run" | "-s"))
 }
 
 /// Return the value of the last `-boot <value>` flag in the token stream, or

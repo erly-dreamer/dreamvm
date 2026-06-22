@@ -2131,6 +2131,31 @@ direction already settled.
 - **Centralize `dreamvm-test-fixtures` dev-dep** in `[workspace.dependencies]`
   (spans 13 crates + root). Mechanical; partial conversion is worse than none.
 
+### Gleam empirical loop (2026-06-22): divergences
+
+- **`application_controller` not started in `erl -noshell -eval` mode
+  (Gleam DIV-1) -- FIXED.** Gleam's generated runner (`hello_gleam@@main:run_module/1`)
+  calls `application:ensure_all_started(hello_gleam)` which routes through
+  `gen_server:call(application_controller, ...)`. DREAM's lazy-load path
+  (no `--boot`) did not start kernel or AC when the `erl` shim was invoked
+  via Gleam's form (b): `erl -pa <ebins> -eval Module:run(M) -noshell -extra`.
+  OTP always starts AC via `start.boot`. Fix: `run_as_erl_tool` now injects
+  `-boot no_dot_erlang` when no `-boot` is present and the flags include
+  `-eval`, `-run`, or `-s` (scripting-mode invocations that need AC). Pinned
+  by `dream_gleam_application_controller_diff.rs`. Fixed in `dreamvm-cli`.
+- **DREAM startup latency 10x slower than OTP for short-lived noshell evals
+  (Gleam DIV-2).** `erl -noshell -boot no_dot_erlang -eval 'io:format(...)...'`
+  takes ~1.2s on DREAM vs ~0.1s on OTP. Gleam's CLI uses this command to
+  probe the OTP version and boot-dir at startup, spawning 20+ concurrent
+  instances per `gleam build`/`gleam run` invocation. Root: DREAM's boot-script
+  executor runs the full `no_dot_erlang.boot` (21 instructions: kernel+stdlib
+  primLoads, application start_boot) whereas OTP's ERTS runs it natively in
+  ~100ms. The practical effect is Gleam's one-time toolchain discovery is
+  slow; subsequent `gleam run`/`gleam test` invocations (which use the Gleam
+  build cache for the actual compilation step) pay the boot latency only once
+  per CLI invocation. Not a correctness issue. Owner: v0.7 cold-start
+  performance arc (same as the broader dispatch-ratio gap).
+
 ### Mix/Elixir empirical loop (2026-06-22): dreamvm-cli divergences
 
 - **`elixir -e` / `mix run -e` with embedded newline fails with a
