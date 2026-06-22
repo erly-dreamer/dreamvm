@@ -499,8 +499,29 @@ fn bif_ref_to_list_proc(
             "ref_to_list",
         );
     }
+    // In OTP, NIF resources are magic references: they carry _TAG_HEADER_REF
+    // and therefore pass is_ref() and ref_to_list/1 formats them as #Ref<...>
+    // using their node/id words (erl_printf_term.c REF_DEF fall-through for
+    // BIN_REF_DEF / magic refs). DREAM stores resources as Repr::Resource --
+    // a separate term variant -- so is_reference/1 explicitly accepts them
+    // (see interp is_reference_accepts_resource test) but the pattern match
+    // below must also handle them. We format using the Arc pointer address
+    // split into two 32-bit words, which gives a stable, unique identity that
+    // makes Inspect.Reference.inspect/2 succeed without crashing.
+    // OTP ref: erts/emulator/beam/bif.c:4449-4454; erl_printf_term.c:493-506.
+    match reference.view() {
+        ReprView::Resource(res) => {
+            let addr = res.as_ptr() as usize;
+            let hi = (addr >> 32) as u32;
+            let lo = addr as u32;
+            let s = format!("#Ref<0.{lo}.{hi}.0>");
+            return Ok(crate::stdlib::string_to_charlist(&s));
+        }
+        ReprView::Ref(_) => {}
+        _ => return Err(Exception::badarg_no_interner()),
+    }
     let ReprView::Ref(r) = reference.view() else {
-        return Err(Exception::badarg_no_interner());
+        unreachable!("matched above")
     };
     let inner = r.inner();
     let channel_no = ref_node_slot(inner.node(), table.local_node(), table.atom_table());
@@ -10634,6 +10655,66 @@ mod tests {
             panic!("expected Ref")
         };
         assert_eq!(rr.inner().ids(), &[10, 20, 30]);
+    }
+
+    /// `erlang:ref_to_list/1` on a Resource must return a valid `#Ref<...>`
+    /// charlist rather than raising badarg.
+    ///
+    /// OTP rationale: NIF resources are magic references at the C level
+    /// (_TAG_HEADER_REF), so OTP's `ref_to_list/1` formats them as
+    /// `#Ref<channel.id0.id1...>` via `term2list_dsprintf`. DREAM stores
+    /// resources as `Repr::Resource` (a separate variant), but
+    /// `is_reference/1` already accepts them for BEAM compat. Without this
+    /// fix the `Inspect.Reference.inspect/2` call in Elixir's protocol
+    /// dispatch would raise badarg whenever a Resource appears in gen_server
+    /// state/last_message during crash reporting, cascading into secondary
+    /// logger errors on every LV or channel process crash that owns a TLS
+    /// socket resource.
+    #[test]
+    fn ref_to_list_resource_returns_ref_charlist() {
+        use dreamvm_term::{ErasedResource, ResourceRef, Term as T};
+        use std::any::Any;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DummyResource {
+            closed: AtomicBool,
+        }
+        impl ErasedResource for DummyResource {
+            fn is_closed(&self) -> bool {
+                self.closed.load(Ordering::Relaxed)
+            }
+            fn force_close(&self) {
+                self.closed.store(true, Ordering::Relaxed);
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let inner: Arc<dyn ErasedResource> = Arc::new(DummyResource {
+            closed: AtomicBool::new(false),
+        });
+        let res_ref = ResourceRef::from_erased(inner, "tests::DummyResource");
+        let term = T::resource(res_ref);
+
+        let mut pt = make_table();
+        let caller = make_pid();
+        let result = bif_ref_to_list_proc_inner(&caller, term, &mut pt)
+            .expect("ref_to_list on Resource must succeed, not raise badarg");
+        let s = charlist_to_string(&result);
+        assert!(
+            s.starts_with("#Ref<"),
+            "ref_to_list on Resource must return a #Ref<...> charlist; got: {s:?}"
+        );
+        assert!(s.is_ascii(), "ref_to_list output must be ASCII; got: {s:?}");
+        // Verify Elixir Inspect.Reference pattern match: [?#,?R,?e,?f] ++ rest
+        // The result starts with '#','R','e','f' so the LV Logger path won't crash.
+        let bytes: Vec<u8> = s.bytes().collect();
+        assert_eq!(
+            &bytes[..4],
+            b"#Ref",
+            "must start with #Ref for Inspect.Reference"
+        );
     }
 
     #[test]

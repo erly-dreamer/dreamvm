@@ -656,6 +656,20 @@ remaining work items.
   inputs. Practical impact on Bandit/Plug: absorbed (Bandit immediately
   `String.downcase/1`s all headers), but a real BEAM-compat defect. Fix
   committed in this session.
+- **`erlang:ref_to_list/1` raised `badarg` on Resource terms (FIXED 2026-06-22).**
+  OTP NIF resources are magic references at the C level (`_TAG_HEADER_REF`), so
+  `ref_to_list/1` formats them as `#Ref<channel.id...>` via `term2list_dsprintf`
+  (`erts/emulator/beam/bif.c:4449-4454`). DREAM stores resources as `Repr::Resource`
+  (a separate term variant), so the `ReprView::Ref` match in `bif_ref_to_list_proc`
+  fell through to `badarg`. Practical consequence: any gen_server crash whose
+  state/last_message contains a resource (e.g., a TLS socket state from
+  `dreamvm-bif-ssl`) triggered a secondary `{error,badarg}` in
+  `Elixir.Inspect.Reference.inspect/2` via Elixir's Logger crash translator, since
+  `is_reference/1` correctly accepts resources (BEAM compat) and protocol dispatch
+  routes them to `Inspect.Reference`. Fix: resource arm in `bif_ref_to_list_proc`
+  formats the Arc pointer as `#Ref<0.addr_lo.addr_hi.0>`. Failing test landed first
+  (`ref_to_list_resource_returns_ref_charlist` in `dreamvm-bif-erlang/src/process.rs`).
+  OTP ref: `erts/emulator/beam/erl_printf_term.c:493-506` (REF_DEF fall-through).
 - **Fabricated-shape sweep for NIF-surface BIFs -- residuals.** The bug
   class: a shipped NIF-surface BIF whose contract was invented (return
   shape or argument acceptance diverges from the C `nif_funcs[]` impl) and
@@ -2883,6 +2897,41 @@ exqlite not in hex cache). 158-test Mix project at /tmp/dream_ecto_loop
 - **Confirmed pre-existing (not re-filed):** D9 (`schedulers` /
   `schedulers_online` returns 1); allocator tuple keys (filed in
   Observability sweep 2026-06-22).
+
+Round 6 landed 2026-06-22. Phoenix LiveView deep wire protocol + channel
+lifecycle empirical loop vs OTP 29.0.1 / Phoenix 1.8.7 / LiveView 1.1.30 /
+Bandit 1.11.1, single-node. New test file:
+`crates/dreamvm-acceptance/tests/liveview_deep_wire.rs` (9 tests, all PASS
+after fixes).
+- **PASS -- full LV wire lifecycle:**
+  - `phx_leave` on LV socket: client leave acknowledged with phx_reply
+    status "ok"; `phx_close` (from `{:socket_close,...}` to transport)
+    arrives before phx_reply -- matches OTP message ordering (LV channel
+    sends socket_close then reply to same transport_pid, FIFO).
+  - `push_event` from `handle_event`: bundled in phx_reply
+    `response.diff.e` array, NOT a separate frame. Matches LV V2 protocol
+    (`phoenix_live_view/lib/phoenix_live_view/diff.ex` @events :e key).
+  - `push_event` from `handle_info`: separate "diff" push with null ref,
+    `{"e":[["name",{payload}]]}`. Matches LV V2 server-push path.
+  - `push_event` + diff in same reply: counter diff AND events array both
+    present in single phx_reply. Correct bundling.
+  - `phx_error` on LV crash: `[join_ref, join_ref, topic, "phx_error", {}]`
+    (both ref slots carry join_ref -- per `phoenix/lib/phoenix/socket.ex:834`).
+    Correct behavior confirmed.
+  - Phoenix heartbeat: null-ref heartbeat on "phoenix" topic acknowledged
+    with phx_reply status "ok". Matches `Phoenix.Socket.heartbeat/1` path.
+  - `phx_leave` on UserSocket Channel (non-LV): acknowledged correctly.
+  - Rendered diff structure: `%{integer_key => dynamic, "p" => parts,
+    "s" => fingerprint}` shape -- int keys for dynamic slots, "p" for
+    static parts map, "s" for top-level fingerprint. All present.
+  - Presence diff triggers re-render: second WS joining increments the
+    present-count dynamic slot on the first WS's topic.
+- **FIXED (committed in this round):**
+  - `erlang:ref_to_list/1` raised badarg on Resource terms: see entry in
+    `## BIF surface gap-fill (erlang module)` above.
+- **Observations confirmed NOT divergences:**
+  - `phx_close` before `phx_leave` reply: correct OTP ordering (LV sends
+    socket_close then reply to same PID; socket processes them FIFO).
 
 ## 5. OTP-version-bump dry run
 Run all DREAM tests against the next OTP minor; surface every

@@ -74,6 +74,51 @@ defmodule DreamAcceptanceWeb.PageLive do
     {:reply, %{"reload" => reply, "version" => DreamAcceptance.ReloadSentinel.version()}, socket}
   end
 
+  # Push a named event to the client without a diff, in response to a client
+  # event. The event payload is bundled into the phx_reply diff under the "e"
+  # key. Wire shape:
+  #   phx_reply: {"response":{"diff":{"e":[["push-echo",{payload}]]}},"status":"ok"}
+  @impl true
+  def handle_event("push_echo", %{"value" => value}, socket) do
+    {:noreply, push_event(socket, "push-echo", %{"echoed" => value})}
+  end
+
+  # Trigger a server-side push_event via handle_info by sending the LV process
+  # a message. The handle_info callback below calls push_event; since it runs
+  # from handle_info (no client ref), the event is delivered as a server-initiated
+  # "diff" push with null ref. Wire shape:
+  #   [join_ref, null, "lv:<id>", "diff", {"e":[["server-push",{payload}]]}]
+  @impl true
+  def handle_event("trigger_server_push", %{"value" => value}, socket) do
+    send(self(), {:do_push_event, "server-push", %{"from_server" => value}})
+    {:noreply, socket}
+  end
+
+  @impl true
+  def handle_info({:do_push_event, name, payload}, socket) do
+    {:noreply, push_event(socket, name, payload)}
+  end
+
+  # Crash the LiveView process deliberately so the harness can observe the
+  # phx_error frame shape on the LV topic.
+  @impl true
+  def handle_event("crash_lv", _params, socket) do
+    raise "deliberate LV crash for phx_error acceptance probe"
+    {:noreply, socket}
+  end
+
+  # Push a named event and also update state in the same reply, so the client
+  # sees both a diff push and an event push in the same interaction.
+  @impl true
+  def handle_event("push_and_bump", _params, socket) do
+    new_socket =
+      socket
+      |> update(:count, &(&1 + 1))
+      |> push_event("push-and-bump", %{"n" => socket.assigns.count + 1})
+
+    {:noreply, new_socket}
+  end
+
   @impl true
   def handle_info({:bump, by}, socket) do
     {:noreply, update(socket, :count, &(&1 + by))}
