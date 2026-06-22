@@ -1068,32 +1068,13 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   `io:request/3` `standard_io -> group_leader()` / `whereis/1`), with the
   headless `dreamvm_user_io` server writing its host output via private
   `dreamvm_host_stdout`/`_stderr` sentinels to avoid the resolution self-loop.
-  Differential-pinned (`dream_elixir_io_latin1_diff`).
-  Remaining residuals: (a) **`dream escript` still emits UTF-8 for `~ts`/`~p`**
-  -- root-caused 2026-06-19: escript output does NOT bypass via a BIF intercept
-  (the earlier hypothesis); a trace shows the escript's `group_leader()` is a
-  `proc_lib`-spawned OTP `group` process and its writes reach
-  `prim_tty:write_nif/2`. `dream escript` boots OTP's *interactive*
-  `user_drv`/`group`/`prim_tty` output stack, whose `prim_tty:init/1` sets
-  `UnicodeMode` from the host locale (true under a `*.UTF-8` `LANG`), so
-  codepoint 233 is UTF-8-encoded (`c3 a9`) before the syscall; C BEAM's
-  `-noshell` escript uses the non-tty latin1 standard_io server and writes the
-  single byte `e9`. Fix: route `-noshell` escript output to the headless latin1
-  `dreamvm_user_io` server (as `dream erl -noshell` already does) instead of
-  bringing up `user_drv`. Failing-first differential pin:
-  `dream_escript_noshell_latin1_downcodes_like_otp` (`#[ignore]`d in
-  `dream_noshell_encoding_diff.rs`; remove the attribute when the boot routes to
-  the latin1 server). (b) the `+pc unicode` `~p` printable-range (erly-first,
+  Differential-pinned (`dream_elixir_io_latin1_diff`). The `-noshell` escript
+  path is also fixed (routes to headless latin1 `dreamvm_user_io`, not
+  `user_drv`); `io:put_chars/3` export-surface divergence resolved (BIF
+  removed; both differential-pinned in `dream_noshell_encoding_diff`).
+  Remaining residual: the `+pc unicode` `~p` printable-range (erly-first,
   `erly-io-lib`). For a real interactive tty both VMs use prim_tty/utf8 and
-  already MATCH -- the residuals are non-ASCII piped/escript output only.
-  (c) **`io:put_chars/3` is exported by DREAM but undefined in OTP stdlib**
-  (`:io.put_chars/3 is undefined or private` on OTP 29). DREAM registers an
-  arity-3 `io:put_chars` BIF (`bif_io_put_chars_3` in `io_format.rs`); calling
-  it succeeds on DREAM where OTP raises `UndefinedFunctionError`. Real Elixir/
-  Erlang never calls it (the public API is `put_chars/1,2`), so this is a
-  latent surface-shape divergence, not a behavioural one on real code. Fix:
-  drop the arity-3 BIF registration so the call site `undef`s like OTP. Verify
-  no internal `.erl`/boot caller depends on it first (a grep found none).
+  already MATCH -- the residual is non-ASCII piped/escript output only.
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
   auto-discover the OTP stdlib `ebin` on the default code path, so a
   module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,

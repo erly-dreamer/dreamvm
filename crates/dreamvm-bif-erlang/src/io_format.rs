@@ -1053,7 +1053,7 @@ pub fn bif_io_fwrite_3(
 // io:put_chars -- write IoData to a device (without format-string parsing).
 // ---------------------------------------------------------------------------
 //
-// OTP's `io:put_chars/{1,2,3}` (`lib/stdlib/src/io.erl::put_chars/_`) routes
+// OTP's `io:put_chars/{1,2}` (`lib/stdlib/src/io.erl::put_chars/_`) routes
 // through `request(Io, {put_chars, Encoding, Chars})` -- a message-passing
 // round-trip with the io_server registered as `standard_io` / `standard_error`
 // / a user-supplied pid. DREAM has no io_server at v0.5: `whereis(standard_io)`
@@ -1066,7 +1066,7 @@ pub fn bif_io_fwrite_3(
 // subsequent `logger_config:get/2` raise badarg too. The whole boot-tree
 // unwinds.
 //
-// Intercept `io:put_chars/{1,2,3}` and write directly to the host's stdout /
+// Intercept `io:put_chars/{1,2}` and write directly to the host's stdout /
 // stderr. Matches the existing `io:format` shim's stance: DREAM is
 // single-tenant at v0.5, the io_server protocol is not yet wired, so the
 // shim's "write to host stdio" stands in for the round-trip.
@@ -4052,7 +4052,7 @@ mod prim_file_fd_routing_tests {
 // ---------------------------------------------------------------------------
 //
 // A non-raw `file:open(File, [write])` returns a `file_io_server` Pid, not a
-// raw fd tuple. `io:format/3` / `io:put_chars/{2,3}` previously classified a
+// raw fd tuple. `io:format/3` / `io:put_chars/2` previously classified a
 // Pid device as `Device::Stdout`, so output went to stdout and the file was
 // left empty (the R4 release_handler:do_write_release/3 bug). The fix routes a
 // Pid device through the OTP io_protocol: it sends `{io_request, From, ReplyAs,

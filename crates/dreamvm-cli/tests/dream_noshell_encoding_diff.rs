@@ -312,3 +312,118 @@ fn dream_noshell_ts_above_latin1_escapes_like_otp() {
          (codepoints > 255 must escape as \\x{{HHHH}} uppercase, not UTF-8)"
     );
 }
+
+/// `io:put_chars/3` must NOT be exported by DREAM -- OTP's `io` module exports
+/// only `put_chars/1` and `put_chars/2`. The arity-3 form does not exist in
+/// OTP 29 (`erlang:function_exported(io, put_chars, 3)` returns `false`); an
+/// arity-3 BIF in DREAM was a silent export-surface divergence.
+///
+/// ## What would fail before the fix
+///
+/// DREAM previously registered `bif_io_put_chars_3` (module = "io", name =
+/// "put_chars", arity = 3) in the BIF table via the `#[bif]` macro. The
+/// `erlang:function_exported/3` BIF checks `is_builtin_by_idx`, which returns
+/// `true` for any registered BIF MFA -- so `erlang:function_exported(io,
+/// put_chars, 3)` returned `true` on DREAM where OTP returns `false`, and a
+/// direct call `io:put_chars(standard_io, unicode, <<"hello">>)` returned `ok`
+/// where OTP raises `undef`.
+///
+/// ## Fix (dreamvm-bif-erlang)
+///
+/// Remove the arity-3 BIF and its `ProcessBifEntry` registration. The
+/// `io_format.rs` NOTE at the put_chars/2 body documents the intentional
+/// absence. This test pins the corrected surface shape against OTP.
+///
+/// Differential oracle: both OTP and DREAM must print `false` for
+/// `erlang:function_exported(io, put_chars, 3)`, and calling `io:put_chars/3`
+/// must produce `{'EXIT',{undef,[...]}}` on both.
+#[test]
+fn dream_io_put_chars_3_not_exported_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_io_put_chars_3_not_exported_like_otp requires mise OTP 29.0.1");
+        return;
+    };
+    // function_exported/3 must return false for the non-existent arity-3 form.
+    let expr = "io:format(\"~p~n\", [erlang:function_exported(io, put_chars, 3)]), halt(0).";
+    let otp_bytes = run_otp_noshell_eval(&otp_root, expr);
+    assert_eq!(
+        otp_bytes,
+        b"false\n".to_vec(),
+        "sanity: OTP erlang:function_exported(io, put_chars, 3) returns false"
+    );
+    let dream_bytes = run_dream_noshell_eval(&otp_root, expr);
+    assert_eq!(
+        dream_bytes, otp_bytes,
+        "DREAM function_exported(io, put_chars, 3) diverged: dream={dream_bytes:02x?} otp={otp_bytes:02x?} \
+         (io:put_chars/3 must NOT be exported -- OTP exports only put_chars/1 and put_chars/2)"
+    );
+    // Calling io:put_chars/3 must produce undef on both. Single-line expression
+    // (DREAM -eval splits on newlines; a multiline -eval is a separate bug).
+    // Use catch and print the class to avoid stack-trace byte comparisons.
+    let expr2 = r#"X = (catch io:put_chars(standard_io, unicode, <<"hello">>)), Class = case X of {'EXIT', {undef, _}} -> undef; _ -> unexpected end, io:format("~p~n", [Class]), halt(0)."#;
+    let otp2 = run_otp_noshell_eval(&otp_root, expr2);
+    assert_eq!(
+        otp2,
+        b"undef\n".to_vec(),
+        "sanity: OTP io:put_chars/3 raises undef"
+    );
+    let dream2 = run_dream_noshell_eval(&otp_root, expr2);
+    assert_eq!(
+        dream2, otp2,
+        "DREAM io:put_chars/3 did not raise undef: dream={dream2:02x?} otp={otp2:02x?} \
+         (calling io:put_chars/3 must raise undef like OTP)"
+    );
+}
+
+/// `dream escript` `-noshell` must down-code a UTF-8 binary via `~ts` and
+/// `~tp` to latin1 bytes, byte-exact with OTP.
+///
+/// ## The corpus
+///
+/// `<<99,97,102,195,169>>` is the UTF-8 binary for "caf\xe9" (cafe with an
+/// e-acute, U+00E9). Under a latin1 io_server:
+/// - `~ts` decodes the UTF-8 sequence to the codepoint U+00E9 (<=255) and
+///   emits it as the raw latin1 byte `0xe9`.
+/// - `~tp` renders the binary term itself: `<<"caf\xe9"/utf8>>` where the é
+///   inside the string literal is also the latin1 byte `0xe9`.
+/// - `~p` renders the raw bytes of the binary, which on a latin1 device emits
+///   the non-printable bytes as raw latin1: `<<"caf", 195, 169>>` form, with
+///   195 and 169 as non-printable.
+///
+/// ## What would fail before the fix
+///
+/// `dream escript` previously booted OTP's interactive `user_drv`/`group`/
+/// `prim_tty` stack. `prim_tty:init/1` detects the host locale (UTF-8 in most
+/// modern environments), initialises the tty in unicode mode, and writes output
+/// as raw UTF-8 -- so `0xc3 0xa9` appeared on stdout instead of `0xe9`. The
+/// fix routes `-noshell` escript to the headless latin1 `dreamvm_user_io`
+/// server (same as `dream erl -noshell`).
+#[test]
+fn dream_escript_noshell_utf8_binary_downcodes_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_escript_noshell_utf8_binary_downcodes_like_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    // <<99,97,102,195,169>> = UTF-8 encoding of "cafe" with e-acute (U+00E9).
+    let body = r#"io:format("~ts~n", [<<99,97,102,195,169>>]),
+    io:format("~tp~n", [<<99,97,102,195,169>>]),
+    halt(0)."#;
+    let script = write_escript(body);
+    let otp_bytes = run_otp_escript(&otp_root, &script);
+    // Sanity: OTP emits latin1 byte 0xe9 for the e-acute in both lines,
+    // not the UTF-8 sequence 0xc3 0xa9.
+    assert!(
+        otp_bytes.contains(&0xe9) && !otp_bytes.windows(2).any(|w| w == [0xc3, 0xa9]),
+        "sanity: OTP escript ~ts/~tp utf8-binary writes latin1 e9, not UTF-8: {otp_bytes:02x?}"
+    );
+    let dream_bytes = run_dream_escript(&otp_root, &script);
+    assert_eq!(
+        dream_bytes, otp_bytes,
+        "DREAM escript ~ts/~tp utf8-binary stdout diverged: \
+         dream={dream_bytes:02x?} otp={otp_bytes:02x?} \
+         (escript -noshell must down-code U+00E9 to latin1 byte 0xe9, not emit raw UTF-8)"
+    );
+    let _ = std::fs::remove_file(&script);
+}

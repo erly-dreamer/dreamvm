@@ -9609,7 +9609,7 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
         cost: crate::io_format::IO_FORMAT_COST,
         func: bif_io_fwrite_3_shim,
     },
-    // --- io:put_chars/{2,3} (Pid-device io_protocol routing) ----------------
+    // --- io:put_chars/{1,2} (Pid-device io_protocol routing) ----------------
     //
     // Process-aware: a Pid device (e.g. a file_io_server from a non-raw
     // file:open/2) is routed through the OTP io_protocol -- the BIF body needs
@@ -9625,8 +9625,10 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
     // eunit capture no output (`[]`) where OTP captures `[<<>>]`, which leaked a
     // spurious empty `Output:` line into rebar3's eunit failure reports.
     //
-    // OTP source: lib/stdlib/src/io.erl::put_chars/{1,2,3} ->
+    // OTP source: lib/stdlib/src/io.erl::put_chars/{1,2} ->
     // request(default_output() | Pid, {put_chars,Enc,Chars}) -> execute_request/3.
+    // NOTE: io:put_chars/3 does NOT exist in OTP (io module exports only /1 and
+    // /2); DREAM does not register it either. See io_format.rs put_chars section.
     ProcessBifEntry {
         module: "io",
         function: "put_chars",
