@@ -638,3 +638,265 @@ fn assert_badfun_apply_reason(reason: &Term, module: &str, function: &str) {
         f[3]
     );
 }
+
+/// `{reply, error_only}` suppresses the success spawn_reply; only the monitor
+/// DOWN arrives. This is the exact OTP 24+ contract that `erpc:multicall` and
+/// distributed mnesia rely on.
+///
+/// OTP oracle (probed live, OTP 29.0.1):
+///
+/// ```text
+/// R = erts_internal:spawn_request(M, F, A, [{reply, error_only}, monitor]),
+/// %% no {spawn_reply, R, ok, _} arrives
+/// {'DOWN', R, process, Pid, normal}    %% child ran to normal completion
+/// ```
+///
+/// A regression here causes erpc:multicall's selective-receive to never match
+/// (it only waits for the DOWN, not the spawn_reply) and the entire multicall
+/// hangs, blocking distributed-mnesia cluster formation.
+#[test]
+fn local_spawn_request_reply_error_only_suppresses_success_reply() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("reply_error_only");
+
+    compile(
+        &erlc,
+        &dir,
+        "spawn_req_error_only",
+        "-module(spawn_req_error_only).\n\
+         -export([run/0, child/0]).\n\
+         child() -> ok.\n\
+         run() ->\n\
+             R = erts_internal:spawn_request(\n\
+                     spawn_req_error_only, child, [],\n\
+                     [{reply, error_only}, monitor]),\n\
+             true = erlang:is_reference(R),\n\
+             receive\n\
+                 {spawn_reply, R, _, _} -> got_spawn_reply_WRONG;\n\
+                 {'DOWN', R, process, _, Why} -> {got_down, Why}\n\
+             after 2000 -> timeout\n\
+             end.\n",
+    );
+
+    let value = drive_caller(&dir, "spawn_req_error_only");
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!(
+            "expected {{got_down, Why}} -- {{reply, error_only}} must suppress the success \
+             spawn_reply and deliver only the monitor DOWN. got {value:?}"
+        );
+    };
+    assert_eq!(elems.len(), 2, "expected 2-tuple, got {value:?}");
+    assert_eq!(
+        atom_str(&elems[0]),
+        "got_down",
+        "first message must be the monitor DOWN, not a spawn_reply -- \
+         {{reply, error_only}} suppresses the success spawn_reply"
+    );
+    assert_eq!(
+        atom_str(&elems[1]),
+        "normal",
+        "child running child/0 exits normal -- DOWN reason must be normal"
+    );
+}
+
+/// `{reply_tag, T}` renames the tag of the spawn_reply from the default
+/// `spawn_reply` to `T`. The success reply arrives as `{T, Ref, ok, Pid}`.
+///
+/// OTP oracle (probed live, OTP 29.0.1):
+///
+/// ```text
+/// R = erts_internal:spawn_request(M, F, A, [{reply_tag, my_tag}]),
+/// {my_tag, R, ok, Pid}   %% custom-tagged spawn_reply, not {spawn_reply, ...}
+/// ```
+#[test]
+fn local_spawn_request_custom_reply_tag() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("reply_tag");
+
+    compile(
+        &erlc,
+        &dir,
+        "spawn_req_reply_tag",
+        "-module(spawn_req_reply_tag).\n\
+         -export([run/0, child/0]).\n\
+         child() -> ok.\n\
+         run() ->\n\
+             R = erts_internal:spawn_request(\n\
+                     spawn_req_reply_tag, child, [],\n\
+                     [{reply_tag, my_tag}]),\n\
+             true = erlang:is_reference(R),\n\
+             receive\n\
+                 {my_tag, R, ok, _Pid} -> got_custom_tagged_reply;\n\
+                 {spawn_reply, R, ok, _Pid} -> got_wrong_default_tagged_reply\n\
+             after 2000 -> timeout\n\
+             end.\n",
+    );
+
+    let value = drive_caller(&dir, "spawn_req_reply_tag");
+    assert_eq!(
+        atom_str(&value),
+        "got_custom_tagged_reply",
+        "{{reply_tag, my_tag}} must rename the spawn_reply tag from \
+         `spawn_reply` to `my_tag` -- got {value:?}"
+    );
+}
+
+/// `{monitor, [{tag, T}]}` sets up a monitor using `T` as the DOWN message
+/// tag instead of the default `'DOWN'`. The DOWN arrives as `{T, Ref, process,
+/// Pid, Why}`. The success spawn_reply is unaffected (still `{spawn_reply, ...}`).
+///
+/// OTP oracle (probed live, OTP 29.0.1):
+///
+/// ```text
+/// R = erts_internal:spawn_request(M, F, A, [{monitor, [{tag, my_tag}]}]),
+/// {spawn_reply, R, ok, Pid}           %% default-tagged success reply
+/// {my_tag, R, process, Pid, normal}   %% custom-tagged DOWN
+/// ```
+///
+/// This is the monitor-tag primitive that `erpc:multicall` uses (combined with
+/// `{reply_tag, T}` and `{reply, error_only}` to get the erpc shape).
+#[test]
+fn local_spawn_request_monitor_custom_down_tag() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("monitor_tag");
+
+    compile(
+        &erlc,
+        &dir,
+        "spawn_req_monitor_tag",
+        "-module(spawn_req_monitor_tag).\n\
+         -export([run/0, child/0]).\n\
+         child() -> ok.\n\
+         run() ->\n\
+             R = erts_internal:spawn_request(\n\
+                     spawn_req_monitor_tag, child, [],\n\
+                     [{monitor, [{tag, my_down_tag}]}]),\n\
+             true = erlang:is_reference(R),\n\
+             Reply = receive\n\
+                 {spawn_reply, R, ok, _} -> got_default_spawn_reply;\n\
+                 {my_down_tag, R, ok, _} -> got_wrong_tag_on_spawn_reply\n\
+             after 2000 -> timeout_sr\n\
+             end,\n\
+             Down = receive\n\
+                 {my_down_tag, R, process, _, Why} -> {got_custom_down, Why};\n\
+                 {'DOWN', R, process, _, Why} -> {got_wrong_default_down, Why}\n\
+             after 2000 -> timeout_down\n\
+             end,\n\
+             {Reply, Down}.\n",
+    );
+
+    let value = drive_caller(&dir, "spawn_req_monitor_tag");
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!("expected {{Reply, Down}} 2-tuple -- got {value:?}");
+    };
+    assert_eq!(elems.len(), 2, "expected 2-tuple, got {value:?}");
+    assert_eq!(
+        atom_str(&elems[0]),
+        "got_default_spawn_reply",
+        "{{monitor, [{{tag, T}}]}} must not rename the spawn_reply tag -- \
+         spawn_reply tag is still `spawn_reply`. got {:?}",
+        elems[0]
+    );
+    let ReprView::Tuple(down) = elems[1].view() else {
+        panic!(
+            "Down not a tuple: got {:?} -- {{monitor, [{{tag, T}}]}} must rename \
+             the DOWN tag from 'DOWN' to the custom tag",
+            elems[1]
+        );
+    };
+    assert_eq!(
+        atom_str(&down[0]),
+        "got_custom_down",
+        "DOWN must use the custom tag `my_down_tag`, not 'DOWN' -- got {:?}",
+        elems[1]
+    );
+    assert_eq!(
+        atom_str(&down[1]),
+        "normal",
+        "child/0 exits normally -- DOWN reason must be normal"
+    );
+}
+
+/// The combined erpc:multicall shape: `{reply, error_only}` + `{reply_tag, T}` +
+/// `{monitor, [{tag, T}]}`. No spawn_reply; the result is the custom-tagged DOWN:
+/// `{T, Ref, process, Pid, normal}`.
+///
+/// OTP oracle (probed live, OTP 29.0.1):
+///
+/// ```text
+/// T = my_erpc_tag,
+/// R = erts_internal:spawn_request(M, F, A,
+///         [{reply, error_only}, {reply_tag, T}, {monitor, [{tag, T}]}]),
+/// {my_erpc_tag, R, process, Pid, normal}   %% custom-tagged DOWN, no spawn_reply
+/// ```
+///
+/// This is the exact shape that `erpc:multicall/5` (`mcall_send_request/5` in
+/// `lib/kernel/src/erpc.erl`) issues for each target node. The selective-receive
+/// after the call waits for `{T, ReqId, ...}` and never matches `spawn_reply`
+/// or `'DOWN'`. If DREAM sends either of those, the receive hangs forever, which
+/// is the distributed-mnesia cluster-formation blocker.
+#[test]
+fn local_spawn_request_erpc_multicall_shape() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("erpc_shape");
+
+    compile(
+        &erlc,
+        &dir,
+        "spawn_req_erpc_shape",
+        "-module(spawn_req_erpc_shape).\n\
+         -export([run/0, child/0]).\n\
+         child() -> ok.\n\
+         run() ->\n\
+             T = my_erpc_tag,\n\
+             R = erts_internal:spawn_request(\n\
+                     spawn_req_erpc_shape, child, [],\n\
+                     [{reply, error_only}, {reply_tag, T},\n\
+                      {monitor, [{tag, T}]}]),\n\
+             true = erlang:is_reference(R),\n\
+             receive\n\
+                 {T, R, process, Pid, Why} -> {got_custom_down, Pid, Why};\n\
+                 {'DOWN', R, process, _, _} -> got_wrong_default_down;\n\
+                 {spawn_reply, R, _, _} -> got_wrong_default_spawn_reply;\n\
+                 {T, R, _, _} -> got_wrong_four_element\n\
+             after 2000 -> timeout\n\
+             end.\n",
+    );
+
+    let value = drive_caller(&dir, "spawn_req_erpc_shape");
+    let ReprView::Tuple(elems) = value.view() else {
+        panic!(
+            "expected {{got_custom_down, Pid, Why}} -- the erpc:multicall shape \
+             ({{reply, error_only}} + {{reply_tag, T}} + {{monitor, [{{tag, T}}]}}) \
+             must deliver a custom-tagged DOWN with no prior spawn_reply. got {value:?}"
+        );
+    };
+    assert_eq!(
+        elems.len(),
+        3,
+        "expected 3-tuple {{got_custom_down, Pid, Why}}, got {value:?}"
+    );
+    assert_eq!(
+        atom_str(&elems[0]),
+        "got_custom_down",
+        "erpc:multicall shape must deliver the custom-tagged DOWN -- \
+         'DOWN' or spawn_reply means the option tags were ignored. got {value:?}"
+    );
+    assert_eq!(
+        atom_str(&elems[2]),
+        "normal",
+        "child/0 exits normally -- DOWN reason must be normal"
+    );
+}
