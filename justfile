@@ -137,3 +137,17 @@ acceptance:
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_wire -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 -- --test-threads=1
+    # Daemon-spawn / OTP-oracle tests: gated #[ignore] in default cargo test to avoid
+    # parallel-load flakes; run serially here under their own --test-threads=1.
+    cargo test -p dreamvm-cli --test dream_erl_smoke -- --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_application_crash_node_down_diff -- --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_dets_advanced_diff -- --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_dets_integrity_diff -- dream_dets_dirty_recovery_matches_otp --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_dist_bif_diff -- --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_erl_eval_diff -- dream_erl_eval_values_match_otp --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_profiler_trace_diff -- --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_logger_surface_diff -- --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_logger_handler_runtime_diff -- --ignored --test-threads=1
+    cargo test -p dreamvm-cli --test dream_logger_internals_diff -- --ignored --test-threads=1
+    cargo test -p dreamvm-acceptance --test mnesia_dist -- --ignored --test-threads=1
+    cargo test -p dreamvm-acceptance --test global_converge -- global_cluster_survives_dist_churn_and_converges_when_gap_closes --ignored --test-threads=1

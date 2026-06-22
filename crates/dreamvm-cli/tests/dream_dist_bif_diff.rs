@@ -213,6 +213,7 @@ fn probe_lines(stdout: &str) -> String {
 /// The cross-node spawn / monitor / send BIF battery: DREAM's stdout must equal
 /// OTP-29's, line for line, on a non-distributed node.
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dist_bif_matches_otp_non_distributed() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_dist_bif_matches_otp requires mise OTP 29.0.1");

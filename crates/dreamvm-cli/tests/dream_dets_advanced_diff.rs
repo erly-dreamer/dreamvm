@@ -332,6 +332,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 /// `select/3` + `match/3` continuation drain, and the reopen-after-close
 /// persistence round-trip all match C BEAM.
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dets_advanced_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_dets_advanced_matches_otp requires mise OTP 29.0.1");

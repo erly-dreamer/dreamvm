@@ -184,6 +184,7 @@ fn run_scenario(otp_root: &Path, start_type: &str, reason: &str) -> (Run, Run) {
 /// whose top process crashes abnormally. Each must take the node down with the
 /// SAME OS exit code on DREAM as on OTP (1, per the kernel-pid-terminated path).
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_application_crash_node_down_exit_code_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
@@ -248,6 +249,7 @@ fn dream_application_crash_node_down_exit_code_matches_otp() {
 /// VMs exit 0. Confirms the fix does not over-fire (turn a survivable exit into
 /// a node-down).
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_application_crash_survivable_exit_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

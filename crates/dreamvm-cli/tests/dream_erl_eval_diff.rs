@@ -282,6 +282,7 @@ const VALUE_CASES: &[&str] = &[
 /// the runtime eval surface against regression: comprehensions, closures,
 /// try/catch, maps, binaries, calls, and the error-class/reason tuples.
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_eval_values_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_erl_eval_values_match_otp requires mise OTP 29.0.1");

@@ -153,6 +153,7 @@ fn spawn_dreamvm_cli(
 /// write `1+1.\n` to stdin, and assert `2` appears on the combined
 /// stdout/stderr stream.
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_evaluates_one_plus_one() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
@@ -253,6 +254,7 @@ fn dream_erl_evaluates_one_plus_one() {
 /// Either way a `dream erl` boot identifies itself; a regression where the
 /// boot dies silently before both points is caught here.
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_prints_dream_banner_on_boot() {
     let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
     assert!(bin.is_file(), "binary missing: {}", bin.display());
@@ -302,6 +304,7 @@ fn dream_erl_prints_dream_banner_on_boot() {
 /// The boot is driven through `q().` so the captured output covers the whole
 /// lifecycle: boot chatter AND the halt/shutdown chatter both stay off the tty.
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
@@ -417,6 +420,7 @@ fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
 /// termination occurs in daemon mode, even if this specific test cannot
 /// manufacture that condition on the normal path.
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
@@ -501,6 +505,7 @@ fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
 /// Skips when no working `erl` is on PATH (the discovery substrate has
 /// nothing to find; CI without `mise install`).
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_zero_config_evaluates_one_plus_one() {
     // Discovery probe mirror: skip cleanly when `erl` is absent.
     let erl_present = std::env::var_os("PATH")
@@ -558,6 +563,7 @@ fn dream_erl_zero_config_evaluates_one_plus_one() {
 /// hung. This test pins the contract: after `q().`, the process exits
 /// 0 on its own.
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_exits_zero_on_q() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
@@ -647,6 +653,7 @@ fn dream_erl_exits_zero_on_q() {
 /// Skips when no working `erl` is on PATH (OTP discovery has nothing to
 /// find; CI without `mise install`).
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn erl_symlink_bare_invocation_opens_shell() {
     use std::os::unix::fs::symlink;
 
@@ -744,6 +751,7 @@ fn erl_symlink_bare_invocation_opens_shell() {
 /// on disk, exit 0 -- the same shape the sibling `dream_erlc_compile.rs`
 /// asserts. The compiled module is loaded under OTP `erl` to prove it is real.
 #[test]
+#[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

@@ -164,6 +164,7 @@ fn drive_until(
 }
 
 #[test]
+#[ignore = "2-node cluster daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn two_node_mnesia_replicates_matching_otp() {
     // Materialise the driver onto a temp ebin via the pinned erlc.
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

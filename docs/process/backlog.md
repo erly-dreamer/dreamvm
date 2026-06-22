@@ -1831,6 +1831,17 @@ across other clusters. This section names them as a coherent set.
   harness sharing VmRegistries across tests. Workaround:
   `cargo test ... -- --test-threads=1` for trace tests, or serialize
   via `serial_test` per-binary mutex.
+- **Daemon-spawn / OTP-oracle contention flakes.** ~20 tests that
+  boot a real `dreamvm-cli daemon` subprocess or spawn a live OTP
+  `escript`/`erl` oracle flake under the parallel `cargo test
+  --workspace` harness (CPU/resource contention causes
+  timeout/empty-output failures) but pass deterministically in
+  isolation. Gated with `#[ignore]` (reason: "daemon-spawn /
+  OTP-oracle subprocess; flakes under parallel cargo load"). Run
+  via `cargo test -- --ignored` or `just acceptance`. Proper fix:
+  serialize the OTP-oracle subprocess invocations (one escript at a
+  time per binary, or per-test-binary `--test-threads=1`), or give
+  daemon boot a longer/adaptive timeout under detected load.
 # Erly consumption
 
 Net-new erly crates DREAM should consume for v0.6. Each names a

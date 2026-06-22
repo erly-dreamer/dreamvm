@@ -354,6 +354,7 @@ fn has_row(rows: &[String], row: &str) -> bool {
 }
 
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_logger_internals_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

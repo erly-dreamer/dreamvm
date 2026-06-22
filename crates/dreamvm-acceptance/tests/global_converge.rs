@@ -59,6 +59,7 @@ use harness::cluster_lab::{ClusterLab, NodeSpec, ProbeOutcome};
 const EXPECT_CONVERGENCE: bool = true;
 
 #[test]
+#[ignore = "2-node cluster daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
     let n1 = "gcn1@127.0.0.1";
     let n2 = "gcn2@127.0.0.1";

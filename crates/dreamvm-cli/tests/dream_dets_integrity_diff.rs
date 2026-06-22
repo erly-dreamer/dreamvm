@@ -291,6 +291,7 @@ fn dream_dets_file_format_round_trips_with_otp() {
 /// `{repair, false}` (`needs_repair`) and silently rebuilt under the default,
 /// identically on DREAM and OTP, for files written by either VM.
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dets_dirty_recovery_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.1");

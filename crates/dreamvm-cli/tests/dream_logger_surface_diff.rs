@@ -458,6 +458,7 @@ fn run(cmd: &mut Command, who: &str) -> String {
 }
 
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_logger_surface_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_logger_surface_matches_otp requires mise OTP 29.0.1");
@@ -611,6 +612,7 @@ const EDGE_BASELINES: &[(&str, &str)] = &[
 ];
 
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_logger_formatter_edges_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_logger_formatter_edges_match_otp requires mise OTP 29.0.1");

@@ -153,6 +153,7 @@ main(_) ->
 /// - `pause` preserves the counter without incrementing.
 /// - `false` disables and returns `false`.
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_call_count_basic_restart_pause_false_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: call_count sweep requires mise OTP 29.0.1");
@@ -242,6 +243,7 @@ main(_) ->
 /// regardless of whether `erlang:trace(Pid, true, [call])` was active --
 /// OTP gates it on F_TRACE_CALLS (`beam_bp.c::do_session_breakpoint`).
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_call_time_count_shape_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: call_time sweep requires mise OTP 29.0.1");
@@ -317,6 +319,7 @@ main(_) ->
 /// `analyse/1` returns `{Mod, ModCalls, [{MFA, Count}]}`. The `add_element/2`
 /// count is asserted exact.
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_cprof_call_counts_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: cprof sweep requires mise OTP 29.0.1");
@@ -394,6 +397,7 @@ main(_) ->
 /// Time/percentage columns in `analyze(total)` output are nondeterministic
 /// and not compared.
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eprof_lifecycle_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: eprof sweep requires mise OTP 29.0.1");
@@ -444,6 +448,7 @@ main(_) ->
 /// Both VMs should show `CALLS=2` for the 2 explicit invocations. The time and
 /// percentage columns are nondeterministic and not compared.
 #[test]
+#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eprof_call_counts_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: eprof call count sweep requires mise OTP 29.0.1");
