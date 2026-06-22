@@ -3072,6 +3072,21 @@ not work items. (Dispatch / worktree / integration lessons live in
   or `just acceptance`. To un-ignore them, either add `serial` test
   serialization (via `cargo-nextest` or a `std::sync::Mutex` gate) or
   move them to a dedicated acceptance binary run with `--test-threads=1`.
+- **`dream_profiler_trace_diff` tests intermittently see EMPTY DREAM
+  escript output** (`crates/dreamvm-cli/tests/dream_profiler_trace_diff.rs`:
+  call_count / cprof / eprof diffs). The failure is always shaped
+  `otp=<correct values> dream=<empty>` (e.g. `left: Some("2") right: None`)
+  -- the call-count VALUES never diverge; the `dream escript` subprocess
+  occasionally emits NO stdout at all (~10% rate, reproduces even at
+  `--test-threads=1`). Running the same probe escript directly under
+  `dream escript` reproduces the empty-output flake in isolation, so it is
+  a `dream escript` boot/exit flake, NOT a profiler-correctness or
+  call-count-pollution regression. Verified pre-existing on a pristine tree
+  (HEAD with no source delta) during the K-B / KA-1 work, so it is
+  unrelated to the lazy-timer keystone. Root-cause the empty-stdout escript
+  exit (a halt(0) racing stdout flush, or a boot-pump exit before the
+  io:format drains) and pin it; until then the profiling diffs are a
+  flaky gate, not a deterministic one.
 
 ---
 
