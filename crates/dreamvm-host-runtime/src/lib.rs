@@ -66,14 +66,16 @@ pub use command::{HostCommand, HostEvent, PgOutbound};
 // `erpc:execute_call/4` the consumer's async handler receives; `ErpcHostHandle`
 // is the producer the scheduler dist drain (follow-on) forwards inbound erpc
 // spawn requests onto.
-pub use erpc_host::{ErpcCall, ErpcHostHandle, ErpcHostInbound, SupervisedErpcHost};
+pub use erpc_host::{
+    ErpcCall, ErpcHostHandle, ErpcHostInbound, SupervisedErpcHost, install_erpc_host,
+};
 pub use error::HostRuntimeError;
 pub use file_host::{
     FileDeviceDriver, FileHostInbound, SubstrateWiring, SupervisedFileHost, install_file_server_2,
 };
 pub use global_host::{GlobalHostInbound, SupervisedGlobalHost};
 pub use handle::{PgHostEvents, PgHostHandle, PgOutboundEvents, SupervisedPgHost};
-pub use io_host::{IoHostInbound, SupervisedIoHost};
+pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host};
 // ADR 0015 C11: the net_kernel host. The nodeup/nodedown forwarding sentinels
 // the scheduler's `forward_node_event_to_net_kernel` producer must match live on
 // the seam crate (`dreamvm_node_substrate::NODEUP_FORWARD_SENTINEL` /

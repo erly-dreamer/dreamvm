@@ -2426,6 +2426,19 @@ async fn run_node(
     // registered the name. See `install_native_file_server_2`.
     install_native_file_server_2(&mut scheduler);
 
+    // K-C C-1: install the erpc spawn-request host as an INERT, registered
+    // presence. It is supervised + driven but wires NOTHING onto the scheduler's
+    // dist drain, so inbound `erpc:call` (a `DOP_SPAWN_REQUEST` of
+    // `erpc:execute_call/4`) keeps being served BEAM-natively -- the host cannot
+    // intercept-and-fail any MFA. See `install_erpc_host`.
+    install_native_erpc_host(&mut scheduler);
+
+    // K-C C-2: install the group-leader io device as an ADDITIVE, non-rerouting
+    // presence. It registers `group_leader` discovery-only (no process's GL field
+    // changes) and renders to a discard sink, so the daemon's existing
+    // `user`/logger output path is untouched. See `install_io_host`.
+    install_native_io_host(&mut scheduler);
+
     // Boot complete: hand SIGTERM off from the boot watchdog (exit-immediately
     // semantics) to `wait_for_shutdown` inside `drive_scheduler_until_signal`,
     // which runs the orderly drain. tokio's kernel-level handler stays
@@ -5056,6 +5069,73 @@ fn install_native_file_server_2(scheduler: &mut Scheduler) {
     daemon_note!(
         "dreamvm daemon: installed native file_server_2 host (bare-VM path; \
          supervisor {supervisor_pid:?})"
+    );
+}
+
+/// Install the erpc spawn-request host (K-C C-1) as an INERT, registered presence.
+///
+/// # Why inert -- the fall-through contract
+///
+/// Inbound `erpc:call(Node, M, F, A)` lowers to a `DOP_SPAWN_REQUEST` of
+/// `erpc:execute_call/4`, which DREAM already serves BEAM-natively (the
+/// scheduler's inbound-spawn drain applies the MFA as loaded bytecode -- the full
+/// `rpc`/`erpc` surface round-trips today). [`install_erpc_host`] spawns the host
+/// supervised + driven but wires NOTHING onto the dist drain, so the BEAM-native
+/// path stays the front door for every MFA: the host cannot intercept-and-fail.
+/// The returned [`ErpcHostHandle`] is intentionally dropped here -- it is the
+/// producer a FUTURE scheduler-side forward would hold; until that lands, no
+/// inbound request reaches the host, which is exactly the safe inert state.
+///
+/// # Why this point in boot
+///
+/// Same window as `install_native_file_server_2`: after `run_start_apps`, inside
+/// the boot-SIGTERM-watchdog window. The host spawns a `RustProcess`; running one
+/// scheduler slot settles it.
+fn install_native_erpc_host(scheduler: &mut Scheduler) {
+    use dreamvm_host_runtime::install_erpc_host;
+
+    let runtime = tokio::runtime::Handle::current();
+    let (supervisor_pid, _handle) = install_erpc_host(scheduler, &runtime);
+
+    // Settle the RustProcess spawn so the supervisor is live in the table.
+    let _ = scheduler.run_one();
+
+    daemon_note!(
+        "dreamvm daemon: installed inert erpc host (BEAM-native erpc:call \
+         fall-through preserved; supervisor {supervisor_pid:?})"
+    );
+}
+
+/// Install the group-leader io device (K-C C-2) as an ADDITIVE, non-rerouting
+/// presence.
+///
+/// # Why additive -- the no-reroute contract
+///
+/// [`install_io_host`] registers `group_leader` discovery-only (the erly `IoHost`
+/// doc: it does NOT route any process's I/O; OTP resolves I/O through the
+/// per-process `group_leader()` BIF, not this registered name) and renders to a
+/// `DiscardSink`, so no process's GL field changes and the device produces no
+/// host-fd output. The daemon's existing output paths -- the `io_format` fast
+/// path and the `user`/`standard_error` kernel IO tree the logger writes through
+/// -- are untouched, so the logger formatter/runtime diffs stay green.
+///
+/// # Why this point in boot
+///
+/// Same window as the file/erpc installs: after `run_start_apps`, inside the
+/// boot-SIGTERM-watchdog window. Running one scheduler slot drains the
+/// `HostOp::Register` so `whereis(group_leader)` resolves the supervisor pid.
+fn install_native_io_host(scheduler: &mut Scheduler) {
+    use dreamvm_host_runtime::install_io_host;
+
+    let runtime = tokio::runtime::Handle::current();
+    let supervisor_pid = install_io_host(scheduler, &runtime);
+
+    // Drain the HostOp::Register so `group_leader` resolves to the supervisor.
+    let _ = scheduler.run_one();
+
+    daemon_note!(
+        "dreamvm daemon: installed additive io device (group_leader discovery-only, \
+         discard sink; supervisor {supervisor_pid:?})"
     );
 }
 

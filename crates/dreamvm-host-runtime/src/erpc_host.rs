@@ -66,10 +66,13 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp};
-use dreamvm_process::PidGenerator;
+use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::Scheduler;
 use erly_erpc_host_tokio::ErpcHost;
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{SpawnRequest, SubstrateEvent};
+use erly_symbols::Pid as ErlPid;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -208,6 +211,74 @@ impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
     fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
         Vec::new()
     }
+}
+
+/// Boot the erpc host into a live [`Scheduler`] as an INERT, registered presence
+/// (ADR 0015 C9; K-C C-1).
+///
+/// # The fall-through contract (why this install is deliberately inert)
+///
+/// An inbound cluster `erpc:call(Node, M, F, A)` lowers to a
+/// `DOP_SPAWN_REQUEST` of `erpc:execute_call/4`. DREAM already serves that
+/// request BEAM-natively: the scheduler's inbound-`DOP_SPAWN_REQUEST` drain
+/// applies the MFA as ordinary loaded bytecode, so the full `erpc`/`rpc`
+/// surface (every `M:F(A)`) round-trips correctly today
+/// (`crates/dreamvm-acceptance/tests/rpc_erpc_surface_diff.rs`).
+///
+/// This install therefore does NOT intercept the inbound spawn request: it
+/// spawns the [`SupervisedErpcHost`] as a driven `RustProcess` (so the host is
+/// present + supervised + its drive task is live) and returns the
+/// [`ErpcHostHandle`], but it wires NOTHING onto the scheduler's dist drain.
+/// With no producer forwarding inbound `erpc:execute_call` spawn requests onto
+/// the handle, the BEAM-native path stays the front door for every MFA -- the
+/// host can only ever serve what is explicitly forwarded to it, and nothing is.
+///
+/// This is the safe shape the K-C re-dispatch mandates: a PARTIAL host that
+/// forks `erpc:execute_call/4` to a handler answering only a subset returns
+/// `{badrpc, undef}` for everything else, regressing the surface diff. An inert
+/// presence cannot regress: the host is installed/registered/available for a
+/// future scheduler-side forward to consume, while the working BEAM-native
+/// dispatch is untouched.
+///
+/// The `RESULT_DRAIN_TICK` self-heals an empty drive loop (no inbound, no
+/// results), so the task idles cheaply until the supervisor drops.
+///
+/// Returns the supervisor pid (for `whereis`/liveness proofs) and the
+/// [`ErpcHostHandle`] (kept by the caller so a future dist-drain forward has a
+/// producer). The caller must run at least one scheduler slot after this for the
+/// `RustProcess` spawn to settle.
+///
+/// `runtime` is the tokio handle the drive task runs on; it must outlive the
+/// scheduler and be multi-threaded so the host task makes progress concurrently
+/// with the synchronous `run_one` driver.
+pub fn install_erpc_host(sched: &mut Scheduler, runtime: &Handle) -> (ErlPid, ErpcHostHandle) {
+    let (supervised, inbound, handle) = SupervisedErpcHost::new();
+    let (supervisor_pid, host) =
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+
+    // The inert handler: nothing forwards inbound spawn requests onto the
+    // handle, so this is never invoked. It returns an `undef`-shaped erpc error
+    // term so that IF a future scheduler-side forward routes an MFA here before
+    // the host implements it, the result is a defined error value rather than a
+    // panic. erpc decodes `{Ref, error, Reason, Stack}` via the monitor-down
+    // path; an inert handler returning a bare term is never reached today.
+    SupervisedErpcHost::start(
+        inbound,
+        SubstrateWiring {
+            host_op_tx: sched.host_op_sender(),
+            pid_gen: sched.arc_pid_gen(),
+            atom_table: sched.arc_atom_table(),
+            // Push-only host; no authoritative-read hatch (ADR 0015 C10).
+            query_tx: None,
+        },
+        |_call: ErpcCall| async move {
+            EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"undef").expect("static atom 'undef'"))
+        },
+        runtime,
+    );
+
+    sched.install_rust_host(Box::new(host));
+    (supervisor_pid, handle)
 }
 
 /// The tokio drive loop: owns the erly `ErpcHost` + the `DreamSubstrateTx`,

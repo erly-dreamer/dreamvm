@@ -92,7 +92,9 @@ use std::sync::mpsc::Sender as StdSender;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp};
-use dreamvm_process::PidGenerator;
+use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_rust_process::spawn_rust_process;
+use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
 use erly_io_host_core::{IoHost, IoRequest, IoSink};
 use erly_node_substrate::SubstrateEvent;
@@ -101,6 +103,25 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::SubstrateWiring;
+
+/// A sink that renders nothing: it discards every [`IoRequest`] without writing
+/// to any host fd.
+///
+/// This is the sink the ADDITIVE boot install uses (K-C C-2). The io device is
+/// installed as a PRESENT, supervised group-leader protocol device, but it must
+/// NOT become a second output path that competes with the daemon's existing
+/// `user`/logger routing. A discard sink guarantees that: even if a process is
+/// later pointed at this device's pid and renders to it, no bytes reach host
+/// stdout/stderr, so the daemon's default output (and the logger formatter diff)
+/// is untouched. A consumer that genuinely wants device output supplies its own
+/// writing sink via [`SupervisedIoHost::start`] directly.
+pub struct DiscardSink;
+
+impl IoSink for DiscardSink {
+    fn handle(&mut self, _req: &IoRequest) {
+        // Intentionally empty: the additive device renders nothing.
+    }
+}
 
 /// A `Box<dyn IoSink>` wrapper that itself implements [`IoSink`] by delegating.
 ///
@@ -225,6 +246,67 @@ impl dreamvm_rust_process::RustProcess for SupervisedIoHost {
         let _ = self.inbound_tx.send(msg);
         Vec::new()
     }
+}
+
+/// Boot the group-leader io device into a live [`Scheduler`] as an ADDITIVE,
+/// non-output-rerouting presence (ADR 0015 C8; K-C C-2).
+///
+/// # The additive contract (why this does not touch the daemon's output)
+///
+/// DREAM already routes default output two ways that this install MUST leave
+/// untouched: the `dreamvm-bif-erlang` `io_format` fast path (direct host
+/// stdout/stderr for a group-leader-less process) and the kernel IO tree's
+/// `user`/`standard_error` registered io_servers (`register_kernel_io_processes`).
+/// The logger writes through those (`standard_io` aliases the caller's
+/// per-process `group_leader()` PID; `user` is a registered name), NOT through
+/// the registered atom-name `group_leader`.
+///
+/// This install:
+/// - spawns the [`SupervisedIoHost`] as a driven `RustProcess`, present + supervised;
+/// - registers `group_leader -> supervisor_pid` -- a DISCOVERY-ONLY name binding
+///   (erly `IoHost` doc: it does NOT route any process's I/O; OTP resolves I/O
+///   through the per-process `group_leader()` BIF, not this registered name). No
+///   process's group-leader field is changed, so the default-output / logger
+///   path is untouched;
+/// - uses a [`DiscardSink`], so even if a process is later explicitly pointed at
+///   this device pid, it renders NO bytes to any host fd -- the device cannot
+///   become a second, competing output stream (the exact regression the K-C
+///   re-dispatch forbids: a StdoutSink that reroutes logger output).
+///
+/// A consumer that genuinely needs device output (distributed `io:format`,
+/// rpc-output capture, eunit io) supplies its own writing sink by calling
+/// [`SupervisedIoHost::start`] directly; this boot installer is the inert,
+/// additive presence.
+///
+/// Returns the supervisor pid `group_leader` is registered to (for
+/// `whereis`/liveness proofs). The caller must run at least one scheduler slot
+/// after this for the `HostOp::Register` to drain and the name to resolve via
+/// `whereis_name`.
+///
+/// `runtime` is the tokio handle the drive task runs on; it must outlive the
+/// scheduler and be multi-threaded so the host task makes progress concurrently
+/// with the synchronous `run_one` driver.
+pub fn install_io_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
+    let (supervised, inbound) = SupervisedIoHost::new();
+    let (supervisor_pid, host) =
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+
+    SupervisedIoHost::start(
+        supervisor_pid.clone(),
+        inbound,
+        SubstrateWiring {
+            host_op_tx: sched.host_op_sender(),
+            pid_gen: sched.arc_pid_gen(),
+            atom_table: sched.arc_atom_table(),
+            // Push-only device; no authoritative-read hatch (ADR 0015 C10).
+            query_tx: None,
+        },
+        Box::new(DiscardSink),
+        runtime,
+    );
+
+    sched.install_rust_host(Box::new(host));
+    supervisor_pid
 }
 
 /// The tokio drive loop: owns the erly `IoHost` + the `DreamSubstrateTx`,
