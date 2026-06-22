@@ -273,6 +273,11 @@ digest = "0.10"
 # crc32fast 1.x for crc32; adler 1.x for adler32 (both zlib-compatible values).
 blake2 = "0.10"
 aes-gcm = "0.10"
+# ghash 0.5.x: GHASH universal hash used by AES-GCM (NIST SP 800-38D).
+# Already a transitive dep via aes-gcm 0.10; made explicit here so that
+# dreamvm-bif-crypto can implement the non-96-bit-IV J0 derivation directly
+# without going through aes-gcm's fixed-U12-nonce AeadInPlace trait.
+ghash = "0.5"
 chacha20poly1305 = "0.10"
 # chacha20 0.9: the standalone ChaCha20 stream cipher (cipher 0.4 ecosystem,
 # same as ctr 0.9 / aes 0.8). Backs `crypto:crypto_one_time(chacha20, ...)`.

@@ -1621,16 +1621,6 @@ Items the design deliberately does NOT own (kept here):
 ### Crypto API surface
 
 - **Password hashing strategy** (see Crypto cluster).
-- **AES-GCM non-12-byte IV (v0.6-IN).** OTP delegates to OpenSSL which
-  accepts arbitrary-length GCM IVs (`EVP_CTRL_GCM_SET_IVLEN`). DREAM's
-  `aes-gcm` crate is fixed at 12-byte nonces (`NonceSize = U12`); a
-  non-12-byte IV now returns `badarg` (fixed: was a Rust panic in
-  `generic-array`), but correct behaviour is to succeed as OTP does.
-  Full fix requires switching to a lower-level AES-GCM backend (the `aes`
-  + `ghash` crates) that accepts variable nonce sizes. Trigger: any
-  caller using a non-12-byte GCM IV (uncommon in practice; Plug.Crypto
-  uses 12-byte IVs by default). Fix location:
-  `crates/dreamvm-bif-crypto/src/cipher.rs` `gcm_op_with_cipher`.
 
 ### `:public_key` surface
 
@@ -2628,10 +2618,6 @@ surface`):
 - **`decode_packet` unknown-header title-casing (FIXED):** raw wire bytes
   passed through unchanged instead of title-casing; now fixed with
   `http_header_title_case`. 4 new tests. (See `## BIF surface gap-fill`.)
-- **AES-GCM non-12-byte IV panics (panic suppressed, divergence tracked):**
-  non-12-byte GCM IVs triggered a Rust `generic-array` assertion panic;
-  now returns `badarg`. Full OTP compatibility (arbitrary IV support) is
-  deferred. (See `## Crypto API surface`.)
 - **PASS -- all other surfaces:** Phoenix.PubSub subscribe/broadcast,
   Phoenix.Presence track/untrack/list (churn to 20 processes), Phoenix.Channel
   join/push, Plug query string parsing (duplicate keys, empty values, encoded

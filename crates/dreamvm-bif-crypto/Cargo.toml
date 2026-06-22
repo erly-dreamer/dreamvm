@@ -41,6 +41,11 @@ digest = { workspace = true }
 # v0.6 crypto sweep additions.
 blake2 = { workspace = true }
 aes-gcm = { workspace = true }
+# ghash: GHASH universal hash for AES-GCM non-96-bit-IV J0 derivation.
+# The aes-gcm crate's AeadInPlace trait is structurally fixed at U12 nonces;
+# direct use of ghash + the aes block cipher lets us compute the J0 pre-counter
+# block for arbitrary IV lengths per NIST SP 800-38D Section 7.1.
+ghash = { workspace = true }
 chacha20poly1305 = { workspace = true }
 chacha20 = { workspace = true }
 aes = { workspace = true }

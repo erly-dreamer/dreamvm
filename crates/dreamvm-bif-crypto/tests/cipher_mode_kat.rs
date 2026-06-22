@@ -858,23 +858,21 @@ fn hash_info_unknown_is_badarg() {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// AES-GCM IV length guard: non-12-byte IV must return badarg, not panic.
+// AES-GCM non-12-byte IV: BEAM-compat parity with OTP 29.0.1.
 //
-// OTP 29.0.1 supports arbitrary-length GCM IVs (via EVP_CTRL_GCM_SET_IVLEN).
-// DREAM's `aes-gcm` crate is fixed at 12-byte nonces; anything else must be
-// rejected with `badarg` rather than hitting the GenericArray assertion
-// (`left != right` panic in generic-array-0.14.7/src/lib.rs).
+// OTP 29.0.1 supports arbitrary-length GCM IVs (via EVP_CTRL_GCM_SET_IVLEN +
+// GHASH-based J0 derivation, NIST SP 800-38D Section 7.1).  DREAM now
+// implements the same algorithm using the `aes` block cipher + `ghash` crate,
+// achieving byte-exact parity.  The full OTP-differential KAT suite lives in
+// tests/gcm_variv_kat.rs.  This test locks the core functional invariant
+// (non-12-byte IV produces a successful {CT, Tag}, not badarg) so that any
+// future regression is caught immediately.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn aes_gcm_non_12byte_iv_returns_badarg_not_panic() {
-    // OTP returns a successful {CT, Tag} for 8-byte and 16-byte GCM IVs.
-    // DREAM cannot replicate that (structural crate limitation), but MUST
-    // return `badarg` cleanly rather than panicking.
-    //
-    // Divergence from OTP is documented in backlog.md "AES-GCM non-12-byte IV
-    // (v0.6-IN)". This test locks the "at least not a panic" boundary: a
-    // failing `badarg` is a known-acceptable divergence; a panic is not.
+fn aes_gcm_non_12byte_iv_succeeds_not_badarg() {
+    // Non-12-byte IVs must now succeed and return {CT, Tag}.
+    // Byte-exact reference vectors are in gcm_variv_kat.rs.
     let table = BifTable::new();
 
     for &(cipher, key, iv_len) in &[
@@ -885,7 +883,7 @@ fn aes_gcm_non_12byte_iv_returns_badarg_not_panic() {
         ("aes_256_gcm", K256, 24),
     ] {
         let iv: Vec<u8> = (0..iv_len).map(|i| i as u8).collect();
-        let err = call(
+        let result = call(
             &table,
             "crypto_one_time_aead",
             &[
@@ -898,15 +896,17 @@ fn aes_gcm_non_12byte_iv_returns_badarg_not_panic() {
                 atom("true"),
             ],
         )
-        .expect_err(&format!(
-            "{cipher} with {iv_len}-byte IV must return an error (not panic)"
-        ));
-        assert_eq!(
-            error_reason(&err),
-            "badarg",
-            "{cipher} iv_len={iv_len}: non-12-byte IV must raise badarg; got {:?}",
-            err.value
-        );
+        .unwrap_or_else(|e| {
+            panic!(
+                "{cipher} with {iv_len}-byte IV must succeed (not badarg), got {:?}",
+                e.value
+            )
+        });
+        // Must be a {CT, Tag} 2-tuple.
+        match result.view() {
+            dreamvm_term::ReprView::Tuple(parts) if parts.len() == 2 => {}
+            other => panic!("{cipher} iv_len={iv_len}: expected {{CT, Tag}} tuple, got {other:?}"),
+        }
     }
 }
 

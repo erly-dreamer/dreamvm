@@ -1235,7 +1235,175 @@ fn aead_decrypt_error_term() -> Term {
 
 // ---------------------------------------------------------------------------
 // AES-GCM operations
+//
+// OTP delegates to OpenSSL which supports arbitrary IV lengths for AES-GCM via
+// EVP_CTRL_GCM_SET_IVLEN + GHASH-based J0 derivation (NIST SP 800-38D S 7.1).
+// The `aes-gcm` crate's AeadInPlace trait is structurally fixed at U12 nonces
+// and cannot be used for the non-96-bit-IV path without going through internal
+// structs.  We implement GCM directly using the `aes` block cipher and the
+// `ghash` crate's UniversalHash, which is the backend aes-gcm 0.10 already
+// uses internally.
+//
+// ## NIST SP 800-38D algorithm summary
+//
+// H = AES_K(0^128)                        (hash subkey, one block encrypt of 0)
+//
+// J0 derivation (pre-counter block):
+//   if len(IV) == 96 bits:  J0 = IV || 0^31 || 1    (32-bit counter = 1 BE)
+//   else:  J0 = GHASH_H(IV || 0^s || [0]_64 || [len(IV)_bits]_64)
+//          where s bits pad IV up to the next 128-bit block boundary.
+//
+// Encrypt:
+//   CT   = GCTR_K(inc32(J0), PT)   (AES-CTR, counter at J0 with low 32 bits +1)
+//   S    = GHASH_H(A || 0^u || CT || 0^v || [len(A)]_64 || [len(CT)]_64)
+//   Tag  = MSB_t(GCTR_K(J0, S))    (encrypt S block with counter J0)
+//
+// Decrypt:
+//   S    = GHASH_H(A || 0^u || CT || 0^v || [len(A)]_64 || [len(CT)]_64)
+//   T'   = MSB_t(GCTR_K(J0, S))
+//   if T' == Tag: PT = GCTR_K(inc32(J0), CT)  else: return error atom
+//
+// The 12-byte fast path follows the same code; J0 derivation just takes the
+// simple branch.  No separate code path -- correctness is uniform.
 // ---------------------------------------------------------------------------
+
+/// Increment the low 32 bits of a 16-byte GCM counter block (big-endian).
+/// NIST SP 800-38D inc32 function.
+fn gcm_inc32(block: &mut [u8; 16]) {
+    let counter = u32::from_be_bytes([block[12], block[13], block[14], block[15]]);
+    let bytes = counter.wrapping_add(1).to_be_bytes();
+    block[12..16].copy_from_slice(&bytes);
+}
+
+/// AES-GCM encrypt/decrypt for any key size (16/24/32 bytes) and any IV length.
+///
+/// `aes_encrypt` is a closure that encrypts one 16-byte block with the key
+/// baked in.  Parameterising this way lets us share the GCM logic across
+/// Aes128/192/256 without duplicating the algorithm.
+fn gcm_op_raw<F>(
+    aes_encrypt: F,
+    iv: &[u8],
+    data: &[u8],
+    aad: &[u8],
+    tag_or_len: Term,
+    encrypt: bool,
+) -> Result<Term, Exception>
+where
+    F: Fn(&[u8; 16]) -> [u8; 16],
+{
+    use aes::cipher::generic_array::GenericArray;
+    use ghash::GHash;
+    use ghash::universal_hash::{KeyInit, UniversalHash};
+
+    let badarg = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    // OTP (via OpenSSL) rejects an empty IV.
+    if iv.is_empty() {
+        return Err(badarg());
+    }
+
+    // Step 1: H = AES_K(0^128).
+    let h_bytes: [u8; 16] = aes_encrypt(&[0u8; 16]);
+    let h_key = ghash::Key::from_slice(&h_bytes);
+
+    // Step 2: Derive J0 (pre-counter block).
+    let j0: [u8; 16] = if iv.len() == 12 {
+        // 96-bit IV fast path: J0 = IV || 0^31 || 1.
+        let mut j = [0u8; 16];
+        j[..12].copy_from_slice(iv);
+        j[15] = 1;
+        j
+    } else {
+        // General case: J0 = GHASH_H(IV || 0^s || [0]_64 || [len_bits(IV)]_64).
+        // `update_padded` handles zero-padding of IV to a 128-bit boundary.
+        // The final 16-byte block carries len(0) in the high 8 bytes (= 0) and
+        // len(IV)*8 in the low 8 bytes, both as big-endian 64-bit integers.
+        let iv_bit_len: u64 = (iv.len() as u64) * 8;
+        let mut hasher = GHash::new(h_key);
+        hasher.update_padded(iv);
+        let mut len_block = [0u8; 16];
+        len_block[8..16].copy_from_slice(&iv_bit_len.to_be_bytes());
+        hasher.update(std::slice::from_ref(GenericArray::from_slice(&len_block)));
+        let tag = hasher.finalize();
+        let mut j = [0u8; 16];
+        j.copy_from_slice(tag.as_slice());
+        j
+    };
+
+    // GCTR_K(start, input): AES counter-mode encryption from a given start
+    // counter block, incrementing the low 32 bits per block.
+    let gctr = |mut ctr: [u8; 16], input: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len());
+        for chunk in input.chunks(16) {
+            let ks = aes_encrypt(&ctr);
+            for (d, k) in chunk.iter().zip(ks.iter()) {
+                out.push(d ^ k);
+            }
+            gcm_inc32(&mut ctr);
+        }
+        out
+    };
+
+    // inc32(J0): first keystream counter for plaintext/ciphertext.
+    let mut ctr1 = j0;
+    gcm_inc32(&mut ctr1);
+
+    // Compute GHASH_H(A || 0^u || C || 0^v || [len(A)*8]_64 || [len(C)*8]_64).
+    // `update_padded` zero-pads each input to the next 128-bit boundary.
+    let ghash_auth = |ct_bytes: &[u8]| -> [u8; 16] {
+        let aad_bit_len: u64 = (aad.len() as u64) * 8;
+        let ct_bit_len: u64 = (ct_bytes.len() as u64) * 8;
+        let mut hasher = GHash::new(h_key);
+        hasher.update_padded(aad);
+        hasher.update_padded(ct_bytes);
+        let mut len_block = [0u8; 16];
+        len_block[..8].copy_from_slice(&aad_bit_len.to_be_bytes());
+        len_block[8..16].copy_from_slice(&ct_bit_len.to_be_bytes());
+        hasher.update(std::slice::from_ref(GenericArray::from_slice(&len_block)));
+        let s_tag = hasher.finalize();
+        let mut s = [0u8; 16];
+        s.copy_from_slice(s_tag.as_slice());
+        s
+    };
+
+    // Tag = MSB_t(GCTR_K(J0, S)): encrypt one block at counter J0 (not inc32).
+    let compute_tag = |s: &[u8; 16], tag_len: usize| -> Vec<u8> {
+        let ks = aes_encrypt(&j0);
+        let full: Vec<u8> = s.iter().zip(ks.iter()).map(|(a, b)| a ^ b).collect();
+        full[..tag_len.min(16)].to_vec()
+    };
+
+    if encrypt {
+        let tag_len = match tag_or_len.view() {
+            ReprView::Int(n) if n > 0 => n as usize,
+            _ => return Err(badarg()),
+        };
+        let ct = gctr(ctr1, data);
+        let s = ghash_auth(&ct);
+        let tag = compute_tag(&s, tag_len);
+        Ok(Term::tuple(vec![Term::binary(ct), Term::binary(tag)]))
+    } else {
+        let tag_bytes = match tag_or_len.view() {
+            ReprView::Binary(b) => b.to_vec(),
+            _ => return Err(badarg()),
+        };
+        let s = ghash_auth(data);
+        let t_prime = compute_tag(&s, tag_bytes.len());
+
+        // Constant-time comparison (tags > 16 bytes are treated as mismatch).
+        let len_ok = tag_bytes.len() <= 16;
+        let mismatch: u8 = tag_bytes
+            .iter()
+            .zip(t_prime.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if !len_ok || mismatch != 0 {
+            // OTP returns atom `error` as a value on tag mismatch, not an exception.
+            Ok(aead_decrypt_error_term())
+        } else {
+            Ok(Term::binary(gctr(ctr1, data)))
+        }
+    }
+}
 
 fn aes_128_gcm_op(
     key: &[u8],
@@ -1245,10 +1413,20 @@ fn aes_128_gcm_op(
     tag_or_len: Term,
     encrypt: bool,
 ) -> Result<Term, Exception> {
-    use aes_gcm::Aes128Gcm;
-    let c = Aes128Gcm::new_from_slice(key)
+    use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+    let key16: [u8; 16] = key
+        .try_into()
         .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    gcm_op_with_cipher(&c, iv, data, aad, tag_or_len, encrypt)
+    let cipher = aes::Aes128::new_from_slice(&key16)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let aes_enc = move |block: &[u8; 16]| -> [u8; 16] {
+        let mut ga = GenericArray::clone_from_slice(block);
+        cipher.encrypt_block(&mut ga);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(ga.as_slice());
+        out
+    };
+    gcm_op_raw(aes_enc, iv, data, aad, tag_or_len, encrypt)
 }
 
 fn aes_192_gcm_op(
@@ -1259,11 +1437,20 @@ fn aes_192_gcm_op(
     tag_or_len: Term,
     encrypt: bool,
 ) -> Result<Term, Exception> {
-    use aes_gcm::AesGcm;
-    type Aes192Gcm = AesGcm<aes::Aes192, aes_gcm::aead::consts::U12>;
-    let c = Aes192Gcm::new_from_slice(key)
+    use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+    let key24: [u8; 24] = key
+        .try_into()
         .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    gcm_op_with_cipher(&c, iv, data, aad, tag_or_len, encrypt)
+    let cipher = aes::Aes192::new_from_slice(&key24)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let aes_enc = move |block: &[u8; 16]| -> [u8; 16] {
+        let mut ga = GenericArray::clone_from_slice(block);
+        cipher.encrypt_block(&mut ga);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(ga.as_slice());
+        out
+    };
+    gcm_op_raw(aes_enc, iv, data, aad, tag_or_len, encrypt)
 }
 
 fn aes_256_gcm_op(
@@ -1274,63 +1461,20 @@ fn aes_256_gcm_op(
     tag_or_len: Term,
     encrypt: bool,
 ) -> Result<Term, Exception> {
-    use aes_gcm::Aes256Gcm;
-    let c = Aes256Gcm::new_from_slice(key)
+    use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+    let key32: [u8; 32] = key
+        .try_into()
         .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    gcm_op_with_cipher(&c, iv, data, aad, tag_or_len, encrypt)
-}
-
-fn gcm_op_with_cipher<C>(
-    cipher: &C,
-    iv: &[u8],
-    data: &[u8],
-    aad: &[u8],
-    tag_or_len: Term,
-    encrypt: bool,
-) -> Result<Term, Exception>
-where
-    C: aes_gcm::aead::AeadInPlace,
-{
-    // AES-GCM via the `aes-gcm` crate is fixed at 12-byte nonces (the
-    // `AeadInPlace` associated `NonceSize = U12` type). OTP delegates to
-    // OpenSSL which accepts arbitrary IV lengths for GCM via GHASH derivation.
-    // Guard here so a non-12-byte IV returns `badarg` (honest "unsupported")
-    // instead of a Rust panic from GenericArray's `clone_from_slice`.
-    // Tracked as v0.6-IN in `docs/process/backlog.md` "AES-GCM non-12-byte IV".
-    if iv.len() != 12 {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-    }
-    if encrypt {
-        let tag_len = match tag_or_len.view() {
-            ReprView::Int(n) if n > 0 => n as usize,
-            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-        };
-        let mut buf = data.to_vec();
-        let full_tag = cipher
-            .encrypt_in_place_detached(iv.into(), aad, &mut buf)
-            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-        // Truncate tag to requested length (OTP allows shorter tags).
-        let tag = full_tag.as_slice()[..tag_len.min(full_tag.len())].to_vec();
-        Ok(Term::tuple(vec![Term::binary(buf), Term::binary(tag)]))
-    } else {
-        let tag_bytes = match tag_or_len.view() {
-            ReprView::Binary(b) => b.to_vec(),
-            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-        };
-        // Build a padded 16-byte tag array (AES-GCM tag is always 16 bytes).
-        let mut tag_arr = vec![0u8; 16];
-        let copy_len = tag_arr.len().min(tag_bytes.len());
-        tag_arr[..copy_len].copy_from_slice(&tag_bytes[..copy_len]);
-
-        let mut buf = data.to_vec();
-        match cipher.decrypt_in_place_detached(iv.into(), aad, &mut buf, tag_arr.as_slice().into())
-        {
-            Ok(()) => Ok(Term::binary(buf)),
-            // Tag mismatch: OTP returns the atom `error` as a value, not an
-            // exception (DecryptResult :: OutPlainText | error).
-            Err(_) => Ok(aead_decrypt_error_term()),
-        }
-    }
+    let cipher = aes::Aes256::new_from_slice(&key32)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let aes_enc = move |block: &[u8; 16]| -> [u8; 16] {
+        let mut ga = GenericArray::clone_from_slice(block);
+        cipher.encrypt_block(&mut ga);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(ga.as_slice());
+        out
+    };
+    gcm_op_raw(aes_enc, iv, data, aad, tag_or_len, encrypt)
 }
 
 // ---------------------------------------------------------------------------
