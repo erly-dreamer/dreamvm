@@ -862,7 +862,7 @@ impl Scheduler {
             // slot.  OTP: `check_monitor_long_schedule` in `beam_common.c:347`
             // checks `erts_system_monitor_long_schedule` after each context-out.
             let slot_start = std::time::Instant::now();
-            async_bif::set_current_vm_state(Arc::clone(&self.env.async_bif_vm_state));
+            async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
             async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
             // Task #39: install this VM's lifecycle + trace registries for
             // the slot so `dreamvm_bif_erlang::{lifecycle, trace}` BIFs see

@@ -532,6 +532,28 @@ pub struct Scheduler {
     /// in-flight inbound migration, so the no-migration path pays one
     /// `HashMap::is_empty` check per drained forwardable signal and never allocates.
     pending_migration_arrivals: HashMap<ErlPid, Vec<CrossSchedSignal>>,
+
+    /// Per-scheduler async-BIF attribution slot (K-A chunk 5g).
+    ///
+    /// Holds the pid of the process THIS scheduler is driving in the current
+    /// slot, installed into the slot-scoped thread-local
+    /// (`async_bif::set_current_vm_state`) at the top of every dispatch step and
+    /// read by socket/TLS BIFs via `async_bif::owning_pid_attribution()` to
+    /// attribute a newly-created (or transferred) socket to its owner.
+    ///
+    /// This is **per-scheduler**, NOT node-global: "which process is running on
+    /// MY slot right now" is inherently a per-scheduler fact. Sharing one cell
+    /// across sibling schedulers (the prior bug -- it lived on `Environment` and
+    /// every sibling cloned the same `Arc`) let two slot threads race the single
+    /// `current_pid`, so a `controlling_process/2` owner-gate on scheduler A read
+    /// scheduler B's running pid as the caller and spuriously returned
+    /// `{error, not_owner}` at N>1 (the ssh known_hosts reverify flake). Each
+    /// sibling now owns a distinct `AsyncBifVmState`, so the
+    /// `AsyncBifVmState`-level isolation contract (its module doc) holds at the
+    /// Scheduler level too. Contrast the node-global registries
+    /// (`socket_delivery_registry`, `inet_async_inbox`): those route by a
+    /// node-global id/pid and are correctly shared via `Environment`.
+    async_bif_vm_state: Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
 }
 
 impl Scheduler {
@@ -683,6 +705,10 @@ impl Scheduler {
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
             pending_migration_arrivals: HashMap::new(),
+            // Per-scheduler attribution slot (K-A chunk 5g): a fresh instance,
+            // never shared with a sibling. At N=1 there is no sibling, so this
+            // is the only one and N=1 is byte-identical.
+            async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
         };
         sched.register_socket_delivery_waker();
         sched
@@ -762,6 +788,11 @@ impl Scheduler {
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
             pending_migration_arrivals: HashMap::new(),
+            // Per-scheduler attribution slot (K-A chunk 5g): each sibling owns a
+            // DISTINCT instance. Sharing the primary's (the prior bug, via
+            // `Environment`) raced `current_pid` across the N slot threads and
+            // mis-resolved the `controlling_process/2` owner-gate at N>1.
+            async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
         };
         sched.register_socket_delivery_waker();
         sched
@@ -816,6 +847,19 @@ impl Scheduler {
     /// thread-local slot the Scheduler installs each dispatch step.
     pub fn socket_delivery_registry(&self) -> Arc<SocketDeliveryRegistry> {
         Arc::clone(&self.env.socket_delivery_registry)
+    }
+
+    /// This scheduler's per-scheduler async-BIF attribution slot (K-A chunk 5g).
+    ///
+    /// Exposed so a cross-scheduler test can assert that two sibling schedulers
+    /// hold DISTINCT `AsyncBifVmState` arcs -- the structural invariant that
+    /// keeps the `controlling_process/2` owner-gate (`owning_pid_attribution()`)
+    /// reading the pid the OWNING scheduler stamped, never a sibling's. Sharing
+    /// one cell raced `current_pid` across the N slot threads -> a spurious
+    /// `{error, not_owner}` at N>1. Production callers go through the slot the
+    /// scheduler installs each dispatch step.
+    pub fn async_bif_vm_state(&self) -> Arc<dreamvm_resources::async_bif::AsyncBifVmState> {
+        Arc::clone(&self.async_bif_vm_state)
     }
 
     /// Per-VM `prim_inet:async_accept/2` completion inbox.

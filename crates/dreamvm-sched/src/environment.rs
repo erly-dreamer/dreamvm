@@ -50,7 +50,6 @@ use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_config::BootMode;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
-use dreamvm_resources::async_bif::AsyncBifVmState;
 use dreamvm_resources::cross_sched::MigrationOverride;
 use dreamvm_resources::inet_async_inbox::InetAsyncInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
@@ -376,13 +375,6 @@ pub struct Environment {
     /// cargo-test threads).
     pub inet_async_inbox: Arc<InetAsyncInbox>,
 
-    /// Per-VM async-BIF attribution state (task #39e -- Phase 2).
-    ///
-    /// Holds the current-slot pid used by socket/TLS BIFs (`tcp.rs`,
-    /// `tls.rs`) to stamp newly-created resources with their owner via
-    /// `async_bif::owning_pid_attribution`.
-    pub async_bif_vm_state: Arc<AsyncBifVmState>,
-
     /// The parsed command-line flags `init:get_argument/1` reads back.
     ///
     /// Defaults to empty. The CLI calls `Scheduler::set_init_args` after
@@ -576,7 +568,6 @@ impl Environment {
             vm_registries: Arc::new(VmRegistries::new()),
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
             inet_async_inbox: Arc::new(InetAsyncInbox::new()),
-            async_bif_vm_state: Arc::new(AsyncBifVmState::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
