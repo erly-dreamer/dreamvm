@@ -139,3 +139,35 @@ fn prim_inet_entry_points_are_registered() {
         );
     }
 }
+
+/// The `socket` module's NIF (`prim_socket`) is out of v0.6 scope -- DREAM
+/// does not register `socket:open/2,3`, `socket:bind/2`, etc. Callers
+/// attempting to use the low-level socket API will get `undef`, not a
+/// crash or a silently wrong return. This test pins that `socket:open/2`
+/// is NOT in the BIF table so any future accidental registration is caught.
+///
+/// OTP: `erts/emulator/nifs/common/socket_nif.c` (the `esock_*` NIF set).
+#[test]
+fn socket_open_is_not_registered_v06_out_of_scope() {
+    let t = BifTable::new();
+    assert!(
+        t.lookup("socket", "open", 2).is_none(),
+        "socket:open/2 must NOT be registered -- the :socket NIF is out of v0.6 scope"
+    );
+    assert!(
+        t.lookup("socket", "open", 3).is_none(),
+        "socket:open/3 must NOT be registered -- the :socket NIF is out of v0.6 scope"
+    );
+    assert!(
+        t.lookup("socket", "bind", 2).is_none(),
+        "socket:bind/2 must NOT be registered"
+    );
+    assert!(
+        t.lookup("socket", "close", 1).is_none(),
+        "socket:close/1 must NOT be registered"
+    );
+    assert!(
+        t.lookup("socket", "info", 0).is_none(),
+        "socket:info/0 must NOT be registered"
+    );
+}

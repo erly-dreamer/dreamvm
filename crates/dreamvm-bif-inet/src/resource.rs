@@ -432,6 +432,15 @@ pub(crate) struct SocketInner {
     /// each binary-mode payload into a list prefix. `http`/`http_bin` payloads
     /// are tuples and unaffected.
     pub(crate) header: Arc<std::sync::atomic::AtomicU32>,
+    /// Live `{line_delimiter, Byte}` for the active-mode reader task and the
+    /// passive `socket_recv_framed` path.
+    ///
+    /// Mirror of `SoftOpts::line_delimiter`, kept in lock-step by
+    /// `SocketState::update_soft_opts` for the same reason as `binary_mode`
+    /// and `header`: the reader task holds only a `SocketInner` clone and
+    /// cannot reach `SocketState`. Default `\n` (0x0a), matching
+    /// `SoftOpts::default().line_delimiter`.
+    pub(crate) line_delimiter: Arc<std::sync::atomic::AtomicU8>,
     /// Live byte / packet counters backing `inet:getstat/1,2`.
     ///
     /// Lives on `SocketInner` (not `SocketState`) because both the passive
@@ -653,6 +662,14 @@ pub struct SoftOpts {
     ///
     /// OTP: `INET_LOPT_TCP_LOWTRMRK` (`inet_drv.c`); default `INET_LOW_WATERMARK`.
     pub low_watermark: u32,
+    /// `{line_delimiter, Byte}` -- the byte character that terminates a
+    /// `{packet, line}` frame. Default `\n` (0x0a), matching OTP's
+    /// `TCP_PB_LINE` initial state (`inet_drv.c` `INET_LOPT_LINE_DELIM`
+    /// default 0x0a). Updated by `setopts({line_delimiter, C})`.
+    ///
+    /// OTP: `erts/preloaded/src/prim_inet.erl:1776`
+    /// `type_opt_1(line_delimiter) -> byte`.
+    pub line_delimiter: u8,
 }
 
 impl Default for SoftOpts {
@@ -676,6 +693,8 @@ impl Default for SoftOpts {
             deliver_term: true,
             high_watermark: 8192,
             low_watermark: 4096,
+            // OTP inet_drv.c `INET_LOPT_LINE_DELIM` default is 0x0a (`\n`).
+            line_delimiter: b'\n',
         }
     }
 }
@@ -808,6 +827,8 @@ impl SocketState {
                 // Default list, mirroring SoftOpts::default().binary_mode (OTP
                 // gen_tcp defaults to list mode; `binary` flips it true).
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                // Default '\n', mirroring SoftOpts::default().line_delimiter.
+                line_delimiter: Arc::new(std::sync::atomic::AtomicU8::new(b'\n')),
                 stats: Arc::new(SocketStats::default()),
             },
             owner: std::sync::Mutex::new(owner),
@@ -973,6 +994,9 @@ impl SocketState {
         self.inner
             .header
             .store(opts.header, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .line_delimiter
+            .store(opts.line_delimiter, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return the current `exit_on_close` value.
@@ -1218,11 +1242,17 @@ fn drain_active_frames(
     };
     leftover.extend_from_slice(new_bytes);
 
+    // Read the current line delimiter live (a mid-stream setopts may have
+    // changed it). HTTP always uses '\n'; line-mode uses the socket's delimiter.
+    let line_delim = inner
+        .line_delimiter
+        .load(std::sync::atomic::Ordering::Relaxed);
+
     match mode {
         FrameMode::Http { binary } => {
             use crate::http_parser::{HttpState, parse_line};
             use std::sync::atomic::Ordering;
-            while let Some(line) = try_extract_line(&mut leftover) {
+            while let Some(line) = try_extract_line(&mut leftover, b'\n') {
                 let state = match inner.http_state.load(Ordering::Relaxed) {
                     0 => HttpState::StartLine,
                     _ => HttpState::Header,
@@ -1249,7 +1279,7 @@ fn drain_active_frames(
             true
         }
         other => {
-            while let Some(frame) = try_extract_frame(&mut leftover, &other) {
+            while let Some(frame) = try_extract_frame(&mut leftover, &other, line_delim) {
                 let payload = if binary_mode {
                     binary_payload_with_header(&frame, header)
                 } else {
@@ -1536,12 +1566,19 @@ impl FrameMode {
     }
 }
 
-/// Split one line (up to and including the first `\n`) out of `buf`, leaving
-/// the remainder in place. `None` if no `\n` is present yet. Shared by
-/// `{packet, line}` and the `{packet, http*}` line tokeniser; the HTTP parser
-/// strips the trailing CRLF itself.
-fn try_extract_line(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let pos = buf.iter().position(|&b| b == b'\n')?;
+/// Split one line (up to and including the first occurrence of `delim`) out of
+/// `buf`, leaving the remainder in place. `None` if `delim` is not present
+/// yet.
+///
+/// Shared by `{packet, line}` (where `delim` is the socket's current
+/// `line_delimiter`, defaulting to `\n`) and the `{packet, http*}` line
+/// tokeniser (which always uses `\n`). The HTTP parser strips the trailing
+/// CRLF itself.
+///
+/// OTP: `TCP_PB_LINE_LF` in `packet_parser.c` -- delimiter included in the
+/// returned frame. `INET_LOPT_LINE_DELIM` (`inet_drv.c`) controls the byte.
+fn try_extract_line(buf: &mut Vec<u8>, delim: u8) -> Option<Vec<u8>> {
+    let pos = buf.iter().position(|&b| b == delim)?;
     // Include the delimiter, matching OTP's TCP_PB_LINE.
     Some(buf.drain(..=pos).collect())
 }
@@ -1549,9 +1586,15 @@ fn try_extract_line(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// Try to split one complete frame out of `buf`, returning it and leaving the
 /// remainder in place. `None` means the buffer does not yet hold a full frame
 /// and more bytes must be read from the socket.
-fn try_extract_frame(buf: &mut Vec<u8>, mode: &FrameMode) -> Option<Vec<u8>> {
+///
+/// `delim` is the line-split byte used by `FrameMode::Line` (from
+/// `SoftOpts::line_delimiter`). `FrameMode::Http` always uses `\n` -- the
+/// HTTP parser expects LF-terminated lines regardless of any `{line_delimiter,
+/// C}` setopts.
+fn try_extract_frame(buf: &mut Vec<u8>, mode: &FrameMode, delim: u8) -> Option<Vec<u8>> {
     match mode {
-        FrameMode::Line | FrameMode::Http { .. } => try_extract_line(buf),
+        FrameMode::Line => try_extract_line(buf, delim),
+        FrameMode::Http { .. } => try_extract_line(buf, b'\n'),
         FrameMode::LenPrefix(n) => {
             let n = *n as usize;
             if buf.len() < n {
@@ -1757,8 +1800,14 @@ pub async fn socket_recv_framed(
     // a concurrent framed recv cannot interleave reads against the same buffer.
     let mut leftover = inner.recv_buf.lock().await;
 
+    // Read the current line delimiter. Must be done before the lock guard is
+    // held across awaits (atomic load is sync and instant).
+    let delim = inner
+        .line_delimiter
+        .load(std::sync::atomic::Ordering::Relaxed);
+
     // Fast path: a complete frame is already buffered from a prior read.
-    if let Some(frame) = try_extract_frame(&mut leftover, &mode) {
+    if let Some(frame) = try_extract_frame(&mut leftover, &mode, delim) {
         return Ok(frame);
     }
 
@@ -1787,7 +1836,7 @@ pub async fn socket_recv_framed(
         }
         inner.stats.record_recv(n);
         leftover.extend_from_slice(&chunk[..n]);
-        if let Some(frame) = try_extract_frame(&mut leftover, &mode) {
+        if let Some(frame) = try_extract_frame(&mut leftover, &mode, delim) {
             return Ok(frame);
         }
     }
@@ -1818,7 +1867,8 @@ pub(crate) async fn socket_recv_http(
     let mut leftover = inner.recv_buf.lock().await;
 
     // Resolve one complete line, reading more bytes only if needed.
-    let line = if let Some(l) = try_extract_line(&mut leftover) {
+    // HTTP always splits on '\n' regardless of the socket's line_delimiter.
+    let line = if let Some(l) = try_extract_line(&mut leftover, b'\n') {
         l
     } else {
         let mut rh = inner.read_half.lock().await;
@@ -1844,7 +1894,7 @@ pub(crate) async fn socket_recv_http(
             }
             inner.stats.record_recv(n);
             leftover.extend_from_slice(&chunk[..n]);
-            if let Some(l) = try_extract_line(&mut leftover) {
+            if let Some(l) = try_extract_line(&mut leftover, b'\n') {
                 break l;
             }
         }
@@ -2141,12 +2191,12 @@ mod tests {
     #[test]
     fn try_extract_frame_line_splits_and_retains_partial() {
         let mut buf = b"hello\nworld\ntail".to_vec();
-        let f1 = try_extract_frame(&mut buf, &FrameMode::Line).expect("first line");
+        let f1 = try_extract_frame(&mut buf, &FrameMode::Line, b'\n').expect("first line");
         assert_eq!(f1, b"hello\n");
-        let f2 = try_extract_frame(&mut buf, &FrameMode::Line).expect("second line");
+        let f2 = try_extract_frame(&mut buf, &FrameMode::Line, b'\n').expect("second line");
         assert_eq!(f2, b"world\n");
         // The trailing "tail" has no newline -- not yet a frame.
-        assert!(try_extract_frame(&mut buf, &FrameMode::Line).is_none());
+        assert!(try_extract_frame(&mut buf, &FrameMode::Line, b'\n').is_none());
         assert_eq!(buf, b"tail");
     }
 
@@ -2156,10 +2206,10 @@ mod tests {
     fn try_extract_frame_len_prefix_strips_and_retains() {
         // len=2 "AB" then a second frame's incomplete prefix byte.
         let mut buf = vec![0u8, 2, b'A', b'B', 0];
-        let f = try_extract_frame(&mut buf, &FrameMode::LenPrefix(2)).expect("payload");
+        let f = try_extract_frame(&mut buf, &FrameMode::LenPrefix(2), b'\n').expect("payload");
         assert_eq!(f, b"AB");
         // Only one prefix byte of the next frame remains -- not extractable yet.
-        assert!(try_extract_frame(&mut buf, &FrameMode::LenPrefix(2)).is_none());
+        assert!(try_extract_frame(&mut buf, &FrameMode::LenPrefix(2), b'\n').is_none());
         assert_eq!(buf, vec![0u8]);
     }
 
@@ -2169,7 +2219,7 @@ mod tests {
     fn try_extract_frame_len_prefix_incomplete_payload_is_none() {
         // Claims 5 bytes, only 3 present.
         let mut buf = vec![0u8, 5, b'a', b'b', b'c'];
-        assert!(try_extract_frame(&mut buf, &FrameMode::LenPrefix(2)).is_none());
+        assert!(try_extract_frame(&mut buf, &FrameMode::LenPrefix(2), b'\n').is_none());
         assert_eq!(buf, vec![0u8, 5, b'a', b'b', b'c']);
     }
 
@@ -2177,7 +2227,7 @@ mod tests {
     #[test]
     fn try_extract_frame_len_prefix_zero_length_frame() {
         let mut buf = vec![0u8, b'x'];
-        let f = try_extract_frame(&mut buf, &FrameMode::LenPrefix(1)).expect("empty frame");
+        let f = try_extract_frame(&mut buf, &FrameMode::LenPrefix(1), b'\n').expect("empty frame");
         assert_eq!(f, b"");
         assert_eq!(buf, b"x");
     }
@@ -2245,9 +2295,9 @@ mod tests {
     fn sunrm_includes_header_and_does_not_coalesce() {
         // Record 1: marker SET, len 2, "AB". Record 2: marker CLEAR, len 3, "CDE".
         let mut buf = vec![0x80, 0, 0, 2, b'A', b'B', 0x00, 0, 0, 3, b'C', b'D', b'E'];
-        let f1 = try_extract_frame(&mut buf, &FrameMode::Sunrm).expect("first record");
+        let f1 = try_extract_frame(&mut buf, &FrameMode::Sunrm, b'\n').expect("first record");
         assert_eq!(f1, vec![0x80, 0, 0, 2, b'A', b'B']);
-        let f2 = try_extract_frame(&mut buf, &FrameMode::Sunrm).expect("second record");
+        let f2 = try_extract_frame(&mut buf, &FrameMode::Sunrm, b'\n').expect("second record");
         // Marker-clear record is STILL delivered as its own frame (OTP does not
         // coalesce fragments at the framing layer).
         assert_eq!(f2, vec![0x00, 0, 0, 3, b'C', b'D', b'E']);
@@ -2259,7 +2309,7 @@ mod tests {
     #[test]
     fn sunrm_incomplete_is_none() {
         let mut buf = vec![0x80, 0, 0, 4, b'a', b'b'];
-        assert!(try_extract_frame(&mut buf, &FrameMode::Sunrm).is_none());
+        assert!(try_extract_frame(&mut buf, &FrameMode::Sunrm, b'\n').is_none());
         assert_eq!(buf, vec![0x80, 0, 0, 4, b'a', b'b']);
     }
 
@@ -2270,9 +2320,9 @@ mod tests {
     fn tpkt_returns_whole_packet_including_header() {
         // Packet 1: total len 8 = header(4) + "PKT1". Packet 2: total 6 + "XY".
         let mut buf = vec![3, 0, 0, 8, b'P', b'K', b'T', b'1', 3, 0, 0, 6, b'X', b'Y'];
-        let f1 = try_extract_frame(&mut buf, &FrameMode::Tpkt).expect("packet 1");
+        let f1 = try_extract_frame(&mut buf, &FrameMode::Tpkt, b'\n').expect("packet 1");
         assert_eq!(f1, vec![3, 0, 0, 8, b'P', b'K', b'T', b'1']);
-        let f2 = try_extract_frame(&mut buf, &FrameMode::Tpkt).expect("packet 2");
+        let f2 = try_extract_frame(&mut buf, &FrameMode::Tpkt, b'\n').expect("packet 2");
         assert_eq!(f2, vec![3, 0, 0, 6, b'X', b'Y']);
         assert!(buf.is_empty());
     }
@@ -2282,7 +2332,7 @@ mod tests {
     #[test]
     fn asn1_short_form_returns_whole_tlv() {
         let mut buf = vec![0x30, 0x03, 1, 2, 3, /* trailing */ 0x99];
-        let f = try_extract_frame(&mut buf, &FrameMode::Asn1).expect("tlv");
+        let f = try_extract_frame(&mut buf, &FrameMode::Asn1, b'\n').expect("tlv");
         assert_eq!(f, vec![0x30, 0x03, 1, 2, 3]);
         assert_eq!(buf, vec![0x99]);
     }
@@ -2295,7 +2345,7 @@ mod tests {
         let mut buf = vec![0x30, 0x81, 128];
         buf.extend(std::iter::repeat_n(7u8, 128));
         let total = buf.len();
-        let f = try_extract_frame(&mut buf, &FrameMode::Asn1).expect("long-form tlv");
+        let f = try_extract_frame(&mut buf, &FrameMode::Asn1, b'\n').expect("long-form tlv");
         assert_eq!(f.len(), total);
         assert_eq!(&f[0..3], &[0x30, 0x81, 128]);
         assert!(buf.is_empty());
@@ -2305,7 +2355,7 @@ mod tests {
     #[test]
     fn asn1_incomplete_is_none() {
         let mut buf = vec![0x30, 0x05, 1, 2]; // claims 5, only 2 present
-        assert!(try_extract_frame(&mut buf, &FrameMode::Asn1).is_none());
+        assert!(try_extract_frame(&mut buf, &FrameMode::Asn1, b'\n').is_none());
         assert_eq!(buf, vec![0x30, 0x05, 1, 2]);
     }
 
@@ -2320,7 +2370,7 @@ mod tests {
         buf.extend_from_slice(&[0, 0, 0, 8]); // message_size = 8, big-endian
         buf.extend_from_slice(b"GIOPBODY"); // 8-byte body
         let total = buf.len();
-        let f = try_extract_frame(&mut buf, &FrameMode::Cdr).expect("giop message");
+        let f = try_extract_frame(&mut buf, &FrameMode::Cdr, b'\n').expect("giop message");
         assert_eq!(f.len(), total);
         assert_eq!(&f[0..4], b"GIOP");
         assert_eq!(&f[12..], b"GIOPBODY");
@@ -2334,7 +2384,7 @@ mod tests {
         buf.extend_from_slice(&[1, 2, 0x01, 0]); // flags=0x01 -> little-endian
         buf.extend_from_slice(&[8, 0, 0, 0]); // message_size = 8, little-endian
         buf.extend_from_slice(b"LEBODY12");
-        let f = try_extract_frame(&mut buf, &FrameMode::Cdr).expect("le giop");
+        let f = try_extract_frame(&mut buf, &FrameMode::Cdr, b'\n').expect("le giop");
         assert_eq!(f.len(), 12 + 8);
     }
 
@@ -2347,7 +2397,7 @@ mod tests {
         let mut buf = vec![1, 1, 0, 1, 0, 7, 3, 0]; // ver,type,reqId,clen=7,pad=3,reserved
         buf.extend_from_slice(b"CONTENT"); // 7 content bytes
         buf.extend_from_slice(&[0, 0, 0]); // 3 padding bytes (stripped on delivery)
-        let f = try_extract_frame(&mut buf, &FrameMode::Fcgi).expect("fcgi record");
+        let f = try_extract_frame(&mut buf, &FrameMode::Fcgi, b'\n').expect("fcgi record");
         // 8-byte header + 7 content bytes, padding gone.
         assert_eq!(
             f,
@@ -2364,7 +2414,7 @@ mod tests {
     #[test]
     fn fcgi_incomplete_is_none() {
         let mut buf = vec![1, 1, 0, 1, 0, 7, 3, 0, b'C', b'O']; // only 2 of 7+3
-        assert!(try_extract_frame(&mut buf, &FrameMode::Fcgi).is_none());
+        assert!(try_extract_frame(&mut buf, &FrameMode::Fcgi, b'\n').is_none());
         assert_eq!(buf.len(), 10);
     }
 }

@@ -2776,6 +2776,12 @@ pub(crate) enum SoftOptSet {
     HighWatermark(u32),
     /// `{low_watermark, N}`.
     LowWatermark(u32),
+    /// `{line_delimiter, Byte}` -- the byte that terminates a `{packet, line}`
+    /// frame. Default `\n` (0x0a), changed by `setopts({line_delimiter, C})`.
+    ///
+    /// OTP: `INET_LOPT_LINE_DELIM` (`inet_drv.c`);
+    /// `prim_inet:type_opt_1(line_delimiter) -> byte` (`prim_inet.erl:1776`).
+    LineDelimiter(u8),
 }
 
 /// Apply one parsed [`SoftOptSet`] mutation to a [`SoftOpts`] store.
@@ -2810,6 +2816,7 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
         SoftOptSet::Deliver(b) => so.deliver_term = *b,
         SoftOptSet::HighWatermark(n) => so.high_watermark = *n,
         SoftOptSet::LowWatermark(n) => so.low_watermark = *n,
+        SoftOptSet::LineDelimiter(b) => so.line_delimiter = *b,
     }
 }
 
@@ -2978,6 +2985,16 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
                 "low_watermark" => Ok(match elems[1].view() {
                     ReprView::Int(n) if n >= 0 => {
                         SetoptsEntry::Soft(SoftOptSet::LowWatermark(n as u32))
+                    }
+                    _ => SetoptsEntry::Other,
+                }),
+                // `{line_delimiter, Byte}`. OTP: prim_inet:type_opt_1(line_delimiter)
+                // -> byte (prim_inet.erl:1776). The value is a byte integer (0..255);
+                // out-of-range values are silently ignored, matching OTP's `byte`
+                // type check.
+                "line_delimiter" => Ok(match elems[1].view() {
+                    ReprView::Int(n) if (0..=255).contains(&n) => {
+                        SetoptsEntry::Soft(SoftOptSet::LineDelimiter(n as u8))
                     }
                     _ => SetoptsEntry::Other,
                 }),
@@ -3813,6 +3830,107 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
         return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
     }
 
+    Err(badarg())
+}
+
+// ---------------------------------------------------------------------------
+// inet:peernames/1
+// ---------------------------------------------------------------------------
+
+/// `inet:peernames(Socket) -> {ok, [{Addr, Port}]} | {error, Reason}`
+///
+/// Returns a single-element list containing the peer address of a connected
+/// TCP socket. For non-SCTP sockets OTP always returns a one-element list
+/// (`lib/kernel/src/inet.erl:peernames/1` -> `prim_inet:peernames/1`).
+///
+/// A listener socket has no peer: returns `{error, enotconn}`.
+/// A closed handle: `{error, einval}`.
+///
+/// OTP: `lib/kernel/src/inet.erl:peernames/1`
+#[dreamvm_bif_macro::bif(module = "inet", name = "peernames", arity = 1, cost = 3)]
+pub fn bif_peernames_1(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+    // A listener has no peer.
+    if lookup_listener(&rref).is_some() {
+        return Ok(error_tuple(Term::atom(atom_enotconn())));
+    }
+    let socket_res = match lookup_socket(&rref) {
+        Some(res) => res,
+        None => {
+            if crate::udp::is_live_udp_socket(&rref) {
+                return Ok(error_tuple(Term::atom(atom_enotconn())));
+            }
+            if is_closed_handle(&rref) {
+                return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+            }
+            return Err(badarg());
+        }
+    };
+    let inner = socket_res
+        .with_value(|ss| ss.clone_inner())
+        .map_err(|_| badarg())?;
+    match socket_peer_addr(&inner) {
+        Some(addr) => {
+            let addr_term = sockaddr_to_term(addr);
+            let list = Term::cons(addr_term, Term::nil());
+            Ok(ok_tuple(list))
+        }
+        None => Ok(error_tuple(Term::atom(atom_closed()))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// inet:socknames/1
+// ---------------------------------------------------------------------------
+
+/// `inet:socknames(Socket) -> {ok, [{Addr, Port}]} | {error, Reason}`
+///
+/// Returns a single-element list containing the local address of a connected
+/// socket, listener, or UDP socket. Matches OTP's non-SCTP contract where the
+/// result is always a one-element list (`lib/kernel/src/inet.erl:socknames/1`).
+///
+/// OTP: `lib/kernel/src/inet.erl:socknames/1`
+#[dreamvm_bif_macro::bif(module = "inet", name = "socknames", arity = 1, cost = 3)]
+pub fn bif_socknames_1(socket_term: Term) -> Result<Term, Exception> {
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        _ => return Err(badarg()),
+    };
+    // Listener: use its cached local_addr.
+    if let Some(listener_res) = lookup_listener(&rref) {
+        let local_addr = listener_res
+            .with_value(|ls| ls.local_addr())
+            .map_err(|_| badarg())?;
+        let addr_term = sockaddr_to_term(local_addr);
+        let list = Term::cons(addr_term, Term::nil());
+        return Ok(ok_tuple(list));
+    }
+    // Connected TCP socket.
+    if let Some(socket_res) = lookup_socket(&rref) {
+        let inner = socket_res
+            .with_value(|ss| ss.clone_inner())
+            .map_err(|_| badarg())?;
+        return match socket_local_addr(&inner) {
+            Some(addr) => {
+                let addr_term = sockaddr_to_term(addr);
+                let list = Term::cons(addr_term, Term::nil());
+                Ok(ok_tuple(list))
+            }
+            None => Ok(error_tuple(Term::atom(atom_closed()))),
+        };
+    }
+    // UDP socket.
+    if let Some(addr) = crate::udp::try_udp_local_addr(&rref) {
+        let addr_term = sockaddr_to_term(addr);
+        let list = Term::cons(addr_term, Term::nil());
+        return Ok(ok_tuple(list));
+    }
+    if is_closed_handle(&rref) {
+        return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+    }
     Err(badarg())
 }
 
@@ -10329,5 +10447,323 @@ mod tests {
 
         let _ = bif_close_1_inner(sock);
         let _ = bif_close_1_inner(listener);
+    }
+
+    // -----------------------------------------------------------------------
+    // inet:peernames/1 and inet:socknames/1 (missing BIFs -- failing-first)
+    // -----------------------------------------------------------------------
+
+    /// `inet:peernames(ConnectedSocket)` -> `{ok, [{{127,0,0,1},Port}]}`
+    /// A single-element list wrapping the peer address, matching OTP 29.0.1.
+    /// OTP: `lib/kernel/src/inet.erl:peernames/1` -> `prim_inet:peernames/1`.
+    #[test]
+    fn peernames_connected_socket_returns_ok_single_elem_list() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+
+        let result = bif_peernames_1_inner(server.clone()).expect("peernames must not raise");
+        // Must be {ok, [{{127,0,0,1}, Port}]} -- a 2-tuple where the second elem is
+        // a list of exactly one address tuple.
+        match result.view() {
+            ReprView::Tuple(t) if t.len() == 2 => {
+                assert!(
+                    matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "peernames must return {{ok, _}}: {result:?}"
+                );
+                // Inner must be a list with exactly one element.
+                match t[1].view() {
+                    ReprView::Cons(cell_h, cell_t) => {
+                        assert!(
+                            matches!(cell_t.view(), ReprView::Nil),
+                            "peernames must return a single-element list: {result:?}"
+                        );
+                        // The element is {{127,0,0,1}, Port} -- a 2-tuple.
+                        assert!(
+                            matches!(cell_h.view(), ReprView::Tuple(pair) if pair.len() == 2),
+                            "peernames list element must be an address 2-tuple: {result:?}"
+                        );
+                    }
+                    _ => panic!("peernames inner must be a non-empty list: {result:?}"),
+                }
+            }
+            _ => panic!("peernames must return a 2-tuple, got {result:?}"),
+        }
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// `inet:peernames(Listener)` -> `{error, enotconn}`. OTP 29.0.1.
+    #[test]
+    fn peernames_listener_returns_enotconn() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let result =
+            bif_peernames_1_inner(lref.clone()).expect("peernames on listener must not raise");
+        match result.view() {
+            ReprView::Tuple(t) if t.len() == 2 => {
+                assert!(
+                    matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+                    "peernames(listener) must return {{error, _}}: {result:?}"
+                );
+                assert!(
+                    matches!(t[1].view(), ReprView::Atom(a) if a.atom().as_str() == "enotconn"),
+                    "peernames(listener) must return enotconn: {result:?}"
+                );
+            }
+            _ => panic!("peernames(listener) must be a 2-tuple, got {result:?}"),
+        }
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// `inet:socknames(ConnectedSocket)` -> `{ok, [{{127,0,0,1},Port}]}`.
+    /// OTP 29.0.1: a single-element list wrapping the socket's local address.
+    #[test]
+    fn socknames_connected_socket_returns_ok_single_elem_list() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+
+        let result = bif_socknames_1_inner(server.clone()).expect("socknames must not raise");
+        match result.view() {
+            ReprView::Tuple(t) if t.len() == 2 => {
+                assert!(
+                    matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "socknames must return {{ok, _}}: {result:?}"
+                );
+                match t[1].view() {
+                    ReprView::Cons(cell_h, cell_t) => {
+                        assert!(
+                            matches!(cell_t.view(), ReprView::Nil),
+                            "socknames must return a single-element list: {result:?}"
+                        );
+                        assert!(
+                            matches!(cell_h.view(), ReprView::Tuple(pair) if pair.len() == 2),
+                            "socknames list element must be an address 2-tuple: {result:?}"
+                        );
+                    }
+                    _ => panic!("socknames inner must be a non-empty list: {result:?}"),
+                }
+            }
+            _ => panic!("socknames must return a 2-tuple, got {result:?}"),
+        }
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
+    }
+
+    /// `inet:socknames(Listener)` -> `{ok, [{{0,0,0,0},Port}]}` (listener's bound addr).
+    #[test]
+    fn socknames_listener_returns_ok_single_elem_list() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let lref = rref_term(&bif_listen_2_inner(int(0), nil()).expect("listen"));
+        let result =
+            bif_socknames_1_inner(lref.clone()).expect("socknames on listener must not raise");
+        match result.view() {
+            ReprView::Tuple(t) if t.len() == 2 => {
+                assert!(
+                    matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                    "socknames(listener) must return {{ok, _}}: {result:?}"
+                );
+                match t[1].view() {
+                    ReprView::Cons(cell_h, cell_t) => {
+                        assert!(
+                            matches!(cell_t.view(), ReprView::Nil),
+                            "socknames(listener) must return a single-element list: {result:?}"
+                        );
+                        assert!(
+                            matches!(cell_h.view(), ReprView::Tuple(pair) if pair.len() == 2),
+                            "socknames(listener) element must be a 2-tuple addr: {result:?}"
+                        );
+                    }
+                    _ => panic!("socknames(listener) inner must be a non-empty list: {result:?}"),
+                }
+            }
+            _ => panic!("socknames(listener) must be a 2-tuple, got {result:?}"),
+        }
+        let _ = bif_close_1_inner(lref);
+    }
+
+    // -----------------------------------------------------------------------
+    // {line_delimiter, C} changes the line-split character (failing-first)
+    // -----------------------------------------------------------------------
+
+    /// After `setopts({line_delimiter, $|})`, `{packet, line}` framing splits on
+    /// `|` not `\n`. OTP 29.0.1: verified above.
+    /// `try_extract_line` must be parameterised by delimiter.
+    #[test]
+    fn packet_line_custom_delimiter_splits_on_setopts_char() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        // Listen with {packet, line, binary}; connect with same.
+        let listen_opts = list(vec![
+            Term::tuple(vec![atom_term("packet"), atom_term("line")]),
+            Term::tuple(vec![atom_term("active"), atom_term("false")]),
+            atom_term("binary"),
+        ]);
+        let lref = rref_term(&bif_listen_2_inner(int(0), listen_opts).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+
+        let connect_opts = list(vec![
+            Term::tuple(vec![atom_term("packet"), atom_term("line")]),
+            Term::tuple(vec![atom_term("active"), atom_term("false")]),
+            atom_term("binary"),
+        ]);
+        let client = rref_term(
+            &bif_connect_3_inner(atom_term("localhost"), int(port as i64), connect_opts)
+                .map(term_of)
+                .expect("connect"),
+        );
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+
+        // Change delimiter on the server socket to '|' (0x7c).
+        let delim_opt = Term::tuple(vec![atom_term("line_delimiter"), int(0x7c)]);
+        let r = bif_setopts_2_inner(server.clone(), list(vec![delim_opt]))
+            .expect("setopts must not raise");
+        assert!(
+            is_ok_atom(&r),
+            "setopts line_delimiter must return ok: {r:?}"
+        );
+
+        // Send "hello|world|" -- two pipe-delimited frames. With delimiter set to
+        // '|' both frames end at '|', so each recv returns one complete frame.
+        t_send_2(client.clone(), binary(b"hello|world|")).expect("send");
+
+        let r1 = t_recv_2(server.clone(), int(0)).expect("recv1");
+        let frame1 = expect_ok_binary(r1);
+        assert_eq!(
+            frame1, b"hello|",
+            "first frame with custom delimiter must end at '|': {frame1:?}"
+        );
+
+        let r2 = t_recv_2(server.clone(), int(0)).expect("recv2");
+        let frame2 = expect_ok_binary(r2);
+        assert_eq!(
+            frame2, b"world|",
+            "second frame must also end at '|' (custom delimiter applies to all frames): {frame2:?}"
+        );
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
+    }
+
+    // -----------------------------------------------------------------------
+    // active-N delivers {tcp_passive} after count exhaustion (failing-first)
+    // -----------------------------------------------------------------------
+
+    /// With `{active, 1}`, the reader delivers one `Data` message with
+    /// `emit_passive = true` when the counter hits zero. The scheduler then
+    /// builds and delivers `{tcp_passive, Socket}` to the owner.
+    ///
+    /// Mirrors OTP 29.0.1: after N messages the `emit_passive` flag in
+    /// `PendingDelivery` tells the scheduler to send `{tcp_passive, S}`.
+    ///
+    /// Uses `{packet, line}` framing so each `\n`-terminated send is one frame
+    /// regardless of TCP coalescing -- this makes the delivery count deterministic.
+    #[test]
+    fn active_n_exhausted_delivers_passive() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        // Open listener + server socket with {packet, line, binary} so each
+        // newline-terminated send becomes exactly one frame delivery.
+        let listen_opts = list(vec![
+            Term::tuple(vec![atom_term("packet"), atom_term("line")]),
+            atom_term("binary"),
+        ]);
+        let lref = rref_term(&bif_listen_2_inner(int(0), listen_opts).expect("listen"));
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref.clone()).expect("accept"));
+
+        let worker = pid_term(7002);
+        bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process");
+
+        // Arm active:2 (count=2), binary mode, line framing already set on listen.
+        let active_opt = Term::tuple(vec![atom_term("active"), int(2)]);
+        let so =
+            bif_setopts_2_inner(server.clone(), list(vec![active_opt])).expect("setopts active:2");
+        assert!(is_ok_atom(&so), "setopts active:2 must return ok: {so:?}");
+
+        // Send two newline-terminated lines. With {packet, line} each is one frame.
+        t_send_2(client.clone(), binary(b"hello\n")).expect("send1");
+        t_send_2(client.clone(), binary(b"world\n")).expect("send2");
+        // Third send: should NOT be delivered (socket goes passive after 2).
+        t_send_2(client.clone(), binary(b"extra\n")).expect("send3");
+
+        // Give the reader task time to process all three sends.
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(150)).await });
+
+        // Drain deliveries for our worker.
+        let deliveries: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|d| {
+                let ReprView::Pid(w) = worker.view() else {
+                    return false;
+                };
+                d.owner.inner() == w.inner()
+            })
+            .collect();
+
+        // Exactly 2 Framed deliveries: the Multi(2) counter exhausts and the
+        // emit_passive flag on the last delivery tells the scheduler to follow up
+        // with {tcp_passive, S}. The third line stays buffered in the channel
+        // (socket is now passive) and is NOT drained.
+        assert_eq!(
+            deliveries.len(),
+            2,
+            "active:2 must produce exactly 2 framed deliveries, got {:?}",
+            deliveries.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+        // First delivery: Data or Framed carrying b"hello\n", emit_passive false.
+        let is_line_frame = |msg: &socket_delivery::SocketMessage| {
+            matches!(
+                msg,
+                socket_delivery::SocketMessage::Framed { .. }
+                    | socket_delivery::SocketMessage::Data(_)
+            )
+        };
+        assert!(
+            is_line_frame(&deliveries[0].message),
+            "first delivery must be a frame: {:?}",
+            &deliveries[0].message
+        );
+        assert!(
+            !deliveries[0].emit_passive,
+            "first delivery must not have emit_passive set"
+        );
+        // Second delivery: same shape, emit_passive = true (count 1 -> 0).
+        assert!(
+            is_line_frame(&deliveries[1].message),
+            "second delivery must be a frame: {:?}",
+            &deliveries[1].message
+        );
+        assert!(
+            deliveries[1].emit_passive,
+            "second delivery (count -> 0) must have emit_passive = true"
+        );
+
+        let _ = bif_close_1_inner(client);
+        let _ = bif_close_1_inner(server);
+        let _ = bif_close_1_inner(lref);
     }
 }
