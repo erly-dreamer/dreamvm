@@ -365,3 +365,65 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
          monitor-DOWN cascade dropped it (signal_queue + mailbox both empty of it)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Registered-name send cross-scheduler (multi-scheduler K-A chunk 5d, tertiary)
+// ---------------------------------------------------------------------------
+
+/// A `Name ! Msg` (or `erlang:send(Name, Msg)`) where the registered process Q
+/// lives on a SIBLING scheduler must route the message to Q -- not raise badarg.
+///
+/// `deliver_send` resolves the registered name to Q's pid via the node-global
+/// registry (shared since chunk 5c), but then delivered it with a BARE
+/// `send_with_token` against the CALLER's per-scheduler table. At N>1, Q is
+/// sibling-owned (or mid-migration), so the bare lookup MISSES, `deliver_send`
+/// returns `Ok(None)`, and -- because the target term is an atom -- the `!`
+/// operator / `erlang:send` BIF raises `error:badarg`. This is the
+/// `erlang:send(mnesia_tm, {delete_transaction, ...}) -> badarg` crash the +S4/+S8
+/// mnesia probe hit: mnesia_tm is a registered gen_server whose pid homed on a
+/// sibling. The fix routes the name-resolved pid through the same
+/// `try_route_cross_sched` seam the bare-Pid arm already uses.
+#[test]
+fn send_to_registered_name_on_sibling_scheduler_routes_not_badarg() {
+    let (mut scheds, p, q) = two_scheds_with_pinned_pair();
+
+    // Register a name for Q on its OWN scheduler (the registry requires the pid be
+    // resident there); the shared node-global table makes it visible from sched 0.
+    let name = scheds[SCHED_P]
+        .atom_table()
+        .intern("a_named_server")
+        .unwrap();
+    scheds[SCHED_Q]
+        .process_table_mut()
+        .register_name(name.clone(), q.clone())
+        .expect("register Q under a name on its home scheduler");
+
+    // From scheduler 0's table (P's home), send to the registered name. Q is
+    // sibling-owned, so this must route cross-scheduler -- and must NOT return
+    // Ok(None) (which the BIF maps to badarg for an atom target).
+    let to_term = Term::atom_indexed(name);
+    let result =
+        scheds[SCHED_P]
+            .process_table_mut()
+            .deliver_send(&p, &to_term, Term::from(7i64), false);
+    assert!(
+        matches!(result, Ok(Some(_))),
+        "a send to a sibling-registered name must resolve + route (Ok(Some(pid))), \
+         not miss (Ok(None) -> badarg); got {result:?}"
+    );
+
+    // The message must arrive in Q's mailbox after Q's scheduler drains its inbox.
+    settle(&mut scheds[SCHED_Q]);
+    let q_proc = scheds[SCHED_Q]
+        .process_table()
+        .get(&q)
+        .expect("Q still alive on its scheduler");
+    let got = q_proc
+        .mailbox
+        .iter()
+        .any(|m| matches!(m.view(), ReprView::Int(7)));
+    assert!(
+        got,
+        "the registered-name send must reach Q's mailbox across schedulers"
+    );
+}

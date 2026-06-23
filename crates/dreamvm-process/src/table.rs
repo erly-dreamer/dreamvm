@@ -1831,14 +1831,14 @@ impl ProcessTable {
                 // generator's creation. See `localize_pid_for_lookup`.
                 let target = self.localize_pid_for_lookup(p.inner()).into_owned();
                 if target.node() == self.local_node() {
-                    if self.send_with_token(&target, msg, sender_token) {
-                        if wake_target_on_success {
-                            self.pending_wakeups.push(target.clone());
-                        }
-                        Ok(Some(target))
-                    } else {
-                        Ok(None)
-                    }
+                    // Route to the home scheduler when the target is sibling-owned
+                    // (or mid-migration), else deliver locally -- the chunk-5d seam.
+                    Ok(self.deliver_to_local_pid_routed(
+                        target,
+                        msg,
+                        sender_token,
+                        wake_target_on_success,
+                    ))
                 } else {
                     self.pending_dist_sends.push(PendingDistSend {
                         target: DistSendTarget::Pid(target),
@@ -1850,13 +1850,20 @@ impl ProcessTable {
                 }
             }
             ReprView::Atom(name_idx) => {
-                if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx)
-                    && self.send_with_token(&target_pid, msg, sender_token)
-                {
-                    if wake_target_on_success {
-                        self.pending_wakeups.push(target_pid.clone());
-                    }
-                    return Ok(Some(target_pid));
+                // A registered name resolves via the node-global registry (shared
+                // across schedulers since chunk 5c), so the resolved pid may be
+                // owned by a SIBLING scheduler. Route it through the chunk-5d seam
+                // rather than a bare local lookup -- a bare lookup missed the
+                // sibling-owned pid and returned `Ok(None)`, which the `!` / BIF
+                // site maps to `badarg` for an atom target (the
+                // `erlang:send(mnesia_tm, _) -> badarg` +S4/+S8 crash).
+                if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx) {
+                    return Ok(self.deliver_to_local_pid_routed(
+                        target_pid,
+                        msg,
+                        sender_token,
+                        wake_target_on_success,
+                    ));
                 }
                 Ok(None)
             }
@@ -1868,13 +1875,16 @@ impl ProcessTable {
                 };
                 let local_node_idx = self.atom_table.by_name(self.local_node().as_str());
                 if Some(node_idx) == local_node_idx.as_ref() {
-                    if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx)
-                        && self.send_with_token(&target_pid, msg, sender_token)
-                    {
-                        if wake_target_on_success {
-                            self.pending_wakeups.push(target_pid.clone());
-                        }
-                        return Ok(Some(target_pid));
+                    // Local `{Name, Node}`: resolve via the node-global registry and
+                    // route to the home scheduler if the pid is sibling-owned (the
+                    // same chunk-5d seam as the bare-atom arm above).
+                    if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx) {
+                        return Ok(self.deliver_to_local_pid_routed(
+                            target_pid,
+                            msg,
+                            sender_token,
+                            wake_target_on_success,
+                        ));
                     }
                 } else {
                     // Re-intern both atoms through this table so the queued
@@ -1965,6 +1975,66 @@ impl ProcessTable {
                 Ok(None)
             }
             _ => Err(SendError::BadTarget),
+        }
+    }
+
+    /// Deliver `msg` to a resolved *local-node* `target` pid, routing it to a
+    /// sibling scheduler's inbox when `target` is not owned by this table
+    /// (multi-scheduler K-A chunk 5d -- the registered-name cross-scheduler send).
+    ///
+    /// The single seam every local-node `deliver_send` arm funnels through once
+    /// it has a concrete pid (a bare `Pid` target, or a registered name / local
+    /// `{Name, Node}` resolved via the node-global registry). It mirrors the
+    /// `op_send` / `route_send` Pid routing: a self-owned target takes the direct
+    /// `send_with_token` fast path; a *sibling*-owned (or mid-migration) target is
+    /// shipped as a `CrossSchedSignal::Send` onto the home scheduler's inbox.
+    ///
+    /// Returns `Some(target)` when the message was delivered locally OR routed to
+    /// a sibling (both are "the send found its target"), so the BIF / `!` site does
+    /// NOT raise `badarg` for a registered name whose process lives on a sibling --
+    /// the `erlang:send(mnesia_tm, _) -> badarg` crash on the +S4/+S8 mnesia probe.
+    /// Returns `None` only when the target is genuinely gone (dead pid) -- BEAM's
+    /// silent drop for a Pid, the `badarg`-raising miss for a bare-atom name.
+    ///
+    /// At N=1 (no cross-scheduler outbox) `home_is_local` is always true for a
+    /// local-node pid, so this is the bare `send_with_token` it was before --
+    /// byte-identical.
+    fn deliver_to_local_pid_routed(
+        &mut self,
+        target: ErlPid,
+        msg: Term,
+        token: Option<SeqTraceToken>,
+        wake_target_on_success: bool,
+    ) -> Option<ErlPid> {
+        // Sibling-owned (or mid-migration): route onto the home scheduler's inbox.
+        // `try_route_cross_sched` re-checks residency + the home resolver and only
+        // routes when the target is genuinely owned elsewhere; it returns `false`
+        // at N=1 (no outbox) and for a self-owned target, so we fall through to the
+        // local delivery below. The transient must be heap-independent (it crosses
+        // a scheduler thread): the receiver re-copies it into the target's arena on
+        // delivery (the same C4 seam `route_send` / `op_send` use for Pid sends).
+        if !self.home_is_local(&target) {
+            #[cfg(feature = "unsafe-arena")]
+            let transient = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
+            #[cfg(not(feature = "unsafe-arena"))]
+            let transient = msg.clone();
+            if self.try_route_cross_sched(CrossSchedSignal::Send {
+                target: Pid::new(target.clone()),
+                msg: transient,
+            }) {
+                // The receiving scheduler wakes its own target on drain; nothing to
+                // push onto our `pending_wakeups` (the target is not in our table).
+                return Some(target);
+            }
+        }
+        // Self-owned (or N=1): deliver into the local mailbox / signal queue.
+        if self.send_with_token(&target, msg, token) {
+            if wake_target_on_success {
+                self.pending_wakeups.push(target.clone());
+            }
+            Some(target)
+        } else {
+            None
         }
     }
 
