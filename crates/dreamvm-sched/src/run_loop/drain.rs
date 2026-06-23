@@ -706,6 +706,28 @@ impl Scheduler {
                 }
                 return;
             }
+            // Migration mailbox-strand (K-A chunk 5d): the target's home IS this
+            // scheduler (the override names us, or the pure resolver does), but the
+            // records are NOT yet resident -- a `Migrate` handoff is in flight TO
+            // us and lost the inbox race to this deliverable signal. The victim
+            // publishes the override (`pid -> us`) BEFORE routing the `Migrate`, so
+            // a replier could resolve us and enqueue its reply ahead of the records'
+            // arrival. Applying it now would `send` against an absent pid and DROP
+            // it (the caller then waits out the gen_server:call timeout). Instead,
+            // BUFFER it: `install_migration` flushes the buffer (in arrival order)
+            // the instant the records seat, so the reply lands in the freshly
+            // installed mailbox. The discriminator is precise: a buffered signal is
+            // one whose target the override homes HERE but is absent -- which only
+            // happens during an inbound migration (the override is scrubbed at exit,
+            // so a genuinely-dead pid has no override -> it takes the pure resolver
+            // and, if that names us, falls through below to the OTP dead-pid no-op).
+            if self.is_inbound_migration_target(&target) {
+                self.pending_migration_arrivals
+                    .entry(target)
+                    .or_default()
+                    .push(signal);
+                return;
+            }
         }
         self.apply_local_cross_sched_signal(signal);
     }
@@ -718,6 +740,30 @@ impl Scheduler {
             signal,
             CrossSchedSignal::Migrate(_) | CrossSchedSignal::MigrateRequest { .. }
         )
+    }
+
+    /// Whether `target` is a process mid-migration TO this scheduler whose
+    /// `Migrate` handoff has not yet installed the records (multi-scheduler K-A
+    /// chunk 5d -- the migration mailbox-strand discriminator).
+    ///
+    /// True iff the migration override homes `target` on THIS scheduler yet the
+    /// records are not (yet) resident in this table. The override is published by
+    /// the victim ONLY when it actually routes a `Migrate` handoff toward us, and
+    /// scrubbed at process exit -- so an override entry naming this home for an
+    /// absent pid is exactly "a `Migrate` for this pid is in flight to us." A
+    /// genuinely-dead pid has no override entry (exit scrubbed it), so it is NOT an
+    /// inbound-migration target and the deliverable signal for it takes OTP's
+    /// dead-process no-op instead of being buffered. The caller has already
+    /// confirmed `home_is_local(target)` is true (the home check that gates the
+    /// buffer), so this only adds the residency + override-direction refinement.
+    fn is_inbound_migration_target(&self, target: &ErlPid) -> bool {
+        // Residency-first: a resident target is delivered locally (never buffered).
+        if self.table.owns(target) {
+            return false;
+        }
+        // Absent + the override homes it here -> an inbound `Migrate` is pending.
+        self.env.migration_override.get(target) == self.table.cross_sched_home()
+            && self.table.cross_sched_home().is_some()
     }
 
     /// Wake the scheduler that now owns `target` after a forward-on-miss re-route,
@@ -1287,7 +1333,22 @@ impl Scheduler {
         // freshly-arrived process pinned-by-recency (it cannot be re-stolen for
         // STEAL_COOLDOWN_SLOTS), breaking the steal-back ping-pong.
         self.pool
-            .install_migrated(key, *task, runnable, self.slot_clock);
+            .install_migrated(key.clone(), *task, runnable, self.slot_clock);
+        // Migration mailbox-strand flush (K-A chunk 5d): any deliverable signal
+        // that raced ahead of this handoff (a reply the replier routed to us the
+        // instant the override named us, before the records arrived) was buffered
+        // in `pending_migration_arrivals` rather than dropped against the absent
+        // pid. The records are now seated, so re-apply the buffered signals in
+        // arrival order -- they deliver into the freshly installed mailbox / signal
+        // queue, closing the strand that otherwise stalled a cross-scheduler
+        // gen_server:call to its timeout. A `Send` reply that unparks the now-local
+        // process goes through the same `apply_local_cross_sched_signal` it would
+        // have taken had it not lost the race, so the wakeup + FIFO are preserved.
+        if let Some(buffered) = self.pending_migration_arrivals.remove(&key) {
+            for signal in buffered {
+                self.apply_local_cross_sched_signal(signal);
+            }
+        }
         // M2: count the migration (the fairness oracle asserts a bounded ceiling;
         // a livelocking steal policy would blow it).
         self.env

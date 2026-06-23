@@ -504,6 +504,34 @@ pub struct Scheduler {
     /// `other` remainder at flush. Reset whenever msacc is found disabled so a
     /// re-enable starts a fresh cycle.
     msacc_cycle_start: Option<std::time::Instant>,
+
+    /// Cross-scheduler signals that arrived for a pid mid-migration TO this
+    /// scheduler before its `Migrate` handoff installed the records
+    /// (multi-scheduler K-A chunk 5d -- the migration mailbox-strand fix).
+    ///
+    /// The victim publishes the override (`pid -> thief_home`) BEFORE it routes
+    /// the `Migrate` handoff, so the instant the override is visible a replier
+    /// resolves `pid`'s home to THIS scheduler and routes its reply
+    /// (`CrossSchedSignal::Send`, or any deliverable signal) straight onto this
+    /// inbox. That reply and the `Migrate` are then both in flight from two
+    /// different senders; when the reply wins the inbox merge it is drained while
+    /// `pid` is not yet resident here. `home_is_local(pid)` is `true` (the
+    /// override names this home and this IS the home), so forward-on-miss does not
+    /// re-route it -- and a bare `send` against the absent pid would DROP it (the
+    /// caller then waits out the `gen_server:call` timeout).
+    ///
+    /// Instead the drain BUFFERS such a signal here, keyed by the in-flight pid,
+    /// and [`Self::install_migration`] flushes the buffer in arrival order the
+    /// instant the `Migrate` seats the records -- so the reply lands in the freshly
+    /// installed mailbox / signal queue instead of being stranded. The buffer is
+    /// drained on every install, and an override is only published when a `Migrate`
+    /// is actually routed (and scrubbed at exit), so a buffered signal always has a
+    /// matching install to flush it -- it cannot leak.
+    ///
+    /// Empty at N=1 (no outbox, nothing migrates) and on any scheduler with no
+    /// in-flight inbound migration, so the no-migration path pays one
+    /// `HashMap::is_empty` check per drained forwardable signal and never allocates.
+    pending_migration_arrivals: HashMap<ErlPid, Vec<CrossSchedSignal>>,
 }
 
 impl Scheduler {
@@ -654,6 +682,7 @@ impl Scheduler {
             spawn_placement_cursor: 0,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
+            pending_migration_arrivals: HashMap::new(),
         };
         sched.register_socket_delivery_waker();
         sched
@@ -724,6 +753,7 @@ impl Scheduler {
             spawn_placement_cursor: id.get() as u64,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
+            pending_migration_arrivals: HashMap::new(),
         };
         sched.register_socket_delivery_waker();
         sched

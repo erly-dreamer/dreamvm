@@ -1,6 +1,6 @@
 //! Loom concurrency harnesses for cross-table process migration (multi-scheduler
 //! M1) -- harness #1 (handoff no-loss), #6 (FIFO flush), #override (directory
-//! consistency).
+//! consistency), #strand (migration mailbox-strand, K-A chunk 5d).
 //!
 //! Activated by `cfg(loom)`; not compiled or run during a normal `cargo test`:
 //!
@@ -242,6 +242,142 @@ fn override_directory_read_sees_old_or_new_home_never_torn() {
             ov.get(pid.inner()),
             Some(NEW_HOME),
             "post-publish, the override names the new home"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Harness #strand: migration mailbox-strand (K-A chunk 5d).
+//
+// The bug: when P migrates to its new home T, the victim publishes the override
+// (P -> T) BEFORE routing the Migrate handoff onto T's inbox. So a replier
+// resolving home_of(P) = T routes its reply (a `Send` for P) onto T's inbox
+// concurrently with the `Migrate` handoff. The two arrive in EITHER order on T's
+// single inbox. When the `Send` is drained ahead of the `Migrate` (P not yet
+// installed), a bare apply DROPS it.
+//
+// The fix (modelled here): T's drain BUFFERS a `Send` whose target is not yet
+// resident (an inbound-migration arrival) and flushes the buffer the instant the
+// `Migrate` installs the records. This harness models T's drain over the inbox
+// channel + a residency set + the pending-arrivals buffer, and asserts the reply
+// is delivered under EVERY interleaving of the two producers and the drain --
+// never stranded.
+//
+// Loom models the transport (the cross-sched inbox `Channel`) and the drain's
+// buffer/flush logic; the actual `Process`/`Task` records are opaque (mirroring
+// harness #1). The invariant under test is purely the order-independence of the
+// buffer+flush against the inbox merge race.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn migration_strand_reply_delivered_regardless_of_inbox_merge_order() {
+    use std::collections::{HashMap, HashSet};
+
+    loom::model(|| {
+        // T's single cross-sched inbox. Both the reply Send and the Migrate
+        // handoff for pid 77 are routed onto it from two different sender threads.
+        let (t_tx, t_rx) = Channel::<CrossSchedSignal>::new();
+        let tx_replier = t_tx.clone();
+        let tx_victim = t_tx.clone();
+
+        // The replier routes the reply Send for P (resolved home_of(P) = T).
+        let replier = loom::thread::spawn(move || tx_replier.send(send_sig(77, 99)));
+        // The victim routes the Migrate handoff for P onto T.
+        let victim = loom::thread::spawn(move || tx_victim.send(migrate_sig(77)));
+
+        // T drains its inbox and applies each signal through the chunk-5d
+        // buffer/flush model: a Send for an absent pid is buffered; a Migrate
+        // installs the pid AND flushes its buffered sends.
+        let drainer = loom::thread::spawn(move || {
+            // Drain in (possibly several) sweeps until both producers are done
+            // and the inbox is empty -- mirrors the scheduler draining across
+            // slots until quiescent.
+            let mut resident: HashSet<u32> = HashSet::new();
+            let mut buffer: HashMap<u32, Vec<i64>> = HashMap::new();
+            let mut delivered: Vec<i64> = Vec::new();
+
+            let sweep = |signals: Vec<CrossSchedSignal>,
+                         resident: &mut HashSet<u32>,
+                         buffer: &mut HashMap<u32, Vec<i64>>,
+                         delivered: &mut Vec<i64>| {
+                for sig in signals {
+                    match sig {
+                        CrossSchedSignal::Send { target, msg } => {
+                            let pid = target.inner().id();
+                            let n = match msg.view() {
+                                ReprView::Int(i) => i,
+                                other => panic!("expected Int, got {other:?}"),
+                            };
+                            if resident.contains(&pid) {
+                                delivered.push(n); // already installed: deliver.
+                            } else {
+                                buffer.entry(pid).or_default().push(n); // strand: buffer.
+                            }
+                        }
+                        CrossSchedSignal::Migrate(p) => {
+                            let pid = p.0.target_pid().inner().id();
+                            resident.insert(pid); // records installed.
+                            if let Some(pending) = buffer.remove(&pid) {
+                                delivered.extend(pending); // flush buffered sends.
+                            }
+                        }
+                        other => panic!("unexpected signal {other:?}"),
+                    }
+                }
+            };
+
+            // Two sweeps cover the worst case (one signal observed per sweep when
+            // the producers and drain fully interleave); the final post-join sweep
+            // below catches anything still queued.
+            sweep(t_rx.drain(), &mut resident, &mut buffer, &mut delivered);
+            sweep(t_rx.drain(), &mut resident, &mut buffer, &mut delivered);
+            (t_rx, resident, buffer, delivered)
+        });
+
+        replier.join().expect("replier panicked");
+        victim.join().expect("victim panicked");
+        let (t_rx, mut resident, mut buffer, mut delivered) =
+            drainer.join().expect("drainer panicked");
+
+        // Final sweep after both producers joined: drain anything still queued and
+        // apply it (the scheduler's later slots).
+        for sig in t_rx.drain() {
+            match sig {
+                CrossSchedSignal::Send { target, msg } => {
+                    let pid = target.inner().id();
+                    let n = match msg.view() {
+                        ReprView::Int(i) => i,
+                        other => panic!("expected Int, got {other:?}"),
+                    };
+                    if resident.contains(&pid) {
+                        delivered.push(n);
+                    } else {
+                        buffer.entry(pid).or_default().push(n);
+                    }
+                }
+                CrossSchedSignal::Migrate(p) => {
+                    let pid = p.0.target_pid().inner().id();
+                    resident.insert(pid);
+                    if let Some(pending) = buffer.remove(&pid) {
+                        delivered.extend(pending);
+                    }
+                }
+                other => panic!("unexpected signal {other:?}"),
+            }
+        }
+
+        assert!(t_rx.is_empty(), "inbox empty after the final sweep");
+        // The migration installed P, and the reply was delivered exactly once --
+        // never stranded in the buffer, never dropped, under any interleaving.
+        assert!(resident.contains(&77), "the Migrate must install P");
+        assert!(
+            buffer.values().all(|v| v.is_empty()),
+            "no reply left stranded in the pending-arrivals buffer"
+        );
+        assert_eq!(
+            delivered,
+            vec![99],
+            "the reply reaches P exactly once regardless of inbox merge order"
         );
     });
 }

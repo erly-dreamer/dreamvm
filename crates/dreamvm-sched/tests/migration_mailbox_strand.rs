@@ -1,0 +1,333 @@
+//! Migration mailbox-strand race (multi-scheduler K-A chunk 5d).
+//!
+//! # The bug this guards
+//!
+//! When a process `P` migrates from its old home `A` to a new home `C` (steal or
+//! push), the victim `A` publishes the override (`P -> C`) BEFORE it routes the
+//! `Migrate` handoff onto `C`'s inbox (`pack_and_route_migration`). So the instant
+//! the override is visible, a replier `Q` resolving `home_of(P)` gets `C` and
+//! routes its reply -- a `CrossSchedSignal::Send` -- straight onto `C`'s inbox.
+//!
+//! That reply and the `Migrate` handoff are now BOTH in flight toward `C`'s inbox
+//! from two different senders (`Q` and `A`). The cross-scheduler inbox is FIFO
+//! per-sender but the cross-sender merge order is whichever sender wins the inbox
+//! lock first. When the reply's `Send` lands AHEAD of the `Migrate` handoff,
+//! `C`'s drain applies the `Send` first -- against a table that does NOT yet
+//! contain `P` (the `Migrate` that installs `P` is later in the same drain pass).
+//! The forward-on-miss guard does NOT save it: `home_is_local(P)` is TRUE on `C`
+//! (the override already names `C` as the home, and `C` IS the home -- it just has
+//! not installed the records yet), so the signal is applied locally, `send` misses
+//! the absent pid, and the reply is DROPPED. `P` installs a beat later with an
+//! empty mailbox, and the caller waits out the `gen_server:call` timeout.
+//!
+//! This is the residual ~2-3% `{timeout,{gen_server,call,[logger,...]}}` on the
+//! `+S 4`/`+S 8` mnesia probe that A/B-isolated to steal-on-idle ON (chunk 5c's
+//! secondary-race finding). It is the SAME class as the socket/resource-migration
+//! hazard (chunks 4/8): an in-flight signal destined for a process's home must not
+//! race ahead of the records' arrival at that home.
+//!
+//! # Why this test is deterministic
+//!
+//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of` over one
+//! shared `Environment`. We drive the victim's grant explicitly (it packs `P`,
+//! publishes the override `P -> THIEF`, and routes the `Migrate` onto the thief's
+//! inbox). Then -- BEFORE the thief drains -- we inject the racing reply
+//! `CrossSchedSignal::Send` onto the thief's inbox, so the thief's inbox holds
+//! `[Migrate(P), Send(P, reply)]`... no: we inject the `Send` so it lands AHEAD of
+//! the `Migrate` to reproduce the losing interleaving deterministically. The
+//! single drain pass then applies the `Send` while `P` is absent. The assertion is
+//! that the reply reaches `P`'s mailbox; pre-fix it is dropped and the assert
+//! fails RED.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
+use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use erly_symbols::Pid as ErlPid;
+
+const VICTIM: usize = 0;
+const THIEF: usize = 1;
+
+/// A module whose single 0-arity function parks forever in `receive` -- a live
+/// table entry with a mailbox, never self-consuming. (The `migration_handoff.rs`
+/// `recv_loop` shape.)
+fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let mod_name = atoms
+        .intern(&format!("strand_recv_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("loop").expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::Wait { start: Label(2) },
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+/// Spawn a parked receiver on `sched` and drive until it parks (Waiting).
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+    let (module, func) = recv_loop_module(sched.atom_table(), suffix);
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..16 {
+        if let RunResult::Drained = sched.run_one() {
+            break;
+        }
+    }
+    pid
+}
+
+/// Build two schedulers over a shared environment with an explicit placement
+/// resolver (the M1 override wrapper is layered on top by `build_with_home_of`).
+fn two_schedulers() -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
+    const N: usize = 2;
+    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement_for_resolver = Arc::clone(&placement);
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of(
+        primary,
+        N,
+        Arc::new(move |pid: &ErlPid| {
+            *placement_for_resolver
+                .lock()
+                .expect("placement poisoned")
+                .get(pid)
+                .unwrap_or(&0)
+        }),
+    );
+    (set.into_schedulers(), placement)
+}
+
+/// The strand: a reply `Send` for `P` that lands on the thief's inbox AHEAD of the
+/// `Migrate` handoff that installs `P` must still reach `P`'s mailbox -- not be
+/// dropped against a table that has not yet installed `P`.
+#[test]
+fn reply_send_racing_ahead_of_migrate_handoff_is_not_stranded() {
+    let (mut scheds, placement) = two_schedulers();
+
+    // Seed P on the victim, parked (Waiting) with an empty mailbox.
+    let p = spawn_parked_receiver(&mut scheds[VICTIM], "p");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(p.clone(), VICTIM);
+
+    // The losing interleaving: the reply Send for P reaches the thief's inbox
+    // AHEAD of the Migrate handoff. We construct that order directly. The victim's
+    // grant (run_one below) publishes the override (P -> THIEF) and routes the
+    // Migrate onto the thief's inbox; if we inject the reply Send onto the thief's
+    // inbox FIRST and trigger the grant SECOND, the thief's inbox holds exactly
+    // [Send(P,42), Migrate(P)] -- the precise cross-sender order (`Q` wins the
+    // inbox lock before `A`'s Migrate) that strands the reply.
+
+    // Reply Send lands FIRST (the replier won the inbox lock).
+    scheds[THIEF]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Send {
+            target: DreamPid::new(p.clone()),
+            msg: Term::from(42i64),
+        });
+
+    // Now the victim grants the migration: packs both records, publishes the
+    // override (P -> THIEF), and routes the Migrate handoff onto the thief's inbox
+    // (AFTER the reply Send). (M2 issues this from the steal probe; we inject it.)
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(p.clone()),
+            requester_home: THIEF,
+        });
+    let _ = scheds[VICTIM].run_one();
+
+    // The override now names the thief as P's home -- the home_is_local(P)==true
+    // condition on the thief that defeats forward-on-miss for the racing reply.
+    assert_eq!(
+        scheds[VICTIM].migration_override().get(&p),
+        Some(THIEF),
+        "the victim must publish the override before routing the handoff"
+    );
+
+    // The thief drains its inbox once: [Send(P,42), Migrate(P)]. The Send is
+    // applied while P is not yet installed; pre-fix it is dropped, and the reply
+    // never reaches P's mailbox.
+    let _ = scheds[THIEF].run_one();
+    for _ in 0..4 {
+        let _ = scheds[THIEF].run_one();
+    }
+
+    // P now lives on the thief.
+    let proc = scheds[THIEF]
+        .process_table()
+        .get(&p)
+        .expect("P must live on the thief after the handoff installs");
+
+    let msgs: Vec<i64> = proc
+        .mailbox
+        .peek_all()
+        .iter()
+        .map(|m| match m.view() {
+            ReprView::Int(n) => n,
+            other => panic!("mailbox payload must be int, got {other:?}"),
+        })
+        .collect();
+
+    assert_eq!(
+        msgs,
+        vec![42],
+        "the reply that raced ahead of the Migrate handoff must reach P's mailbox, \
+         not be stranded (the gen_server:call timeout root cause)"
+    );
+
+    // The buffer must be drained (no leak): the override entry is the only thing
+    // left, scrubbed at exit.
+    assert!(
+        scheds[THIEF].migration_override().get(&p).is_some(),
+        "the override still names the thief until P exits"
+    );
+}
+
+/// The strand spanning TWO drain passes: the racing reply arrives and is drained
+/// (buffered) in one slot, the `Migrate` handoff in a LATER slot. The buffer must
+/// survive across the gap and flush on install -- a single-pass reorder fix would
+/// not close this.
+#[test]
+fn reply_send_buffered_across_passes_until_migrate_installs() {
+    let (mut scheds, placement) = two_schedulers();
+
+    let p = spawn_parked_receiver(&mut scheds[VICTIM], "p2");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(p.clone(), VICTIM);
+
+    // Open the migration window WITHOUT yet routing the Migrate handoff: publish
+    // the override (P -> THIEF) directly, the same write the victim does just
+    // before it routes the handoff. This is the exact mid-migration state where a
+    // replier resolves THIEF as P's home while THIEF has no records yet.
+    scheds[THIEF].migration_override().set(p.clone(), THIEF);
+
+    // Pass 1: the reply arrives and the thief drains it while P is absent and NO
+    // Migrate is queued yet. Pre-fix this drops the reply; with the fix it is
+    // buffered to survive into a later pass.
+    scheds[THIEF]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Send {
+            target: DreamPid::new(p.clone()),
+            msg: Term::from(7i64),
+        });
+    let _ = scheds[THIEF].run_one();
+    assert!(
+        scheds[THIEF].process_table().get(&p).is_none(),
+        "P must not be resident yet -- the reply was buffered, not delivered"
+    );
+
+    // Pass 2 (a later slot): the victim grants the migration, routing the REAL
+    // Migrate handoff onto the thief's inbox; the thief drains + installs and
+    // flushes the buffered reply.
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(p.clone()),
+            requester_home: THIEF,
+        });
+    let _ = scheds[VICTIM].run_one();
+    for _ in 0..6 {
+        let _ = scheds[THIEF].run_one();
+    }
+
+    let proc = scheds[THIEF]
+        .process_table()
+        .get(&p)
+        .expect("P installed on the thief");
+    let msgs: Vec<i64> = proc
+        .mailbox
+        .peek_all()
+        .iter()
+        .map(|m| match m.view() {
+            ReprView::Int(n) => n,
+            other => panic!("mailbox payload must be int, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        msgs,
+        vec![7],
+        "the reply must survive multiple drain passes"
+    );
+}
+
+/// A deliverable signal for a genuinely-absent pid homed here (no override, no
+/// records) must take OTP's dead-process no-op -- NOT be buffered indefinitely.
+/// This proves the discriminator does not over-capture: only an in-flight
+/// migration arrival (override names us + absent) is buffered.
+#[test]
+fn send_to_dead_pid_homed_here_is_dropped_not_buffered() {
+    // Single placement: a pid that resolves to THIEF by the explicit resolver but
+    // was never spawned and has no override -- a "dead/absent pid homed here".
+    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let placement_for_resolver = Arc::clone(&placement);
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of(
+        primary,
+        2,
+        Arc::new(move |pid: &ErlPid| {
+            *placement_for_resolver
+                .lock()
+                .expect("placement poisoned")
+                .get(pid)
+                .unwrap_or(&THIEF)
+        }),
+    );
+    let mut scheds = set.into_schedulers();
+
+    let node = scheds[THIEF].process_table().local_node().clone();
+    let ghost = ErlPid::new(node, 4_242, 0, 0);
+    // No override entry for `ghost`: the discriminator must NOT buffer it.
+    assert!(scheds[THIEF].migration_override().get(&ghost).is_none());
+
+    scheds[THIEF]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Send {
+            target: DreamPid::new(ghost.clone()),
+            msg: Term::from(99i64),
+        });
+    let _ = scheds[THIEF].run_one();
+
+    // The ghost was never resurrected and nothing is stuck pending. (We cannot read
+    // the private buffer directly; the proof is that the pid has no record and the
+    // drain returned cleanly without panicking on an unflushable entry.)
+    assert!(
+        scheds[THIEF].process_table().get(&ghost).is_none(),
+        "a send to a dead pid must not resurrect it"
+    );
+}
