@@ -62,6 +62,7 @@ use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
+use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
 use crate::process::{ExitStatusReason, Process, ProcessStatus, SeqTraceToken, SpawnOpts};
 use crate::signal_queue::Signal;
@@ -1173,23 +1174,27 @@ pub struct ProcessTable {
 
     /// Local name registry: atom name -> pid-or-port.
     ///
-    /// Implements `erlang:register/2`, `erlang:whereis/1`,
-    /// `erlang:unregister/1`, and `erlang:registered/0` per OTP
-    /// `erts/emulator/beam/register.c`. OTP `erts_register_name` accepts a
-    /// pid OR a port, so the value is a [`RegName`], not a bare pid.
+    /// Node-global registered-name registry backing `erlang:register/2`,
+    /// `erlang:whereis/1`, `erlang:unregister/1`, and `erlang:registered/0`
+    /// per OTP `erts/emulator/beam/register.c`. OTP `erts_register_name`
+    /// accepts a pid OR a port, so values are [`RegName`], not bare pids.
     ///
     /// Distinct from `dreamvm-node::reg_names`, which handles distributed
-    /// REG_SEND routing. This registry is strictly local and enforces:
+    /// REG_SEND routing.
+    ///
+    /// SHARED across all sibling `ProcessTable`s in the VM (`Arc<RwLock<_>>`):
+    /// BEAM's registered-name namespace is a single node-global hash table, not
+    /// a per-scheduler view. A name registered by a process homed on one
+    /// scheduler must be visible to a `whereis` on any other scheduler. At N=1
+    /// the single table owns it outright; at N>1 `Scheduler::new_sibling`
+    /// installs the primary's handle so every table reads/writes one registry
+    /// under the lock. The whole register check-then-insert holds the write
+    /// lock, so the read-modify-write is atomic across scheduler threads (K-A
+    /// chunk 5c: the per-scheduler split was the kernel/mnesia startup-burst
+    /// `{noproc}` race). Enforces the same two invariants:
     /// - A name may be held by at most one live target at a time.
     /// - A target may hold at most one registered name at a time.
-    name_to_id: HashMap<AtomIndex, RegName>,
-
-    /// Reverse name registry: pid-or-port -> atom name.
-    ///
-    /// Used to enforce the single-name-per-target invariant (`erlang:register`
-    /// raises `badarg` if the target already has a registered name), and to
-    /// clean up on process exit without a full scan of `name_to_id`.
-    id_to_name: HashMap<RegName, AtomIndex>,
+    name_registry: SharedNameRegistry,
 
     /// Per-node timer wheel backing `erlang:start_timer/3,4`,
     /// `erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`.
@@ -1344,8 +1349,7 @@ impl ProcessTable {
             monitor_tags: HashMap::new(),
             dist_spawn_reply_state: HashMap::new(),
             dist_spawn_abandoned: std::collections::HashSet::new(),
-            name_to_id: HashMap::new(),
-            id_to_name: HashMap::new(),
+            name_registry: crate::name_registry::new_shared(),
             timers: TimerWheel::new(),
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             max_processes: Self::DEFAULT_MAX_PROCESSES,
@@ -1393,8 +1397,7 @@ impl ProcessTable {
             monitor_tags: HashMap::new(),
             dist_spawn_reply_state: HashMap::new(),
             dist_spawn_abandoned: std::collections::HashSet::new(),
-            name_to_id: HashMap::new(),
-            id_to_name: HashMap::new(),
+            name_registry: crate::name_registry::new_shared(),
             timers,
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             max_processes: Self::DEFAULT_MAX_PROCESSES,
@@ -1710,9 +1713,11 @@ impl ProcessTable {
     /// (the `exit_to` family at `DREAM_LOG=dreamvm_*::exit_to=trace`)
     /// that want to surface a human-readable label for a target process.
     pub fn registered_name(&self, pid: &ErlPid) -> Option<erly_symbols::Atom> {
-        self.id_to_name
-            .get(&RegName::Pid(pid.clone()))
-            .and_then(|idx| self.atom_table.by_index(idx.clone()))
+        self.name_registry
+            .read()
+            .expect("name registry poisoned")
+            .name_of(&RegName::Pid(pid.clone()))
+            .and_then(|idx| self.atom_table.by_index(idx))
             .and_then(|s| erly_symbols::Atom::from_utf8(s.as_bytes()).ok())
     }
 
@@ -3626,26 +3631,25 @@ impl ProcessTable {
         if tracing::enabled!(target: "dreamvm_process::exit_to", tracing::Level::TRACE)
             && let Ok(target) = std::env::var("DREAMVM_TRACE_EXIT_TO")
         {
+            let names = self.name_registry.read().expect("name registry poisoned");
             let matches: Vec<ErlPid> = links
                 .iter()
                 .filter(|link_pid| {
-                    self.id_to_name
-                        .get(&RegName::Pid((*link_pid).clone()))
+                    names
+                        .name_of(&RegName::Pid((*link_pid).clone()))
                         .map(|n| n.atom().as_str() == target.as_str())
                         .unwrap_or(false)
                 })
                 .cloned()
                 .collect();
             if !matches.is_empty() {
-                let from_label = self
-                    .id_to_name
-                    .get(&RegName::Pid(pid.clone()))
+                let from_label = names
+                    .name_of(&RegName::Pid(pid.clone()))
                     .map(|n| format!("{pid:?}:{}", n.atom().as_str()))
                     .unwrap_or_else(|| format!("{pid:?}"));
                 for link_pid in &matches {
-                    let to_label = self
-                        .id_to_name
-                        .get(&RegName::Pid(link_pid.clone()))
+                    let to_label = names
+                        .name_of(&RegName::Pid(link_pid.clone()))
                         .map(|n| format!("{link_pid:?}:{}", n.atom().as_str()))
                         .unwrap_or_else(|| format!("{link_pid:?}"));
                     tracing::trace!(
@@ -3877,11 +3881,12 @@ impl ProcessTable {
         //
         // OTP: `erl_process.c::erts_continue_exit_process` calls
         // `erts_unregister_name` (via `unregister_process`) which clears
-        // `proc->common.u.alive.reg`. We mirror this with a reverse-lookup
-        // via `id_to_name` to avoid a full scan of `name_to_id`.
-        if let Some(name) = self.id_to_name.remove(&RegName::Pid(pid.clone())) {
-            self.name_to_id.remove(&name);
-        }
+        // `proc->common.u.alive.reg`. The shared node-global registry frees
+        // the entry by reverse-lookup so no full scan is needed.
+        self.name_registry
+            .write()
+            .expect("name registry poisoned")
+            .unregister_id(&RegName::Pid(pid.clone()));
 
         // Drain alias_table entries owned by the dying process.
         //
@@ -3978,9 +3983,10 @@ impl ProcessTable {
         }
 
         // Unregister any name held by the halting process.
-        if let Some(name) = self.id_to_name.remove(&RegName::Pid(pid.clone())) {
-            self.name_to_id.remove(&name);
-        }
+        self.name_registry
+            .write()
+            .expect("name registry poisoned")
+            .unregister_id(&RegName::Pid(pid.clone()));
 
         // Drain alias_table entries owned by the halting process (same reason
         // as in exit_process: prevents stale dead-pid entries accumulating).
@@ -4060,20 +4066,17 @@ impl ProcessTable {
     /// Shared registration body for pid-or-port targets.
     ///
     /// Enforces the two BEAM invariants common to both: a name is held by at
-    /// most one target, and a target holds at most one name.
+    /// most one target, and a target holds at most one name. The check-then-
+    /// insert runs under one write lock on the shared node-global registry, so
+    /// it is atomic across scheduler threads.
     fn register_id(&mut self, name: AtomIndex, id: RegName) -> Result<(), NameRegError> {
-        if self.name_to_id.contains_key(&name) {
-            return Err(NameRegError::NameAlreadyRegistered);
-        }
-        if self.id_to_name.contains_key(&id) {
-            return Err(NameRegError::PidAlreadyNamed);
-        }
-        self.name_to_id.insert(name.clone(), id.clone());
-        self.id_to_name.insert(id, name);
-        Ok(())
+        self.name_registry
+            .write()
+            .expect("name registry poisoned")
+            .register(name, id)
     }
 
-    /// Unregister a name from the local name table.
+    /// Unregister a name from the node-global name registry.
     ///
     /// Returns `true` if the name was present and removed; `false` if the
     /// name was not registered.
@@ -4082,12 +4085,10 @@ impl ProcessTable {
     /// `badarg` when the name is not registered (the BIF layer, not this
     /// method, is responsible for converting `false` to `badarg`).
     pub fn unregister_name(&mut self, name: &AtomIndex) -> bool {
-        if let Some(id) = self.name_to_id.remove(name) {
-            self.id_to_name.remove(&id);
-            true
-        } else {
-            false
-        }
+        self.name_registry
+            .write()
+            .expect("name registry poisoned")
+            .unregister(name)
     }
 
     /// Look up the target (pid or port) registered under `name`.
@@ -4099,15 +4100,21 @@ impl ProcessTable {
     /// `am_undefined` when the name is not in the hash table. The BIF layer
     /// (`bif.c::whereis_1`) converts `None` to the atom `undefined`.
     pub fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
-        self.name_to_id.get(name).cloned()
+        self.name_registry
+            .read()
+            .expect("name registry poisoned")
+            .whereis(name)
     }
 
     /// Look up the name registered by `pid`, if any.
     ///
     /// Used by `process_info/2` with key `registered_name` and by the
-    /// exit cleanup path to avoid a scan of `name_to_id`.
+    /// exit cleanup path to avoid a scan of the forward map.
     pub fn name_of_pid(&self, pid: &ErlPid) -> Option<AtomIndex> {
-        self.id_to_name.get(&RegName::Pid(pid.clone())).cloned()
+        self.name_registry
+            .read()
+            .expect("name registry poisoned")
+            .name_of(&RegName::Pid(pid.clone()))
     }
 
     /// All currently-registered names, order unspecified.
@@ -4115,7 +4122,29 @@ impl ProcessTable {
     /// OTP citation: `register.c::registered_0` -- walks the hash table
     /// and builds a list of all registered atom names.
     pub fn registered_names(&self) -> Vec<AtomIndex> {
-        self.name_to_id.keys().cloned().collect()
+        self.name_registry
+            .read()
+            .expect("name registry poisoned")
+            .names()
+    }
+
+    /// Clone the shared node-global name-registry handle.
+    ///
+    /// `Scheduler::new_sibling` installs the primary's handle into each sibling
+    /// table via [`Self::set_name_registry`] so all N tables share one
+    /// registry. Also exposed for tests asserting the share is real.
+    pub fn name_registry_handle(&self) -> SharedNameRegistry {
+        Arc::clone(&self.name_registry)
+    }
+
+    /// Replace this table's name-registry handle with a shared one.
+    ///
+    /// Called once at sibling construction, before any BEAM code runs, so the
+    /// freshly-created sibling table joins the primary's node-global registry
+    /// instead of keeping its own empty one. A no-op-equivalent at N=1 (the
+    /// single table keeps the registry it was constructed with).
+    pub fn set_name_registry(&mut self, registry: SharedNameRegistry) {
+        self.name_registry = registry;
     }
 
     // -----------------------------------------------------------------------
@@ -4131,10 +4160,10 @@ impl ProcessTable {
     /// ProcessInfo`.
     pub fn process_snapshot(&self) -> Vec<ProcessSnapshot> {
         let mut out = Vec::with_capacity(self.processes.len());
+        let names = self.name_registry.read().expect("name registry poisoned");
         for (pid, proc) in &self.processes {
-            let registered_name = self
-                .id_to_name
-                .get(&RegName::Pid(pid.clone()))
+            let registered_name = names
+                .name_of(&RegName::Pid(pid.clone()))
                 .map(|idx| idx.atom().as_str().to_owned());
             let state = match &proc.status {
                 ProcessStatus::Created => "Created",

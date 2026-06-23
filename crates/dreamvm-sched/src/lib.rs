@@ -690,6 +690,13 @@ impl Scheduler {
         if let Some(lookup) = self.table.export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
         }
+        // Join the primary's node-global registered-name registry (K-A chunk
+        // 5c). BEAM's registered-name namespace is one node-global table; a name
+        // registered by a process homed on any scheduler must be visible to a
+        // `whereis` on any other. Without this, each sibling kept its own empty
+        // registry -> a name registered on one scheduler read as `undefined` on
+        // another, the kernel/mnesia startup-burst `{noproc}` race.
+        table.set_name_registry(self.table.name_registry_handle());
         // A never-driven placeholder owner pid for the sibling's controllers
         // slot: the real AC lives on the primary scheduler's table, so this
         // sibling AC is never invoked. Spawn from the shared generator so the
