@@ -36,6 +36,7 @@ use crate::pki::{
     bif_der_decode_2_shim, bif_der_encode_2_shim, bif_pem_decode_1_shim, bif_pem_encode_1_shim,
     bif_pem_entry_decode_1_shim, bif_pem_entry_decode_2_shim, bif_pem_entry_encode_2_shim,
     bif_pem_entry_encode_3_shim, bif_pk_sign_3_shim, bif_pk_sign_4_shim, bif_pk_verify_4_shim,
+    bif_pk_verify_5_shim,
 };
 use crate::pubkey::{
     bif_bytes_to_integer_1_shim, bif_mod_pow_3_shim, bif_private_decrypt_4_shim,
@@ -558,7 +559,10 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_der_decode_2_shim,
     },
     // ---------------------------------------------------------------------------
-    // #pk-3: public_key:verify/4
+    // #pk-3: public_key:verify/4 + verify/5.
+    // OTP: public_key:verify/4 delegates to verify/5 with empty options.
+    // verify/5 forwards to crypto:verify/6 with the caller-supplied options
+    // (e.g. [{rsa_padding, rsa_pkcs1_pss_padding}]).
     // ---------------------------------------------------------------------------
     BifEntry {
         module: "public_key",
@@ -566,6 +570,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: PK_VERIFY_COST,
         func: bif_pk_verify_4_shim,
+    },
+    BifEntry {
+        module: "public_key",
+        function: "verify",
+        arity: 5,
+        cost: PK_VERIFY_COST,
+        func: bif_pk_verify_5_shim,
     },
     // ---------------------------------------------------------------------------
     // public_key:der_encode/2 -- the inverse of der_decode/2.
@@ -759,6 +770,7 @@ mod tests {
             ("pem_encode", 1),
             ("sign", 3),
             ("sign", 4),
+            ("verify", 5),
         ] {
             assert!(
                 table.lookup("public_key", func, arity).is_some(),

@@ -4447,6 +4447,31 @@ pub fn bif_pk_verify_4(
     crate::pubkey::bif_verify_5_inner(algo, digest_type, msg, signature, crypto_key)
 }
 
+/// `public_key:verify(Msg, DigestType, Signature, Key, Options) -> boolean()`
+///
+/// Extends `verify/4` with an `Options` proplist (e.g. RSA padding / PSS params).
+/// OTP `/4` is defined as `verify(DigestOrPlainText, DigestType, Signature, Key) ->
+///   verify(DigestOrPlainText, DigestType, Signature, Key, [])`, so `/5` is the
+/// canonical form; `/4` just forwards. The options are passed through to
+/// `crypto:verify/6` without inspection in this layer; validation happens inside
+/// the crypto BIF.
+///
+/// OTP source: `lib/public_key/src/public_key.erl:verify/5`.
+#[bif(module = "public_key", name = "verify", arity = 5, cost = 80)]
+pub fn bif_pk_verify_5(
+    msg: Term,
+    digest_type: Term,
+    signature: Term,
+    key: Term,
+    options: Term,
+) -> Result<Term, Exception> {
+    let (algo_str, crypto_key) = format_verify_key(&key)?;
+    let algo = Term::atom(Atom::from_utf8(algo_str.as_bytes()).expect("ascii"));
+
+    // Delegate to crypto:verify/6 inner function with the passed options.
+    crate::pubkey::bif_verify_6_inner(algo, digest_type, msg, signature, crypto_key, options)
+}
+
 /// Convert an OTP key record to `(algorithm, crypto_key_list)` for `crypto:verify/5`.
 ///
 /// OTP source: `public_key:format_verify_key/1`.
@@ -4546,6 +4571,11 @@ fn ec_curve_atom(curve_param: &Term) -> Result<Term, Exception> {
                 "secp256r1"
             } else if arcs == [1, 3, 132, 0, 34] {
                 "secp384r1"
+            } else if arcs == [1, 3, 132, 0, 35] {
+                // SEC 2 v2.0 secp521r1 (P-521). OTP 29.0.1 probe:
+                // element(4, public_key:generate_key({namedCurve,secp521r1}))
+                // -> {namedCurve,{1,3,132,0,35}}
+                "secp521r1"
             } else if arcs == [1, 3, 101, 112] {
                 // RFC 8410 id-Ed25519
                 "ed25519"
@@ -4558,7 +4588,7 @@ fn ec_curve_atom(curve_param: &Term) -> Result<Term, Exception> {
             Ok(Term::atom(Atom::from_utf8(name.as_bytes()).expect("ascii")))
         }
         ReprView::Atom(a) => match a.atom().as_str() {
-            "secp256r1" | "prime256v1" | "secp384r1" | "ed25519" | "ed448" => {
+            "secp256r1" | "prime256v1" | "secp384r1" | "secp521r1" | "ed25519" | "ed448" => {
                 Ok(curve_param.clone())
             }
             _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
@@ -7380,5 +7410,207 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     /// passwords, which OTP passes as strings).
     fn t_charlist(s: &str) -> Term {
         t_list(s.bytes().map(|b| Term::int(b as i64)).collect())
+    }
+
+    // =========================================================================
+    // public_key:sign/3 + verify/4 with P-521 ECPrivateKey (OID-form curve).
+    //
+    // OTP's ECPrivateKey record stores the curve as `{namedCurve, OidTuple}`.
+    // When `public_key:generate_key({namedCurve, secp521r1})` is called, OTP
+    // returns `{ECPrivateKey, ecPrivkeyVer1, <<priv>>, {namedCurve,
+    // {1,3,132,0,35}}, <<pub>>, asn1_NOVALUE}`. The curve OID is a tuple.
+    //
+    // DREAM's `ec_curve_atom/1` maps OID tuples to curve-name atoms before
+    // calling `crypto:sign/4`. `{1,3,132,0,35}` (secp521r1) was missing, so
+    // `public_key:sign/3` with a P-521 ECPrivateKey raised `notsup`. Probed
+    // against OTP 29.0.1: sign -> verify round-trips for sha256 and sha512.
+    // =========================================================================
+
+    /// Build a `{namedCurve, {1,3,132,0,35}}` Term for the P-521 OID.
+    fn p521_named_curve() -> Term {
+        let oid = Term::tuple(
+            [1i64, 3, 132, 0, 35]
+                .iter()
+                .map(|&n| Term::int(n))
+                .collect(),
+        );
+        Term::tuple(vec![t_atom("namedCurve"), oid])
+    }
+
+    /// Build an ECPrivateKey record with OID-form curve params for P-521,
+    /// using the KAT key bytes from `ecdsa_secp521r1.rs` (pinned OTP 29.0.1).
+    fn p521_ec_priv_key_rec() -> Term {
+        let priv_hex = "009949b711e4355e94561eece8c6416200c75a1e8732ec6f08f96e26b6f71ce5bc9767c3de2d85097081c220738d0899cbf08d3cf36c12f10d182d1076a4f3288595";
+        let pub_hex = "0400348671367435fbf116abaac3bfc34d1f2c8d5370ed83a48f795822ee466d600d9ae0b6bb39f3ba0b942439a5d72c8eebbe8baa6e17f4bf929fed955ffc67038a8a00970ed55db538853208afc1542bd18c18a6fa3ef37db338ba26226363454d4d3e41ffda853e577d300f53e641afd564d59d27ac7230b4fb441ffa04d6ccaa46b5c0";
+        Term::tuple(vec![
+            t_atom("ECPrivateKey"),
+            t_atom("ecPrivkeyVer1"),
+            Term::binary(hex_to_bytes(priv_hex)),
+            p521_named_curve(),
+            Term::binary(hex_to_bytes(pub_hex)),
+            t_atom("asn1_NOVALUE"),
+        ])
+    }
+
+    /// Build `{{'ECPoint', Pub}, {namedCurve, {1,3,132,0,35}}}` for P-521.
+    fn p521_ec_pub_key_rec() -> Term {
+        let pub_hex = "0400348671367435fbf116abaac3bfc34d1f2c8d5370ed83a48f795822ee466d600d9ae0b6bb39f3ba0b942439a5d72c8eebbe8baa6e17f4bf929fed955ffc67038a8a00970ed55db538853208afc1542bd18c18a6fa3ef37db338ba26226363454d4d3e41ffda853e577d300f53e641afd564d59d27ac7230b4fb441ffa04d6ccaa46b5c0";
+        let ec_point = Term::tuple(vec![t_atom("ECPoint"), Term::binary(hex_to_bytes(pub_hex))]);
+        Term::tuple(vec![ec_point, p521_named_curve()])
+    }
+
+    /// `public_key:sign/3` with a P-521 ECPrivateKey whose curve field is the
+    /// OID tuple `{namedCurve, {1,3,132,0,35}}` must succeed.
+    /// Previously `ec_curve_atom` did not map that OID and raised `notsup`.
+    /// Probed: OTP 29.0.1 `public_key:sign(Msg, sha512, P521Rec)` succeeds.
+    #[test]
+    fn pk_sign_p521_oid_curve_params_round_trips_sha512() {
+        let priv_rec = p521_ec_priv_key_rec();
+        let pub_rec = p521_ec_pub_key_rec();
+        let msg = Term::binary(b"DREAM p521 OID-curve sign/verify".to_vec());
+        let sig = bif_pk_sign_3_inner(msg.clone(), t_atom("sha512"), priv_rec)
+            .expect("P-521 sign with OID curve params must succeed (not notsup)");
+        let ReprView::Binary(_) = sig.view() else {
+            panic!("sign must return a binary");
+        };
+        let ok = bif_pk_verify_4_inner(msg, t_atom("sha512"), sig, pub_rec)
+            .expect("P-521 verify with OID curve params must succeed");
+        assert!(
+            matches!(ok.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+            "P-521 sign->verify must return true"
+        );
+    }
+
+    /// Same as above with sha256 (digest is independent of curve for P-521).
+    /// Probed: OTP 29.0.1 allows any built digest with any NIST curve.
+    #[test]
+    fn pk_sign_p521_oid_curve_params_round_trips_sha256() {
+        let priv_rec = p521_ec_priv_key_rec();
+        let pub_rec = p521_ec_pub_key_rec();
+        let msg = Term::binary(b"DREAM p521 OID-curve sha256".to_vec());
+        let sig = bif_pk_sign_3_inner(msg.clone(), t_atom("sha256"), priv_rec)
+            .expect("P-521 sha256 sign with OID curve params must succeed");
+        let ok = bif_pk_verify_4_inner(msg, t_atom("sha256"), sig, pub_rec)
+            .expect("P-521 sha256 verify with OID curve params must succeed");
+        assert!(
+            matches!(ok.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+            "P-521 sha256 sign->verify must return true"
+        );
+    }
+
+    // =========================================================================
+    // public_key:verify/5 (with options).
+    //
+    // OTP exports `public_key:verify/5` alongside `verify/4`; the `/5` form
+    // accepts `Options :: crypto:pk_sign_verify_opts()` (e.g. PSS padding).
+    // DREAM previously only registered `verify/4` in the BIF table, so any
+    // caller using `/5` would hit `undef`. Probed: OTP 29.0.1 round-trips
+    // `sign/4 + verify/5` with PSS and `verify/5 []` == `verify/4`.
+    // =========================================================================
+
+    /// `public_key:verify/5` with `[]` must behave identically to `verify/4`.
+    /// Probed: OTP 29.0.1 returns `true` in both cases for a valid RSA sig.
+    #[test]
+    fn pk_verify_5_empty_opts_matches_verify_4() {
+        use crate::BifTable;
+        use dreamvm_error::BifReturn;
+        let tbl = BifTable::new();
+        let bif5 = tbl
+            .lookup("public_key", "verify", 5)
+            .expect("public_key:verify/5 must be registered in the BIF table");
+
+        let der = fixture_rsa_priv_der();
+        let priv_rec = bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(der)).unwrap();
+        let fields = match priv_rec.view() {
+            ReprView::Tuple(f) => f.to_vec(),
+            _ => panic!(),
+        };
+        let pub_rec = Term::tuple(vec![
+            t_atom("RSAPublicKey"),
+            fields[2].clone(),
+            fields[3].clone(),
+        ]);
+
+        let msg = Term::binary(SIGN_MSG.to_vec());
+        let sig = bif_pk_sign_3_inner(msg.clone(), t_atom("sha256"), priv_rec).unwrap();
+
+        // verify/4 must return true.
+        let r4 = bif_pk_verify_4_inner(msg.clone(), t_atom("sha256"), sig.clone(), pub_rec.clone())
+            .unwrap();
+        assert!(
+            matches!(r4.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+            "verify/4 must return true for valid RSA sig"
+        );
+
+        // verify/5 with [] must also return true.
+        let result5 = tbl.dispatch(bif5, &[msg, t_atom("sha256"), sig, pub_rec, Term::nil()]);
+        match result5 {
+            Ok(BifReturn::Term(t)) => assert!(
+                matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+                "verify/5 with [] must return true, got {t:?}"
+            ),
+            other => panic!("public_key:verify/5 must succeed, got {other:?}"),
+        }
+    }
+
+    /// `public_key:verify/5` with PSS options must verify a PSS signature from
+    /// `sign/4`. Without the fix the BIF was unregistered (lookup returns None).
+    /// Probed: OTP 29.0.1 round-trips sign/4 + verify/5 with PSS padding.
+    #[test]
+    fn pk_verify_5_pss_round_trips() {
+        use crate::BifTable;
+        use dreamvm_error::BifReturn;
+        let tbl = BifTable::new();
+        let bif5 = tbl
+            .lookup("public_key", "verify", 5)
+            .expect("public_key:verify/5 must be registered");
+
+        let der = fixture_rsa_priv_der();
+        let priv_rec = bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(der)).unwrap();
+        let fields = match priv_rec.view() {
+            ReprView::Tuple(f) => f.to_vec(),
+            _ => panic!(),
+        };
+        let pub_rec = Term::tuple(vec![
+            t_atom("RSAPublicKey"),
+            fields[2].clone(),
+            fields[3].clone(),
+        ]);
+
+        let pss_opts = Term::cons(
+            Term::tuple(vec![t_atom("rsa_padding"), t_atom("rsa_pkcs1_pss_padding")]),
+            Term::nil(),
+        );
+
+        let msg = Term::binary(SIGN_MSG.to_vec());
+        // sign/4 with PSS options
+        let sig = bif_pk_sign_4_inner(msg.clone(), t_atom("sha256"), priv_rec, pss_opts.clone())
+            .expect("PSS sign/4 must succeed");
+
+        // verify/5 with PSS options -- was undef before the fix.
+        let result = tbl.dispatch(
+            bif5,
+            &[
+                msg.clone(),
+                t_atom("sha256"),
+                sig.clone(),
+                pub_rec.clone(),
+                pss_opts,
+            ],
+        );
+        match result {
+            Ok(BifReturn::Term(t)) => assert!(
+                matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+                "PSS verify/5 must return true for valid signature, got {t:?}"
+            ),
+            other => panic!("public_key:verify/5 PSS must succeed, got {other:?}"),
+        }
+
+        // PSS signature against PKCS1 verify/4 must return false (wrong padding).
+        let r4 = bif_pk_verify_4_inner(msg, t_atom("sha256"), sig, pub_rec).unwrap();
+        assert!(
+            matches!(r4.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+            "PSS sig must not verify with PKCS1 (verify/4)"
+        );
     }
 }
