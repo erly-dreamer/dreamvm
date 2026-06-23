@@ -3833,7 +3833,7 @@ fn bif_demonitor_2(
 }
 
 /// Shared implementation for `demonitor/1` and `demonitor/2`.
-fn demonitor_impl(
+pub fn demonitor_impl(
     caller: &Pid,
     mref_term: Term,
     flush: bool,
@@ -3871,6 +3871,26 @@ fn demonitor_impl(
                     target: tgt.clone(),
                     ref_: erl_ref.clone(),
                 });
+        } else {
+            // Cross-scheduler demonitor (multi-scheduler K-A cluster sweep): a
+            // local-node target owned by a *sibling* scheduler is absent from THIS
+            // table, so `table.demonitor` below takes its dead-target arm -- it
+            // correctly scrubs the OBSERVER's (caller, self-owned) `monitors_out` +
+            // flush, but the TARGET's symmetric `monitors_in[ref]` entry lives on the
+            // sibling's table and is never removed. That leaks a stale watcher record
+            // on the target; when the target later exits, its monitor-DOWN cascade
+            // walks `monitors_in`, finds the dangling ref, and routes a spurious
+            // `MonitorDown` to the (already-demonitored) observer. Route a
+            // `CrossSchedSignal::Demonitor` so the owning scheduler scrubs the
+            // target-side half under its own `&mut` (`apply_local_cross_sched_signal`),
+            // matching OTP's `erts_proc_sig_send_demonitor`, which sends a demonitor
+            // signal to the target's scheduler. At N=1 (and for a self-owned target)
+            // `try_route_cross_sched` returns false, so this is inert and the local
+            // `table.demonitor` does the whole job byte-identically.
+            table.try_route_cross_sched(CrossSchedSignal::Demonitor {
+                target: Pid::new(tgt.clone()),
+                mref: dreamvm_term::Ref::new(erl_ref.clone()),
+            });
         }
         table.demonitor(&caller_erl, &tgt, &mref, flush)
     } else {
@@ -6976,7 +6996,7 @@ fn bif_group_leader_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Ex
     cost = 1,
     wants_process = true
 )]
-fn bif_group_leader_2(
+pub fn bif_group_leader_2(
     _caller: &Pid,
     leader: Term,
     pid_term: Term,
@@ -6990,6 +7010,25 @@ fn bif_group_leader_2(
         ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+    // Cross-scheduler group_leader/2 (multi-scheduler K-A cluster sweep): a target
+    // owned by a *sibling* scheduler is absent from THIS scheduler's table, so the
+    // bare `get_mut(&target_erl)` below would MISS and raise a spurious `badarg`
+    // (and never set the GL) for a live process homed elsewhere. Route through the
+    // same `try_route_cross_sched` seam `exit/2` / `link/1` / `monitor/2` use: the
+    // owning scheduler drains `CrossSchedSignal::GroupLeader` and applies a
+    // `Signal::SetGroupLeader` under its own `&mut` (`apply_local_cross_sched_signal`).
+    // OTP's `group_leader_2` (`bif.c`) likewise reaches the target on any scheduler
+    // via `erts_pid2proc`/the signal queue. At N=1 no outbox is installed, so
+    // `try_route_cross_sched` returns false and this takes the byte-identical local
+    // `get_mut` path. The target's liveness is validated by the owning scheduler's
+    // drain (a dead/absent target drops the signal), matching OTP, which validates
+    // the target with `erts_pid2proc_not_running` on the target's own scheduler.
+    if table.try_route_cross_sched(CrossSchedSignal::GroupLeader {
+        target: Pid::new(target_erl.clone()),
+        group_leader: Pid::new(leader_erl.clone()),
+    }) {
+        return Ok(cached_atom!("true"));
+    }
     let proc = table
         .get_mut(&target_erl)
         .ok_or_else(Exception::badarg_no_interner)?;

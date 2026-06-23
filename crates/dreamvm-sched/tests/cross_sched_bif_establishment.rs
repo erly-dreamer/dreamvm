@@ -1,0 +1,250 @@
+//! Cross-scheduler BIF-establishment routing (multi-scheduler K-A cluster sweep).
+//!
+//! # The bug class
+//!
+//! Same vein as chunk 5b (signal routing) / 5c (name registry) / 5e (alias table):
+//! a BIF that resolves a pid and then touches the TARGET's per-scheduler
+//! `ProcessTable` via a BARE lookup. At N=1 every local pid is self-owned so the
+//! bare lookup always hits; at N>1 the target may be owned by a sibling scheduler,
+//! absent from the caller's table, so the touch silently misses.
+//!
+//! Two such BIFs were still bare after 5e:
+//!
+//! - `erlang:group_leader/2`: `table.get_mut(&target)` raised a spurious `badarg`
+//!   (and never set the GL) for a live process homed on a sibling. The fix routes
+//!   `CrossSchedSignal::GroupLeader` so the owning scheduler applies a
+//!   `Signal::SetGroupLeader` under its own `&mut`.
+//!
+//! - `erlang:demonitor/1,2`: the observer-side `monitors_out` scrub is correct
+//!   (the observer is the caller, always self-owned), but the symmetric
+//!   `monitors_in[ref]` entry on a sibling-owned TARGET was never removed -- a
+//!   leaked watcher record that, on the target's later exit, routes a spurious
+//!   `MonitorDown` to the already-demonitored observer. The fix routes
+//!   `CrossSchedSignal::Demonitor` so the owning scheduler scrubs the target half.
+//!
+//! Both drains already exist (`apply_local_cross_sched_signal`); only the BIF call
+//! sites failed to route. At N=1 the routing is inert (`try_route_cross_sched`
+//! returns false with no outbox) and the local path runs byte-identically -- the
+//! existing single-scheduler BIF tests in `dreamvm-bif-erlang` cover that.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Term};
+use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+
+const SCHED_P: usize = 0;
+const SCHED_Q: usize = 1;
+
+/// A module whose single 0-arity function parks forever in `receive` -- a live
+/// table entry with a mailbox + signal queue, never self-consuming.
+fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
+    let mod_name = atoms
+        .intern(&format!("xbif_recv_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("loop").expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::Wait { start: Label(2) },
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+    let (module, func) = recv_loop_module(sched.atom_table(), suffix);
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..16 {
+        if let RunResult::Drained = sched.run_one() {
+            break;
+        }
+    }
+    pid
+}
+
+/// Build a two-scheduler set with P pinned to scheduler 0 and Q to scheduler 1
+/// (steal OFF -> fixed placement). Returns the schedulers plus P and Q.
+fn two_scheds_with_pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
+    const N: usize = 2;
+    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let resolver_placement = Arc::clone(&placement);
+
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        N,
+        Arc::new(move |pid: &ErlPid| {
+            *resolver_placement
+                .lock()
+                .expect("placement poisoned")
+                .get(pid)
+                .unwrap_or(&0)
+        }),
+    );
+    let mut scheds = set.into_schedulers();
+
+    let p = spawn_parked_receiver(&mut scheds[SCHED_P], "p");
+    placement.lock().unwrap().insert(p.clone(), SCHED_P);
+    let q = spawn_parked_receiver(&mut scheds[SCHED_Q], "q");
+    placement.lock().unwrap().insert(q.clone(), SCHED_Q);
+
+    assert!(scheds[SCHED_P].process_table().get(&p).is_some());
+    assert!(scheds[SCHED_P].process_table().get(&q).is_none());
+    assert!(scheds[SCHED_Q].process_table().get(&q).is_some());
+    assert!(scheds[SCHED_Q].process_table().get(&p).is_none());
+
+    (scheds, p, q)
+}
+
+/// Drive a scheduler a few slots so a freshly-enqueued cross-sched inbox signal is
+/// drained, applied, and (for SetGroupLeader) the target runs its slot to consume
+/// the queued signal.
+fn settle(sched: &mut Scheduler) {
+    for _ in 0..8 {
+        let _ = sched.run_one();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// group_leader/2 cross-scheduler
+// ---------------------------------------------------------------------------
+
+/// `group_leader(Leader, Q)` from a process on scheduler 0, where Q lives on
+/// scheduler 1, must set Q's group leader. With the pre-fix bare `get_mut(Q)`
+/// against scheduler 0's table, Q is absent -> the BIF raised `badarg` and Q's GL
+/// was never changed.
+#[test]
+fn group_leader_2_reaches_sibling_scheduler_target() {
+    let (mut scheds, p, q) = two_scheds_with_pinned_pair();
+
+    // The new group leader is P itself (any live pid works as the GL value).
+    let leader_pid = DreamPid::new(p.clone());
+    let q_term = Term::pid(DreamPid::new(q.clone()));
+    let p_caller = DreamPid::new(p.clone());
+
+    let result = dreamvm_bif_erlang::bif_group_leader_2_inner(
+        &p_caller,
+        Term::pid(leader_pid),
+        q_term,
+        scheds[SCHED_P].process_table_mut(),
+    );
+    assert!(
+        result.is_ok(),
+        "group_leader/2 to a sibling-owned target must not raise badarg; got {result:?}"
+    );
+
+    // Drain scheduler 1's inbox + run Q's slot so the queued SetGroupLeader applies.
+    settle(&mut scheds[SCHED_Q]);
+
+    let q_proc = scheds[SCHED_Q]
+        .process_table()
+        .get(&q)
+        .expect("Q still alive on its scheduler");
+    assert_eq!(
+        q_proc.group_leader.as_ref(),
+        Some(&p),
+        "group_leader/2 from a sibling scheduler must set Q's group leader; \
+         the cross-scheduler routing dropped it"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// demonitor cross-scheduler
+// ---------------------------------------------------------------------------
+
+/// `demonitor(Ref)` by an observer P on scheduler 0, monitoring Q on scheduler 1,
+/// must scrub Q's symmetric `monitors_in[ref]`. Pre-fix, `table.demonitor`'s
+/// dead-target arm (Q absent from scheduler 0's table) cleaned only P's side, so
+/// Q retained a stale watcher record on scheduler 1.
+#[test]
+fn demonitor_scrubs_sibling_scheduler_target_half() {
+    let (mut scheds, p, q) = two_scheds_with_pinned_pair();
+
+    let node = scheds[SCHED_Q].process_table().local_node().clone();
+    let mref = ErlRef::new(node, 0, &[9, 0, 0]).expect("valid ref");
+
+    // Seed the monitor halves directly: P (observer) records monitors_out[ref] = Q
+    // on scheduler 0; Q (target) records monitors_in[ref] = P on scheduler 1.
+    {
+        let p_proc = scheds[SCHED_P]
+            .process_table_mut()
+            .get_mut(&p)
+            .expect("P on sched 0");
+        p_proc.monitors_out.insert(mref.clone(), q.clone());
+    }
+    {
+        let q_proc = scheds[SCHED_Q]
+            .process_table_mut()
+            .get_mut(&q)
+            .expect("Q on sched 1");
+        q_proc.monitors_in.insert(mref.clone(), p.clone());
+    }
+
+    // P demonitors. The BIF runs on scheduler 0's table; Q is sibling-owned.
+    let p_caller = DreamPid::new(p.clone());
+    let mref_term = Term::reference(DreamRef::new(mref.clone()));
+    let result = dreamvm_bif_erlang::demonitor_impl(
+        &p_caller,
+        mref_term,
+        false, // flush
+        false, // info
+        scheds[SCHED_P].process_table_mut(),
+    );
+    assert!(result.is_ok(), "demonitor must succeed; got {result:?}");
+
+    // P's observer-side half is cleared locally (self-owned, always works).
+    let p_proc = scheds[SCHED_P]
+        .process_table()
+        .get(&p)
+        .expect("P still alive");
+    assert!(
+        !p_proc.monitors_out.contains_key(&mref),
+        "demonitor must clear the observer's monitors_out half"
+    );
+
+    // The cross-sched Demonitor must have routed onto scheduler 1's inbox; drain it.
+    settle(&mut scheds[SCHED_Q]);
+
+    let q_proc = scheds[SCHED_Q]
+        .process_table()
+        .get(&q)
+        .expect("Q still alive on its scheduler");
+    assert!(
+        !q_proc.monitors_in.contains_key(&mref),
+        "demonitor of a sibling-owned target must scrub the target's monitors_in \
+         half across schedulers; the cross-scheduler demonitor routing dropped it"
+    );
+}

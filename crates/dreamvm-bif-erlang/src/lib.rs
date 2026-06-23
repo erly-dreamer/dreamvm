@@ -123,6 +123,11 @@ pub use process::{
     UNLINK_COST,
     UNREGISTER_COST,
     WHEREIS_COST,
+    // Cross-scheduler routing helpers exposed for the multi-scheduler integration
+    // tests (the BIF bodies route a `CrossSchedSignal` when the target is owned by
+    // a sibling scheduler; the tests drive these primitives across two real tables).
+    bif_group_leader_2_inner,
+    demonitor_impl,
     // Public helper for exit/2 signal dispatch (used by the signal-queue integration).
     do_exit_2,
     // Narrow seam for the interp's `process_info(self(), [...])` list-form
