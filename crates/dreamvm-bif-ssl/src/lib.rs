@@ -87,6 +87,10 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, SslHoBifTable};
 // Owner-EOL cleanup: closes TLS sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tls::close_owned_sockets_for_owner;
+// Socket-holder migration pin (K-A chunk 5h): true iff the pid owns any live
+// TLS socket/listener resource. Consulted by the scheduler's migration-grant
+// predicate to keep a TLS-serving process pinned to its home scheduler.
+pub use tls::any_socket_owned_by;
 // Connect-time active-mode arm: applies a `{active, _}` parked by an `ssl:connect`
 // trap on-slot (mirrors `dreamvm_bif_inet::arm_pending_connect_active`). Called
 // from the scheduler's trap-resume path for an `{ok, Socket}` result.

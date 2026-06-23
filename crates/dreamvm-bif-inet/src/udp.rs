@@ -954,6 +954,25 @@ pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
 // Owner-EOL sweep
 // ---------------------------------------------------------------------------
 
+/// Whether `owner` currently owns any live UDP socket resource (multi-scheduler
+/// K-A chunk 5h, the socket-holder migration pin -- the UDP counterpart of
+/// [`crate::tcp::any_socket_owned_by`]).
+///
+/// A UDP socket's active-mode reader and async inbox are bound to the origin
+/// scheduler exactly as a TCP socket's are, so a process holding one must not be
+/// stolen onto a sibling. Same owner-match scan as
+/// [`close_owned_udp_for_owner`]; short-circuits on the first match.
+pub fn any_udp_owned_by(owner: &dreamvm_term::Pid) -> bool {
+    udp_table()
+        .lock()
+        .expect("udp table poisoned")
+        .values()
+        .any(|res| {
+            res.with_value(|us| us.owner().as_ref() == Some(owner))
+                .unwrap_or(false)
+        })
+}
+
 /// Close and deregister all UDP sockets owned by `owner`. Returns count closed.
 ///
 /// Called from the scheduler's process-exit path alongside

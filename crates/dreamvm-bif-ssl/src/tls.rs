@@ -2786,6 +2786,38 @@ pub fn close_owned_sockets_for_owner(
     closed
 }
 
+/// Whether `owner` currently owns any live TLS socket or listener resource
+/// (multi-scheduler K-A chunk 5h, the socket-holder migration pin -- the TLS
+/// counterpart of `dreamvm_bif_inet::any_socket_owned_by`).
+///
+/// A TLS connection's reader task and acceptor are bound to the origin scheduler
+/// exactly as a plain TCP socket's are, so a process holding one must not be
+/// stolen onto a sibling (re-homing severs the connection). The scheduler's
+/// migration-grant predicate ANDs this with the TCP/UDP socket-pins, the
+/// port-pin, and `Process::is_migratable`. Same owner-match scan as
+/// [`close_owned_sockets_for_owner`]; short-circuits on the first match.
+pub fn any_socket_owned_by(owner: &dreamvm_term::Pid) -> bool {
+    let owns_socket = tls_socket_table()
+        .lock()
+        .expect("tls socket table poisoned")
+        .values()
+        .any(|res| {
+            res.with_value(|ss| ss.owner().as_ref() == Some(owner))
+                .unwrap_or(false)
+        });
+    if owns_socket {
+        return true;
+    }
+    tls_listener_table()
+        .lock()
+        .expect("tls listener table poisoned")
+        .values()
+        .any(|res| {
+            res.with_value(|ls| ls.owner().as_ref() == Some(owner))
+                .unwrap_or(false)
+        })
+}
+
 // ---------------------------------------------------------------------------
 // ssl:peercert/1
 // ---------------------------------------------------------------------------

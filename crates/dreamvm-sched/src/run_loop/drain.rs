@@ -1124,6 +1124,17 @@ impl Scheduler {
         };
         for pid in candidates {
             let key = pid.clone();
+            // Scheduler-bound-I/O pin (multi-scheduler K-A chunk 5h): never push a
+            // process that owns a port or a live socket/listener -- its reader task
+            // and async-accept routing are bound to this scheduler, so re-homing it
+            // severs the I/O. The pull/grant path enforces the same pin in
+            // `grant_migration`; the push path does its own packing, so it must
+            // check here before `pack_and_route_migration`. Re-enqueue the popped
+            // token (same token-repair as the cooldown skip).
+            if self.holds_scheduler_bound_io(&key) {
+                self.requeue_declined_steal(&key);
+                continue;
+            }
             // Steal-cooldown guard (shared with M2 anti-thrash 2): do not push a
             // process that arrived here within STEAL_COOLDOWN_SLOTS -- it is
             // pinned-by-recency so the push cannot ping-pong it straight back out.
@@ -1160,6 +1171,30 @@ impl Scheduler {
     /// races the migration either sees the old home (and forward-on-miss recovers)
     /// or the new home (direct delivery) -- never a torn state where the pid is in
     /// neither table with no override.
+    /// Whether `pid` holds I/O that is bound to THIS scheduler and therefore
+    /// must not migrate (multi-scheduler K-A chunk 5h, the socket-holder pin).
+    ///
+    /// Three sources, all scheduler-bound:
+    /// - **a port** (`PortTable::any_owned_by`) -- OTP's `ERTS_RUNQ_BOUND_FLAG`;
+    /// - **a TCP/UDP socket or listener** (`dreamvm_bif_inet`) -- the reader
+    ///   task and `prim_inet:async_accept/2` completion routing are bound to the
+    ///   origin scheduler's per-VM registries;
+    /// - **a TLS socket or listener** (`dreamvm_bif_ssl`) -- same binding.
+    ///
+    /// A process owning any of these is pinned to its home until full socket-
+    /// resource migration lands (chunk 8 / v0.7). A pure-compute process owns
+    /// none, so it is still freely stolen -- the parallelism win is preserved.
+    /// Returns on the first match (port checked first: an `O(1)` table lookup vs
+    /// the socket tables' `O(n)` scan, and ports are the common pinned case).
+    fn holds_scheduler_bound_io(&self, pid: &ErlPid) -> bool {
+        self.io.port_table.any_owned_by(pid) || {
+            let term_pid = dreamvm_term::Pid::new(pid.clone());
+            dreamvm_bif_inet::any_socket_owned_by(&term_pid)
+                || dreamvm_bif_inet::any_udp_owned_by(&term_pid)
+                || dreamvm_bif_ssl::any_socket_owned_by(&term_pid)
+        }
+    }
+
     fn grant_migration(&mut self, pid: DreamPid, requester_home: usize) {
         let key = pid.inner().clone();
         // A declined MigrateRequest must NOT strand the process. The thief's steal
@@ -1172,11 +1207,14 @@ impl Scheduler {
         // removed on these paths (or are re-installed first), so this is a safe
         // run-queue repair, not a double-enqueue.
         //
-        // Port-pin: a process that owns a port is bound to this scheduler (the
-        // direct analogue of OTP's ERTS_RUNQ_BOUND_FLAG). Port ownership lives in
-        // the per-scheduler PortTable, so the scheduler enforces this pin on top
-        // of `Process::is_migratable`.
-        if self.io.port_table.any_owned_by(&key) {
+        // Scheduler-bound-I/O pin: a process that owns a port OR a live socket
+        // resource is bound to this scheduler (the direct analogue of OTP's
+        // ERTS_RUNQ_BOUND_FLAG). Port ownership lives in the per-scheduler
+        // PortTable; socket/listener ownership lives in the inet/ssl resource
+        // tables -- both are bound to the origin scheduler's reader-task /
+        // async-accept routing, so the scheduler enforces this pin on top of
+        // `Process::is_migratable` (multi-scheduler K-A chunk 5h).
+        if self.holds_scheduler_bound_io(&key) {
             self.requeue_declined_steal(&key);
             return;
         }

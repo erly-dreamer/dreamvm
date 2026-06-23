@@ -86,6 +86,17 @@ pub use resource::{ListenerState, SocketState};
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tcp::close_owned_sockets_for_owner;
+// Socket-holder migration pin (K-A chunk 5h): true iff the pid owns any live
+// TCP socket/listener resource. The scheduler's migration-grant predicate
+// consults this to keep a serving-I/O process pinned to its home scheduler
+// (steal-on-idle skips it) until full socket-resource migration lands (v0.7).
+pub use tcp::any_socket_owned_by;
+// UDP counterpart of `any_socket_owned_by` (K-A chunk 5h).
+pub use udp::any_udp_owned_by;
+// Test-support (K-A chunk 5h): register/close a listener owned by a pid in the
+// live table, so the `dreamvm-sched` socket-holder-pin test exercises the real
+// registry and tears it down. `#[doc(hidden)]`, not a production API.
+pub use tcp::{test_close_listener, test_register_listener_owned};
 // Arm a `gen_tcp:connect` socket's default `{active, true}` reader on-slot.
 // Called by the scheduler right after a connect trap resumes (the connect trap
 // future runs off-slot and parks the mode for the scheduler to apply here).

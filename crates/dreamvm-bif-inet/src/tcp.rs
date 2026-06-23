@@ -2177,6 +2177,103 @@ pub fn close_owned_sockets_for_owner(
     closed
 }
 
+/// Whether `owner` currently owns any live TCP socket or listener resource
+/// (multi-scheduler K-A chunk 5h, the socket-holder migration pin).
+///
+/// The pragmatic v0.6 guard against the socket-resource-migration hazard: a
+/// process holding an in-flight serving socket (a tunnel listener/acceptor or a
+/// connected socket) must NOT be stolen onto a sibling scheduler, because the
+/// socket's reader task and async-accept completion routing are bound to its
+/// origin scheduler -- re-homing the process severs the socket and the forwarded
+/// connection is refused (`forwarded_tcpip={error,econnrefused}` /
+/// `{error,timeout}` at N>1). Full socket-resource migration is v0.7 (chunk 8);
+/// until then the scheduler's migration-grant predicate ANDs this with the
+/// port-pin (`PortTable::any_owned_by`) and `Process::is_migratable`, so a
+/// socket-holder stays pinned to its home while a pure-compute process is still
+/// freely stolen (the parallelism win is preserved).
+///
+/// Same owner-match scan + cost as [`close_owned_sockets_for_owner`] (O(n) over
+/// the live tables, keyed by `Arc`-pointer not owner); migration grants are rare
+/// (one per stolen candidate), so the scan is off the hot path. Short-circuits
+/// on the first match. A socket handed off via `controlling_process/2` is
+/// attributed to its NEW owner, so the pin follows the live controlling process.
+pub fn any_socket_owned_by(owner: &dreamvm_term::Pid) -> bool {
+    let owns_socket = socket_table()
+        .lock()
+        .expect("socket table poisoned")
+        .values()
+        .any(|res| {
+            res.with_value(|ss| ss.owner().as_ref() == Some(owner))
+                .unwrap_or(false)
+        });
+    if owns_socket {
+        return true;
+    }
+    listener_table()
+        .lock()
+        .expect("listener table poisoned")
+        .values()
+        .any(|res| {
+            res.with_value(|ls| ls.owner().as_ref() == Some(owner))
+                .unwrap_or(false)
+        })
+}
+
+/// Test-support: bind a fresh listener on an ephemeral loopback port and
+/// register it in the live `LISTENER_TABLE` owned by `owner`, returning the
+/// listener resource `Term`. The cross-crate analogue of the in-module
+/// `register_listener_owned` test helper, exposed so the `dreamvm-sched`
+/// migration-pin integration test (K-A chunk 5h) can seed a real socket-holder
+/// against the production resource table. NOT a production API -- it exists only
+/// to make the socket-holder pin testable end-to-end through the real registry
+/// rather than a mock.
+#[doc(hidden)]
+pub fn test_register_listener_owned(owner: dreamvm_term::Pid) -> Term {
+    let listener = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread rt")
+        .block_on(async {
+            TcpListener::bind(std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                0,
+            ))
+            .await
+        })
+        .expect("bind ephemeral listener");
+    let state = Resource::new(ListenerState::new(
+        listener,
+        Some(owner),
+        crate::resource::SoftOpts::default(),
+    ));
+    let (_key, rref) = register_listener(state);
+    Term::resource(rref)
+}
+
+/// Test-support companion to [`test_register_listener_owned`]: close and remove
+/// the listener resource `term` from the live `LISTENER_TABLE`. The process-
+/// global table outlives a single test in a multi-test binary, so a test that
+/// seeds a listener must tear it down to keep sibling tests' owner scans clean.
+/// `#[doc(hidden)]`, not a production API.
+#[doc(hidden)]
+pub fn test_close_listener(term: &Term) {
+    let ReprView::Resource(rref) = term.view() else {
+        return;
+    };
+    let key = rref.as_ptr() as usize;
+    if let Some(res) = listener_table()
+        .lock()
+        .expect("listener table poisoned")
+        .remove(&key)
+    {
+        let cell = res.with_value(|ls| ls.clone_inner()).ok();
+        if let Some(cell) = cell {
+            listener_close(&cell);
+        }
+        mark_closed(rref);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // gen_tcp:controlling_process/2
 // ---------------------------------------------------------------------------
