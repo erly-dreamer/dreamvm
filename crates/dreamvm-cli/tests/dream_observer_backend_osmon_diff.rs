@@ -81,6 +81,10 @@ fn write_escript(tag: &str, body: &str) -> PathBuf {
 fn run_escript_simple(bin: &Path, prefix_args: &[&str], script: &Path) -> String {
     let mut cmd = Command::new(bin);
     cmd.args(prefix_args).arg(script).env("RUST_LOG", "off");
+    // K-A chunk 6: scheduler-counter-sensitive suite -- pin the dream VM to a
+    // single scheduler so the N=cores default does not perturb the counters
+    // (DREAM_SCHEDULERS outranks the debug test-pin; OTP escript ignores it).
+    cmd.env("DREAM_SCHEDULERS", "1");
     let out = cmd.output().expect("spawn escript");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -737,7 +741,9 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         .arg("escript")
         .arg(&mem_script)
         .env("DREAM_OTP_ROOT", &otp_root)
-        .env("RUST_LOG", "off");
+        .env("RUST_LOG", "off")
+        // K-A chunk 6: pin to one scheduler (count-sensitive etop probe).
+        .env("DREAM_SCHEDULERS", "1");
     let dream_mem_out = run_capped(dream_mem_cmd, Duration::from_secs(30));
     check_output("DREAM sort=memory", &dream_mem_out);
     let _ = std::fs::remove_file(&mem_script);
@@ -757,7 +763,9 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         .arg("escript")
         .arg(&reds_script)
         .env("DREAM_OTP_ROOT", &otp_root)
-        .env("RUST_LOG", "off");
+        .env("RUST_LOG", "off")
+        // K-A chunk 6: pin to one scheduler (count-sensitive etop probe).
+        .env("DREAM_SCHEDULERS", "1");
     let dream_reds_out = run_capped(dream_reds_cmd, Duration::from_secs(30));
     check_output("DREAM sort=reductions", &dream_reds_out);
     let _ = std::fs::remove_file(&reds_script);

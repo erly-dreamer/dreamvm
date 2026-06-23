@@ -100,6 +100,11 @@ fn write_escript(tag: &str, body: &str) -> PathBuf {
 fn run_escript_simple(bin: &Path, prefix_args: &[&str], script: &Path) -> String {
     let mut cmd = Command::new(bin);
     cmd.args(prefix_args).arg(script).env("RUST_LOG", "off");
+    // K-A chunk 6: this suite reads erlang:system_info(schedulers)/scheduler
+    // counters, so it is count-sensitive. Pin the dream VM to a single
+    // scheduler so the new N=cores default does not perturb the assertion
+    // (DREAM_SCHEDULERS outranks the debug test-pin; OTP's escript ignores it).
+    cmd.env("DREAM_SCHEDULERS", "1");
     let out = cmd.output().expect("spawn escript");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }

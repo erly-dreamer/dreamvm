@@ -206,6 +206,10 @@ fn capture_ctrlc(
         .arg(&target)
         .env("PATH", pinned_path())
         .env("RUST_LOG", "off")
+        // K-A chunk 6: byte-exact iex PTY diff -- pin the dream VM to a single
+        // scheduler so the N=cores default does not perturb redraw timing or
+        // ordering (DREAM_SCHEDULERS outranks the debug test-pin; OTP ignores it).
+        .env("DREAM_SCHEDULERS", "1")
         .output()
         .expect("spawn pty driver");
     let stdout = String::from_utf8_lossy(&out.stdout);

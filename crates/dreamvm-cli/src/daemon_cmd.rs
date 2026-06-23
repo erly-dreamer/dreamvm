@@ -1977,6 +1977,62 @@ async fn maybe_embed_epmd(
     }
 }
 
+/// Resolve the effective BEAM-scheduler count (`+S`) for the non-distributed
+/// daemon, matching OTP's default of one scheduler per logical core.
+///
+/// Precedence (highest wins), all clamped to `>= 1`:
+/// 1. An explicit `+S N` on the command line (`scheduler_count == Some(N)`).
+/// 2. The `DREAM_SCHEDULERS` environment variable (an integer).
+/// 3. The production default: `std::thread::available_parallelism()` (CPU
+///    cores), matching C BEAM. If the OS cannot report parallelism, fall
+///    back to 1.
+///
+/// ## Test-build pin (fork-bomb guard)
+///
+/// At the production default (cores), a full `cargo test --workspace` would
+/// boot ~90 daemon-spawn test binaries CONCURRENTLY, each a cores-thread VM ->
+/// thousands of threads -> the test host SIGKILLs them (exit 144, OOM/CPU cap).
+/// The cross-scheduler correctness paths only need N>1, not N=cores, so for a
+/// DEBUG build (which is what `cargo test` spawns -- production daemons are
+/// release builds) with neither `+S` nor `DREAM_SCHEDULERS` set, the default is
+/// pinned to a MODEST `DEBUG_TEST_PIN` (2). This still exercises the
+/// cross-scheduler routing the K-A 5/5b/5c/5d fixes target, without the
+/// fork-bomb. It does NOT change the production (release) default, which stays
+/// N=cores.
+///
+/// The honest-reporting guard test needs to observe the real cores default, so
+/// it sets `DREAM_SCHEDULERS_NO_TEST_PIN=1` to opt OUT of the debug pin (the
+/// pin is the ONLY thing that env disables; the explicit-`+S` and
+/// `DREAM_SCHEDULERS` precedence is unaffected).
+fn resolve_scheduler_count(scheduler_count: Option<u32>) -> usize {
+    /// Modest N>1 default for unconfigured DEBUG (test) builds: enough to
+    /// exercise the cross-scheduler paths, small enough to not fork-bomb a
+    /// concurrent `cargo test --workspace`.
+    const DEBUG_TEST_PIN: usize = 2;
+
+    if let Some(n) = scheduler_count {
+        // Explicit `+S N` always wins, at any build profile.
+        return (n as usize).max(1);
+    }
+    if let Some(env) = std::env::var("DREAM_SCHEDULERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return env.max(1);
+    }
+    // Debug builds (cargo test) pin to a modest N>1 unless the caller opts out
+    // -- the guard test sets DREAM_SCHEDULERS_NO_TEST_PIN to see the real
+    // cores default. Release (production) builds always use cores.
+    let no_test_pin = std::env::var_os("DREAM_SCHEDULERS_NO_TEST_PIN").is_some();
+    if cfg!(debug_assertions) && !no_test_pin {
+        return DEBUG_TEST_PIN;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// Boot the scheduler + node and run the lifecycle until a shutdown signal.
 async fn run_node(
     args: DaemonArgs,
@@ -2343,7 +2399,7 @@ async fn run_node(
     // its shim would build siblings the serve loop cannot reuse. At N=1 it is
     // byte-identical to a bare `run_erl_shim_flags` call.
     let shim_scheduler_count = if config.node.is_none() {
-        config.scheduler.scheduler_count.unwrap_or(1).max(1) as usize
+        resolve_scheduler_count(config.scheduler.scheduler_count)
     } else {
         1
     };
@@ -2521,15 +2577,14 @@ async fn run_node(
         // dist_ac leaves them loaded-not-running, matching C BEAM on a node
         // started without `-name`/`-sname`).
         run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps)?;
-        // Multi-scheduler R6: the BEAM-scheduler count is `+S` (config
-        // `scheduler_count`), DEFAULTING TO 1. OTP defaults `+S` to the logical-
-        // core count; DREAM defaults to 1 so the deterministic real-`.beam`
-        // fixture suite stays single-scheduler (byte-identical) unless an
-        // operator opts into N>1 with `+S`. At N>1 the non-distributed daemon
-        // spawns N scheduler threads over the shared Arc<Environment>; the
-        // distributed path stays N=1 (the DistInboxRouter N-shard fan-out is the
-        // documented follow-on). See ADR 0014 / multi-scheduler-runtime.md (R6).
-        let scheduler_count = config.scheduler.scheduler_count.unwrap_or(1).max(1) as usize;
+        // Multi-scheduler R6 + K-A chunk 6: the BEAM-scheduler count is `+S`
+        // (config `scheduler_count`); when unset it DEFAULTS to the logical-core
+        // count, matching C BEAM (`resolve_scheduler_count`). At N>1 the
+        // non-distributed daemon spawns N scheduler threads over the shared
+        // Arc<Environment>; the distributed path stays N=1 (the DistInboxRouter
+        // N-shard fan-out is the documented follow-on). See ADR 0014 /
+        // multi-scheduler-runtime.md (R6) + docs/process/v0.6-keystones.md (K-A).
+        let scheduler_count = resolve_scheduler_count(config.scheduler.scheduler_count);
         // K-A: `shim_siblings` carries the (already-running, steal-wired) sibling
         // threads the `-eval`/`-run`/`-s` shim spawned (active only at N>1 here);
         // the drive loop REUSES them so a stolen compute child keeps running into
