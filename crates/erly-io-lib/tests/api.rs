@@ -67,6 +67,43 @@ fn strings_and_fields() {
 }
 
 #[test]
+fn s_rejects_codepoints_above_255_ts_accepts_them() {
+    // OTP's `iolist_to_chars/1` (used by plain `~s`) gates each integer
+    // element on `C >= 0, C =< 255` (OTP `io_lib_format.erl:789-793`).
+    // A codepoint > 255 in a latin1 `~s` charlist is a `badarg`.
+    // `~ts` uses `cdata_to_chars/1` which accepts any non-negative integer.
+    let list_with_delta = Term::List {
+        elements: vec![i(916)], // U+0394 Greek capital Delta
+        tail: Box::new(Term::Nil),
+    };
+    assert!(
+        format("~s", std::slice::from_ref(&list_with_delta)).is_err(),
+        "~s with codepoint 916 (> 255) must be badarg (OTP io_lib_format.erl:789)"
+    );
+    assert_eq!(
+        format("~ts", std::slice::from_ref(&list_with_delta)).unwrap(),
+        "\u{394}",
+        "~ts must accept codepoint 916 as valid unicode"
+    );
+
+    // Boundary: 255 is the last valid latin1 codepoint.
+    let list_255 = Term::List {
+        elements: vec![i(255)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(
+        format("~s", std::slice::from_ref(&list_255)).unwrap(),
+        "\u{FF}",
+        "~s must accept codepoint 255 (the latin1 boundary)"
+    );
+    assert_eq!(
+        format("~ts", std::slice::from_ref(&list_255)).unwrap(),
+        "\u{FF}",
+        "~ts must accept codepoint 255"
+    );
+}
+
+#[test]
 fn s_decodes_binary_latin1_ts_decodes_unicode() {
     // `<<195, 169>>` is the UTF-8 encoding of 'é' (U+00E9).
     //

@@ -768,21 +768,49 @@ fn flatten_chardata_at_depth(
         Term::SmallInteger(v) => char::from_u32(u32::from(*v))
             .map(|ch| out.push(ch))
             .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term)),
-        Term::Integer(v) if *v >= 0 => char::from_u32(*v as u32)
-            .map(|ch| out.push(ch))
-            .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term)),
-        // OTP's cdata_to_chars accepts any integer codepoint via is_integer/1
-        // with no upper bound, so a bignum-encoded codepoint is valid. The erly
-        // decoder never normalises a SMALL_BIG/LARGE_BIG term down to an
-        // Integer, so a non-canonical bignum encoding of a small codepoint
-        // arrives here as a BigInt. Accept it on the same terms as the Integer
-        // arm: non-negative and a valid Unicode scalar.
-        Term::BigInt(_) => bigint_to_i64(term)
-            .filter(|v| *v >= 0)
-            .and_then(|v| u32::try_from(v).ok())
-            .and_then(char::from_u32)
-            .map(|ch| out.push(ch))
-            .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term)),
+        Term::Integer(v) if *v >= 0 => {
+            // OTP's `iolist_to_chars/1` (used by plain `~s`, latin1 mode)
+            // gates on `C >= 0, C =< 255`. Any integer above 255 fails the
+            // guard and is treated as a nested list, which then fails with
+            // `function_clause` -> `badarg` (OTP `io_lib_format.erl:789-793`).
+            // OTP's `cdata_to_chars/1` (used by `~ts`, unicode mode) accepts
+            // any non-negative integer as a codepoint (`is_integer(C)`, no
+            // upper bound). Mirror both gates:
+            if !unicode && *v > 255 {
+                return Err(IoLibError::wrong_type(
+                    's',
+                    "a latin1 codepoint (0..=255)",
+                    term,
+                ));
+            }
+            char::from_u32(*v as u32)
+                .map(|ch| out.push(ch))
+                .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term))
+        }
+        // OTP's `cdata_to_chars` accepts any integer codepoint via `is_integer/1`
+        // with no upper bound, so a bignum-encoded codepoint is valid for `~ts`.
+        // OTP's `iolist_to_chars` (latin1 `~s`) rejects any value > 255, which
+        // includes bignums since they cannot fit in a latin1 byte. The erly
+        // decoder never normalises a SMALL_BIG/LARGE_BIG down to Integer, so a
+        // bignum arrives here as BigInt. In non-unicode (latin1 `~s`) mode,
+        // every BigInt exceeds 255 and is rejected. In unicode (`~ts`) mode,
+        // accept non-negative bignums that are valid Unicode scalar values.
+        Term::BigInt(_) => {
+            if !unicode {
+                // Any bignum is > 255, so it's always a latin1 error for `~s`.
+                return Err(IoLibError::wrong_type(
+                    's',
+                    "a latin1 codepoint (0..=255)",
+                    term,
+                ));
+            }
+            bigint_to_i64(term)
+                .filter(|v| *v >= 0)
+                .and_then(|v| u32::try_from(v).ok())
+                .and_then(char::from_u32)
+                .map(|ch| out.push(ch))
+                .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term))
+        }
         Term::Binary(bytes) => {
             out.push_str(&decode_string_binary(bytes, unicode));
             Ok(())
