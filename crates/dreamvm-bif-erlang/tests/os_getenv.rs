@@ -439,12 +439,14 @@ fn putenv_accepts_binary_key_and_value() {
 // erlang:pre_loaded/0 -- separate from os:getenv but parked here because the
 // same test file already wires the BifTable + atom helpers, and adding a
 // dedicated tests/erlang_pre_loaded.rs for one assertion would be busywork.
-// Pins iter 36's correction from `[]` to the four effectively-preloaded
-// modules DREAM treats as always-present.
+//
+// Pins the full OTP 29.0.1 pre_loaded set (22 modules). The old assertion
+// checked only the 4 modules DREAM dispatches natively; the corrected version
+// matches `lists:sort(erlang:pre_loaded())` on OTP 29.0.1.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn pre_loaded_returns_dreams_effectively_preloaded_set() {
+fn pre_loaded_returns_full_otp_29_preloaded_set() {
     let t = BifTable::new();
     let bif_ref = t
         .lookup("erlang", "pre_loaded", 0)
@@ -473,13 +475,39 @@ fn pre_loaded_returns_dreams_effectively_preloaded_set() {
         }
     }
     names.sort();
-    let mut expected: Vec<String> = ["erlang", "erts_internal", "init", "erl_prim_loader"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+
+    // Full OTP 29.0.1 preloaded set: verified with
+    //   `lists:sort(erlang:pre_loaded())` against OTP 29.0.1.
+    let mut expected: Vec<String> = [
+        "atomics",
+        "counters",
+        "erl_init",
+        "erl_prim_loader",
+        "erl_tracer",
+        "erlang",
+        "erts_code_purger",
+        "erts_dirty_process_signal_handler",
+        "erts_internal",
+        "erts_literal_area_collector",
+        "erts_trace_cleaner",
+        "init",
+        "persistent_term",
+        "prim_buffer",
+        "prim_eval",
+        "prim_file",
+        "prim_inet",
+        "prim_net",
+        "prim_socket",
+        "prim_zip",
+        "socket_registry",
+        "zlib",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     expected.sort();
     assert_eq!(
         names, expected,
-        "pre_loaded must include DREAM's effectively-preloaded set"
+        "erlang:pre_loaded/0 must return the full OTP 29.0.1 preloaded-module set (22 entries)"
     );
 }

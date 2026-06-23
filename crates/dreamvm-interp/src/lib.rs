@@ -4050,23 +4050,19 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
     match (func_name, arity) {
         // code:ensure_loaded(Module) -> {module, Module} | {error, Reason}
         // OTP: lib/kernel/src/code.erl ensure_loaded/1 -> code_server.
-        ("ensure_loaded", 1) | ("load_file", 1) => {
+        // code:ensure_loaded(Module) -> {module, Module} | {error, Reason}
+        //
+        // OTP: short-circuits to `{module, M}` when M is already loaded.
+        // Only reads the `.beam` file and installs a new generation when the
+        // module has no `curr` generation in the code server. Does NOT force
+        // a reload if the module is already present.
+        //
+        // OTP source: `lib/kernel/src/code.erl:ensure_loaded/1` ->
+        // `code_server.erl::handle_call({ensure_loaded, M})`.
+        ("ensure_loaded", 1) => {
             let Some(m) = module_atom(&args[0]) else {
                 return Some(Err(Exception::badarg_no_interner()));
             };
-            // Sticky-directory guard, `load_file/1` only. OTP's `load_file/1`
-            // forces a (re)load and so hits `code_server.erl`'s sticky check,
-            // returning `{error, sticky_directory}` for a sticky, already-loaded
-            // module. `ensure_loaded/1` does NOT reload an already-loaded module
-            // (it short-circuits to `{module, M}`) and therefore never errors on
-            // stickiness -- so the guard is scoped to `load_file`. `is_sticky` is
-            // `module_loaded andalso flagged`; a first load of a flagged-but-
-            // unloaded module is still allowed (differential-verified OTP 29.0.1).
-            // Checked before acquiring the code-server lock: `module_is_sticky`
-            // takes the same lock internally.
-            if func_name == "load_file" && module_is_sticky(ctx, &m) {
-                return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
-            }
             let atom_table = ctx.atom_table;
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
@@ -4074,28 +4070,14 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let path_arc = ctx.code_path.clone();
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
-            // code:load_file/1 forces a (re)load even if already loaded; but the
-            // common boot path is ensure_loaded, and a forced reload that lands
-            // an unpurged third generation is a `not_purged` error. For D1b the
-            // boot path only needs first-load semantics, which ensure_loaded
-            // provides for both (it short-circuits when already loaded). The
-            // distinction (load_file always reloads) is deferred until a hot
-            // reload path drives it through the BIF rather than the cluster 2PC.
             let lower = |repr: &dreamvm_loader::ModuleRepr| {
                 dreamvm_ir::lower(repr, &AtomTableLowerer(atom_table), bif_resolver)
             };
             match server.ensure_loaded(&m, path, lower) {
                 Ok(_) => {
-                    // Mirror the freshly-loaded module into:
-                    //   (a) `ctx.module_table` -- so same-slot dispatch
-                    //       (CallExt / apply/3) resolves the target without
-                    //       waiting for the auto-load hook;
-                    //   (b) `ctx.loaded_modules` -- so the scheduler can
-                    //       drain it into `Scheduler::module_table` at slot
-                    //       end (the next slot's `ctx` is cloned from there,
-                    //       so without this drain a cross-slot first-touch
-                    //       would still miss and trigger an extra auto-load
-                    //       roundtrip).
+                    // Mirror the freshly-loaded module into ctx.module_table and
+                    // ctx.loaded_modules so same-slot dispatch resolves without
+                    // waiting for the auto-load hook on the next slot.
                     if let Some(dm) = server.lookup_current(&m) {
                         splice_and_track_loaded(ctx, dm);
                     }
@@ -4106,6 +4088,87 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 }
                 Err(_) => Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
             }
+        }
+
+        // code:load_file(Module) -> {module, Module} | {error, Reason}
+        //
+        // OTP: ALWAYS forces a (re)load from the code path, even when the
+        // module is already loaded. This is the key behavioural difference
+        // from `ensure_loaded/1`. OTP's `code_server.erl::load_code/4` reads
+        // the `.beam` from disk on every call, installs the new generation
+        // (promoting `curr` -> `old`), and returns `{module, M}`. If the
+        // module is in a sticky directory the load is rejected with
+        // `{error, sticky_directory}` (same as `load_binary`). If the old
+        // generation slot is already occupied (`not_purged`), the reload is
+        // also rejected -- call `code:purge/1` first.
+        //
+        // OTP source: `lib/kernel/src/code.erl:load_file/1` ->
+        // `code_server.erl::do_load_binary/4` (after reading the file).
+        // Verified OTP 29.0.1: a second `code:load_file(M)` on an already-
+        // loaded module succeeds and installs the new bytes as current.
+        ("load_file", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            // Sticky-directory guard: OTP rejects a reload of a sticky module.
+            // `is_sticky` is `module_loaded andalso flagged`; a first load of a
+            // sticky-flagged-but-unloaded module is still allowed
+            // (differential-verified OTP 29.0.1). Checked before the lock.
+            if module_is_sticky(ctx, &m) {
+                return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
+            }
+            // Resolve and read the .beam file from the code path.
+            let resolved_path = {
+                let path_arc = ctx.code_path.clone();
+                let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+                let path = path_guard.as_deref().unwrap();
+                path.which(&m)
+            };
+            let bytes = {
+                let path_arc = ctx.code_path.clone();
+                let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+                let path = path_guard.as_deref().unwrap();
+                path.read_module_bytes(&m)
+            };
+            let Some(bytes) = bytes else {
+                return Some(Ok(tuple(vec![atom("error"), atom("nofile")])));
+            };
+            let repr = match dreamvm_loader::parse_beam(&bytes) {
+                Ok(r) => r,
+                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
+            };
+            let atom_table = ctx.atom_table;
+            let lower = |r: &dreamvm_loader::ModuleRepr| {
+                dreamvm_ir::lower(r, &AtomTableLowerer(atom_table), bif_resolver)
+            };
+            let dream_module = match lower(&repr) {
+                Ok(dm) => dm,
+                Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
+            };
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref_mut().unwrap();
+            // If the old slot is occupied, drop it first so the new load can
+            // promote curr -> old and install new curr. OTP does a hard purge
+            // here; DREAM drops the old Arc (processes still executing it hold
+            // their own Arc and run to completion -- single-tenant degradation).
+            if !server.can_load(&m) {
+                server.remove_old(&m);
+            }
+            if server.load_module(std::sync::Arc::new(dream_module), std::sync::Arc::new(repr))
+                == dreamvm_code_server::LoadResult::NotPurged
+            {
+                return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
+            }
+            // Record the resolved path for is_loaded/1 and which/1.
+            if let Some(p) = resolved_path {
+                server.set_source_path(&m, p);
+            }
+            // Mirror into the dispatch table.
+            if let Some(dm) = server.lookup_current(&m) {
+                splice_and_track_loaded(ctx, dm);
+            }
+            Some(Ok(tuple(vec![atom("module"), args[0].clone()])))
         }
         // code:ensure_modules_loaded([Module]) -> ok | {error, [{Module, What}]}
         //
@@ -4338,8 +4401,19 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // code:add_path/1,2 / add_patha/1,2 (prepend); add_pathz/1,2
         // (append). The 2-arity forms add OTP 26's cache flag, which does not
         // change DREAM's path list.
-        // OTP: code.erl add_path/1,2 == add_pathz/1,2; all return
-        // `true | {error,_}`.
+        //
+        // OTP: `code.erl add_path/1,2` guards `is_list(Dir) orelse is_atom(Dir)`
+        // (a non-string non-atom raises `function_clause`), then
+        // `code_server:add_path/4` checks that the directory actually exists on
+        // the filesystem before appending: a missing directory returns
+        // `{error, bad_directory}` (verified OTP 29.0.1:
+        //   `code:add_path("/no_such_dir") => {error, bad_directory}`).
+        // The old DREAM arm skipped the existence check and always returned
+        // `true`, which silently added non-existent directories to the path and
+        // diverged from OTP.
+        //
+        // OTP source: `lib/kernel/src/code_server.erl::add_path/4` +
+        // `check_path/2`.
         ("add_path", 1)
         | ("add_path", 2)
         | ("add_pathz", 1)
@@ -4347,8 +4421,25 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         | ("add_patha", 1)
         | ("add_patha", 2) => {
             let Some(dir) = term_to_path_string(&args[0]) else {
+                // OTP: `is_list(Dir) orelse is_atom(Dir)` guard -> function_clause
+                // when neither (e.g. an integer). Re-use bad_directory for the
+                // charlist-decode failure since `term_to_path_string` only
+                // returns None on a non-string/non-atom argument whose individual
+                // character decode failed (it already handles atoms by
+                // stringifying them). The realistic path: an integer argument
+                // raises function_clause in OTP, but our interceptor catches the
+                // call before `code.erl` gets a chance to guard -- return
+                // `{error, bad_directory}` as a conservative safe fallback
+                // (same as an unparseable charlist in the old arm).
                 return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
             };
+            let dir_path = std::path::PathBuf::from(&dir);
+            // Existence check: OTP returns `{error, bad_directory}` when the
+            // target directory does not exist. This matches `code_server:check_path/2`
+            // which does `filelib:is_dir(Dir)` before appending.
+            if !dir_path.is_dir() {
+                return Some(Ok(tuple(vec![atom("error"), atom("bad_directory")])));
+            }
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
             let mut path_guard = path_guard;
             let path = path_guard.as_deref_mut().unwrap();
@@ -4633,18 +4724,25 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP source: `lib/kernel/src/code.erl:load_binary/3` ->
         // `erlang:prepare_loading/2` -> `code_server` `load_module`.
         //
-        // Constraints (per OTP):
-        //   - `Module` must be an atom matching the module name in the binary.
-        //   - `Filename` must be an atom or a charlist.
-        //   - `Binary` must be a binary (the raw `.beam` bytes).
-        //   - If the old generation slot is occupied, returns `{error, not_purged}`.
-        //     Call `code:purge/1` first.
+        // Argument constraints (per OTP `code.erl:667` guards):
+        //   - `Module` must be an atom. A non-atom raises `function_clause`
+        //     (NOT `{error, badarg}`): `code.erl:667` is `load_binary(Mod, File, Bin)
+        //     when is_atom(Mod), is_list(File), is_binary(Bin)`.
+        //   - `Filename` must be an atom or a charlist. A non-string Filename
+        //     also fails the `is_list(File)` guard -> `function_clause`.
+        //   - `Binary` must be a binary. A non-binary hits `is_binary(Bin)` guard
+        //     -> `function_clause`.
+        //
+        //   Differential-verified OTP 29.0.1:
+        //     `code:load_binary(123, "t", <<>>)` -> `function_clause`
+        //     `code:load_binary(foo, "t", not_a_binary)` -> `function_clause`
         //
         // Two-version registry: after successful load, old generation tracking
         // applies (if `curr` existed, it is promoted to `old`).
         ("load_binary", 3) => {
             let Some(m) = module_atom(&args[0]) else {
-                return Some(Ok(tuple(vec![atom("error"), atom("badarg")])));
+                // OTP: `is_atom(Mod)` guard -> `function_clause` for a non-atom.
+                return Some(Err(Exception::function_clause_no_interner()));
             };
             // Filename arg: atom or charlist -- we accept both, and OTP records
             // it *verbatim* (term type preserved) so `code:is_loaded/1` and
@@ -4662,13 +4760,16 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     Some(s) => {
                         dreamvm_code_server::LoadedFilename::Path(std::path::PathBuf::from(s))
                     }
-                    None => return Some(Ok(tuple(vec![atom("error"), atom("badarg")]))),
+                    // OTP: `is_list(File)` guard -> `function_clause` when File
+                    // is neither an atom nor a proper charlist.
+                    None => return Some(Err(Exception::function_clause_no_interner())),
                 },
             };
             // Binary arg: must be a Repr::Binary carrying the .beam bytes.
+            // OTP: `is_binary(Bin)` guard -> `function_clause` for a non-binary.
             let beam_bytes = match args[2].view() {
                 ReprView::Binary(b) => b.to_vec(),
-                _ => return Some(Ok(tuple(vec![atom("error"), atom("badarg")]))),
+                _ => return Some(Err(Exception::function_clause_no_interner())),
             };
             // Parse the .beam bytes.
             let repr = match dreamvm_loader::parse_beam(&beam_bytes) {
@@ -5141,6 +5242,108 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let mut acc = Term::nil();
             for pair in pairs.drain(..).rev() {
                 acc = Term::cons(pair, acc);
+            }
+            Some(Ok(acc))
+        }
+
+        // code:all_available/0 -> [{ModuleNameString, FilenameOrPreloaded, IsLoaded}]
+        //
+        // OTP: returns a list of 3-tuples for every module visible on the code
+        // path plus every currently-loaded module, in unspecified order.
+        //
+        // Tuple format (verified OTP 29.0.1):
+        //   element(1): module name as a STRING (charlist), NOT an atom
+        //   element(2): absolute path as a charlist, OR the atom `preloaded`
+        //               when the module has no on-disk source
+        //   element(3): `true` when the module is currently loaded (`curr`
+        //               generation present), `false` otherwise
+        //
+        // OTP source: `lib/kernel/src/code.erl:all_available/0` ->
+        // `all_available/3` -- scans the code path for `.beam` files, merges
+        // with the loaded-module set (from `code:all_loaded/0`), and deduplicates
+        // by module name.
+        //
+        // DREAM implementation: enumerate loaded modules from the code server
+        // registry (marking them `true`), then scan each code-path directory for
+        // additional `.beam` files and add unloaded ones (marking them `false`).
+        // Preloaded modules that have no disk source contribute
+        // `{NameStr, preloaded, true}`.
+        ("all_available", 0) => {
+            let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
+            let server = server_guard.as_deref().unwrap();
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
+
+            // Start with every module that has a curr generation (loaded = true).
+            // Track which names are already covered to avoid duplicates from the
+            // path scan below.
+            let mut entries: Vec<(String, Term, bool)> = Vec::new();
+            let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            for (name, entry) in server.iter().filter(|(_, e)| e.curr.is_some()) {
+                let name_str = name.as_str().to_owned();
+                let filename = match &entry.source_path {
+                    Some(dreamvm_code_server::LoadedFilename::Path(p)) => {
+                        charlist_from_str(&p.to_string_lossy())
+                    }
+                    Some(dreamvm_code_server::LoadedFilename::Atom(a)) => {
+                        // e.g. cover_compiled or another atom filename
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(a.as_bytes())
+                                .expect("atom filename is valid"),
+                        )
+                    }
+                    None => atom("preloaded"),
+                };
+                covered.insert(name_str.clone());
+                entries.push((name_str, filename, true));
+            }
+
+            // Also include preloaded names (from the preloaded_set) that have
+            // no curr entry in the registry -- natively dispatched modules that
+            // never go through ensure_loaded.
+            for name in server.preloaded_names() {
+                let name_str = name.as_str().to_owned();
+                if !covered.contains(&name_str) {
+                    covered.insert(name_str.clone());
+                    entries.push((name_str, atom("preloaded"), true));
+                }
+            }
+
+            // Scan the code path for .beam files, adding unloaded ones.
+            for dir in path.get_path() {
+                let Ok(read_dir) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in read_dir.filter_map(|e| e.ok()) {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) != Some("beam") {
+                        continue;
+                    }
+                    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if covered.contains(stem) {
+                        continue;
+                    }
+                    let filename = charlist_from_str(&p.to_string_lossy());
+                    covered.insert(stem.to_owned());
+                    entries.push((stem.to_owned(), filename, false));
+                }
+            }
+
+            // Build the list: each entry is {NameStr, Filename, IsLoaded}.
+            let mut acc = Term::nil();
+            for (name_str, filename_term, is_loaded) in entries.into_iter().rev() {
+                let name_charlist = charlist_from_str(&name_str);
+                let loaded_bool = if is_loaded {
+                    atom("true")
+                } else {
+                    atom("false")
+                };
+                let tri = Term::tuple(vec![name_charlist, filename_term, loaded_bool]);
+                acc = Term::cons(tri, acc);
             }
             Some(Ok(acc))
         }

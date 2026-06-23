@@ -4837,22 +4837,52 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
 /// fallback) also consult the list.
 ///
 /// DREAM treats the small set of "intercepted always-present" modules as
-/// preloaded: `erlang` (the BIF surface), `erts_internal` (runtime-detail
-/// BIFs), `init` (intercepted via `dispatch_init`), and `erl_prim_loader`
-/// (intercepted via `dispatch_erl_prim_loader`). These are non-purgeable
-/// from DREAM's perspective: their behaviour is in the interp dispatch
-/// table, not in user code that could be unloaded.
+/// The full OTP 29.0.1 preloaded-module set -- all modules baked into the
+/// ERTS emulator image that are present before any `.beam` file is read from
+/// disk.
 ///
-/// Returning at least these four prevents a future caller of
-/// `lists:member(erlang, erlang:pre_loaded())` from getting `false` for a
-/// module that is in fact always present. Iter 36 follow-up to iter 32,
-/// which landed `[]` as a safe minimum.
+/// DREAM does not implement all 22 as native Rust dispatchers; several
+/// (e.g. `prim_file`, `prim_inet`) are loaded from `.beam` files on the code
+/// path at boot. The list here is the identity contract: `erlang:pre_loaded/0`
+/// must report the same set as OTP so callers that probe
+/// `lists:member(M, erlang:pre_loaded())` (e.g. `code:add_path` validation,
+/// `init` boot loops) get the right answer.
 ///
-/// OTP source: `erts/emulator/beam/erl_init.c::pre_loaded_modules`.
+/// Verified against OTP 29.0.1: `lists:sort(erlang:pre_loaded())` yields
+/// exactly these 22 atoms.
+///
+/// OTP source: `erts/emulator/beam/erl_init.c::pre_loaded_modules`,
+/// `erts/preloaded/src/erlang.erl::pre_loaded/0`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "pre_loaded", arity = 0, cost = 1)]
 pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
+    // Alphabetical order matches `lists:sort/1` output (verified OTP 29.0.1).
+    const PRELOADED: &[&str] = &[
+        "atomics",
+        "counters",
+        "erl_init",
+        "erl_prim_loader",
+        "erl_tracer",
+        "erlang",
+        "erts_code_purger",
+        "erts_dirty_process_signal_handler",
+        "erts_internal",
+        "erts_literal_area_collector",
+        "erts_trace_cleaner",
+        "init",
+        "persistent_term",
+        "prim_buffer",
+        "prim_eval",
+        "prim_file",
+        "prim_inet",
+        "prim_net",
+        "prim_socket",
+        "prim_zip",
+        "socket_registry",
+        "zlib",
+    ];
+    // Cons-prepend in reverse to yield the slice order in the resulting list.
     let mut acc = Term::nil();
-    for name in ["erl_prim_loader", "init", "erts_internal", "erlang"] {
+    for name in PRELOADED.iter().rev() {
         let atom =
             erly_symbols::Atom::from_utf8(name.as_bytes()).expect("preloaded atom name is valid");
         acc = Term::cons(Term::atom(atom), acc);
