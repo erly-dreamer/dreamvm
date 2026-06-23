@@ -4453,20 +4453,39 @@ impl ProcessTable {
                     "ReceiveTimeout is handled before message delivery in expire_timers"
                 ),
             };
-            if self.send(&target, delivered) {
-                // A timeout message just landed. If the target is parked on a
-                // `receive ... after`, flip it Waiting -> Runnable (mirroring
-                // the message-arrival wakeup the scheduler performs for `!`)
-                // and queue it so `drain_table_signal_wakeups` re-enqueues it
-                // on the run queue. The status flip is what distinguishes a
-                // timeout wakeup from a signal wakeup: a parked process must
-                // become Runnable before the scheduler will `pool.wake` it.
-                if let Some(proc) = self.processes.get_mut(&target)
+            // Cross-scheduler timer delivery (multi-scheduler K-A cluster sweep):
+            // the timer wheel is per-scheduler (the timer fires on whatever
+            // scheduler armed it), but the target may be owned by a SIBLING -- a
+            // bare `self.send(&target)` resolves the destination against THIS
+            // scheduler's table and MISSES, silently dropping the timeout. Two ways
+            // this happens at N>1: (1) `erlang:send_after/start_timer` to a non-self
+            // pid/registered-name whose process is homed on another scheduler; (2) a
+            // self-targeted timer whose process MIGRATED (steal-on-idle) after the
+            // timer was armed -- the wheel stays on the arming scheduler, the process
+            // moved. Route through the same `deliver_to_local_pid_routed` seam `!` /
+            // `op_send` use: a sibling-owned target gets the message via
+            // `CrossSchedSignal::Send` onto its home inbox (the owning scheduler
+            // wakes its own target on drain). At N=1 (no outbox) this is the
+            // byte-identical local `send_with_token` + Waiting->Runnable wakeup.
+            // OTP's `erl_hl_timer.c` callback delivers via the normal message-send
+            // path, which reaches the target on any scheduler.
+            let target_for_wake = target.clone();
+            if self
+                .deliver_to_local_pid_routed(target, delivered, None, true)
+                .is_some()
+            {
+                // A timeout message just landed. If the (locally-owned) target is
+                // parked on a `receive ... after`, flip it Waiting -> Runnable
+                // (mirroring the message-arrival wakeup the scheduler performs for
+                // `!`). `deliver_to_local_pid_routed` already pushed the target onto
+                // `pending_wakeups` for the local case. For a sibling-owned target
+                // the routed delivery already woke it on the owning scheduler, and it
+                // is absent from `self.processes` here, so this `get_mut` is a no-op.
+                if let Some(proc) = self.processes.get_mut(&target_for_wake)
                     && proc.status == ProcessStatus::Waiting
                 {
                     proc.status = ProcessStatus::Runnable;
                 }
-                self.pending_wakeups.push(target);
             }
         }
         count
