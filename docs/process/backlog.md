@@ -774,6 +774,23 @@ remaining work items.
 
 ## Stdlib BIFs
 
+- **`io:format("~s", [Chardata])` with codepoints > 255 must raise `badarg`
+  (latin1 bound) -- REWORK NEEDED (2026-06-23).** OTP's `iolist_to_chars`
+  gates `~s` integer args on `0 =< C =< 255`; DREAM accepts any valid codepoint,
+  so `io:format("~s~n",[[916]])` returns `ok` where OTP raises `error:badarg`.
+  The erly half landed (erly-io-lib `aba4e58b`: `~s` rejects >255 internally,
+  pushed to erly main). The DREAM half (make `IoReplyFuture` surface the
+  `{io_reply, Ref, {error, request}}` as `badarg`) was attempted (`a0a6290e`)
+  and REVERTED -- it WEDGED the normal boot-process `io:format` under the `user`
+  group-leader (`dreamvm-sched` boot_executor test
+  `boot_process_child_io_format_does_not_wedge_under_user_gl` -> exit
+  `child_io_wedged`). The error-detection over-matched / broke the normal
+  `{io_reply, Ref, ok}` completion path. REWORK: propagate ONLY a genuine
+  `{error, request}` reply as `badarg`, leaving the normal `ok` reply path
+  untouched; gate the rework on that boot_executor wedge test + the io diff
+  surface (`dream_io_put_chars_3`, `dream_noshell_ts_*`, locale-stdio diffs)
+  staying green. erly side is ready; only the DREAM propagation needs redoing.
+
 - **2026-06-19 differential-sweep residuals (small, promote-per-consumer).**
   A broad differential sweep this session closed dozens of real divergences
   (re/unicode/binary, float-shortest Ryu tie-to-even, lists error-class,
