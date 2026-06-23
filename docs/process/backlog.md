@@ -1150,6 +1150,24 @@ Surfaces swept:
   Column header line contains `Pid`, `Reds`, `Memory`, `MsgQ`, `Current`;
   separator and report-header lines match OTP format. Sort ordering
   confirmed correct (highest-memory / most-reductions process at top).
+- **`os:version/0`** -- CLEAN. Returns `{Major, Minor, Release}` (3-tuple of
+  non-negative integers); on Linux parses `/proc/sys/kernel/osrelease` via the
+  OTP `get_number` algorithm (three successive splits on `.`, stop at first
+  non-digit). Verified against OTP 29.0.1 (returns `{7,0,12}` on this host).
+  BIF-table dispatch tests added to `dreamvm-bif-erlang/tests/os_cmd_type_getpid.rs`
+  (`version_0_is_a_non_negative_integer_triple`,
+  `version_0_matches_proc_osrelease_parse_on_linux`).
+- **`os:perf_counter/{0,1}`** -- CLEAN. `/0` returns a positive monotonically
+  increasing integer in native units (nanoseconds, 1e9 Hz on 64-bit Linux);
+  `/1` converts to the given time unit via the same `convert_time` path as
+  `erlang:convert_time_unit/3`, unknown units raise `badarg`. Verified
+  against OTP 29.0.1. BIF-table dispatch tests added
+  (`perf_counter_0_is_a_positive_integer`,
+  `perf_counter_0_is_monotonically_non_decreasing`,
+  `perf_counter_1_millisecond_is_a_non_negative_integer`,
+  `perf_counter_1_second_is_a_non_negative_integer`,
+  `perf_counter_1_unknown_unit_is_badarg`,
+  `perf_counter_1_millisecond_is_consistent_with_perf_counter_0`).
 
 ### Observability empirical sweep: recon / statistics / system_info allocators (2026-06-22)
 
