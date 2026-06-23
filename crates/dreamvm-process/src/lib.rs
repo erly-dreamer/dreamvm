@@ -53,6 +53,7 @@
 //!
 //! `docs/crates/dreamvm-process.md`.
 
+pub mod alias_registry;
 pub mod name_registry;
 mod pid_gen;
 mod process;
@@ -60,6 +61,7 @@ pub mod signal_queue;
 mod signals;
 mod table;
 
+pub use alias_registry::{AliasRegistry, SharedAliasRegistry};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 pub use pid_gen::PidGenerator;
 pub use process::{

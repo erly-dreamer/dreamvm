@@ -1666,7 +1666,7 @@ pub fn apply_events_to_table(
                 // The alias ref is `dreamvm_term::Ref`; `alias_table` keys on
                 // `erly_symbols::Ref`.  `.into_inner()` unwraps the wrapper.
                 let alias_inner = alias.into_inner();
-                if let Some(owner) = table.alias_table.get(&alias_inner).cloned()
+                if let Some(owner) = table.resolve_alias(&alias_inner)
                     && table.deliver_external(&owner, msg)
                 {
                     outcome.delivered += 1;
@@ -1987,7 +1987,7 @@ pub fn apply_events_to_table(
                 reason: reason_term,
             } => {
                 let alias_inner = alias.into_inner();
-                let Some(owner) = table.alias_table.get(&alias_inner).cloned() else {
+                let Some(owner) = table.resolve_alias(&alias_inner) else {
                     continue;
                 };
                 let exit_reason = term_to_exit_reason(reason_term);
@@ -3005,7 +3005,7 @@ pub fn route_message(
                     // `alias_table` keys on the creation-0 mint shape; the wire
                     // alias ref carries the EPMD creation -- strip before lookup.
                     let alias_key = strip_ref_creation(&alias);
-                    if let Some(owner) = table.alias_table.get(&alias_key).cloned()
+                    if let Some(owner) = table.resolve_alias(&alias_key)
                         && table.deliver_external(&owner, dream_msg)
                     {
                         return RouteOutcome::Delivered { to: owner };
@@ -3085,7 +3085,7 @@ pub fn route_message(
                     match etf_to_dream(&payload, atom_table) {
                         Ok(dream_msg) => {
                             let alias_key = strip_ref_creation(&alias);
-                            if let Some(owner) = table.alias_table.get(&alias_key).cloned()
+                            if let Some(owner) = table.resolve_alias(&alias_key)
                                 && table.deliver_external(&owner, dream_msg)
                             {
                                 return RouteOutcome::Delivered { to: owner };
@@ -3123,7 +3123,7 @@ pub fn route_message(
                     // owner at delivery time (`dist.c:2649-2683`). A
                     // deregistered / unaliased ref is a no-op.
                     let alias_key = strip_ref_creation(&alias);
-                    let Some(owner) = table.alias_table.get(&alias_key).cloned() else {
+                    let Some(owner) = table.resolve_alias(&alias_key) else {
                         return RouteOutcome::Dropped;
                     };
                     let exit_reason = etf_term_to_exit_reason(&payload, atom_table, &from);
@@ -4756,9 +4756,7 @@ mod tests {
 
         // The alias was registered keyed on the creation-0 mint shape.
         let minted_alias = ErlRef::new(owner.node().clone(), 0, &[654]).unwrap();
-        table
-            .alias_table
-            .insert(minted_alias.clone(), owner.clone());
+        table.insert_alias(minted_alias.clone(), owner.clone());
 
         // The peer bounces back the alias ref stamped with the EPMD creation.
         let wire_alias = ErlRef::new(owner.node().clone(), 7, &[654]).unwrap();
@@ -6537,7 +6535,7 @@ mod tests {
         let alias_ref = make_erl_ref(77);
 
         // Register the alias in the process table's alias_table.
-        table.alias_table.insert(alias_ref.clone(), owner.clone());
+        table.insert_alias(alias_ref.clone(), owner.clone());
 
         let msg = Box::new(DistMessage::AltactSigSend {
             from: make_erl_pid("sender@host"),
@@ -6635,7 +6633,7 @@ mod tests {
         let mut table = process_table(&at);
         let owner = spawn_pid(&mut table);
         let alias_ref = make_erl_ref(55);
-        table.alias_table.insert(alias_ref.clone(), owner.clone());
+        table.insert_alias(alias_ref.clone(), owner.clone());
 
         let msg = Box::new(DistMessage::AltactSigSend {
             from: make_erl_pid("sender@host"),

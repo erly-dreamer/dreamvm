@@ -726,6 +726,14 @@ impl Scheduler {
         // registry -> a name registered on one scheduler read as `undefined` on
         // another, the kernel/mnesia startup-burst `{noproc}` race.
         table.set_name_registry(self.table.name_registry_handle());
+        // Join the primary's node-global ALIAS table (K-A chunk 5e). An alias
+        // ref carries no home-scheduler encoding, so a send to an alias must
+        // resolve against ONE shared table -- without this each sibling kept its
+        // own empty alias table and an alias-targeted send (Elixir
+        // `Task.async`/`Task.await` replies to the task's alias `ref`) running on
+        // a different scheduler than the alias owner dropped the message,
+        // crashing parallel protocol consolidation in `mix compile` at N>1.
+        table.set_alias_registry(self.table.alias_registry_handle());
         // A never-driven placeholder owner pid for the sibling's controllers
         // slot: the real AC lives on the primary scheduler's table, so this
         // sibling AC is never invoked. Spawn from the shared generator so the
@@ -3921,8 +3929,7 @@ mod tests {
         let alias_ref = make_erl_ref_sched(81);
         sched
             .process_table_mut()
-            .alias_table
-            .insert(alias_ref.clone(), owner.clone());
+            .insert_alias(alias_ref.clone(), owner.clone());
         let from = make_erl_pid_remote("remote@host");
         let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
 

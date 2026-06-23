@@ -3678,7 +3678,7 @@ fn bif_monitor_3(
         // as the reply tag; the actual message is delivered to `Mref` alias).
         if let ReprView::Ref(r) = result.view() {
             let caller_erl = caller.inner().clone();
-            table.alias_table.insert(r.inner().clone(), caller_erl);
+            table.insert_alias(r.inner().clone(), caller_erl);
         }
     }
 
@@ -3887,7 +3887,7 @@ fn demonitor_impl(
     };
 
     // Clean up any alias registration for this ref.
-    table.alias_table.remove(&erl_ref);
+    table.remove_alias(&erl_ref);
 
     if info {
         if was_active {
@@ -8487,7 +8487,7 @@ fn parse_alias_opts(opts: &Term) -> Result<(), Exception> {
 fn create_alias(caller: &Pid, table: &mut ProcessTable) -> Term {
     let erl_ref = fresh_ref();
     let alias_term = Term::reference(dreamvm_term::Ref::new(erl_ref.clone()));
-    table.alias_table.insert(erl_ref, caller.inner().clone());
+    table.insert_alias(erl_ref, caller.inner().clone());
     alias_term
 }
 
@@ -8562,10 +8562,10 @@ fn shim_unalias_1(
     };
     // Check if this ref is an active alias owned by the caller.
     let caller_erl = caller.inner();
-    if let Some(owner) = table.alias_table.get(&erl_ref)
-        && owner == caller_erl
+    if let Some(owner) = table.resolve_alias(&erl_ref)
+        && &owner == caller_erl
     {
-        table.alias_table.remove(&erl_ref);
+        table.remove_alias(&erl_ref);
         return Ok(BifReturn::Term(cached_atom!("true")));
     }
     Ok(BifReturn::Term(cached_atom!("false")))
@@ -14957,7 +14957,7 @@ mod tests {
         };
 
         // Must appear in alias_table pointing to the caller.
-        let owner = pt.alias_table.get(&erl_ref).cloned();
+        let owner = pt.resolve_alias(&erl_ref);
         assert_eq!(
             owner,
             Some(caller_erl),
@@ -14991,7 +14991,7 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(
-            pt.alias_table.contains_key(&erl_ref),
+            pt.resolve_alias(&erl_ref).is_some(),
             "alias ref must appear in alias_table"
         );
     }
@@ -15065,7 +15065,10 @@ mod tests {
         };
         assert_ne!(r1, r2, "each alias/0 call must return a unique ref");
         assert_eq!(
-            pt.alias_table.len(),
+            pt.alias_registry_handle()
+                .read()
+                .expect("alias registry poisoned")
+                .len(),
             2,
             "two aliases must produce two alias_table entries"
         );
@@ -15084,7 +15087,14 @@ mod tests {
             BifReturn::Term(t) => t,
             _ => panic!(),
         };
-        assert_eq!(pt.alias_table.len(), 1, "alias must be registered");
+        assert_eq!(
+            pt.alias_registry_handle()
+                .read()
+                .expect("alias registry poisoned")
+                .len(),
+            1,
+            "alias must be registered"
+        );
 
         // Unalias.
         let result = shim_unalias_1(&caller, std::slice::from_ref(&alias_term), &mut pt).unwrap();
@@ -15097,7 +15107,10 @@ mod tests {
             "unalias/1 on owned alias must return true"
         );
         assert!(
-            pt.alias_table.is_empty(),
+            pt.alias_registry_handle()
+                .read()
+                .expect("alias registry poisoned")
+                .is_empty(),
             "alias must be removed from alias_table after unalias/1"
         );
     }
@@ -15156,7 +15169,10 @@ mod tests {
         );
         // The alias must still be in the table (caller B cannot remove it).
         assert_eq!(
-            pt.alias_table.len(),
+            pt.alias_registry_handle()
+                .read()
+                .expect("alias registry poisoned")
+                .len(),
             1,
             "alias must remain in alias_table when unaliased by non-owner"
         );
@@ -15268,7 +15284,7 @@ mod tests {
         };
 
         // The ref must appear in alias_table pointing to the caller.
-        let owner = pt.alias_table.get(&erl_ref).cloned();
+        let owner = pt.resolve_alias(&erl_ref);
         assert_eq!(
             owner,
             Some(caller_erl),
@@ -15446,7 +15462,10 @@ mod tests {
             bif_monitor_3_inner(&caller, process_atom, target_term, opts, &mut pt).unwrap();
 
         assert_eq!(
-            pt.alias_table.len(),
+            pt.alias_registry_handle()
+                .read()
+                .expect("alias registry poisoned")
+                .len(),
             1,
             "alias must be registered after monitor/3"
         );
@@ -15456,7 +15475,10 @@ mod tests {
         bif_demonitor_2_inner(&caller, mref_term, deref_opts, &mut pt).unwrap();
 
         assert!(
-            pt.alias_table.is_empty(),
+            pt.alias_registry_handle()
+                .read()
+                .expect("alias registry poisoned")
+                .is_empty(),
             "demonitor/2 must remove alias_table entry for a monitor/3 alias ref"
         );
     }

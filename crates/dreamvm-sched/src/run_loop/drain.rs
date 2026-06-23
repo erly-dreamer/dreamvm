@@ -2160,7 +2160,7 @@ impl Scheduler {
                     reason: reason_term,
                 } => {
                     let alias_inner = alias.into_inner();
-                    let Some(owner) = self.table.alias_table.get(&alias_inner).cloned() else {
+                    let Some(owner) = self.table.resolve_alias(&alias_inner) else {
                         continue; // alias deregistered / unaliased: no-op
                     };
                     let exit_reason = term_to_exit_reason_sched(reason_term);
@@ -2187,7 +2187,7 @@ impl Scheduler {
                 // OTP citation: `dist.c:2555-2576`.
                 DistEvent::AliasSend { alias, msg } => {
                     let alias_inner = alias.into_inner();
-                    if let Some(owner) = self.table.alias_table.get(&alias_inner).cloned() {
+                    if let Some(owner) = self.table.resolve_alias(&alias_inner) {
                         self.table.deliver_external(&owner, msg);
                     }
                     // Alias absent or owner dead: silent drop.

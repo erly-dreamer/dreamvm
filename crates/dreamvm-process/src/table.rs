@@ -62,6 +62,7 @@ use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
+use crate::alias_registry::SharedAliasRegistry;
 use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
 use crate::process::{ExitStatusReason, Process, ProcessStatus, SeqTraceToken, SpawnOpts};
@@ -1106,19 +1107,35 @@ pub struct ProcessTable {
     /// appropriate peer connection.
     pub pending_dist_spawn_req_replies: Vec<PendingDistSpawnReply>,
 
-    /// Process alias table.
+    /// Node-global process alias table (K-A chunk 5e).
     ///
     /// Maps an alias `ErlRef` to the owning `ErlPid`. Aliases are created by
-    /// `erlang:monitor/3` with the `{alias, ...}` option (OTP 24+). When a
-    /// message is sent to an alias ref (via `erlang:send` or `!`), it is
-    /// delivered to the corresponding process's mailbox.
+    /// `erlang:alias/0,1` and by `erlang:monitor/3` with the `{alias, ...}`
+    /// option (OTP 24+). When a message is sent to an alias ref (via
+    /// `erlang:send` or `!`, or the OTP `[alias|Ref]` reply tag), it is delivered
+    /// to the corresponding process's mailbox.
+    ///
+    /// # Why node-global, not per-`ProcessTable`
+    ///
+    /// An alias ref carries no home-scheduler encoding (unlike a pid), so a
+    /// per-scheduler split would make a send to an alias resolve against the
+    /// CALLER's scheduler view. At N>1 a process on scheduler B sending to an
+    /// alias created on scheduler A read scheduler B's EMPTY table and dropped the
+    /// message -- the Elixir `Task.async`/`Task.await` reply loss that crashed
+    /// parallel protocol consolidation in `mix compile` (the 5e blocker). The
+    /// table is now one shared `Arc<RwLock<AliasRegistry>>` installed into every
+    /// sibling, exactly like the node-global name registry (5c). Resolution then
+    /// routes the owner pid through the chunk-5d cross-scheduler send seam so a
+    /// sibling-owned owner still receives the message.
     ///
     /// OTP citation: `erts/emulator/beam/erl_proc_sig_queue.c` alias handling;
-    /// `ERTS_ML_FLG_SPAWN_LINK` / `alias` flag in `ErtsMonLnkNode`.
+    /// `ERTS_ML_FLG_SPAWN_LINK` / `alias` flag in `ErtsMonLnkNode`. BEAM's alias
+    /// is node-global (the owner is identified by a node-wide pid).
     ///
     /// Entries are removed when the alias is explicitly unaliased
-    /// (`erlang:unalias/1`) or when the monitor is demonitored with flush.
-    pub alias_table: HashMap<ErlRef, ErlPid>,
+    /// (`erlang:unalias/1`), when the monitor is demonitored with flush, or when
+    /// the owner process exits.
+    alias_table: SharedAliasRegistry,
 
     /// Custom monitor DOWN tags (OTP 24+ `monitor/3` `{tag, T}` option):
     /// `monitor_ref -> Tag`. When a monitor fires, its DOWN message uses `Tag`
@@ -1345,7 +1362,7 @@ impl ProcessTable {
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
-            alias_table: HashMap::new(),
+            alias_table: crate::alias_registry::new_shared(),
             monitor_tags: HashMap::new(),
             dist_spawn_reply_state: HashMap::new(),
             dist_spawn_abandoned: std::collections::HashSet::new(),
@@ -1393,7 +1410,7 @@ impl ProcessTable {
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
-            alias_table: HashMap::new(),
+            alias_table: crate::alias_registry::new_shared(),
             monitor_tags: HashMap::new(),
             dist_spawn_reply_state: HashMap::new(),
             dist_spawn_abandoned: std::collections::HashSet::new(),
@@ -1963,14 +1980,26 @@ impl ProcessTable {
                     });
                     return Ok(None);
                 }
-                // Local alias: resolve via alias_table.
-                if let Some(owner_pid) = self.alias_table.get(&inner).cloned()
-                    && self.send_with_token(&owner_pid, msg, sender_token)
-                {
-                    if wake_target_on_success {
-                        self.pending_wakeups.push(owner_pid.clone());
-                    }
-                    return Ok(Some(owner_pid));
+                // Local alias: resolve via the node-global alias table, then
+                // route to the owner's HOME scheduler (K-A chunk 5e). The alias
+                // table is shared across siblings (5c-style), so a send running
+                // on scheduler B resolves an alias minted by a process on
+                // scheduler A; the resolved owner may itself be sibling-owned, so
+                // the delivery goes through `deliver_to_local_pid_routed` -- the
+                // chunk-5d cross-scheduler send seam -- NOT a bare per-scheduler
+                // `send_with_token`. The bare lookup dropped the Elixir
+                // `Task.async`/`Task.await` reply (sent to the task's alias `ref`)
+                // whenever the task ran on a different scheduler than its owner,
+                // crashing `mix compile`'s parallel protocol consolidation at N>1.
+                // At N=1 (no outbox) `deliver_to_local_pid_routed` is the bare
+                // `send_with_token` it was before -- byte-identical.
+                if let Some(owner_pid) = self.resolve_alias(&inner) {
+                    return Ok(self.deliver_to_local_pid_routed(
+                        owner_pid,
+                        msg,
+                        sender_token,
+                        wake_target_on_success,
+                    ));
                 }
                 Ok(None)
             }
@@ -3970,8 +3999,13 @@ impl ProcessTable {
         //
         // OTP: `erts_continue_exit_process` (erl_process.c) calls
         // `erts_cleanup_offheap` which releases alias monitor nodes; the alias
-        // ref itself is removed from the alias hash table at that point.
-        self.alias_table.retain(|_ref, owner| owner != pid);
+        // ref itself is removed from the alias hash table at that point. The
+        // alias table is node-global (K-A chunk 5e), so the sweep removes the
+        // dying pid's aliases from the shared registry under its write lock.
+        self.alias_table
+            .write()
+            .expect("alias registry poisoned")
+            .remove_owned_by(pid);
 
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
@@ -4060,7 +4094,10 @@ impl ProcessTable {
 
         // Drain alias_table entries owned by the halting process (same reason
         // as in exit_process: prevents stale dead-pid entries accumulating).
-        self.alias_table.retain(|_ref, owner| owner != pid);
+        self.alias_table
+            .write()
+            .expect("alias registry poisoned")
+            .remove_owned_by(pid);
 
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
@@ -4215,6 +4252,52 @@ impl ProcessTable {
     /// single table keeps the registry it was constructed with).
     pub fn set_name_registry(&mut self, registry: SharedNameRegistry) {
         self.name_registry = registry;
+    }
+
+    /// Record an alias `ErlRef` -> owner `ErlPid` in the node-global alias table
+    /// (K-A chunk 5e). Called by `erlang:alias/0,1` and the `monitor/3
+    /// {alias,_}` path. Visible immediately to every sibling scheduler.
+    pub fn insert_alias(&mut self, alias: ErlRef, owner: ErlPid) {
+        self.alias_table
+            .write()
+            .expect("alias registry poisoned")
+            .insert(alias, owner);
+    }
+
+    /// Resolve an alias ref to its owner pid via the node-global alias table.
+    pub fn resolve_alias(&self, alias: &ErlRef) -> Option<ErlPid> {
+        self.alias_table
+            .read()
+            .expect("alias registry poisoned")
+            .get(alias)
+    }
+
+    /// Remove a single alias (`erlang:unalias/1` / demonitor-with-flush),
+    /// returning the owner it was bound to.
+    pub fn remove_alias(&mut self, alias: &ErlRef) -> Option<ErlPid> {
+        self.alias_table
+            .write()
+            .expect("alias registry poisoned")
+            .remove(alias)
+    }
+
+    /// Clone the shared node-global alias-table handle.
+    ///
+    /// `Scheduler::new_sibling` installs the primary's handle into each sibling
+    /// table via [`Self::set_alias_registry`] so all N tables share one alias
+    /// table. Also exposed for tests asserting the share is real.
+    pub fn alias_registry_handle(&self) -> SharedAliasRegistry {
+        Arc::clone(&self.alias_table)
+    }
+
+    /// Replace this table's alias-table handle with a shared one.
+    ///
+    /// Called once at sibling construction, before any BEAM code runs, so the
+    /// freshly-created sibling table joins the primary's node-global alias table
+    /// instead of keeping its own empty one. A no-op-equivalent at N=1 (the
+    /// single table keeps the registry it was constructed with).
+    pub fn set_alias_registry(&mut self, registry: SharedAliasRegistry) {
+        self.alias_table = registry;
     }
 
     // -----------------------------------------------------------------------
@@ -4992,7 +5075,7 @@ mod tests {
         // Mint a local ref and register it in alias_table.
         let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
         let erl_ref = ErlRef::new(local_node, 0, &[7, 0, 0]).expect("valid ref");
-        t.alias_table.insert(erl_ref.clone(), owner.clone());
+        t.insert_alias(erl_ref.clone(), owner.clone());
 
         let to = Term::reference(DreamRef::new(erl_ref));
         let msg = Term::from(77i64);
@@ -5087,7 +5170,7 @@ mod tests {
         // registered in this node's alias_table for `owner`.
         let sentinel = "nonode@nohost".parse::<Atom>().expect("valid atom");
         let erl_ref = ErlRef::new(sentinel, 0, &[7, 0, 0]).expect("valid ref");
-        t.alias_table.insert(erl_ref.clone(), owner.clone());
+        t.insert_alias(erl_ref.clone(), owner.clone());
 
         let to = Term::reference(DreamRef::new(erl_ref));
         let msg = Term::from(77i64);
@@ -5882,30 +5965,40 @@ mod tests {
 
         // Manually insert alias entries -- bypasses any higher-level alias
         // creation logic and tests the table invariant directly.
-        t.alias_table.insert(r1.clone(), owner.clone());
-        t.alias_table.insert(r2.clone(), owner.clone());
-        t.alias_table.insert(r3.clone(), other.clone());
+        t.insert_alias(r1.clone(), owner.clone());
+        t.insert_alias(r2.clone(), owner.clone());
+        t.insert_alias(r3.clone(), other.clone());
 
-        assert_eq!(t.alias_table.len(), 3, "pre-condition: three aliases");
+        assert_eq!(
+            t.alias_registry_handle()
+                .read()
+                .expect("alias registry poisoned")
+                .len(),
+            3,
+            "pre-condition: three aliases"
+        );
 
         // Exit the owner process.
         t.exit_process(&owner, ExitReason::Normal);
 
         // r1 and r2 must be gone; r3 (owned by `other`) must survive.
         assert!(
-            !t.alias_table.contains_key(&r1),
+            t.resolve_alias(&r1).is_none(),
             "r1 (owned by exited pid) must be removed from alias_table"
         );
         assert!(
-            !t.alias_table.contains_key(&r2),
+            t.resolve_alias(&r2).is_none(),
             "r2 (owned by exited pid) must be removed from alias_table"
         );
         assert!(
-            t.alias_table.contains_key(&r3),
+            t.resolve_alias(&r3).is_some(),
             "r3 (owned by live pid) must remain in alias_table"
         );
         assert_eq!(
-            t.alias_table.len(),
+            t.alias_registry_handle()
+                .read()
+                .expect("alias registry poisoned")
+                .len(),
             1,
             "alias_table must have exactly one entry left"
         );
