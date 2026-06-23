@@ -427,14 +427,7 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
     // kernel and AC without evaluating `.erlang` (appropriate for scripting use).
     // Invocations that already supply an explicit `-boot` (e.g. Gleam's escript
     // form: `-boot start_clean -run escript start`) are unaffected.
-    let erl_flags =
-        if extract_boot_flag(&erl_flags).is_none() && erl_flags_has_eval_or_run(&erl_flags) {
-            let mut with_boot = vec!["-boot".to_string(), "no_dot_erlang".to_string()];
-            with_boot.extend(erl_flags);
-            with_boot
-        } else {
-            erl_flags
-        };
+    let erl_flags = inject_scripted_boot(erl_flags, /* clap_boot_present = */ false);
     let boot = extract_boot_flag(&erl_flags).map(PathBuf::from);
     let args = DaemonArgs {
         config: None,
@@ -3330,11 +3323,51 @@ fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
         .any(|t| matches!(t.as_str(), "-eval" | "-run" | "-s"))
 }
 
+/// KA-5 / CB-Gleam: prepend `-boot no_dot_erlang` to a scripting-mode `erl`
+/// invocation that would otherwise run with no boot script and thus no live
+/// `application_controller`.
+///
+/// OTP's `erl` always boots from a `.boot` script (`start.boot` by default),
+/// which starts `kernel` and registers the real `application_controller`
+/// gen_server. A scripted run (`-eval Expr`, `-run M F`, `-s M F`) therefore
+/// has a live AC -- so `application:ensure_all_started/1`,
+/// `application:get_env/2,3`, and `sys:get_state(application_controller)` all
+/// answer. DREAM's lazy-load path has no boot script and never starts AC, so
+/// the same scripted run wedges on `gen_server:call(application_controller, ...)`
+/// with `{noproc, ...}`. Matching OTP means injecting a boot script for these
+/// invocations.
+///
+/// `no_dot_erlang` is chosen (over `start`/`start_clean`) because it starts
+/// kernel + AC *without* evaluating `.erlang` -- the correct behaviour for a
+/// scripting-mode run, and the same boot the Elixir family already uses.
+///
+/// The injection is suppressed when a boot script is already in play, by EITHER
+/// route:
+///   - an explicit `-boot <value>` inside the `erl_flags` token stream
+///     (e.g. Gleam's escript form `-boot start_clean -run escript start`), or
+///   - `clap_boot_present`, the `--boot FILE` clap flag the `dream daemon` /
+///     `dream erl` subcommands parse into `DaemonArgs::boot` separately from the
+///     trailing `erl_flags`.
+///
+/// Both the basename-`erl` launcher ([`run_as_erl_tool`]) and the `dream erl`
+/// subcommand call this so the real AC boots identically on every scripted
+/// `erl` path -- the asymmetry KA-5 closed was the subcommand bypassing it.
+pub(crate) fn inject_scripted_boot(erl_flags: Vec<String>, clap_boot_present: bool) -> Vec<String> {
+    let already_booted = clap_boot_present || extract_boot_flag(&erl_flags).is_some();
+    if !already_booted && erl_flags_has_eval_or_run(&erl_flags) {
+        let mut with_boot = vec!["-boot".to_string(), "no_dot_erlang".to_string()];
+        with_boot.extend(erl_flags);
+        with_boot
+    } else {
+        erl_flags
+    }
+}
+
 /// Return the value of the last `-boot <value>` flag in the token stream, or
 /// `None` when no `-boot` appears. Scanning stops at `-extra`: tokens after it
 /// are plain arguments, not flags (`init.erl::parse_boot_args/1`). The last
 /// occurrence wins, matching OTP's single-boot-script rule.
-fn extract_boot_flag(tokens: &[String]) -> Option<String> {
+pub(crate) fn extract_boot_flag(tokens: &[String]) -> Option<String> {
     let mut value = None;
     let mut i = 0;
     while i < tokens.len() {

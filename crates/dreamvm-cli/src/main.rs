@@ -1173,6 +1173,21 @@ fn main() -> ExitCode {
             // this, `-noshell` printed UTF-8 where C BEAM down-codes to latin1.
             // Phase 2 of `docs/design/interactive-erl-shell.md`.
             args.shell = args.shell || daemon_cmd::erl_shim_wants_shell(&args.erl_flags);
+            // KA-5: a scripted `dream erl -noshell -eval Expr` (or `-run`/`-s`)
+            // must boot the real `application_controller`, exactly as OTP's
+            // `erl` does via its default `.boot` script. The basename-`erl`
+            // launcher (`run_as_erl_tool`) already injects `-boot no_dot_erlang`
+            // for these; the `dream erl` subcommand bypassed that path and ran
+            // with no boot, so the AC never started and the script wedged on
+            // `gen_server:call(application_controller, ...)` -> `{noproc, ...}`.
+            // Mirror the launcher here. The injection is suppressed when a boot
+            // is already in play via `--boot FILE` (clap) or a `-boot` token in
+            // the trailing flags. After injecting, surface the boot value into
+            // `args.boot` so `run_boot_script` drives it (clap `--boot` wins).
+            args.erl_flags = daemon_cmd::inject_scripted_boot(args.erl_flags, args.boot.is_some());
+            if args.boot.is_none() {
+                args.boot = daemon_cmd::extract_boot_flag(&args.erl_flags).map(PathBuf::from);
+            }
             // `dream erl` is a user-facing `erl`: stdout belongs to the program
             // (the REPL, or an `-eval` result), never the `dreamvm daemon: ...`
             // boot notes. Shell mode already demotes them via SHELL_MODE, but a

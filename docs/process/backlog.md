@@ -1463,16 +1463,46 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
 - **`sys` module surface** -- verified loadable; pure-Erlang routes
   through gen_server system-message dispatch. Watch for
   `format_status/2` callback edge cases.
-- **`mix release` embedded mode** -- `VmConfig::boot.boot_mode`
-  stored + `Scheduler::run_one` autoload gate wired per integration
-  tests. Verify with a real `mix release --mode embedded` flow once
-  Chain A AC lands.
+- **`mix release` embedded mode -- BUILD works, BOOT blocked on
+  `{path, Dirs}` boot directives (KA-5 finding).** `dream mix release
+  --overwrite` (with `mode: :embedded` in `mix.exs`) ASSEMBLES the
+  release cleanly: it honours `config/runtime.exs` ("using
+  config/runtime.exs to configure the release at runtime") and emits
+  `_build/prod/rel/<app>/releases/<vsn>/start.boot` + `sys.config` +
+  `vm.args`. The remaining gap is BOOTING that release under
+  `dream daemon --boot <rel>/start.boot --sys-config <rel>/sys.config`:
+  the 44-instruction boot script runs, reaches
+  `Elixir.Config.Provider:boot/0`, and fails `undef`. ROOT CAUSE:
+  `BootExecutor` (`crates/dreamvm-sched/src/controllers/boot_executor.rs`)
+  treats `BootInstruction::Path(_)` as "informational; nothing for the
+  driver to do" -- but an EMBEDDED release's `start.script` carries ~10
+  `{path, [Dirs]}` directives that ARE the code path (they place the
+  `elixir`, `Config.Provider`, and per-app ebins). With `Path` ignored,
+  `Elixir.Config.Provider.beam` is not loadable so `Config.Provider:boot/0`
+  is `undef`. FIX (the next chunk): execute `{path, Dirs}` by applying
+  the dirs to the scheduler code path (OTP `init.erl::eval_script`
+  `{path,Path0} -> code:set_path(...)`), respecting the interactive-vs-
+  embedded primLoad ordering already wired here (the
+  `KernelLoadCompleted` flip). The `--mode embedded` AC/Config.Provider
+  RUNTIME path itself already works on the launcher path -- see the
+  `Config.Provider` entry below; the gap is purely the `--boot
+  <release>` code-path setup. `VmConfig::boot.boot_mode` is already
+  stored + the `Scheduler::run_one` autoload gate is wired.
 - **`ERL_DIST_PORT` inbound EPMD bypass** (skip EPMD registration
   entirely per OTP 23+ `-start_epmd false`; the outbound bypass
   works). Promote when a consumer needs zero-EPMD operation.
-- **`Config.Provider` runtime injection** -- `application:set_env/3`
-  called after boot. Requires AC proper boot (Chain A file_server_2
-  phase).
+- **`Config.Provider` runtime injection -- DONE (KA-5).** The runtime
+  `application:set_env/3`-after-boot path works on the launcher routes
+  (`dream elixir`/`dream iex`/`dream mix`): a `Config.Reader.read!` of a
+  `config/runtime.exs` merged into application env via the real
+  `application_controller` reads back identically to OTP-29
+  (`Application.get_env` round-trip diffed green). KA-5 also closed the
+  scripted-`erl` asymmetry: `dream erl -noshell -eval/-run/-s` now injects
+  `-boot no_dot_erlang` like the basename-`erl` shim, so the real AC boots
+  on every scripted Erlang path too (`dream_ka5_real_ac_boot_diff`). The
+  only `Config.Provider`-adjacent gap left is booting a full embedded
+  release via `dream daemon --boot <release>` -- the `{path, Dirs}` boot-
+  directive gap tracked in the `mix release embedded mode` entry above.
 
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
@@ -1736,6 +1766,22 @@ Items the design deliberately does NOT own (kept here):
 - **`logger_std_h` + `logger_olp` substrate** -- allow OTP's
   default handler to run. Requires `logger_sup` + `logger_olp` as
   real supervised kernel processes (Chain A).
+- **`dream_logger_handler_runtime_matches_otp` PRE-EXISTING RED
+  (`logger_std_h` size-rotation file set).** Surfaced during KA-5's
+  regression sweep; confirmed PRE-EXISTING on the base commit (stash
+  A/B: RED with the KA-5 src changes stashed), so NOT a KA-5/AC-boot
+  regression. On the `--include-ignored` run DREAM emits the std_h
+  file-content lines then STOPS -- the OTP oracle continues with the
+  `ROTFILE rot.log` + `rot.log.0..2` set (50 events, `max_no_bytes` +
+  `max_no_files` armed) and the downstream `logger_disk_log_h`
+  wrap/halt/content/config-shape lines. So the gap is `logger_std_h`'s
+  SIZE-rotation (the `max_no_bytes`-driven `rot.log.N` cycling) not
+  producing the rotated file set; the disk_log lines never run because
+  the rotation section aborts the driver first. `dream_logger_surface`
+  / `_runtime` / `_formatter` (the KA-1 gate trio) are all GREEN -- this
+  is the heavier handler-runtime battery only. Test:
+  `crates/dreamvm-cli/tests/dream_logger_handler_runtime_diff.rs`
+  (`#[ignore]`d, run with `--ignored`).
 - **`user_drv` + `group` full stack.** The io_server protocol
   phases (user registration, sync io_request round-trip,
   `io:get_line`/`get_chars`, `-remsh` passthrough) are in; the full
