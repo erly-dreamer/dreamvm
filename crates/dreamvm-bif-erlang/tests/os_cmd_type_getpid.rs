@@ -1,4 +1,5 @@
-//! Behavioural tests for `os:cmd/{1,2}`, `os:type/0`, and `os:getpid/0`.
+//! Behavioural tests for `os:cmd/{1,2}`, `os:type/0`, `os:getpid/0`,
+//! `os:version/0`, and `os:perf_counter/{0,1}`.
 //!
 //! All tests run only on Unix (Linux / macOS), where `sh` is guaranteed.
 //! Windows is excluded via `#[cfg(unix)]`.
@@ -15,6 +16,9 @@
 //! - `lib/kernel/src/os.erl::get_option/3` -- option semantics
 //! - `lib/kernel/src/os.erl:383-384` -- `type/0`
 //! - `lib/kernel/src/os.erl:153-155` -- `getpid/0`
+//! - `lib/kernel/src/os.erl:401-402` -- `version/0` (delegates to `erlang:system_info(os_version)`)
+//! - `erts/emulator/sys/unix/sys.c::os_version` -- three successive `get_number` calls
+//! - `lib/kernel/src/os.erl:263-269` -- `perf_counter/{0,1}` (NIF stubs; same source as monotonic time)
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_term::{ReprOwned, Term};
@@ -473,5 +477,253 @@ fn getpid_0_matches_std_process_id() {
         pid_from_bif,
         std::process::id(),
         "os:getpid/0 must return the current process PID"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// os:version/0
+//
+// OTP 29.0.1: `os:version/0` is defined as `erlang:system_info(os_version)`,
+// which on Linux returns `{Major, Minor, Release}` parsed from
+// `utsname.release` by three successive `get_number` calls
+// (`erts/emulator/sys/unix/sys.c::os_version`).  DREAM intercepts the call
+// natively using the same parser via `crate::os_info::os_version_triple`.
+//
+// Shape contract verified against OTP 29.0.1:
+//   os:version() -> {7,0,12}  (on this host: Linux 7.0.12-arch1-1)
+// ---------------------------------------------------------------------------
+
+/// `os:version/0` returns a 3-tuple matching OTP's `{Major, Minor, Release}`
+/// shape.  All three components must be non-negative integers.
+///
+/// OTP source: `lib/kernel/src/os.erl:401-402` + `erts/emulator/sys/unix/sys.c`.
+#[test]
+fn version_0_is_a_non_negative_integer_triple() {
+    let t = BifTable::new();
+    let got = call_os(&t, "version", &[]).expect("os:version/0");
+    match got.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 3 => {
+            for (idx, elem) in elems.iter().enumerate() {
+                match elem.clone().into_repr_owned() {
+                    ReprOwned::Int(n) => assert!(
+                        n >= 0,
+                        "os:version/0 component {idx} must be non-negative, got {n}"
+                    ),
+                    other => {
+                        panic!("os:version/0 component {idx} must be an integer, got {other:?}")
+                    }
+                }
+            }
+        }
+        other => panic!("os:version/0 must return a 3-tuple, got {other:?}"),
+    }
+}
+
+/// On Linux, `os:version/0` parses the kernel release from
+/// `/proc/sys/kernel/osrelease` using OTP's `get_number` algorithm:
+/// split on `.`, take leading digits, stop at the first non-digit.
+/// The triple must match what a direct parse of that file would produce.
+///
+/// Verified against OTP 29.0.1 on the same host:
+///   /proc/sys/kernel/osrelease = "7.0.12-arch1-1"
+///   os:version()               = {7, 0, 12}
+#[cfg(target_os = "linux")]
+#[test]
+fn version_0_matches_proc_osrelease_parse_on_linux() {
+    let t = BifTable::new();
+    let got = call_os(&t, "version", &[]).expect("os:version/0");
+    let (major, minor, patch) = match got.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 3 => {
+            let m = match elems[0].clone().into_repr_owned() {
+                ReprOwned::Int(n) => n,
+                o => panic!("{o:?}"),
+            };
+            let n = match elems[1].clone().into_repr_owned() {
+                ReprOwned::Int(n) => n,
+                o => panic!("{o:?}"),
+            };
+            let p = match elems[2].clone().into_repr_owned() {
+                ReprOwned::Int(n) => n,
+                o => panic!("{o:?}"),
+            };
+            (m, n, p)
+        }
+        other => panic!("expected 3-tuple, got {other:?}"),
+    };
+
+    // Parse the same file DREAM reads to derive the triple.
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+
+    // OTP get_number: leading digits, split on '.', stop at non-digit.
+    fn get_number(s: &str) -> (i64, &str) {
+        if !s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return (0, "");
+        }
+        let digits_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let num: i64 = s[..digits_end].parse().unwrap_or(0);
+        if let Some(dot) = s.find('.')
+            && dot == digits_end
+        {
+            return (num, &s[dot + 1..]);
+        }
+        (num, "")
+    }
+
+    // Replicate the three get_number calls from sys.c::os_version.
+    let (exp_major, r1) = get_number(&release);
+    let (exp_minor, r2) = get_number(r1);
+    let (exp_patch, _) = get_number(r2);
+
+    assert_eq!(
+        (major, minor, patch),
+        (exp_major, exp_minor, exp_patch),
+        "os:version/0 = {{{major},{minor},{patch}}} but /proc parse gives \
+         {{{exp_major},{exp_minor},{exp_patch}}} from release = {release:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// os:perf_counter/{0,1}
+//
+// OTP 29.0.1: `os:perf_counter/0` returns a monotonically increasing integer
+// counter in native units (nanoseconds, 1e9 Hz on 64-bit Linux).
+// `os:perf_counter/1` converts to the given time unit exactly like
+// `erlang:convert_time_unit(os:perf_counter(), perf_counter, Unit)`.
+// DREAM backs this with the monotonic clock (same source as
+// `erlang:monotonic_time/0`).
+//
+// Shape verified against OTP 29.0.1:
+//   os:perf_counter()              -> 417456410911100  (positive integer)
+//   os:perf_counter(millisecond)   -> 417456410         (positive integer)
+//   os:perf_counter(second)        -> 417456            (positive integer)
+// ---------------------------------------------------------------------------
+
+/// `os:perf_counter/0` returns a positive integer (native units, ns on 64-bit).
+///
+/// OTP source: `lib/kernel/src/os.erl:263-265` (NIF stub).
+#[test]
+fn perf_counter_0_is_a_positive_integer() {
+    let t = BifTable::new();
+    let got = call_os(&t, "perf_counter", &[]).expect("os:perf_counter/0");
+    match got.into_repr_owned() {
+        ReprOwned::Int(n) => assert!(n > 0, "os:perf_counter/0 must be positive, got {n}"),
+        other => panic!("os:perf_counter/0 must return an integer, got {other:?}"),
+    }
+}
+
+/// Two successive `os:perf_counter/0` calls return non-decreasing values
+/// (monotonic clock guarantee).
+///
+/// OTP contract: the counter is monotonically increasing within a node.
+#[test]
+fn perf_counter_0_is_monotonically_non_decreasing() {
+    let t = BifTable::new();
+    let c1 = match call_os(&t, "perf_counter", &[])
+        .expect("first call")
+        .into_repr_owned()
+    {
+        ReprOwned::Int(n) => n,
+        other => panic!("expected integer, got {other:?}"),
+    };
+    let c2 = match call_os(&t, "perf_counter", &[])
+        .expect("second call")
+        .into_repr_owned()
+    {
+        ReprOwned::Int(n) => n,
+        other => panic!("expected integer, got {other:?}"),
+    };
+    assert!(
+        c2 >= c1,
+        "os:perf_counter/0 must be non-decreasing: first={c1}, second={c2}"
+    );
+}
+
+/// `os:perf_counter/1` with `millisecond` returns a non-negative integer.
+///
+/// OTP contract: `os:perf_counter(millisecond)` is
+/// `erlang:convert_time_unit(os:perf_counter(), perf_counter, millisecond)`.
+///
+/// Verified against OTP 29.0.1: `os:perf_counter(millisecond)` returns a
+/// positive integer (the node uptime in milliseconds).
+#[test]
+fn perf_counter_1_millisecond_is_a_non_negative_integer() {
+    let t = BifTable::new();
+    let ms = atom_term("millisecond");
+    let got = call_os(&t, "perf_counter", &[ms]).expect("os:perf_counter(millisecond)");
+    match got.into_repr_owned() {
+        ReprOwned::Int(n) => assert!(
+            n >= 0,
+            "os:perf_counter(millisecond) must be non-negative, got {n}"
+        ),
+        other => panic!("os:perf_counter(millisecond) must return an integer, got {other:?}"),
+    }
+}
+
+/// `os:perf_counter/1` with `second` returns a non-negative integer.
+///
+/// OTP contract: `os:perf_counter(second)` is the counter scaled to seconds.
+/// For a node that has been up for more than 1 second the value will be > 0;
+/// we only require >= 0 to be safe at cold start.
+#[test]
+fn perf_counter_1_second_is_a_non_negative_integer() {
+    let t = BifTable::new();
+    let s = atom_term("second");
+    let got = call_os(&t, "perf_counter", &[s]).expect("os:perf_counter(second)");
+    match got.into_repr_owned() {
+        ReprOwned::Int(n) => assert!(
+            n >= 0,
+            "os:perf_counter(second) must be non-negative, got {n}"
+        ),
+        other => panic!("os:perf_counter(second) must return an integer, got {other:?}"),
+    }
+}
+
+/// `os:perf_counter/1` with an unknown unit atom raises `error:badarg`.
+///
+/// OTP: unrecognised time units are `badarg` in `erlang:convert_time_unit/3`
+/// and therefore in `os:perf_counter/1` too.
+#[test]
+fn perf_counter_1_unknown_unit_is_badarg() {
+    let t = BifTable::new();
+    let bad = atom_term("furlongs_per_fortnight");
+    let err = call_os(&t, "perf_counter", &[bad]).expect_err("unknown unit must raise badarg");
+    assert_eq!(
+        err.class,
+        dreamvm_error::Class::Error,
+        "os:perf_counter/1 with unknown unit must raise error:badarg"
+    );
+}
+
+/// The millisecond value from `os:perf_counter/1` is consistent with
+/// `os:perf_counter/0`: `perf_counter(ms) * 1_000_000 <= perf_counter() + slack`
+/// where slack is 100ms (we sample in sequence, so there is a small gap).
+///
+/// This pins the unit-conversion direction: `perf_counter/0` is native (ns),
+/// and the ms form must be smaller by factor ~1e6.
+#[test]
+fn perf_counter_1_millisecond_is_consistent_with_perf_counter_0() {
+    let t = BifTable::new();
+    let ns = match call_os(&t, "perf_counter", &[])
+        .expect("pc/0")
+        .into_repr_owned()
+    {
+        ReprOwned::Int(n) => n,
+        other => panic!("expected int, got {other:?}"),
+    };
+    let ms = match call_os(&t, "perf_counter", &[atom_term("millisecond")])
+        .expect("pc(ms)")
+        .into_repr_owned()
+    {
+        ReprOwned::Int(n) => n,
+        other => panic!("expected int, got {other:?}"),
+    };
+    // ms should be ~ ns / 1_000_000; allow a 100ms slack for sampling gap.
+    let expected_ms = ns / 1_000_000;
+    let slack_ms = 100i64;
+    assert!(
+        ms >= expected_ms - slack_ms && ms <= expected_ms + slack_ms,
+        "os:perf_counter(ms) = {ms} should be within {slack_ms}ms of ns/1e6 = {expected_ms}"
     );
 }
