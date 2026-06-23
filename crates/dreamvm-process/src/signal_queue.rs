@@ -414,6 +414,13 @@ impl SignalQueue {
         self.high_prio.len() + self.inner.len()
     }
 
+    /// Iterate the queued signals in drain order (high-priority kills first,
+    /// then the normal FIFO). A read-only view for assertions / introspection;
+    /// it does not consume the queue.
+    pub fn iter(&self) -> impl Iterator<Item = &Signal> {
+        self.high_prio.iter().chain(self.inner.iter())
+    }
+
     /// Returns `true` if a queued exit signal would terminate the owner when it
     /// next drains, given the owner's current `trap_exit` flag.
     ///

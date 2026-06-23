@@ -103,6 +103,25 @@ pub enum CrossSchedSignal {
         target: Pid,
         /// The unlinking process.
         from: Pid,
+        /// The unlink-operation id minted by the initiator. The target echoes it
+        /// in its [`Self::UnlinkAck`] so the initiator can match the ack against
+        /// its `links_unlinking` entry and clear its own link half. Carried (not
+        /// zeroed) so a cross-scheduler unlink completes the async protocol.
+        id: u64,
+    },
+    /// An unlink acknowledgement (the OTP async-unlink-id protocol): the target
+    /// that drained a [`Self::Unlink`] replies to the unlink *initiator* on its
+    /// home scheduler so the initiator can remove its own link half. The `id`
+    /// correlates to the initiator's `links_unlinking` entry (a stale id is
+    /// silently discarded). Needed at N>1 so a cross-scheduler unlink completes
+    /// (the initiator clears its half) instead of stranding the link.
+    UnlinkAck {
+        /// The unlink initiator receiving the ack (owns this on its scheduler).
+        target: Pid,
+        /// The process acking (the original unlink target).
+        from: Pid,
+        /// The unlink-operation id, matched against `links_unlinking`.
+        id: u64,
     },
     /// A monitor establishment (`erlang:monitor/2`): `from` watches `target`
     /// under monitor `mref`. The target scheduler records the watcher.
@@ -144,6 +163,13 @@ pub enum CrossSchedSignal {
         from: Pid,
         /// The exit reason term.
         reason: Term,
+        /// Whether this exit is a *link-propagated* exit (a linked peer died)
+        /// rather than a direct `erlang:exit/2`. The receiver's signal drain
+        /// reads this to apply OTP's link-exit trap semantics: a `normal`
+        /// link-exit is inert against a non-trapping partner, and the EXIT
+        /// message tagging differs from a direct `exit/2`. `false` for `exit/2`,
+        /// `true` for the `exit_process` link cascade.
+        link_exit: bool,
     },
     /// A group-leader change (`erlang:group_leader/2`) targeting a process on
     /// another scheduler.
@@ -478,6 +504,7 @@ impl CrossSchedSignal {
             CrossSchedSignal::Send { target, .. }
             | CrossSchedSignal::Link { target, .. }
             | CrossSchedSignal::Unlink { target, .. }
+            | CrossSchedSignal::UnlinkAck { target, .. }
             | CrossSchedSignal::Monitor { target, .. }
             | CrossSchedSignal::Demonitor { target, .. }
             | CrossSchedSignal::MonitorDown { target, .. }

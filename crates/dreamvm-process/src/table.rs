@@ -3679,11 +3679,44 @@ impl ProcessTable {
         // -> `erts_dsig_send_link_exit` (`dist.c:1745`, `{DOP_EXIT, ...}` --
         // NOT `DOP_EXIT2`, which `exit/2` uses).
         for link_pid in &links {
+            // Cross-scheduler link-exit (multi-scheduler K-A 5b): a linked peer
+            // owned by a *sibling* scheduler is not in `self.processes`, so the
+            // bare `get_mut(link_pid)` below would MISS and silently drop the
+            // EXIT -- a trapping supervisor on another scheduler thread would
+            // never learn its child crashed. Route through the same
+            // `try_route_cross_sched` seam `op_send` / the io seam use: enqueue a
+            // `CrossSchedSignal::Exit` (carrying a heap-independent off-heap
+            // reason term, since it crosses to a sibling thread that GCs
+            // independently) onto the peer's home inbox, where the owning
+            // scheduler converts it back to `ExitReason` and applies it under its
+            // own `&mut` (`apply_local_cross_sched_signal`). At N=1 no outbox is
+            // installed, so `try_route_cross_sched` returns false and this takes
+            // the byte-identical local path.
+            // The reason term carried both locally and across the inbox: a
+            // normal exit becomes the `normal` atom (the drain's
+            // `term_to_exit_reason_sched` maps it back to `ExitReason::Normal`),
+            // any other reason is the cloned reason term.
+            let reason_term = if is_normal {
+                ExitReason::Normal.term_clone(&self.atom_table)
+            } else {
+                reason.term_clone(&self.atom_table)
+            };
+            if self.try_route_cross_sched(CrossSchedSignal::Exit {
+                target: Pid::new(link_pid.clone()),
+                from: exit_pid_term.clone(),
+                reason: detach_remote_msg(reason_term.clone()),
+                // Link propagation: the receiver applies link-exit trap
+                // semantics (a `normal` link-exit is inert against a
+                // non-trapping partner).
+                link_exit: true,
+            }) {
+                continue;
+            }
             if let Some(linked_proc) = self.processes.get_mut(link_pid) {
-                let signal_reason = if is_normal {
+                let signal_reason: ExitReason = if is_normal {
                     ExitReason::Normal
                 } else {
-                    reason.term_clone(&self.atom_table).into()
+                    reason_term.into()
                 };
                 linked_proc.push_signal(Signal::Exit {
                     from: exit_pid_term.clone(),
@@ -3805,6 +3838,22 @@ impl ProcessTable {
                         }
                     }
                 }
+                continue;
+            }
+            // Cross-scheduler monitor-DOWN (multi-scheduler K-A 5b): a watcher
+            // owned by a *sibling* scheduler is absent from `self.processes`, so
+            // the bare `get_mut(observer_pid)` below would MISS and silently drop
+            // the DOWN -- a watcher on another scheduler thread never learns its
+            // monitored process died. Route the `Signal::Down` through the same
+            // cross-scheduler seam (the off-heap reason term crosses to a sibling
+            // thread that GCs independently). At N=1 no outbox is installed, so
+            // this takes the byte-identical local path.
+            if self.try_route_cross_sched(CrossSchedSignal::MonitorDown {
+                target: Pid::new(observer_pid.clone()),
+                mref: dreamvm_term::Ref::new(monitor_ref.clone()),
+                watched: exit_pid_term.clone(),
+                reason: detach_remote_msg(reason_term.clone()),
+            }) {
                 continue;
             }
             if let Some(observer_proc) = self.processes.get_mut(observer_pid) {

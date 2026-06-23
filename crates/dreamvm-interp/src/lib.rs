@@ -20168,7 +20168,26 @@ fn drain_signals(
                 // Send the ack back to `from` (the original unlink initiator).
                 // The ack carries the same `id` so the initiator can correlate.
                 // Skip if `from` is no longer alive (no stale enqueue on a corpse).
-                if let Some(self_pid) = self_pid_for_ack
+                //
+                // Cross-scheduler ack (multi-scheduler K-A 5b): the unlink
+                // initiator may live on a *sibling* scheduler (a cross-scheduler
+                // unlink), in which case `from` is absent from this table and the
+                // bare `get_mut(from)` below would drop the ack -- the initiator
+                // would never clear its link half. Route the ack through the
+                // cross-scheduler seam first; at N=1 (or a self-owned initiator)
+                // this falls through to the local path.
+                if let Some(self_pid) = self_pid_for_ack.clone()
+                    && !ctx.table.home_is_local(&from_erl_pid)
+                    && ctx.table.try_route_cross_sched(
+                        dreamvm_resources::cross_sched::CrossSchedSignal::UnlinkAck {
+                            target: dreamvm_term::Pid::new(from_erl_pid.clone()),
+                            from: self_pid,
+                            id,
+                        },
+                    )
+                {
+                    // Routed to the initiator's home scheduler; nothing more here.
+                } else if let Some(self_pid) = self_pid_for_ack
                     && ctx.table.is_alive(&from_erl_pid)
                 {
                     let needs_wake = if let Some(from_proc) = ctx.table.get_mut(&from_erl_pid) {

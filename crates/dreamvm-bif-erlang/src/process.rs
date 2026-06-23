@@ -2569,6 +2569,46 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
         return Ok(cached_atom!("true"));
     }
 
+    // Cross-scheduler link (multi-scheduler K-A 5b): a same-node target owned by
+    // a *sibling* scheduler is absent from this scheduler's `ProcessTable`, so
+    // the `is_alive(target)` check below would report it DEAD and fire a SPURIOUS
+    // `noproc` link-exit (or raise `noproc`) against a LIVE process on another
+    // scheduler thread -- breaking every cross-scheduler `link`/`spawn_link`
+    // (a supervisor and its child landing on different schedulers). Record the
+    // caller's link half locally (OTP creates the local half first, exactly as
+    // the remote-node path above does), then route a `CrossSchedSignal::Link` to
+    // the target's home scheduler, which records the reverse half under its own
+    // `&mut` (`apply_local_cross_sched_signal`). At N=1 no outbox is installed,
+    // so `try_route_cross_sched` returns false and this falls through to the
+    // byte-identical local `is_alive` / `table.link` path below.
+    //
+    // The dead-sibling race (the target exited between this check and the
+    // sibling's drain) is the link's inherent async window -- OTP's link signal
+    // races the exit too; the sibling's `nodedown`-free local exit cascade will
+    // deliver the link-exit if the target dies, and a genuinely-already-dead
+    // target's home drops the Link no-op (a benign orphaned caller-half, scrubbed
+    // when the caller next exits). The win is not firing a spurious `noproc`
+    // against a LIVE sibling-owned peer.
+    if table.home_is_local(&target_erl) {
+        // Self-owned (or N=1): fall through to the local path below.
+    } else if table.try_route_cross_sched(CrossSchedSignal::Link {
+        target: Pid::new(target_erl.clone()),
+        from: caller.clone(),
+    }) {
+        if let Some(caller_proc) = table.get_mut(&caller_erl) {
+            caller_proc.links.insert(target_erl.clone());
+            caller_proc.links_unlinking.remove(&target_erl);
+        }
+        inherit_link_trace(table, &caller_erl, &target_erl);
+        maybe_emit_proc_event(
+            table,
+            &caller_erl,
+            "link",
+            Term::pid(Pid::new(target_erl.clone())),
+        );
+        return Ok(cached_atom!("true"));
+    }
+
     // Dead target. OTP `link_opt` (`bif.c:159-185`) splits on `trap_exit`:
     //
     //   if (!erts_proc_lookup(other) && !(c_p->flags & F_TRAP_EXIT))
@@ -2873,6 +2913,45 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
         return Ok(cached_atom!("true"));
     }
 
+    // Cross-scheduler unlink (multi-scheduler K-A 5b): a same-node target owned
+    // by a *sibling* scheduler is absent from this table, so `is_alive(target)`
+    // below would report it DEAD and remove the link immediately WITHOUT the
+    // async unlink protocol -- meaning a still-live EXIT from the sibling-owned
+    // peer in the unlink window would no longer propagate (the caller already
+    // dropped its half). Route the async unlink to the target's home scheduler:
+    // record the in-flight id, route a `CrossSchedSignal::Unlink`, and keep the
+    // link in `Process.links` until the `UnlinkAck` arrives (the drain replies
+    // with a cross-scheduler-routed ack). At N=1 no outbox is installed, so this
+    // falls through to the byte-identical local path below.
+    if table.home_is_local(&target_erl) {
+        // Self-owned (or N=1): fall through to the local path below.
+    } else {
+        let id = {
+            let caller_proc = table
+                .get(&caller_erl)
+                .ok_or_else(Exception::badarg_no_interner)?;
+            caller_proc.next_unlink_id()
+        };
+        if table.try_route_cross_sched(CrossSchedSignal::Unlink {
+            target: Pid::new(target_erl.clone()),
+            from: caller.clone(),
+            id,
+        }) {
+            if let Some(caller_proc) = table.get_mut(&caller_erl) {
+                caller_proc.links_unlinking.insert(target_erl.clone(), id);
+            }
+            maybe_emit_proc_event(
+                table,
+                &caller_erl,
+                "unlink",
+                Term::pid(Pid::new(target_erl.clone())),
+            );
+            return Ok(cached_atom!("true"));
+        }
+        // Routing declined (the pid is genuinely gone, not sibling-owned): fall
+        // through to the dead-target local cleanup below.
+    }
+
     // Dead target: the ack will never come, so remove the link immediately on
     // the caller's side. OTP `bif.c::unlink_1` line 1232-1237: when
     // `erts_proc_sig_send_unlink` returns 0 (signal delivery failed because
@@ -3054,6 +3133,34 @@ pub fn do_exit_2(
                 "exit_to",
             );
         }
+    }
+
+    // Cross-scheduler exit/2 (multi-scheduler K-A 5b): a target owned by a
+    // *sibling* scheduler is absent from this scheduler's `ProcessTable`, so the
+    // bare `is_alive(target)` below would report it DEAD (it is not in this
+    // table) and the exit signal would be silently dropped -- the live target on
+    // another scheduler thread never dies. Route through the same
+    // `try_route_cross_sched` seam `op_send` uses (the reason term must be
+    // heap-independent off-heap, since it crosses to a sibling thread that GCs
+    // independently). The owning scheduler converts the term back to an
+    // `ExitReason` and applies the signal under its own `&mut`
+    // (`apply_local_cross_sched_signal`). `normal_kills` is only ever set for a
+    // self-targeted exit (caller == target), which is always local, so the
+    // cross-scheduler path never carries it. At N=1 no outbox is installed, so
+    // `try_route_cross_sched` returns false and this takes the byte-identical
+    // local path below.
+    if !normal_kills
+        && target.node() == table.local_node()
+        && !table.home_is_local(target)
+        && table.try_route_cross_sched(CrossSchedSignal::Exit {
+            target: Pid::new(target.clone()),
+            from: caller.clone(),
+            reason: reason_term.copy_into(&mut Arena::off_heap()),
+            // exit/2 is a direct exit signal, not link propagation.
+            link_exit: false,
+        })
+    {
+        return Ok(cached_atom!("true"));
     }
 
     // Push the exit signal into the target's signal queue. Gate on
@@ -3407,6 +3514,27 @@ fn monitor_setup(
                         // Remote-PID monitor: no registered name on the wire.
                         watched_name: None,
                     });
+                if let Some(caller_proc) = table.get_mut(&caller_erl) {
+                    caller_proc
+                        .monitors_out
+                        .insert(mref.clone(), target_erl.clone());
+                }
+            } else if !table.home_is_local(&target_erl)
+                && table.try_route_cross_sched(CrossSchedSignal::Monitor {
+                    target: Pid::new(target_erl.clone()),
+                    from: caller.clone(),
+                    mref: Ref::new(mref.clone()),
+                })
+            {
+                // Cross-scheduler monitor (multi-scheduler K-A 5b): the target is
+                // a LIVE same-node pid owned by a *sibling* scheduler, so it is
+                // absent from this table -- `is_alive(target)` below would report
+                // it dead and fire a SPURIOUS `noproc` DOWN (pg's remote-peer
+                // monitor, a supervisor monitoring a child on another scheduler).
+                // The routed `CrossSchedSignal::Monitor` records the reverse
+                // `monitors_in` on the target's home scheduler; record the
+                // watcher's own `monitors_out[ref] = target` here so
+                // `demonitor/{1,2}` and the exit-time DOWN fan-out resolve.
                 if let Some(caller_proc) = table.get_mut(&caller_erl) {
                     caller_proc
                         .monitors_out

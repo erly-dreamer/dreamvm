@@ -767,13 +767,29 @@ impl Scheduler {
                 }
             }
 
-            CrossSchedSignal::Unlink { target, from } => {
+            CrossSchedSignal::Unlink { target, from, id } => {
                 let key = target.into_inner();
                 if let Some(proc) = self.table.get_mut(&key) {
-                    // id = 0: a same-node cross-scheduler unlink carries no dist
-                    // unlink-id (the ack stays node-local; the initiator's
-                    // links_unlinking bookkeeping is keyed on the from/to pair).
-                    proc.push_signal(Signal::Unlink { from, id: 0 });
+                    // Carry the initiator's real unlink-id (NOT 0): the target
+                    // echoes it in its `UnlinkAck`, and the initiator matches it
+                    // against its `links_unlinking[from]` entry to clear its own
+                    // link half. A zeroed id never matches the initiator's real
+                    // id, so the cross-scheduler unlink would never complete.
+                    proc.push_signal(Signal::Unlink { from, id });
+                    self.table.pending_wakeups.push(key);
+                }
+            }
+
+            // The async-unlink-id ack routed back to the initiator's home
+            // scheduler (multi-scheduler K-A 5b). The initiator clears its own
+            // link half iff the id matches its in-flight `links_unlinking` entry
+            // (a stale id is discarded). Mirrors the interp `Signal::UnlinkAck`
+            // drain, but delivered across schedulers as a signal so the wakeup
+            // fires.
+            CrossSchedSignal::UnlinkAck { target, from, id } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key) {
+                    proc.push_signal(Signal::UnlinkAck { from, id });
                     self.table.pending_wakeups.push(key);
                 }
             }
@@ -817,17 +833,23 @@ impl Scheduler {
                 target,
                 from,
                 reason,
+                link_exit,
             } => {
                 // Convert the raw-`Term` reason to `ExitReason` at the drain
                 // site (the transport carries a cheap `Send` `Term`; the
                 // conversion mirrors `DistEvent::Exit`'s `term_to_exit_reason_sched`).
+                // `link_exit` rides the envelope (multi-scheduler K-A 5b): a
+                // link-propagated exit from a crashing peer on a sibling
+                // scheduler must apply the same trap semantics it would locally
+                // (a `normal` link-exit is inert against a non-trapping partner;
+                // the EXIT-message tagging differs from a direct `exit/2`).
                 let exit_reason = term_to_exit_reason_sched(reason);
                 let key = target.into_inner();
                 if let Some(proc) = self.table.get_mut(&key) {
                     proc.push_signal(Signal::Exit {
                         from,
                         reason: exit_reason,
-                        link_exit: false,
+                        link_exit,
                         normal_kills: false,
                         trace_token: None,
                     });
