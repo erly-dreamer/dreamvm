@@ -1048,15 +1048,20 @@ impl Table {
 
     /// Return the last key in the table, or `None` if empty.
     ///
-    /// For `ordered_set`: returns the largest key. For hash-backed tables:
-    /// implementation-defined (last insertion order is not tracked; we return
-    /// the last key in HashMap iteration order, which is arbitrary).
+    /// For `ordered_set`: returns the largest key.
+    /// For hash-backed tables (`set`/`bag`/`duplicate_bag`): OTP's
+    /// `erl_db_hash.c` dispatch table wires `last = first` (the entry reads
+    /// `db_first_hash, /* last == first */`), so `ets:last/1` on an unordered
+    /// table is identical to `ets:first/1` -- it returns the first key in
+    /// hash-bucket iteration order, NOT the last element of any sequence.
     ///
-    /// OTP source: `erl_db_tree.c::db_last_tree` (meaningful only for ordered_set).
+    /// OTP source: `erl_db_hash.c` dispatch table (`last == first`) and
+    /// `erl_db_tree.c::db_last_tree`.
     pub(crate) fn last(&self) -> Option<Term> {
         let guard = self.inner.read().unwrap();
         match &*guard {
-            TableBackend::Hash(map) => map.keys().last().cloned(),
+            // last == first for hash tables per OTP erl_db_hash.c dispatch.
+            TableBackend::Hash(map) => map.keys().next().cloned(),
             TableBackend::BTree(map) => map.keys().next_back().map(|k| k.0.clone()),
         }
     }
@@ -1101,19 +1106,29 @@ impl Table {
     /// Return the key before `key` in iteration order, or `None` if `key` is
     /// the first key or not present.
     ///
-    /// OTP source: `erl_db_tree.c::db_prev_tree` (meaningful only for ordered_set).
+    /// For `ordered_set`: the predecessor key in BEAM term order.
+    /// For hash-backed tables (`set`/`bag`/`duplicate_bag`): OTP's
+    /// `erl_db_hash.c` dispatch table wires `prev = next` (the entry reads
+    /// `db_next_hash, /* prev == next */`), so `ets:prev/2` on an unordered
+    /// table behaves identically to `ets:next/2` -- it finds the key that
+    /// follows `key` in hash-bucket iteration order.
+    ///
+    /// OTP source: `erl_db_hash.c` dispatch table (`prev == next`) and
+    /// `erl_db_tree.c::db_prev_tree`.
     pub(crate) fn prev(&self, key: &Term) -> Option<Term> {
         let guard = self.inner.read().unwrap();
         match &*guard {
             TableBackend::Hash(map) => {
-                // For unordered tables, find the key just before `key` in
-                // arbitrary HashMap iteration order.
-                let mut prev_key: Option<Term> = None;
+                // prev == next for hash tables per OTP erl_db_hash.c dispatch.
+                // Find the first key that comes AFTER `key` in iteration order.
+                let mut found = false;
                 for k in map.keys() {
-                    if k == key {
-                        return prev_key;
+                    if found {
+                        return Some(k.clone());
                     }
-                    prev_key = Some(k.clone());
+                    if k == key {
+                        found = true;
+                    }
                 }
                 None
             }
@@ -2016,6 +2031,75 @@ mod tests {
         t.insert_one(tuple_obj(3, 0)).unwrap();
         assert_eq!(t.last().unwrap(), key(3));
         assert_eq!(t.prev(&key(3)).unwrap(), key(2));
+    }
+
+    // -----------------------------------------------------------------------
+    // Hash-table last/prev OTP contract (erl_db_hash.c dispatch table)
+    //
+    // OTP's erl_db_hash.c dispatch table wires:
+    //   last = first  (db_first_hash, /* last == first */)
+    //   prev = next   (db_next_hash,  /* prev == next  */)
+    //
+    // These tests prove DREAM matches that contract on set/bag tables.
+    // Probed live against OTP 29.0.1 via escript to confirm the expected
+    // behaviour (ets:first == ets:last on a two-key set; ets:prev returns
+    // the same key as ets:next for a given key).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn set_last_equals_first_otp_contract() {
+        // OTP erl_db_hash.c: last == first for hash-backed tables.
+        // Insert two distinct keys so the table is non-trivial, then assert
+        // last() returns the same key as first() (the hash-order "first").
+        let t = make_table(TableType::Set);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        t.insert_one(tuple_obj(2, 20)).unwrap();
+        let first = t.first().unwrap();
+        let last = t.last().unwrap();
+        assert_eq!(
+            first, last,
+            "ets:last/1 on a set must equal ets:first/1 (OTP erl_db_hash.c: last==first)"
+        );
+    }
+
+    #[test]
+    fn bag_last_equals_first_otp_contract() {
+        // Same contract holds for bag tables.
+        let t = make_table(TableType::Bag);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        t.insert_one(tuple_obj(2, 20)).unwrap();
+        let first = t.first().unwrap();
+        let last = t.last().unwrap();
+        assert_eq!(
+            first, last,
+            "ets:last/1 on a bag must equal ets:first/1 (OTP erl_db_hash.c: last==first)"
+        );
+    }
+
+    #[test]
+    fn set_prev_equals_next_otp_contract() {
+        // OTP erl_db_hash.c: prev == next for hash-backed tables.
+        // For any key in a set, ets:prev(Tab, Key) must return the same key
+        // as ets:next(Tab, Key) -- both move forward in hash-bucket order.
+        let t = make_table(TableType::Set);
+        t.insert_one(tuple_obj(1, 10)).unwrap();
+        t.insert_one(tuple_obj(2, 20)).unwrap();
+        t.insert_one(tuple_obj(3, 30)).unwrap();
+        let first = t.first().unwrap();
+        // prev and next of the first key must agree.
+        assert_eq!(
+            t.prev(&first),
+            t.next(&first),
+            "ets:prev/2 on a set must equal ets:next/2 (OTP erl_db_hash.c: prev==next)"
+        );
+        // Also verify for a middle key if one exists.
+        if let Some(second) = t.next(&first) {
+            assert_eq!(
+                t.prev(&second),
+                t.next(&second),
+                "ets:prev/2 on a set must equal ets:next/2 for any key"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
