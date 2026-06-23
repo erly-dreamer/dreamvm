@@ -62,7 +62,8 @@ use std::sync::{Arc, Mutex};
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_etf::dream_to_etf_for_format;
 use dreamvm_process::ProcessTable;
-use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
+use dreamvm_resources::cross_sched::CrossSchedSignal;
+use dreamvm_term::{Arena, AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_io_lib::format as iolib_format;
 use erly_symbols::Pid as ErlPid;
@@ -673,6 +674,64 @@ fn fresh_reply_ref(table: &ProcessTable) -> (erly_symbols::Ref, Term) {
 // io_request_to_pid -- send an io_request to a local Pid and trap for reply
 // ---------------------------------------------------------------------------
 
+/// Deliver an `{io_request, ...}` envelope to a *local-node* io-server Pid,
+/// honouring the multi-scheduler cross-scheduler routing seam (R2).
+///
+/// The io_request protocol traps for an `{io_reply, Ref, _}` from the io-server,
+/// so the request MUST actually reach the io-server's mailbox. When the
+/// io-server is owned by a *different local scheduler* than the caller (N>1, the
+/// caller process stolen onto a sibling while the `user`/`standard_error`
+/// io-server stays on the primary, or vice versa), a bare
+/// [`ProcessTable::deliver_send`] fails: it resolves the pid against the
+/// *caller's* per-scheduler table, finds no local registration, and silently
+/// drops the message -- the producer's trap then resolves via the monitor DOWN
+/// (or never), and the requested output is LOST. This is the N>1 `-eval` /
+/// escript stdout-drain race (K-A chunk 5).
+///
+/// Mirror [`crate::process::route_send`]'s seam: a local-node pid that is not
+/// self-owned is routed onto its home scheduler's cross-scheduler inbox as a
+/// `CrossSchedSignal::Send`; the home scheduler folds it into the io-server's
+/// mailbox on its next slot and the io-server runs its write. The transient must
+/// be heap-independent (off-heap RAII) because it crosses a scheduler thread
+/// boundary -- the receiver re-copies it into the target's arena on delivery.
+///
+/// Returns `true` when the request was delivered or routed cross-scheduler,
+/// `false` when the target pid is dead / unknown (the caller then degrades per
+/// its own dead-io_server policy: `ok` for output, `eof` for input).
+///
+/// At N=1 (no cross-scheduler outbox installed) `home_is_local` is always true
+/// for a local-node pid, so this is byte-identical to the direct `deliver_send`
+/// fast path.
+fn deliver_io_request_to_local_pid(
+    caller: &Pid,
+    io_pid_term: &Term,
+    msg: Term,
+    table: &mut ProcessTable,
+) -> bool {
+    if let ReprView::Pid(p) = io_pid_term.view() {
+        let target = p.inner();
+        let is_local_node = target.node() == table.local_node();
+        if is_local_node && !table.home_is_local(target) {
+            // Cross-scheduler: ship a heap-independent copy onto the home
+            // scheduler's inbox. `try_route_cross_sched` returns `true` when it
+            // enqueued (and pokes the home waker), in which case the request is
+            // NOT also delivered locally.
+            let routed = table.try_route_cross_sched(CrossSchedSignal::Send {
+                target: (*p).clone(),
+                msg: msg.copy_into(&mut Arena::off_heap()),
+            });
+            if routed {
+                return true;
+            }
+        }
+    }
+    table
+        .deliver_send(caller.inner(), io_pid_term, msg, true)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 /// Send `{io_request, Caller, Ref, Request}` to `io_pid` and return a trap
 /// future that resolves when `{io_reply, Ref, Reply}` arrives.
 ///
@@ -719,11 +778,7 @@ fn send_io_request_to_pid(
         return Ok(BifReturn::Term(atom_ok()));
     }
 
-    let delivered = table
-        .deliver_send(caller.inner(), io_pid_term, msg, true)
-        .ok()
-        .and_then(|opt| opt)
-        .is_some();
+    let delivered = deliver_io_request_to_local_pid(caller, io_pid_term, msg, table);
     if !delivered {
         // io_pid is dead or unknown (deliver_send returns None or Err).
         // Both outcomes collapse to the same observable: return `ok`. This
@@ -1748,11 +1803,7 @@ fn send_input_request(
             ]);
 
             let gl_term = Term::pid(Pid::new(gl_pid));
-            let delivered = table
-                .deliver_send(caller.inner(), &gl_term, msg, true)
-                .ok()
-                .and_then(|opt| opt)
-                .is_some();
+            let delivered = deliver_io_request_to_local_pid(caller, &gl_term, msg, table);
 
             if !delivered {
                 // GL is dead: no reply can arrive. Treat as eof (matches
@@ -1810,11 +1861,7 @@ fn send_input_request_to_device(
             reply_as_term,
             request_inner,
         ]);
-        let delivered = table
-            .deliver_send(caller.inner(), device, msg, true)
-            .ok()
-            .and_then(|opt| opt)
-            .is_some();
+        let delivered = deliver_io_request_to_local_pid(caller, device, msg, table);
 
         if !delivered {
             // Device Pid is dead: return eof (OTP: {error, terminated}).

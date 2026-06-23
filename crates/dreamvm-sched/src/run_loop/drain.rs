@@ -743,7 +743,18 @@ impl Scheduler {
         match signal {
             CrossSchedSignal::Send { target, msg } => {
                 let key = target.into_inner();
-                if self.table.send(&key, msg) {
+                // Route through `send_with_token` (no token: the cross-scheduler
+                // transport does not carry the sender's seq_trace token), NOT the
+                // bare `send`. `send_with_token` runs the `{io_reply, Ref, _}`
+                // intercept that fills a pending `io_reply_waiters` trap slot and
+                // short-circuits the mailbox push. The bare `send` skips that
+                // intercept, so a cross-scheduler io_reply (a producer stolen onto
+                // a sibling, its `user` / `standard_error` io-server replying from
+                // the primary) would land in the mailbox and NEVER resolve the
+                // producer's `BifReturn::Trap` -- the producer hangs in
+                // `TrapWaiting` and the VM never reaches `halt` (the N>1 `-eval`
+                // io-reply hang). At N=1 this arm is never taken.
+                if self.table.send_with_token(&key, msg, None) {
                     self.table.pending_wakeups.push(key);
                 }
             }
