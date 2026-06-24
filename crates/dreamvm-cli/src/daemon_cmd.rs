@@ -4770,17 +4770,87 @@ fn run_boot_script(
     // exactly as it would in C BEAM. See `seed_prim_loader_config` and its
     // GAP-13 call-site rationale.
 
+    // Derive the $ROOT for boot-script `{path, ["$ROOT/..."]}` expansion.
+    //
+    // OTP's `init.erl::get_boot_vars/2` seeds `<<"ROOT">> => Root` where
+    // `Root = get_root(Flags)` (the `-root` arg `erlexec` passes). DREAM
+    // does not have `erlexec`, so we infer it from the boot file's location:
+    //
+    // - mix/rebar3 release: `<root>/releases/<vsn>/start.boot`
+    //   -> root = boot_path.parent(releases/<vsn>)
+    //              .parent(releases)
+    //              .parent(root)
+    //   Detection: parent dir's parent dir is named "releases".
+    //
+    // - OTP install: `<root>/bin/<name>.boot`
+    //   -> root = boot_path.parent(bin).parent(root)
+    //   Detection: parent dir is named "bin".
+    //
+    // OTP source: `erts/preloaded/src/init.erl::get_root/1`,
+    // `get_boot_vars/2`, `fix_path/2`, `add_var/2`.
+    let root_dir: Option<std::path::PathBuf> = derive_boot_root_dir(&path);
+    if let Some(ref r) = root_dir {
+        tracing::debug!(
+            root = %r.display(),
+            boot = %path.display(),
+            "boot script: $ROOT derived for {{path,...}} expansion"
+        );
+    }
+
     daemon_note!(
         "dreamvm daemon: executing .boot script ({} instructions) via OTP path (ADR 0012)",
         script.instructions.len()
     );
 
-    BootExecutor::new(scheduler)
+    let mut executor = BootExecutor::new(scheduler);
+    if let Some(root) = root_dir {
+        executor = executor.with_root_dir(root);
+    }
+    executor
         .run(&script)
         .map_err(|e| DaemonError::load(format!("boot script: {e}")))?;
 
     daemon_note!("dreamvm daemon: .boot script complete");
     Ok(())
+}
+
+/// Infer the `$ROOT` value for boot-script `{path, ["$ROOT/..."]}` expansion
+/// from the on-disk location of the `.boot` file.
+///
+/// Two layouts are recognised:
+///
+/// - Mix/rebar3 release: `<root>/releases/<vsn>/<name>.boot`
+///   The parent chain is `<vsn> -> releases -> <root>`, detected by checking
+///   that `boot_path.parent().parent()` is named `"releases"`.
+///
+/// - OTP install: `<root>/bin/<name>.boot`
+///   The parent chain is `bin -> <root>`, detected by checking that
+///   `boot_path.parent()` is named `"bin"`.
+///
+/// Returns `None` when neither layout matches (e.g. an arbitrary path).
+///
+/// OTP source: `erts/preloaded/src/init.erl::get_root/1` reads the `-root`
+/// flag that `erlexec` injects; DREAM derives the equivalent from the boot file
+/// location since it does not run `erlexec`.
+fn derive_boot_root_dir(boot_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let vsn_dir = boot_path.parent()?; // .../releases/<vsn>  OR  .../bin
+    let releases_or_bin = vsn_dir.parent()?; // .../releases         OR  root
+
+    // Case 1: mix/rebar3 release -- parent is named "releases".
+    if releases_or_bin
+        .file_name()
+        .map(|n| n == "releases")
+        .unwrap_or(false)
+    {
+        return releases_or_bin.parent().map(|p| p.to_path_buf());
+    }
+
+    // Case 2: OTP install -- parent dir is named "bin".
+    if vsn_dir.file_name().map(|n| n == "bin").unwrap_or(false) {
+        return Some(releases_or_bin.to_path_buf());
+    }
+
+    None
 }
 
 /// Seed `persistent_term:put(erl_prim_loader, {efile, undefined})` so the OTP

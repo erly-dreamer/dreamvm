@@ -225,6 +225,17 @@ pub struct BootExecutor<'a> {
     /// whole script. Real boot drivers finish well under this; the cap is a
     /// wedge-detector for regressions, not an expected-traffic bound.
     apply_slot_budget: usize,
+    /// The release (or OTP install) root directory used to expand `$ROOT`
+    /// (and other `$Var`) variable references in `{path, [Dir]}` boot
+    /// directives. In an OTP release this is the release root (the directory
+    /// containing `bin/`, `lib/`, `releases/`). In a bare `erl -boot` run it
+    /// is the OTP install root (`code:root_dir()`).
+    ///
+    /// OTP source: `init.erl::get_boot_vars/2` seeds `<<"ROOT">> => Root` in
+    /// the `Vars` map that `fix_path/2` / `add_var/2` consult; DREAM mirrors
+    /// that expansion here, at the Rust level, rather than routing through the
+    /// BEAM boot driver.
+    root_dir: Option<std::path::PathBuf>,
 }
 
 impl<'a> BootExecutor<'a> {
@@ -234,6 +245,7 @@ impl<'a> BootExecutor<'a> {
         Self {
             scheduler,
             apply_slot_budget: DEFAULT_APPLY_SLOT_BUDGET,
+            root_dir: None,
         }
     }
 
@@ -241,6 +253,21 @@ impl<'a> BootExecutor<'a> {
     /// tighter wedge detection than the production default.
     pub fn with_apply_slot_budget(mut self, budget: usize) -> Self {
         self.apply_slot_budget = budget;
+        self
+    }
+
+    /// Set the root directory for `$ROOT` (and other `$Var`) expansion in
+    /// `{path, [Dir]}` boot directives.
+    ///
+    /// For a mix/rebar3 release this is the release root (the directory
+    /// containing `bin/`, `lib/`, `releases/`). For a bare OTP node boot
+    /// it is the OTP install root (`code:root_dir()`).
+    ///
+    /// Without a root dir, path directives whose entries contain `$ROOT` are
+    /// silently skipped (the substitution cannot be performed). Entries with
+    /// no variable references are always applied regardless.
+    pub fn with_root_dir(mut self, root: std::path::PathBuf) -> Self {
+        self.root_dir = Some(root);
         self
     }
 
@@ -259,6 +286,7 @@ impl<'a> BootExecutor<'a> {
         let Self {
             scheduler,
             apply_slot_budget,
+            root_dir,
         } = self;
 
         // Seed `erl_prim_loader`'s loader config before the boot script runs.
@@ -281,6 +309,28 @@ impl<'a> BootExecutor<'a> {
         // (`start_efile/1` -> `set_loader_config({efile, undefined})`;
         // `get_loader_config/0` = `persistent_term:get(?MODULE)`).
         seed_prim_loader_config(scheduler);
+
+        // Apply `{path, [Dir]}` directives to the scheduler's code path
+        // before the script runs.
+        //
+        // OTP's `init.erl::eval_script` handles `{path, Path}` (when
+        // `Es#es.path =:= false`, meaning no `-path` override was supplied)
+        // by calling `erl_prim_loader:set_path(make_path(Pa, Pz, Path, Vars))`
+        // -- `make_path/4` = `Pa ++ fix_path(Path, Vars) ++ Pz`. DREAM does
+        // not run `erl_prim_loader`, so the equivalent is to add the
+        // (variable-expanded) dirs to the scheduler's `CodePath` directly.
+        //
+        // Ordering is script order: path directives in an OTP release boot
+        // script appear BEFORE the `primLoad` / `apply` items that depend on
+        // them. Applying them upfront (in one pass here) is correct: they
+        // are all consumed before the script proper runs, and no `primLoad`
+        // or `apply` directive intervenes to change the path mid-run in any
+        // real boot script.
+        //
+        // OTP source: `init.erl:1323-1332` (`eval_script` `{path,...}` arm),
+        // `init.erl:1417-1418` (`make_path/4`), `init.erl:1420-1444`
+        // (`fix_path/2` / `add_var/2`).
+        apply_path_directives(scheduler, script, root_dir.as_deref());
 
         let script_term =
             build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
@@ -467,6 +517,120 @@ fn seed_prim_loader_config(scheduler: &Scheduler) {
     let key = intern("erl_prim_loader");
     let value = Term::tuple(vec![intern("efile"), intern("undefined")]);
     scheduler.persistent_term_table().put(key, value);
+}
+
+// ---------------------------------------------------------------------------
+// {path, [Dir]} application
+// ---------------------------------------------------------------------------
+
+/// Apply every `{path, [Dir]}` directive in `script` to the scheduler's code
+/// path, in script order.
+///
+/// This mirrors OTP's `init.erl::eval_script` handling of `{path, Path}` when
+/// no `-path` override is set: it calls `erl_prim_loader:set_path(RealPath)`
+/// where `RealPath = make_path(Pa, Pz, Path, Vars)` = `Pa ++ fix_path(Path,
+/// Vars) ++ Pz`. DREAM does not run `erl_prim_loader`, so we apply the
+/// equivalent to the scheduler's `CodePath` directly.
+///
+/// `root_dir` is the value that `$ROOT` expands to (the release root or OTP
+/// install root, depending on context). When `None`, entries that contain a
+/// `$Var` reference that cannot be resolved are skipped; entries with no
+/// variable references are always applied.
+///
+/// Each `{path, [Dir]}` directive's dirs are appended to the code path in
+/// order (matching OTP's `set_path` semantics inside `eval_script`: the path
+/// directives accumulate rather than replace, because each directive in the
+/// OTP start.script only covers a subset of the libs).
+///
+/// OTP source: `erts/preloaded/src/init.erl:1323-1332` + `1417-1444`.
+fn apply_path_directives(
+    scheduler: &mut Scheduler,
+    script: &BootScript,
+    root_dir: Option<&std::path::Path>,
+) {
+    use std::path::PathBuf;
+
+    let mut added: Vec<PathBuf> = Vec::new();
+
+    for instr in &script.instructions {
+        let BootInstruction::Path(dirs) = instr else {
+            continue;
+        };
+        for raw in dirs {
+            match expand_boot_var(raw, root_dir) {
+                Some(expanded) => {
+                    let p = PathBuf::from(&expanded);
+                    if !added.contains(&p) {
+                        added.push(p);
+                    }
+                }
+                None => {
+                    // $Var reference and no root_dir -- skip silently.
+                    // The module that needs this dir will fail at primLoad
+                    // with a useful diagnostic rather than here.
+                    tracing::debug!(
+                        dir = raw,
+                        "boot {{path,...}} directive: skipping entry with unresolvable \
+                         variable reference (no root_dir set on BootExecutor)"
+                    );
+                }
+            }
+        }
+    }
+
+    if !added.is_empty() {
+        // Extend the existing code path with the new dirs (append, matching
+        // OTP's `set_path` accumulation semantics for boot-script dirs).
+        // `add_pathz` de-duplicates within the existing path.
+        let mut cp = scheduler.code_path_mut();
+        for dir in added {
+            cp.add_pathz(dir);
+        }
+    }
+}
+
+/// Expand a single path entry from a `{path, [Dir]}` boot directive.
+///
+/// OTP's `fix_path/2` + `add_var/2` (`init.erl:1420-1444`): entries starting
+/// with `$VAR/` expand `$VAR` to the corresponding value in the boot-var map.
+/// `$ROOT` is always in the map (set to the release/OTP root). Unknown `$Var`
+/// references cause OTP to `exit(cannot_expand_$Var_in_bootfile)`; DREAM
+/// returns `None` to let the caller skip gracefully (we do not crash the boot
+/// process from a Rust-level lookup since the caller has already checked
+/// whether to surface this as an error).
+///
+/// An entry with no leading `$` is returned as-is (no substitution needed).
+fn expand_boot_var(raw: &str, root_dir: Option<&std::path::Path>) -> Option<String> {
+    if let Some(rest) = raw.strip_prefix('$') {
+        // Find the variable name: everything up to the first '/'.
+        let (var_name, tail) = match rest.find('/') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, ""),
+        };
+        // Only $ROOT is supported without a `-boot_var` registry. If we ever
+        // need to support `-boot_var`, add a `boot_vars: HashMap<&str, &str>`
+        // arg here. For now, $ROOT is the 99.9% case.
+        if var_name == "ROOT" {
+            let root = root_dir?;
+            let expanded = if tail.is_empty() {
+                root.to_string_lossy().into_owned()
+            } else {
+                format!("{}/{}", root.to_string_lossy(), tail)
+            };
+            Some(expanded)
+        } else {
+            // Unknown $Var -- caller decides what to do (skip or error).
+            tracing::debug!(
+                var = var_name,
+                "boot {{path,...}}: unknown $Var reference (only $ROOT is supported \
+                 without -boot_var; add BootExecutor::with_boot_vars if needed)"
+            );
+            None
+        }
+    } else {
+        // No variable -- return as-is.
+        Some(raw.to_owned())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,5 +1597,185 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // {path, [Dir]} directive: code-path application
+    // -----------------------------------------------------------------------
+
+    /// A `{path, [Dir]}` boot directive must add `Dir` to the scheduler's code
+    /// path so that modules living there are resolvable.
+    ///
+    /// Root cause: `build_script_term` previously treated `BootInstruction::Path`
+    /// as informational (a no-op). An embedded mix release's `start.boot`
+    /// contains ~10 `{path, Dirs}` directives that ARE the Elixir/release app
+    /// ebin dirs; without executing them, every `primLoad` and `apply` for a
+    /// release module fails with `undef` (the module is never on the code path).
+    ///
+    /// Contract: a script containing only `{path, [Dir]}` followed by
+    /// `{apply, {Mod, fun, []}}` where `Mod.beam` lives in `Dir` must boot
+    /// successfully. Without the fix it fails (`Mod:fun/0 undef`); with the fix
+    /// the dir is on the code path and the apply succeeds.
+    #[test]
+    fn boot_path_directive_adds_dir_to_code_path_so_apply_can_load_module() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+
+        // Compile a trivial module into a dedicated "ebin" dir so the path
+        // directive is the ONLY way it gets onto the code path.
+        let root = unique_tmpdir("path-directive");
+        let ebin = root.join("myapp").join("ebin");
+        std::fs::create_dir_all(&ebin).expect("mkdir ebin");
+        compile(
+            &erlc,
+            &ebin,
+            "path_directive_probe",
+            "-module(path_directive_probe).\n\
+             -export([go/0]).\n\
+             go() -> ok.\n",
+        );
+
+        // Script: {path, [ebin_dir]}, then {apply, {path_directive_probe, go, []}}.
+        // The path directive is the only thing that puts `ebin` on the code path.
+        let script = BootScript {
+            name: "path_test".into(),
+            version: "1.0".into(),
+            instructions: vec![
+                BootInstruction::Path(vec![ebin.to_string_lossy().into_owned()]),
+                BootInstruction::Apply(ApplyEntry {
+                    module: Atom::from_utf8(b"path_directive_probe").expect("ascii"),
+                    function: Atom::from_utf8(b"go").expect("ascii"),
+                    args: vec![],
+                }),
+            ],
+        };
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        // No -pa / pre-seeded code path: the ebin dir is NOT on the path yet.
+        assert!(
+            sched.code_path().is_empty()
+                || !sched.code_path().get_path().iter().any(|p| p == &ebin),
+            "ebin must NOT be on the code path before the boot script runs"
+        );
+
+        // Run without root_dir. The ebin entry has no $VAR so it is applied directly.
+        let result = BootExecutor::new(&mut sched)
+            .with_apply_slot_budget(2_000_000)
+            .run(&script);
+
+        assert!(
+            result.is_ok(),
+            "{{path,[...]}} boot directive must add ebin to the code path so \
+             path_directive_probe:go/0 is loadable and the apply succeeds; \
+             got: {result:?}"
+        );
+
+        // Postcondition: the ebin dir is now on the code path.
+        assert!(
+            sched.code_path().get_path().iter().any(|p| p == &ebin),
+            "ebin must be on the code path after the boot script ran the {{path,...}} directive"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `{path, ["$ROOT/lib/myapp/ebin"]}` with `with_root_dir(root)` must
+    /// expand `$ROOT` to `root` and add `<root>/lib/myapp/ebin` to the code
+    /// path. Without `root_dir` the entry is skipped (graceful, not a crash).
+    #[test]
+    fn boot_path_directive_expands_root_variable_with_root_dir() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+
+        // Layout: <root>/lib/rootapp/ebin/root_var_probe.beam
+        let root = unique_tmpdir("root-var");
+        let ebin = root.join("lib").join("rootapp").join("ebin");
+        std::fs::create_dir_all(&ebin).expect("mkdir ebin");
+        compile(
+            &erlc,
+            &ebin,
+            "root_var_probe",
+            "-module(root_var_probe).\n\
+             -export([go/0]).\n\
+             go() -> ok.\n",
+        );
+
+        // Script uses "$ROOT/lib/rootapp/ebin" -- the variable form.
+        let script = BootScript {
+            name: "root_var_test".into(),
+            version: "1.0".into(),
+            instructions: vec![
+                BootInstruction::Path(vec!["$ROOT/lib/rootapp/ebin".to_string()]),
+                BootInstruction::Apply(ApplyEntry {
+                    module: Atom::from_utf8(b"root_var_probe").expect("ascii"),
+                    function: Atom::from_utf8(b"go").expect("ascii"),
+                    args: vec![],
+                }),
+            ],
+        };
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+
+        // With root_dir: $ROOT expands correctly -> apply must succeed.
+        let result = BootExecutor::new(&mut sched)
+            .with_root_dir(root.clone())
+            .with_apply_slot_budget(2_000_000)
+            .run(&script);
+
+        assert!(
+            result.is_ok(),
+            "$ROOT/lib/rootapp/ebin must expand to {ebin:?} and root_var_probe:go/0 \
+             must be loadable; got: {result:?}"
+        );
+
+        assert!(
+            sched.code_path().get_path().iter().any(|p| p == &ebin),
+            "expanded ebin must be on the code path after boot"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Without `with_root_dir`, a `$ROOT/...` path entry is silently skipped
+    /// (not a crash). An apply of a module that lives only in that dir then
+    /// fails with undef -- the expected contract when no root is configured.
+    /// This test documents the graceful-degradation behaviour.
+    #[test]
+    fn boot_path_directive_skips_root_variable_without_root_dir() {
+        // Script uses "$ROOT/..." but no root_dir is provided.
+        // The path directive is silently skipped; the apply fails with undef.
+        let script = BootScript {
+            name: "root_skip_test".into(),
+            version: "1.0".into(),
+            instructions: vec![
+                BootInstruction::Path(vec!["$ROOT/lib/no_such/ebin".to_string()]),
+                BootInstruction::Apply(ApplyEntry {
+                    module: Atom::from_utf8(b"no_such_module").expect("ascii"),
+                    function: Atom::from_utf8(b"go").expect("ascii"),
+                    args: vec![],
+                }),
+            ],
+        };
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        // No root_dir: the $ROOT entry is skipped; no_such_module is never
+        // on the path; the apply fails (not a crash of the executor itself).
+        let result = BootExecutor::new(&mut sched).run(&script);
+        assert!(
+            result.is_err(),
+            "apply of a module whose dir was skipped due to missing $ROOT must fail"
+        );
+        // The code path must NOT contain the un-expanded literal "$ROOT/..." string.
+        let cp = sched.code_path();
+        assert!(
+            !cp.get_path()
+                .iter()
+                .any(|p| p.to_string_lossy().contains("$ROOT")),
+            "un-expanded $ROOT path must not appear on the code path"
+        );
     }
 }
