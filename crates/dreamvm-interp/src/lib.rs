@@ -3371,6 +3371,49 @@ fn dispatch_erl_prim_loader(
                 .map(|bytes| Term::tuple(vec![atom("ok"), Term::binary(bytes)]))
         }
 
+        // erl_prim_loader:get_file(Filename) -> {ok, Bin, FullName} | error
+        //
+        // OTP runs this as a request to the (un-started, in DREAM)
+        // `erl_prim_loader` gen_server, so an unintercepted call hangs. For a
+        // virtual embedded path (a `priv/` data file resolved via
+        // `code:priv_dir/1`, or an `include/` header) serve the bytes from the
+        // blob with `FullName = Filename` (the path is already absolute and
+        // resolved). The primary archive (escript) case is served the same way.
+        // For a real on-disk absolute path, read it directly via
+        // `prim_file:read_file/1` and wrap -- the same bytes OTP's efile loader
+        // would return -- so no caller stalls on the absent gen_server.
+        ("get_file", 1) => {
+            let path = term_to_path_string(&args[0])?;
+            let virtual_path = std::path::Path::new(&path);
+            let cp_guard = ctx.code_path.as_deref().map(|rw| rw.read().unwrap());
+            let from_mem = cp_guard.as_deref().and_then(|cp| {
+                cp.read_file_from_primary_archive(virtual_path)
+                    .or_else(|| cp.embedded_otp().and_then(|e| e.read_file(virtual_path)))
+            });
+            drop(cp_guard);
+            let full_name = charlist(&path);
+            match from_mem {
+                Some(bytes) => Some(Term::tuple(vec![
+                    atom("ok"),
+                    Term::binary(bytes),
+                    full_name,
+                ])),
+                // On-disk absolute path: read directly (the efile-loader path).
+                None => match delegate_to_prim_file("read_file", &[args[0].clone()]) {
+                    Some(t) => match t.view() {
+                        ReprView::Tuple(es) if es.len() == 2 => match es[0].view() {
+                            ReprView::Atom(a) if a.atom().as_str() == "ok" => {
+                                Some(Term::tuple(vec![atom("ok"), es[1].clone(), full_name]))
+                            }
+                            _ => Some(atom("error")),
+                        },
+                        _ => Some(atom("error")),
+                    },
+                    None => Some(atom("error")),
+                },
+            }
+        }
+
         // erl_prim_loader:set_primary_archive(File, ArchiveBin, FileInfo, ParserFun)
         //     -> {ok, [EbinDirCharlist...]}
         //
@@ -4022,6 +4065,68 @@ fn term_to_path_string(term: &Term) -> Option<String> {
         ReprView::Nil | ReprView::Cons(_, _) => term_to_string(term),
         _ => None,
     }
+}
+
+/// Materialise the embedded `bytes` for `virtual_path` to a real on-disk file
+/// in a process-global temp dir, returning the temp file's path. Idempotent per
+/// `virtual_path`: a header opened twice (a common epp pattern) reuses the same
+/// temp file. The temp dir is reclaimed when the VM process exits; the only
+/// consumers of this path (epp's non-raw `file:open` of an `-include_lib`
+/// header, a `priv/` data read) are short-lived tool runs, so the bounded leak
+/// is acceptable. Returns `None` only on a filesystem error (caller falls
+/// through to the normal enoent path).
+fn materialise_embedded_temp(virtual_path: &std::path::Path, bytes: &[u8]) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    // (dir, cache of virtual-path -> materialised path).
+    static STORE: OnceLock<(tempfile::TempDir, Mutex<HashMap<String, String>>)> = OnceLock::new();
+    let (dir, cache) = STORE.get_or_init(|| {
+        (
+            tempfile::Builder::new()
+                .prefix("dream-embedded-otp-")
+                .tempdir()
+                .expect("create embedded-OTP temp dir"),
+            Mutex::new(HashMap::new()),
+        )
+    });
+
+    let key = virtual_path.to_string_lossy().into_owned();
+    let mut guard = cache.lock().expect("embedded temp cache poisoned");
+    if let Some(existing) = guard.get(&key) {
+        return Some(existing.clone());
+    }
+
+    // Flatten the virtual path to a unique, filesystem-safe leaf name so two
+    // different apps' same-named headers do not collide.
+    let leaf = key.trim_start_matches('/').replace(['/', '\\'], "__");
+    let dest = dir.path().join(leaf);
+    std::fs::write(&dest, bytes).ok()?;
+    let dest_str = dest.to_string_lossy().into_owned();
+    guard.insert(key, dest_str.clone());
+    Some(dest_str)
+}
+
+/// Whether a `file:open/2` / `prim_file:open/2` mode list is a pure read-open
+/// (no `write`/`append`/`exclusive`/`read_write`). Used to decide whether an
+/// embedded-OTP virtual path can be served from the read-only in-memory blob:
+/// a write-mode open of an embedded path is nonsensical and falls through to
+/// the normal (enoent) on-disk surface.
+fn open_modes_are_read_only(modes: &Term) -> bool {
+    let mut cur = modes.clone();
+    let mut saw_write = false;
+    while let ReprView::Cons(head, tail) = cur.view() {
+        if let ReprView::Atom(a) = head.view()
+            && matches!(
+                a.atom().as_str(),
+                "write" | "append" | "exclusive" | "read_write"
+            )
+        {
+            saw_write = true;
+        }
+        cur = tail.clone();
+    }
+    !saw_write
 }
 
 /// Is `term` a *bare filename* -- a plain `name_all()` that DREAM's
@@ -11697,6 +11802,99 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// emulator startup; DREAM doesn't run that process, so calls would
     /// hang. The intercept resolves the small subset code_server's init
     /// sequence touches against DREAM's own code_path + file primitives.
+    /// Intercept `file:*` / `prim_file:*` *read* calls that target a virtual
+    /// embedded-OTP path (under `EMBEDDED_OTP_ROOT`), serving the bytes from the
+    /// in-memory blob. Returns `None` for any non-embedded path so the call
+    /// falls through to the normal on-disk `file`/`prim_file` surface.
+    ///
+    /// Without this, a header read via `-include_lib("kernel/include/file.hrl")`
+    /// (epp resolves it to `<embedded_root>/lib/kernel-VSN/include/file.hrl` and
+    /// `file:open`s it) or a `priv/` data file read hits the on-disk `file`/
+    /// `prim_file` surface for a path that does not exist, failing `enoent`. The
+    /// escript/`erl_prim_loader:read_file` path is handled separately in
+    /// `dispatch_erl_prim_loader`; this covers the `file`/`prim_file` modules
+    /// epp and `filelib`/`file:read_file` consumers use.
+    ///
+    /// Two read shapes:
+    ///   - `read_file/1`: whole-file read -- served directly as `{ok, Binary}`.
+    ///   - `open/2` (read mode): epp opens an include header *non-raw* and then
+    ///     drives the result with `io:request`, which needs a real
+    ///     `file_io_server` device pid (not a raw `#file_descriptor{}`). Rather
+    ///     than re-implement the device over in-memory bytes, the embedded bytes
+    ///     are materialised to a temp file and `x_regs[0]` is rewritten to that
+    ///     temp path; the call then falls through (`None`) to the normal
+    ///     on-disk open, which spins up the device exactly as for a real file.
+    ///     The temp files live in a process-global temp dir reclaimed at VM exit
+    ///     (the consumers -- `erlc`/`escript`/short tools -- are short-lived).
+    fn try_intercept_embedded_file(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "file" && module_name != "prim_file" {
+            return None;
+        }
+        let is_read_file = func_name == "read_file" && arity == 1;
+        let is_open = func_name == "open" && arity == 2;
+        if !is_read_file && !is_open {
+            return None;
+        }
+
+        let arg0 = self.process.x_regs[0].clone();
+        let path = term_to_path_string(&arg0)?;
+        let virtual_path = std::path::Path::new(&path);
+
+        // Pull the bytes from the embedded blob; `None` (not an embedded path,
+        // or absent entry) falls through to the on-disk surface.
+        let bytes = {
+            let ctx = self.proc_ctx.as_ref()?;
+            let cp = ctx.code_path.as_deref()?.read().unwrap();
+            let embedded = cp.embedded_otp()?;
+            if !embedded.owns(virtual_path) {
+                return None;
+            }
+            embedded.read_file(virtual_path)
+        };
+
+        if is_read_file {
+            // file/prim_file:read_file -> {ok, Binary} | {error, enoent}.
+            let value = match bytes {
+                Some(b) => Term::tuple(vec![
+                    Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom")),
+                    Term::binary(b),
+                ]),
+                None => Term::tuple(vec![
+                    Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom")),
+                    Term::atom(erly_symbols::Atom::from_utf8(b"enoent").expect("atom")),
+                ]),
+            };
+            trace_dispatch(
+                if is_tail { "CallExtOnly" } else { "CallExt" },
+                module_name,
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(self.finish_intercept_value(value, is_tail));
+        }
+
+        // open/2: only materialise for read-mode opens (a write/append to an
+        // embedded path is nonsensical -- fall through to the normal enoent).
+        let modes = self.process.x_regs[1].clone();
+        if !open_modes_are_read_only(&modes) {
+            return None;
+        }
+        let bytes = bytes?;
+        // Materialise to a temp file and rewrite the path arg; fall through so
+        // the normal `file:open`/`prim_file:open` path (device or raw fd) runs.
+        let temp_path = materialise_embedded_temp(virtual_path, &bytes)?;
+        self.process.x_regs[0] = charlist_from_str(&temp_path);
+        None
+    }
+
     fn try_intercept_erl_prim_loader(
         &mut self,
         module_name: &str,
@@ -14535,6 +14733,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if let Some(res) =
             self.try_intercept_erl_prim_loader(module_name, func_name, dest_arity, arity, is_tail)
+        {
+            return Handled(res);
+        }
+        // Embedded-OTP read paths (`file`/`prim_file` read_file/open over the
+        // virtual root) must be checked before the on-disk `file` intercept and
+        // the `prim_file` BIF, which would `open` a nonexistent OS path.
+        if let Some(res) =
+            self.try_intercept_embedded_file(module_name, func_name, dest_arity, arity, is_tail)
         {
             return Handled(res);
         }
@@ -22228,6 +22434,33 @@ mod tests {
     /// Build a fresh atom table for tests.
     fn make_atom_table() -> AtomTable {
         AtomTable::default()
+    }
+
+    /// Build a proper Erlang list of mode atoms from `&str`s.
+    fn mode_list(modes: &[&str]) -> Term {
+        let mut list = Term::nil();
+        for m in modes.iter().rev() {
+            list = Term::cons(
+                Term::atom(erly_symbols::Atom::from_utf8(m.as_bytes()).unwrap()),
+                list,
+            );
+        }
+        list
+    }
+
+    #[test]
+    fn open_modes_read_only_classifies_read_vs_write() {
+        // Pure-read mode lists -> embedded blob serves them.
+        assert!(open_modes_are_read_only(&mode_list(&["read"])));
+        assert!(open_modes_are_read_only(&mode_list(&["read", "binary"])));
+        assert!(open_modes_are_read_only(&mode_list(&["binary", "raw"])));
+        assert!(open_modes_are_read_only(&Term::nil()), "[] is read-only");
+        // Any write intent -> NOT read-only (falls through to on-disk surface).
+        assert!(!open_modes_are_read_only(&mode_list(&["write"])));
+        assert!(!open_modes_are_read_only(&mode_list(&["read", "write"])));
+        assert!(!open_modes_are_read_only(&mode_list(&["append"])));
+        assert!(!open_modes_are_read_only(&mode_list(&["exclusive"])));
+        assert!(!open_modes_are_read_only(&mode_list(&["read_write"])));
     }
 
     // -----------------------------------------------------------------------

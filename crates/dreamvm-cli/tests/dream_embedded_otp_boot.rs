@@ -91,3 +91,115 @@ fn embedded_otp_boots_with_no_disk_otp() {
          OTP set (no disk OTP reachable); output:\n{combined}"
     );
 }
+
+/// Apply the sanitised, no-disk-OTP environment to `cmd` (no `DREAM_OTP_ROOT`,
+/// a PATH with no `erl`), so the embedded set is the only OTP source.
+fn no_disk_otp_env(cmd: &mut Command) -> &mut Command {
+    cmd.env_clear()
+        .env(
+            "HOME",
+            std::env::var("HOME").unwrap_or_else(|_| "/root".into()),
+        )
+        .env("TERM", "dumb")
+        .env("PATH", "/usr/bin:/bin")
+}
+
+/// Skip the calling test (returning `true`) when this binary has no embedded
+/// OTP (a `--no-default-features` build), so the suite is a clean no-op there.
+fn skip_if_no_embedded_otp(bin: &std::path::Path) -> bool {
+    let (combined, status) = run_embedded_boot(bin);
+    if binary_has_embedded_otp(&combined, &status) {
+        eprintln!("skip: this binary was built --no-default-features (no embedded OTP)");
+        return true;
+    }
+    false
+}
+
+/// `erlc` resolves `-include_lib("kernel/include/file.hrl")` from the EMBEDDED
+/// set (no disk OTP) and compiles a real `.beam`. The include resolves via
+/// `code:lib_dir(kernel)` -> the virtual embedded root + `file:open`, which is
+/// served from the in-memory blob. RED before include/ was packed (the record
+/// was undefined); GREEN after.
+#[test]
+#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
+fn embedded_erlc_resolves_include_lib() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
+    assert!(bin.is_file(), "missing test binary: {}", bin.display());
+    if skip_if_no_embedded_otp(&bin) {
+        return;
+    }
+
+    let scratch = tempfile::TempDir::new().unwrap();
+    let src = scratch.path().join("inc_probe.erl");
+    // `tuple_size(#file_info{})` exercises the record from kernel/include/file.hrl
+    // without depending on `record_info/2` (which DREAM's erlc does not fold).
+    std::fs::write(
+        &src,
+        b"-module(inc_probe).\n\
+          -include_lib(\"kernel/include/file.hrl\").\n\
+          -export([rec_size/0]).\n\
+          rec_size() -> tuple_size(#file_info{}).\n",
+    )
+    .unwrap();
+
+    let out = no_disk_otp_env(&mut Command::new(&bin))
+        .arg("erlc")
+        .arg(&src)
+        .current_dir(scratch.path())
+        .output()
+        .expect("spawn dreamvm erlc");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "embedded erlc exited non-zero ({:?}); the `-include_lib` header must \
+         resolve from the embedded set. Output:\n{combined}",
+        out.status
+    );
+    assert!(
+        scratch.path().join("inc_probe.beam").is_file(),
+        "embedded erlc must write inc_probe.beam (the kernel/include/file.hrl \
+         header read from the embedded blob). Output:\n{combined}"
+    );
+}
+
+/// `code:priv_dir(App)` resolves to the embedded virtual path and a file under
+/// it reads back -- proving `priv/` data is served from the embedded set. RED
+/// before priv/ was packed (enoent); GREEN after.
+#[test]
+#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
+fn embedded_priv_dir_file_reads_back() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
+    assert!(bin.is_file(), "missing test binary: {}", bin.display());
+    if skip_if_no_embedded_otp(&bin) {
+        return;
+    }
+
+    // `common_test` ships `priv/ct_default.css`; resolve priv_dir + read it
+    // through both `file:read_file` and `erl_prim_loader:get_file`.
+    let eval = "PD=code:priv_dir(common_test),\
+                F=filename:join(PD,\"ct_default.css\"),\
+                {ok,B}=file:read_file(F),\
+                {ok,B2,_}=erl_prim_loader:get_file(F),\
+                io:format(\"PRIV ~p ~p~n\",[byte_size(B),byte_size(B2)]),halt(0).";
+    let out = no_disk_otp_env(&mut Command::new(&bin))
+        .arg("erl")
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(eval)
+        .output()
+        .expect("spawn dreamvm erl");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && combined.contains("PRIV "),
+        "code:priv_dir + file:read_file/erl_prim_loader:get_file must read a \
+         priv/ file from the embedded set; output:\n{combined}"
+    );
+}

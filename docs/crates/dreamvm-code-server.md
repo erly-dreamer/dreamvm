@@ -134,13 +134,22 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   (`<root>/lib/<app>-<vsn>/ebin`) resolve their `.beam`/`.app` bytes from the
   blob, named-boot scripts from `<root>/bin/*.boot`, and so every existing
   resolution path (`which`, `read_module_bytes`, `where_is_file`, the
-  boot-script `$ROOT` expansion, `erl_prim_loader:list_dir/read_file`) works
-  unchanged against it. Registered on a `CodePath` via `set_embedded_otp`;
+  boot-script `$ROOT` expansion, `erl_prim_loader:list_dir/read_file/get_file`)
+  works unchanged against it. Registered on a `CodePath` via `set_embedded_otp`;
   checked before the on-disk read, so absence falls through to the filesystem.
   Same in-memory-ZIP pattern as the escript primary archive. The CLI's
   `build.rs` packs the blob at build time; the runtime decompresses each module
   lazily on first reference (no pre-parsed IR cache -- boot is dominated by the
   interpreted sequence, not parsing).
+  The blob also carries each app's `include/**` (`-include_lib` headers) and
+  `priv/**` data (excluding native NIF libs), so `erlc -include_lib(...)`
+  (epp's `file:open` of a header, resolved via `code:lib_dir(App)`) and
+  `code:priv_dir(App)` reads work from the embedded set. Header `file:open`s
+  are non-raw (epp drives the result via `io:request`, which needs a
+  `file_io_server` device pid, not a raw fd), so the interp materialises the
+  embedded bytes to a temp file and lets the normal device-open path run; the
+  whole-file `file:read_file`/`erl_prim_loader:read_file`/`get_file` reads are
+  served directly from the blob. See `dreamvm-interp::try_intercept_embedded_file`.
 - **Lazy on-disk loading** (`CodeServer::ensure_loaded`, v0.5 D1): `code:
   ensure_loaded/1`. Short-circuits if already loaded; else resolves via the
   code path (including `.ez` archive entries), reads + parses

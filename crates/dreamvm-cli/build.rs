@@ -66,12 +66,27 @@ fn main() {
     let version = otp_version(&root);
 
     // Cache check: a matching stamp means the existing zip is current. The stamp
-    // keys on the OTP root + version AND the in-repo license dir's newest mtime,
-    // so a license update forces a repack (the licenses are embedded in the blob)
-    // without re-stat'ing the OTP tree on every build.
+    // keys on the OTP root + version, the in-repo license dir's newest mtime
+    // (so a license update repacks), AND `PACK_FORMAT_VERSION` -- a hand-bumped
+    // constant that MUST be incremented whenever the set of files `pack_otp`
+    // embeds changes (e.g. adding include/ + priv/). Without it, a packing-logic
+    // change leaves a stale blob whenever the OTP root/version is unchanged
+    // (`rerun-if-changed=build.rs` re-runs the script, but the stamp would still
+    // match and skip the repack). No `rerun-if-changed` over the OTP tree.
+    //
+    // PACK_FORMAT_VERSION history:
+    //   1 = lib/*/ebin/* + named-boot scripts + licenses
+    //   2 = + lib/*/include/** + lib/*/priv/** (excluding native NIF libs)
+    const PACK_FORMAT_VERSION: u32 = 2;
     let licenses_mtime =
         newest_mtime(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses/otp"));
-    let want_stamp = format!("{}\n{}\n{}\n", root.display(), version, licenses_mtime);
+    let want_stamp = format!(
+        "v{}\n{}\n{}\n{}\n",
+        PACK_FORMAT_VERSION,
+        root.display(),
+        version,
+        licenses_mtime
+    );
     if zip_out.is_file()
         && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
     {
@@ -158,17 +173,30 @@ fn pack_otp(root: &Path) -> std::io::Result<Vec<u8>> {
         let opts =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-        // lib/*/ebin/* (recursively, to be safe -- ebin is flat in practice).
+        // Per OTP app, pack:
+        //   - ebin/*        : the `.beam` + `.app` set (flat in practice).
+        //   - include/**    : `.hrl` headers (`-include_lib(...)` -- epp opens
+        //                     these via `code:lib_dir(App)` + `file:open`).
+        //   - priv/**       : app data files read via `code:priv_dir(App)`,
+        //                     EXCLUDING native NIF libs (`.so`/`.dll`/`.dylib`/
+        //                     `.a`) -- NIFs are out of v0.6 scope and arch-
+        //                     specific, no point embedding non-portable blobs.
+        // include/ and priv/ are recursed (they can nest); ebin stays flat.
         let lib = root.join("lib");
         if lib.is_dir() {
             for app in sorted_dir(&lib)? {
                 let ebin = app.join("ebin");
-                if !ebin.is_dir() {
-                    continue;
+                if ebin.is_dir() {
+                    for file in sorted_dir(&ebin)? {
+                        if file.is_file() {
+                            add_file(&mut zip, root, &file, opts)?;
+                        }
+                    }
                 }
-                for file in sorted_dir(&ebin)? {
-                    if file.is_file() {
-                        add_file(&mut zip, root, &file, opts)?;
+                for sub in ["include", "priv"] {
+                    let dir = app.join(sub);
+                    if dir.is_dir() {
+                        add_tree(&mut zip, root, &dir, opts)?;
                     }
                 }
             }
@@ -233,6 +261,33 @@ fn is_boot_artifact(p: &Path) -> bool {
         p.extension().and_then(|e| e.to_str()),
         Some("boot") | Some("script")
     )
+}
+
+/// Native NIF / linked-object extensions excluded from the embed: arch-specific
+/// and out of v0.6 scope (no NIF ABI), so embedding them only bloats the blob.
+fn is_native_lib(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()),
+        Some("so") | Some("dll") | Some("dylib") | Some("a")
+    )
+}
+
+/// Recursively add every file under `dir` to `zip` (paths relative to `root`),
+/// skipping native NIF libraries. Used for `include/` and `priv/` trees.
+fn add_tree<W: std::io::Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    root: &Path,
+    dir: &Path,
+    opts: zip::write::FileOptions,
+) -> std::io::Result<()> {
+    for entry in sorted_dir(dir)? {
+        if entry.is_dir() {
+            add_tree(zip, root, &entry, opts)?;
+        } else if entry.is_file() && !is_native_lib(&entry) {
+            add_file(zip, root, &entry, opts)?;
+        }
+    }
+    Ok(())
 }
 
 /// Add `file` to `zip` under its path relative to `root` (forward slashes).

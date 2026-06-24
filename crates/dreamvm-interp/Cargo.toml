@@ -95,6 +95,11 @@ thiserror = { workspace = true }
 # a tokio worker, so current() is always valid in that context.
 tokio = { workspace = true }
 tracing = { workspace = true }
+# Embedded-OTP read interception (`materialise_embedded_temp`): a non-raw
+# `file:open` of an `-include_lib` header / `priv/` file under the virtual
+# embedded root is materialised to a temp file so the normal `file_io_server`
+# device path drives it (epp's `io:request` needs a device pid, not a raw fd).
+tempfile = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
