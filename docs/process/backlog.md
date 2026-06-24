@@ -1961,6 +1961,18 @@ across other clusters. This section names them as a coherent set.
 
 # Test infrastructure
 
+- **`just acceptance` inter-test resource leakage (2026-06-24).** Under the full
+  serialized acceptance run at the N=CPU default, `liveview_socket_join_render_and_event_diff`
+  intermittently fails with `phx_join -> {"reason":"join crashed"}` + an
+  `{:ssl_error, _, :closed}` Bandit/ThousandIsland WebSocket crash. NOT a LiveView
+  N>1 correctness bug: the test passes 16/16 ISOLATED at both N=1 and N=2 (the
+  headline workload is reliable at the new default). The flake is suite-interaction
+  -- leftover daemons / epmd / ports / node state from the heavy preceding tests
+  (mnesia, ssh, the cluster suites) bleeding into the LiveView test in the
+  serialized sequence. FIX: stronger per-test teardown (kill stray daemons + epmd,
+  release ports/node names) between acceptance tests, or a fixed inter-test
+  settle/cleanup step. Quality item for the headline gate's reliability, not a flip
+  blocker.
 - **`loom` concurrency harnesses.** The full list and per-chunk
   mapping is governed by ADR 0014 / `multi-scheduler-runtime.md`
   ("loom concurrency-test DoD"): cross-scheduler MPSC inbox (FIFO +
