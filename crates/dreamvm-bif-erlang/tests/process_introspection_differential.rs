@@ -1736,3 +1736,347 @@ fn process_info_monitors_named_returns_name_node_tuple() {
         other => panic!("monitor list element must be {{process, Inner}}, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// erlang:process_info(DeadPid, Key) -> undefined
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   Pid = spawn(fun() -> ok end),
+//   timer:sleep(100),
+//   process_info(Pid, status) -> undefined
+//   process_info(Pid)         -> undefined
+//
+// Both /1 and /2 must return the atom `undefined` for a dead (non-alive) pid.
+// The /2 list form must also return `undefined` (not a list) -- OTP
+// `process_info_bif` short-circuits to undefined for dead targets before
+// entering the per-key loop.
+#[test]
+fn process_info_dead_pid_returns_undefined() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+
+    // Build a pid that is guaranteed not in the table.
+    let node = "nonode@nohost"
+        .parse::<erly_symbols::Atom>()
+        .expect("static atom");
+    let dead = erly_symbols::Pid::new(node, 99999, 99999, 0);
+    let dead_term = Term::pid(Pid::new(dead));
+
+    // /2 single-key form.
+    let r2 = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &caller,
+        &[dead_term.clone(), atom_term("status")],
+        &mut pt,
+    )
+    .expect("process_info/2 on dead pid must not raise");
+    assert_eq!(
+        r2,
+        atom_term("undefined"),
+        "process_info/2 on dead pid must return `undefined`"
+    );
+
+    // /2 list-of-keys form -- also `undefined` per OTP.
+    let key_list = Term::cons(atom_term("status"), Term::nil());
+    let r2l = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &caller,
+        &[dead_term.clone(), key_list],
+        &mut pt,
+    )
+    .expect("process_info/2 list form on dead pid must not raise");
+    assert_eq!(
+        r2l,
+        atom_term("undefined"),
+        "process_info/2 list form on dead pid must return `undefined` (OTP short-circuits)"
+    );
+
+    // /1 form.
+    let r1 = call_proc(&bt, "process_info", 1, &caller, &[dead_term], &mut pt)
+        .expect("process_info/1 on dead pid must not raise");
+    assert_eq!(
+        r1,
+        atom_term("undefined"),
+        "process_info/1 on dead pid must return `undefined`"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// erlang:process_info(Pid, [K1, K2, K3]) -- returns items in REQUESTED order
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   process_info(self(), [status, priority, heap_size]) ->
+//     [{status,running},{priority,normal},{heap_size,_}]
+//   process_info(self(), [heap_size, status, priority]) ->
+//     [{heap_size,_},{status,running},{priority,normal}]
+//
+// The list form MUST return items in the caller-supplied order, not in any
+// fixed BIF-internal order. This contract is load-bearing for proc_lib crash
+// reports and recon's list-introspection paths.
+#[test]
+fn process_info_list_form_returns_items_in_requested_order() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    let make_list = |keys: &[&str]| -> Term {
+        let mut list = Term::nil();
+        for k in keys.iter().rev() {
+            list = Term::cons(atom_term(k), list);
+        }
+        list
+    };
+
+    let extract_keys = |t: Term| -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut cur = t;
+        while let ReprView::Cons(h, tl) = cur.view() {
+            match h.view() {
+                ReprView::Tuple(elems) if elems.len() == 2 => {
+                    let k = match elems[0].view() {
+                        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                        other => panic!("key must be atom, got {other:?}"),
+                    };
+                    keys.push(k);
+                }
+                other => panic!("list element must be 2-tuple, got {other:?}"),
+            }
+            cur = tl.clone();
+        }
+        keys
+    };
+
+    // Forward order: [status, priority, heap_size]
+    let fwd_list = make_list(&["status", "priority", "heap_size"]);
+    let fwd_res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term.clone(), fwd_list],
+        &mut pt,
+    )
+    .expect("list form (fwd) must not raise");
+    let fwd_keys = extract_keys(fwd_res);
+    assert_eq!(
+        fwd_keys,
+        vec!["status", "priority", "heap_size"],
+        "list form must preserve caller-supplied order [status, priority, heap_size]"
+    );
+
+    // Reversed order: [heap_size, status, priority]
+    let rev_list = make_list(&["heap_size", "status", "priority"]);
+    let rev_res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term.clone(), rev_list],
+        &mut pt,
+    )
+    .expect("list form (rev) must not raise");
+    let rev_keys = extract_keys(rev_res);
+    assert_eq!(
+        rev_keys,
+        vec!["heap_size", "status", "priority"],
+        "list form must preserve caller-supplied order [heap_size, status, priority]"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// erlang:process_info(Pid, monitored_by) -- list of pids
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   Pid = self(),
+//   spawn(fun() -> monitor(process, Pid), receive stop -> ok end end),
+//   timer:sleep(10),
+//   process_info(Pid, monitored_by) -> {monitored_by, [<0.N.0>]}
+//
+// `monitored_by` returns a list of PIDs (not atoms, not tuples) -- each pid
+// is the watcher that placed a monitor on this process. The shape is always
+// `{monitored_by, [pid()]}` even for name-target monitors (the watcher is
+// identified by its pid on the target side).
+#[test]
+fn process_info_monitored_by_shape_is_pid_list() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+
+    // Target: the process being monitored.
+    let target = spawn_in(&mut pt);
+    let target_term = Term::pid(target.clone());
+
+    // Watcher: places a monitor on the target.
+    let watcher = spawn_in(&mut pt);
+    call_proc(
+        &bt,
+        "monitor",
+        2,
+        &watcher,
+        &[atom_term("process"), target_term.clone()],
+        &mut pt,
+    )
+    .expect("monitor/2 must succeed");
+
+    // monitored_by on the target must include the watcher's pid.
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &target,
+        &[target_term, atom_term("monitored_by")],
+        &mut pt,
+    )
+    .expect("process_info monitored_by must not raise");
+
+    // Outer shape: {monitored_by, List}
+    let mon_list = match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("monitored_by"));
+            elems[1].clone()
+        }
+        other => panic!("expected {{monitored_by, List}}, got {other:?}"),
+    };
+
+    // List must have exactly one element, and it must be the watcher pid.
+    let (head, tail) = match mon_list.view() {
+        ReprView::Cons(h, t) => (h.clone(), t.clone()),
+        other => panic!("monitored_by list must be non-empty, got {other:?}"),
+    };
+    assert!(
+        matches!(tail.view(), ReprView::Nil),
+        "monitored_by list must have exactly one element"
+    );
+    // The element must be a pid (the watcher's pid), not an atom or tuple.
+    match head.view() {
+        ReprView::Pid(p) => assert_eq!(
+            p.inner(),
+            watcher.inner(),
+            "monitored_by entry must be the watcher's pid"
+        ),
+        other => panic!("monitored_by entry must be a pid (OTP: [pid()]); got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:process_info(Pid, memory) -- integer bytes
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   process_info(self(), memory) -> {memory, 55096}
+//
+// `memory` must be a non-negative INTEGER (byte count), not an atom or tuple.
+// recon / observer_cli use this for the memory column; a wrong type
+// would cause arithmetic failures or mis-renders.
+#[test]
+fn process_info_memory_is_non_negative_integer() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("memory")],
+        &mut pt,
+    )
+    .expect("process_info memory must not raise");
+
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("memory"));
+            match elems[1].view() {
+                ReprView::Int(n) => assert!(
+                    n >= 0,
+                    "memory must be a non-negative integer (byte count), got {n}"
+                ),
+                other => panic!(
+                    "process_info(Pid, memory) value must be an integer (OTP returns byte count); \
+                     got {other:?}"
+                ),
+            }
+        }
+        other => panic!("expected {{memory, N}}, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:process_info(Pid, message_queue_data) -- on_heap | off_heap atom
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   process_info(self(), message_queue_data) -> {message_queue_data, on_heap}
+//
+// Default is `on_heap`; after `process_flag(message_queue_data, off_heap)` it
+// becomes `off_heap`. Must be an ATOM, not an integer.
+#[test]
+fn process_info_message_queue_data_default_is_on_heap() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term.clone(), atom_term("message_queue_data")],
+        &mut pt,
+    )
+    .expect("process_info message_queue_data must not raise");
+
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("message_queue_data"));
+            assert_eq!(
+                elems[1],
+                atom_term("on_heap"),
+                "default message_queue_data must be `on_heap` (OTP default)"
+            );
+        }
+        other => panic!("expected {{message_queue_data, on_heap}}, got {other:?}"),
+    }
+
+    // After process_flag(message_queue_data, off_heap) it flips.
+    call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("message_queue_data"), atom_term("off_heap")],
+        &mut pt,
+    )
+    .expect("process_flag message_queue_data off_heap");
+
+    let res2 = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("message_queue_data")],
+        &mut pt,
+    )
+    .expect("process_info message_queue_data after flip");
+    match res2.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(
+                elems[1],
+                atom_term("off_heap"),
+                "message_queue_data must be `off_heap` after process_flag flip"
+            );
+        }
+        other => panic!("expected {{message_queue_data, off_heap}}, got {other:?}"),
+    }
+}
