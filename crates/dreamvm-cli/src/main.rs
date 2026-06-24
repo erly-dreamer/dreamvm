@@ -742,6 +742,10 @@ fn is_otp_shim_invocation() -> bool {
 // The `crashdump` subcommand (v0.5 Z2). Self-contained so the Z1 CLI-growth
 // chunk can absorb it; see `crashdump_cmd` for the one-line wiring seam.
 mod crashdump_cmd;
+// The `link` subcommand (CB-4): create compat basename symlinks next to the
+// binary. Owns `COMPAT_BASENAMES` -- the single source of truth for every
+// argv[0] basename the dispatcher handles. See `link_cmd.rs`.
+pub(crate) mod link_cmd;
 // OTP release-directory auto-discovery (discovers sys.config + vm.args from a
 // standard `mix release` / `rebar3 release` tree via `releases/start_erl.data`).
 pub(crate) mod release_layout;
@@ -990,6 +994,21 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Create compat basename symlinks next to the `dreamvm` binary (CB-4).
+    ///
+    /// Creates a RELATIVE symlink `<name> -> dreamvm` in DIR (default: the
+    /// directory of the running binary) for every compat basename the
+    /// argv[0] dispatcher recognises: erl, erlc, escript, ct_run, dialyzer,
+    /// typer, elixir, elixirc, iex, mix.
+    ///
+    /// Relative symlinks survive a `cp -r`/`tar`/`mv` of the whole directory
+    /// without becoming dangling -- this is the "copy anywhere" property that
+    /// makes the single-binary distribution work.
+    ///
+    /// Idempotent: a correct symlink is left untouched. A stale symlink
+    /// (wrong target) is an error unless `--force` is given. A non-symlink
+    /// file of the same name is always an error.
+    Link(link_cmd::LinkArgs),
 }
 
 #[derive(Subcommand)]
@@ -1209,6 +1228,7 @@ fn main() -> ExitCode {
         }
         Command::Iex { args } => daemon_cmd::run_as_erl_tool("iex", iex_erl_flags(args)),
         Command::Mix { args } => daemon_cmd::run_as_erl_tool("mix", mix_erl_flags(args)),
+        Command::Link(args) => link_cmd::run(&args),
     }
 }
 
