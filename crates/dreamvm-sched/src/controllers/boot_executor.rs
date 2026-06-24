@@ -1060,6 +1060,57 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                     }
                     continue;
                 }
+                // Wakeup-loss recovery (the boot-pump enforcement of the
+                // documented process-status invariant: "a message arriving for a
+                // `Waiting` process re-enqueues it" -- `process.rs` `Waiting`
+                // doc). If the run queue drained while a process is parked
+                // `Waiting` with a NON-EMPTY mailbox, a message was delivered but
+                // the producing slot's wakeup did not flip it `Runnable` -- a
+                // deliver-vs-receive-cursor race the main scheduler loop would
+                // also have to survive, but which a single-threaded boot pump
+                // turns into a hard wedge because nothing else will re-poke it.
+                //
+                // This surfaced when a real `code_server` gen_server boots (its
+                // `init/3` now completes since `erl_prim_loader:get_cwd/0` is
+                // served): a `{code_call, From, {dir,{lib_dir,App}}}` lands in its
+                // mailbox, but it stays `Waiting` and the boot wedges. `code_server`'s
+                // `loop/1` matches `{code_call,_,_}` first (non-selective), so
+                // re-enqueuing it lets it consume the pending message and reply.
+                //
+                // Push every such process onto `pending_wakeups`; the next
+                // `run_one`'s `drain_table_signal_wakeups` flips it `Waiting ->
+                // Runnable` and enqueues it (the Category-B producer contract).
+                // Bounded by the retry-sleep budget so a genuinely stuck boot
+                // (a process `Waiting` on a message that will never arrive) still
+                // fails loudly rather than spinning. Only fires when there is at
+                // least one such process, so a true wedge (no actionable mailbox)
+                // falls straight through to the snapshot below.
+                let stuck_waiters: Vec<ErlPid> = scheduler
+                    .process_table()
+                    .iter_pids()
+                    .filter(|pid| {
+                        scheduler
+                            .process_table()
+                            .get(pid)
+                            .map(|p| p.status == ProcessStatus::Waiting && !p.mailbox.is_empty())
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if !stuck_waiters.is_empty() {
+                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                    }
+                    for pid in stuck_waiters {
+                        scheduler.process_table_mut().pending_wakeups.push(pid);
+                    }
+                    // No sleep needed -- the wakeup is local and immediate; the
+                    // next `run_one` drains `pending_wakeups` at slot entry. Spend
+                    // a small slice of the retry budget so a wakeup that does NOT
+                    // make progress (the process re-parks `Waiting` with the same
+                    // unconsumed message) cannot spin forever.
+                    retry_sleep_ms_total += 1;
+                    continue;
+                }
                 return DriveOutcome::Wedged(scheduler.render_process_snapshot());
             }
             // Yielded / Waiting / other process's Exited|Exception -- keep
@@ -1544,6 +1595,135 @@ mod tests {
         );
 
         reg.deregister(id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wakeup-loss recovery regression: a process parked `Waiting` in a plain
+    /// `receive` with a message ALREADY in its mailbox -- but no `pending_wakeup`
+    /// and no socket/port/timer/trap in flight -- must NOT wedge the boot. The
+    /// boot pump re-enqueues it (the documented "a message arriving for a
+    /// `Waiting` process re-enqueues it" invariant) so it consumes the message
+    /// and returns.
+    ///
+    /// This is the exact shape that regressed `beam_lib_epp_lint_diff` once a
+    /// real `code_server` gen_server boots (its `init/3` completes since
+    /// `erl_prim_loader:get_cwd/0` is served): a `{code_call, _, _}` lands in
+    /// code_server's mailbox while it is parked `Waiting`, but the producing
+    /// slot's wakeup did not flip it `Runnable`, so the single-threaded boot
+    /// pump drained and surfaced a spurious `Wedged`. The recovery branch in
+    /// `drive_until_exit` re-wakes any `Waiting`-with-mailbox process before
+    /// declaring a wedge.
+    ///
+    /// The lost wakeup is reproduced deterministically: the target is driven to
+    /// its `receive` park, then a message is pushed straight into its mailbox
+    /// (`push_with_token`, the no-wake delivery primitive `ProcessTable::send`
+    /// uses) WITHOUT enqueuing a wakeup -- the precise post-race state. Before
+    /// the fix this `Wedged`; after it the target returns `{ok, woke}`.
+    #[test]
+    fn waiting_with_pending_message_recovers_instead_of_wedging() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("wakeup-loss");
+
+        // A plain `receive Msg -> {ok, Msg}` -- no `after`, no socket, no port,
+        // no trap. The only way this target ever runs again after parking is a
+        // mailbox wakeup, so a lost wakeup is a hard wedge without the fix.
+        compile(
+            &erlc,
+            &dir,
+            "boot_wakeup_loss",
+            "-module(boot_wakeup_loss).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 receive\n\
+                     Msg -> {ok, Msg}\n\
+                 end.\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module = load_beam(&mut sched, &dir, "boot_wakeup_loss");
+        sched.register_module(Arc::new(module.clone()));
+
+        let go_idx = sched.atom_table().intern("go").expect("intern go");
+        let target = sched.spawn(
+            module,
+            EntryPoint {
+                function: go_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // Drive slots until the target has parked `Waiting` on its `receive`.
+        // (Bounded so a never-parking target fails the test rather than looping.)
+        let mut parked = false;
+        for _ in 0..10_000 {
+            let _ = sched.run_one();
+            if sched
+                .process_table()
+                .get(&target)
+                .map(|p| p.status == ProcessStatus::Waiting)
+                .unwrap_or(false)
+            {
+                parked = true;
+                break;
+            }
+        }
+        assert!(parked, "target must park Waiting on its receive");
+
+        // Reproduce the lost wakeup: deliver a message straight into the
+        // mailbox with NO wakeup enqueued and the status left `Waiting` -- the
+        // exact post-race state the regression produced. `push_with_token` is
+        // the same no-wake delivery primitive `ProcessTable::send` uses; the
+        // scheduler normally pairs it with a `pending_wakeups` push, which we
+        // deliberately omit here.
+        let woke = Term::atom(erly_symbols::Atom::from_utf8(b"woke").expect("atom"));
+        {
+            let proc = sched
+                .process_table_mut()
+                .get_mut(&target)
+                .expect("target alive");
+            proc.push_with_token(woke, None);
+            assert_eq!(
+                proc.status,
+                ProcessStatus::Waiting,
+                "precondition: target Waiting with a delivered-but-unwoken message"
+            );
+        }
+        assert!(
+            sched.process_table().pending_wakeups.is_empty(),
+            "precondition: no pending wakeup queued for the target (the lost wakeup)"
+        );
+
+        // The boot pump must recover the stranded waiter rather than wedging.
+        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET);
+        match outcome {
+            DriveOutcome::Returned(value) => match value.view() {
+                ReprView::Tuple(elems) if elems.len() == 2 && atom_str(&elems[0]) == Some("ok") => {
+                    assert_eq!(
+                        atom_str(&elems[1]),
+                        Some("woke"),
+                        "the recovered receive must consume the delivered message"
+                    );
+                }
+                other => panic!("expected {{ok, woke}}, got {other:?}"),
+            },
+            DriveOutcome::Wedged(snapshot) => panic!(
+                "a Waiting process with a pending mailbox message wedged the boot \
+                 (wakeup-loss recovery regressed):\n{snapshot}"
+            ),
+            DriveOutcome::Abnormal(_)
+            | DriveOutcome::Crashed(_)
+            | DriveOutcome::NodeDown(_)
+            | DriveOutcome::BudgetExceeded
+            | DriveOutcome::SpawnLoop { .. }
+            | DriveOutcome::HaltRequested(_) => {
+                panic!("expected a normal {{ok, woke}} return from the recovered receive")
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
