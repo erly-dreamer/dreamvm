@@ -195,18 +195,29 @@ handle_kernel_process(Server, Mod, Fun, Args) ->
 
 handle_apply(Mod, Fun, Args) ->
     Arity = length(Args),
+    %% OTP `init.erl::eval_script` runs `{apply,{M,F,A}}` directives and
+    %% DISCARDS the return value entirely (init.erl:1352-1354 --
+    %% `debug(Deb, Apply, fun() -> apply(Mod,Fun,Args) end), eval_script(T,Es)`).
+    %% It does NOT inspect the result for `{error, _}`. A permanent application
+    %% that fails to start does not crash the node via the boot-script apply
+    %% return -- it crashes via the application_master's EXIT propagating to
+    %% `application_controller`, which then takes the node down through
+    %% `init:crash/2` (DREAM models that as the scheduler's NodeTerminated /
+    %% start-type policy). An EMBEDDED release's boot tail is a sequence of
+    %% `{apply,{application,start_boot,[App,permanent]}}` directives, and one of
+    %% those legitimately returns `{error,{already_started,App}}` (e.g.
+    %% `compiler`, started earlier as a dependency); OTP ignores it and boots on.
+    %% Treating any `{error,_}` apply return as a fatal `returned_error` (a prior
+    %% debugging aid) diverged from OTP and broke embedded-release boot. Match
+    %% OTP: discard the return value.
+    %%
+    %% A RAISED exception is still fatal -- OTP's `apply` in `eval_script` is not
+    %% wrapped in a catch, so a raise propagates out of `do_boot` and kills the
+    %% boot process (node crash). We catch it only to surface a typed
+    %% `BootExecError::ApplyFailed` with the originating stack rather than a bare
+    %% emulator abort.
     try apply(Mod, Fun, Args) of
-        %% `application:ensure_all_started/_` and friends report startup
-        %% failure as `{error, Reason}` rather than raising. Surfacing those
-        %% as boot_failed is what the empirical Phase 3 loop needs: a silent
-        %% swallow here would let the probe report "kernel not running"
-        %% with no reason, blocking diagnosis. Any genuine boot apply that
-        %% legitimately returns `{error, _}` should be re-shaped or
-        %% scripted around -- there are no known such callers in DREAM's
-        %% real boot scripts.
-        {error, Reason} ->
-            exit({boot_failed, {apply, Mod, Fun, Arity, {returned_error, Reason}}});
-        _Other ->
+        _Result ->
             ok
     catch
         Class:Reason:Stack ->

@@ -214,6 +214,17 @@ pub struct DaemonArgs {
     #[arg(long = "boot", value_name = "FILE")]
     pub boot: Option<PathBuf>,
 
+    /// Boot-script variable binding (`-boot_var VAR DIR` equivalent), as a
+    /// `VAR VALUE` pair. Repeatable. The variables expand `$VAR/...` references
+    /// in the boot script's `{path, [Dir]}` directives (OTP
+    /// `init.erl::get_boot_vars/2` + `fix_path/2`). An embedded `mix`/`rebar3`
+    /// release passes `--boot-var RELEASE_LIB <root>/lib` (the release wrapper's
+    /// `-boot_var RELEASE_LIB`); the start.script's per-app ebins
+    /// (`$RELEASE_LIB/<app>/ebin`) are placed via these. `$ROOT` is always
+    /// available (derived from the boot-file location) regardless of this flag.
+    #[arg(long = "boot-var", value_names = ["VAR", "VALUE"], num_args = 2, action = clap::ArgAction::Append)]
+    pub boot_var: Vec<String>,
+
     /// OTP application name to auto-start via `application:ensure_all_started/1`
     /// after the `.boot` script (if any) has run. Repeatable; CLI-supplied apps
     /// are appended after `dream.toml [boot] start_apps` entries and deduplicated
@@ -429,6 +440,7 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
     // form: `-boot start_clean -run escript start`) are unaffected.
     let erl_flags = inject_scripted_boot(erl_flags, /* clap_boot_present = */ false);
     let boot = extract_boot_flag(&erl_flags).map(PathBuf::from);
+    let boot_var = extract_boot_var_flags(&erl_flags);
     let args = DaemonArgs {
         config: None,
         name: None,
@@ -439,6 +451,7 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
         sys_config: Vec::new(),
         boot_app: Vec::new(),
         boot,
+        boot_var,
         start: Vec::new(),
         listen_port: None,
         epmd_address: None,
@@ -2318,7 +2331,7 @@ async fn run_node(
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
-    run_boot_script(&mut scheduler, &args, &config)?;
+    run_boot_script(&mut scheduler, &args, &config, &env_tuples)?;
 
     // Phase 6.0: auto-start apps via `application:ensure_all_started/1`.
     // The list is the union of `dream.toml [boot] start_apps` (file rung) and
@@ -3381,6 +3394,34 @@ pub(crate) fn extract_boot_flag(tokens: &[String]) -> Option<String> {
         }
     }
     value
+}
+
+/// Collect every `-boot_var Var Dir` binding in the token stream as a flat
+/// `[Var, Dir, Var, Dir, ...]` list (the same shape clap's `--boot-var`
+/// `num_args = 2` `Append` produces, so both paths feed `run_boot_script`
+/// identically). Scanning stops at `-extra` (post-`-extra` tokens are plain
+/// args, not flags). An incomplete trailing `-boot_var` with no value is
+/// dropped.
+///
+/// OTP reference: `erts/preloaded/src/init.erl::get_boot_vars/2` folds each
+/// `-boot_var Var Dir` into the boot-var map consulted by `fix_path/2`.
+pub(crate) fn extract_boot_var_flags(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "-extra" => break,
+            "-boot_var" => {
+                if let (Some(var), Some(dir)) = (tokens.get(i + 1), tokens.get(i + 2)) {
+                    out.push(var.clone());
+                    out.push(dir.clone());
+                }
+                i += 3;
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 /// CB-0: resolve a `-boot` value to a concrete `.boot` file path, mirroring
@@ -4726,10 +4767,92 @@ fn seed_stdio_default_encoding(scheduler: &mut Scheduler, unicode: bool) {
 ///
 /// When no `--boot` is supplied, the daemon continues with the lazy-load-only
 /// flow (apps must be started over the wire).
+/// Build one `{apply,{ets,insert,[ac_tab,{{env,App,Key},Val}]}}` boot
+/// instruction per env tuple, mirroring OTP `application_controller.erl:927`
+/// (`set_env_l/2` writes `{{env,App,Key},Val}` into the public `ac_tab`).
+///
+/// Used by the `--boot` path to seed `.app` + `sys.config` env into `ac_tab`
+/// AFTER the release boot script's `kernelProcess(application_controller,...)`
+/// creates the table but BEFORE the `Config.Provider:boot/0` /
+/// `application:start_boot/2` directives read it. Without this, an embedded
+/// Elixir release sees no `sys.config` env (notably the `elixir`
+/// `config_provider_init` map), so `Config.Provider` finds no providers and the
+/// `config/runtime.exs` runtime config is never applied. The `kernel:sync_nodes_*`
+/// keys are skipped (DREAM's Rust `wait_sync_nodes` barrier owns them; seeding
+/// them would make an eagerly-started `kernel` run a second, crashing barrier).
+fn env_seed_instructions(
+    env_tuples: &[EnvTuple],
+) -> Result<Vec<dreamvm_code_server::BootInstruction>, DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction};
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    let is_kernel_sync_node = |app_name: &str, key: &EtfTerm| {
+        app_name == "kernel"
+            && matches!(key, EtfTerm::Atom(a)
+                if matches!(a.as_str(),
+                    "sync_nodes_mandatory" | "sync_nodes_optional" | "sync_nodes_timeout"))
+    };
+
+    let mut out = Vec::new();
+    for (app_name, key_etf, val_etf) in env_tuples {
+        if is_kernel_sync_node(app_name, key_etf) {
+            continue;
+        }
+        let ac_tab_atom = EtfTerm::Atom(Atom::from_utf8(b"ac_tab").expect("static atom"));
+        let env_tuple = EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::from_utf8(b"env").expect("static atom")),
+            EtfTerm::Atom(Atom::from_utf8(app_name.as_bytes()).map_err(|e| {
+                DaemonError::usage(format!("invalid app name in env tuple {app_name:?}: {e}"))
+            })?),
+            key_etf.clone(),
+        ]);
+        let object = EtfTerm::Tuple(vec![env_tuple, val_etf.clone()]);
+        out.push(BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"ets").expect("static atom"),
+            function: Atom::from_utf8(b"insert").expect("static atom"),
+            args: vec![ac_tab_atom, object],
+        }));
+    }
+    Ok(out)
+}
+
+/// Splice `seed` instructions into `script` immediately after the
+/// `kernelProcess(application_controller, ...)` directive (which creates
+/// `ac_tab`), so the env is in place before `Config.Provider:boot/0` and the
+/// app `start_boot` directives run. When no such directive exists (a boot
+/// script that does not start the AC), the seeds are not inserted -- there is
+/// no `ac_tab` for them to target, and they would `badarg`.
+fn splice_env_seed_after_ac(
+    script: &mut dreamvm_code_server::BootScript,
+    seed: Vec<dreamvm_code_server::BootInstruction>,
+) -> bool {
+    use dreamvm_code_server::BootInstruction;
+
+    if seed.is_empty() {
+        return false;
+    }
+    let ac_pos = script.instructions.iter().position(|instr| {
+        matches!(instr,
+            BootInstruction::KernelProcess(e)
+                if e.name.as_str() == "application_controller")
+    });
+    let Some(pos) = ac_pos else {
+        return false;
+    };
+    // Insert right after the AC kernelProcess directive (index pos), preserving
+    // the seed order.
+    let tail = script.instructions.split_off(pos + 1);
+    script.instructions.extend(seed);
+    script.instructions.extend(tail);
+    true
+}
+
 fn run_boot_script(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     _config: &VmConfig,
+    env_tuples: &[EnvTuple],
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::parse_boot_script;
     use dreamvm_sched::BootExecutor;
@@ -4760,8 +4883,30 @@ fn run_boot_script(
 
     let bytes = std::fs::read(&path)
         .map_err(|e| DaemonError::usage(format!("cannot read -boot {}: {e}", path.display())))?;
-    let script = parse_boot_script(&bytes)
+    let mut script = parse_boot_script(&bytes)
         .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
+
+    // Seed the collected `.app` + `sys.config` env into `ac_tab` from WITHIN the
+    // boot script, immediately after the `kernelProcess(application_controller)`
+    // directive creates the table. On the `--boot` path the release boot script
+    // runs `Config.Provider:boot/0` and the per-app `application:start_boot/2`
+    // directives in this same `BootExecutor::run` -- BEFORE `run_start_apps`
+    // (which seeds env on the lazy path) gets a turn. Without seeding here, an
+    // embedded Elixir release sees an empty `ac_tab`: the `elixir`
+    // `config_provider_init` map (carried in `sys.config`) is absent, so
+    // `Config.Provider` finds no providers and the `config/runtime.exs` runtime
+    // config is never applied (`Application.get_env` reads the unset default).
+    // OTP gets this for free because its `application_controller:init/2` loads
+    // the `-config` files itself at AC-start time.
+    let seed = env_seed_instructions(env_tuples)?;
+    let spliced = splice_env_seed_after_ac(&mut script, seed);
+    if spliced {
+        tracing::debug!(
+            tuples = env_tuples.len(),
+            "boot script: spliced sys.config/.app env seed after \
+             kernelProcess(application_controller)"
+        );
+    }
 
     // The `erl_prim_loader` loader config is seeded unconditionally in
     // `run_node` (right after `configure_code_path`), before this boot path or
@@ -4805,6 +4950,18 @@ fn run_boot_script(
     let mut executor = BootExecutor::new(scheduler);
     if let Some(root) = root_dir {
         executor = executor.with_root_dir(root);
+    }
+    // Thread `--boot-var VAR VALUE` pairs into the executor so `{path,Dirs}`
+    // directives that reference `$VAR` (notably `$RELEASE_LIB` for an embedded
+    // mix/rebar3 release) resolve. clap captures the flag as a flat `[VAR,
+    // VALUE, VAR, VALUE, ...]` list (`num_args = 2`, `Append`); pair them up.
+    let boot_vars: Vec<(String, std::path::PathBuf)> = args
+        .boot_var
+        .chunks_exact(2)
+        .map(|pair| (pair[0].clone(), std::path::PathBuf::from(&pair[1])))
+        .collect();
+    if !boot_vars.is_empty() {
+        executor = executor.with_boot_vars(boot_vars);
     }
     executor
         .run(&script)
@@ -9062,6 +9219,129 @@ mod tests {
         assert_eq!(extract_boot_flag(&flags), None);
     }
 
+    // -- -boot_var Var Dir extraction (init.erl::get_boot_vars/2) --
+
+    #[test]
+    fn extract_boot_var_flags_collects_pairs() {
+        // The embedded-release shape: `-boot_var RELEASE_LIB <lib>` plus a
+        // second binding. Collected as a flat [Var, Dir, Var, Dir] list, the
+        // same shape clap's `--boot-var` num_args=2 Append produces.
+        let flags = toks(&[
+            "-boot",
+            "start",
+            "-boot_var",
+            "RELEASE_LIB",
+            "/rel/lib",
+            "-boot_var",
+            "OTHER",
+            "/other",
+        ]);
+        assert_eq!(
+            extract_boot_var_flags(&flags),
+            vec![
+                "RELEASE_LIB".to_string(),
+                "/rel/lib".to_string(),
+                "OTHER".to_string(),
+                "/other".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_boot_var_flags_absent_is_empty() {
+        assert!(extract_boot_var_flags(&toks(&["-boot", "start"])).is_empty());
+    }
+
+    #[test]
+    fn extract_boot_var_flags_stops_at_extra() {
+        // A `-boot_var` after `-extra` is a plain user argument, not a flag.
+        let flags = toks(&["-extra", "-boot_var", "RELEASE_LIB", "/rel/lib"]);
+        assert!(extract_boot_var_flags(&flags).is_empty());
+    }
+
+    #[test]
+    fn extract_boot_var_flags_drops_incomplete_trailing() {
+        // A `-boot_var` with no value at the tail is dropped (no panic).
+        let flags = toks(&["-boot_var", "RELEASE_LIB"]);
+        assert!(extract_boot_var_flags(&flags).is_empty());
+    }
+
+    // -- env-seed splice into the release boot script --
+
+    #[test]
+    fn splice_env_seed_lands_after_application_controller() {
+        use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+        use erly_symbols::Atom;
+
+        let ac = BootInstruction::KernelProcess(KernelProcessEntry {
+            name: Atom::from_utf8(b"application_controller").unwrap(),
+            module: Atom::from_utf8(b"application_controller").unwrap(),
+            function: Atom::from_utf8(b"start").unwrap(),
+            args: vec![],
+        });
+        let config_provider = BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"Elixir.Config.Provider").unwrap(),
+            function: Atom::from_utf8(b"boot").unwrap(),
+            args: vec![],
+        });
+        let mut script = BootScript {
+            name: "test".into(),
+            version: "1".into(),
+            instructions: vec![ac, config_provider],
+        };
+
+        let env_tuples: Vec<EnvTuple> = vec![(
+            "relprobe".to_string(),
+            erly_etf::Term::Atom(Atom::from_utf8(b"greeting").unwrap()),
+            erly_etf::Term::Atom(Atom::from_utf8(b"hi").unwrap()),
+        )];
+        let seed = env_seed_instructions(&env_tuples).unwrap();
+        assert_eq!(seed.len(), 1, "one env tuple -> one ets:insert directive");
+
+        let spliced = splice_env_seed_after_ac(&mut script, seed);
+        assert!(spliced, "the AC kernelProcess directive is present");
+
+        // Order: AC kernelProcess, THEN env seed (ets:insert), THEN
+        // Config.Provider:boot -- the seed must precede the provider read.
+        assert!(matches!(&script.instructions[0],
+                BootInstruction::KernelProcess(e) if e.name.as_str() == "application_controller"));
+        assert!(matches!(
+            &script.instructions[1],
+            BootInstruction::Apply(e)
+                if e.module.as_str() == "ets" && e.function.as_str() == "insert"
+        ));
+        assert!(matches!(
+            &script.instructions[2],
+            BootInstruction::Apply(e) if e.module.as_str() == "Elixir.Config.Provider"
+        ));
+    }
+
+    #[test]
+    fn splice_env_seed_noop_without_application_controller() {
+        use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+        use erly_symbols::Atom;
+
+        // A boot script that never starts the AC has no `ac_tab` to seed; the
+        // splice must be a no-op rather than inserting orphan `ets:insert`s.
+        let mut script = BootScript {
+            name: "test".into(),
+            version: "1".into(),
+            instructions: vec![BootInstruction::Apply(ApplyEntry {
+                module: Atom::from_utf8(b"io").unwrap(),
+                function: Atom::from_utf8(b"format").unwrap(),
+                args: vec![],
+            })],
+        };
+        let env_tuples: Vec<EnvTuple> = vec![(
+            "relprobe".to_string(),
+            erly_etf::Term::Atom(Atom::from_utf8(b"k").unwrap()),
+            erly_etf::Term::Atom(Atom::from_utf8(b"v").unwrap()),
+        )];
+        let seed = env_seed_instructions(&env_tuples).unwrap();
+        assert!(!splice_env_seed_after_ac(&mut script, seed));
+        assert_eq!(script.instructions.len(), 1, "no seed inserted");
+    }
+
     // -- CB-0: -boot value resolution (init.erl::get_boot/2) --
 
     #[test]
@@ -9780,6 +10060,7 @@ mod tests {
             sys_config: Vec::new(),
             boot_app: Vec::new(),
             boot: None,
+            boot_var: Vec::new(),
             start: Vec::new(),
             listen_port: None,
             epmd_address: None,

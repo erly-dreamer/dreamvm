@@ -316,17 +316,25 @@ fn phase2_executor_cross_module_closure_after_autoload() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An `apply` whose MFA returns `{error, Reason}` (not raises -- returns)
-/// must still surface as `BootExecError::ApplyFailed`. Pre-iter-29 the boot
-/// driver swallowed the result with `_ = apply(...)`, so
-/// `application:ensure_all_started/1` returning `{error, ...}` produced no
-/// observable failure -- the probe panicked "kernel not running" with no
-/// reason. The iter 29 fix makes the driver match `{error, R}` and exit
-/// `{boot_failed, {apply, _, _, _, {returned_error, R}}}`. This test
-/// regression-nets that path so a future "simplify the driver" change
-/// can't reintroduce the swallow.
+/// An `apply` whose MFA RETURNS `{error, Reason}` (does not raise) must be
+/// DISCARDED -- the boot succeeds -- matching OTP `init.erl::eval_script`, which
+/// runs `apply(M,F,A)` for an `{apply,...}` directive and throws the return
+/// value away (init.erl:1352-1354). It never inspects the result for
+/// `{error,_}`.
+///
+/// An earlier DREAM boot driver special-cased an `{error,_}` apply return as a
+/// fatal `{boot_failed, {apply, _, _, _, {returned_error, R}}}` (a debugging
+/// aid). That diverged from OTP and broke embedded Elixir release boot: an
+/// EMBEDDED release's boot tail is a sequence of
+/// `{apply,{application,start_boot,[App,permanent]}}` directives, and one of
+/// those legitimately returns `{error,{already_started,App}}` (e.g. `compiler`,
+/// pulled in earlier as a dependency). OTP ignores it and boots on; DREAM crashed
+/// the boot. This test nets the OTP-faithful behaviour so the `returned_error`
+/// special case cannot creep back. (A genuine permanent-app start failure still
+/// takes the node down -- via the application_master EXIT propagating to
+/// `application_controller`, not via the boot-script apply return value.)
 #[test]
-fn phase2_executor_surfaces_apply_returning_error_tuple() {
+fn phase2_executor_discards_apply_returning_error_tuple() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -354,24 +362,11 @@ fn phase2_executor_surfaces_apply_returning_error_tuple() {
         }),
     ]);
 
-    let err = BootExecutor::new(&mut sched).run(&script).unwrap_err();
-    match err {
-        BootExecError::ApplyFailed {
-            module,
-            function,
-            arity,
-            reason,
-        } => {
-            assert_eq!(module, "boot_apply_returns_error");
-            assert_eq!(function, "go");
-            assert_eq!(arity, 0);
-            assert!(
-                reason.contains("returned_error") && reason.contains("my_specific_reason"),
-                "the apply's returned {{error, _}} must surface verbatim; got: {reason}"
-            );
-        }
-        other => panic!("expected ApplyFailed for {{error, _}} return, got {other:?}"),
-    }
+    // OTP discards the return value -> the boot completes Ok.
+    BootExecutor::new(&mut sched).run(&script).expect(
+        "an apply returning {error, _} must be discarded (OTP init:eval_script \
+         semantics), not surfaced as a boot failure",
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

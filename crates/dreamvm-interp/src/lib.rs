@@ -3290,6 +3290,19 @@ fn dispatch_erl_prim_loader(
         // match OTP's contract. Surfaces during code_server's code-path
         // probing -- each ebin dir is stat'd to verify existence.
         ("read_file_info", 1) => delegate_to_prim_file("read_file_info", &[args[0].clone()]),
+        // erl_prim_loader:get_cwd() -> {ok, Cwd} | error
+        //
+        // OTP `erl_prim_loader.erl:343-350`: the `{efile, _}` loader (the only
+        // one DREAM seeds via `seed_prim_loader_config`) routes get_cwd straight
+        // to `prim_file:get_cwd()`, then `check_file_result` collapses any
+        // `{error, Posix}` to the bare `error` atom. DREAM does not run the
+        // `erl_prim_loader` gen_server, so the unintercepted call lands in
+        // OTP's `erl_prim_loader.beam`, which `request/1`s a process that was
+        // never started -> `undef`. This surfaces on the EMBEDDED `--boot` path
+        // when `code_server:init/3` (`create_namedb -> insert_dir -> absname`)
+        // resolves a relative code-path dir to an absolute one
+        // (`code_server.erl:1168`). Same delegation pattern as read_file_info.
+        ("get_cwd", 0) => delegate_to_prim_file("get_cwd", &[]),
         // erl_prim_loader:list_dir(Dir) -> {ok, [Filename]} | error
         //
         // Same delegation pattern as read_file_info.

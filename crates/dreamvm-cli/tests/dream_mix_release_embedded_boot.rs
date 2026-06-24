@@ -1,0 +1,348 @@
+//! Boot a real Elixir `mix release` (mode `:embedded`, the release default)
+//! end-to-end on DREAM -- the core v0.6 "run anything" deployment capability.
+//!
+//! ## What this lane pins
+//!
+//! `dream daemon --boot <rel>/releases/<vsn>/start.boot` must drive an EMBEDDED
+//! Elixir release's generated boot script to a live node and confirm:
+//!   (a) the release's `Application.start` runs (the app + its deps reach
+//!       `started`),
+//!   (b) `Config.Provider` runtime config from `config/runtime.exs` is applied
+//!       and readable via `Application.get_env` (the probe observes the RUNTIME
+//!       value `:runtime_hello`, NOT the compile-time `:compile_time_default`),
+//!   (c) a released module function is callable (`Relprobe.ping/0`),
+//!   (d) the node stays up then shuts down cleanly (`init:stop/0`, exit 0).
+//!
+//! The fixture app (`tests/fixtures/release_probe`) emits each observation as a
+//! `RELBOOT:key=term` line from `Relprobe.Application.start/2`. The SAME release
+//! is booted on the `mise`-pinned OTP-29 `erl` and on DREAM; the lines must
+//! match -- OTP is the oracle (ADR 0008).
+//!
+//! ## The gap this lane closed
+//!
+//! After KA-5 landed the `{path,Dirs}` `$ROOT` expansion, an embedded Elixir
+//! release still failed to boot: its `start.script` carries `{path,Dirs}`
+//! directives whose entries reference `$RELEASE_LIB` (the `-boot_var RELEASE_LIB`
+//! the release wrapper passes), placing the `elixir`, `Config.Provider`,
+//! `logger`, and per-app ebins. DREAM's `BootExecutor` only expanded `$ROOT`, so
+//! every `$RELEASE_LIB/...` entry was SKIPPED -> `Elixir.Access` (and then
+//! `Elixir.Config.Provider`) were not on the code path -> `primLoad` failed
+//! `nofile`. This lane adds `-boot_var`/`--boot-var` support: the daemon captures
+//! `--boot-var VAR VALUE` pairs and threads them into the `BootExecutor`, whose
+//! `{path,Dirs}` expansion now resolves `$RELEASE_LIB` (and any other
+//! boot-var) in addition to `$ROOT`.
+//!
+//! ## Gating
+//!
+//! `#[ignore]`: builds a real `mix release` (tens of seconds of Elixir
+//! compilation + release assembly) and spawns the daemon. Run with `--ignored`.
+//! Skipped (clean) when the `mise`-pinned OTP 29.0.1 / Elixir are not installed.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+/// The `mise`-pinned OTP install root. `None` when not installed.
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+/// The `mise`-pinned Elixir install root. `None` when not installed.
+fn mise_elixir_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
+    root.join("bin").join("mix").is_file().then_some(root)
+}
+
+/// The DREAM binary under test.
+fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
+    bin
+}
+
+/// The committed fixture mix project.
+fn fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("release_probe")
+}
+
+/// Recursively copy `src` into `dst`, skipping `_build`/`deps`.
+fn copy_tree(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("create dst dir");
+    for entry in std::fs::read_dir(src).expect("read_dir src") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name == "_build" || name == "deps" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_tree(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).expect("copy file");
+        }
+    }
+}
+
+/// The active release version dir under `<rel>/releases/<vsn>`.
+struct Release {
+    /// `<rel>` root (contains `bin/`, `lib/`, `releases/`).
+    root: PathBuf,
+    /// `<rel>/releases/<vsn>`.
+    vsn_dir: PathBuf,
+}
+
+/// Build the fixture into a `mix release` (embedded mode) in `work`.
+/// Returns the assembled release layout. Panics on a build failure (a build
+/// break is a real failure, not a skip).
+fn build_release(work: &Path, otp_root: &Path, elixir_root: &Path) -> Release {
+    let proj = work.join("relprobe");
+    copy_tree(&fixture_root(), &proj);
+
+    let mut path = String::new();
+    path.push_str(&otp_root.join("bin").to_string_lossy());
+    path.push(':');
+    path.push_str(&elixir_root.join("bin").to_string_lossy());
+    if let Ok(existing) = std::env::var("PATH") {
+        path.push(':');
+        path.push_str(&existing);
+    }
+
+    let out = Command::new(elixir_root.join("bin").join("mix"))
+        .arg("release")
+        .arg("--overwrite")
+        .current_dir(&proj)
+        .env("PATH", &path)
+        .env("MIX_ENV", "prod")
+        // The fixture is pure UTF-8 ASCII; silence the latin1 locale warning so
+        // it never pollutes the build's stderr diagnostics.
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .output()
+        .expect("spawn mix release");
+    assert!(
+        out.status.success(),
+        "mix release failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let root = proj.join("_build/prod/rel/relprobe");
+    let releases = root.join("releases");
+    // start_erl.data is "<erts-vsn> <rel-vsn>"; the rel-vsn names the active dir.
+    let start_erl =
+        std::fs::read_to_string(releases.join("start_erl.data")).expect("read start_erl.data");
+    let vsn = start_erl
+        .split_whitespace()
+        .nth(1)
+        .expect("rel vsn in start_erl.data")
+        .to_string();
+    let vsn_dir = releases.join(&vsn);
+    assert!(
+        vsn_dir.join("start.boot").is_file(),
+        "release missing start.boot at {vsn_dir:?}"
+    );
+    Release { root, vsn_dir }
+}
+
+/// The release-wrapper environment the `bin/<app> start` script exports before
+/// invoking the BEAM. `Config.Provider`'s `sys.config` init references
+/// `{system,<<"RELEASE_ROOT">>,...}` and `{system,<<"RELEASE_SYS_CONFIG">>,...}`,
+/// so both VMs need these set or `Config.Provider:boot/0` crashes resolving the
+/// runtime config path -- this is release-wrapper parity, not a DREAM gap.
+fn release_env(rel: &Release) -> Vec<(String, String)> {
+    let tmp = rel.root.join("tmp");
+    std::fs::create_dir_all(&tmp).expect("create RELEASE_TMP");
+    vec![
+        (
+            "RELEASE_ROOT".into(),
+            rel.root.to_string_lossy().into_owned(),
+        ),
+        (
+            "RELEASE_SYS_CONFIG".into(),
+            rel.vsn_dir.join("sys").to_string_lossy().into_owned(),
+        ),
+        ("RELEASE_NODE".into(), "relprobe".into()),
+        ("RELEASE_TMP".into(), tmp.to_string_lossy().into_owned()),
+        ("ELIXIR_ERL_OPTIONS".into(), "+fnu".into()),
+    ]
+}
+
+/// Parse `RELBOOT:key=value` lines into an ordered map (order-independent diff;
+/// the keys are unique).
+fn relboot_lines(stdout: &str) -> BTreeMap<String, String> {
+    stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("RELBOOT:"))
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+/// Boot the release on OTP-29 `erl` directly (the oracle).
+fn boot_on_otp(rel: &Release, otp_root: &Path, lib: &Path) -> String {
+    let mut cmd = Command::new(otp_root.join("bin").join("erl"));
+    cmd.arg("-mode")
+        .arg("embedded")
+        .arg("-noshell")
+        .arg("-boot")
+        .arg(rel.vsn_dir.join("start"))
+        .arg("-boot_var")
+        .arg("RELEASE_LIB")
+        .arg(lib)
+        .arg("-config")
+        .arg(rel.vsn_dir.join("sys"));
+    for (k, v) in release_env(rel) {
+        cmd.env(k, v);
+    }
+    let out = run_bounded(cmd, "otp erl");
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Boot the release on DREAM via `dream daemon --boot`.
+fn boot_on_dream(rel: &Release, otp_root: &Path, lib: &Path) -> String {
+    let mut cmd = Command::new(dream_bin());
+    cmd.arg("daemon")
+        .arg("--boot")
+        .arg(rel.vsn_dir.join("start.boot"))
+        .arg("--boot-var")
+        .arg("RELEASE_LIB")
+        .arg(lib)
+        .arg("--sys-config")
+        .arg(rel.vsn_dir.join("sys.config"))
+        .arg("--release-root")
+        .arg(&rel.root)
+        .arg("--epmd-mode")
+        .arg("embedded")
+        .arg("-mode")
+        .arg("embedded")
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off");
+    for (k, v) in release_env(rel) {
+        cmd.env(k, v);
+    }
+    let out = run_bounded(cmd, "dream daemon");
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Run `cmd` with a wall-clock bound; return combined stdout. The fixture
+/// shuts itself down via `init:stop/0` so a healthy boot exits well within the
+/// bound; the bound only protects against a wedged regression.
+fn run_bounded(mut cmd: Command, label: &str) -> Vec<u8> {
+    use std::io::Read;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {label}: {e}"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut buf = Vec::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_end(&mut buf);
+    }
+    buf
+}
+
+/// Boot a real embedded Elixir `mix release` on DREAM and confirm it matches an
+/// OTP-29 boot of the same release on every `RELBOOT:` observation: app +
+/// dependency apps `started`, `Config.Provider` runtime config applied
+/// (`greeting=runtime_hello`), a released module function callable, and a clean
+/// `init:stop/0` shutdown.
+#[test]
+#[ignore = "heavy: builds a mix release + spawns the daemon; run with --ignored"]
+fn mix_release_embedded_boots_on_dream() {
+    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
+        eprintln!("skip: mix_release_embedded_boots_on_dream needs mise OTP 29.0.1 + Elixir");
+        return;
+    };
+
+    let work = tempdir();
+    let rel = build_release(work.path(), &otp_root, &elixir_root);
+    let lib = rel.root.join("lib");
+
+    let otp = relboot_lines(&boot_on_otp(&rel, &otp_root, &lib));
+    let dream = relboot_lines(&boot_on_dream(&rel, &otp_root, &lib));
+
+    // A no-output OTP run means the oracle itself is broken (env/build wrong).
+    assert!(
+        !otp.is_empty(),
+        "OTP oracle produced no RELBOOT: lines -- the probe/build is broken"
+    );
+    // A no-output DREAM run means the release did not boot far enough to run the
+    // app's start/2 -- the RED state before the `$RELEASE_LIB` boot-var fix
+    // (primLoad of Elixir.Access / Config.Provider fails `nofile`).
+    assert!(
+        !dream.is_empty(),
+        "dream daemon --boot produced NO RELBOOT: lines -- the embedded release \
+         did not boot (the {{path,Dirs}} $RELEASE_LIB code path was not applied, \
+         so the Elixir/Config.Provider ebins never reached the code path)"
+    );
+
+    // Headline pins: the runtime config applied, and the module call worked.
+    assert_eq!(
+        dream.get("greeting").map(String::as_str),
+        Some("runtime_hello"),
+        "Config.Provider must apply config/runtime.exs (greeting=runtime_hello, \
+         not the compile-time default); got {dream:?}"
+    );
+    assert_eq!(
+        dream.get("module_call").map(String::as_str),
+        Some("pong"),
+        "a released module function (Relprobe.ping/0) must be callable; got {dream:?}"
+    );
+    assert_eq!(
+        dream.get("shutdown").map(String::as_str),
+        Some("clean"),
+        "the node must shut down cleanly via init:stop/0; got {dream:?}"
+    );
+
+    // Full differential: every observation matches the OTP-29 boot of the SAME
+    // release byte-for-byte.
+    assert_eq!(
+        dream, otp,
+        "DREAM boot of the embedded mix release must match OTP-29.\n\
+         DREAM: {dream:#?}\nOTP:   {otp:#?}"
+    );
+}
+
+/// A unique temp dir that is cleaned on drop. Avoids a `tempfile` dep -- this
+/// crate's other heavy integration tests use the same hand-rolled shape.
+struct TempDir(PathBuf);
+impl TempDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn tempdir() -> TempDir {
+    let base = std::env::temp_dir();
+    let unique = format!(
+        "dream_mix_release_boot_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = base.join(unique);
+    std::fs::create_dir_all(&dir).expect("create tempdir");
+    TempDir(dir)
+}

@@ -236,6 +236,17 @@ pub struct BootExecutor<'a> {
     /// that expansion here, at the Rust level, rather than routing through the
     /// BEAM boot driver.
     root_dir: Option<std::path::PathBuf>,
+    /// Additional boot-script variables (`-boot_var Var Dir`) that expand
+    /// `$Var/...` references in `{path, [Dir]}` directives, beyond the always-
+    /// available `$ROOT`. An embedded `mix`/`rebar3` release passes
+    /// `-boot_var RELEASE_LIB <root>/lib`; the start.script's per-app ebins
+    /// (`$RELEASE_LIB/<app>/ebin`) and the consolidated-protocols dir are placed
+    /// via these.
+    ///
+    /// OTP source: `init.erl::get_boot_vars/2` folds each `-boot_var Var Dir`
+    /// into the `Vars` map keyed by the variable name; `fix_path/2` / `add_var/2`
+    /// then substitute `$Var` from it. DREAM mirrors that map here.
+    boot_vars: std::collections::HashMap<String, std::path::PathBuf>,
 }
 
 impl<'a> BootExecutor<'a> {
@@ -246,6 +257,7 @@ impl<'a> BootExecutor<'a> {
             scheduler,
             apply_slot_budget: DEFAULT_APPLY_SLOT_BUDGET,
             root_dir: None,
+            boot_vars: std::collections::HashMap::new(),
         }
     }
 
@@ -271,6 +283,21 @@ impl<'a> BootExecutor<'a> {
         self
     }
 
+    /// Register `-boot_var Var Dir` bindings for `$Var` expansion in
+    /// `{path, [Dir]}` boot directives. `$ROOT` (set via [`Self::with_root_dir`])
+    /// is always available regardless; this adds the rest (notably `$RELEASE_LIB`
+    /// for an embedded mix/rebar3 release). Keys are variable names without the
+    /// leading `$`; later entries override earlier ones for the same name.
+    ///
+    /// OTP source: `init.erl::get_boot_vars/2` (`-boot_var` flag -> `Vars` map).
+    pub fn with_boot_vars(
+        mut self,
+        vars: impl IntoIterator<Item = (String, std::path::PathBuf)>,
+    ) -> Self {
+        self.boot_vars.extend(vars);
+        self
+    }
+
     /// Run `script` end-to-end on the embedded `dreamvm_boot_driver` BEAM
     /// process. Each directive (`primLoad` / `kernelProcess` / `apply`) is
     /// executed inline on the driver -- the OTP-faithful equivalent of
@@ -287,6 +314,7 @@ impl<'a> BootExecutor<'a> {
             scheduler,
             apply_slot_budget,
             root_dir,
+            boot_vars,
         } = self;
 
         // Seed `erl_prim_loader`'s loader config before the boot script runs.
@@ -330,7 +358,7 @@ impl<'a> BootExecutor<'a> {
         // OTP source: `init.erl:1323-1332` (`eval_script` `{path,...}` arm),
         // `init.erl:1417-1418` (`make_path/4`), `init.erl:1420-1444`
         // (`fix_path/2` / `add_var/2`).
-        apply_path_directives(scheduler, script, root_dir.as_deref());
+        apply_path_directives(scheduler, script, root_dir.as_deref(), &boot_vars);
 
         let script_term =
             build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
@@ -547,6 +575,7 @@ fn apply_path_directives(
     scheduler: &mut Scheduler,
     script: &BootScript,
     root_dir: Option<&std::path::Path>,
+    boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
 ) {
     use std::path::PathBuf;
 
@@ -557,7 +586,7 @@ fn apply_path_directives(
             continue;
         };
         for raw in dirs {
-            match expand_boot_var(raw, root_dir) {
+            match expand_boot_var(raw, root_dir, boot_vars) {
                 Some(expanded) => {
                     let p = PathBuf::from(&expanded);
                     if !added.contains(&p) {
@@ -600,37 +629,51 @@ fn apply_path_directives(
 /// whether to surface this as an error).
 ///
 /// An entry with no leading `$` is returned as-is (no substitution needed).
-fn expand_boot_var(raw: &str, root_dir: Option<&std::path::Path>) -> Option<String> {
-    if let Some(rest) = raw.strip_prefix('$') {
-        // Find the variable name: everything up to the first '/'.
-        let (var_name, tail) = match rest.find('/') {
-            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-            None => (rest, ""),
-        };
-        // Only $ROOT is supported without a `-boot_var` registry. If we ever
-        // need to support `-boot_var`, add a `boot_vars: HashMap<&str, &str>`
-        // arg here. For now, $ROOT is the 99.9% case.
-        if var_name == "ROOT" {
-            let root = root_dir?;
-            let expanded = if tail.is_empty() {
-                root.to_string_lossy().into_owned()
-            } else {
-                format!("{}/{}", root.to_string_lossy(), tail)
-            };
-            Some(expanded)
-        } else {
-            // Unknown $Var -- caller decides what to do (skip or error).
-            tracing::debug!(
-                var = var_name,
-                "boot {{path,...}}: unknown $Var reference (only $ROOT is supported \
-                 without -boot_var; add BootExecutor::with_boot_vars if needed)"
-            );
-            None
-        }
-    } else {
+///
+/// `$ROOT` resolves to `root_dir`; any other `$Var` resolves from `boot_vars`
+/// (the `-boot_var Var Dir` registry -- e.g. `$RELEASE_LIB` for an embedded
+/// mix/rebar3 release). An unknown `$Var` (no entry in either) returns `None`.
+fn expand_boot_var(
+    raw: &str,
+    root_dir: Option<&std::path::Path>,
+    boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
+) -> Option<String> {
+    let Some(rest) = raw.strip_prefix('$') else {
         // No variable -- return as-is.
-        Some(raw.to_owned())
-    }
+        return Some(raw.to_owned());
+    };
+    // Find the variable name: everything up to the first '/'.
+    let (var_name, tail) = match rest.find('/') {
+        Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+        None => (rest, ""),
+    };
+    // Resolve the variable's base directory: $ROOT from `root_dir`, everything
+    // else from the `-boot_var` registry. OTP keeps `ROOT` and the `-boot_var`
+    // bindings in the same `Vars` map (`get_boot_vars/2`); DREAM splits the
+    // `ROOT` source out only because it is derived from the boot-file location
+    // rather than a flag.
+    let base: std::borrow::Cow<'_, str> = if var_name == "ROOT" {
+        root_dir?.to_string_lossy()
+    } else {
+        match boot_vars.get(var_name) {
+            Some(dir) => dir.to_string_lossy(),
+            None => {
+                // Unknown $Var -- caller decides what to do (skip or error).
+                tracing::debug!(
+                    var = var_name,
+                    "boot {{path,...}}: unknown $Var reference (not $ROOT and no \
+                     matching -boot_var binding); skipping path entry"
+                );
+                return None;
+            }
+        }
+    };
+    let expanded = if tail.is_empty() {
+        base.into_owned()
+    } else {
+        format!("{base}/{tail}")
+    };
+    Some(expanded)
 }
 
 // ---------------------------------------------------------------------------

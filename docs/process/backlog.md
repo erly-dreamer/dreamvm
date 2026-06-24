@@ -1463,31 +1463,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
 - **`sys` module surface** -- verified loadable; pure-Erlang routes
   through gen_server system-message dispatch. Watch for
   `format_status/2` callback edge cases.
-- **`mix release` embedded mode -- BUILD works, BOOT blocked on
-  `{path, Dirs}` boot directives (KA-5 finding).** `dream mix release
-  --overwrite` (with `mode: :embedded` in `mix.exs`) ASSEMBLES the
-  release cleanly: it honours `config/runtime.exs` ("using
-  config/runtime.exs to configure the release at runtime") and emits
-  `_build/prod/rel/<app>/releases/<vsn>/start.boot` + `sys.config` +
-  `vm.args`. The remaining gap is BOOTING that release under
-  `dream daemon --boot <rel>/start.boot --sys-config <rel>/sys.config`:
-  the 44-instruction boot script runs, reaches
-  `Elixir.Config.Provider:boot/0`, and fails `undef`. ROOT CAUSE:
-  `BootExecutor` (`crates/dreamvm-sched/src/controllers/boot_executor.rs`)
-  treats `BootInstruction::Path(_)` as "informational; nothing for the
-  driver to do" -- but an EMBEDDED release's `start.script` carries ~10
-  `{path, [Dirs]}` directives that ARE the code path (they place the
-  `elixir`, `Config.Provider`, and per-app ebins). With `Path` ignored,
-  `Elixir.Config.Provider.beam` is not loadable so `Config.Provider:boot/0`
-  is `undef`. FIX (the next chunk): execute `{path, Dirs}` by applying
-  the dirs to the scheduler code path (OTP `init.erl::eval_script`
-  `{path,Path0} -> code:set_path(...)`), respecting the interactive-vs-
-  embedded primLoad ordering already wired here (the
-  `KernelLoadCompleted` flip). The `--mode embedded` AC/Config.Provider
-  RUNTIME path itself already works on the launcher path -- see the
-  `Config.Provider` entry below; the gap is purely the `--boot
-  <release>` code-path setup. `VmConfig::boot.boot_mode` is already
-  stored + the `Scheduler::run_one` autoload gate is wired.
 - **`ERL_DIST_PORT` inbound EPMD bypass** (skip EPMD registration
   entirely per OTP 23+ `-start_epmd false`; the outbound bypass
   works). Promote when a consumer needs zero-EPMD operation.
@@ -1499,10 +1474,23 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   (`Application.get_env` round-trip diffed green). KA-5 also closed the
   scripted-`erl` asymmetry: `dream erl -noshell -eval/-run/-s` now injects
   `-boot no_dot_erlang` like the basename-`erl` shim, so the real AC boots
-  on every scripted Erlang path too (`dream_ka5_real_ac_boot_diff`). The
-  only `Config.Provider`-adjacent gap left is booting a full embedded
-  release via `dream daemon --boot <release>` -- the `{path, Dirs}` boot-
-  directive gap tracked in the `mix release embedded mode` entry above.
+  on every scripted Erlang path too (`dream_ka5_real_ac_boot_diff`).
+  Booting a full embedded `mix release` via `dream daemon --boot
+  <release>/start.boot` is now ALSO done (`dream_mix_release_embedded_boot`,
+  differential vs OTP-29): the four gaps that blocked it are closed --
+  (1) `{path,Dirs}` `$RELEASE_LIB` boot-var expansion (`--boot-var` /
+  `-boot_var Var Dir` threaded into `BootExecutor`); (2)
+  `erl_prim_loader:get_cwd/0` intercepted to `prim_file:get_cwd/0` (the
+  embedded `code_server:init/3 -> absname` path needs it); (3) the boot
+  driver now DISCARDS `{apply,...}` return values per OTP
+  `init.erl::eval_script` (was crashing on `start_boot`'s benign
+  `{already_started,compiler}`); (4) `sys.config`/`.app` env spliced into
+  `ac_tab` from within the boot script right after
+  `kernelProcess(application_controller)`, so `Config.Provider:boot/0`
+  reads the `elixir` `config_provider_init` map and applies
+  `config/runtime.exs`. End-to-end: deps reach `started`, runtime config
+  applies (`Application.get_env` = the runtime value), a released module
+  fn is callable, the node shuts down clean -- byte-identical to OTP.
 
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
