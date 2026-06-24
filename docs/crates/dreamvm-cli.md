@@ -20,7 +20,7 @@ Layer: 9 (see `crates/xtask/src/main.rs::layer_map`; moved from 8 -- post-mortem
 ## What this crate is
 
 The `dreamvm-cli` binary crate. Sits at the top of the stack and
-realizes the first-90-days success criterion: `dreamvm-cli run
+realizes the first-90-days success criterion: `dreamvm run
 factorial.beam factorial:fact/1 20` prints `2432902008176640000`. The
 command surface as of v0.5:
 
@@ -65,11 +65,11 @@ surface is still future work.
 
 ## Scope
 
-- **Binary target:** `dreamvm-cli` (hyphen, per ADR 0006).
+- **Binary target:** `dreamvm` (crate package name stays `dreamvm-cli`, per ADR 0006; only the `[[bin]] name` is `dreamvm`).
 
-- **`dreamvm-cli run [OPTIONS] <BEAM_OR_MODULE> <MODULE>:<FUNCTION>[/<ARITY>] [ARGS...]`**
+- **`dreamvm run [OPTIONS] <BEAM_OR_MODULE> <MODULE>:<FUNCTION>[/<ARITY>] [ARGS...]`**
   Load a `.beam` file and call the named export. v0.1 success criterion:
-  `dreamvm-cli run factorial.beam factorial:fact/1 20` prints
+  `dreamvm run factorial.beam factorial:fact/1 20` prints
   `2432902008176640000` and exits 0.
 
   v0.5 D1 (ADR 0010): the first positional may be a `.beam` file path **or a
@@ -83,15 +83,15 @@ surface is still future work.
 
   An existing file wins; otherwise the argument's stem is treated as a module
   name and resolved via `code:which/1` semantics (first matching `ebin` on the
-  path). Example: `dreamvm-cli run --pa build/ebin myapp myapp:start/0`.
+  path). Example: `dreamvm run --pa build/ebin myapp myapp:start/0`.
 
-- **`dreamvm-cli inspect <SUBCOMMAND>`**
+- **`dreamvm inspect <SUBCOMMAND>`**
   Analysis tools over module structure; do not run user code.
   - `inspect chunks <FILE>` -- list IFF chunks.
   - `inspect atoms <FILE>` -- dump the atom table.
   - `inspect ir <FILE> <FUN>/<ARITY>` -- dump DREAM IR for a function.
 
-- **`dreamvm-cli crashdump <FILE>` (v0.5 Z2).** Read a DREAM CBOR crashdump
+- **`dreamvm crashdump <FILE>` (v0.5 Z2).** Read a DREAM CBOR crashdump
   and print it as pretty JSON (CBOR -> JSON). The model + writer + reader live
   in `dreamvm-logging::crashdump` (shared with the VM write side); the CLI side
   is the self-contained `crashdump_cmd` module (a `clap::Args` + `run`). Exit 0
@@ -104,7 +104,7 @@ surface is still future work.
   `docs/crates/dreamvm-logging.md`. Z1 absorbed the variant into the
   reshaped enum unchanged (the `crashdump_cmd` module is untouched).
 
-- **`dreamvm-cli daemon [OPTIONS] [-- ERL_FLAGS...]` (v0.5 Z1).** The
+- **`dreamvm daemon [OPTIONS] [-- ERL_FLAGS...]` (v0.5 Z1).** The
   long-lived node-runner mode -- the process G1 spawns x3 to form a
   cluster. Lifecycle: resolve `VmConfig` via B2's precedence chain
   (`CLI > env > dream.toml > defaults`); initialise logging from the
@@ -581,7 +581,7 @@ surface is still future work.
     `ELIXIR_CLI_DRY_RUN=1`).
 
   **`bin/erl` and `bin/iex` symlinks** live at the workspace root
-  `bin/` directory (pointing at `../target/debug/dreamvm-cli`) for
+  `bin/` directory (pointing at `../target/debug/dreamvm`) for
   development use.  The `cargo xtask install` path copies them into the
   FHS layout under `~/.local/share/dream/<vsn>/bin/`.
 
@@ -597,7 +597,7 @@ surface is still future work.
 
   **CB-4c PATH symlink validation.** Integration coverage now builds a temp
   PATH directory with `erl` / `erlc` / `escript` / `elixir` / `iex` / `mix`
-  symlinks to `dreamvm-cli` and invokes the basenames through shell lookup,
+  symlinks to `dreamvm` and invokes the basenames through shell lookup,
   matching the real drop-in layout. OTP root discovery and Elixir root
   discovery scan past DREAM's own compat symlinks so the backing pinned
   installs remain discoverable when DREAM is first on PATH. The `escript`
@@ -662,7 +662,7 @@ surface is still future work.
   `Common Test v1.31 starting`. A plain `dream -eval` / `dream erlc`
   (no `-sname`) stays non-distributed (`nonode@nohost`) unchanged.
 
-- **`dreamvm-cli cluster <SUBCOMMAND>` (v0.5 Z1, v0.6 #cc-1).** Operator probe
+- **`dreamvm cluster <SUBCOMMAND>` (v0.5 Z1, v0.6 #cc-1).** Operator probe
   surface. For `ping` and `nodes`, brings up a transient hidden prober node and
   exercises the real EPMD lookup + dist handshake. For `status`, uses
   `erly-erldist-tokio` + `erly-rpc-tokio::AsyncClient` directly to issue real
@@ -679,7 +679,7 @@ surface is still future work.
     `net_kernel.erl nodes/1` for node enumeration and `erl_bif_info.c` for
     `statistics(uptime)` (returns `{WallClockMs, _}`).
 
-- **`dreamvm-cli doctor` (v0.6 #cc-3).** Local health-check battery for DREAM
+- **`dreamvm doctor` (v0.6 #cc-3).** Local health-check battery for DREAM
   node prerequisites. Prints `PASS`/`FAIL` + one-line reason for each check;
   exits non-zero on any failure.
   - EPMD reachable: TCP connect to `--epmd-address` (default `127.0.0.1:4369`).
@@ -691,11 +691,11 @@ surface is still future work.
     `erl` on PATH reports a matching major version.
   - `/etc/services` readable: required for `getservbyname(3)` in `inet` BIFs.
 
-- **`dreamvm-cli --version`** -- print the compiled-in package version
-  and exit 0. Reports `dreamvm-cli 0.0.0` during development; becomes
-  `dreamvm-cli 0.1.0` after the v0.1.0 tag lands (chunk C5 per
+- **`dreamvm --version`** -- print the compiled-in package version
+  and exit 0. Reports `dreamvm 0.0.0` during development; becomes
+  `dreamvm 0.1.0` after the v0.1.0 tag lands (chunk C5 per
   `docs/process/plan.md`).
-- **`dreamvm-cli --help`** -- print top-level help.
+- **`dreamvm --help`** -- print top-level help.
 
 - **Term-literal arg parser** (internal; used by `run` with integer
   positional args). Converts CLI positional args to `dreamvm_term::Term`.
@@ -806,7 +806,7 @@ the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd guards.
   -- owned by `dreamvm-config` (B2). The CLI fills B2's override structs
   and calls `resolve` / the seeders; it does not reimplement the merge
   order (thin-shell discipline). The `daemon` subcommand drives that path.
-- **Hot reload / migrate CLI** -- `dreamvm-cli reload` and `migrate`
+- **Hot reload / migrate CLI** -- `dreamvm reload` and `migrate`
   require the 2PC cluster protocol; not yet a top-level subcommand.
 - **OTP release-app startup** -- executing a `.boot` script and starting a
   supervisor tree (`application:start`) on the booted scheduler is G1's
@@ -951,11 +951,11 @@ the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd guards.
   gap with no correctness impact; the acceptance cluster uses a fixed, known port
   allocation. Fix when a port-range config knob has a real consumer.
 - **ring.beam end-to-end correctness** -- resolved at v0.3 D1. `ring.beam`
-  runs via `dreamvm-cli run` and returns the correct integer hop count.
+  runs via `dreamvm run` and returns the correct integer hop count.
 
 ## Definition of done (v0.1)
 
-- `dreamvm-cli run factorial.beam factorial:fact/1 20` prints
+- `dreamvm run factorial.beam factorial:fact/1 20` prints
   `2432902008176640000` and exits 0.
 - Exit codes 0-3 exercised in integration tests; exit code 4 reserved
   for internal DREAM bugs (no reachable path at v0.1; tested when a
@@ -1011,7 +1011,7 @@ the external-fails-without-epmd and ERL_DIST_PORT-skips-epmd guards.
 ## Performance budget
 
 - **Cold startup:** < 50ms (process start to first output);
-  benchmark via `hyperfine 'dreamvm-cli --version'`.
+  benchmark via `hyperfine 'dreamvm --version'`.
 - **`run` end-to-end for `factorial(20)`:** < 100ms cold (process
   start + `.beam` load + execution); benchmark via `hyperfine
   'dreamvm-cli run factorial.beam factorial:fact/1 20'`.

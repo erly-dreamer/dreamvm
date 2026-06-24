@@ -72,7 +72,7 @@ else
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 || fail "release build failed"
   TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm-cli"
+  DREAM_BIN="$TARGET_DIR/release/dreamvm"
   [ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
 fi
 

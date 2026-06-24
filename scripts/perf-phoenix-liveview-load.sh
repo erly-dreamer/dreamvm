@@ -154,7 +154,7 @@ if [ -n "${DREAM_BIN:-}" ]; then
 else
   note "building release dreamvm-cli..."
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 || fail "release build of dreamvm-cli failed"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm-cli"
+  DREAM_BIN="$TARGET_DIR/release/dreamvm"
   [ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
 fi
 

@@ -77,7 +77,7 @@ checkout is present before building.
 
 ```sh
 cargo build --release -p dreamvm-cli
-./target/release/dreamvm-cli run \
+./target/release/dreamvm run \
     crates/dreamvm-test-fixtures/fixtures/factorial.beam \
     factorial:fact/1 20
 # prints 2432902008176640000

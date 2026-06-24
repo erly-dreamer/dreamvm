@@ -23,7 +23,7 @@ without an app** bar (the one the criterion rig is built for).
   dev box -- see noise caveat below.
 - DREAM build: `cargo build --release -p dreamvm-cli`, flip-ON default
   (`default = ["unsafe-arena"]`).
-- DREAM binary: `/home/devuser/dream-slot-4-disk/release/dreamvm-cli`
+- DREAM binary: `/home/devuser/dream-slot-4-disk/release/dreamvm`
   (the slot-4 worktree target).
 - OTP reference: **29.0.1** per `mise.toml`. Measured with `mise exec --
   erl ...`.

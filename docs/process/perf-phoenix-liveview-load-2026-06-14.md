@@ -140,7 +140,7 @@ Same direction as every other rig + the readiness-audit Gate-2 table.
 - Date: 2026-06-14. Host: Linux x86_64 (kernel 7.0.11-arch1-1), 32 logical
   CPUs. Shared dev box -- numbers are indicative, not laboratory-grade; for a
   release gate re-run on a quiesced host. (Same caveat as the other rigs.)
-- DREAM: `/home/devuser/dream-slot-1-disk/release/dreamvm-cli`, the shipped
+- DREAM: `/home/devuser/dream-slot-1-disk/release/dreamvm`, the shipped
   flip-ON release build.
 - C BEAM: mise OTP 29.0.1 (`erl`), the pinned oracle.
 - Both run the same `acceptance/phoenix_app/_build/prod/lib` ebins + OTP +

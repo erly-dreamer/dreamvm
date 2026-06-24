@@ -174,13 +174,13 @@ if [ -n "${DREAM_BIN:-}" ]; then
 else
   # If a release binary already exists, prefer it (toolchain-bare-but-prebuilt
   # boxes self-skip on the missing toolchain above; here we have a toolchain).
-  if [ -x "$TARGET_DIR/release/dreamvm-cli" ]; then
-    DREAM_BIN="$TARGET_DIR/release/dreamvm-cli"
+  if [ -x "$TARGET_DIR/release/dreamvm" ]; then
+    DREAM_BIN="$TARGET_DIR/release/dreamvm"
   else
     note "building release dreamvm-cli ..."
     ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 \
       || fail "release build of dreamvm-cli failed"
-    DREAM_BIN="$TARGET_DIR/release/dreamvm-cli"
+    DREAM_BIN="$TARGET_DIR/release/dreamvm"
   fi
   [ -x "$DREAM_BIN" ] || skip_green "release dreamvm-cli not present and not buildable"
 fi

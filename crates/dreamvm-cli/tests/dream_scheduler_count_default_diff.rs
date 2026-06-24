@@ -31,10 +31,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(
         bin.exists(),
-        "CARGO_BIN_EXE_dreamvm-cli does not exist: {}",
+        "CARGO_BIN_EXE_dreamvm does not exist: {}",
         bin.display()
     );
     bin

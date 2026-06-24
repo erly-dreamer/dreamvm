@@ -777,11 +777,7 @@ const EXIT_INTERNAL: u8 = 4;
 // ---------------------------------------------------------------------------
 
 #[derive(Parser)]
-#[command(
-    name = "dreamvm-cli",
-    version,
-    about = "DREAM: a Rust BEAM-compatible VM"
-)]
+#[command(name = "dreamvm", version, about = "DREAM: a Rust BEAM-compatible VM")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -1946,8 +1942,8 @@ mod unit_tests {
     }
 
     #[test]
-    fn argv0_basename_dreamvm_cli() {
-        assert_eq!(argv0_basename("dreamvm-cli"), "dreamvm-cli");
+    fn argv0_basename_dreamvm() {
+        assert_eq!(argv0_basename("dreamvm"), "dreamvm");
     }
 
     // -- OTP-shim name recognition --
@@ -1973,12 +1969,8 @@ mod unit_tests {
     }
 
     #[test]
-    fn is_not_otp_shim_name_dreamvm_cli() {
-        assert!(!OTP_SHIM_NAMES.contains(&"dreamvm-cli"));
-    }
-
-    #[test]
     fn is_not_otp_shim_name_dreamvm() {
+        // The canonical binary name `dreamvm` is not a pass-through OTP shim.
         assert!(!OTP_SHIM_NAMES.contains(&"dreamvm"));
     }
 
@@ -1993,7 +1985,7 @@ mod unit_tests {
 
     fn parsed_cluster_probe_epmd(subcommand: &str) -> Option<String> {
         let cli = Cli::try_parse_from([
-            "dream",
+            "dreamvm",
             "cluster",
             subcommand,
             "peer@127.0.0.1",

@@ -252,7 +252,7 @@ if [ -z "${DREAM_BIN:-}" ]; then
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli \
       && cargo build --release -p dreamvm-cli --example dist_storm ) >&2 \
     || fail "release build failed"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm-cli"
+  DREAM_BIN="$TARGET_DIR/release/dreamvm"
 fi
 [ -x "$DREAM_BIN" ] || skip "dreamvm-cli binary not found at $DREAM_BIN"
 

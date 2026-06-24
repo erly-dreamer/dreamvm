@@ -59,8 +59,8 @@ fn oracle_path(otp_root: &Path, elixir_root: &Path) -> std::ffi::OsString {
 }
 
 fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
     bin
 }
 

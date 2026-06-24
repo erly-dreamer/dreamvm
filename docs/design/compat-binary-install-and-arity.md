@@ -310,9 +310,9 @@ install must still expose a **`$ROOT`-shaped layout** so:
 ```
 $PREFIX/                       (e.g. /usr/local, or a mise/asdf install dir)
   bin/
-    dream                      the real multi-call binary
+    dreamvm                    the real multi-call binary
     erl erlc escript iex elixir mix dialyzer typer ct_run epmd erl_call
-                               -> symlinks to ../bin/dream   (busybox pattern)
+                               -> symlinks to ../bin/dreamvm   (busybox pattern)
   lib/<app>-<vsn>/ebin/        OTP stdlib/kernel/compiler/... .beam (vendored
                                from the pinned OTP, ADR 0012)
   releases/
@@ -327,26 +327,26 @@ $PREFIX/                       (e.g. /usr/local, or a mise/asdf install dir)
 Two faithful simplifications, both justified:
 
 - **No `erts-<vsn>/bin` tree.** DREAM has no `beam.smp`/`erlexec`; the
-  emulator IS `dream`. `code:root_dir/0` works without it. The one place
+  emulator IS `dreamvm`. `code:root_dir/0` works without it. The one place
   C code expects `erts-<vsn>` is `bin/erl`'s ROOTDIR walk -- which DREAM's
   `erl` symlink does not perform (it dispatches in-process). If a tool
   shells out expecting `$ROOT/erts-<vsn>/bin/<x>`, provide a single
-  `erts-<ertsvsn>/bin` directory of symlinks back to `$PREFIX/bin/dream`
+  `erts-<ertsvsn>/bin` directory of symlinks back to `$PREFIX/bin/dreamvm`
   as a **contingent** follow-up (not in the CB-4 MVP; no current tool
   on the v0.6 first-day flow needs it -- `rebar3`/`mix`/`gleam` resolve
   via `which erl` + `code:root_dir`, verified in CB-1/CB-2). Record the
   ERTS version DREAM reports (`erlang:system_info(version)`) so
   `start_erl.data`'s first field is consistent with what the VM claims.
-- **`bin/*` are symlinks to `dream`, not copies.** OTP copies the C
+- **`bin/*` are symlinks to `dreamvm`, not copies.** OTP copies the C
   front-ends because they are distinct binaries; DREAM has one binary, so
   symlinks are both simpler and the busybox-canonical form. A
-  tiny-exec-wrapper fallback (a 2-line `#!/bin/sh exec dream ...`) is the
+  tiny-exec-wrapper fallback (a 2-line `#!/bin/sh exec dreamvm ...`) is the
   alternative for filesystems without symlinks; symlink is the default.
 
 ### 2.3 `which erl` resolution
 
-`which erl` resolves to `$PREFIX/bin/erl` -> (symlink) `$PREFIX/bin/dream`.
-When invoked, `dream` reads `argv[0]`, computes the basename `erl`
+`which erl` resolves to `$PREFIX/bin/erl` -> (symlink) `$PREFIX/bin/dreamvm`.
+When invoked, `dreamvm` reads `argv[0]`, computes the basename `erl`
 (`argv0_basename`, already implemented), and dispatches the `erl` shim.
 This is exactly OTP's `which erl` -> `$ROOT/bin/erl` resolution, minus the
 sh-wrapper indirection.
@@ -375,7 +375,7 @@ this dispatch -- the CB-3 lane owns `main.rs`. CB-4's contribution is:
 
 1. **The install symlink set** that makes the basenames reachable:
    `erl erlc escript iex elixir mix dialyzer typer ct_run epmd erl_call`
-   -> `dream`. (The dispatch *targets* for `ct_run`/`epmd`/`erl_call`
+   -> `dreamvm`. (The dispatch *targets* for `ct_run`/`epmd`/`erl_call`
    land in their own chunks CB-10/CB-5/CB-6; the symlinks are installed
    when those land, not before -- a symlink to an unimplemented basename
    would surface a confusing error. CB-4 installs symlinks only for the
@@ -389,7 +389,7 @@ this dispatch -- the CB-3 lane owns `main.rs`. CB-4's contribution is:
    positional grouping keeps one code path.
 
 `dreamvm-compat-bins` umbrella crate (twelve `[[bin]]`) stays **rejected**
-(`compat-binary-tree.md` section 5): one `dream` + symlinks.
+(`compat-binary-tree.md` section 5): one `dreamvm` + symlinks.
 
 ### 3.2 Version-manager plugin (the decision)
 
@@ -535,7 +535,7 @@ v0.6 goal is that the binaries **behave identically when
 basename-invoked from a user's PATH**, NOT that DREAM ships an installer.
 So validation does not need a system install: a TEST harness creates a
 temp dir of `erl`/`erlc`/`escript`/`elixir`/`iex`/`mix` symlinks ->
-the built `dream`, prepends it to `PATH`, and asserts each basename
+the built `dreamvm`, prepends it to `PATH`, and asserts each basename
 dispatches + behaves like OTP 29.0.1.
 - Gate: through the temp-PATH symlinks (argv[0] basename), `erlc
   --version`, `escript -h`, `erl -noshell -eval 'halt(0).'`, and a real
@@ -555,16 +555,16 @@ error before VM boot when no script remains.
 install layout + scriptable install.**
 Per Daniel (2026-06-15): we do NOT need to ship a system installer for
 v0.6; a test PATH dir (CB-4c) suffices to prove drop-in behaviour. Defer
-the full `$PREFIX/bin/dream` + vendored OTP `lib/<app>-<vsn>/ebin` +
+the full `$PREFIX/bin/dreamvm` + vendored OTP `lib/<app>-<vsn>/ebin` +
 `releases/start_erl.data` + `bin/*.boot` + `dream install --prefix`
 packaging until there is a real distribution/packaging need. The
 *behaviour* (CB-4a/c/f) is the priority; the *install mechanism* is later.
 
 **CB-4d (CONTINGENT) -- `erts-<vsn>/bin` shim directory.**
 Only if a downstream tool is found to shell out to
-`$ROOT/erts-<vsn>/bin/<x>`. Symlinks back to `dream`. Not in the MVP.
+`$ROOT/erts-<vsn>/bin/<x>`. Symlinks back to `dreamvm`. Not in the MVP.
 
-**End-to-end CB-4 gate (the headline):** a real `dream` install ->
+**End-to-end CB-4 gate (the headline):** a real `dreamvm` install ->
 `which erl` resolves to DREAM -> `erl -env FOO -noshell -eval
 'io:format("~p~n",[{init:get_argument(noshell), os:getenv("FOO")}]),
 halt().'` behaves like C BEAM: the shell is suppressed by the `-eval`/

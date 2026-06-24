@@ -3499,7 +3499,7 @@ fn resolve_boot_value(value: &str) -> Option<PathBuf> {
 /// ## Synthesised `-progname`
 ///
 /// `-progname` is **always injected** (from `std::env::current_exe()`, with a
-/// "dream" fallback) unless the operator already supplied it via `--vm-args`
+/// "dreamvm" fallback) unless the operator already supplied it via `--vm-args`
 /// or the trailing `erl_flags`. OTP's `erlexec` always adds `-progname
 /// <path>` before any user flags; without it, `init:get_argument(progname)`
 /// returns `error` and `peer.erl::exec/0` falls through to `default_erts()`
@@ -3708,7 +3708,7 @@ fn configure_init_args(
     // We use the absolute path of the running daemon binary from
     // `std::env::current_exe()`, mirroring what OTP's argv[0]-derived
     // `progname` gives peer.erl. If `current_exe()` fails (a rare but possible
-    // edge case on some platforms), fall back to the string "dream" -- the same
+    // edge case on some platforms), fall back to the string "dreamvm" -- the same
     // sentinel OTP uses when its own executable lookup fails.
     //
     // OTP reference: `erts/etc/common/erlexec.c::setup` (add_Eargs("-progname")
@@ -3720,7 +3720,7 @@ fn configure_init_args(
     if !progname_already_set {
         let progname = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "dream".to_owned());
+            .unwrap_or_else(|_| "dreamvm".to_owned());
         pairs.insert(0, ("-progname".to_string(), vec![progname]));
     }
 
@@ -10085,7 +10085,7 @@ mod tests {
 
     /// `configure_init_args` always seeds `progname` when no `-progname` flag
     /// was supplied by the operator. The value must be a non-empty string (the
-    /// absolute path of the running test binary, or the "dream" fallback).
+    /// absolute path of the running test binary, or the "dreamvm" fallback).
     ///
     /// OTP contract: `init:get_argument(progname)` must return `{ok, [[Path]]}`
     /// where `Path` is the program that started the Erlang system. Without this
@@ -10125,7 +10125,7 @@ mod tests {
         );
 
         // The value is a real path: non-empty and either absolute (the happy
-        // path from current_exe) or the "dream" fallback sentinel.
+        // path from current_exe) or the "dreamvm" fallback sentinel.
         let path = &values[0];
         assert!(
             !path.is_empty(),
@@ -10695,10 +10695,10 @@ mod tests {
     // `integration.rs` (the env-var sink requires a real subprocess; the unit
     // crate is `#![forbid(unsafe_code)]`, so it cannot `set_var` the global env).
 
-    /// `configure_init_args` seeds a real filesystem path (or the "dream"
+    /// `configure_init_args` seeds a real filesystem path (or the "dreamvm"
     /// sentinel), not a placeholder. In the test binary context,
     /// `std::env::current_exe()` almost always succeeds and returns an absolute
-    /// path; we verify it is either absolute or exactly "dream".
+    /// path; we verify it is either absolute or exactly "dreamvm".
     #[test]
     fn configure_init_args_progname_is_real_path_or_sentinel() {
         let args = bare_daemon_args();
@@ -10711,10 +10711,10 @@ mod tests {
         let path = &init_args.get("progname").unwrap()[0][0];
 
         let is_absolute = std::path::Path::new(path.as_str()).is_absolute();
-        let is_fallback = path == "dream";
+        let is_fallback = path == "dreamvm";
         assert!(
             is_absolute || is_fallback,
-            "progname must be an absolute path or the \"dream\" sentinel, got {:?}",
+            "progname must be an absolute path or the \"dreamvm\" sentinel, got {:?}",
             path
         );
     }

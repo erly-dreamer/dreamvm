@@ -51,7 +51,7 @@ PASSES).
 - DREAM build: `cargo build --release -p dreamvm-cli`, the now-default
   flip-ON build (`default = ["unsafe-arena"]` confirmed in
   `crates/dreamvm/Cargo.toml:22` + `crates/dreamvm-cli/Cargo.toml:101`).
-  Binary: `/home/devuser/dream-slot-1-disk/release/dreamvm-cli`, freshly
+  Binary: `/home/devuser/dream-slot-1-disk/release/dreamvm`, freshly
   built from `main` at `7de6fe9f` on `agent-slot-1`.
 - OTP (oracle): **29.0.1** per `mise.toml` (the rig reports the pinned
   `erl` as "OTP 29"; the pin is 29.0.1).

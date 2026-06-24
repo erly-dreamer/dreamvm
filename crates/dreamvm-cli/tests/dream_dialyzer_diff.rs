@@ -191,7 +191,7 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
         );
         return;
     };
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
 
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -355,7 +355,7 @@ fn dream_built_plt_matches_otp_analysis() {
         eprintln!("skip: dream_built_plt_matches_otp_analysis requires OTP 29.0.1");
         return;
     };
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
 
     let tmp = tempfile::TempDir::new().expect("tempdir");

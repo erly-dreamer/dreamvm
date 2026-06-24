@@ -8,7 +8,7 @@
 //! ```text
 //! ~/.local/share/dream/<vsn>/
 //!   bin/
-//!     erl              -- the dreamvm-cli release binary (hard copy)
+//!     erl              -- the dreamvm release binary (hard copy)
 //!     erlc             -- symlink to system erlc (OTP toolchain)
 //!     epmd             -- copy of scripts/epmd_shim.sh
 //!     escript          -- symlink to system escript
@@ -66,7 +66,7 @@
 //! - `--vsn` defaults to the workspace `package.version` in `Cargo.toml`.
 //!
 //! The command requires a prior `cargo build --release -p dreamvm-cli`.
-//! It reads the release binary from the workspace `target/release/dreamvm-cli`.
+//! It reads the release binary from the workspace `target/release/dreamvm`.
 //! If the binary is absent, the command fails loudly.
 
 use std::fs;
@@ -221,7 +221,7 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
 
-    // 1. Copy the dreamvm-cli release binary to bin/erl.
+    // 1. Copy the dreamvm release binary to bin/erl.
     let erl_dst = bin_dir.join("erl");
     fs::copy(&bin_src, &erl_dst).map_err(|e| {
         format!(
@@ -422,7 +422,7 @@ pub(crate) fn erts_vsn_for_otp(otp_vsn: &str) -> String {
 /// Locate the workspace release binary.
 ///
 /// Strategy: use `cargo metadata` to find the workspace root, then
-/// `<workspace_root>/target/release/dreamvm-cli`.
+/// `<workspace_root>/target/release/dreamvm`.
 fn locate_release_binary() -> Result<PathBuf, String> {
     let output = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--no-deps"])
@@ -440,7 +440,7 @@ fn locate_release_binary() -> Result<PathBuf, String> {
     let candidate = PathBuf::from(&workspace_root)
         .join("target")
         .join("release")
-        .join("dreamvm-cli");
+        .join("dreamvm");
 
     if !candidate.exists() {
         return Err(format!(

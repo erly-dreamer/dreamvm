@@ -41,10 +41,10 @@ See `docs/dreamvm-cli-help.md` for the full flag inventory.
 
 **Notes:**
 
-- The installed binary is `dreamvm-cli`, not `erl`. Use
-  `dreamvm-cli daemon` in place of `erl -noshell -s`.
+- The installed binary is `dreamvm`, not `erl`. Use
+  `dreamvm daemon` in place of `erl -noshell -s`.
 - Building from source: `cargo build --release -p dreamvm-cli` in the
-  workspace root. The binary lands at `target/release/dreamvm-cli`.
+  workspace root. The binary lands at `target/release/dreamvm`.
 
 ---
 

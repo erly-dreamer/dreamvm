@@ -95,7 +95,7 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
 }
 
 fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
     bin
 }

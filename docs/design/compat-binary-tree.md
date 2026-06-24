@@ -272,7 +272,7 @@ never had:
   the fallback; this is the one Class-B item with a real
   ship-vs-piggyback choice, and the choice is **ship**, because
   client-only leaves the "drop-in" claim false.
-- **`erl_call`** -- **DECISION: native `dream` subcommand over the
+- **`erl_call`** -- **DECISION: native `dreamvm` subcommand over the
   ERLY-OWNED RPC path.** The substrate already exists in the CLI
   (`erly-rpc`, `erly-rpc-tokio`, `erly-erldist-tokio`; `cluster status`
   already issues transient-dist RPC, `Cargo.toml:75-81`). `erl_call` is
@@ -306,8 +306,8 @@ never had:
 OTP's `which erl` resolves to `$ROOT/bin/erl`, a sh wrapper that finds
 `erts-<vsn>` and execs `erlexec`. DREAM's faithful analogue:
 
-- **DECISION: a single multi-call binary (`dream`), basename-dispatched
-  (busybox pattern), installed at `$PREFIX/bin/dream` with
+- **DECISION: a single multi-call binary (`dreamvm`), basename-dispatched
+  (busybox pattern), installed at `$PREFIX/bin/dreamvm` with
   `erl`/`erlc`/`escript`/`iex`/`elixir`/`mix`/`epmd`/`erl_call` as
   symlinks (or tiny exec-wrappers) to it.** This is simpler than OTP's
   per-tool C binaries (simplicity.md) and is already the direction the
@@ -454,7 +454,7 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
 
 5. **CB-4 install layout + `which erl` + basename dispatch + arity
    table. [TOP FUNCTIONAL PRIORITY 2026-06-15 -- the drop-in goal.]**
-   Single `dream` binary, `$ROOT`-shaped install, symlinks for each
+   Single `dreamvm` binary, `$ROOT`-shaped install, symlinks for each
    basename, erlexec-arity table folded into `erl_shim_wants_shell`. Now
    includes **CB-4f** (flag-surface support-class + raise-on-unsupported
    discovery engine -- see `compat-binary-install-and-arity.md` §4). This
@@ -505,7 +505,7 @@ resolver + eager-stdlib) is the shared prerequisite for most of Class A.
 ## 5. Rejected / superseded
 
 - **`dreamvm-compat-bins` umbrella crate with twelve `[[bin]]` targets**
-  (backlog 948-951) -- **rejected** in favour of one `dream` multi-call
+  (backlog 948-951) -- **rejected** in favour of one `dreamvm` multi-call
   binary + basename symlinks (busybox pattern). OTP's own tools share a
   single `get_default_emulator`/launcher shape; twelve separate `main`s
   buy nothing and cost twelve build targets. simplicity.md.

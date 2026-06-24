@@ -169,10 +169,10 @@ fn dream_erl_evaluates_one_plus_one() {
         otp_root.display()
     );
 
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(
         bin.is_file(),
-        "CARGO_BIN_EXE_dreamvm-cli does not exist: {}",
+        "CARGO_BIN_EXE_dreamvm does not exist: {}",
         bin.display()
     );
 
@@ -256,7 +256,7 @@ fn dream_erl_evaluates_one_plus_one() {
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_prints_dream_banner_on_boot() {
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "binary missing: {}", bin.display());
 
     let args: Vec<std::ffi::OsString> = vec!["erl".into()];
@@ -314,7 +314,7 @@ fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
 
     let mut args: Vec<std::ffi::OsString> = vec![
         "daemon".into(),
@@ -430,7 +430,7 @@ fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
 
     let mut args: Vec<std::ffi::OsString> = vec![
         "daemon".into(),
@@ -515,7 +515,7 @@ fn dream_erl_zero_config_evaluates_one_plus_one() {
         return;
     }
 
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     let args: Vec<std::ffi::OsString> = vec!["erl".into()];
     let (mut child, buf, drain_handles) =
         spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli erl");
@@ -573,7 +573,7 @@ fn dream_erl_exits_zero_on_q() {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
 
     let mut args: Vec<std::ffi::OsString> = vec![
         "daemon".into(),
@@ -664,7 +664,7 @@ fn erl_symlink_bare_invocation_opens_shell() {
         return;
     }
 
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     let tmp = tempfile::TempDir::new().expect("create tempdir");
     let erl_path = tmp.path().join("erl");
     symlink(&bin, &erl_path).expect("create erl symlink");
@@ -768,7 +768,7 @@ fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
         otp_root.display()
     );
 
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
 
     // A real .erl source fixture in a scratch dir inside the worktree.

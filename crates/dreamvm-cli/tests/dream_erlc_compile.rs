@@ -68,8 +68,8 @@ fn dream_erlc_compiles_real_source_with_otp_equivalent_behaviour() {
         return;
     };
 
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm-cli missing: {bin:?}");
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
 
     let tmp = tempdir();
     let src = tmp.join("cb_erlc_probe.erl");

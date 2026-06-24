@@ -7,7 +7,7 @@ license.workspace = true
 description = "The DREAM command-line entry point: run a .beam, the erl-style daemon node-runner, the interactive erl shell, cluster/doctor probes, and crashdump inspection"
 
 [[bin]]
-name = "dreamvm-cli"
+name = "dreamvm"
 path = "src/main.rs"
 
 [dependencies]

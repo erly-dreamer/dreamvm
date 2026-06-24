@@ -32,7 +32,7 @@ fn mise_otp_root() -> Option<PathBuf> {
 }
 
 fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"))
+    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
 }
 
 fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {

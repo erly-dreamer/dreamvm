@@ -133,7 +133,7 @@ fn dream_default_logger_handler_matches_otp() {
         otp_root.display()
     );
 
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm-cli"));
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
 
     // --- OTP reference boot ------------------------------------------------

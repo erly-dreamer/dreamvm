@@ -83,7 +83,7 @@ pub fn dream_cli_bin() -> Option<PathBuf> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     // crates/dreamvm-acceptance -> crates -> workspace root.
     let workspace = manifest.parent()?.parent()?;
-    let bin = workspace.join("target/release/dreamvm-cli");
+    let bin = workspace.join("target/release/dreamvm");
     bin.is_file().then_some(bin)
 }
 
