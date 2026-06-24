@@ -98,9 +98,18 @@ tokio = { workspace = true, features = ["signal"] }
 # the live copying collector. Build with `--no-default-features` for the
 # `Box`-RAII reference collector (the ADR-0008 differential oracle / a
 # flip-OFF comparison). See `docs/design/c4-copying-collector.md` (9.11.18).
-default = ["unsafe-arena"]
+default = ["unsafe-arena", "embedded-otp"]
 # Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]
+# Embed the full OTP `.beam` set (lib/*/ebin, named-boot scripts, .app
+# resources) into the binary as a compressed (deflate) ZIP, so `dreamvm` boots
+# with no OTP install on disk and no DREAM_OTP_ROOT set. DEFAULT ON. The blob is
+# built by `build.rs` from the build-time OTP root (DREAM_OTP_ROOT /
+# DREAM_EMBED_OTP_ROOT, else the `erl` on PATH); the runtime serves it via an
+# in-memory module map, lazily decompressed + parsed on first load. Build with
+# `--no-default-features` (or without this feature) to drop the build-time OTP
+# dependency entirely; such a build boots only with an explicit OTP root.
+embedded-otp = []
 # Enable the OTP-interpreter boot path (loads application_controller.beam
 # instead of the Rust-AC stub). Off by default during the Chain A transition;
 # flip once the OTP AC gen_server boot is wired end-to-end.
@@ -112,6 +121,11 @@ otp-interp-boot = []
 #   cargo build -p dreamvm-cli --features oom-hook
 # OTP reference: erts/emulator/beam/erl_alloc.c::erts_alloc_error.
 oom-hook = []
+
+[build-dependencies]
+# `embedded-otp`: pack the build-time OTP tree into a deflate ZIP. Same crate
+# (and only the `deflate` feature) the code-server uses to read the blob back.
+zip = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }

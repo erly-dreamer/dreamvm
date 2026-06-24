@@ -94,6 +94,11 @@ pub struct CodePath {
     /// virtual code-path entries that start with this prefix).
     /// `snd` is the raw ZIP bytes read from the file.
     primary_archive: Option<(PathBuf, Vec<u8>)>,
+    /// The embedded OTP set, if this build carries one and no on-disk OTP root
+    /// was chosen. When present, code-path entries under
+    /// [`EMBEDDED_OTP_ROOT`](crate::EMBEDDED_OTP_ROOT) are served from the
+    /// in-memory blob rather than the filesystem. Cheap to clone (`Arc`-backed).
+    embedded: Option<crate::EmbeddedOtp>,
 }
 
 /// The set of path sources that feed [`CodePath::from_sources`].
@@ -132,6 +137,7 @@ impl CodePath {
         Self {
             dirs: dirs.into_iter().collect(),
             primary_archive: None,
+            embedded: None,
         }
     }
 
@@ -165,7 +171,25 @@ impl CodePath {
         Self {
             dirs,
             primary_archive: None,
+            embedded: None,
         }
+    }
+
+    /// Register the embedded OTP set as the in-memory source for virtual
+    /// code-path entries.
+    ///
+    /// Called once at boot when the build carries an embedded OTP blob and the
+    /// runtime did not select an on-disk OTP root. After this, any code-path
+    /// entry under [`EMBEDDED_OTP_ROOT`](crate::EMBEDDED_OTP_ROOT) resolves its
+    /// `.beam`/`.app`/`.boot` bytes from the embedded archive (see
+    /// [`CodePath::read_module_bytes`] / [`CodePath::where_is_file`]).
+    pub fn set_embedded_otp(&mut self, embedded: crate::EmbeddedOtp) {
+        self.embedded = Some(embedded);
+    }
+
+    /// The embedded OTP set, if one has been registered.
+    pub fn embedded_otp(&self) -> Option<&crate::EmbeddedOtp> {
+        self.embedded.as_ref()
     }
 
     /// Register an escript primary archive.
@@ -390,6 +414,15 @@ impl CodePath {
     pub fn which(&self, module: &Atom) -> Option<PathBuf> {
         let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
         for dir in &self.dirs {
+            // Case 0: embedded OTP virtual dir. A code-path entry under the
+            // embedded root resolves from the in-memory blob; the returned path
+            // is the virtual `<dir>/<module>.beam` (callers needing bytes use
+            // `read_module_bytes`, which routes the same virtual dir back here).
+            if let Some(embedded) = &self.embedded
+                && embedded.read_module_bytes(dir, module.as_str()).is_some()
+            {
+                return Some(dir.join(&filename));
+            }
             // Case 1: regular directory.
             let candidate = dir.join(&filename);
             if candidate.is_file() {
@@ -444,6 +477,15 @@ impl CodePath {
     pub fn read_module_bytes(&self, module: &Atom) -> Option<Vec<u8>> {
         let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
         for dir in &self.dirs {
+            // Case 0: embedded OTP virtual dir. Decompress + return the `.beam`
+            // bytes from the in-memory blob (lazy: only the referenced module is
+            // inflated). Checked first so an embedded entry never falls through
+            // to a (necessarily absent) disk read.
+            if let Some(embedded) = &self.embedded
+                && let Some(bytes) = embedded.read_module_bytes(dir, module.as_str())
+            {
+                return Some(bytes);
+            }
             // Case 1: regular directory.
             let candidate = dir.join(&filename);
             if candidate.is_file() {
@@ -483,6 +525,15 @@ impl CodePath {
     /// wins; the filename is taken verbatim (no extension appended).
     pub fn where_is_file(&self, filename: &str) -> Option<PathBuf> {
         for dir in &self.dirs {
+            // Case 0: embedded OTP virtual dir. An `.app` resource (or any
+            // sibling file) inside the embedded set resolves to its virtual
+            // path; `read_file_at` serves the bytes.
+            if let Some(embedded) = &self.embedded {
+                let virtual_path = dir.join(filename);
+                if embedded.read_file(&virtual_path).is_some() {
+                    return Some(virtual_path);
+                }
+            }
             // Case 1: regular directory.
             let candidate = dir.join(filename);
             if candidate.is_file() {

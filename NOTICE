@@ -1,0 +1,22 @@
+DREAM (Daniel's Rusty Erlang Abstract Machine)
+Copyright 2025 Daniel Hedlund and the DREAM contributors.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Bundled Erlang/OTP
+------------------
+
+When built with the default `embedded-otp` feature, the `dreamvm` binary
+embeds and redistributes the Erlang/OTP standard library `.beam` object files
+and boot scripts so it can boot with no separate OTP install on disk.
+
+Erlang/OTP is Copyright Ericsson AB and is licensed under the Apache License,
+Version 2.0 -- the same license as DREAM. The upstream license text and
+attribution travel with this repository in `licenses/otp/` (LICENSE.txt and
+NOTICE) and are embedded alongside the OTP artifacts in the binary blob.
+
+Source: https://github.com/erlang/otp (pinned version per `mise.toml`).
+
+To build without bundling OTP, compile `dreamvm-cli` with
+`--no-default-features`; such a build carries no OTP artifacts and boots only
+against an explicit on-disk OTP install (`DREAM_OTP_ROOT` / `--otp-root`).

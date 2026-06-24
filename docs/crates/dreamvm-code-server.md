@@ -126,6 +126,21 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   semantics. `CodePath::read_module_bytes` is the read primitive (replaces
   `std::fs::read` for callers that may encounter archive-backed paths).
   OTP reference: `init:archive_extension/0`, `erl_prim_loader.erl:1509-1553`.
+- **Embedded OTP** (`embedded` module, `EmbeddedOtp`): a self-contained OTP
+  `lib/` tree served from an in-memory deflate ZIP blob, so a `dreamvm` binary
+  built with the `embedded-otp` feature boots with no OTP install on disk. The
+  blob is presented as a *virtual OTP root* (`EMBEDDED_OTP_ROOT =
+  "/__dream_embedded_otp__"`): code-path entries under that prefix
+  (`<root>/lib/<app>-<vsn>/ebin`) resolve their `.beam`/`.app` bytes from the
+  blob, named-boot scripts from `<root>/bin/*.boot`, and so every existing
+  resolution path (`which`, `read_module_bytes`, `where_is_file`, the
+  boot-script `$ROOT` expansion, `erl_prim_loader:list_dir/read_file`) works
+  unchanged against it. Registered on a `CodePath` via `set_embedded_otp`;
+  checked before the on-disk read, so absence falls through to the filesystem.
+  Same in-memory-ZIP pattern as the escript primary archive. The CLI's
+  `build.rs` packs the blob at build time; the runtime decompresses each module
+  lazily on first reference (no pre-parsed IR cache -- boot is dominated by the
+  interpreted sequence, not parsing).
 - **Lazy on-disk loading** (`CodeServer::ensure_loaded`, v0.5 D1): `code:
   ensure_loaded/1`. Short-circuits if already loaded; else resolves via the
   code path (including `.ez` archive entries), reads + parses

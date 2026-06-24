@@ -187,6 +187,17 @@ pub struct DaemonArgs {
     #[arg(long = "release-root", value_name = "DIR")]
     pub release_root: Option<PathBuf>,
 
+    /// OTP root selection. A directory path uses that on-disk OTP install
+    /// (today's behaviour, the highest-precedence override). The literal
+    /// `auto` opts INTO the legacy mise/system discovery (query the `erl` on
+    /// PATH for `code:root_dir()`) -- discovery is opt-in, not the silent
+    /// default. Absent: `DREAM_OTP_ROOT` (a path) if set, else the
+    /// build-time-embedded OTP set (when this binary was built with the
+    /// `embedded-otp` feature). With no embedded OTP and no root, the daemon
+    /// fails with a clear message.
+    #[arg(long = "otp-root", value_name = "DIR|auto")]
+    pub otp_root: Option<String>,
+
     /// Path to an OTP `vm.args` file (`-args_file` equivalent). Its `-name` /
     /// `-sname` / `-setcookie` entries project into the CLI precedence rung
     /// (explicit `--name`/`--cookie` flags still win).
@@ -447,6 +458,7 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
         cookie: None,
         log_level: None,
         release_root: None,
+        otp_root: None,
         vm_args: None,
         sys_config: Vec::new(),
         boot_app: Vec::new(),
@@ -3089,34 +3101,47 @@ fn configure_code_path(
     // When OTP lib dirs need to be on the code path (shell / boot / erl_flags),
     // discover them once and hold the list so we can also initialise stickiness
     // and register preloaded modules below.
+    // The embedded OTP set to register on the code path (when the resolved
+    // source is the in-memory blob). Set so virtual `<EMBEDDED_OTP_ROOT>/lib/...`
+    // code-path entries resolve their bytes from the blob.
+    let mut embedded_otp: Option<dreamvm_code_server::EmbeddedOtp> = None;
     let mut discovered_otp_lib_ebins: Option<Vec<PathBuf>> = None;
     let needs_otp_libs = args.shell || args.boot.is_some() || !args.erl_flags.is_empty();
     if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
-        match discover_otp_lib_ebins() {
-            Some((root, ebins)) => {
-                // Reached via the `needs_otp_libs` gate (shell, an explicit
-                // -boot, or any erl_flags). Tracing keeps the REPL tty / the
-                // `-noshell -eval` stdout clean; `DREAM_LOG=info` recovers it.
-                tracing::info!(
-                    root = %root.display(),
-                    "using OTP libs from discovered install"
-                );
-                for ebin in &ebins {
-                    if !entries.contains(ebin) {
-                        entries.push(ebin.clone());
-                    }
-                }
-                discovered_otp_lib_ebins = Some(ebins);
+        // Reached via the `needs_otp_libs` gate (shell, an explicit -boot, or
+        // any erl_flags). Resolve the OTP source per the `--otp-root` / env /
+        // embedded precedence; a hard error here (no embedded OTP and no root)
+        // is correct -- such a run cannot find kernel/stdlib and would wedge.
+        let ebins = match resolve_otp_source(args)? {
+            OtpSource::OnDisk(root) => {
+                let ebins = otp_lib_ebins_on_disk(&root).ok_or_else(|| {
+                    DaemonError::usage(format!(
+                        "OTP root {} has no lib/*/ebin dirs",
+                        root.display()
+                    ))
+                })?;
+                // Tracing keeps the REPL tty / `-noshell -eval` stdout clean;
+                // `DREAM_LOG=info` recovers it.
+                tracing::info!(root = %root.display(), "using OTP libs from on-disk install");
+                ebins
             }
-            None => {
-                eprintln!(
-                    "dreamvm daemon: no OTP installation found (kernel is not on \
-                     the code path, DREAM_OTP_ROOT is unset, and no working `erl` \
-                     is on PATH). Set DREAM_OTP_ROOT to an OTP install root or pass \
-                     -pa paths."
+            OtpSource::Embedded(embedded) => {
+                let ebins = embedded.lib_ebin_dirs();
+                tracing::info!(
+                    blob_bytes = embedded.blob_len(),
+                    app_ebins = ebins.len(),
+                    "using embedded OTP set (no on-disk install)"
                 );
+                embedded_otp = Some(embedded);
+                ebins
+            }
+        };
+        for ebin in &ebins {
+            if !entries.contains(ebin) {
+                entries.push(ebin.clone());
             }
         }
+        discovered_otp_lib_ebins = Some(ebins);
     }
 
     // The current working directory `"."` is the final entry of OTP's default
@@ -3142,6 +3167,13 @@ fn configure_code_path(
         );
     }
 
+    // Register the embedded set so virtual `<EMBEDDED_OTP_ROOT>/lib/...` entries
+    // resolve from the in-memory blob (after `set_path`, which replaces the
+    // dir list but leaves the embedded source untouched).
+    if let Some(embedded) = &embedded_otp {
+        scheduler.code_path_mut().set_embedded_otp(embedded.clone());
+    }
+
     // Sticky-dir and preloaded-module initialisation for OTP lib dirs.
     //
     // OTP's `code_server` sticks all OTP lib dirs at startup
@@ -3160,7 +3192,7 @@ fn configure_code_path(
     // OTP source: `lib/kernel/src/code_server.erl::init/3` (stick loop) +
     // `erts/preloaded/src/` (the 22 preloaded modules as of OTP 29).
     if let Some(otp_lib_ebins) = discovered_otp_lib_ebins {
-        init_otp_sticky_and_preloaded(scheduler, &otp_lib_ebins);
+        init_otp_sticky_and_preloaded(scheduler, &otp_lib_ebins, embedded_otp.as_ref());
     }
 
     Ok(())
@@ -3179,6 +3211,7 @@ fn configure_code_path(
 fn init_otp_sticky_and_preloaded(
     scheduler: &mut dreamvm_sched::Scheduler,
     otp_lib_ebins: &[PathBuf],
+    embedded: Option<&dreamvm_code_server::EmbeddedOtp>,
 ) {
     let mut cs = scheduler.code_server();
     for ebin_dir in otp_lib_ebins {
@@ -3190,17 +3223,28 @@ fn init_otp_sticky_and_preloaded(
             .map(|n| n.starts_with("erts-"))
             .unwrap_or(false);
 
-        let Ok(dir_entries) = std::fs::read_dir(ebin_dir) else {
-            continue;
+        // Enumerate module stems from the embedded blob for a virtual embedded
+        // dir, else from the on-disk directory.
+        let stems: Vec<String> = match embedded {
+            Some(e) if e.owns(ebin_dir) => e.module_stems_in_dir(ebin_dir),
+            _ => match std::fs::read_dir(ebin_dir) {
+                Ok(dir_entries) => dir_entries
+                    .filter_map(|e| e.ok())
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        if path.extension().and_then(|s| s.to_str()) != Some("beam") {
+                            return None;
+                        }
+                        path.file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect(),
+                Err(_) => continue,
+            },
         };
-        for entry in dir_entries.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("beam") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
+
+        for stem in stems {
             let Ok(atom) = erly_symbols::Atom::from_utf8(stem.as_bytes()) else {
                 continue;
             };
@@ -3236,11 +3280,88 @@ fn is_app_ebin(path: &Path, app: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('-'))
 }
 
+/// Where the runtime sources OTP from: an on-disk install or the
+/// build-time-embedded set.
+///
+/// Resolution precedence (see [`resolve_otp_source`]):
+///
+/// | `--otp-root` / env / config | embedded-otp feature | source                |
+/// |-----------------------------|----------------------|-----------------------|
+/// | a path                      | (either)             | `OnDisk(path)`        |
+/// | `auto`                      | (either)             | `OnDisk(discovered)`  |
+/// | unset, `DREAM_OTP_ROOT` set | (either)             | `OnDisk(env path)`    |
+/// | unset                       | ON                   | `Embedded`            |
+/// | unset                       | OFF                  | resolution fails      |
+#[derive(Clone)]
+enum OtpSource {
+    /// An on-disk OTP install root (today's behaviour): an explicit
+    /// `--otp-root <path>` / `DREAM_OTP_ROOT`, or the `auto` discovery result.
+    OnDisk(PathBuf),
+    /// The build-time-embedded OTP set. Served from the in-memory blob; the
+    /// virtual root is [`dreamvm_code_server::EMBEDDED_OTP_ROOT`].
+    Embedded(dreamvm_code_server::EmbeddedOtp),
+}
+
+/// Resolve which OTP the runtime should use, per the precedence in
+/// [`OtpSource`]. Returns a usage error only in the no-embedded + no-root case.
+///
+/// `--otp-root` (a path) and `DREAM_OTP_ROOT` are on-disk overrides;
+/// `--otp-root auto` opts into the legacy mise/system discovery
+/// ([`discover_otp_root_auto`]); an unset root with the `embedded-otp` feature
+/// uses the embedded set; an unset root without the feature is a hard error.
+fn resolve_otp_source(args: &DaemonArgs) -> Result<OtpSource, DaemonError> {
+    // 1. Explicit `--otp-root`.
+    if let Some(raw) = &args.otp_root {
+        if raw == "auto" {
+            return discover_otp_root_auto()
+                .map(OtpSource::OnDisk)
+                .ok_or_else(|| {
+                    DaemonError::usage(
+                        "--otp-root auto: no OTP install discovered (no working `erl` on PATH \
+                     answering code:root_dir())"
+                            .to_string(),
+                    )
+                });
+        }
+        let p = PathBuf::from(raw);
+        if p.is_dir() {
+            return Ok(OtpSource::OnDisk(p));
+        }
+        return Err(DaemonError::usage(format!(
+            "--otp-root {raw}: not a directory (and not the literal `auto`)"
+        )));
+    }
+
+    // 2. DREAM_OTP_ROOT env (an on-disk path).
+    if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
+        let p = PathBuf::from(&root);
+        if p.is_dir() {
+            return Ok(OtpSource::OnDisk(p));
+        }
+        return Err(DaemonError::usage(format!(
+            "DREAM_OTP_ROOT is set but is not a directory: {root}"
+        )));
+    }
+
+    // 3. Unset root: prefer the embedded set if this build carries one.
+    if let Some(embedded) = crate::embedded_otp::embedded_otp() {
+        return Ok(OtpSource::Embedded(embedded));
+    }
+
+    // 4. Unset root, no embedded OTP: hard error with actionable guidance.
+    Err(DaemonError::usage(
+        "this build has no embedded OTP; set DREAM_OTP_ROOT=<path>, pass \
+         --otp-root <path>, or pass --otp-root auto to discover an OTP install \
+         via the `erl` on PATH"
+            .to_string(),
+    ))
+}
+
 /// Locate an OTP installation's `lib/*/ebin` dirs for interactive-shell
 /// mode. Returns `(root, ebins)` or `None` when no usable install is
-/// found.
-fn discover_otp_lib_ebins() -> Option<(PathBuf, Vec<PathBuf>)> {
-    let root = discover_otp_root()?;
+/// found. Only consults on-disk installs (the embedded set enumerates its own
+/// virtual ebin dirs via `EmbeddedOtp::lib_ebin_dirs`).
+fn otp_lib_ebins_on_disk(root: &Path) -> Option<Vec<PathBuf>> {
     let mut ebins: Vec<PathBuf> = std::fs::read_dir(root.join("lib"))
         .ok()?
         .filter_map(|e| e.ok())
@@ -3251,11 +3372,12 @@ fn discover_otp_lib_ebins() -> Option<(PathBuf, Vec<PathBuf>)> {
         return None;
     }
     ebins.sort();
-    Some((root, ebins))
+    Some(ebins)
 }
 
-/// Resolve the OTP root: `DREAM_OTP_ROOT` if set, else ask the `erl` on
-/// PATH for `code:root_dir()`.
+/// The legacy mise/system OTP discovery: ask the `erl` on PATH for
+/// `code:root_dir()`. Opt-in via `--otp-root auto` (no longer the silent
+/// default -- embedded OTP is preferred when no root is given).
 ///
 /// The PATH query handles every install method uniformly (system
 /// package, kerl, mise shims) without hardcoding version-manager
@@ -3264,19 +3386,7 @@ fn discover_otp_lib_ebins() -> Option<(PathBuf, Vec<PathBuf>)> {
 /// path is the current executable, and set the `DREAMVM_OTP_DISCOVERY`
 /// env marker so a shim-invoked dreamvm-cli exits immediately instead of
 /// booting a daemon (see `main.rs`).
-fn discover_otp_root() -> Option<PathBuf> {
-    if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
-        let p = PathBuf::from(root);
-        if p.is_dir() {
-            return Some(p);
-        }
-        eprintln!(
-            "dreamvm daemon: DREAM_OTP_ROOT is set but is not a directory: {}",
-            p.display()
-        );
-        return None;
-    }
-
+fn discover_otp_root_auto() -> Option<PathBuf> {
     let me = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
     for erl in path_candidates("erl") {
         if let (Ok(resolved), Some(me)) = (erl.canonicalize(), me.as_ref())
@@ -3452,18 +3562,17 @@ pub(crate) fn extract_boot_var_flags(tokens: &[String]) -> Vec<String> {
 ///   3. `<root>/bin/<V>.boot` (the named-boot fallback OTP ships
 ///      `start`/`start_clean`/`no_dot_erlang`/`start_sasl` under).
 ///
-/// `root` is the OTP install root (`discover_otp_root`: `DREAM_OTP_ROOT` or the
-/// `erl` on PATH answering `code:root_dir()`); resolution that needs `$ROOT`
-/// returns `None` when no root is discoverable.
+/// `otp` selects where `$ROOT`-relative and named boots resolve: an on-disk
+/// install (today's behaviour) or the embedded set (a virtual
+/// `<EMBEDDED_OTP_ROOT>/bin/<name>.boot` path, whose bytes
+/// [`run_boot_script`] reads from the in-memory blob).
 ///
 /// An explicit existing `.boot` path (`--boot /path/to/start.boot`) short-
 /// circuits at step 2 unchanged, preserving the prior `--boot FILE` behaviour.
-fn resolve_boot_value(value: &str) -> Option<PathBuf> {
+fn resolve_boot_value(value: &str, otp: &OtpSource) -> Option<PathBuf> {
     // Case 1: explicit "$ROOT/<rest>" -> <root>/bin/<rest>.boot.
     if let Some(rest) = value.strip_prefix("$ROOT/") {
-        let root = discover_otp_root()?;
-        let candidate = root.join("bin").join(format!("{rest}.boot"));
-        return candidate.is_file().then_some(candidate);
+        return resolve_named_boot(rest, otp);
     }
 
     // Case 2: as-given. Append ".boot" unless the value already carries it,
@@ -3481,9 +3590,34 @@ fn resolve_boot_value(value: &str) -> Option<PathBuf> {
     // (already-".boot"-stripped) name; we strip a trailing ".boot" first so a
     // value of either form resolves identically.
     let base = value.strip_suffix(".boot").unwrap_or(value);
-    let root = discover_otp_root()?;
-    let candidate = root.join("bin").join(format!("{base}.boot"));
-    candidate.is_file().then_some(candidate)
+    resolve_named_boot(base, otp)
+}
+
+/// Resolve a named boot (`no_dot_erlang`, `start_clean`, ...) to a concrete
+/// `.boot` path under `<root>/bin`, for either OTP source.
+///
+/// For an on-disk root the path is checked against the filesystem. For the
+/// embedded set the path is a *virtual* `<EMBEDDED_OTP_ROOT>/bin/<name>.boot`,
+/// accepted only when the embedded blob actually carries that boot file; the
+/// virtual `bin/` parent lets `derive_boot_root_dir` infer `$ROOT` so the boot
+/// script's `{path, ["$ROOT/lib/..."]}` directives expand to the embedded lib
+/// ebins. `base` may be ".boot"-suffixed or not.
+fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf> {
+    let base = base.strip_suffix(".boot").unwrap_or(base);
+    let rel = format!("bin/{base}.boot");
+    match otp {
+        OtpSource::OnDisk(root) => {
+            let candidate = root.join(&rel);
+            candidate.is_file().then_some(candidate)
+        }
+        OtpSource::Embedded(embedded) => {
+            let virtual_path = Path::new(dreamvm_code_server::EMBEDDED_OTP_ROOT).join(&rel);
+            embedded
+                .read_file(&virtual_path)
+                .is_some()
+                .then_some(virtual_path)
+        }
+    }
 }
 
 /// Plumb the parsed `--vm-args` file + inline `-flag value` tokens into the
@@ -4867,22 +5001,36 @@ fn run_boot_script(
 
     // CB-0: resolve the value the way OTP's init.erl::get_boot/2 does. An
     // existing `.boot` file is used verbatim; a *named* boot
-    // (`no_dot_erlang`/`start_clean`/...) resolves to `$ROOT/bin/<name>.boot`.
+    // (`no_dot_erlang`/`start_clean`/...) resolves to `$ROOT/bin/<name>.boot`,
+    // where `$ROOT` is the chosen OTP source (on-disk install or the embedded
+    // virtual root).
+    let otp = resolve_otp_source(args)?;
     let path: PathBuf = if raw.is_file() {
         raw.clone()
     } else {
         let value = raw.to_string_lossy();
-        resolve_boot_value(&value).ok_or_else(|| {
+        resolve_boot_value(&value, &otp).ok_or_else(|| {
             DaemonError::usage(format!(
                 "cannot resolve -boot {value}: no such .boot file and no \
-                 $ROOT/bin/{value}.boot found (set DREAM_OTP_ROOT or ensure an \
-                 OTP install is on PATH)"
+                 $ROOT/bin/{value}.boot found (set DREAM_OTP_ROOT, pass \
+                 --otp-root <path>/auto, or build with embedded OTP)"
             ))
         })?
     };
 
-    let bytes = std::fs::read(&path)
-        .map_err(|e| DaemonError::usage(format!("cannot read -boot {}: {e}", path.display())))?;
+    // Read the boot-script bytes: from the embedded blob for a virtual embedded
+    // path, otherwise from disk. (The boot script's `primLoad` modules then load
+    // through the code server, which is already pointed at the same source.)
+    let bytes = match &otp {
+        OtpSource::Embedded(embedded) if embedded.owns(&path) => {
+            embedded.read_file(&path).ok_or_else(|| {
+                DaemonError::usage(format!("embedded -boot {} absent", path.display()))
+            })?
+        }
+        _ => std::fs::read(&path).map_err(|e| {
+            DaemonError::usage(format!("cannot read -boot {}: {e}", path.display()))
+        })?,
+    };
     let mut script = parse_boot_script(&bytes)
         .map_err(|e| DaemonError::load(format!("{}: {e}", path.display())))?;
 
@@ -9352,7 +9500,9 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let boot = tmp.path().join("custom.boot");
         std::fs::write(&boot, b"").unwrap();
-        let resolved = resolve_boot_value(boot.to_str().unwrap());
+        // Case 2 (existing CWD/absolute file) does not consult the OTP source.
+        let otp = OtpSource::OnDisk(PathBuf::from("/nonexistent-otp-root"));
+        let resolved = resolve_boot_value(boot.to_str().unwrap(), &otp);
         assert_eq!(resolved.as_deref(), Some(boot.as_path()));
     }
 
@@ -9364,17 +9514,19 @@ mod tests {
         let boot = tmp.path().join("start_clean.boot");
         std::fs::write(&boot, b"").unwrap();
         let name = tmp.path().join("start_clean");
-        let resolved = resolve_boot_value(name.to_str().unwrap());
+        let otp = OtpSource::OnDisk(PathBuf::from("/nonexistent-otp-root"));
+        let resolved = resolve_boot_value(name.to_str().unwrap(), &otp);
         assert_eq!(resolved.as_deref(), Some(boot.as_path()));
     }
 
     #[test]
     fn resolve_boot_value_missing_unrooted_name_is_none() {
-        // A bare name with no matching file and no discoverable $ROOT yields
-        // None (the caller turns this into a usage error). The name is chosen
-        // not to exist relative to any plausible CWD.
+        // A bare name with no matching file and no boot file under the chosen
+        // root yields None (the caller turns this into a usage error). The name
+        // is chosen not to exist relative to any plausible CWD.
+        let otp = OtpSource::OnDisk(PathBuf::from("/nonexistent-otp-root"));
         assert_eq!(
-            resolve_boot_value("dreamvm_cb0_definitely_missing_boot_xyz"),
+            resolve_boot_value("dreamvm_cb0_definitely_missing_boot_xyz", &otp),
             None
         );
     }
@@ -10056,6 +10208,7 @@ mod tests {
             cookie: None,
             log_level: None,
             release_root: None,
+            otp_root: None,
             vm_args: None,
             sys_config: Vec::new(),
             boot_app: Vec::new(),

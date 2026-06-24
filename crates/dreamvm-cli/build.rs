@@ -1,0 +1,289 @@
+//! Build script for `dreamvm-cli`.
+//!
+//! When the `embedded-otp` feature is ON (the default), this reads the pinned
+//! OTP `lib/` tree at build time, packs the `.beam` / `.app` / `.boot` set into
+//! a single deflate ZIP, and writes it to `$OUT_DIR/embedded_otp.zip`. The
+//! crate `include_bytes!`s that file so the resulting `dreamvm` binary is
+//! self-contained: it boots with no OTP install on disk and no `DREAM_OTP_ROOT`
+//! set (see `src/embedded_otp.rs` and the runtime wiring in `daemon_cmd.rs`).
+//!
+//! When the feature is OFF (`--no-default-features`), this skips the OTP read
+//! entirely -- no build-time OTP dependency, no embed -- and writes an empty
+//! placeholder so `include_bytes!` still resolves.
+//!
+//! ## Incrementality
+//!
+//! Packing ~50 MB is not free, so the archive is cached: it is rebuilt only
+//! when the resolved OTP root, the build-time env that selects it, or this
+//! script itself changes. A sidecar `$OUT_DIR/embedded_otp.stamp` records the
+//! `(otp_root, otp_version)` the cached zip was built from; a matching stamp
+//! short-circuits the repack. `cargo:rerun-if-env-changed` covers the env
+//! knobs; we deliberately do NOT emit a `rerun-if-changed` over the OTP tree's
+//! thousands of files (that would re-stat the whole install every build) --
+//! the OTP install is immutable per version, so the version stamp is the
+//! correctness key. Bump the pinned OTP (a new root/version) and the stamp
+//! mismatch forces a repack.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let zip_out = out_dir.join("embedded_otp.zip");
+    let stamp_out = out_dir.join("embedded_otp.stamp");
+
+    // Re-run when the OTP-selecting env changes.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../licenses/otp");
+    println!("cargo:rerun-if-env-changed=DREAM_OTP_ROOT");
+    println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ROOT");
+    println!("cargo:rerun-if-env-changed=PATH");
+
+    let embedding = std::env::var_os("CARGO_FEATURE_EMBEDDED_OTP").is_some();
+    if !embedding {
+        // Feature OFF: no build-time OTP dependency. Write an empty placeholder
+        // so `include_bytes!("embedded_otp.zip")` still resolves at compile time
+        // (the runtime never consults it -- the embed module is feature-gated).
+        write_if_changed(&zip_out, &[]);
+        let _ = std::fs::remove_file(&stamp_out);
+        return;
+    }
+
+    let root = match discover_otp_root() {
+        Some(r) => r,
+        None => {
+            // Feature ON but OTP unfindable: hard fail with actionable guidance.
+            // (A silent empty embed would defeat the whole "self-contained"
+            // promise and surface as "module not found" at runtime instead.)
+            panic!(
+                "dreamvm-cli: the `embedded-otp` feature is ON but no OTP install \
+                 was found at build time. Set DREAM_OTP_ROOT (or DREAM_EMBED_OTP_ROOT) \
+                 to an OTP install root, or ensure a working `erl` is on PATH. \
+                 To build without embedding OTP, pass `--no-default-features`."
+            );
+        }
+    };
+    let version = otp_version(&root);
+
+    // Cache check: a matching stamp means the existing zip is current. The stamp
+    // keys on the OTP root + version AND the in-repo license dir's newest mtime,
+    // so a license update forces a repack (the licenses are embedded in the blob)
+    // without re-stat'ing the OTP tree on every build.
+    let licenses_mtime =
+        newest_mtime(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses/otp"));
+    let want_stamp = format!("{}\n{}\n{}\n", root.display(), version, licenses_mtime);
+    if zip_out.is_file()
+        && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
+    {
+        emit_size_note(&zip_out);
+        return;
+    }
+
+    let zip_bytes = pack_otp(&root).unwrap_or_else(|e| {
+        panic!(
+            "dreamvm-cli: failed to pack embedded OTP from {}: {e}",
+            root.display()
+        )
+    });
+    std::fs::write(&zip_out, &zip_bytes).expect("write embedded_otp.zip");
+    std::fs::write(&stamp_out, want_stamp).expect("write embedded_otp.stamp");
+    emit_size_note(&zip_out);
+}
+
+fn emit_size_note(zip: &Path) {
+    if let Ok(meta) = std::fs::metadata(zip) {
+        println!(
+            "cargo:warning=embedded-otp: packed OTP archive is {:.1} MB",
+            meta.len() as f64 / 1024.0 / 1024.0
+        );
+    }
+}
+
+/// Resolve the OTP root at build time, mirroring (a subset of) the runtime
+/// `discover_otp_root` precedence: explicit env first, else query the `erl` on
+/// PATH for `code:root_dir()`.
+fn discover_otp_root() -> Option<PathBuf> {
+    for key in ["DREAM_EMBED_OTP_ROOT", "DREAM_OTP_ROOT"] {
+        if let Some(v) = std::env::var_os(key) {
+            let p = PathBuf::from(v);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    // PATH `erl` -> code:root_dir().
+    let out = std::process::Command::new("erl")
+        .args([
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-eval",
+            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let root = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim().to_string());
+    root.is_dir().then_some(root)
+}
+
+/// Read the OTP version string (`releases/start_erl.data` second field, e.g.
+/// `"29.0.1"`), falling back to the root's basename if unavailable. Used purely
+/// as a cache key, so an imperfect value only over-rebuilds, never mis-serves.
+fn otp_version(root: &Path) -> String {
+    if let Ok(data) = std::fs::read_to_string(root.join("releases/start_erl.data"))
+        && let Some(vsn) = data.split_whitespace().nth(1)
+    {
+        return vsn.to_string();
+    }
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Pack the OTP set into a deflate ZIP keyed by path-relative-to-root.
+///
+/// Included:
+///   - `lib/*/ebin/*`            -- every app's `.beam` + `.app` + siblings
+///     (this also covers `lib/erts-*/ebin`, the preloaded module sources).
+///   - `releases/*/*.boot|.script` -- named-boot scripts (`no_dot_erlang`, ...).
+///   - `bin/*.boot`              -- the install-root boot copies.
+///   - `LICENSE.txt` / `NOTICE*` -- OTP's own license/attribution, if present.
+fn pack_otp(root: &Path) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let opts =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        // lib/*/ebin/* (recursively, to be safe -- ebin is flat in practice).
+        let lib = root.join("lib");
+        if lib.is_dir() {
+            for app in sorted_dir(&lib)? {
+                let ebin = app.join("ebin");
+                if !ebin.is_dir() {
+                    continue;
+                }
+                for file in sorted_dir(&ebin)? {
+                    if file.is_file() {
+                        add_file(&mut zip, root, &file, opts)?;
+                    }
+                }
+            }
+        }
+
+        // releases/*/{*.boot,*.script}
+        let releases = root.join("releases");
+        if releases.is_dir() {
+            for rel in sorted_dir(&releases)? {
+                if !rel.is_dir() {
+                    continue;
+                }
+                for file in sorted_dir(&rel)? {
+                    if is_boot_artifact(&file) {
+                        add_file(&mut zip, root, &file, opts)?;
+                    }
+                }
+            }
+        }
+
+        // bin/*.boot
+        let bin = root.join("bin");
+        if bin.is_dir() {
+            for file in sorted_dir(&bin)? {
+                if file.extension().is_some_and(|e| e == "boot") {
+                    add_file(&mut zip, root, &file, opts)?;
+                }
+            }
+        }
+
+        // OTP LICENSE / NOTICE (Apache-2.0 sec.4 attribution travels with the
+        // bundle when the upstream install ships it).
+        for name in ["LICENSE.txt", "LICENSE", "NOTICE", "NOTICE.md"] {
+            let p = root.join(name);
+            if p.is_file() {
+                add_file(&mut zip, root, &p, opts)?;
+            }
+        }
+
+        // Always embed the in-repo OTP attribution (`licenses/otp/`) so the
+        // binary carries the Apache-2.0 LICENSE + NOTICE even when the upstream
+        // OTP install root (e.g. a mise/kerl layout) ships no top-level LICENSE.
+        // Path: `<crate>/../../licenses/otp`.
+        let repo_licenses = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses/otp");
+        if repo_licenses.is_dir() {
+            for file in sorted_dir(&repo_licenses)? {
+                if file.is_file() {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    zip.start_file(format!("licenses/otp/{name}"), opts)?;
+                    zip.write_all(&std::fs::read(&file)?)?;
+                }
+            }
+        }
+
+        zip.finish()?;
+    }
+    Ok(buf)
+}
+
+fn is_boot_artifact(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()),
+        Some("boot") | Some("script")
+    )
+}
+
+/// Add `file` to `zip` under its path relative to `root` (forward slashes).
+fn add_file<W: std::io::Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    root: &Path,
+    file: &Path,
+    opts: zip::write::FileOptions,
+) -> std::io::Result<()> {
+    let rel = file
+        .strip_prefix(root)
+        .expect("file is under root")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let bytes = std::fs::read(file)?;
+    zip.start_file(rel, opts)?;
+    zip.write_all(&bytes)?;
+    Ok(())
+}
+
+/// The newest file mtime (as nanos since the epoch) under `dir`, or `0` when
+/// the directory is absent/empty. A cheap cache key for the small licenses dir.
+fn newest_mtime(dir: &Path) -> u128 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.metadata().ok())
+        .filter_map(|m| m.modified().ok())
+        .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Directory entries as paths, sorted for a deterministic archive layout.
+fn sorted_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    v.sort();
+    Ok(v)
+}
+
+/// Write `bytes` to `path` only if the content differs, to avoid touching the
+/// file's mtime (and thus a needless `include_bytes!` recompile) when nothing
+/// changed.
+fn write_if_changed(path: &Path, bytes: &[u8]) {
+    if std::fs::read(path).ok().as_deref() == Some(bytes) {
+        return;
+    }
+    std::fs::write(path, bytes).expect("write build output");
+}

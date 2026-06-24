@@ -77,6 +77,7 @@ pub mod artifacts;
 pub mod async_loader;
 pub mod boot;
 pub mod code_path;
+pub mod embedded;
 pub mod ez_archive;
 pub mod purger;
 pub mod registry;
@@ -91,6 +92,7 @@ pub use boot::{
     interpret_boot_script, parse_boot_script,
 };
 pub use code_path::{CodePath, CodePathSources, OBJFILE_EXTENSION};
+pub use embedded::{EMBEDDED_OTP_ROOT, EmbeddedOtp};
 pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
     CodeServer, CodeServerError, EnsureLoaded, LoadResult, LoadedFilename, ModuleEntry,

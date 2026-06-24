@@ -756,6 +756,9 @@ mod doctor_cmd;
 // HTTP health probe server for k8s deployments (#77).
 // Shared with `daemon_cmd` via the module path `crate::health_probe`.
 pub(crate) mod health_probe;
+// Build-time-embedded OTP set (the `embedded-otp` feature): lets the binary
+// boot with no OTP install on disk. Shared with `daemon_cmd`.
+pub(crate) mod embedded_otp;
 
 // ---------------------------------------------------------------------------
 // Exit codes

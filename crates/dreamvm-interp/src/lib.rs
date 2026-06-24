@@ -3305,8 +3305,33 @@ fn dispatch_erl_prim_loader(
         ("get_cwd", 0) => delegate_to_prim_file("get_cwd", &[]),
         // erl_prim_loader:list_dir(Dir) -> {ok, [Filename]} | error
         //
-        // Same delegation pattern as read_file_info.
-        ("list_dir", 1) => delegate_to_prim_file("list_dir", &[args[0].clone()]),
+        // For a virtual embedded path (`<EMBEDDED_OTP_ROOT>/lib`, ...) the
+        // children come from the in-memory blob -- this is what lets
+        // `code_server:init/3`'s interactive boot enumerate the embedded OTP
+        // lib dirs with no on-disk install. Everything else delegates to
+        // prim_file (same pattern as read_file_info).
+        ("list_dir", 1) => {
+            let path = term_to_path_string(&args[0])?;
+            let virtual_path = std::path::Path::new(&path);
+            let cp_guard = ctx.code_path.as_deref().map(|rw| rw.read().unwrap());
+            let embedded_entries = cp_guard
+                .as_deref()
+                .and_then(|cp| cp.embedded_otp())
+                .and_then(|e| e.list_dir(virtual_path));
+            match embedded_entries {
+                Some(names) => {
+                    let mut list = Term::nil();
+                    for n in names.into_iter().rev() {
+                        list = Term::cons(charlist(&n), list);
+                    }
+                    Some(Term::tuple(vec![atom("ok"), list]))
+                }
+                None => {
+                    drop(cp_guard);
+                    delegate_to_prim_file("list_dir", &[args[0].clone()])
+                }
+            }
+        }
 
         // erl_prim_loader:read_file(Filename) -> {ok, Bin} | error
         //
@@ -3333,11 +3358,16 @@ fn dispatch_erl_prim_loader(
             let path = term_to_path_string(&args[0])?;
             let virtual_path = std::path::Path::new(&path);
             let cp_guard = ctx.code_path.as_deref().map(|rw| rw.read().unwrap());
-            // `None` (not an archive-resident path) falls through to OTP's
-            // `erl_prim_loader.beam`, which reads real on-disk files.
+            // Try the primary archive (escript ZIP) first, then the embedded OTP
+            // set (a `.app`/resource under the virtual embedded root). `None`
+            // (a real on-disk path) falls through to OTP's `erl_prim_loader.beam`,
+            // which reads via `prim_file:read_file/1`.
             cp_guard
                 .as_deref()
-                .and_then(|cp| cp.read_file_from_primary_archive(virtual_path))
+                .and_then(|cp| {
+                    cp.read_file_from_primary_archive(virtual_path)
+                        .or_else(|| cp.embedded_otp().and_then(|e| e.read_file(virtual_path)))
+                })
                 .map(|bytes| Term::tuple(vec![atom("ok"), Term::binary(bytes)]))
         }
 

@@ -1528,9 +1528,21 @@ pub fn kernel_app_keys_from_code_path(
 ) -> Result<AppKeys, AppKeysLoadError> {
     for dir in code_path.get_path() {
         let candidate = dir.join("kernel.app");
-        let bytes = match std::fs::read(&candidate) {
-            Ok(b) => b,
-            Err(_) => continue,
+        // Embedded OTP: read the `.app` resource from the in-memory blob for a
+        // virtual code-path dir; otherwise from disk. Without this, a binary
+        // with embedded OTP (no on-disk install) finds no `kernel.app`, skips
+        // the synthetic `kernelProcess(application_controller)` start, and the
+        // shell boot wedges on `gen_server:call(application_controller, ...)`
+        // with `{noproc, ...}`.
+        let bytes = match code_path
+            .embedded_otp()
+            .and_then(|e| e.read_file(&candidate))
+        {
+            Some(b) => b,
+            None => match std::fs::read(&candidate) {
+                Ok(b) => b,
+                Err(_) => continue,
+            },
         };
         let (_name, keys) = load_app_keys_from_bytes(&bytes, atoms)?;
         return Ok(keys);
