@@ -1620,3 +1620,119 @@ fn process_info_garbage_collection_info_bin_vheap_block_size_is_bin_vh_min_size(
          OTP probe: {{bin_vheap_block_size, 46422}}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// erlang:process_info(Pid, monitors) -- name-target monitor shape
+// ---------------------------------------------------------------------------
+
+// OTP 29.0.1 probe:
+//   erlang:monitor(process, init),
+//   erlang:process_info(self(), monitors)
+//   -> {monitors, [{process, {init, nonode@nohost}}]}
+//
+// For a name-target monitor the inner term must be `{Name, Node}`, NOT a pid.
+// The `ERTS_ML_FLG_NAME` flag in C BEAM drives this for both the DOWN message
+// object and the `monitors` introspection list. DREAM must match.
+//
+// This test drives the full BIF path end-to-end:
+//   1. Register a target process under a local name.
+//   2. Call `erlang:monitor/2` from the watcher -- Fix 1a records the name
+//      override in `name_monitors_out`.
+//   3. Call `erlang:process_info(Watcher, monitors)` -- Fix 1b consults
+//      `name_monitors_out` and emits `{process, {Name, Node}}`.
+#[test]
+fn process_info_monitors_named_returns_name_node_tuple() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+
+    // Target process registered under a local name.
+    let target = spawn_in(&mut pt);
+    let name_idx = atom_idx("test_reg_proc");
+    pt.register_name(name_idx, target.inner().clone())
+        .expect("register_name must succeed for a live local process");
+
+    // Watcher calls monitor(process, test_reg_proc).
+    let watcher = spawn_in(&mut pt);
+    let watcher_term = Term::pid(watcher.clone());
+    let ref_term = call_proc(
+        &bt,
+        "monitor",
+        2,
+        &watcher,
+        &[atom_term("process"), atom_term("test_reg_proc")],
+        &mut pt,
+    )
+    .expect("monitor/2 on a registered name must return a ref");
+    assert!(
+        matches!(ref_term.view(), ReprView::Ref(_)),
+        "monitor/2 must return a ref, got {ref_term:?}"
+    );
+
+    // process_info(Watcher, monitors) must return {monitors, [{process, {test_reg_proc, Node}}]}.
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &watcher,
+        &[watcher_term, atom_term("monitors")],
+        &mut pt,
+    )
+    .expect("process_info/2 monitors must not raise");
+
+    // Outer shape: {monitors, List}
+    let mon_list = match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(
+                elems[0],
+                atom_term("monitors"),
+                "outer key must be monitors"
+            );
+            elems[1].clone()
+        }
+        other => panic!("expected {{monitors, List}}, got {other:?}"),
+    };
+
+    // List must have exactly one element.
+    let (head, tail) = match mon_list.view() {
+        ReprView::Cons(h, t) => (h.clone(), t.clone()),
+        other => panic!("monitors list must be non-empty, got {other:?}"),
+    };
+    assert!(
+        matches!(tail.view(), ReprView::Nil),
+        "monitors list must have exactly one element"
+    );
+
+    // Element shape: {process, {test_reg_proc, Node}}.
+    match head.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(
+                elems[0],
+                atom_term("process"),
+                "monitor entry tag must be `process`"
+            );
+            // Inner must be {Name, Node}, not a pid.
+            match elems[1].clone().into_repr_owned() {
+                ReprOwned::Tuple(name_node) if name_node.len() == 2 => {
+                    assert_eq!(
+                        name_node[0],
+                        atom_term("test_reg_proc"),
+                        "inner first element must be the registered name atom; \
+                         OTP returns {{Name, node()}} not a pid for name-target monitors"
+                    );
+                    // Node must be an atom (nonode@nohost in an isolated table).
+                    assert!(
+                        matches!(name_node[1].view(), ReprView::Atom(_)),
+                        "inner second element must be the node atom, got {:?}",
+                        name_node[1]
+                    );
+                }
+                other => panic!(
+                    "monitor inner must be {{Name, Node}} tuple, not a pid; got {other:?}; \
+                     OTP 29.0.1 probe: process_info(self(), monitors) -> \
+                     {{monitors,[{{process,{{init,nonode@nohost}}}}]}}"
+                ),
+            }
+        }
+        other => panic!("monitor list element must be {{process, Inner}}, got {other:?}"),
+    }
+}

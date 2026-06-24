@@ -3564,6 +3564,26 @@ fn monitor_setup(
                         .name_monitors_in
                         .insert(mref.clone(), name_idx.clone());
                 }
+                // Watcher-side name override: record the (Name, Node) pair so
+                // that `process_info(Pid, monitors)` returns `{process, {Name,
+                // node()}}` instead of `{process, Pid}` for name-target
+                // monitors (OTP `ERTS_ML_FLG_NAME` drives both the DOWN object
+                // AND the monitors list representation).
+                //
+                // OTP 29.0.1 probe:
+                //   erlang:monitor(process, init),
+                //   erlang:process_info(self(), monitors)
+                //   -> {monitors,[{process,{init,nonode@nohost}}]}
+                if let Some(name_idx) = &monitor_name {
+                    let node_str = table.local_node().as_str().to_owned();
+                    if let Ok(node_idx) = table.atom_table().intern(&node_str)
+                        && let Some(caller_proc) = table.get_mut(&caller_erl)
+                    {
+                        caller_proc
+                            .name_monitors_out
+                            .insert(mref.clone(), (name_idx.clone(), node_idx));
+                    }
+                }
                 // The pid-keyed monitor is ALREADY recorded on the target's
                 // `monitors_in` by the `table.monitor(...)` call in the guard
                 // above (`SignalDispatch::monitor` inserts both sides' tables
@@ -4843,17 +4863,31 @@ fn bif_process_info(
         let list = terms_to_list(pids);
         Ok(Term::tuple(vec![key, list]))
     } else if is_atom_named(&key, "monitors") {
-        // Return list of {process, Pid} for each monitored process.
-        // OTP: process_info(Pid, monitors) returns [{process, Pid}] for
-        // monitors this process placed (monitors_out).
+        // Return list of `{process, Inner}` for each monitor this process
+        // placed (monitors_out). For name-target monitors the inner term is
+        // `{Name, Node}` rather than the resolved pid -- OTP's
+        // `ERTS_ML_FLG_NAME` flag drives the same distinction for both the
+        // DOWN object and the monitors list.
+        //
+        // OTP 29.0.1 probe:
+        //   erlang:monitor(process, init),
+        //   erlang:process_info(self(), monitors)
+        //   -> {monitors,[{process,{init,nonode@nohost}}]}
         let mon_list: Vec<Term> = proc
             .monitors_out
-            .values()
-            .map(|p| {
-                Term::tuple(vec![
-                    cached_atom!("process"),
-                    Term::pid(Pid::new(p.clone())),
-                ])
+            .iter()
+            .map(|(ref_id, p)| {
+                let inner = if let Some((name_idx, node_idx)) = proc.name_monitors_out.get(ref_id) {
+                    // Name-target monitor: OTP returns {process, {Name, Node}}.
+                    Term::tuple(vec![
+                        Term::atom_indexed(name_idx.clone()),
+                        Term::atom_indexed(node_idx.clone()),
+                    ])
+                } else {
+                    // Pid-target monitor: OTP returns {process, Pid}.
+                    Term::pid(Pid::new(p.clone()))
+                };
+                Term::tuple(vec![cached_atom!("process"), inner])
             })
             .collect();
         let list = terms_to_list(mon_list);
