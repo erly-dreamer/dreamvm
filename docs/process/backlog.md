@@ -3288,6 +3288,80 @@ not work items. (Dispatch / worktree / integration lessons live in
 
 ---
 
+# Single-binary OTP bundle -- follow-ups + hardening (2026-06-24)
+
+The embedded-OTP single binary SHIPPED (`dreamvm`, feature `embedded-otp`
+default-on; see `docs/process/v0.6-keystones.md` is NOT where this lives -- the
+design + status is in the auto-memory `project_single_binary_otp_bundle.md`).
+Open items found during/after the build:
+
+- **`dreamvm elixir`/`iex`/`mix` with no Elixir install CRASHES messily.** With
+  no embedded Elixir + none on PATH it prints the correct help ("set
+  `DREAM_ELIXIR_ROOT`...") and exits 3 (correct code), BUT on the way out it
+  PANICS `A Tokio 1.x context was found, but it is being shutdown` AND dumps a
+  raw `Tuple([Atom(...)...])` boot-driver error. Now reachable via the `iex`/
+  `mix`/`elixir` symlinks `dreamvm link` creates (distributed). The Tokio-
+  shutdown panic is a real shutdown-ordering bug on the boot-apply-failure path
+  (`dreamvm_boot_driver:handle_apply` -> `apply elixir:start_cli/0` undef ->
+  fatal), so it likely affects ANY boot-apply failure, not just Elixir. FIX:
+  clean error path -- helpful message + non-zero exit, NO Tokio panic, NO raw
+  tuple dump. Repro: `PATH=/usr/bin:/bin DREAM_OTP_ROOT= dreamvm elixir -e 'x'`.
+- **`build.rs` embeds whatever OTP it finds -- NO version guard.** It reads the
+  version from `releases/start_erl.data` and stamps on it but never asserts it
+  is the PINNED version (`mise.toml` = 29.0.1). A build host with the wrong
+  `erl` first on PATH (or wrong `DREAM_EMBED_OTP_ROOT`) silently ships a
+  WRONG-OTP-VERSION binary. FIX: assert (or loud-warn) the embedded version
+  matches the `mise.toml` pin at build time.
+- **`PACK_FORMAT_VERSION` hand-bump footgun (already bit once).** The build.rs
+  cache stamp keys on `(otp_root, version, license-mtime, PACK_FORMAT_VERSION)`
+  -- it does NOT track the packing LOGIC, so a change to which files get packed
+  without a manual `PACK_FORMAT_VERSION` bump ships a STALE blob (exactly the
+  ebin-only-release bug caught during the include/priv work). FIX: fold a hash
+  of `build.rs` (or the pack function) into the stamp so a logic change forces a
+  repack automatically; drop the hand-bump.
+- **Elixir's own `.beam` is NOT embedded** (the elixir/iex/mix symlinks dispatch
+  but Elixir stdlib is not self-contained). Follow-on: embed Elixir's beam for
+  full `mix`/`iex` self-containment (Daniel scoped v0.6 to "OTP erlang code").
+- **epp `-include_lib` materializes headers to a TEMP FILE** (epp opens non-raw,
+  needs a `file_io_server` device, not a raw fd). Works, but a smell: per-include
+  temp-file write + cleanup-on-kill risk. Follow-up: a proper in-memory
+  `file_io_server` device backed by the embedded blob.
+- **Tiny-exec-wrapper fallback** for filesystems without symlink support (the
+  `dreamvm link` alternative) -- documented, not implemented.
+
+# Multi-scheduler (N=CPU default) residuals -- v0.7 / follow-up (2026-06-24)
+
+The N=CPU default SHIPPED after closing the cross-scheduler bug cluster
+(5/5b/5c/5d/5e/5f/5g/5h + node-global is_process_alive + the process_info
+request/reply primitive). Known residuals (detail in
+`docs/process/v0.6-keystones.md` K-A):
+
+- **io-strand / reader-starvation dispatch cliff** under HEAVY N>1 contention:
+  the io-reply leg of the migration strand can lose a trailing `io:format` line
+  (`dream_mnesia_deep_diff` flaked under full-acceptance load; retry-absorbed by
+  real tests today). A real output-loss-under-load bug at the shipped default;
+  v0.7 / chunk-8 (socket-resource migration) territory.
+- **socket-holder steal-pin scaling ceiling.** 5h pins socket-resource holders
+  NON-stealable (the v0.6-lite mitigation for the socket-migration hazard), so
+  socket-bound work (connection handlers) cannot rebalance across schedulers --
+  a serving-throughput ceiling at N=CPU until full socket-resource migration
+  lands (chunk 8 / v0.7).
+- **`suspend_process`/`resume_process` of a SIBLING-owned pid: unbuilt** at N>1
+  (debugger-only). The cross-scheduler request/reply RESUME primitive now EXISTS
+  (built for process_info); these need their own `Suspend`/`Resume` signal+ack
+  on it. Small follow-up.
+- **The test suite runs at N=2, never high-N.** The `cfg!(debug_assertions)`
+  `DEBUG_TEST_PIN=2` keeps the workspace suite at 2 schedulers (exercises N>1,
+  avoids the 32-thread fork-bomb). A bug that only manifests at HIGH N (16/32)
+  would NOT be caught (the 32-thread host-SIGKILL during the chunk-6 probe was a
+  hint). Worth a PERIODIC `+S {8,16,32}` sweep of the key suites.
+- **Flake-gate accumulation audit.** The growing `#[ignore]`d daemon-spawn /
+  cluster set is gated as "contention flake, passes isolated." The logger
+  episode proved a gated "flake" can MASK a real deterministic bug (it was an
+  N>1 is_process_alive crash, not a flake). Periodically RE-VERIFY each gated
+  test is a true contention flake, not a masked bug. Root fix = the acceptance
+  inter-test resource cleanup (filed under Test infrastructure).
+
 # Standing background threads
 
 Ongoing context; each awaits a forcing function.
