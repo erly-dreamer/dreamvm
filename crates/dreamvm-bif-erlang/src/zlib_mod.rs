@@ -25,6 +25,7 @@
 //! ### Streaming operations (stateful via Repr::Resource):
 //! - `zlib:open/0`                  -- allocate stream, return `ZlibStreamResource`
 //! - `zlib:close/1`                 -- release stream
+//! - `zlib:set_controlling_process/2` -- transfer stream ownership (no-op in single-scheduler DREAM)
 //! - `zlib:deflateInit/1,2,6`       -- initialize deflate stream
 //! - `zlib:deflateSetDictionary/2`  -- set preset dictionary; returns adler32
 //! - `zlib:deflate/2,3`             -- feed data, return compressed output
@@ -1424,6 +1425,53 @@ pub fn bif_zlib_inflate_get_dictionary(z: Term) -> Result<Term, Exception> {
             _ => Err(not_initialized()),
         }
     })
+}
+
+/// `zlib:set_controlling_process(Z, Pid) -> ok`
+///
+/// Transfers ownership of a zlib stream to `Pid`. In the C emulator this is a
+/// true ownership transfer enforced by the NIF resource scheduler: operations
+/// from any process OTHER than the current owner raise
+/// `error:not_on_controlling_process`. DREAM is single-scheduler, so the
+/// enforcement surface is not present; the only observable contract is:
+///
+/// - Returns `ok` if `Z` is a valid zlib resource (open or already closed) and
+///   `Pid` is a pid.
+/// - Raises `error:badarg` if `Pid` is not a pid.
+///
+/// OTP source: `erts/preloaded/src/zlib.erl` `set_controlling_process/2` ->
+/// `set_controller_nif/2` (a C NIF). The Erlang stub body is
+/// `erlang:nif_error(undef)`, which is replaced by the real NIF at load time;
+/// DREAM intercepts at the public `zlib:set_controlling_process/2` level so
+/// the stub path is never reached.
+///
+/// OTP probe (29.0.1):
+/// ```erlang
+/// Z = zlib:open(),
+/// ok = zlib:set_controlling_process(Z, self()),   %% -> ok
+/// ok = zlib:close(Z),
+/// ok = zlib:set_controlling_process(Z, self()),   %% -> ok even after close
+/// try zlib:set_controlling_process(Z, not_a_pid)
+/// catch error:badarg -> ok end.                   %% -> error:badarg
+/// ```
+#[dreamvm_bif_macro::bif(module = "zlib", name = "set_controlling_process", arity = 2, cost = 2)]
+pub fn bif_zlib_set_controlling_process(z: Term, pid: Term) -> Result<Term, Exception> {
+    // Second arg must be a pid; reject everything else with badarg.
+    match pid.view() {
+        ReprView::Pid(_) => {}
+        _ => return Err(badarg()),
+    }
+    // The first arg must be a valid zlib resource term (open or closed).
+    // with_stream raises not_initialized for a closed resource and badarg for
+    // a non-resource. OTP returns ok in both cases when Z is the right type,
+    // so we accept both StreamState::Closed and open states.
+    match z.view() {
+        ReprView::Resource(r) if r.type_name() == std::any::type_name::<ZlibStreamResource>() => {
+            // Valid zlib resource -- transfer is a no-op in single-scheduler DREAM.
+            Ok(atom_ok())
+        }
+        _ => Err(badarg()),
+    }
 }
 
 // ---------------------------------------------------------------------------

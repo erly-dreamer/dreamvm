@@ -1297,6 +1297,101 @@ fn collect_iolist(term: &Term, out: &mut Vec<u8>) {
 }
 
 /// `zlib:deflateEnd/1` on a deflate stream where `deflate(Z, Data, finish)` was
+/// `zlib:set_controlling_process/2` returns `ok` for a valid stream + pid,
+/// and raises `error:badarg` for a non-pid second argument.
+///
+/// OTP implements this via a C NIF (`set_controller_nif/2`). DREAM must
+/// intercept `zlib:set_controlling_process/2` directly as a BIF so that the
+/// Erlang-bytecode stub (which calls `erlang:nif_error(undef)`) is never
+/// reached. Before the fix, DREAM raised `error:undef` on every call.
+///
+/// OTP probe (29.0.1):
+/// ```erlang
+/// Z = zlib:open(),
+/// ok = zlib:set_controlling_process(Z, self()),       %% -> ok
+/// ok = zlib:close(Z),
+/// ok = zlib:set_controlling_process(Z, self()),       %% -> ok after close too
+/// try zlib:set_controlling_process(Z, not_a_pid)      %% -> error:badarg
+/// catch error:badarg -> ok end.
+/// ```
+#[test]
+fn set_controlling_process_returns_ok_for_valid_args() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let set_ctrl_ref = bif
+        .lookup("zlib", "set_controlling_process", 2)
+        .expect("zlib:set_controlling_process/2 must be in BifTable");
+
+    // A minimal valid pid -- node nonode@nohost, serial 0, id 1, creation 0.
+    let pid_term = {
+        let node_atom = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        let inner_pid = erly_symbols::Pid::new(node_atom, 1, 0, 0);
+        Term::from(dreamvm_term::Pid::new(inner_pid))
+    };
+
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+
+    // set_controlling_process on an open stream -> ok.
+    let r1 = bif.dispatch(set_ctrl_ref, &[z.clone(), pid_term.clone()]);
+    match r1 {
+        Ok(BifReturn::Term(t)) => assert!(
+            matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "set_controlling_process on open stream must return ok, got {t:?}"
+        ),
+        Ok(other) => panic!("unexpected BifReturn: {other:?}"),
+        Err(e) => panic!(
+            "set_controlling_process must not raise; got {}:{:?}",
+            e.class.as_str(),
+            e.value
+        ),
+    }
+
+    // close the stream, then call again -- OTP returns ok even after close
+    // (the NIF sees the resource as already reaped and still returns ok).
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+    let r2 = bif.dispatch(set_ctrl_ref, &[z.clone(), pid_term]);
+    match r2 {
+        Ok(BifReturn::Term(t)) => assert!(
+            matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "set_controlling_process after close must return ok (OTP does), got {t:?}"
+        ),
+        Ok(other) => panic!("unexpected BifReturn after close: {other:?}"),
+        Err(e) => panic!(
+            "set_controlling_process after close must not raise; got {}:{:?}",
+            e.class.as_str(),
+            e.value
+        ),
+    }
+
+    // Non-pid second argument -> error:badarg.
+    let z2 = ok_term(bif.dispatch(open_ref, &[]));
+    let r3 = bif.dispatch(set_ctrl_ref, &[z2.clone(), atom_term("not_a_pid")]);
+    match r3 {
+        Err(e) => {
+            assert_eq!(
+                e.class.as_str(),
+                "error",
+                "non-pid arg must raise error:badarg, got class {:?}",
+                e.class.as_str()
+            );
+            match e.value.view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "badarg",
+                    "non-pid arg must raise error:badarg, got error:{:?}",
+                    a.atom().as_str()
+                ),
+                other => panic!("expected atom reason, got {other:?}"),
+            }
+        }
+        Ok(other) => panic!("non-pid arg should raise error:badarg but succeeded: {other:?}"),
+    }
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
+}
+
 /// already called returns `ok`. Regression guard.
 #[test]
 fn deflate_end_after_finish_returns_ok() {

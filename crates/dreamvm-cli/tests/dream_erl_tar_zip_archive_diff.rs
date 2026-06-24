@@ -479,3 +479,167 @@ fn cross_read_zip_otp_dream() {
     assert_eq!(otp_reads_dream, expect, "OTP mis-read a DREAM-made zip");
     assert_eq!(dream_reads_dream, expect, "DREAM mis-read its own zip");
 }
+
+// ---------------------------------------------------------------------------
+// erl_tar:init/3 -- callback-based open handle
+// ---------------------------------------------------------------------------
+
+/// `erl_tar:init/3` read mode using a `ram_file` fd as the stateful handle.
+///
+/// The OTP SFTP client (`ssh_sftp:open_tar/3`) uses this API to layer tar
+/// over arbitrary I/O backends. The callback protocol is:
+///   `Fun(read2, {Fd, Len}) -> {ok, Bin} | eof`
+///   `Fun(position, {Fd, Pos}) -> {ok, AbsPos}`
+///   `Fun(close, Fd) -> ok`
+/// DREAM must thread the same Fd through every call without copying the
+/// entire archive on each operation -- verified here via a `ram_file` backend.
+#[test]
+fn erl_tar_init3_read_mode_via_ram_file() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: erl_tar_init3_read_mode_via_ram_file requires mise OTP 29.0.1");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "tar_init3_read.escript",
+        "main(_) ->\n\
+         \x20\x20Opts = [{mtime,1600000000},{uid,3},{gid,7}],\n\
+         \x20\x20{ok,T} = erl_tar:open(\"t3_src.tar\", [write]),\n\
+         \x20\x20ok = erl_tar:add(T, <<\"alpha\\n\">>, \"a.txt\", Opts),\n\
+         \x20\x20ok = erl_tar:add(T, <<\"beta\\n\">>, \"sub/b.txt\", Opts),\n\
+         \x20\x20ok = erl_tar:close(T),\n\
+         \x20\x20{ok, Bin} = file:read_file(\"t3_src.tar\"),\n\
+         \x20\x20{ok, Fd} = file:open(Bin, [ram, binary, read]),\n\
+         \x20\x20TarFun = fun\n\
+         \x20\x20\x20\x20(read2, {FD, Len}) -> file:read(FD, Len);\n\
+         \x20\x20\x20\x20(position, {FD, Pos}) -> file:position(FD, Pos);\n\
+         \x20\x20\x20\x20(close, FD) -> file:close(FD)\n\
+         \x20\x20end,\n\
+         \x20\x20{ok, TH} = erl_tar:init(Fd, read, TarFun),\n\
+         \x20\x20{ok, Table} = erl_tar:table(TH),\n\
+         \x20\x20io:format(\"TABLE ~p~n\", [lists:sort(Table)]),\n\
+         \x20\x20%% table/2 with verbose -- {Name,Type,Size,MTime,Mode,Uid,Gid}\n\
+         \x20\x20{ok, Fd2} = file:open(Bin, [ram, binary, read]),\n\
+         \x20\x20{ok, TH2} = erl_tar:init(Fd2, read, TarFun),\n\
+         \x20\x20{ok, VTable} = erl_tar:table(TH2, [verbose]),\n\
+         \x20\x20io:format(\"VTABLE ~p~n\", [[{element(1,E),element(2,E),element(3,E),element(4,E)} || E <- VTable]]).\n",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// escript:create/extract -- archive section round-trip
+// ---------------------------------------------------------------------------
+
+/// `escript:create/2` + `escript:extract/2` archive section round-trip.
+///
+/// An escript with an embedded ZIP archive (`{archive, Files, []}`) must
+/// round-trip through `escript:extract/2`: the extracted `archive` section
+/// must be a binary that `zip:extract/2` decodes to the original files.
+/// This is the mechanism `erl_prim_loader:set_primary_archive/4` uses for
+/// escript archive execution.
+#[test]
+fn escript_create_extract_archive_section_round_trips() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: escript_create_extract_archive_section_round_trips requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "escript_arch.escript",
+        "main(_) ->\n\
+         \x20\x20BeamFake = <<\"fake beam bytes\">>,\n\
+         \x20\x20Archive = [{\"mod.beam\", BeamFake}, {\"lib/helper.beam\", <<\"helper\">>}],\n\
+         \x20\x20ok = escript:create(\"arch_rt.escript\",\n\
+         \x20\x20\x20\x20[shebang, {archive, Archive, []}]),\n\
+         \x20\x20{ok, Secs} = escript:extract(\"arch_rt.escript\", []),\n\
+         \x20\x20io:format(\"sections: ~p~n\", [[element(1,S) || S <- Secs]]),\n\
+         \x20\x20{archive, ArchBin} = lists:keyfind(archive, 1, Secs),\n\
+         \x20\x20{ok, Files} = zip:extract(ArchBin, [memory]),\n\
+         \x20\x20io:format(\"files: ~p~n\", [lists:sort(Files)]),\n\
+         \x20\x20%% source section round-trip too\n\
+         \x20\x20Body = <<\"main(_) -> ok.\\n\">>,\n\
+         \x20\x20ok = escript:create(\"src_rt.escript\",\n\
+         \x20\x20\x20\x20[shebang, {source, Body}]),\n\
+         \x20\x20{ok, Secs2} = escript:extract(\"src_rt.escript\", []),\n\
+         \x20\x20{source, SrcBin} = lists:keyfind(source, 1, Secs2),\n\
+         \x20\x20io:format(\"source_match: ~p~n\", [SrcBin =:= Body]).\n",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// zlib:set_controlling_process/2 -- the fixed gap
+// ---------------------------------------------------------------------------
+
+/// `zlib:set_controlling_process/2` returns `ok` for a valid zlib stream + pid,
+/// and raises `error:badarg` for a non-pid second argument.
+///
+/// Before the fix, DREAM fell through to `zlib:set_controller_nif/2`'s Erlang
+/// stub body (`erlang:nif_error(undef)`) because the BIF was not registered,
+/// raising `error:undef` where OTP returns `ok`.
+#[test]
+fn zlib_set_controlling_process_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: zlib_set_controlling_process_matches_otp requires mise OTP 29.0.1");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "zlib_set_ctrl.escript",
+        "main(_) ->\n\
+         \x20\x20Z = zlib:open(),\n\
+         \x20\x20ok = zlib:deflateInit(Z),\n\
+         \x20\x20ok = zlib:set_controlling_process(Z, self()),\n\
+         \x20\x20io:format(\"set_ctrl_open: ok~n\"),\n\
+         \x20\x20try zlib:set_controlling_process(Z, not_a_pid) of\n\
+         \x20\x20\x20\x20_ -> io:format(\"bad_arg: WRONG~n\")\n\
+         \x20\x20catch\n\
+         \x20\x20\x20\x20error:badarg -> io:format(\"bad_arg: ok~n\")\n\
+         \x20\x20end,\n\
+         \x20\x20ok = zlib:deflateEnd(Z),\n\
+         \x20\x20ok = zlib:close(Z),\n\
+         \x20\x20ok = zlib:set_controlling_process(Z, self()),\n\
+         \x20\x20io:format(\"set_ctrl_closed: ok~n\").\n",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// zip:list_dir/1,2 and zip:zip_list_dir/1 -- complete the zip API coverage
+// ---------------------------------------------------------------------------
+
+/// `zip:list_dir/1,2` and `zip:zip_list_dir/1` (the handle-based alias)
+/// return a `[zip_comment | zip_file]` list. The record shapes must match OTP:
+/// `{zip_file, Name, #file_info{...}, Comment, Offset, CompSize}` and
+/// `{zip_comment, Comment}`. This test normalises away the live mtime field
+/// (set to DOS time of the local clock) and asserts stable fields only.
+#[test]
+fn zip_list_dir_and_zip_list_dir_shape_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: zip_list_dir_and_zip_list_dir_shape_matches_otp requires mise OTP 29.0.1");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "zip_listdir.escript",
+        "-include_lib(\"kernel/include/file.hrl\").\n\
+         main(_) ->\n\
+         \x20\x20Files = [{\"a.txt\", <<\"hello\">>}, {\"d/b.bin\", <<0,1,2>>}],\n\
+         \x20\x20{ok, {_, Zip}} = zip:create(\"l.zip\", Files, [memory]),\n\
+         \x20\x20{ok, L1} = zip:list_dir(Zip),\n\
+         \x20\x20Norm = fun(E) ->\n\
+         \x20\x20\x20\x20case E of\n\
+         \x20\x20\x20\x20\x20\x20{zip_comment, C} -> {zip_comment, C};\n\
+         \x20\x20\x20\x20\x20\x20{zip_file, N, FI, Cmt, Off, CS} ->\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{zip_file, N, FI#file_info.size, Cmt, Off, CS}\n\
+         \x20\x20\x20\x20end\n\
+         \x20\x20end,\n\
+         \x20\x20io:format(\"list_dir_1: ~p~n\", [[Norm(E) || E <- L1]]),\n\
+         \x20\x20{ok, L2} = zip:list_dir(Zip, []),\n\
+         \x20\x20io:format(\"list_dir_2: ~p~n\", [[Norm(E) || E <- L2]]),\n\
+         \x20\x20{ok, H} = zip:zip_open(Zip, [memory]),\n\
+         \x20\x20{ok, L3} = zip:zip_list_dir(H),\n\
+         \x20\x20io:format(\"zip_list_dir_1: ~p~n\", [[Norm(E) || E <- L3]]),\n\
+         \x20\x20ok = zip:zip_close(H).\n",
+    );
+}
