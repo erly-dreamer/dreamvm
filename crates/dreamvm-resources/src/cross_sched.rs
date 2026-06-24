@@ -211,6 +211,37 @@ pub enum CrossSchedSignal {
         /// Which snapshot keys to compute.
         items: IntrospectItems,
     },
+    /// An introspection *reply* (the N>1 request/reply RESUME leg, K-A 5f):
+    /// the result the target's owning scheduler computed for an
+    /// [`Self::IntrospectRequest`] (or [`Self::CheckProcessCode`]) routed back to
+    /// the *requester*'s home scheduler so the trapped requester resumes.
+    ///
+    /// At N=1 this variant is never enqueued: the requester and target share one
+    /// scheduler thread, so the serve point fills the request's local
+    /// [`IntrospectReply`] poll-cell directly (the inbox hop is elided, exactly as
+    /// [`Self::IntrospectRequest`] is). At N>1 the requester traps on a per-`req_ref`
+    /// reply SLOT (the mechanism `io_reply` uses: a `HashMap<Ref, Arc<Mutex<..>>>`
+    /// on the requester `Process`); the owner serve point routes this variant to
+    /// the requester's home, whose drain fills that slot and the requester's trap
+    /// future resolves on its next poll.
+    ///
+    /// `target` is the REQUESTER (so the router picks the requester's home, not the
+    /// introspected process's). `req_ref` correlates to the trapped requester's
+    /// reply slot; `result` is the already-built layer-4 reply term (a snapshot
+    /// proplist/tuple or a `check_process_code` boolean), detached off-heap by the
+    /// serve point before it leaves the target's arena -- so it stays `Send` +
+    /// `Clone` on the inbox like every other payload.
+    IntrospectReply {
+        /// The trapped requester receiving the reply (owning-scheduler-local on
+        /// its own home -- the router resolves THIS pid's home, not the target's).
+        target: Pid,
+        /// Correlates the reply to the requester's trapped `process_info` /
+        /// `check_process_code` BIF (its `introspect_reply_waiters` slot key).
+        req_ref: Ref,
+        /// The computed reply term (a `process_info` snapshot proplist/tuple or a
+        /// `check_process_code` boolean), built by the owner serve point.
+        result: Term,
+    },
     /// A `check_process_code` live-frame request (`soft_purge` / `purge`,
     /// observability O4d, ADR 0016 / `docs/design/observability-o4-introspection.md`).
     ///
@@ -391,6 +422,19 @@ pub enum IntrospectItems {
     /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif` (the
     /// list arm + the `for (item_ix_ix = item_len - 1; ...)` result builder).
     KeyList(Vec<KeyListItem>),
+    /// A single LAYER-6 `process_info` key routed to a SIBLING-owned target's
+    /// owning scheduler for resolution (the cross-scheduler request/reply RESUME
+    /// leg, K-A 5f). The carried `Term` is the raw key (`status`, `links`,
+    /// `message_queue_len`, `memory`, `registered_name`, ...).
+    ///
+    /// The owning scheduler resolves it via the layer-6 `process_info` BIF
+    /// against its table at request-arrival time -- while the target is still
+    /// parked, so the answer reflects the parked scheduling state (OTP's
+    /// request-for-other correction). The reply is the BARE single-key value
+    /// (NOT `{Key, Value}`-wrapped), matching the single-key `process_info/2`
+    /// shape. Never appears at N=1 / for a self-owned target (the requester reads
+    /// its own table directly there -- the local fast path / generic BIF).
+    OwnerLayer6(Term),
 }
 
 /// One element of a [`IntrospectItems::KeyList`] (DT-CT-3), in request order.
@@ -402,8 +446,16 @@ pub enum KeyListItem {
     Snapshot(IntrospectItems),
     /// A layer-6 key the requester already resolved (while the target was
     /// parked). The carried `Term` is the FINAL `{Key, Value}` entry, emitted
-    /// verbatim by the serve point.
+    /// verbatim by the serve point. Used on the LOCAL/self path, where the
+    /// requester's table holds the target's record.
     Resolved(Term),
+    /// A layer-6 key routed to a SIBLING-owned target's owning scheduler for
+    /// resolution (K-A 5f). The carried `Term` is the raw key; the owning
+    /// scheduler resolves it (via the layer-6 BIF, ALWAYS_WRAP) against its table
+    /// at request-arrival time -- while the target is parked -- and folds it into
+    /// the list. The requester cannot pre-resolve it (its table lacks the sibling
+    /// target's record), so unlike `Resolved` the value is filled at the owner.
+    OwnerResolve(Term),
 }
 /// (observability O4a).
 ///
@@ -511,6 +563,7 @@ impl CrossSchedSignal {
             | CrossSchedSignal::Exit { target, .. }
             | CrossSchedSignal::GroupLeader { target, .. }
             | CrossSchedSignal::IntrospectRequest { target, .. }
+            | CrossSchedSignal::IntrospectReply { target, .. }
             | CrossSchedSignal::CheckProcessCode { target, .. } => target,
             CrossSchedSignal::MigrateRequest { pid, .. } => pid,
             CrossSchedSignal::Migrate(payload) => payload.0.target_pid(),

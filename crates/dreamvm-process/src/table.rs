@@ -2352,6 +2352,61 @@ impl ProcessTable {
         true
     }
 
+    /// Deliver a computed introspection reply to `requester`, choosing the local
+    /// poll-cell or the cross-scheduler reply route (the N>1 request/reply RESUME
+    /// leg, K-A 5f).
+    ///
+    /// Called by every introspection serve point (the interp's
+    /// `serve_pending_introspect`, the scheduler's off-slot serve, and the
+    /// task-less reaper) AFTER it has built the reply term for a parked
+    /// `PendingIntrospect`. There are two delivery paths, picked by where the
+    /// requester is homed:
+    ///
+    /// - **Requester self-owned (every N=1 case + a same-scheduler N>1 pair).**
+    ///   The trapped requester polls the request's in-process [`IntrospectReply`]
+    ///   poll-cell; fill it directly via `cell.deliver(result)`. Byte-identical to
+    ///   the pre-5f path -- at N=1 no outbox is installed, so this arm is always
+    ///   taken.
+    ///
+    /// - **Requester sibling-owned (N>1, cross-scheduler request).** The requester
+    ///   traps on a `introspect_reply_waiters[req_ref]` slot on ITS OWN scheduler
+    ///   (the local poll-cell here is unobservable to it across threads). Route a
+    ///   [`CrossSchedSignal::IntrospectReply`] to the requester's home inbox; that
+    ///   scheduler's drain fills the requester's slot and wakes it. The
+    ///   `result` term must already be off-heap-detached by the caller (the serve
+    ///   point does this ahead of the target's GC), so it survives the inbox hop.
+    ///
+    /// The `result` is `clone`d only on the cross-scheduler path (the inbox needs
+    /// an owned value); the local path moves it into the cell.
+    pub fn route_or_deliver_introspect_reply(
+        &self,
+        requester: &Pid,
+        req_ref: &dreamvm_term::Ref,
+        result: Term,
+        cell: &dreamvm_resources::cross_sched::IntrospectReply,
+    ) {
+        // Self-owned requester (every N=1 case): the in-process poll-cell is the
+        // transport. `home_is_local` is the pure node check at N=1 (no outbox), so
+        // this is always taken there -- byte-identical.
+        if self.home_is_local(requester.inner()) {
+            cell.deliver(result);
+            return;
+        }
+        // Sibling-owned requester: route the reply back to its home scheduler so
+        // its trapped BIF resumes. If the route fails (no outbox -- cannot happen
+        // when `home_is_local` is false -- or a remote-node requester, which never
+        // originates a local cross-scheduler introspect), fall back to the cell so
+        // the reply is not lost.
+        let signal = CrossSchedSignal::IntrospectReply {
+            target: requester.clone(),
+            req_ref: req_ref.clone(),
+            result: result.clone(),
+        };
+        if !self.try_route_cross_sched(signal) {
+            cell.deliver(result);
+        }
+    }
+
     /// Route a migration handoff signal directly to a specific scheduler's inbox
     /// by home index (multi-scheduler M1).
     ///

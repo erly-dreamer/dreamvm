@@ -1,0 +1,499 @@
+//! Cross-scheduler `process_info/2` request/reply RESUME primitive (K-A 5f).
+//!
+//! # The bug this guards
+//!
+//! At the N=CPU default a process homed on scheduler A frequently introspects a
+//! process homed on a SIBLING scheduler B: `observer`, debuggers, `recon`, and
+//! library polling all call `process_info(OtherPid, Key)` on pids they did not
+//! spawn. The value lives ONLY in B's owning-scheduler state -- the layer-6
+//! `Process` record (`status`, `links`, `message_queue_len`, `memory`,
+//! `registered_name`, ...) and the layer-7 `ProcessImpl` (`current_function`,
+//! `current_stacktrace`, `dictionary`, ...). It cannot be mirrored cheaply, so A
+//! must ASK B and WAIT for the answer.
+//!
+//! Pre-5f, the interp intercept gated on a LOCAL `is_alive` and -- for a
+//! sibling-owned target -- fell through to the generic BIF, which reads A's own
+//! per-scheduler table, MISSES the sibling-owned record, and returns `undefined`
+//! (single key) or wrong values (list / default form). C BEAM returns the real
+//! value. This is a latent correctness bug in the just-shipped N=CPU default.
+//!
+//! # The primitive
+//!
+//! The fix builds the cross-scheduler request/reply RESUME path that the existing
+//! `IntrospectRequest` / `pending_introspect` self-serve machinery left unbuilt
+//! at N>1:
+//!
+//! - the requester registers a per-`req_ref` reply slot (`introspect_reply_waiters`,
+//!   the exact mechanism `io_reply_waiters` uses) and routes a
+//!   `CrossSchedSignal::IntrospectRequest` to the target's home, then TRAPS;
+//! - the owner resolves layer-6 keys against its table WHILE THE TARGET IS PARKED
+//!   (OTP's request-for-other scheduling-state correction) and serves layer-7
+//!   keys at the target's own slot, reusing the SAME builder the self/local case
+//!   uses (so the reply SHAPE is identical);
+//! - the owner routes a `CrossSchedSignal::IntrospectReply` back; A's drain fills
+//!   the slot and the trapped requester resumes.
+//!
+//! # Why these tests are deterministic
+//!
+//! Two real `Scheduler`s built by `SchedulerSet::build_with_home_of_no_steal`
+//! over one shared `Environment`, with an explicit resolver pinning the caller P
+//! to scheduler 0 and the target Q to scheduler 1 (steal OFF -> neither
+//! migrates). Driving both schedulers a bounded number of slots settles the
+//! request -> serve -> reply -> resume round-trip with no thread races. The
+//! `cross_sched_signal_routing.rs` harness shape.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_process::{ExitReason, SpawnOpts};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use erly_symbols::{Atom, Pid as ErlPid};
+
+const SCHED_P: usize = 0;
+const SCHED_Q: usize = 1;
+
+/// A module whose single 0-arity `loop/0` parks forever in `receive` -- a live
+/// target with a mailbox + signal queue, never self-consuming. (The
+/// `cross_sched_signal_routing.rs` `recv_loop` shape.)
+fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
+    let mod_name = atoms
+        .intern(&format!("xpi_recv_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("loop").expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::Wait { start: Label(2) },
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+/// A caller module whose `probe/2` does a tail `erlang:process_info(X0, X1)`:
+/// X0 (the target pid) and X1 (the key) are placed by the spawn args. The tail
+/// call's return value becomes the process's exit value.
+fn probe_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
+    let mod_name = atoms
+        .intern(&format!("xpi_probe_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("probe").expect("intern probe");
+    let erlang = atoms.intern("erlang").expect("intern erlang");
+    let process_info = atoms.intern("process_info").expect("intern process_info");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        // Tail external call: erlang:process_info/2 with X0, X1 already loaded.
+        Instruction::CallExtOnly {
+            arity: 2,
+            dest: ExtFunc {
+                module: erlang,
+                function: process_info,
+                arity: 2,
+            },
+        },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 2,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+/// Build an N-scheduler set with explicit placement (steal OFF -> fixed
+/// placement). The caller P will be pinned to scheduler 0; the target to a
+/// sibling. Defaults to N=2.
+fn two_scheds() -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
+    n_scheds(2)
+}
+
+fn n_scheds(n: usize) -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
+    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let resolver_placement = Arc::clone(&placement);
+
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        n,
+        Arc::new(move |pid: &ErlPid| {
+            *resolver_placement
+                .lock()
+                .expect("placement poisoned")
+                .get(pid)
+                .unwrap_or(&0)
+        }),
+    );
+    (set.into_schedulers(), placement)
+}
+
+/// Spawn the parked `loop/0` receiver on scheduler 1 (the target Q) and drive
+/// until it parks.
+fn spawn_target_q(
+    scheds: &mut [Scheduler],
+    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+) -> ErlPid {
+    spawn_target_on(scheds, placement, SCHED_Q)
+}
+
+/// Spawn the parked `loop/0` receiver on `target_sched` and drive until it parks.
+fn spawn_target_on(
+    scheds: &mut [Scheduler],
+    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+    target_sched: usize,
+) -> ErlPid {
+    let (module, func) = recv_loop_module(scheds[target_sched].atom_table(), "q");
+    let q = scheds[target_sched].spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    placement.lock().unwrap().insert(q.clone(), target_sched);
+    for _ in 0..16 {
+        if let RunResult::Drained = scheds[target_sched].run_one() {
+            break;
+        }
+    }
+    q
+}
+
+/// Spawn `probe/2` on scheduler 0 with `[target_pid, key]` and drive BOTH
+/// schedulers until P exits; return P's exit value (the `process_info` reply).
+fn run_probe(
+    scheds: &mut [Scheduler],
+    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+    suffix: &str,
+    target: &ErlPid,
+    key: Term,
+) -> Term {
+    let (module, func) = probe_module(scheds[SCHED_P].atom_table(), suffix);
+    let p = scheds[SCHED_P].spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![Term::pid(DreamPid::new(target.clone())), key],
+        },
+        SpawnOpts::default(),
+    );
+    placement.lock().unwrap().insert(p.clone(), SCHED_P);
+
+    // Drive EVERY scheduler: P traps (request routes to the target's home), the
+    // target's scheduler serves it (off-slot for a parked receiver) + routes the
+    // reply back, P resumes. Round-robin a bounded number of slots so the test
+    // works at any N (the target may live on any sibling).
+    for _ in 0..400 {
+        if let RunResult::Exited(pid, _, value) = scheds[SCHED_P].run_one()
+            && pid == p
+        {
+            return value;
+        }
+        for sched in scheds.iter_mut().skip(1) {
+            let _ = sched.run_one();
+        }
+    }
+    panic!("probe {suffix}: P did not exit within 400 slots (trap never resumed)");
+}
+
+fn atom_term(s: &str) -> Term {
+    Term::atom(Atom::from_utf8(s.as_bytes()).expect("ascii atom"))
+}
+
+fn is_atom_named(t: &Term, name: &str) -> bool {
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
+}
+
+/// `process_info(SiblingPid, status)` from sched 0 for a live receiver on sched 1
+/// returns `{status, waiting}` (a LAYER-6 key resolved at the owner while the
+/// target is parked). Pre-5f the sibling-owned record missed locally -> the
+/// generic BIF returned `undefined`. This is the headline correctness fix.
+#[test]
+fn process_info_status_of_sibling_returns_waiting() {
+    let (mut scheds, placement) = two_scheds();
+    let q = spawn_target_q(&mut scheds, &placement);
+
+    let result = run_probe(&mut scheds, &placement, "status", &q, atom_term("status"));
+
+    // `{status, waiting}` -- the parked receiver's scheduling state, NOT a
+    // transient `running` (the request-for-other correction) and NOT `undefined`.
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(
+                is_atom_named(&t[0], "status"),
+                "key must be `status`, got {:?}",
+                t[0]
+            );
+            assert!(
+                is_atom_named(&t[1], "waiting"),
+                "sibling receiver status must be `waiting`, got {:?} (pre-5f bug: `undefined`)",
+                t[1]
+            );
+        }
+        other => panic!("expected {{status, waiting}}, got {other:?}"),
+    }
+}
+
+/// `process_info(SiblingPid, current_function)` -- a LAYER-7 key served at the
+/// target's own slot via the shared snapshot builder. The parked `loop/0`
+/// receiver reports `{current_function, {Mod, loop, 0}}`.
+#[test]
+fn process_info_current_function_of_sibling_resolves() {
+    let (mut scheds, placement) = two_scheds();
+    let q = spawn_target_q(&mut scheds, &placement);
+
+    let result = run_probe(
+        &mut scheds,
+        &placement,
+        "curfun",
+        &q,
+        atom_term("current_function"),
+    );
+
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(is_atom_named(&t[0], "current_function"));
+            match t[1].view() {
+                // {Mod, loop, 0} -- the receiver's running function.
+                ReprView::Tuple(mfa) if mfa.len() == 3 => {
+                    assert!(
+                        is_atom_named(&mfa[1], "loop"),
+                        "fn must be `loop`, got {:?}",
+                        mfa[1]
+                    );
+                    assert!(matches!(mfa[2].view(), ReprView::Int(0)), "arity 0");
+                }
+                other => panic!("expected {{Mod, loop, 0}}, got {other:?} (pre-5f: undefined)"),
+            }
+        }
+        other => panic!("expected {{current_function, MFA}}, got {other:?}"),
+    }
+}
+
+/// `process_info(SiblingPid, message_queue_len)` -- a LAYER-6 numeric key. A
+/// freshly-parked receiver has an empty mailbox -> `{message_queue_len, 0}`.
+#[test]
+fn process_info_message_queue_len_of_sibling_resolves() {
+    let (mut scheds, placement) = two_scheds();
+    let q = spawn_target_q(&mut scheds, &placement);
+
+    let result = run_probe(
+        &mut scheds,
+        &placement,
+        "mqlen",
+        &q,
+        atom_term("message_queue_len"),
+    );
+
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(is_atom_named(&t[0], "message_queue_len"));
+            assert!(
+                matches!(t[1].view(), ReprView::Int(0)),
+                "empty mailbox -> 0, got {:?} (pre-5f: undefined)",
+                t[1]
+            );
+        }
+        other => panic!("expected {{message_queue_len, 0}}, got {other:?}"),
+    }
+}
+
+/// The LIST form `process_info(SiblingPid, [status, current_function,
+/// message_queue_len])` returns the ALWAYS_WRAP `[{Key, Value}, ...]` in request
+/// order, mixing owner-resolved layer-6 keys and target-served layer-7 keys.
+#[test]
+fn process_info_list_form_of_sibling_resolves() {
+    let (mut scheds, placement) = two_scheds();
+    let q = spawn_target_q(&mut scheds, &placement);
+
+    let key_list = Term::cons(
+        atom_term("status"),
+        Term::cons(
+            atom_term("current_function"),
+            Term::cons(atom_term("message_queue_len"), Term::nil()),
+        ),
+    );
+    let result = run_probe(&mut scheds, &placement, "list", &q, key_list);
+
+    // Decompose the proper list.
+    let mut entries = Vec::new();
+    let mut cur = result.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(h, t) => {
+                entries.push(h.clone());
+                cur = t.clone();
+            }
+            other => panic!("expected proper list, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        entries.len(),
+        3,
+        "three entries in request order, got {entries:?}"
+    );
+
+    // entry 0: {status, waiting}
+    match entries[0].view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(is_atom_named(&t[0], "status"));
+            assert!(is_atom_named(&t[1], "waiting"), "status: {:?}", t[1]);
+        }
+        other => panic!("entry 0 must be {{status, waiting}}, got {other:?}"),
+    }
+    // entry 1: {current_function, {Mod, loop, 0}}
+    match entries[1].view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(is_atom_named(&t[0], "current_function"));
+            assert!(matches!(t[1].view(), ReprView::Tuple(m) if m.len() == 3));
+        }
+        other => panic!("entry 1 must be {{current_function, MFA}}, got {other:?}"),
+    }
+    // entry 2: {message_queue_len, 0}
+    match entries[2].view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(is_atom_named(&t[0], "message_queue_len"));
+            assert!(matches!(t[1].view(), ReprView::Int(0)));
+        }
+        other => panic!("entry 2 must be {{message_queue_len, 0}}, got {other:?}"),
+    }
+}
+
+/// `process_info(SiblingPid, links)` -- a LAYER-6 list key. A freshly-parked
+/// receiver with no links reports `{links, []}` (OTP 29.0.1: `{links,[]}`).
+#[test]
+fn process_info_links_of_sibling_resolves() {
+    let (mut scheds, placement) = two_scheds();
+    let q = spawn_target_q(&mut scheds, &placement);
+
+    let result = run_probe(&mut scheds, &placement, "links", &q, atom_term("links"));
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(is_atom_named(&t[0], "links"));
+            assert!(
+                matches!(t[1].view(), ReprView::Nil),
+                "no links -> [], got {:?}",
+                t[1]
+            );
+        }
+        other => panic!("expected {{links, []}}, got {other:?} (pre-5f: undefined)"),
+    }
+}
+
+/// `process_info(SiblingPid, registered_name)` for an UNREGISTERED process is the
+/// BARE empty list `[]` (the single-key absence sentinel), NOT `{registered_name,
+/// []}` -- OTP 29.0.1 returns `[]`. Proves the single-key shape (no ALWAYS_WRAP)
+/// survives the cross-scheduler round-trip.
+#[test]
+fn process_info_registered_name_of_unregistered_sibling_is_bare_nil() {
+    let (mut scheds, placement) = two_scheds();
+    let q = spawn_target_q(&mut scheds, &placement);
+
+    let result = run_probe(
+        &mut scheds,
+        &placement,
+        "regname",
+        &q,
+        atom_term("registered_name"),
+    );
+    assert!(
+        matches!(result.view(), ReprView::Nil),
+        "unregistered registered_name is bare [], got {result:?} (pre-5f: undefined)"
+    );
+}
+
+/// `process_info(DeadSiblingPid, status)` returns `undefined` (OTP semantics):
+/// the owner's drain sees no record and replies `undefined` straight back -- it
+/// must NOT hang waiting for a serve slot that never comes (the exit-between-
+/// request-and-reply race).
+#[test]
+fn process_info_of_dead_sibling_returns_undefined() {
+    let (mut scheds, placement) = two_scheds();
+    let q = spawn_target_q(&mut scheds, &placement);
+
+    // Kill Q and drain its scheduler so it is fully gone before P asks.
+    scheds[SCHED_Q]
+        .process_table_mut()
+        .exit_process(&q, ExitReason::Normal);
+    for _ in 0..16 {
+        let _ = scheds[SCHED_Q].run_one();
+    }
+    assert!(
+        scheds[SCHED_Q].process_table().get(&q).is_none(),
+        "Q must be reaped before the probe"
+    );
+
+    let result = run_probe(&mut scheds, &placement, "dead", &q, atom_term("status"));
+    assert!(
+        is_atom_named(&result, "undefined"),
+        "process_info of a dead sibling must be `undefined`, got {result:?}"
+    );
+}
+
+/// The primitive is N-agnostic: at N=4, with P on scheduler 0 and the target on
+/// scheduler 3, `process_info(SiblingPid, status)` still routes -> serves ->
+/// replies -> resumes. Drives the routing across a larger set (the request goes
+/// to the resolved home index 3, the reply back to 0) to prove the home-index
+/// routing is not hardwired to a two-scheduler pair.
+#[test]
+fn process_info_of_sibling_resolves_at_n4() {
+    let (mut scheds, placement) = n_scheds(4);
+    let q = spawn_target_on(&mut scheds, &placement, 3);
+
+    // status (layer-6, owner-resolved while parked).
+    let status = run_probe(&mut scheds, &placement, "n4status", &q, atom_term("status"));
+    match status.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(is_atom_named(&t[0], "status"));
+            assert!(is_atom_named(&t[1], "waiting"), "status: {:?}", t[1]);
+        }
+        other => panic!("N=4 expected {{status, waiting}}, got {other:?}"),
+    }
+
+    // current_function (layer-7, served at the target's own slot on scheduler 3).
+    let curfun = run_probe(
+        &mut scheds,
+        &placement,
+        "n4curfun",
+        &q,
+        atom_term("current_function"),
+    );
+    match curfun.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(is_atom_named(&t[0], "current_function"));
+            assert!(matches!(t[1].view(), ReprView::Tuple(m) if m.len() == 3));
+        }
+        other => panic!("N=4 expected {{current_function, MFA}}, got {other:?}"),
+    }
+}

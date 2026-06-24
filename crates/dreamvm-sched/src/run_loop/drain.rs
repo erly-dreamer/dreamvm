@@ -406,8 +406,16 @@ impl Scheduler {
         let parked: Vec<dreamvm_process::PendingIntrospect> =
             proc.pending_introspect.drain(..).collect();
         for req in parked {
-            req.reply
-                .deliver(Self::frameless_introspect_reply(&req.items));
+            // K-A 5f: the frame-less fallback is built from constant atoms /
+            // empties (heap-independent), so it is safe to route cross-scheduler.
+            // Local requester -> the poll-cell; sibling requester -> its home.
+            let result = Self::frameless_introspect_reply(&req.items);
+            self.table.route_or_deliver_introspect_reply(
+                &req.requester,
+                &req.req_ref,
+                result,
+                &req.reply,
+            );
         }
     }
 
@@ -469,11 +477,134 @@ impl Scheduler {
                     let entry = match item {
                         KeyListItem::Resolved(term) => term.clone(),
                         KeyListItem::Snapshot(snap) => Self::frameless_introspect_reply(snap),
+                        // K-A 5f: pre-resolved before parking, so unreachable here;
+                        // emit `{Key, []}` defensively rather than panic.
+                        KeyListItem::OwnerResolve(key) => {
+                            Term::tuple(vec![key.clone(), Term::nil()])
+                        }
                     };
                     list = Term::cons(entry, list);
                 }
                 list
             }
+            // Pre-resolved before parking (the `IntrospectRequest` drain arm
+            // converts these to `Snapshot`/`Resolved`/concrete terms), so the
+            // reaper never sees them. Degrade to `undefined` defensively rather
+            // than panic -- a frameless target has no layer-6 value either.
+            IntrospectItems::OwnerLayer6(_) => undefined(),
+        }
+    }
+
+    /// Resolve the `KeyListItem::OwnerResolve` LAYER-6 entries of a routed
+    /// `KeyList` against THIS scheduler's table, while the target is still parked
+    /// (K-A 5f). Layer-7 `Snapshot` entries and already-`Resolved` entries pass
+    /// through untouched.
+    ///
+    /// The cross-scheduler requester carries a sibling-owned target's layer-6 keys
+    /// as `OwnerResolve` because its own table lacks that target's `Process`
+    /// record. This runs in the `IntrospectRequest` drain arm -- under the owner's
+    /// `&mut table`, BEFORE the target is woken -- so the read sees the PARKED
+    /// scheduling state (OTP's request-for-other correction,
+    /// `erl_bif_info.c:1665-1685`). After this pass the parked `PendingIntrospect`
+    /// holds only `Snapshot`/`Resolved` items, exactly what the local list path
+    /// produces, so the existing serve points handle it unchanged.
+    fn resolve_owner_layer6_keylist(
+        &mut self,
+        requester: &dreamvm_term::Pid,
+        target_pid_term: &Term,
+        list_items: Vec<dreamvm_resources::cross_sched::KeyListItem>,
+    ) -> Vec<dreamvm_resources::cross_sched::KeyListItem> {
+        use dreamvm_bif_erlang::process_info_single_key;
+        use dreamvm_resources::cross_sched::KeyListItem;
+
+        list_items
+            .into_iter()
+            .map(|item| match item {
+                KeyListItem::OwnerResolve(key) => {
+                    // ALWAYS_WRAP: `{Key, Value}` (a bare `[]` absence sentinel,
+                    // e.g. unregistered `registered_name`, becomes `{Key, []}`); a
+                    // dead/absent-target miss becomes `{Key, []}` via the Err arm.
+                    let resolved = match process_info_single_key(
+                        requester,
+                        target_pid_term.clone(),
+                        key.clone(),
+                        &mut self.table,
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => Term::tuple(vec![key.clone(), Term::nil()]),
+                    };
+                    let wrapped = match resolved.view() {
+                        ReprView::Tuple(_) => resolved,
+                        _ => Term::tuple(vec![key.clone(), resolved]),
+                    };
+                    // The reply leaves this process's arena via the cross-sched
+                    // inbox; detach off-heap ahead of any GC (flip-OFF: no-op).
+                    #[cfg(feature = "unsafe-arena")]
+                    let wrapped = wrapped.copy_into(&mut dreamvm_term::Arena::off_heap());
+                    KeyListItem::Resolved(wrapped)
+                }
+                other => other,
+            })
+            .collect()
+    }
+
+    /// Resolve a single LAYER-6 `process_info` key (`OwnerLayer6`) against THIS
+    /// scheduler's table while the target is parked, returning the BARE single-key
+    /// value (no ALWAYS_WRAP -- matching the single-key `process_info/2` shape).
+    /// A miss / dead-target maps to `undefined` (OTP's absent-value shape). Used by
+    /// the `IntrospectRequest` drain arm to answer a layer-6-only request
+    /// IMMEDIATELY (no target wake needed -- the value lives in the Process record).
+    fn resolve_owner_layer6_single(
+        &mut self,
+        requester: &dreamvm_term::Pid,
+        target_pid_term: Term,
+        key: Term,
+    ) -> Term {
+        use dreamvm_bif_erlang::process_info_single_key;
+        let value = process_info_single_key(requester, target_pid_term, key, &mut self.table)
+            .unwrap_or_else(|_| {
+                Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"))
+            });
+        #[cfg(feature = "unsafe-arena")]
+        let value = value.copy_into(&mut dreamvm_term::Arena::off_heap());
+        value
+    }
+
+    /// Route a fully-built introspection reply back to a (cross-scheduler)
+    /// requester from the owner side (K-A 5f), used by the `IntrospectRequest`
+    /// drain arm for the answers it computes IMMEDIATELY (a dead target's
+    /// `undefined`, a layer-6-only single key) -- the ones with no parked
+    /// `PendingIntrospect` / poll-cell.
+    ///
+    /// The requester routed the request here, so it is sibling-owned: route a
+    /// `CrossSchedSignal::IntrospectReply` to its home inbox, filling its
+    /// `introspect_reply_waiters` slot at that scheduler's drain. If routing fails
+    /// (no outbox -- impossible on this path -- or the requester just exited) the
+    /// reply is harmlessly dropped: an exited requester is no longer trapped.
+    fn route_introspect_reply_back(
+        &mut self,
+        requester: &dreamvm_term::Pid,
+        req_ref: &dreamvm_term::Ref,
+        result: Term,
+    ) {
+        // Sibling-owned requester (the common case -- the request routed here):
+        // route the reply to its home inbox.
+        let signal = CrossSchedSignal::IntrospectReply {
+            target: requester.clone(),
+            req_ref: req_ref.clone(),
+            result: result.clone(),
+        };
+        if self.table.try_route_cross_sched(signal) {
+            return;
+        }
+        // Self-owned requester (a co-homed edge): fill its reply slot locally so
+        // the trap resumes without an inbox round-trip.
+        if let Some(proc) = self.table.get_mut(requester.inner())
+            && let Some(slot) = proc.introspect_reply_waiters.remove(req_ref.inner())
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = Some(result);
+            self.table.pending_wakeups.push(requester.inner().clone());
         }
     }
 
@@ -563,7 +694,17 @@ impl Scheduler {
                     // saved task state without running the target.
                     items => self.serve_introspect_from_task(&pid, items),
                 };
-                req.reply.deliver(result);
+                // K-A 5f: deliver to the requester's local poll-cell (self-owned /
+                // N=1) OR route the reply back to a sibling-owned requester's home
+                // so its trapped BIF resumes. (The off-slot serve term is built
+                // from the SAVED task state, already heap-independent, so it is
+                // safe to ship cross-scheduler.)
+                self.table.route_or_deliver_introspect_reply(
+                    &req.requester,
+                    &req.req_ref,
+                    result,
+                    &req.reply,
+                );
             }
         }
     }
@@ -944,15 +1085,98 @@ impl Scheduler {
                 req_ref,
                 items,
             } => {
+                use dreamvm_resources::cross_sched::IntrospectItems;
+                let target_pid_term = Term::pid(target.clone());
                 let key = target.into_inner();
-                if let Some(proc) = self.table.get_mut(&key) {
-                    proc.pending_introspect
-                        .push(dreamvm_process::PendingIntrospect {
-                            requester,
-                            req_ref,
-                            items,
-                            reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-                        });
+
+                // A dead/absent target: OTP's `undefined` -- route it straight back
+                // (no record to read, no slot to park). Mirrors the requester-side
+                // gate (which only routes when the target is alive in the live set);
+                // this guards the exit-between-request-and-reply race (caution a).
+                if self.table.get(&key).is_none() {
+                    let undefined = Term::atom(
+                        erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"),
+                    );
+                    self.route_introspect_reply_back(&requester, &req_ref, undefined);
+                    return;
+                }
+
+                match items {
+                    // LAYER-6-only single key: resolve + reply IMMEDIATELY against
+                    // the parked Process record (no target wake; the value is fully
+                    // available now, and reading it while parked gives OTP's
+                    // request-for-other scheduling state). The reply is the BARE
+                    // single-key value.
+                    IntrospectItems::OwnerLayer6(layer6_key) => {
+                        let value = self.resolve_owner_layer6_single(
+                            &requester,
+                            target_pid_term,
+                            layer6_key,
+                        );
+                        self.route_introspect_reply_back(&requester, &req_ref, value);
+                    }
+                    // LIST form: pre-resolve the `OwnerResolve` layer-6 entries
+                    // against THIS table NOW (target still parked -> correct
+                    // scheduling state), leaving the layer-7 `Snapshot` entries for
+                    // the target's own serve slot. Then park as the local list path
+                    // does.
+                    IntrospectItems::KeyList(list_items) => {
+                        let resolved = self.resolve_owner_layer6_keylist(
+                            &requester,
+                            &target_pid_term,
+                            list_items,
+                        );
+                        if let Some(proc) = self.table.get_mut(&key) {
+                            proc.pending_introspect
+                                .push(dreamvm_process::PendingIntrospect {
+                                    requester,
+                                    req_ref,
+                                    items: IntrospectItems::KeyList(resolved),
+                                    reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+                                });
+                            self.table.pending_wakeups.push(key);
+                        }
+                    }
+                    // Pure layer-7 snapshot key (single form): park for the target's
+                    // serve slot, exactly as the local fast path does.
+                    items => {
+                        if let Some(proc) = self.table.get_mut(&key) {
+                            proc.pending_introspect
+                                .push(dreamvm_process::PendingIntrospect {
+                                    requester,
+                                    req_ref,
+                                    items,
+                                    reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+                                });
+                            self.table.pending_wakeups.push(key);
+                        }
+                    }
+                }
+            }
+
+            // K-A 5f: the cross-scheduler introspection REPLY leg. The target's
+            // owning scheduler computed the snapshot/boolean and routed it back to
+            // the requester's home (here). Fill the requester's per-`req_ref`
+            // reply slot directly -- the EXACT mechanism the `{io_reply, Ref, _}`
+            // intercept uses (`io_reply_waiters`), applied to introspection. No
+            // mailbox push: the slot is the rendezvous for the requester's trap
+            // future, which polls it on the next `resume_completed_traps` pass.
+            // A reply whose requester has since exited (its slot is gone) is a
+            // silent no-op -- the requester is no longer trapped on it. At N=1 this
+            // arm is never reached (the reply rides the in-process poll-cell).
+            CrossSchedSignal::IntrospectReply {
+                target,
+                req_ref,
+                result,
+            } => {
+                let key = target.into_inner();
+                if let Some(proc) = self.table.get_mut(&key)
+                    && let Some(slot) = proc.introspect_reply_waiters.remove(req_ref.inner())
+                    && let Ok(mut guard) = slot.lock()
+                {
+                    *guard = Some(result);
+                    // Wake the requester so `resume_completed_traps` polls its
+                    // now-resolvable trap promptly (the requester is `TrapWaiting`).
                     self.table.pending_wakeups.push(key);
                 }
             }

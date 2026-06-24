@@ -1816,6 +1816,28 @@ pub struct Process {
     /// by `receive {io_reply, MRef, Reply} -> Reply end`.
     pub io_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<Term>>>>,
 
+    /// Pending cross-scheduler `process_info` / `check_process_code` reply
+    /// waiters (the N>1 request/reply RESUME leg, K-A 5f).
+    ///
+    /// When this process introspects a SIBLING-owned target
+    /// (`process_info(OtherPid, Key)` where `OtherPid` is homed on another
+    /// scheduler), the request cannot be parked directly onto the target (it
+    /// lives in a different `ProcessTable`). Instead the requesting BIF mints a
+    /// `req_ref`, registers a shared `Arc<Mutex<Option<Term>>>` reply slot here
+    /// keyed by that ref, routes a `CrossSchedSignal::IntrospectRequest` to the
+    /// target's home, and traps. The target's owning scheduler computes the
+    /// snapshot at the target's serve point and routes a
+    /// `CrossSchedSignal::IntrospectReply { target: requester, req_ref, result }`
+    /// back to THIS scheduler, whose drain fills this slot. The trap future polls
+    /// the slot on each `resume_completed_traps` pass and resolves once filled.
+    ///
+    /// This is the exact mechanism `io_reply_waiters` uses for the synchronous
+    /// io_request round-trip, applied to the cross-scheduler introspection
+    /// request/reply. At N=1 the map is never populated: the target is
+    /// self-owned, so the request parks directly onto it and the reply rides the
+    /// in-process `IntrospectReply` poll-cell (the inbox hop is elided).
+    pub introspect_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<Term>>>>,
+
     /// In-flight async-BIF future parked on this process.
     ///
     /// `Some` iff `status == ProcessStatus::TrapWaiting`. Installed by the
@@ -2161,6 +2183,7 @@ impl Process {
             group_leader: None,
             io_opts: HashMap::new(),
             io_reply_waiters: HashMap::new(),
+            introspect_reply_waiters: HashMap::new(),
             pending_trap: None,
             pending_apply_fun: Vec::new(),
             rand_state: None,

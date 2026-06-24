@@ -13453,16 +13453,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // byte-identical.
             #[cfg(feature = "unsafe-arena")]
             let result = result.copy_into(&mut dreamvm_term::Arena::off_heap());
-            // Deliver to the requester's trap cell (N=1 on-thread transport).
-            // No explicit wakeup needed: `resume_completed_traps` polls EVERY
-            // TrapWaiting process with a pending_trap at every slot boundary
-            // (it scans `iter_pids`, independent of the wakeup list), so the
-            // requester's trap resolves on the next slot. Pushing the requester
-            // onto `wakeups` would risk waking a `TrapWaiting` process out of
-            // band, which the K1 trap contract forbids (only
-            // `resume_completed_traps` exits `TrapWaiting`). `req.requester` is
-            // carried for the N>1 mailbox reply route (R6); unused on this path.
-            req.reply.deliver(result);
+            // K-A 5f: deliver to the requester. For a SELF-OWNED requester (every
+            // N=1 case, and a same-scheduler N>1 pair) this fills the request's
+            // in-process `IntrospectReply` poll-cell -- byte-identical to the
+            // pre-5f path. No explicit wakeup needed there: `resume_completed_traps`
+            // polls EVERY TrapWaiting process with a pending_trap at every slot
+            // boundary (it scans `iter_pids`, independent of the wakeup list), so
+            // the requester's trap resolves on the next slot; pushing it onto
+            // `wakeups` would risk waking a `TrapWaiting` process out of band, which
+            // the K1 trap contract forbids.
+            //
+            // For a SIBLING-OWNED requester (N>1 cross-scheduler introspect) the
+            // local poll-cell is unobservable across threads, so the helper routes
+            // a `CrossSchedSignal::IntrospectReply` to the requester's home, whose
+            // drain fills its `introspect_reply_waiters` slot and wakes it. The
+            // off-heap-detached `result` survives the inbox hop.
+            ctx.table.route_or_deliver_introspect_reply(
+                &req.requester,
+                &req.req_ref,
+                result,
+                &req.reply,
+            );
         }
     }
 
@@ -13602,109 +13613,185 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             _ => None,
         };
 
-        // For the SINGLE-key form, classify now: a layer-6 key returns `None`
-        // (-> generic BIF, OTP's fast/slow split). The list form defers until
-        // after the alive check (it resolves its layer-6 keys against the
-        // parked target).
-        let single_item = if list_keys.is_none() {
-            Some(key_term_to_snapshot_item(&key_term)?)
-        } else {
-            None
-        };
-
         let caller = self.process.pid.clone();
+        let target_pid_term = self.process.x_regs[0].clone();
         let ctx = self.proc_ctx.as_deref_mut()?;
-        // Only trap for a live LOCAL target. A dead/exiting/unknown target
-        // falls through so the generic BIF returns OTP's `undefined`.
-        if !ctx.table.is_alive(&target_erl) {
+
+        // Locality decides the whole strategy (K-A 5f). A LOCAL target's record
+        // is in THIS table, so layer-6 keys are read here and the request parks
+        // directly onto the target (the N=1 fast path -- byte-identical, no outbox
+        // installed). A SIBLING-owned target's record lives in another scheduler's
+        // table, so layer-6 keys must be carried to the owner (`OwnerLayer6` /
+        // `OwnerResolve`) and the request routed cross-scheduler, with the reply
+        // resumed via a `introspect_reply_waiters` slot (the io_reply mechanism).
+        let target_is_local = ctx.table.home_is_local(&target_erl);
+
+        if target_is_local {
+            // ---- LOCAL target (every N=1 case + a co-homed N>1 pair) ----
+            // Only trap for a live target; a dead/exiting/unknown target falls
+            // through so the generic BIF returns OTP's `undefined`.
+            if !ctx.table.is_alive(&target_erl) {
+                return None;
+            }
+            // Single-key: a layer-6 key returns `None` -> generic BIF reads the
+            // local table (OTP's fast/slow split). A layer-7 key parks a Snapshot.
+            let single_item = if list_keys.is_none() {
+                Some(key_term_to_snapshot_item(&key_term)?)
+            } else {
+                None
+            };
+            // Build the parked items. The LIST form resolves its LAYER-6 keys HERE,
+            // against the still-parked target, so scheduling-state-dependent keys
+            // (e.g. `status`) observe the parked state -- NOT the transient
+            // `running` the target's serve slot would show (OTP `erl_bif_info.c`
+            // request-for-other correction). Layer-7 SNAPSHOT keys are parked for
+            // the serve point to fill against the target's live `ProcessImpl`.
+            let items = match (single_item, list_keys) {
+                (Some(item), _) => item,
+                (None, Some(keys)) => {
+                    use dreamvm_bif_erlang::process_info_single_key;
+                    use dreamvm_resources::cross_sched::KeyListItem;
+                    let mut list_items: Vec<KeyListItem> = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        if let Some(snap) = key_term_to_snapshot_item(&key) {
+                            list_items.push(KeyListItem::Snapshot(snap));
+                        } else {
+                            // Layer-6 key: resolve against the parked target now.
+                            // ALWAYS_WRAP: a bare `[]` (single-key absence
+                            // sentinel) becomes `{Key, []}`.
+                            let resolved = match process_info_single_key(
+                                &caller,
+                                target_pid_term.clone(),
+                                key.clone(),
+                                ctx.table,
+                            ) {
+                                Ok(v) => v,
+                                Err(_) => Term::tuple(vec![key.clone(), Term::nil()]),
+                            };
+                            let wrapped = match resolved.view() {
+                                ReprView::Tuple(_) => resolved,
+                                _ => Term::tuple(vec![key.clone(), resolved]),
+                            };
+                            #[cfg(feature = "unsafe-arena")]
+                            let wrapped = wrapped.copy_into(&mut dreamvm_term::Arena::off_heap());
+                            list_items.push(KeyListItem::Resolved(wrapped));
+                        }
+                    }
+                    IntrospectItems::KeyList(list_items)
+                }
+                (None, None) => return None,
+            };
+
+            let req_ref = mint_introspect_ref(&self.process.pid);
+            let reply = dreamvm_resources::cross_sched::IntrospectReply::new();
+            let requester = self.process.pid.clone();
+            if let Some(target_proc) = ctx.table.get_mut(&target_erl) {
+                target_proc
+                    .pending_introspect
+                    .push(dreamvm_process::PendingIntrospect {
+                        requester,
+                        req_ref,
+                        items,
+                        reply: reply.clone(),
+                    });
+                ctx.wakeups.push(target_erl);
+            } else {
+                // Lost the race (alive a moment ago, gone now): no trap, fall
+                // through to the generic BIF (-> undefined).
+                return None;
+            }
+            return Some(self.park_on_introspect_reply_cell(reply, is_tail));
+        }
+
+        // ---- SIBLING-owned target (N>1 cross-scheduler request) ----
+        // The target's record is on another scheduler. Trap only for a live
+        // sibling target (consult the node-global live set, the same source
+        // `is_process_alive/1` uses); a dead/remote-node/unknown target falls
+        // through so the generic BIF returns OTP's `undefined`.
+        if !ctx.table.is_alive_observed(&target_erl) {
             return None;
         }
 
-        // Build the request items. The single-key form carries the classified
-        // snapshot item directly. The LIST form resolves its LAYER-6 keys HERE,
-        // against the still-parked target, so scheduling-state-dependent keys
-        // (e.g. `status`) observe the parked state -- NOT the transient
-        // `running` the target's serve slot would show (OTP `erl_bif_info.c`
-        // applies the same request-for-other correction). The layer-7 SNAPSHOT
-        // keys are carried as `Snapshot` markers for the serve point to fill
-        // against the target's live `ProcessImpl`.
-        let items = match (single_item, list_keys) {
-            (Some(item), _) => item,
-            (None, Some(keys)) => {
-                use dreamvm_bif_erlang::process_info_single_key;
-                use dreamvm_resources::cross_sched::KeyListItem;
-                let target_pid_term = self.process.x_regs[0].clone();
+        // Build the routed items. Layer-7 keys ride as `Snapshot` (served at the
+        // target's slot); layer-6 keys ride as `OwnerLayer6` (single) /
+        // `OwnerResolve` (list element) for the owner to resolve against ITS table
+        // while the target is parked.
+        use dreamvm_resources::cross_sched::KeyListItem;
+        let items = match list_keys {
+            None => match key_term_to_snapshot_item(&key_term) {
+                Some(snap) => snap,
+                // Layer-6 single key -> resolved by the owner, replied bare.
+                None => IntrospectItems::OwnerLayer6(key_term.clone()),
+            },
+            Some(keys) => {
                 let mut list_items: Vec<KeyListItem> = Vec::with_capacity(keys.len());
                 for key in keys {
-                    if let Some(snap) = key_term_to_snapshot_item(&key) {
-                        list_items.push(KeyListItem::Snapshot(snap));
-                    } else {
-                        // Layer-6 key: resolve against the parked target now.
-                        // ALWAYS_WRAP: a bare `[]` (single-key absence sentinel,
-                        // e.g. unregistered `registered_name`) becomes `{Key, []}`.
-                        let resolved = match process_info_single_key(
-                            &caller,
-                            target_pid_term.clone(),
-                            key.clone(),
-                            ctx.table,
-                        ) {
-                            Ok(v) => v,
-                            Err(_) => Term::tuple(vec![key.clone(), Term::nil()]),
-                        };
-                        let wrapped = match resolved.view() {
-                            ReprView::Tuple(_) => resolved,
-                            _ => Term::tuple(vec![key.clone(), resolved]),
-                        };
-                        // Flip-ON: the layer-6 read shares the target's arena
-                        // cells; the request outlives this slot (parked onto the
-                        // target). Detach off-heap so the carried term survives
-                        // the target's GC. Flip-OFF: no-op-shaped deep copy.
-                        #[cfg(feature = "unsafe-arena")]
-                        let wrapped = wrapped.copy_into(&mut dreamvm_term::Arena::off_heap());
-                        list_items.push(KeyListItem::Resolved(wrapped));
+                    match key_term_to_snapshot_item(&key) {
+                        Some(snap) => list_items.push(KeyListItem::Snapshot(snap)),
+                        None => list_items.push(KeyListItem::OwnerResolve(key)),
                     }
                 }
                 IntrospectItems::KeyList(list_items)
             }
-            // Unreachable: `single_item` is `Some` iff `list_keys` is `None`.
-            (None, None) => return None,
         };
 
-        // Mint a correlation ref (same 3-word shape as erlang:make_ref/0).
-        let req_ref = {
-            let counter = dreamvm_term::next_ref_counter();
-            let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-            let node = self.process.pid.inner().node().clone();
-            let r = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
-                .expect("3-word ids array is a valid ref");
-            dreamvm_term::Ref::new(r)
-        };
-
-        // Create the reply cell; the trap future polls it, the serve point fills
-        // it. Park the request onto the target (N=1 direct: inbox hop elided).
-        let reply = dreamvm_resources::cross_sched::IntrospectReply::new();
+        let req_ref = mint_introspect_ref(&self.process.pid);
         let requester = self.process.pid.clone();
-        if let Some(target_proc) = ctx.table.get_mut(&target_erl) {
-            target_proc
-                .pending_introspect
-                .push(dreamvm_process::PendingIntrospect {
-                    requester,
-                    req_ref,
-                    items,
-                    reply: reply.clone(),
-                });
-            // Wake the target so it gets a slot to serve the request.
-            ctx.wakeups.push(target_erl);
+
+        // Register the requester-side reply slot (the io_reply mechanism), keyed by
+        // req_ref. The owner serve point routes a `CrossSchedSignal::IntrospectReply`
+        // back; this scheduler's drain fills the slot; the trap future resolves.
+        let slot: std::sync::Arc<std::sync::Mutex<Option<Term>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        if let Some(self_proc) = ctx.table.get_mut(caller.inner()) {
+            self_proc
+                .introspect_reply_waiters
+                .insert(req_ref.inner().clone(), std::sync::Arc::clone(&slot));
         } else {
-            // Lost the race (alive a moment ago, gone now): no trap, fall
-            // through to the generic BIF (-> undefined).
+            // The caller is mid-dispatch so it must be in its own table; if not,
+            // bail to the generic BIF rather than trap with no resume path.
             return None;
         }
 
-        // Build the trap future: it resolves once the serve point fills the
-        // reply cell. Polled each slot by `resume_completed_traps` with a noop
-        // waker; a filled cell is observed on the next poll (the landed trap
-        // substrate -- no real waker wiring needed).
+        // Route the request to the target's home. If routing fails (no outbox /
+        // raced away), drop the slot and fall through to the generic BIF.
+        let routed = ctx.table.try_route_cross_sched(
+            dreamvm_resources::cross_sched::CrossSchedSignal::IntrospectRequest {
+                target: dreamvm_term::Pid::new(target_erl.clone()),
+                requester: requester.clone(),
+                req_ref: req_ref.clone(),
+                items,
+            },
+        );
+        if !routed {
+            if let Some(self_proc) = ctx.table.get_mut(caller.inner()) {
+                self_proc.introspect_reply_waiters.remove(req_ref.inner());
+            }
+            return None;
+        }
+
+        Some(self.park_on_introspect_slot(slot, is_tail))
+    }
+
+    /// Park the `process_info` BIF on a LOCAL introspect reply cell (the N=1 /
+    /// co-homed path): the trap future resolves once the target's serve point
+    /// fills the [`IntrospectReply`] cell.
+    ///
+    /// Routes through the canonical `bif_trap_step`: non-tail parks at `ip + 1`;
+    /// tail pops the caller frame and restores its `return_ip` (or routes a
+    /// top-level / sentinel-caller tail through `APPLY_FUN_RETURN_SENTINEL`).
+    /// Hardcoding the sentinel for EVERY tail call is only correct when the
+    /// trapping call is the process's top-level tail; a tail-position
+    /// `process_info(OtherPid, _)` inside a helper called from a deeper frame has
+    /// a REAL caller frame to resume into (the `proc_lib:translate_initial_call/1`
+    /// crash this avoids).
+    fn park_on_introspect_reply_cell(
+        &mut self,
+        reply: dreamvm_resources::cross_sched::IntrospectReply,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        // Polled each slot by `resume_completed_traps` with a noop waker; a filled
+        // cell is observed on the next poll (the landed trap substrate).
         let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
             std::future::poll_fn(move |_cx| match reply.take() {
                 Some(result) => std::task::Poll::Ready(Ok(result)),
@@ -13712,21 +13799,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             })
             .await
         });
+        self.bif_trap_step(trap_future, is_tail)
+    }
 
-        // Route through the canonical `bif_trap_step`: non-tail parks at
-        // `ip + 1`; tail pops the caller frame and restores its `return_ip`
-        // (or routes a top-level / sentinel-caller tail through the
-        // `APPLY_FUN_RETURN_SENTINEL` terminal). Hardcoding the sentinel for
-        // EVERY tail call -- as this did before -- is only correct when the
-        // trapping call is the process's top-level tail. A tail-position
-        // `process_info(OtherPid, _)` inside a helper called from a deeper
-        // frame (e.g. `proc_lib:get_dictionary` -> `get_process_info` ->
-        // `proc_info` -> `process_info`, all tail) has a REAL caller frame to
-        // resume into; the sentinel would set `task.interp.ip = usize::MAX` and
-        // fault `InstructionPointerOutOfRange` on the resume slot. This is the
-        // exact crash `proc_lib:translate_initial_call/1` triggered on any
-        // non-self pid.
-        Some(self.bif_trap_step(trap_future, is_tail))
+    /// Park the `process_info` BIF on a CROSS-SCHEDULER reply slot (the N>1
+    /// sibling-target path, K-A 5f): the trap future resolves once the owner's
+    /// `CrossSchedSignal::IntrospectReply` drain fills this requester-side
+    /// `introspect_reply_waiters` slot. Same `bif_trap_step` tail-vs-non-tail
+    /// discipline as [`Self::park_on_introspect_reply_cell`]; only the reply
+    /// transport differs (an `Arc<Mutex<Option<Term>>>` slot vs. the in-process
+    /// poll-cell) -- exactly mirroring the `io_reply_waiters` round-trip.
+    fn park_on_introspect_slot(
+        &mut self,
+        slot: std::sync::Arc<std::sync::Mutex<Option<Term>>>,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
+            std::future::poll_fn(move |_cx| {
+                match slot.lock().expect("introspect reply slot poisoned").take() {
+                    Some(result) => std::task::Poll::Ready(Ok(result)),
+                    None => std::task::Poll::Pending,
+                }
+            })
+            .await
+        });
+        self.bif_trap_step(trap_future, is_tail)
     }
 
     /// Try the `erlang:check_process_code/{2,3}` intercept (R1 -- the relup
@@ -21514,6 +21611,14 @@ fn serve_introspect_items(
         // Degrade to `[]` rather than panic on user-facing infrastructure
         // (resilience.md) if a future path ever routes it here.
         IntrospectItems::KeyList(_) => return Term::nil(),
+        // K-A 5f: a single LAYER-6 key routed to a sibling owner is resolved at
+        // the owner's `IntrospectRequest` drain arm (against the parked Process
+        // record) and replied IMMEDIATELY -- it is never parked, so it never
+        // reaches this layer-7-only term builder. Degrade to `[]` rather than
+        // panic if a future path ever routes it here (resilience.md).
+        IntrospectItems::OwnerLayer6(layer6_key) => {
+            return Term::tuple(vec![layer6_key.clone(), Term::nil()]);
+        }
     };
     process_info_self_exec_state(&key, state).unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
 }
@@ -21528,6 +21633,17 @@ fn serve_introspect_items(
 /// and so must route through the introspection signal": shared by the
 /// single-key cross-process intercept and the [`serve_introspect_key_list`]
 /// LIST-form serve point (DT-CT-3), so the two paths classify keys identically.
+/// Mint a fresh correlation ref for a cross-process introspection request (the
+/// same 3-word shape as `erlang:make_ref/0`). Used as both the parked request's
+/// `req_ref` and the requester-side `introspect_reply_waiters` slot key.
+fn mint_introspect_ref(self_pid: &Pid) -> dreamvm_term::Ref {
+    let counter = dreamvm_term::next_ref_counter();
+    let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+    let node = self_pid.inner().node().clone();
+    let r = erly_symbols::Ref::new(node, 0, &[lo, hi, 0]).expect("3-word ids array is a valid ref");
+    dreamvm_term::Ref::new(r)
+}
+
 fn key_term_to_snapshot_item(
     key: &Term,
 ) -> Option<dreamvm_resources::cross_sched::IntrospectItems> {
@@ -21590,6 +21706,11 @@ fn serve_introspect_key_list(
         let entry = match item {
             KeyListItem::Snapshot(snap) => serve_introspect_items(snap, state),
             KeyListItem::Resolved(term) => term.clone(),
+            // K-A 5f: `OwnerResolve` layer-6 entries are pre-resolved to
+            // `Resolved` by the owner's `IntrospectRequest` drain arm before the
+            // request is parked, so the serve point never sees one. Emit the raw
+            // key wrapped as `{Key, []}` defensively rather than panic.
+            KeyListItem::OwnerResolve(key) => Term::tuple(vec![key.clone(), Term::nil()]),
         };
         entries.push(entry);
     }
@@ -21700,6 +21821,9 @@ fn serve_introspect_items_hibernate_aware(
                     KeyListItem::Resolved(term) => term.clone(),
                     KeyListItem::Snapshot(snap) => hibernated_introspect_override(snap)
                         .unwrap_or_else(|| serve_introspect_items(snap, state)),
+                    // K-A 5f: pre-resolved at the owner drain before parking;
+                    // unreachable here. Emit `{Key, []}` defensively.
+                    KeyListItem::OwnerResolve(key) => Term::tuple(vec![key.clone(), Term::nil()]),
                 })
                 .collect();
             let mut list = Term::nil();
