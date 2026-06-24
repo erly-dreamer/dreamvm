@@ -760,6 +760,13 @@ impl Scheduler {
         // a different scheduler than the alias owner dropped the message,
         // crashing parallel protocol consolidation in `mix compile` at N>1.
         table.set_alias_registry(self.table.alias_registry_handle());
+        // Join the primary's node-global LIVE-PID set (K-A chunk 5f). A pid homed
+        // on / stolen onto a sibling is absent from the caller's per-scheduler
+        // process map, so a bare `is_process_alive` read reports a false `false`.
+        // Sharing the set lets a cross-scheduler liveness query (OTP's logger
+        // asserts `is_process_alive(OlpPid)` on every log event) see every live
+        // node-local pid regardless of which scheduler owns it.
+        table.set_live_set(self.table.live_set_handle());
         // A never-driven placeholder owner pid for the sibling's controllers
         // slot: the real AC lives on the primary scheduler's table, so this
         // sibling AC is never invoked. Spawn from the shared generator so the

@@ -359,7 +359,6 @@ fn run(cmd: &mut Command, who: &str) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_logger_handler_runtime_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_logger_handler_runtime_matches_otp requires mise OTP 29.0.1");

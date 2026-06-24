@@ -63,6 +63,7 @@ use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 use crate::alias_registry::SharedAliasRegistry;
+use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
 use crate::process::{ExitStatusReason, Process, ProcessStatus, SeqTraceToken, SpawnOpts};
@@ -1213,6 +1214,27 @@ pub struct ProcessTable {
     /// - A target may hold at most one registered name at a time.
     name_registry: SharedNameRegistry,
 
+    /// Node-global set of live (created, not-yet-exited) local-node pids
+    /// (K-A chunk 5f query-BIF follow-up).
+    ///
+    /// `erlang:is_process_alive/1` answers a node-wide question -- does this pid
+    /// name a process that exists and has not exited? At N>1 the target may be
+    /// homed on / stolen onto a SIBLING scheduler, so the caller's per-scheduler
+    /// `processes` map has no record of it and the bare liveness read reports a
+    /// false negative for a genuinely-live process. OTP's `logger_h_common:log/2`
+    /// asserts `true = is_process_alive(OlpPid)` on every log event, so that false
+    /// negative kills the logger handler under load at the N=CPU default.
+    ///
+    /// Unlike a pid (whose home is encoded so signals route cross-scheduler), this
+    /// BIF is a synchronous query -- a node-global set serves the boolean answer
+    /// with O(1) reads (`is_alive_observed` consults it for a sibling-owned pid)
+    /// without the cross-scheduler request/reply RESUME primitive. Inserted at
+    /// spawn, removed at exit; migration leaves the entry in place (the process is
+    /// still alive, just relocating). At N=1 the single table owns its own set and
+    /// the answer is byte-identical. `Scheduler::new_sibling` installs the
+    /// primary's handle so every table reads/writes one shared set under the lock.
+    live_set: SharedLiveSet,
+
     /// Per-node timer wheel backing `erlang:start_timer/3,4`,
     /// `erlang:cancel_timer/1,2`, and `erlang:read_timer/1,2`.
     ///
@@ -1367,6 +1389,7 @@ impl ProcessTable {
             dist_spawn_reply_state: HashMap::new(),
             dist_spawn_abandoned: std::collections::HashSet::new(),
             name_registry: crate::name_registry::new_shared(),
+            live_set: crate::live_set::new_shared(),
             timers: TimerWheel::new(),
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             max_processes: Self::DEFAULT_MAX_PROCESSES,
@@ -1415,6 +1438,7 @@ impl ProcessTable {
             dist_spawn_reply_state: HashMap::new(),
             dist_spawn_abandoned: std::collections::HashSet::new(),
             name_registry: crate::name_registry::new_shared(),
+            live_set: crate::live_set::new_shared(),
             timers,
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             max_processes: Self::DEFAULT_MAX_PROCESSES,
@@ -2659,6 +2683,15 @@ impl ProcessTable {
 
         self.processes.insert(erl_pid.clone(), process);
 
+        // Record the pid in the node-global live set (K-A chunk 5f), so a
+        // cross-scheduler `is_process_alive` sees it even when it is later homed
+        // on / stolen onto a sibling. Removed at exit; migration leaves it in
+        // place. The pid is local-node (minted from this node's generator).
+        self.live_set
+            .write()
+            .expect("live set poisoned")
+            .insert(erl_pid.clone());
+
         // Inherit group leader from the parent at spawn time
         // (`erl_create_process` in OTP sets `child->group_leader =
         // parent->group_leader`). A child whose parent has no GL set
@@ -2901,7 +2934,43 @@ impl ProcessTable {
     /// (`is_process_alive_1`, the `ERTS_PSFLG_SIG_Q` trap-out branch).
     pub fn is_alive_observed(&self, pid: &ErlPid) -> bool {
         let Some(proc) = self.get(pid) else {
-            return false;
+            // Not in THIS scheduler's table. At N>1 a genuinely-live process may
+            // be homed on / stolen onto a sibling, so its `Process` record is
+            // absent here. Consult the node-global live set for a LOCAL-node pid
+            // (K-A chunk 5f): it holds every created-not-yet-exited local pid
+            // regardless of home scheduler, and `is_process_alive` only needs the
+            // boolean existence answer. A remote-node pid is never in the set
+            // (it gates on local-node membership) -- it stays `false` here, which
+            // matches OTP's net result when the dist query cannot reach it; true
+            // remote liveness is the separate distribution path, untouched.
+            //
+            // The sibling-owned process is alive in the only sense this BIF asks
+            // about (it exists and has not exited). We cannot read the sibling's
+            // signal queue to apply the queued-fatal-exit refinement cross-thread;
+            // that refinement only changes the answer in the narrow self-observed
+            // race window (a linked parent just exited and the doomed peer has not
+            // drained the link-exit). The owner scheduler still drains that exit
+            // and removes the pid from the set, so the steady-state answer
+            // converges; serving the live boolean here is the correct, hot-path
+            // answer for a sibling-owned pid.
+            //
+            // At N=1 every local pid is self-owned and present in `processes`, so
+            // this arm is never taken -- the answer is byte-identical to before.
+            if pid.node() != self.local_node() {
+                return false;
+            }
+            // Normalize to the local-key shape before the set lookup, the same
+            // way `get` does: the live set is keyed under the generator's
+            // creation (every `spawn_impl` pid), so a sibling-owned local pid
+            // that round-tripped over distribution (carrying a live EPMD
+            // creation) must be re-minted to hit. A non-round-tripped local pid
+            // is returned borrowed unchanged (no allocation on the hot path).
+            let key = self.localize_pid_for_lookup(pid);
+            return self
+                .live_set
+                .read()
+                .expect("live set poisoned")
+                .contains(&key);
         };
         if !self.is_alive(pid) {
             return false;
@@ -4007,6 +4076,15 @@ impl ProcessTable {
             .expect("alias registry poisoned")
             .remove_owned_by(pid);
 
+        // Drop the pid from the node-global live set (K-A chunk 5f): the process
+        // has exited, so a cross-scheduler `is_process_alive` must now answer
+        // `false`. This pairs with the spawn-time insert; migration never touches
+        // the set, so only a real exit clears it.
+        self.live_set
+            .write()
+            .expect("live set poisoned")
+            .remove(pid);
+
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
             proc.status = ProcessStatus::Exited;
@@ -4098,6 +4176,14 @@ impl ProcessTable {
             .write()
             .expect("alias registry poisoned")
             .remove_owned_by(pid);
+
+        // Drop the pid from the node-global live set (K-A chunk 5f), same as
+        // exit_process: the process is gone, so cross-scheduler liveness must
+        // answer `false`.
+        self.live_set
+            .write()
+            .expect("live set poisoned")
+            .remove(pid);
 
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
@@ -4298,6 +4384,26 @@ impl ProcessTable {
     /// single table keeps the registry it was constructed with).
     pub fn set_alias_registry(&mut self, registry: SharedAliasRegistry) {
         self.alias_table = registry;
+    }
+
+    /// Clone the shared node-global live-pid set handle (K-A chunk 5f).
+    ///
+    /// `Scheduler::new_sibling` installs the primary's handle into each sibling
+    /// table via [`Self::set_live_set`] so all N tables share one live set, and a
+    /// cross-scheduler `is_process_alive` sees every node-local pid regardless of
+    /// home scheduler. Also exposed for tests asserting the share is real.
+    pub fn live_set_handle(&self) -> SharedLiveSet {
+        Arc::clone(&self.live_set)
+    }
+
+    /// Replace this table's live-set handle with a shared one.
+    ///
+    /// Called once at sibling construction, before any BEAM code runs, so the
+    /// freshly-created sibling table joins the primary's node-global live set
+    /// instead of keeping its own empty one. A no-op-equivalent at N=1 (the
+    /// single table keeps the set it was constructed with).
+    pub fn set_live_set(&mut self, live_set: SharedLiveSet) {
+        self.live_set = live_set;
     }
 
     // -----------------------------------------------------------------------
@@ -5730,6 +5836,46 @@ mod tests {
         assert!(
             !t.contains(&pid),
             "exited process must be removed from table"
+        );
+    }
+
+    /// The node-global live set is the cross-scheduler liveness view (K-A chunk
+    /// 5f): two tables sharing one set must both observe a pid spawned on either
+    /// of them as alive, and an exit on the owner must clear it for both. This is
+    /// the table-level unit behind `is_alive_observed`'s sibling-owned arm; the
+    /// end-to-end two-scheduler proof lives in
+    /// `dreamvm-sched/tests/cross_sched_is_process_alive.rs`.
+    #[test]
+    fn live_set_is_node_global_across_shared_tables() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        // A sibling table sharing the owner's pid generator + live set, the way
+        // `Scheduler::new_sibling` wires it.
+        let mut sibling = ProcessTable::with_arc_pid_gen(owner.arc_pid_gen(), Arc::clone(&atoms));
+        sibling.set_live_set(owner.live_set_handle());
+        assert!(
+            Arc::ptr_eq(&owner.live_set_handle(), &sibling.live_set_handle()),
+            "owner and sibling must share one node-global live set"
+        );
+
+        // Spawn on the owner. It is absent from the sibling's `processes` map, so
+        // the sibling resolves liveness through the shared set.
+        let pid = owner.spawn(SpawnOpts::default());
+        assert!(
+            sibling.get(&pid).is_none(),
+            "the pid is homed on the owner, absent from the sibling's table"
+        );
+        assert!(
+            sibling.is_alive_observed(&pid),
+            "a live process homed on the owner must read alive from the sibling \
+             via the shared live set"
+        );
+
+        // Exit on the owner clears the shared set; the sibling now sees it dead.
+        owner.exit_process(&pid, ExitReason::Normal);
+        assert!(
+            !sibling.is_alive_observed(&pid),
+            "after the owner exits the process, the sibling must read it dead"
         );
     }
 
