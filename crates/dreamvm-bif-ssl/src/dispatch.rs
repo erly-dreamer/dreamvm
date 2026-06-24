@@ -21,9 +21,10 @@ use erly_symbols::Atom;
 use crate::tls::{
     bif_accept_1_shim, bif_accept_2_shim, bif_append_cipher_suites_2_shim,
     bif_cipher_suites_2_shim, bif_cipher_suites_3_shim, bif_clear_pem_cache_0_shim,
-    bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim, bif_connection_information_1_shim,
-    bif_connection_information_2_shim, bif_controlling_process_2_shim, bif_eccs_0_shim,
-    bif_eccs_1_shim, bif_export_key_materials_4_shim, bif_format_error_1_shim, bif_getopts_2_shim,
+    bif_close_1_shim, bif_close_2_shim, bif_connect_3_shim, bif_connect_4_shim,
+    bif_connection_information_1_shim, bif_connection_information_2_shim,
+    bif_controlling_process_2_shim, bif_eccs_0_shim, bif_eccs_1_shim,
+    bif_export_key_materials_4_shim, bif_format_error_1_shim, bif_getopts_2_shim,
     bif_getstat_1_shim, bif_getstat_2_shim, bif_groups_0_shim, bif_groups_1_shim,
     bif_handshake_1_shim, bif_handshake_2_shim, bif_handshake_3_shim, bif_handshake_cancel_1_shim,
     bif_handshake_continue_2_shim, bif_handshake_continue_3_shim, bif_listen_2_shim,
@@ -253,6 +254,17 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: CLOSE_COST,
         func: bif_close_1_shim,
+    },
+    // ssl:close/2 -- OTP 29 arity-2 close with timeout or downgrade arg.
+    // Timeout form (infinity | non-neg integer): close immediately, return ok.
+    // Downgrade form ({Pid, Timeout}): return {error, notsup} (no gen_statem).
+    // OTP: lib/ssl/src/ssl.erl:close/2.
+    BifEntry {
+        module: "ssl",
+        function: "close",
+        arity: 2,
+        cost: CLOSE_COST,
+        func: bif_close_2_shim,
     },
     BifEntry {
         module: "ssl",

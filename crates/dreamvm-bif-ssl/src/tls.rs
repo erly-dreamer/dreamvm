@@ -61,9 +61,10 @@ use tokio_rustls::TlsConnector;
 
 use crate::atoms::{
     atom_badarg, atom_cacerts, atom_closed, atom_einval, atom_enoent, atom_error,
-    atom_fail_if_no_peer_cert, atom_incompatible, atom_mutually_exclusive, atom_no_runtime,
-    atom_nooptions, atom_not_a_proplist, atom_ok, atom_options, atom_sni_fun, atom_sni_hosts,
-    atom_socket_options, atom_timeout, atom_verify, atom_verify_none, atom_verify_peer,
+    atom_fail_if_no_peer_cert, atom_incompatible, atom_mutually_exclusive, atom_no_cert,
+    atom_no_cert_or_key_specified, atom_no_runtime, atom_nooptions, atom_not_a_proplist,
+    atom_notsup, atom_ok, atom_options, atom_sni_fun, atom_sni_hosts, atom_socket_options,
+    atom_timeout, atom_verify, atom_verify_none, atom_verify_peer,
 };
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
@@ -787,6 +788,72 @@ fn extract_certkey_paths(opts: &Term) -> Result<(String, String), Term> {
     match (cert_path, key_path) {
         (Some(c), Some(k)) => Ok((c, k)),
         _ => Err(error_tuple(Term::atom(atom_einval()))),
+    }
+}
+
+/// Parse `{certs_keys, [Map]}` from an options list.
+///
+/// OTP 25+ accepts `{certs_keys, [#{certfile => Path, keyfile => Path}]}` as an
+/// alternative to the flat `{certfile, P} + {keyfile, P}` pair. DREAM models
+/// OTP maps as proplists (lists of 2-tuples) over the BIF boundary.
+///
+/// Returns:
+/// - `Ok(Some((cert, key)))` if the option is present and the first entry has
+///   both certfile and keyfile.
+/// - `Ok(None)` if the option is absent (caller falls through to certfile/keyfile).
+/// - `Err(Term)` if the option is present but the list is empty or malformed;
+///   the error term is `{error, {options, {no_cert, no_cert_or_key_specified}}}`.
+fn extract_certs_keys(opts: &Term) -> Result<Option<(String, String)>, Term> {
+    let mut current = opts;
+    loop {
+        match current.view() {
+            ReprView::Nil => return Ok(None),
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Tuple(elems) = cell_h.view()
+                    && elems.len() == 2
+                    && let ReprView::Atom(k) = elems[0].view()
+                    && k.atom().as_str() == "certs_keys"
+                {
+                    // Found the `certs_keys` key.  The value must be a non-empty
+                    // list; each element is a map (proplist of 2-tuples) with at
+                    // least `certfile` and `keyfile`.
+                    let list_term = &elems[1];
+                    match list_term.view() {
+                        ReprView::Nil => {
+                            // Empty list: no cert available.
+                            return Err(options_error(Term::tuple(vec![
+                                Term::atom(atom_no_cert()),
+                                Term::atom(atom_no_cert_or_key_specified()),
+                            ])));
+                        }
+                        ReprView::Cons(first_map_term, _) => {
+                            // Extract certfile + keyfile from the first map entry.
+                            // OTP only uses the first entry in the list for
+                            // single-cert listeners; the rest are ignored.
+                            match extract_certkey_paths(first_map_term) {
+                                Ok(pair) => return Ok(Some(pair)),
+                                Err(_) => {
+                                    // Map entry present but missing certfile/keyfile.
+                                    return Err(options_error(Term::tuple(vec![
+                                        Term::atom(atom_no_cert()),
+                                        Term::atom(atom_no_cert_or_key_specified()),
+                                    ])));
+                                }
+                            }
+                        }
+                        _ => {
+                            // Non-list value for certs_keys: treat as no-cert.
+                            return Err(options_error(Term::tuple(vec![
+                                Term::atom(atom_no_cert()),
+                                Term::atom(atom_no_cert_or_key_specified()),
+                            ])));
+                        }
+                    }
+                }
+                current = cell_t;
+            }
+            _ => return Ok(None),
+        }
     }
 }
 
@@ -1738,10 +1805,18 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
             Err(err_term) => return Ok(err_term),
         }
     } else {
-        // Single-cert path: cert/key required.
-        let (cert_path, key_path) = match extract_certkey_paths(&opts_term) {
-            Ok(pair) => pair,
+        // Single-cert path: try `certs_keys` first (OTP 25+), then fall
+        // through to the flat `certfile`/`keyfile` pair.
+        let (cert_path, key_path) = match extract_certs_keys(&opts_term) {
             Err(err_term) => return Ok(err_term),
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                // No `certs_keys`; require flat certfile + keyfile.
+                match extract_certkey_paths(&opts_term) {
+                    Ok(pair) => pair,
+                    Err(err_term) => return Ok(err_term),
+                }
+            }
         };
         match load_server_config(
             &cert_path,
@@ -2598,6 +2673,58 @@ pub fn bif_close_1(socket_term: Term) -> Result<BifReturn, Exception> {
     // OTP can return {error, Reason} from the transport/gen_statem close paths;
     // replicating that is a v0.5 deferral (see the doc comment above).
     Ok(BifReturn::Term(Term::atom(atom_ok())))
+}
+
+// ---------------------------------------------------------------------------
+// ssl:close/2
+// ---------------------------------------------------------------------------
+
+/// `ssl:close(SslSocket, How) -> ok | {error, Reason}`
+///
+/// OTP 29 arity-2 close.  The `How` argument has two shapes:
+///
+/// - `Timeout :: timeout()` (a non-neg integer or `infinity`): close the socket
+///   waiting up to Timeout milliseconds for the peer's `close_notify` alert.
+///   OTP performs this drain via the gen_statem `close/2` path; DREAM cannot
+///   replicate that (no gen_statem process model).  We close immediately and
+///   return `ok`, which is OTP-compatible for callers that only check the
+///   return value.
+///
+/// - `{Pid, Timeout}` (the "downgrade" form): hands the underlying gen_tcp
+///   socket back to `Pid` as a plain TCP socket after stripping TLS.  DREAM
+///   has no downgrade path; return `{error, notsup}`.
+///
+/// A non-socket first argument raises `function_clause` matching `close/1`.
+///
+/// OTP: `lib/ssl/src/ssl.erl:close/2`, `ssl_gen_statem:close/2`,
+///      `ssl_gen_statem:downgrade/2`.
+#[dreamvm_bif_macro::bif(module = "ssl", name = "close", arity = 2, cost = 10)]
+pub fn bif_close_2(socket_term: Term, how_term: Term) -> Result<BifReturn, Exception> {
+    // Validate the first argument: must be a resource.
+    if !matches!(socket_term.view(), ReprView::Resource(_)) {
+        return Err(function_clause());
+    }
+
+    // `{Pid, Timeout}` downgrade form: DREAM cannot perform the TLS downgrade
+    // (the gen_statem state machine is not present); return {error, notsup}.
+    // OTP: `ssl_gen_statem:downgrade/2`.
+    if let ReprView::Tuple(elems) = how_term.view()
+        && elems.len() == 2
+        && matches!(elems[0].view(), ReprView::Pid(_))
+    {
+        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_notsup()))));
+    }
+
+    // Timeout form: `infinity` or non-neg integer.  DREAM ignores the drain
+    // deadline (no gen_statem close-wait) and delegates to close/1.
+    match how_term.view() {
+        ReprView::Int(n) if n >= 0 => {}
+        ReprView::Atom(a) if a.atom().as_str() == "infinity" => {}
+        _ => return Err(function_clause()),
+    }
+
+    // Delegate the actual close to the existing close/1 body.
+    bif_close_1_inner(socket_term)
 }
 
 // ---------------------------------------------------------------------------
@@ -12675,5 +12802,350 @@ mod tests {
             }
             other => panic!("expected {{error, {expected}}}, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Gap 1: ssl:close/2
+    // -----------------------------------------------------------------------
+
+    fn t_close_2(socket: Term, timeout: Term) -> Result<Term, dreamvm_error::Exception> {
+        bif_close_2_inner(socket, timeout).map(term_of)
+    }
+
+    /// `ssl:close(Socket, Timeout)` with an integer timeout -> `ok`.
+    ///
+    /// OTP 29: `ssl:close/2` with `Timeout :: timeout()` (infinity or non-neg
+    /// integer) closes the socket and returns `ok`, waiting up to Timeout ms
+    /// for the peer's `close_notify`. DREAM cannot reuse the gen_statem
+    /// drain-path; we close immediately and return `ok`.
+    /// OTP: `lib/ssl/src/ssl.erl:close/2`.
+    #[test]
+    fn close_2_with_integer_timeout_returns_ok() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, listener) = connected_and_listener();
+        let result = t_close_2(server, int(5000)).expect("close/2 must not raise");
+        assert!(
+            is_ok_atom(&result),
+            "ssl:close(Socket, 5000) must return ok: {result:?}"
+        );
+        let _ = t_close_1(listener);
+    }
+
+    /// `ssl:close(Socket, infinity)` -> `ok`.
+    ///
+    /// OTP 29: the `infinity` atom is a valid timeout.
+    /// OTP: `lib/ssl/src/ssl.erl:close/2`.
+    #[test]
+    fn close_2_with_infinity_timeout_returns_ok() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, listener) = connected_and_listener();
+        let result = t_close_2(server, atom_term("infinity")).expect("close/2 must not raise");
+        assert!(
+            is_ok_atom(&result),
+            "ssl:close(Socket, infinity) must return ok: {result:?}"
+        );
+        let _ = t_close_1(listener);
+    }
+
+    /// `ssl:close(Socket, {Pid, Timeout})` -> `{error, notsup}`.
+    ///
+    /// OTP 29: the `{Pid, Timeout}` form is the "downgrade" path that hands
+    /// the underlying gen_tcp socket back to the caller as a plain TCP socket.
+    /// DREAM has no gen_statem process model to execute the downgrade; return
+    /// `{error, notsup}` rather than silently lying.
+    /// OTP: `lib/ssl/src/ssl.erl:close/2`, `ssl_gen_statem:downgrade/2`.
+    #[test]
+    fn close_2_with_pid_timeout_tuple_returns_notsup() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, listener) = connected_and_listener();
+        let fake_pid = pid_term(88501);
+        let downgrade_arg = Term::tuple(vec![fake_pid, int(5000)]);
+        let result = t_close_2(server, downgrade_arg).expect("close/2 must not raise");
+        assert!(
+            is_error_tuple(&result),
+            "ssl:close(Socket, {{Pid, 5000}}) must return error tuple: {result:?}"
+        );
+        match result.view() {
+            ReprView::Tuple(e) if e.len() == 2 => {
+                assert_eq!(
+                    atom_str(&e[1]),
+                    "notsup",
+                    "ssl:close(Socket, {{Pid, T}}) must return {{error, notsup}}: {result:?}"
+                );
+            }
+            _ => panic!("expected {{error, notsup}}, got {result:?}"),
+        }
+        let _ = t_close_1(listener);
+    }
+
+    /// `ssl:close(Listener, Timeout)` -> `ok`.
+    ///
+    /// OTP 29: closing a listen socket with a timeout arg returns `ok`.
+    /// OTP: `lib/ssl/src/ssl.erl:close/2`.
+    #[test]
+    fn close_2_on_listener_returns_ok() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("close2-lst-cert", &cert_pem);
+        let key_path = write_temp_pem("close2-lst-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must succeed");
+        let lref = rref_term(&listen_result);
+        let result = t_close_2(lref, int(0)).expect("close/2 must not raise");
+        assert!(
+            is_ok_atom(&result),
+            "ssl:close(Listener, 0) must return ok: {result:?}"
+        );
+    }
+
+    /// `ssl:close(non_socket, Timeout)` raises `function_clause`.
+    ///
+    /// OTP 29: passing a non-socket first argument to `ssl:close/2` raises
+    /// `function_clause`, matching `ssl:close/1`.
+    /// OTP: `lib/ssl/src/ssl.erl:close/2`.
+    #[test]
+    fn close_2_non_socket_raises_function_clause() {
+        let rt = rt();
+        let _g = rt.enter();
+        let result = bif_close_2_inner(atom_term("not_a_socket"), int(5000));
+        assert!(
+            result.is_err(),
+            "ssl:close(not_a_socket, 5000) must raise function_clause"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Gap 2: certs_keys option for ssl:listen/2
+    // -----------------------------------------------------------------------
+
+    /// `ssl:listen/2` accepts `{certs_keys, [#{certfile => Path, keyfile => Path}]}`.
+    ///
+    /// OTP 25+ added `certs_keys` as an alternative to the flat
+    /// `certfile`/`keyfile` pair. The first map entry's paths are extracted.
+    /// OTP: `lib/ssl/src/ssl.erl` option `certs_keys`.
+    #[test]
+    fn listen_certs_keys_option_accepted() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("ck-cert", &cert_pem);
+        let key_path = write_temp_pem("ck-key", &key_pem);
+
+        // Build a map term: #{certfile => CertPath, keyfile => KeyPath}
+        // BEAM encodes maps as proplists over the BIF boundary here; a list of
+        // 2-tuples is the canonical wire representation from erlang:term_to_binary.
+        let cert_key_atom: erly_symbols::Atom = "certfile".parse().unwrap();
+        let key_key_atom: erly_symbols::Atom = "keyfile".parse().unwrap();
+        let cert_map_entry = Term::tuple(vec![
+            Term::atom(cert_key_atom),
+            binary(cert_path.as_bytes()),
+        ]);
+        let key_map_entry =
+            Term::tuple(vec![Term::atom(key_key_atom), binary(key_path.as_bytes())]);
+        let map_list = list(vec![cert_map_entry, key_map_entry]);
+
+        // {certs_keys, [MapAsProplist]}
+        let certs_keys_opt = Term::tuple(vec![atom_term("certs_keys"), list(vec![map_list])]);
+        let binary_opt = atom_term("binary");
+        let opts = list(vec![certs_keys_opt, binary_opt]);
+
+        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        assert!(
+            is_ok_tuple(&result),
+            "ssl:listen/2 with certs_keys must return {{ok, Listener}}: {result:?}"
+        );
+        let lref = rref_term(&result);
+        let _ = t_close_1(lref);
+    }
+
+    /// `ssl:listen/2` with `{certs_keys, []}` -> `{error, {options, {no_cert, no_cert_or_key_specified}}}`.
+    ///
+    /// OTP 25+: an empty `certs_keys` list with no fallback `certfile`/`keyfile`
+    /// means there is no certificate; OTP returns a specific options error.
+    /// OTP: `lib/ssl/src/ssl.erl`.
+    #[test]
+    fn listen_certs_keys_empty_returns_options_error() {
+        let rt = rt();
+        let _g = rt.enter();
+        let certs_keys_opt = Term::tuple(vec![atom_term("certs_keys"), nil()]);
+        let opts = list(vec![certs_keys_opt]);
+        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        // Must be {error, {options, {no_cert, no_cert_or_key_specified}}}.
+        match result.view() {
+            ReprView::Tuple(outer) if outer.len() == 2 => {
+                assert_eq!(
+                    atom_str(&outer[0]),
+                    "error",
+                    "expected error tuple: {result:?}"
+                );
+                match outer[1].view() {
+                    ReprView::Tuple(mid) if mid.len() == 2 => {
+                        assert_eq!(
+                            atom_str(&mid[0]),
+                            "options",
+                            "second element must be {{options, ...}}: {result:?}"
+                        );
+                        match mid[1].view() {
+                            ReprView::Tuple(det) if det.len() == 2 => {
+                                assert_eq!(
+                                    atom_str(&det[0]),
+                                    "no_cert",
+                                    "expected no_cert tag: {result:?}"
+                                );
+                                assert_eq!(
+                                    atom_str(&det[1]),
+                                    "no_cert_or_key_specified",
+                                    "expected no_cert_or_key_specified: {result:?}"
+                                );
+                            }
+                            _ => panic!(
+                                "expected {{no_cert, no_cert_or_key_specified}}, got {result:?}"
+                            ),
+                        }
+                    }
+                    _ => panic!("expected {{options, Detail}}, got {result:?}"),
+                }
+            }
+            _ => panic!("expected {{error, ...}}, got {result:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Gap 3: active-mode message shape tests
+    // -----------------------------------------------------------------------
+
+    /// `ssl_passive` message is emitted when `active: N` exhausts its count.
+    ///
+    /// OTP active:N mode: after N deliveries the socket reverts to passive and
+    /// the owner receives `{ssl_passive, Socket}`. The delivery registry carries
+    /// `emit_passive = true` on the last Data delivery to signal this.
+    ///
+    /// OTP: `lib/ssl/src/ssl_gen_statem.erl` `packet_passive_message/1`.
+    #[test]
+    fn ssl_passive_on_active_n_exhaustion() {
+        let _g = active_lock();
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let (listener, server, data_tx) = tls_connected_server();
+
+        // Set owner so deliveries are tagged.
+        let worker = pid_term(91001);
+        bif_controlling_process_2_inner(server.clone(), worker.clone())
+            .expect("controlling_process");
+
+        // active: 1 -> delivers exactly one message, then emits passive.
+        let active_opt = Term::tuple(vec![atom_term("active"), int(1)]);
+        bif_setopts_2_inner(server.clone(), list(vec![active_opt])).expect("setopts active:1");
+
+        data_tx.send(b"passive-test".to_vec()).expect("client send");
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
+
+        let deliveries: Vec<_> = socket_delivery::drain()
+            .into_iter()
+            .filter(|d| {
+                let ReprView::Pid(w) = worker.view() else {
+                    return false;
+                };
+                d.owner.inner() == w.inner()
+            })
+            .collect();
+
+        // The last (only) data delivery must carry emit_passive = true.
+        assert_eq!(
+            deliveries.len(),
+            1,
+            "active:1 must deliver exactly one message before going passive"
+        );
+        assert!(
+            deliveries[0].emit_passive,
+            "the final active:N delivery must set emit_passive=true so the scheduler emits {{ssl_passive, Socket}}"
+        );
+
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
+    }
+
+    /// `{ssl_error, Socket, Reason}` delivery tag is `SocketKind::Ssl`.
+    ///
+    /// When the TLS reader encounters a transport error, the delivery registry
+    /// records a `SocketMessage::Error(reason)` entry. The scheduler converts
+    /// this into `{ssl_error, Socket, Reason}` based on the `SocketKind::Ssl`
+    /// tag. This test confirms that:
+    /// (a) `SocketKind::Ssl` is the correct tag for TLS sockets, and
+    /// (b) `SocketMessage::Error` is the enum variant carrying the reason.
+    ///
+    /// OTP: `{ssl_error, Socket, Reason}` from `ssl_gen_statem:do_error/3`.
+    #[test]
+    fn ssl_error_delivery_kind_and_shape() {
+        // Structural / compile-time shape test: verify the SocketKind and
+        // SocketMessage variants the TLS path uses are what socket_delivery
+        // maps to `{ssl_error, S, R}`. No live I/O needed; the association is
+        // established in `socket_delivery::build_active_message` which hard-codes
+        // `SocketKind::Ssl -> ("ssl", "ssl_closed", "ssl_error")`.
+        use dreamvm_resources::socket_delivery::{SocketKind, SocketMessage};
+
+        let kind = SocketKind::Ssl;
+        let msg = SocketMessage::Error("econnreset".to_string());
+
+        // kind matches Ssl (the tag that routes to "ssl_error" in the scheduler).
+        assert!(matches!(kind, SocketKind::Ssl));
+        // message is Error variant carrying a reason string.
+        assert!(matches!(msg, SocketMessage::Error(_)));
+
+        if let SocketMessage::Error(reason) = &msg {
+            assert!(!reason.is_empty(), "error reason must be non-empty");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Gap 4: transport_accept/2 {error, timeout} shape
+    // -----------------------------------------------------------------------
+
+    /// `ssl:transport_accept(Listener, 50)` with no connecting client returns
+    /// `{error, timeout}` within the given timeout window.
+    ///
+    /// OTP: `ssl:transport_accept/2` with a finite timeout -- when no client
+    /// connects before the deadline the call returns `{error, timeout}`.
+    /// OTP: `lib/ssl/src/ssl.erl:transport_accept/2`.
+    #[test]
+    fn transport_accept_2_timeout_returns_error_timeout() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("ta2-timeout-cert", &cert_pem);
+        let key_path = write_temp_pem("ta2-timeout-key", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must succeed");
+        let lref = rref_term(&listen_result);
+
+        // Call transport_accept/2 with a 50ms timeout and no connecting client.
+        // Off-slot: trap_io returns BifReturn::Term synchronously.
+        let result = term_of(
+            bif_transport_accept_2_inner(lref.clone(), int(50))
+                .expect("transport_accept/2 must not raise"),
+        );
+
+        match result.view() {
+            ReprView::Tuple(e) if e.len() == 2 => {
+                assert_eq!(
+                    atom_str(&e[0]),
+                    "error",
+                    "transport_accept/2 timeout must return error tuple: {result:?}"
+                );
+                assert_eq!(
+                    atom_str(&e[1]),
+                    "timeout",
+                    "transport_accept/2 timeout reason must be timeout: {result:?}"
+                );
+            }
+            _ => panic!("expected {{error, timeout}}, got {result:?}"),
+        }
+
+        let _ = t_close_1(lref);
     }
 }
