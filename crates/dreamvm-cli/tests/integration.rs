@@ -12,7 +12,7 @@ use predicates::prelude::*;
 
 /// Return a `Command` pointed at the `dreamvm-cli` binary.
 fn dreamvm_cli() -> Command {
-    Command::cargo_bin("dreamvm-cli").expect("dreamvm-cli binary must be built")
+    Command::cargo_bin("dreamvm").expect("dreamvm-cli binary must be built")
 }
 
 /// Return the path to a fixture `.beam` file.
@@ -151,7 +151,7 @@ fn compat_path_symlink_dir() -> tempfile::TempDir {
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::TempDir::new().expect("create compat PATH tempdir");
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     for name in ["erl", "erlc", "escript", "elixir", "iex", "mix"] {
         symlink(&bin, tmp.path().join(name))
             .unwrap_or_else(|e| panic!("create {name} compat symlink: {e}"));
@@ -1013,7 +1013,7 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     }
 
     let toml_path = write_phase60_toml(&ebins);
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
 
     // Non-distributed mode: no --name so no EPMD dependency.
     let mut child = Command::new(&bin)
@@ -1157,7 +1157,7 @@ fn daemon_boots_then_shuts_down_cleanly_on_sigterm() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     // No node name -> non-distributed mode: boots the substrate and idles until
     // signalled, with no EPMD dependency (keeps the test hermetic). The seeders
     // and config resolution still run on this path.
@@ -1257,7 +1257,7 @@ fn daemon_shutdown_time_flag_exits_within_deadline() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut child = Command::new(&bin)
         .args(["daemon", "--shutdown-time", "100"])
         .stdout(Stdio::piped())
@@ -1397,7 +1397,7 @@ fn symlink_dispatch_then_sigterm(
     for attempt in 1..=MAX_ATTEMPTS {
         let tmp = TempDir::new().expect("create tempdir");
         let link = tmp.path().join(name);
-        let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+        let bin = assert_cmd::cargo::cargo_bin("dreamvm");
         symlink(&bin, &link).expect("create symlink");
 
         let mut child = Command::new(&link)
@@ -1629,7 +1629,7 @@ fn erl_symlink_unsupported_recognised_flag_raises_and_records() {
     let tmp = TempDir::new().expect("create tempdir");
     let erl_path = tmp.path().join("erl");
     let report = tmp.path().join("compat.report");
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     symlink(&bin, &erl_path).expect("create erl symlink");
 
     let out = Command::new(&erl_path)
@@ -1672,7 +1672,7 @@ fn elixir_symlink_unsupported_cli_flag_raises_and_records() {
     let tmp = TempDir::new().expect("create tempdir");
     let elixir_path = tmp.path().join("elixir");
     let report = tmp.path().join("compat.report");
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     symlink(&bin, &elixir_path).expect("create elixir symlink");
 
     let out = Command::new(&elixir_path)
@@ -1963,7 +1963,7 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
             .unwrap()
             .as_nanos()
     );
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
@@ -2082,7 +2082,7 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
             .unwrap()
             .as_nanos()
     );
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
@@ -2204,7 +2204,7 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
             .unwrap()
             .as_nanos()
     );
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
@@ -2318,7 +2318,7 @@ fn run_ct_suite(
             .unwrap()
             .as_nanos()
     );
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
@@ -2857,7 +2857,7 @@ fn daemon_sync_nodes_optional_unreachable_boots_cleanly() {
     .expect("write sys.config");
 
     let node_name = format!("dream_syncopt{}@127.0.0.1", std::process::id());
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut child = Command::new(&bin)
         .args([
             "daemon",
@@ -2984,7 +2984,7 @@ fn daemon_sync_nodes_mandatory_timeout_aborts_boot() {
     .expect("write sys.config");
 
     let node_name = format!("dream_syncmand{}@127.0.0.1", std::process::id());
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut child = Command::new(&bin)
         .args([
             "daemon",
@@ -3080,7 +3080,7 @@ fn erl_noshell_s_init_stop_exits_0() {
 
     let tmp = TempDir::new().expect("create tempdir");
     let erl_path = tmp.path().join("erl");
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     symlink(&bin, &erl_path).expect("create erl symlink");
 
     let mut child = Command::new(&erl_path)
@@ -3126,7 +3126,7 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut child = Command::new(&bin)
         .args(["erl", "--", "-noshell", "-run", "init", "stop"])
         .stdout(Stdio::piped())
@@ -3205,7 +3205,7 @@ fn dream_erl_eval_init_stop_badarg_reports_init_frame() {
         dream_args.push(ebin.as_os_str().to_owned());
     }
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream.args(&dream_args).env("DREAM_LOG", "warn");
     let dream = command_output_with_timeout(
@@ -3257,7 +3257,7 @@ fn dream_erl_noshell_eval_halt_exits_0() {
         .filter(|p| p.is_dir())
         .collect();
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -3338,7 +3338,7 @@ fn dream_erl_eval_preserves_string_literals() {
         "C BEAM erl string-literal eval",
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream.arg("erl").arg("--").args(&eval_args);
     let dream = command_output_with_timeout(
@@ -3396,7 +3396,7 @@ fn dream_erl_eval_without_trailing_period_matches_c_beam() {
         "C BEAM erl period-less eval",
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream.arg("erl").arg("--").args(&eval_args);
     let dream = command_output_with_timeout(
@@ -3465,7 +3465,7 @@ fn dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif() {
         "C BEAM erl foldl/ets collision",
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream.arg("erl").arg("--").args(&eval_args);
     let dream = command_output_with_timeout(
@@ -3541,7 +3541,7 @@ fn dream_erl_eval_bang_operator_sends_and_receives() {
         "C BEAM erl bang-operator send/receive",
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream.arg("erl").arg("--").args(&eval_args);
     let dream = command_output_with_timeout(
@@ -3638,7 +3638,7 @@ fn dream_erl_eval_spawn3_autoloads_unloaded_module() {
         "C BEAM erl spawn/3 autoload",
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream.arg("erl").arg("--").args(&eval_args);
     let dream = command_output_with_timeout(
@@ -3697,7 +3697,7 @@ fn dream_monitor_custom_tag_drives_down_first_element() {
         "C BEAM monitor custom tag",
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream.arg("erl").arg("--").args(&eval_args);
     let dream = command_output_with_timeout(
@@ -3755,7 +3755,7 @@ fn dream_ets_heir_data_survives_owner_gc_and_exit() {
         "C BEAM ets heir transfer",
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream.arg("erl").arg("--").args(&eval_args);
     let dream = command_output_with_timeout(
@@ -3824,7 +3824,7 @@ fn dream_ets_update_element_survives_caller_gc() {
         "C BEAM ets:update_element + gc",
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream.arg("erl").arg("--").args(&eval_args);
     let dream = command_output_with_timeout(
@@ -3879,7 +3879,7 @@ fn dream_elixir_e_preserves_string_literals() {
         "C BEAM elixir string-literal eval",
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream
         .args(["elixir", "-e", expr])
@@ -3934,7 +3934,7 @@ fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
         return;
     };
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     // Deliberately NO `DREAM_LOG` env: this pins the default launcher contract.
     dream
@@ -3976,7 +3976,7 @@ fn dream_elixir_runs_exs_file_through_parallel_checker() {
     let script = tmp.path().join("hello.exs");
     std::fs::write(&script, "IO.puts(\"hi\")\n").expect("write Elixir script");
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream
         .arg("elixir")
@@ -4016,7 +4016,7 @@ fn dream_elixir_file_touch_creates_file() {
     let path_literal = format!("{:?}", path.to_str().unwrap());
     let expr = format!("File.touch!({path_literal}); IO.puts(File.exists?({path_literal}))");
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream
         .args(["elixir", "-e", &expr])
@@ -4081,7 +4081,7 @@ fn dream_mix_compile_fresh_project_succeeds() {
     let contents = contents.replace("elixir: \"~> 1.20\"", "elixir: \">= 1.20.0-rc.0\"");
     std::fs::write(&mix_exs, contents).expect("write generated mix.exs");
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream
         .arg("mix")
@@ -4270,7 +4270,7 @@ fn dream_mix_test_exunit_suite_matches_otp() {
         otp.stdout
     );
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream_mix = std::process::Command::new(&bin);
     dream_mix
         .arg("mix")
@@ -4417,7 +4417,7 @@ fn dream_iex_version_exits_and_prints_banner() {
         return;
     }
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
     dream
         .args(["iex", "--version"])
@@ -4492,7 +4492,7 @@ fn dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0() {
     // The file contains -noshell; the test adds -s init stop on the command line.
     std::fs::write(&args_file, "-noshell\n").expect("write args_file");
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut child = Command::new(&bin)
         .args([
             "erl",
@@ -4557,7 +4557,7 @@ fn dream_erl_nested_args_file_is_followed_and_exits_0() {
     std::fs::write(&outer, format!("-args_file {}\n", inner.to_str().unwrap()))
         .expect("write outer.args");
 
-    let bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut child = Command::new(&bin)
         .args(["erl", "--", "-args_file", outer.to_str().unwrap()])
         .stdout(Stdio::piped())
@@ -4718,7 +4718,7 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
     // on PATH so those subprocesses are DREAM too (mirrors the mix-test flow).
     let syms = compat_path_symlink_dir();
     let dream_path = path_with_prepended(syms.path());
-    let dream_bin = assert_cmd::cargo::cargo_bin("dreamvm-cli");
+    let dream_bin = assert_cmd::cargo::cargo_bin("dreamvm");
 
     // The eunit summary line is the per-VM observable that must match.
     let summary_line = |out: &str| -> String {

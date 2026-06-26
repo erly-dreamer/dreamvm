@@ -25,7 +25,7 @@ use erly_epmd_tokio::EpmdClient;
 
 /// Path to the built `dreamvm-cli` binary (assert_cmd resolves the target dir).
 fn cli_bin() -> PathBuf {
-    assert_cmd::cargo::cargo_bin("dreamvm-cli")
+    assert_cmd::cargo::cargo_bin("dreamvm")
 }
 
 /// An OS-assigned free loopback TCP port. There is a small race between
