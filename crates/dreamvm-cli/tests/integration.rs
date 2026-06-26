@@ -3139,7 +3139,9 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
     // Pin DREAM_OTP_ROOT to the disk OTP (see erl_noshell_s_init_stop_exits_0):
     // tests -run dispatch, not embedded boot speed (~12s, tracked separately).
     let Some(otp_root) = mise_otp_root_dir() else {
-        eprintln!("skipping dream_erl_noshell_run_init_stop_exits_0: mise OTP 29.0.1 not installed");
+        eprintln!(
+            "skipping dream_erl_noshell_run_init_stop_exits_0: mise OTP 29.0.1 not installed"
+        );
         return;
     };
 
