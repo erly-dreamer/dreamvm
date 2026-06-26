@@ -838,19 +838,75 @@ fn daemon_explicit_name_flag_beats_forward_compat_name() {
 /// `{ok, Pid, Node}` and `peer:call(Pid, erlang, node, [])` answers `Node`,
 /// matching OTP 29.0.1 (`node =:= call`). The bounded `wait_boot` keeps a wedge
 /// from hanging the suite.
+/// RAII reaper for a `peer:start(#{connection => standard_io})` child node.
+///
+/// A standard_io peer child re-executes the binary as
+/// `dreamvm -sname <name> -user peer`. In OTP the child self-halts when the
+/// origin dies (origin death -> child stdin EOF on its `{fd, 0, 1}` control
+/// port -> `erlang:halt(1)`). DREAM's child only halts on a *clean* origin
+/// shutdown (the origin's `peer:stop` -> `port_close` explicitly kills the
+/// child OS process); it does NOT yet self-halt when the origin dies
+/// *uncleanly* -- e.g. when assert_cmd's `.timeout()` SIGKILLs the parent
+/// `erl` because the round-trip wedged, so the in-eval `peer:stop` never runs.
+/// Without a safety net that wedge would orphan a child daemon (holding a node
+/// name, an epmd registration, and ports), degrading the whole test
+/// environment. This guard SIGKILLs any surviving `-sname <name> -user peer`
+/// process on drop -- pass, fail, or panic -- so the test never leaks a child.
+/// The systematic gap (child self-halt on uncleanly-killed origin) is tracked
+/// in `docs/process/backlog.md`; mirrors the `EpmdGuard` reap-on-drop pattern.
+#[cfg(unix)]
+struct PeerChildReaper {
+    name: String,
+}
+
+#[cfg(unix)]
+impl PeerChildReaper {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PeerChildReaper {
+    fn drop(&mut self) {
+        // Scope the kill to our unique node name so a concurrent peer test's
+        // child is never touched. The pattern matches the *child* argv
+        // (`-sname <name> -user peer`); it deliberately omits the leading
+        // hyphen so `pkill` does not parse the pattern as a flag, and the
+        // `sname ` prefix means it cannot match the parent `erl`'s own argv
+        // (which carries `name => '<name>'`, not `-sname <name>`).
+        let _ = std::process::Command::new("pkill")
+            .args(["-9", "-f", &format!("sname {} -user peer", self.name)])
+            .status();
+    }
+}
+
 #[test]
 fn peer_start_standard_io_round_trip_matches_otp() {
+    // A deterministic, process-unique peer node name lets the reaper scope its
+    // SIGKILL to exactly this test's child (vs `peer:random_name()`, whose name
+    // Rust would not know up front).
+    let peer_name = format!("dream_peer_rt_{}", std::process::id());
+    // Belt-and-suspenders: reap the child on test exit even if the round-trip
+    // wedges and the timeout SIGKILLs the parent before `peer:stop` runs.
+    #[cfg(unix)]
+    let _reaper = PeerChildReaper::new(&peer_name);
+
     // `match=true` is printed only when the round-trip's `{ok, Pid, Node}` and
     // `peer:call(Pid, erlang, node, [])` agree -- the OTP-matching contract.
-    let eval = "R = (catch peer:start(#{connection => standard_io, \
-                name => peer:random_name(), wait_boot => 15000})), \
-                case R of {ok, Pid, Node} -> \
-                Call = peer:call(Pid, erlang, node, []), \
-                io:format(\"PEER_OK node=~p match=~p~n\", [Node, Call =:= Node]), \
-                peer:stop(Pid); \
-                Other -> io:format(\"PEER_FAIL ~p~n\", [Other]) end, halt().";
+    let eval = format!(
+        "R = (catch peer:start(#{{connection => standard_io, \
+         name => '{peer_name}', wait_boot => 15000}})), \
+         case R of {{ok, Pid, Node}} -> \
+         Call = peer:call(Pid, erlang, node, []), \
+         io:format(\"PEER_OK node=~p match=~p~n\", [Node, Call =:= Node]), \
+         peer:stop(Pid); \
+         Other -> io:format(\"PEER_FAIL ~p~n\", [Other]) end, halt()."
+    );
     dreamvm_cli()
-        .args(["erl", "-noshell", "-eval", eval])
+        .args(["erl", "-noshell", "-eval", &eval])
         .timeout(std::time::Duration::from_secs(60))
         .assert()
         .success()

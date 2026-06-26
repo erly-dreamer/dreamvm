@@ -2083,6 +2083,36 @@ across other clusters. This section names them as a coherent set.
   under accumulated session state; trust it only on a FRESH machine / CI / after a
   full daemon+tmpfs cleanup. The teardown fix (kill stray daemons/epmd + a settle
   step, ideally a per-run fresh-tmp + global daemon sweep) is the real fix.
+  **TEST-TEARDOWN FIX LANDED (2026-06-26):** `peer_start_standard_io_round_trip_
+  matches_otp` now binds a `PeerChildReaper` RAII guard (mirrors the `EpmdGuard`
+  reap-on-drop pattern) before driving the round-trip. The test uses a
+  deterministic, process-unique node name (`dream_peer_rt_<pid>`, vs the old
+  `peer:random_name()`) so the guard's `pkill -9 -f "sname <name> -user peer"` is
+  scoped to exactly that test's child. The guard fires on drop -- pass, fail, OR
+  panic -- so the committed test no longer leaks a child even when assert_cmd's
+  `.timeout()` SIGKILLs the parent `erl` on a wedged round-trip. Proven: clean pass
+  leaves no child; a forced 10s-timeout wedge (parent SIGKILLed before `peer:stop`)
+  leaves no child after the guard drops. Most of the original 11 leaked children
+  were also manual `peer_dbg_*` debug spawns from root-causing -- one-off artifacts,
+  not the committed test.
+  **SYSTEMATIC GAP STILL OPEN (filed here):** DREAM's `standard_io` peer child does
+  NOT self-halt when its origin dies *uncleanly* (SIGKILL / crash). OTP's guarantee
+  (`stdlib/src/peer.erl`): the child's `{fd, 0, 1}` control port is opened with the
+  `eof` option, so origin death closes the stdin pipe write-end -> child reads EOF
+  -> io_server gets `{Port, eof}` -> `erlang:halt(1)`. In DREAM the child halts only
+  on a *clean* origin shutdown -- because the origin's `peer:stop` -> `port_close`
+  in `dreamvm-port` explicitly `child.kill()`s the OS process (and `kill_on_drop`
+  covers Port drop / unwind). On an uncleanly-killed origin neither runs, and the
+  child does NOT honour stdin EOF: verified a leaked child's `/proc/<pid>/fd/0` is a
+  pipe with NO writers (EOF condition) yet the child stays alive. The Rust plumbing
+  exists (`open_fd_streams` in `dreamvm-port/src/port.rs` sends `PortMessage::Eof`
+  on read-EOF when `config.eof`), so the break is INSIDE the booted child VM's
+  `{fd, 0, 1}` port wiring / `tokio::io::stdin()` EOF propagation -- a port-driver
+  investigation, deferred out of the test-teardown budget. The test guard makes the
+  test leak-proof regardless; this systematic fix makes a *crashed* origin reap its
+  peer child the way C BEAM does. Repro: spawn `peer:start(#{connection =>
+  standard_io})`, `kill -9` the parent VM, observe the `-sname _ -user peer` child
+  survive (reparented to PID 1).
 - **`loom` concurrency harnesses.** The full list and per-chunk
   mapping is governed by ADR 0014 / `multi-scheduler-runtime.md`
   ("loom concurrency-test DoD"): cross-scheduler MPSC inbox (FIFO +
