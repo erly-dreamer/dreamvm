@@ -1977,6 +1977,18 @@ across other clusters. This section names them as a coherent set.
 
 # Test infrastructure
 
+- **`dreamvm_net_kernel.beam` committed fixture is a STALE BLOB (2026-06-26).**
+  `cargo xtask gen-fixtures` REWRITES `crates/dreamvm-sched/fixtures/dreamvm_net_kernel.beam`
+  even though its SOURCE hash is unchanged -- the committed blob no longer matches
+  the current OTP-compiler output byte-for-byte (it predates a compiler/OTP bump).
+  `check-fixture-provenance` is SOURCE-HASH based, so it PASSES and does not catch
+  the drift (the same class as the build.rs stale-blob footgun). Functionally the
+  committed blob still loads + tests pass, but it is from an older compiler and a
+  fixture regen produces unexplained diff noise (surfaced when the `-user <Mod>`
+  lane ran gen-fixtures; the blob was restored to main's version). FIX: regenerate
+  the `dreamvm-sched/sources/*` fixtures against the pinned OTP and commit the
+  fresh blobs (audit ALL committed `.beam` fixtures for the same drift), OR make
+  provenance also pin the compiled-output hash so a stale blob fails loud.
 - **`just acceptance` inter-test resource leakage (2026-06-24).** Under the full
   serialized acceptance run at the N=CPU default, `liveview_socket_join_render_and_event_diff`
   intermittently fails with `phx_join -> {"reason":"join crashed"}` + an
