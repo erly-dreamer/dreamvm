@@ -1038,6 +1038,30 @@ remaining work items.
     literal `net_kernel:start` MFA (the prior too-broad gate regressed daemon
     forward-compat + ct_run); keep `just acceptance` (11/0 multi-node Phoenix) +
     `cbeam_peer.rs` green + the intercept INERT in the daemon.
+    **IMPLEMENTATION ATTEMPT 2026-06-26 -- REVERTED, B1 is HARDER than the spike
+    said.** Two findings the spike under-called: (a) step (1) the `serve_dist_step`
+    extraction (move the per-iteration dist legs into one shared async fn) LOOKS
+    verbatim/behaviour-preserving but it REGRESSED the liveview acceptance test
+    (`liveview_socket_join_render_and_event_diff` -> single-node `phx_join` "join
+    crashed"). PROVEN by A/B in identical clean slot conditions (fresh release
+    build, orphan-cleaned env): origin `6bbf4767` PASSES, the extraction FAILS --
+    same env, only the code differs. So relocating the dist-leg sequence + the
+    `dist_notify`/idle-busy-select interleaving CHANGES the daemon loop cadence
+    enough to break a single-node Phoenix join; the extraction needs careful
+    cadence-preserving rework, not a naive move. NOTE: the full debug
+    `cargo test --workspace` (incl. cbeam_peer) PASSED -- liveview is
+    `--cfg acceptance`-gated, so daemon-loop changes MUST be gated on `just
+    acceptance` (isolated; clean orphan epmd/daemons first -- ~45 leaked over a
+    long session masked/aggravated this). (b) steps (2)+(3) are a substantial
+    TOWER, not contained: the `net_kernel:start` intercept can't return `{ok,Pid}`
+    synchronously (it runs in `run_one`; can't block_on/wait -> needs interp
+    yield-boundary control-flow plumbing, the `ip`/`fcalls`/`dispatch_module`
+    flush at lib.rs:8842 isn't reachable from a value intercept), and node-restamp
+    is NOT the AtomicU32 one-liner -- `local_node()` returns `&Atom`, so interior
+    mutability ripples an owned-return change across ~10 prod + ~60 test sites
+    (incl. hot `bif_node`). NET: B1 is a focused-session item (cadence-safe
+    serve-loop refactor + interp yield-boundary + `local_node()` refactor + epmd
+    acceptance test), NOT a quick v0.6 lane. Reverted to origin; nothing landed.
   - **The `peer:start(#{connection => standard_io})` round-trip (B2 fd-port +
     `-user <Mod>` start + fd-port flush) is DONE (above), independent of this
     `net_kernel:start` gap.** This programmatic-dist gap remains for
