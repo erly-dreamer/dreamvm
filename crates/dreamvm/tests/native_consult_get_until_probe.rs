@@ -40,26 +40,23 @@
 //!   = {'EXIT', {function_clause, ...}}   %% wrong arity/args -- not a valid apply
 //! ```
 //!
-//! ## Two tests, and why one is `#[ignore]`d
+//! ## The end-to-end test
 //!
-//! - [`native_get_until_trampoline_roundtrips`] (GREEN): drives the get_until
-//!   request whose `Mod:Func` is the `io_lib:get_until` apply OTP's io-server
-//!   actually makes, and asserts the OTP-29 `{ok, Tokens, 2}` result. This is the
-//!   D1 trampoline end-to-end: transient spawn, `io_lib` / `erl_scan` autoload,
-//!   real bytecode execution, result routing, device resume. It guards the D1
-//!   wiring in CI.
+//! [`native_get_until_io_read_shape_matches_otp`] drives the EXACT shape
+//! `io:read/2` sends (`{get_until, unicode, '', erl_scan, tokens, [1]}`) through
+//! the native device and asserts the OTP-29 `{ok, Tokens, 2}` result. With erly's
+//! device correctly wrapping the request as `io_lib:get_until(S0, Data1, Enc,
+//! {Mod,Func,Xtra})` per file_io_server.erl:364, this exercises the full path:
+//! request_apply -> `HostOp::ApplyMfa` -> transient spawn -> `io_lib` / `erl_scan`
+//! autoload -> real bytecode execution -> `{stop, ...}` captured -> routed to the
+//! device -> `resume_get_until` -> io_reply. It guards the D1 wiring in CI.
 //!
-//! - [`native_get_until_io_read_shape_matches_otp`] (`#[ignore]`d, the failing-
-//!   first test for the full `file:consult` path): drives the EXACT shape
-//!   `io:read/2` sends (`erl_scan` / `tokens`). It is RED today because the erly
-//!   E1 device emits `Mod:Func` from the request VERBATIM (`erl_scan:tokens(S0,
-//!   Data1, Enc, [1])`, which raises `function_clause`) instead of wrapping it as
-//!   `io_lib:get_until(S0, Data1, Enc, {Mod,Func,Xtra})` per file_io_server.erl:364.
-//!   So `resume_get_until` sees `{'EXIT', _}` and replies `{error, tokens}`. The
-//!   fix is in erly's `parse_get_until` / `start_get_until` (an erly-pool change,
-//!   not D1); un-ignore this test once that lands. The D1 trampoline this test
-//!   drives is proven correct by the GREEN test above and by feeding it the
-//!   wrapped apply directly.
+//! (An earlier `native_get_until_trampoline_roundtrips` test fed the device a
+//! pre-wrapped `io_lib:get_until` request to prove the trampoline mechanism while
+//! the erly device still emitted `Mod:Func` verbatim. Once erly's device wraps
+//! correctly that input double-wraps, and the real-`io:read`-shape test above
+//! covers the identical VM apply through the realistic request -- so the
+//! scaffolding test was retired.)
 //!
 //! ## Skips when the pinned toolchain is not installed
 //!
@@ -339,47 +336,16 @@ fn assert_first_term_tokens(payload: &DreamTerm) {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// The D1 trampoline round-trips the `io_lib:get_until` apply OTP's io-server
-/// makes (`get_chars(io_lib, get_until, {erl_scan, tokens, [1]}, ...)`).
-///
-/// Drives `io_lib:get_until(S, Data1, unicode, {erl_scan, tokens, [1]})` through
-/// the native device and asserts the OTP-29 `{ok, Tokens, 2}` result. Proves the
-/// full D1 path end-to-end: `request_apply` -> `HostOp::ApplyMfa` -> transient
-/// spawn -> `io_lib` / `erl_scan` autoload -> real bytecode execution ->
-/// `{stop, ...}` return captured -> routed to the device -> `resume_get_until`
-/// -> io_reply.
-#[test]
-fn native_get_until_trampoline_roundtrips() {
-    // Xtra = {erl_scan, tokens, [1]} -- the tokenizer io_lib:get_until drives.
-    let xtra = DreamTerm::tuple(vec![
-        atom_term("erl_scan"),
-        atom_term("tokens"),
-        DreamTerm::cons(DreamTerm::int(1), DreamTerm::nil()),
-    ]);
-    let Some(payload) = drive_get_until("io_lib", "get_until", xtra) else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
-        return;
-    };
-    assert_first_term_tokens(&payload);
-}
-
 /// The exact shape `io:read/2` sends (`{get_until, unicode, '', erl_scan, tokens,
 /// [1]}`) through the native device must yield OTP-29's `{ok, Tokens, 2}`.
 ///
-/// This is the failing-first test for the full `file:consult` path. It is RED
-/// today: the erly E1 device emits `Mod:Func` from the request verbatim
-/// (`erl_scan:tokens(S0, Data1, Enc, [1])`, a `function_clause` raise) instead of
-/// wrapping it as `io_lib:get_until(S0, Data1, Enc, {Mod,Func,Xtra})` per
-/// `file_io_server.erl:364`, so `resume_get_until` replies `{error, tokens}`.
-///
-/// The fix is in erly's `parse_get_until` / `start_get_until` (an erly-pool
-/// change, NOT D1): set `module = io_lib`, `function = get_until`, and
-/// `xtra = {Mod, Func, Xtra}`. Un-ignore this test once that lands -- the D1
-/// trampoline it drives is already proven correct by
-/// [`native_get_until_trampoline_roundtrips`].
+/// This is the end-to-end proof of the full `file:consult` path. erly's device
+/// wraps the request as `io_lib:get_until(S0, Data1, Enc, {Mod,Func,Xtra})` per
+/// `file_io_server.erl:364`, so the transient applier runs `io_lib:get_until`
+/// (which drives `erl_scan:tokens`), returns `{stop, {ok, Tokens, 2}, _}`, the
+/// result routes back to the device, `resume_get_until` builds the io_reply, and
+/// the original caller receives `{ok, Tokens, 2}`.
 #[test]
-#[ignore = "blocked on erly E1: device emits erl_scan:tokens directly instead of \
-            io_lib:get_until({Mod,Func,Xtra}); fix in erly parse_get_until, then un-ignore"]
 fn native_get_until_io_read_shape_matches_otp() {
     // Xtra = [1] -- the io:read start-location, passed as the bare 4th arg.
     let xtra = DreamTerm::cons(DreamTerm::int(1), DreamTerm::nil());
