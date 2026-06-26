@@ -194,4 +194,41 @@ pub trait NodeSubstrate {
         requester: &Pid,
         response: SpawnResponse,
     ) -> Result<(), Self::Error>;
+
+    /// Request the VM to evaluate `catch module:function(args)` and re-deliver
+    /// the outcome to the `device` pid (fire-and-forget).
+    ///
+    /// The native file device's `get_until` loop (`io_lib:get_until` driving a
+    /// user-supplied tokenizer such as `erl_scan:tokens`) applies an arbitrary
+    /// BEAM MFA over each read chunk until it returns `{stop, Result, Buf}`.
+    /// That MFA is loaded bytecode -- it cannot be special-cased in Rust -- so
+    /// the sans-io device yields the single `catch Mod:Func(...)` step here and
+    /// the substrate runs it on the VM. This is the one reach-back the device
+    /// makes; file reads stay in the device (`std::fs`).
+    ///
+    /// **Contract.** Evaluate `catch module:function(args)` and re-deliver the
+    /// outcome to the `device` pid as an apply-result message carrying
+    /// `{token, result}` -- the returned value, or `{'EXIT', Reason}` if the
+    /// apply raised (mirroring OTP `catch`, which never propagates). The
+    /// `token` round-trips unchanged so the device matches the result to the
+    /// suspended request. The host's `apply_result_message` builder produces
+    /// the canonical re-delivery shape `{'$file_io_apply_result', Token,
+    /// Result}` so every substrate agrees on the wire. This op MUST NOT block:
+    /// it enqueues the work (a transient VM process, or an inline mock
+    /// resolution) and returns immediately. One apply is outstanding per device
+    /// at a time (the `get_until` caller blocks awaiting the single io_reply).
+    ///
+    /// Only a substrate that hosts a BEAM VM (DREAM, or a test mock) can honour
+    /// this. A Rust-side participant with no local VM (`erly-node-blocking`,
+    /// `erly-node-tokio`) cannot evaluate arbitrary loaded bytecode and returns
+    /// a typed error; such substrates are never driven with a `get_until`
+    /// request (the native-device consult / dets path is VM-backed only).
+    fn request_apply(
+        &mut self,
+        device: Pid,
+        token: u64,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+    ) -> Result<(), Self::Error>;
 }

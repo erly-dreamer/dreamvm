@@ -410,6 +410,20 @@ fn stop_with_reply_drive_loop_terminate_before_reply() {
             self.inner
                 .reply_spawn_request(request_ref, requester, response)
         }
+
+        fn request_apply(
+            &mut self,
+            device: Pid,
+            token: u64,
+            module: Atom,
+            function: Atom,
+            args: Vec<Term>,
+        ) -> Result<(), Self::Error> {
+            // Not exercised by the cross-substrate ordering tests; delegate to
+            // the inner recording stub for completeness.
+            self.inner
+                .request_apply(device, token, module, function, args)
+        }
     }
 
     EVENTS.with(|log| log.borrow_mut().clear());

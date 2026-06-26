@@ -109,4 +109,12 @@ pub enum NodeError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync + 'static>,
     },
+
+    /// A `request_apply` (VM-apply trampoline) was attempted. The tokio node is
+    /// a Rust-side BEAM participant with no local VM; it cannot evaluate
+    /// arbitrary loaded bytecode (`io_lib:get_until` / `erl_scan:tokens`). The
+    /// native file device's `get_until` path is VM-backed only (DREAM); a
+    /// tokio-node file host is never driven with a `get_until` request.
+    #[error("request_apply requires a BEAM VM; the tokio node hosts none")]
+    ApplyUnsupported,
 }

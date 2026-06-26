@@ -584,6 +584,20 @@ impl NodeSubstrate for CapturingSubstrate {
         self.inner
             .reply_spawn_request(request_ref, requester, response)
     }
+
+    fn request_apply(
+        &mut self,
+        device: erly_symbols::Pid,
+        token: u64,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        args: Vec<Term>,
+    ) -> Result<(), Self::Error> {
+        // Not exercised by the code-host dispatch tests; delegate to the inner
+        // recording stub for completeness.
+        self.inner
+            .request_apply(device, token, module, function, args)
+    }
 }
 
 /// `with_substrate` spawns the `code_server` process with `trap_exit: true`.

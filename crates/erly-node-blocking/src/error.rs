@@ -146,4 +146,12 @@ pub enum NodeError {
     /// Node has been shut down.
     #[error("node shut down")]
     Shutdown,
+
+    /// A `request_apply` (VM-apply trampoline) was attempted. The blocking node
+    /// is a Rust-side BEAM participant with no local VM; it cannot evaluate
+    /// arbitrary loaded bytecode (`io_lib:get_until` / `erl_scan:tokens`). The
+    /// native file device's `get_until` path is VM-backed only (DREAM); a
+    /// blocking-node file host is never driven with a `get_until` request.
+    #[error("request_apply requires a BEAM VM; the blocking node hosts none")]
+    ApplyUnsupported,
 }

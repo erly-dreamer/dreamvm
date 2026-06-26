@@ -174,6 +174,20 @@ API in `docs/crates/erly-node-blocking.md`):
     the requester alongside the ref (the native `Node` drivers, which must keep
     it for the deferred-reply timeout sweep that has no host call) may treat its
     own copy as authoritative -- the two are the same pid.
+  - `request_apply(&mut self, device: Pid, token: u64, module: Atom,
+    function: Atom, args: Vec<Term>) -> Result<(), Self::Error>` -- the VM-apply
+    trampoline (fire-and-forget). Evaluate `catch module:function(args)` and
+    re-deliver the outcome to `device` as an apply-result message carrying
+    `{token, result}` (the value, or `{'EXIT', Reason}` on a raise -- mirrors
+    OTP `catch`). Lets the native file device's `get_until` loop
+    (`io_lib:get_until` driving an arbitrary tokenizer such as `erl_scan:tokens`)
+    yield its single loaded-bytecode apply step to a VM-backed substrate without
+    forking the tokenizer. Must not block; one apply outstanding per device. Only
+    a substrate that hosts a BEAM VM (DREAM, a test mock) can honour it; a
+    Rust-side participant with no VM (`erly-node-blocking`, `erly-node-tokio`)
+    returns a typed error, and is never driven with a `get_until` request. The
+    re-delivery wire shape `{'$file_io_apply_result', Token, Result}` is built by
+    `erly-file-host-core`'s `apply_result_message` so every substrate agrees.
 
 - **The `SubstrateEvent` delivery model (as a contract, not a `recv`).**
   The host consumes events the *driver feeds in*: `Message(Term)`,

@@ -135,4 +135,21 @@ impl NodeSubstrate for NodeSubstrateGuard<'_> {
         // for stash-free substrates (DREAM); here it is redundant.
         self.core.reply_spawn_request(request_ref, response)
     }
+
+    fn request_apply(
+        &mut self,
+        _device: Pid,
+        _token: u64,
+        _module: Atom,
+        _function: Atom,
+        _args: Vec<Term>,
+    ) -> Result<(), NodeError> {
+        // The tokio node is a Rust-side BEAM participant, not a VM: it cannot
+        // evaluate arbitrary loaded bytecode (`io_lib:get_until` driving
+        // `erl_scan:tokens`). The native file device's `get_until` path is
+        // VM-backed only (DREAM), so a tokio-node file host is never driven with
+        // a `get_until` request. Fail loud rather than silently drop the apply
+        // (which would hang the caller awaiting an io_reply).
+        Err(NodeError::ApplyUnsupported)
+    }
 }

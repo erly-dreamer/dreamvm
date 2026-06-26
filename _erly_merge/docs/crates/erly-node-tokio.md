@@ -368,6 +368,12 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   in `substrate.rs`. Variants tied to live I/O (`BindFailed`,
   `ConnectFailed`) surface naturally through the realotp paths
   and are not individually constructed in unit tests.
+  `ApplyUnsupported` is the `NodeSubstrate::request_apply` answer
+  (the tokio node hosts no VM, so it cannot evaluate an arbitrary
+  loaded-bytecode MFA); the native file device's `get_until`
+  apply-trampoline is VM-backed only, so a tokio-node file host is
+  never driven with a `get_until` request and the path is not
+  unit-tested.
 - Layer 7 entry in `crates/xtask/src/main.rs::layer_map` --
   confirmed at line 2410.
 - All five `just gate` gates green: `cargo fmt --check --all`,

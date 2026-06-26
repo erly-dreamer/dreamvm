@@ -96,6 +96,25 @@ pub enum StubSubstrateOp {
         /// `true` for `Accepted`, `false` for `Refused`.
         accepted: bool,
     },
+    /// A `request_apply` call (a `get_until` VM-apply yield).
+    ///
+    /// The stub does not host a VM, so it cannot evaluate the MFA itself; it
+    /// records the request so a test driver can resolve it inline (apply its own
+    /// tokenizer closure to `args`) and feed the apply-result message back via
+    /// `FileHost::handle_device_event`. This is the DREAM apply-trampoline in
+    /// miniature: the substrate records the yield, the driver supplies the VM.
+    RequestApply {
+        /// The device pid the apply-result must be re-delivered to.
+        device: Pid,
+        /// The opaque token echoed back in the apply-result.
+        token: u64,
+        /// The module to apply (e.g. `io_lib`).
+        module: Atom,
+        /// The function to apply (e.g. `get_until`).
+        function: Atom,
+        /// The apply arguments (`[Continuation, Data, Enc, Xtra]`).
+        args: Vec<Term>,
+    },
 }
 
 /// The shared, `Send + Sync` op log: the stub records each outbound op
@@ -363,6 +382,28 @@ impl NodeSubstrate for StubSubstrate {
             request_ref: request_ref.clone(),
             requester: requester.clone(),
             accepted: matches!(response, SpawnResponse::Accepted { .. }),
+        });
+        Ok(())
+    }
+
+    fn request_apply(
+        &mut self,
+        device: Pid,
+        token: u64,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+    ) -> Result<(), Self::Error> {
+        // The stub hosts no VM, so it records the apply yield rather than
+        // evaluating the MFA. A test driver reads this op, resolves it inline
+        // with its own tokenizer closure, and feeds the apply-result back via
+        // `FileHost::handle_device_event` -- the DREAM trampoline in miniature.
+        self.log.record(StubSubstrateOp::RequestApply {
+            device,
+            token,
+            module,
+            function,
+            args,
         });
         Ok(())
     }
