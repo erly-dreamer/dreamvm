@@ -244,14 +244,19 @@ back to the substrate.
 - `get_until` (`{get_until, Enc, Prompt, Mod, Func, Xtra}` + bc
   `{get_until, Prompt, Mod, Func, Xtra}`) -> the VM-apply trampoline. The loop
   reads a chunk, encoding-converts it, and yields the single
-  `catch Mod:Func(Cont, Data, Enc, Xtra)` step to the substrate via
-  `NodeSubstrate::request_apply` (the applied tokenizer -- e.g.
-  `erl_scan:tokens` -- is loaded bytecode and cannot be served in pure Rust);
-  the result re-delivered as `{'$file_io_apply_result', Token, Result}`
-  (built by the public `apply_result_message`) resumes the loop via
-  `FileHost::handle_device_event`. `{stop, Result, Buf}` replies `Result`
-  verbatim and buffers `Buf`; `{'EXIT', _}` replies `{error, Func}` and stops
-  the device; any other term is a continuation that reads the next chunk.
+  `catch io_lib:get_until(Cont, Data, Enc, {Mod, Func, Xtra})` step to the
+  substrate via `NodeSubstrate::request_apply`. The apply target is ALWAYS
+  `io_lib:get_until` (file_io_server.erl:362-364); the request's user tokenizer
+  `{Mod, Func, Xtra}` (e.g. `{erl_scan, tokens, [1]}` for `io:read`) is bundled
+  as `get_until`'s 4th argument, not applied directly -- `erl_scan:tokens/4` of
+  that shape raises `function_clause` on a real VM. Only `io_lib:get_until` is
+  loaded bytecode that cannot be served in pure Rust. The result re-delivered as
+  `{'$file_io_apply_result', Token, Result}` (built by the public
+  `apply_result_message`) resumes the loop via `FileHost::handle_device_event`.
+  `{stop, Result, Buf}` replies `Result` verbatim and buffers `Buf`;
+  `{'EXIT', _}` replies `{error, Func}` (the user tokenizer Func, e.g. `tokens`,
+  per `err_func`) and stops the device; any other term is a continuation that
+  reads the next chunk.
   Unblocks `file:consult/1`, `path_consult/2`, `io:read/2`, and dets on the
   native host. One get_until is outstanding per device (the caller blocks).
   Requires a VM-backed substrate; this is the one device step that reaches back

@@ -204,24 +204,32 @@ pub struct FileIoDevice {
 
 /// The suspended state of a `get_until` loop awaiting a VM-apply result.
 ///
-/// Mirrors the arguments OTP's `get_chars(Mod, Func, XtraArg, OutEnc, State)`
-/// threads through `get_chars_empty` / `get_chars_apply` / `get_chars_notempty`
-/// (file_io_server.erl:573-678) across the apply trampoline: the tokenizer MFA,
-/// the output encoding, the carried incomplete-trailing on-disk bytes, and the
-/// caller to reply to once the loop reaches `{stop, Result, Buf}`.
+/// Mirrors the arguments OTP's `get_chars(io_lib, get_until, {Mod,Func,Xtra},
+/// OutEnc, State)` threads through `get_chars_empty` / `get_chars_apply` /
+/// `get_chars_notempty` (file_io_server.erl:573-678) across the apply
+/// trampoline. The apply target is ALWAYS `io_lib:get_until`; the request's
+/// `{Mod, Func, XtraArgs}` is the *user tokenizer* `io_lib:get_until` itself
+/// drives, bundled as `get_until`'s 4th argument (file_io_server.erl:362-364,
+/// `io_lib.erl:1632/1638`). So these three fields are the user tokenizer, not
+/// the apply target.
 struct GetUntilState {
     /// Matches the apply-result re-delivered by the substrate to this device.
     token: u64,
     /// The request `Enc` (`OutEnc`): the encoding the tokenizer sees its data
-    /// in, and the 3rd argument passed to each apply.
+    /// in, and the 3rd argument passed to each `io_lib:get_until` apply.
     out_enc: UnicodeMode,
-    /// The tokenizer module (`Mod`, e.g. `io_lib`).
-    module: Atom,
-    /// The tokenizer function (`Func`, e.g. `get_until`).
-    function: Atom,
-    /// The extra trailing apply argument (`XtraArg`, e.g. `[1]` for
-    /// `erl_scan:tokens`), passed verbatim as the 4th argument every apply.
-    xtra: Term,
+    /// The user tokenizer module `Mod` (e.g. `erl_scan`). NOT the apply target:
+    /// it is bundled into the `{Mod, Func, Xtra}` 4th argument of the
+    /// `io_lib:get_until` apply.
+    tok_module: Atom,
+    /// The user tokenizer function `Func` (e.g. `tokens`). Bundled into the
+    /// `{Mod, Func, Xtra}` 4th argument; also the `{error, Func}` reason on a
+    /// raise (`err_func(io_lib, get_until, {_,F,_}) -> F`, file_io_server.erl
+    /// :697-699).
+    tok_function: Atom,
+    /// The user tokenizer extra argument `XtraArgs` (e.g. `[1]` for
+    /// `erl_scan:tokens`). Bundled into the `{Mod, Func, Xtra}` 4th argument.
+    tok_xtra: Term,
     /// On-disk (`InEnc`) bytes of an incomplete trailing multibyte sequence
     /// left over from the last chunk conversion, prepended to the next read.
     /// Always empty for a latin1 on-disk file (no incomplete sequences).
@@ -237,7 +245,7 @@ struct GetUntilState {
 ///
 /// Every non-`get_until` request and every terminal `get_until` step produce
 /// [`DeviceOutcome::Reply`]; only a `get_until` step that needs the VM to apply
-/// `Mod:Func(...)` produces [`DeviceOutcome::Apply`]. The host dispatches a
+/// `io_lib:get_until(...)` produces [`DeviceOutcome::Apply`]. The host dispatches a
 /// `Reply` (send the reply term, maybe tear down) and an `Apply` (call
 /// [`NodeSubstrate::request_apply`](erly_node_substrate::NodeSubstrate::request_apply)).
 pub(crate) enum DeviceOutcome {
@@ -254,11 +262,13 @@ pub(crate) enum DeviceOutcome {
 /// the result comes back as an apply-result message that resumes the loop via
 /// [`FileIoDevice::resume_get_until`].
 pub(crate) struct ApplyRequest {
-    /// The module to apply (`Mod`).
+    /// The module to apply: always `io_lib` (file_io_server.erl:364).
     pub(crate) module: Atom,
-    /// The function to apply (`Func`).
+    /// The function to apply: always `get_until` (file_io_server.erl:364).
     pub(crate) function: Atom,
-    /// The apply arguments `[Continuation, Data1, Enc, Xtra]`.
+    /// The apply arguments `[Continuation, Data1, Enc, {Mod, Func, XtraArgs}]`
+    /// -- the 4th element bundles the user tokenizer per `io_lib:get_until/4`
+    /// (`io_lib.erl:1638`).
     pub(crate) args: Vec<Term>,
     /// The token the apply-result must echo back.
     pub(crate) token: u64,
@@ -815,9 +825,9 @@ impl FileIoDevice {
         self.get_until = Some(GetUntilState {
             token,
             out_enc: gu.out_enc,
-            module: gu.module,
-            function: gu.function,
-            xtra: gu.xtra,
+            tok_module: gu.module,
+            tok_function: gu.function,
+            tok_xtra: gu.xtra,
             new_buff: Vec::new(),
             to,
             reply_as,
@@ -897,18 +907,26 @@ impl FileIoDevice {
     }
 
     /// Build the next apply yield from one `Data0` (a read chunk or EOF):
-    /// convert the chunk to the tokenizer `Data1` (charlist / binary in the
-    /// output encoding), store the incomplete-trailing remainder as the carried
-    /// `new_buff`, and emit the `Apply` with args `[S, Data1, Enc, Xtra]`.
+    /// convert the chunk to `Data1` (charlist / binary in the output encoding),
+    /// store the incomplete-trailing remainder as the carried `new_buff`, and
+    /// emit the apply.
+    ///
+    /// The apply target is ALWAYS `io_lib:get_until`; the request's user
+    /// tokenizer `{Mod, Func, XtraArgs}` is bundled as the 4th argument that
+    /// `io_lib:get_until` itself drives -- args
+    /// `[S, Data1, Enc, {Mod, Func, XtraArgs}]` (file_io_server.erl:364,
+    /// `io_lib.erl:1638`). Emitting `Mod:Func` directly (e.g.
+    /// `erl_scan:tokens/4`) raises `function_clause` on a real VM, since the
+    /// tokenizer has no `get_until`-shaped /4 -- only `io_lib:get_until` does.
     fn emit_apply(&mut self, s_term: Term, data: DataIn) -> DeviceOutcome {
-        let (token, out_enc, module, function, xtra) = {
+        let (token, out_enc, tok_module, tok_function, tok_xtra) = {
             let gu = self.get_until.as_ref().expect("in flight");
             (
                 gu.token,
                 gu.out_enc,
-                gu.module.clone(),
-                gu.function.clone(),
-                gu.xtra.clone(),
+                gu.tok_module.clone(),
+                gu.tok_function.clone(),
+                gu.tok_xtra.clone(),
             )
         };
         let enc_atom = match out_enc {
@@ -920,9 +938,15 @@ impl FileIoDevice {
             DataIn::Bytes(bytes) => self.convert_chunk(&bytes, out_enc),
         };
         self.get_until.as_mut().expect("in flight").new_buff = new_buff;
+        // The user tokenizer `{Mod, Func, XtraArgs}` becomes get_until's 4th arg.
+        let xtra = tuple(vec![
+            Term::Atom(tok_module),
+            Term::Atom(tok_function),
+            tok_xtra,
+        ]);
         DeviceOutcome::Apply(ApplyRequest {
-            module,
-            function,
+            module: atom_name("io_lib"),
+            function: atom_name("get_until"),
             args: vec![s_term, data1, enc_atom, xtra],
             token,
         })
@@ -1001,7 +1025,14 @@ impl FileIoDevice {
     // pragmatic v0.6 shape; the location-precise variant is not a consult/dets
     // correctness gate and needs the VM-apply seam to resolve the location.
     fn get_until_err_func_stop(&mut self) -> DeviceOutcome {
-        let func = self.get_until.as_ref().expect("in flight").function.clone();
+        // `err_func(io_lib, get_until, {_, Func, _}) -> Func`: the reason is the
+        // user tokenizer function (e.g. `tokens`), not the `get_until` wrapper.
+        let func = self
+            .get_until
+            .as_ref()
+            .expect("in flight")
+            .tok_function
+            .clone();
         let (to, reply_as) = self.take_get_until_caller();
         DeviceOutcome::Reply(DeviceAction {
             reply: tuple(vec![atom("error"), Term::Atom(func)]),
@@ -1059,14 +1090,19 @@ enum DataIn {
 }
 
 /// A parsed `get_until` io_request.
+///
+/// `module` / `function` / `xtra` are the request's *user tokenizer*
+/// `{Mod, Func, XtraArgs}` -- NOT the apply target. The apply target is always
+/// `io_lib:get_until`, which drives this tokenizer (file_io_server.erl:362-364);
+/// `emit_apply` bundles these three into `get_until`'s 4th argument.
 struct GetUntilReq {
     /// The request `Enc` (`OutEnc`).
     out_enc: UnicodeMode,
-    /// The tokenizer module (`Mod`).
+    /// The user tokenizer module `Mod` (e.g. `erl_scan`).
     module: Atom,
-    /// The tokenizer function (`Func`).
+    /// The user tokenizer function `Func` (e.g. `tokens`).
     function: Atom,
-    /// The extra trailing apply argument (`XtraArg`).
+    /// The user tokenizer extra argument `XtraArgs` (e.g. `[1]`).
     xtra: Term,
 }
 
@@ -1332,7 +1368,12 @@ fn decode_position(at: &Term) -> Option<Seek2> {
 // ---------------------------------------------------------------------------
 
 fn atom(s: &str) -> Term {
-    Term::Atom(Atom::from_utf8(s.as_bytes()).expect("static atom"))
+    Term::Atom(atom_name(s))
+}
+
+/// A bare [`Atom`] from a static string (for fields typed `Atom`, not `Term`).
+fn atom_name(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("static atom")
 }
 
 fn tuple(els: Vec<Term>) -> Term {

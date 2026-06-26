@@ -106,15 +106,30 @@ fn open_device(
     }
 }
 
-/// A `{get_until, unicode, Prompt, io_lib, get_until, [1]}` io_request, the
-/// exact shape `io:read/2` drives (io.erl:709).
+/// The `{get_until, unicode, Prompt, erl_scan, tokens, [1]}` io_request -- the
+/// exact shape `io:read/2` drives (io.erl:709). The user tokenizer is
+/// `erl_scan:tokens`, NOT `io_lib:get_until`: the device must apply
+/// `io_lib:get_until` with `{erl_scan, tokens, [1]}` as its 4th argument, never
+/// `erl_scan:tokens/4` directly (which raises `function_clause` on a real VM).
 fn get_until_request() -> Term {
     tuple(vec![
         atom("get_until"),
         atom("unicode"),
         nil(), // Prompt
-        atom("io_lib"),
-        atom("get_until"),
+        atom("erl_scan"),
+        atom("tokens"),
+        Term::List {
+            elements: vec![Term::SmallInteger(1)],
+            tail: Box::new(Term::Nil),
+        },
+    ])
+}
+
+/// The `{erl_scan, tokens, [1]}` tokenizer 3-tuple `get_until` is driven with.
+fn tokenizer_tuple() -> Term {
+    tuple(vec![
+        atom("erl_scan"),
+        atom("tokens"),
         Term::List {
             elements: vec![Term::SmallInteger(1)],
             tail: Box::new(Term::Nil),
@@ -252,6 +267,83 @@ fn count_request_applies(substrate: &StubSubstrate) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// (0) apply-TARGET shape: the device must apply io_lib:get_until with the user
+//     tokenizer bundled as the 4th arg -- NOT the tokenizer Mod:Func directly.
+//     This is a real-VM regression guard (erl_scan:tokens/4 of this shape
+//     raises function_clause) that the mock-resolver behavior tests cannot see.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_until_applies_io_lib_get_until_with_tokenizer_as_xtra_tuple() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("forms.txt"), b"a.\n").unwrap();
+    let mut substrate = StubSubstrate::new("test@localhost");
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf());
+    let owner = substrate.local_pid();
+    let caller = substrate.local_pid();
+    let dev = open_device(
+        &mut host,
+        &mut substrate,
+        &owner,
+        "forms.txt",
+        Term::List {
+            elements: vec![atom("read")],
+            tail: Box::new(Term::Nil),
+        },
+    );
+
+    // Feed io:read's exact request: {get_until, unicode, _, erl_scan, tokens, [1]}.
+    let before = substrate.ops().len();
+    host.handle_device_event(
+        &mut substrate,
+        &dev,
+        SubstrateEvent::Message(io_request(&caller, atom("ra"), get_until_request())),
+    )
+    .expect("handle_device_event failed");
+
+    // Inspect the apply the device handed the substrate (what a real VM runs).
+    let (module, function, args) = substrate.ops()[before..]
+        .iter()
+        .find_map(|op| match op {
+            StubSubstrateOp::RequestApply {
+                module,
+                function,
+                args,
+                ..
+            } => Some((module.clone(), function.clone(), args.clone())),
+            _ => None,
+        })
+        .expect("expected a request_apply yield");
+
+    // The apply target is io_lib:get_until -- HARDCODED, never erl_scan:tokens.
+    assert_eq!(module.as_str(), "io_lib", "apply module must be io_lib");
+    assert_eq!(
+        function.as_str(),
+        "get_until",
+        "apply function must be get_until"
+    );
+    // args = [Continuation, Data1, Enc, {Mod, Func, XtraArgs}].
+    assert_eq!(args.len(), 4, "io_lib:get_until/4 takes four arguments");
+    assert_eq!(
+        args[0],
+        atom("start"),
+        "first apply continuation is `start`"
+    );
+    assert_eq!(
+        args[2],
+        atom("unicode"),
+        "the request Enc is passed through"
+    );
+    // The 4th arg bundles the user tokenizer as a 3-tuple {erl_scan, tokens, [1]}
+    // -- NOT the bare XtraArgs [1] the buggy verbatim emit produced.
+    assert_eq!(
+        args[3],
+        tokenizer_tuple(),
+        "the 4th arg must be the {{Mod, Func, XtraArgs}} tokenizer tuple"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // (1) multi-line consult: each call returns one form + correct leftover Buf
 // ---------------------------------------------------------------------------
 
@@ -383,12 +475,14 @@ fn get_until_raise_returns_error_func_and_closes_device() {
     .expect("handle_device_event failed");
     let new_ops = substrate.ops()[before..].to_vec();
 
-    // The reply is {error, get_until} (err_func returns the tokenizer Func).
+    // The reply is {error, tokens} -- err_func(io_lib, get_until, {_, F, _})
+    // returns the *user tokenizer* Func (`tokens`), not the `get_until` wrapper
+    // (file_io_server.erl:697-699).
     let reply = new_ops
         .iter()
         .find_map(send_io_reply_payload)
         .expect("expected an io_reply");
-    assert_eq!(reply, tuple(vec![atom("error"), atom("get_until")]));
+    assert_eq!(reply, tuple(vec![atom("error"), atom("tokens")]));
 
     // The device was torn down (close on fatal error): a Terminate was recorded
     // and the device pid is no longer live.
