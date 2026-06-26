@@ -3278,6 +3278,29 @@ default-on; see `docs/process/v0.6-keystones.md` is NOT where this lives -- the
 design + status is in the auto-memory `project_single_binary_otp_bundle.md`).
 Open items found during/after the build:
 
+- **EMBEDDED-OTP cold boot is ~12s vs ~0.9s on disk -- a ~13x startup-perf
+  regression on the DEFAULT path (HIGH PRIORITY; fast startup is the stated
+  goal for the majority use case).** Measured 2026-06-26 (debug build,
+  `dreamvm erl -noshell -s init stop`): embedded path (no `DREAM_OTP_ROOT`)
+  11.85s deterministic; disk path (`DREAM_OTP_ROOT=mise`) 0.87s. NOT a hang
+  (finite, repeatable) -- the embedded runtime path is just slow. This is the
+  way the single binary is meant to be used (embedded default), so it is the
+  experience "the majority of people would get." It was MASKED until now: the
+  `integration.rs` `-noshell -s/-run init stop` tests resolved a stale
+  pre-rename `dreamvm-cli` binary (which auto-discovered the disk mise OTP), so
+  they never exercised the embedded default; they now pin `DREAM_OTP_ROOT=mise`
+  to test dispatch behavior (not boot speed), and the embedded path keeps
+  coverage only in the `#[ignore]`'d `dream_embedded_otp_boot` suite.
+  HYPOTHESIS: per-module work in `dreamvm-code-server::embedded::EmbeddedOtp`
+  is O(modules x archive) -- e.g. re-scanning the ~40MB zip central directory
+  or re-inflating per `read_module_bytes`/`which` call during the boot module
+  sweep -- rather than building a one-time in-memory index. FIX: profile a cold
+  embedded `-noshell -s init stop`, find the per-module hot path, build a single
+  decompressed/indexed module map at first touch (or eagerly at startup). Also
+  MEASURE the release build (debug inflate is slow, but 12s is far past the
+  design's profiled ~1080ms cold start -- which was likely the disk path).
+  Contradicts the bundle memory's "startup-neutral-to-faster" claim; reconcile
+  after the fix.
 - **Elixir's own `.beam` is NOT embedded** (the elixir/iex/mix symlinks dispatch
   but Elixir stdlib is not self-contained). Follow-on: embed Elixir's beam for
   full `mix`/`iex` self-containment (Daniel scoped v0.6 to "OTP erlang code").
