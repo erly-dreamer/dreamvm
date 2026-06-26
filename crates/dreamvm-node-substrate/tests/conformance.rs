@@ -571,6 +571,26 @@ impl NodeSubstrate for DreamConformance {
         self.pump();
         Ok(())
     }
+
+    fn request_apply(
+        &mut self,
+        device: ErlPid,
+        token: u64,
+        module: Atom,
+        function: Atom,
+        args: Vec<EtfTerm>,
+    ) -> Result<(), Self::Error> {
+        // Delegate to the real Tx (queues `HostOp::ApplyMfa`) and pump so the
+        // op drains, mirroring every other mutating op in this subject. The
+        // conformance battery does not exercise the file-device get_until path
+        // (it has no VM to evaluate the apply), so there is nothing further to
+        // record; the delegation keeps the trait surface complete.
+        self.tx
+            .request_apply(device, token, module, function, args)
+            .map_err(SubjectError::Tx)?;
+        self.pump();
+        Ok(())
+    }
 }
 
 impl ConformanceSubject for DreamConformance {

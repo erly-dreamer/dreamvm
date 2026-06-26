@@ -199,6 +199,38 @@ pub enum HostOp {
         /// The accept/refuse response.
         response: SpawnReplyResponse,
     },
+
+    /// Evaluate `catch module:function(args)` on the VM and re-deliver the
+    /// outcome to `device_pid` as `{'$file_io_apply_result', token, Result}`
+    /// (the native file device's `get_until` VM-apply trampoline, KA-3).
+    ///
+    /// The native `file_io_server` device drives `io_lib:get_until` over each
+    /// read chunk, applying a user-supplied tokenizer (`erl_scan:tokens`) until
+    /// it returns `{stop, Result, Buf}`. That apply is loaded bytecode -- it
+    /// cannot be special-cased in Rust -- so the sans-io device yields it here
+    /// (erly `NodeSubstrate::request_apply`) and the VM evaluates it.
+    ///
+    /// The drain spawns a transient BEAM process that enters `function(args)`
+    /// against `module`, registers a one-shot apply-result route keyed on the
+    /// transient pid, and lets it run. `io_lib:get_until` / `erl_scan:tokens`
+    /// are pure (no sends/receives), so the transient runs to completion in one
+    /// slice and never blocks. When it exits, `run_one` routes its captured
+    /// outcome -- the return value, or `{'EXIT', Reason}` if it raised (mirroring
+    /// OTP `catch`) -- into `device_pid`'s mailbox as the apply-result message;
+    /// the `FileDeviceDriver` picks it up next slot and resumes the loop. One
+    /// apply is outstanding per device (the `get_until` caller blocks).
+    ApplyMfa {
+        /// The device pid awaiting the apply-result.
+        device_pid: Pid,
+        /// The `get_until` token correlating the result to the suspended request.
+        token: u64,
+        /// The tokenizer module (e.g. `io_lib`).
+        module: Atom,
+        /// The tokenizer function (e.g. `get_until`).
+        function: Atom,
+        /// The apply args (`[S, Data1, Enc, Xtra]`), already DREAM-converted.
+        args: Vec<DreamTerm>,
+    },
 }
 
 /// The target of a [`HostOp::Monitor`]: a pid or a local registered name.

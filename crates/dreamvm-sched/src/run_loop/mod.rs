@@ -129,6 +129,24 @@ impl Scheduler {
     ///
     /// Returns the canonical PID of the new process.
     pub fn spawn(&mut self, module: DreamModule, entry: EntryPoint, opts: SpawnOpts) -> ErlPid {
+        // Wrap the by-value module once; the shared path takes an `Arc` so a
+        // caller that already holds one (`env.modules`, the get_until applier)
+        // skips the deep copy.
+        self.spawn_module_arc(Arc::new(module), entry, opts)
+    }
+
+    /// Spawn a new process against an already-`Arc`'d module.
+    ///
+    /// The shared body of [`Self::spawn`]: a caller holding `Arc<DreamModule>`
+    /// (a cross-module spawn resolved from `env.modules`, or the file-device
+    /// get_until applier) reuses the instruction stream rather than deep-copying
+    /// it. [`Self::spawn`] is the by-value entry that wraps once and delegates.
+    pub(crate) fn spawn_module_arc(
+        &mut self,
+        module: Arc<DreamModule>,
+        entry: EntryPoint,
+        opts: SpawnOpts,
+    ) -> ErlPid {
         // Derive run-queue priority from opts so the priority expressed by
         // the caller is consistent with what is recorded on the spawned
         // Process. Defaults to Normal when not specified.
@@ -190,8 +208,7 @@ impl Scheduler {
         // `Arc<DreamModule>` in `env.modules` (cross-module spawns via
         // `drain_spawn_intents`), that path passes the Arc directly; only the
         // direct-API path (tests, `boot_executor`) arrives here with an owned
-        // value and pays the one-time wrapping cost.
-        let module = Arc::new(module);
+        // value and pays the one-time wrapping cost in `spawn`.
         let task = Task::new(
             self.table
                 .get(&erl_pid)
@@ -2317,6 +2334,11 @@ impl Scheduler {
                 // below -- detach into the off-heap form first (design section 3).
                 #[cfg(feature = "unsafe-arena")]
                 let return_value = return_value.copy_into(&mut dreamvm_term::Arena::off_heap());
+                // KA-3 get_until trampoline: if this is a transient file-device
+                // applier, its return value IS the apply result (`{stop, R, Buf}`
+                // or a continuation). Deliver it to the device before the heap
+                // dies. A no-op for every other process.
+                self.route_transient_apply_result(&erl_pid, return_value.clone());
                 self.pool.remove_task(&erl_pid);
                 // Post-mortem #4: close ports owned by this process.
                 // OTP: `erts_do_exit_process` -> `erts_port_release` for each
@@ -2663,6 +2685,17 @@ impl Scheduler {
                 let is_normal_exit = exc.class == ExceptionClass::Exit
                     && matches!(reason_term.view(), ReprView::Atom(a)
                         if a.atom().as_str() == "normal");
+                // KA-3 get_until trampoline: a transient file-device applier that
+                // raised yields `{'EXIT', Reason}` under OTP `catch` (the device
+                // maps that to `{error, Func}`). Deliver it before the heap dies;
+                // a no-op for every other process.
+                if !self.io.apply_result_routes.is_empty() {
+                    let exit_atom = Term::atom_indexed(
+                        self.env.atom_table.intern("EXIT").expect("atom table cap"),
+                    );
+                    let exit_result = Term::tuple(vec![exit_atom, reason_term.clone()]);
+                    self.route_transient_apply_result(&erl_pid, exit_result);
+                }
                 self.pool.remove_task(&erl_pid);
                 // Post-mortem #4: close ports owned by this process.
                 self.close_owned_ports(&erl_pid);

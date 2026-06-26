@@ -495,6 +495,30 @@ impl NodeSubstrate for DreamSubstrateTx {
             response,
         })
     }
+
+    fn request_apply(
+        &mut self,
+        device: Pid,
+        token: u64,
+        module: Atom,
+        function: Atom,
+        args: Vec<EtfTerm>,
+    ) -> Result<(), Self::Error> {
+        // Convert the etf args to DREAM terms here (next to the host, off the
+        // scheduler thread), exactly as `send` converts its payload; the C2
+        // drain then spawns the transient applier with no further conversion.
+        let args = args
+            .iter()
+            .map(|arg| self.to_dream(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.push(HostOp::ApplyMfa {
+            device_pid: device,
+            token,
+            module,
+            function,
+            args,
+        })
+    }
 }
 
 /// Re-stamp a `NodeName` as the canonical node `Atom` the `HostOp` dist-routing

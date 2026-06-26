@@ -13,7 +13,7 @@ use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{
     DistSendTarget, ExitReason, MonitorRef, PendingDistDemonitor, PendingDistMonitor,
-    PendingDistSend, PendingDistSpawnReply, ProcessStatus, SeqTraceToken,
+    PendingDistSend, PendingDistSpawnReply, ProcessStatus, SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, os_signal_inbox, socket_delivery};
@@ -1916,7 +1916,135 @@ impl Scheduler {
                 };
                 self.table.pending_dist_spawn_req_replies.push(reply);
             }
+
+            // Native file-device get_until VM-apply trampoline (KA-3): spawn a
+            // transient process to evaluate one `catch module:function(args)`
+            // tokenizer step. See `apply_host_apply_mfa`.
+            HostOp::ApplyMfa {
+                device_pid,
+                token,
+                module,
+                function,
+                args,
+            } => self.apply_host_apply_mfa(device_pid, token, module, function, args),
         }
+    }
+
+    /// Spawn the transient applier for a `HostOp::ApplyMfa` (KA-3 get_until
+    /// trampoline) and register its result route.
+    ///
+    /// The native file device yields one `catch module:function(args)` tokenizer
+    /// step (always `io_lib:get_until` driving `erl_scan:tokens`). That apply is
+    /// arbitrary loaded bytecode, so it runs on the VM: a transient process
+    /// enters `function(args)` against `module` and -- because `io_lib:get_until`
+    /// / `erl_scan:tokens` are pure (no sends/receives) -- runs to completion in
+    /// one scheduler slice. A route keyed on the transient pid is recorded so
+    /// `run_one` delivers its captured outcome (the return value, or
+    /// `{'EXIT', Reason}` if it raised, mirroring OTP `catch`) to the device as
+    /// `{'$file_io_apply_result', token, Result}`; the `FileDeviceDriver` picks
+    /// that up next slot and resumes the loop.
+    ///
+    /// If `module:function/arity` cannot be resolved (unloaded module / absent
+    /// function), the apply would `undef`. `Scheduler::spawn_module_arc` retires
+    /// such a process synchronously (it never enqueues a task, so `run_one` never
+    /// sees it), which would strand the device. So this path is handled here:
+    /// deliver `{'EXIT', undef}` directly, exactly the `{'EXIT', _}` shape the
+    /// device maps to `{error, Func}`. In practice `io_lib`/`erl_scan` are core
+    /// stdlib and always loaded, so this is a robustness guard, not a hot path.
+    fn apply_host_apply_mfa(
+        &mut self,
+        device_pid: ErlPid,
+        token: u64,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        args: Vec<Term>,
+    ) {
+        let arity = args.len() as u32;
+        let module_idx = AtomIndex::pack(module, 0, 0);
+        let function_idx = AtomIndex::pack(function, 0, 0);
+
+        // Autoload the tokenizer module if absent (mirrors `drain_spawn_intents`:
+        // OTP's spawn path triggers `code:ensure_loaded` for an unloaded target).
+        // Embedded mode keeps the no-autoload semantics (caller pre-loads).
+        if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
+            && !self.env.modules.read().unwrap().contains(&module_idx)
+        {
+            let _ = self.ensure_module_loaded(&module_idx);
+        }
+
+        // Resolve the module + confirm the function exists. If either is missing
+        // the apply is `undef`: deliver `{'EXIT', undef}` so the device stops
+        // with `{error, Func}` rather than hanging (see the fn doc).
+        let module_arc = self
+            .env
+            .modules
+            .read()
+            .unwrap()
+            .get(&module_idx)
+            .map(Arc::clone);
+        let resolvable = module_arc.as_ref().is_some_and(|m| {
+            m.functions
+                .iter()
+                .any(|f| f.name == function_idx && f.arity == arity)
+        });
+        let Some(module_arc) = module_arc.filter(|_| resolvable) else {
+            let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
+            self.deliver_apply_result(device_pid, token, undef);
+            return;
+        };
+
+        // Spawn the transient applier and register its one-shot result route
+        // BEFORE it can run (the spawn only enqueues a Task; it is dequeued on a
+        // later slot, by which time the route is in place).
+        let applier_pid = self.spawn_module_arc(
+            module_arc,
+            crate::EntryPoint {
+                function: function_idx,
+                args,
+            },
+            SpawnOpts::default(),
+        );
+        self.io.apply_result_routes.insert(
+            applier_pid,
+            crate::io::ApplyResultRoute { device_pid, token },
+        );
+    }
+
+    /// If `pid` is a registered get_until applier (KA-3), deliver its captured
+    /// `result` to the device as `{'$file_io_apply_result', token, Result}` and
+    /// consume the route. A no-op (single `is_empty` check) for every other
+    /// process, so the per-exit cost on the hot path is negligible.
+    ///
+    /// Called from `run_one`'s exit arms with the applier's outcome: the return
+    /// value on a normal return, or `{'EXIT', Reason}` on a raise (OTP `catch`).
+    pub(super) fn route_transient_apply_result(&mut self, pid: &ErlPid, result: Term) {
+        if self.io.apply_result_routes.is_empty() {
+            return;
+        }
+        if let Some(route) = self.io.apply_result_routes.remove(pid) {
+            self.deliver_apply_result(route.device_pid, route.token, result);
+        }
+    }
+
+    /// Build `{'$file_io_apply_result', token, result}` and deliver it into the
+    /// device pid's mailbox; the `FileDeviceDriver` drains it next slot and
+    /// resumes the suspended get_until loop.
+    ///
+    /// The message must be heap-independent: the device reads it on a LATER slot,
+    /// after this slot's process arena may have collected (the same C4 escape the
+    /// message-send seam makes -- `Mailbox::push` stores the term verbatim, so
+    /// the caller owns the off-heaping).
+    fn deliver_apply_result(&mut self, device_pid: ErlPid, token: u64, result: Term) {
+        let msg = Term::tuple(vec![
+            self.intern_atom("$file_io_apply_result"),
+            Term::int(token as i64),
+            result,
+        ]);
+        #[cfg(feature = "unsafe-arena")]
+        let msg = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
+        // A dropped device (closed before the result arrived) is a benign no-op:
+        // `send` returns false and the result is discarded.
+        self.table.send(&device_pid, msg);
     }
 
     /// Apply a [`HostOp::Send`] (local mailbox or remote dist queue).

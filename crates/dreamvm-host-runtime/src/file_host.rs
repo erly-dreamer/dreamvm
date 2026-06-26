@@ -657,6 +657,21 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
         self.inner
             .reply_spawn_request(request_ref, requester, response)
     }
+
+    fn request_apply(
+        &mut self,
+        device: ErlPid,
+        token: u64,
+        module: Atom,
+        function: Atom,
+        args: Vec<erly_etf::Term>,
+    ) -> Result<(), Self::Error> {
+        // The get_until VM-apply yield: delegate verbatim to the real Tx (it
+        // queues a `HostOp::ApplyMfa` the scheduler drains). Not a device
+        // birth/death, so no lifecycle observation.
+        self.inner
+            .request_apply(device, token, module, function, args)
+    }
 }
 
 /// The tokio drive loop: owns the erly `FileHost` + the `DreamSubstrateTx`,

@@ -16,6 +16,7 @@
 //! the port-migration design for multi-scheduler is deferred to the
 //! multi-scheduler pass. See `docs/design/sched-decomposition.md` Phase 5.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
@@ -26,6 +27,7 @@ use dreamvm_resources::cross_sched::{
 };
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::DriveRustProcess;
+use erly_symbols::Pid as ErlPid;
 
 use crate::NoprocReply;
 
@@ -232,6 +234,32 @@ pub struct SchedulerIo {
     /// byte-identical. Closed hosts (the process exited) are reaped from the
     /// vector by `run_one`.
     pub rust_hosts: Vec<Box<dyn DriveRustProcess>>,
+
+    /// Pending file-device `get_until` apply-result routes (KA-3 VM-apply
+    /// trampoline), keyed on the transient applier pid.
+    ///
+    /// `HostOp::ApplyMfa`'s drain spawns a transient process to evaluate one
+    /// `catch module:function(args)` tokenizer step and records a route here. The
+    /// transient is pure (`io_lib:get_until` / `erl_scan:tokens` neither send nor
+    /// receive), so it runs to completion in one slice; when `run_one` retires it
+    /// (normally or via a raise) it consumes the matching route, builds
+    /// `{'$file_io_apply_result', token, Result}` from the captured outcome, and
+    /// delivers it into the device pid's mailbox -- where the `FileDeviceDriver`
+    /// picks it up next slot and resumes the device loop. Empty for every
+    /// scheduler that never serves a native file device, so the per-exit lookup
+    /// is a single `is_empty` short-circuit and behaviour is byte-identical.
+    pub apply_result_routes: HashMap<ErlPid, ApplyResultRoute>,
+}
+
+/// A one-shot route for a file-device `get_until` apply (KA-3): when the
+/// transient applier exits, its outcome is delivered to `device_pid` as
+/// `{'$file_io_apply_result', token, Result}`.
+#[derive(Debug, Clone)]
+pub struct ApplyResultRoute {
+    /// The device pid awaiting the apply-result.
+    pub device_pid: ErlPid,
+    /// The `get_until` token correlating the result to the suspended request.
+    pub token: u64,
 }
 
 /// An `init:stop`-requested halt draining toward quiescence.
@@ -267,6 +295,7 @@ impl SchedulerIo {
             pending_halt: None,
             halt_drain: None,
             rust_hosts: Vec::new(),
+            apply_result_routes: HashMap::new(),
         }
     }
 }
