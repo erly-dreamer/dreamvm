@@ -947,25 +947,13 @@ remaining work items.
     connects back via epmd, `nodes()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
-- **`node()` returns bare name without `@hostname` when `-sname` is passed
-  via escript `%%!` header.** `escript /tmp/x.erl` with `%%! -sname mynode`
-  produces `node() = mynode` in DREAM vs `node() = mynode@mizu` in OTP
-  (exit 127 if code attempts `string:split(atom_to_list(node()), "@")`).
-  Separately, `net_kernel:start([testdist_manual, shortnames])` fails in DREAM
-  with `eafnosupport` from `prim_inet:open/4` (the deliberate stub in
-  `dreamvm-bif-inet`) -- the distribution socket creation path goes through
-  `inet_tcp_dist:listen` -> `inet_tcp:listen` -> `inet:open_bind` ->
-  `prim_inet:open/4`. Both gaps block `rebar3 shell --sname` (which falls back
-  to `nonode@nohost` with crash report noise). The `net_kernel:start` gap is
-  the deeper blocker (already noted at the `peer` entry above); the `node()`
-  name gap is a separate escript-arg-parsing bug. Root-caused 2026-06-22 via
-  rebar3 discovery loop. Downstream CT effects (confirmed 2026-06-22 discovery
-  sweep): `test_server_sup:hoststr()` = `from($@, atom_to_list(node()))` returns
-  empty string when no `@` is present, so CT suite.log `=host` and `=hosts`
-  fields are blank in DREAM's run; `ct_logs:logdir_node_prefix/0` = `"ct_run."
-  ++ atom_to_list(node())` yields `ct_run.ct.<ts>` instead of
-  `ct_run.ct@<host>.<ts>`. These are cosmetic (do not affect tallies or exit
-  codes) but visible in differential log comparisons.
+- **`net_kernel:start([Name, shortnames])` fails in DREAM with `eafnosupport`
+  from `prim_inet:open/4`** (the deliberate stub in `dreamvm-bif-inet`) -- the
+  distribution socket creation path goes through `inet_tcp_dist:listen` ->
+  `inet_tcp:listen` -> `inet:open_bind` -> `prim_inet:open/4`. Blocks
+  `rebar3 shell --sname` (which falls back to `nonode@nohost` with crash report
+  noise). This is the deeper distribution-bring-up blocker also noted at the
+  `peer` entry above.
   (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
