@@ -22,9 +22,10 @@
 //! the form `<EMBEDDED_OTP_ROOT>/lib/<app>-<vsn>/ebin`, and resolves a `-boot`
 //! value against `<EMBEDDED_OTP_ROOT>/bin/<name>.boot` etc. When such a path is
 //! looked up, the resolver strips the [`EMBEDDED_OTP_ROOT`] prefix and reads the
-//! remainder from the in-memory ZIP. This mirrors the existing primary-archive
-//! (escript ZIP) machinery in `code_path`: bytes held in memory, the ZIP reader
-//! re-opened per lookup.
+//! remainder from the in-memory ZIP. Like the existing primary-archive (escript
+//! ZIP) machinery in `code_path`, the bytes are held in memory; the ZIP central
+//! directory is parsed once and cached (see [`EmbeddedOtp::archive`]), and each
+//! entry is inflated on demand.
 //!
 //! # Compression
 //!
@@ -46,15 +47,41 @@ use std::sync::Arc;
 /// filesystem.
 pub const EMBEDDED_OTP_ROOT: &str = "/__dream_embedded_otp__";
 
+/// Owns an `Arc` clone of the blob so the cached [`zip::ZipArchive`] is not
+/// self-referential (it would otherwise borrow `EmbeddedOtp::blob`). Derefs to
+/// the byte slice, satisfying `Cursor`'s `AsRef<[u8]>` bound.
+struct BlobBytes(Arc<std::borrow::Cow<'static, [u8]>>);
+
+impl AsRef<[u8]> for BlobBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref().as_ref()
+    }
+}
+
+/// The cached, parsed-once ZIP reader over the embedded blob.
+type CachedArchive = zip::ZipArchive<Cursor<BlobBytes>>;
+
 /// An in-memory, compressed OTP `lib/` tree.
 ///
-/// Cheap to clone (the blob is held behind an [`Arc`]); the ZIP reader is
-/// re-opened per lookup, matching the primary-archive pattern. Construct from
-/// the build-time-embedded bytes via [`EmbeddedOtp::from_zip_bytes`].
+/// Cheap to clone (the blob and the parsed central directory are held behind
+/// [`Arc`]s). Construct from the build-time-embedded bytes via
+/// [`EmbeddedOtp::from_zip_bytes`].
 #[derive(Clone)]
 pub struct EmbeddedOtp {
     /// The deflate ZIP blob: entries keyed by path-relative-to-OTP-root.
     blob: Arc<std::borrow::Cow<'static, [u8]>>,
+    /// The ZIP central directory, parsed ONCE and shared across clones.
+    ///
+    /// The previous design re-ran `ZipArchive::new` -- a full parse of the
+    /// ~1300-entry central directory -- on EVERY lookup, so a cold boot loading
+    /// ~150 modules re-parsed it ~150 times (measured ~12s in a debug build vs
+    /// ~0.9s on a disk OTP). Parse once here; inflate each entry on demand. The
+    /// `Mutex` serializes reads (one entry inflate at a time) -- boot module
+    /// loads are effectively sequential and the lock is held only for the single
+    /// `read_to_end` of one entry. `None` when the blob is malformed. Lazily
+    /// initialized so construction stays cheap and a never-read handle never
+    /// parses.
+    archive: Arc<std::sync::OnceLock<Option<std::sync::Mutex<CachedArchive>>>>,
 }
 
 impl std::fmt::Debug for EmbeddedOtp {
@@ -87,7 +114,19 @@ impl EmbeddedOtp {
     pub fn from_zip_bytes(bytes: impl Into<std::borrow::Cow<'static, [u8]>>) -> Self {
         Self {
             blob: Arc::new(bytes.into()),
+            archive: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Run `f` against the parsed-once ZIP archive, initializing it on first use.
+    /// Returns `None` if the blob is malformed or `f` returns `None`.
+    fn with_archive<R>(&self, f: impl FnOnce(&mut CachedArchive) -> Option<R>) -> Option<R> {
+        let cell = self.archive.get_or_init(|| {
+            let cursor = Cursor::new(BlobBytes(Arc::clone(&self.blob)));
+            zip::ZipArchive::new(cursor).ok().map(std::sync::Mutex::new)
+        });
+        let mut guard = cell.as_ref()?.lock().ok()?;
+        f(&mut guard)
     }
 
     /// Number of bytes in the embedded (compressed) blob.
@@ -133,20 +172,22 @@ impl EmbeddedOtp {
     /// them) exactly as it does for a discovered on-disk install, so kernel /
     /// stdlib / etc. resolve on first reference.
     pub fn lib_ebin_dirs(&self) -> Vec<std::path::PathBuf> {
-        let Some(zip) = self.open() else {
-            return Vec::new();
-        };
-        let mut dirs = std::collections::BTreeSet::new();
-        for name in zip.file_names() {
-            // Match `lib/<app>/ebin/<file>` -> `lib/<app>/ebin`.
-            let parts: Vec<&str> = name.split('/').collect();
-            if parts.len() >= 4 && parts[0] == "lib" && parts[2] == "ebin" {
-                dirs.insert(format!("lib/{}/ebin", parts[1]));
+        self.with_archive(|zip| {
+            let mut dirs = std::collections::BTreeSet::new();
+            for name in zip.file_names() {
+                // Match `lib/<app>/ebin/<file>` -> `lib/<app>/ebin`.
+                let parts: Vec<&str> = name.split('/').collect();
+                if parts.len() >= 4 && parts[0] == "lib" && parts[2] == "ebin" {
+                    dirs.insert(format!("lib/{}/ebin", parts[1]));
+                }
             }
-        }
-        dirs.into_iter()
-            .map(|rel| Path::new(EMBEDDED_OTP_ROOT).join(rel))
-            .collect()
+            Some(
+                dirs.into_iter()
+                    .map(|rel| Path::new(EMBEDDED_OTP_ROOT).join(rel))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
     }
 
     /// List the immediate children of the virtual directory `dir` (the
@@ -161,24 +202,25 @@ impl EmbeddedOtp {
         } else {
             format!("{}/", rel.trim_end_matches('/'))
         };
-        let zip = self.open()?;
-        let mut children = std::collections::BTreeSet::new();
-        let mut any = false;
-        for name in zip.file_names() {
-            let Some(suffix) = name.strip_prefix(&prefix) else {
-                continue;
-            };
-            if suffix.is_empty() {
-                continue;
+        self.with_archive(|zip| {
+            let mut children = std::collections::BTreeSet::new();
+            let mut any = false;
+            for name in zip.file_names() {
+                let Some(suffix) = name.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if suffix.is_empty() {
+                    continue;
+                }
+                any = true;
+                // The first path component under `prefix` is the immediate child
+                // (a file when it is the whole suffix, else a subdirectory).
+                let child = suffix.split('/').next().unwrap_or(suffix);
+                children.insert(child.to_string());
             }
-            any = true;
-            // The first path component under `prefix` is the immediate child
-            // (a file when it is the whole suffix, else a subdirectory).
-            let child = suffix.split('/').next().unwrap_or(suffix);
-            children.insert(child.to_string());
-        }
-        // A path that matches no entry is not a directory in the archive.
-        any.then(|| children.into_iter().collect())
+            // A path that matches no entry is not a directory in the archive.
+            any.then(|| children.into_iter().collect())
+        })
     }
 
     /// The `.beam` module stems present in the virtual ebin dir `dir`, or an
@@ -189,19 +231,21 @@ impl EmbeddedOtp {
             return Vec::new();
         };
         let prefix = format!("{}/", rel.trim_end_matches('/'));
-        let Some(zip) = self.open() else {
-            return Vec::new();
-        };
-        zip.file_names()
-            .filter_map(|name| {
-                let file = name.strip_prefix(&prefix)?;
-                // Direct child only (no nested path), `.beam` extension.
-                if file.contains('/') {
-                    return None;
-                }
-                file.strip_suffix(".beam").map(|s| s.to_string())
-            })
-            .collect()
+        self.with_archive(|zip| {
+            Some(
+                zip.file_names()
+                    .filter_map(|name| {
+                        let file = name.strip_prefix(&prefix)?;
+                        // Direct child only (no nested path), `.beam` extension.
+                        if file.contains('/') {
+                            return None;
+                        }
+                        file.strip_suffix(".beam").map(|s| s.to_string())
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
     }
 
     /// Strip the embedded-root prefix from `path`, returning the in-archive
@@ -214,19 +258,15 @@ impl EmbeddedOtp {
         Some(rel.to_string_lossy().replace('\\', "/"))
     }
 
-    /// Open the ZIP reader over the blob. Returns `None` on a malformed blob.
-    fn open(&self) -> Option<zip::ZipArchive<Cursor<&[u8]>>> {
-        let cursor = Cursor::new(self.blob.as_ref().as_ref());
-        zip::ZipArchive::new(cursor).ok()
-    }
-
-    /// Read a single named entry from the blob.
+    /// Read a single named entry from the blob, inflating it on demand against
+    /// the parsed-once central directory.
     fn read_entry(&self, entry: &str) -> Option<Vec<u8>> {
-        let mut zip = self.open()?;
-        let mut file = zip.by_name(entry).ok()?;
-        let mut buf = Vec::with_capacity(file.size() as usize);
-        file.read_to_end(&mut buf).ok()?;
-        Some(buf)
+        self.with_archive(|zip| {
+            let mut file = zip.by_name(entry).ok()?;
+            let mut buf = Vec::with_capacity(file.size() as usize);
+            file.read_to_end(&mut buf).ok()?;
+            Some(buf)
+        })
     }
 }
 
@@ -262,6 +302,47 @@ mod tests {
         );
         // A module absent from the archive resolves to None.
         assert!(otp.read_module_bytes(&dir, "nonexistent").is_none());
+    }
+
+    /// The ZIP central directory is parsed exactly once and reused across
+    /// reads -- the regression guard for the per-lookup `ZipArchive::new`
+    /// re-parse that made embedded cold boot ~12s (a boot does hundreds of
+    /// reads). Deterministic: the lazy `OnceLock` is empty until the first
+    /// read, then populated, and a second read of a different entry reuses it.
+    #[test]
+    fn central_directory_is_parsed_once_and_cached() {
+        let blob = make_zip(&[
+            ("lib/kernel-11.0.1/ebin/kernel.beam", b"K"),
+            ("lib/stdlib-7.0/ebin/lists.beam", b"L"),
+        ]);
+        let otp = EmbeddedOtp::from_zip_bytes(blob);
+        // Lazy: nothing parsed until the first lookup.
+        assert!(otp.archive.get().is_none(), "archive must be parsed lazily");
+
+        let kdir = Path::new(EMBEDDED_OTP_ROOT).join("lib/kernel-11.0.1/ebin");
+        assert_eq!(
+            otp.read_module_bytes(&kdir, "kernel").as_deref(),
+            Some(&b"K"[..])
+        );
+        // First read populated the one-time parse.
+        assert!(
+            otp.archive.get().is_some(),
+            "first read must populate the cache"
+        );
+
+        // A second read of a different entry reuses the SAME cached archive.
+        let sdir = Path::new(EMBEDDED_OTP_ROOT).join("lib/stdlib-7.0/ebin");
+        assert_eq!(
+            otp.read_module_bytes(&sdir, "lists").as_deref(),
+            Some(&b"L"[..])
+        );
+
+        // A clone shares the parsed archive (the cache is behind an `Arc`).
+        let clone = otp.clone();
+        assert!(
+            clone.archive.get().is_some(),
+            "clones share the parsed archive"
+        );
     }
 
     #[test]
