@@ -2046,13 +2046,24 @@ across other clusters. This section names them as a coherent set.
   smaller. Verified green with the new blobs: `dreamvm-sched` + `dreamvm-interp`
   (1051 passed / 0 failed), `dreamvm` unicode + proc_lib oracle consumers (6 + 23
   / 0 failed), `check-fixture-provenance` + `verify-fixtures` (288 ok).
-- **STILL OPEN: make `check-fixture-provenance` also pin the COMPILED-OUTPUT hash.**
-  Provenance is SOURCE-HASH based, so a `.beam` whose `.erl` is unchanged but whose
-  bytes drift from current pinned-compiler output (the exact class of the
-  `+deterministic` drift fixed above, and the build.rs stale-blob footgun) PASSES
-  silently. Adding a compiled-output hash to `.provenance.toml` would make a stale
-  blob fail loud. Larger change (must tolerate legitimate non-determinism / be tied
-  to the deterministic compile path); separate from the one-time refresh above.
+- **Compile-PIPELINE drift now caught (`compile_pipeline` fingerprint).** The
+  `+deterministic` drift class -- a `.beam` whose `.erl` is unchanged but whose bytes
+  no longer match current output because a COMPILE FLAG / config changed (no OTP bump)
+  -- is now caught: `.provenance.toml` records a `compile_pipeline` fingerprint (the
+  exact erlc flags + scrubbed env, single source of truth in `xtask/src/fixtures.rs`
+  `ERLC_FIXTURE_OPTS`/`ERLC_SCRUBBED_ENV`), and `check-fixture-provenance` fails loud
+  (`STALE PIPELINE` / `MISSING PIPELINE`) when the recorded fingerprint differs from
+  the current pipeline. `gen-fixtures` treats a pipeline change like an OTP change
+  (recompile + rewrite provenance). Cheap: no recompile at gate time. This was the
+  actual root cause of both prior drifts (a flag change, not an OTP bump).
+- **Residual (lower value): byte-for-byte deep verify of every committed `.beam`.**
+  The fingerprint catches a CONFIG change. It does NOT catch a blob that drifts despite
+  identical source + OTP + pipeline config (pure compiler non-determinism), which
+  `+deterministic` is specifically designed to make impossible. Closing that residual
+  needs a deep recompile-and-compare (~one erlc per fixture, ~288) -- too slow for
+  `just gate`; only worth it as an opt-in `cargo xtask verify-fixtures-deep`. Not
+  pulled in: no evidence of a non-determinism class the fingerprint + `+deterministic`
+  miss. Revisit only if a real same-config byte drift is ever observed.
 - **`just acceptance` inter-test resource leakage (2026-06-24).** Under the full
   serialized acceptance run at the N=CPU default, `liveview_socket_join_render_and_event_diff`
   intermittently fails with `phx_join -> {"reason":"join crashed"}` + an
