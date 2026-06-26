@@ -2032,18 +2032,27 @@ across other clusters. This section names them as a coherent set.
 
 # Test infrastructure
 
-- **`dreamvm_net_kernel.beam` committed fixture is a STALE BLOB (2026-06-26).**
-  `cargo xtask gen-fixtures` REWRITES `crates/dreamvm-sched/fixtures/dreamvm_net_kernel.beam`
-  even though its SOURCE hash is unchanged -- the committed blob no longer matches
-  the current OTP-compiler output byte-for-byte (it predates a compiler/OTP bump).
-  `check-fixture-provenance` is SOURCE-HASH based, so it PASSES and does not catch
-  the drift (the same class as the build.rs stale-blob footgun). Functionally the
-  committed blob still loads + tests pass, but it is from an older compiler and a
-  fixture regen produces unexplained diff noise (surfaced when the `-user <Mod>`
-  lane ran gen-fixtures; the blob was restored to main's version). FIX: regenerate
-  the `dreamvm-sched/sources/*` fixtures against the pinned OTP and commit the
-  fresh blobs (audit ALL committed `.beam` fixtures for the same drift), OR make
-  provenance also pin the compiled-output hash so a stale blob fails loud.
+- **Stale `.beam` fixture blobs FIXED 2026-06-26 via a `+deterministic` refresh.**
+  27 committed blobs (`dreamvm_net_kernel.beam` + 26 in `dreamvm-test-fixtures/`)
+  were regenerated against the pinned OTP 29.0.1. ROOT CAUSE: they predated the
+  `erlc +deterministic` flag the fixture pipeline now uses (`compile_erl` runs
+  `erlc +deterministic`, added in the "xtask gen-fixtures fix" change); their
+  `.erl` source hashes never changed, so `gen-fixtures` kept skipping them and
+  their pre-deterministic bytes stuck. The refresh is BEHAVIOUR-NEUTRAL: the
+  executable `Code` and `AtU8` (atom-table) chunks are byte-identical old-vs-new
+  across all 27 blobs; only the `CInf` / `Dbgi` / `Line` metadata chunks shrink
+  (deterministic stripping of absolute build-machine paths + timestamps). It is
+  provably an improvement -- deterministic committed blobs, no leaked build paths,
+  smaller. Verified green with the new blobs: `dreamvm-sched` + `dreamvm-interp`
+  (1051 passed / 0 failed), `dreamvm` unicode + proc_lib oracle consumers (6 + 23
+  / 0 failed), `check-fixture-provenance` + `verify-fixtures` (288 ok).
+- **STILL OPEN: make `check-fixture-provenance` also pin the COMPILED-OUTPUT hash.**
+  Provenance is SOURCE-HASH based, so a `.beam` whose `.erl` is unchanged but whose
+  bytes drift from current pinned-compiler output (the exact class of the
+  `+deterministic` drift fixed above, and the build.rs stale-blob footgun) PASSES
+  silently. Adding a compiled-output hash to `.provenance.toml` would make a stale
+  blob fail loud. Larger change (must tolerate legitimate non-determinism / be tied
+  to the deterministic compile path); separate from the one-time refresh above.
 - **`just acceptance` inter-test resource leakage (2026-06-24).** Under the full
   serialized acceptance run at the N=CPU default, `liveview_socket_join_render_and_event_diff`
   intermittently fails with `phx_join -> {"reason":"join crashed"}` + an
