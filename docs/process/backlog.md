@@ -2063,7 +2063,14 @@ across other clusters. This section names them as a coherent set.
   leftover dreamvm/beam daemons + /tmp tmpfs at ~68%), independent of code or
   worktree. This made it briefly LOOK like a code regression (it falsely flagged a
   serve_dist_step refactor -- see B1 above) until a code-identical repeat-count
-  exonerated the code. LESSON: liveview acceptance is NOT a reliable LOCAL gate
+  exonerated the code. SPECIFIC LEAK IDENTIFIED: the 11 leftover daemons were all
+  `dreamvm -sname peer_* -user peer` -- PEER CHILD nodes from the
+  `peer:start(standard_io)` tests (the round-trip + dbg spawns) that are NOT reaped
+  on teardown (peer:stop / test drop does not kill the child node). They hold node
+  names + epmd registrations + ports and accumulate across runs. NEW teardown gap
+  from the peer work this session -- the peer tests must kill their spawned child
+  daemons on exit (an EpmdGuard-style Drop that SIGKILLs the child pid). LESSON:
+  liveview acceptance is NOT a reliable LOCAL gate
   under accumulated session state; trust it only on a FRESH machine / CI / after a
   full daemon+tmpfs cleanup. The teardown fix (kill stray daemons/epmd + a settle
   step, ideally a per-run fresh-tmp + global daemon sweep) is the real fix.
