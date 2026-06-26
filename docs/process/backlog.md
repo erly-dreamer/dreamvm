@@ -3306,19 +3306,6 @@ Open items found during/after the build:
   fatal), so it likely affects ANY boot-apply failure, not just Elixir. FIX:
   clean error path -- helpful message + non-zero exit, NO Tokio panic, NO raw
   tuple dump. Repro: `PATH=/usr/bin:/bin DREAM_OTP_ROOT= dreamvm elixir -e 'x'`.
-- **`build.rs` embeds whatever OTP it finds -- NO version guard.** It reads the
-  version from `releases/start_erl.data` and stamps on it but never asserts it
-  is the PINNED version (`mise.toml` = 29.0.1). A build host with the wrong
-  `erl` first on PATH (or wrong `DREAM_EMBED_OTP_ROOT`) silently ships a
-  WRONG-OTP-VERSION binary. FIX: assert (or loud-warn) the embedded version
-  matches the `mise.toml` pin at build time.
-- **`PACK_FORMAT_VERSION` hand-bump footgun (already bit once).** The build.rs
-  cache stamp keys on `(otp_root, version, license-mtime, PACK_FORMAT_VERSION)`
-  -- it does NOT track the packing LOGIC, so a change to which files get packed
-  without a manual `PACK_FORMAT_VERSION` bump ships a STALE blob (exactly the
-  ebin-only-release bug caught during the include/priv work). FIX: fold a hash
-  of `build.rs` (or the pack function) into the stamp so a logic change forces a
-  repack automatically; drop the hand-bump.
 - **Elixir's own `.beam` is NOT embedded** (the elixir/iex/mix symlinks dispatch
   but Elixir stdlib is not self-contained). Follow-on: embed Elixir's beam for
   full `mix`/`iex` self-containment (Daniel scoped v0.6 to "OTP erlang code").
