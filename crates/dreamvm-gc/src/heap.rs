@@ -181,6 +181,33 @@ pub fn heap_sizes_slice() -> &'static [usize] {
     &HEAP_SIZES
 }
 
+/// Round a requested `min_bin_vheap_size` to OTP's stored value: floor at
+/// [`BIN_VH_MIN_SIZE`], then round UP to the next heap-size table entry.
+///
+/// `process_flag(min_bin_vheap_size, N)` does not store `N` verbatim. OTP runs
+/// the requested value through `erts_next_heap_size` (`erl_gc.c:310-337`), which
+/// returns the smallest [`HEAP_SIZES`] entry `>= N` -- the same Fibonacci/20%
+/// growth table that backs `system_info(heap_sizes)`. Combined with the
+/// `BIN_VH_MIN_SIZE` floor (itself a table entry, `46422`), the stored value is
+/// the smallest table entry `>= max(N, BIN_VH_MIN_SIZE)`.
+///
+/// Differential oracle (OTP 29.0.1, ADR 0008):
+/// `process_flag(min_bin_vheap_size, 50000)` stores `75113` (50000 falls between
+/// the `46422` and `75113` entries); `46422` stays `46422`; any value below the
+/// floor stores `46422`.
+///
+/// For a requested value larger than every table entry (astronomically large --
+/// no real heap flag reaches `~10^15` words), this returns the floored value
+/// unchanged; OTP would continue the 20% growth, but the case has no consumer.
+pub fn next_bin_vheap_size(requested: usize) -> usize {
+    let floored = requested.max(BIN_VH_MIN_SIZE);
+    HEAP_SIZES
+        .iter()
+        .copied()
+        .find(|&s| s >= floored)
+        .unwrap_or(floored)
+}
+
 // ---------------------------------------------------------------------------
 // ProcessHeap
 // ---------------------------------------------------------------------------
@@ -1916,6 +1943,21 @@ mod tests {
             would_be_index_138 > HEAP_SIZE_MAX_WORDS,
             "index-138 value ({would_be_index_138}) must exceed max ({HEAP_SIZE_MAX_WORDS})"
         );
+    }
+
+    #[test]
+    fn next_bin_vheap_size_floors_then_rounds_to_table() {
+        // Below the floor -> the floor (a table entry).
+        assert_eq!(next_bin_vheap_size(0), BIN_VH_MIN_SIZE);
+        assert_eq!(next_bin_vheap_size(100), BIN_VH_MIN_SIZE);
+        // The floor itself is a table entry -> unchanged.
+        assert_eq!(next_bin_vheap_size(46422), 46422);
+        // Between two entries -> the next one up (the OTP-29 probe: 50000 -> 75113).
+        assert_eq!(next_bin_vheap_size(50000), 75113);
+        // An exact table entry -> itself.
+        assert_eq!(next_bin_vheap_size(75113), 75113);
+        // Just past an entry -> the following entry.
+        assert_eq!(next_bin_vheap_size(75114), 121536);
     }
 
     #[test]

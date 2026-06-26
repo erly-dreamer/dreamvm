@@ -1538,6 +1538,58 @@ fn process_flag_min_bin_vheap_size_below_floor_clamps_to_bin_vh_min_size() {
     }
 }
 
+/// Setting `min_bin_vheap_size` above the floor rounds UP to the next heap-size
+/// table entry (OTP's `erts_next_heap_size`), it does NOT store the raw value.
+///
+/// OTP 29.0.1 probe:
+///   process_flag(min_bin_vheap_size, 50000)         (50000 > 46422 floor)
+///   process_info(self(), min_bin_vheap_size) -> {min_bin_vheap_size, 75113}
+///
+/// 50000 falls between the `46422` and `75113` heap-size table entries, so OTP
+/// rounds it up to `75113`. OTP source: `bif.c` `am_min_bin_vheap_size` ->
+/// `erts_next_heap_size(i, 0)` (`erl_gc.c:310-337`).
+#[test]
+fn process_flag_min_bin_vheap_size_above_floor_rounds_up_to_next_heap_size() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+    let p_term = Term::pid(p.clone());
+
+    // 50000 is above the 46422 floor but is not itself a heap-size table entry.
+    call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("min_bin_vheap_size"), int(50000)],
+        &mut pt,
+    )
+    .expect("process_flag min_bin_vheap_size 50000");
+
+    let res = call_proc(
+        &bt,
+        "process_info",
+        2,
+        &p,
+        &[p_term, atom_term("min_bin_vheap_size")],
+        &mut pt,
+    )
+    .expect("process_info min_bin_vheap_size after setting 50000");
+
+    match res.into_repr_owned() {
+        dreamvm_term::ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(
+                elems[1],
+                int(75113),
+                "setting min_bin_vheap_size=50000 must round UP to the next heap-size \
+                 table entry 75113, not store 50000 raw; OTP probe: \
+                 process_flag(min_bin_vheap_size, 50000) stores 75113"
+            );
+        }
+        other => panic!("expected {{min_bin_vheap_size, N}}, got {other:?}"),
+    }
+}
+
 /// `garbage_collection` proplist `min_bin_vheap_size` entry must equal BIN_VH_MIN_SIZE.
 ///
 /// OTP 29.0.1 probe:

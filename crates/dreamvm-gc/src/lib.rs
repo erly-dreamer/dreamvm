@@ -64,6 +64,7 @@ pub use collector::{cheney_collect, evacuate};
 pub use dreamvm_term::arena_kernel::{Region, region_is_empty_via_ptr};
 pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, heap_sizes_slice,
+    next_bin_vheap_size,
 };
 
 /// Context-OUT: clear the calling scheduler thread's `current_arena` (C4 S3a).

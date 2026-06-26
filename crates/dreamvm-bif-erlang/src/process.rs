@@ -4490,8 +4490,10 @@ fn bif_process_flag(
             _ => return Err(Exception::badarg_no_interner()),
         };
         let prev = proc.flags.min_bin_vheap_size;
-        // Clamp to BIN_VH_MIN_SIZE floor (OTP enforces the same minimum).
-        proc.flags.min_bin_vheap_size = n.max(dreamvm_gc::BIN_VH_MIN_SIZE);
+        // OTP floors at BIN_VH_MIN_SIZE then rounds UP to the next heap-size
+        // table entry via `erts_next_heap_size(i, 0)` (NOT a raw store): e.g.
+        // 50000 -> 75113. `next_bin_vheap_size` does both.
+        proc.flags.min_bin_vheap_size = dreamvm_gc::next_bin_vheap_size(n);
         Ok(Term::from(prev as i64))
     } else if is_atom_named(&flag, "message_queue_data") {
         // `message_queue_data` controls whether mailbox messages are counted
