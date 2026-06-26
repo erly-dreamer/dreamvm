@@ -3295,17 +3295,6 @@ default-on; see `docs/process/v0.6-keystones.md` is NOT where this lives -- the
 design + status is in the auto-memory `project_single_binary_otp_bundle.md`).
 Open items found during/after the build:
 
-- **`dreamvm elixir`/`iex`/`mix` with no Elixir install CRASHES messily.** With
-  no embedded Elixir + none on PATH it prints the correct help ("set
-  `DREAM_ELIXIR_ROOT`...") and exits 3 (correct code), BUT on the way out it
-  PANICS `A Tokio 1.x context was found, but it is being shutdown` AND dumps a
-  raw `Tuple([Atom(...)...])` boot-driver error. Now reachable via the `iex`/
-  `mix`/`elixir` symlinks `dreamvm link` creates (distributed). The Tokio-
-  shutdown panic is a real shutdown-ordering bug on the boot-apply-failure path
-  (`dreamvm_boot_driver:handle_apply` -> `apply elixir:start_cli/0` undef ->
-  fatal), so it likely affects ANY boot-apply failure, not just Elixir. FIX:
-  clean error path -- helpful message + non-zero exit, NO Tokio panic, NO raw
-  tuple dump. Repro: `PATH=/usr/bin:/bin DREAM_OTP_ROOT= dreamvm elixir -e 'x'`.
 - **Elixir's own `.beam` is NOT embedded** (the elixir/iex/mix symlinks dispatch
   but Elixir stdlib is not self-contained). Follow-on: embed Elixir's beam for
   full `mix`/`iex` self-containment (Daniel scoped v0.6 to "OTP erlang code").

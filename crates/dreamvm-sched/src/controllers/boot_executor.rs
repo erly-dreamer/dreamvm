@@ -109,9 +109,9 @@ pub enum BootExecError {
     },
 
     /// `apply` crashed (the spawned process exited abnormally or raised an
-    /// uncaught exception). The reason term is rendered to its `Debug` form
-    /// for diagnostic purposes only; downstream callers should match on the
-    /// variant, not on the formatted string.
+    /// uncaught exception). The reason term is rendered via `Display` (OTP's
+    /// `~p` term notation) for diagnostic purposes only; downstream callers
+    /// should match on the variant, not on the formatted string.
     #[error("boot script: apply {module}:{function}/{arity} failed: {reason}")]
     ApplyFailed {
         /// The module of the failed apply directive.
@@ -1146,7 +1146,7 @@ fn boot_failed_to_error(reason: &Term) -> BootExecError {
         module: BOOT_DRIVER_MODULE.to_string(),
         function: BOOT_DRIVER_FUNCTION.to_string(),
         arity: 1,
-        reason: format!("{reason:?}"),
+        reason: format!("{reason}"),
     }
 }
 
@@ -1174,7 +1174,7 @@ fn decode_prim_load(inner: &Term) -> Option<BootExecError> {
         return None;
     }
     let module = atom_str(&elems[1])?.to_string();
-    let reason = format!("{:?}", elems[2]);
+    let reason = format!("{}", elems[2]);
     Some(BootExecError::PrimLoad { module, reason })
 }
 
@@ -1190,7 +1190,7 @@ fn decode_kernel_process(inner: &Term) -> Option<BootExecError> {
     let module = atom_str(&elems[2])?.to_string();
     let function = atom_str(&elems[3])?.to_string();
     let arity = small_int(&elems[4])? as usize;
-    let reason = format!("{:?}", elems[5]);
+    let reason = format!("{}", elems[5]);
     Some(BootExecError::KernelProcess {
         server,
         module,
@@ -1211,7 +1211,7 @@ fn decode_apply(inner: &Term) -> Option<BootExecError> {
     let module = atom_str(&elems[1])?.to_string();
     let function = atom_str(&elems[2])?.to_string();
     let arity = small_int(&elems[3])? as usize;
-    let reason = format!("{:?}", elems[4]);
+    let reason = format!("{}", elems[4]);
     Some(BootExecError::ApplyFailed {
         module,
         function,

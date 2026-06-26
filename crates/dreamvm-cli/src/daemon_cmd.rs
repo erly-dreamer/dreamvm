@@ -1269,7 +1269,32 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
         .build()
         .map_err(|e| DaemonError::load(format!("failed to build tokio runtime: {e}")))?;
 
-    runtime.block_on(run_node(args, config, release_layout))
+    let result = runtime.block_on(run_node(args, config, release_layout));
+
+    // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir` with no
+    // Elixir install -> `elixir:start_cli/0` undef) short-circuits `run_node`
+    // while detached `receive ... after T` wake timers
+    // (`Scheduler::schedule_receive_timer_wake`) are still sleeping -- the
+    // kernel/AC boot processes (the `global` locker, supervisors) arm them as a
+    // matter of course. Dropping the multi-thread runtime here shuts down the
+    // time driver (`is_shutdown = true`) and then advances it to `u64::MAX`,
+    // firing every pending timer; the workers poll the woken sleeps during the
+    // shutdown drain and trip tokio's `poll_elapsed` assert
+    // ("A Tokio 1.x context was found, but it is being shutdown") -- one noisy
+    // but benign panic + crashdump per still-armed timer.
+    //
+    // The process exits the moment this returns (the caller prints the error
+    // and hands back an `ExitCode`), so a graceful runtime teardown buys
+    // nothing on the failure path. `mem::forget` the runtime to skip its Drop
+    // entirely; the worker threads are reclaimed by process exit a moment
+    // later. This mirrors OTP, whose fatal-boot path halts the emulator
+    // (`init:crash` -> `halt`) rather than unwinding. The success path drops
+    // the runtime normally (its graceful shutdown is wound down in
+    // `drive_scheduler_until_signal` before the drop).
+    if result.is_err() {
+        std::mem::forget(runtime);
+    }
+    result
 }
 
 /// Resolve the active OTP release root and discover the release layout.
