@@ -1040,15 +1040,20 @@ remaining work items.
     `cbeam_peer.rs` green + the intercept INERT in the daemon.
     **IMPLEMENTATION ATTEMPT 2026-06-26 -- REVERTED, B1 is HARDER than the spike
     said.** Two findings the spike under-called: (a) step (1) the `serve_dist_step`
-    extraction (move the per-iteration dist legs into one shared async fn) LOOKS
-    verbatim/behaviour-preserving but it REGRESSED the liveview acceptance test
-    (`liveview_socket_join_render_and_event_diff` -> single-node `phx_join` "join
-    crashed"). PROVEN by A/B in identical clean slot conditions (fresh release
-    build, orphan-cleaned env): origin `6bbf4767` PASSES, the extraction FAILS --
-    same env, only the code differs. So relocating the dist-leg sequence + the
-    `dist_notify`/idle-busy-select interleaving CHANGES the daemon loop cadence
-    enough to break a single-node Phoenix join; the extraction needs careful
-    cadence-preserving rework, not a naive move. NOTE: the full debug
+    extraction LOOKS verbatim/behaviour-preserving but its acceptance gate went
+    RED: `liveview_socket_join_render_and_event_diff` -> single-node `phx_join`
+    "join crashed". Evidence SUGGESTIVE of a real cadence regression but NOT yet
+    conclusive: in clean slot conditions (fresh release build, orphan-cleaned env)
+    the extraction FAILED 3/3 (full acceptance + 2 isolated) vs origin `6bbf4767`
+    PASS 1/1 -- same env, only the code differs. BUT liveview is KNOWN-intermittent
+    and the extraction kept the call at the same loop point with identical
+    accept-before/select-after ordering + the same `dist_notify` Arc, so a verbatim
+    relocation flipping the join is surprising. REPEAT-COUNT OWED: run liveview ~5x
+    on origin ISOLATED -- 5/5 green confirms a real serve_dist_step cadence
+    regression; an origin flake reopens the attribution. REVERTED regardless
+    (low-value extraction; any acceptance-gate doubt = don't ship). If real, the
+    seam needs cadence-preserving rework (await ordering / select interleaving /
+    dist_notify timing load-bearing), not a naive move. NOTE: the full debug
     `cargo test --workspace` (incl. cbeam_peer) PASSED -- liveview is
     `--cfg acceptance`-gated, so daemon-loop changes MUST be gated on `just
     acceptance` (isolated; clean orphan epmd/daemons first -- ~45 leaked over a
