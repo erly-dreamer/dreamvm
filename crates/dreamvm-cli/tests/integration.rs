@@ -914,6 +914,83 @@ fn peer_start_standard_io_round_trip_matches_otp() {
         .stdout(predicate::str::contains("match=true"));
 }
 
+/// PEER-2: a `peer:start(#{connection => standard_io})` child must self-halt
+/// when its origin dies *uncleanly* (no `peer:stop`).
+///
+/// OTP contract (`stdlib/src/peer.erl`): the child opens its `{fd, 0, 1}`
+/// control port `[eof, binary]`, so when the origin dies its stdin pipe
+/// write-end closes; the child reads EOF, its `peer:io_server/0` receives
+/// `{Port, eof}` and calls `erlang:halt(1)`. A *clean* `peer:stop` instead has
+/// the origin `port_close` the child (killing the OS process from the origin
+/// side), so the leak only surfaces when the origin is killed without running
+/// its in-eval `peer:stop` -- e.g. a crashed or SIGKILLed origin.
+///
+/// We act as the origin: boot the child over a pipe, let it reach
+/// `io_server_loop`, then close the pipe's write-end WITHOUT a clean stop and
+/// assert the child exits with code 1. Before the fix the child reparented to
+/// PID 1 and survived forever: the EOF *did* drive `erlang:halt(1)` ->
+/// `RunResult::HaltRequested`, but `run_until_signal`'s shutdown unconditionally
+/// awaited the in-flight off-tick dist-accept task, which on an idle node is
+/// parked on an inbound connection that never arrives -- blocking the process
+/// exit indefinitely. The fix aborts that accept task on the forced-exit path.
+#[cfg(unix)]
+#[test]
+fn peer_standard_io_child_self_halts_on_unclean_origin_death() {
+    use std::process::{Command, Stdio};
+
+    let peer_name = format!("dream_peer_eof_{}", std::process::id());
+    // Reap the child on any exit (incl. panic / a regression that re-introduces
+    // the hang) so a failing run never leaks a `-sname _ -user peer` daemon.
+    let _reaper = PeerChildReaper::new(&peer_name);
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
+    let mut child = Command::new(bin)
+        .args(["-sname", &peer_name, "-user", "peer"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn standard_io peer child");
+
+    // Let the child boot far enough to open its `{fd, 0, 1}` control port and
+    // enter `io_server_loop`. Until we close the pipe it idles awaiting origin
+    // traffic, so it must still be running here.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "child must still be running before the origin 'dies' (boot failure?)"
+    );
+
+    // Origin death: drop the pipe's write-end. The child's stdin (fd 0)
+    // read-end now has no writer -> EOF -> `{Port, eof}` -> `erlang:halt(1)`.
+    drop(child.stdin.take());
+
+    // Poll for self-halt. The halt latency is bounded by the idle-select
+    // backstop, so allow a generous window (the bug it guards against is the
+    // child surviving *forever*, not a few seconds of latency).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "peer child did not self-halt within 30s of origin death (stdin EOF); \
+                 it survived its origin -- the standard_io reap contract is broken"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    // OTP's `io_server` calls `erlang:halt(1)` on `{Port, eof}`.
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "peer child must halt with code 1 (erlang:halt(1)) on origin-death EOF"
+    );
+}
+
 #[test]
 fn daemon_check_malformed_dream_toml_is_a_usage_error() {
     let toml = dream_toml_file("nonsense_key = true\n");

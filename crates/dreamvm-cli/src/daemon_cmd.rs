@@ -7533,10 +7533,31 @@ async fn run_until_signal(
         }
     }
 
-    // Drain the in-flight accept task (if any) so its acceptor + EPMD-registered
-    // listener are reattached before the shutdown teardown unregisters EPMD.
+    // Settle the in-flight off-tick accept task (if any). On a clean signal we
+    // drain it so its acceptor + EPMD-registered listener are reattached before
+    // the shutdown teardown unregisters EPMD; on a forced exit we abort it (see
+    // below) because awaiting a never-arriving accept would hang the halt.
     if let Some(task) = accept_task.take() {
-        handle_accept_join(node, task.await).await;
+        if forced_exit_code.is_some() {
+            // Forced-exit path (HaltRequested / NodeTerminated): the node is
+            // hard-exiting and every teardown step that needs the acceptor
+            // reattached (close_dist_listener, EPMD unregister, the
+            // -shutdown_time drain) is skipped below (all guarded by
+            // `forced_exit_code.is_none()`). The off-tick accept future is
+            // parked on an inbound dist connection that, on an idle node, will
+            // never arrive, so awaiting it here would hang the halt forever --
+            // the exact failure that lets a `peer:start(standard_io)` child
+            // survive its origin's death (origin death -> child stdin EOF ->
+            // io_server `erlang:halt(1)` -> HaltRequested, then this await
+            // blocks the process exit indefinitely). Abort the task instead;
+            // its acceptor + EPMD registration die with the process.
+            task.abort();
+        } else {
+            // Clean-signal path: drain the in-flight accept so its acceptor +
+            // EPMD-registered listener are reattached before the shutdown
+            // teardown unregisters EPMD.
+            handle_accept_join(node, task.await).await;
+        }
     }
 
     // Drain pre-step 1: close the dist listener to stop accepting new inbound
