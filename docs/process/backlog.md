@@ -790,10 +790,14 @@ remaining work items.
   line/packet framing, timer monotonic-end, the try/after exception-class
   backbone bug). Residual gaps each degrade honestly (notsup/badarg, never a
   silent wrong answer), promote per consumer:
-  - **Ports: `{fd,_}` / `overlapped_io` / `in` / `out` direction modes** reject
-    with `badarg` rather than implementing the semantics (chosen over a silent
-    mis-accept). Implemented modes (spawn/spawn_executable, packet 1/2/4, line,
-    stream, exit_status, binary) match OTP.
+  - **Ports: `{fd,_}` direction mode** rejects with `badarg` rather than
+    implementing the semantics (chosen over a silent mis-accept). `in` / `out`
+    (direction) and `overlapped_io` (Windows-only, accepted+ignored off-Windows)
+    ARE now implemented (`dreamvm-port/src/ops.rs:545`), as are
+    spawn/spawn_executable, packet 1/2/4, line, stream, exit_status, binary --
+    all match OTP. Only `{fd, In, Out}` remains (same gap as the peer
+    `standard_io` blocker -- `open_port({fd,_},_)` is unmodeled in
+    `parse_port_name`).
   - **`code:which(M)` for genuinely-preloaded modules** returns a disk path,
     not the atom `preloaded` -- DREAM loads its "preloaded" set from real
     `.beam` files (no in-emulator blob). Substrate distinction, not a code-server
@@ -922,7 +926,6 @@ remaining work items.
 - **Retire the `put_chars`/`setopts`/`getopts` intercepts** that
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
-- `prim_tty:isatty/1`: intercept in place; real check deferred.
 - **`peer` module substrate.** `peer:start(#{connection => standard_io})`
   spawns a child node, but `peer:call` does not round-trip. NOTE: a first attempt
   at the self-spawn argv[0] routing (`is_peer_self_spawn` -> `run_as_erl`) was
