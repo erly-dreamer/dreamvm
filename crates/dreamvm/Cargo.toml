@@ -78,6 +78,14 @@ tempfile = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+# KA-3 native get_until proof (crates/dreamvm/tests/native_consult_get_until_probe.rs):
+# install the bare-VM native erly file host (NOT the kernel-boot OTP
+# file_io_server) and drive `file:consult/1` through its `get_until` device.
+# A dev-only edge (check-layers exempts dev-deps; the production graph is
+# unchanged -- only `dreamvm-cli` boots the host in production).
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+erly-file-host-core = { workspace = true }
 
 [[bench]]
 name = "ring"
