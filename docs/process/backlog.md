@@ -1069,6 +1069,18 @@ remaining work items.
     (incl. hot `bif_node`). NET: B1 is a focused-session item (cadence-safe
     serve-loop refactor + interp yield-boundary + `local_node()` refactor + epmd
     acceptance test), NOT a quick v0.6 lane. Reverted to origin; nothing landed.
+    **GATE-BLOCKED LOCALLY 2026-06-26 (proven, not asserted).** B1's serve-loop
+    lane changes the drive loop, whose NO-REGRESSION gate is `just acceptance`
+    (liveview). That gate is currently UNUSABLE in this dev box: liveview fails
+    3/3 (and earlier 5/5) on ORIGIN code with all daemons cleaned -- the local env
+    degraded over a multi-hour session to where the heaviest acceptance test fails
+    universally regardless of code (see the Test-infrastructure liveview entry).
+    So B1's lanes 1+2 (interp yield-boundary + `local_node()`) are gate-independent
+    but PREMATURE without lane 3's consumer (net_kernel:start), and lane 3 can't be
+    no-regression-validated here. B1 therefore needs a FRESH env (CI / clean
+    machine / reboot) where `just acceptance` is reliable -- it is gate-blocked,
+    not deferred-by-choice. Status for v0.6: the ONE known OTP-parity item left;
+    do it first in a fresh focused session with a working acceptance gate.
   - **The `peer:start(#{connection => standard_io})` round-trip (B2 fd-port +
     `-user <Mod>` start + fd-port flush) is DONE (above), independent of this
     `net_kernel:start` gap.** This programmatic-dist gap remains for
@@ -2094,6 +2106,14 @@ across other clusters. This section names them as a coherent set.
   under accumulated session state; trust it only on a FRESH machine / CI / after a
   full daemon+tmpfs cleanup. The teardown fix (kill stray daemons/epmd + a settle
   step, ideally a per-run fresh-tmp + global daemon sweep) is the real fix.
+  **DEGRADATION PERSISTS AFTER DAEMON CLEANUP (2026-06-26):** killing ALL stray
+  `dreamvm`/`epmd` (0 left) did NOT restore liveview -- it still fails 3/3 (and
+  5/5) on origin code in fresh worktrees. So the root cause is DEEPER than leaked
+  daemons (candidates: tmpfs at ~68% / fd exhaustion / a leftover socket or
+  Phoenix-build artifact / some global resource the heavy LV test exhausts over a
+  long session). Cleaning daemons is necessary-not-sufficient; the local box needs
+  a fuller reset (reboot / fresh tmp) to make `just acceptance` trustworthy again.
+  This currently BLOCKS local validation of any daemon-serve-loop change (B1).
   **TEST-TEARDOWN FIX LANDED (2026-06-26):** `peer_start_standard_io_round_trip_
   matches_otp` now binds a `PeerChildReaper` RAII guard (mirrors the `EpmdGuard`
   reap-on-drop pattern) before driving the round-trip. The test uses a
