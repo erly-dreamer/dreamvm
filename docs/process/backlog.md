@@ -1206,52 +1206,13 @@ remain divergent.
   waiting). Oracle: `dreamvm-sched/tests/run_queue_oracle.rs` +
   `run_queue_probe.beam` fixture.
 
-**OPEN:**
-- **`erlang:system_info({allocator, sys_alloc})` returns `false`** -- OTP
-  returns a 3-element proplist: `[{versions, [Vsn]}, {options, [Opts]},
-  {mbcs, [...]}, ...]`. DREAM returns `false` (unrecognised tuple key).
-  `recon_alloc:memory/1` and `recon_alloc:fragmentation/1` both call
-  `system_info({allocator, X})` for each allocator in
-  `alloc_util_allocators`; DREAM crashes them with `{badmatch, false}`.
-  Root: `{allocator, Name}` tuple key is not dispatched in
-  `dreamvm-interp/src/dispatch/runtime_statistics.rs`
-  `system_info_value`. Needs shape research against OTP
-  `erts/emulator/beam/erl_bif_info.c` (`am_allocator` arm) -- the
-  response is a complex per-allocator stats proplist; stub `sys_alloc`
-  and the other `alloc_util_allocators` list with plausible-shape empty
-  blocks first, real values follow.
-- **`erlang:system_info({allocator, mseg_alloc})` returns `false`** --
-  same root cause as `sys_alloc`; OTP returns a different shape (mmap
-  segment allocator stats). Same fix track.
-- **`erlang:system_info({allocator, erts_mmap})` raises `badarg`** -- OTP
-  returns `[{supercarrier, [{...}]}, {default, [{...}]}]` (2-element
-  proplist). DREAM raises `badarg` instead of `false`, suggesting
-  `erts_mmap` hits a different dispatch branch. Same root/fix track.
-
-  Priority: medium. Unblocks `recon_alloc` for any production memory
-  diagnosis. The BIF caller surface is `dreamvm-bif-erlang`
-  `system_info_1`; the tuple dispatch lives in
-  `dreamvm-interp/src/dispatch/runtime_statistics.rs`.
-- **`erlang:system_info(procs)` raises `badarg`** -- OTP returns a UTF-8
-  binary dump of all process state (the `am_procs` arm in
-  `erl_bif_info.c`). DREAM hits an unhandled arm and raises `badarg`.
-  Caller: diagnostic / observer tooling only; no application code uses
-  this directly. Fix: add `"procs"` arm in
-  `dreamvm-interp/src/dispatch/runtime_system_info.rs` that walks the
-  process table and formats a BEAM-compatible proc dump binary. Priority:
-  low; negligible user impact.
-- **`erlang:system_info(check_io)` returns `[]`** -- OTP returns a list
-  of poll-set proplists (one per poll thread, with keys `name`, `primary`,
-  `kernel_poll`, `memory_size`, `total_poll_set_size`, `lazy_updates`,
-  `pending_updates`, `batch_updates`, `concurrent_updates`, `fallback`,
-  `max_fds`, `active_fds`, `poll_threads`). DREAM returns `[]` (the
-  arm exists but emits an empty list). DREAM uses tokio I/O, not ERTS
-  poll sets; the arm should return a single stub proplist that has the
-  correct shape with zeroed counters so recon / observer do not crash on
-  it. Priority: low; observer / recon shape-compat only.
-
-  (Both `procs` and `check_io` found in Round 5 Ecto/data-stack loop
-  2026-06-22.)
+(The allocator `system_info({allocator, sys_alloc|mseg_alloc})` -> `false`,
+`{allocator, erts_mmap}` -> `badarg`, `system_info(procs|check_io)` gaps that
+this sweep surfaced all LANDED -- `0f5d04eb` / `f134b8be` / `bd514b48` /
+`f9ac1aa8`. The behaviour is OTP-verified: `false` for the disabled
+non-`alloc_util` allocators and `badarg` for the unconfigured supercarrier are
+exactly what `recon_alloc` relies on; see `FALSE_ALLOCATOR_NAMES` +
+`runtime_system_info.rs`.)
 
 ### Stdlib data-structure differential sweep (2026-06-14)
 
