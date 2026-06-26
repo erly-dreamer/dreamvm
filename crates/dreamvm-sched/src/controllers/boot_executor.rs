@@ -1339,6 +1339,12 @@ mod tests {
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let user_pid = bring_up_user_io(&mut sched);
+        // Real io_lib must be loadable so the child's io:format actually renders
+        // and the `user` server replies `ok` -- otherwise io_lib:format is undef,
+        // the server answers `{error, request}`, and io:format raises (the
+        // honest OTP behaviour for a failed format). Seeding stdlib keeps this
+        // test exercising a genuine io round-trip rather than masking an undef.
+        seed_otp_stdlib_code_path(&sched);
 
         let module = load_beam(&mut sched, &dir, "gltest_child_io");
         sched.register_module(Arc::new(module));
@@ -1360,6 +1366,89 @@ mod tests {
             sched.process_table().get(&user_pid).is_some(),
             "user io server must remain live after serving the boot child io_request"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `io:format("~s", [Chardata])` with a codepoint > 255 must raise
+    /// `error:badarg` (the latin1 bound), matching OTP 29.0.1. OTP's `~s`
+    /// control gates list integers on `0 =< C =< 255`; DREAM previously
+    /// accepted any valid codepoint and returned `ok`.
+    ///
+    /// This exercises the io_server round-trip path (the `user` group leader):
+    /// the GL applies `io_lib:format/2`, which raises on the over-255 `~s`
+    /// argument; its catch arm replies `{io_reply, Ref, {error, request}}`,
+    /// which `io.erl::o_request/2` maps to `error:badarg` via `conv_reason/1`.
+    /// The reverted attempt folded that raise into the shared discard-reply
+    /// future and wedged the normal `ok` completion path; the rework raises
+    /// ONLY for a genuine `{error, _}` reply on the format path.
+    ///
+    /// Failing-first: before the `IoReplyORequest` fix, `io:format("~s~n",
+    /// [[916]])` returned `ok`, so `expect_badarg` hit `exit(no_badarg_raised)`
+    /// and the boot failed. With the fix the raise is caught and the boot
+    /// returns Ok.
+    ///
+    /// Real boot, no mocks: same harness as the wedge test -- a real
+    /// `dreamvm_user_io` server, a real erlc-compiled `.beam`, the real
+    /// `BootExecutor` / `Scheduler` path. The boot-MFA process runs under the
+    /// `user` GL (see `boot_process_group_leader_is_user`), so its `io:format`
+    /// takes the io_server round-trip rather than a direct-to-stdout fast path.
+    #[test]
+    fn boot_io_format_tilde_s_codepoint_over_255_raises_badarg_under_user_gl() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("tilde-s-latin1");
+
+        // go/0 asserts both `~s` over-255 cases raise error:badarg; a returned
+        // `ok` (the pre-fix bug) becomes `exit(no_badarg_raised)`, failing the
+        // boot. `~ts` is the unicode form and is intentionally NOT exercised
+        // here (it accepts codepoints > 255 -- a separate, unchanged path).
+        compile(
+            &erlc,
+            &dir,
+            "tilde_s_latin1",
+            "-module(tilde_s_latin1).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 %% A plain format MUST succeed (proves io_lib is loaded, so a\n\
+                 %% ~s raise below is the genuine latin1 bound, not an undef).\n\
+                 ok = io:format(\"plain ~p line~n\", [ok]),\n\
+                 %% A latin1 ~s codepoint (<= 255) is fine.\n\
+                 ok = io:format(\"~s~n\", [[200]]),\n\
+                 %% Codepoints > 255 under ~s must raise error:badarg.\n\
+                 ok = expect_badarg(fun() -> io:format(\"~s~n\", [[916]]) end),\n\
+                 ok = expect_badarg(fun() -> io:format(\"~s\", [[300]]) end),\n\
+                 ok.\n\
+             expect_badarg(F) ->\n\
+                 try F() of\n\
+                     _ -> exit(no_badarg_raised)\n\
+                 catch\n\
+                     error:badarg -> ok\n\
+                 end.\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let _user_pid = bring_up_user_io(&mut sched);
+        // Real io_lib must load so the raise comes from the genuine `~s`
+        // latin1-bound enforcement (erly io_lib_format), NOT from an undef
+        // io_lib (which would also surface as badarg and make the test prove
+        // nothing). A plain io:format must succeed here; only the over-255 `~s`
+        // argument may raise.
+        seed_otp_stdlib_code_path(&sched);
+
+        let module = load_beam(&mut sched, &dir, "tilde_s_latin1");
+        sched.register_module(Arc::new(module));
+
+        BootExecutor::new(&mut sched)
+            .with_apply_slot_budget(2_000_000)
+            .run(&apply_script("tilde_s_latin1", "go"))
+            .expect(
+                "io:format(\"~s\", [Chardata with codepoint > 255]) must raise error:badarg \
+                 under the user GL (latin1 bound; OTP io.erl o_request -> conv_reason(request) \
+                 -> badarg)",
+            );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1444,6 +1533,33 @@ mod tests {
         let home = std::env::var_os("HOME")?;
         let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
         erlc.is_file().then_some(erlc)
+    }
+
+    /// Seed the scheduler's code path with the pinned OTP's `stdlib` + `kernel`
+    /// `ebin` dirs so on-demand loading can resolve real stdlib modules (e.g.
+    /// `io_lib`) in a unit harness. Without this an `apply(io_lib, format, _)`
+    /// inside `dreamvm_user_io` raises `undef`, which the server catches and
+    /// answers `{error, request}` -- a real `io:format` failure that a
+    /// discard-the-reply io path would silently swallow.
+    fn seed_otp_stdlib_code_path(sched: &Scheduler) {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let lib = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/lib");
+        let Ok(entries) = std::fs::read_dir(&lib) else {
+            return;
+        };
+        let mut cp = sched.code_path_mut();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("stdlib-") || name.starts_with("kernel-") {
+                let ebin = entry.path().join("ebin");
+                if ebin.is_dir() {
+                    cp.add_pathz(ebin);
+                }
+            }
+        }
     }
 
     fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {

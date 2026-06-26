@@ -648,6 +648,112 @@ impl std::future::Future for IoReplyPassthrough {
     }
 }
 
+/// How the io_request trap future interprets the io_server's `{io_reply, Ref,
+/// Reply}` body. The three io_request shapes have *different* error semantics in
+/// OTP, so they must NOT share one future:
+///
+/// - `DiscardOk` (`io:setopts`): the reply is discarded; the BIF returns `ok`
+///   regardless of the body (DREAM's per-process setopts model only ever yields
+///   `ok` here).
+/// - `ORequest` (`io:format` / `io:fwrite`): OTP's `o_request/2` raises
+///   `error:conv_reason(Reason)` on an `{error, Reason}` device reply and
+///   returns `ok` otherwise.
+/// - `Passthrough` (`io:getopts`): the reply body is returned verbatim.
+///
+/// The reverted attempt folded the `ORequest` raise into the shared
+/// `DiscardOk` future, which wedged `io:setopts` (and the normal `ok`
+/// completion path) by raising on replies OTP returns as values. Keeping the
+/// modes distinct is what makes the fix surgical.
+#[derive(Clone, Copy)]
+enum IoReplyMode {
+    DiscardOk,
+    ORequest,
+    Passthrough,
+}
+
+/// A `Future` for the `io:format` / `io:fwrite` round-trip -- OTP's `o_request`
+/// output functions. It resolves `ok` for a normal reply, but mirrors
+/// `io.erl::o_request/2`: when the io_server replies `{io_reply, Ref, {error,
+/// Reason}}` (e.g. an `io_lib:format/2` apply that raised because a `~s`
+/// argument carried a codepoint > 255), it raises `error:conv_reason(Reason)`
+/// instead of silently succeeding.
+///
+/// Distinct from [`IoReplyFuture`] (the `DiscardOk` mode, which discards the
+/// reply and always returns `ok`, for `io:setopts`): only the `o_request`
+/// output functions convert a device `{error, _}` reply into a raise. Sharing
+/// one future across both was the bug in the reverted attempt.
+struct IoReplyORequest {
+    slot: Arc<Mutex<Option<Term>>>,
+}
+
+impl std::future::Future for IoReplyORequest {
+    type Output = Result<Term, Exception>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(_) => return std::task::Poll::Pending,
+        };
+        match guard.take() {
+            Some(reply) => {
+                // OTP `io.erl::o_request/2`: a device `{error, Reason}` reply
+                // raises `error:conv_reason(Reason)`; any other reply (`ok`) is
+                // returned -- `io:format/1,2,3` yields `ok` on success. Match
+                // the EXACT `{error, Reason}` 2-tuple, never "anything that is
+                // not bare ok".
+                if let ReprView::Tuple(elems) = reply.view()
+                    && elems.len() == 2
+                    && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
+                {
+                    std::task::Poll::Ready(Err(conv_reason_exception(&elems[1])))
+                } else {
+                    std::task::Poll::Ready(Ok(atom_ok()))
+                }
+            }
+            None => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// Map an io_server `{error, Reason}` reply onto the exception OTP's
+/// `io.erl::o_request/2` raises via `conv_reason/1` (OTP 29.0.1,
+/// `lib/stdlib/src/io.erl:781`):
+///
+/// ```text
+/// conv_reason(arguments)            -> badarg
+/// conv_reason(terminated)           -> terminated
+/// conv_reason(calling_self)         -> calling_self
+/// conv_reason({no_translation,_,_}) -> no_translation
+/// conv_reason(_Reason)              -> badarg
+/// ```
+///
+/// `Reason` is the second element of the `{error, Reason}` reply. The common
+/// case this surfaces is `request` (an io_server whose `io_lib:format/2` apply
+/// raised -- e.g. `~s` with a codepoint > 255), which maps to `error:badarg`.
+fn conv_reason_exception(reason: &Term) -> Exception {
+    match reason.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "terminated" => Exception::error(term_atom("terminated")),
+            "calling_self" => Exception::error(term_atom("calling_self")),
+            // arguments / request / format / any other atom -> badarg.
+            _ => Exception::badarg_no_interner(),
+        },
+        ReprView::Tuple(elems)
+            if elems.len() == 3
+                && matches!(
+                    elems[0].view(),
+                    ReprView::Atom(a) if a.atom().as_str() == "no_translation"
+                ) =>
+        {
+            Exception::error(term_atom("no_translation"))
+        }
+        _ => Exception::badarg_no_interner(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // fresh_reply_ref -- generate a unique ref for io_request ReplyAs tagging
 // ---------------------------------------------------------------------------
@@ -739,10 +845,11 @@ fn deliver_io_request_to_local_pid(
 /// `io_pid_term` must be a `Repr::Pid` term; `Err(badarg)` otherwise.
 /// Returns `Ok(BifReturn::Term(ok))` if the delivery fails (pid is dead).
 ///
-/// `passthrough_reply`: when `true`, the future resolves with the actual
-/// reply body from the io_server (for `io:getopts` which returns an opts
-/// list). When `false`, the future always resolves with `ok` (for
-/// `io:setopts` / `io:put_chars` which discard the reply body).
+/// `mode` selects how the trap future interprets the reply (see
+/// [`IoReplyMode`]): `DiscardOk` always resolves `ok` (`io:setopts`),
+/// `ORequest` raises `error:conv_reason(Reason)` on an `{error, Reason}` reply
+/// (`io:format` / `io:fwrite`), and `Passthrough` returns the reply body
+/// verbatim (`io:getopts`).
 ///
 /// Implements OTP `io.erl::execute_request/3` (`lib/stdlib/src/io.erl:1654`):
 ///   `Mref = erlang:monitor(process, Pid); Pid ! {io_request, self(), Mref, Req};
@@ -754,7 +861,7 @@ fn send_io_request_to_pid(
     caller: &Pid,
     io_pid_term: &Term,
     request: Term,
-    passthrough_reply: bool,
+    mode: IoReplyMode,
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     let ReprView::Pid(io_pid) = io_pid_term.view() else {
@@ -788,8 +895,8 @@ fn send_io_request_to_pid(
         // dead io_server is already an error path, so the crash is
         // acceptable and mirrors what would happen in OTP (the monitor DOWN
         // surfaces before the getopts reply). A future cleanup could return
-        // `{error, terminated}` for the passthrough_reply=true case to more
-        // closely mirror OTP's DOWN arm. See fresh-eyes-v5-findings.md F9.
+        // `{error, terminated}` for the `Passthrough` mode to more closely
+        // mirror OTP's DOWN arm. See fresh-eyes-v5-findings.md F9.
         return Ok(BifReturn::Term(atom_ok()));
     }
 
@@ -802,13 +909,15 @@ fn send_io_request_to_pid(
     table.monitor(caller.inner(), &io_erl_pid, erl_ref);
 
     let fut: Pin<Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>> =
-        if passthrough_reply {
+        match mode {
             // Return the actual reply body (e.g. for io:getopts which returns an
             // opts list that the caller pattern-matches against).
-            Box::pin(IoReplyPassthrough { slot })
-        } else {
-            // Always return ok (for io:setopts, io:put_chars; reply body discarded).
-            Box::pin(IoReplyFuture { slot })
+            IoReplyMode::Passthrough => Box::pin(IoReplyPassthrough { slot }),
+            // io:format / io:fwrite: `ok` on success, else raise
+            // error:conv_reason(Reason) on an `{error, Reason}` device reply.
+            IoReplyMode::ORequest => Box::pin(IoReplyORequest { slot }),
+            // Always return ok (for io:setopts; reply body discarded).
+            IoReplyMode::DiscardOk => Box::pin(IoReplyFuture { slot }),
         };
     Ok(BifReturn::Trap(fut))
 }
@@ -873,9 +982,12 @@ fn format_to_io_pid(
         term_atom(func),
         format_args,
     ]);
-    // format/fwrite always return ok regardless of the io_server reply body,
-    // so use the discard-reply future (passthrough_reply = false).
-    send_io_request_to_pid(caller, io_pid_term, request, false, table)
+    // format/fwrite return `ok` on success, but OTP's `o_request/2` raises
+    // `error:conv_reason(Reason)` when the io_server replies `{error, Reason}`
+    // (e.g. a `~s` argument with a codepoint > 255 -- the io_server's
+    // `io_lib:format/2` apply raises and it replies `{error, request}`). Use
+    // the `o_request` future so that surfaces as a raise, not a silent `ok`.
+    send_io_request_to_pid(caller, io_pid_term, request, IoReplyMode::ORequest, table)
 }
 
 /// Build the third element of a `{put_chars, unicode, _}` io_request from the
@@ -918,9 +1030,10 @@ fn put_chars_to_io_pid(
         term_atom("unicode"),
         put_chars_payload(chars),
     ]);
-    // put_chars/format always return ok regardless of the io_server reply
-    // body, so use the discard-reply future (passthrough_reply = false).
-    send_io_request_to_pid(caller, io_pid_term, request, false, table)
+    // io:put_chars returns ok; DREAM discards the reply body here (the
+    // chardata-validation `{error, _}` raise path is not yet mirrored -- a
+    // focused follow-up, separate from the io:format ~s latin1 fix).
+    send_io_request_to_pid(caller, io_pid_term, request, IoReplyMode::DiscardOk, table)
 }
 
 /// The empty argument list, used by the arity-1 forms.
@@ -1352,9 +1465,9 @@ pub fn bif_io_setopts_2(
 ) -> Result<BifReturn, Exception> {
     if matches!(io.view(), ReprView::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
-        // setopts always returns ok; use IoReplyFuture (passthrough_reply = false).
+        // setopts always returns ok; use the DiscardOk future.
         let request = Term::tuple(vec![term_atom("setopts"), opts]);
-        return send_io_request_to_pid(caller, &io, request, false, table);
+        return send_io_request_to_pid(caller, &io, request, IoReplyMode::DiscardOk, table);
     }
     match resolve_io_device(&io, table) {
         // `standard_io` = group_leader(): a live interactive io_server
@@ -1367,7 +1480,7 @@ pub fn bif_io_setopts_2(
         // Registered name: forward the io_request to the resolved process.
         IoDeviceTarget::Pid(pid) => {
             let request = Term::tuple(vec![term_atom("setopts"), opts]);
-            send_io_request_to_pid(caller, &pid, request, false, table)
+            send_io_request_to_pid(caller, &pid, request, IoReplyMode::DiscardOk, table)
         }
         // Unregistered/invalid device: OTP returns {error, arguments}.
         IoDeviceTarget::Unknown => Ok(BifReturn::Term(io_error_arguments())),
@@ -1425,8 +1538,14 @@ pub fn bif_io_getopts_1(
 ) -> Result<BifReturn, Exception> {
     if matches!(io.view(), ReprView::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
-        // getopts returns the opts list verbatim; use IoReplyPassthrough (passthrough = true).
-        return send_io_request_to_pid(caller, &io, term_atom("getopts"), true, table);
+        // getopts returns the opts list verbatim; use the Passthrough future.
+        return send_io_request_to_pid(
+            caller,
+            &io,
+            term_atom("getopts"),
+            IoReplyMode::Passthrough,
+            table,
+        );
     }
     match resolve_io_device(&io, table) {
         // `standard_io` = group_leader(): read from the GL io_server when one
@@ -1435,9 +1554,13 @@ pub fn bif_io_getopts_1(
         // `standard_error` / `user` / local fd: per-process store (shim).
         IoDeviceTarget::LocalStore => Ok(BifReturn::Term(build_getopts_reply(caller, table))),
         // Registered name: forward the getopts request to the resolved process.
-        IoDeviceTarget::Pid(pid) => {
-            send_io_request_to_pid(caller, &pid, term_atom("getopts"), true, table)
-        }
+        IoDeviceTarget::Pid(pid) => send_io_request_to_pid(
+            caller,
+            &pid,
+            term_atom("getopts"),
+            IoReplyMode::Passthrough,
+            table,
+        ),
         // Unregistered/invalid device: OTP returns {error, arguments}.
         IoDeviceTarget::Unknown => Ok(BifReturn::Term(io_error_arguments())),
     }
@@ -1477,7 +1600,7 @@ fn forward_setopts_to_gl_or_store(
 ) -> Result<BifReturn, Exception> {
     if let Some(gl) = gl_io_server_target(caller, table) {
         let request = Term::tuple(vec![term_atom("setopts"), opts]);
-        return send_io_request_to_pid(caller, &gl, request, false, table);
+        return send_io_request_to_pid(caller, &gl, request, IoReplyMode::DiscardOk, table);
     }
     apply_setopts(caller, &opts, table).map(BifReturn::Term)
 }
@@ -1492,7 +1615,13 @@ fn forward_getopts_to_gl_or_store(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     if let Some(gl) = gl_io_server_target(caller, table) {
-        return send_io_request_to_pid(caller, &gl, term_atom("getopts"), true, table);
+        return send_io_request_to_pid(
+            caller,
+            &gl,
+            term_atom("getopts"),
+            IoReplyMode::Passthrough,
+            table,
+        );
     }
     Ok(BifReturn::Term(build_getopts_reply(caller, table)))
 }
