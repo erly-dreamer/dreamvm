@@ -957,13 +957,38 @@ remaining work items.
     connects back via epmd, `nodes()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
-- **`net_kernel:start([Name, shortnames])` fails in DREAM with `eafnosupport`
-  from `prim_inet:open/4`** (the deliberate stub in `dreamvm-bif-inet`) -- the
-  distribution socket creation path goes through `inet_tcp_dist:listen` ->
-  `inet_tcp:listen` -> `inet:open_bind` -> `prim_inet:open/4`. Blocks
-  `rebar3 shell --sname` (which falls back to `nonode@nohost` with crash report
-  noise). This is the deeper distribution-bring-up blocker also noted at the
-  `peer` entry above.
+- **`net_kernel:start([Name, shortnames])` fails with `eafnosupport` from the
+  deliberate `prim_inet:open/{3,4}` stub** (`dreamvm-bif-inet/src/dispatch.rs:91-103`)
+  -- the programmatic dist-start path `inet_tcp_dist:listen -> inet_tcp:listen ->
+  inet:open_bind -> prim_inet:open/4`. Blocks `rebar3 shell --sname`, distributed
+  eunit/CT, programmatic `net_kernel:start`. DESIGN VERDICT (2026-06-26):
+  - NOT critical-path. The v0.6 multi-node Phoenix headline ships via the
+    `dream daemon`, which BYPASSES prim_inet entirely (binds its OWN
+    `erly_erldist_tokio::DistListener`, withholds `-name`/`-sname`/`-proto_dist`
+    so OTP `net_kernel`/`net_sup` never boot, installs a native net_kernel
+    surrogate -- `daemon_cmd.rs:2799,3737-3807,5994`). This gap is ONLY the
+    BEAM-native programmatic path.
+  - Implementing the `prim_inet` socket SURFACE (open+bind+listen+accept+
+    controlling_process+send/recv+setopts+getstat+... as real inet PORTS the
+    dist controller drives via `erlang:dist_ctrl_*`) is **DECLINED PERMANENTLY**:
+    DREAM makes sockets as `Repr::Resource` via native BIFs, NOT the inet port
+    driver (`dispatch.rs:51-77`); option (a) re-derives the whole dist stack
+    `dreamvm-distribution`/`dreamvm-node` already implement natively. Multi-week,
+    single-user.
+  - The RIGHT path is to INTERCEPT `net_kernel:start/1,2` (in `dispatch_net_kernel`,
+    `interp/lib.rs:2946`) to stand up DREAM's OWN listener the way the daemon does.
+    Real cost = factor the daemon dist serve-loop (accept + `DreamNode::poll_all`
+    + link/exit/monitor drains, `daemon_cmd.rs:7705-8115`, coupled to `run_node`'s
+    `block_on` loop) into an on-demand net-kernel host startable from a LIVE
+    scheduler (the `SupervisedNetKernelHost` seam is named at `daemon_cmd.rs:3732`
+    but daemon-coupled today). v0.6-scoped but design-spike-GATED (Stage-1 spike:
+    prove the serve-loop stands up from a non-daemon runtime; if it balloons at
+    the scheduler<->tokio seam = the v0.7 trigger). No erly change needed. Gate
+    on the literal `net_kernel:start` MFA (the prior too-broad gate regressed
+    daemon forward-compat + ct_run), keep daemon dist + `cbeam_peer.rs` green.
+  - **HIGHEST-ROI v0.6 win here is the SEPARATE B2 `open_port({fd,In,Out})` item
+    (the peer `standard_io` blocker, above): small, single-crate, independent of
+    this, unblocks `peer:start(standard_io)` -- do it FIRST.**
   (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
