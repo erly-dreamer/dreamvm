@@ -59,7 +59,8 @@
 
 -export([start/0, start_link/0,
          start_standard_error/0, start_standard_error_link/0,
-         ensure_kernel_io/0,
+         ensure_kernel_io/0, ensure_kernel_io_no_user/0,
+         start_user_process/1,
          start_user_drv/0,
          start_init_sink/0,
          loop/2, user_drv_loop/1, init_sink_loop/0]).
@@ -148,6 +149,74 @@ ensure_kernel_io() ->
         _InitPid -> ok
     end,
     ok.
+
+%% --- boot entry: honour OTP's `-user <Mod>` -------------------------------
+%%
+%% Like `ensure_kernel_io/0`, but does NOT register a `user` process: it brings
+%% up `standard_error`, `user_drv` and `init` only, leaving the `user` slot
+%% free for a caller-supplied user-process module (OTP's `-user <Mod>` boot
+%% flag, e.g. `-user peer`). DREAM's daemon boot starts that module's `start/0`
+%% separately, AFTER the early kernel-io bring-up -- the custom user process
+%% (peer's stdio control io_server) opens a `{fd, 0, 1}` port and its handshake
+%% write must run in the post-boot scheduler-drive context where port output is
+%% flushed to fd1, not inside the early kernel-io boot script. See
+%% `daemon_cmd.rs::start_custom_user_process`.
+%%
+%% OTP authority: `lib/kernel/src/user_sup.erl` check_flags/3 (line 124:
+%% `{user, [User]} -> {list_to_atom(User), start, []}`) and start_user/3.
+%% peer.erl's `start/0` is named `start` for exactly this reason
+%% (lib/stdlib/src/peer.erl:109).
+-spec ensure_kernel_io_no_user() -> ok.
+ensure_kernel_io_no_user() ->
+    case whereis(standard_error) of
+        undefined -> _ = start_standard_error(), ok;
+        _SerrPid -> ok
+    end,
+    case whereis(user_drv) of
+        undefined -> _ = start_user_drv(), ok;
+        _DrvPid -> ok
+    end,
+    case whereis(init) of
+        undefined -> _ = start_init_sink(), ok;
+        _InitPid -> ok
+    end,
+    ok.
+
+%% Boot-driver entry for a custom `-user <Mod>` user process: apply
+%% `Mod:start()` (OTP's `user_sup:start_user/3` -> `apply(Mod, start, [])`,
+%% lib/kernel/src/user_sup.erl:105) then wait (bounded) for the spawned user
+%% process to register `user` before the daemon boot continues.
+%%
+%% Why the settle loop: `Mod:start()` (e.g. `peer:start/0`) spawns a *separate*
+%% io_server process that registers `user` asynchronously, so the apply returning
+%% does not by itself mean `whereis(user)` is set. Parking this driver on short
+%% timer ticks lets the BootExecutor keep driving the scheduler (running the
+%% io_server through `register(user, ...)` and its `{started, node()}` handshake
+%% write) before boot proceeds to steps that expect `user`. Mirrors `user_sup`'s
+%% `wait_for_user_p/1` poll (lib/kernel/src/user_sup.erl:112-119). The handshake
+%% itself is flushed to fd1 by the port write (`Port::write` flushes the
+%% `{fd, 0, 1}` stdout handle), not by this loop.
+-spec start_user_process(module()) -> ok.
+start_user_process(Mod) ->
+    _ = apply(Mod, start, []),
+    settle_user_process(80).
+
+%% Poll `whereis(user)` until the custom user process has registered the name,
+%% then run ONE more drive tick so the just-registered io_server (whose
+%% `register(user, ...)` is immediately followed by its `{started, node()}`
+%% handshake port write) gets a slot to issue that write while this boot driver
+%% is still alive driving the scheduler. Bounded at 80 * 25ms = 2s (boot then
+%% continues regardless -- the origin's `peer:start/1` `wait_boot` is the real
+%% deadline). Each 25ms tick is a drive cycle that lets the io_server progress.
+settle_user_process(0) ->
+    ok;
+settle_user_process(N) ->
+    Registered = is_pid(whereis(user)),
+    receive after 25 -> ok end,
+    case Registered of
+        true -> ok;
+        false -> settle_user_process(N - 1)
+    end.
 
 %% --- `user` (stdout) -------------------------------------------------------
 

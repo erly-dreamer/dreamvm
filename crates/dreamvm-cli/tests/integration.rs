@@ -828,31 +828,34 @@ fn daemon_explicit_name_flag_beats_forward_compat_name() {
 ///
 /// This test asserts the FULL end-to-end contract: the child writes
 /// `{started, node()}` back over the stdio control channel and answers
-/// `peer:call(Pid, erlang, node, [])`. It is `#[ignore]`d because it does NOT
-/// yet pass: DREAM's headless boot always installs `dreamvm_user_io` as the
-/// `user` process and does not honour the OTP `-user <Mod>` semantics
+/// `peer:call(Pid, erlang, node, [])`. Closing the `-user <Mod>` user-process
+/// gap made it pass: DREAM now honours OTP's `-user <Mod>` boot flag
 /// (`user_sup:check_flags/3` -> `{list_to_atom(User), start, []}` ->
-/// `apply(peer, start, [])`, `lib/kernel/src/user_sup.erl:127-128,105-106`).
-/// So `peer:start/0`'s `start_peer_channel_handler/0` never runs, the child
-/// never emits the `{started, node()}` handshake nor reads the fd0 control
-/// stream, and `peer:start/1` on the origin ends in `timeout`. Closing the
-/// `-user <Mod>` user-process gap (see the `peer` backlog bullet) makes this
-/// pass. The bounded `wait_boot` keeps a manual `--ignored` run from hanging.
+/// `apply(peer, start, [])`, `lib/kernel/src/user_sup.erl:124,105`) by starting
+/// `<Mod>:start/0` as the `user` process. `peer:start/0`'s `io_server/0` opens
+/// the `{fd, 0, 1}` control port, registers `user`, and writes the
+/// `{started, node()}` handshake back to the origin -- so `peer:start/1` returns
+/// `{ok, Pid, Node}` and `peer:call(Pid, erlang, node, [])` answers `Node`,
+/// matching OTP 29.0.1 (`node =:= call`). The bounded `wait_boot` keeps a wedge
+/// from hanging the suite.
 #[test]
-#[ignore = "blocked on -user <Mod> user-process start (peer:start/0); routing is fixed"]
 fn peer_start_standard_io_round_trip_matches_otp() {
+    // `match=true` is printed only when the round-trip's `{ok, Pid, Node}` and
+    // `peer:call(Pid, erlang, node, [])` agree -- the OTP-matching contract.
     let eval = "R = (catch peer:start(#{connection => standard_io, \
                 name => peer:random_name(), wait_boot => 15000})), \
                 case R of {ok, Pid, Node} -> \
-                io:format(\"PEER_OK node=~p call=~p~n\", \
-                [Node, peer:call(Pid, erlang, node, [])]), peer:stop(Pid); \
+                Call = peer:call(Pid, erlang, node, []), \
+                io:format(\"PEER_OK node=~p match=~p~n\", [Node, Call =:= Node]), \
+                peer:stop(Pid); \
                 Other -> io:format(\"PEER_FAIL ~p~n\", [Other]) end, halt().";
     dreamvm_cli()
         .args(["erl", "-noshell", "-eval", eval])
         .timeout(std::time::Duration::from_secs(60))
         .assert()
         .success()
-        .stdout(predicate::str::contains("PEER_OK"));
+        .stdout(predicate::str::contains("PEER_OK"))
+        .stdout(predicate::str::contains("match=true"));
 }
 
 #[test]

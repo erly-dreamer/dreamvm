@@ -927,35 +927,40 @@ remaining work items.
 - **Retire the `put_chars`/`setopts`/`getopts` intercepts** that
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
-- **`peer` module substrate.** `peer:start(#{connection => standard_io})`
-  spawns a child node and the child now BOOTS as a node, but `peer:call` does
-  not round-trip. Self-spawn argv routing -- DONE. `is_peer_self_spawn` ->
-  `run_as_erl` (`dreamvm-cli/src/main.rs`) routes the peer child argv to the
-  OTP-flag node-boot path instead of letting it die on a clap usage error. The
-  NARROW gate is the adjacent `-user peer` pair plus a leading OTP flag (the
-  child argv leads with `-sname`/`-name`/`-user`, never a clap subcommand word):
-  `peer:command_line/2` ends in `["-user", atom_to_list(?MODULE)]`
-  (`lib/stdlib/src/peer.erl:1137`). This is inert for the cases the first
-  attempt (REVERTED 2026-06-20, gated on `argv[0]==self + any -name/-sname`)
-  regressed -- `daemon --name X -name Y` forward-compat and `ct_run`'s
-  `-sname ct` carry bare name flags but never `-user peer`. Proved by the
-  `unit_tests::peer_self_spawn_*` unit tests; `daemon_explicit_name_flag_beats_
-  forward_compat_name` + the `ct_run` integration tests stay green.
-  REMAINING round-trip blocker -- the `-user <Mod>` user-process start.
-  DREAM's headless boot unconditionally installs `dreamvm_user_io` as the
-  `user` process (`register_kernel_io_processes`, `daemon_cmd.rs`) and does NOT
-  honour OTP's `-user <Mod>` semantics: `user_sup:check_flags/3` maps
-  `{user, ["peer"]}` -> `{peer, start, []}` and `start_user/3` does
-  `apply(peer, start, [])` (`lib/kernel/src/user_sup.erl:127-128,105-106`), so
-  `peer:start/0` runs as the user process and its
-  `start_peer_channel_handler/0` sets up the stdio control channel. In DREAM
-  `peer:start/0` never runs, so the child never writes the `{started, node()}`
-  handshake nor reads the fd0 control stream, and `peer:start/1` on the origin
-  ends in `timeout`. Closing this needs DREAM to start the `-user`-named
-  module's `start/0` as the `user` process (vs always `dreamvm_user_io`) -- at
-  least for `peer`. The `#[ignore]`d
-  `peer_start_standard_io_round_trip_matches_otp` integration test is the repro.
-  Remaining:
+- **`peer` module substrate -- `standard_io` round-trip DONE.**
+  `peer:start(#{connection => standard_io})` now round-trips end to end:
+  `{ok, Pid, Node}` returns and `peer:call(Pid, erlang, node, [])` answers
+  `Node`, matching OTP 29.0.1 (proved by the now-un-`#[ignore]`d
+  `peer_start_standard_io_round_trip_matches_otp` integration test;
+  `node =:= call`). Three pieces closed it, in order:
+  1. **Self-spawn argv routing -- DONE.** `is_peer_self_spawn` -> `run_as_erl`
+     (`dreamvm-cli/src/main.rs`) routes the peer child argv to the OTP-flag
+     node-boot path instead of a clap usage error. NARROW gate: the adjacent
+     `-user peer` pair plus a leading OTP flag (`peer:command_line/2` ends in
+     `["-user", atom_to_list(?MODULE)]`, `lib/stdlib/src/peer.erl:1137`). Inert
+     for `daemon --name X -name Y` forward-compat and `ct_run`'s `-sname ct`
+     (bare name flags, never `-user peer`).
+  2. **`-user <Mod>` user-process start -- DONE.** DREAM now honours OTP's
+     `-user <Mod>` boot flag (`user_sup:check_flags/3` maps `{user, [User]}` ->
+     `{list_to_atom(User), start, []}`, `start_user/3` does
+     `apply(Mod, start, [])`, `lib/kernel/src/user_sup.erl:124,105`). DREAM
+     bypasses `user_sup` (it installs `user` directly via
+     `register_kernel_io_processes`), so the fix: when init args carry a custom
+     `-user <Mod>` (non-`dreamvm_user_io`), `register_kernel_io_processes` brings
+     up only `standard_error`/`user_drv`/`init`
+     (`dreamvm_user_io:ensure_kernel_io_no_user/0`) and a post-shim
+     `start_custom_user_process` (`daemon_cmd.rs`) applies `<Mod>:start/0` as the
+     `user` process via `dreamvm_user_io:start_user_process/1` (mirrors
+     `user_sup:wait_for_user_p/1`). The default boot stays byte-identical on
+     `ensure_kernel_io/0`. For `-user peer` this runs `peer:start/0`, whose
+     `io_server/0` opens the `{fd, 0, 1}` control port, registers `user`,
+     and writes the `{started, node()}` handshake.
+  3. **fd-port output flush -- DONE.** `Port::write` (`dreamvm-port`) now
+     `flush()`es after `write_all` on the `{fd, 0, 1}` stdout handle. Without it
+     a single quiet `port_command` (peer's lone `{started, node()}` handshake)
+     sat unflushed in `tokio::io::stdout()`'s internal buffer until process exit
+     or another write, so the origin's `peer:start/1` blocked to `timeout`. A
+     chatty user process (multiple writes) masked the bug; peer is quiet.
   - **`open_port({fd, In, Out}, ...)` modeling -- DONE (B2).** The booted
     peer child runs `peer:io_server/0`, whose control channel is
     `open_port({fd, 0, 1}, [eof, binary])` -- a port backed by the running
@@ -969,11 +974,10 @@ remaining work items.
     (no-`unsafe`) wrapper -- `In = 0` -> stdin, `Out = 1`/`2` ->
     stdout/stderr (the peer case is exactly `{fd, 0, 1}`); an arbitrary
     descriptor by number needs `unsafe` (`FromRawFd`), which the crate
-    forbids, so it surfaces as `badarg` (loud, not silent). Self-spawn
-    argv routing is now DONE (above), so the child re-execs ITSELF and boots;
-    the peer `standard_io` round-trip now blocks on the `-user <Mod>`
-    user-process start (above) -- `peer:io_server/0` / its control port never
-    come up because `peer:start/0` is never run as the `user` process.
+    forbids, so it surfaces as `badarg` (loud, not silent). With self-spawn
+    argv routing + the `-user <Mod>` user-process start + the fd-port flush all
+    DONE (above), `peer:io_server/0` opens this control port, registers `user`,
+    and the `standard_io` round-trip completes.
   - `prim_inet:async_accept/2` for the TCP alternative connection path
     (only `prim_inet:open/{3,4}` stubs exist) -- the `{Port, _}` socket
     connection mode, distinct from `standard_io`.
@@ -1010,9 +1014,10 @@ remaining work items.
     the scheduler<->tokio seam = the v0.7 trigger). No erly change needed. Gate
     on the literal `net_kernel:start` MFA (the prior too-broad gate regressed
     daemon forward-compat + ct_run), keep daemon dist + `cbeam_peer.rs` green.
-  - **HIGHEST-ROI v0.6 win here is the SEPARATE B2 `open_port({fd,In,Out})` item
-    (the peer `standard_io` blocker, above): small, single-crate, independent of
-    this, unblocks `peer:start(standard_io)` -- do it FIRST.**
+  - **The `peer:start(#{connection => standard_io})` round-trip (B2 fd-port +
+    `-user <Mod>` start + fd-port flush) is DONE (above), independent of this
+    `net_kernel:start` gap.** This programmatic-dist gap remains for
+    `peer:start_link/1` over the default (TCP) connection.
   (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.

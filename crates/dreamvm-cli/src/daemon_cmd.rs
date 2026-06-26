@@ -2466,6 +2466,16 @@ async fn run_node(
         return Ok(exit_code);
     }
 
+    // OTP `-user <Mod>`: start `<Mod>:start/0` as the `user` process now -- after
+    // the early kernel-io bring-up and the erl-shim flags, so a custom user
+    // process that opens a `{fd, 0, 1}` control port (peer's stdio io_server)
+    // has its handshake write flushed by the upcoming serve loop. The default
+    // `dreamvm_user_io` `user` was already registered in
+    // `register_kernel_io_processes`; this runs only for a non-default `-user`.
+    if let Some(user_mod) = custom_user_mod(&scheduler) {
+        start_custom_user_process(&mut scheduler, &user_mod)?;
+    }
+
     // .erlang startup file (#101): OTP reads $HOME/.erlang (then
     // filename:basedir(user_config,"erlang")/.erlang) after boot completes and
     // evaluates each term sequentially using c:erlangrc/0 -> file:path_eval/2
@@ -5675,12 +5685,40 @@ fn register_kernel_io_processes(scheduler: &mut Scheduler) -> Result<(), DaemonE
     use dreamvm_sched::BootExecutor;
     use erly_symbols::Atom;
 
+    // OTP's `-user <Mod>` boot flag selects the user-process module:
+    // `user_sup:check_flags/3` maps `{user, [User]}` -> `{list_to_atom(User),
+    // start, []}` and `start_user/3` does `apply(Mod, start, [])`
+    // (lib/kernel/src/user_sup.erl). The headline case is `peer:start/0` --
+    // `peer:start(#{connection => standard_io})` re-execs this binary with
+    // `-user peer` so the child's `user` process is peer's stdio control
+    // io_server (it reads the fd0 control stream and writes `{started, node()}`
+    // back to the origin). DREAM's default headless `user` is `dreamvm_user_io`;
+    // honour a custom, loadable `-user <Mod>` by yielding the `user` slot to it.
+    //
+    // `init_args().get("user")` is `Some([["peer"]])` for `-user peer` and
+    // `None` for a default boot (the `dreamvm_user_io` default is a get_argument
+    // intercept fallback, not a real init-args flag). The default and the
+    // explicit `-user dreamvm_user_io` cases both stay on the byte-identical
+    // `ensure_kernel_io/0` path.
+    let user_mod: Option<String> = custom_user_mod(scheduler);
+
+    // For a custom `-user <Mod>` the `user` slot is left free here and filled
+    // later by `start_custom_user_process` (post-shim): the custom user process
+    // (peer's stdio control io_server) opens a `{fd, 0, 1}` port whose handshake
+    // write only reaches fd1 from the post-boot scheduler-drive context, not
+    // from this early kernel-io boot script.
+    let function: &[u8] = if user_mod.is_some() {
+        b"ensure_kernel_io_no_user"
+    } else {
+        b"ensure_kernel_io"
+    };
+
     let script = BootScript {
         name: "kernel_io".into(),
         version: "1.0".into(),
         instructions: vec![BootInstruction::Apply(ApplyEntry {
             module: Atom::from_utf8(b"dreamvm_user_io").expect("static atom"),
-            function: Atom::from_utf8(b"ensure_kernel_io").expect("static atom"),
+            function: Atom::from_utf8(function).expect("static atom"),
             args: vec![],
         })],
     };
@@ -5689,8 +5727,86 @@ fn register_kernel_io_processes(scheduler: &mut Scheduler) -> Result<(), DaemonE
         .run(&script)
         .map_err(|e| DaemonError::load(format!("kernel IO bring-up: {e}")))?;
 
-    daemon_note!("dreamvm daemon: kernel IO tree registered (standard_error + user + user_drv)");
+    match user_mod.as_deref() {
+        Some(module) => daemon_note!(
+            "dreamvm daemon: kernel IO tree registered (standard_error + user_drv; \
+             user deferred to {module}:start/0 per -user flag)"
+        ),
+        None => daemon_note!(
+            "dreamvm daemon: kernel IO tree registered (standard_error + user + user_drv)"
+        ),
+    }
     Ok(())
+}
+
+/// Honour OTP's `-user <Mod>` boot flag by applying `<Mod>:start/0` as the
+/// `user` process, AFTER the early kernel-io bring-up and the erl-shim flags.
+///
+/// OTP's `user_sup:check_flags/3` maps `{user, [User]}` -> `{list_to_atom(User),
+/// start, []}` and `start_user/3` does `apply(Mod, start, [])`
+/// (`lib/kernel/src/user_sup.erl:124,105`). The headline case is `-user peer`:
+/// `peer:start(#{connection => standard_io})` re-execs this binary with
+/// `-user peer`, and `peer:start/0` spawns the stdio control io_server, registers
+/// it as `user`, and writes `{started, node()}` back to the origin over a
+/// `open_port({fd, 0, 1})` port (`lib/stdlib/src/peer.erl:1361,1441`).
+///
+/// # Why post-shim, not in `register_kernel_io_processes`
+///
+/// This runs at the same boot point as the `-eval`/`-s`/`-run` shim apply, after
+/// the early kernel-io bring-up: a quiet user process (peer parks in `receive`
+/// the instant its handshake is out) needs the boot driver kept alive long
+/// enough for its io_server to register `user` and issue the handshake write --
+/// `start_user_process/1` does that settle. The bytes reach fd1 via the
+/// `{fd, 0, 1}` port write's flush (`Port::write`, `dreamvm-port`); without that
+/// flush the lone handshake sat in `tokio::io::stdout()`'s buffer and the origin
+/// timed out.
+///
+/// `peer:start/0` wraps its body in `catch _:_ -> erlang:halt(1)`, so a failure
+/// to bring up the control channel halts the child loudly (the origin's
+/// `peer:start/1` then surfaces it). The apply returning the channel-handler pid
+/// is the success path; any boot-script error is surfaced as a daemon load error.
+///
+/// The apply is dispatched through `dreamvm_user_io:start_user_process/1`, which
+/// applies `<Mod>:start/0` and then keeps the boot driver alive (short timer
+/// ticks) until the spawned user process has registered `user` and had a slot to
+/// issue its startup handshake write. See `start_user_process/1`.
+fn start_custom_user_process(scheduler: &mut Scheduler, user_mod: &str) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use dreamvm_sched::BootExecutor;
+    use erly_symbols::Atom;
+
+    let mod_atom = Atom::from_utf8(user_mod.as_bytes())
+        .map_err(|_| DaemonError::load("-user <Mod> start: atom table exhausted"))?;
+
+    let script = BootScript {
+        name: "user_process".into(),
+        version: "1.0".into(),
+        instructions: vec![BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"dreamvm_user_io").expect("static atom"),
+            function: Atom::from_utf8(b"start_user_process").expect("static atom"),
+            args: vec![erly_etf::Term::Atom(mod_atom)],
+        })],
+    };
+
+    BootExecutor::new(scheduler)
+        .run(&script)
+        .map_err(|e| DaemonError::load(format!("-user {user_mod} start: {e}")))?;
+
+    daemon_note!("dreamvm daemon: user process started via {user_mod}:start/0 (-user flag)");
+    Ok(())
+}
+
+/// Read the custom `-user <Mod>` flag (non-default) from the scheduler's init
+/// args, if present. `None` for a default boot or an explicit
+/// `-user dreamvm_user_io` (both stay on the built-in headless `user` path).
+fn custom_user_mod(scheduler: &Scheduler) -> Option<String> {
+    scheduler
+        .init_args()
+        .get("user")
+        .and_then(|occ| occ.first())
+        .and_then(|vals| vals.first())
+        .filter(|m| m.as_str() != "dreamvm_user_io")
+        .cloned()
 }
 
 /// Install a live native `file_server_2` host (ADR 0015 C3) iff OTP's own

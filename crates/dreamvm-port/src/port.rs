@@ -829,14 +829,30 @@ impl Port {
                     error_atom
                 }
                 Some(stdin) => match stdin.write_all(&framed).await {
-                    Ok(()) => {
-                        // Count only the command *payload* bytes, not the packet
-                        // header. OTP increments `prt->bytes_out` by the command
-                        // size in `erts_port_output` before `outputv` prepends
-                        // the header (`io.c` lines 1402 / 1514).
-                        bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
-                        true_atom
-                    }
+                    Ok(()) => match stdin.flush().await {
+                        Ok(()) => {
+                            // Count only the command *payload* bytes, not the
+                            // packet header. OTP increments `prt->bytes_out` by
+                            // the command size in `erts_port_output` before
+                            // `outputv` prepends the header (`io.c` lines
+                            // 1402 / 1514).
+                            //
+                            // The explicit flush matters for the `{fd, 0, 1}`
+                            // port over `tokio::io::stdout()`, which carries an
+                            // internal buffer: without it a single quiet
+                            // `port_command` (e.g. peer's `{started, node()}`
+                            // handshake) can sit unflushed until the process
+                            // exits or another write pushes it out, so a reader
+                            // on the other end (the peer origin) blocks. For a
+                            // spawned-child stdin pipe the flush is a no-op.
+                            bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
+                            true_atom
+                        }
+                        Err(_) => {
+                            *guard = None;
+                            error_atom
+                        }
+                    },
                     Err(_) => {
                         // Broken pipe: clear the handle so subsequent writes
                         // immediately fail rather than hanging on a closed pipe.
