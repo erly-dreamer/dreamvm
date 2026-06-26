@@ -241,6 +241,24 @@ back to the substrate.
 - `setopts` (`binary` / `list` / `{binary, Bool}` / `{encoding, E}`) and
   `getopts` -> the current `binary` / `encoding` options.
 - `{requests, [Req]}` -> a batch, short-circuiting on the first failure.
+- `get_until` (`{get_until, Enc, Prompt, Mod, Func, Xtra}` + bc
+  `{get_until, Prompt, Mod, Func, Xtra}`) -> the VM-apply trampoline. The loop
+  reads a chunk, encoding-converts it, and yields the single
+  `catch Mod:Func(Cont, Data, Enc, Xtra)` step to the substrate via
+  `NodeSubstrate::request_apply` (the applied tokenizer -- e.g.
+  `erl_scan:tokens` -- is loaded bytecode and cannot be served in pure Rust);
+  the result re-delivered as `{'$file_io_apply_result', Token, Result}`
+  (built by the public `apply_result_message`) resumes the loop via
+  `FileHost::handle_device_event`. `{stop, Result, Buf}` replies `Result`
+  verbatim and buffers `Buf`; `{'EXIT', _}` replies `{error, Func}` and stops
+  the device; any other term is a continuation that reads the next chunk.
+  Unblocks `file:consult/1`, `path_consult/2`, `io:read/2`, and dets on the
+  native host. One get_until is outstanding per device (the caller blocks).
+  Requires a VM-backed substrate; this is the one device step that reaches back
+  to the VM. The pragmatic-v0.6 invalid-unicode reply is OTP's catch-all
+  `{error, Func}`; the location-precise `{error, {Loc, file_io_server,
+  invalid_unicode}, Loc}` variant (needs `erl_scan:continuation_location`, a VM
+  call) is a filed follow-on, not a consult/dets correctness gate.
 
 **file_request protocol served:** `close` (stop the device), `{position, At}`
 (seek, buffer-aware), `{pread, At, Sz}` / `{pwrite, At, Data}` (seek-then-

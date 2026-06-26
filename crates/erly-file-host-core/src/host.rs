@@ -23,7 +23,8 @@ use erly_symbols::{Atom, MonitorTarget, Pid};
 
 use crate::config::{FileHostConfig, FileRoot};
 use crate::device::{
-    DeviceRef, FileIoDevice, OpenModes, build_reply, open_error_reply, open_ok_reply,
+    DeviceOutcome, DeviceRef, FileIoDevice, OpenModes, build_reply, open_error_reply,
+    open_ok_reply, parse_apply_result,
 };
 use crate::encoding::{
     encode_badarg, encode_file_info_ok, encode_list_dir_all_ok, encode_list_dir_ok, encode_ok,
@@ -85,6 +86,11 @@ pub struct FileHost<M> {
     /// in via [`handle_device_event`](Self::handle_device_event), and this map
     /// is the device-pid -> state lookup that routing needs.
     devices: HashMap<Pid, DeviceEntry>,
+    /// Monotonic source of `get_until` apply tokens. Each `get_until` yield
+    /// gets a fresh token the substrate echoes back in its apply-result, so the
+    /// device matches the result to the suspended loop (one outstanding per
+    /// device; the token also guards against a stale / duplicate result).
+    next_token: u64,
 }
 
 /// A live device plus the host-owned bookkeeping for its owner monitor.
@@ -132,6 +138,7 @@ impl<M> FileHost<M> {
             root,
             config,
             devices: HashMap::new(),
+            next_token: 0,
         })
     }
 
@@ -343,46 +350,103 @@ impl<M> FileHost<M> {
         }
     }
 
-    /// Serve one `{io_request, ...}` / `{file_request, ...}` message for a
-    /// device, dispatch the reply to the request's `From`, and tear the device
-    /// down if the request stopped it (`close` / fatal error).
+    /// Serve one device-pid mailbox message: either a `{io_request, ...}` /
+    /// `{file_request, ...}` request envelope, or a `get_until` apply-result
+    /// re-delivered by the substrate. Dispatch the resulting
+    /// [`DeviceOutcome`] -- send a reply (and tear the device down on
+    /// `close` / fatal error), or yield the next apply.
     fn device_message<S: NodeSubstrate<Mailbox = M>>(
         &mut self,
         substrate: &mut S,
         device_pid: &Pid,
         message: &Term,
     ) -> Result<(), FileHostError<S::Error>> {
-        let Some(entry) = self.devices.get_mut(device_pid) else {
-            // Unknown device pid: no-op (server_loop catch-all).
-            return Ok(());
-        };
-        let Some(action) = entry.device.handle_message(message) else {
-            // Not a device-request envelope: ignored (server_loop catch-all).
-            return Ok(());
-        };
-
-        let reply = build_reply(&action);
-        let to = action.to.clone();
-        let stop = action.stop;
-
-        // Route the {io_reply | file_reply, ...} back to the request's `From`.
-        let target = if substrate.is_local_pid(&to) {
-            SendTarget::LocalPid(to)
-        } else {
-            SendTarget::RemotePid(to)
-        };
-        substrate
-            .send(target, reply)
-            .map_err(FileHostError::Substrate)?;
-
-        if stop {
-            // close / fatal error: demonitor the owner and reclaim the slot.
-            if let Some(entry) = self.devices.remove(device_pid) {
-                let _ = substrate.demonitor(device_pid.clone(), entry.owner_mref);
-            }
-            substrate.terminate_local(device_pid);
+        // An apply-result `{'$file_io_apply_result', Token, Result}` resumes a
+        // suspended `get_until` loop (the VM-apply trampoline). A result for an
+        // unknown device or a non-matching token is a silent no-op.
+        if let Some((token, result)) = parse_apply_result(message) {
+            let outcome = {
+                let Some(entry) = self.devices.get_mut(device_pid) else {
+                    return Ok(());
+                };
+                entry.device.resume_get_until(token, &result)
+            };
+            return match outcome {
+                Some(outcome) => self.dispatch_outcome(substrate, device_pid, outcome),
+                None => Ok(()),
+            };
         }
-        Ok(())
+
+        // A pre-allocated token for a possible `get_until` yield; ignored by
+        // every other request. Allocated unconditionally so a get_until always
+        // has a fresh token (gaps from non-yielding requests are harmless).
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1);
+
+        let outcome = {
+            let Some(entry) = self.devices.get_mut(device_pid) else {
+                // Unknown device pid: no-op (server_loop catch-all).
+                return Ok(());
+            };
+            match entry.device.handle_message(message, token) {
+                Some(outcome) => outcome,
+                // Not a device-request envelope: ignored (server_loop catch-all).
+                None => return Ok(()),
+            }
+        };
+        self.dispatch_outcome(substrate, device_pid, outcome)
+    }
+
+    /// Dispatch a [`DeviceOutcome`]: deliver a `Reply` (and tear the device down
+    /// if it stopped), or issue the `Apply` yield via
+    /// [`NodeSubstrate::request_apply`].
+    fn dispatch_outcome<S: NodeSubstrate<Mailbox = M>>(
+        &mut self,
+        substrate: &mut S,
+        device_pid: &Pid,
+        outcome: DeviceOutcome,
+    ) -> Result<(), FileHostError<S::Error>> {
+        match outcome {
+            DeviceOutcome::Reply(action) => {
+                let reply = build_reply(&action);
+                let to = action.to.clone();
+                let stop = action.stop;
+
+                // Route the {io_reply | file_reply, ...} back to the request's
+                // `From`.
+                let target = if substrate.is_local_pid(&to) {
+                    SendTarget::LocalPid(to)
+                } else {
+                    SendTarget::RemotePid(to)
+                };
+                substrate
+                    .send(target, reply)
+                    .map_err(FileHostError::Substrate)?;
+
+                if stop {
+                    // close / fatal error: demonitor the owner, reclaim the slot.
+                    if let Some(entry) = self.devices.remove(device_pid) {
+                        let _ = substrate.demonitor(device_pid.clone(), entry.owner_mref);
+                    }
+                    substrate.terminate_local(device_pid);
+                }
+                Ok(())
+            }
+            DeviceOutcome::Apply(req) => {
+                // Yield the single `catch Mod:Func(...)` step to the VM; the
+                // result comes back as an apply-result message that resumes the
+                // loop. The device stays live awaiting it.
+                substrate
+                    .request_apply(
+                        device_pid.clone(),
+                        req.token,
+                        req.module,
+                        req.function,
+                        req.args,
+                    )
+                    .map_err(FileHostError::Substrate)
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

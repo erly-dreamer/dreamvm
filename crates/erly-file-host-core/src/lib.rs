@@ -47,5 +47,6 @@ pub mod posix;
 mod request;
 
 pub use config::{FileHostConfig, FileRoot};
+pub use device::apply_result_message;
 pub use error::FileHostError;
 pub use host::FileHost;

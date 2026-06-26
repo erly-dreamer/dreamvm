@@ -23,7 +23,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::{Atom, Pid, Ref};
 
 // ---------------------------------------------------------------------------
@@ -191,6 +191,77 @@ pub struct FileIoDevice {
     write: bool,
     /// Whether EOF has been reached on the underlying handle.
     eof: bool,
+    /// The in-flight `get_until` loop state, if a `get_until` request has
+    /// yielded an apply and is awaiting its result. `None` between requests.
+    ///
+    /// One `get_until` is outstanding per device at a time -- the caller blocks
+    /// awaiting the single io_reply, exactly as OTP's `file_io_server` serves
+    /// one io_request per `server_loop` iteration. The loop state lives in the
+    /// device (alongside `buf` / `eof` / the file handle it reads), mirroring
+    /// OTP where it threads through `#state` across the `get_chars_*` recursion.
+    get_until: Option<GetUntilState>,
+}
+
+/// The suspended state of a `get_until` loop awaiting a VM-apply result.
+///
+/// Mirrors the arguments OTP's `get_chars(Mod, Func, XtraArg, OutEnc, State)`
+/// threads through `get_chars_empty` / `get_chars_apply` / `get_chars_notempty`
+/// (file_io_server.erl:573-678) across the apply trampoline: the tokenizer MFA,
+/// the output encoding, the carried incomplete-trailing on-disk bytes, and the
+/// caller to reply to once the loop reaches `{stop, Result, Buf}`.
+struct GetUntilState {
+    /// Matches the apply-result re-delivered by the substrate to this device.
+    token: u64,
+    /// The request `Enc` (`OutEnc`): the encoding the tokenizer sees its data
+    /// in, and the 3rd argument passed to each apply.
+    out_enc: UnicodeMode,
+    /// The tokenizer module (`Mod`, e.g. `io_lib`).
+    module: Atom,
+    /// The tokenizer function (`Func`, e.g. `get_until`).
+    function: Atom,
+    /// The extra trailing apply argument (`XtraArg`, e.g. `[1]` for
+    /// `erl_scan:tokens`), passed verbatim as the 4th argument every apply.
+    xtra: Term,
+    /// On-disk (`InEnc`) bytes of an incomplete trailing multibyte sequence
+    /// left over from the last chunk conversion, prepended to the next read.
+    /// Always empty for a latin1 on-disk file (no incomplete sequences).
+    new_buff: Vec<u8>,
+    /// The request `From`: where the single final io_reply is sent.
+    to: Pid,
+    /// The request `ReplyAs` tag echoed in the final io_reply.
+    reply_as: Term,
+}
+
+/// What a device request produced: either an immediate reply, or a yield to the
+/// VM to evaluate one tokenizer apply (the `get_until` trampoline).
+///
+/// Every non-`get_until` request and every terminal `get_until` step produce
+/// [`DeviceOutcome::Reply`]; only a `get_until` step that needs the VM to apply
+/// `Mod:Func(...)` produces [`DeviceOutcome::Apply`]. The host dispatches a
+/// `Reply` (send the reply term, maybe tear down) and an `Apply` (call
+/// [`NodeSubstrate::request_apply`](erly_node_substrate::NodeSubstrate::request_apply)).
+pub(crate) enum DeviceOutcome {
+    /// Deliver `reply` to the caller (and stop the device if `stop`).
+    Reply(DeviceAction),
+    /// Yield: ask the VM to evaluate one tokenizer apply, then resume.
+    Apply(ApplyRequest),
+}
+
+/// A `get_until` apply the device yields to the VM.
+///
+/// The host turns this into
+/// [`NodeSubstrate::request_apply`](erly_node_substrate::NodeSubstrate::request_apply);
+/// the result comes back as an apply-result message that resumes the loop via
+/// [`FileIoDevice::resume_get_until`].
+pub(crate) struct ApplyRequest {
+    /// The module to apply (`Mod`).
+    pub(crate) module: Atom,
+    /// The function to apply (`Func`).
+    pub(crate) function: Atom,
+    /// The apply arguments `[Continuation, Data1, Enc, Xtra]`.
+    pub(crate) args: Vec<Term>,
+    /// The token the apply-result must echo back.
+    pub(crate) token: u64,
 }
 
 /// What the host should do after the device handled one request: deliver
@@ -260,6 +331,7 @@ impl FileIoDevice {
             unic,
             write,
             eof: false,
+            get_until: None,
         })
     }
 
@@ -268,8 +340,13 @@ impl FileIoDevice {
     ///
     /// Returns `None` if `message` is not a device request envelope (the host
     /// ignores it, matching `server_loop/1`'s catch-all `_ -> server_loop`).
-    /// Otherwise returns the [`DeviceAction`] the host must dispatch.
-    pub(crate) fn handle_message(&mut self, message: &Term) -> Option<DeviceAction> {
+    /// Otherwise returns the [`DeviceOutcome`] the host must dispatch: an
+    /// immediate `Reply`, or an `Apply` yield for a `get_until` request that
+    /// needs the VM to run its tokenizer step.
+    ///
+    /// `token` is pre-allocated by the host for a possible `get_until` yield;
+    /// non-yielding requests ignore it.
+    pub(crate) fn handle_message(&mut self, message: &Term, token: u64) -> Option<DeviceOutcome> {
         let els = match message {
             Term::Tuple(e) if e.len() == 4 => e,
             _ => return None,
@@ -287,17 +364,28 @@ impl FileIoDevice {
         let reply_as = els[2].clone();
         let request = &els[3];
 
+        // `get_until` is the one request that can yield to the VM. It is served
+        // only at the top level of an io_request (not inside a `{requests, ...}`
+        // batch, which has no suspend point); a batched get_until falls through
+        // to the unknown-request reply, matching that the boot path never nests
+        // get_until in a batch.
+        if kind == ReplyKind::Io
+            && let Some(gu) = parse_get_until(request)
+        {
+            return Some(self.start_get_until(token, gu, to, reply_as));
+        }
+
         let (reply, stop) = match kind {
             ReplyKind::Io => self.io_request(request),
             ReplyKind::File => self.file_request(request),
         };
-        Some(DeviceAction {
+        Some(DeviceOutcome::Reply(DeviceAction {
             reply,
             reply_kind: kind,
             to,
             reply_as,
             stop,
-        })
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -705,6 +793,484 @@ impl FileIoDevice {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // get_until (the VM-apply trampoline)
+    // -----------------------------------------------------------------------
+
+    /// Start a `get_until` loop: stash the loop state, take the first `Data0`
+    /// (the existing device buffer if non-empty, else the first read chunk),
+    /// and yield the first apply.
+    ///
+    /// Reference: `file_io_server.erl` `get_chars/5` (lines 573-576) -- an empty
+    /// buffer reads a chunk first (`get_chars_empty`); a non-empty buffer is
+    /// applied directly with the buffer cleared (`get_chars_apply`).
+    fn start_get_until(
+        &mut self,
+        token: u64,
+        gu: GetUntilReq,
+        to: Pid,
+        reply_as: Term,
+    ) -> DeviceOutcome {
+        self.get_until = Some(GetUntilState {
+            token,
+            out_enc: gu.out_enc,
+            module: gu.module,
+            function: gu.function,
+            xtra: gu.xtra,
+            new_buff: Vec::new(),
+            to,
+            reply_as,
+        });
+        let data = if !self.buf.is_empty() {
+            DataIn::Bytes(std::mem::take(&mut self.buf))
+        } else {
+            match self.read_chunk() {
+                Ok(Some(bytes)) => DataIn::Bytes(bytes),
+                Ok(None) => DataIn::Eof,
+                Err(e) => return self.get_until_io_error(&e),
+            }
+        };
+        self.emit_apply(atom("start"), data)
+    }
+
+    /// Resume a `get_until` loop with the result of one apply, returning the
+    /// next [`DeviceOutcome`] -- a terminal `Reply` or the next `Apply` -- or
+    /// `None` if `token` does not match the in-flight loop (a stale / duplicate
+    /// result with no loop to resume).
+    ///
+    /// Reference: `file_io_server.erl` `get_chars_apply/7` (lines 615-678):
+    /// `{stop, Result, Buf}` replies `Result` verbatim and saves `Buf`;
+    /// `{'EXIT', Reason}` stops with `{error, err_func}` (`err_func` is the
+    /// tokenizer function, lines 697-699); any other term is a continuation that
+    /// reads the next chunk and applies again.
+    pub(crate) fn resume_get_until(&mut self, token: u64, result: &Term) -> Option<DeviceOutcome> {
+        match &self.get_until {
+            Some(gu) if gu.token == token => {}
+            _ => return None,
+        }
+
+        // `{stop, Result, Buf}` -- terminal. Save `Buf` (converted back to the
+        // on-disk encoding, plus carried incomplete bytes), reply `Result`.
+        if let Term::Tuple(t) = result
+            && t.len() == 3
+            && matches!(&t[0], Term::Atom(a) if a.as_str() == "stop")
+        {
+            let reply = t[1].clone();
+            self.save_stop_buf(&t[2]);
+            let (to, reply_as) = self.take_get_until_caller();
+            return Some(DeviceOutcome::Reply(DeviceAction {
+                reply,
+                reply_kind: ReplyKind::Io,
+                to,
+                reply_as,
+                stop: false,
+            }));
+        }
+
+        // `{'EXIT', Reason}` -- the apply raised under `catch`. Reply
+        // `{error, Func}` and stop the device.
+        if let Term::Tuple(t) = result
+            && t.len() == 2
+            && matches!(&t[0], Term::Atom(a) if a.as_str() == "EXIT")
+        {
+            return Some(self.get_until_err_func_stop());
+        }
+
+        // Otherwise `result` is a continuation `S1`: read the next chunk
+        // (prepending the carried incomplete bytes) and apply again. On EOF,
+        // apply with `eof` -- unless an incomplete trailing sequence remains,
+        // which is an invalid_unicode error (`{error, Func}` + stop).
+        let carried = std::mem::take(&mut self.get_until.as_mut().expect("in flight").new_buff);
+        match self.read_chunk() {
+            Ok(Some(chunk)) => {
+                let mut bytes = carried;
+                bytes.extend_from_slice(&chunk);
+                Some(self.emit_apply(result.clone(), DataIn::Bytes(bytes)))
+            }
+            Ok(None) if carried.is_empty() => Some(self.emit_apply(result.clone(), DataIn::Eof)),
+            // EOF mid-multibyte-sequence: invalid_unicode (file_io_server.erl
+            // get_chars_notempty eof clause, lines 603-609).
+            Ok(None) => Some(self.get_until_err_func_stop()),
+            Err(e) => Some(self.get_until_io_error(&e)),
+        }
+    }
+
+    /// Build the next apply yield from one `Data0` (a read chunk or EOF):
+    /// convert the chunk to the tokenizer `Data1` (charlist / binary in the
+    /// output encoding), store the incomplete-trailing remainder as the carried
+    /// `new_buff`, and emit the `Apply` with args `[S, Data1, Enc, Xtra]`.
+    fn emit_apply(&mut self, s_term: Term, data: DataIn) -> DeviceOutcome {
+        let (token, out_enc, module, function, xtra) = {
+            let gu = self.get_until.as_ref().expect("in flight");
+            (
+                gu.token,
+                gu.out_enc,
+                gu.module.clone(),
+                gu.function.clone(),
+                gu.xtra.clone(),
+            )
+        };
+        let enc_atom = match out_enc {
+            UnicodeMode::Latin1 => atom("latin1"),
+            UnicodeMode::Unicode => atom("unicode"),
+        };
+        let (data1, new_buff) = match data {
+            DataIn::Eof => (atom("eof"), Vec::new()),
+            DataIn::Bytes(bytes) => self.convert_chunk(&bytes, out_enc),
+        };
+        self.get_until.as_mut().expect("in flight").new_buff = new_buff;
+        DeviceOutcome::Apply(ApplyRequest {
+            module,
+            function,
+            args: vec![s_term, data1, enc_atom, xtra],
+            token,
+        })
+    }
+
+    /// Convert one freshly-read on-disk chunk into the tokenizer `Data1` plus
+    /// the incomplete-trailing remainder (`NewBuff`), per `get_chars_apply`'s
+    /// `Data0 -> {Data1, NewBuff}` split (file_io_server.erl:615-657).
+    ///
+    /// `out_enc` is the request `Enc` the tokenizer sees its data in; the
+    /// on-disk encoding is the device's own `unic` (`InEnc`). A latin1 on-disk
+    /// file never leaves an incomplete remainder; a utf8 file splits off a
+    /// trailing partial multibyte sequence so it carries to the next chunk.
+    fn convert_chunk(&self, data: &[u8], out_enc: UnicodeMode) -> (Term, Vec<u8>) {
+        match self.unic {
+            UnicodeMode::Latin1 => {
+                let data1 = match self.read_mode {
+                    ReadMode::List => {
+                        proper_list(data.iter().map(|&b| codepoint_term(u32::from(b))).collect())
+                    }
+                    ReadMode::Binary => {
+                        let cps: Vec<u32> = data.iter().map(|&b| u32::from(b)).collect();
+                        Term::Binary(encode_codepoints(&cps, out_enc))
+                    }
+                };
+                (data1, Vec::new())
+            }
+            UnicodeMode::Unicode => {
+                let split = split_complete_utf8(data);
+                let (complete, rest) = data.split_at(split);
+                let data1 = match self.read_mode {
+                    ReadMode::List => {
+                        let s = String::from_utf8_lossy(complete);
+                        proper_list(s.chars().map(|c| codepoint_term(c as u32)).collect())
+                    }
+                    ReadMode::Binary => {
+                        let cps: Vec<u32> = String::from_utf8_lossy(complete)
+                            .chars()
+                            .map(|c| c as u32)
+                            .collect();
+                        Term::Binary(encode_codepoints(&cps, out_enc))
+                    }
+                };
+                (data1, rest.to_vec())
+            }
+        }
+    }
+
+    /// Save a terminal `{stop, _, Buf}`'s leftover `Buf`: convert it from the
+    /// output encoding back to on-disk bytes and append the carried incomplete
+    /// bytes, restoring the device buffer for the next request
+    /// (file_io_server.erl:660-667).
+    fn save_stop_buf(&mut self, buf_term: &Term) {
+        let out_enc = self.get_until.as_ref().expect("in flight").out_enc;
+        let in_enc = self.unic;
+        let mut bytes = chardata_to_indisk(buf_term, out_enc, in_enc);
+        let carried = &self.get_until.as_ref().expect("in flight").new_buff;
+        bytes.extend_from_slice(carried);
+        self.buf = bytes;
+    }
+
+    /// Clear the in-flight loop and return its caller `(From, ReplyAs)`.
+    fn take_get_until_caller(&mut self) -> (Pid, Term) {
+        let gu = self.get_until.take().expect("in flight");
+        (gu.to, gu.reply_as)
+    }
+
+    /// Terminal `{error, Func}` + stop reply for the EXIT / invalid_unicode
+    /// paths (`err_func(io_lib, get_until, {_,F,_}) -> F`, line 697-699).
+    ///
+    // TODO(KA-3 follow-on): for the invalid_unicode path OTP emits a
+    // location-precise `{error, {Loc, file_io_server, invalid_unicode}, Loc}`
+    // when `Mod:Func` is `io_lib:get_until` over `{erl_scan, tokens, _}`
+    // (file_io_server.erl:682-694, via `erl_scan:continuation_location`, a VM
+    // call). We emit OTP's own catch-all `{error, err_func}` instead -- the
+    // pragmatic v0.6 shape; the location-precise variant is not a consult/dets
+    // correctness gate and needs the VM-apply seam to resolve the location.
+    fn get_until_err_func_stop(&mut self) -> DeviceOutcome {
+        let func = self.get_until.as_ref().expect("in flight").function.clone();
+        let (to, reply_as) = self.take_get_until_caller();
+        DeviceOutcome::Reply(DeviceAction {
+            reply: tuple(vec![atom("error"), Term::Atom(func)]),
+            reply_kind: ReplyKind::Io,
+            to,
+            reply_as,
+            stop: true,
+        })
+    }
+
+    /// Terminal posix-error + stop reply for a read failure during the loop
+    /// (`{stop, Reason, Error, State}` in the `get_chars_*` read clauses).
+    fn get_until_io_error(&mut self, e: &std::io::Error) -> DeviceOutcome {
+        let (to, reply_as) = self.take_get_until_caller();
+        DeviceOutcome::Reply(DeviceAction {
+            reply: posix_error_term(e),
+            reply_kind: ReplyKind::Io,
+            to,
+            reply_as,
+            stop: true,
+        })
+    }
+
+    /// Read one more chunk from the file, returning `None` on EOF (and setting
+    /// `eof`). Unlike [`fill`](Self::fill), the chunk is returned standalone
+    /// rather than appended to `buf` -- the `get_until` loop owns its own
+    /// chunk-plus-carried-remainder accounting.
+    fn read_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        let chunk = match self.read_mode {
+            ReadMode::Binary => READ_SIZE_BINARY,
+            ReadMode::List => READ_SIZE_LIST,
+        };
+        let mut tmp = vec![0u8; chunk];
+        let n = self.file.read(&mut tmp)?;
+        if n == 0 {
+            self.eof = true;
+            Ok(None)
+        } else {
+            tmp.truncate(n);
+            Ok(Some(tmp))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// get_until parsing + apply-result protocol
+// ---------------------------------------------------------------------------
+
+/// The data handed to one tokenizer apply: a freshly-read on-disk chunk, or EOF.
+enum DataIn {
+    /// End of file: the apply receives the atom `eof` as its `Data`.
+    Eof,
+    /// On-disk bytes (already including any prepended carried remainder).
+    Bytes(Vec<u8>),
+}
+
+/// A parsed `get_until` io_request.
+struct GetUntilReq {
+    /// The request `Enc` (`OutEnc`).
+    out_enc: UnicodeMode,
+    /// The tokenizer module (`Mod`).
+    module: Atom,
+    /// The tokenizer function (`Func`).
+    function: Atom,
+    /// The extra trailing apply argument (`XtraArg`).
+    xtra: Term,
+}
+
+/// Parse a `{get_until, Enc, Prompt, Mod, Func, Xtra}` (6-tuple) or the
+/// pre-R13 bc `{get_until, Prompt, Mod, Func, Xtra}` (5-tuple, default
+/// `Enc = latin1`) io_request. Reference: `file_io_server.erl:362-364` and the
+/// bc clause `:395-396`. Returns `None` for any other shape (including an
+/// unrecognised `Enc` atom), so a non-`get_until` request falls through to the
+/// ordinary io_request path.
+fn parse_get_until(request: &Term) -> Option<GetUntilReq> {
+    let Term::Tuple(t) = request else {
+        return None;
+    };
+    let Some(Term::Atom(tag)) = t.first() else {
+        return None;
+    };
+    if tag.as_str() != "get_until" {
+        return None;
+    }
+    let (enc, mod_i, func_i, xtra_i) = match t.len() {
+        6 => (Some(&t[1]), 3, 4, 5),
+        5 => (None, 2, 3, 4),
+        _ => return None,
+    };
+    let out_enc = match enc {
+        None => UnicodeMode::Latin1,
+        Some(e) => enc_to_unicode_mode(e)?,
+    };
+    let Term::Atom(module) = &t[mod_i] else {
+        return None;
+    };
+    let Term::Atom(function) = &t[func_i] else {
+        return None;
+    };
+    Some(GetUntilReq {
+        out_enc,
+        module: module.clone(),
+        function: function.clone(),
+        xtra: t[xtra_i].clone(),
+    })
+}
+
+/// Resolve a `get_until` `Enc` atom to a [`UnicodeMode`] (`latin1` / `unicode`
+/// / `utf8`). The device implements latin1 and utf8; utf16 / utf32 are deferred.
+fn enc_to_unicode_mode(enc: &Term) -> Option<UnicodeMode> {
+    match enc {
+        Term::Atom(a) => match a.as_str() {
+            "latin1" => Some(UnicodeMode::Latin1),
+            "unicode" | "utf8" => Some(UnicodeMode::Unicode),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The byte length of the longest prefix of `data` containing only complete
+/// UTF-8 sequences; `data[len..]` is an incomplete trailing multibyte sequence
+/// (or empty), carried to the next read. Stray continuation / invalid bytes are
+/// consumed into the prefix (one byte each) so the lossy decode in
+/// [`FileIoDevice::convert_chunk`] makes progress, matching the device's
+/// existing lenient unicode read path.
+fn split_complete_utf8(data: &[u8]) -> usize {
+    let mut i = 0;
+    while i < data.len() {
+        let len = utf8_seq_len(data[i]).unwrap_or(1);
+        if len > 1 && i + len > data.len() {
+            break;
+        }
+        i += len;
+    }
+    i
+}
+
+/// Convert tokenizer leftover chardata (`Buf`, in `out_enc`) back to on-disk
+/// `in_enc` bytes (`unicode:characters_to_binary(Buf, OutEnc, InEnc)`,
+/// file_io_server.erl:660-667).
+fn chardata_to_indisk(buf: &Term, out_enc: UnicodeMode, in_enc: UnicodeMode) -> Vec<u8> {
+    let mut cps = Vec::new();
+    collect_chardata_codepoints(buf, out_enc, &mut cps);
+    encode_codepoints(&cps, in_enc)
+}
+
+/// Flatten chardata (a deep list of codepoints and `enc`-encoded binaries) into
+/// a codepoint sequence.
+fn collect_chardata_codepoints(term: &Term, enc: UnicodeMode, out: &mut Vec<u32>) {
+    match term {
+        Term::Nil => {}
+        Term::SmallInteger(n) => out.push(u32::from(*n)),
+        Term::Integer(n) if *n >= 0 => out.push(*n as u32),
+        Term::Binary(bytes) => match enc {
+            UnicodeMode::Latin1 => out.extend(bytes.iter().map(|&b| u32::from(b))),
+            UnicodeMode::Unicode => {
+                out.extend(String::from_utf8_lossy(bytes).chars().map(|c| c as u32))
+            }
+        },
+        Term::List { elements, tail } => {
+            for e in elements {
+                collect_chardata_codepoints(e, enc, out);
+            }
+            collect_chardata_codepoints(tail, enc, out);
+        }
+        _ => {}
+    }
+}
+
+/// Encode a codepoint sequence into `enc` bytes. In latin1, a codepoint > 255
+/// (which a well-formed boot-path leftover never produces) maps lossily to `?`.
+fn encode_codepoints(cps: &[u32], enc: UnicodeMode) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &cp in cps {
+        match enc {
+            UnicodeMode::Latin1 => out.push(if cp <= u8::MAX as u32 { cp as u8 } else { b'?' }),
+            UnicodeMode::Unicode => {
+                if let Some(c) = char::from_u32(cp) {
+                    let mut b = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The message tag a substrate uses to re-deliver a `get_until` apply result to
+/// a device pid: `{'$file_io_apply_result', Token, Result}`.
+const APPLY_RESULT_TAG: &str = "$file_io_apply_result";
+
+/// Build the apply-result message a substrate re-delivers to a device pid after
+/// evaluating one `get_until` apply.
+///
+/// The canonical wire shape `{'$file_io_apply_result', Token, Result}` shared by
+/// every substrate (DREAM, the test mock) so the host's
+/// [`FileHost::handle_device_event`](crate::FileHost::handle_device_event)
+/// routes it to the suspended loop regardless of which substrate produced it.
+/// `result` is the apply's outcome: the returned term, or `{'EXIT', Reason}` if
+/// it raised under `catch`. `token` is the value the host passed to
+/// [`NodeSubstrate::request_apply`](erly_node_substrate::NodeSubstrate::request_apply).
+pub fn apply_result_message(token: u64, result: Term) -> Term {
+    Term::Tuple(vec![atom(APPLY_RESULT_TAG), token_to_term(token), result])
+}
+
+/// Parse an apply-result message into `(token, result)`; `None` if `message` is
+/// not a `{'$file_io_apply_result', Token, Result}` envelope.
+pub(crate) fn parse_apply_result(message: &Term) -> Option<(u64, Term)> {
+    let Term::Tuple(t) = message else {
+        return None;
+    };
+    if t.len() != 3 {
+        return None;
+    }
+    match &t[0] {
+        Term::Atom(a) if a.as_str() == APPLY_RESULT_TAG => {}
+        _ => return None,
+    }
+    let token = term_to_token(&t[1])?;
+    Some((token, t[2].clone()))
+}
+
+/// Encode a token as the smallest integer term that holds it.
+fn token_to_term(token: u64) -> Term {
+    if token <= u8::MAX as u64 {
+        Term::SmallInteger(token as u8)
+    } else if token <= i32::MAX as u64 {
+        Term::Integer(token as i32)
+    } else {
+        Term::BigInt(u64_to_bigint(token))
+    }
+}
+
+/// Decode a token term produced by [`token_to_term`] (or any non-negative
+/// integer term a substrate re-delivers).
+fn term_to_token(term: &Term) -> Option<u64> {
+    match term {
+        Term::SmallInteger(n) => Some(u64::from(*n)),
+        Term::Integer(n) if *n >= 0 => Some(*n as u64),
+        Term::BigInt(b) if b.sign == Sign::Positive => bigint_to_u64(b),
+        _ => None,
+    }
+}
+
+/// Little-endian base-256 [`BigInt`] of a `u64` (positive).
+fn u64_to_bigint(mut n: u64) -> BigInt {
+    let mut digits = Vec::new();
+    while n > 0 {
+        digits.push((n & 0xff) as u8);
+        n >>= 8;
+    }
+    BigInt {
+        sign: Sign::Positive,
+        digits,
+    }
+}
+
+/// Reconstruct a `u64` from a positive [`BigInt`]; `None` if it overflows 8
+/// bytes.
+fn bigint_to_u64(b: &BigInt) -> Option<u64> {
+    if b.digits.len() > 8 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for (i, &d) in b.digits.iter().enumerate() {
+        n |= u64::from(d) << (8 * i);
+    }
+    Some(n)
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,6 +1601,41 @@ mod tests {
         // NotAList for the host to map.
         let modes = OpenModes::parse(&atom_t(b"read"));
         assert_eq!(modes, OpenModes::NotAList);
+    }
+
+    #[test]
+    fn apply_token_round_trips_across_integer_widths() {
+        // The apply token round-trips through its wire term unchanged across the
+        // SmallInteger / Integer / BigInt encodings so the device matches a
+        // re-delivered result to the right suspended loop.
+        for token in [
+            0u64,
+            255,
+            256,
+            i32::MAX as u64,
+            i32::MAX as u64 + 1,
+            u64::MAX,
+        ] {
+            let term = token_to_term(token);
+            assert_eq!(term_to_token(&term), Some(token), "token {token}");
+            // The public message builder carries the same token.
+            let msg = apply_result_message(token, atom("ok"));
+            assert_eq!(
+                parse_apply_result(&msg),
+                Some((token, atom("ok"))),
+                "msg {token}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_complete_utf8_holds_back_incomplete_trailing_sequence() {
+        // A complete 2-byte sequence is fully consumed.
+        assert_eq!(split_complete_utf8(&[0xC3, 0xA9]), 2);
+        // A leader with its continuation byte missing is held back entirely.
+        assert_eq!(split_complete_utf8(&[b'a', 0xC3]), 1);
+        // ASCII only -> all consumed.
+        assert_eq!(split_complete_utf8(b"abc"), 3);
     }
 
     #[test]
