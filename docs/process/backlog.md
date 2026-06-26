@@ -1081,6 +1081,26 @@ remaining work items.
     machine / reboot) where `just acceptance` is reliable -- it is gate-blocked,
     not deferred-by-choice. Status for v0.6: the ONE known OTP-parity item left;
     do it first in a fresh focused session with a working acceptance gate.
+    **DESIGN-COMPLETE 2026-06-26 -- both "walls" DISSOLVED; see
+    `docs/design/b1-net-kernel-start-on-demand-dist.md` (verified file:line cited,
+    ready to execute).** Wall 1 (interp yield-boundary) needs NO new primitive --
+    the existing TRAP path (`bif_trap_step` -> `Trapped` -> `resume_completed_traps`,
+    lib.rs:~15221) IS the yield-resume mechanism; the intercept returns
+    `bif_trap_step(oneshot_future, is_tail)`. Wall 2 (`local_node()` ~70-site
+    owned-return ripple) is NOT NEEDED -- the daemon runs production distribution
+    with `PidGenerator::node()` permanently `nonode@nohost`; the BIF-observable
+    `node()` is the already-runtime-mutable `VmRegistries.live_node` (`seed_live_node`,
+    lifecycle.rs:738), and wire identity comes from `LocalNodeIdentity::resolve` at
+    the send boundary -- B1 just reuses the daemon's `seed_*` re-stamp. So B1 is
+    NOT a tower: a trap-intercept arm (Lane A, gate-independent) + a `None`-guarded
+    activation branch in `drive_scheduler_until_signal` + a `serve_dist_step`
+    extraction (Lane C). CADENCE is safe BY CONSTRUCTION (the activation branch is
+    `None` for non-dist code -> byte-identical drive loop). The ONLY gate dependency
+    is Lane C's serve_dist_step EXTRACTION (touches the daemon serve loop) -- and
+    the design gives an INLINE-DUPLICATION fallback that makes even Lane C
+    gate-independent (DRY cost). So with the duplication variant B1 is fully
+    implementable WITHOUT the broken local gate; with the extraction variant it
+    wants a clean-box `just acceptance`. Execute per the design.
   - **The `peer:start(#{connection => standard_io})` round-trip (B2 fd-port +
     `-user <Mod>` start + fd-port flush) is DONE (above), independent of this
     `net_kernel:start` gap.** This programmatic-dist gap remains for
