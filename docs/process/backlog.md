@@ -1039,21 +1039,23 @@ remaining work items.
     forward-compat + ct_run); keep `just acceptance` (11/0 multi-node Phoenix) +
     `cbeam_peer.rs` green + the intercept INERT in the daemon.
     **IMPLEMENTATION ATTEMPT 2026-06-26 -- REVERTED, B1 is HARDER than the spike
-    said.** Two findings the spike under-called: (a) step (1) the `serve_dist_step`
-    extraction LOOKS verbatim/behaviour-preserving but its acceptance gate went
-    RED: `liveview_socket_join_render_and_event_diff` -> single-node `phx_join`
-    "join crashed". Evidence SUGGESTIVE of a real cadence regression but NOT yet
-    conclusive: in clean slot conditions (fresh release build, orphan-cleaned env)
-    the extraction FAILED 3/3 (full acceptance + 2 isolated) vs origin `6bbf4767`
-    PASS 1/1 -- same env, only the code differs. BUT liveview is KNOWN-intermittent
-    and the extraction kept the call at the same loop point with identical
-    accept-before/select-after ordering + the same `dist_notify` Arc, so a verbatim
-    relocation flipping the join is surprising. REPEAT-COUNT OWED: run liveview ~5x
-    on origin ISOLATED -- 5/5 green confirms a real serve_dist_step cadence
-    regression; an origin flake reopens the attribution. REVERTED regardless
-    (low-value extraction; any acceptance-gate doubt = don't ship). If real, the
-    seam needs cadence-preserving rework (await ordering / select interleaving /
-    dist_notify timing load-bearing), not a naive move. NOTE: the full debug
+    said.** Finding (a) -- the `serve_dist_step` extraction -- was a FALSE ALARM,
+    now EXONERATED. Its acceptance gate showed `liveview_socket_join_render_and_
+    event_diff` "join crashed", and a single A/B (extraction fail vs origin pass)
+    looked like a cadence regression -- but the REPEAT-COUNT disproved it:
+    code-identical origin (`6bbf4767`, only docs differ) fails liveview 5/5 in the
+    SAME conditions where it passed 1/1 earlier in the session. The variable is the
+    LOCAL ENVIRONMENT degrading over a long session (leftover daemons + tmpfs
+    pressure -- liveview is the heaviest, most resource-sensitive acceptance test),
+    NOT the code. METHODOLOGY LESSON: for environment-fragile tests, even
+    same-session repeat-counts are unreliable because the ENVIRONMENT ITSELF DRIFTS
+    over time -- attribution needs a fresh/CI environment, not just a fresh
+    worktree; do NOT revert/blame code on a single A/B of a known-flaky test (a
+    teammate correctly challenged the attribution). The extraction was reverted
+    (harmless -- low-value seam) and NOT re-landed (not worth it); it is NEITHER
+    proven-regressing NOR proven-safe and would need re-validation in a clean
+    environment if ever re-derived. See the Test-infrastructure entry on liveview
+    acceptance fragility. NOTE: the full debug
     `cargo test --workspace` (incl. cbeam_peer) PASSED -- liveview is
     `--cfg acceptance`-gated, so daemon-loop changes MUST be gated on `just
     acceptance` (isolated; clean orphan epmd/daemons first -- ~45 leaked over a
@@ -2053,7 +2055,18 @@ across other clusters. This section names them as a coherent set.
   serialized sequence. FIX: stronger per-test teardown (kill stray daemons + epmd,
   release ports/node names) between acceptance tests, or a fixed inter-test
   settle/cleanup step. Quality item for the headline gate's reliability, not a flip
-  blocker.
+  blocker. **STRONGER THAN "intermittent" UNDER LONG-SESSION DEGRADATION (observed
+  2026-06-26):** after a multi-hour orchestration session that spawned many
+  daemons, `liveview_socket_join_render_and_event_diff` failed 5/5 ISOLATED on
+  origin code in BOTH fresh worktrees (slot-1 had passed 1/1 earlier the same
+  session) -- i.e. the flake became UNIVERSAL as global state accumulated (~11
+  leftover dreamvm/beam daemons + /tmp tmpfs at ~68%), independent of code or
+  worktree. This made it briefly LOOK like a code regression (it falsely flagged a
+  serve_dist_step refactor -- see B1 above) until a code-identical repeat-count
+  exonerated the code. LESSON: liveview acceptance is NOT a reliable LOCAL gate
+  under accumulated session state; trust it only on a FRESH machine / CI / after a
+  full daemon+tmpfs cleanup. The teardown fix (kill stray daemons/epmd + a settle
+  step, ideally a per-run fresh-tmp + global daemon sweep) is the real fix.
 - **`loom` concurrency harnesses.** The full list and per-chunk
   mapping is governed by ADR 0014 / `multi-scheduler-runtime.md`
   ("loom concurrency-test DoD"): cross-scheduler MPSC inbox (FIFO +
