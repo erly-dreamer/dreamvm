@@ -928,15 +928,34 @@ remaining work items.
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
 - **`peer` module substrate.** `peer:start(#{connection => standard_io})`
-  spawns a child node, but `peer:call` does not round-trip. NOTE: a first attempt
-  at the self-spawn argv[0] routing (`is_peer_self_spawn` -> `run_as_erl`) was
-  REVERTED 2026-06-20 -- its gate (argv[0]==self + any `-name`/`-sname`) was too
-  broad and mis-routed daemon `--name X -name Y` forward-compat invocations + the
-  `ct_run` node-spawn path (regressed `daemon_explicit_name_flag_beats_forward_
-  compat_name` + 5 `ct_run` integration tests). Re-attempt with a NARROWER
-  signal: the peer child is `dream -sname N -user peer` -- gate on `-user peer`
-  (or the absence of any clap subcommand), and run the FULL `dreamvm-cli`
-  integration suite (not just the peer test) before landing. Remaining:
+  spawns a child node and the child now BOOTS as a node, but `peer:call` does
+  not round-trip. Self-spawn argv routing -- DONE. `is_peer_self_spawn` ->
+  `run_as_erl` (`dreamvm-cli/src/main.rs`) routes the peer child argv to the
+  OTP-flag node-boot path instead of letting it die on a clap usage error. The
+  NARROW gate is the adjacent `-user peer` pair plus a leading OTP flag (the
+  child argv leads with `-sname`/`-name`/`-user`, never a clap subcommand word):
+  `peer:command_line/2` ends in `["-user", atom_to_list(?MODULE)]`
+  (`lib/stdlib/src/peer.erl:1137`). This is inert for the cases the first
+  attempt (REVERTED 2026-06-20, gated on `argv[0]==self + any -name/-sname`)
+  regressed -- `daemon --name X -name Y` forward-compat and `ct_run`'s
+  `-sname ct` carry bare name flags but never `-user peer`. Proved by the
+  `unit_tests::peer_self_spawn_*` unit tests; `daemon_explicit_name_flag_beats_
+  forward_compat_name` + the `ct_run` integration tests stay green.
+  REMAINING round-trip blocker -- the `-user <Mod>` user-process start.
+  DREAM's headless boot unconditionally installs `dreamvm_user_io` as the
+  `user` process (`register_kernel_io_processes`, `daemon_cmd.rs`) and does NOT
+  honour OTP's `-user <Mod>` semantics: `user_sup:check_flags/3` maps
+  `{user, ["peer"]}` -> `{peer, start, []}` and `start_user/3` does
+  `apply(peer, start, [])` (`lib/kernel/src/user_sup.erl:127-128,105-106`), so
+  `peer:start/0` runs as the user process and its
+  `start_peer_channel_handler/0` sets up the stdio control channel. In DREAM
+  `peer:start/0` never runs, so the child never writes the `{started, node()}`
+  handshake nor reads the fd0 control stream, and `peer:start/1` on the origin
+  ends in `timeout`. Closing this needs DREAM to start the `-user`-named
+  module's `start/0` as the `user` process (vs always `dreamvm_user_io`) -- at
+  least for `peer`. The `#[ignore]`d
+  `peer_start_standard_io_round_trip_matches_otp` integration test is the repro.
+  Remaining:
   - **`open_port({fd, In, Out}, ...)` modeling -- DONE (B2).** The booted
     peer child runs `peer:io_server/0`, whose control channel is
     `open_port({fd, 0, 1}, [eof, binary])` -- a port backed by the running
@@ -950,12 +969,11 @@ remaining work items.
     (no-`unsafe`) wrapper -- `In = 0` -> stdin, `Out = 1`/`2` ->
     stdout/stderr (the peer case is exactly `{fd, 0, 1}`); an arbitrary
     descriptor by number needs `unsafe` (`FromRawFd`), which the crate
-    forbids, so it surfaces as `badarg` (loud, not silent). REMAINING peer
-    `standard_io` round-trip blocker is the SEPARATE self-spawn-argv[0]
-    routing (the reverted-and-to-be-renarrowed `-user peer` gate, above):
-    the child boots and can now open its control port, but `dream` must
-    re-exec ITSELF as the peer child for `{started, node()}` to round-trip.
-    The `peer:start` end-to-end stays blocked on that follow-on.
+    forbids, so it surfaces as `badarg` (loud, not silent). Self-spawn
+    argv routing is now DONE (above), so the child re-execs ITSELF and boots;
+    the peer `standard_io` round-trip now blocks on the `-user <Mod>`
+    user-process start (above) -- `peer:io_server/0` / its control port never
+    come up because `peer:start/0` is never run as the `user` process.
   - `prim_inet:async_accept/2` for the TCP alternative connection path
     (only `prim_inet:open/{3,4}` stubs exist) -- the `{Port, _}` socket
     connection mode, distinct from `standard_io`.

@@ -817,6 +817,44 @@ fn daemon_explicit_name_flag_beats_forward_compat_name() {
         .stdout(predicate::str::contains("dream_fromargs@127.0.0.1").not());
 }
 
+/// PEER-1: the `peer:start(#{connection => standard_io})` round-trip.
+///
+/// OTP's `peer` module boots a child node by re-executing this binary with an
+/// argv that carries `-user peer` (and no clap subcommand token). The argv-
+/// routing half of this round-trip is fixed: `is_peer_self_spawn` routes that
+/// argv to the OTP-flag node-boot path instead of letting it die on a clap
+/// usage error (proved by the `unit_tests::peer_self_spawn_*` unit tests in
+/// `main.rs`). The child now BOOTS as a node.
+///
+/// This test asserts the FULL end-to-end contract: the child writes
+/// `{started, node()}` back over the stdio control channel and answers
+/// `peer:call(Pid, erlang, node, [])`. It is `#[ignore]`d because it does NOT
+/// yet pass: DREAM's headless boot always installs `dreamvm_user_io` as the
+/// `user` process and does not honour the OTP `-user <Mod>` semantics
+/// (`user_sup:check_flags/3` -> `{list_to_atom(User), start, []}` ->
+/// `apply(peer, start, [])`, `lib/kernel/src/user_sup.erl:127-128,105-106`).
+/// So `peer:start/0`'s `start_peer_channel_handler/0` never runs, the child
+/// never emits the `{started, node()}` handshake nor reads the fd0 control
+/// stream, and `peer:start/1` on the origin ends in `timeout`. Closing the
+/// `-user <Mod>` user-process gap (see the `peer` backlog bullet) makes this
+/// pass. The bounded `wait_boot` keeps a manual `--ignored` run from hanging.
+#[test]
+#[ignore = "blocked on -user <Mod> user-process start (peer:start/0); routing is fixed"]
+fn peer_start_standard_io_round_trip_matches_otp() {
+    let eval = "R = (catch peer:start(#{connection => standard_io, \
+                name => peer:random_name(), wait_boot => 15000})), \
+                case R of {ok, Pid, Node} -> \
+                io:format(\"PEER_OK node=~p call=~p~n\", \
+                [Node, peer:call(Pid, erlang, node, [])]), peer:stop(Pid); \
+                Other -> io:format(\"PEER_FAIL ~p~n\", [Other]) end, halt().";
+    dreamvm_cli()
+        .args(["erl", "-noshell", "-eval", eval])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PEER_OK"));
+}
+
 #[test]
 fn daemon_check_malformed_dream_toml_is_a_usage_error() {
     let toml = dream_toml_file("nonsense_key = true\n");

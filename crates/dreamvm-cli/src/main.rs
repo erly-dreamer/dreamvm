@@ -739,6 +739,40 @@ fn is_otp_shim_invocation() -> bool {
     OTP_SHIM_NAMES.contains(&base)
 }
 
+/// Recognise OTP's `peer` module spawning a child node over a stdio control
+/// connection (`peer:start(#{connection => standard_io})`).
+///
+/// `peer:command_line/2` re-executes the emulator with an argv that ends in the
+/// pair `["-user", atom_to_list(peer)]` so the child installs `peer`'s custom
+/// user/io_server for the stdio control channel (OTP `lib/stdlib/src/peer.erl`,
+/// `command_line/2` -> `StartCmd = ["-user", atom_to_list(?MODULE)]` for the
+/// `standard_io` clause, and `["-user", atom_to_list(?MODULE), "-origin", ...]`
+/// for the distribution clauses). The child carries NO clap subcommand token --
+/// the argv leads with an OTP flag (`-sname`/`-name`/`-user`), because
+/// `peer:command_line/2` assembles `NameArg ++ CmdOpts ++ StartCmd` and never a
+/// subcommand word. Without routing, that argv falls into clap parsing and dies
+/// with a usage error, so the child never writes `{started, node()}` back and
+/// `peer:start` ends in `timeout`.
+///
+/// The gate is the adjacent `-user peer` pair *and* a leading OTP flag (`args`
+/// begins with `-`). Both halves keep it inert for every existing path:
+/// - `dream daemon ... -name X` (forward-compat) and ct_run's `-sname ct` carry
+///   a bare `-name`/`-sname` but never `-user peer`, so gating on the pair (not
+///   on bare name flags) does not touch them. A prior attempt gated on
+///   `argv[0]==self && any -name/-sname`, which mis-routed both -- reverted.
+/// - the `iex`/`elixir` launchers pass `-user elixir` and `dream erl` passes
+///   `-user dreamvm_user_io`; the value is not `peer`, so the pair never
+///   matches.
+/// - every `dream <subcommand> ...` invocation (daemon, ct_run, run, ...) leads
+///   with a bare subcommand word, not a `-` flag, so the leading-flag half is
+///   false.
+fn is_peer_self_spawn(args: &[String]) -> bool {
+    args.first().is_some_and(|first| first.starts_with('-'))
+        && args
+            .windows(2)
+            .any(|pair| pair[0] == "-user" && pair[1] == "peer")
+}
+
 // The `crashdump` subcommand (v0.5 Z2). Self-contained so the Z1 CLI-growth
 // chunk can absorb it; see `crashdump_cmd` for the one-line wiring seam.
 mod crashdump_cmd;
@@ -1163,6 +1197,21 @@ fn main() -> ExitCode {
         // Skip argv[0]; everything else is OTP-style flags.
         let erl_flags: Vec<String> = std::env::args().skip(1).collect();
         return daemon_cmd::run_as_erl(erl_flags);
+    }
+
+    // PEER-1: `peer:start(#{connection => standard_io})` self-spawn. OTP's
+    // `peer` module re-executes this binary (argv[0] is `dream`, not a shim
+    // basename) to boot the child node, carrying `-user peer` so the child
+    // installs peer's stdio control user. The child argv has no clap subcommand
+    // token, so without this it falls into clap parsing and exits with a usage
+    // error -- the child never writes `{started, node()}` back and `peer:start`
+    // times out. Route it through the same OTP-flag parser the `erl` shim uses.
+    // See `is_peer_self_spawn` for why the gate is inert for daemon/ct_run.
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if is_peer_self_spawn(&args) {
+            return daemon_cmd::run_as_erl(args);
+        }
     }
 
     let cli = Cli::parse();
@@ -2002,6 +2051,93 @@ mod unit_tests {
         // `erlc` dispatches via a dedicated launcher (`erlc_erl_flags`), not
         // the pass-through `OTP_SHIM_NAMES` set -- it prepends a flag prefix.
         assert!(!OTP_SHIM_NAMES.contains(&"erlc"));
+    }
+
+    // -- peer self-spawn routing (PEER-1) --
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn peer_self_spawn_standard_io_routes() {
+        // `peer:start(#{connection => standard_io})` with no name: the child
+        // argv is exactly `["-user", "peer"]` (peer.erl command_line/2,
+        // standard_io clause).
+        assert!(is_peer_self_spawn(&v(&["-user", "peer"])));
+    }
+
+    #[test]
+    fn peer_self_spawn_with_sname_routes() {
+        // Named peer over standard_io: `-sname <N>` precedes the `-user peer`
+        // pair (NameArg ++ StartCmd).
+        assert!(is_peer_self_spawn(&v(&[
+            "-sname", "peer42", "-user", "peer"
+        ])));
+    }
+
+    #[test]
+    fn peer_self_spawn_distribution_clause_routes() {
+        // The TCP/dist clauses append `-origin ...` after the pair; the pair is
+        // still present and adjacent.
+        assert!(is_peer_self_spawn(&v(&[
+            "-name",
+            "peer42@host",
+            "-user",
+            "peer",
+            "-origin",
+            "g2g...",
+        ])));
+    }
+
+    #[test]
+    fn daemon_forward_compat_name_does_not_route() {
+        // The regressed case: `dream daemon --name X -- -name Y` carries bare
+        // `-name` flags but no `-user peer` pair. Leads with the `daemon`
+        // subcommand word, and lacks the pair -- both halves of the gate fail.
+        assert!(!is_peer_self_spawn(&v(&[
+            "daemon",
+            "--name",
+            "dream_explicit@127.0.0.1",
+            "--",
+            "-name",
+            "dream_fromargs@127.0.0.1",
+        ])));
+    }
+
+    #[test]
+    fn ct_run_vector_does_not_route() {
+        // ct_run boots distributed with `-sname ct` but never installs the peer
+        // user. Leads with the `ct_run` subcommand word; no `-user peer`.
+        assert!(!is_peer_self_spawn(&v(&[
+            "ct_run",
+            "-sname",
+            "ct",
+            "-s",
+            "ct_run",
+            "script_start",
+            "-s",
+            "erlang",
+            "halt",
+        ])));
+    }
+
+    #[test]
+    fn elixir_user_flag_does_not_route() {
+        // The `iex`/`elixir` launchers pass `-user elixir`; the value is not
+        // `peer`, so the pair never matches.
+        assert!(!is_peer_self_spawn(&v(&["-user", "elixir", "+iex"])));
+    }
+
+    #[test]
+    fn dream_erl_user_flag_does_not_route() {
+        // `dream erl` installs `-user dreamvm_user_io`; not `peer`.
+        assert!(!is_peer_self_spawn(&v(&["-user", "dreamvm_user_io"])));
+    }
+
+    #[test]
+    fn empty_args_do_not_route() {
+        assert!(!is_peer_self_spawn(&[]));
     }
 
     // Cluster probe parser.
