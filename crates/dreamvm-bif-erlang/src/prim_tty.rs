@@ -1627,6 +1627,36 @@ mod tests {
         assert_eq!(r, atom_true());
     }
 
+    /// Direct proof of the `fd_in()` fix: the accessor returns the input fd
+    /// stored at `tty_create` time, not the live process stdin. Before the fix
+    /// `fd_in()` hardwired `rustix::stdio::stdin()` (raw fd 0) and ignored
+    /// `self.fd_in`; this pins the stored fd through to the accessor.
+    ///
+    /// Uses fds 1 (stdout) and 2 (stderr): both always-open in a test process,
+    /// never fd 0, so the assertion is deterministic and parallel-safe -- no
+    /// poll, no dependency on whatever cargo redirects process stdin to. This
+    /// is the assertion the poll-based `tty_is_open_*` tests cannot make
+    /// directly (a hardwired-stdin accessor would still poll an open fd 0 and
+    /// pass), so it is the test that would have caught the original bug.
+    #[test]
+    fn fd_in_returns_stored_fd_not_process_stdin() {
+        use std::os::fd::AsRawFd;
+
+        let state = ShellState::new(1 /* fd_in = stdout */, 1);
+        assert_eq!(
+            state.fd_in().as_raw_fd(),
+            1,
+            "fd_in() must return the stored input fd (1), not process stdin (0)"
+        );
+
+        let state = ShellState::new(2 /* fd_in = stderr */, 2);
+        assert_eq!(
+            state.fd_in().as_raw_fd(),
+            2,
+            "fd_in() must return the stored input fd (2), not process stdin (0)"
+        );
+    }
+
     #[test]
     fn tty_is_open_stderr_atom_returns_true_for_live_resource() {
         let tty =

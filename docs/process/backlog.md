@@ -923,12 +923,6 @@ remaining work items.
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
 - `prim_tty:isatty/1`: intercept in place; real check deferred.
-- **`prim_tty` `fd_in()` hardwires process stdin.** `ShellState::fd_in()`
-  always returns `rustix::stdio::stdin()` instead of the fd stored at
-  `tty_create` time. `tty_is_open_stdin_atom_returns_true_for_live_resource`
-  is `#[ignore]`d because parallel test workers may close/redirect stdin,
-  making `poll` return POLLHUP. Fix: store the resolved input fd (raw i32) in
-  `ShellState` and use it in `fd_in()` so the poll hits the right fd.
 - **`peer` module substrate.** `peer:start(#{connection => standard_io})`
   spawns a child node, but `peer:call` does not round-trip. NOTE: a first attempt
   at the self-spawn argv[0] routing (`is_peer_self_spawn` -> `run_as_erl`) was
