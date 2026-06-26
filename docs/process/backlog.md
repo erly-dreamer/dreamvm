@@ -538,39 +538,18 @@ remaining work items.
 > is still open for the daemon-level / OTP-application consumers (mnesia,
 > user-`alias/1` 2-node differential).
 
-- **Dist `spawn_request` custom-tag + reply-mode options (PROMOTED -- blocks
-  distributed mnesia, `erpc:multicall`, `rpc:multicall`).** `erts_internal:
-  dist_spawn_request/4` parses only the `link` / `monitor` *atom* options from
-  `Opts`; it ignores `{reply, error_only|no}`, `{reply_tag, T}`, and `{monitor,
-  [{tag, T}]}` (the tuple-form OTP 24+ options). Consequence: the remote spawn
-  always delivers a *success* `{spawn_reply, Ref, ok, Pid}` with the DEFAULT tag,
-  where OTP under `{reply, error_only}` sends NO success reply and (for
-  `{reply_tag, T}` / `{monitor, [{tag, T}]}`) delivers a CUSTOM-tagged
-  spawn_reply / monitor-DOWN. `erpc:multicall`'s selective receive matches only
-  the custom `{T, ReqId, ...}` tags, so the default-tagged reply never matches
-  and the call blocks forever (infinity timeout). The chain that breaks:
-  `erpc:multicall` (`lib/kernel/src/erpc.erl` `mcall_send_request/5`) <-
-  `rpc:multicall/4` (`lib/kernel/src/rpc.erl:878`) <-
-  `mnesia_monitor:negotiate_protocol_impl/2` (`lib/mnesia/src/mnesia_monitor.erl:150`)
-  <- `mnesia_controller:connect_nodes2/3` (the `change_config(extra_db_nodes,
-  [N])` schema merge). Net effect: **a 2-node mnesia cluster cannot form on
-  DREAM** (`mnesia:change_config(extra_db_nodes, [N2])` hangs); the rest of
-  distributed mnesia (ram/disc replication, cross-node transactions) is gated
-  behind it and untested. `erpc:call` / `send_request` / `cast` and cross-node
-  `gen_server:call` / link / monitor all work, so the fault is isolated to
-  `spawn_request`'s option handling. Owning fix spans `dreamvm-bif-erlang`
-  (`dist_spawn_request/4` -- parse `reply` / `reply_tag` / `monitor {tag,_}`,
-  carry them on `PendingDistSpawnRequest`) + `dreamvm-distribution` (the
-  `SpawnReply` delivery in `router.rs` -- use the custom reply tag, suppress the
-  success reply under `error_only`) + `dreamvm-sched` (the live
-  `apply_dist_events` SpawnReply path + the custom-tagged monitor-DOWN). The
-  same `spawn_request/5` option gap also reproduces on a LOCAL (same-node) spawn
-  -- the dist and local paths share the option-parse defect. **Failing-first
-  oracle landed:** `crates/dreamvm-acceptance/tests/mnesia_dist.rs` (the
-  irreducible `spawn_request` reproduction + the full 2-node mnesia replication
-  surface, every step pinned to the OTP 29.0.1 oracle). OTP source authority:
-  `erts/preloaded/src/erlang.erl` `spawn_request/5`; `erts/emulator/beam/dist.c`
-  `erts_internal_dist_spawn_request_4`.
+- **`mnesia_dist` 2-node daemon oracle awaits a clean-acceptance run.** The
+  `spawn_request` reply-mode + custom-tag fix it gated (parse `{reply,
+  error_only|no}` / `{reply_tag, T}` / `{monitor, [{tag, T}]}`, suppress the
+  success reply under `error_only`, honour custom reply/DOWN tags) LANDED and is
+  proven without a daemon by `dreamvm-sched/tests/local_spawn_request.rs` (11/0)
+  + `dreamvm-host-runtime/tests/erpc_spawn_reply_roundtrip.rs` (1/0) + the
+  `process_bifs` units -- all green under `cargo test --workspace`. The full
+  2-node mnesia integration surface (`crates/dreamvm-acceptance/tests/mnesia_dist.rs`)
+  is `#[ignore]`-gated (daemon-spawn, flakes under parallel cargo load) and still
+  needs a clean-env `just acceptance` / `-- --ignored` run to confirm replication
+  end-to-end -- same validation posture as the other daemon oracles (see the
+  liveview env-degradation note below).
 - **Distributed-spawn residuals.**
   - **`erts_link_dist_insert` failure window** (degenerate race): OTP
     sends `link_exit_noconnection` if the dist-link insert fails on a
@@ -1065,12 +1044,6 @@ file/unicode/re/zlib/lower-priority). Most surfaced gaps were fixed in
 the v0.6 stdlib batches (git log has the per-function detail). REMAINING
 OPEN gaps:
 
-- **`erts_internal:spawn_request/4`** -- PROMOTED: the `erpc:multicall`
-  consumer surfaced it (distributed mnesia). The defect is the option-parse gap
-  (`{reply, error_only|no}` / `{reply_tag, T}` / `{monitor, [{tag, T}]}`
-  ignored), shared by the local and dist spawn_request paths. Tracked under
-  `## Distribution` -> "Dist `spawn_request` custom-tag + reply-mode options",
-  with the failing-first oracle `tests/mnesia_dist.rs`.
 - **`zlib:set_controlling_process/2`** -- needs scheduler pid context
   (BIFs do not receive pid); low priority, deferred until a consumer.
 - **`zlib:deflateParams/3` stream continuity** -- OTP's NIF calls the live
