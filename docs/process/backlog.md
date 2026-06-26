@@ -1009,11 +1009,35 @@ remaining work items.
     + link/exit/monitor drains, `daemon_cmd.rs:7705-8115`, coupled to `run_node`'s
     `block_on` loop) into an on-demand net-kernel host startable from a LIVE
     scheduler (the `SupervisedNetKernelHost` seam is named at `daemon_cmd.rs:3732`
-    but daemon-coupled today). v0.6-scoped but design-spike-GATED (Stage-1 spike:
-    prove the serve-loop stands up from a non-daemon runtime; if it balloons at
-    the scheduler<->tokio seam = the v0.7 trigger). No erly change needed. Gate
-    on the literal `net_kernel:start` MFA (the prior too-broad gate regressed
-    daemon forward-compat + ct_run), keep daemon dist + `cbeam_peer.rs` green.
+    but daemon-coupled today). **STAGE-1 SPIKE DONE 2026-06-26: VERDICT =
+    CONTAINED, B1 is a v0.6 lane (NOT a rabbit hole).** The feared deep
+    scheduler<->tokio rework is UNNEEDED -- the co-drive mechanism already ships:
+    the non-daemon drive thread (`drive_scheduler_until_signal` daemon_cmd.rs:6546,
+    enter-guarded std::thread :6708) already does `handle.block_on(async{...})` in
+    `do_park_for_io` (`dreamvm-sched/run_loop/mod.rs:3177`); the dist legs
+    (`poll_all`, `flush_pending_dist_*`) are already standalone fns
+    (daemon_cmd.rs:7337-8431); the daemon's serve loop (`run_until_signal`
+    daemon_cmd.rs:7180) co-drives reductions + dist SEQUENTIALLY on one thread
+    (block_in_place :7282 then awaited dist legs) so R1 is a NON-hazard (no
+    concurrent `&mut scheduler`); `SupervisedNetKernelHost` already names the
+    connection-control leg as `not_supported` (additive); the no-collide guard
+    template exists (`install_native_net_kernel_host` skips when registered
+    daemon_cmd.rs:6121). FACTORING PLAN: (1) extract the `run_until_signal` body
+    into `serve_dist_step(node, scheduler, ...)`; (2) add `Option<DreamNode>` +
+    a single-shot activation channel to the drive thread, on activate build via
+    `DreamNode::with_epmd(...).listen(addr)` (port 0 = ephemeral + epmd), and
+    `handle.block_on(serve_dist_step(...))` per iter when `Some`; (3) add a
+    `net_kernel:start/1,2` arm in `dispatch_net_kernel` (interp/lib.rs:2946,
+    intercept at lib.rs:11774) pushing the activation + `{ok,Pid}`. Failing-first:
+    eval/escript with NO `-sname` -> `net_kernel:start([n1,shortnames])` then
+    `net_adm:ping('peer@host')` vs a real `erl -sname peer` (shape already in the
+    `r5b/r6/dist_exit_link` oracle escripts). TWO follow-ons (NOT Stage-1
+    blockers): node-identity re-stamp (nonode@nohost -> n1@host; mirror the
+    `creation: AtomicU32` swap at `pid_gen.rs:60`) + N>1 reconciliation (the
+    pre-existing N=1-dist boundary the daemon already lives with). Gate on the
+    literal `net_kernel:start` MFA (the prior too-broad gate regressed daemon
+    forward-compat + ct_run); keep `just acceptance` (11/0 multi-node Phoenix) +
+    `cbeam_peer.rs` green + the intercept INERT in the daemon.
   - **The `peer:start(#{connection => standard_io})` round-trip (B2 fd-port +
     `-user <Mod>` start + fd-port flush) is DONE (above), independent of this
     `net_kernel:start` gap.** This programmatic-dist gap remains for
