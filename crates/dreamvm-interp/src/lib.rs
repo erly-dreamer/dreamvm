@@ -2980,6 +2980,69 @@ fn dispatch_net_kernel(func_name: &str, arity: u32, init_args: Option<&InitArgs>
     }
 }
 
+/// Parse the deprecated list form of `net_kernel:start/1`:
+/// `[Name]` / `[Name, NameDomain]` / `[Name, NameDomain, TickTime]`.
+///
+/// Returns `(name, longnames)`. OTP `net_kernel:start([Name])` defaults the
+/// name domain to `longnames` (`lib/kernel/src/net_kernel.erl::start/1`); an
+/// explicit `shortnames` / `longnames` second element overrides it. A malformed
+/// argument (non-list, non-atom head, unknown domain) returns `None`, letting
+/// the call fall through to normal dispatch.
+fn parse_net_kernel_start_list(arg: &Term) -> Option<(String, bool)> {
+    let ReprView::Cons(head, tail) = arg.view() else {
+        return None;
+    };
+    let name = match head.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+        _ => return None,
+    };
+    // OTP default for the bare `[Name]` form is longnames.
+    let mut longnames = true;
+    if let ReprView::Cons(domain, _) = tail.view()
+        && let ReprView::Atom(d) = domain.view()
+    {
+        longnames = match d.atom().as_str() {
+            "shortnames" => false,
+            "longnames" => true,
+            _ => return None,
+        };
+    }
+    Some((name, longnames))
+}
+
+/// Parse the map form of `net_kernel:start/2`:
+/// `start(Name, #{name_domain => shortnames | longnames, ...})`.
+///
+/// Returns `(name, longnames)`. The `name_domain` key defaults to `longnames`
+/// when absent (`net_kernel.erl::make_init_opts` -> `ND` default). A non-atom
+/// name or non-map options return `None`.
+fn parse_net_kernel_start_map(name_arg: &Term, opts: &Term) -> Option<(String, bool)> {
+    let ReprView::Atom(a) = name_arg.view() else {
+        return None;
+    };
+    let name = a.atom().as_str().to_owned();
+    let pairs: Vec<(Term, Term)> = match opts.view() {
+        ReprView::Map(m) => m.iter().cloned().collect(),
+        ReprView::HamtMap(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        _ => return None,
+    };
+    // OTP default name domain is longnames.
+    let mut longnames = true;
+    for (k, v) in &pairs {
+        if let ReprView::Atom(ka) = k.view()
+            && ka.atom().as_str() == "name_domain"
+            && let ReprView::Atom(va) = v.view()
+        {
+            longnames = match va.atom().as_str() {
+                "shortnames" => false,
+                "longnames" => true,
+                _ => return None,
+            };
+        }
+    }
+    Some((name, longnames))
+}
+
 /// OTP layouts each library as `<root>/lib/<app>-<vsn>/ebin/`; walking up
 /// two levels from such an `ebin` entry yields the lib dir, and one more
 /// yields the root.
@@ -11782,6 +11845,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "net_kernel" {
             return None;
         }
+        // B1: on-demand `net_kernel:start/1,2`. A non-distributed node calling
+        // `net_kernel:start([Name, NameDomain])` (or the `start(Name, #{...})`
+        // map form) must bring DREAM's own distribution listener up on-demand and
+        // resolve `{ok, Pid}` matching OTP. The intercept parses the args, guards
+        // against a double-start, queues the bring-up for the drive loop (which
+        // owns the Scheduler + node), and TRAPS until the reply lands. In the
+        // daemon (already distributed) `net_kernel` is registered at boot, so the
+        // no-collide guard returns `{error, {already_started, Pid}}` and the arm
+        // is otherwise inert. Unparseable args return `None` and fall through to
+        // the value path unchanged.
+        if func_name == "start"
+            && (arity == 1 || arity == 2)
+            && let Some(step) = self.try_net_kernel_start(func_name, dest_arity, arity, is_tail)
+        {
+            return Some(step);
+        }
         let init_args = self
             .proc_ctx
             .as_ref()
@@ -11795,6 +11874,117 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchOutcome::Intercept,
         );
         Some(self.finish_intercept_value(result, is_tail))
+    }
+
+    /// B1: the `net_kernel:start/1,2` on-demand-distribution arm.
+    ///
+    /// Returns `Some(step)` when the call was handled (either a synchronous
+    /// `{error, {already_started, Pid}}` via the no-collide guard, or a trap
+    /// awaiting the drive loop's bring-up), or `None` for unparseable args (the
+    /// caller then falls through to the value path).
+    ///
+    /// The trap future resolves once `drive_scheduler_until_signal` answers the
+    /// queued request: a started supervisor pid maps to `{ok, Pid}`, an error
+    /// reason to `{error, Reason}`. `net_kernel:start` returns errors as VALUES,
+    /// so the future always resolves `Ok(Term)`.
+    fn try_net_kernel_start(
+        &mut self,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        let (name, longnames) = if arity == 1 {
+            parse_net_kernel_start_list(&self.process.x_regs[0])?
+        } else {
+            parse_net_kernel_start_map(&self.process.x_regs[0], &self.process.x_regs[1])?
+        };
+
+        // No-collide guard: if `net_kernel` is already registered (the daemon
+        // registers it at boot; a second start would race two listeners), return
+        // `{error, {already_started, Pid}}` SYNCHRONOUSLY -- no trap. Mirrors the
+        // daemon's `install_native_net_kernel_host` whereis guard.
+        let nk_atom = erly_symbols::Atom::from_utf8(b"net_kernel").expect("static atom");
+        let nk_idx = dreamvm_term::AtomIndex::pack(nk_atom, 0, 0);
+        let already_pid =
+            self.proc_ctx
+                .as_deref_mut()
+                .and_then(|ctx| match ctx.table.whereis_name(&nk_idx) {
+                    Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+                    _ => None,
+                });
+        if let Some(pid) = already_pid {
+            let value = Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom")),
+                Term::tuple(vec![
+                    Term::atom(
+                        erly_symbols::Atom::from_utf8(b"already_started").expect("static atom"),
+                    ),
+                    Term::pid(dreamvm_term::Pid::new(pid)),
+                ]),
+            ]);
+            trace_dispatch(
+                if is_tail { "CallExtOnly" } else { "CallExt" },
+                "net_kernel",
+                func_name,
+                dest_arity,
+                DispatchOutcome::Intercept,
+            );
+            return Some(self.finish_intercept_value(value, is_tail));
+        }
+
+        // Queue the bring-up and trap on the reply. A poisoned queue lock yields
+        // a definite `{error, internal_error}` rather than a hang.
+        let Some(rx) = dreamvm_bif_erlang::request_net_kernel_start(&name, longnames) else {
+            let value = Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom")),
+                Term::atom(erly_symbols::Atom::from_utf8(b"internal_error").expect("static atom")),
+            ]);
+            return Some(self.finish_intercept_value(value, is_tail));
+        };
+
+        let trap_future: dreamvm_process::TrapFuture = Box::pin(async move {
+            let mut rx = rx;
+            std::future::poll_fn(move |_cx| {
+                use tokio::sync::oneshot::error::TryRecvError;
+                match rx.try_recv() {
+                    Ok(Ok(pid)) => std::task::Poll::Ready(Ok(Term::tuple(vec![
+                        Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom")),
+                        Term::pid(dreamvm_term::Pid::new(pid)),
+                    ]))),
+                    Ok(Err(reason)) => {
+                        let reason_atom = erly_symbols::Atom::from_utf8(reason.as_bytes())
+                            .unwrap_or_else(|_| {
+                                erly_symbols::Atom::from_utf8(b"start_failed").expect("static atom")
+                            });
+                        std::task::Poll::Ready(Ok(Term::tuple(vec![
+                            Term::atom(
+                                erly_symbols::Atom::from_utf8(b"error").expect("static atom"),
+                            ),
+                            Term::atom(reason_atom),
+                        ])))
+                    }
+                    Err(TryRecvError::Empty) => std::task::Poll::Pending,
+                    // The drive loop dropped the sender without replying (the
+                    // process is winding down): resolve with a definite error.
+                    Err(TryRecvError::Closed) => std::task::Poll::Ready(Ok(Term::tuple(vec![
+                        Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom")),
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(b"nodistribution").expect("static atom"),
+                        ),
+                    ]))),
+                }
+            })
+            .await
+        });
+        trace_dispatch(
+            if is_tail { "CallExtOnly" } else { "CallExt" },
+            "net_kernel",
+            func_name,
+            dest_arity,
+            DispatchOutcome::Intercept,
+        );
+        Some(self.bif_trap_step(trap_future, is_tail))
     }
 
     /// Try the `erl_prim_loader:*` intercept (iter 34). The OTP module sends

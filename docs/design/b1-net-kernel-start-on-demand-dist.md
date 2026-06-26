@@ -1,6 +1,31 @@
 # B1: on-demand `net_kernel:start([Name, shortnames])`
 
-Status: DESIGNED 2026-06-26 (not implemented -- gate-blocked locally, see end).
+Status: LANDED 2026-06-26 (inline-duplication variant; differential test
+`crates/dreamvm-cli/tests/dream_net_kernel_start_diff.rs`). Two design claims
+below were WRONG and corrected at implementation time -- see the addendum
+immediately after this paragraph; the backlog entry tracks the residual
+follow-ups (DRY extraction, boot-`-eval`-direct, `node/1` of pre-start pids).
+
+> **Addendum (what actually landed vs the design):**
+> 1. **Wall 2 was NOT fully dissolved.** The design claimed `erlang:node/0`
+>    reads `VmRegistries.live_node` and that the daemon runs with `pid_gen` at
+>    `nonode@nohost`. BOTH are false: `node/0` reads `ProcessTable::local_node()`
+>    -> `pid_gen.node()`, and the daemon sets `pid_gen` to the node name via
+>    `Scheduler::with_node`. The fix kept the design's INTENT (node/0 reflects the
+>    live name without a ~70-site `local_node()` ripple) by making `bif_node_0`
+>    prefer the seeded `live_node`, falling back to `pid_gen`. The daemon path is a
+>    no-op (both agree); only the on-demand path differs. `pid_gen` still stays
+>    `nonode@nohost` on-demand so existing local pids keep `home_is_local`
+>    locality -- but that means `node(self())`/`node(LocalPid)` of a PRE-start pid
+>    still returns `nonode@nohost` (a residual divergence; needs a pid-retag).
+> 2. **The eval runs in `BootExecutor`, not the drive loop.** A `-eval`/escript/
+>    `-s` boot expression runs in `BootExecutor::drive_until_exit`, INSIDE
+>    `runtime.block_on(run_node)`, so the on-demand bring-up (its own `block_on`)
+>    cannot be driven from the boot-eval expression itself -- it traps and hangs.
+>    It works from any process the eval SPAWNS and from application/shell code
+>    (all run later in `drive_scheduler_until_signal`, where the activation drain
+>    + `block_on` bring-up live). The differential test uses the spawn shape.
+
 Authority for the implementation. The one remaining known v0.6 OTP-parity item:
 `net_kernel:start([Name, shortnames])` / `start(Name, #{name_domain=>shortnames})`
 must bring up DREAM's OWN distribution listener on-demand from a live scheduler

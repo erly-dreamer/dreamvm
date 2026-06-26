@@ -373,7 +373,17 @@ fn bif_self(caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Exception> 
     wants_process = true
 )]
 fn bif_node_0(_caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
-    Ok(Term::atom(table.local_node().clone()))
+    // OTP `node/0` returns `erts_this_node->name`. DREAM seeds the live node
+    // atom on the per-VM registries when distribution starts -- both on the
+    // daemon boot path (alongside `Scheduler::with_node`, so the seeded value
+    // equals `local_node()`) and on the on-demand `net_kernel:start` path (B1).
+    // In the on-demand case the pid generator stays `nonode@nohost` (so existing
+    // local pids keep their locality under `home_is_local`), while the live node
+    // atom carries the started name. Prefer the seeded live node; fall back to
+    // the pid-generator node (`nonode@nohost`) when distribution is not started.
+    // For every already-distributed path the two agree, so this is a no-op there.
+    let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| table.local_node().clone());
+    Ok(Term::atom(node))
 }
 
 // ---------------------------------------------------------------------------

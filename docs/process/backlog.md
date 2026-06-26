@@ -985,122 +985,50 @@ remaining work items.
     connects back via epmd, `nodes()` includes it) requires a full DREAM
     daemon boot with `-sname` -- blocked on `erl_distribution` /
     `net_kernel` boot path in DREAM's OTP-AC runner.
-- **`net_kernel:start([Name, shortnames])` fails with `eafnosupport` from the
-  deliberate `prim_inet:open/{3,4}` stub** (`dreamvm-bif-inet/src/dispatch.rs:91-103`)
-  -- the programmatic dist-start path `inet_tcp_dist:listen -> inet_tcp:listen ->
-  inet:open_bind -> prim_inet:open/4`. Blocks `rebar3 shell --sname`, distributed
-  eunit/CT, programmatic `net_kernel:start`. DESIGN VERDICT (2026-06-26):
-  - NOT critical-path. The v0.6 multi-node Phoenix headline ships via the
-    `dream daemon`, which BYPASSES prim_inet entirely (binds its OWN
-    `erly_erldist_tokio::DistListener`, withholds `-name`/`-sname`/`-proto_dist`
-    so OTP `net_kernel`/`net_sup` never boot, installs a native net_kernel
-    surrogate -- `daemon_cmd.rs:2799,3737-3807,5994`). This gap is ONLY the
-    BEAM-native programmatic path.
-  - Implementing the `prim_inet` socket SURFACE (open+bind+listen+accept+
-    controlling_process+send/recv+setopts+getstat+... as real inet PORTS the
-    dist controller drives via `erlang:dist_ctrl_*`) is **DECLINED PERMANENTLY**:
-    DREAM makes sockets as `Repr::Resource` via native BIFs, NOT the inet port
-    driver (`dispatch.rs:51-77`); option (a) re-derives the whole dist stack
-    `dreamvm-distribution`/`dreamvm-node` already implement natively. Multi-week,
-    single-user.
-  - The RIGHT path is to INTERCEPT `net_kernel:start/1,2` (in `dispatch_net_kernel`,
-    `interp/lib.rs:2946`) to stand up DREAM's OWN listener the way the daemon does.
-    Real cost = factor the daemon dist serve-loop (accept + `DreamNode::poll_all`
-    + link/exit/monitor drains, `daemon_cmd.rs:7705-8115`, coupled to `run_node`'s
-    `block_on` loop) into an on-demand net-kernel host startable from a LIVE
-    scheduler (the `SupervisedNetKernelHost` seam is named at `daemon_cmd.rs:3732`
-    but daemon-coupled today). **STAGE-1 SPIKE DONE 2026-06-26: VERDICT =
-    CONTAINED, B1 is a v0.6 lane (NOT a rabbit hole).** The feared deep
-    scheduler<->tokio rework is UNNEEDED -- the co-drive mechanism already ships:
-    the non-daemon drive thread (`drive_scheduler_until_signal` daemon_cmd.rs:6546,
-    enter-guarded std::thread :6708) already does `handle.block_on(async{...})` in
-    `do_park_for_io` (`dreamvm-sched/run_loop/mod.rs:3177`); the dist legs
-    (`poll_all`, `flush_pending_dist_*`) are already standalone fns
-    (daemon_cmd.rs:7337-8431); the daemon's serve loop (`run_until_signal`
-    daemon_cmd.rs:7180) co-drives reductions + dist SEQUENTIALLY on one thread
-    (block_in_place :7282 then awaited dist legs) so R1 is a NON-hazard (no
-    concurrent `&mut scheduler`); `SupervisedNetKernelHost` already names the
-    connection-control leg as `not_supported` (additive); the no-collide guard
-    template exists (`install_native_net_kernel_host` skips when registered
-    daemon_cmd.rs:6121). FACTORING PLAN: (1) extract the `run_until_signal` body
-    into `serve_dist_step(node, scheduler, ...)`; (2) add `Option<DreamNode>` +
-    a single-shot activation channel to the drive thread, on activate build via
-    `DreamNode::with_epmd(...).listen(addr)` (port 0 = ephemeral + epmd), and
-    `handle.block_on(serve_dist_step(...))` per iter when `Some`; (3) add a
-    `net_kernel:start/1,2` arm in `dispatch_net_kernel` (interp/lib.rs:2946,
-    intercept at lib.rs:11774) pushing the activation + `{ok,Pid}`. Failing-first:
-    eval/escript with NO `-sname` -> `net_kernel:start([n1,shortnames])` then
-    `net_adm:ping('peer@host')` vs a real `erl -sname peer` (shape already in the
-    `r5b/r6/dist_exit_link` oracle escripts). TWO follow-ons (NOT Stage-1
-    blockers): node-identity re-stamp (nonode@nohost -> n1@host; mirror the
-    `creation: AtomicU32` swap at `pid_gen.rs:60`) + N>1 reconciliation (the
-    pre-existing N=1-dist boundary the daemon already lives with). Gate on the
-    literal `net_kernel:start` MFA (the prior too-broad gate regressed daemon
-    forward-compat + ct_run); keep `just acceptance` (11/0 multi-node Phoenix) +
-    `cbeam_peer.rs` green + the intercept INERT in the daemon.
-    **IMPLEMENTATION ATTEMPT 2026-06-26 -- REVERTED, B1 is HARDER than the spike
-    said.** Finding (a) -- the `serve_dist_step` extraction -- was a FALSE ALARM,
-    now EXONERATED. Its acceptance gate showed `liveview_socket_join_render_and_
-    event_diff` "join crashed", and a single A/B (extraction fail vs origin pass)
-    looked like a cadence regression -- but the REPEAT-COUNT disproved it:
-    code-identical origin (`6bbf4767`, only docs differ) fails liveview 5/5 in the
-    SAME conditions where it passed 1/1 earlier in the session. The variable is the
-    LOCAL ENVIRONMENT degrading over a long session (leftover daemons + tmpfs
-    pressure -- liveview is the heaviest, most resource-sensitive acceptance test),
-    NOT the code. METHODOLOGY LESSON: for environment-fragile tests, even
-    same-session repeat-counts are unreliable because the ENVIRONMENT ITSELF DRIFTS
-    over time -- attribution needs a fresh/CI environment, not just a fresh
-    worktree; do NOT revert/blame code on a single A/B of a known-flaky test (a
-    teammate correctly challenged the attribution). The extraction was reverted
-    (harmless -- low-value seam) and NOT re-landed (not worth it); it is NEITHER
-    proven-regressing NOR proven-safe and would need re-validation in a clean
-    environment if ever re-derived. See the Test-infrastructure entry on liveview
-    acceptance fragility. NOTE: the full debug
-    `cargo test --workspace` (incl. cbeam_peer) PASSED -- liveview is
-    `--cfg acceptance`-gated, so daemon-loop changes MUST be gated on `just
-    acceptance` (isolated; clean orphan epmd/daemons first -- ~45 leaked over a
-    long session masked/aggravated this). (b) steps (2)+(3) are a substantial
-    TOWER, not contained: the `net_kernel:start` intercept can't return `{ok,Pid}`
-    synchronously (it runs in `run_one`; can't block_on/wait -> needs interp
-    yield-boundary control-flow plumbing, the `ip`/`fcalls`/`dispatch_module`
-    flush at lib.rs:8842 isn't reachable from a value intercept), and node-restamp
-    is NOT the AtomicU32 one-liner -- `local_node()` returns `&Atom`, so interior
-    mutability ripples an owned-return change across ~10 prod + ~60 test sites
-    (incl. hot `bif_node`). NET: B1 is a focused-session item (cadence-safe
-    serve-loop refactor + interp yield-boundary + `local_node()` refactor + epmd
-    acceptance test), NOT a quick v0.6 lane. Reverted to origin; nothing landed.
-    **GATE-BLOCKED LOCALLY 2026-06-26 (proven, not asserted).** B1's serve-loop
-    lane changes the drive loop, whose NO-REGRESSION gate is `just acceptance`
-    (liveview). That gate is currently UNUSABLE in this dev box: liveview fails
-    3/3 (and earlier 5/5) on ORIGIN code with all daemons cleaned -- the local env
-    degraded over a multi-hour session to where the heaviest acceptance test fails
-    universally regardless of code (see the Test-infrastructure liveview entry).
-    So B1's lanes 1+2 (interp yield-boundary + `local_node()`) are gate-independent
-    but PREMATURE without lane 3's consumer (net_kernel:start), and lane 3 can't be
-    no-regression-validated here. B1 therefore needs a FRESH env (CI / clean
-    machine / reboot) where `just acceptance` is reliable -- it is gate-blocked,
-    not deferred-by-choice. Status for v0.6: the ONE known OTP-parity item left;
-    do it first in a fresh focused session with a working acceptance gate.
-    **DESIGN-COMPLETE 2026-06-26 -- both "walls" DISSOLVED; see
-    `docs/design/b1-net-kernel-start-on-demand-dist.md` (verified file:line cited,
-    ready to execute).** Wall 1 (interp yield-boundary) needs NO new primitive --
-    the existing TRAP path (`bif_trap_step` -> `Trapped` -> `resume_completed_traps`,
-    lib.rs:~15221) IS the yield-resume mechanism; the intercept returns
-    `bif_trap_step(oneshot_future, is_tail)`. Wall 2 (`local_node()` ~70-site
-    owned-return ripple) is NOT NEEDED -- the daemon runs production distribution
-    with `PidGenerator::node()` permanently `nonode@nohost`; the BIF-observable
-    `node()` is the already-runtime-mutable `VmRegistries.live_node` (`seed_live_node`,
-    lifecycle.rs:738), and wire identity comes from `LocalNodeIdentity::resolve` at
-    the send boundary -- B1 just reuses the daemon's `seed_*` re-stamp. So B1 is
-    NOT a tower: a trap-intercept arm (Lane A, gate-independent) + a `None`-guarded
-    activation branch in `drive_scheduler_until_signal` + a `serve_dist_step`
-    extraction (Lane C). CADENCE is safe BY CONSTRUCTION (the activation branch is
-    `None` for non-dist code -> byte-identical drive loop). The ONLY gate dependency
-    is Lane C's serve_dist_step EXTRACTION (touches the daemon serve loop) -- and
-    the design gives an INLINE-DUPLICATION fallback that makes even Lane C
-    gate-independent (DRY cost). So with the duplication variant B1 is fully
-    implementable WITHOUT the broken local gate; with the extraction variant it
-    wants a clean-box `just acceptance`. Execute per the design.
+- **`net_kernel:start/1,2` on-demand distribution -- LANDED 2026-06-26 (B1).**
+  A non-distributed node calling `net_kernel:start([Name, shortnames])` /
+  `start(Name, #{name_domain => shortnames})` now brings DREAM's own dist
+  listener up on-demand and returns `{ok, Pid}`, with `node()` -> `Name@host`,
+  `is_alive()` -> `true`, `nodes()` -> `[]`, and a 2nd start ->
+  `{error, {already_started, Pid}}` -- matching OTP 29 (differential test
+  `crates/dreamvm-cli/tests/dream_net_kernel_start_diff.rs`). Mechanism (per
+  `docs/design/b1-net-kernel-start-on-demand-dist.md`): a trap-intercept arm on
+  `net_kernel:start/1,2` (`interp/lib.rs` `try_net_kernel_start`) queues the
+  bring-up + traps on a oneshot reply; `drive_scheduler_until_signal` drains the
+  queue (`lifecycle::drain_net_kernel_start_requests`), runs
+  `bring_up_on_demand_dist` (embed EPMD + `DreamNode::with_epmd`.listen(0) + the
+  daemon's `seed_*` re-stamp + `install_net_kernel_host`), and serves the node
+  each iteration (`serve_on_demand_dist_step`). `erlang:node/0` now reads the
+  seeded `live_node` (falling back to `pid_gen`), so the daemon path is a no-op
+  and the on-demand path reports the started name WITHOUT touching `pid_gen`
+  (existing local pids keep their `home_is_local` locality). The deliberate
+  `prim_inet:open` eafnosupport stub remains for the raw BEAM-native path; the
+  intercept short-circuits before it.
+  RESIDUAL FOLLOW-UPS (genuine engineering, not deferred filler):
+  - **DRY: the dist-leg sequence is DUPLICATED.** `serve_on_demand_dist_step`
+    (`daemon_cmd.rs`) inlines the same accept/flush/poll/disconnect legs that
+    `run_until_signal` runs, because the inline-duplication variant leaves the
+    daemon serve loop BYTE-UNTOUCHED (so it needs no `just acceptance`
+    re-validation -- that gate is env-degraded on this box). Collapse both copies
+    into a shared `serve_dist_step(node, scheduler)` extraction when a CLEAN
+    acceptance gate (liveview + multi-node Phoenix) is available to re-validate
+    the daemon loop. This is the design's PREFERRED variant.
+  - **`net_kernel:start` from the boot `-eval` expression ITSELF hangs.** The
+    `-eval`/escript/`-s` boot expression runs in `BootExecutor::drive_until_exit`,
+    which is inside `runtime.block_on(run_node)`; the layer-9 bring-up needs its
+    own `block_on` and so cannot be driven there (nested-runtime panic). It works
+    from any process the eval SPAWNS, and from application/shell code -- all of
+    which run later in `drive_scheduler_until_signal`. To make the direct
+    boot-eval case work, give `drive_until_exit` an idle hook the daemon supplies
+    to drain + bring up via `tokio::spawn` (the bring-up split into its
+    runtime-needing half + its `&mut Scheduler` half). The differential test uses
+    the spawn shape and documents this.
+  - **`node(self())` / `node(LocalPid)` still returns `nonode@nohost`** for an
+    on-demand-started node: pids minted before the start carry the sentinel node,
+    and `pid_gen` stays `nonode@nohost` (so locality is preserved). `node/0` is
+    correct; `node/1` of a PRE-start local pid diverges from OTP (which reports
+    the started name). Closing it needs a pid-retag / node-index indirection --
+    a larger change than B1's scope.
   - **The `peer:start(#{connection => standard_io})` round-trip (B2 fd-port +
     `-user <Mod>` start + fd-port flush) is DONE (above), independent of this
     `net_kernel:start` gap.** This programmatic-dist gap remains for

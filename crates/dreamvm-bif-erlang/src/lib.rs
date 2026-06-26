@@ -84,8 +84,9 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBif
 pub use export_registry::ExportRegistry;
 pub use int_fast::IntFastOp;
 pub use lifecycle::{
-    HaltAction, NodeFlagChange, drain_disconnect_requests, drain_node_flag_changes,
-    get_default_cookie, parse_halt_options, parse_halt_status, update_node_pool,
+    HaltAction, NetKernelStartReq, NodeFlagChange, drain_disconnect_requests,
+    drain_net_kernel_start_requests, drain_node_flag_changes, get_default_cookie,
+    parse_halt_options, parse_halt_status, request_net_kernel_start, update_node_pool,
 };
 pub use process::{
     CANCEL_TIMER_COST,

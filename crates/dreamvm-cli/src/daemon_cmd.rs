@@ -6714,6 +6714,13 @@ async fn drive_scheduler_until_signal(
             // call `begin_shutdown_drain` exactly once.
             let mut teardown_started = false;
 
+            // B1: on-demand distribution. `None` until a BEAM `net_kernel:start`
+            // brings it up; `Some` thereafter for the process lifetime. While
+            // `None` the activation drain below is an empty-Vec no-op, so the
+            // reduction batch stays byte-identical for code that never starts
+            // distribution.
+            let mut on_demand: Option<OnDemandDist> = None;
+
             let finish = |code: Option<i32>| {
                 if let Some(c) = code {
                     halt_code_drive.store(c, Ordering::Relaxed);
@@ -6742,6 +6749,39 @@ async fn drive_scheduler_until_signal(
                     effective_timeout_ms_drive.store(published, Ordering::Release);
                     scheduler.begin_shutdown_drain();
                     teardown_started = true;
+                }
+                // B1: drain pending `net_kernel:start` requests (usually empty --
+                // one Mutex lock + mem::take of an empty Vec) and, once active,
+                // drive one distribution serving step. None-guarded by
+                // construction: code that never calls `net_kernel:start` leaves
+                // the drain empty and `on_demand` None, so this whole block is
+                // inert and the reduction batch below is byte-identical. This
+                // adds an inert branch to the NON-daemon drive loop; it does NOT
+                // touch the daemon serve loop (`run_until_signal`).
+                for req in dreamvm_bif_erlang::drain_net_kernel_start_requests() {
+                    if on_demand.is_some() {
+                        // Already distributed: the intercept's whereis guard
+                        // normally returns already_started synchronously; this is
+                        // a belt-and-braces race guard so the caller never hangs.
+                        let _ = req.reply.send(Err("already_started".to_owned()));
+                        continue;
+                    }
+                    match handle.block_on(bring_up_on_demand_dist(
+                        &mut scheduler,
+                        &req,
+                        &handle,
+                    )) {
+                        Ok((dist, pid)) => {
+                            on_demand = Some(dist);
+                            let _ = req.reply.send(Ok(pid));
+                        }
+                        Err(e) => {
+                            let _ = req.reply.send(Err(e));
+                        }
+                    }
+                }
+                if let Some(dist) = on_demand.as_mut() {
+                    handle.block_on(serve_on_demand_dist_step(dist, &mut scheduler));
                 }
                 for _ in 0..1024 {
                     if stop_drive.load(Ordering::Relaxed) {
@@ -7640,6 +7680,183 @@ async fn handle_accept_join(
         // inbound peers, but it keeps polling existing ones. Loud, since a
         // panicking handshake task is a bug, not an expected peer error.
         Err(e) => eprintln!("error: inbound-accept task did not complete cleanly: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// B1: on-demand distribution via `net_kernel:start/1,2`
+// ---------------------------------------------------------------------------
+
+/// On-demand distribution state brought up by a BEAM `net_kernel:start` call.
+///
+/// Held by `drive_scheduler_until_signal` for the rest of the process lifetime
+/// once a `net_kernel:start` activates it. Bundles the live `DreamNode` with the
+/// embedded EPMD daemon (kept alive so the node stays registered) and the
+/// in-flight inbound-accept task.
+struct OnDemandDist {
+    node: DreamNode,
+    /// The embedded EPMD daemon, if one was started; kept alive for the node's
+    /// lifetime so peers can resolve it. `None` when an external epmd is reused.
+    _epmd: Option<EmbeddedEpmd>,
+    /// The in-flight inbound-accept task (C8), if a handshake is running.
+    accept_task: Option<tokio::task::JoinHandle<(dreamvm_node::InboundAcceptor, AcceptResult)>>,
+}
+
+/// Resolve the cookie for an on-demand `net_kernel:start` (no daemon config to
+/// consult). Mirrors OTP `net_kernel`/`auth`: read `~/.erlang.cookie` if
+/// present, otherwise mint the auto-generated default (`auth:init_cookie`).
+/// An unwritable cookie file falls back to an empty cookie (open auth) -- the
+/// same degraded posture the daemon warns about; a started-but-cookieless node
+/// is still more useful than a hard failure here.
+fn resolve_on_demand_cookie() -> String {
+    erly_cookie::ensure_default()
+        .map(|c| c.as_atom().as_str().to_owned())
+        .unwrap_or_default()
+}
+
+/// Bring DREAM's own distribution up on-demand for a `net_kernel:start` request.
+///
+/// Runs the daemon's exact bring-up sequence (`run_node`), minus the daemon-only
+/// concerns (seeds, TLS, sys.config): qualify the name, resolve a cookie, embed
+/// EPMD, build + bind the listener on an ephemeral port, re-stamp the
+/// BIF-observable identity surface in the daemon's order, install the
+/// `net_kernel` query host, and drain its registration so `whereis(net_kernel)`
+/// resolves. Returns the live `OnDemandDist` plus the `net_kernel` supervisor
+/// pid (the `{ok, Pid}` the trapped caller resolves with).
+///
+/// Re-stamps ONLY the BIF-observable identity (`is_alive` / `node()` /
+/// `creation`), never `pid_gen` -- matching the daemon (`pid_gen` stays
+/// `nonode@nohost`; `LocalNodeIdentity` rewrites wire identity at the send
+/// boundary). See `docs/design/b1-net-kernel-start-on-demand-dist.md`.
+async fn bring_up_on_demand_dist(
+    scheduler: &mut Scheduler,
+    req: &dreamvm_bif_erlang::NetKernelStartReq,
+    handle: &tokio::runtime::Handle,
+) -> Result<(OnDemandDist, erly_symbols::Pid), String> {
+    use dreamvm_host_runtime::install_net_kernel_host;
+    use erly_symbols::Atom;
+
+    // Qualify a bare node name with the local hostname (OTP
+    // `net_kernel:create_name/3`). An explicit `name@host` is used verbatim.
+    let node_name = if req.name.contains('@') {
+        req.name.clone()
+    } else {
+        format!("{}@{}", req.name, local_hostname_for_node(&[]))
+    };
+
+    let cookie = resolve_on_demand_cookie();
+
+    // EPMD: standard 127.0.0.1:4369, overridable via the OTP-standard
+    // `ERL_EPMD_PORT` env (honoured by real `epmd`/`erl`, and what the
+    // cbeam_peer differential uses to isolate a private epmd). Embed our own
+    // (Auto: reuse an external epmd if one already answers, else bind
+    // in-process) so the bring-up is self-contained -- the same posture the
+    // daemon uses.
+    let epmd_port: u16 = std::env::var("ERL_EPMD_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4369);
+    let configured_epmd_addr = SocketAddr::from(([127, 0, 0, 1], epmd_port));
+    let embedded_epmd = maybe_embed_epmd(EpmdMode::Auto, configured_epmd_addr)
+        .await
+        .map_err(|e| format!("epmd bring-up failed: {e:?}"))?;
+    let epmd_addr = embedded_epmd
+        .as_ref()
+        .map(EmbeddedEpmd::addr)
+        .unwrap_or(configured_epmd_addr);
+
+    let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
+        .map_err(|e| format!("invalid node configuration: {e}"))?
+        .with_visibility(true);
+
+    // Re-stamp the BIF-observable identity in the daemon's order: cookie +
+    // alive + live-node BEFORE listen; creation AFTER (node_creation() is 0
+    // until listen() binds + registers).
+    let vm_regs = scheduler.vm_registries();
+    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
+    dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
+    dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
+
+    let listen_addr = SocketAddr::from(([0, 0, 0, 0], 0));
+    node.listen(listen_addr)
+        .await
+        .map_err(|e| format!("dist listen failed: {e}"))?;
+    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
+
+    // Install the net_kernel query host (registers `net_kernel`; the supervisor
+    // pid is the {ok, Pid}). Drain HostOp::Register so whereis resolves now.
+    let name_atom = Atom::from_utf8(node_name.as_bytes())
+        .map_err(|_| format!("node name '{node_name}' is not a valid atom"))?;
+    let supervisor_pid = install_net_kernel_host(scheduler, name_atom, 60, req.longnames, handle);
+    let _ = scheduler.run_one();
+
+    daemon_note!(
+        "dreamvm daemon: net_kernel:start brought up distribution \
+         (node={node_name}, longnames={}, supervisor {supervisor_pid:?})",
+        req.longnames
+    );
+
+    Ok((
+        OnDemandDist {
+            node,
+            _epmd: embedded_epmd,
+            accept_task: None,
+        },
+        supervisor_pid,
+    ))
+}
+
+/// Drive one distribution serving step for an on-demand node (B1).
+///
+/// DUPLICATES the per-iteration dist body of [`run_until_signal`] (accept
+/// detach, the ordered `flush_pending_dist_*` block, `poll_all`, the disconnect
+/// drain, the node-pool snapshot update, accept-join). The duplication is
+/// deliberate: the daemon serve loop stays byte-untouched so this on-demand path
+/// needs no acceptance-gate re-validation. See the B1 backlog follow-up:
+/// collapse both copies into a shared `serve_dist_step` when a clean acceptance
+/// gate is available.
+async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
+    // Off-tick accept: detach the acceptor and run ONE handshake on its own task.
+    if dist.accept_task.is_none()
+        && let Some(acceptor) = dist.node.detach_acceptor()
+    {
+        dist.accept_task = Some(tokio::spawn(acceptor.accept()));
+    }
+
+    let node = &mut dist.node;
+
+    // Flush outbound dist work parked by the BIF layer. KEEP this order: the
+    // spawn-reply-before-link-exit ordering is load-bearing (see run_until_signal).
+    flush_pending_dist_sends(node, scheduler).await;
+    flush_pending_dist_monitors(node, scheduler).await;
+    flush_pending_dist_demonitors(node, scheduler).await;
+    flush_pending_dist_links(node, scheduler).await;
+    flush_pending_dist_exits(node, scheduler).await;
+    flush_pending_dist_spawn_requests(node, scheduler).await;
+    flush_pending_dist_spawn_req_replies(node, scheduler).await;
+    flush_pending_dist_link_exits(node, scheduler).await;
+    flush_pending_dist_unlinks(node, scheduler).await;
+    flush_pending_dist_noproc_replies(node, scheduler).await;
+
+    // Poll every peer once, pushing inbound dist events onto the scheduler inbox.
+    let dist_inbox = scheduler.dist_inbox_sender();
+    if let Err(e) = node.poll_all(&dist_inbox).await {
+        tracing::debug!("on-demand dist poll error: {e}");
+    }
+
+    // BIF-initiated disconnects (erlang:disconnect_node/1).
+    for peer_name in dreamvm_bif_erlang::drain_disconnect_requests() {
+        node.disconnect(&peer_name).await;
+    }
+
+    // Update the BIF-layer node pool snapshot for erlang:nodes/0,1,2.
+    dreamvm_bif_erlang::update_node_pool(node.nodes_with_ids(), node.nodes_hidden_with_ids());
+
+    // Reattach the acceptor + fold in the peer once an inbound handshake completes.
+    if dist.accept_task.as_ref().is_some_and(|t| t.is_finished()) {
+        let task = dist.accept_task.take().expect("just checked is_finished");
+        let joined = task.await; // immediate: the task is already finished
+        handle_accept_join(&mut dist.node, joined).await;
     }
 }
 

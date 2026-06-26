@@ -847,6 +847,82 @@ pub fn drain_disconnect_requests() -> Vec<String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// net_kernel:start/1,2 -- on-demand distribution bring-up (B1)
+// ---------------------------------------------------------------------------
+
+/// A pending `net_kernel:start/1,2` request queued by the `net_kernel:start`
+/// trap intercept in `dreamvm-interp`.
+///
+/// The intercept (layer 6) cannot reach the `DreamNode` (layer 9) to bring up a
+/// distribution listener synchronously, and the bring-up must run on the drive
+/// thread that owns the `Scheduler`. The intercept therefore queues this request
+/// and traps; the drive loop drains it via [`drain_net_kernel_start_requests`],
+/// brings distribution up, and answers on `reply`. This mirrors the
+/// [`disconnect_queue`] / node-flag-queue pattern, with the addition of a
+/// per-request oneshot so the trapped caller resolves with the started
+/// `net_kernel` supervisor pid (or an error reason).
+pub struct NetKernelStartReq {
+    /// The requested node name (bare, e.g. `n1`, or already `name@host`). The
+    /// drive loop qualifies a bare name with the local hostname.
+    pub name: String,
+    /// `true` for the `longnames` name domain (FQDN host part), `false` for
+    /// `shortnames` (short hostname). OTP default when unspecified is longnames.
+    pub longnames: bool,
+    /// The reply channel: the drive loop sends the started `net_kernel`
+    /// supervisor pid on success (the trap resolves to `{ok, Pid}`), or an error
+    /// reason string on failure (resolves to `{error, Reason}`).
+    pub reply: tokio::sync::oneshot::Sender<Result<erly_symbols::Pid, String>>,
+}
+
+/// Pending `net_kernel:start/1,2` requests queued by the trap intercept.
+///
+/// Drained each outer iteration by the non-distributed drive loop
+/// (`drive_scheduler_until_signal`). In the daemon (already distributed) the
+/// intercept's no-collide guard makes the arm inert, so nothing is ever queued
+/// there.
+fn net_kernel_start_queue() -> &'static Mutex<Vec<NetKernelStartReq>> {
+    static QUEUE: OnceLock<Mutex<Vec<NetKernelStartReq>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Queue an on-demand `net_kernel:start` request and return the receiver the
+/// trap future awaits.
+///
+/// Called by the `net_kernel:start/1,2` intercept. Returns `None` only when the
+/// queue lock is poisoned (the intercept then resolves with an error rather than
+/// hanging).
+pub fn request_net_kernel_start(
+    name: &str,
+    longnames: bool,
+) -> Option<tokio::sync::oneshot::Receiver<Result<erly_symbols::Pid, String>>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let req = NetKernelStartReq {
+        name: name.to_owned(),
+        longnames,
+        reply: tx,
+    };
+    if let Ok(mut q) = net_kernel_start_queue().lock() {
+        q.push(req);
+        Some(rx)
+    } else {
+        None
+    }
+}
+
+/// Drain all pending `net_kernel:start` requests from the queue.
+///
+/// Called by the non-distributed drive loop each outer iteration. Returns an
+/// empty `Vec` for any code that never called `net_kernel:start` (the common
+/// case -- a single `Mutex::lock` + `mem::take` of an empty queue).
+pub fn drain_net_kernel_start_requests() -> Vec<NetKernelStartReq> {
+    if let Ok(mut q) = net_kernel_start_queue().lock() {
+        std::mem::take(&mut *q)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Check whether `node_name` is present in the BIF-layer node pool snapshot.
 ///
 /// Consults both the visible and hidden peer snapshots that the daemon pushes
