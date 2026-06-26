@@ -139,7 +139,7 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
 
 ## Test strategy
 
-**`tests/api.rs`** (21 tests). Per-control-sequence and per-API-entry
+**`tests/api.rs`** (22 tests). Per-control-sequence and per-API-entry
 happy-path tests for `format`, `write`, and `write_limited`. Covers
 all implemented directive groups plus error paths for malformed
 format strings, argument count/type mismatches, unsupported
