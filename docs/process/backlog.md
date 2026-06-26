@@ -790,14 +790,15 @@ remaining work items.
   line/packet framing, timer monotonic-end, the try/after exception-class
   backbone bug). Residual gaps each degrade honestly (notsup/badarg, never a
   silent wrong answer), promote per consumer:
-  - **Ports: `{fd,_}` direction mode** rejects with `badarg` rather than
-    implementing the semantics (chosen over a silent mis-accept). `in` / `out`
-    (direction) and `overlapped_io` (Windows-only, accepted+ignored off-Windows)
-    ARE now implemented (`dreamvm-port/src/ops.rs:545`), as are
-    spawn/spawn_executable, packet 1/2/4, line, stream, exit_status, binary --
-    all match OTP. Only `{fd, In, Out}` remains (same gap as the peer
-    `standard_io` blocker -- `open_port({fd,_},_)` is unmodeled in
-    `parse_port_name`).
+  - **Ports: `in` / `out` (direction) and `overlapped_io`** (Windows-only,
+    accepted+ignored off-Windows) ARE implemented
+    (`dreamvm-port/src/ops.rs:545`), as are spawn/spawn_executable, packet
+    1/2/4, line, stream, exit_status, binary -- all match OTP. `{fd, In, Out}`
+    (a non-spawning port over two already-open inherited descriptors) is now
+    modeled too (B2): the safe-fd subset `In = 0` / `Out = 1`|`2` (the peer
+    `{fd, 0, 1}` case) wires into the spawn-port reader/channel/write
+    machinery; an arbitrary descriptor by number returns `badarg` (no safe
+    no-`unsafe` wrapper -- see the peer bullet below).
   - **`code:which(M)` for genuinely-preloaded modules** returns a disk path,
     not the atom `preloaded` -- DREAM loads its "preloaded" set from real
     `.beam` files (no in-emulator blob). Substrate distinction, not a code-server
@@ -936,20 +937,25 @@ remaining work items.
   signal: the peer child is `dream -sname N -user peer` -- gate on `-user peer`
   (or the absence of any clap subcommand), and run the FULL `dreamvm-cli`
   integration suite (not just the peer test) before landing. Remaining:
-  - **THE `standard_io` blocker: `open_port({fd, In, Out}, ...)` is
-    unsupported (`{error, badarg}`).** The booted peer child runs
-    `peer:io_server/0`, whose control channel is `open_port({fd, 0, 1},
-    [eof, binary])` -- a port backed by the running VM's *own* inherited
-    stdin (fd 0) / stdout (fd 1), NOT a spawned subprocess.
-    `dreamvm-port/src/ops.rs::parse_port_name` only models `{spawn, _}`
-    and `{spawn_executable, _}`, so the child never writes `{started,
-    node()}` back and `peer:start` ends in `timeout`. Closing this
-    (a non-spawning inherited-fd port wired into the reader-task /
-    channel machinery, with `eof`/`binary` opts) makes the
-    `standard_io` peer round-trip complete; flip the assertions in
-    `dream_fd_port_unsupported_is_the_open_blocker` +
-    `dream_peer_self_spawn_clears_clap_usage_death` to a full
-    `{ok, Pid, Node}` when it lands.
+  - **`open_port({fd, In, Out}, ...)` modeling -- DONE (B2).** The booted
+    peer child runs `peer:io_server/0`, whose control channel is
+    `open_port({fd, 0, 1}, [eof, binary])` -- a port backed by the running
+    VM's *own* inherited stdin (fd 0) / stdout (fd 1), NOT a spawned
+    subprocess. This is now modeled as a non-spawning port wired into the
+    SAME reader-task / channel / write machinery as spawn ports
+    (`dreamvm-port` `Port::open_fd_streams` / `Port::open_fd`,
+    `PortTable::open_fd_port`, recognised in `ops.rs::open_port` via
+    `fd_port_fds`), honoring `eof` / `binary` / `{packet, N}` / `line`.
+    Safe-fd note: only the inherited STANDARD descriptors have a safe
+    (no-`unsafe`) wrapper -- `In = 0` -> stdin, `Out = 1`/`2` ->
+    stdout/stderr (the peer case is exactly `{fd, 0, 1}`); an arbitrary
+    descriptor by number needs `unsafe` (`FromRawFd`), which the crate
+    forbids, so it surfaces as `badarg` (loud, not silent). REMAINING peer
+    `standard_io` round-trip blocker is the SEPARATE self-spawn-argv[0]
+    routing (the reverted-and-to-be-renarrowed `-user peer` gate, above):
+    the child boots and can now open its control port, but `dream` must
+    re-exec ITSELF as the peer child for `{started, node()}` to round-trip.
+    The `peer:start` end-to-end stays blocked on that follow-on.
   - `prim_inet:async_accept/2` for the TCP alternative connection path
     (only `prim_inet:open/{3,4}` stubs exist) -- the `{Port, _}` socket
     connection mode, distinct from `standard_io`.

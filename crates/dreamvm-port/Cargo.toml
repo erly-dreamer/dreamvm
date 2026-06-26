@@ -16,13 +16,18 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
-tokio = { version = "1", features = ["process", "io-util", "rt", "sync", "macros"] }
+# `io-std`: `tokio::io::{stdin, stdout, stderr}` for the `open_port({fd, In,
+# Out})` port type -- the only safe (no-`unsafe`) wrappers for the inherited
+# standard descriptors.
+tokio = { version = "1", features = ["process", "io-util", "io-std", "rt", "sync", "macros"] }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 serde = { workspace = true }
 toml = { workspace = true }
-tokio = { version = "1", features = ["process", "io-util", "rt", "sync", "macros", "rt-multi-thread", "time"] }
+# `net`: `tokio::net::unix::pipe` for the fd-port round-trip test (a real OS
+# pipe pair, owned -- no `unsafe`).
+tokio = { version = "1", features = ["process", "io-util", "io-std", "net", "rt", "sync", "macros", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

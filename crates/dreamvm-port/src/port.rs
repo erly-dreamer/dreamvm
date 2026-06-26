@@ -46,8 +46,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dreamvm_error::{BifReturn, Exception};
 use dreamvm_process::ExitReason;
 use dreamvm_term::Term;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
@@ -306,7 +306,7 @@ pub enum PortMessage {
 /// State for a single open port.
 ///
 /// Holds the `tokio::process::Child` handle (for OS process management),
-/// the stdin `ChildStdin` write handle (for `port_command/2`), and the
+/// the boxed `dyn AsyncWrite` write handle (for `port_command/2`), and the
 /// `mpsc::Receiver` channel from the stdout-reader tokio task.
 ///
 /// The child is stored as `Option<Child>` so we can call `child.wait()` or
@@ -343,13 +343,17 @@ pub struct Port {
     /// the payload bytes unframed.
     pub packet: PacketMode,
 
-    /// Stdin write handle, shared with the async write future.
+    /// The port's write handle (the `port_command/2` output stream).
+    ///
+    /// Boxed as `dyn AsyncWrite` so it can hold either a spawn port's child
+    /// stdin (`tokio::process::ChildStdin`) or an `{fd, In, Out}` port's `Out`
+    /// stream (e.g. `tokio::io::Stdout`) behind one field.
     ///
     /// Wrapped in `Arc<AsyncMutex<Option<_>>>` so that a `trap_io` future can
     /// borrow it across an `.await` point without holding an exclusive reference
     /// to `Port`.  `None` after the port is closed or after a write error
     /// (broken pipe).
-    pub stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    pub stdin: Arc<AsyncMutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>>,
 
     /// Pending messages from the stdout-reader task.
     pub messages: mpsc::Receiver<PortMessage>,
@@ -499,7 +503,12 @@ impl Port {
         let mut child = cmd.spawn()?;
 
         let os_pid = child.id();
-        let stdin = child.stdin.take();
+        // Box the child's stdin into the shared `dyn AsyncWrite` write slot so
+        // it sits behind the same field as an `{fd, _, _}` port's write stream.
+        let stdin: Option<Box<dyn AsyncWrite + Send + Unpin>> = child
+            .stdin
+            .take()
+            .map(|s| Box::new(s) as Box<dyn AsyncWrite + Send + Unpin>);
         let stdout: Option<ChildStdout> = child.stdout.take();
         // When `stderr_to_stdout` is set we piped stderr above; take the handle
         // so a dedicated reader task can forward it into the same data channel.
@@ -633,6 +642,139 @@ impl Port {
             bytes_in,
             bytes_out,
         })
+    }
+
+    /// Open a non-spawning port backed by an already-open read stream (`In`)
+    /// and write stream (`Out`) -- the `open_port({fd, In, Out}, Opts)` port
+    /// type.
+    ///
+    /// Unlike [`Self::spawn`] there is no child process: `In` is drained by the
+    /// SAME framing reader task a spawn port uses for child stdout (so `eof`,
+    /// `binary`, `{packet, N}`, and `line` opts behave identically), and `Out`
+    /// is stored in the write slot so `port_command/2` writes to it. The
+    /// motivating consumer is `peer:io_server/0`, whose control channel is
+    /// `open_port({fd, 0, 1}, [eof, binary])` over the VM's own stdin/stdout.
+    ///
+    /// `read` / `write` are OWNED async stream handles (no raw-fd ownership is
+    /// asserted here). [`Self::open_fd`] resolves the integer descriptors
+    /// `In`/`Out` to safe std/tokio stdio handles; tests drive a real owned
+    /// pipe pair through this constructor directly.
+    ///
+    /// OTP: the `fd` driver (`erts/emulator/sys/unix/sys_drivers.c` `fd_driver`)
+    /// wraps a pair of already-open descriptors with the same port-message
+    /// machinery as a spawn port, minus process management.
+    pub fn open_fd_streams<R>(
+        read: R,
+        write: Box<dyn AsyncWrite + Send + Unpin>,
+        config: &PortConfig,
+        id: ErlPort,
+        owner_pid: ErlPid,
+        handle: &tokio::runtime::Handle,
+        data_notify: Arc<Notify>,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<PortMessage>(64);
+        let bytes_in = Arc::new(AtomicU64::new(0));
+        let bytes_out = Arc::new(AtomicU64::new(0));
+
+        // Spawn the reader task over the `In` stream, reusing the shared packet
+        // framing. There is no child to reap, so the post-EOF tail is just the
+        // `eof`/exit decision:
+        // - with the `eof` (soft-eof) option: deliver `{Port, eof}` and keep
+        //   the port open;
+        // - without it: deliver a normal port-exit signal and terminate.
+        // This mirrors the spawn EOF path (`Self::spawn`) minus `child.wait()`
+        // and the `exit_status` message (an fd port has no process exit code).
+        let want_eof = config.eof;
+        let packet_mode = config.packet;
+        let notify_for_task = Arc::clone(&data_notify);
+        let bytes_in_for_task = Arc::clone(&bytes_in);
+        handle.spawn(async move {
+            let eof =
+                read_stdout_framed(read, packet_mode, &tx, &notify_for_task, &bytes_in_for_task)
+                    .await;
+            if eof {
+                if want_eof {
+                    if tx.send(PortMessage::Eof).await.is_ok() {
+                        notify_for_task.notify_one();
+                    }
+                } else if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
+                    notify_for_task.notify_one();
+                }
+            }
+        });
+
+        Self {
+            id,
+            owner_pid,
+            name: config.port_name().to_string(),
+            os_pid: None,
+            binary_mode: config.binary_mode,
+            packet: config.packet,
+            stdin: Arc::new(AsyncMutex::new(Some(write))),
+            messages: rx,
+            child: None,
+            closed: false,
+            bytes_in,
+            bytes_out,
+        }
+    }
+
+    /// Resolve the integer descriptors of `open_port({fd, In, Out}, Opts)` to
+    /// safe stdio stream handles and build the port via [`Self::open_fd_streams`].
+    ///
+    /// Only the process's inherited STANDARD descriptors have a safe wrapper in
+    /// std/tokio: `In = 0` -> stdin; `Out = 1` -> stdout, `Out = 2` -> stderr.
+    /// These cover the sole in-tree consumer, `peer:io_server/0`'s
+    /// `open_port({fd, 0, 1}, ...)`. Wrapping an ARBITRARY inherited descriptor
+    /// by number requires `unsafe` (`std::os::fd::FromRawFd`), which this crate
+    /// forbids (`#![forbid(unsafe_code)]`; ADR 0009 gates `unsafe` behind a
+    /// feature + benchmark, which does not fit a correctness path). Such a
+    /// descriptor returns `ErrorKind::Unsupported`, which the BIF surface maps
+    /// to `badarg` -- a loud, visible failure rather than a silent divergence.
+    ///
+    /// OTP: the `fd` driver accepts any pair of open descriptors; DREAM's safe
+    /// subset is the standard trio, which is all the BEAM consumers in scope use.
+    pub fn open_fd(
+        in_fd: i64,
+        out_fd: i64,
+        config: &PortConfig,
+        id: ErlPort,
+        owner_pid: ErlPid,
+        handle: &tokio::runtime::Handle,
+        data_notify: Arc<Notify>,
+    ) -> Result<Self, std::io::Error> {
+        use std::io::{Error, ErrorKind};
+
+        if in_fd != 0 {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "open_port({fd, In, Out}): only In = 0 (inherited stdin) can be \
+                 wrapped without unsafe",
+            ));
+        }
+        let write: Box<dyn AsyncWrite + Send + Unpin> = match out_fd {
+            1 => Box::new(tokio::io::stdout()),
+            2 => Box::new(tokio::io::stderr()),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "open_port({fd, In, Out}): only Out = 1 (stdout) or 2 \
+                     (stderr) can be wrapped without unsafe",
+                ));
+            }
+        };
+        Ok(Self::open_fd_streams(
+            tokio::io::stdin(),
+            write,
+            config,
+            id,
+            owner_pid,
+            handle,
+            data_notify,
+        ))
     }
 
     /// Write bytes to the child's stdin.
@@ -832,8 +974,8 @@ fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exce
 /// `deliver_read_message` -- the packet mode is applied before
 /// delivery so each `{Port, {data, Bytes}}` message carries a
 /// single framed unit.
-async fn read_stdout_framed(
-    stdout: ChildStdout,
+async fn read_stdout_framed<R: AsyncRead + Unpin>(
+    stdout: R,
     mode: PacketMode,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
@@ -855,8 +997,8 @@ async fn read_stdout_framed(
 /// whatever the driver handed up.
 ///
 /// Fires `notify.notify_one()` after each successful send.
-async fn read_raw(
-    mut stdout: ChildStdout,
+async fn read_raw<R: AsyncRead + Unpin>(
+    mut stdout: R,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
@@ -916,8 +1058,8 @@ async fn read_stderr_raw(
 /// included in the delivered data.
 ///
 /// Fires `notify.notify_one()` after each successful send.
-async fn read_n_byte_prefix(
-    mut stdout: ChildStdout,
+async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
+    mut stdout: R,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
@@ -976,8 +1118,8 @@ async fn read_n_byte_prefix(
 /// states; `deliver_read_message` wraps each unit as `{eol | noeol, Line}`.
 ///
 /// Fires `notify.notify_one()` after each successful send.
-async fn read_lines(
-    mut stdout: ChildStdout,
+async fn read_lines<R: AsyncRead + Unpin>(
+    mut stdout: R,
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
@@ -1758,5 +1900,90 @@ mod tests {
             status_pos < exit_pos,
             "{{Port,{{exit_status,N}}}} must precede the exit signal, got {msgs:?}"
         );
+    }
+
+    /// Full `open_port({fd, In, Out}, [eof, binary])` round-trip over a pair of
+    /// OWNED OS pipes (no `unsafe`, no inherited-fd assumption): bytes written
+    /// to the `In` pipe arrive as `{Port, {data, _}}`, bytes the port writes go
+    /// out the `Out` pipe, and closing the `In` write-end delivers `{Port, eof}`
+    /// (the `eof` option keeps the port open instead of terminating it).
+    ///
+    /// This exercises the real reader task + channel + write path that
+    /// `Port::open_fd_streams` shares with spawn ports -- the same machinery the
+    /// integer-fd `Port::open_fd` resolver feeds with `tokio::io::stdin/stdout`
+    /// for the peer `{fd, 0, 1}` case.
+    #[test]
+    fn open_fd_streams_round_trips_over_owned_pipes() {
+        use tokio::net::unix::pipe;
+
+        let handle = local_handle();
+        let _enter = handle.enter();
+
+        // pipe_in:  test writes `feed_w` -> port reads `port_read`.
+        // pipe_out: port writes `port_write` -> test reads `out_r`.
+        let (feed_w, port_read) = pipe::pipe().expect("pipe_in");
+        let (port_write, mut out_r) = pipe::pipe().expect("pipe_out");
+
+        let config = PortConfig {
+            binary_mode: true,
+            eof: true,
+            ..Default::default()
+        };
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::open_fd_streams(
+            port_read,
+            Box::new(port_write),
+            &config,
+            make_port_id(50),
+            test_owner(),
+            &handle,
+            notify,
+        );
+
+        // 1. Feed bytes into the `In` pipe -> port delivers a Data message.
+        let mut feed_w = feed_w;
+        handle.block_on(async {
+            feed_w.write_all(b"ping\n").await.expect("feed write");
+            feed_w.flush().await.expect("feed flush");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+        let data = port.drain_messages().into_iter().find_map(|m| match m {
+            PortMessage::Data(b) => Some(b),
+            _ => None,
+        });
+        assert_eq!(
+            data.expect("fd port must deliver Data from the In pipe"),
+            b"ping\n",
+            "the In-pipe bytes must arrive as a Data message"
+        );
+
+        // 2. port_command/2 -> bytes go out the `Out` pipe.
+        port.write(b"pong\n").expect("fd port write must succeed");
+        let mut out_buf = vec![0u8; 5];
+        handle.block_on(async {
+            out_r.read_exact(&mut out_buf).await.expect("read Out pipe");
+        });
+        assert_eq!(
+            &out_buf, b"pong\n",
+            "port_command bytes must reach the Out pipe"
+        );
+
+        // 3. Close the In write-end -> EOF. With `eof: true` the port delivers
+        //    `{Port, eof}` and stays open (no terminating Exit signal).
+        drop(feed_w);
+        handle.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+        let msgs = port.drain_messages();
+        assert!(
+            msgs.iter().any(|m| matches!(m, PortMessage::Eof)),
+            "closing the In pipe with eof:true must deliver Eof, got {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, PortMessage::Exit(_))),
+            "eof:true must suppress the terminating Exit signal, got {msgs:?}"
+        );
+
+        port.close(&handle);
     }
 }

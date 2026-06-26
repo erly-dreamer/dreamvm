@@ -181,6 +181,28 @@ pub fn open_port(
         let port_id = table.register_ram_file(binary_mode, owner_pid);
         return Ok(Term::from(Port::new(port_id)));
     }
+    // `open_port({fd, In, Out}, Opts)`: a non-spawning port backed by ALREADY-
+    // open inherited descriptors -- `In` (read) and `Out` (write) -- NOT a
+    // spawned subprocess. The motivating consumer is `peer:io_server/0`, whose
+    // control channel is `open_port({fd, 0, 1}, [eof, binary])` over the VM's
+    // own stdin/stdout. Wire it into the same reader-task / channel machinery.
+    if let Some((in_fd, out_fd)) = fd_port_fds(&port_name) {
+        // Reuse the standard option parser for `eof` / `binary` / `{packet,
+        // N}` / `line`. An fd port has no executable, so program/args/tag are
+        // synthetic placeholders; the `Spawn` tag rejects `{args, _}`, which
+        // has no meaning for an fd port (matching OTP).
+        let config = parse_port_opts(
+            "fd".to_string(),
+            Vec::new(),
+            "fd".to_string(),
+            PortNameTag::Spawn,
+            opts,
+        )?;
+        let port_id = table
+            .open_fd_port(in_fd, out_fd, &config, owner_pid, handle)
+            .map_err(|_| badarg())?;
+        return Ok(Term::from(Port::new(port_id)));
+    }
     let (program, spawn_args, otp_name, name_tag) = parse_port_name(port_name)?;
     let config = parse_port_opts(program, spawn_args, otp_name, name_tag, opts)?;
     let port_id = table
@@ -272,6 +294,40 @@ fn is_ram_file_drv(port_name: &Term) -> bool {
         return false;
     }
     matches!(term_to_string(&elems[1]), Ok(cmd) if cmd == "ram_file_drv")
+}
+
+/// Recognise an `open_port({fd, In, Out}, _)` port name and extract the two
+/// inherited descriptors.
+///
+/// `{fd, In, Out}` is a 3-tuple (unlike the 2-tuple `{spawn, _}` /
+/// `{spawn_executable, _}` forms), so `parse_port_name` rejects it outright;
+/// this recognises it ahead of that path. `In` / `Out` are small integers.
+/// Returns `None` for any non-`fd` name or non-integer descriptor, letting the
+/// caller fall through to `parse_port_name` and raise the usual `badarg`.
+///
+/// OTP: `open_port({fd, In, Out}, Opts)` opens the `fd` driver over the two
+/// already-open descriptors (`erts/preloaded/src/erlang.erl` line 7960;
+/// `erts/emulator/sys/unix/sys_drivers.c` `fd_driver`).
+fn fd_port_fds(port_name: &Term) -> Option<(i64, i64)> {
+    let ReprView::Tuple(elems) = port_name.view() else {
+        return None;
+    };
+    if elems.len() != 3 {
+        return None;
+    }
+    let ReprView::Atom(tag) = elems[0].view() else {
+        return None;
+    };
+    if tag.atom().as_str() != "fd" {
+        return None;
+    }
+    let ReprView::Int(in_fd) = elems[1].view() else {
+        return None;
+    };
+    let ReprView::Int(out_fd) = elems[2].view() else {
+        return None;
+    };
+    Some((in_fd, out_fd))
 }
 
 /// Whether the `open_port` options list contains the bare `binary` atom.
@@ -1658,6 +1714,51 @@ mod tests {
         let spec = parse_trace_ip_drv_cmd("trace_ip_drv 4711 200 2").unwrap();
         assert_eq!(spec.port_no, 4711);
         assert_eq!(spec.queue_size, 200);
+    }
+
+    // ------------------------------------------------------------------
+    // fd port (open_port({fd, In, Out}, Opts)) recognition
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn fd_port_zero_one_opens_not_badarg() {
+        // `peer:io_server/0` opens `open_port({fd, 0, 1}, [eof, binary])` over
+        // the VM's OWN inherited stdin (fd 0) / stdout (fd 1). Before fd ports
+        // were modeled this returned `{error, badarg}` (parse_port_name only
+        // knew the 2-tuple `{spawn, _}` / `{spawn_executable, _}` forms), which
+        // is exactly what blocked the peer `standard_io` round-trip.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term::tuple(vec![atom_term("fd"), Term::int(0), Term::int(1)]);
+        let opts = build_list(vec![atom_term("eof"), atom_term("binary")]);
+        let result = open_port(port_name, opts, test_owner(), &mut table, &handle);
+        assert!(
+            result.is_ok(),
+            "open_port({{fd, 0, 1}}, [eof, binary]) must open a port, got {result:?}"
+        );
+        assert!(
+            matches!(result.unwrap().view(), ReprView::Port(_)),
+            "open_port({{fd, 0, 1}}, ...) must return a Port term"
+        );
+        assert_eq!(table.len(), 1, "the fd port must occupy a table slot");
+    }
+
+    #[test]
+    fn fd_port_unsupported_descriptor_is_badarg() {
+        // Only the inherited standard descriptors have a safe (no-`unsafe`)
+        // wrapper: In = 0 (stdin), Out = 1 (stdout) / 2 (stderr). An arbitrary
+        // descriptor by number cannot be wrapped without `unsafe` (FromRawFd),
+        // which this crate forbids, so it surfaces loudly as `badarg` rather
+        // than silently misbehaving.
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let port_name = Term::tuple(vec![atom_term("fd"), Term::int(7), Term::int(9)]);
+        let result = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle);
+        assert!(
+            result.is_err(),
+            "open_port({{fd, 7, 9}}, ...) must raise badarg (no safe wrapper)"
+        );
+        assert_eq!(table.len(), 0, "no slot must be consumed on the error path");
     }
 
     #[test]

@@ -206,6 +206,33 @@ impl PortTable {
         Ok(id)
     }
 
+    /// Open a non-spawning `open_port({fd, In, Out}, Opts)` port.
+    ///
+    /// Issues a fresh port ID, resolves the inherited descriptors `in_fd` /
+    /// `out_fd` to safe stdio handles (see [`Port::open_fd`]), and inserts the
+    /// resulting port into the SAME map as spawn ports -- so it reuses the
+    /// reader-drain, write, close, and owner-exit machinery unchanged.
+    ///
+    /// Returns `std::io::Error` (`ErrorKind::Unsupported`) for any descriptor
+    /// pair outside the safe standard set; the caller maps that to `badarg`.
+    ///
+    /// OTP: the `fd` driver (`erts/emulator/sys/unix/sys_drivers.c`).
+    pub fn open_fd_port(
+        &mut self,
+        in_fd: i64,
+        out_fd: i64,
+        config: &PortConfig,
+        owner_pid: ErlPid,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<ErlPort, std::io::Error> {
+        let id = self.id_gen.next();
+        let notify = Arc::clone(&self.data_notify);
+        let port = Port::open_fd(in_fd, out_fd, config, id.clone(), owner_pid, handle, notify)?;
+        let key = id.id();
+        self.ports.insert(key, port);
+        Ok(id)
+    }
+
     /// Register an IP-tracer port and return its fresh `ErlPort` identifier.
     ///
     /// `tracer` is a connected [`IpTracerPort`] (the framing engine + socket to
