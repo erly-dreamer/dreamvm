@@ -131,10 +131,18 @@ prune-worktrees-dry:
 # Presence/hot-reload over HTTPS) are `#[ignore]`d pending B1b application boot.
 acceptance:
     cargo build --release -p dreamvm-cli
+    # Recompile the acceptance app's prod ebin so the harness never boots a
+    # stale `.beam` (deps are the one-time `acceptance-fixtures` prereq; this
+    # `mix compile` is fast when up-to-date and needs no network). Without it,
+    # editing `phoenix_app/lib` without re-running `acceptance-fixtures` leaves
+    # the harness serving an old beam -- e.g. a new `handle_event` clause is
+    # absent, so the LV crashes FunctionClauseError and the test times out.
+    cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster -- --test-threads=1
     cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_wire -- --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_deep_wire -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 -- --test-threads=1
     # Daemon-spawn / OTP-oracle tests: gated #[ignore] in default cargo test to avoid
