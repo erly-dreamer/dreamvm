@@ -356,11 +356,6 @@ remaining work items.
   peer (a real `erl -name` node on a private EPMD) for the consumers that need a
   C BEAM oracle peer rather than two DREAM daemons (mnesia, user-`alias/1` 2-node
   differential).
-- **`mnesia_dist` 2-node daemon oracle -- clean-acceptance run owed.** The
-  `#[ignore]`-gated 2-node mnesia surface
-  (`crates/dreamvm-acceptance/tests/mnesia_dist.rs`, daemon-spawn) still needs a
-  clean-env `just acceptance` / `-- --ignored` run to confirm replication
-  end-to-end.
 - **Distributed-spawn residuals.**
   - **`erts_link_dist_insert` failure window** (degenerate race): OTP
     sends `link_exit_noconnection` if the dist-link insert fails on a
@@ -1173,17 +1168,19 @@ across other clusters. This section names them as a coherent set.
   deep recompile-and-compare (~one erlc per fixture, ~288) is too slow for `just
   gate`; only worth it as an opt-in `cargo xtask verify-fixtures-deep`. Revisit only
   if a real same-config byte drift is observed.
-- **`just acceptance` liveview reliability under accumulated local session state.**
-  `liveview_socket_join_render_and_event_diff` passes 16/16 ISOLATED at N=1/N=2 but
-  degrades to universal failure (`phx_join -> {"reason":"join crashed"}` +
-  `{:ssl_error,_,:closed}`) after a long multi-hour orchestration session, even on
-  origin code in fresh worktrees. The peer-child leak (now reaped by
-  `PeerChildReaper`) was necessary-not-sufficient: killing all stray daemons/epmd
-  does NOT restore it, so the root cause is a DEEPER resource degradation (candidates:
-  tmpfs pressure / fd exhaustion / a leftover socket or Phoenix-build artifact). This
-  BLOCKS local validation of any daemon-serve-loop change. Real fix: stronger
-  per-test teardown + a per-run fresh-tmp / global daemon sweep; meanwhile trust
-  liveview only on a fresh machine / CI.
+- **Embedded-OTP subprocess diff tests flake under heavy concurrent cargo-test
+  load.** The ~379MB embedded-OTP binary cold-boots per subprocess; under a heavy
+  parallel `cargo test --workspace` several race and one exceeds the harness ~30s
+  subprocess timeout -> killed -> EMPTY DREAM output -> "all keys DREAM-missing"
+  failures with a NON-deterministic victim across runs (each passes 1/1 in
+  isolation). Load artifact, not a behavioural break. Fix: serialize the
+  subprocess-heavy diff tests (or raise their timeout / speed embedded boot
+  further); meanwhile re-run any empty-output victim in isolation to confirm. NOTE:
+  the acceptance/liveview gate itself WORKS on a clean env (liveview_wire / cluster /
+  multi_peer_remote_monitor / mnesia_dist all green serialized) -- validate
+  daemon/acceptance changes serialized on a clean env, NOT under parallel load. The
+  remaining liveview gap is `liveview_deep_wire`'s 3 push_event/server-push-diff
+  tests timing out waiting for a WS frame.
 - **`loom` concurrency harnesses.** The full list and per-chunk
   mapping is governed by ADR 0014 / `multi-scheduler-runtime.md`
   ("loom concurrency-test DoD"): cross-scheduler MPSC inbox (FIFO +
