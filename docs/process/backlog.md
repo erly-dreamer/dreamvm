@@ -1085,9 +1085,20 @@ Items the design deliberately does NOT own (kept here):
   actual back-pressure instrumentation on the port + dist send paths
   (DREAM has no port back-pressure today, so the signal never fires).
   The live trigger pairs with ADR-0014 dist work.
-- **`system_profile` event hook points.** `runnable_procs`,
-  `scheduler` activity, `exclusive` mode. `ProcessStatus`
-  transitions exist; profiling channel hooks don't.
+- **`system_profile` residual emitters + async dispatch.** `runnable_procs` is
+  correct: an edge-triggered `{profile,Pid,active|inactive,Mfa,Ts}` fires on a TRUE
+  runnable<->non-runnable transition (a reduction-budget yield stays runnable and
+  emits nothing), gated cheap-when-off, matching OTP 29.0.1. OPEN: (1) `scheduler`
+  emits per reduction-slot, not on scheduler-thread sleep/wake -- needs the daemon
+  park/wake seam + an N=CPU active-scheduler count (substrate); (2) `runnable_ports`
+  + `exclusive` -- DREAM ports are host-driven I/O tasks (not reduction-scheduled),
+  and OTP's `exclusive` (a modifier marking a proc inactive during a synchronous
+  port call) has no analogue in DREAM's port-call model; substrate-gated; (3)
+  profile/system messages deliver SYNCHRONOUSLY (`deliver_external` wakes the target
+  inline) vs OTP's async system-message dispatcher (`enqueue_sys_msg_unlocked`
+  `SYS_MSG_TYPE_SYSPROF`) -- a self-profiling process that blocks on `receive`
+  self-wakes on its own profile message; the proper fix routes profile/system msgs
+  through an OTP-style async dispatcher.
 
 ## Rust-substrate OOM safety
 
