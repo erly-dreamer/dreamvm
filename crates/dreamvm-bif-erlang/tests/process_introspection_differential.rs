@@ -425,6 +425,39 @@ fn process_flag_message_queue_data_returns_prior() {
     assert_eq!(prior2, atom_term("off_heap"));
 }
 
+// OTP 29.0.1 probe (async_dist is OTP 26+; a valid flag must STORE + return the
+// prior bool, never raise):
+//   process_flag(async_dist, true)  -> false   (default)
+//   process_flag(async_dist, false) -> true
+#[test]
+fn process_flag_async_dist_returns_prior() {
+    let bt = ProcessBifTable::new();
+    let mut pt = make_table();
+    let p = spawn_in(&mut pt);
+
+    let prior1 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("async_dist"), atom_term("true")],
+        &mut pt,
+    )
+    .expect("process_flag async_dist true must not raise");
+    assert_eq!(prior1, atom_term("false"), "default async_dist is false");
+
+    let prior2 = call_proc(
+        &bt,
+        "process_flag",
+        2,
+        &p,
+        &[atom_term("async_dist"), atom_term("false")],
+        &mut pt,
+    )
+    .expect("process_flag async_dist false must not raise");
+    assert_eq!(prior2, atom_term("true"));
+}
+
 // OTP 29.0.1 probe: process_flag(fullsweep_after, 5) -> 65535 (default MAX_GEN_GCS).
 #[test]
 fn process_flag_fullsweep_after_default_is_65535() {

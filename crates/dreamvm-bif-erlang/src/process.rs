@@ -52,8 +52,9 @@
 //!   `erl_proc_sig_queue.h:180` -- `ERTS_SIG_Q_OP_DEMONITOR`.
 //! - `erlang:demonitor/2`: OTP `bif.c` `demonitor_2` -- with options
 //!   `[flush]` and/or `[info]`.
-//! - `erlang:process_flag/2`: OTP `bif.c` `process_flag_2`. Supports at least
-//!   `trap_exit` and `priority`; other flag names raise `badarg` with reason.
+//! - `erlang:process_flag/2`: OTP `bif.c` `process_flag_2`. Every valid flag
+//!   stores its value and returns the previous value; `badarg` only for an
+//!   invalid flag/value. See the `bif_process_flag` doc for the per-flag list.
 //!   `erl_process.h:1643` -- `F_TRAP_EXIT (1 << 22)`.
 //! - `erlang:process_info/2`: OTP `erl_bif_info.c` `process_info_2`. Keys
 //!   `messages`, `links`, `monitors`, `priority`, `trap_exit` implemented.
@@ -89,13 +90,13 @@
 //!   (populated by `Scheduler::register_module` / `Scheduler::ensure_module_loaded`
 //!   and installed on `ProcessTable` via `set_export_lookup`).
 //!
-//! - `process_flag/2` flags other than `trap_exit` and `priority` -- flags
-//!   `sensitive`, `fullsweep_after`, `min_heap_size`, `min_bin_vheap_size`,
-//!   `max_heap_size`, `message_queue_data`, `async_dist` are parsed but raise
-//!   `badarg` at v0.3. Engineering reason: each requires either GC heap policy
-//!   (v0.4 criterion benchmark pass per ADR 0009) or distribution awareness
-//!   (v0.5). `min_heap_size` is accepted (returns old value) since `ProcessFlags`
-//!   already carries it.
+//! - `process_flag/2` RUNTIME EFFECTS (not the BIF contract -- all flags below
+//!   store + return the prior value already): `priority` is stored but does not
+//!   yet drive priority-ordered scheduling, and `message_queue_data => off_heap`
+//!   is stored but the mailbox is not actually off-heaped. Honoring those
+//!   effects is separate larger work (multi-queue scheduler / off-heap mailbox)
+//!   tracked in the backlog; `sensitive` / `async_dist` are stored for honest
+//!   read-back with no functional effect yet.
 
 #![allow(clippy::too_many_arguments)]
 
@@ -4205,12 +4206,20 @@ fn bif_erts_internal_flush_monitor_messages(
 
 /// `erlang:process_flag/2` -- set a process flag.
 ///
-/// Supported flags at v0.3:
+/// Every valid flag STORES its value on the process and RETURNS THE PREVIOUS
+/// value; `badarg` is raised only for an invalid flag name or value (OTP
+/// contract). Supported flags:
 /// - `trap_exit` -- boolean; routes exit signals to mailbox.
-/// - `priority` -- `normal | high | low | max`; accepted, no scheduling effect.
-/// - `min_heap_size` -- integer; sets initial heap capacity.
-///
-/// All other flags raise `badarg`. The previous value of the flag is returned.
+/// - `priority` -- `normal | high | low | max`; stored (returns old). The
+///   scheduling EFFECT (priority-ordered run queues) is not yet honored.
+/// - `min_heap_size` / `min_bin_vheap_size` / `max_heap_size` /
+///   `fullsweep_after` -- GC heap policy; stored and wired to the heap.
+/// - `message_queue_data` -- `on_heap | off_heap`; stored (returns old). The
+///   off-heap mailbox EFFECT is not yet honored.
+/// - `async_dist` / `sensitive` -- boolean; stored for honest read-back (no
+///   functional effect yet).
+/// - `error_handler`, `save_calls`, `monitor_nodes` (+ `{monitor_nodes, _}`
+///   tuple form) -- see the arms below.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `process_flag_2`.
 /// `erl_process.h:1643` -- `F_TRAP_EXIT (1 << 22)`.
