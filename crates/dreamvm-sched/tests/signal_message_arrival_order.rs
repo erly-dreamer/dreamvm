@@ -1,0 +1,220 @@
+//! Arrival-order ordering between a deferred link-EXIT signal and a plain
+//! message for a NON-PARKED (Runnable/Running) target.
+//!
+//! # The invariant under test
+//!
+//! OTP keeps signals (link-EXIT, monitor-DOWN, ...) and ordinary messages in
+//! ONE arrival-ordered queue (`erl_proc_sig_queue.c`). When a non-message
+//! signal is folded into the message queue at the receiver's next receive, it
+//! is spliced in AT ITS ARRIVAL POSITION -- not appended to the tail
+//! (`convert_to_msg`: `*next_sig = msg` replaces the signal in place; the
+//! converted message inherits the signal's slot, and `mlenoffs` carries the
+//! count of messages that arrived after it). So a link-EXIT that ARRIVES
+//! before a later message is processed BEFORE that message.
+//!
+//! DREAM splits the inbound queue: plain messages land straight in the
+//! `Mailbox`, but typed signals sit in a separate per-process `SignalQueue`
+//! and are converted to a mailbox message only at the receiver's next
+//! `LoopRec` (`drain_signals`), where the converted message is APPENDED TO THE
+//! MAILBOX TAIL (`Process::push_with_token`). So a link-EXIT that arrives
+//! before a later message, but is drained after that message is already in the
+//! mailbox, is processed OUT of causal order: the later message is seen first.
+//!
+//! # Why NON-PARKED specifically
+//!
+//! The realistic consumer-facing case -- a parked (`Waiting`) trapping target
+//! (idle gen_servers / supervisors) -- is already fixed: `exit_process`
+//! converts a parked trapper's link-EXIT to a mailbox message in causal order
+//! at exit time (`dreamvm-process` `table.rs`, the `status == Waiting &&
+//! trap_exit` branch). The residual is the NON-PARKED (Runnable/Running)
+//! target, which still takes `exit_process`'s deferred `push_signal` path and
+//! drains the EXIT to the tail at its own next `LoopRec`.
+//!
+//! # The repro (run-queue order `[W, S, T]`)
+//!
+//! 1. T traps exits and is linked to W. T is Runnable but has NOT yet run
+//!    (so it is non-parked when W dies; the parked-case fix does not fire).
+//! 2. W exits abnormally -> a link-EXIT signal lands in T's signal queue
+//!    while T is Runnable (`exit_process` deferred path).
+//! 3. S then sends T a plain message M (lands directly in T's mailbox).
+//! 4. T runs: at `LoopRec` it drains the EXIT to the mailbox TAIL, behind M,
+//!    then matches the head -> sees M first.
+//!
+//! OTP order: `{'EXIT', W, crashed}` then M.
+//! DREAM order (today): M then `{'EXIT', W, crashed}` -- the bug.
+//!
+//! # Status: RED, tracked
+//!
+//! This test is `#[ignore]`d pending the structural fix (unify the mailbox and
+//! signal queue into one arrival-ordered queue, per
+//! `docs/design/signal-message-arrival-ordering.md`). It is committed RED so
+//! the divergence is pinned regardless of when the fix lands. Remove the
+//! `#[ignore]` when the unified-queue chunk lands.
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Register};
+use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_term::{ReprView, Term};
+
+/// Build a `DreamModule` that receives exactly one message and RETURNS it
+/// (so the scheduler's `Exited(_, _, value)` carries the first message the
+/// process actually consumed).
+///
+/// ```text
+/// Label(1)
+///   LoopRec { fail: Label(2), dst: X(0) }   <- peek; X(0) <- matched message
+///   RemoveMessage                            <- consume it
+///   Return                                   <- return X(0) (the message)
+/// Label(2)
+///   Wait { start: Label(1) }                 <- park if mailbox empty
+/// ```
+fn receive_return_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let mod_name = atom_table.intern("recv_return").expect("intern");
+    let func_name = atom_table.intern("run").expect("intern");
+
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::RemoveMessage,
+        Instruction::Return,
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+
+    (module, func_name)
+}
+
+// ---------------------------------------------------------------------------
+// Non-parked target: deferred link-EXIT must be seen BEFORE a later message.
+// ---------------------------------------------------------------------------
+#[test]
+#[ignore = "RED: residual arrival-order bug for non-parked targets; \
+            tracked by docs/design/signal-message-arrival-ordering.md"]
+fn nonparked_link_exit_before_later_message() {
+    let mut sched = make_scheduler();
+    let (t_module, run_idx) = receive_return_module(sched.atom_table());
+    let (w_module, _) = receive_return_module(sched.atom_table());
+
+    // T: the trapping target. Spawned FIRST so it is the run-queue head, but
+    // NOT run yet -- it must be non-parked (Runnable) when W dies.
+    let t = sched.spawn(
+        t_module,
+        EntryPoint {
+            function: run_idx.clone(),
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // W: the linked process that will die.
+    let w = sched.spawn(
+        w_module,
+        EntryPoint {
+            function: run_idx,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    // T traps exits, is linked to W, and is explicitly Runnable (non-parked).
+    {
+        let table = sched.process_table_mut();
+        let t_proc = table.get_mut(&t).expect("T in table");
+        t_proc.flags.trap_exit = true;
+        t_proc.links.insert(w.clone());
+        t_proc.status = ProcessStatus::Runnable;
+    }
+    // W's half of the link (so exit_process walks W -> T).
+    sched
+        .process_table_mut()
+        .get_mut(&w)
+        .expect("W in table")
+        .links
+        .insert(t.clone());
+
+    // Step 1 (W exits): the link-EXIT lands in T's signal queue. Because T is
+    // Runnable (not Waiting), exit_process takes the DEFERRED push_signal path
+    // -- the residual bug's code path -- rather than the parked-case fix.
+    let crashed = {
+        let idx = sched.atom_table().intern("crashed").expect("intern");
+        ExitReason::Abnormal(Term::atom_indexed(idx))
+    };
+    sched.process_table_mut().exit_process(&w, crashed);
+
+    // Step 2 (S sends T a message): M arrives in T's mailbox AFTER the EXIT.
+    let late_idx = sched.atom_table().intern("late_msg").expect("intern");
+    sched
+        .process_table_mut()
+        .get_mut(&t)
+        .expect("T in table")
+        .push_with_token(Term::atom_indexed(late_idx.clone()), None);
+
+    // Step 3 (T runs): drains the EXIT (-> mailbox tail, behind M in DREAM),
+    // then matches the mailbox head. The first message T consumes is the
+    // Exited return value.
+    let first = run_until_exit(&mut sched, &t);
+
+    // OTP: the link-EXIT arrived first, so the first message is
+    // `{'EXIT', W, crashed}`. DREAM today returns `late_msg` -- the bug.
+    match first.view() {
+        ReprView::Tuple(elems) if elems.len() == 3 => match elems[0].view() {
+            ReprView::Atom(a) => assert_eq!(
+                a.atom().as_str(),
+                "EXIT",
+                "first message must be the link-EXIT tuple (arrival order), \
+                 not the later `late_msg`; got first element {:?}",
+                elems[0]
+            ),
+            other => panic!("expected EXIT atom as tuple head, got {other:?}"),
+        },
+        other => panic!(
+            "first message must be `{{'EXIT', W, crashed}}` (the earlier-arriving \
+             signal), but DREAM delivered the later message first: {other:?}"
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn make_scheduler() -> Scheduler {
+    let atom_table = AtomTable::default();
+    let bif_table = BifTable::new();
+    Scheduler::new(atom_table, bif_table)
+}
+
+/// Run slots until `pid` exits; return its `X[0]` return value.
+fn run_until_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid) -> Term {
+    for _ in 0..64 {
+        match sched.run_one() {
+            RunResult::Exited(ref p, _, ref value) if p == pid => return value.clone(),
+            RunResult::Drained => panic!("scheduler drained before {pid:?} exited"),
+            _ => {}
+        }
+    }
+    panic!("{pid:?} did not exit within the slot budget");
+}
