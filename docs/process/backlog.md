@@ -795,7 +795,6 @@ Remaining residuals from the data-structure / encoding differential sweep:
   no-new-capability claim holds; the R-series positional handoff is
   correct for the single-distributed-app scope). See
   `docs/design/release-handling-and-dist-applications.md`.
-- **`code_change/3`** callback invocation in hot reload.
 - **`sys` module surface** -- verified loadable; pure-Erlang routes
   through gen_server system-message dispatch. Watch for
   `format_status/2` callback edge cases.
