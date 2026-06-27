@@ -54,7 +54,6 @@
 //! `docs/crates/dreamvm-process.md`.
 
 pub mod alias_registry;
-pub mod inbox;
 pub mod live_set;
 pub mod name_registry;
 mod pid_gen;
@@ -64,7 +63,6 @@ mod signals;
 mod table;
 
 pub use alias_registry::{AliasRegistry, SharedAliasRegistry};
-pub use inbox::{Inbox, InboxEntry};
 pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 pub use pid_gen::PidGenerator;

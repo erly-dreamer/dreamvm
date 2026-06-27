@@ -222,12 +222,12 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
                 )
             });
             assert_eq!(
-                b.inbox.message_len(),
+                b.mailbox.len(),
                 expected_len,
                 "oracle entry {:?}: mailbox_len expected {}, got {}; {}",
                 entry.name,
                 expected_len,
-                b.inbox.message_len(),
+                b.mailbox.len(),
                 entry.description
             );
         }
@@ -257,12 +257,12 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
                 )
             });
             assert_eq!(
-                b.inbox.message_len(),
+                b.mailbox.len(),
                 expected_len,
                 "oracle entry {:?}: mailbox_len expected {}, got {}; {}",
                 entry.name,
                 expected_len,
-                b.inbox.message_len(),
+                b.mailbox.len(),
                 entry.description
             );
         }
@@ -367,7 +367,7 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
                 entry.description
             );
             assert!(
-                b.inbox.message_is_empty(),
+                b.mailbox.is_empty(),
                 "oracle entry {:?}: a kill must NOT deliver an EXIT message; {}",
                 entry.name,
                 entry.description
@@ -405,12 +405,12 @@ fn run_entry(entry: &ProcessOracleEntry, at: &Arc<AtomTable>) {
                 )
             });
             assert_eq!(
-                b.inbox.message_len(),
+                b.mailbox.len(),
                 expected_len,
                 "oracle entry {:?}: mailbox_len expected {}, got {}; {}",
                 entry.name,
                 expected_len,
-                b.inbox.message_len(),
+                b.mailbox.len(),
                 entry.description
             );
         }

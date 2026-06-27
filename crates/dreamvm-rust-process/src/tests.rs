@@ -98,7 +98,7 @@ fn send_message_arrives_in_mailbox() {
     table.send(&pid, Term::from(99_i64));
     let proc = table.get(&pid).expect("pid must be in table");
     assert_eq!(
-        proc.inbox.message_len(),
+        proc.mailbox.len(),
         1,
         "one message must be in the mailbox after send"
     );

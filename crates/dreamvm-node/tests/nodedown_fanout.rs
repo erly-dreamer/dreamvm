@@ -181,7 +181,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     let msgs = proc_table
         .get(&subscriber)
         .expect("subscriber alive")
-        .inbox
+        .mailbox
         .peek_all();
     let got_nodedown = msgs.iter().any(|m| match m.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => {

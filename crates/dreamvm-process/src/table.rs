@@ -3061,7 +3061,7 @@ impl ProcessTable {
         if !self.is_alive(pid) {
             return false;
         }
-        !proc.inbox.pending_fatal_exit(proc.flags.trap_exit)
+        !proc.signal_queue.pending_fatal_exit(proc.flags.trap_exit)
     }
 
     /// Number of live processes.
@@ -3097,7 +3097,9 @@ impl ProcessTable {
     pub fn clear_all_seq_trace_tokens(&mut self) {
         for proc in self.processes.values_mut() {
             proc.flags.seq_trace_token = None;
-            proc.inbox.clear_message_tokens();
+            for slot in proc.mailbox_tokens.iter_mut() {
+                *slot = None;
+            }
         }
     }
 
@@ -3157,13 +3159,14 @@ impl ProcessTable {
     /// and is NOT counted in `forwarded`. Returns `(0, 0)` if `who` is not in
     /// the table.
     ///
-    /// # Token handling
+    /// # Token lockstep
     ///
-    /// The seq_trace token rides each `InboxEntry::Message`, so excising a
-    /// message in [`crate::inbox::Inbox::sweep`] excises its token with it --
-    /// there is no parallel queue to keep aligned (the prior `mailbox_tokens`
-    /// lockstep is retired). A `Forward` re-sends with no token, matching
-    /// `inet`'s plain-`!` re-send of buffered socket data.
+    /// The process keeps a `mailbox_tokens` queue positionally parallel to the
+    /// mailbox. [`dreamvm_mailbox::Mailbox::sweep`] reports each removal's
+    /// original index, so this method excises the matching token slots in
+    /// descending index order (later removals first) to avoid invalidating the
+    /// earlier indices. This preserves the `mailbox_tokens[i]` aligns-with
+    /// `mailbox[i]` invariant, the same discipline `flush_down_message` uses.
     ///
     /// # OTP reference
     ///
@@ -3180,11 +3183,19 @@ impl ProcessTable {
             return (0, 0);
         };
 
-        // Phase 1: iterate the message entries, excising Remove + Forward
-        // messages and keeping the rest in receive order. `Inbox::sweep` resets
-        // the save pointer and carries each message's token away with it, so no
-        // separate token-queue excision is needed.
-        let removed = proc.inbox.sweep(decide);
+        // Phase 1: iterate the mailbox, excising Remove + Forward messages and
+        // keeping the rest in receive order. `Mailbox::sweep` resets the save
+        // pointer; here we additionally keep the parallel token queue aligned.
+        let removed = proc.mailbox.sweep(decide);
+
+        // Excise the token slots at the same indices. Descending so each removal
+        // does not shift the indices of removals still pending.
+        for r in removed.iter().rev() {
+            // `remove` is a no-op (returns None) if the token queue is shorter
+            // than the index -- defensive against a queue drift bug, never
+            // expected in correct operation.
+            proc.mailbox_tokens.remove(r.index);
+        }
 
         // Collect the forward set before releasing the &mut borrow on `proc`,
         // so we can call `self.send` (which needs &mut self) for each.
@@ -3722,7 +3733,7 @@ impl ProcessTable {
     /// `erlang:demonitor/2` BIF, where the monitor entry is already gone).
     fn scrub_down(observer: &mut Process, monitor_ref: &ErlRef) {
         crate::signals::flush_down_message(observer, monitor_ref);
-        observer.inbox.flush_down_signal(monitor_ref);
+        observer.signal_queue.flush_down_signal(monitor_ref);
     }
 
     /// Flush any DOWN carrying `monitor_ref` from `observer`'s mailbox and
@@ -4613,7 +4624,7 @@ impl ProcessTable {
                 pid: format!("{}", proc.pid.inner()),
                 registered_name,
                 state: state.to_string(),
-                message_queue_len: proc.inbox.message_len() as u64,
+                message_queue_len: proc.mailbox.len() as u64,
                 spawned_as,
                 reductions: proc.reductions,
                 stack_heap_words,
@@ -5039,7 +5050,7 @@ mod tests {
         let mut t = table();
         let pid = t.spawn(SpawnOpts::default());
         let proc = t.get(&pid).unwrap();
-        assert!(proc.inbox.message_is_empty());
+        assert!(proc.mailbox.is_empty());
     }
 
     #[test]
@@ -5149,7 +5160,7 @@ mod tests {
         );
         let parent_proc = t.get(&parent).unwrap();
         assert_eq!(
-            parent_proc.inbox.message_len(),
+            parent_proc.mailbox.len(),
             1,
             "trapping parent must receive EXIT from fast-crashing linked child"
         );
@@ -5171,7 +5182,7 @@ mod tests {
         let ok = t.send(&pid, Term::from(42i64));
         assert!(ok);
         let proc = t.get(&pid).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1);
+        assert_eq!(proc.mailbox.len(), 1);
     }
 
     #[test]
@@ -5244,7 +5255,7 @@ mod tests {
         // Mailbox must be empty: the message was consumed by the slot.
         let proc = t.get(&target).unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            proc.mailbox.len(),
             0,
             "matched io_reply must NOT be pushed to the mailbox"
         );
@@ -5275,7 +5286,7 @@ mod tests {
         // Message must be in the mailbox (no waiter to consume it).
         let proc = t.get(&target).unwrap();
         assert_eq!(
-            proc.inbox.message_len(),
+            proc.mailbox.len(),
             1,
             "unmatched io_reply must be delivered to the mailbox"
         );
@@ -5372,7 +5383,7 @@ mod tests {
         // Message is in the owner's mailbox.
         let owner_proc = t.get(&owner).expect("owner must still exist");
         assert_eq!(
-            owner_proc.inbox.message_len(),
+            owner_proc.mailbox.len(),
             1,
             "message must arrive in mailbox"
         );
@@ -5469,7 +5480,7 @@ mod tests {
         );
         let owner_proc = t.get(&owner).expect("owner must still exist");
         assert_eq!(
-            owner_proc.inbox.message_len(),
+            owner_proc.mailbox.len(),
             1,
             "the reply must land in the owner's mailbox"
         );
@@ -5560,7 +5571,7 @@ mod tests {
         );
         let target_proc = t.get(&target).expect("target must still exist");
         assert_eq!(
-            target_proc.inbox.message_len(),
+            target_proc.mailbox.len(),
             1,
             "message must land in the target's mailbox, not be dropped"
         );
@@ -5661,12 +5672,12 @@ mod tests {
             "a local owner pid (any creation) routes locally, never via dist"
         );
         assert_eq!(
-            t.get(&owner).expect("owner alive").inbox.message_len(),
+            t.get(&owner).expect("owner alive").mailbox.len(),
             1,
             "the message must land in the OWNER's mailbox"
         );
         assert_eq!(
-            t.get(&caller).expect("caller alive").inbox.message_len(),
+            t.get(&caller).expect("caller alive").mailbox.len(),
             0,
             "the message must NOT land in the caller's own mailbox (calling_self)"
         );
@@ -5821,13 +5832,13 @@ mod tests {
         // observer's next `LoopRec`. Verify the queue depth.
         let obs = t.get(&observer).unwrap();
         assert_eq!(
-            obs.inbox.signal_len(),
+            obs.signal_queue.len(),
             2,
             "both monitors must fire a Signal::Down on target exit"
         );
         // Mailbox is still empty at this point (conversion happens at drain).
         assert_eq!(
-            obs.inbox.message_len(),
+            obs.mailbox.len(),
             0,
             "DOWN goes via signal queue, not directly to mailbox"
         );
@@ -5866,12 +5877,12 @@ mod tests {
         // the observer's signal queue (not the mailbox directly).
         t.exit_process(&target, ExitReason::Abnormal(Term::from(99i64)));
         assert_eq!(
-            t.get(&observer).unwrap().inbox.signal_len(),
+            t.get(&observer).unwrap().signal_queue.len(),
             1,
             "observer must have a Signal::Down in its signal queue when target exits"
         );
         assert_eq!(
-            t.get(&observer).unwrap().inbox.message_len(),
+            t.get(&observer).unwrap().mailbox.len(),
             0,
             "DOWN is in the signal queue, not the mailbox yet"
         );
@@ -5887,12 +5898,12 @@ mod tests {
             "monitors_out must be cleared on the dead-target path"
         );
         assert_eq!(
-            t.get(&observer).unwrap().inbox.signal_len(),
+            t.get(&observer).unwrap().signal_queue.len(),
             0,
             "Signal::Down must be scrubbed from the signal queue by flush"
         );
         assert_eq!(
-            t.get(&observer).unwrap().inbox.message_len(),
+            t.get(&observer).unwrap().mailbox.len(),
             0,
             "mailbox must also be clean after flush"
         );
@@ -5941,7 +5952,7 @@ mod tests {
             obs.monitors_out.remove(&r);
         }
         assert_eq!(
-            t.get(&observer).unwrap().inbox.message_len(),
+            t.get(&observer).unwrap().mailbox.len(),
             1,
             "precondition: the fired monitor's DOWN sits in the observer's mailbox"
         );
@@ -5955,7 +5966,7 @@ mod tests {
         t.flush_down(&observer, &r);
 
         assert_eq!(
-            t.get(&observer).unwrap().inbox.message_len(),
+            t.get(&observer).unwrap().mailbox.len(),
             0,
             "demonitor(Ref, [flush]) must scrub a fired monitor's DOWN from the \
              mailbox -- otherwise it leaks to the next receive as an unexpected \
@@ -6172,7 +6183,7 @@ mod tests {
         assert!(!died, "trap_exit process must not die on a link exit");
         let b_proc = t.get(&b).unwrap();
         assert_eq!(
-            b_proc.inbox.message_len(),
+            b_proc.mailbox.len(),
             1,
             "trap_exit process must receive EXIT message"
         );
@@ -6199,12 +6210,12 @@ mod tests {
         {
             let obs_proc = t.get(&observer).unwrap();
             assert_eq!(
-                obs_proc.inbox.signal_len(),
+                obs_proc.signal_queue.len(),
                 1,
                 "observer must have a Signal::Down in its signal queue"
             );
             assert_eq!(
-                obs_proc.inbox.message_len(),
+                obs_proc.mailbox.len(),
                 0,
                 "mailbox is empty before the signal is drained"
             );
@@ -6235,11 +6246,7 @@ mod tests {
 
         assert!(t.contains(&target), "target must survive observer's exit");
         let tgt = t.get(&target).unwrap();
-        assert_eq!(
-            tgt.inbox.message_len(),
-            0,
-            "target must receive no messages"
-        );
+        assert_eq!(tgt.mailbox.len(), 0, "target must receive no messages");
     }
 
     #[test]
@@ -6595,7 +6602,7 @@ mod tests {
             "with trap_exit set, the EXIT must convert to a message"
         );
         assert_eq!(
-            t.get(&p).unwrap().inbox.message_len(),
+            t.get(&p).unwrap().mailbox.len(),
             1,
             "P (now trapping) must receive {{'EXIT', Q, Reason}}"
         );
@@ -6783,7 +6790,7 @@ mod tests {
         );
         assert_eq!(proc.receive_timer, None, "fired timer ref must be cleared");
         assert!(
-            proc.inbox.message_is_empty(),
+            proc.mailbox.is_empty(),
             "a receive-after timeout must NOT deliver a mailbox message"
         );
 
@@ -7374,7 +7381,7 @@ mod tests {
         // The message landed in B's mailbox after B's drain, and B queued the
         // wakeup so the scheduler would unpark a parked receiver.
         let proc = sched_b.get(&receiver).expect("receiver lives on B");
-        assert_eq!(proc.inbox.peek_all(), vec![msg], "message must land on B");
+        assert_eq!(proc.mailbox.peek_all(), vec![msg], "message must land on B");
         assert_eq!(
             sched_b.pending_wakeups,
             vec![receiver],
@@ -7440,7 +7447,7 @@ mod tests {
         assert!(thief.owns(&p), "installed process joins the thief");
         let proc = thief.get(&p).expect("P on thief");
         assert_eq!(
-            proc.inbox.peek_all(),
+            proc.mailbox.peek_all(),
             vec![Term::from(99i64)],
             "the mailbox moves with the record verbatim"
         );
@@ -7455,7 +7462,7 @@ mod tests {
     fn mailbox_ints(t: &ProcessTable, pid: &ErlPid) -> Vec<i64> {
         t.get(pid)
             .expect("process present")
-            .inbox
+            .mailbox
             .peek_all()
             .iter()
             .map(|term| match term.view() {
@@ -7610,27 +7617,28 @@ mod tests {
     }
 
     #[test]
-    fn sweep_self_mailbox_carries_tokens_with_their_messages() {
-        // The seq_trace token now rides each `InboxEntry::Message`, so a sweep
-        // that removes messages excises their tokens with them and leaves the
-        // surviving messages' tokens intact. The prior positional
-        // `mailbox_tokens` lockstep is retired; a desync is structurally
-        // impossible. Attach a distinguishing token to the message that
-        // survives and confirm it is still attached after the sweep.
+    fn sweep_self_mailbox_keeps_token_queue_in_lockstep() {
+        // The mailbox has a positionally-parallel `mailbox_tokens` queue. A
+        // sweep that removes messages must excise the matching token slots so
+        // the `mailbox_tokens.len() == mailbox.len()` invariant survives -- a
+        // desync would mis-attribute seq_trace tokens to the wrong message.
+        //
+        // The default `send` path pushes a `None` token per message, so after a
+        // Remove sweep the two queues must have equal, reduced lengths.
         let mut t = table();
         let p = t.spawn(SpawnOpts::default());
-        {
-            let proc = t.get_mut(&p).expect("present");
-            for n in [1, 2, 3, 4] {
-                let token = (n == 2).then(|| crate::process::SeqTraceToken {
-                    label: Term::int(99),
-                    ..crate::process::SeqTraceToken::default()
-                });
-                proc.push_with_token(Term::from(n as i64), token);
-            }
+        for n in [1, 2, 3, 4] {
+            t.send(&p, Term::from(n as i64));
         }
 
-        // Remove the first and third messages.
+        let proc_before = t.get(&p).expect("present");
+        assert_eq!(
+            proc_before.mailbox.len(),
+            proc_before.mailbox_tokens.len(),
+            "queues start in lockstep"
+        );
+
+        // Remove the first and third messages (indices 0 and 2).
         t.sweep_self_mailbox(&p, |term| match term.view() {
             ReprView::Int(1) | ReprView::Int(3) => SweepAction::Remove,
             _ => SweepAction::Keep,
@@ -7638,28 +7646,14 @@ mod tests {
 
         let proc_after = t.get(&p).expect("present");
         assert_eq!(
-            proc_after.inbox.message_len(),
+            proc_after.mailbox.len(),
             2,
             "two messages survive (2 and 4)"
         );
-        // Message 2 is now the 0th surviving message and keeps its token.
-        let tok = proc_after
-            .inbox
-            .message_token(0)
-            .expect("a 0th surviving message");
         assert_eq!(
-            tok.expect("token travelled with its message").label,
-            Term::int(99),
-            "the surviving message keeps its own token across the sweep"
-        );
-        // Message 4 (1st surviving) never carried a token.
-        assert!(
-            proc_after
-                .inbox
-                .message_token(1)
-                .expect("a 1st surviving message")
-                .is_none(),
-            "an untokened message stays untokened"
+            proc_after.mailbox.len(),
+            proc_after.mailbox_tokens.len(),
+            "token queue stays positionally aligned with the mailbox after a sweep"
         );
     }
 

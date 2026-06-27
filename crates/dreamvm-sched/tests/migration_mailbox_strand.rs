@@ -193,7 +193,7 @@ fn reply_send_racing_ahead_of_migrate_handoff_is_not_stranded() {
         .expect("P must live on the thief after the handoff installs");
 
     let msgs: Vec<i64> = proc
-        .inbox
+        .mailbox
         .peek_all()
         .iter()
         .map(|m| match m.view() {
@@ -271,7 +271,7 @@ fn reply_send_buffered_across_passes_until_migrate_installs() {
         .get(&p)
         .expect("P installed on the thief");
     let msgs: Vec<i64> = proc
-        .inbox
+        .mailbox
         .peek_all()
         .iter()
         .map(|m| match m.view() {

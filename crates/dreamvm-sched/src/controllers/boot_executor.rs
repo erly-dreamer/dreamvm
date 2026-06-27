@@ -1092,9 +1092,7 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                         scheduler
                             .process_table()
                             .get(pid)
-                            .map(|p| {
-                                p.status == ProcessStatus::Waiting && !p.inbox.message_is_empty()
-                            })
+                            .map(|p| p.status == ProcessStatus::Waiting && !p.mailbox.is_empty())
                             .unwrap_or(false)
                     })
                     .collect();

@@ -339,7 +339,7 @@ impl DreamConformance {
                     let Some(proc) = table.get_mut(&pid) else {
                         break;
                     };
-                    match proc.inbox.try_receive(|_| true) {
+                    match proc.mailbox.try_receive(|_| true) {
                         RecvResult::Consumed(t) => t,
                         _ => break,
                     }

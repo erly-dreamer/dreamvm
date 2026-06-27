@@ -4248,7 +4248,7 @@ mod tests {
         table: &mut dreamvm_process::ProcessTable,
         tracer: &erly_symbols::Pid,
     ) -> Option<Term> {
-        let msg = table.get(tracer)?.inbox.peek_current().cloned()?;
+        let msg = table.get(tracer)?.mailbox.peek_current().cloned()?;
         table.get_mut(tracer)?.consume_current_message_token();
         Some(msg)
     }

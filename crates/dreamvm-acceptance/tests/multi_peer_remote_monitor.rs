@@ -186,7 +186,7 @@ impl MonitorNode {
     fn pending_signal_count(&self, pid: &ErlPid) -> usize {
         self.proc_table
             .get(pid)
-            .map(|proc| proc.inbox.signal_len())
+            .map(|proc| proc.signal_queue.len())
             .unwrap_or(0)
     }
 

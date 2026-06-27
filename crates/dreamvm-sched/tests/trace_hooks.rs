@@ -556,7 +556,7 @@ fn gc_trace_start_emitted_before_end() {
         .process_table()
         .get(&tracer_pid)
         .expect("tracer exists")
-        .inbox
+        .mailbox
         .peek_all();
 
     // Must have received at least gc_minor_start + gc_minor_end.

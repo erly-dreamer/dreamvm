@@ -602,7 +602,7 @@ async fn real_cbeam_initiates_to_dream_acceptor() {
     // The message must be `{ping, 'dream_acc_initiator@127.0.0.1'}` -- the C
     // node's `node()` atom, proving DREAM decoded C BEAM's REG_SEND ETF payload.
     let proc = proc_table.get(&target_pid).expect("target still alive");
-    let msgs = proc.inbox.peek_all();
+    let msgs = proc.mailbox.peek_all();
     assert!(
         !msgs.is_empty(),
         "the routed REG_SEND must land in the mailbox"

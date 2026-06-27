@@ -4183,10 +4183,10 @@ fn bif_erts_internal_flush_monitor_messages(
         // Multi=true: drain all matches in a loop.
         // After each consume, save_ptr resets to 0 so the next
         // try_receive rescans from the head -- correct for multiple DOWNs.
-        while let RecvResult::Consumed(_) = proc.inbox.try_receive(is_match) {}
+        while let RecvResult::Consumed(_) = proc.mailbox.try_receive(is_match) {}
     } else {
         // Multi=false: drain at most one match.
-        proc.inbox.try_receive(is_match);
+        proc.mailbox.try_receive(is_match);
     }
 
     // Reset save_ptr after the flush scan unconditionally.
@@ -4195,7 +4195,7 @@ fn bif_erts_internal_flush_monitor_messages(
     // the no-match arm, which calls `erts_msgq_set_save_first` (save_ptr=0).
     // DREAM mirrors this: the flush BIF always leaves save_ptr at 0 so the
     // process's next `receive` rescans from the head of the remaining queue.
-    proc.inbox.reset_save();
+    proc.mailbox.reset_save();
 
     Ok(reply)
 }
@@ -4872,7 +4872,7 @@ fn bif_process_info(
         // Return list of messages in the mailbox.
         // `Mailbox::iter` or collecting via a drain/restore would be ideal;
         // at v0.3 we can peek without drain.
-        let msgs: Vec<Term> = proc.inbox.peek_all();
+        let msgs: Vec<Term> = proc.mailbox.peek_all();
         let list = terms_to_list(msgs);
         Ok(Term::tuple(vec![key, list]))
     } else if is_atom_named(&key, "links") {
@@ -4962,7 +4962,7 @@ fn bif_process_info(
     } else if is_atom_named(&key, "message_queue_len") {
         // OTP: returns `{message_queue_len, N}` -- count of messages in the
         // mailbox. Used by OTP introspection and system_monitor.
-        let count = proc.inbox.message_len() as i64;
+        let count = proc.mailbox.len() as i64;
         Ok(Term::tuple(vec![key, Term::int(count)]))
     } else if is_atom_named(&key, "current_stacktrace") {
         // Reached only for a *cross-process* target -- the `self()` case is
@@ -5091,7 +5091,7 @@ fn bif_process_info(
         // `erts_process_memory(rp, 0)`.
         const WORD_BYTES: usize = 8;
         let heap_bytes = (proc.heap.young_limit() + proc.heap.old_limit()) * WORD_BYTES;
-        let mailbox_bytes = proc.inbox.message_len() * WORD_BYTES;
+        let mailbox_bytes = proc.mailbox.len() * WORD_BYTES;
         let total_bytes = (heap_bytes + mailbox_bytes) as i64;
         Ok(Term::tuple(vec![key, Term::int(total_bytes)]))
     } else if is_atom_named(&key, "garbage_collection") {
@@ -8431,7 +8431,7 @@ fn bif_erts_internal_request_system_task_3(
 
     // Dead target: return ok immediately (OTP no-op semantics).
     if let Some(proc) = table.get_mut(&target) {
-        proc.inbox.push_signal(dreamvm_process::Signal::SystemTask {
+        proc.signal_queue.push(dreamvm_process::Signal::SystemTask {
             request_id,
             requester: caller.clone(),
             kind,
@@ -8485,7 +8485,7 @@ fn bif_erts_internal_request_system_task_4(
 
     // Dead target: return ok immediately (OTP no-op semantics).
     if let Some(proc) = table.get_mut(&target) {
-        proc.inbox.push_signal(dreamvm_process::Signal::SystemTask {
+        proc.signal_queue.push(dreamvm_process::Signal::SystemTask {
             request_id,
             requester,
             kind,
@@ -11098,7 +11098,7 @@ mod tests {
         assert_eq!(result, msg, "send/2 must return the message");
 
         let proc = pt.get(&target_erl_pid).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1, "mailbox must have the message");
+        assert_eq!(proc.mailbox.len(), 1, "mailbox must have the message");
     }
 
     #[test]
@@ -11240,7 +11240,7 @@ mod tests {
             pending.is_empty(),
             "local {{Name, Node}} must route locally"
         );
-        assert_eq!(pt.get(&target_erl).unwrap().inbox.message_len(), 1);
+        assert_eq!(pt.get(&target_erl).unwrap().mailbox.len(), 1);
     }
 
     // -----------------------------------------------------------------------
@@ -11260,7 +11260,7 @@ mod tests {
 
         let result = bif_send_3_inner(&caller, target_term, msg.clone(), opts, &mut pt).unwrap();
         assert!(is_atom_named(&result, "ok"), "send/3 must return ok");
-        assert_eq!(pt.get(&target_erl).unwrap().inbox.message_len(), 1);
+        assert_eq!(pt.get(&target_erl).unwrap().mailbox.len(), 1);
     }
 
     #[test]
@@ -11677,14 +11677,14 @@ mod tests {
         // First call queued one signal. Drain the target's queue length.
         let sig_count_after_first = {
             let tgt = pt.get(&b_erl).unwrap();
-            tgt.inbox.signal_len()
+            tgt.signal_queue.len()
         };
 
         // Second unlink while first is pending: must not queue another signal.
         bif_unlink_inner(&a, b_term, &mut pt).unwrap();
         let sig_count_after_second = {
             let tgt = pt.get(&b_erl).unwrap();
-            tgt.inbox.signal_len()
+            tgt.signal_queue.len()
         };
         assert_eq!(
             sig_count_after_first, sig_count_after_second,
@@ -12098,7 +12098,7 @@ mod tests {
         // dist machinery deliver the DOWN asynchronously (connect, then exit /
         // noconnection). An immediate DOWN here would be a divergence.
         assert_eq!(
-            caller_proc.inbox.message_len(),
+            caller_proc.mailbox.len(),
             0,
             "a remote name monitor must not deliver an immediate DOWN"
         );
@@ -12121,7 +12121,7 @@ mod tests {
 
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert_eq!(
-            caller_proc.inbox.message_len(),
+            caller_proc.mailbox.len(),
             0,
             "monitor(process, self()) must not deliver an immediate DOWN"
         );
@@ -12158,7 +12158,7 @@ mod tests {
         // Caller must have a DOWN in its mailbox.
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert_eq!(
-            caller_proc.inbox.message_len(),
+            caller_proc.mailbox.len(),
             1,
             "dead-target monitor must deliver immediate DOWN to caller"
         );
@@ -12168,7 +12168,7 @@ mod tests {
     /// Object, Reason}` message in a process's mailbox.
     fn sole_down_object(pt: &ProcessTable, pid: &ErlPid) -> Term {
         let proc = pt.get(pid).expect("process exists");
-        let msgs = proc.inbox.peek_all();
+        let msgs = proc.mailbox.peek_all();
         assert_eq!(msgs.len(), 1, "expected exactly one DOWN message");
         let ReprView::Tuple(elems) = msgs[0].view() else {
             panic!("DOWN message must be a tuple, got {:?}", msgs[0]);
@@ -12755,7 +12755,7 @@ mod tests {
 
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert_eq!(
-            caller_proc.inbox.message_len(),
+            caller_proc.mailbox.len(),
             1,
             "Exiting-target monitor must deliver immediate DOWN to caller"
         );
@@ -13532,7 +13532,7 @@ mod tests {
 
         // The caller's mailbox must hold {cancel_timer, Ref, false}.
         let proc = pt.get(&caller_pid).expect("caller live");
-        let msgs = proc.inbox.peek_all();
+        let msgs = proc.mailbox.peek_all();
         let msg = msgs
             .first()
             .expect("async+info must deliver an info message");
@@ -13574,7 +13574,7 @@ mod tests {
         assert!(is_atom_named(&result, "ok"));
         let proc = pt.get(&caller_pid).expect("caller live");
         assert_eq!(
-            proc.inbox.message_len(),
+            proc.mailbox.len(),
             0,
             "{{info, false}} must suppress the info message"
         );
@@ -15310,7 +15310,7 @@ mod tests {
 
         // Message must be in the owner's mailbox.
         let owner_proc = pt.get(&owner_erl).unwrap();
-        let mailbox_msgs = owner_proc.inbox.peek_all();
+        let mailbox_msgs = owner_proc.mailbox.peek_all();
         assert_eq!(
             mailbox_msgs.len(),
             1,
@@ -15346,7 +15346,7 @@ mod tests {
         // Owner's mailbox must be empty.
         let owner_proc = pt.get(&owner_erl).unwrap();
         assert!(
-            owner_proc.inbox.message_is_empty(),
+            owner_proc.mailbox.is_empty(),
             "send to unaliased ref must not deliver"
         );
     }
@@ -15425,7 +15425,7 @@ mod tests {
     /// process's mailbox.
     fn sole_down_tag(pt: &ProcessTable, pid: &ErlPid) -> Term {
         let proc = pt.get(pid).expect("process exists");
-        let msgs = proc.inbox.peek_all();
+        let msgs = proc.mailbox.peek_all();
         assert_eq!(msgs.len(), 1, "expected exactly one DOWN message");
         let ReprView::Tuple(elems) = msgs[0].view() else {
             panic!("DOWN message must be a tuple, got {:?}", msgs[0]);
@@ -15509,7 +15509,7 @@ mod tests {
         // asserts the default `'DOWN'` first element, which a tagged DOWN does
         // not carry.
         let proc = pt.get(&caller_erl).expect("caller exists");
-        let msgs = proc.inbox.peek_all();
+        let msgs = proc.mailbox.peek_all();
         assert_eq!(msgs.len(), 1, "expected exactly one DOWN message");
         let ReprView::Tuple(elems) = msgs[0].view() else {
             panic!("DOWN message must be a tuple, got {:?}", msgs[0]);
@@ -15937,7 +15937,7 @@ mod tests {
         // The target's signal queue must have exactly one pending signal.
         let target_proc = pt.get(&target_erl).unwrap();
         assert_eq!(
-            target_proc.inbox.signal_len(),
+            target_proc.signal_queue.len(),
             1,
             "target must have exactly one pending SystemTask signal"
         );
@@ -16048,7 +16048,7 @@ mod tests {
         );
         // Target has the signal.
         assert_eq!(
-            pt.get(&target_erl).unwrap().inbox.signal_len(),
+            pt.get(&target_erl).unwrap().signal_queue.len(),
             1,
             "target must have one pending SystemTask signal"
         );
@@ -16566,7 +16566,7 @@ mod tests {
         assert_eq!(result, cached_atom!("ok"), "must return ok");
 
         // Caller's mailbox must contain {Ref, true}.
-        let messages = pt.get(&caller_erl).unwrap().inbox.peek_all();
+        let messages = pt.get(&caller_erl).unwrap().mailbox.peek_all();
         assert_eq!(messages.len(), 1, "mailbox must have exactly one message");
         let msg = &messages[0];
         if let ReprView::Tuple(elems) = msg.view() {
@@ -16604,7 +16604,7 @@ mod tests {
                 .expect("must not raise");
         assert_eq!(result, cached_atom!("ok"));
 
-        let messages = pt.get(&caller_erl).unwrap().inbox.peek_all();
+        let messages = pt.get(&caller_erl).unwrap().mailbox.peek_all();
         assert_eq!(messages.len(), 1);
         let msg = &messages[0];
         if let ReprView::Tuple(elems) = msg.view() {
@@ -16908,15 +16908,11 @@ mod tests {
         // The caller's mailbox holds the success spawn_reply, ref-correlated.
         let caller_proc = pt.get(caller.inner()).expect("caller present");
         assert_eq!(
-            caller_proc.inbox.message_len(),
+            caller_proc.mailbox.len(),
             1,
             "the success spawn_reply must be delivered to the caller"
         );
-        let msg = caller_proc
-            .inbox
-            .message_iter()
-            .next()
-            .expect("one message");
+        let msg = caller_proc.mailbox.iter().next().expect("one message");
         let ReprView::Tuple(elems) = msg.view() else {
             panic!("spawn_reply must be a tuple, got {msg:?}");
         };
@@ -16970,7 +16966,7 @@ mod tests {
 
         let caller_proc = pt.get(caller.inner()).expect("caller present");
         assert_eq!(
-            caller_proc.inbox.message_len(),
+            caller_proc.mailbox.len(),
             0,
             "{{reply, no}} must suppress the success spawn_reply"
         );
@@ -17007,11 +17003,7 @@ mod tests {
         let (req, caller) = local_spawn_request(&at, &mut pt, opts);
 
         let caller_proc = pt.get(caller.inner()).expect("caller present");
-        let msg = caller_proc
-            .inbox
-            .message_iter()
-            .next()
-            .expect("one message");
+        let msg = caller_proc.mailbox.iter().next().expect("one message");
         let ReprView::Tuple(elems) = msg.view() else {
             panic!("spawn_reply must be a tuple, got {msg:?}");
         };
@@ -17044,7 +17036,7 @@ mod tests {
 
         let caller_proc = pt.get(caller.inner()).expect("caller present");
         assert_eq!(
-            caller_proc.inbox.message_len(),
+            caller_proc.mailbox.len(),
             1,
             "{{reply, success_only}} must still deliver the success spawn_reply"
         );
@@ -17071,7 +17063,7 @@ mod tests {
 
         let caller_proc = pt.get(caller.inner()).expect("caller present");
         assert_eq!(
-            caller_proc.inbox.message_len(),
+            caller_proc.mailbox.len(),
             0,
             "{{reply, error_only}} must suppress the success spawn_reply"
         );

@@ -48,6 +48,7 @@ use std::sync::OnceLock;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_gc::ForceCloseResourceDropHook;
+use dreamvm_mailbox::Mailbox;
 use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
 use erly_symbols::Ref as ErlRef;
 
@@ -305,7 +306,7 @@ impl SignalDispatch {
             // queue and the outer signal queue for matching DOWN signals.
             // DREAM mirrors this by scrubbing both storage locations.
             flush_down_message(observer, monitor_ref);
-            observer.inbox.flush_down_signal(monitor_ref);
+            observer.signal_queue.flush_down_signal(monitor_ref);
         }
     }
 
@@ -588,14 +589,30 @@ impl SignalDispatch {
 /// paths -- a dead target has already queued the DOWN, and the post-reply
 /// `gen_server:call` demonitor must scrub it.
 pub(crate) fn flush_down_message(proc: &mut Process, target_ref: &ErlRef) {
-    // Remove the first matching DOWN message in arrival order. The token rides
-    // the message entry, so it is excised with the message -- no parallel queue
-    // to keep in sync. System-generated DOWN messages never carry a seq_trace
-    // token anyway. The save pointer is reset (full-queue scan), matching the
-    // prior drain-and-rebuild.
+    // Scan the entire mailbox (save-pointer bypass via a full scan).
+    // `Mailbox::drain` takes ownership; swap with a fresh mailbox and token
+    // queue, drain, filter, and re-push into the originals.
+    //
+    // The token queue must be kept in sync with the mailbox: when we drop a
+    // DOWN message we also drop the corresponding (always None) token entry.
+    // System-generated DOWN messages never carry a seq_trace token, but the
+    // positional invariant between `mailbox` and `mailbox_tokens` must hold.
     let target_down = Ref::new(target_ref.clone());
-    proc.inbox
-        .flush_first_matching_message(|msg| is_down_for_ref(msg, &target_down));
+    let mut found = false;
+    let old_mailbox = std::mem::replace(&mut proc.mailbox, Mailbox::new());
+    let old_tokens = std::mem::take(&mut proc.mailbox_tokens);
+    for (msg, tok) in old_mailbox.drain().zip(old_tokens) {
+        if !found && is_down_for_ref(&msg, &target_down) {
+            // Drop the first matching DOWN message (and its token slot).
+            found = true;
+            continue;
+        }
+        // Unbox the token: the parallel queue stores `Option<Box<..>>` but
+        // `push_with_token` takes an owned `Option<SeqTraceToken>` and re-boxes
+        // on the way back in. Re-push order is preserved, so the lockstep
+        // invariant (token[i] aligns with mailbox[i]) holds.
+        proc.push_with_token(msg, tok.map(|boxed| *boxed));
+    }
 }
 
 /// Cached `AtomIndex` for the atom `"DOWN"`.
@@ -843,7 +860,7 @@ mod tests {
     fn send_enqueues_into_target_mailbox() {
         let mut target = make_process();
         SignalDispatch::send(&mut target, Term::from(42i64));
-        assert_eq!(target.inbox.message_len(), 1);
+        assert_eq!(target.mailbox.len(), 1);
     }
 
     // -----------------------------------------------------------------------
@@ -871,7 +888,7 @@ mod tests {
             !died,
             "normal exit must not kill process with trap_exit=false"
         );
-        assert!(b.inbox.message_is_empty(), "no EXIT message must be queued");
+        assert!(b.mailbox.is_empty(), "no EXIT message must be queued");
         assert_ne!(
             b.status,
             ProcessStatus::Exiting(crate::process::ExitStatusReason { is_normal: true })
@@ -914,10 +931,7 @@ mod tests {
             "normal exit to a non-trapping process must NOT mark it Exiting; \
              it must stay parked"
         );
-        assert!(
-            b.inbox.message_is_empty(),
-            "no EXIT message for non-trapping P"
-        );
+        assert!(b.mailbox.is_empty(), "no EXIT message for non-trapping P");
     }
 
     #[test]
@@ -964,11 +978,7 @@ mod tests {
         );
 
         assert!(!died, "trap_exit=true must absorb the signal as a message");
-        assert_eq!(
-            b.inbox.message_len(),
-            1,
-            "one EXIT message must be in mailbox"
-        );
+        assert_eq!(b.mailbox.len(), 1, "one EXIT message must be in mailbox");
     }
 
     #[test]
@@ -1002,7 +1012,7 @@ mod tests {
         let died = SignalDispatch::deliver_exit_signal(&mut b, &a_pid, reason, true, false, &at);
 
         assert!(!died, "trap_exit=true converts abnormal exit to a message");
-        assert_eq!(b.inbox.message_len(), 1);
+        assert_eq!(b.mailbox.len(), 1);
     }
 
     #[test]
@@ -1024,7 +1034,7 @@ mod tests {
 
         assert!(died, "kill must bypass trap_exit and kill the process");
         assert!(
-            b.inbox.message_is_empty(),
+            b.mailbox.is_empty(),
             "kill must NOT deliver an EXIT message"
         );
     }
@@ -1058,13 +1068,13 @@ mod tests {
             "a link-propagated kill must be trappable: trap_exit converts it to a message"
         );
         assert_eq!(
-            b.inbox.message_len(),
+            b.mailbox.len(),
             1,
             "link-propagated kill to a trapping process must queue one EXIT message"
         );
         // The EXIT message must carry reason `kill`, not `killed`.
         let kill_idx = at.intern("kill").expect("intern kill");
-        let msg = b.inbox.drain_messages().next().expect("one message");
+        let msg = b.mailbox.drain().next().expect("one message");
         let ReprOwned::Tuple(elems) = msg.into_repr_owned() else {
             panic!("EXIT message must be a tuple");
         };
@@ -1139,7 +1149,7 @@ mod tests {
             "the self-exit quirk terminates with reason `normal`"
         );
         assert!(
-            b.inbox.message_is_empty(),
+            b.mailbox.is_empty(),
             "the self-exit quirk delivers no EXIT message"
         );
     }
@@ -1169,7 +1179,7 @@ mod tests {
             "a trapping process must absorb exit(self(), normal) as a message"
         );
         assert_eq!(
-            b.inbox.message_len(),
+            b.mailbox.len(),
             1,
             "trap_exit converts the self-normal-exit into one EXIT message"
         );
@@ -1339,12 +1349,12 @@ mod tests {
             Term::atom_indexed(at.intern("normal").unwrap()),
         ]);
         observer.push_with_token(not_down, None);
-        assert_eq!(observer.inbox.message_len(), 1);
+        assert_eq!(observer.mailbox.len(), 1);
 
         // demonitor with flush must NOT remove the non-DOWN tuple.
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, true);
         assert_eq!(
-            observer.inbox.message_len(),
+            observer.mailbox.len(),
             1,
             "flush must not remove a non-'DOWN' 5-tuple even if the ref matches"
         );
@@ -1369,12 +1379,12 @@ mod tests {
             Term::atom_indexed(at.intern("normal").unwrap()),
         ]);
         observer.push_with_token(down, None);
-        assert_eq!(observer.inbox.message_len(), 1);
+        assert_eq!(observer.mailbox.len(), 1);
 
         // demonitor with flush should remove the DOWN message.
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, true);
         assert_eq!(
-            observer.inbox.message_len(),
+            observer.mailbox.len(),
             0,
             "flush must remove DOWN from mailbox"
         );

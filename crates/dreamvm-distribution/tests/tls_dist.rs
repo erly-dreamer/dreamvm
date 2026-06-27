@@ -167,11 +167,7 @@ async fn tls_mutual_auth_roundtrip() {
 
     assert_eq!(routed, 1, "the inbound TLS SEND must route exactly once");
     let proc = proc_table.get(&target_pid).expect("target alive");
-    assert_eq!(
-        proc.inbox.message_len(),
-        1,
-        "routed SEND lands in the mailbox"
-    );
+    assert_eq!(proc.mailbox.len(), 1, "routed SEND lands in the mailbox");
 
     let _ = peer.conn.close().await;
 }

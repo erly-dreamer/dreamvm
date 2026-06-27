@@ -160,7 +160,7 @@ impl<T: RustProcess> RustProcessHost<T> {
                     Some(p) => p,
                     None => break, // process was removed externally
                 };
-                match proc.inbox.try_receive(|_| true) {
+                match proc.mailbox.try_receive(|_| true) {
                     RecvResult::Consumed(m) => m,
                     RecvResult::Suspend => break,
                 }

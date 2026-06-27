@@ -290,7 +290,7 @@ fn render_mailbox(sched: &mut Scheduler, tracer: &erly_symbols::Pid) -> Vec<Stri
         .process_table_mut()
         .get(tracer)
         .expect("tracer exists")
-        .inbox
+        .mailbox
         .peek_all()
         .iter()
         .map(render)
@@ -373,7 +373,7 @@ fn run_procs(extra_flags: u32) -> Vec<String> {
         .process_table_mut()
         .get(&tracer)
         .expect("tracer exists")
-        .inbox
+        .mailbox
         .peek_all();
     raw.iter()
         .filter(|t| {

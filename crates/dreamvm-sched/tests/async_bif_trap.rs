@@ -316,7 +316,7 @@ fn unrelated_message_does_not_wake_trap_parked_process() {
     let buffered_while_parked = sched
         .process_table()
         .get(&receiver)
-        .map(|p| p.inbox.peek_all().contains(&unrelated))
+        .map(|p| p.mailbox.peek_all().contains(&unrelated))
         .unwrap_or(false);
     assert!(
         buffered_while_parked,
@@ -407,7 +407,7 @@ fn monitor_down_does_not_wake_trap_parked_process() {
     let down_queued = sched
         .process_table()
         .get(&receiver)
-        .map(|p| !p.inbox.signal_is_empty())
+        .map(|p| !p.signal_queue.is_empty())
         .unwrap_or(false);
     assert!(
         down_queued,

@@ -415,7 +415,7 @@ pub(super) fn check_long_msgq(
         proc.flags.msgq_mon_high = true;
     }
 
-    let mq_len = proc.inbox.message_len();
+    let mq_len = proc.mailbox.len();
     let bool_atom_name = if proc.flags.msgq_mon_high && mq_len >= on {
         proc.flags.msgq_mon_high = false;
         proc.flags.msgq_mon_low = true;

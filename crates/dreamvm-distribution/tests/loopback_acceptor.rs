@@ -126,7 +126,7 @@ async fn dream_accepts_inbound_handshake_and_routes_send() {
         .get(&target_pid)
         .expect("target process still alive");
     assert_eq!(
-        proc.inbox.message_len(),
+        proc.mailbox.len(),
         1,
         "the routed SEND must land in the target mailbox"
     );
@@ -242,14 +242,15 @@ async fn dop_send_sender_tt_token_installed_on_receiver() {
         .get(&target_pid)
         .expect("target process still alive");
 
-    assert_eq!(proc.inbox.message_len(), 1, "message must land in mailbox");
+    assert_eq!(proc.mailbox.len(), 1, "message must land in mailbox");
 
     // The mailbox_tokens entry for the first message must be Some with the
     // decoded token values from the wire.
     let tok = proc
-        .inbox
-        .message_token(0)
+        .mailbox_tokens
+        .front()
         .expect("mailbox_tokens must have one entry")
+        .as_ref()
         .expect("trace_token for DOP_SEND_SENDER_TT must be Some");
 
     assert_eq!(
@@ -392,14 +393,15 @@ async fn dop_reg_send_tt_token_installed_on_receiver() {
         .get(&target_pid)
         .expect("target process still alive");
 
-    assert_eq!(proc.inbox.message_len(), 1, "message must land in mailbox");
+    assert_eq!(proc.mailbox.len(), 1, "message must land in mailbox");
 
     // The mailbox_tokens entry for the first message must be Some with the
     // decoded token values from the wire.
     let tok = proc
-        .inbox
-        .message_token(0)
+        .mailbox_tokens
+        .front()
         .expect("mailbox_tokens must have one entry")
+        .as_ref()
         .expect("trace_token for DOP_REG_SEND_TT must be Some");
 
     assert_eq!(
@@ -781,15 +783,16 @@ async fn dop_exit_tt_token_installed_on_receiver() {
         .expect("target must survive (trap_exit = true)");
 
     assert_eq!(
-        proc.inbox.message_len(),
+        proc.mailbox.len(),
         1,
         "EXIT message must land in trap_exit process mailbox"
     );
 
     let tok2 = proc
-        .inbox
-        .message_token(0)
+        .mailbox_tokens
+        .front()
         .expect("mailbox_tokens must have one entry")
+        .as_ref()
         .expect("trace_token must be Some after drain for trap_exit process");
 
     assert_eq!(

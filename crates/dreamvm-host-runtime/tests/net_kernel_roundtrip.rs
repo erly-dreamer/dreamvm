@@ -93,14 +93,14 @@ fn poll_for_reply(
         let has_msg = sched
             .process_table()
             .get(caller)
-            .map(|p| !p.inbox.message_is_empty())
+            .map(|p| !p.mailbox.is_empty())
             .unwrap_or(false);
         if has_msg {
             let proc = sched
                 .process_table_mut()
                 .get_mut(caller)
                 .expect("caller alive");
-            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
+            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.mailbox.try_receive(|t| {
                 // Only consume the {Mref, Reply} reply tuple, not a later
                 // {nodeup,_} fan-out message (the subscriber is the same pid).
                 matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
@@ -134,7 +134,7 @@ fn poll_for_node_message(
             .process_table_mut()
             .get_mut(subscriber)
             .expect("subscriber alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.mailbox.try_receive(|t| {
             matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
                 && matches!(p[0].view(), ReprView::Atom(a) if a.atom().as_str() == expect_tag))
         }) {

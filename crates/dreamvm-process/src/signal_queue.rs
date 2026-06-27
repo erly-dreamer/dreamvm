@@ -456,7 +456,40 @@ impl SignalQueue {
     /// `ERTS_PSFLG_SIG_Q` branch of `is_process_alive_1`).
     pub fn pending_fatal_exit(&self, trap_exit: bool) -> bool {
         // Drain order: high-priority kills, then the normal FIFO.
-        pending_fatal_exit_over(self.high_prio.iter().chain(self.inner.iter()), trap_exit)
+        for sig in self.high_prio.iter().chain(self.inner.iter()) {
+            if let Signal::Exit {
+                reason,
+                link_exit,
+                normal_kills,
+                ..
+            } = sig
+            {
+                match reason {
+                    // Normal exit: only fatal via the `exit(self, normal)`
+                    // suicide quirk (`normal_kills`) against a non-trapping
+                    // owner. Otherwise inert -- keep scanning.
+                    ExitReason::Normal => {
+                        if *normal_kills && !trap_exit {
+                            return true;
+                        }
+                    }
+                    // Abnormal exit: fatal unless trapped.
+                    ExitReason::Abnormal(_) => {
+                        if !trap_exit {
+                            return true;
+                        }
+                    }
+                    // Kill: a direct `exit/2` kill bypasses trap_exit and is
+                    // always fatal; a link-propagated kill is trappable.
+                    ExitReason::Kill => {
+                        if !*link_exit || !trap_exit {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Returns `true` if a queued exit signal would be *observed* by the owner
@@ -488,7 +521,33 @@ impl SignalQueue {
     /// is drained without effect, so the scan continues past it -- a later exit
     /// in drain order may still be observable.
     pub fn has_pending_observable_exit(&self, trap_exit: bool) -> bool {
-        has_pending_observable_exit_over(self.high_prio.iter().chain(self.inner.iter()), trap_exit)
+        for sig in self.high_prio.iter().chain(self.inner.iter()) {
+            if let Signal::Exit {
+                reason,
+                normal_kills,
+                ..
+            } = sig
+            {
+                match reason {
+                    // Normal: observed only as the `exit(self, normal)` suicide
+                    // against a non-trapping owner, or as a message when trapping.
+                    // Otherwise silently consumed -- keep scanning.
+                    ExitReason::Normal => {
+                        // `(normal_kills && !trap_exit) || trap_exit`
+                        // simplifies (boolean absorption) to the below.
+                        if *normal_kills || trap_exit {
+                            return true;
+                        }
+                    }
+                    // Abnormal / kill: always observed (terminates, or with
+                    // trap_exit becomes a message). A fatal one would kill the
+                    // process before any later signal, so this is also the last
+                    // signal that matters -- returning here is correct.
+                    ExitReason::Abnormal(_) | ExitReason::Kill => return true,
+                }
+            }
+        }
+        false
     }
 
     /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`.
@@ -519,97 +578,12 @@ impl SignalQueue {
 // Priority helper
 // ---------------------------------------------------------------------------
 
-/// Scan `signals` (in drain order) for the first exit signal that would
-/// *terminate* the owner, given its `trap_exit` flag.
-///
-/// Extracted so both [`SignalQueue`] and the unified [`crate::inbox::Inbox`]
-/// share one decision table. See [`SignalQueue::pending_fatal_exit`] for the
-/// per-reason rationale and OTP citations.
-pub(crate) fn pending_fatal_exit_over<'a>(
-    signals: impl Iterator<Item = &'a Signal>,
-    trap_exit: bool,
-) -> bool {
-    for sig in signals {
-        if let Signal::Exit {
-            reason,
-            link_exit,
-            normal_kills,
-            ..
-        } = sig
-        {
-            match reason {
-                // Normal exit: only fatal via the `exit(self, normal)`
-                // suicide quirk (`normal_kills`) against a non-trapping
-                // owner. Otherwise inert -- keep scanning.
-                ExitReason::Normal => {
-                    if *normal_kills && !trap_exit {
-                        return true;
-                    }
-                }
-                // Abnormal exit: fatal unless trapped.
-                ExitReason::Abnormal(_) => {
-                    if !trap_exit {
-                        return true;
-                    }
-                }
-                // Kill: a direct `exit/2` kill bypasses trap_exit and is
-                // always fatal; a link-propagated kill is trappable.
-                ExitReason::Kill => {
-                    if !*link_exit || !trap_exit {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Scan `signals` (in drain order) for the first exit signal that would be
-/// *observed* by the owner (terminate, or with `trap_exit` become a message).
-///
-/// Extracted so both [`SignalQueue`] and the unified [`crate::inbox::Inbox`]
-/// share one decision table. See [`SignalQueue::has_pending_observable_exit`]
-/// for the full rationale.
-pub(crate) fn has_pending_observable_exit_over<'a>(
-    signals: impl Iterator<Item = &'a Signal>,
-    trap_exit: bool,
-) -> bool {
-    for sig in signals {
-        if let Signal::Exit {
-            reason,
-            normal_kills,
-            ..
-        } = sig
-        {
-            match reason {
-                // Normal: observed only as the `exit(self, normal)` suicide
-                // against a non-trapping owner, or as a message when trapping.
-                // Otherwise silently consumed -- keep scanning.
-                ExitReason::Normal => {
-                    // `(normal_kills && !trap_exit) || trap_exit`
-                    // simplifies (boolean absorption) to the below.
-                    if *normal_kills || trap_exit {
-                        return true;
-                    }
-                }
-                // Abnormal / kill: always observed (terminates, or with
-                // trap_exit becomes a message). A fatal one would kill the
-                // process before any later signal, so this is also the last
-                // signal that matters -- returning here is correct.
-                ExitReason::Abnormal(_) | ExitReason::Kill => return true,
-            }
-        }
-    }
-    false
-}
-
 /// Returns `true` if `signal` should be placed in the high-priority queue.
 ///
 /// Only a direct (non-link-propagated) kill warrants high-priority placement.
 /// A link-propagated kill (`link_exit = true`) is a trappable abnormal exit
 /// and follows the normal FIFO path.
-pub(crate) fn is_high_priority(signal: &Signal) -> bool {
+fn is_high_priority(signal: &Signal) -> bool {
     matches!(
         signal,
         Signal::Exit {

@@ -112,7 +112,7 @@ fn pump_until_owner_mail(sched: &mut Scheduler, owner: &erly_symbols::Pid) {
         let got = sched
             .process_table()
             .get(owner)
-            .map(|p| !p.inbox.message_is_empty())
+            .map(|p| !p.mailbox.is_empty())
             .unwrap_or(false);
         if got || std::time::Instant::now() >= deadline {
             return;
@@ -184,7 +184,7 @@ fn active_socket_data_delivered_as_tcp_tuple_and_wakes_owner() {
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     let msg = proc
-        .inbox
+        .mailbox
         .peek_all()
         .into_iter()
         .next()
@@ -244,7 +244,7 @@ fn active_once_delivers_exactly_one_then_reverts_to_passive() {
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     assert_eq!(
-        proc.inbox.message_len(),
+        proc.mailbox.len(),
         1,
         "active:once delivers exactly one; the second buffered message stays passive"
     );
@@ -285,7 +285,7 @@ fn active_multi_emits_passive_after_n_messages() {
     let _ = sched.run();
 
     let proc = sched.process_table().get(&owner).expect("owner live");
-    let msgs = proc.inbox.peek_all();
+    let msgs = proc.mailbox.peek_all();
     // Two {tcp, S, Data} then one {tcp_passive, S}; the third data stays buffered.
     assert_eq!(
         msgs.len(),
@@ -334,7 +334,7 @@ fn closed_delivered_as_tcp_closed_tuple() {
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     let msg = proc
-        .inbox
+        .mailbox
         .peek_all()
         .into_iter()
         .next()
@@ -380,7 +380,7 @@ fn ssl_socket_data_delivered_as_ssl_tuple() {
 
     let proc = sched.process_table().get(&owner).expect("owner live");
     let msg = proc
-        .inbox
+        .mailbox
         .peek_all()
         .into_iter()
         .next()
@@ -441,7 +441,7 @@ fn port_stdout_delivered_to_owner_mailbox() {
     pump_until_owner_mail(&mut sched, &owner);
 
     let proc = sched.process_table().get(&owner).expect("owner live");
-    let data_msg = proc.inbox.peek_all().into_iter().find(|m| {
+    let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
         matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
             && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
                 && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
@@ -516,7 +516,7 @@ fn port_line_mode_delivers_eol_wrapped_data() {
     pump_until_owner_mail(&mut sched, &owner);
 
     let proc = sched.process_table().get(&owner).expect("owner live");
-    let data_msg = proc.inbox.peek_all().into_iter().find(|m| {
+    let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
         matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
             && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
                 && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
@@ -597,7 +597,7 @@ fn port_stdout_default_mode_delivered_as_byte_list() {
     pump_until_owner_mail(&mut sched, &owner);
 
     let proc = sched.process_table().get(&owner).expect("owner live");
-    let data_msg = proc.inbox.peek_all().into_iter().find(|m| {
+    let data_msg = proc.mailbox.peek_all().into_iter().find(|m| {
         matches!(m.view(), ReprView::Tuple(e) if e.len() == 2
             && matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
                 && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "data")))
@@ -674,7 +674,7 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
     pump_until_owner_mail(&mut sched, &owner);
 
     let proc = sched.process_table().get(&owner).expect("owner live");
-    let exit_msg = proc.inbox.peek_all().into_iter().find(|m| {
+    let exit_msg = proc.mailbox.peek_all().into_iter().find(|m| {
         matches!(m.view(), ReprView::Tuple(e) if e.len() == 3
             && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"))
     });

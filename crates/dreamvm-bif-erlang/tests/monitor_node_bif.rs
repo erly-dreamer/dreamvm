@@ -156,7 +156,7 @@ fn monitor_node_2_remote_node_non_distributed_queues_no_message() {
     let messages = pt
         .get(&caller_erl)
         .expect("caller must exist")
-        .inbox
+        .mailbox
         .peek_all();
     assert!(
         messages.is_empty(),
@@ -208,7 +208,7 @@ fn monitor_node_2_local_node_no_nodedown() {
     let messages = pt
         .get(&caller_erl)
         .expect("caller must exist")
-        .inbox
+        .mailbox
         .peek_all();
     assert!(
         messages.is_empty(),
@@ -299,7 +299,7 @@ fn monitor_node_3_remote_non_distributed_queues_no_message() {
     let messages = pt
         .get(&caller_erl)
         .expect("caller must exist")
-        .inbox
+        .mailbox
         .peek_all();
     assert!(
         messages.is_empty(),

@@ -221,7 +221,7 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
     // Mailbox followed the record: msgs 1, 2 (pre-migration) then 3 (forwarded),
     // in FIFO order.
     let msgs: Vec<i64> = proc
-        .inbox
+        .mailbox
         .peek_all()
         .iter()
         .map(|m| match m.view() {

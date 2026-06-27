@@ -599,14 +599,14 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
         .get(&requester_pid)
         .expect("requester must still be alive");
 
-    let msg_count = requester_proc.inbox.message_len();
+    let msg_count = requester_proc.mailbox.len();
     assert_eq!(
         msg_count, 1,
         "requester must have exactly one pending message ({{42, ok}}), got {msg_count}"
     );
 
     // Verify the shape of the reply: must be {42, ok}.
-    let all_msgs = requester_proc.inbox.peek_all();
+    let all_msgs = requester_proc.mailbox.peek_all();
     let reply = all_msgs.into_iter().next().unwrap();
     if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems.len(), 2, "reply tuple must have 2 elements");
@@ -708,7 +708,7 @@ fn system_task_dead_target_produces_no_reply() {
         .get(&requester_pid)
         .expect("requester still alive");
     assert_eq!(
-        req_proc.inbox.message_len(),
+        req_proc.mailbox.len(),
         0,
         "dead-requester system task must not put any message in the requester's mailbox"
     );

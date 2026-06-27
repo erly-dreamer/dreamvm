@@ -123,8 +123,8 @@ fn link_emits_dop_link_and_receiver_records_link() {
     let sig = recv_table
         .get_mut(&target)
         .unwrap()
-        .inbox
-        .next_signal()
+        .signal_queue
+        .pop()
         .expect("target must have a queued signal");
     match sig {
         Signal::Link { from } => assert_eq!(
@@ -197,8 +197,8 @@ fn exit_2_emits_dop_exit2_and_receiver_delivers_exit() {
     let sig = recv_table
         .get_mut(&target)
         .unwrap()
-        .inbox
-        .next_signal()
+        .signal_queue
+        .pop()
         .expect("target must have a queued exit signal");
     match sig {
         Signal::Exit {
@@ -255,8 +255,8 @@ fn unlink_emits_dop_unlink_id_and_receiver_acks() {
     let sig = recv_table
         .get_mut(&target)
         .unwrap()
-        .inbox
-        .next_signal()
+        .signal_queue
+        .pop()
         .expect("target must have a queued unlink signal");
     match sig {
         Signal::Unlink { from, id } => {
@@ -323,8 +323,8 @@ fn unlink_id_ack_routes_to_initiator_unlink_ack() {
     let sig = init_table
         .get_mut(&initiator)
         .unwrap()
-        .inbox
-        .next_signal()
+        .signal_queue
+        .pop()
         .expect("initiator must have a queued unlink-ack signal");
     match sig {
         Signal::UnlinkAck { from, id } => {
@@ -435,8 +435,8 @@ fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
     let sig = recv_table
         .get_mut(&linker)
         .unwrap()
-        .inbox
-        .next_signal()
+        .signal_queue
+        .pop()
         .expect("the linker must have a queued exit signal");
     match sig {
         Signal::Exit {

@@ -364,14 +364,14 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &ErlPid, tries: usize) -> Dream
         let has_msg = sched
             .process_table()
             .get(caller)
-            .map(|p| !p.inbox.message_is_empty())
+            .map(|p| !p.mailbox.is_empty())
             .unwrap_or(false);
         if has_msg {
             let proc = sched
                 .process_table_mut()
                 .get_mut(caller)
                 .expect("caller alive");
-            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|_| true) {
+            if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.mailbox.try_receive(|_| true) {
                 return msg;
             }
         }
