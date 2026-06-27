@@ -115,9 +115,12 @@ rot after each sweep; the groomed backlog sections are the source of truth.
     observability items (SASL reports, `logger_olp`, `user_drv`), several
     Application/OTP items (AC boot, `Config.Provider`, `mix release
     --mode embedded`), and the file-I/O front door. Highest-leverage unblock.
-  - **Erly-consumption substrate (~14 crates)** -- `erly-rpc-tokio`,
-    `erly-erpc-host-tokio`, `erly-io-host-core`, the trace/profiling clients.
-    The substrate for the remaining distribution / RPC / observability parity.
+  - **Erly-consumption substrate (smaller than the original ~14-crate estimate)**
+    -- `erly-erpc-host-tokio` + `erly-io-host-core` are WIRED (rpc/erpc + GL I/O
+    work over dist; `erly-rpc-tokio` turned out unused); the remaining named
+    consumers are `erly-dist-pool-tokio` (multi-peer pool/reconnect) + the
+    trace/profiling clients. Much of the "distribution / RPC parity" this was
+    scoped for is already shipped.
   Plus the headline acceptance: **multi-node Phoenix LiveView + cross-node
   presence** (pg / `Phoenix.Tracker` items + the acceptance harness).
 - **CONTINGENT (~32, ~20%) -- acceptable as-is, NOT a queue to clear.** Mostly
@@ -361,13 +364,17 @@ remaining work items.
     sends `link_exit_noconnection` if the dist-link insert fails on a
     mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Out
     of scope for single-tenant resilience; note only.
-- **`rpc:call/4`** end-to-end. Requires `erly-rpc-tokio`
-  integration + `user` process for I/O. ERLY-OWNED on the
-  protocol side; DREAM wires it up. (`dreamvm-distribution.md` C3)
-- **Distribution group leader + I/O routing.** The `user` process +
-  remote IO group leader for distributed `io:format` and `rpc:call`
-  output capture. The `DOP_GROUP_LEADER` opcode is wired; the full
-  IO device routing defers until the `user` process is built.
+- **Distribution group leader + remote I/O routing -- residuals.** The `user`
+  process (`dreamvm_user_io.erl`, full io_request protocol) + `DOP_GROUP_LEADER`
+  + caller-relative GL resolution over `spawn_request` are all wired; `rpc:call/4`/
+  `:erpc` run OTP's own code over dist (BEAM-native, via `erly-erpc-host-tokio` +
+  `erly-io-host-core`; `erly-rpc-tokio` is NOT used), and the GL-redirection
+  differential passes 4/4 vs C BEAM (`rpc_io_redirection_diff`, now actually run
+  after the ClusterLab discovery fix). REMAINING: (a) remote-GL `io:format`/`fwrite`
+  is fire-and-forget where OTP blocks until the `{io_reply}` (lost ordering/back-
+  pressure + a swallowed `{error,Reason}` that OTP raises) -- `io_format.rs:882`,
+  mirror the local synchronous-trap branch [IN FLIGHT, Chunk 1]; (b) remote-GL INPUT
+  returns `eof` (`send_input_request`) -- the remsh input half (own ticket).
 - **Cross-node creation tracking across reconnects.** A remote node
   restarting *while* a peer holds its pids (and the dist connection
   never fully drops) requires per-peer-node creation history across
@@ -1191,15 +1198,6 @@ across other clusters. This section names them as a coherent set.
 Net-new erly crates DREAM should consume for v0.6. Each names a
 specific v0.6 use case + wire-up location.
 
-- **`erly-rpc-tokio`** -- `rpc:call/4` substrate. Wire in
-  `dreamvm-distribution`.
-- **`erly-io-host-core`** -- substrate-generic `io_protocol` group-
-  leader host. Required for distributed `io:format`, `rpc:call`
-  output capture, eunit io capture. Wire into a new `dreamvm-bif-io`
-  or fold into `dreamvm-host-runtime`.
-- **`erly-erpc-host-tokio`** -- erpc `SPAWN_REQUEST` handler.
-  Required for `erpc:call/4` (Elixir's default RPC). Wire into
-  `dreamvm-host-runtime`.
 - **`erly-dist-pool-tokio`** -- async multi-peer connection pool +
   reconnect + fan-out. Wire into `dreamvm-node`. Solves the
   auto-reconnect + `DistInboxRouter` items.
