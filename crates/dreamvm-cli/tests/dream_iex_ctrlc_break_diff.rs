@@ -286,12 +286,199 @@ fn iex_ctrlc_raises_break_menu_and_a_halts() {
     );
 }
 
+/// PTY driver for the `(v)ersion` info key. Boot the shell over a pty, wait for
+/// the prompt, raise the BREAK menu (Ctrl+C), press `v`, and capture the bytes
+/// the handler writes in response. Then halt cleanly (Ctrl+C + `a`) so no child
+/// is left running. Output line:
+///   `VOUT_HEX=<hex>`  -- bytes written in response to the `v` key.
+const PTY_DRIVER_VKEY: &str = r#"
+import os, sys, pty, select, time, signal, errno
+CMD = sys.argv[1:]
+HARD_CAP = 50.0
+PROMPT_WAIT = 40.0
+start = time.time()
+pid, fd = pty.fork()
+if pid == 0:
+    env = dict(os.environ); env["TERM"] = "xterm-256color"
+    os.execvpe(CMD[0], CMD, env); os._exit(127)
+def alive():
+    try:
+        w, _ = os.waitpid(pid, os.WNOHANG); return w == 0
+    except OSError:
+        return False
+def drain(t):
+    got = b""; dl = time.time() + t
+    while time.time() < dl:
+        if time.time() - start > HARD_CAP: break
+        r,_,_ = select.select([fd], [], [], 0.2)
+        if fd in r:
+            try: ch = os.read(fd, 8192)
+            except OSError as e:
+                if e.errno == errno.EIO: break
+                raise
+            if not ch: break
+            got += ch
+    return got
+def kill():
+    try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+    except OSError: pass
+buf = b""
+dl = start + PROMPT_WAIT
+while b"iex(1)>" not in buf:
+    if time.time() > dl or time.time() - start > HARD_CAP:
+        sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
+    buf += drain(1.0)
+# Ctrl+C: raise the BREAK menu, then drain (and discard) the menu render.
+os.write(fd, b"\x03")
+drain(4.0)
+# 'v': print the emulator version, returning to the shell.
+os.write(fd, b"v")
+vout = drain(4.0)
+# Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
+try:
+    os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a")
+except OSError:
+    pass
+drain(2.0)
+kill()
+sys.stdout.write("VOUT_HEX=" + vout.hex() + "\n")
+"#;
+
+/// Run the `v`-key PTY driver and return the bytes the handler wrote.
+fn capture_vkey(
+    py: &Path,
+    driver: &Path,
+    bin: &Path,
+    via_argv0: bool,
+    dir: &Path,
+) -> Option<Vec<u8>> {
+    let target: PathBuf = if via_argv0 {
+        let link = dir.join("iex");
+        let _ = std::fs::remove_file(&link);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
+        link
+    } else {
+        bin.to_path_buf()
+    };
+
+    let out = Command::new("timeout")
+        .arg("70")
+        .arg(py)
+        .arg(driver)
+        .arg(&target)
+        .env("PATH", pinned_path())
+        .env("RUST_LOG", "off")
+        .env("DREAM_SCHEDULERS", "1")
+        .output()
+        .expect("spawn v-key pty driver");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let vhex = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("VOUT_HEX=").map(str::to_owned))?;
+    Some(hex::decode(&vhex))
+}
+
+/// OTP's authoritative ERTS version (`erlang:system_info(version)`), captured
+/// from the pinned `erl` non-interactively. This is the exact `ERLANG_VERSION`
+/// that `break.c::do_break`'s `case 'v'` prints, so it is the oracle for the
+/// version DREAM's BREAK-menu `v` key must render.
+fn otp_system_info_version() -> Option<String> {
+    let erl = mise_otp_root()?.join("bin/erl");
+    let out = Command::new(&erl)
+        .arg("-noshell")
+        .arg("-eval")
+        .arg("io:format(\"~s\", [erlang:system_info(version)]), halt().")
+        .env("PATH", pinned_path())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// The BREAK-menu `(v)ersion` info key. After Ctrl+C raises the menu, pressing
+/// `v` must print `Erlang (BEAM) emulator version <ERTS_VSN>\n` and return to
+/// the shell -- matching `erts/emulator/beam/break.c::do_break` (`EMULATOR` is
+/// `"BEAM"`, `ERLANG_VERSION` is the ERTS version = `system_info(version)`).
+///
+/// Differential shape: the version string is oracled from OTP's own `erl`
+/// (`system_info(version)`); the line format is OTP's `break.c` source. We do
+/// NOT capture OTP's break-`v` over the pty -- as the `a`-halts note above
+/// explains, OTP's `user_drv` reader is not paused in this fork()ed harness and
+/// races/steals the post-menu key, so its break output is unreliable here.
+/// DREAM pauses its BEAM tty reader for the break (mirroring OTP's
+/// thread-progress block), so DREAM renders `v` deterministically and we assert
+/// it carries exactly the version OTP reports.
+#[test]
+fn break_menu_v_prints_emulator_version() {
+    let (Some(_otp_root), Some(_otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3())
+    else {
+        eprintln!(
+            "skip: break_menu_v_prints_emulator_version needs the mise-pinned OTP 29.0.1 + \
+             Elixir + python3 (run `mise install`)"
+        );
+        return;
+    };
+
+    let otp_version = otp_system_info_version()
+        .expect("OTP erl did not report system_info(version) (oracle failed)");
+    let expected_line = format!("Erlang (BEAM) emulator version {otp_version}");
+
+    let dir = tempdir("vkey");
+    let driver = dir.join("pty_driver_v.py");
+    let mut f = std::fs::File::create(&driver).expect("write v pty driver");
+    f.write_all(PTY_DRIVER_VKEY.as_bytes())
+        .expect("write v driver body");
+    drop(f);
+
+    let vout = capture_vkey(&py, &driver, &dream_bin(), true, &dir)
+        .expect("DREAM iex produced no VOUT_HEX line (failed to reach a prompt)");
+    let vout_str = String::from_utf8_lossy(&vout);
+
+    assert!(
+        vout_str.contains(&expected_line),
+        "DREAM BREAK-menu `v` did not print the emulator version line.\n\
+         --- expected (OTP-oracled) ---\n{expected_line}\n\
+         --- DREAM `v` output ---\n{vout_str}\n--- raw bytes ---\n{vout:?}"
+    );
+}
+
 /// Minimal local hex helpers (the crate has no `hex` dev-dependency).
 mod hex {
     pub fn encode(s: &str) -> String {
         let mut out = String::with_capacity(s.len() * 2);
         for b in s.as_bytes() {
             out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+
+    /// Decode a hex string (even length, lowercase or upper) into bytes.
+    /// Non-hex / odd input yields an empty vec -- the test then fails on the
+    /// missing version line with the raw output in the message.
+    pub fn decode(s: &str) -> Vec<u8> {
+        if !s.len().is_multiple_of(2) {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(s.len() / 2);
+        let b = s.as_bytes();
+        let nib = |c: u8| -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            }
+        };
+        let mut i = 0;
+        while i < b.len() {
+            match (nib(b[i]), nib(b[i + 1])) {
+                (Some(hi), Some(lo)) => out.push((hi << 4) | lo),
+                _ => return Vec::new(),
+            }
+            i += 2;
         }
         out
     }

@@ -38,7 +38,7 @@ const PINNED_OTP_VERSION: &str = "29.0.1";
 /// rebar3, benign for 17.x). DREAM identity lives in `system_version`
 /// and the CLI banners instead -- the same posture as the `"machine"`
 /// arm returning `"BEAM"`.
-const PINNED_ERTS_VERSION: &str = "17.0.1";
+pub(crate) const PINNED_ERTS_VERSION: &str = "17.0.1";
 
 /// The driver ABI version, reported by `system_info(driver_version)` as a
 /// charlist `"MAJOR.MINOR"`. Tracks ERTS, not OTP: OTP 29 pins

@@ -50,6 +50,16 @@ use dispatch_trace::{
 
 pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autoload_exit};
 
+/// The ERTS version string DREAM reports -- the single source of truth behind
+/// `erlang:system_info(version)` (the `version` arm of
+/// `dispatch::runtime_system_info`). Exposed so non-interpreter surfaces that
+/// must speak the same ERTS version (e.g. the CLI's ERTS BREAK-menu `(v)ersion`
+/// key, which mirrors `erts/emulator/beam/break.c::do_break`) read it here
+/// rather than hardcoding a second copy that drifts on the next OTP bump.
+pub fn pinned_erts_version() -> &'static str {
+    dispatch::runtime_system_info::PINNED_ERTS_VERSION
+}
+
 // ---------------------------------------------------------------------------
 // Chain B -- call trace emission helper (part f)
 // ---------------------------------------------------------------------------

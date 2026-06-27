@@ -7945,12 +7945,18 @@ async fn wait_for_shutdown() {
 ///   `A`              -> halt with crash-dump request (exit code 1 here; a full
 ///                       crash dump is the documented follow-up)
 ///   `c`              -> continue: return to the shell
+///   `v`              -> print the emulator version, return to the shell
 ///   `\n`             -> reprint nothing, read again (OTP loops on newline)
 ///   any other key    -> reprint the menu and read again
 ///
-/// The richer info keys (`p`/`i`/`l`/`v`/`d`/`D`/`k`) are filed as a follow-up
-/// in `docs/process/backlog.md`; `a` (halt) and `c` (continue) are the
-/// must-haves (that is how a user exits or resumes the shell). An unrecognised
+/// `v` (version) is static -- it needs no live VM state, so it renders here in
+/// the signal path exactly as OTP's `do_break` does. The remaining info keys
+/// (`p`/`i`/`l`/`d`/`D`/`k`) all walk live VM state (process table, code server,
+/// node, ETS) that this handler does not hold: it runs in the SIGINT path with
+/// the BEAM scheduler either parked at the daemon-loop await OR running on its
+/// own threads (the N=cores interactive path), with no synchronised snapshot
+/// reachable here. Wiring them needs a VM-introspection seam into the break
+/// handler -- filed as a follow-up in `docs/process/backlog.md`. An unrecognised
 /// key falls through to OTP's "Invalid option" reprint, so those keys are never
 /// silently swallowed -- they reprint the menu rather than acting as code.
 #[cfg(unix)]
@@ -8010,6 +8016,21 @@ fn handle_break_signal() {
                 }
                 // c -> continue: return to the shell.
                 b'c' => break,
+                // v -> emulator version. OTP `do_break` prints
+                // `Erlang (BEAM) emulator version <ERTS_VSN>\n` (EMULATOR="BEAM",
+                // ERLANG_VERSION = the ERTS version = `system_info(version)`) and
+                // `return;`s to the shell. We source the version from the same
+                // single point as `system_info(version)` so the two never drift.
+                b'v' => {
+                    write_all(
+                        format!(
+                            "Erlang (BEAM) emulator version {}\n",
+                            dreamvm_interp::pinned_erts_version()
+                        )
+                        .as_bytes(),
+                    );
+                    break;
+                }
                 // newline: OTP loops without reprinting.
                 b'\n' | b'\r' => continue,
                 // Anything else: OTP reprints "Invalid option" + the menu.
