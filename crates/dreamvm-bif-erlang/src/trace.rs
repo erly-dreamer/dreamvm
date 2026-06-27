@@ -44,10 +44,11 @@
 //!   `drain_pending_ip_traces`, which the scheduler drains into the live
 //!   `dreamvm-port::IpTracerPort` at the slot boundary. See O9 in
 //!   `docs/design/beam-observability-surface.md`.
-//! - `return_to`, `send`, `recv`, `spawn`, `exit`, `gc` event emission hooks:
-//!   hooks at the relevant dispatch points are straightforward but each needs
-//!   its own test fixture. The `call` hook lands here; the rest are documented
-//!   as follow-on work in `docs/crates/dreamvm-interp.md`.
+//! - `send`, `recv`, `spawn`, `exit`, `gc` event emission hooks: hooks at the
+//!   relevant dispatch points are straightforward but each needs its own test
+//!   fixture. The `call` + `return_to` hooks land here (`return_to` is wired at
+//!   the interp `op_return` path, gated on `TRACE_RETURN_TO`); the rest are
+//!   documented as follow-on work in `docs/crates/dreamvm-interp.md`.
 //! - Full OTP match-spec evaluation (guards, actions): accepted but not
 //!   evaluated; `true` / `false` / `MatchSpecList` treated as enable/disable.
 //!   Engineering reason: full match-spec eval is a separate substantial chunk.

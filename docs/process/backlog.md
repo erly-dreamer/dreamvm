@@ -467,12 +467,6 @@ remaining work items.
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
-- **`fprof` trace-event surface**: `fprof` runs as the real OTP module
-  but needs `return_to` events + the `{cp, CP}` caller annotation on
-  `call` events (the `{trace_ts, Pid, call, {M,F,Arity}, {cp, CP}, TS}`
-  shape) + the file-writing tracer path. DREAM emits `call` / `procs`
-  / `running` / timestamp today; `return_to` + `{cp, CP}` are the gap.
-  DEFERRED -- a separate trace-completeness increment.
 - **OTP 28+ `kernel:erl_debugger` full attach** (live breakpoint
   suspension + resume) on top of the existing
   `erts_internal:breakpoint/4` / `notify_breakpoint_hit/3` stubs.
