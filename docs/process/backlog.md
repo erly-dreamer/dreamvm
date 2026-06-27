@@ -400,42 +400,26 @@ remaining work items.
   mailbox is not actually off-heaped. Honor each when a consumer needs it
   (priority scheduling is a real scheduler feature; off-heap mailbox is a
   heap-policy change) -- both are larger than the BIF contract.
-- **Newly-spawned process can starve >30ms under run-queue load
-  (scheduler fairness tail).** Surfaced by the 2026-06-21 Elixir
-  concurrency differential sweep (`Task`/`GenServer`/`Supervisor` etc;
-  all *semantics* matched OTP exactly). A trivially-short
-  `Task.async(fn -> exit(:bye) end)` task, when ~200 other (sleeping)
-  processes are on the node, occasionally has NOT been scheduled to run
-  at all ~30ms after spawn -- `Process.alive?(t.pid)` still returns
-  `true` and no exit signals have been delivered. OTP runs the new
-  process promptly every time. Reproducible at ~1/200 (0.5%), stable
-  across runs. Pure-primitive repro (no Task internals):
-
-  ```elixir
-  {:ok, sup} = Task.Supervisor.start_link()
-  for _ <- 1..200, do: Task.Supervisor.start_child(sup, fn -> Process.sleep(3000) end)
-  Process.flag(:trap_exit, true)
-  outcomes = for _ <- 1..200 do
-    t = Task.async(fn -> exit(:bye) end)
-    Process.sleep(30)
-    {Process.alive?(t.pid), elem(Process.info(self(), :messages), 1) |> length()}
-  end
-  Enum.frequencies(outcomes)
-  # OTP:   %{{false, 2} => 200}
-  # DREAM: %{{false, 2} => 199, {true, 0} => 1}  -- the {true,0} is the bug
-  ```
-
-  Not a signal-delivery-correctness bug: an isolated `spawn_link` +
-  `Process.monitor` of an `exit(:bye)` process delivers both
-  `{:EXIT,_,:bye}` and `{:DOWN,_,_,_,:bye}` 100/100 once the child has
-  actually run. The defect is purely run-queue fairness: a freshly
-  runnable process is not guaranteed a slot within a bounded window
-  when the queue is deep. Belongs to the multi-scheduler run-queue work
-  (`docs/design/multi-scheduler-runtime.md`); the single-effective-
-  scheduler run-queue ordering should still admit new arrivals
-  promptly. `dream_elixir_concurrency_diff.rs`'s `task.shutdown_exit`
-  probe sidesteps it by awaiting the link-exit deterministically rather
-  than sleeping.
+- **Newly-spawned process scheduling-latency tail under run-queue load --
+  re-measure on a clean/CI host.** The 2026-06-21 report (a `Task.async` child not
+  run within 30ms ~1/200 under ~200 sleeping procs, N=CPU) did NOT reproduce on a
+  clean host (2026-06-27): spawn-to-run latency stayed <=9.5ms even under 1.5x core
+  oversubscription, never_ran=0 across thousands of reps at N=1/2/4/32. The original
+  30ms was almost certainly measured under heavy sustained host load (the
+  environment-fragility pattern). A RELATED cross-scheduler wakeup-loss was found +
+  fixed in passing: the timer-park `do_park_until_next_timer` ignored
+  `sched_inbox_notify`, so a timer-parked scheduler (the common case -- any pending
+  `receive..after`/`Process.sleep`/`start_timer`) missed every cross-scheduler poke
+  (Send to a local pid, migration handoff, link/monitor/exit signal) until its own
+  timer fired -- now woken, byte-symmetric to `do_park_for_io`. The RESIDUAL tail is
+  load-dependent + architectural: bounded park intervals + the 3-hop async
+  steal/migration handoff (probe -> MigrateRequest -> grant -> Migrate -> install,
+  each a poke) stacking under core oversubscription = the documented broader
+  multi-scheduler "proactive wakeup-other poking" rework
+  (`docs/design/multi-scheduler-runtime.md`). Re-measure on a clean/CI host before
+  investing; the bounded ms-scale tail may already be acceptable.
+  `dream_elixir_concurrency_diff.rs`'s `task.shutdown_exit` probe awaits the
+  link-exit deterministically rather than sleeping.
 
 - **v0.6-FIDELITY -- signal-vs-message arrival ordering (non-parked targets).**
   DREAM splits a process's inbound queue: messages go straight to the mailbox,
