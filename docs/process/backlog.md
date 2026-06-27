@@ -982,20 +982,19 @@ Items the design deliberately does NOT own (kept here):
 - **`logger_std_h` + `logger_olp` substrate** -- allow OTP's
   default handler to run. Requires `logger_sup` + `logger_olp` as
   real supervised kernel processes (Chain A).
-- **Interactive `user_drv`/`group` residual coverage + job control.** OTP's real
+- **Interactive `user_drv`/`group` residual coverage.** OTP's real
   `user_drv`/`group`/`edlin`/`shell` run on the `prim_tty` NIF surface
-  (`dreamvm-bif-erlang/src/prim_tty.rs`); the REPL has pty/pipe differentials
-  (ctrl-C break, TAB completion/listing, edit chords -- Ctrl-P history + Ctrl-A/Ctrl-D
-  cursor, byte-exact vs OTP over a real pty, which also guards the terminfo
-  `tigetstr`/`tputs` + `wcwidth` column math against drift -- ONLCR, smoke). OPEN:
-  (1) job control UNVERIFIED (not known-broken): `^G` multi-shell, Ctrl-Z
-  suspend/resume (SIGTSTP/SIGCONT), SIGWINCH resize -- the cli does not explicitly
-  forward those signals and `prim_tty_sighandler` reachability is unconfirmed;
-  (2) coarse `wcwidth` tables (ASCII + common CJK only; emoji/combining columns
+  (`dreamvm-bif-erlang/src/prim_tty.rs`); the REPL has pty/pipe differentials, all
+  byte-exact vs OTP over a real pty (which also guards terminfo `tigetstr`/`tputs` +
+  `wcwidth` column math against drift): ctrl-C break, TAB completion/listing, edit
+  chords (Ctrl-P history + Ctrl-A/Ctrl-D cursor), job control (`^G` multi-shell
+  start/list/connect + SIGWINCH rewrap + SIGSTOP/SIGCONT resume), ONLCR, smoke. OPEN:
+  (1) coarse `wcwidth` tables (ASCII + common CJK only; emoji/combining columns
   wrong) -- pull `unicode-width` when a differential surfaces a wide-glyph
-  misalignment; (3) `prim_tty:wcswidth/1` arg-shape differs from OTP (codepoint-int
+  misalignment; (2) `prim_tty:wcswidth/1` arg-shape differs from OTP (codepoint-int
   list vs OTP's 4-byte-LE wchar_t binary) -- off all boot paths; fixing it breaks
-  DREAM callers, deferred.
+  DREAM callers, deferred. (The literal Ctrl-Z keystroke can't be driven under a
+  headless orphaned-pgrp pty -- a kernel rule, not a DREAM gap; manual-verified.)
 - **ERTS break-menu (Ctrl+C) state-access info keys -- needs a VM-introspection
   seam.** The BREAK menu + exit/resume keys (`a`/`q`/`*`/`A`/`c`) and `v` (emulator
   version) are wired. RESIDUAL: the state-access keys `p` (proc info), `i` (system
