@@ -1137,15 +1137,6 @@ across other clusters. This section names them as a coherent set.
   deep recompile-and-compare (~one erlc per fixture, ~288) is too slow for `just
   gate`; only worth it as an opt-in `cargo xtask verify-fixtures-deep`. Revisit only
   if a real same-config byte drift is observed.
-- **Cross-node acceptance: replace fixed propagation sleeps with an active
-  delivery handshake.** `cluster.rs`'s cross-node PubSub/Presence assertions wait a
-  FIXED settle window (PubSub ~20s, Presence ~10s) for the pg-SUBSCRIPTION mesh to
-  propagate before the load-bearing broadcast assert -- a missed subscription is a
-  PERMANENT miss (distinct from the now-closed Tracker race), so the fixed window is
-  env-fragile by nature. A robust design does a warm-up cross-node round-trip
-  (assert delivery of a throwaway message both directions) BEFORE the real assert,
-  removing the timing guess. Test-infra hardening; the windows are right-sized for
-  now so the suite is green.
 - **Embedded-OTP subprocess diff tests flake under heavy concurrent cargo-test
   load.** The ~379MB embedded-OTP binary cold-boots per subprocess; under a heavy
   parallel `cargo test --workspace` several race and one exceeds the harness ~30s
