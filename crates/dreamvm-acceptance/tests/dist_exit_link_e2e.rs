@@ -105,15 +105,22 @@ fn dream_cli_bin() -> Option<PathBuf> {
     }
     let exe = std::env::current_exe().ok()?;
     let profile_dir = exe.parent()?.parent()?;
-    let here = profile_dir.join("dreamvm-cli");
-    if here.is_file() {
-        return Some(here);
+    // The crate ships its binary as `dreamvm` (the `[[bin]] name` rename);
+    // `dreamvm-cli` is the pre-rename fallback. Missing `dreamvm` here made the
+    // test self-skip green instead of running.
+    for name in ["dreamvm", "dreamvm-cli"] {
+        let here = profile_dir.join(name);
+        if here.is_file() {
+            return Some(here);
+        }
     }
     let target = profile_dir.parent()?;
     for profile in ["release", "debug"] {
-        let candidate = target.join(profile).join("dreamvm-cli");
-        if candidate.is_file() {
-            return Some(candidate);
+        for name in ["dreamvm", "dreamvm-cli"] {
+            let candidate = target.join(profile).join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None

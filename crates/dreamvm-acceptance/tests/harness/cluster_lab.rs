@@ -106,11 +106,17 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
     ebins
 }
 
-/// Locate the `dreamvm-cli` binary. Prefers `DREAM_CLI_BIN`, then the binary
-/// sitting next to this test's own target dir (debug or release), so the
-/// default `cargo test` (debug) finds it. Mirrors r5b's discovery, which is
-/// debug-aware -- unlike `harness::dream_cli_bin`, which only finds the release
-/// binary the `just acceptance` recipe builds.
+/// Locate the daemon binary. Prefers `DREAM_CLI_BIN`, then the binary sitting
+/// next to this test's own target dir (debug or release), so the default
+/// `cargo test` (debug) finds it. Mirrors r5b's discovery, which is debug-aware
+/// -- unlike `harness::dream_cli_bin`, which only finds the release binary the
+/// `just acceptance` recipe builds.
+///
+/// The `dreamvm-cli` crate ships its binary under the name `dreamvm` (the
+/// `[[bin]] name = "dreamvm"` rename); `dreamvm-cli` is kept as a fallback so a
+/// stale pre-rename artifact still resolves. Without `dreamvm` in the list this
+/// discovery silently missed the renamed binary and every ClusterLab test
+/// self-skipped green instead of running.
 fn dream_cli_bin() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
         let p = PathBuf::from(explicit);
@@ -121,16 +127,20 @@ fn dream_cli_bin() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     // <target>/<profile>/deps/<test> -> <target>/<profile>
     let profile_dir = exe.parent()?.parent()?;
-    let here = profile_dir.join("dreamvm-cli");
-    if here.is_file() {
-        return Some(here);
+    for name in ["dreamvm", "dreamvm-cli"] {
+        let here = profile_dir.join(name);
+        if here.is_file() {
+            return Some(here);
+        }
     }
     // Sibling profile (debug test asking for the release binary or vice versa).
     let target = profile_dir.parent()?;
     for profile in ["release", "debug"] {
-        let candidate = target.join(profile).join("dreamvm-cli");
-        if candidate.is_file() {
-            return Some(candidate);
+        for name in ["dreamvm", "dreamvm-cli"] {
+            let candidate = target.join(profile).join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
