@@ -1428,25 +1428,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
 
 ### Mix/Elixir empirical loop (2026-06-22): dreamvm-cli divergences
 
-- **`elixir -e` / `mix run -e` with embedded newline fails with a
-  forward-compat parse error (D1).** When the shell passes a string
-  containing a literal `\n` as a `-e` argument (e.g. `$'line1\nline2'`),
-  `elixir_erl_flags` places it after `-extra` in the `erl_flags` Vec.
-  `erl_flags_to_vm_args_text` serialises the Vec to line-oriented
-  vm.args text but `vm_args_escape_arg` does NOT escape `\n`, so the
-  value splits across two vm.args lines. `parse_vm_args` then sees the
-  second fragment as a new line's first token -- which doesn't start
-  with `-` or `+` -- and raises `VmArgsError::MalformedFlag`. OTP has
-  no vm.args round-trip here; the flags are kept as a Vec. The correct
-  fix is to bypass the text round-trip: parse `erl_flags` directly as
-  `(flag, values)` pairs for the fields `projected_vm_args` and
-  `configure_init_args` need, or filter to only those flags before
-  serialising. Fix location: `crates/dreamvm-cli/src/daemon_cmd.rs`
-  `erl_flags_to_vm_args_text`/`vm_args_escape_arg` (or the callers:
-  `projected_vm_args`, `configure_init_args`). OTP reference: `erlexec`
-  keeps the argv Vec and does not serialise to vm.args text for this
-  path. Confirmed: `mix run --no-start -e $'IO.puts("line1")\nIO.puts("line2")'`
-  returns exit code 2 on DREAM, 0 on OTP. `crates/dreamvm-cli`.
 ### Cleanups / low
 
 - **Remaining RSA-PSS gaps** (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md, X}`
