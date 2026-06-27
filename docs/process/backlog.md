@@ -392,10 +392,14 @@ remaining work items.
 - **`process_flag(error_handler)` already wired**, but module-loaded
   dispatch fallback still needs more empirical coverage of Elixir's
   `Kernel.ErrorHandler` path.
-- **Process flags stored-but-ignored audit.** `process_flag/2`
-  accepts flags that DREAM stores but does not fully act on
-  (`priority`, `async_dist`, `message_queue_data`). Re-audit
-  periodically.
+- **Process flags stored-but-not-HONORED (runtime effect).** `process_flag/2`
+  now stores every valid flag + returns the prior value (BIF contract correct, no
+  spurious badarg). The remaining gap is the runtime EFFECT for two flags:
+  `priority` (low|normal|high|max) is stored but does not yet drive priority-
+  ordered run queues, and `message_queue_data => off_heap` is stored but the
+  mailbox is not actually off-heaped. Honor each when a consumer needs it
+  (priority scheduling is a real scheduler feature; off-heap mailbox is a
+  heap-policy change) -- both are larger than the BIF contract.
 - **Newly-spawned process can starve >30ms under run-queue load
   (scheduler fairness tail).** Surfaced by the 2026-06-21 Elixir
   concurrency differential sweep (`Task`/`GenServer`/`Supervisor` etc;
@@ -1421,14 +1425,14 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   multi-scope `ToPid` convergence needs `CapturedSend` to carry the scope (a
   separate erly seam). (The `demonitor/2` flush half is the self-mailbox sweep
   above, a separate item.)
-- **Export dual-source-of-truth** (investigate first). `function_exported/3`
-  answers from the ExpT-derived registry while external dispatch scans
-  `module.functions`. A mutated `.beam` (ExpT `fact/99` vs body `fact/1`) yields a
-  registry export naming no dispatchable function. The loader is OTP-faithful
-  (`parse_export_table` validates ranges, not arity-vs-body). REPRODUCE the
-  auditor's OTP-29 result (`function_exported(factorial,fact,99) -> false`) before
-  acting -- it suggests OTP WOULD register the corrupted arity. Spans ir/sched/
-  bif-erlang/interp.
+- **Export dual-source-of-truth -- niche, decline pending a real consumer.**
+  `function_exported/3` (ExpT-derived registry) vs external dispatch
+  (`module.functions`): a HAND-MUTATED `.beam` (ExpT `fact/99`, body `fact/1`) could
+  name a non-dispatchable export. Per the trust model, format crates trust bytes from
+  the user's OWN toolchain, so a corrupted export table is outside the single-tenant
+  threat model; the loader is OTP-faithful (validates ranges, not arity-vs-body).
+  Investigated 2026-06-27 without surfacing an actionable real-world divergence.
+  Decline unless a GENUINE consumer (not a hand-corrupted fixture) exhibits it.
 - **inet option strictness residuals.** Consumer options
   (`reuseaddr`/`linger`/`mode`/`binary`/`list`/`packet`/`buffer`/`delay_send`/
   `packet_size`) apply/round-trip, and the full packet-mode surface
