@@ -1933,10 +1933,12 @@ fn atom_index(name: &str) -> AtomIndex {
 // io_server) replies `{io_reply, ReplyAs, Data}`, which fires the reply-slot
 // in `ProcessTable::send_with_token`. The future resolves with Data.
 //
-// For a remote GL: fire-and-forget (best-effort). Return `eof` immediately.
-// Full distributed input round-trip is out of v0.6 scope for the Phase C
-// chunk; the remsh use-case routes io_requests to the client-side group
-// process via the distribution channel from Phase D onward.
+// For a remote GL: ROUTE the io_request over distribution and trap for the
+// remote GL's `{io_reply, Ref, Data}`, symmetric with the remote OUTPUT path
+// (`send_io_request_to_pid`'s `!is_local` branch). Returns the remote reply
+// Data verbatim (`Passthrough` mode); a GL death / disconnect resolves to
+// `{error, terminated}` (the F11 DOWN path). A non-distributed node degrades
+// to immediate `eof` (it can never reply).
 //
 // OTP source:
 //   lib/stdlib/src/io.erl::get_line/{1,2} -- `request(Io, {get_line, unicode, Prompt})`
@@ -1949,12 +1951,14 @@ fn atom_index(name: &str) -> AtomIndex {
 /// io_request to the caller's group leader and trap-wait for the reply.
 ///
 /// Returns:
-///   - `BifReturn::Term(eof)` if there is no custom GL (headless fast path)
-///     or the GL is remote.
-///   - `BifReturn::Trap(future)` if the GL is a live local process. The
-///     future resolves with the reply data once the GL replies.
-///   - `BifReturn::Term(ok)` (dead GL fallback) if the GL exists in the
-///     table but `deliver_send` finds it exited.
+///   - `BifReturn::Term(eof)` if there is no custom GL (headless fast path),
+///     or the GL is remote on a non-distributed node (can never reply).
+///   - `BifReturn::Trap(future)` if the GL is a live local process OR a remote
+///     io-server reachable over distribution. The future resolves with the
+///     reply data (`Passthrough`) once the GL replies, or `{error, terminated}`
+///     if the GL dies first.
+///   - `BifReturn::Term(eof)` (dead local GL fallback) if a LOCAL GL exists in
+///     the table but `deliver_send` finds it exited.
 ///
 /// `request_inner` is the tuple to place in position 4 of the io_request
 /// envelope, e.g. `{get_line, unicode, Prompt}`.
@@ -1976,9 +1980,38 @@ fn send_input_request(
             let is_local_gl = gl_pid.node() == table.local_node();
 
             if !is_local_gl {
-                // Remote GL: fire-and-forget, return eof.
-                // The full distributed input round-trip is a Phase D item.
-                return Ok(BifReturn::Term(term_atom("eof")));
+                // Remote GL: ROUTE the input io_request to the remote group
+                // leader and await its `{io_reply, Ref, Data}`, symmetric with
+                // the remote OUTPUT arm (`send_io_request_to_pid`'s `!is_local`
+                // branch) and OTP `io.erl::execute_request/3`. The prior
+                // fire-and-forget `eof` was the input twin of the remote
+                // `io:format` divergence: it short-circuited `eof` WITHOUT asking
+                // the remote GL, so a remote GL that HAS input (a custom remote
+                // io_server, or an `-remsh` terminal whose user_drv reads a tty)
+                // got swallowed -- OTP returns the routed reply Data (charlist /
+                // binary / `eof` / `{error, Reason}`) verbatim.
+                //
+                // `Passthrough` is the right reply mode (an input request, not an
+                // `o_request`): an `{error, _}` reply is returned as a VALUE, not
+                // raised, and a GL death / node disconnect resolves the trap with
+                // `{error, terminated}` via the F11 DOWN path -- exactly OTP's
+                // `execute_request/3` DOWN arm for input. `send_io_request_to_pid`
+                // already carries the full remote machinery (dist send, dist
+                // monitor, reply-slot localization); delegating keeps the one
+                // copy of it. A non-distributed node can never round-trip the
+                // reply, so degrade to the historical immediate `eof` (input's
+                // safe answer) rather than trap the caller forever.
+                if !crate::lifecycle::is_alive_override() {
+                    return Ok(BifReturn::Term(term_atom("eof")));
+                }
+                let gl_term = Term::pid(Pid::new(gl_pid));
+                return send_io_request_to_pid(
+                    caller,
+                    &gl_term,
+                    request_inner,
+                    IoReplyMode::Passthrough,
+                    table,
+                );
             }
 
             // Local GL: synchronous round-trip via trap future.
