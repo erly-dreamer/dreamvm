@@ -1095,6 +1095,21 @@ impl Scheduler {
         self.env.modules.write().unwrap().register(module);
     }
 
+    /// Drop `module` from the cross-module dispatch table (mirror of
+    /// [`Self::register_module`]).
+    ///
+    /// Drained at slot end from `ProcessBifCtx::deleted_modules`, which a
+    /// `code:delete/1` that removed a module's current code generation populated.
+    /// Removing it here makes the next cross-module call to it miss and
+    /// re-trigger the auto-load hook, so the fresh (e.g. consolidated) `.beam`
+    /// loads into both the code server and this table -- matching OTP, where a
+    /// deleted module's current code is gone and the next call re-loads it. See
+    /// `ModuleRegistry::remove` for the in-flight-snapshot / live-frame safety
+    /// argument.
+    pub fn unregister_module(&mut self, module: &AtomIndex) {
+        self.env.modules.write().unwrap().remove(module);
+    }
+
     /// Snapshot of the current cross-module dispatch table.
     ///
     /// Takes a read lock on `modules`, clones the `Arc<HashMap>` (a cheap

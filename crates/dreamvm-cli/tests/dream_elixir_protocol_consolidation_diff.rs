@@ -31,18 +31,22 @@
 //! protocols (and stdlib protocols whose modules are loaded AFTER consolidation
 //! runs) consolidate exactly like C BEAM.
 //!
-//! ## Known-residual: boot-preloaded stdlib protocols
+//! ## Boot-preloaded stdlib protocols (the dispatch-invalidation contract)
 //!
-//! `Inspect` and `Enumerable` are loaded during DREAM's boot (used while
-//! starting Elixir) into a not-tracked-in-code-server-registry resident slot, so
-//! `:code.is_loaded(Inspect)` is `false` and the consolidation pass's
-//! `:code.delete/1` is a no-op -- the stale pre-consolidation copy stays
-//! resident and `Protocol.consolidated?(Inspect)` reads `false` where OTP reads
-//! `true`. This is a separate code-server boot-registry gap (tracked in the
-//! backlog); it is INVISIBLE to dispatch (inspect output is byte-identical to
-//! OTP -- see `dream_elixir_stdlib_diff` and the protocol corpus). The probe
-//! below deliberately does NOT assert on `Inspect`/`Enumerable` consolidation;
-//! it pins the lib-dir + project-local-protocol contract this fix delivers.
+//! `Inspect` and `Enumerable` are loaded during compile (the compiler inspects
+//! terms for diagnostics), then `Mix.Compilers.Protocol` `:code.purge`s +
+//! `:code.delete`s them and prepends the consolidated dir so the consolidated
+//! copy reloads on next use. This used to diverge: DREAM's `code:delete/1`
+//! mutated only the code-server registry and left the stale copy in the
+//! interpreter dispatch table, so the consolidated version never reloaded and
+//! `Protocol.consolidated?(Inspect)` (a DISPATCH call to
+//! `__protocol__(:consolidated?)`) read the stale `false` where OTP reads
+//! `true`, with `code:is_loaded/1` and `code:delete/1` likewise `false`. The
+//! fix makes `code:delete/1` drop the module from the dispatch table so the next
+//! call misses and auto-loads the consolidated beam into both code-server `curr`
+//! and dispatch. The probe below asserts on `Inspect`/`Enumerable`
+//! consolidation, is_loaded, and delete; the direct (non-protocol) mechanism is
+//! pinned in `dream_code_delete_reload_diff`.
 //!
 //! ## Fixture
 //!
@@ -162,9 +166,16 @@ fn prepend_path(prefixes: &[PathBuf]) -> std::ffi::OsString {
 
 /// The probe that runs after `mix compile`: prints the consolidation +
 /// root-dir contract lines. `mix run` loads the consolidated beams, so this
-/// observes the SAME state a real tool (e.g. a release builder) would. The
-/// `Inspect`/`Enumerable` lines are omitted: those are boot-preloaded and hit
-/// the separate code-server registry gap documented in the module header.
+/// observes the SAME state a real tool (e.g. a release builder) would.
+///
+/// The `Inspect` / `Enumerable` lines exercise the boot-preloaded protocols
+/// (loaded during compile, then `:code.purge`/`:code.delete`d by
+/// `Mix.Compilers.Protocol` with the consolidated dir prepended). They pin the
+/// dispatch-invalidation fix: `code:delete/1` must drop the module from the
+/// dispatch table so the next use reloads the consolidated copy, making
+/// `Protocol.consolidated?/1` (a dispatch call to `__protocol__(:consolidated?)`)
+/// as well as `code:is_loaded/1` and `code:delete/1` all match OTP. Pre-fix
+/// DREAM read the stale `false` / `false` / `false`.
 const PROBE: &str = r#"
 IO.puts("root_dir => #{inspect(:code.root_dir())}")
 IO.puts("lib_dir0 => #{inspect(:code.lib_dir())}")
@@ -173,6 +184,10 @@ IO.puts("cons.string_chars => #{inspect(Protocol.consolidated?(String.Chars))}")
 IO.puts("cons.collectable => #{inspect(Protocol.consolidated?(Collectable))}")
 IO.puts("dispatch.sum => #{inspect(ProtoCons.Summable.Util.sum([ProtoCons.Job.new(:a, 3), 4, 5.0]))}")
 IO.puts("dispatch.impl_for => #{inspect(ProtoCons.Summable.impl_for(ProtoCons.Job.new(:a, 1)))}")
+IO.puts("cons.inspect => #{inspect(Protocol.consolidated?(Inspect))}")
+IO.puts("loaded.inspect => #{inspect(match?({:file, _}, :code.is_loaded(Inspect)))}")
+IO.puts("cons.enumerable => #{inspect(Protocol.consolidated?(Enumerable))}")
+IO.puts("delete.inspect => #{inspect(:code.delete(Inspect))}")
 "#;
 
 /// Extract the `=> `-bearing probe lines from stdout, in order, joined by `\n`.

@@ -122,4 +122,36 @@ impl ModuleRegistry {
         map.insert(module.name.clone(), module);
         self.dispatch_table = Arc::new(map);
     }
+
+    /// Drop a module from the dispatch table (the mirror of [`Self::register`]).
+    ///
+    /// Called when `code:delete/1` removes a module's *current* code generation:
+    /// the module is no longer dispatchable as current, so the next cross-module
+    /// call must miss and re-trigger the auto-load hook (which, with the
+    /// code-server `curr` now `None`, loads the fresh `.beam` from the code path
+    /// into both code-server `curr` and this table). Without this, the stale
+    /// pre-delete copy stays resident and dispatch never re-loads -- which broke
+    /// Elixir protocol consolidation on a cold `mix run` (the consolidated beam
+    /// never became dispatch-resident, so `Protocol.consolidated?/1` -- a
+    /// dispatch call to `__protocol__(:consolidated?)` -- read the stale `false`).
+    ///
+    /// Like [`Self::register`], this swaps the whole `Arc<HashMap>` so in-flight
+    /// `ProcessBifCtx` snapshots keep the view they were cloned with; a process
+    /// executing a live frame in the removed module holds its own
+    /// `Arc<DreamModule>` and runs to completion (OTP's "old code keeps running"
+    /// contract). The export registry is intentionally left untouched -- it has
+    /// no per-module removal path (a documented pre-1.0 gap, see
+    /// `export_registry.rs`); a subsequent reload re-asserts the same exports.
+    ///
+    /// No-op when the module is absent (idempotent), so a `register_module`-only
+    /// boot fixture -- which has no code-server entry and is never the target of
+    /// a successful `code:delete` -- is never affected.
+    pub fn remove(&mut self, module: &AtomIndex) {
+        if !self.dispatch_table.contains_key(module) {
+            return;
+        }
+        let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.dispatch_table).clone();
+        map.remove(module);
+        self.dispatch_table = Arc::new(map);
+    }
 }

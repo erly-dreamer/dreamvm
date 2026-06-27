@@ -596,6 +596,23 @@ pub struct ProcessBifCtx<'a> {
     /// module, splice it -- an extra roundtrip per cross-slot first
     /// reference. Same drain pattern `spawn_requests` and `wakeups` use.
     pub loaded_modules: Vec<Arc<DreamModule>>,
+    /// Modules whose *current* code generation was removed this slot by
+    /// `code:delete/1` (the `curr` -> `old` promotion that empties `curr`).
+    /// Drained by the scheduler at slot end into `Scheduler::unregister_module`
+    /// so the authoritative dispatch table drops them too.
+    ///
+    /// Symmetric with [`Self::loaded_modules`]: `code:delete` despliches the
+    /// module from THIS slot's `ctx.module_table` snapshot eagerly (so a
+    /// same-slot follow-up call misses and re-triggers the auto-load hook), and
+    /// this list propagates the same removal to the scheduler's table at the
+    /// slot boundary. A module that is BOTH deleted and (re)loaded in one slot
+    /// keeps the load -- the scheduler drains `loaded_modules` first, then
+    /// removes only the deleted names that were not reloaded.
+    ///
+    /// Only `code:delete` populates this: it is the sole operation that empties
+    /// `curr`. `code:purge`/`soft_purge` free only the OLD generation; the
+    /// current code stays dispatchable, so they never desplice (OTP semantics).
+    pub deleted_modules: Vec<AtomIndex>,
     /// Pending halt request from `init:stop/{0,1}` or `init:reboot/0`.
     ///
     /// When the intercepted `init:stop(N)` / `init:stop()` / `init:reboot()`
@@ -739,6 +756,7 @@ impl<'a> ProcessBifCtx<'a> {
             code_server: None,
             code_path: None,
             loaded_modules: Vec::new(),
+            deleted_modules: Vec::new(),
             init_args: None,
             halt_request: None,
             halt_caller: false,
@@ -4921,6 +4939,17 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     }
                 },
             };
+            drop(server_guard);
+            // The module's current code is gone: drop it from the dispatch table
+            // too, so the next external call misses and the auto-load hook
+            // re-loads the fresh `.beam` (e.g. the consolidated protocol beam on
+            // a prepended path) into both the code server and dispatch -- OTP's
+            // delete-then-reload-on-next-call contract. Without this the stale
+            // pre-delete copy stays dispatch-resident and `Protocol.consolidated?`
+            // (a dispatch call) keeps reading the unconsolidated `false`.
+            if result && let Ok(idx) = ctx.atom_table.intern(m.as_str()) {
+                desplice_and_track_deleted(ctx, idx);
+            }
             Some(Ok(if result { atom("true") } else { atom("false") }))
         }
 
@@ -7986,6 +8015,34 @@ fn splice_module_table(
     };
     map.insert(module.name.clone(), module);
     *table = Some(Arc::new(map));
+}
+
+/// Remove `module` from a `ctx.module_table` snapshot (the mirror of
+/// [`splice_module_table`]). Copy-on-write: a fresh `Arc<HashMap>` so any other
+/// holder of the snapshot keeps its view. No-op when the module is absent.
+fn desplice_module_table(
+    table: &mut Option<Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
+    module: &AtomIndex,
+) {
+    let Some(existing) = table.as_ref() else {
+        return;
+    };
+    if !existing.contains_key(module) {
+        return;
+    }
+    let mut map = (**existing).clone();
+    map.remove(module);
+    *table = Some(Arc::new(map));
+}
+
+/// `code:delete/1` removed `module`'s current code generation: drop it from this
+/// slot's `ctx.module_table` snapshot (so a same-slot follow-up call misses and
+/// re-triggers the auto-load hook) and record it in `ctx.deleted_modules` so the
+/// scheduler removes it from the authoritative dispatch table at slot end. The
+/// mirror of [`splice_and_track_loaded`].
+fn desplice_and_track_deleted(ctx: &mut ProcessBifCtx<'_>, module: AtomIndex) {
+    desplice_module_table(&mut ctx.module_table, &module);
+    ctx.deleted_modules.push(module);
 }
 
 /// Splice `dm` into the running slot's `ctx.module_table` *and* record it

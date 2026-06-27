@@ -791,7 +791,7 @@ impl Scheduler {
         // process table. The block scope ensures `proc_ctx` (and thus the
         // mutable borrow of `self.table`) is dropped before the subsequent
         // `self.table.exit_process(...)` calls below.
-        let (result, wakeups, signal_wakeups, loaded_modules, slot_elapsed) = {
+        let (result, wakeups, signal_wakeups, loaded_modules, deleted_modules, slot_elapsed) = {
             // Snapshot the init_args for this slot (Chunk 7 per-op-locking
             // discipline). The read lock is held only for the Arc::clone, then
             // dropped immediately. The slot's ProcessBifCtx holds the Arc
@@ -830,6 +830,7 @@ impl Scheduler {
                 code_server: Some(Arc::clone(&self.env.code_server)),
                 code_path: Some(Arc::clone(&self.env.code_path)),
                 loaded_modules: Vec::new(),
+                deleted_modules: Vec::new(),
                 init_args: Some(init_args_arc),
                 // Port BIF dispatch: wire the port table so open_port/2,
                 // port_command/2, port_close/1, port_connect/2, and
@@ -936,11 +937,13 @@ impl Scheduler {
             // observable behaviour is the same but with an extra round
             // through `error_handler:undefined_function/3`.
             let loaded_modules = std::mem::take(&mut proc_ctx.loaded_modules);
+            let deleted_modules = std::mem::take(&mut proc_ctx.deleted_modules);
             (
                 outcome,
                 wakeups,
                 signal_wakeups,
                 loaded_modules,
+                deleted_modules,
                 slot_elapsed,
             )
         };
@@ -959,8 +962,25 @@ impl Scheduler {
         // (a `Box<Region>`, or the arena moved onto the scheduler-stable `Task`).
         // See `docs/design/c4-copying-collector.md` section 8.1.
         dreamvm_gc::exit_arena();
+        // A module reloaded THIS slot wins over a delete this slot, so register
+        // the loads first, then remove only the deleted modules that were not
+        // reloaded. This keeps a same-slot `code:delete(M)` + auto-reload (the
+        // deleted module re-loaded on a follow-up call in the same slot) correct
+        // -- M ends up present. The reloaded-name set is built only when a delete
+        // actually happened this slot (rare); the common no-delete slot skips it.
+        let reloaded: std::collections::HashSet<dreamvm_term::AtomIndex> =
+            if deleted_modules.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                loaded_modules.iter().map(|dm| dm.name.clone()).collect()
+            };
         for dm in loaded_modules {
             self.register_module(dm);
+        }
+        for name in deleted_modules {
+            if !reloaded.contains(&name) {
+                self.unregister_module(&name);
+            }
         }
 
         // msacc: the dispatch span (`slot_elapsed`, the `Dispatcher::run` call
