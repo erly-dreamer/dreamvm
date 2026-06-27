@@ -982,19 +982,18 @@ fn deflate_reset_and_inflate_reset_produce_independent_streams() {
 // 11. deflateParams mid-stream
 // ---------------------------------------------------------------------------
 
-/// `deflateParams/3` returns `ok` and each post-params `deflate(finish)` chunk
-/// is independently inflatable.
-///
-/// DREAM limitation: the pre- and post-params chunks are independent zlib
-/// streams (encoder is reset at the new level). OTP keeps the stream
-/// continuous. See backlog "zlib:deflateParams/3 stream continuity".
-///
-/// This test guards:
+/// `deflateParams/3` returns `ok` and changes the level on the LIVE stream, so
+/// the pre- and post-params chunks form ONE inflatable stream (matching OTP --
+/// its NIF calls the live `deflateParams`). The byte-exact differential against
+/// OTP lives in `tests/zlib_deflate_params_oracle.rs`; this guards the
+/// behavioural continuity contract:
 ///   - `deflateParams` returns `ok`
-///   - the post-params `deflate(finish)` chunk is a valid stream on its own
+///   - `c1 ++ c2` (the sync chunk + the finish chunk) inflates as ONE stream
+///     back to `data1 ++ data2`
 ///   - `deflateEnd` accepts the stream after the sequence
 ///
-/// OTP 29.0.1 probe: `deflateParams` returns `ok`.
+/// OTP 29.0.1 probe: `deflateParams` returns `ok`; the concatenation inflates as
+/// one stream.
 #[test]
 fn deflate_params_mid_stream() {
     let bif = BifTable::new();
@@ -1021,7 +1020,7 @@ fn deflate_params_mid_stream() {
     let z = ok_term(bif.dispatch(open_ref, &[]));
     ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
 
-    let _c1 = as_binary(&ok_term(bif.dispatch(
+    let c1 = as_binary(&ok_term(bif.dispatch(
         deflate_ref,
         &[
             z.clone(),
@@ -1044,7 +1043,7 @@ fn deflate_params_mid_stream() {
         "deflateParams must return ok"
     );
 
-    // Post-params deflate(finish) must produce a non-empty valid stream.
+    // Post-params deflate(finish) continues the SAME stream.
     let c2 = as_binary(&ok_term(bif.dispatch(
         deflate_ref,
         &[
@@ -1056,20 +1055,24 @@ fn deflate_params_mid_stream() {
     ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
 
-    // c2 alone is a valid independent stream (encoder was reset at new level).
     assert!(!c2.is_empty(), "post-params deflate must produce output");
+
+    // c1 ++ c2 is ONE continuous zlib stream (the param change is mid-stream, not
+    // a reset) and inflates back to the full plaintext.
+    let mut full = c1;
+    full.extend_from_slice(&c2);
     let z2 = ok_term(bif.dispatch(open_ref, &[]));
     ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
     let out = as_binary(&ok_term(
-        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(c2)]),
+        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(full)]),
     ));
     ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
 
     assert_eq!(
         out,
-        b"after params change".as_ref(),
-        "post-params chunk must inflate to the post-params plaintext"
+        b"before params changeafter params change".as_ref(),
+        "c1 ++ c2 must inflate as one stream to the full plaintext"
     );
 }
 

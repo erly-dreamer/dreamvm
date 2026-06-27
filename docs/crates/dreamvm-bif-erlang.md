@@ -510,7 +510,9 @@ observable `counters_ref()` shape exactly: `{atomics, Ref}` or
 Backing representation: a `CountersResource` wrapping `Vec<AtomicI64>`,
 implementing `ErasedResource` directly (the crypto streaming-hash
 pattern) for typed downcast from a received `Repr::Resource` term. No
-`unsafe` (the crate is `unsafe_code = "forbid"`); atomics give correct
+`unsafe` here (counters use plain atomics); the crate is
+`unsafe_code = "deny"` with a single audited FFI module -- see
+"Necessary-FFI: zlib deflate `z_stream`" below. Atomics give correct
 behaviour under the future multi-scheduler. Counters are 64-bit signed,
 zero-initialised, 1-indexed; `add`/`sub`/`put` wrap two's-complement on
 overflow (matching OTP `erl_bif_counters.c`); out-of-range index and
@@ -695,6 +697,28 @@ This was the SOLE remaining Common Test gate (backlog B-CT-APPEND):
 with `erlang:append_element/2`, so without it every CT case failed
 `ct_framework:init_tc`. With the BIF in place CT progresses to real
 testcase execution.
+
+## Necessary-FFI: zlib deflate `z_stream` (`src/zlib_deflate_ffi.rs`, ADR 0021)
+
+The crate is `unsafe_code = "deny"` (overriding the workspace `forbid`) with a
+single audited `#[allow(unsafe_code)]` module, `zlib_deflate_ffi`, that drives a
+raw libz-sys `z_stream` for the stateful `zlib:deflate*` BIF family
+(`deflateInit*/deflate/deflateParams/deflateSetDictionary/deflateReset/deflateEnd`).
+
+Why no safe wrapper exists: `zlib:deflateParams/3` must change the compression
+level/strategy on a LIVE stream (OTP's NIF calls the C `deflateParams`) so the
+pre- and post-change output forms ONE inflatable stream. `flate2::Compress::set_level`
+over the C `zlib` backend calls `deflateParams` with `next_out == NULL` (the state
+after `compress_vec`) and zlib returns `Z_STREAM_ERROR` (flate2 then panics); the
+pure-Rust `zlib-rs` backend's `set_level` works but is NOT byte-identical to OTP's
+zlib on larger inputs, which would break the non-negotiable `compress`/`gzip`/`zip`
+byte-identity guard. The FFI uses the SAME C zlib `flate2`'s `zlib` feature already
+links, so streaming deflate output stays byte-identical to OTP. This is
+necessary-FFI unsafe per ADR 0021 (the four conditions: genuinely necessary,
+module-isolated, audited safety argument at each call site, not a perf play), NOT
+perf-unsafe (ADR 0009). Inflate and one-shot `compress`/`uncompress`/`zip`/`unzip`/
+`gzip` stay on safe flate2. Differential: `tests/zlib_deflate_params_oracle.rs`
+(byte-exact vs OTP 29.0.1 across the param change).
 
 ## Dependencies
 

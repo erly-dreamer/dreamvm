@@ -72,8 +72,14 @@ use std::sync::{Arc, Mutex};
 use adler::{Adler32, adler32_slice};
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use std::io::Read;
+use std::os::raw::c_int;
+
+use crate::zlib_deflate_ffi::{
+    DEFAULT_WINDOW_BITS, DeflateFlush, LEVEL_DEFAULT, RawDeflate, STRATEGY_DEFAULT,
+    STRATEGY_FILTERED, STRATEGY_HUFFMAN_ONLY, STRATEGY_RLE,
+};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
@@ -163,20 +169,38 @@ fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 // Level / flush argument parsing
 // ---------------------------------------------------------------------------
 
-/// Parse a compression level atom/integer to a `flate2::Compression`.
+/// Parse a compression level atom/integer to a zlib level `c_int`.
 ///
-/// OTP accepts: `none` (0), `default` (-1/flate2::Default), `best_speed` (1),
-/// `best_compression` (9), or any integer 0..9.
-fn parse_level(level: &Term) -> Result<Compression, Exception> {
+/// OTP `arg_level`: `none` (0), `default` (`Z_DEFAULT_COMPRESSION` = -1),
+/// `best_speed` (1), `best_compression` (9), or any integer 0..9. `default`
+/// maps to -1 (not 6) to match OTP byte-for-byte; zlib resolves -1 to level 6.
+fn parse_level_int(level: &Term) -> Result<c_int, Exception> {
     match level.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "none" => Ok(Compression::none()),
-            "default" => Ok(Compression::default()),
-            "best_speed" => Ok(Compression::fast()),
-            "best_compression" => Ok(Compression::best()),
+            "none" => Ok(0),
+            "default" => Ok(LEVEL_DEFAULT),
+            "best_speed" => Ok(1),
+            "best_compression" => Ok(9),
             _ => Err(badarg()),
         },
-        ReprView::Int(n) if (0..=9).contains(&n) => Ok(Compression::new(n as u32)),
+        ReprView::Int(n) if (0..=9).contains(&n) => Ok(n as c_int),
+        _ => Err(badarg()),
+    }
+}
+
+/// Parse a compression strategy atom to a zlib strategy `c_int`.
+///
+/// OTP `arg_strategy`: `default`, `filtered`, `huffman_only`, `rle`. Any other
+/// atom raises `error:bad_compression_strategy`; a non-atom is `badarg`.
+fn parse_strategy_int(strategy: &Term) -> Result<c_int, Exception> {
+    match strategy.view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "default" => Ok(STRATEGY_DEFAULT),
+            "filtered" => Ok(STRATEGY_FILTERED),
+            "huffman_only" => Ok(STRATEGY_HUFFMAN_ONLY),
+            "rle" => Ok(STRATEGY_RLE),
+            _ => Err(bad_compression_strategy()),
+        },
         _ => Err(badarg()),
     }
 }
@@ -218,14 +242,18 @@ pub(crate) enum ZlibMode {
 
 /// Stateful deflate encoder.
 ///
-/// Holds the live `flate2::Compress` object so that `deflateSetDictionary/2`
-/// can call `set_dictionary` on it before data is fed.
+/// Holds a live libz-sys `z_stream` (`RawDeflate`) so that `deflateSetDictionary/2`
+/// can set a preset dictionary and `deflateParams/3` can change the level/strategy
+/// mid-stream while keeping ONE inflatable stream -- exactly as OTP's NIF does.
+/// See `zlib_deflate_ffi` for why no safe wrapper exists (ADR 0021).
 pub(crate) struct DeflateStream {
     pub(crate) mode: ZlibMode,
-    pub(crate) level: Compression,
-    pub(crate) enc: Box<Compress>,
+    pub(crate) enc: RawDeflate,
     /// Pending input accumulated by `deflate/2,3` with flush=none.
     pub(crate) pending: Vec<u8>,
+    /// Output flushed by `deflateParams/3`'s internal `deflate(<<>>, sync)` that
+    /// the NEXT `deflate` call must return, mirroring OTP's `save_progress/3`.
+    pub(crate) saved: Vec<u8>,
 }
 
 /// End-of-stream behaviour for inflate streams.
@@ -273,9 +301,10 @@ pub(crate) enum StreamState {
     Closed,
 }
 
-// These two are behind a Mutex; with the zlib-rs backend (pure Rust), the
-// underlying Compress/Decompress objects are Send. The Debug derive is not
-// available for the codec structs so we implement it manually.
+// These two are behind a Mutex. The deflate side owns a `RawDeflate` (a libz-sys
+// `z_stream`, `Send` via the audited `unsafe impl` in `zlib_deflate_ffi`); the
+// inflate side holds a flate2 `Decompress` (already `Send`). The Debug derive is
+// not available for the codec objects so we implement it manually.
 impl std::fmt::Debug for DeflateStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeflateStream")
@@ -538,6 +567,34 @@ pub fn bif_zlib_close(z: Term) -> Result<Term, Exception> {
     })
 }
 
+/// Build a `DeflateStream` from raw zlib params, initialising the live
+/// `z_stream`. `window_bits` uses zlib's convention (positive zlib, negative
+/// raw, `+16` gzip).
+fn make_deflate_stream(
+    mode: ZlibMode,
+    level: c_int,
+    window_bits: c_int,
+    strategy: c_int,
+) -> Result<DeflateStream, Exception> {
+    let enc = RawDeflate::new(level, window_bits, strategy).map_err(|_| badarg())?;
+    Ok(DeflateStream {
+        mode,
+        enc,
+        pending: Vec::new(),
+        saved: Vec::new(),
+    })
+}
+
+/// Install a freshly-built `DeflateStream` into the resource, replacing any
+/// prior state.
+fn install_deflate_stream(z: &Term, ds: DeflateStream) -> Result<Term, Exception> {
+    with_stream(z, |stream| {
+        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = StreamState::Deflate(Box::new(ds));
+        Ok(atom_ok())
+    })
+}
+
 /// `zlib:deflateInit(Z) -> ok`
 ///
 /// Initialize Z for deflate (zlib format, default level).
@@ -545,16 +602,13 @@ pub fn bif_zlib_close(z: Term) -> Result<Term, Exception> {
 /// OTP: `deflateInit/1` calls `deflateInit(Z, default)`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateInit", arity = 1, cost = 5)]
 pub fn bif_zlib_deflate_init_1(z: Term) -> Result<Term, Exception> {
-    with_stream(&z, |stream| {
-        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = StreamState::Deflate(Box::new(DeflateStream {
-            mode: ZlibMode::Zlib,
-            level: Compression::default(),
-            enc: Box::new(Compress::new(Compression::default(), true)),
-            pending: Vec::new(),
-        }));
-        Ok(atom_ok())
-    })
+    let ds = make_deflate_stream(
+        ZlibMode::Zlib,
+        LEVEL_DEFAULT,
+        DEFAULT_WINDOW_BITS,
+        STRATEGY_DEFAULT,
+    )?;
+    install_deflate_stream(&z, ds)
 }
 
 /// `zlib:deflateInit(Z, Level) -> ok`
@@ -564,26 +618,19 @@ pub fn bif_zlib_deflate_init_1(z: Term) -> Result<Term, Exception> {
 /// OTP: `deflateInit/2` calls `deflateInit(Z, Level, deflated, 15, 8, default)`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateInit", arity = 2, cost = 5)]
 pub fn bif_zlib_deflate_init_2(z: Term, level: Term) -> Result<Term, Exception> {
-    let compression = parse_level(&level)?;
-    with_stream(&z, |stream| {
-        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = StreamState::Deflate(Box::new(DeflateStream {
-            mode: ZlibMode::Zlib,
-            level: compression,
-            enc: Box::new(Compress::new(compression, true)),
-            pending: Vec::new(),
-        }));
-        Ok(atom_ok())
-    })
+    let level = parse_level_int(&level)?;
+    let ds = make_deflate_stream(ZlibMode::Zlib, level, DEFAULT_WINDOW_BITS, STRATEGY_DEFAULT)?;
+    install_deflate_stream(&z, ds)
 }
 
 /// `zlib:deflateInit(Z, Level, Method, WindowBits, MemLevel, Strategy) -> ok`
 ///
 /// Full 6-argument deflate initializer.
 ///
-/// `Method` must be `deflated`. `MemLevel` and `Strategy` are accepted but
-/// `flate2` does not expose those knobs; they are noted but not forwarded.
-/// `WindowBits`: positive = zlib format, negative = raw deflate, 16+wbits = gzip.
+/// `Method` must be `deflated` (accepted, not separately validated). `MemLevel`
+/// is accepted but `8` (OTP default) is always used. `Strategy` and
+/// `WindowBits` ARE forwarded to the live `z_stream` (positive = zlib, negative
+/// = raw, 16+wbits = gzip).
 ///
 /// OTP source: `erts/preloaded/src/zlib.erl` `deflateInit/6`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateInit", arity = 6, cost = 5)]
@@ -593,31 +640,25 @@ pub fn bif_zlib_deflate_init_6(
     _method: Term,
     window_bits: Term,
     _mem_level: Term,
-    _strategy: Term,
+    strategy: Term,
 ) -> Result<Term, Exception> {
-    let compression = parse_level(&level)?;
-    // Parse WindowBits to determine mode.
+    let level = parse_level_int(&level)?;
+    let strategy = parse_strategy_int(&strategy)?;
+    // Parse WindowBits: drives both the deflate format (passed straight to zlib)
+    // and the dictionary adler seed (raw streams use seed 0, see deflateSetDictionary).
     let wbits: i32 = match window_bits.view() {
         ReprView::Int(n) => n as i32,
         _ => return Err(badarg()),
     };
-    let (mode, zlib_header) = if wbits < 0 {
-        (ZlibMode::Raw, false)
+    let mode = if wbits < 0 {
+        ZlibMode::Raw
     } else if wbits >= 16 {
-        (ZlibMode::Gzip, false) // gzip handled separately via write::GzEncoder
+        ZlibMode::Gzip
     } else {
-        (ZlibMode::Zlib, true)
+        ZlibMode::Zlib
     };
-    with_stream(&z, |stream| {
-        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = StreamState::Deflate(Box::new(DeflateStream {
-            mode,
-            level: compression,
-            enc: Box::new(Compress::new(compression, zlib_header)),
-            pending: Vec::new(),
-        }));
-        Ok(atom_ok())
-    })
+    let ds = make_deflate_stream(mode, level, wbits as c_int, strategy)?;
+    install_deflate_stream(&z, ds)
 }
 
 /// `zlib:deflateSetDictionary(Z, Dictionary) -> Adler32`
@@ -704,10 +745,15 @@ pub fn bif_zlib_deflate_2(z: Term, data: Term) -> Result<Term, Exception> {
 ///
 /// Flush values: `none` (buffer), `sync`, `full`, `finish` (complete the stream).
 ///
-/// DREAM's implementation: accumulate input in the `pending` buffer, then
-/// compress all at once on `flush = finish`. For `none`, return an empty binary.
-/// For `sync`/`full`, flush the current buffer. This is equivalent for the
-/// one-shot pattern (the most common usage).
+/// DREAM's implementation: accumulate input in the `pending` buffer; on a
+/// `sync`/`full`/`finish` flush, run the buffered input through the live
+/// `z_stream` with the matching zlib flush. `none` buffers without emitting (the
+/// bytes surface on the next flush). zlib produces identical compressed bytes
+/// whether input is fed in one call or many, so the buffered model is
+/// byte-identical to OTP's incremental feeding for the same flush points.
+///
+/// Every call first drains any `saved` output left by a prior `deflateParams/3`
+/// (its internal `deflate(<<>>, sync)` Progress), mirroring OTP's `save_progress`.
 ///
 /// OTP source: `erts/preloaded/src/zlib.erl` `deflate/3`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflate", arity = 3, cost = 20)]
@@ -719,35 +765,26 @@ pub fn bif_zlib_deflate_3(z: Term, data: Term, flush: Term) -> Result<Term, Exce
         match &mut *guard {
             StreamState::Deflate(ds) => {
                 ds.pending.extend_from_slice(&input);
+                // Output starts with any deflateParams-deferred Progress.
+                let mut out = std::mem::take(&mut ds.saved);
                 match flush_kind {
-                    FlushKind::Finish => {
-                        let full_input = std::mem::take(&mut ds.pending);
-                        let mode = ds.mode;
-                        let level = ds.level;
-                        let out = compress_all_with_enc(&mut ds.enc, &full_input, mode, level)?;
-                        Ok(binary_term(out))
-                    }
                     FlushKind::None => {
-                        // Buffer only; return empty binary per OTP contract.
-                        Ok(Term::binary(Vec::new()))
+                        // Buffer only; emit just the carried `saved` bytes (empty
+                        // in the common case, matching OTP's empty `deflate` return).
                     }
-                    FlushKind::Sync | FlushKind::Full => {
-                        // `sync`/`full` flush must keep the stream OPEN (OTP
-                        // `zlib:deflate(Z, Data, sync)` emits a sync marker but
-                        // does NOT close the stream, so successive sync chunks
-                        // concatenate into ONE inflatable stream). Routing this
-                        // through `compress_all_with_enc` (which uses
-                        // `FlushCompress::Finish`) closed the stream on every
-                        // sync, yielding a broken multi-stream concatenation
-                        // that a single raw `inflate` truncated after the first
-                        // marker. `compress_sync_flush` uses `FlushCompress::Sync`
-                        // and so preserves stream continuity. Verified against
-                        // OTP 29.0.1 (`tests/oracles/zlib_deflate_reuse.txt`).
+                    FlushKind::Sync | FlushKind::Full | FlushKind::Finish => {
+                        let dflush = match flush_kind {
+                            FlushKind::Sync => DeflateFlush::Sync,
+                            FlushKind::Full => DeflateFlush::Full,
+                            // FlushKind::Finish:
+                            _ => DeflateFlush::Finish,
+                        };
                         let full_input = std::mem::take(&mut ds.pending);
-                        let out = compress_sync_flush(&mut ds.enc, &full_input)?;
-                        Ok(binary_term(out))
+                        let chunk = ds.enc.run(&full_input, dflush).map_err(|_| badarg())?;
+                        out.extend_from_slice(&chunk);
                     }
                 }
+                Ok(binary_term(out))
             }
             StreamState::Uninit => Err(not_initialized()),
             StreamState::Closed => Err(badarg()),
@@ -1223,12 +1260,12 @@ pub fn bif_zlib_deflate_reset(z: Term) -> Result<Term, Exception> {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         match &mut *guard {
             StreamState::Deflate(ds) => {
-                // Reset the live Compress object (cheap; reuses allocation).
-                // flate2::Compress::reset() resets the z_stream state but keeps
-                // the compression level and header mode, exactly matching zlib's
-                // `deflateReset` contract.
-                ds.enc.reset();
+                // `deflateReset` on the live `z_stream` resets stream state while
+                // keeping the level, strategy and window mode set at init -- exactly
+                // zlib's `deflateReset` contract (cheaper than end+init).
+                ds.enc.reset().map_err(|_| not_initialized())?;
                 ds.pending.clear();
+                ds.saved.clear();
                 Ok(atom_ok())
             }
             StreamState::Uninit => Err(not_initialized()),
@@ -1286,71 +1323,47 @@ pub fn bif_zlib_inflate_reset(z: Term) -> Result<Term, Exception> {
 
 /// `zlib:deflateParams(Z, Level, Strategy) -> ok`
 ///
-/// Dynamically change the compression level and strategy. If there is buffered
-/// input from previous `deflate(Z, Data, none)` calls, that data is sync-
-/// flushed before the parameter change -- matching OTP's NIF contract which
-/// calls `deflate` with `Z_SYNC_FLUSH` before changing parameters.
+/// Dynamically change the compression level and strategy on the LIVE stream, so
+/// `deflate(sync)` + `deflateParams` + `deflate(finish)` produces ONE inflatable
+/// stream -- byte-identical to OTP. This mirrors OTP's wrapper + NIF exactly:
 ///
-/// **Known limitation (stream continuity)**: OTP's NIF calls `deflateParams`
-/// on the live `z_stream`, preserving the running stream so that
-/// `deflate(sync)` + `deflateParams` + `deflate(finish)` produces ONE
-/// inflatable stream. DREAM instead resets the encoder at the new level after
-/// flushing, so the pre- and post-params output chunks are independent zlib
-/// streams that CANNOT be inflated as a single unit. This is a real divergence
-/// from OTP. Fixing it requires either switching to the `zlib-rs` flate2
-/// backend (which supports `Compress::set_level` post-flush) or adding direct
-/// FFI calls to `deflateParams` with a temporary output buffer. Deferred to
-/// backlog -- `flate2` with the C `zlib` feature returns `Z_STREAM_ERROR`
-/// from `deflateParams` when `next_out` is NULL (which is the state after
-/// every `compress_vec` call in the C backend).
+/// 1. `deflate(Z, <<>>, sync)` (`zlib.erl` `deflateParams/3`): sync-flush any
+///    buffered input to a byte boundary, capturing the "Progress" output.
+/// 2. `deflateParams_nif` (`zlib_nif.c` `zlib_deflateParams`): hand `deflateParams`
+///    a 1-byte dummy buffer; a full dummy (pending data that did not fit) is
+///    `Z_STREAM_ERROR`. After step 1 the stream is flushed, so it emits 0 bytes.
+/// 3. `save_progress(Z, deflate, Progress)`: defer the Progress so the NEXT
+///    `deflate` call returns it (DREAM carries it on `DeflateStream::saved`).
 ///
-/// **Strategy note**: the strategy argument is validated (must be one of
-/// `default | filtered | huffman_only | rle`) but not forwarded, since
-/// `flate2` has no `set_strategy`. Deferred to backlog.
+/// `deflateParams/3` itself returns `ok`. Both `Level` and `Strategy` ARE applied
+/// to the live `z_stream` (see `zlib_deflate_ffi` for why the FFI is necessary,
+/// ADR 0021).
 ///
-/// OTP source: `erts/preloaded/src/zlib.erl` `deflateParams/3` ->
-/// `deflateParams_nif/3`; NIF calls `deflateParams` on the underlying
-/// `z_stream`.
+/// OTP source: `erts/preloaded/src/zlib.erl` `deflateParams/3`;
+/// `erts/emulator/nifs/common/zlib_nif.c` `zlib_deflateParams`.
 #[dreamvm_bif_macro::bif(module = "zlib", name = "deflateParams", arity = 3, cost = 10)]
 pub fn bif_zlib_deflate_params(z: Term, level: Term, strategy: Term) -> Result<Term, Exception> {
-    let compression = parse_level(&level)?;
-    // Validate strategy atom (OTP: bad_compression_strategy on unknown).
-    match strategy.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "default" | "filtered" | "huffman_only" | "rle" => {}
-            _ => {
-                static BAD_STRATEGY: std::sync::OnceLock<erly_symbols::Atom> =
-                    std::sync::OnceLock::new();
-                let atom = BAD_STRATEGY
-                    .get_or_init(|| {
-                        erly_symbols::Atom::from_utf8(b"bad_compression_strategy")
-                            .expect("bad_compression_strategy atom")
-                    })
-                    .clone();
-                return Err(Exception::error(Term::atom(atom)));
-            }
-        },
-        _ => return Err(badarg()),
-    }
+    let level = parse_level_int(&level)?;
+    // OTP: unknown strategy atom -> error:bad_compression_strategy; non-atom -> badarg.
+    let strategy = parse_strategy_int(&strategy)?;
 
     with_stream(&z, |stream| {
         let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
         match &mut *guard {
             StreamState::Deflate(ds) => {
-                // Flush any buffered pending input before the parameter change.
-                // The caller is expected to have collected all previous compressed
-                // output; we discard what we produce here.
-                if !ds.pending.is_empty() {
-                    let to_flush = std::mem::take(&mut ds.pending);
-                    let _ = compress_sync_flush(&mut ds.enc, &to_flush)?;
-                }
-                // Reset the encoder at the new level. The pre-params and
-                // post-params outputs are independent streams. See the Known
-                // limitation note in the doc comment above.
-                let zlib_header = ds.mode != ZlibMode::Raw;
-                *ds.enc = Compress::new(compression, zlib_header);
-                ds.level = compression;
-                // Strategy update: validated above, not forwarded (see doc).
+                // Step 1: deflate(Z, <<>>, sync) -- flush buffered input to a byte
+                // boundary, keeping the stream open. On an already-flushed stream
+                // this emits 0 bytes (matching OTP).
+                let pend = std::mem::take(&mut ds.pending);
+                let progress = ds
+                    .enc
+                    .run(&pend, DeflateFlush::Sync)
+                    .map_err(|_| badarg())?;
+                // Step 2: the param change on the live stream (1-byte dummy buffer).
+                let extra = ds.enc.params(level, strategy).map_err(|_| badarg())?;
+                // Step 3: defer the Progress for the next deflate call.
+                ds.saved.extend_from_slice(&progress);
+                ds.saved.extend_from_slice(&extra);
                 Ok(atom_ok())
             }
             StreamState::Uninit => Err(not_initialized()),
@@ -1485,93 +1498,6 @@ fn make_atom(name: &'static str) -> Term {
     Term::atom(atom)
 }
 
-/// Compress `input` using the live encoder for the given mode.
-///
-/// For `Zlib` and `Raw` modes the live `Compress` object is used (so that
-/// `deflateSetDictionary` state is preserved). For `Gzip`, a fresh
-/// `GzEncoder` is used because `flate2::Compress` does not produce a gzip
-/// header -- the gzip path is always one-shot and `deflateSetDictionary` is
-/// not defined for gzip streams.
-///
-/// `compress_vec` only fills the spare capacity of the output vec (does not
-/// grow it), so we loop with increasing allocations until `StreamEnd`.
-fn compress_all_with_enc(
-    enc: &mut Compress,
-    input: &[u8],
-    mode: ZlibMode,
-    level: Compression,
-) -> Result<Vec<u8>, Exception> {
-    match mode {
-        ZlibMode::Zlib | ZlibMode::Raw => {
-            let chunk = 4096.max(input.len() * 2);
-            let mut out = Vec::with_capacity(chunk);
-            // `Compress::total_in` is cumulative over the encoder's lifetime,
-            // not per-call. On a REUSED encoder (one `deflate_init` then
-            // multiple `deflate/2` calls) the per-call offset must index this
-            // call's `input` by the DELTA since entry, not by the cumulative
-            // total (which would exceed `input.len()` and panic). Mirrors the
-            // inflate fix in `decompress_with_dec_need_dict`.
-            let consumed_before_call = enc.total_in() as usize;
-            let mut offset = 0usize;
-            loop {
-                // Ensure enough spare capacity for the next call.
-                if out.capacity() - out.len() < chunk {
-                    out.reserve(chunk);
-                }
-                let status = enc
-                    .compress_vec(&input[offset..], &mut out, FlushCompress::Finish)
-                    .map_err(|_| badarg())?;
-                offset = enc.total_in() as usize - consumed_before_call;
-                if status == Status::StreamEnd {
-                    break;
-                }
-                // Guard against infinite loop when no progress is possible.
-                if status == Status::BufError {
-                    break;
-                }
-            }
-            Ok(out)
-        }
-        ZlibMode::Gzip => {
-            let mut gz = otp_gz_encoder(level);
-            gz.write_all(input).map_err(|_| badarg())?;
-            gz.finish().map_err(|_| badarg())
-        }
-    }
-}
-
-/// Flush `input` into the live encoder using `FlushCompress::Sync`.
-///
-/// Used by `deflateParams/3` to flush buffered data before changing the
-/// compression level. Unlike `compress_all_with_enc` (which uses `Finish`
-/// and closes the stream), this keeps the stream open for further input.
-fn compress_sync_flush(enc: &mut Compress, input: &[u8]) -> Result<Vec<u8>, Exception> {
-    let chunk = 4096.max(input.len() * 2);
-    let mut out = Vec::with_capacity(chunk);
-    // `Compress::total_in` is cumulative; index this call's `input` by the
-    // delta since entry (see `compress_all_with_enc` for the reused-stream
-    // rationale). The `offset >= input.len()` break guard below is now a
-    // per-call comparison (delta vs this call's input length), as intended.
-    let consumed_before_call = enc.total_in() as usize;
-    let mut offset = 0usize;
-    loop {
-        if out.capacity() - out.len() < chunk {
-            out.reserve(chunk);
-        }
-        let status = enc
-            .compress_vec(&input[offset..], &mut out, FlushCompress::Sync)
-            .map_err(|_| badarg())?;
-        offset = enc.total_in() as usize - consumed_before_call;
-        if status == Status::StreamEnd {
-            break;
-        }
-        if status == Status::BufError || offset >= input.len() {
-            break;
-        }
-    }
-    Ok(out)
-}
-
 // ---------------------------------------------------------------------------
 // Typed inflate-error for the need_dict split (used by inflate/2)
 // ---------------------------------------------------------------------------
@@ -1654,6 +1580,19 @@ fn need_dictionary_error_2(adler: u32) -> Exception {
         .clone();
     let reason = Term::tuple(vec![Term::atom(atom), Term::int(adler as i64)]);
     Exception::error(reason)
+}
+
+/// Return the `bad_compression_strategy` error (OTP `arg_strategy/1` on an
+/// unknown strategy atom).
+fn bad_compression_strategy() -> Exception {
+    static BAD_STRATEGY: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+    let atom = BAD_STRATEGY
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"bad_compression_strategy")
+                .expect("bad_compression_strategy atom")
+        })
+        .clone();
+    Exception::error(Term::atom(atom))
 }
 
 /// Return the `data_error` exception.
@@ -2858,13 +2797,11 @@ mod tests {
         bif_zlib_close_inner(z).unwrap();
     }
 
-    /// GAP-R3 deflate analog: a REUSED `Compress` encoder (one `deflateInit`,
-    /// multiple `deflate/2` calls with `sync` flush, then `finish`) must NOT
-    /// panic on the cumulative `total_in` offset and must round-trip. Each
-    /// `sync`/`finish` re-enters `compress_all_with_enc` on the same encoder, so
-    /// the 2nd chunk's per-call offset is the cumulative total minus this call's
-    /// baseline -- not the raw cumulative total (which would exceed the chunk's
-    /// `input.len()` and panic).
+    /// GAP-R3 deflate analog: a REUSED encoder (one `deflateInit`, multiple
+    /// `deflate/2` calls with `sync` flush, then `finish`) must round-trip. With
+    /// the live `z_stream` the reuse is natural -- each `deflate` feeds the same
+    /// stream -- so the cumulative-offset bug that the pre-FFI flate2 path had to
+    /// guard against cannot occur.
     ///
     /// Differential: the OTP oracle's `expected` is the concatenated original
     /// input; the OTP-side round-trip is verified at oracle-generation time. We

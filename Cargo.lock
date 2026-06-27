@@ -1267,6 +1267,7 @@ dependencies = [
  "futures-util",
  "inventory",
  "libm",
+ "libz-sys",
  "md-5",
  "num-bigint",
  "num-traits",

@@ -1,8 +1,12 @@
 //! `dreamvm-bif-erlang`: `erlang:` module BIFs, v0.2.
-// Per ADR 0009: safe Rust is the default; `unsafe` requires a per-crate
-// feature gate with benchmark evidence (>=20% on a realistic workload).
-// This crate has no unsafe code and enforces that at compile time.
-#![forbid(unsafe_code)]
+// Safe Rust is the default. The workspace forbids `unsafe`; this crate downgrades
+// that to `unsafe_code = "deny"` (in `Cargo.toml`) so exactly ONE audited module
+// -- `zlib_deflate_ffi` -- can open it with a narrow `#[allow(unsafe_code)]`.
+// That module wraps libz-sys's `z_stream` for `zlib:deflateParams/3` mid-stream
+// continuity, the ONLY way to match OTP's live `deflateParams` (no safe wrapper
+// exists; the C zlib backend errors and the pure-Rust zlib-rs backend is not
+// byte-identical to OTP). This is necessary-FFI unsafe per ADR 0021, NOT
+// perf-unsafe (ADR 0009). No `unsafe` appears anywhere else in the crate.
 //!
 //! ## What this crate is
 //!
@@ -78,6 +82,7 @@ pub mod trace;
 mod type_tests;
 mod unicode;
 pub mod vm_registries;
+mod zlib_deflate_ffi;
 mod zlib_mod;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry};

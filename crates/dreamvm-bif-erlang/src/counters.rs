@@ -37,7 +37,8 @@
 //!
 //! Atomics give correct behaviour under the future multi-scheduler (today DREAM
 //! is single-scheduler, but `AtomicI64` costs nothing extra and keeps the
-//! invariant honest). No `unsafe`: the crate is `#![forbid(unsafe_code)]`.
+//! invariant honest). No `unsafe` here; the crate is `unsafe_code = "deny"` with
+//! one audited FFI module (`zlib_deflate_ffi`, ADR 0021), not this one.
 
 use std::any::Any;
 use std::sync::Arc;

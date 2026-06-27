@@ -24,6 +24,23 @@ chrono = { workspace = true }
 crc32fast = { workspace = true }
 erly-beam-format = { workspace = true }
 flate2 = { workspace = true }
+# libz-sys: raw C `z_stream` FFI for the stateful `zlib:deflate*` path, used
+# ONLY by `zlib_deflate_ffi.rs`. `zlib:deflateParams/3` must change the
+# compression level/strategy on a LIVE stream so the pre- and post-change
+# chunks form ONE inflatable stream (OTP's NIF calls the live `deflateParams`).
+# No safe wrapper exists: flate2's `Compress::set_level` over the C `zlib`
+# backend returns `Z_STREAM_ERROR` (next_out is NULL after `compress_vec`), and
+# flate2's pure-Rust `zlib-rs` backend is NOT byte-identical to OTP's zlib (it
+# diverges on larger inputs -- proven against the byte-exact oracle), which
+# would break the non-negotiable `compress`/`gzip`/`zip` byte-identity. This is
+# the SAME C zlib flate2's `zlib` feature already links, so streaming deflate
+# output stays byte-identical to OTP. Necessary-FFI unsafe per ADR 0021
+# (isolated to one module behind `#[allow(unsafe_code)]`), NOT perf-unsafe
+# (ADR 0009). Mirrors `dreamvm-bif-inet`'s `raw_sockopt.rs` libc pattern.
+# `default-features = false` matches flate2's own libz-sys spec exactly so
+# feature-unification yields ONE libz-sys build == the zlib flate2 already
+# links == OTP-byte-identical.
+libz-sys = { version = "1", default-features = false }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
@@ -67,5 +84,19 @@ toml = { workspace = true }
 name = "bif_dispatch"
 harness = false
 
-[lints]
-workspace = true
+# The workspace default is `unsafe_code = "forbid"`. This crate needs a small
+# unsafe FFI block in `zlib_deflate_ffi.rs` for `zlib:deflateParams/3` mid-stream
+# continuity (a live libz-sys `z_stream`; no safe wrapper exists -- see the
+# libz-sys dep comment above and ADR 0021). `forbid` cannot be overridden by a
+# module `#[allow]`, so -- exactly like `dreamvm-bif-inet` and `dreamvm-gc` --
+# inline the workspace lint set with `unsafe_code = "deny"`, then open it for the
+# single audited module with `#[allow(unsafe_code)]`. Keep in sync with
+# `[workspace.lints.rust]` in the root Cargo.toml.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(loom)',
+] }
