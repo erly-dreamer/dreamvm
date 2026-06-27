@@ -1843,6 +1843,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Park-not-spin regression for **B-CT-TSSPIN**: when the only outstanding
+    /// work is a pending `receive ... after T` timer (the `test_server`
+    /// timetrap shape), the boot driver must PARK on the timer deadline -- it
+    /// must not busy-spin the `Drained`-retry loop, burning one slot per
+    /// iteration until the budget is gone.
+    ///
+    /// Slot consumption is the discriminator, not wall time: a park and a spin
+    /// both finish at ~T wall, so elapsed time alone cannot tell them apart. A
+    /// parking driver costs only a handful of slots regardless of T -- boot to
+    /// the `receive`, ONE slot to sleep the full span to the deadline, one to
+    /// fire the timer and return. A spin burns one slot per loop iteration: the
+    /// interp-level `WaitTimeout` regression that kept the process Runnable
+    /// (the original B-CT-TSSPIN cause) exhausts the budget in microseconds, and
+    /// a timer branch reduced to a short-sleep poll would need ~T/poll slots to
+    /// reach the deadline. So we hand `drive_until_exit` a SMALL slot budget
+    /// that a park clears with room to spare but any spin exhausts long before
+    /// the 400 ms timer fires, and assert a normal return rather than
+    /// `BudgetExceeded` (spun) or `Wedged` (timer branch gone).
+    ///
+    /// Real boot, no mocks: a real `erlc`-compiled `.beam` parks in a no-clause
+    /// `receive after 400 -> ok end` and is driven through the real
+    /// `drive_until_exit` production path.
+    #[test]
+    fn boot_driver_parks_on_pending_timer_does_not_spin() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("timer-park");
+
+        // The only outstanding work after this parks is the `after 400` timer:
+        // no mailbox clause, no socket, no port, no trap. A no-clause
+        // `receive ... after T` is exactly the test_server timetrap shape whose
+        // `WaitTimeout`-not-`LoopRec` resume once spun.
+        compile(
+            &erlc,
+            &dir,
+            "boot_timer_park",
+            "-module(boot_timer_park).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 receive after 400 -> ok end.\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module = load_beam(&mut sched, &dir, "boot_timer_park");
+        sched.register_module(Arc::new(module.clone()));
+
+        let go_idx = sched.atom_table().intern("go").expect("intern go");
+        let target = sched.spawn(
+            module,
+            EntryPoint {
+                function: go_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+
+        // A park reaches the `receive` and sleeps the whole span to the deadline
+        // in a single slot, so the whole drive costs only a handful of slots. A
+        // spin burns one slot per loop iteration: a 1 ms-poll regression would
+        // need ~400 slots to reach the 400 ms deadline, and a busy (zero-sleep)
+        // spin exhausts this in microseconds. 256 sits comfortably above the
+        // park cost and far below any spin's.
+        const PARK_BUDGET: usize = 256;
+
+        let start = Instant::now();
+        let outcome = drive_until_exit(&mut sched, &target, PARK_BUDGET);
+        let elapsed = start.elapsed();
+
+        match outcome {
+            DriveOutcome::Returned(value) => {
+                assert_eq!(
+                    atom_str(&value),
+                    Some("ok"),
+                    "the `after` body must return `ok`"
+                );
+            }
+            DriveOutcome::BudgetExceeded => panic!(
+                "boot driver SPUN on the pending timer: it exhausted the \
+                 {PARK_BUDGET}-slot budget instead of parking on the deadline \
+                 (B-CT-TSSPIN regressed)"
+            ),
+            DriveOutcome::Wedged(snapshot) => panic!(
+                "boot driver wedged on the pending timer instead of parking on \
+                 the deadline:\n{snapshot}"
+            ),
+            DriveOutcome::Abnormal(_)
+            | DriveOutcome::Crashed(_)
+            | DriveOutcome::NodeDown(_)
+            | DriveOutcome::SpawnLoop { .. }
+            | DriveOutcome::HaltRequested(_) => {
+                panic!("expected a normal `ok` return from the after-body")
+            }
+        }
+
+        // The timer really fired -- the driver waited on the deadline rather
+        // than returning early -- and it did not oversleep into a stall.
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "timer fired too early ({elapsed:?}); the driver did not actually \
+             wait on the deadline"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "drive overran the 400 ms timer ({elapsed:?})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Port-output liveness regression: a process driven through the boot
     /// executor that opens a `{spawn, Cmd}` port and blocks in a `receive` for
     /// the port's `{data, _}` / `{exit_status, _}` messages must be woken when
