@@ -467,7 +467,6 @@ remaining work items.
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
-- **Tracer side, still open**: IP-tracer port wiring.
 - **`fprof` trace-event surface**: `fprof` runs as the real OTP module
   but needs `return_to` events + the `{cp, CP}` caller annotation on
   `call` events (the `{trace_ts, Pid, call, {M,F,Arity}, {cp, CP}, TS}`
