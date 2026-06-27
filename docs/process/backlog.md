@@ -101,10 +101,12 @@ v0.6 -> v0.9 milestone arc). Every live entry is one of:
 
 ## Milestone map (2026-06-22)
 
-Shape of the ~160 live work items (excludes anti-coast Research threads
-and the explicit "do-not-consume" declarations), after the ADR-0020 pass:
+Shape of the live work items (excludes anti-coast Research threads
+and the explicit "do-not-consume" declarations), after the ADR-0020 pass
+and the 2026-06-27 tombstone sweep. Specific item counts dropped -- they
+rot after each sweep; the groomed backlog sections are the source of truth.
 
-- **v0.6 (~115, ~70%)** -- parity + fidelity + usability + acceptance +
+- **v0.6 (the bulk)** -- parity + fidelity + usability + acceptance +
   pre-ship docs. This IS the bulk of the backlog; the v0.6 exit criterion is
   emptying it. Count != effort: most are small (one BIF, one error shape),
   but the weeks concentrate in TWO KEYSTONES:
@@ -448,62 +450,37 @@ remaining work items.
   probe sidesteps it by awaiting the link-exit deterministically rather
   than sleeping.
 
-- **v0.6-FIDELITY -- scheduler run-queue ordering: gen:call reply
-  wakes caller before supervisor processes linked EXIT signal.**
-  In OTP, when process P exits via the controlled termination path
-  (`sys:terminate` -> `gen:call` reply-then-exit), the supervisor
-  linked to P processes P's EXIT signal -- and restarts P's child --
-  before the `gen_server:stop(P)` caller unblocks from its monitor
-  DOWN. In DREAM the caller unblocks first.
+- **v0.6-FIDELITY -- signal-vs-message arrival ordering (non-parked targets).**
+  DREAM splits a process's inbound queue: messages go straight to the mailbox,
+  but typed signals (link-EXIT, monitor-DOWN) sit in a separate per-process
+  signal queue converted to a mailbox message only at the receiver's next
+  `LoopRec` (`op_loop_rec` -> `drain_signals`), appended to the mailbox TAIL.
+  OTP keeps both in ONE arrival-ordered outer queue (`erl_proc_sig_queue.c`), so
+  a signal that arrives before a message but is drained after the message is
+  already in the mailbox is processed out of causal order. The PARKED
+  (`Waiting`) trapping case -- `gen_server:stop` where the supervisor must
+  observe the child EXIT before the caller's follow-up `which_children`, the
+  `error_logger:delete_report_handler` re-add breakage -- is FIXED
+  (`dreamvm-process` `exit_process` delivers a parked trapper's link-EXIT to the
+  mailbox in causal order). It REMAINS for NON-PARKED (Runnable/Running)
+  targets. Minimal repro (OTP `{exit,msg}` vs DREAM `{msg,exit}`, confirmed):
+  trap_exit target T linked to W, made Runnable with run-queue order `[W, S, T]`;
+  W exits (EXIT -> T's signal queue while T is Runnable, so the parked-only fix
+  does not fire), S then sends T a message, T runs -> T sees the later message
+  before the earlier EXIT. Observable but narrow (needs the queued-window race;
+  idle gen_servers/supervisors are `Waiting`, the fixed case, so the realistic
+  consumer-facing instances are covered; no known real consumer hits the
+  residual). Full fix = unify signal+message into one arrival-ordered queue a la
+  `erl_proc_sig_queue.c` (`dreamvm-process` mailbox/signal-queue + `dreamvm-interp`
+  drain) -- a LARGE structural item, not surgical.
 
-  Root cause: `sys:handle_system_msg` sends `gen:reply(From, ok)` (to
-  unblock the `sys:terminate` call in `proc_lib:stop`) BEFORE calling
-  `Mod:system_terminate` which exits the process. That reply delivery
-  wakes the caller during P's final slot -- before `exit_process` runs
-  -- pushing the caller to `pending_wakeups` ahead of the supervisor.
-  On the next run_one cycle, the caller is dequeued first, receives the
-  DOWN from its own monitor, `gen_server:stop` returns, and the caller
-  calls `which_children(Sup)` -- all before the supervisor has had a
-  slot to drain its EXIT signal and restart the child.
-
-  Confirmed discriminant (OTP 29.0.1 vs DREAM):
-
-  ```erlang
-  {ok, Sup} = supervisor:start_link(...),  % has permanent child child_a
-  {_, OldPid, _, _} = lists:keyfind(child_a, 1, supervisor:which_children(Sup)),
-  gen_server:stop(OldPid),
-  {_, C, _, _} = lists:keyfind(child_a, 1, supervisor:which_children(Sup)),
-  C =:= OldPid.
-  % OTP:   false  (supervisor already restarted child)
-  % DREAM: true   (supervisor has not yet processed EXIT)
-  ```
-
-  `timer:sleep(0)` between stop and which_children fixes DREAM; the
-  divergence is purely run-queue scheduling order, not signal delivery
-  (signals are in the queue; the supervisor just has not been scheduled
-  yet). `sys:terminate` alone (without gen_server:stop) shows the same
-  divergence; raw `exit(Pid, kill)` + receive DOWN does NOT (both
-  behave identically to OTP when using kill).
-
-  Practical hit: `error_logger:delete_report_handler` + re-add
-  sequence fails on DREAM. `logger_server:call_h_async` spawns a
-  process that calls `gen_event:stop(error_logger)` then
-  `supervisor:delete_child(logger_sup, error_logger)` without yielding;
-  DREAM's `delete_child` finds the child still `running` (supervisor
-  has not processed its EXIT yet) and returns `{error, running}`, so
-  the child spec stays in the supervisor and the subsequent
-  `error_logger:add_report_handler` call fails with `noproc` because
-  the spec references a dead process PID.
-
-  Owner: `dreamvm-sched`. Fix direction: ensure the `gen:call` reply
-  send from the terminating process does NOT schedule the caller ahead
-  of linked-process EXIT propagation. Options: (a) suppress the
-  caller wakeup from the reply-send if the sending process is in
-  its own termination sequence (defer to `exit_process`-driven wakeup
-  where the supervisor appears first in `pending_wakeups`); (b) give
-  `pending_wakeups` entries from `exit_process` link-propagation a
-  priority bump so they are enqueued in front of any wakeup from
-  message delivery in the same slot.
+  Minor known follow-on from the parked fix (track, don't block): the fix removes
+  the dead partner's link-set entry at the partner exit instant, whereas OTP
+  removes it when the trapper PROCESSES the EXIT at its resume-receive -- so a
+  cross-process `process_info(ParkedTrapper, links)` in the [partner-exit,
+  trapper-resume] sub-slot window sees the link gone ~1 slot early (a link to an
+  already-dead pid; no known consumer). Strictly better than leaving a stale
+  dead-pid link lingering; subsumed by the unified-queue fix above.
 
 ## BIF surface gap-fill (erlang module)
 
@@ -820,18 +797,31 @@ Remaining residuals from the data-structure / encoding differential sweep:
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
 - Cover-compiled module support.
-- Boot-preloaded protocol modules are not tracked in the code-server registry,
-  so `code:is_loaded/1` reports `false` and `code:delete/1` is a no-op for them
-  -- which breaks reconsolidation. `Inspect`/`Enumerable` load during DREAM's boot
-  into a not-registered resident slot; when Elixir's `Mix.Compilers.Protocol`
-  `reload/1`s (`:code.purge/1` + `:code.delete/1`) before re-querying, DREAM's
-  `delete` returns `false`, the stale pre-consolidation copy stays resident, and
-  `Protocol.consolidated?(Inspect)` reads `false` where OTP reads `true`. INVISIBLE
-  to dispatch -- `inspect` output is byte-identical to OTP; only the
-  consolidation-metadata query diverges (the lib-dir half is already done). Fix:
-  register the boot-preloaded module set in the code-server registry (`curr` slot
-  with the loaded-from path) at boot. Pinned at the lib-dir level by
-  `dream_protocol_consolidation_matches_otp` (`dreamvm-cli`).
+- **`code:delete/1` + `code:purge/1` do not invalidate the interpreter dispatch
+  table** -- so DREAM serves stale code where OTP would miss and lazy-reload. The
+  code-server promotes curr->old on `delete`, but `env.modules` (the dispatch
+  table) has only `register`, never `remove`, so the next external call resolves
+  the STALE copy directly -- no miss, no auto-load of a newer beam on the path.
+  (The earlier "register boot-preloaded protocols in the code-server" framing was
+  WRONG: the module IS registered then deleted by mix; the bug is the missing
+  dispatch-table invalidation.) Observed via Elixir protocol consolidation:
+  `Mix.Compilers.Protocol` deletes `Inspect`/`Enumerable`, prepends the
+  consolidated beam, and relies on OTP's lazy reload-on-next-call; DREAM keeps the
+  unconsolidated copy dispatch-resident so `Protocol.consolidated?(Inspect)` reads
+  `false` vs OTP `true`. `consolidated?` is `M.__protocol__(:consolidated?)`, a
+  DISPATCH call, so it REQUIRES the consolidated beam dispatch-resident -- the
+  metadata cannot be fixed without changing what dispatch serves. `inspect` OUTPUT
+  is already byte-identical (severity LOW-MED), but the same gap underlies any
+  delete-then-lazy-reload pattern (meck, hot upgrade). Fix (core-invariant change):
+  `code:delete`/`code:purge` invalidate the dispatch-table entry -- a
+  `ModuleRegistry::remove` (CoW, mirror of `register`) + a `deleted_modules`
+  channel on `ProcessBifCtx` drained by the run_loop + same-slot desplice -- so the
+  next call misses -> auto-loads the prepended beam into BOTH code-server curr and
+  dispatch. Regression surface to validate: meck/ExUnit redefinition, hot upgrade
+  (`code_change`), crashdump module union, the auto-load short-circuit
+  (`module_load.rs`). Failing-first = the `Protocol.consolidated?` differential
+  RED->GREEN PLUS a direct non-protocol `code:delete`+reload differential.
+  `dream_protocol_consolidation_matches_otp` (`dreamvm-cli`) pins the lib-dir half.
 
 ## Application / OTP
 
@@ -1455,13 +1445,11 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   `pg:demonitor/2` driving `flush_mailbox_matching` with a Remove predicate). Needs
   the pg BIF + interp; differential vs C BEAM with a join/leave queued before the
   demonitor.
-- **pg per-scope host isolation -- BIF-dispatch wiring.** (The per-scope `PgHost`
-  host layer + scope-explicit `*_in` methods exist in `dreamvm-host-runtime`.)
-  REMAINING seam: `dreamvm-bif-pg::host_dispatch` extracts
-  the scope atom (`extract_scope_atom(&args[0])`) but then DROPS it -- it calls
-  the default-scope `handle.join(group, pids)` etc. Wire each `bif_*` to convert
-  the extracted scope `&str` to an `erly_symbols::Atom` and call the `*_in`
-  method instead, so `pg:join(s1, ...)` reaches the `s1` registry.
+- **pg per-scope host isolation -- cross-node multi-scope routing.** Single-node
+  per-scope BIF dispatch is wired (each `dreamvm-bif-pg::host_dispatch` `bif_*`
+  routes to the named scope via the `*_in` host methods; `subscriber_map` records
+  the scope so subscriber-exit cleanup demonitors in the right scope). REMAINING
+  (multi-scope CROSS-NODE, ACC+ERLY-gated):
   `enable_peer_broadcast` /
   `peer_message` (the node-coordinator inbound + the `SupervisedPgHost`
   registered-name forwarding) must learn each scope's name so multiple
@@ -1482,16 +1470,15 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   bif-erlang/interp.
 - **inet option strictness residuals.** Consumer options
   (`reuseaddr`/`linger`/`mode`/`binary`/`list`/`packet`/`buffer`/`delay_send`/
-  `packet_size`) apply or round-trip, and `{packet,line}` / `{packet,1|2|4}` are
-  honored on the passive `recv` path. Residuals: (a) flip truly-unknown options from
-  lenient accept-and-ignore to strict `{error,einval}` (OTP `prim_inet:enc_opt` ->
-  throw), gated on a `just acceptance` run (any leftover consumer-passed option
-  becomes a hard error); (b) the `{packet,http|http_bin|asn1|cdr|...}` named modes
-  (a larger token-machine follow-on -- promote per consumer), `{mode,list}` recv
-  (delivers binaries not char lists), and active-mode `{active,_}` delivery (still
-  raw for all packet modes). Also: the `+fnl`/`+fnu`/`+fna` flag is wired, but its
-  `w|i|e` warning-mode suffix is parsed-and-discarded (selects wrongly-coded-name
-  reporting, a channel DREAM does not yet surface).
+  `packet_size`) apply/round-trip, and the full packet-mode surface
+  (`{packet,line|1|2|4|http|http_bin|asn1|cdr|sunrm|tpkt|fcgi}`, `{mode,list}`
+  char-list delivery, and active-mode `{active,_}` framed delivery) is honored on
+  both the passive `recv` and active paths. Residuals: (a) flip truly-unknown
+  options from lenient accept-and-ignore to strict `{error,einval}` (OTP
+  `prim_inet:enc_opt` -> throw), gated on a `just acceptance` run (any leftover
+  consumer-passed option becomes a hard error); (b) the `+fnl`/`+fnu`/`+fna` flag is
+  wired, but its `w|i|e` warning-mode suffix is parsed-and-discarded (selects
+  wrongly-coded-name reporting, a channel DREAM does not yet surface).
 ### Test-infra + oracle discipline (ADR 0008)
 
 - **Oracle regenerators -- pg + logger stay spot-check BY DESIGN
