@@ -60,6 +60,21 @@ pub trait ExportLookup: Send + Sync {
     /// Default no-op so the empty / mock registries need not track it.
     fn register_module_functions(&self, _module: &Atom, _functions: &[(Atom, u32)]) {}
 
+    /// Drop a module's exports (and full function set) when `code:delete/1`
+    /// removes its current code generation, so `function_exported?/3` returns
+    /// `false` for it -- matching OTP, which flips the answer on delete, before
+    /// any purge.
+    ///
+    /// The mirror of [`register_module_exports`](Self::register_module_exports):
+    /// called in-slot from the `code:delete` dispatch path
+    /// (`desplice_and_track_deleted`) so a same-slot `function_exported?` query
+    /// after the delete sees the removal before the slot ends, just as the
+    /// register hook makes a freshly-loaded module's exports visible mid-slot.
+    /// The slot-end path (`Scheduler::unregister_module`) is the canonical site.
+    ///
+    /// Default no-op so the empty / mock registries need not track it.
+    fn unregister_module(&self, _module: &Atom) {}
+
     /// Count the functions a `trace_pattern` MFA-spec matches in `module`,
     /// the value `erlang:trace_pattern/3` returns.
     ///

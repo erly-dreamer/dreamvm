@@ -521,6 +521,125 @@ fn dream_escript_interactive_boot_and_crypto_start_match_otp() {
     );
 }
 
+/// `erlang:function_exported/3` must flip `false` once a module is deleted, and
+/// flip back `true` when it is reloaded -- matching OTP, which reflects the
+/// CURRENT export set (verified against OTP 29.0.1: the answer goes `false` on
+/// `code:delete`, before any `code:purge`).
+///
+/// DREAM populates a per-Scheduler export registry at module-load time so
+/// `function_exported/3` can answer without reaching the dispatch table
+/// (`dreamvm-bif-erlang::ExportRegistry`). That registry had a registration path
+/// but NO removal path, so a deleted module's exports survived: DREAM reported
+/// `function_exported(M, F, A) = true` for code that `code:delete` had removed,
+/// where OTP reports `false`. `ModuleRegistry::remove` (the `code:delete`
+/// slot-end seam that already despliches the dispatch table) now unregisters the
+/// module's exports in lockstep.
+///
+/// Three cases, one probe:
+///   - `a_after_delete` flips `true -> false` on delete (the headline fix).
+///   - `b_after_a_delete` stays `true`: a same-named `helper/1` export in a
+///     SIBLING module is untouched (the registry keys on the module atom, so
+///     removal is module-scoped, not `{F, A}`-scoped).
+///   - `a_after_reload` flips back `true`: a reload re-asserts the exports.
+///
+/// Differential against OTP's own escript: the pre-fix DREAM binary prints
+/// `RES:a_after_delete=true` where OTP prints `RES:a_after_delete=false`, so the
+/// byte diff reds before the fix and greens after.
+#[test]
+fn dream_function_exported_flips_false_on_delete_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_function_exported_flips_false_on_delete_like_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    // Two modules in a shared code dir, each exporting the SAME `helper/1`, so
+    // the probe can prove deleting one does not drop the other's export.
+    let code = dir.join("code");
+    std::fs::create_dir_all(&code).expect("create code dir");
+    make_module_beam(
+        &otp_root,
+        &code,
+        "fe_a",
+        "-module(fe_a).\n-export([helper/1]).\nhelper(X) -> X.\n",
+    );
+    make_module_beam(
+        &otp_root,
+        &code,
+        "fe_b",
+        "-module(fe_b).\n-export([helper/1]).\nhelper(X) -> X.\n",
+    );
+
+    // The probe runs from the escript main module (a DIFFERENT module), so
+    // deleting `fe_a` never severs a live frame and no purge/kill is involved.
+    // `fe_a:helper/1` after the delete auto-reloads `fe_a` off the code path,
+    // which must re-register its exports.
+    let script = dir.join("fexp_delete.escript");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         main([Dir]) ->\n\
+         \x20\x20true = code:add_patha(Dir),\n\
+         \x20\x20{module, fe_a} = code:ensure_loaded(fe_a),\n\
+         \x20\x20{module, fe_b} = code:ensure_loaded(fe_b),\n\
+         \x20\x20io:format(\"RES:a_loaded=~p~n\", \
+         [erlang:function_exported(fe_a, helper, 1)]),\n\
+         \x20\x20io:format(\"RES:b_loaded=~p~n\", \
+         [erlang:function_exported(fe_b, helper, 1)]),\n\
+         \x20\x20true = code:delete(fe_a),\n\
+         \x20\x20io:format(\"RES:a_after_delete=~p~n\", \
+         [erlang:function_exported(fe_a, helper, 1)]),\n\
+         \x20\x20io:format(\"RES:b_after_a_delete=~p~n\", \
+         [erlang:function_exported(fe_b, helper, 1)]),\n\
+         \x20\x201 = fe_a:helper(1),\n\
+         \x20\x20io:format(\"RES:a_after_reload=~p~n\", \
+         [erlang:function_exported(fe_a, helper, 1)]),\n\
+         \x20\x20halt(0).\n",
+    )
+    .expect("write fexp_delete escript");
+
+    let code_arg = code.to_string_lossy().into_owned();
+    let result_lines = |run: &Run| -> Vec<String> {
+        run.stdout
+            .lines()
+            .filter(|l| l.starts_with("RES:"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let otp = run_otp_escript(&otp_root, &script, &[&code_arg]);
+    let dream = run_dream_escript(&otp_root, &script, &[&code_arg]);
+    let otp_lines = result_lines(&otp);
+    let dream_lines = result_lines(&dream);
+
+    // OTP is the oracle: pin the expected sequence so an OTP drift is loud and a
+    // DREAM binary that crashed (no RES lines) reds rather than passing an
+    // empty-vs-empty compare.
+    assert_eq!(
+        otp_lines,
+        vec![
+            "RES:a_loaded=true".to_string(),
+            "RES:b_loaded=true".to_string(),
+            "RES:a_after_delete=false".to_string(),
+            "RES:b_after_a_delete=true".to_string(),
+            "RES:a_after_reload=true".to_string(),
+        ],
+        "OTP 29.0.1 oracle drifted -- regenerate the expected result lines"
+    );
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM function_exported/3 across code:delete diverged from OTP:\n\
+         dream={dream_lines:?}\notp={otp_lines:?}\n\
+         (pre-fix DREAM left a deleted module's exports in the registry, so \
+         a_after_delete reads true where OTP reads false)"
+    );
+    assert_eq!(
+        dream.code, otp.code,
+        "exit code diverged: dream={} otp={}",
+        dream.code, otp.code
+    );
+}
+
 /// Boot-resident set must match OTP's interactive-mode loading: stdlib modules
 /// that the boot script `primLoad`s *after* `{kernel_load_completed}` are NOT
 /// loaded at boot -- they load lazily on first reference, exactly as

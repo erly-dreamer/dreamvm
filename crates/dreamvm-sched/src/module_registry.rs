@@ -139,9 +139,11 @@ impl ModuleRegistry {
     /// `ProcessBifCtx` snapshots keep the view they were cloned with; a process
     /// executing a live frame in the removed module holds its own
     /// `Arc<DreamModule>` and runs to completion (OTP's "old code keeps running"
-    /// contract). The export registry is intentionally left untouched -- it has
-    /// no per-module removal path (a documented pre-1.0 gap, see
-    /// `export_registry.rs`); a subsequent reload re-asserts the same exports.
+    /// contract). The export registry is updated in lockstep: removing the
+    /// module's current code makes its exports invisible to
+    /// `erlang:function_exported/3` (OTP 29.0.1 flips the answer `false` on
+    /// `code:delete`, before `code:purge`); a subsequent reload re-asserts the
+    /// same exports via [`Self::register`].
     ///
     /// No-op when the module is absent (idempotent), so a `register_module`-only
     /// boot fixture -- which has no code-server entry and is never the target of
@@ -150,6 +152,8 @@ impl ModuleRegistry {
         if !self.dispatch_table.contains_key(module) {
             return;
         }
+        self.export_registry
+            .unregister_module(module.atom().as_str());
         let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.dispatch_table).clone();
         map.remove(module);
         self.dispatch_table = Arc::new(map);

@@ -8052,6 +8052,16 @@ fn desplice_module_table(
 /// mirror of [`splice_and_track_loaded`].
 fn desplice_and_track_deleted(ctx: &mut ProcessBifCtx<'_>, module: AtomIndex) {
     desplice_module_table(&mut ctx.module_table, &module);
+    // Drop the module's exports in-slot too (mirror of `splice_and_track_loaded`'s
+    // in-slot `register_module_exports`), so a same-slot `function_exported/3`
+    // after the `code:delete` sees `false` before the slot ends. The slot-end
+    // `Scheduler::unregister_module` drain (via `ctx.deleted_modules`) is the
+    // canonical removal; without this in-slot hook the export registry kept the
+    // deleted module's entries until then, so `function_exported(M,F,A)` read
+    // `true` post-delete where OTP reads `false`.
+    if let Some(lookup) = ctx.table.export_lookup() {
+        lookup.unregister_module(module.atom());
+    }
     ctx.deleted_modules.push(module);
 }
 

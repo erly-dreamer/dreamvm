@@ -22,12 +22,14 @@
 //! modules only Scheduler A had loaded; surfaced only in multi-Vm test runs
 //! because production has one Scheduler per process).
 //!
-//! Pre-1.0 acknowledged design gap (deferred):
-//!
-//! - **No module purge / hot-reload path removes entries.** Hot reload adds
-//!   the new version's exports; the old set survives until the Scheduler is
-//!   dropped. `code:purge` is a v0.6+ concern (the export set is stable for
-//!   nearly every module).
+//! Module removal: [`ExportRegistry::unregister_module`] drops a module's
+//! entries from both sets when `code:delete/1` removes its current code
+//! generation, so `erlang:function_exported/3` returns `false` post-delete --
+//! matching OTP, where a deleted module's current code is gone (verified against
+//! OTP 29.0.1: `function_exported/3` flips `false` on `code:delete`, before
+//! `code:purge`). Both sets key on the module atom, so removal is naturally
+//! module-scoped (see `unregister_module`). A subsequent reload re-asserts the
+//! exports via the registration path.
 
 use std::collections::HashSet;
 use std::sync::RwLock;
@@ -106,6 +108,30 @@ impl ExportRegistry {
             guard.insert((module_atom.clone(), function_atom.clone(), *arity));
         }
     }
+
+    /// Remove all of `module`'s functions from both the exported set
+    /// (`entries`) and the complete function set (`all_functions`).
+    ///
+    /// The mirror of [`register_module_exports`](Self::register_module_exports) +
+    /// [`register_module_functions_str`](Self::register_module_functions_str),
+    /// called when `code:delete/1` removes a module's current code generation so
+    /// `erlang:function_exported/3` and `trace_pattern/3`'s match count stop
+    /// counting it. Both sets key on the module atom (the tuple's first element),
+    /// so dropping module A's `(A, F, Ar)` entries cannot affect a same-named
+    /// `(B, F, Ar)` still exported by module B -- no ref-counting needed.
+    pub fn unregister_module(&self, module: &str) {
+        let Ok(module_atom) = Atom::from_utf8(module.as_bytes()) else {
+            return;
+        };
+        self.entries
+            .write()
+            .expect("export_registry RwLock poisoned")
+            .retain(|(m, _, _)| *m != module_atom);
+        self.all_functions
+            .write()
+            .expect("export_registry RwLock poisoned")
+            .retain(|(m, _, _)| *m != module_atom);
+    }
 }
 
 impl ExportLookup for ExportRegistry {
@@ -137,6 +163,20 @@ impl ExportLookup for ExportRegistry {
         }
     }
 
+    fn unregister_module(&self, module: &Atom) {
+        // Both sets key on the module atom, so retain-by-module is exact (the
+        // inherent `&str` method re-interns; pass the already-interned atom
+        // straight through instead).
+        self.entries
+            .write()
+            .expect("export_registry RwLock poisoned")
+            .retain(|(m, _, _)| m != module);
+        self.all_functions
+            .write()
+            .expect("export_registry RwLock poisoned")
+            .retain(|(m, _, _)| m != module);
+    }
+
     fn count_matching_functions(
         &self,
         module: &Atom,
@@ -163,5 +203,62 @@ impl ExportLookup for ExportRegistry {
                     && arity.is_none_or(|want| *a == want)
             })
             .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("test atom")
+    }
+
+    /// `unregister_module` drops only the named module's entries, leaving a
+    /// same-named `{Function, Arity}` exported by a sibling module intact. The
+    /// registry keys on the module atom, so removal is module-scoped, not
+    /// `{F, A}`-scoped -- the property that lets `code:delete(a)` flip
+    /// `function_exported(a, helper, 1)` to `false` without touching
+    /// `function_exported(b, helper, 1)`.
+    #[test]
+    fn unregister_module_is_module_scoped_not_fa_scoped() {
+        let reg = ExportRegistry::new();
+        // Two modules export the SAME helper/1; module `a` also has a local.
+        reg.register_module_exports("a", &[("helper", 1)]);
+        reg.register_module_functions_str("a", &[("helper", 1), ("priv", 0)]);
+        reg.register_module_exports("b", &[("helper", 1)]);
+        reg.register_module_functions_str("b", &[("helper", 1)]);
+
+        assert!(reg.is_exported(&atom("a"), &atom("helper"), 1));
+        assert!(reg.is_exported(&atom("b"), &atom("helper"), 1));
+
+        reg.unregister_module("a");
+
+        // `a`'s export AND its local are gone; `b`'s same-named export survives.
+        assert!(!reg.is_exported(&atom("a"), &atom("helper"), 1));
+        assert!(reg.is_exported(&atom("b"), &atom("helper"), 1));
+        assert_eq!(
+            reg.count_matching_functions(&atom("a"), None, None, true),
+            0,
+            "module a's full function set must be cleared"
+        );
+        assert_eq!(
+            reg.count_matching_functions(&atom("b"), None, None, true),
+            1,
+            "module b's function set must be untouched"
+        );
+    }
+
+    /// A reload after `unregister_module` re-asserts the exports: removal is not
+    /// sticky, so `code:delete` followed by an auto-reload restores
+    /// `function_exported/3 = true`.
+    #[test]
+    fn reload_after_unregister_re_registers_exports() {
+        let reg = ExportRegistry::new();
+        reg.register_module_exports("a", &[("helper", 1)]);
+        reg.unregister_module("a");
+        assert!(!reg.is_exported(&atom("a"), &atom("helper"), 1));
+        reg.register_module_exports("a", &[("helper", 1)]);
+        assert!(reg.is_exported(&atom("a"), &atom("helper"), 1));
     }
 }
