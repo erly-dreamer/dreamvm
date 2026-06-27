@@ -5659,6 +5659,76 @@ mod tests {
         );
     }
 
+    /// The TIMER-park path (`park_until_next_timer`) wakes promptly on a
+    /// CROSS-SCHEDULER inbox poke, not only on a port/socket delivery.
+    ///
+    /// This is the multi-scheduler wakeup-loss fix. At N>1 a sibling that routes
+    /// a `CrossSchedSignal` (a `Send` to a locally-resident pid, a migration
+    /// `MigrateRequest`/`Migrate` handoff, a link/monitor/exit signal) onto this
+    /// scheduler's inbox pokes its `sched_inbox_notify` so a parked target wakes
+    /// "within one loop trip" (`multi-scheduler-runtime.md`). `do_park_for_io`
+    /// already selected on that notify, but `do_park_until_next_timer` did not:
+    /// the `run()`/`run_entry()` Drained arm prefers `park_until_next_timer`
+    /// whenever ANY timer is pending, so a cross-scheduler send/handoff aimed at a
+    /// scheduler that happened to hold a pending timer was stranded until that
+    /// timer's (up to 60 s) deadline fired -- a fresh arrival routed cross-
+    /// scheduler could wait out the whole timer interval before being admitted.
+    ///
+    /// Failing-first contract: a process is given a far-future (5000 ms)
+    /// receive-timer so `next_timer_deadline()` returns Some and the park sleeps
+    /// toward it. A cross-scheduler outbox is installed (the N>1 marker) so the
+    /// park takes the async notify-select path under the fix. The scheduler's
+    /// `cross_sched_inbox_notify()` is then fired (standing in for a sibling's
+    /// route+poke). With the fix the inbox notify wakes the park promptly; before
+    /// it, the timer-park ignored the inbox notify and slept toward the 5000 ms
+    /// deadline -- the assertion fails. The 5000 ms timer is well clear of the
+    /// 1000 ms bound, so any prompt wakeup passes and only a deadline sleep (the
+    /// bug) fails: not a wall-clock-exact flaky assertion, and the timer deadline
+    /// is never delayed past its own deadline.
+    #[tokio::test]
+    async fn park_until_next_timer_wakes_on_cross_scheduler_inbox_poke() {
+        use dreamvm_process::SpawnOpts;
+        use std::time::{Duration, Instant};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // Spawn a process and arm a far-future (5000 ms) receive-timer for it so
+        // `next_timer_deadline()` returns Some and `park_until_next_timer` sleeps
+        // toward that deadline rather than returning immediately.
+        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let deadline = dreamvm_timer::now_ms() + 5000;
+        sched
+            .process_table_mut()
+            .arm_receive_timer(&pid, deadline, 0);
+
+        // Install a minimal cross-scheduler outbox (home 0, a single self-sender,
+        // trivial resolver) so `has_cross_sched_outbox()` is true -- the N>1 marker
+        // that makes the park take the async notify-select path and listen on the
+        // cross-scheduler inbox notify.
+        let sender = sched.cross_sched_inbox_sender();
+        sched.install_cross_sched_outbox(0, vec![sender], Box::new(|_| 0));
+
+        let inbox_notify = sched.cross_sched_inbox_notify();
+        let start = Instant::now();
+        let park = tokio::task::spawn_blocking(move || {
+            sched.park_until_next_timer();
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Stand in for a sibling routing a CrossSchedSignal and poking our inbox.
+        inbox_notify.notify_one();
+
+        park.await
+            .expect("park_until_next_timer task must not panic");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "park_until_next_timer returned after {elapsed:?}; a cross-scheduler inbox \
+             poke must wake the timer-parked scheduler promptly, NOT sleep toward the \
+             5000 ms timer"
+        );
+    }
+
     /// Port output drains through `drain_port_messages` after `park_for_io`
     /// yields (idle-poll gap fix, no-timer variant).
     ///

@@ -3095,18 +3095,38 @@ impl Scheduler {
             // `socket_delivery_notify` the instant its future resolves, so also
             // enter the async select (and listen on that notify) whenever a trap
             // is in flight -- this is the persistent-TLS-acceptor liveness fix.
+            //
+            // Cross-scheduler inbox extension (multi-scheduler R6 wakeup-loss
+            // fix): a sibling that routes a `CrossSchedSignal` to THIS scheduler
+            // (a `Send` to a locally-resident pid, a migration `MigrateRequest` /
+            // `Migrate` handoff, a link/monitor/exit signal) pokes our
+            // `sched_inbox_notify` to wake us "within one loop trip" (the design's
+            // contract, `multi-scheduler-runtime.md`). `do_park_for_io` already
+            // selects on that notify; the timer-park path did NOT, so a scheduler
+            // parked here with ANY pending timer ignored cross-scheduler pokes and
+            // slept toward the timer deadline -- the run() / run_entry() Drained arm
+            // prefers `park_until_next_timer` whenever a timer is pending, so a
+            // cross-scheduler send/handoff aimed at a timer-parked scheduler was
+            // stranded until the (up to 60 s) deadline fired. Take the async-select
+            // path (and listen on the inbox notify) whenever an outbox is installed
+            // (N>1), exactly as `do_park_for_io` does. The timer deadline stays in
+            // the select, so a timer is never delayed past its own deadline; this
+            // only ADDS a wake source. Inert at N=1 (no outbox installed).
+            let multi_sched = self.table.has_cross_sched_outbox();
             let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
             let has_traps = self.has_pending_traps();
-            if (!self.io.port_table.is_empty() || has_sockets || has_traps)
+            if (!self.io.port_table.is_empty() || multi_sched || has_sockets || has_traps)
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let port_notify = Arc::clone(self.io.port_table.data_notify());
+                let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
                 let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
                 handle.block_on(async move {
                     let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
                     tokio::pin!(sleep);
                     tokio::select! {
                         _ = port_notify.notified() => {}
+                        _ = inbox_notify.notified() => {}
                         _ = socket_notify.notified() => {}
                         _ = &mut sleep => {}
                     }
