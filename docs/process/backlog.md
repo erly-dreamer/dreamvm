@@ -1033,13 +1033,16 @@ Items the design deliberately does NOT own (kept here):
   the remaining deep work is the FULL interactive `user_drv` gen_statem + tty
   line-editor / job-control stack (a genuine `prim_tty`-backed REPL on a real tty),
   which rides the interactive-shell arc in plan.md. Largest daily-ops pain.
-- **ERTS break-menu (Ctrl+C) info keys.** The BREAK menu + the exit/resume keys
-  (`a`/`q`/`*`/`A`/`c`) are wired; an unrecognised key reprints the menu (nothing
-  silently swallowed). RESIDUAL: the info/inspection keys are not yet wired -- add
-  `p` -> proc info, `i` -> system info, `l` -> loaded modules, `v` -> emulator
-  version, `d` -> distribution info, `D` -> db-tables, `k` -> process killer
-  (`erts/emulator/beam/break.c::do_break`). Cheap first: `v`, then `l`/`i`
-  (existing introspection BIFs).
+- **ERTS break-menu (Ctrl+C) state-access info keys -- needs a VM-introspection
+  seam.** The BREAK menu + exit/resume keys (`a`/`q`/`*`/`A`/`c`) and `v` (emulator
+  version) are wired. RESIDUAL: the state-access keys `p` (proc info), `i` (system
+  info), `l` (loaded modules), `d` (distribution), `D` (db-tables), `k` (process
+  killer) all walk LIVE VM state (process table / code server / node / ETS) that the
+  SIGINT/break handler cannot reach -- under N=cores the scheduler runs on dedicated
+  threads, so there is no synchronised snapshot reachable from the handler. Wiring
+  them needs a real VM-introspection seam INTO the break path (not a quick fill); and
+  `i`/`p` cannot byte-match C BEAM anyway (allocator/heap-internal dumps differ in
+  kind). Low-value dev-debugging convenience; deferred behind the introspection seam.
 - **LiveDashboard OS-data page full web-boot acceptance smoke.** The os_mon native
   backend + `:os_mon` no-op are in place; the residual is a full Phoenix
   LiveDashboard *web boot* that drives the OS-data page over HTTP and asserts the
