@@ -366,7 +366,7 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
 ///
 /// The entire argv (everything after `argv[0]`) is treated as OTP-style flags
 /// -- no clap subcommand prefix required. This is exactly the `daemon` path
-/// but with all flags fed into `erl_flags` so the existing `erl_flags_to_vm_args_text`
+/// but with all flags fed into `erl_flags` so the existing `erl_flags_to_vm_args`
 /// + `run_erl_shim_flags` machinery processes them faithfully.
 ///
 /// Gleam uses two forms:
@@ -376,8 +376,8 @@ pub fn run_as_erl(erl_flags: Vec<String>) -> std::process::ExitCode {
 /// Both are legal `erl_flags` vectors; the existing parser handles them.
 /// The `-extra ...` convention (everything after `-extra` goes to
 /// `init:get_plain_arguments/0`) is preserved because
-/// `erl_flags_to_vm_args_text` keeps every post-`-extra` token on the
-/// `-extra` line, and `configure_init_args` routes that line's args into
+/// `erl_flags_to_vm_args` keeps every post-`-extra` token on the
+/// `-extra` flag's args, and `configure_init_args` routes those into
 /// `plain_args`.
 ///
 /// ## Shell default: interactive unless suppressed
@@ -1475,7 +1475,6 @@ fn resolve_config(
 /// threading a `VmFlags` through every intermediate caller.
 fn collect_vm_args_flags(args: &DaemonArgs, vm_args_path: Option<&Path>) -> VmFlags {
     use dreamvm_config::parse_vm_flags;
-    use erly_config::parse_vm_args;
 
     let mut collected: Vec<erly_config::VmFlag> = Vec::new();
 
@@ -1485,10 +1484,7 @@ fn collect_vm_args_flags(args: &DaemonArgs, vm_args_path: Option<&Path>) -> VmFl
         collected.extend(parsed.flags);
     }
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
-            collected.extend(parsed.flags);
-        }
+        collected.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
 
     let synthetic = erly_config::VmArgs { flags: collected };
@@ -1529,8 +1525,6 @@ fn projected_vm_args(
     args: &DaemonArgs,
     vm_args_path: Option<&Path>,
 ) -> Result<CliOverrides, DaemonError> {
-    use erly_config::parse_vm_args;
-
     let mut overrides = CliOverrides::default();
 
     if let Some(path) = vm_args_path {
@@ -1546,11 +1540,9 @@ fn projected_vm_args(
 
     if !args.erl_flags.is_empty() {
         // The trailing argv tokens are command-line flags, not a vm.args file:
-        // re-shape `-flag val...` groups into one-flag-per-line text so the
-        // vm.args parser (which is line-oriented) tokenises them faithfully.
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        let parsed = parse_vm_args(text.as_bytes())
-            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
+        // group `-flag val...` runs into the typed model directly (the lossy
+        // text round-trip cannot represent values with embedded newlines).
+        let parsed = erl_flags_to_vm_args(&args.erl_flags);
         // Validate -mode in the inline flags too.
         validate_mode_flag(&parsed)
             .map_err(|e| DaemonError::usage(format!("erl flags -mode: {e}")))?;
@@ -1659,48 +1651,49 @@ fn read_vm_args_recursive(
 /// A token starting with `-` or `+` opens a new flag line; subsequent
 /// non-flag tokens are that flag's arguments. Leading non-flag tokens (none in
 /// well-formed input) are dropped. This is the bridge between an `erl`-style
-/// command line and the line-oriented `vm.args` parser B2 consumes.
+/// command line and the typed [`VmArgs`] model B2 consumes.
 ///
 /// `-extra` terminates flag recognition (`init.erl::parse_boot_args/1`:
 /// everything after it is a plain argument for
 /// `init:get_plain_arguments/0`, even tokens that look like flags). All
-/// remaining tokens stay on the `-extra` line so `configure_init_args`
+/// remaining tokens stay on the `-extra` flag's `args` so `configure_init_args`
 /// routes them into `plain_args` instead of minting phantom flags --
 /// real OTP opens a shell on `erl -extra -noshell`.
-fn erl_flags_to_vm_args_text(tokens: &[String]) -> String {
-    let mut lines: Vec<String> = Vec::new();
+///
+/// The grouping is built directly into [`VmArgs`] rather than serialised to
+/// `vm.args` text and re-parsed. `erl_flags` is already structured argv (one
+/// token per `Vec` element), so a value may legitimately contain bytes the
+/// `vm.args` text format cannot round-trip -- most notably an embedded newline
+/// (`elixir -e $'IO.puts(:a)\nIO.puts(:b)'`). The line-oriented parser splits
+/// on raw newlines *before* tokenising, so no escaping can keep such a value on
+/// one logical line; the round-trip split it in two and raised `MalformedFlag`,
+/// aborting the boot. OTP never serialises argv to `vm.args` for these flags
+/// either -- `erlexec` keeps the argv vector verbatim -- so building the typed
+/// model directly is the faithful path.
+fn erl_flags_to_vm_args(tokens: &[String]) -> erly_config::VmArgs {
+    use erly_config::{VmArgs, VmFlag};
+
+    let mut flags: Vec<VmFlag> = Vec::new();
     let mut in_extra = false;
     for tok in tokens {
         if !in_extra && (tok.starts_with('-') || tok.starts_with('+')) {
             in_extra = tok == "-extra";
-            lines.push(tok.clone());
-        } else if let Some(last) = lines.last_mut() {
-            last.push(' ');
-            last.push_str(&vm_args_escape_arg(tok));
+            // `line` mirrors the one-flag-per-line shape the text bridge used
+            // to produce; it is only surfaced in `MalformedFlag` diagnostics,
+            // which this direct construction cannot raise.
+            let line = u32::try_from(flags.len() + 1).unwrap_or(u32::MAX);
+            flags.push(VmFlag {
+                line,
+                name: tok.clone(),
+                args: Vec::new(),
+            });
+        } else if let Some(last) = flags.last_mut() {
+            last.args.push(tok.clone());
         }
-        // A leading value with no preceding flag is ignored (malformed input).
+        // A leading value with no preceding flag is ignored (malformed input;
+        // OTP has no place to put it either).
     }
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text
-}
-
-fn vm_args_escape_arg(tok: &str) -> String {
-    if tok.is_empty() {
-        return "''".to_string();
-    }
-
-    let mut escaped = String::with_capacity(tok.len());
-    for c in tok.chars() {
-        match c {
-            ' ' | '\t' | '\x0c' | '\x0b' | '#' | '"' | '\'' | '\\' => {
-                escaped.push('\\');
-                escaped.push(c);
-            }
-            _ => escaped.push(c),
-        }
-    }
-    escaped
+    VmArgs { flags }
 }
 
 /// Build a [`DistTlsConfig`] from B2's parsed [`DistTlsParams`].
@@ -2982,7 +2975,6 @@ fn collect_daemon_env_tuples(
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
 ) -> Result<Vec<EnvTuple>, DaemonError> {
     use erly_config::parse_sys_config;
-    use erly_config::parse_vm_args;
 
     let mut tuples: Vec<EnvTuple> = Vec::new();
 
@@ -3034,14 +3026,11 @@ fn collect_daemon_env_tuples(
     // Source 2b: -config entries from inline trailing erl_flags (highest
     // overall precedence -- appended last).
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
-            for flag in &parsed.flags {
-                if flag.name == "-config"
-                    && let Some(path_str) = flag.args.first()
-                {
-                    sys_paths.push(PathBuf::from(path_str.as_str()));
-                }
+        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
+            if flag.name == "-config"
+                && let Some(path_str) = flag.args.first()
+            {
+                sys_paths.push(PathBuf::from(path_str.as_str()));
             }
         }
     }
@@ -3074,7 +3063,6 @@ fn configure_code_path(
     effective_vm_args: Option<&Path>,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{CodePath, CodePathSources, vm_args_code_dirs};
-    use erly_config::parse_vm_args;
 
     // -pa / -pz from a --vm-args file and/or inline forward-compat flags
     // (inline appended after the file, preserving each flag's source order).
@@ -3092,9 +3080,7 @@ fn configure_code_path(
         pz.extend(dirs.pz);
     }
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        let parsed = parse_vm_args(text.as_bytes())
-            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
+        let parsed = erl_flags_to_vm_args(&args.erl_flags);
         let dirs = vm_args_code_dirs(&parsed);
         pa.extend(dirs.pa);
         pz.extend(dirs.pz);
@@ -3774,8 +3760,6 @@ fn configure_init_args(
     effective_vm_args: Option<&Path>,
     native_dist_owns: bool,
 ) -> Result<(), DaemonError> {
-    use erly_config::parse_vm_args;
-
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
 
@@ -3817,10 +3801,7 @@ fn configure_init_args(
         }
     }
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        let parsed = parse_vm_args(text.as_bytes())
-            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
-        for flag in &parsed.flags {
+        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
             if flag.name == "-heart" {
                 heart_seen = true;
             } else if flag.name == "-extra" {
@@ -4151,8 +4132,6 @@ fn run_erl_shim_flags(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
 ) -> Result<Option<u8>, DaemonError> {
-    use erly_config::parse_vm_args;
-
     // Collect the ordered stream of -s / -run / -eval / -noshell flags from
     // both sources (file first, then inline), preserving inter-flag order.
     let mut s_entries: Vec<(String, Vec<String>)> = Vec::new(); // (kind, raw_args)
@@ -4167,10 +4146,7 @@ fn run_erl_shim_flags(
         }
     }
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        let parsed = parse_vm_args(text.as_bytes())
-            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
-        for flag in &parsed.flags {
+        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
             if matches!(flag.name.as_str(), "-s" | "-run" | "-eval" | "-noshell") {
                 s_entries.push((flag.name.clone(), flag.args.clone()));
             }
@@ -4548,7 +4524,6 @@ fn apply_cgroup_advisory_defaults(
     effective_vm_args: Option<&Path>,
 ) -> Result<(), DaemonError> {
     use dreamvm_config::{advisory_max_processes, parse_vm_flags, read_memory_limit};
-    use erly_config::parse_vm_args;
 
     // Check whether an explicit +P or +t was supplied. If so, the operator
     // has already overridden the default; leave the scheduler unchanged.
@@ -4559,10 +4534,7 @@ fn apply_cgroup_advisory_defaults(
         collected_flags.extend(parsed.flags);
     }
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
-            collected_flags.extend(parsed.flags);
-        }
+        collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
     let synthetic = erly_config::VmArgs {
         flags: collected_flags,
@@ -4620,7 +4592,6 @@ fn apply_cgroup_advisory_defaults(
 /// Returns `None` when `+A` is absent (tokio picks its own default).
 fn extract_async_threads(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> Option<u32> {
     use dreamvm_config::parse_vm_flags;
-    use erly_config::parse_vm_args;
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
 
@@ -4630,10 +4601,7 @@ fn extract_async_threads(args: &DaemonArgs, effective_vm_args: Option<&Path>) ->
         collected_flags.extend(parsed.flags);
     }
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
-            collected_flags.extend(parsed.flags);
-        }
+        collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
 
     let synthetic = erly_config::VmArgs {
@@ -4654,7 +4622,6 @@ fn extract_async_threads(args: &DaemonArgs, effective_vm_args: Option<&Path>) ->
 /// Returns `None` when `+t` is absent (use `AtomTable::default()`).
 fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> Option<u32> {
     use dreamvm_config::parse_vm_flags;
-    use erly_config::parse_vm_args;
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
 
@@ -4664,10 +4631,7 @@ fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) 
         collected_flags.extend(parsed.flags);
     }
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        if let Ok(parsed) = parse_vm_args(text.as_bytes()) {
-            collected_flags.extend(parsed.flags);
-        }
+        collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
 
     let synthetic = erly_config::VmArgs {
@@ -4705,7 +4669,6 @@ fn configure_vm_flags(
     effective_vm_args: Option<&Path>,
 ) -> Result<(), DaemonError> {
     use dreamvm_config::{parse_vm_flags, report_unrecognized_vm_flags};
-    use erly_config::parse_vm_args;
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
 
@@ -4717,10 +4680,7 @@ fn configure_vm_flags(
         collected_flags.extend(parsed.flags);
     }
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        let parsed = parse_vm_args(text.as_bytes())
-            .map_err(|e| DaemonError::usage(format!("forward-compat flags: {e}")))?;
-        collected_flags.extend(parsed.flags);
+        collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
 
     let synthetic = erly_config::VmArgs {
@@ -6213,14 +6173,11 @@ fn extract_sync_nodes_config(
     }
     // -config entries from inline erl_flags.
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        if let Ok(parsed) = erly_config::parse_vm_args(text.as_bytes()) {
-            for flag in &parsed.flags {
-                if flag.name == "-config"
-                    && let Some(path_str) = flag.args.first()
-                {
-                    sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
-                }
+        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
+            if flag.name == "-config"
+                && let Some(path_str) = flag.args.first()
+            {
+                sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
             }
         }
     }
@@ -6315,14 +6272,11 @@ fn extract_format_depth_config(
         }
     }
     if !args.erl_flags.is_empty() {
-        let text = erl_flags_to_vm_args_text(&args.erl_flags);
-        if let Ok(parsed) = erly_config::parse_vm_args(text.as_bytes()) {
-            for flag in &parsed.flags {
-                if flag.name == "-config"
-                    && let Some(path_str) = flag.args.first()
-                {
-                    sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
-                }
+        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
+            if flag.name == "-config"
+                && let Some(path_str) = flag.args.first()
+            {
+                sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
             }
         }
     }
@@ -9710,7 +9664,7 @@ mod tests {
     }
 
     #[test]
-    fn erl_flags_reshape_into_vm_args_lines() {
+    fn erl_flags_reshape_into_vm_args_flags() {
         let tokens = vec![
             "-name".to_string(),
             "n@h".to_string(),
@@ -9719,8 +9673,20 @@ mod tests {
             "-proto_dist".to_string(),
             "inet_tls".to_string(),
         ];
-        let text = erl_flags_to_vm_args_text(&tokens);
-        assert_eq!(text, "-name n@h\n-setcookie c\n-proto_dist inet_tls\n");
+        let parsed = erl_flags_to_vm_args(&tokens);
+        let shape: Vec<(&str, &[String])> = parsed
+            .flags
+            .iter()
+            .map(|f| (f.name.as_str(), f.args.as_slice()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("-name", &["n@h".to_string()][..]),
+                ("-setcookie", &["c".to_string()][..]),
+                ("-proto_dist", &["inet_tls".to_string()][..]),
+            ]
+        );
     }
 
     // -- CB-0: -boot flag extraction --
@@ -9939,16 +9905,19 @@ mod tests {
             "a/ebin".to_string(),
             "b/ebin".to_string(),
         ];
-        let text = erl_flags_to_vm_args_text(&tokens);
-        assert_eq!(text, "-noshell\n-pa a/ebin b/ebin\n");
+        let parsed = erl_flags_to_vm_args(&tokens);
+        assert_eq!(parsed.flags.len(), 2);
+        assert_eq!(parsed.flags[0].name, "-noshell");
+        assert!(parsed.flags[0].args.is_empty());
+        assert_eq!(parsed.flags[1].name, "-pa");
+        assert_eq!(parsed.flags[1].args, vec!["a/ebin", "b/ebin"]);
     }
 
     #[test]
     fn erl_flags_reshape_preserves_eval_string_literals() {
         let expr = r#"io:format("ok~n"), halt()."#.to_string();
         let tokens = vec!["-eval".to_string(), expr.clone()];
-        let text = erl_flags_to_vm_args_text(&tokens);
-        let parsed = erly_config::parse_vm_args(text.as_bytes()).expect("reshaped args parse");
+        let parsed = erl_flags_to_vm_args(&tokens);
 
         assert_eq!(parsed.flags[0].name, "-eval");
         assert_eq!(parsed.flags[0].args, vec![expr]);
@@ -9956,25 +9925,45 @@ mod tests {
 
     #[test]
     fn erl_flags_reshape_preserves_spaces_hash_quotes_and_backslash() {
+        // The direct structural builder keeps every byte of a value verbatim:
+        // no quoting/escaping is applied, so characters the `vm.args` text
+        // format would have to escape (spaces, `#`, quotes, backslash) and the
+        // empty string survive untouched.
         let value = r#"one two#three'four"five\six"#.to_string();
         let tokens = vec!["-extra".to_string(), value.clone(), "".to_string()];
-        let text = erl_flags_to_vm_args_text(&tokens);
-        let parsed = erly_config::parse_vm_args(text.as_bytes()).expect("reshaped args parse");
+        let parsed = erl_flags_to_vm_args(&tokens);
 
         assert_eq!(parsed.flags[0].name, "-extra");
         assert_eq!(parsed.flags[0].args, vec![value, String::new()]);
     }
 
+    /// A value with an embedded newline survives intact -- the bug D1 fixed.
+    /// The lossy `vm.args` text round-trip split such a value across two
+    /// logical lines and raised `MalformedFlag`; the direct builder keeps it
+    /// as a single argument byte-for-byte (`elixir -e $'IO.puts(:a)\nIO.puts(:b)'`).
+    #[test]
+    fn erl_flags_reshape_preserves_embedded_newline() {
+        let value = "IO.puts(:a)\nIO.puts(:b)".to_string();
+        let tokens = vec!["-extra".to_string(), "-e".to_string(), value.clone()];
+        let parsed = erl_flags_to_vm_args(&tokens);
+
+        assert_eq!(parsed.flags.len(), 1);
+        assert_eq!(parsed.flags[0].name, "-extra");
+        assert_eq!(parsed.flags[0].args, vec!["-e".to_string(), value]);
+    }
+
     #[test]
     fn leading_value_without_flag_is_dropped() {
         let tokens = vec!["stray".to_string(), "-name".to_string(), "n@h".to_string()];
-        let text = erl_flags_to_vm_args_text(&tokens);
-        assert_eq!(text, "-name n@h\n");
+        let parsed = erl_flags_to_vm_args(&tokens);
+        assert_eq!(parsed.flags.len(), 1);
+        assert_eq!(parsed.flags[0].name, "-name");
+        assert_eq!(parsed.flags[0].args, vec!["n@h"]);
     }
 
     /// `-extra` ends flag recognition: every later token -- flag-shaped or
-    /// not -- stays on the `-extra` line, so the downstream `-extra` arm in
-    /// `configure_init_args` routes them all into plain args. Real OTP
+    /// not -- stays on the `-extra` flag's args, so the downstream `-extra` arm
+    /// in `configure_init_args` routes them all into plain args. Real OTP
     /// treats `erl -extra -noshell` as a shell boot with one plain arg.
     #[test]
     fn extra_terminates_flag_recognition_in_reshape() {
@@ -9985,8 +9974,12 @@ mod tests {
             "-noshell".to_string(),
             "plain".to_string(),
         ];
-        let text = erl_flags_to_vm_args_text(&tokens);
-        assert_eq!(text, "-name n@h\n-extra -noshell plain\n");
+        let parsed = erl_flags_to_vm_args(&tokens);
+        assert_eq!(parsed.flags.len(), 2);
+        assert_eq!(parsed.flags[0].name, "-name");
+        assert_eq!(parsed.flags[0].args, vec!["n@h"]);
+        assert_eq!(parsed.flags[1].name, "-extra");
+        assert_eq!(parsed.flags[1].args, vec!["-noshell", "plain"]);
     }
 
     #[test]
