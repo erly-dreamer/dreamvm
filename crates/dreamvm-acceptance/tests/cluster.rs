@@ -770,6 +770,36 @@ async fn mount_lv(
     }
 }
 
+/// Active cross-node delivery gate: poll `ws` for a server frame on `topic`
+/// whose text contains `needle`, until `deadline`. Returns `true` the moment
+/// such a frame arrives, `false` if the deadline passes first.
+///
+/// This is the deterministic replacement for a fixed propagation settle: it
+/// waits for an ACTUAL delivery on the wire rather than guessing how long the
+/// cross-node `DreamAcceptance.PubSub` pg mesh needs to converge. Each
+/// `read_frame` carries its own short timeout so a quiet socket still rechecks
+/// the outer `deadline` and keeps polling.
+async fn await_frame_containing(
+    ws: &mut tls_client::WsClient,
+    topic: &str,
+    needle: &str,
+    deadline: std::time::Instant,
+) -> bool {
+    while std::time::Instant::now() < deadline {
+        match ws.read_frame(Duration::from_secs(5)).await {
+            Ok(frame) => {
+                let text = frame.text();
+                if text.contains(topic) && text.contains(needle) {
+                    return true;
+                }
+            }
+            // Per-read timeout (socket quiet): keep polling until `deadline`.
+            Err(_) => {}
+        }
+    }
+    false
+}
+
 /// G1b: a Phoenix.PubSub broadcast on one node is observed by a LiveView
 /// mounted on another node.
 ///
@@ -803,19 +833,34 @@ fn g1b_pubsub_broadcast_crosses_nodes() {
     rt.block_on(async {
         let mut n1 = mount_lv(&cluster.daemons[0], &ca_pem, cert, key, "n1ref").await;
         let mut n2 = mount_lv(&cluster.daemons[1], &ca_pem, cert, key, "n2ref").await;
-        // Cross-node propagation settle: PubSub.subscribe on each LV must
-        // propagate through the pg join across the dist mesh before the
-        // broadcast fires, or n2's broadcast simply does not know n1 is a
-        // subscriber yet and the message is lost (the 30s read budget below
-        // tolerates a slow *delivery*, not a missed *subscription*). This is
-        // an inherent distributed-systems window, distinct from the (now
-        // fixed) Tracker.Shard registration race. The old GET retry helper
-        // settled 8s per mount, so n1's subscription had ~19s (two mounts +
-        // the 3s below) to reach n2's node before the broadcast fired; with
-        // that incidental margin gone, the window is sized explicitly here to
-        // match. A missed subscription is a permanent miss (the 30s read
-        // budget below tolerates slow delivery, not a lost broadcast).
-        tokio::time::sleep(Duration::from_secs(20)).await;
+
+        // Active cross-node readiness gate (replaces a fixed propagation
+        // settle). The load-bearing assertion below fires a SINGLE
+        // fire-and-forget `Phoenix.PubSub.broadcast` from n2; if the
+        // `DreamAcceptance.PubSub` pg mesh has not yet propagated n1's
+        // membership to n2's node, that broadcast is a PERMANENT miss (no
+        // resend) and the read budget below would just time out. A fixed
+        // settle is a timing guess at an inherently variable convergence
+        // window -- the recurring source of flakiness here.
+        //
+        // So before firing the broadcast we actively confirm the n2 -> n1
+        // cross-node path is live: n2's mount-time `Presence.track` rides the
+        // SAME `DreamAcceptance.PubSub` pg mesh, so once its presence_diff
+        // surfaces on n1's WS (a frame on n1's topic carrying n2's `n2@`
+        // user-id) the mesh is proven live n2 -> n1 and n1's own local
+        // subscription (established synchronously in its mount, before
+        // mount_lv returned) is already in place. The subsequent counter
+        // broadcast therefore cannot be a missed subscription. Presence
+        // replication is CRDT-synced (self-healing), so this gate converges
+        // on real delivery rather than a guessed window.
+        let gate_deadline = std::time::Instant::now() + Duration::from_secs(45);
+        let mesh_live = await_frame_containing(&mut n1.ws, &n1.topic, "n2@", gate_deadline).await;
+        assert!(
+            mesh_live,
+            "cross-node PubSub mesh (n2 -> n1) did not become live within the \
+             handshake budget; the load-bearing broadcast below would be a \
+             permanent miss",
+        );
 
         // Send phx_event "increment" on n2's WS. The Phoenix channel V2
         // event message is `[join_ref, ref, topic, "event", {"type":
@@ -894,16 +939,18 @@ fn g1b_presence_diff_crosses_nodes() {
     let ca_pem = cluster.pki.ca_pem.clone();
 
     rt.block_on(async {
-        // Mount n1 first so it has a subscription before n3 joins.
+        // Mount n1 first so it is subscribed before n3 joins, then mount n3.
+        // No fixed propagation settle between the mounts: unlike a
+        // fire-and-forget `Phoenix.PubSub.broadcast`, Presence replication is
+        // CRDT-synced over `Phoenix.Tracker` -- the tracker shards gossip on a
+        // periodic heartbeat, so a delta that n3 emits before n1's node is in
+        // its replication set is NOT a permanent miss: the next sync
+        // reconciles it. The load-bearing assertion below is therefore already
+        // an ACTIVE delivery gate -- it polls n1's WS until n3's presence
+        // actually arrives, bounded by a generous outer deadline -- which
+        // replaces the old fixed settle with a wait on real convergence.
         let mut n1 = mount_lv(&cluster.daemons[0], &ca_pem, cert, key, "n1ref").await;
-        // Cross-node propagation settle: n1's presence subscription must be
-        // recorded on the pg mesh before n3 joins, or n3's `Presence.track`
-        // broadcast does not reach n1 (an inherent dist-propagation window,
-        // distinct from the now-fixed Tracker.Shard race; previously masked
-        // by the per-mount settle in the old GET retry helper).
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        let n3 = mount_lv(&cluster.daemons[2], &ca_pem, cert, key, "n3ref").await;
-        let mut n3 = n3;
+        let mut n3 = mount_lv(&cluster.daemons[2], &ca_pem, cert, key, "n3ref").await;
 
         // Cross-node Presence propagation surfaces on n1's WS as a LiveView
         // `diff` frame: the PageLive's `handle_info(%Phoenix.Socket.Broadcast{
@@ -914,19 +961,15 @@ fn g1b_presence_diff_crosses_nodes() {
         // diff. We look for the `n3@` substring in a frame addressed to n1's
         // topic -- the load-bearing proof that n3's `Presence.track` replicated
         // through the dist mesh and rendered into n1's LiveView assigns.
-        let mut saw_diff = false;
+        //
+        // `await_frame_containing` polls the full outer deadline and tolerates
+        // a quiet socket (each per-read timeout just rechecks the deadline and
+        // keeps polling). That tolerance is what lets the active wait stand in
+        // for the old fixed settle: before n3's presence has reconciled, n1's
+        // WS can sit silent for longer than a single read window, and a poll
+        // that paniced on the first such gap would never reach convergence.
         let deadline = std::time::Instant::now() + Duration::from_secs(45);
-        while std::time::Instant::now() < deadline {
-            let frame = match n1.ws.read_frame(Duration::from_secs(15)).await {
-                Ok(f) => f,
-                Err(e) => panic!("n1 WS read frame failed: {e}"),
-            };
-            let text = frame.text();
-            if text.contains(&n1.topic) && text.contains("n3@") {
-                saw_diff = true;
-                break;
-            }
-        }
+        let saw_diff = await_frame_containing(&mut n1.ws, &n1.topic, "n3@", deadline).await;
         assert!(
             saw_diff,
             "n1 must observe a cross-node presence_diff from n3's mount",
