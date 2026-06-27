@@ -1348,14 +1348,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   into a DREAM `-sname` daemon, asserting DREAM matches C BEAM (needs the
   `TEST_ERL_SNAME`-gated harness shape). The live-path name/alias exit resolution +
   monitor arm are covered by drain/collect-level unit tests only.
-- **Self-mailbox sweep -- pg `demonitor/2` flush (last consumer).** The
-  `sweep_self_mailbox` primitive + `flush_mailbox_matching` and the inet
-  `controlling_process/2` flush leg are in; remaining is the **pg `demonitor/2`**
-  consumer -- `Remove` queued `{Ref, join|leave, _, _}` from the caller's own mailbox
-  (OTP `pg:flush/1`, `pg.erl:672`), wired the same way (an interp-intercept on
-  `pg:demonitor/2` driving `flush_mailbox_matching` with a Remove predicate). Needs
-  the pg BIF + interp; differential vs C BEAM with a join/leave queued before the
-  demonitor.
 - **pg per-scope host isolation -- cross-node multi-scope routing.** Single-node
   per-scope BIF dispatch is wired (each `dreamvm-bif-pg::host_dispatch` `bif_*`
   routes to the named scope via the `*_in` host methods; `subscriber_map` records
