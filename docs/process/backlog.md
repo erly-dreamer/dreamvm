@@ -212,16 +212,16 @@ socket migration (`dreamvm-sched.md`), not the JIT.
 > cross-scheduler send. The entries below are the residuals the runtime
 > buildout did not close.
 
-- **Boot-driver "retry on Drained" special-case accretion (design smell).**
-  The synchronous boot driver (`-s`/`-run`/`-eval`/escript,
-  `boot_executor`/`drive_until_exit`) answers "is the system genuinely
-  quiescent vs just waiting on external IO/timers?" with an ad-hoc, growing
-  retry-on-`Drained` list (trap futures, sockets, ports, receive-timer wake --
-  each a separate point-fix). A unified predicate ("any process parked on an
-  unresolved external condition -> not done") would close the class. The
-  inverse failure is the open **B-CT-TSSPIN** bug (test_server timetrap
-  busy-spins instead of parking -- the CT MVP gate). See
-  `docs/process/design-review-2026-06-15.md` #2.
+- **(low-priority cleanliness) Boot-driver "retry on Drained" special-case
+  accretion.** The synchronous boot driver (`-s`/`-run`/`-eval`/escript,
+  `boot_executor`/`drive_until_exit`) answers "quiescent vs waiting on external
+  IO/timers" with an ad-hoc, growing retry-on-`Drained` list (trap futures,
+  sockets, ports, receive-timer -- each a point-fix); a unified predicate ("any
+  process parked on an unresolved external condition -> not done") would be cleaner.
+  This is now CLEANLINESS-ONLY, not a bug: the B-CT-TSSPIN inverse failure
+  (test_server timetrap busy-spin -- the CT MVP gate) is CLOSED -- the boot driver
+  parks on a pending timer (locked by `boot_driver_parks_on_pending_timer_does_not_
+  spin`). See `docs/process/design-review-2026-06-15.md` #2.
 - **(v0.7) Cross-table process migration mid-flight -- the parallelism residual
   (ADR 0014 "After R6").** A *running* process is not migrated between scheduler
   tables coherently: migrating a mid-flight I/O-bound process (acceptor/handler)
