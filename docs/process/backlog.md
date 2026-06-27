@@ -1403,14 +1403,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   Closing the documented divergences (EJSON-tuple decode default, lenient
   integer-key / improper-list / bigint encode, the `invalid_json` vs
   `invalid_literal` atom) and the option matrix are promote-per-consumer.
-- **test-harness bindings-aware oracle assertion.** `assert_matches_oracle` calls
-  `parse_term_notation` with EMPTY bindings, so oracle entries with `Pid(N)`/`Ref(N)`
-  placeholders are SKIPPED. The harness already has `parse_term_with_bindings` +
-  `TermBindings`; wire a bindings-aware entry point end-to-end through the
-  bif-erlang/process oracle drivers (populate bindings, stop skipping).
-- **Centralize `dreamvm-test-fixtures` dev-dep** in `[workspace.dependencies]`
-  (spans 13 crates + root). Mechanical; partial conversion is worse than none.
-
 ### Gleam empirical loop (2026-06-22): divergences
 
 - **DREAM startup latency 10x slower than OTP for short-lived noshell evals
@@ -1434,10 +1426,12 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   where X != signing digest -> `notsup` (the `rsa` crate ties MGF1 to the signing
   digest); a true RFC-8017 MAX-salt (`-2`) verifier. Documented in the crypto
   scope doc; promote when a strict consumer appears.
-- **`dream run` term printer does not pretty-print.** It emits a term flat on
-  one line; OTP's `io:format("~p", [Term])` line-wraps large lists/maps once they
+- **(promote-if-wanted, NOT BEAM-compat) `dream run` `~p` pretty-print wrap.**
+  DREAM already renders the `~p` GRAMMAR byte-for-byte; it emits a term flat on
+  one line, where OTP's `io_lib_pretty` line-wraps large lists/maps once they
   cross the default print width (one element per line, leading-space indent). The
-  VALUES are identical -- this is print framing only -- but it means `dream run`
+  VALUES + grammar are identical -- this is print framing only (CLI debug output,
+  not `.beam` execution behaviour) -- but it means `dream run`
   stdout is not byte-for-byte comparable to bare `erl` `~p` output without
   whitespace canonicalisation (the soak harnesses strip whitespace before
   diffing). Promote if a byte-exact `dream run` CLI-output differential is ever
