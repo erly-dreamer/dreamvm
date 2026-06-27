@@ -766,10 +766,6 @@ Remaining residuals from the data-structure / encoding differential sweep:
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
 - Cover-compiled module support.
-- Export registry not cleared on `code:delete` (benign, no known consumer):
-  `function_exported/3`'s registry has no per-module removal path, so a deleted
-  module's exports linger until a reload re-asserts them (reload re-asserts the
-  same exports). Related to "Export dual-source-of-truth".
 
 ## Application / OTP
 
