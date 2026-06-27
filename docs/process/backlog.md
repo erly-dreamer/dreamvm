@@ -435,36 +435,28 @@ remaining work items.
   link-exit deterministically rather than sleeping.
 
 - **v0.6-FIDELITY -- signal-vs-message arrival ordering (non-parked targets).**
-  DREAM splits a process's inbound queue: messages go straight to the mailbox,
-  but typed signals (link-EXIT, monitor-DOWN) sit in a separate per-process
-  signal queue converted to a mailbox message only at the receiver's next
-  `LoopRec` (`op_loop_rec` -> `drain_signals`), appended to the mailbox TAIL.
-  OTP keeps both in ONE arrival-ordered outer queue (`erl_proc_sig_queue.c`), so
-  a signal that arrives before a message but is drained after the message is
-  already in the mailbox is processed out of causal order. The PARKED
-  (`Waiting`) trapping case -- `gen_server:stop` where the supervisor must
-  observe the child EXIT before the caller's follow-up `which_children`, the
-  `error_logger:delete_report_handler` re-add breakage -- is FIXED
-  (`dreamvm-process` `exit_process` delivers a parked trapper's link-EXIT to the
-  mailbox in causal order). It REMAINS for NON-PARKED (Runnable/Running)
-  targets. Minimal repro (OTP `{exit,msg}` vs DREAM `{msg,exit}`, confirmed):
-  trap_exit target T linked to W, made Runnable with run-queue order `[W, S, T]`;
-  W exits (EXIT -> T's signal queue while T is Runnable, so the parked-only fix
-  does not fire), S then sends T a message, T runs -> T sees the later message
-  before the earlier EXIT. Observable but narrow (needs the queued-window race;
-  idle gen_servers/supervisors are `Waiting`, the fixed case, so the realistic
-  consumer-facing instances are covered; no known real consumer hits the
-  residual). Full fix = unify signal+message into one arrival-ordered queue a la
-  `erl_proc_sig_queue.c` (`dreamvm-process` mailbox/signal-queue + `dreamvm-interp`
-  drain) -- a LARGE structural item, not surgical.
-
-  Minor known follow-on from the parked fix (track, don't block): the fix removes
-  the dead partner's link-set entry at the partner exit instant, whereas OTP
-  removes it when the trapper PROCESSES the EXIT at its resume-receive -- so a
-  cross-process `process_info(ParkedTrapper, links)` in the [partner-exit,
-  trapper-resume] sub-slot window sees the link gone ~1 slot early (a link to an
-  already-dead pid; no known consumer). Strictly better than leaving a stale
-  dead-pid link lingering; subsumed by the unified-queue fix above.
+  DREAM splits the inbound queue: plain messages land in the Mailbox, typed
+  signals (link-EXIT, monitor-DOWN) sit in a separate per-process SignalQueue and
+  convert to a mailbox message only at the next `LoopRec` (`drain_signals`),
+  appended to the mailbox TAIL. OTP keeps both in ONE arrival-ordered queue
+  (`erl_proc_sig_queue.c`) and folds a converted signal in AT ITS ARRIVAL slot
+  (`convert_to_msg`'s `*next_sig = msg`), not the tail -- so a signal that arrives
+  before a later message but drains after it is processed out of causal order. The
+  PARKED (`Waiting`) trapping case is fixed (`exit_process` converts a parked
+  trapper's link-EXIT at exit time); the NON-PARKED (Runnable/Running) target
+  remains (it takes `exit_process`'s deferred `push_signal` path and drains to the
+  tail). Narrow -- needs the queued-window race; idle gen_servers/supervisors are
+  `Waiting` (the fixed case), so no known real consumer hits the residual and
+  v0.6's "no known incompatibilities" bar is met. PINNED: RED repro
+  `crates/dreamvm-sched/tests/signal_message_arrival_order.rs` (`#[ignore]`d; fails
+  under `--ignored`) + full design `docs/design/signal-message-arrival-ordering.md`.
+  Fix = unify mailbox + signal queue into one ordered `VecDeque<InboxEntry{Message
+  |Signal}>` with in-place drain (5-chunk plan in the doc). It reshapes the VM's
+  hottest data structure + the C4 GC rootset (a missed root = UAF), so it ships as
+  its OWN gated lane -- criterion A/B (Box the Signal variant; watch per-send cost)
+  + GC-stress + acceptance on a clean env -- NOT folded into an unrelated session.
+  Removing the `#[ignore]` is the DoD. Also retires the parked special-case branch
+  + the `mailbox_tokens` lockstep footgun.
 
 ## BIF surface gap-fill (erlang module)
 
