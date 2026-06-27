@@ -19,12 +19,18 @@
 //!     inherits run/1's GL == caller (cross-node redirection chains).
 //!   - `local_gl`: the n1 worker run/1 spawns via `rpc:call(n1, gl_node, [])`
 //!     likewise == caller.
-//!   - `io_ok`: `rpc:call(n2, io, format, ...)` returns `ok` (the worker
-//!     successfully writes to its -- the caller's -- group leader).
 //!
-//! All four are `true` on C BEAM (verified: a probe node that does
+//! All three are `true` on C BEAM (verified: a probe node that does
 //! `rpc:call(N1, run, [N2])` sees run_gl/peer_gl/local_gl all equal to the probe
 //! node). DREAM must match.
+//!
+//! This test scopes to GROUP-LEADER IDENTITY redirection. A prior `io_ok` probe
+//! (`rpc:call(n2, io, format, ...) =:= ok`) was removed because it only ever
+//! passed via the fire-and-forget remote-GL io bug: the DREAM caller is the thin
+//! `cluster rpc` prober (a dist client with no io-server), so a now-correctly-
+//! SYNCHRONOUS remote io:format to it can never be acked. The synchronous
+//! remote-io round-trip is covered by `remote_group_leader_io_sync_diff`, where
+//! the group leader is a full io-serving node.
 //!
 //! # Apples-to-apples invocation
 //!
@@ -54,7 +60,7 @@ const DRIVER_MODULE: &str = "rpc_gl_drv";
 /// The driver: compiled at test time (NOT a committed fixture). `run/1` is
 /// invoked via `rpc:call(Caller -> n1, run, [n2])` on BOTH sides, so the
 /// group-leader chain is identical. It returns a `|`-joined token string of the
-/// four boolean probes (each `node(group_leader())` == the ORIGINAL caller).
+/// three boolean probes (each `node(group_leader())` == the ORIGINAL caller).
 const DRIVER_SOURCE: &str = r#"-module(rpc_gl_drv).
 -export([run/1, gl_node/0]).
 
@@ -76,13 +82,19 @@ run(Peer) ->
     %% A worker on the LOCAL node likewise.
     LocalGL = case rpc:call(node(), ?MODULE, gl_node, []) of
                   Caller -> true; _ -> false end,
-    %% The worker's io:format must succeed (it writes to its -- the caller's -- GL).
-    IoOk = rpc:call(Peer, io, format, ["XNODE_RPC_IO~n", []]) =:= ok,
+    %% NB: this probes GROUP-LEADER IDENTITY only. An earlier `io_ok` probe
+    %% (`rpc:call(Peer, io, format, ...) =:= ok`) was dropped: now that remote
+    %% group-leader io:format is correctly SYNCHRONOUS (it blocks on the device
+    %% reply), the worker's io:format blocks on the CALLER's group leader, and
+    %% the DREAM caller here is the thin `cluster rpc` prober -- a dist client
+    %% with no io-server to answer the io_request, so it would never reply (it
+    %% only ever returned `ok` under the fire-and-forget bug). The synchronous
+    %% remote-io round-trip is covered by `remote_group_leader_io_sync_diff`
+    %% (daemon-to-daemon, where the GL is a full io-serving node).
     string:join(
       [ "run_gl=" ++ b(RunGL),
         "peer_gl=" ++ b(PeerGL),
-        "local_gl=" ++ b(LocalGL),
-        "io_ok=" ++ b(IoOk) ], "|").
+        "local_gl=" ++ b(LocalGL) ], "|").
 
 b(true) -> "true";
 b(false) -> "false".
@@ -203,9 +215,8 @@ main(_) ->
         );
         return None;
     }
-    // The worker's `io:format("XNODE_RPC_IO~n")` ALSO reaches this caller node's
-    // stdout (that is the contract under test), so stdout carries that line BEFORE
-    // the battery line. Take the last non-empty line -- the `run/1` return string.
+    // Take the last non-empty line -- the `run/1` return string (the `~s~n`
+    // battery print). Any boot/diagnostic noise precedes it.
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout
         .lines()
@@ -213,7 +224,7 @@ main(_) ->
         .rfind(|l| !l.is_empty())
         .unwrap_or("");
     let oracle = parse_battery(line);
-    (oracle.len() == 4).then_some(oracle)
+    (oracle.len() == 3).then_some(oracle)
 }
 
 fn parse_battery(s: &str) -> BTreeMap<String, String> {
@@ -270,9 +281,9 @@ fn rpc_group_leader_redirection_matches_c_beam() {
     let Some(oracle) = otp_oracle(dir.path(), &erl, &driver_ebin) else {
         return;
     };
-    // C BEAM redirects the rpc worker's group_leader to the caller, so all four
+    // C BEAM redirects the rpc worker's group_leader to the caller, so all three
     // probes are `true`. Pin that the oracle agrees (guards a battery drift).
-    for k in ["run_gl", "peer_gl", "local_gl", "io_ok"] {
+    for k in ["run_gl", "peer_gl", "local_gl"] {
         assert_eq!(
             oracle.get(k).map(String::as_str),
             Some("true"),
@@ -350,7 +361,7 @@ fn rpc_group_leader_redirection_matches_c_beam() {
     );
 
     println!(
-        "rpc group-leader redirection: 4/4 probes match C BEAM (OTP 29.0.1) -- \
-         run_gl/peer_gl/local_gl/io_ok all caller-relative."
+        "rpc group-leader redirection: 3/3 probes match C BEAM (OTP 29.0.1) -- \
+         run_gl/peer_gl/local_gl all caller-relative."
     );
 }

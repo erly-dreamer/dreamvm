@@ -880,9 +880,70 @@ fn send_io_request_to_pid(
     ]);
 
     if !is_local {
-        // Remote pid: best-effort fire-and-forget (no trap needed).
+        // Remote io-server (the caller's group_leader lives on a sibling node):
+        // make the request SYNCHRONOUS, symmetric with the local branch below and
+        // OTP io.erl::execute_request/3. The fire-and-forget send+`ok` this
+        // replaces was the one genuine distributed-I/O divergence: a process whose
+        // GL is remote could (a) proceed / exit before the remote output flushed
+        // (lost ordering / backpressure) and (b) swallow a device `{error,Reason}`
+        // reply OTP RAISES.
+        //
+        // Distribution must be live to round-trip the `{io_reply,...}` and the
+        // death-monitor. A remote pid held on a non-distributed node (only
+        // reachable via a crafted binary_to_term) can never reply, so degrade to
+        // the prior fire-and-forget `ok` rather than trap the caller forever.
+        if !crate::lifecycle::is_alive_override() {
+            let _ = table.deliver_send(caller.inner(), io_pid_term, msg, true);
+            return Ok(BifReturn::Term(atom_ok()));
+        }
+
+        // Route the io_request over distribution. `deliver_send` queues a
+        // PendingDistSend and returns `Ok(None)` ("queued", NOT "dead"), so unlike
+        // the local branch there is no delivery gate -- a dropped connection
+        // surfaces as the monitor DOWN below, not as a failed send.
         let _ = table.deliver_send(caller.inner(), io_pid_term, msg, true);
-        return Ok(BifReturn::Term(atom_ok()));
+
+        // Register the reply slot keyed by ref. The inbound dist `{io_reply,Ref,_}`
+        // rides `deliver_external_with_token -> send_with_token`, which fills this
+        // slot and short-circuits the mailbox (the same intercept as the local
+        // path).
+        let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+        if let Some(proc) = table.get_mut(caller.inner()) {
+            proc.io_reply_waiters
+                .insert(erl_ref.clone(), Arc::clone(&slot));
+        }
+
+        // Monitor the remote io-server so its death / a node disconnect resolves
+        // the trap with `{error, terminated}` (the F11 DOWN path) instead of
+        // hanging the caller in TrapWaiting. `table.monitor()` records LOCAL
+        // targets only, so arm the dist monitor directly, mirroring bif_monitor's
+        // remote-pid arm: queue a DOP_MONITOR_P (the daemon drains it; an
+        // unreachable peer yields an immediate `noconnection` DOWN per
+        // PendingDistMonitor's contract) and record `monitors_out[ref]` so the F11
+        // `still_subscribed` gate passes and the io_reply demonitor resolves.
+        table
+            .pending_dist_monitors
+            .push(dreamvm_process::PendingDistMonitor {
+                target_node: io_erl_pid.node().as_str().to_string(),
+                watcher: caller.inner().clone(),
+                target: io_erl_pid.clone(),
+                ref_: erl_ref.clone(),
+                // Remote-PID monitor: no registered name on the wire.
+                watched_name: None,
+            });
+        if let Some(proc) = table.get_mut(caller.inner()) {
+            proc.monitors_out
+                .insert(erl_ref.clone(), io_erl_pid.clone());
+        }
+
+        let fut: Pin<
+            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+        > = match mode {
+            IoReplyMode::Passthrough => Box::pin(IoReplyPassthrough { slot }),
+            IoReplyMode::ORequest => Box::pin(IoReplyORequest { slot }),
+            IoReplyMode::DiscardOk => Box::pin(IoReplyFuture { slot }),
+        };
+        return Ok(BifReturn::Trap(fut));
     }
 
     let delivered = deliver_io_request_to_local_pid(caller, io_pid_term, msg, table);

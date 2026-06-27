@@ -604,6 +604,37 @@ impl PendingDistMonitor {
     }
 }
 
+/// Normalize an inbound `{io_reply, ReplyAs, _}` ref back to the creation-0 mint
+/// shape so it matches a [`ProcessTable::send_with_token`] `io_reply_waiters`
+/// key.
+///
+/// `fresh_reply_ref` (dreamvm-bif-erlang) mints the ReplyAs ref with creation 0
+/// and keys the waiter slot under it. For a LOCAL io-server the ref never leaves
+/// the VM, so the reply carries creation 0 and matches directly. For a REMOTE
+/// group_leader (the synchronous remote `io:format` round-trip) the ref is
+/// encoded to the dist wire with the live node creation and comes back stamped
+/// with it -- the bare key lookup then misses and the caller hangs. Strip the
+/// creation back to 0 for a local / `nonode@nohost` ref; leave a genuinely
+/// foreign ref untouched (it cannot be one of our waiters). The unique
+/// ref-counter id-words disambiguate, so creation-stripping cannot alias an
+/// unrelated waiter.
+///
+/// Mirrors `normalize_timer_ref_for_lookup` (dreamvm-bif-erlang) and OTP's
+/// `dec_is_this_node` (`external.c:3107`), which accepts an inbound ref as
+/// *internal* when its sysname is this node's.
+fn localize_reply_ref(r: &ErlRef, local_node: &erly_symbols::Atom) -> ErlRef {
+    const SENTINEL: &str = "nonode@nohost";
+    let node = r.node().as_str();
+    if (node == local_node.as_str() || node == SENTINEL) && r.creation() != 0 {
+        // `Ref::new` only fails on an out-of-range id-word count, which `r`
+        // already satisfies; treat the impossible error as "use the ref as-is"
+        // (a lookup miss) rather than panicking on the delivery path.
+        ErlRef::new(r.node().clone(), 0, r.ids()).unwrap_or_else(|_| r.clone())
+    } else {
+        r.clone()
+    }
+}
+
 /// One pending outbound `DOP_LINK` to a remote pid.
 ///
 /// Produced by `erlang:link/1,2` when the target pid lives on a remote node.
@@ -3218,6 +3249,14 @@ impl ProcessTable {
         // `localize_pid_for_lookup`.
         let target = self.localize_pid_for_lookup(target).into_owned();
         let target = &target;
+        // For the io_reply intercept below: a ReplyAs ref minted by
+        // `fresh_reply_ref` carries creation 0, but once it round-trips through
+        // dist (a REMOTE group_leader io:format) the inbound ref carries the live
+        // node creation, so the bare `io_reply_waiters` lookup would miss.
+        // Captured before the `proc` borrow (`local_node()` borrows `&self`,
+        // which conflicts with the `&mut self.processes` below). Atom clone is a
+        // cheap interned-handle copy.
+        let local_node = self.local_node().clone();
         if let Some(proc) = self.processes.get_mut(target) {
             // Intercept `{io_reply, ReplyAs, Reply}` messages that match a
             // pending io_reply_waiters slot registered by the synchronous
@@ -3250,7 +3289,7 @@ impl ProcessTable {
                 && matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_reply")
                 && let ReprView::Ref(reply_as_ref) = fields[1].view()
             {
-                let erl_ref = reply_as_ref.inner().clone();
+                let erl_ref = localize_reply_ref(reply_as_ref.inner(), &local_node);
                 if let Some(slot) = proc.io_reply_waiters.remove(&erl_ref) {
                     // C4 term-escape detach (design section 3 / 9.10 gap 2):
                     // the reply's cons spine is arena-resident in the SENDER's
@@ -3285,6 +3324,23 @@ impl ProcessTable {
                     let demonitor_target = proc.monitors_out.get(&erl_ref).cloned();
                     if let Some(mon_target) = demonitor_target {
                         let observer = target.clone();
+                        // For a REMOTE io-server monitor (the synchronous remote
+                        // io:format round-trip), the `self.demonitor` below only
+                        // scrubs THIS side -- the peer's connection-side
+                        // `local_monitors` entry must be cancelled with a
+                        // DOP_DEMONITOR_P or it leaks one entry per remote
+                        // io:format until nodedown. Queue it, mirroring
+                        // bif_demonitor's remote arm. No-op for the common local
+                        // io-server (the intercept above only matches an
+                        // io_reply_waiters ref).
+                        if mon_target.node() != self.local_node() {
+                            self.pending_dist_demonitors.push(PendingDistDemonitor {
+                                target_node: mon_target.node().as_str().to_string(),
+                                watcher: observer.clone(),
+                                target: mon_target.clone(),
+                                ref_: erl_ref.clone(),
+                            });
+                        }
                         self.demonitor(&observer, &mon_target, &MonitorRef(erl_ref), true);
                     }
                     // Slot filled; skip mailbox delivery entirely.
