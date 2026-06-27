@@ -1,20 +1,37 @@
 # Phoenix.Tracker.Shard noproc Race -- Investigation Findings
 
-<!-- STATUS: RESOLVED -->
-<!-- Fix A (DREAM-side name-registration ordering guarantee) was applied by
-     commit "sched: close tracker-noproc race via front-of-queue spawn
-     ordering". The acceptance test g1b_liveview_mounts_over_https passes
-     without relying on the retry budget as the load-bearing mechanism. -->
-<!-- Groomed: 2026-06-13 -->
+<!-- STATUS: CLOSED -- workaround removed -->
+<!-- Groomed: 2026-06-13. Re-confirmed + workaround removed: 2026-06-27. -->
 
-**STATUS: RESOLVED**
+**STATUS: CLOSED (the retry workaround has been removed)**
 
-Fix A (front-of-queue spawn ordering) was applied by commit "sched: close
-tracker-noproc race via front-of-queue spawn ordering". The
-`g1b_liveview_mounts_over_https` acceptance test passes in the 3-daemon
-cluster. The retry loop in `cluster.rs` remains as a belt-and-suspenders
-guard but is no longer the load-bearing mechanism. Investigation body is
-preserved as archaeology explaining the race mechanism.
+The race is closed and the masking workaround is gone. Two later
+cross-scheduler signal/wakeup fixes were the genuine root-cause closure:
+the registering child (`gen:register_name` -> `erlang:register/2`) and the
+arriving caller (`GenServer.call(shard_name, ...)`) live on different
+schedulers, so the noproc/registration window was a *cross-scheduler*
+signal-delivery gap. The fixes -- immediate cross-scheduler `noproc` DOWN
+delivery, and waking a timer-parked scheduler on the cross-scheduler inbox
+notify -- close it. (The earlier "front-of-queue spawn ordering" change
+narrowed the window but the retry budget was still standing.)
+
+The `get_with_retry` settle-and-retry helper in `cluster.rs` (the
+load-bearing mask) has been **deleted** and replaced with `get_once`: an
+endpoint-readiness gate plus exactly one GET, no settle, no retry. If the
+race ever regresses, the first GET fails and the test surfaces it instead
+of papering over it.
+
+Validation (2026-06-27, clean env, OTP 29.0.1): the 3-daemon cluster
+acceptance is deterministically green WITHOUT the workaround -- the first
+GET returns 200 on its own attempt across many repeat runs, with zero
+`noproc`, zero Tracker.Shard exits, and zero retries fired. (Removing the
+per-mount settle did reduce an *incidental* cross-node pg-subscription
+propagation margin that the PubSub/Presence cross-node tests relied on;
+those tests now size that distributed-propagation window explicitly --
+a separate, legitimate concern, not the Tracker race.)
+
+Investigation body below is preserved as archaeology explaining the race
+mechanism.
 
 ---
 

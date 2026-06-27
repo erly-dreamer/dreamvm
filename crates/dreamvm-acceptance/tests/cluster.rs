@@ -81,21 +81,6 @@ use harness::{
 };
 use std::path::Path;
 
-/// Retry-wrap a GET / against a freshly-booted daemon.
-///
-/// Reasoning: DREAM's daemon completes `application:ensure_all_started/1`
-/// before binding the HTTPS endpoint, so in principle the supervision tree
-/// is fully up by the time `tcp_connectable` succeeds. Empirically, the
-/// first request after `tcp_connectable` can still race a pending name
-/// registration inside the supervision tree (e.g. Phoenix.Tracker.Shard's
-/// GenServer.start_link's name-registration step appears to lag the
-/// supervisor's start_link return in DREAM's process registry). The
-/// architecturally clean fix is to make the daemon settle until all named
-/// children are observable; until that lands, this retry covers the gap.
-///
-/// Backs off across attempts so the daemon's scheduler can drain. Any
-/// definitive failure (connection refused, 4xx, or a non-empty 5xx body
-/// that does not retry-loop) surfaces after 30s of retries.
 /// Extract a quoted attribute value from the rendered LiveView HTML.
 /// `marker` is the literal needle that precedes the value (e.g.
 /// `data-phx-session="`); the value is read up to the next `"`.
@@ -121,65 +106,43 @@ fn extract_phx_id(body: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-async fn get_with_retry(
+/// Issue a single `GET /` against a freshly-booted daemon endpoint and
+/// return the response.
+///
+/// Readiness gate only: wait for the endpoint port to accept a TCP
+/// connection (the daemon binds it after `application:ensure_all_started/1`
+/// returns), then issue exactly ONE HTTPS GET with the client's built-in
+/// per-request budget (cold first-request module autoloads can take tens of
+/// seconds; that is slowness, not the race). There is deliberately NO settle
+/// sleep and NO retry-on-failure: the historical first-request race against a
+/// still-registering supervision-tree child (Phoenix.Tracker.Shard's
+/// GenServer name registration lagging its supervisor's `start_link` return)
+/// is now closed by the cross-scheduler signal/wakeup fixes (immediate
+/// cross-sched `noproc` DOWN delivery + timer-parked-scheduler inbox
+/// wakeups). If that race ever regresses, the first GET fails and the test
+/// surfaces it here rather than papering over it.
+async fn get_once(
     port: u16,
     ca_pem: &Path,
     cert: &Path,
     key: &Path,
     node: &str,
 ) -> tls_client::HttpResponse {
-    // Settle window: Phoenix.PubSub + Tracker on the cluster need a
-    // beat to finish their boot fanout (pg join, ETS tables, the cross-
-    // node hello round-trip). 8s is generous for the in-process probe's
-    // observed boot time (~1s) plus a margin for the cluster path's
-    // multi-daemon contention.
-    tokio::time::sleep(Duration::from_secs(8)).await;
-
-    let mut last_err: Option<String> = None;
-    let mut last_status: Option<u16> = None;
-    // 60s per attempt, up to 4 attempts: the daemon-binary first-request
-    // path autoloads a long dependency closure (Phoenix.LiveView.Static,
-    // Plug.Crypto.MessageVerifier, etc.) into the freshly-booted VM and
-    // lowers each .beam to IR; warm subsequent requests should be
-    // sub-second. Multiple attempts here ride out the 3-daemon GET
-    // flakiness documented in backlog.md *Known issues (latent)* (the
-    // 0-byte-response race): the single-daemon variants succeed first
-    // try, the 3-daemon path needs ~2-3 attempts on average. The
-    // 6s spacing between attempts is long enough for an in-flight
-    // ThousandIsland acceptor to recycle without a max_restarts cascade.
-    let attempt_budget = Duration::from_secs(60);
-    const MAX_ATTEMPTS: u32 = 4;
-    for attempt in 0..MAX_ATTEMPTS {
-        let outcome = tokio::time::timeout(
-            attempt_budget,
-            tls_client::https_get(port, "/", ca_pem, cert, key),
-        )
-        .await;
-        match outcome {
-            Ok(Ok(resp)) if resp.status == 200 => return resp,
-            Ok(Ok(resp)) => {
-                last_status = Some(resp.status);
-                last_err = Some(format!(
-                    "status {} body {:?}",
-                    resp.status,
-                    resp.body_string()
-                ));
-            }
-            Ok(Err(e)) => last_err = Some(e),
-            Err(_) => last_err = Some(format!("per-attempt timeout {attempt_budget:?}")),
-        }
-        eprintln!(
-            "G1b: node {node} GET / attempt {attempt} not yet 200 ({})",
-            last_err.as_deref().unwrap_or("?"),
-        );
-        if attempt + 1 < MAX_ATTEMPTS {
-            tokio::time::sleep(Duration::from_secs(6)).await;
-        }
-    }
-    panic!(
-        "G1b: node {node} GET / never returned 200 across {MAX_ATTEMPTS} attempts \
-         (last status {last_status:?}, last err {last_err:?})"
+    // Endpoint readiness: the daemon binds the HTTPS listener only after its
+    // start_apps boot sequence runs. This single bare connect is the only
+    // wait -- it is NOT a race settle window.
+    assert!(
+        harness::tcp_connectable(port, Duration::from_secs(30)),
+        "node {node}: endpoint port {port} must accept a TCP connection \
+         after the daemon's start_apps boot sequence runs",
     );
+    match tls_client::https_get(port, "/", ca_pem, cert, key).await {
+        Ok(resp) => resp,
+        Err(e) => panic!(
+            "node {node}: first GET / failed (no retry -- this is the \
+             Tracker.Shard registration race if it regressed): {e}"
+        ),
+    }
 }
 
 /// Cluster-formation: all three nodes EPMD-registered + TLS-dist live.
@@ -464,24 +427,11 @@ fn g1b_single_daemon_no_dist_get_returns_liveview_html() {
         .endpoint_port
         .expect("no-dist daemon allocates an endpoint port");
 
-    // Do NOT call `tcp_connectable` here: that helper opens a TCP socket
-    // and immediately closes it without driving a TLS handshake. The
-    // daemon's Bandit acceptor accepts the TCP, drives the TLS
-    // handshake, and observes `UnexpectedEof`; ThousandIsland.Acceptor
-    // treats `{:error, :closed}` as a NORMAL exit branch (it calls
-    // Telemetry.stop_span and returns from `run/1` without
-    // tail-recursing). The acceptor is supervised `:transient`, so a
-    // normal exit does NOT restart it -- each tcp_connectable call
-    // permanently removes ONE acceptor from the pool. With Bandit
-    // configured for only `num_acceptors: 5`, a handful of stray
-    // connects exhaust the pool and the daemon stops serving.
-    //
-    // The Phase 6.3 substrate work above already settles the daemon
-    // via the harness's start_apps + boot wait; the GET retry helper
-    // tolerates the boot-window race without needing a pre-flight TCP
-    // probe.
-
-    let resp = rt.block_on(get_with_retry(port, &ca_pem, cert, key, NO_DIST_LABEL));
+    // `get_once` gates on a single `tcp_connectable` readiness probe (one
+    // bare connect burns at most one ThousandIsland acceptor of the pool of
+    // 5 -- a handful of stray connects is the danger threshold, one is not)
+    // and then issues exactly one GET. No settle window, no retry.
+    let resp = rt.block_on(get_once(port, &ca_pem, cert, key, NO_DIST_LABEL));
     assert_eq!(
         resp.status,
         200,
@@ -514,13 +464,7 @@ fn g1b_single_daemon_get_returns_liveview_html() {
         .endpoint_port
         .expect("single daemon allocates an endpoint port");
 
-    assert!(
-        harness::tcp_connectable(port, Duration::from_secs(30)),
-        "single-daemon: endpoint port {port} must accept a TCP connection after \
-         the daemon's start_apps boot sequence runs",
-    );
-
-    let resp = rt.block_on(get_with_retry(port, &ca_pem, cert, key, SINGLE_NODE_NAME));
+    let resp = rt.block_on(get_once(port, &ca_pem, cert, key, SINGLE_NODE_NAME));
     assert_eq!(
         resp.status,
         200,
@@ -573,10 +517,13 @@ fn g1b_single_daemon_get_returns_liveview_html() {
 /// wedge had the LiveView mount call `Phoenix.Presence.list/1` ->
 /// `Phoenix.Tracker.Shard:list/2` -> `GenServer.call(name, ...)` before the
 /// Tracker.Shard child had registered its name on the node, so the first
-/// request raced the registration and `GenServer.call` exited `:noproc`. The
-/// harness now settles via `get_with_retry` (backing off while the supervision
-/// tree's named children become observable), so the mount completes and the
-/// GET / leg returns the rendered `<div id="counter">0</div>` markup.
+/// request raced the registration and `GenServer.call` exited `:noproc`. That
+/// race was a cross-scheduler signal-delivery gap (the registering child and
+/// the calling process living on different schedulers); the cross-scheduler
+/// `noproc` DOWN + timer-parked-scheduler inbox-wakeup fixes closed it. The
+/// harness no longer settles or retries -- `get_once` issues a single GET
+/// after endpoint readiness and the mount returns the rendered
+/// `<div id="counter">0</div>` markup on the first attempt.
 #[test]
 fn g1b_liveview_mounts_over_https() {
     let Some(cluster) = start_cluster_with_acceptance_app() else {
@@ -597,26 +544,13 @@ fn g1b_liveview_mounts_over_https() {
             .endpoint_port
             .expect("acceptance-app daemons allocate an endpoint port");
 
-        // First the bind / TLS handshake (sharper failure than a 4xx if the
-        // endpoint never came up).
-        assert!(
-            harness::tcp_connectable(port, Duration::from_secs(30)),
-            "G1b: node {}'s endpoint port {port} must be TCP-connectable",
-            daemon.node,
-        );
-
-        // 1. HTTP GET /: a 200 carrying the LiveView mount markup.
-        //
-        // The first request after the cluster comes up can fail or return
-        // an error response while DREAM finishes scheduling deferred boot
-        // work. Retry the GET on transient failures: a connection reset,
-        // an empty response, or a 5xx status. Each retry waits a short
-        // window so the daemon's scheduler can drain pending boot tasks.
-        //
-        // The retry loop is bounded (15 attempts over ~30s); a transient
-        // failure that persists beyond that surfaces as a real test
-        // failure (the substrate is genuinely broken, not racing).
-        let resp = rt.block_on(get_with_retry(port, &ca_pem, cert, key, &daemon.node));
+        // 1. HTTP GET /: a 200 carrying the LiveView mount markup. `get_once`
+        //    gates on endpoint readiness then issues exactly ONE request --
+        //    no settle window, no retry. The first request after the cluster
+        //    comes up used to race a still-registering Tracker.Shard; that
+        //    race is now closed (cross-scheduler signal/wakeup fixes), so the
+        //    first GET must return 200 on its own.
+        let resp = rt.block_on(get_once(port, &ca_pem, cert, key, &daemon.node));
         assert_eq!(
             resp.status,
             200,
@@ -772,7 +706,7 @@ async fn mount_lv(
     let port = daemon
         .endpoint_port
         .expect("acceptance-app daemons allocate an endpoint port");
-    let resp = get_with_retry(port, ca_pem, cert, key, &daemon.node).await;
+    let resp = get_once(port, ca_pem, cert, key, &daemon.node).await;
     assert_eq!(
         resp.status,
         200,
@@ -869,10 +803,19 @@ fn g1b_pubsub_broadcast_crosses_nodes() {
     rt.block_on(async {
         let mut n1 = mount_lv(&cluster.daemons[0], &ca_pem, cert, key, "n1ref").await;
         let mut n2 = mount_lv(&cluster.daemons[1], &ca_pem, cert, key, "n2ref").await;
-        // Settle window: PubSub.subscribe on each LV must propagate
-        // through the pg join across the dist mesh before the broadcast
-        // can reach a remote subscriber.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Cross-node propagation settle: PubSub.subscribe on each LV must
+        // propagate through the pg join across the dist mesh before the
+        // broadcast fires, or n2's broadcast simply does not know n1 is a
+        // subscriber yet and the message is lost (the 30s read budget below
+        // tolerates a slow *delivery*, not a missed *subscription*). This is
+        // an inherent distributed-systems window, distinct from the (now
+        // fixed) Tracker.Shard registration race. The old GET retry helper
+        // settled 8s per mount, so n1's subscription had ~19s (two mounts +
+        // the 3s below) to reach n2's node before the broadcast fired; with
+        // that incidental margin gone, the window is sized explicitly here to
+        // match. A missed subscription is a permanent miss (the 30s read
+        // budget below tolerates slow delivery, not a lost broadcast).
+        tokio::time::sleep(Duration::from_secs(20)).await;
 
         // Send phx_event "increment" on n2's WS. The Phoenix channel V2
         // event message is `[join_ref, ref, topic, "event", {"type":
@@ -953,9 +896,12 @@ fn g1b_presence_diff_crosses_nodes() {
     rt.block_on(async {
         // Mount n1 first so it has a subscription before n3 joins.
         let mut n1 = mount_lv(&cluster.daemons[0], &ca_pem, cert, key, "n1ref").await;
-        // Small settle window so the presence subscription is recorded
-        // on the pg mesh before n3 joins.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Cross-node propagation settle: n1's presence subscription must be
+        // recorded on the pg mesh before n3 joins, or n3's `Presence.track`
+        // broadcast does not reach n1 (an inherent dist-propagation window,
+        // distinct from the now-fixed Tracker.Shard race; previously masked
+        // by the per-mount settle in the old GET retry helper).
+        tokio::time::sleep(Duration::from_secs(10)).await;
         let n3 = mount_lv(&cluster.daemons[2], &ca_pem, cert, key, "n3ref").await;
         let mut n3 = n3;
 
@@ -1149,9 +1095,11 @@ fn g1b_rolling_reload_keeps_sessions() {
 //   - The real `telemetry.beam` dispatches handlers natively via the apply_fun
 //     trap+resume substrate (#54 chunk 6), so Phoenix handlers (e.g. `:bandit,
 //     :request, :stop`) fire.
-//   - The LiveView mount races the Tracker.Shard name registration on a
-//     freshly-booted daemon; `get_with_retry` settles the supervision tree's
-//     named children before asserting (see its doc comment).
+//   - The LiveView mount used to race the Tracker.Shard name registration on
+//     a freshly-booted daemon (a cross-scheduler signal-delivery gap). The
+//     cross-scheduler `noproc` DOWN + timer-parked-scheduler inbox-wakeup
+//     fixes closed it; `get_once` now issues a single GET after endpoint
+//     readiness with no settle or retry (see its doc comment).
 //   - The rolling-reload test exercises the serialisation between a local
 //     `code:load_file` and an in-flight cluster-prepare; that seam is wired and
 //     the test asserts sessions survive the reload.
