@@ -1,0 +1,289 @@
+#!/usr/bin/env escript
+%%! -noshell
+%%
+%% Regenerates the pkix_constraints differential fixtures (the constraint /
+%% verify_fun / CRL probe DERs) using OTP's OWN test-cert generator
+%% (`public_key:pkix_test_data`-style `pubkey_cert:gen_test_certs/1` +
+%% hand-built CRLs over `#'TBSCertList'{}` records). NOTHING here hand-forges
+%% DER -- every cert is signed by `public_key:pkix_sign/2` and every CRL is
+%% encoded by `public_key:der_encode/2`; we only build OTP records.
+%%
+%% WHY THIS EXISTS: the original fixtures were generated with the
+%% `pkix_test_data` default validity window (now-1d .. now+7d), so they expired
+%% as the wall clock crossed their `notAfter` and the `cert_expired` check in
+%% `pubkey_cert:validate_time/3` (which reads `calendar:universal_time/0`
+%% directly -- there is NO validation-time option on
+%% `public_key:pkix_path_validation/3`) started firing first and masking the
+%% real constraint verdict. This generator pins a FAR-FUTURE validity window
+%% (2020-01-01 .. 2048-12-31, both UTCTime) so the differential probes assert
+%% the REAL constraint as-of a date when the certs are valid, deterministically,
+%% regardless of the wall clock.
+%%
+%% Run against the mise-pinned OTP 29.0.1:
+%%   .../erlang/29.0.1/bin/escript gen_pkix_fixtures.escript
+%% It writes the DERs into the directory it lives in and prints, for every
+%% case, the live OTP verdict -- which MUST equal the committed expectation in
+%% the corresponding `crates/dreamvm/tests/pkix_*_diff.rs` table. If a verdict
+%% does not match, the fixture is unfaithful: fix the generator, do not weaken
+%% the test.
+
+-include_lib("public_key/include/public_key.hrl").
+
+%% Far-future validity: notBefore in the past, notAfter decades out, both within
+%% the UTCTime range (year < 2049) so the on-the-wire encoding matches the
+%% original fixtures' UTCTime validity.
+-define(VALIDITY, {{2020, 1, 1}, {2048, 12, 31}}).
+-define(P256, {1, 2, 840, 10045, 3, 1, 7}).
+
+main(_) ->
+    Dir = filename:dirname(escript:script_name()),
+    io:format("writing fixtures to ~ts~n", [Dir]),
+    ok = constraint_cases(Dir),
+    ok = crl_case(Dir),
+    io:format("~n== done ==~n", []),
+    ok.
+
+%% Base cert options shared by every generated cert: far-future validity, an
+%% explicit P-256 key + SHA-256 digest (matches the original ECDSA-P256/SHA-256
+%% provenance; the default key gen picks the first curve crypto offers, which is
+%% not deterministic across builds).
+base_opts() ->
+    [{validity, ?VALIDITY}, {key, {namedCurve, ?P256}}, {digest, sha256}].
+
+%% ---------------------------------------------------------------------------
+%% Path-validation constraint cases. Each is a {root, chain} pair fed to
+%% public_key:pkix_path_validation/3. The violating extension lives on the
+%% intermediate (or leaf) exactly as the original fixtures' PROVENANCE records.
+%% ---------------------------------------------------------------------------
+
+constraint_cases(Dir) ->
+    io:format("~n-- constraint cases (pkix_path_validation/3) --~n", []),
+    Cases = [
+        {"baseline", chain(base_opts(), [base_opts()], base_opts())},
+        {"keyusage_no_certsign",
+            chain(base_opts(), [base_opts() ++ [{extensions, [keyusage(no_certsign)]}]],
+                base_opts())},
+        {"unknown_critical_ext",
+            chain(base_opts(), [base_opts()],
+                base_opts() ++ [{extensions, [unknown_critical_ext()]}])},
+        {"ca_false_intermediate",
+            chain(base_opts(), [base_opts() ++ [{extensions, [basic_constraints(false, none)]}]],
+                base_opts())},
+        {"pathlen_violation",
+            chain(base_opts(),
+                [base_opts() ++ [{extensions, [basic_constraints(true, 0)]}], base_opts()],
+                base_opts())},
+        {"nameconstraint_excluded",
+            chain(base_opts(), [base_opts() ++ [{extensions, [name_constraints()]}]],
+                base_opts() ++ [{extensions, [san_dns("evil.example.org")]}])},
+        {"nameconstraint_permitted",
+            chain(base_opts(), [base_opts() ++ [{extensions, [name_constraints()]}]],
+                base_opts() ++ [{extensions, [san_dns("host.example.com")]}])}
+    ],
+    lists:foreach(fun({Name, {RootDer, ChainDers}}) ->
+        write(Dir, Name ++ "_root.der", RootDer),
+        write_chain(Dir, Name, ChainDers),
+        Verdict = pkix_path_validation(RootDer, ChainDers),
+        io:format("  ~-26s -> ~p~n", [Name, Verdict])
+    end, Cases),
+    ok.
+
+%% Build a root->...->leaf chain via OTP's gen_test_certs, then return
+%% {RootDer, [ChainDers]} ordered root->leaf (root excluded from the chain list,
+%% leaf last) -- exactly the shape the probes read as <case>_root.der +
+%% <case>_chainN.der. We re-derive the order from the issuer/subject linkage so
+%% we never depend on gen_test_certs' internal cacerts layout.
+chain(RootOpts, IntermediateOptsList, PeerOpts) ->
+    Conf = pubkey_cert:gen_test_certs(#{root => RootOpts,
+                                        intermediates => IntermediateOptsList,
+                                        peer => PeerOpts}),
+    LeafDer = proplists:get_value(cert, Conf),
+    CaCerts = proplists:get_value(cacerts, Conf),
+    AllCerts = lists:usort([LeafDer | CaCerts]),
+    RootDer = find_root(AllCerts),
+    Ordered = order_chain(RootDer, AllCerts),
+    %% Ordered is root->leaf inclusive; the chain list drops the root.
+    [RootDer | ChainDers] = Ordered,
+    {RootDer, ChainDers}.
+
+%% The self-signed cert (issuer == subject) is the trust anchor.
+find_root(Certs) ->
+    [Root] = [C || C <- Certs, is_self_signed(C)],
+    Root.
+
+is_self_signed(Der) ->
+    #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{issuer = I, subject = S}} =
+        public_key:pkix_decode_cert(Der, otp),
+    I =:= S.
+
+%% Walk issuer->subject from the root down to the leaf.
+order_chain(RootDer, Certs) ->
+    order_chain(RootDer, subject_of(RootDer), Certs -- [RootDer], [RootDer]).
+
+order_chain(_Prev, _PrevSubject, [], Acc) ->
+    lists:reverse(Acc);
+order_chain(_Prev, PrevSubject, Remaining, Acc) ->
+    case [C || C <- Remaining, issuer_of(C) =:= PrevSubject] of
+        [Next] ->
+            order_chain(Next, subject_of(Next), Remaining -- [Next], [Next | Acc]);
+        Other ->
+            error({ambiguous_or_broken_chain, length(Other)})
+    end.
+
+subject_of(Der) ->
+    #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{subject = S}} =
+        public_key:pkix_decode_cert(Der, otp),
+    S.
+
+issuer_of(Der) ->
+    #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{issuer = I}} =
+        public_key:pkix_decode_cert(Der, otp),
+    I.
+
+pkix_path_validation(RootDer, ChainDers) ->
+    case public_key:pkix_path_validation(RootDer, ChainDers, []) of
+        {ok, _} -> ok;
+        {error, {bad_cert, Reason}} -> {bad_cert, Reason};
+        Other -> {other, Other}
+    end.
+
+%% ---------------------------------------------------------------------------
+%% Extension builders (the violating extensions, byte-for-byte the constraint
+%% the probe asserts on).
+%% ---------------------------------------------------------------------------
+
+%% CA keyUsage WITHOUT keyCertSign -> invalid_key_usage when it signs the leaf.
+keyusage(no_certsign) ->
+    #'Extension'{extnID = ?'id-ce-keyUsage',
+                 extnValue = [digitalSignature, cRLSign],
+                 critical = false}.
+
+%% An unknown extension marked critical on the leaf -> unknown_critical_extension.
+unknown_critical_ext() ->
+    #'Extension'{extnID = {1, 3, 6, 1, 4, 1, 99999, 1},
+                 extnValue = <<5, 0>>,            %% DER NULL as the octet body
+                 critical = true}.
+
+%% basicConstraints override: cA=false (-> missing_basic_constraint) or
+%% cA=true with a pathLenConstraint (-> max_path_length_reached when violated).
+basic_constraints(CA, none) ->
+    #'Extension'{extnID = ?'id-ce-basicConstraints',
+                 extnValue = #'BasicConstraints'{cA = CA},
+                 critical = true};
+basic_constraints(CA, PathLen) when is_integer(PathLen) ->
+    #'Extension'{extnID = ?'id-ce-basicConstraints',
+                 extnValue = #'BasicConstraints'{cA = CA, pathLenConstraint = PathLen},
+                 critical = true}.
+
+%% nameConstraints permitting only dNSName:example.com (and its subtree).
+name_constraints() ->
+    #'Extension'{extnID = ?'id-ce-nameConstraints',
+                 extnValue = #'NameConstraints'{
+                     permittedSubtrees = [#'GeneralSubtree'{base = {dNSName, "example.com"}}]},
+                 critical = true}.
+
+%% A leaf subjectAltName with a single dNSName (replaces the default SAN).
+san_dns(Name) ->
+    #'Extension'{extnID = ?'id-ce-subjectAltName',
+                 extnValue = [{dNSName, Name}],
+                 critical = false}.
+
+%% ---------------------------------------------------------------------------
+%% CRL case: a root (the CRL signer), a leaf it issued, a CRL revoking the
+%% leaf's serial, and an empty CRL from the same signer. The CRLs carry a
+%% far-future nextUpdate so `pubkey_crl:fresh_crl/3` keeps treating them as
+%% fresh, and the certs carry the far-future validity so the leaf is not
+%% expired when its revocation status is checked.
+%% ---------------------------------------------------------------------------
+
+crl_case(Dir) ->
+    io:format("~n-- CRL case (pkix_crl_verify/2, pkix_crls_validate/3) --~n", []),
+    %% Root WITH its private key (pkix_test_root_cert returns both); gen_test_certs
+    %% accepts the pre-made root map, so the leaf is issued by this exact key and
+    %% we can sign the CRLs with it.
+    #{cert := RootDer, key := RootKey} =
+        public_key:pkix_test_root_cert("CRL ROOT CA", base_opts()),
+    Conf = pubkey_cert:gen_test_certs(#{root => #{cert => RootDer, key => RootKey},
+                                        intermediates => [],
+                                        peer => base_opts()}),
+    LeafDer = proplists:get_value(cert, Conf),
+    Serial = leaf_serial(LeafDer),
+    IssuerName = plain_subject(RootDer),
+
+    RevokedCrlDer = build_crl(IssuerName, RootKey,
+        [#'TBSCertList_revokedCertificates_SEQOF'{
+            userCertificate = Serial,
+            revocationDate = {utcTime, "200101130000Z"},
+            crlEntryExtensions = asn1_NOVALUE}]),
+    EmptyCrlDer = build_crl(IssuerName, RootKey, asn1_NOVALUE),
+
+    write(Dir, "crl_root.der", RootDer),
+    write(Dir, "crl_leaf.der", LeafDer),
+    write(Dir, "crl_revoked.der", RevokedCrlDer),
+    write(Dir, "crl_empty.der", EmptyCrlDer),
+
+    %% Self-check the live OTP verdicts against the probe's expectations.
+    RevokedCrl = public_key:der_decode('CertificateList', RevokedCrlDer),
+    EmptyCrl = public_key:der_decode('CertificateList', EmptyCrlDer),
+    Leaf = public_key:pkix_decode_cert(LeafDer, otp),
+    Root = public_key:pkix_decode_cert(RootDer, otp),
+    IssuerFun = {fun(_, _, _, _) -> {ok, Root, []} end, []},
+    DP = #'DistributionPoint'{},
+
+    io:format("  crl_verify_correct_signer -> ~p~n",
+        [public_key:pkix_crl_verify(RevokedCrl, RootDer)]),
+    io:format("  crl_verify_wrong_signer   -> ~p~n",
+        [public_key:pkix_crl_verify(RevokedCrl, LeafDer)]),
+    io:format("  crls_validate_revoked     -> ~p~n",
+        [public_key:pkix_crls_validate(Leaf,
+            [{DP, {RevokedCrlDer, RevokedCrl}}], [{issuer_fun, IssuerFun}])]),
+    io:format("  crls_validate_not_revoked -> ~p~n",
+        [public_key:pkix_crls_validate(Leaf,
+            [{DP, {EmptyCrlDer, EmptyCrl}}], [{issuer_fun, IssuerFun}])]),
+    io:format("  crls_validate_no_crls     -> ~p~n",
+        [public_key:pkix_crls_validate(Leaf, [], [{issuer_fun, IssuerFun}])]),
+    ok.
+
+build_crl(IssuerName, RootKey, Revoked) ->
+    TBS = #'TBSCertList'{
+        version = v2,
+        signature = #'TBSCertList_signature'{algorithm = ?'ecdsa-with-SHA256'},
+        issuer = IssuerName,
+        thisUpdate = {utcTime, "200101130000Z"},
+        nextUpdate = {utcTime, "481231130000Z"},
+        revokedCertificates = Revoked,
+        crlExtensions = asn1_NOVALUE},
+    TBSDer = public_key:der_encode('TBSCertList', TBS),
+    Sig = public_key:sign(TBSDer, sha256, RootKey),
+    CRL = #'CertificateList'{
+        tbsCertList = TBS,
+        signatureAlgorithm =
+            #'CertificateList_algorithmIdentifier'{algorithm = ?'ecdsa-with-SHA256'},
+        signature = Sig},
+    public_key:der_encode('CertificateList', CRL).
+
+leaf_serial(Der) ->
+    #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{serialNumber = S}} =
+        public_key:pkix_decode_cert(Der, otp),
+    S.
+
+%% The CRL issuer must byte-match the signer cert's subject in the PKIX (plain)
+%% rdnSequence form, which is what der_encode('TBSCertList', _) expects.
+plain_subject(Der) ->
+    #'Certificate'{tbsCertificate = #'TBSCertificate'{subject = S}} =
+        public_key:pkix_decode_cert(Der, plain),
+    S.
+
+%% ---------------------------------------------------------------------------
+%% IO helpers.
+%% ---------------------------------------------------------------------------
+
+write_chain(Dir, Name, ChainDers) ->
+    lists:foldl(fun(Der, I) ->
+        write(Dir, Name ++ "_chain" ++ integer_to_list(I) ++ ".der", Der),
+        I + 1
+    end, 0, ChainDers),
+    ok.
+
+write(Dir, Name, Der) ->
+    ok = file:write_file(filename:join(Dir, Name), Der).
