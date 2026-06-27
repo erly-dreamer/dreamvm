@@ -815,7 +815,7 @@ impl Scheduler {
     /// primitive -- the same primitives [`Self::apply_dist_events`] uses for the
     /// analogous cross-*node* event. A signal whose target has already exited is
     /// a silent no-op (OTP drops a signal to a dead process).
-    fn apply_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
+    pub(crate) fn apply_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
         // Forward-on-miss (multi-scheduler M1): a deliverable signal that arrives
         // for a pid this table no longer owns -- because the pid migrated to a
         // sibling between the sender routing it and this drain -- is re-routed one
@@ -982,13 +982,67 @@ impl Scheduler {
             }
 
             CrossSchedSignal::Monitor { target, from, mref } => {
-                let key = target.into_inner();
+                let key = target.inner().clone();
                 if let Some(proc) = self.table.get_mut(&key) {
                     proc.push_signal(Signal::Monitor {
                         ref_id: mref.into_inner(),
                         by: from,
                     });
                     self.table.pending_wakeups.push(key);
+                } else {
+                    // The monitored pid is DEAD: it is absent from its own home
+                    // scheduler's table. OTP delivers an immediate `noproc` DOWN
+                    // to the watcher when monitoring a non-existent process
+                    // (`erts_proc_sig_send_monitor` fires the DOWN inline once the
+                    // target pid is provably dead). The N=1 / same-scheduler fast
+                    // path handles this in `monitor_setup` via
+                    // `deliver_immediate_down`, but a target pid homed on a
+                    // *sibling* scheduler routes the monitor here -- and without
+                    // this branch the DOWN is silently dropped and the watcher
+                    // blocks forever. That is the Phoenix.Presence wedge:
+                    // `Task.shutdown/2` calls `:erlang.monitor(:process, Pid)` on
+                    // the already-exited async-diff task, expecting an immediate
+                    // `noproc` DOWN; the missing DOWN hangs the Tracker.Shard's
+                    // `handle_info`, so every `GenServer.call(Presence_shard,
+                    // {:list, _})` times out and LiveView Presence is broken.
+                    //
+                    // The watcher's `monitors_out[mref]` (and any OTP 24+
+                    // `{tag, T}` custom DOWN tag) was recorded on the WATCHER's
+                    // home table by `monitor_setup`, so route the DOWN there: the
+                    // watcher's interp signal-drain materialises the `{'DOWN',
+                    // Ref, process, Pid, noproc}` message (consuming the tag from
+                    // its own table, gating on the still-live monitor). Mirrors
+                    // the live-exit `MonitorDown` cross-scheduler path. `noproc`
+                    // is an immediate atom (no process-local heap), so it crosses
+                    // the inbox without detaching.
+                    let noproc = Term::atom_indexed(
+                        self.table
+                            .atom_table()
+                            .intern("noproc")
+                            .expect("atom table cap exceeded"),
+                    );
+                    let routed = self
+                        .table
+                        .try_route_cross_sched(CrossSchedSignal::MonitorDown {
+                            target: from.clone(),
+                            mref: mref.clone(),
+                            watched: target.clone(),
+                            reason: noproc.clone(),
+                        });
+                    if !routed {
+                        // The watcher is owned by THIS scheduler: deliver the
+                        // `Signal::Down` directly (the local fallback the routed
+                        // `MonitorDown` arm resolves to).
+                        let wkey = from.into_inner();
+                        if let Some(proc) = self.table.get_mut(&wkey) {
+                            proc.push_signal(Signal::Down {
+                                ref_id: mref.into_inner(),
+                                pid: target,
+                                reason: noproc,
+                            });
+                            self.table.pending_wakeups.push(wkey);
+                        }
+                    }
                 }
             }
 

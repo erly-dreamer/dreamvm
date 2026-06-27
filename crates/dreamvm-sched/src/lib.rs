@@ -4231,6 +4231,63 @@ mod tests {
         );
     }
 
+    /// A cross-scheduler `Monitor` whose target is already DEAD delivers an
+    /// immediate `noproc` `Signal::Down` to the watcher.
+    ///
+    /// At N>1, `erlang:monitor(process, Pid)` for a dead pid homed on a sibling
+    /// routes a `CrossSchedSignal::Monitor` to that sibling (the local fast path
+    /// in `monitor_setup` only fires the immediate DOWN when the target is
+    /// self-owned). The sibling finds the target absent (dead) and MUST fire the
+    /// `{'DOWN', Ref, process, Pid, noproc}` OTP delivers for a dead target. A
+    /// missing else-branch in the `Monitor` drain arm dropped this DOWN, which
+    /// hung `Task.shutdown/2` (it `:erlang.monitor`s the just-exited async-diff
+    /// task) and wedged Phoenix.Presence -- every `GenServer.call(Presence_shard,
+    /// {:list, _})` timed out, breaking single-node LiveView Presence. This is
+    /// the unit-level guard for that regression (the `liveview_wire` acceptance
+    /// test is the end-to-end one).
+    #[test]
+    fn cross_sched_monitor_dead_target_delivers_noproc_down() {
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_resources::cross_sched::CrossSchedSignal;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // The watcher is resident on this scheduler; the monitored target is a
+        // local-node pid absent from the table (already dead).
+        let watcher = spawn_waiting_pid(&mut sched);
+        let dead = make_erl_pid_remote("nonode@nohost");
+        let ref_ = make_erl_ref_sched(91);
+
+        sched.process_table_mut().take_pending_wakeups();
+
+        sched.apply_cross_sched_signal(CrossSchedSignal::Monitor {
+            target: DreamPid::new(dead.clone()),
+            from: DreamPid::new(watcher.clone()),
+            mref: DreamRef::new(ref_.clone()),
+        });
+
+        let proc = sched.process_table_mut().get_mut(&watcher).unwrap();
+        let sig = proc
+            .next_signal()
+            .expect("a noproc Down must be queued for the watcher");
+        match sig {
+            Signal::Down { ref_id, reason, .. } => {
+                assert_eq!(ref_id, ref_, "the DOWN carries the monitor ref");
+                assert!(
+                    matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "noproc"),
+                    "a dead-target monitor DOWN reports reason `noproc`; got {reason:?}"
+                );
+            }
+            other => panic!("expected Signal::Down for the dead-target monitor; got {other:?}"),
+        }
+        assert!(
+            !sched.process_table_mut().take_pending_wakeups().is_empty(),
+            "the watcher must be woken to drain its noproc DOWN"
+        );
+    }
+
     /// `apply_dist_events` with `DistEvent::Unlink` (id != 0) pushes a
     /// `Signal::Unlink` onto the live target's signal queue and records a wakeup.
     ///
