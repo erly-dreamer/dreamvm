@@ -785,31 +785,10 @@ Remaining residuals from the data-structure / encoding differential sweep:
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
 - Cover-compiled module support.
-- **`code:delete/1` + `code:purge/1` do not invalidate the interpreter dispatch
-  table** -- so DREAM serves stale code where OTP would miss and lazy-reload. The
-  code-server promotes curr->old on `delete`, but `env.modules` (the dispatch
-  table) has only `register`, never `remove`, so the next external call resolves
-  the STALE copy directly -- no miss, no auto-load of a newer beam on the path.
-  (The earlier "register boot-preloaded protocols in the code-server" framing was
-  WRONG: the module IS registered then deleted by mix; the bug is the missing
-  dispatch-table invalidation.) Observed via Elixir protocol consolidation:
-  `Mix.Compilers.Protocol` deletes `Inspect`/`Enumerable`, prepends the
-  consolidated beam, and relies on OTP's lazy reload-on-next-call; DREAM keeps the
-  unconsolidated copy dispatch-resident so `Protocol.consolidated?(Inspect)` reads
-  `false` vs OTP `true`. `consolidated?` is `M.__protocol__(:consolidated?)`, a
-  DISPATCH call, so it REQUIRES the consolidated beam dispatch-resident -- the
-  metadata cannot be fixed without changing what dispatch serves. `inspect` OUTPUT
-  is already byte-identical (severity LOW-MED), but the same gap underlies any
-  delete-then-lazy-reload pattern (meck, hot upgrade). Fix (core-invariant change):
-  `code:delete`/`code:purge` invalidate the dispatch-table entry -- a
-  `ModuleRegistry::remove` (CoW, mirror of `register`) + a `deleted_modules`
-  channel on `ProcessBifCtx` drained by the run_loop + same-slot desplice -- so the
-  next call misses -> auto-loads the prepended beam into BOTH code-server curr and
-  dispatch. Regression surface to validate: meck/ExUnit redefinition, hot upgrade
-  (`code_change`), crashdump module union, the auto-load short-circuit
-  (`module_load.rs`). Failing-first = the `Protocol.consolidated?` differential
-  RED->GREEN PLUS a direct non-protocol `code:delete`+reload differential.
-  `dream_protocol_consolidation_matches_otp` (`dreamvm-cli`) pins the lib-dir half.
+- Export registry not cleared on `code:delete` (benign, no known consumer):
+  `function_exported/3`'s registry has no per-module removal path, so a deleted
+  module's exports linger until a reload re-asserts them (reload re-asserts the
+  same exports). Related to "Export dual-source-of-truth".
 
 ## Application / OTP
 
