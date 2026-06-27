@@ -81,6 +81,16 @@ fn atom_str(s: &'static [u8]) -> Term {
 
 /// `erts_debug:flat_size/1(Term)` -- size in heap words as if not shared.
 ///
+/// Exact for every term shape EXCEPT large maps (>32 keys = HAMT in C BEAM).
+/// A HAMT's heap size depends on its trie shape, which OTP sets via
+/// `erts_internal_hash` of each key -- and for immediate keys (atoms/pids/ports/
+/// refs) that hashes the raw tagged Eterm, i.e. a runtime atom-table index that
+/// differs between VMs. So atom-keyed large-map flat_size is FUNDAMENTALLY
+/// non-reproducible vs OTP (the dominant >32 case: Elixir structs, config, JSON).
+/// DREAM returns a faithful flatmap-shaped lower-bound for large maps -- a
+/// documented BEAM-compat limitation, not a bug (see backlog). Small maps (<=32,
+/// flatmap) and all non-map terms are exact.
+///
 /// OTP source: `erts/emulator/beam/erl_debug.c::erts_debug_flat_size_1`.
 #[bif(module = "erts_debug", name = "flat_size", arity = 1, cost = 1)]
 pub fn bif_erts_debug_flat_size_1(term: Term) -> Result<Term, Exception> {

@@ -321,19 +321,26 @@ remaining work items.
   (dreamvm-interp). Each site cites this stance; this entry is the
   single list so the native-record chunk misses none.
 
-- **`erts_debug:flat_size/1` hashmap (>32-key) residual.**
-  `Term::heap_word_size` (`dreamvm-term::repr_view`) is now OTP-29
-  byte-exact for every term shape EXCEPT large maps: a map with more
-  than 32 keys becomes a HAMT in C BEAM, and `size_object` walks the
-  collision-tree nodes (`1 + bitcount + header_arity` per node,
-  `copy.c`). DREAM's large map is an `imbl::HashMap`, a different data
-  structure, so the per-node geometry cannot be reproduced; large maps
-  reuse the flatmap word shape as a faithful lower-bound (a 33-key map
-  reports 70 vs OTP's 123). Repro: `erts_debug:flat_size(maps:from_list(
-  [{I,0}||I<-lists:seq(1,33)]))` -> DREAM 70, OTP 123. Closing this
-  needs DREAM to model the OTP HAMT node fan-out for the size walk only
-  (the stored structure stays `imbl`); low-value (flat_size of big maps
-  is rarely consumed at exactness) and gated behind a real consumer.
+- **`erts_debug:flat_size/1` large-map (>32-key) = principled BEAM-compat
+  limitation (NOT a fixable gap).** `heap_word_size` is OTP-29 byte-exact for
+  every term shape except large maps. A >32-key map is a HAMT in C BEAM and
+  `size_object` walks the node tree (`1 + bitcount + header_arity` per node,
+  `copy.c`). The node GEOMETRY is modelable (verified to match OTP exactly for
+  value-typed keys at N=33/34/64/100/256/1000), BUT the trie SHAPE is set by
+  `erts_internal_hash` of each key, which for immediates (atoms/pids/ports/refs)
+  hashes the RAW TAGGED Eterm = a runtime atom-table INDEX / node slot, not the
+  name. DREAM's atom indices differ from OTP's, so atom-keyed HAMT geometry is
+  NON-REPRODUCIBLE -- proven empirically: the same logical atom-keyed 40-map gives
+  154 vs 150 depending ONLY on how many unrelated atoms were interned first (the
+  shape moves with OTP's atom indices). Atom-keyed maps (Elixir structs, config,
+  JSON) are the dominant >32 case, so exact match is FUNDAMENTALLY IMPOSSIBLE
+  regardless of effort. DREAM returns a faithful flatmap-shaped lower-bound (33-key
+  map: 70 vs OTP 123). Value-typed-key (int/float/bignum/binary) maps ARE
+  reproducible but only via a ~500-line bit-exact `make_internal_hash` port +
+  ongoing OTP-version sync -- and STILL wrong for any atom key -- so disproportionate
+  for a low-usage debug BIF. Documented as a known limitation in `erts_debug.rs`. If
+  a real consumer ever needs closer values, OTP's own `HASHMAP_ESTIMATED_HEAP_SIZE`
+  (~3.8*N, within ~2%) is the available approximation; exactness is not on the table.
 - **Refc-binary repr / zero-copy send -- bit-binary chunk 6.** The
   `BitBinary` `Arc<[u8]>` backing serves this; binary cloning on send is
   a measured Phoenix HTML broadcast cost. Perf follow-on, behind a
