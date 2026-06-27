@@ -116,13 +116,16 @@ pub struct PgHostBifDispatch {
     /// `PgHostHandle::spawn`), so the BIF-side and host-side locality checks
     /// agree.
     self_node: ErlAtom,
-    /// Maps subscription `Ref` -> the caller pid that owns the subscription.
+    /// Maps subscription `Ref` -> the caller pid that owns the subscription and
+    /// the scope it was made in.
     ///
     /// Populated in `bif_monitor_scope` / `bif_monitor`; swept in
-    /// `cleanup_dead_subscriber` and `bif_demonitor`. Mirrors OTP
+    /// `cleanup_dead_subscriber` and `bif_demonitor`. The scope is recorded so a
+    /// sweep on subscriber exit demonitors in the *same* named scope the
+    /// subscription lives in (each scope is an independent registry). Mirrors OTP
     /// `data_publisher`'s `subscribe_refs` map (`data_publisher.erl` line 80,
     /// `#{reference() => subscription()}`).
-    subscriber_map: HashMap<ErlRef, ErlPid>,
+    subscriber_map: HashMap<ErlRef, (ErlPid, ErlAtom)>,
 }
 
 impl PgHostBifDispatch {
@@ -208,22 +211,23 @@ impl PgHostBifDispatch {
     /// is complete and tested here; the interpreter integration is deferred
     /// pending the context slot).
     pub fn cleanup_dead_subscriber(&mut self, pid: &ErlPid) {
-        let owned: Vec<ErlRef> = self
+        let owned: Vec<(ErlRef, ErlAtom)> = self
             .subscriber_map
             .iter()
-            .filter_map(|(ref_, owner)| {
+            .filter_map(|(ref_, (owner, scope))| {
                 if owner == pid {
-                    Some(ref_.clone())
+                    Some((ref_.clone(), scope.clone()))
                 } else {
                     None
                 }
             })
             .collect();
 
-        for ref_ in owned {
+        for (ref_, scope) in owned {
             self.subscriber_map.remove(&ref_);
             // Best-effort: the host may already be gone or the ref unknown.
-            let _ = self.handle.demonitor(ref_);
+            // Demonitor in the scope the subscription was made in.
+            let _ = self.handle.demonitor_in(scope, ref_);
         }
     }
 
@@ -260,11 +264,11 @@ impl PgHostBifDispatch {
     /// 657-668.
     fn bif_join(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 3, "pg:join/3 needs exactly 3 args");
-        extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
+        let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
         let pids = extract_pids(&args[2], &self.self_node).map_err(PgBifError::into_exception)?;
         self.handle
-            .join(group, pids)
+            .join_in(scope, group, pids)
             .map_err(|e| Self::host_err(e).into_exception())?;
         Ok(ok_atom())
     }
@@ -285,13 +289,13 @@ impl PgHostBifDispatch {
     /// 657-668.
     fn bif_leave(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 3, "pg:leave/3 needs exactly 3 args");
-        extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
+        let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
         let pids = extract_pids(&args[2], &self.self_node).map_err(PgBifError::into_exception)?;
 
         let removed_any = self
             .handle
-            .leave(group, pids)
+            .leave_in(scope, group, pids)
             .map_err(|e| Self::host_err(e).into_exception())?;
         if removed_any {
             Ok(ok_atom())
@@ -319,13 +323,14 @@ impl PgHostBifDispatch {
     /// OTP reference: `pg.erl::monitor_scope/1` -> `data_publisher:subscribe/2`.
     fn bif_monitor_scope(&mut self, args: &[Term], caller_pid: &ErlPid) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:monitor_scope/1 needs exactly 1 arg");
-        extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
+        let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let (ref_, snapshot) = self
             .handle
-            .monitor_scope(caller_pid.clone())
+            .monitor_scope_in(scope.clone(), caller_pid.clone())
             .map_err(|e| Self::host_err(e).into_exception())?;
 
-        self.subscriber_map.insert(ref_.clone(), caller_pid.clone());
+        self.subscriber_map
+            .insert(ref_.clone(), (caller_pid.clone(), scope));
 
         let mut pairs = Vec::with_capacity(snapshot.len());
         for (group_etf, pids) in snapshot {
@@ -351,14 +356,15 @@ impl PgHostBifDispatch {
     /// `data_publisher:subscribe/2` (`data_publisher.erl` line 153).
     fn bif_monitor(&mut self, args: &[Term], caller_pid: &ErlPid) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:monitor/2 needs exactly 2 args");
-        extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
+        let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
         let (ref_, members) = self
             .handle
-            .monitor(group, caller_pid.clone())
+            .monitor_in(scope.clone(), group, caller_pid.clone())
             .map_err(|e| Self::host_err(e).into_exception())?;
 
-        self.subscriber_map.insert(ref_.clone(), caller_pid.clone());
+        self.subscriber_map
+            .insert(ref_.clone(), (caller_pid.clone(), scope));
 
         Ok(Term::tuple(vec![
             erl_ref_to_dream(ref_),
@@ -385,12 +391,12 @@ impl PgHostBifDispatch {
     /// OTP reference: `pg.erl::demonitor/2` (kernel-11.0.1, OTP 29.0.1).
     fn bif_demonitor(&mut self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:demonitor/2 needs exactly 2 args");
-        extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
+        let scope = extract_scope_atom(&args[0]).map_err(PgBifError::into_exception)?;
         let ref_ = extract_ref(&args[1]).map_err(PgBifError::into_exception)?;
         self.subscriber_map.remove(&ref_);
         let _removed = self
             .handle
-            .demonitor(ref_)
+            .demonitor_in(scope, ref_)
             .map_err(|e| Self::host_err(e).into_exception())?;
         Ok(ok_atom())
     }
@@ -408,12 +414,12 @@ impl PgHostBifDispatch {
     /// OTP reference: `pg.erl::get_members/2` lines 357-375.
     fn bif_get_members(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
-        let Some(group) = self.optional_group(args)? else {
+        let Some((scope, group)) = self.optional_scope_group(args)? else {
             return Ok(Term::nil());
         };
         let pids = self
             .handle
-            .get_members(group)
+            .get_members_in(scope, group)
             .map_err(|e| Self::host_err(e).into_exception())?;
         Ok(etf_pids_to_dream_list(pids))
     }
@@ -423,12 +429,12 @@ impl PgHostBifDispatch {
     /// OTP reference: `pg.erl::get_local_members/2` lines 380-398.
     fn bif_get_local_members(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
-        let Some(group) = self.optional_group(args)? else {
+        let Some((scope, group)) = self.optional_scope_group(args)? else {
             return Ok(Term::nil());
         };
         let pids = self
             .handle
-            .get_local_members(group)
+            .get_local_members_in(scope, group)
             .map_err(|e| Self::host_err(e).into_exception())?;
         Ok(etf_pids_to_dream_list(pids))
     }
@@ -441,13 +447,13 @@ impl PgHostBifDispatch {
     /// OTP reference: `pg.erl::which_groups/1` lines 406-413.
     fn bif_which_groups(&self, args: &[Term]) -> Result<Term, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:which_groups/1 needs exactly 1 arg");
-        extract_scope_atom(&args[0]).map_err(|e| match e {
+        let scope = extract_scope_atom(&args[0]).map_err(|e| match e {
             PgBifError::ScopeNotAtom => PgBifError::ScopeNotAtomFunctionClause.into_exception(),
             other => other.into_exception(),
         })?;
         let groups = self
             .handle
-            .which_groups()
+            .which_groups_in(scope)
             .map_err(|e| Self::host_err(e).into_exception())?;
         etf_groups_to_dream_list(groups, &self.atom_table).map_err(PgBifError::into_exception)
     }
@@ -458,13 +464,18 @@ impl PgHostBifDispatch {
 
     /// Shared `get_members` / `get_local_members` argument handling: a non-atom
     /// Scope yields `Ok(None)` (the caller returns `[]`), an atom Scope decodes
-    /// the group into ETF. Mirrors OTP's guard-free `try`/`catch` behaviour.
-    fn optional_group(&self, args: &[Term]) -> Result<Option<erly_etf::Term>, Exception> {
-        if !matches!(args[0].view(), ReprView::Atom(_)) {
+    /// the group into ETF and is returned alongside it so the read routes to the
+    /// named scope's overlay. Mirrors OTP's guard-free `try`/`catch` behaviour.
+    fn optional_scope_group(
+        &self,
+        args: &[Term],
+    ) -> Result<Option<(ErlAtom, erly_etf::Term)>, Exception> {
+        let ReprView::Atom(idx) = args[0].view() else {
             return Ok(None);
-        }
+        };
+        let scope = idx.atom().clone();
         let group = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
-        Ok(Some(group))
+        Ok(Some((scope, group)))
     }
 }
 

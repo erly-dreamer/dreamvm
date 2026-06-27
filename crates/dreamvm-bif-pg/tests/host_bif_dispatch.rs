@@ -653,6 +653,72 @@ fn get_members_non_atom_scope_yields_empty_list() {
     handle.shutdown();
 }
 
+// ---------------------------------------------------------------------------
+// Per-scope isolation: each named scope is an independent registry.
+//
+// OTP `pg:join(Scope, Group, Pid)` operates only within Scope -- every scope
+// name is an independent registered server (`lib/kernel/src/pg.erl` lines
+// 96-105, 236-238). A join into `s1` must NOT be visible in `s2`. The host
+// already keeps one independent registry per scope name; the BIF dispatch must
+// route each call to its named scope, not collapse every call into the default
+// scope.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn join_into_one_scope_is_invisible_in_another_scope() {
+    let rt = runtime();
+    let (mut d, handle, _at) = mk_dispatch(&rt);
+    let join = lookup(&d, "join", 3);
+    let get_members = lookup(&d, "get_members", 2);
+    let which_groups = lookup(&d, "which_groups", 1);
+
+    // Join a local pid into group `g` in scope `s1`.
+    d.dispatch(
+        join,
+        &[atom_term("s1"), atom_term("g"), local_pid_term(1)],
+        &caller_pid(),
+    )
+    .expect("join into s1 ok");
+
+    // s1 sees the member.
+    let in_s1 = d
+        .dispatch(
+            get_members,
+            &[atom_term("s1"), atom_term("g")],
+            &caller_pid(),
+        )
+        .expect("get_members s1 ok");
+    assert_eq!(
+        pid_list(&in_s1),
+        vec![local_pid(1)],
+        "OTP: pg:get_members(s1, g) sees the pid joined in s1"
+    );
+
+    // s2 is a separate registry: it sees nothing.
+    let in_s2 = d
+        .dispatch(
+            get_members,
+            &[atom_term("s2"), atom_term("g")],
+            &caller_pid(),
+        )
+        .expect("get_members s2 ok");
+    assert!(
+        matches!(in_s2.view(), ReprView::Nil),
+        "OTP: pg:get_members(s2, g) == [] -- a join in s1 must not leak into s2; got {in_s2:?}"
+    );
+
+    // which_groups(s2) is likewise empty: the group only exists in s1.
+    let groups_s2 = d
+        .dispatch(which_groups, &[atom_term("s2")], &caller_pid())
+        .expect("which_groups s2 ok");
+    assert!(
+        matches!(groups_s2.view(), ReprView::Nil),
+        "OTP: pg:which_groups(s2) == [] -- s1's group must not leak into s2; got {groups_s2:?}"
+    );
+
+    handle.shutdown();
+}
+
 #[test]
 fn which_groups_non_atom_scope_raises_function_clause() {
     let rt = runtime();
