@@ -3515,7 +3515,7 @@ mod tests {
 
         // Confirm message is in the mailbox.
         let proc = table.get(&pid).unwrap();
-        assert_eq!(proc.mailbox.len(), 1);
+        assert_eq!(proc.inbox.message_len(), 1);
     }
 
     #[test]
@@ -3864,7 +3864,7 @@ mod tests {
         assert!(matches!(outcome, RouteOutcome::Delivered { .. }));
 
         let proc = table.get(&pid).unwrap();
-        assert_eq!(proc.mailbox.len(), 1);
+        assert_eq!(proc.inbox.message_len(), 1);
     }
 
     // -----------------------------------------------------------------------
@@ -3919,7 +3919,11 @@ mod tests {
         assert!(matches!(outcome, RouteOutcome::Delivered { .. }));
 
         let proc = table.get(&pid).unwrap();
-        assert_eq!(proc.mailbox.len(), 1, "message must reach the named pid");
+        assert_eq!(
+            proc.inbox.message_len(),
+            1,
+            "message must reach the named pid"
+        );
         assert!(
             !table.pending_wakeups.is_empty(),
             "REG_SEND delivery must record a wakeup for a Waiting receiver"
@@ -4089,7 +4093,7 @@ mod tests {
         );
         // The target should have a Monitor signal in its queue.
         let proc = table.get(&target).unwrap();
-        assert_eq!(proc.signal_queue.len(), 1, "one signal queued");
+        assert_eq!(proc.inbox.signal_len(), 1, "one signal queued");
     }
 
     /// DEMONITOR_P with a pid target removes the monitor recorded on the local
@@ -4459,7 +4463,7 @@ mod tests {
 
         let proc = table.get(&raw_pid).unwrap();
         assert_eq!(
-            proc.mailbox.len(),
+            proc.inbox.message_len(),
             1,
             "apply_events_to_table must deliver to the process using the pre-stripped pid"
         );
@@ -6237,7 +6241,7 @@ mod tests {
 
         let proc = table.get(&initiator).expect("initiator present");
         assert_eq!(
-            proc.mailbox.len(),
+            proc.inbox.message_len(),
             0,
             "{{reply, error_only}} on a SUCCESS must deliver no spawn_reply"
         );
@@ -6291,7 +6295,11 @@ mod tests {
         // Success message suppressed by error_only; the origin monitor + custom
         // DOWN tag are installed for the reverse DOP_MONITOR_P_EXIT.
         let proc = table.get(&initiator).expect("initiator present");
-        assert_eq!(proc.mailbox.len(), 0, "error_only suppresses the success");
+        assert_eq!(
+            proc.inbox.message_len(),
+            0,
+            "error_only suppresses the success"
+        );
         assert_eq!(
             proc.monitors_out.get(&spawn_ref),
             Some(&child),
@@ -6332,7 +6340,11 @@ mod tests {
         apply_events_to_table(vec![event], &mut table, &at);
 
         let proc = table.get(&initiator).expect("initiator present");
-        let msg = proc.mailbox.iter().next().expect("a default spawn_reply");
+        let msg = proc
+            .inbox
+            .message_iter()
+            .next()
+            .expect("a default spawn_reply");
         let ReprView::Tuple(elems) = msg.view() else {
             panic!("spawn_reply must be a tuple, got {msg:?}");
         };
@@ -6439,7 +6451,7 @@ mod tests {
             "ALTACT_SIG_SEND pid-message must deliver to the mailbox; got {outcome:?}"
         );
         let proc = table.get(&target).unwrap();
-        assert_eq!(proc.mailbox.len(), 1, "one message in the mailbox");
+        assert_eq!(proc.inbox.message_len(), 1, "one message in the mailbox");
     }
 
     /// ALTACT_SIG_SEND with is_exit=false, Pid target, dead process is dropped.
@@ -6496,7 +6508,7 @@ mod tests {
             "ALTACT_SIG_SEND name-message must deliver to the registered process; got {outcome:?}"
         );
         let proc = table.get(&target).unwrap();
-        assert_eq!(proc.mailbox.len(), 1, "one message in the mailbox");
+        assert_eq!(proc.inbox.message_len(), 1, "one message in the mailbox");
     }
 
     /// ALTACT_SIG_SEND with is_exit=false, Name target, unknown name is dropped.
@@ -6552,7 +6564,7 @@ mod tests {
             "ALTACT_SIG_SEND alias-message must deliver to the alias owner; got {outcome:?}"
         );
         let proc = table.get(&owner).unwrap();
-        assert_eq!(proc.mailbox.len(), 1, "one message in the mailbox");
+        assert_eq!(proc.inbox.message_len(), 1, "one message in the mailbox");
     }
 
     /// ALTACT_SIG_SEND with is_exit=false, Alias target, absent alias is dropped.
@@ -6608,8 +6620,8 @@ mod tests {
             "ALTACT_SIG_SEND exit-to-pid must push an exit signal; got {outcome:?}"
         );
         let proc = table.get_mut(&target).unwrap();
-        assert_eq!(proc.signal_queue.len(), 1, "one signal queued");
-        match proc.signal_queue.pop().unwrap() {
+        assert_eq!(proc.inbox.signal_len(), 1, "one signal queued");
+        match proc.inbox.next_signal().unwrap() {
             Signal::Exit { link_exit, .. } => {
                 assert!(
                     !link_exit,
@@ -6652,11 +6664,11 @@ mod tests {
         );
         let proc = table.get_mut(&owner).unwrap();
         assert_eq!(
-            proc.signal_queue.len(),
+            proc.inbox.signal_len(),
             1,
             "one exit signal queued for owner"
         );
-        match proc.signal_queue.pop().unwrap() {
+        match proc.inbox.next_signal().unwrap() {
             Signal::Exit { link_exit, .. } => {
                 assert!(
                     !link_exit,

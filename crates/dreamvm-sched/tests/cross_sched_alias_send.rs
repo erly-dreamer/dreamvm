@@ -258,8 +258,8 @@ fn alias_send_from_sibling_reaches_owner_mailbox() {
             .process_table()
             .get(&p)
             .expect("P on sched 0")
-            .mailbox
-            .len(),
+            .inbox
+            .message_len(),
         0,
         "the routed alias send is on scheduler 0's inbox, not P's mailbox yet"
     );
@@ -272,12 +272,15 @@ fn alias_send_from_sibling_reaches_owner_mailbox() {
         .get(&p)
         .expect("P still on sched 0");
     assert_eq!(
-        p_proc.mailbox.len(),
+        p_proc.inbox.message_len(),
         1,
         "P must have received exactly the routed alias reply"
     );
     assert!(
-        p_proc.mailbox.iter().any(|m| is_reply_tuple(m, "reply")),
+        p_proc
+            .inbox
+            .message_iter()
+            .any(|m| is_reply_tuple(m, "reply")),
         "P's mailbox must hold the {{reply, ok}} message routed from the sibling \
          scheduler via P's alias (the 5e Task.async reply that was dropped)"
     );

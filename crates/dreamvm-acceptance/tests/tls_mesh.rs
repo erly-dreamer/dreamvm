@@ -126,7 +126,7 @@ impl MeshNode {
             Some(RegName::Pid(pid)) => self
                 .proc_table
                 .get(&pid)
-                .map(|p| p.mailbox.peek_all())
+                .map(|p| p.inbox.peek_all())
                 .unwrap_or_default(),
             _ => Vec::new(),
         }

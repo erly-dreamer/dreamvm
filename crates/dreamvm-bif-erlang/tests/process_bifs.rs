@@ -670,7 +670,7 @@ fn flush_monitor_messages_drains_matching_down_and_returns_reply() {
     pt.send(caller.inner(), msg);
 
     assert_eq!(
-        pt.get(caller.inner()).unwrap().mailbox.len(),
+        pt.get(caller.inner()).unwrap().inbox.message_len(),
         1,
         "mailbox must have 1 message before flush"
     );
@@ -697,7 +697,7 @@ fn flush_monitor_messages_drains_matching_down_and_returns_reply() {
         "flush_monitor_messages must return Reply when a DOWN was found"
     );
     assert_eq!(
-        pt.get(caller.inner()).unwrap().mailbox.len(),
+        pt.get(caller.inner()).unwrap().inbox.message_len(),
         0,
         "matching DOWN must be removed from mailbox"
     );
@@ -733,7 +733,7 @@ fn flush_monitor_messages_on_empty_mailbox_returns_reply() {
         "flush_monitor_messages must return Reply even when mailbox is empty"
     );
     assert_eq!(
-        pt.get(caller.inner()).unwrap().mailbox.len(),
+        pt.get(caller.inner()).unwrap().inbox.message_len(),
         0,
         "empty mailbox must remain empty"
     );
@@ -757,7 +757,7 @@ fn flush_monitor_messages_multi_true_drains_all_matching() {
     pt.send(caller.inner(), down_msg(&other_ref, &sender));
 
     assert_eq!(
-        pt.get(caller.inner()).unwrap().mailbox.len(),
+        pt.get(caller.inner()).unwrap().inbox.message_len(),
         3,
         "mailbox must have 3 messages before flush"
     );
@@ -784,7 +784,7 @@ fn flush_monitor_messages_multi_true_drains_all_matching() {
         "must return Reply when messages were drained"
     );
     assert_eq!(
-        pt.get(caller.inner()).unwrap().mailbox.len(),
+        pt.get(caller.inner()).unwrap().inbox.message_len(),
         1,
         "only the unrelated message must remain after Multi=true flush"
     );
@@ -1732,7 +1732,7 @@ fn ref_identity(t: &Term) -> (String, u32, Vec<u32>) {
 fn mailbox_msgs(pt: &ProcessTable, pid: &Pid) -> Vec<Term> {
     pt.get(pid.inner())
         .expect("process must still be live")
-        .mailbox
+        .inbox
         .peek_all()
 }
 

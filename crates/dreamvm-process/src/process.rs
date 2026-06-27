@@ -27,12 +27,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use dreamvm_error::Exception;
 use dreamvm_gc::ProcessHeap;
-use dreamvm_mailbox::Mailbox;
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 use erly_symbols::Ref as ErlRef;
 
-use crate::signal_queue::{Signal, SignalQueue};
+use crate::inbox::Inbox;
+use crate::signal_queue::Signal;
 
 // ---------------------------------------------------------------------------
 // TrapFuture -- the per-process async-BIF completion slot
@@ -1469,8 +1469,15 @@ pub struct Process {
     /// Per-process generational heap.
     pub heap: ProcessHeap,
 
-    /// Per-process message queue (BEAM selective-receive semantics).
-    pub mailbox: Mailbox,
+    /// Per-process unified inbound queue: messages AND non-high-priority
+    /// signals in one arrival-ordered deque (BEAM selective-receive semantics
+    /// over the message entries), plus the separate high-priority kill queue.
+    ///
+    /// Replaces the prior split of `mailbox` + positional `mailbox_tokens` +
+    /// `signal_queue`. Both `push_with_token` and `push_signal` append to the
+    /// same deque, so a message and a signal carry true relative arrival order
+    /// by construction. See [`crate::inbox::Inbox`].
+    pub inbox: Inbox,
 
     /// Bidirectional link set: pids this process is linked to.
     ///
@@ -1670,25 +1677,6 @@ pub struct Process {
     /// `None` for the root process (which is spawned directly by the caller
     /// rather than via `erlang:spawn/3`).
     pub spawn_intent: Option<SpawnIntent>,
-
-    /// Per-process typed signal queue.
-    ///
-    /// Carries `Exit`, `Down`, `Monitor`, `Link`, and `Unlink` signals that
-    /// arrive between receive scans. The interpreter drains this queue
-    /// preemptively at each `LoopRec` dispatch boundary before scanning the
-    /// inner message queue -- matching OTP's middle-queue drain semantics
-    /// (`erts_proc_sig_receive_helper` in `erl_proc_sig_queue.c`).
-    ///
-    /// Normal messages (from `erlang:send/2` / `!`) continue to arrive in
-    /// `mailbox` (the inner queue) via `ProcessTable::send`. Signal variants
-    /// take a separate path: signal-generating BIFs (from F1's process BIF
-    /// surface) call `Process::push_signal` rather than `mailbox.push`.
-    ///
-    /// At v0.3 this queue is single-threaded (no outer-queue locking needed).
-    /// The concurrent outer-queue (inner/middle/outer queue split from
-    /// `erl_proc_sig_queue.h`) is a v0.5+ concern when multi-scheduler
-    /// concurrent delivery is implemented.
-    pub signal_queue: SignalQueue,
 
     /// The receive-after timer armed for this process while it is parked in a
     /// `receive ... after T` (A4 idle-timer wakeup).
@@ -1999,68 +1987,6 @@ pub struct Process {
     /// OTP source: `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`;
     /// `erl_bif_info.c::process_info_aux` `ERTS_PI_IX_LAST_CALLS`.
     pub last_calls: VecDeque<(AtomIndex, AtomIndex, u32)>,
-
-    /// Parallel token queue for seq_trace token propagation.
-    ///
-    /// Each element corresponds positionally to the message at the same index
-    /// in `mailbox`. `Some(token)` means the message was sent by a process
-    /// with an active seq_trace token; `None` means no token was attached.
-    ///
-    /// # Protocol
-    ///
-    /// **Send path** (`ProcessTable::send_with_token`): if the sending
-    /// process's `flags.seq_trace_token` is `Some`, the token's serial is
-    /// incremented (OTP: `seq_trace_update_serial`), and the updated token
-    /// clone is pushed here alongside the message. Otherwise `None` is pushed.
-    ///
-    /// **Receive path** (`op_remove_message`): the receiver calls
-    /// [`Process::consume_current_message_token`], which removes BOTH the
-    /// matched message (at the mailbox save pointer) and its token slot (at the
-    /// SAME index) so the two queues stay in lockstep even when a selective
-    /// receive skipped K non-matching messages. If the result is `Some(token)`,
-    /// the token is installed on the receiver's `flags.seq_trace_token` and its
-    /// serial counters are updated per OTP `remove_message` semantics:
-    /// `serial_prev = token.serial_curr` (i.e. lastcnt = what the sender's
-    /// serial was), and `serial_curr` advances if the token's `serial_curr`
-    /// exceeds the current `serial_curr`.
-    ///
-    /// # Invariant
-    ///
-    /// `mailbox_tokens.len() == mailbox.len()` at all times where the process
-    /// is at a stable scheduling boundary (not mid-signal-drain), AND element
-    /// `mailbox_tokens[i]` is the token of `mailbox[i]` (positional lockstep).
-    /// Both queues are pushed together in `send_with_token` and removed at the
-    /// SAME index together: `consume_current_message_token` (the receive path,
-    /// at the save pointer) and `flush_down_message` (the demonitor-flush path,
-    /// at the matched index).
-    ///
-    /// # Cross-node
-    ///
-    /// Local-node propagation only at v0.6. Cross-node token embedding
-    /// (DOP_SEQ_TRACE_TOKEN augmentation on the dist wire) is a follow-on
-    /// backlog entry. Remote sends push `None` here.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_message.c:739` (send path,
-    /// `seq_trace_update_serial` + token embed); `emu/msg_instrs.tab:179`
-    /// (receive path, `SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`).
-    ///
-    /// # Boxing rationale (fan-out envelope cost)
-    ///
-    /// The token is `Box`ed so each slot is one pointer (8 bytes) rather than
-    /// the full 64-byte `SeqTraceToken`. seq_trace is OFF for the overwhelming
-    /// majority of messages, so almost every slot is `None` -- a null pointer
-    /// that costs nothing to push and zeroes a single word. This matters at
-    /// fan-out scale: one publish to N subscribers pushes N token slots, and an
-    /// unboxed `Option<SeqTraceToken>` made the token queue 8x the per-message
-    /// memory traffic of the `mailbox` itself (which holds 8-byte `Term`s) and
-    /// allocated 8x the bytes on each fresh mailbox's first-push realloc. With
-    /// the box, the token queue's footprint matches the mailbox's and the
-    /// `Some` path -- a single heap allocation -- is paid only when seq_trace is
-    /// actually active. OTP keeps the token inline on the off-heap `ErlMessage`
-    /// (`ERL_MESSAGE_TOKEN`), which carries no per-message slot cost when the
-    /// token is `am_undefined`; DREAM's parallel queue gets the same "free when
-    /// absent" property by boxing.
-    pub mailbox_tokens: VecDeque<Option<Box<SeqTraceToken>>>,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -2144,7 +2070,7 @@ impl Process {
             pid,
             parent: None,
             heap,
-            mailbox: Mailbox::new(),
+            inbox: Inbox::new(),
             links: BTreeSet::new(),
             links_unlinking: HashMap::new(),
             unlink_id_counter: AtomicU64::new(1),
@@ -2175,7 +2101,6 @@ impl Process {
             suspenders: HashMap::new(),
             suspending: HashSet::new(),
             spawn_intent: None,
-            signal_queue: SignalQueue::new(),
             receive_timer: None,
             receive_timeout_ip: None,
             receive_timed_out: None,
@@ -2193,7 +2118,6 @@ impl Process {
             initial_call: None,
             reductions: 0,
             last_calls: VecDeque::new(),
-            mailbox_tokens: VecDeque::new(),
         }
     }
 
@@ -2277,7 +2201,7 @@ impl Process {
             signal.detach_terms();
             signal
         };
-        self.signal_queue.push(signal);
+        self.inbox.push_signal(signal);
     }
 
     /// Dequeue the next pending signal for processing.
@@ -2290,7 +2214,7 @@ impl Process {
     /// `erts_proc_sig_receive_helper` / `handle_msg_trapping` path
     /// inside `erl_proc_sig_queue.c`.
     pub fn next_signal(&mut self) -> Option<Signal> {
-        self.signal_queue.pop()
+        self.inbox.next_signal()
     }
 
     /// Generate the next unlink-operation identifier for async `unlink`.
@@ -2311,7 +2235,7 @@ impl Process {
     /// `LoopRec` boundary without paying the cost of a `next()` call on every
     /// empty check.
     pub fn has_pending_signals(&self) -> bool {
-        !self.signal_queue.is_empty()
+        !self.inbox.signal_is_empty()
     }
 
     /// Returns `true` if a queued exit signal would be observed by this process
@@ -2324,8 +2248,7 @@ impl Process {
     /// must abandon the trap and resume. See
     /// [`SignalQueue::has_pending_observable_exit`].
     pub fn has_pending_observable_exit(&self) -> bool {
-        self.signal_queue
-            .has_pending_observable_exit(self.flags.trap_exit)
+        self.inbox.has_pending_observable_exit(self.flags.trap_exit)
     }
 
     /// Snapshot the layer-6 GC counters for
@@ -2418,7 +2341,6 @@ impl Process {
         #[cfg(not(feature = "unsafe-arena"))]
         let mut dest = dreamvm_term::Arena::current();
         let msg = msg.copy_into(&mut dest);
-        self.mailbox.push(msg);
         // The seq_trace token's `label` is an arbitrary term (OTP 21+); when it
         // is a heap term it lives in the SENDER's arena, so it must be copied
         // into the same `dest` as the message or it would dangle once the sender
@@ -2430,32 +2352,29 @@ impl Process {
             t
         });
         // Box the token so the (overwhelmingly common) `None` slot is a single
-        // null pointer rather than a full 64-byte inline `SeqTraceToken`. See
-        // the `mailbox_tokens` field doc for the fan-out rationale.
-        self.mailbox_tokens.push_back(token.map(Box::new));
+        // null pointer rather than a full 64-byte inline `SeqTraceToken`. The
+        // token rides the `InboxEntry::Message`, so message and token are
+        // pushed (and later removed) together -- no positional-lockstep queue.
+        self.inbox.push_message(msg, token.map(Box::new));
     }
 
     /// Consume the matched message at the save pointer together with its
-    /// seq_trace token, keeping the two parallel queues in lockstep.
+    /// seq_trace token.
     ///
     /// This is the receive-path counterpart of [`Process::push_with_token`]:
-    /// it removes the message at the mailbox's *save pointer* (the position a
-    /// selective receive matched at) from `mailbox`, removes the token slot at
-    /// the *same index* from `mailbox_tokens`, and returns that token (if any).
+    /// it removes the current candidate message (the first message entry at or
+    /// after the inbox save pointer -- where a selective receive matched) and
+    /// returns the token that rode that entry (if any).
     ///
-    /// # Why an index, not a `pop_front`
+    /// # Token rides the message entry
     ///
     /// A selective receive that skips K non-matching messages leaves the save
-    /// pointer at K, so the matched message is `mailbox[K]`, not the queue head.
-    /// The token queue is positionally parallel to the message queue, so the
-    /// matched message's token is `mailbox_tokens[K]`. Popping the *front*
-    /// (`K == 0` only) would install the head message's token onto the receiver
-    /// instead of the matched message's -- a desync that is observable through
-    /// `seq_trace` whenever K >= 1.
-    ///
-    /// The token slot is therefore read at the save-pointer index *before*
-    /// `consume_current` resets the save pointer to 0, so message and token are
-    /// removed from the same position.
+    /// pointer at the K-th message, so the matched message -- and its token --
+    /// is `InboxEntry::Message` at that arrival slot, not the queue head. The
+    /// token is folded into the entry, so consuming the message excises the
+    /// token with it; there is no parallel queue to read at a separate index
+    /// and no desync to guard against (the prior `mailbox_tokens` lockstep
+    /// footgun is retired).
     ///
     /// # OTP semantics
     ///
@@ -2463,27 +2382,19 @@ impl Process {
     /// (`msgp = erts_msgq_peek_msg(c_p)` -> `*c_p->sig_qs.save`,
     /// `erl_proc_sig_queue.h:2302-2306`) and reads the token from *that*
     /// message (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`,
-    /// `emu/msg_instrs.tab:179`). The token comes from the `ERL_MESSAGE` at the
-    /// save pointer, never from the queue head. DREAM's per-message token lives
-    /// in the parallel `mailbox_tokens` queue rather than inline on the message,
-    /// so "read the token of the matched message" becomes "read the token slot
-    /// at the save-pointer index."
+    /// `emu/msg_instrs.tab:179`) -- the token is inline on the `ERL_MESSAGE` at
+    /// the save pointer, never the queue head. DREAM's `InboxEntry::Message`
+    /// carries the token inline the same way.
     ///
-    /// If the token queue is shorter than the save-pointer index (e.g. because
-    /// messages were pushed via the legacy `mailbox.push` path or the queues
-    /// drifted due to a bug), returns `None` defensively.
+    /// Returns `None` when there is no current message.
     pub fn consume_current_message_token(&mut self) -> Option<SeqTraceToken> {
-        // Capture the save pointer BEFORE consume_current resets it to 0.
-        let save_ptr = self.mailbox.save_ptr();
-        // Remove the message at the save pointer (resets save_ptr to 0).
-        self.mailbox.consume_current();
-        // Remove the token slot at the SAME index so message and token stay in
-        // lockstep. `remove` returns `None` if the index is out of range, which
-        // collapses with the `flatten()` of an empty token slot -- both mean "no
-        // token for this message." Unbox the token back to an owned value so the
-        // boxed storage is an internal detail of the parallel queue.
-        self.mailbox_tokens
-            .remove(save_ptr)
+        // Remove the current candidate message and recover its token in one
+        // step: the token rides the `InboxEntry::Message`, so there is no
+        // parallel queue to keep in lockstep. The outer `Option` is "was there a
+        // current message"; the inner is "did it carry a token". Both absences
+        // mean "no token for this message". Unbox to an owned value.
+        self.inbox
+            .consume_current_message()
             .flatten()
             .map(|boxed| *boxed)
     }
@@ -2557,7 +2468,7 @@ mod tests {
     fn new_process_has_empty_mailbox() {
         let p = Process::new(make_pid(), SpawnOpts::default());
         assert!(
-            p.mailbox.is_empty(),
+            p.inbox.message_is_empty(),
             "fresh process must have empty mailbox"
         );
     }

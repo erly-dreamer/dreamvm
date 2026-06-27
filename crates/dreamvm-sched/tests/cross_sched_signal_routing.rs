@@ -226,8 +226,8 @@ fn exit_2_kill_reaches_sibling_scheduler_target() {
                 proc.status,
                 ProcessStatus::Exiting(_) | ProcessStatus::Exited
             ) || proc
-                .signal_queue
-                .iter()
+                .inbox
+                .signal_iter()
                 .any(|s| matches!(s, Signal::Exit { .. }))
         }
     };
@@ -288,14 +288,14 @@ fn link_exit_cascade_reaches_sibling_scheduler_partner() {
         .process_table()
         .get(&p)
         .expect("P still alive");
-    let signal_present = p_proc.signal_queue.iter().any(|s| {
+    let signal_present = p_proc.inbox.signal_iter().any(|s| {
         matches!(
             s,
             Signal::Exit { from, link_exit, .. }
                 if from.inner() == &q && *link_exit
         )
     });
-    let exit_msg_present = p_proc.mailbox.iter().any(|m| is_exit_msg_from(m, &q));
+    let exit_msg_present = p_proc.inbox.message_iter().any(|m| is_exit_msg_from(m, &q));
     assert!(
         signal_present || exit_msg_present,
         "a crashing linked process on a sibling scheduler must propagate its \
@@ -350,14 +350,14 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
         .process_table()
         .get(&p)
         .expect("P still alive");
-    let signal_present = p_proc.signal_queue.iter().any(|s| {
+    let signal_present = p_proc.inbox.signal_iter().any(|s| {
         matches!(
             s,
             Signal::Down { ref_id, pid, .. }
                 if ref_id == &mref && pid.inner() == &q
         )
     });
-    let down_msg_present = p_proc.mailbox.iter().any(|m| is_down_msg_for(m, &q));
+    let down_msg_present = p_proc.inbox.message_iter().any(|m| is_down_msg_for(m, &q));
     assert!(
         signal_present || down_msg_present,
         "a monitored process dying on a sibling scheduler must propagate its \
@@ -419,8 +419,8 @@ fn send_to_registered_name_on_sibling_scheduler_routes_not_badarg() {
         .get(&q)
         .expect("Q still alive on its scheduler");
     let got = q_proc
-        .mailbox
-        .iter()
+        .inbox
+        .message_iter()
         .any(|m| matches!(m.view(), ReprView::Int(7)));
     assert!(
         got,

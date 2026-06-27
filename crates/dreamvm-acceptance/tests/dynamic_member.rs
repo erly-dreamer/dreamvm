@@ -190,7 +190,7 @@ impl MeshPgNode {
     fn mailbox_of(&self, pid: &ErlPid) -> Vec<dreamvm_term::Term> {
         self.proc_table
             .get(pid)
-            .map(|p| p.mailbox.peek_all())
+            .map(|p| p.inbox.peek_all())
             .unwrap_or_default()
     }
 

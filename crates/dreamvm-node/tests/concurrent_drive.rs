@@ -120,8 +120,8 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
             && !proc_table
                 .get(&local_target)
                 .expect("local target alive")
-                .mailbox
-                .is_empty()
+                .inbox
+                .message_is_empty()
         {
             delivered = true;
             break;

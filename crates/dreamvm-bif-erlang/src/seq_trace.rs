@@ -847,7 +847,7 @@ mod tests {
         let fired = bif_seq_trace_print_1_inner(&caller, atom("hi"), &mut table).unwrap();
         assert!(matches!(fired.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
 
-        let events = table.get(&tracer_pid).unwrap().mailbox.peek_all();
+        let events = table.get(&tracer_pid).unwrap().inbox.peek_all();
         assert_eq!(events.len(), 1);
         let ReprView::Tuple(top) = events[0].view() else {
             panic!("event not a tuple");
@@ -931,14 +931,18 @@ mod tests {
             .deliver_send(&sender_pid, &to, msg, false)
             .expect("deliver_send");
 
-        // Inspect the receiver's mailbox_tokens queue.
+        // Inspect the receiver's first message token.
         let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
-        assert_eq!(recv_proc.mailbox.len(), 1, "receiver must have one message");
+        assert_eq!(
+            recv_proc.inbox.message_len(),
+            1,
+            "receiver must have one message"
+        );
         let token = recv_proc
-            .mailbox_tokens
-            .front()
-            .cloned()
+            .inbox
+            .message_token(0)
             .flatten()
+            .cloned()
             .expect("token must be Some");
         assert_eq!(
             token.label,
@@ -983,10 +987,18 @@ mod tests {
             .unwrap();
 
         let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
-        assert_eq!(recv_proc.mailbox.len(), 2);
+        assert_eq!(recv_proc.inbox.message_len(), 2);
 
-        let tok1 = recv_proc.mailbox_tokens[0].as_ref().expect("msg1 token");
-        let tok2 = recv_proc.mailbox_tokens[1].as_ref().expect("msg2 token");
+        let tok1 = recv_proc
+            .inbox
+            .message_token(0)
+            .expect("msg1 exists")
+            .expect("msg1 token");
+        let tok2 = recv_proc
+            .inbox
+            .message_token(1)
+            .expect("msg2 exists")
+            .expect("msg2 token");
 
         assert_eq!(tok1.serial_curr, 1, "first msg serial_curr=1");
         assert_eq!(tok1.serial_prev, 0, "first msg serial_prev=0");
@@ -1085,10 +1097,10 @@ mod tests {
         // C's mailbox_tokens must have serial_curr=2.
         let c_proc = table.get_mut(&c_pid).expect("C exists");
         let c_tok = c_proc
-            .mailbox_tokens
-            .front()
-            .cloned()
+            .inbox
+            .message_token(0)
             .flatten()
+            .cloned()
             .expect("C has token");
         assert_eq!(
             c_tok.label,
@@ -1117,9 +1129,11 @@ mod tests {
             .unwrap();
 
         let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
-        let slot = recv_proc.mailbox_tokens.front().cloned();
-        // Slot exists but contains None (no token on this message).
-        assert_eq!(slot, Some(None), "untokenised send must produce None slot");
+        // Message exists but carries no token.
+        assert!(
+            matches!(recv_proc.inbox.message_token(0), Some(None)),
+            "untokenised send must produce a None token slot"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1204,7 +1218,7 @@ mod tests {
 
         // The tracer's mailbox must hold one event:
         //   {seq_trace, 42, {send, {0, 1}, SenderPid, RecvrPid, 99}}
-        let events = table.get(&tracer_pid).unwrap().mailbox.peek_all();
+        let events = table.get(&tracer_pid).unwrap().inbox.peek_all();
         assert_eq!(events.len(), 1, "exactly one seq_trace event");
         let ev = &events[0];
         let ReprView::Tuple(top) = ev.view() else {
@@ -1256,7 +1270,7 @@ mod tests {
         emit_seq_trace_send(&mut table, &token, &sender_pid, to, Term::int(1));
 
         assert_eq!(
-            table.get(&tracer_pid).unwrap().mailbox.peek_all().len(),
+            table.get(&tracer_pid).unwrap().inbox.peek_all().len(),
             0,
             "no event when the send flag is off"
         );
@@ -1288,7 +1302,7 @@ mod tests {
         // Should be a silent no-op (no tracer, nothing to deliver).
         emit_seq_trace_send(&mut table, &token, &sender_pid, to, Term::int(1));
         // recvr got the message but no tracer exists to receive an event.
-        assert_eq!(table.get(&recvr_pid).unwrap().mailbox.len(), 1);
+        assert_eq!(table.get(&recvr_pid).unwrap().inbox.message_len(), 1);
     }
 
     #[test]
@@ -1320,7 +1334,7 @@ mod tests {
         recv_proc.apply_inbound_seq_trace_token(arrived.clone());
         emit_seq_trace_receive(&mut table, &arrived, &recvr_pid, Term::int(77));
 
-        let events = table.get(&tracer_pid).unwrap().mailbox.peek_all();
+        let events = table.get(&tracer_pid).unwrap().inbox.peek_all();
         assert_eq!(events.len(), 1);
         let ev = &events[0];
         assert_eq!(tuple_atom_at(ev, 0), "seq_trace");
@@ -1357,7 +1371,7 @@ mod tests {
         let fired = bif_seq_trace_print_1_inner(&caller, atom("hello"), &mut table).unwrap();
         assert!(matches!(fired.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
 
-        let events = table.get(&tracer_pid).unwrap().mailbox.peek_all();
+        let events = table.get(&tracer_pid).unwrap().inbox.peek_all();
         assert_eq!(events.len(), 1, "print fired one event");
         let ev = &events[0];
         assert_eq!(tuple_atom_at(ev, 0), "seq_trace");
@@ -1420,7 +1434,7 @@ mod tests {
             .unwrap();
         emit_seq_trace_send(&mut table, &token, &sender_pid, to, Term::int(1));
 
-        let events = table.get(&tracer_pid).unwrap().mailbox.peek_all();
+        let events = table.get(&tracer_pid).unwrap().inbox.peek_all();
         let ReprView::Tuple(top) = events[0].view() else {
             panic!()
         };

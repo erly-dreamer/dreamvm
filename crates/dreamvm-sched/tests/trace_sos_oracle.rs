@@ -174,7 +174,7 @@ fn run_scenario(fixture: &str, extra_flag: u32) -> Vec<Term> {
         .process_table_mut()
         .get(&tracer_pid)
         .expect("tracer exists")
-        .mailbox
+        .inbox
         .peek_all()
 }
 
