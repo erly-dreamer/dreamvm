@@ -3945,27 +3945,82 @@ impl ProcessTable {
                 } else {
                     reason_term.into()
                 };
-                linked_proc.push_signal(Signal::Exit {
-                    from: exit_pid_term.clone(),
-                    reason: signal_reason,
-                    link_exit: true,
-                    // Link propagation never sets NORMAL_KILLS: a normal exit
-                    // from a dying linked process is inert against a
-                    // non-trapping partner (`erl_proc_sig_queue.c:4758`).
-                    normal_kills: false,
-                    trace_token: None,
-                });
-                // Only a Waiting (parked) process needs an explicit wakeup: it
-                // is not on the run queue, so without `pool.wake` it would never
-                // get a slot to drain the queued exit. A process that is already
-                // Runnable (or Running this slot) is already scheduled and will
-                // drain the signal at its next `LoopRec`; waking it again would
-                // double-enqueue its PID and break the run-queue/task-map
-                // invariant. (OTP `erts_proc_notify_new_sig` likewise only
-                // schedules a process that is not already in a run queue.)
-                if linked_proc.status == ProcessStatus::Waiting {
-                    linked_proc.status = ProcessStatus::Runnable;
-                    self.pending_wakeups.push(link_pid.clone());
+                // Signal/message FIFO ordering (the gen:call-reply-vs-linked-EXIT
+                // divergence): a PARKED (`Waiting`) *trapping* linked process must
+                // observe this link-propagated EXIT BEFORE any message a third
+                // process delivers to it after the dying process exited. Messages
+                // land directly in the mailbox, but a deferred `Signal::Exit` only
+                // converts to a mailbox message at the target's next `LoopRec`,
+                // where it is appended to the mailbox TAIL -- behind any message
+                // that arrived in between. OTP keeps signals and messages in one
+                // arrival-ordered outer queue (`erl_proc_sig_queue.c`), so a
+                // supervisor processes a dead child's EXIT before a later
+                // `which_children` / `delete_child` `gen_server:call` issued by the
+                // `gen_server:stop` caller it just replied to. Converting the
+                // trapped exit to a mailbox message HERE, at exit time, restores
+                // that causal order -- the EXIT message is in the mailbox before
+                // the caller (woken by the dying process's reply) runs and sends
+                // its follow-up call.
+                //
+                // A.15 (the late `trap_exit` read) is preserved: a parked process
+                // runs no code -- so cannot toggle `trap_exit` -- between this exit
+                // and its resume-receive, making the flag read here identical to
+                // the read `drain_signals` would do at that receive. A non-parked
+                // (Runnable / Running) target keeps the deferred-signal path below:
+                // it drains in its own slot, interleaving this exit with its own
+                // message processing exactly as before, so the `trap_exit` decision
+                // still happens at its `LoopRec`.
+                if linked_proc.status == ProcessStatus::Waiting && linked_proc.flags.trap_exit {
+                    // Mirror `drain_signals`' link-active gate
+                    // (`erl_proc_sig_queue.c:4674-4685`): a stale or `unlinking`
+                    // link discards the exit (no message, no death).
+                    let unlinking = linked_proc.links_unlinking.contains_key(pid);
+                    let had_link = linked_proc.links.remove(pid);
+                    if had_link && !unlinking {
+                        // `trap_exit` is set, so a link-propagated exit (normal,
+                        // abnormal, or kill) converts to an `{'EXIT', From, Reason}`
+                        // mailbox message and returns `false` (the target survives).
+                        // It also flips `Waiting -> Runnable`; enqueue the wakeup so
+                        // the scheduler gives it a slot, exactly as the deferred
+                        // path does below.
+                        SignalDispatch::deliver_exit_signal_with_token(
+                            linked_proc,
+                            &exit_pid_term,
+                            signal_reason,
+                            true,  // link_exit
+                            false, // normal_kills (never set for link propagation)
+                            &self.atom_table,
+                            None,
+                        );
+                        self.pending_wakeups.push(link_pid.clone());
+                    } else {
+                        // Severed/stale link: drop the in-flight unlink bookkeeping,
+                        // exactly as `drain_signals` does for an ignored signal.
+                        linked_proc.links_unlinking.remove(pid);
+                    }
+                } else {
+                    linked_proc.push_signal(Signal::Exit {
+                        from: exit_pid_term.clone(),
+                        reason: signal_reason,
+                        link_exit: true,
+                        // Link propagation never sets NORMAL_KILLS: a normal exit
+                        // from a dying linked process is inert against a
+                        // non-trapping partner (`erl_proc_sig_queue.c:4758`).
+                        normal_kills: false,
+                        trace_token: None,
+                    });
+                    // Only a Waiting (parked) process needs an explicit wakeup: it
+                    // is not on the run queue, so without `pool.wake` it would never
+                    // get a slot to drain the queued exit. A process that is already
+                    // Runnable (or Running this slot) is already scheduled and will
+                    // drain the signal at its next `LoopRec`; waking it again would
+                    // double-enqueue its PID and break the run-queue/task-map
+                    // invariant. (OTP `erts_proc_notify_new_sig` likewise only
+                    // schedules a process that is not already in a run queue.)
+                    if linked_proc.status == ProcessStatus::Waiting {
+                        linked_proc.status = ProcessStatus::Runnable;
+                        self.pending_wakeups.push(link_pid.clone());
+                    }
                 }
             }
         }
