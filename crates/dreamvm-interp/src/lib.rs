@@ -4300,7 +4300,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // `code_server.erl::handle_call({ensure_loaded, M})`.
         ("ensure_loaded", 1) => {
             let Some(m) = module_atom(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
+                // `code.erl:581` head-guards `is_atom(Mod)` -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
             };
             let atom_table = ctx.atom_table;
             let server_arc = ctx.code_server.clone();
@@ -4347,7 +4348,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // loaded module succeeds and installs the new bytes as current.
         ("load_file", 1) => {
             let Some(m) = module_atom(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
+                // `code.erl:559` head-guards `is_atom(Mod)` -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
             };
             // Sticky-directory guard: OTP rejects a reload of a sticky module.
             // `is_sticky` is `module_loaded andalso flagged`; a first load of a
@@ -4418,8 +4420,9 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // `What` is `nofile` when not found on the code path, `badfile` for
         // any other load error (parse / format / on_load_failure, etc.).
         //
-        // Non-atom list elements or a non-list argument raise `badarg` -- same
-        // as OTP `prepare_ensure/2` raising `error(function_clause, ...)`.
+        // A non-list argument fails the `is_list(Modules)` head guard
+        // (`code.erl:1319`) and a non-atom list element trips `prepare_ensure/2`;
+        // both raise `function_clause` in OTP, not `badarg`.
         //
         // io_lib:format/2 calls this on every invocation (io_lib.erl:465) to
         // check that io_lib_format, io_lib_pretty, string, and unicode are
@@ -4438,11 +4441,15 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                         ReprView::Cons(pair_h, pair_t) => {
                             match pair_h.view() {
                                 ReprView::Atom(a) => modules.push(a.atom().clone()),
-                                _ => return Some(Err(Exception::badarg_no_interner())),
+                                // Non-atom element: OTP `prepare_ensure/2` raises
+                                // function_clause, not badarg.
+                                _ => return Some(Err(Exception::function_clause_no_interner())),
                             }
                             cur = pair_t;
                         }
-                        _ => return Some(Err(Exception::badarg_no_interner())),
+                        // Non-list arg / improper tail fails `is_list(Modules)`
+                        // (`code.erl:1319`) -> function_clause, not badarg.
+                        _ => return Some(Err(Exception::function_clause_no_interner())),
                     }
                 }
             }
@@ -4503,7 +4510,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // its (recorded) path; we resolve on the path the same way.
         ("which", 1) => {
             let Some(m) = module_atom(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
+                // `code.erl:1782` head-guards `is_atom(Module)` -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
             };
             // OTP consults `is_loaded/1` FIRST (`code.erl:1782-1789`):
             //   is_loaded(M) of false -> where_is_file(M ++ ".beam");
@@ -4543,7 +4551,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // `file:consult`ing it, so it is on the daemon release-boot path.
         ("where_is_file", 1) => {
             let Some(filename) = term_to_path_string(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
+                // `code.erl:1807` head-guards `is_list(File)` -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
             };
             let path_arc = ctx.code_path.clone();
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
@@ -4563,7 +4572,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // OTP source: lib/kernel/src/code.erl:745-756, code_server.erl:75-80.
         ("is_loaded", 1) => {
             let Some(m) = module_atom(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
+                // `code.erl:755` head-guards `is_atom(Mod)` -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
             };
             let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref().unwrap();
@@ -4733,7 +4743,9 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // executed by the scheduler hook on first dispatch, not at load time).
         ("load_abs", 1) => {
             let Some(filename) = term_to_path_string(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
+                // `code.erl:627` head-guards `is_list(File); is_atom(File)`; a
+                // value that is neither -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
             };
             let base = std::path::PathBuf::from(&filename);
             let beam_path = if base.extension().and_then(|s| s.to_str()) == Some("beam") {
@@ -4931,7 +4943,8 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // implement it by directly manipulating the entry via `entry_mut`.
         ("delete", 1) => {
             let Some(m) = module_atom(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
+                // `code.erl:702` head-guards `is_atom(Mod)` -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
             };
             let server_arc = ctx.code_server.clone();
             let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
@@ -5759,9 +5772,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 ReprView::Atom(a) => (a.atom().as_str().to_owned(), true),
                 _ => match term_to_path_string(&args[0]) {
                     Some(s) => (s, false),
-                    // Neither atom nor charlist: OTP's guard fails (the call
-                    // never reaches code_server). Surface badarg.
-                    None => return Some(Err(Exception::badarg_no_interner())),
+                    // Neither atom nor charlist fails `code.erl:1209`'s
+                    // `is_list(Name); is_atom(Name)` head guard (the call never
+                    // reaches code_server) -> function_clause, not badarg.
+                    None => return Some(Err(Exception::function_clause_no_interner())),
                 },
             };
             let path_guard = ctx.code_path.as_deref().map(|rw| rw.write().unwrap());
@@ -5911,7 +5925,17 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //     archives transparently) rather than direct `std::fs::read`.
         ("module_status", 1) => {
             let Some(m) = module_atom(&args[0]) else {
-                return Some(Err(Exception::badarg_no_interner()));
+                // OTP `code.erl:2085` handles a *list* of modules separately
+                // (`module_status(Modules) when is_list(Modules)` -> a per-module
+                // result list); DREAM does not yet implement that form, so a list
+                // argument stays `badarg` (a distinct, separately-tracked gap). A
+                // scalar non-atom falls into the unguarded `module_status(Module)`
+                // clause (2088) and then trips `is_loaded/1`'s `is_atom` guard,
+                // raising `function_clause` -- matched here.
+                if matches!(args[0].view(), ReprView::Nil | ReprView::Cons(..)) {
+                    return Some(Err(Exception::badarg_no_interner()));
+                }
+                return Some(Err(Exception::function_clause_no_interner()));
             };
             let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref().unwrap();
@@ -35160,6 +35184,108 @@ mod tests {
             "second element must be the atom `preloaded` (OTP: `{{file, preloaded}}`), got {:?}",
             elems[1]
         );
+    }
+
+    // A malformed argument to the guarded `code:*` intercepts raises
+    // `function_clause`, not `badarg`.
+    //
+    // OTP's `code.erl` head-guards every module-taking function on
+    // `is_atom(Mod)` (`load_file/1`, `ensure_loaded/1`, `delete/1`,
+    // `is_loaded/1`, `which/1`), so a non-atom argument matches no clause and
+    // raises `function_clause`. `ensure_modules_loaded/1` head-guards
+    // `is_list(Modules)` and `prepare_ensure/2` requires atom elements; the
+    // filename/dir functions guard `is_list` (`where_is_file/1`) or
+    // `is_list ; is_atom` (`load_abs/1`, `del_path/1`); and `module_status/1`
+    // reaches `function_clause` via its unguarded scalar clause delegating to
+    // `is_loaded/1`. All of these raise `function_clause` on a malformed
+    // argument. Differential-verified on OTP 29.0.1:
+    //   code:which(123)                  => function_clause
+    //   code:ensure_loaded(123)          => function_clause
+    //   code:ensure_modules_loaded(123)  => function_clause
+    //   code:ensure_modules_loaded([123])=> function_clause
+    // DREAM's intercepts previously returned `badarg` for these, a BEAM-compat
+    // divergence on the error CLASS (a `catch error:function_clause` consumer
+    // would miss it).
+    #[test]
+    fn dispatch_code_bif_non_atom_module_raises_function_clause() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+
+        let assert_function_clause = |label: &str, result: Option<Result<Term, Exception>>| {
+            let Some(Err(exc)) = result else {
+                panic!("code:{label} on a non-atom must intercept and raise, got {result:?}");
+            };
+            let reason = match exc.value.clone().into_repr_owned() {
+                ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
+                other => panic!("code:{label} reason must be an atom, got {other:?}"),
+            };
+            assert_eq!(
+                reason, "function_clause",
+                "code:{label} on a non-atom must raise function_clause (OTP), got `{reason}`"
+            );
+        };
+
+        // Arity-1 functions whose OTP head guard rejects a non-atom / non-list
+        // argument with `function_clause`. The module-arg functions guard
+        // `is_atom`; `where_is_file` guards `is_list`; `load_abs` / `del_path`
+        // guard `is_list ; is_atom`; `module_status` reaches `function_clause`
+        // via the unguarded scalar clause delegating to `is_loaded/1`. An
+        // integer `123` satisfies none of these guards.
+        for func in [
+            "load_file",
+            "ensure_loaded",
+            "delete",
+            "is_loaded",
+            "which",
+            "where_is_file",
+            "load_abs",
+            "del_path",
+            "module_status",
+        ] {
+            process.x_regs[0] = Term::int(123);
+            let result = dispatch_code_bif(&mut process, &mut ctx, func, 1, &bif_resolver);
+            assert_function_clause(func, result);
+        }
+
+        // ensure_modules_loaded/1: a non-list argument fails the `is_list` head
+        // guard.
+        process.x_regs[0] = Term::int(123);
+        let result = dispatch_code_bif(
+            &mut process,
+            &mut ctx,
+            "ensure_modules_loaded",
+            1,
+            &bif_resolver,
+        );
+        assert_function_clause("ensure_modules_loaded(123)", result);
+
+        // ensure_modules_loaded/1: a list with a non-atom element trips
+        // `prepare_ensure/2`.
+        process.x_regs[0] = Term::cons(Term::int(123), Term::nil());
+        let result = dispatch_code_bif(
+            &mut process,
+            &mut ctx,
+            "ensure_modules_loaded",
+            1,
+            &bif_resolver,
+        );
+        assert_function_clause("ensure_modules_loaded([123])", result);
     }
 
     // code:all_loaded/0 includes register_preloaded modules as {M, preloaded}.
