@@ -369,12 +369,14 @@ remaining work items.
   + caller-relative GL resolution over `spawn_request` are all wired; `rpc:call/4`/
   `:erpc` run OTP's own code over dist (BEAM-native, via `erly-erpc-host-tokio` +
   `erly-io-host-core`; `erly-rpc-tokio` is NOT used), and the GL-redirection
-  differential passes 4/4 vs C BEAM (`rpc_io_redirection_diff`, now actually run
-  after the ClusterLab discovery fix). REMAINING: (a) remote-GL `io:format`/`fwrite`
-  is fire-and-forget where OTP blocks until the `{io_reply}` (lost ordering/back-
-  pressure + a swallowed `{error,Reason}` that OTP raises) -- `io_format.rs:882`,
-  mirror the local synchronous-trap branch [IN FLIGHT, Chunk 1]; (b) remote-GL INPUT
-  returns `eof` (`send_input_request`) -- the remsh input half (own ticket).
+  differential 4/4 vs C BEAM; and remote-GL `io:format`/`fwrite` is SYNCHRONOUS
+  (awaits the `{io_reply}` -- error-surfacing + ordering match OTP). REMAINING:
+  remote-GL INPUT returns `eof` (`send_input_request`) -- the remsh input half (own
+  ticket). FORWARD CONSTRAINT (CB-6 `erl_call`): `erl_call` is a thin dist client
+  with no io-server, so a remote `io:format` whose group_leader is the erl_call
+  client will BLOCK (OTP-faithful -- OTP blocks on an alive-but-non-replying GL
+  too); erl_call must ship its own io-server (or callers must not redirect a remote
+  GL to it).
 - **Cross-node creation tracking across reconnects.** A remote node
   restarting *while* a peer holds its pids (and the dist connection
   never fully drops) requires per-peer-node creation history across
