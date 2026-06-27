@@ -775,38 +775,21 @@ Remaining residuals from the data-structure / encoding differential sweep:
 
 ## Application / OTP
 
-- **Chain A remainder (#36) -- `file_server_2` native host as the sole
-  front door.** (The host seam (ADR 0015), install seam, daemon boot wiring,
-  and `{open,...}` streaming-device drive are in place; the kernel-boot
-  `file:path_consult/2` -> `file_server_2` -> `file_io_server` device path is
-  green via `dreamvm_host_runtime::install_file_server_2` + `FileDeviceDriver`.)
-  Remaining work:
-  1. **erly device `get_until` (the `path_consult` / `consult` /
-     `dets` blocker on the NATIVE host).** The erly `file_io_server`
-     device (`erly-file-host-core::device`) serves `get_line` /
-     `get_chars` / `put_chars` / `setopts` / `getopts` / `position` /
-     `close`, but NOT the `{get_until, Enc, Prompt, Mod, Fun, Args}`
-     io_request that `io:read/2,3` (and thus `file:path_consult/2`,
-     `file:consult/1`, `dets`) drives. Until the erly device gains
-     `get_until` (route to the erly agent-pool, NOT a fork; the
-     tokenizer-apply shape is `file_io_server.erl` `get_chars/8` ->
-     `get_until` `io_lib:Fun`), `net_adm:host_file/0` / `path_consult`
-     work ONLY via the kernel-boot OTP `file_io_server` (which the
-     probes use), never via the bare-VM native host. The native host's
-     `file:open/2` -> `file:read/2` / `file:read_line/1` /
-     `io:get_line/2` path already works (the get_line/get_chars surface).
-  2. **The native host as the sole front door** -- retire OTP's
-     `file_server` boot child + the interp's `dispatch_file_bif`
-     intercept together. A deliberate sequenced swap (the daemon install
-     is a no-collide guard today: it installs the native host ONLY when
-     `file_server_2` is unbound, i.e. the bare-VM path; when `kernel`
-     boots, OTP's `kernel_sup` `{file_server, start_link, []}` is the
-     front door and a double-register would regress boot). Parked until
-     the native device reaches full `file_io_server` parity (chunk 1).
-  - NOTE: `file:get_cwd/0`, `file:read_file/1`, etc. are intercepted
-    natively by `dispatch_file_bif` and never reach `file_server_2`, so
-    the xmerl autoload smoke (`xmerl_scan` -> `file:get_cwd/0`) already
-    passes WITHOUT the host (its stale `#[ignore]` was removed).
+- **(v0.7) KA-4 -- native `file_server_2` host as the SOLE file front door.**
+  DESCOPED from v0.6 to v0.7: the v0.6 functional gap is closed -- KA-3 landed
+  native `get_until` via the `NodeSubstrate::request_apply` VM-apply trampoline,
+  so `file:consult` / `path_consult` / `io:read/2,3` / `dets` are served
+  byte-faithfully on EVERY path (native host + kernel-boot OTP `file_io_server`),
+  per `docs/process/v0.6-keystones.md` K-B + `docs/design/ka3-ka4-native-file-front-door.md`.
+  KA-4 is the remaining architectural-purity cleanup (sub-flips KA-4a/KA-4b):
+  retire OTP's `kernel_sup` `{file_server, start_link, []}` boot child + the
+  interp's `dispatch_file_bif` whole-file intercept together so the native host
+  is the one front door. HIGH risk for LOW value at v0.6 -- the daemon install is
+  a no-collide guard today (native host installs ONLY when `file_server_2` is
+  unbound), so there is no correctness gap, only a double path; gated on the perf
+  bar measuring the double-path cost. NOTE: `file:get_cwd/0`, `file:read_file/1`,
+  etc. are intercepted natively by `dispatch_file_bif` and never reach
+  `file_server_2`.
 - **`global:trans`-serialised concurrent multi-app takeover races.** The
   deeper rolling upgrade across 3 nodes + net partition + heal needs
   cluster-wide `global:trans` serialisation. A future `global`-host (C10)
@@ -1356,34 +1339,10 @@ could not touch); each carries its OTP citation, fix location, and decision inli
 
 ### BEAM-compat divergences (v0.6-IN)
 
-- **`fun erlang:halt/0` via a native HO BIF skips the flush-drain.** A
-  `fun erlang:halt/0` dispatched by a *native* HO BIF (e.g.
-  `lists:foreach(fun erlang:halt/0, [x])`) reaches `apply_fun_inner`'s static-BIF
-  arm, which takes the immediate `process::exit` body instead of arming the
-  flush-drain. Add a `halt` flush-drain pre-check to the external-fun arm (mirror
-  `try_arm_halt_via_apply`; `apply_fun_inner` already threads `ProcessBifCtx`).
-  Unusual path; low priority.
-- **`*_existing_atom` `.beam` end-to-end differential to add.** The
-  `badarg`-on-absent behaviour is covered by constructed-input unit tests; the
-  residual is a faithful end-to-end `.beam` differential (a literal atom present in
-  the same module -> `list_to_existing_atom` succeeds) in the `dreamvm` integration
-  crate -- the convenience `Vm::run_scheduled` harness builds a fresh atom table
-  that does not share the loader's literals, so it cannot exercise the
-  literal-present case.
-- **Daemon banner residual:** `NodeTerminated` in `daemon_cmd.rs` drive
-  thread uses raw `eprintln!` (not `daemon_enote!`) -- a crash path that
-  should be gated on shell mode.
 - **Workspace Cargo version is stale (0.4.0).** Leaks into
   `system_version`, the CLI boot/daemon banners, and the CBOR crashdump
   header. Bump `Cargo.toml workspace.package.version` when v0.6
   versioning is decided; the strings self-heal.
-- **Dynamic-apply dispatch consolidation -- Steps 3-4 residual (`dreamvm-interp`).**
-  Two narrow follow-ups remain on the consolidated `dispatch_resolved_mfa`
-  choke-point: (Step 3) the HO-BIF top-level-tail-call `UnsupportedInstruction` arm
-  -- a pathological edge (a bare HO BIF tail-called as a process's whole body),
-  build on the existing `APPLY_FUN_TAIL_RETURN` frame; (Step 4) harden the
-  `apply_fun_interp_fault` cold path to a typed `system_limit` (the fabricated
-  `apply_fun_interp_fault:*` atom is a silent-divergence smell). Both non-blocking.
 - **Distributed-spawn name/alias exit 2-node daemon differential.** Add a live
   `erl -name` peer doing `exit({global,Name},R)` / `exit(Alias,R)` / `demonitor`
   into a DREAM `-sname` daemon, asserting DREAM matches C BEAM (needs the
@@ -1506,11 +1465,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   whitespace canonicalisation (the soak harnesses strip whitespace before
   diffing). Promote if a byte-exact `dream run` CLI-output differential is ever
   wanted. `crates/dreamvm-cli` (the run-path term printer).
-### ERLY-OWNED (route to erly agent-pool)
-
-- **Loader accepts the OTP-20 legacy `Atom` chunk that C BEAM rejects.**
-  `erly-beam-format::iff.rs::select_atom_chunk` falls back to the latin-1 `Atom`
-  chunk; C BEAM rejects with `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`.
 # Cross-cutting design observations
 
 - **Opcode coverage at 91.7% (132 active; 11 unsupported).** The
@@ -1872,24 +1826,11 @@ to `~/projects/erly` -- a broken erly main breaks every DREAM build.
     path exists but is unreached (write.rs: "No consumer wires `+pc unicode`").
     RESIDUAL = thread a `PrintableRange::Unicode` selector from a DREAM `+pc unicode`
     flag into `print_single_line`. M/S, erly API tweak + DREAM flag consume.
-  - **Obsolete `Atom`-chunk signal** -- `erly-beam-format::iff::decode_atom_table`
-    (silently falls back to the legacy latin-1 `Atom` chunk; surface it as a
-    `BeamError`/enum-flag so the DREAM loader can reject like C BEAM
-    `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`). S/S.
 - **Wave 3 (ownership/API design, then mechanical DREAM swap):**
   - **`erly-crashdump` public `CrashDump` builder** -- add an owned/builder
     constructor (today reader-output-only via `from_bytes`), then DREAM swaps
     `dreamvm-logging::emit_text` -> `erly-crashdump-encode` (fence guards
     non-regression). M (the lifetime/ownership design is the work; 1.0 candidate).
-- **Wave 4 (the seam -- design-first):**
-  - **`file_io_server` device `get_until`** -- `erly-file-host-core::device::io_request`
-    has no `get_until` arm; it needs to APPLY an Erlang `{Mod,Fun,Args}` tokenizer,
-    which the sans-io device cannot do -> add a request/response shape that
-    SURFACES the tokenizer-MFA + buffered data to DREAM to apply via interp.
-    HIGHEST DREAM-value (the Chain-A native-host front-door blocker; retires the
-    OTP `file_server` boot child + `dispatch_file_bif` intercept) at HIGHEST
-    risk. L, coordinated erly+DREAM, design pass first.
-
 **NOT erly-side work (don't redo):** `rpc:call/4`/`:erpc` (erly state machine
 already done; DREAM wires `erly-rpc-tokio` into `dreamvm-distribution`); the
 profiling collectors (`fprof`/`eprof`/`msacc`/`cprof`/`cover` crates already
