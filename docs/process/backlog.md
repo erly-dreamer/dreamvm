@@ -484,17 +484,14 @@ remaining work items.
 
 ## Stdlib BIFs
 
-- **2026-06-19 differential-sweep residuals (promote-per-consumer).** Residual
-  gaps each degrade honestly (notsup/badarg, never a silent wrong answer):
-  - **`code:which(M)` for genuinely-preloaded modules** returns a disk path,
-    not the atom `preloaded` -- DREAM loads its "preloaded" set from real
-    `.beam` files (no in-emulator blob). Substrate distinction, not a code-server
-    bug. Also `code:M(NonAtom)` returns `badarg` where OTP raises
-    `function_clause` (OTP's `code.erl` wrapper carries `when is_atom(M)`
-    guards; DREAM has no Erlang wrapper layer) -- a principled wrapper-layer gap.
-  - **json atom-keyed map encode order** follows DREAM's term order, not OTP's
-    non-portable atom-table-index order (pinned as `known_divergence`; binary-
-    and integer-keyed maps -- the real-world JSON case -- match byte-for-byte).
+- **2026-06-19 differential-sweep residual (promote-per-consumer).** Degrades
+  honestly (never a silent wrong answer): **json atom-keyed map encode order**
+  follows DREAM's term order, not OTP's non-portable atom-table-index order
+  (pinned as `known_divergence`; binary- and integer-keyed maps -- the real-world
+  JSON case -- match byte-for-byte).
+- **`code:module_status([M])` list form unimplemented.** Scalar
+  `module_status(M)` matches OTP; the list form (OTP returns a per-module result
+  list) returns `badarg` for a list arg. Tiny; promote per consumer.
 - **Map iteration order in `~p` / `maps:to_list` / `maps:keys` is NOT a
   BEAM-compat bug (do not chase).** DREAM iterates maps in stable term-sorted
   order; C BEAM iterates in an internal order driven by the runtime's own
