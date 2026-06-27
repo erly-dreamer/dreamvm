@@ -721,18 +721,24 @@ impl Scheduler {
 
         // system_profile(runnable_procs / scheduler) schedule-IN hook.
         //
-        // OTP emits `{profile, Pid, active, {M,F,A}|0, Ts}` when a process is
-        // scheduled in (`profile_runnable_proc(p, am_active)`,
-        // `erl_process.c:6992`/`7104`) and `{profile, scheduler, Id, active,
-        // ActiveCount, Ts}` when the scheduler picks up work
-        // (`profile_scheduler(_, am_active)`, `erl_process.c:8102`). DREAM is
-        // single-scheduler: the slot boundary IS the schedule-in point, and the
-        // active scheduler count is 1 while a slot runs. Computed here while
-        // `task` is still borrowed; the `where` MFA is an owned Term so the emit
-        // (which borrows `self.table`, disjoint from `self.pool`) is valid. The
-        // `runnable_procs` check is gated on a registered profiler so the hot
-        // path is free.
-        if dreamvm_bif_erlang::system_profile::runnable_procs_active() {
+        // OTP emits `{profile, Pid, active, {M,F,A}|0, Ts}` when a process
+        // *becomes runnable* from a non-runnable state -- a previously-inactive
+        // process being added to the run queue (`profile_runnable_proc(p,
+        // am_active)` fires only when `(n & SUSPENDED|ACTIVE) == ACTIVE` while
+        // the prior state was not, `erl_process.c:6981`/`7104`). It does NOT
+        // fire on every scheduler context switch: a process that exhausts its
+        // reduction budget and is re-enqueued stays runnable and emits nothing.
+        //
+        // DREAM detects that edge with `Task::profile_runnable`: emit `active`
+        // (and arm the flag) only when this process runs while NOT already
+        // counted active. A reduction-yield re-enqueue leaves the flag set
+        // (cleared only at the schedule-OUT non-runnable transition below), so
+        // the second and later slots of a multi-slot run emit nothing -- one
+        // active per true wake, matching OTP. Computed while `task` is still
+        // borrowed; the `where` MFA is an owned Term so the emit (which borrows
+        // `self.table`, disjoint from `self.pool`) is valid. Gated on a
+        // registered `runnable_procs` profiler, so the hot path pays nothing.
+        if dreamvm_bif_erlang::system_profile::runnable_procs_active() && !task.profile_runnable {
             let module = task
                 .interp
                 .dispatch_module
@@ -745,7 +751,13 @@ impl Scheduler {
                 "active",
                 where_term,
             );
+            task.profile_runnable = true;
         }
+        // NOTE: the per-slot scheduler active/inactive emit below is a known
+        // approximation -- OTP fires `profile_scheduler` when a scheduler THREAD
+        // sleeps on an empty run queue / wakes (`erl_process.c:7863`/`8102`),
+        // not per process slot. Correcting it needs the daemon park/wake seam +
+        // an N=CPU active-scheduler count; tracked separately. Left as-is here.
         dreamvm_bif_erlang::system_profile::emit_scheduler(
             &mut self.table,
             self.id.get(),
@@ -1058,32 +1070,47 @@ impl Scheduler {
         // system_profile(runnable_procs / scheduler) schedule-OUT hook.
         //
         // Paired with the schedule-IN emit above: `{profile, Pid, inactive,
-        // {M,F,A}|0, Ts}` when the process is scheduled out
-        // (`profile_runnable_proc(p, am_inactive)`, `erl_process.c:6817`/`7294`)
-        // and `{profile, scheduler, Id, inactive, 0, Ts}` when the scheduler
-        // releases the slot (`profile_scheduler(_, am_inactive)`,
-        // `erl_process.c:7863`). The MFA is the function the process is suspended
-        // at this slot end. The PCB is still live here (exit_process runs later
-        // in the result match), so reading the IP is valid even for a process
-        // that finished its work this slot.
+        // {M,F,A}|0, Ts}` when the process *leaves the run queue* for a
+        // non-runnable state (`profile_runnable_proc(p, am_inactive)`,
+        // `erl_process.c:6817`/`7294`). OTP fires this only on the true
+        // runnable->non-runnable transition; a process that merely exhausted its
+        // reduction budget stays runnable and emits nothing.
+        //
+        // DREAM's non-runnable outcomes are everything EXCEPT a reduction-
+        // exhaustion `Yielded` (which re-enqueues the process Runnable): parked
+        // on receive (`WaitingForMessage` / `WaitingForTimeout`), trapped
+        // (`Trapped` / `ApplyFunRequested` -> `TrapWaiting`), or terminating
+        // (`Ok` return / uncaught `Exception`). So emit `inactive` -- and clear
+        // the `profile_runnable` edge flag -- exactly when the slot did NOT end
+        // on a `Yielded`, and only if the process was counted active (the flag
+        // is set, paired with the schedule-IN `active`). The PCB / task is still
+        // live here (exit_process and remove_task run later in the result
+        // match), so reading the resume IP for the `where` MFA is valid even for
+        // a process that finished its work this slot.
         if dreamvm_bif_erlang::system_profile::runnable_procs_active() {
-            let where_term = if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+            let stays_runnable = matches!(result, Err(InterpError::Yielded { .. }));
+            if !stays_runnable
+                && let Some(task) = self.pool.get_task_mut(&erl_pid)
+                && task.profile_runnable
+            {
+                task.profile_runnable = false;
                 let module = task
                     .interp
                     .dispatch_module
                     .as_deref()
                     .unwrap_or(&*task.module);
-                mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table)
-            } else {
-                atom_undefined_from_table(&self.env.atom_table)
-            };
-            dreamvm_bif_erlang::system_profile::emit_runnable_proc(
-                &mut self.table,
-                &erl_pid,
-                "inactive",
-                where_term,
-            );
+                let where_term = mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table);
+                dreamvm_bif_erlang::system_profile::emit_runnable_proc(
+                    &mut self.table,
+                    &erl_pid,
+                    "inactive",
+                    where_term,
+                );
+            }
         }
+        // NOTE: per-slot scheduler `inactive` -- same approximation as the
+        // schedule-IN `active` above; left as-is pending the daemon park/wake
+        // seam.
         dreamvm_bif_erlang::system_profile::emit_scheduler(
             &mut self.table,
             self.id.get(),

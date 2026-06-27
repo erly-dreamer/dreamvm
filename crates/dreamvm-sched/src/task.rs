@@ -95,6 +95,26 @@ pub struct Task<P: SchedulingPolicy> {
     /// target. A scheduler-side concept (the `Task` is the per-process scheduler
     /// record), so it lives here, not on the layer-6 `Process`.
     pub migrated_at_slot: Option<u64>,
+
+    /// `system_profile(runnable_procs)` activity state: `true` while this
+    /// process is counted as a runnable ("active") process by the profiler.
+    ///
+    /// OTP emits a `{profile, Pid, active|inactive, ...}` message only at a
+    /// true runnable<->non-runnable transition, NOT on every scheduler context
+    /// switch (`profile_runnable_proc`, `erl_process.c`). This flag is the
+    /// edge detector: the scheduler emits `active` (and sets it true) when a
+    /// process runs while the flag is false, and `inactive` (and clears it)
+    /// when a process leaves a slot for a non-runnable state (parked on
+    /// receive, trapped, or exiting -- anything but a reduction-exhaustion
+    /// `Yielded`, which stays runnable). A reduction yield re-enqueues the
+    /// process with the flag still set, so no spurious pair is emitted.
+    ///
+    /// Touched only while a profiler with `runnable_procs` is registered (the
+    /// emit sites are gated on `system_profile::runnable_procs_active()`), so
+    /// the common no-profiler path never reads or writes it -- zero hot-path
+    /// cost when profiling is off. A scheduler-side concept, so it lives on
+    /// the `Task`, not the layer-6 `Process`.
+    pub(crate) profile_runnable: bool,
 }
 
 impl<P: SchedulingPolicy> Task<P> {
@@ -123,6 +143,7 @@ impl<P: SchedulingPolicy> Task<P> {
             entry_fn,
             priority,
             migrated_at_slot: None,
+            profile_runnable: false,
         }
     }
 }

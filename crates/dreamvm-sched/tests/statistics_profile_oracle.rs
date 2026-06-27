@@ -264,3 +264,75 @@ fn system_profile_runnable_procs_emits_profile_5_tuple() {
         ),
     }
 }
+
+// ---------------------------------------------------------------------------
+// system_profile([runnable_procs]) activity transitions -- transition-faithful
+//
+// OTP emits a runnable_procs profile message only at a true runnable<->non-
+// runnable state transition (`profile_runnable_proc(p, am_active|am_inactive)`
+// at `erl_process.c`: active fires when a previously-inactive process becomes
+// runnable; inactive when a runnable process leaves the run queue). It does
+// NOT fire on every scheduler context switch: a CPU-bound process that spans
+// many slots stays runnable, so it goes `active` exactly once (at spawn), not
+// once per slot.
+//
+// The discriminator is the ACTIVE count, which is decided by the worker's true
+// runnable transitions and is race-free (unlike the exit `inactive`, which is
+// emitted as the process dies and races with teardown collection). Captured
+// against OTP 29.0.1:
+//   cpu_runnable_counts/0   -> {Active=1, Inactive=0|1}
+//   block_runnable_counts/0 -> {Active=2, Inactive>=1}
+// ---------------------------------------------------------------------------
+
+/// Decode a `{Active, Inactive}` integer 2-tuple into a pair of counts.
+fn count_pair(term: &Term) -> (i64, i64) {
+    match term.view() {
+        ReprView::Tuple(e) if e.len() == 2 => (
+            expect_non_neg_int(&e[0], "active count"),
+            expect_non_neg_int(&e[1], "inactive count"),
+        ),
+        other => panic!("expected {{Active, Inactive}} 2-tuple, got: {other:?}"),
+    }
+}
+
+/// A CPU-bound worker that spans many scheduler slots but never blocks goes
+/// `active` exactly ONCE (the spawn transition into the run queue). DREAM
+/// emitting an `active` per slot boundary is the divergence this pins. The
+/// active count is exact and race-free; the lone `inactive` (process exit) may
+/// or may not be collected before the worker's `DOWN`, so it is bounded, not
+/// fixed.
+#[test]
+fn system_profile_runnable_procs_cpu_worker_one_active() {
+    let (active, inactive) = count_pair(&run_probe("cpu_runnable_counts"));
+    assert_eq!(
+        active, 1,
+        "a CPU-bound worker spanning many slots must go `active` exactly once \
+         (OTP fires runnable_procs at true runnable<->non-runnable transitions, \
+         not per scheduler slot); got active={active}"
+    );
+    assert!(
+        inactive <= 1,
+        "the only `inactive` is the worker's exit; got inactive={inactive}"
+    );
+}
+
+/// A worker that blocks on `receive`, is woken, runs across many slots, and
+/// exits crosses INTO the run queue exactly twice: spawn and wake. So it goes
+/// `active` exactly twice and `inactive` at least once (the block). A per-slot
+/// emitter would inflate the active count past 2 (the post-wake burn would add
+/// one active per slot).
+#[test]
+fn system_profile_runnable_procs_blocking_worker_two_actives() {
+    let (active, inactive) = count_pair(&run_probe("block_runnable_counts"));
+    assert_eq!(
+        active, 2,
+        "a worker that blocks then is woken must go `active` exactly twice \
+         (spawn + wake), regardless of how many slots its post-wake burn spans; \
+         got active={active}"
+    );
+    assert!(
+        inactive >= 1,
+        "the worker blocks on receive at least once, so it must go `inactive` \
+         at least once; got inactive={inactive}"
+    );
+}
