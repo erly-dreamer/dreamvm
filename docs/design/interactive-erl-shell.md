@@ -22,45 +22,38 @@ This also unlocks `dreamvm-cli` consumers' Phoenix dev story: `iex
 -S mix phx.server` against a DREAM runtime, which is the next loop
 target after this lands.
 
-## Current state of the prim_tty surface
+## Status -- REALIZED
 
-The `dispatch_table.rs` registry has exactly one live `prim_tty` BIF:
-`isatty/1` (`io_format.rs`). Everything else routes through one of
-three failure modes:
+This design is SHIPPED. Phase 1 + Phase 2 of the `prim_tty` NIF surface
+live in `crates/dreamvm-bif-erlang/src/prim_tty.rs` (~20 real `#[bif]`
+NIFs incl. the terminfo set via the pure-Rust `terminfo` crate); the
+boot-lift is wired (`init_get_argument_answer` returns `error` for
+`init:get_argument(user)` under the interactive-shell flag so
+`user_sup` falls through to `{user_drv, start, []}`); and OTP's real
+`user_drv`/`group`/`edlin`/`edlin_expand`/`group_history`/`shell` run
+unchanged on top of it. `dream erl`/`dream iex` give a line-edited
+REPL. Differential coverage lives in `crates/dreamvm-cli/tests/`
+(ctrl-C BREAK menu, TAB completion + paged listing, ONLCR, smoke).
 
-1. **`load/0`** -- intercepted in `runtime_code_loading.rs::load_nif`:
-   returns `{error, {load, not_supported}}` which `prim_tty:load/0`
-   collapses to `ok` via its `case` on `{error,{reload,_}}`. The
-   `case_clause` is silently swallowed because the auto-loader runs
-   inside `try_intercept_standard_error`. So `load/0` is effectively
-   a no-op.
+The sections below are retained as the how-it-works reference: the OTP
+boot-flow trace, the NIF-surface table, and the implementation strategy
+all describe the realized stack accurately. Open residuals (edit-chord
+differential coverage, job-control verification, `wcwidth` width
+tables, `wcswidth/1` arg-shape) are tracked in `docs/process/backlog.md`
+under the interactive `user_drv`/`group` entry.
 
-2. **Anything called from `prim_tty.beam` bytecode** (`init/1`,
-   `handles/1`, `window_size/1`, `unicode/1`, `is_reader/2`,
-   `is_writer/2`, `disable_reader/1`, `enable_reader/1`, the reader
-   and writer loops) lowers fine -- those are pure Erlang functions
-   in `prim_tty.erl`. They become unreachable in practice because
-   their bodies *call the NIF stubs* (`tty_create/1`, `tty_init/2`,
-   `read_nif/3`, `write_nif/2`, `tty_window_size/1`, etc.) which
-   raise `error:undef` -- no BIF registered, no `nif_start`
-   substrate. Result: the first time anything touches `prim_tty:init/1`
-   the call stack unwinds with `undef` at the NIF-stub frame.
+## How the boot path reaches the real user_drv
 
-3. **`user_drv:start/0` therefore crashes immediately** with `undef`
-   inside `prim_tty:init/1`. DREAM's current escape hatch is to inject
-   `-user dreamvm_user_io` at `init_get_argument_answer` time so
-   `user_sup:check_flags/3` never tries to start `user_drv` in the
-   first place (`crates/dreamvm-interp/src/lib.rs`,
-   `init_get_argument_answer` + `inject_user_kernel_process_arg`).
-   `dreamvm_user_io` is a headless io_server that handles
-   `{io_request, ..., {put_chars,...}}` and `{get_line,...}` and forwards
-   stdout writes / stdin reads to the host directly.
-
-That last point is the substrate fork in the road. For the
-interactive shell DREAM does NOT want `dreamvm_user_io` -- it wants
-real `user_drv` running with real line editing. So the boot path has
-to learn a third mode: **"this DREAM is an interactive shell, start
-the real `user_drv` with the real `prim_tty` NIFs and let OTP run."**
+OTP's `user_sup:check_flags/3` falls through to `{user_drv, start, []}`
+only when `init:get_argument(user)` returns `error`. DREAM's headless
+mode injects `-user dreamvm_user_io` so the non-interactive io_server
+(`crates/dreamvm-sched/sources/dreamvm_user_io.erl`) handles
+`{io_request, ..., {put_chars,...}}` / `{get_line,...}` and forwards to
+the host directly. The interactive mode is the fork in the road: the
+`dream erl`/`--shell` CLI sets an interactive-shell flag, and
+`init_get_argument_answer` (`crates/dreamvm-interp/src/lib.rs`) then
+returns `error` for `user`, so `user_sup` starts the REAL `user_drv`
+with the REAL `prim_tty` NIFs and OTP's line editor runs.
 
 ## OTP boot flow on the local client side
 

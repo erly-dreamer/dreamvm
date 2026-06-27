@@ -1002,12 +1002,20 @@ Items the design deliberately does NOT own (kept here):
 - **`logger_std_h` + `logger_olp` substrate** -- allow OTP's
   default handler to run. Requires `logger_sup` + `logger_olp` as
   real supervised kernel processes (Chain A).
-- **`user_drv` + `group` full interactive stack.** The io_server protocol phases
-  (user registration, sync io_request round-trip, `io:get_line`/`get_chars`,
-  `-remsh` passthrough) and a minimal headless `user_drv`-shaped responder are in;
-  the remaining deep work is the FULL interactive `user_drv` gen_statem + tty
-  line-editor / job-control stack (a genuine `prim_tty`-backed REPL on a real tty),
-  which rides the interactive-shell arc in plan.md. Largest daily-ops pain.
+- **Interactive `user_drv`/`group` residual coverage + job control.** OTP's real
+  `user_drv`/`group`/`edlin`/`shell` run on the `prim_tty` NIF surface
+  (`dreamvm-bif-erlang/src/prim_tty.rs`); the REPL has pty/pipe differentials
+  (ctrl-C break, TAB completion/listing, ONLCR, smoke). OPEN: (1) no differential
+  pins the core edlin EDIT chords (cursor Ctrl-A/E/B/F, history Ctrl-P/N/R, kill-yank
+  Ctrl-K/Y/W, delete) -- the OTP code runs but is unproven by a differential; (2) job
+  control UNVERIFIED (not known-broken): `^G` multi-shell, Ctrl-Z suspend/resume
+  (SIGTSTP/SIGCONT), SIGWINCH resize -- the cli does not explicitly forward those
+  signals and `prim_tty_sighandler` reachability is unconfirmed; (3) coarse `wcwidth`
+  tables (ASCII + common CJK only; emoji/combining columns wrong) -- pull
+  `unicode-width` when a differential surfaces a wide-glyph misalignment;
+  (4) `prim_tty:wcswidth/1` arg-shape differs from OTP (codepoint-int list vs OTP's
+  4-byte-LE wchar_t binary) -- off all boot paths; fixing it breaks DREAM callers,
+  deferred.
 - **ERTS break-menu (Ctrl+C) state-access info keys -- needs a VM-introspection
   seam.** The BREAK menu + exit/resume keys (`a`/`q`/`*`/`A`/`c`) and `v` (emulator
   version) are wired. RESIDUAL: the state-access keys `p` (proc info), `i` (system

@@ -323,7 +323,7 @@ double-fix). `[*]` = a code lane is already in flight.
 1. Chain A `file_server_2` sole front door (erly `get_until` + retire intercept) -- [ERLY+ACC | L] -- `## Application / OTP`
 2. Phoenix.Tracker.Shard 3-daemon noproc race -- [ACC | L] -- `## pg`
 3. Minor/major-GC young/old-limit runaway (latent) -- [CT | L] -- `## GC + reduction model`
-4. user_drv + group full interactive stack -- [ACC | L] -- `## Observability / introspection`
+4. user_drv interactive edit-chord differential + job-control verify `[*]` -- [ACC | S] -- `## Observability / introspection` -- stack SHIPPED (OTP user_drv/group/edlin on the prim_tty NIF surface); residual coverage only, no longer headline-gating
 5. rpc:call/4 end-to-end + dist group-leader I/O routing -- [ERLY+ACC | L] -- `## Distribution`
 
 ### T2 -- substantial, mostly CT
