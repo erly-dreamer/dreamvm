@@ -840,15 +840,19 @@ the open work is the boot/dispatch perf wall and the P1/P2 ops chunks:
   Closing it un-ignores `dream_elixir_io_puts_matches_system` and unblocks
   `iex -S mix` / `mix test` / `mix release`. See the v0.6-CONTINGENT dispatch
   entries + `docs/process/rebar3-empirical-investigation.md`.
-- **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
-  + erlexec-arity table (**spec'd -- see
-  `docs/design/compat-binary-install-and-arity.md`**: the per-flag arity
-  table from `erlexec.c` that fixes the `-env FOO -noshell` divergence via
-  a positional value-grouping scan; the `$ROOT`-shaped install +
-  `which erl` -> `dream` symlink decision; the busybox basename dispatch +
-  asdf/mise plugin (kerl out); chunks CB-4a arity table -> CB-4b install
-  layout -> CB-4c symlink wiring, CB-4d `erts-<vsn>` shim CONTINGENT) ->
-  CB-6 `erl_call` subcommand (over `erly-rpc-tokio`).
+- **P1 dist/ops:** CB-4 drop-in basename-dispatch + erlexec arity/flag fidelity
+  is DONE (CB-4a positional erlexec-arity scan, CB-4c basename dispatch for all 10
+  frontends + `dreamvm link` relative symlinks, CB-4f flag-support classifier --
+  all in `dreamvm-cli`, differential-tested vs OTP 29.0.1). REMAINING is the
+  non-v0.6 packaging tail: **CB-4b** (FHS/`$ROOT` install layout -- DE-EMPHASISED;
+  a test PATH dir suffices for validation, a real installer is packaging) and
+  **CB-4d** (`erts-<vsn>` shim -- CONTINGENT). Plus **CB-6** `erl_call` subcommand
+  (over `erly-rpc-tokio` -- ERLY). (One benign out-of-spec-table residual: the
+  broader `+s*/+h*/+r*/+z* <val>` / `+pc`/`+pad`/`+c true` families consume a token
+  in `erlexec` but the shim's positional scan treats them as arity-0 -- shell-
+  decision-neutral + classifier-neutral since their values are bare words, and the
+  actual VM-flag application is delegated to `dreamvm_config::parse_vm_flags`; widen
+  the spec's `+` table only for completeness if a consumer needs it.)
 - **P2 contingent / own sub-design:** CB-7 `heart` native helper, CB-8
   `run_erl`/`to_erl` (both CONTINGENT), CB-9 `dialyzer`/`typer` residual
   (own sub-design `docs/design/dialyzer-typer-compat.md`: the launcher +
