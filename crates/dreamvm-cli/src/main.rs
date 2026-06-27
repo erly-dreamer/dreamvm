@@ -1483,7 +1483,10 @@ fn parse_tuple(
 // The hand-rolled `format_term` / `format_atom_name` / `format_list` trio
 // was removed at v0.4 G2-prep when `impl Display for Term` landed in
 // `dreamvm-term`. `dreamvm::Term` now directly implements `Display` using
-// OTP's `io_lib:format("~p", [T])` semantics; callers use `{result}`.
+// OTP's `~p` term *grammar* (atom quoting, list / tuple / string rendering);
+// callers use `{result}`. It is flat single-line output -- it does not
+// reproduce `~p`'s column-80 line-wrap + structure indentation, which is the
+// io_lib_pretty pretty-printer, not part of the term grammar.
 
 // ---------------------------------------------------------------------------
 // cmd_run
@@ -1708,9 +1711,10 @@ fn cmd_run(
     // run subcommand, which must support process-bearing modules.
     match vm.run_scheduled(&module, &function, &args) {
         Ok(result) => {
-            // Term::Display matches OTP's io_lib:format("~p", [T]) output.
-            // The atom name is embedded in each AtomIndex directly, so no
-            // atom table lookup is needed at display time.
+            // Term::Display renders OTP's `~p` term grammar, flat on a single
+            // line (no `io_lib_pretty` column-80 wrap). The atom name is
+            // embedded in each AtomIndex directly, so no atom table lookup is
+            // needed at display time.
             println!("{result}");
             ExitCode::from(EXIT_SUCCESS)
         }
