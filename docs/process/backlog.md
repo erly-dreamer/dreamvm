@@ -1178,9 +1178,12 @@ across other clusters. This section names them as a coherent set.
   further); meanwhile re-run any empty-output victim in isolation to confirm. NOTE:
   the acceptance/liveview gate itself WORKS on a clean env (liveview_wire / cluster /
   multi_peer_remote_monitor / mnesia_dist all green serialized) -- validate
-  daemon/acceptance changes serialized on a clean env, NOT under parallel load. The
-  remaining liveview gap is `liveview_deep_wire`'s 3 push_event/server-push-diff
-  tests timing out waiting for a WS frame.
+  daemon/acceptance changes serialized on a clean env, NOT under parallel load.
+  (`liveview_deep_wire` is now wired into the `just acceptance` recipe with a
+  per-run fixture recompile, so a stale gitignored `_build` beam can no longer make
+  the harness serve old code -- the earlier 3 deep_wire push_event timeouts were
+  exactly that, a 12-day-stale fixture, NOT a VM gap; push_event/server-push is
+  byte-correct.)
 - **`loom` concurrency harnesses.** The full list and per-chunk
   mapping is governed by ADR 0014 / `multi-scheduler-runtime.md`
   ("loom concurrency-test DoD"): cross-scheduler MPSC inbox (FIFO +
