@@ -309,6 +309,91 @@ dev-tool usability floor note.
 3. **Push both mains** (DREAM + erly), respecting the erly/DREAM
    atomic-landing discipline for any trait-shape commit.
 
+## v0.6-IN worklist (ranked)
+
+The parallel-fan-out driver. Ranked biggest/hardest first. This is an INDEX --
+full detail lives in `backlog.md` at the named section anchor (no duplicated
+descriptions). Gate: **CT** = `cargo test --workspace` (+`cbeam_peer`); **ACC** =
+`just acceptance` / 2-node-daemon / liveview; **ERLY** = erly worktree; **DOCS**.
+Effort: S/M/L/XL. Every lane writes a FAILING-FIRST test and confirms it fails on
+origin before fixing (a passing failing-first = already-fixed -> groom, don't
+double-fix). `[*]` = a code lane is already in flight.
+
+### T1 -- keystones (gate the headline)
+1. Chain A `file_server_2` sole front door (erly `get_until` + retire intercept) -- [ERLY+ACC | L] -- `## Application / OTP`
+2. Phoenix.Tracker.Shard 3-daemon noproc race -- [ACC | L] -- `## pg`
+3. Minor/major-GC young/old-limit runaway (latent) -- [CT | L] -- `## GC + reduction model`
+4. user_drv + group full interactive stack -- [ACC | L] -- `## Observability / introspection`
+5. rpc:call/4 end-to-end + dist group-leader I/O routing -- [ERLY+ACC | L] -- `## Distribution`
+
+### T2 -- substantial, mostly CT
+6. pg per-scope host-isolation BIF-dispatch wiring -- [CT/ACC | M] -- `### BEAM-compat divergences`
+7. magic-ref N5 (is_reference for compiled-MS/re/binary patterns) -- [CT | M] -- `## Term representation`
+8. native-record repr (`Repr::NativeRecord`) + put_record/6 -- [CT | XL, trigger-gated] -- `# Concrete v0.6-IN`
+9. inet recv packet named modes / `{mode,list}` / active delivery `[*]` -- [CT | M] -- `### BEAM-compat divergences`
+10. loom concurrency harnesses (ADR 0014 DoD) -- [CT | L] -- `# Test infrastructure`
+11. code-server boot-preloaded protocol registry `[*]` -- [CT | M] -- `## Code loading`
+12. logger_std_h size-rotation gap -- [CT | M] -- `## Observability / introspection`
+
+### T3 -- 2-node / cluster difftests to add (ACC)
+13. ClusterLab `NodeKind::CBeam` peer path (enables 14/15) -- [ACC | M] -- `## Distribution`
+14. cross-node `{alias,demonitor}` 2-node differential -- [ACC | M] -- `## Distribution`
+15. distributed-spawn name/alias exit 2-node differential -- [ACC | M] -- `### BEAM-compat divergences`
+16. ranch echo round-trip (after Chain A) -- [ACC | M] -- `## Network / TLS`
+17. pg dist-acceptor-wire oracle + `Signal::Down` cleanup -- [ACC/CT | M] -- `## pg`
+18. LiveDashboard OS-data web-boot smoke -- [ACC | M] -- `## Observability / introspection`
+
+### T4 -- medium code/wire (CT)
+19. pg demonitor/2 self-mailbox flush -- [CT | M] -- `### BEAM-compat divergences`
+20. export dual-source-of-truth (`function_exported/3`) -- [CT | M] -- `### BEAM-compat divergences`
+21. process-flags stored-but-ignored audit -- [CT | M] -- `## Process model + signals`
+22. fprof `return_to`/`{cp}` + IP-tracer port wiring -- [CT/ACC | M] -- `## BIF surface gap-fill` / `## Observability / introspection`
+23. system_profile event hook points -- [CT | M] -- `## Production monitor hooks`
+24. zlib:deflateParams/3 stream continuity -- [CT | M] -- `### Stdlib coverage gaps`
+25. native coverage BIFs (`code:coverage_*`) -- [CT | M] -- `## Stdlib BIFs`
+26. `.erlang` startup file (Chain C) -- [ACC | M] -- `## Compat-binary tree`
+27. code_change/3 in hot reload -- [CT | M] -- `## Application / OTP`
+28. rex gen_server auto-start on dist boot -- [ACC | S/M] -- `## Compat-binary tree`
+29. ERTS break-menu info keys -- [CT | S/M] -- `## Observability / introspection`
+30. mix test meck/`code:load_binary` + telemetry -- [ACC | M] -- `# Migration documentation`
+31. erts_debug:flat_size big-map HAMT residual -- [CT | M] -- `## Term representation`
+32. allocation-pressure per-BIF GC budget -- [CT | M] -- `## GC + reduction model`
+
+### T5 -- small / cleanup (CT), parallel filler
+33. fun `erlang:halt/0` via native HO BIF flush-drain -- [CT | S] -- `### BEAM-compat divergences`
+34. `*_existing_atom` `.beam` end-to-end differential -- [CT | S/M] -- `### BEAM-compat divergences`
+35. dynamic-apply Steps 3-4 residual -- [CT | S] -- `### BEAM-compat divergences`
+36. inet strict-unknown-option flip -- [ACC | S] -- `### BEAM-compat divergences`
+37. inet `+fnl`/`+fnu`/`+fna` warning-mode suffix -- [CT | S] -- `### BEAM-compat divergences`
+38. re `{offset,N}` option -- [CT | S] -- `### Stdlib coverage gaps`
+39. process_flag(error_handler) Elixir coverage -- [CT | S/M] -- `## Process model + signals`
+40. old-gen initial capacity (BEAM starts at 0) -- [CT | S] -- `## Arena`
+41. dispatch-trace consolidating helper -- [CT | S] -- `## Observability / introspection`
+42. crash-report stacktrace depth/shape (investigate) -- [CT | S] -- `## Observability / introspection`
+43. -eval/escript boot-tail stacktrace fidelity -- [CT | M] -- `## Observability / introspection`
+44. retire put_chars/setopts/getopts intercepts -- [CT | S] -- `## Stdlib BIFs`
+45. daemon banner `NodeTerminated` eprintln gating -- [CT | S] -- `### BEAM-compat divergences`
+46. workspace Cargo version 0.4.0 bump -- [CT | S] -- `### BEAM-compat divergences`
+47. bindings-aware oracle assertion + centralize test-fixtures dep -- [CT | S] -- `### Test-infra + oracle discipline`
+48. sequential_trace_token live 5-tuple -- [CT | L] -- `## Process model + signals`
+49. SASL reports + logger_olp full smoke (Chain A) -- [ACC | M] -- `## Observability / introspection`
+50. reconnect backoff for `reconnect_dropped` -- [CT | S] -- `## Distribution`
+
+### Fan-out grouping (non-conflicting lanes)
+- **dreamvm-gc/term**: 3, 7, 31, 32, 40 (term-rep #7 SERIALIZES -- one at a time)
+- **dreamvm-bif-inet/network**: 9, 16, 36, 37
+- **dreamvm-bif-pg/host-runtime**: 6, 17, 19 (+ #2 tracker = own hard lane)
+- **dreamvm-interp/sched (signals)**: 20, 21, 33, 34, 35, 41, 42, 48
+- **dreamvm-cli/boot (App/OTP)**: 11, 26, 27, 28, 29, 43, 45, 46
+- **observability/trace**: 12, 22, 23, 25
+- **distribution/cluster (ACC)**: 13 -> 14/15, 5
+- **erly worktrees**: 1 (`get_until`), 5 (rpc), 6 (cross-node scope tag)
+- **test-infra**: 10 (loom), 47
+
+Excluded (principled scope, NOT this worklist): the two scheduler run-queue
+ordering FIDELITY items, B1/`net_kernel` + mnesia oracle residuals, the liveview
+env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf tail.
+
 ## Last completed
 
 **`binary:replace/4` `{scope, {Pos, Len}}` option.** `binary:replace` raised

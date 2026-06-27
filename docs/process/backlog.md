@@ -13,8 +13,7 @@ and a REPORT not a gate; the dispatch closer (JIT), NIFs, and io_uring
 are v0.7. **v0.6 EXIT criterion (ADR 0020): ships when the OTP-parity
 backlog is empty + the multi-node Phoenix-LiveView demo is clean +
 the symlinked interfaces are drop-in + no open fidelity regressions +
-the state-residency experiment is resolved (gate-5 MET 2026-06-22 --
-landed, ~5% tight-loop win).** => this differential-parity
+the state-residency experiment is resolved (gate-5).** => this differential-parity
 backlog IS the v0.6 critical path. 1.0 follows v0.6 per ADR 0007. See
 `docs/design/02-roadmap.md`.
 
@@ -27,8 +26,7 @@ backlog IS the v0.6 critical path. 1.0 follows v0.6 per ADR 0007. See
 > **perceptible latency on real interactions** (ADR 0020) -- a REPORT, not a
 > gate -- measured on the Phase-0.5 application rig (which already passes on
 > the real-app classes). The in-scope state-residency dispatch experiment
-> (gate-5) is RESOLVED -- landed 2026-06-22 with a ~5% tight-loop win, see the
-> `# Performance` section. The fidelity/perf line:
+> (gate-5) is resolved (see the `# Performance` section). The fidelity/perf line:
 > scheduling / ordering / latency-CORRECTNESS gaps stay v0.6 FIDELITY (they
 > violate "feels the same"); throughput ratios are v0.7. Analysis +
 > path-to-parity live in the OWNER crate docs (`dreamvm-interp.md`
@@ -134,66 +132,20 @@ and the explicit "do-not-consume" declarations), after the ADR-0020 pass:
 
 # v0.6-IN -- BEAM-compat parity
 
-> **TOP PRIORITY (2026-06-15): drop-in compat binaries.** Making `erl`,
-> `erlc`, `escript`, `elixir`, `iex`, `mix`, etc. real binaries on a user's
-> PATH that look + feel identical (same args/flags) is the lead
-> functional-parity goal -- it is what makes DREAM a *drop-in* and is the
-> gate to mix / rebar3 / Elixir dev-environment UX out of the box. The
-> launchers mostly exist (basename dispatch + parallel `dream <sub>` share
-> the same code; see `## Compat-binary tree` + `docs/design/
-> compat-binary-tree.md`). The remaining FUNCTIONAL work, promoted to the
-> front of the queue:
-> - **CB-4 basename-dispatch + flag fidelity (the drop-in BEHAVIOUR)**
->   (spec'd in `docs/design/compat-binary-install-and-arity.md`, using
->   CB-4a's arity-scan base). The goal is NOT that DREAM ships a system
->   installer. It is that `erl`/`erlc`/... **behave identically when
->   basename-invoked from a user's PATH** (correct argv[0] dispatch +
->   faithful args/flags). **CB-4a**, **CB-4c**, and **CB-4f** are landed.
->   The remaining drop-in blocker is the **CB-4u** usability floor below.
->   **CB-4b** (FHS/`$ROOT` system-install layout) is DE-EMPHASISED.
->   A test PATH dir suffices for validation; a real installer is packaging,
->   not a v0.6 goal.
-> - **CB-4u dev-tool USABILITY FLOOR (NOT deferred, rides with this
->   priority).** A compat binary that OOMs or hangs does not "work on
->   PATH". Distinguish two perf concerns: the Gate-2 *ratio* (within 1.5x
->   of C BEAM) is deferred polish; the *usability floor* (boot completes
->   in tolerable time + memory) is a functional prerequisite of the
->   drop-in goal and is NOT deferred.
->   **RE-MEASURED 2026-06-15 on current main (flip-ON default). Full
->   table + method in `docs/process/devtool-usability-2026-06-15.md`.**
->   The stale alarms are resolved:
->   - **Elixir OOM is STALE -- DROP THE ALARM.** `elixir -e
->     'IO.puts(:ok)'` completes in ~0.72s at ~436 MB RSS, exit 0. No
->     OOM, no blowup. The old "OOM under a 3 GB cap" was a stale
->     `ulimit`/cgroup cap, NOT a memory bug. There is no leak /
->     non-reclamation signal anywhere in the sweep. DREAM's footprint
->     is a flat ~190-470 MB/tool (~2.6-5x C BEAM), steady across repeats,
->     a static cost well inside the floor.
->   - **`rebar3 version` is now ~0.80s (was ~12s, ~15x faster), exit 0,
->     byte-identical output.** Non-issue.
->   - **`iex` now reaches and exits the IEx prompt path.** The hang was
->     an ordered-init-argument bug: `init:get_arguments/0` hid explicit
->     `-user elixir` and lost the source order that OTP `user_sup` uses
->     to decide whether `-noshell` or `-user` wins. `dream iex --version`
->     and `printf ':init.stop()\n' | dream iex` now exit 0.
->   USABLE today (fast, no OOM/hang, correct): `erl` boot (~0.49s),
->   `erlc` (~0.72s, `.beam` byte-identical), `escript` (~0.70s), `rebar3
->   version` (~0.80s), `rebar3 new lib` (~1.82s, all 6 files), `rebar3
->   compile` on the generated lib, `elixir -e`, `iex --version`, and
->   `dialyzer --version` (~0.65s).
->   No CB-4u usability-floor blocker is currently open from the latest
->   sweep. Newly surfaced compat-tool functional gaps still ride this
->   lane until the drop-in PATH story is ready.
->   dialyzer's erts-PLT full build remains the genuine per-instruction
->   cliff (known-glacial; a SUBSTRATE/ratio concern, not a usability-floor
->   question for `--version`, which passes). The irreducible "slower than
->   OTP" remainder is acceptable for v0.6 dev use; full speed = the JIT
->   (1.x). Goal: tools go from "barely runs / 12s" to "usable", NOT to
->   "as fast as OTP".
-> The Gate-2 *ratio* / fib-microbench / make-it-as-fast-as-C-BEAM work is
-> the SEPARATE DEFERRED concern -- see `# Performance (Gate-2) --
-> DEFERRED`. Do NOT couple the functional drop-in work to the ratio; DO
-> treat the usability floor (CB-4u) as part of it.
+> **TOP PRIORITY: drop-in compat binaries.** Making `erl`, `erlc`,
+> `escript`, `elixir`, `iex`, `mix`, etc. behave identically when
+> basename-invoked from a user's PATH (correct argv[0] dispatch + faithful
+> args/flags) is the lead functional-parity goal. Remaining work:
+> **CB-4 basename-dispatch + flag fidelity** (spec'd in
+> `docs/design/compat-binary-install-and-arity.md`). **CB-4b** (FHS/`$ROOT`
+> system-install layout) is DE-EMPHASISED -- a test PATH dir suffices for
+> validation; a real installer is packaging, not a v0.6 goal. The **CB-4u**
+> usability floor (boot completes in tolerable time + memory) is a
+> functional prerequisite of the drop-in goal -- distinct from the Gate-2
+> *ratio* (within 1.5x of C BEAM), which is deferred to v0.7. Newly-surfaced
+> compat-tool functional gaps ride this lane until the drop-in PATH story
+> is ready. dialyzer's erts-PLT full build remains a per-instruction cliff
+> (a substrate/ratio concern, not a `--version` usability-floor question).
 
 ## Phase 0.5 -- aggregate application latency gate (ADR 0019/0020)
 
@@ -210,12 +162,6 @@ and the explicit "do-not-consume" declarations), after the ADR-0020 pass:
 > regression on real interactions. Design + plan: the rig extends
 > `scripts/perf-phoenix-liveview-load.sh` + `crates/dreamvm-acceptance`.
 
-Prerequisites: BOTH HOLD (verified 2026-06-19). Phoenix.Tracker crash fixed
-(cross-module tail-HO-BIF closure dispatch; the map-comprehension hypothesis
-was exonerated). Multi-scheduler N>1 WS serving CORRECT -- but STATIC (R6
-socket-migration open, `dreamvm-sched.md`), so it does not scale under
-serving; `+S1` is the honest per-thread gate.
-
 Metric (decided, anti-cliff scope refined by ADR 0020): request-weighted
 GEOMETRIC mean of per-class ratios (`r_c` = DREAM/CBEAM p99-latency, or
 CBEAM/DREAM throughput for the saturation class). PASS = over the GATING
@@ -230,29 +176,9 @@ verdict. Attribution is portable in-VM counters
 identical on both VMs -- this host has no `perf`/`flamegraph`); an OS
 flamegraph is an opt-in `PERF=1` confirmation where the host permits.
 
-Rig SMOKE-VALIDATED end-to-end on the dev box (2026-06-19, light `+S1`
-single point): boots both VMs, drives all 5 classes 0-errors, emits the
-per-class table + verdict, exit-status correct. The first NOISY (not-the-gate)
-data point is directionally ADR-0019-consistent + encouraging: the realistic
-classes PASS (`http`/`/api/work` compute+GC+JSON+ETS = **0.968x, DREAM
-faster**; presence 1.44x; pingpong 1.71x) while only the dispatch-bound
-synthetic proxies breach the 3.0 cliff (saturation 44.5x, fanout 14x). This
-is the empirical hint that a realistic app may land far closer than the
-microbenches -- the quiet-box run is what decides it. Attribution is now wired
-to probe the LIVE workload VMs (DREAM via `cluster rpc`, C BEAM via `erl_call`,
-reductions + GC deltas around the load window), and the first live attribution
-LOCALIZES the cliff to DISPATCH: on the saturation/fanout basket DREAM did 16.1x
-the reductions (4.48B vs 278M) but only 0.01x the GC-words -- the residual is
-the interpreter dispatch loop, NOT GC (C4 already handles that), empirically
-corroborating ADR 0019. (DREAM scheduler-utilisation attribution reads `n/a` --
-`erlang:system_flag(scheduler_wall_time, true)` raises `badarg`; see the
-Observability gap.)
-
-Rig infrastructure: BUILT (the `/api/work` endpoint + its differential test,
-the `mixed`-mode load driver, the `scripts/perf-phase05-aggregate.sh`
-orchestrator + `phase05_attribution.escript` + the `phase05_verdict.py`
-geomean/3-condition math with a green offline self-test are all on `main`).
-Remaining work:
+Remaining work (the rig itself -- `/api/work` endpoint + differential test,
+`mixed`-mode load driver, `scripts/perf-phase05-aggregate.sh` +
+`phase05_attribution.escript` + `phase05_verdict.py` -- is on `main`):
 - [ ] **The quiesced-host run (the actual gate measurement).** Run
       `scripts/perf-phase05-aggregate.sh` on a dedicated quiet box (mise OTP +
       release `dreamvm-cli` + acceptance ebins) and write
@@ -294,41 +220,20 @@ socket migration (`dreamvm-sched.md`), not the JIT.
   inverse failure is the open **B-CT-TSSPIN** bug (test_server timetrap
   busy-spins instead of parking -- the CT MVP gate). See
   `docs/process/design-review-2026-06-15.md` #2.
-- **(v0.7 perf) Cross-table process migration mid-flight -- the parallelism residual
-  (ADR 0014 "After R6").** A *running* process is not migrated between
-  scheduler tables coherently: migrating a mid-flight I/O-bound process
-  (acceptor/handler) stalls its connection, so the serving daemon keeps
-  static placement (a process stays where it spawned). Consequence: at
-  `+S N` serving work concentrates on the scheduler the app booted on (no
-  cross-core spread), so the `+S32`-vs-`+S32` SATURATION ratio vs C BEAM
-  is ~56x (DREAM single-effective-scheduler vs C BEAM's 32) even though
-  serving is now correct. Closing this -- migrating a process WITHOUT
-  losing its in-flight async I/O, then re-enabling steal in the daemon --
-  is the headline Gate-2 parallelism lever -- BUT see the R6-increment-#2
-  finding below: cross-core placement yields NO throughput on the serving
-  workload (it is dispatch/copy-bound, not run-queue-bound), so this lever
-  is de-prioritised behind dispatch/codegen + per-proc footprint. The
-  `Stealer` seam (`PriorityQueue::stealers()` / `Pool::stealers()`) + the
-  override directory are in place. The remaining genuine blocker is NOT a
-  "socket-reader binding migration" primitive (sockets already follow the
-  process by residency -- see below) but (a) preserving a `TrapWaiting`
-  process's in-flight trap future across a move (ADR 0014 invariant #5,
-  "trap futures never cross schedulers") and (b) the spawn-time
-  migration-race fix below, plus the migration-FIFO-flush loom harness. Per
-  ADR 0014 this is the H6 port-migration follow-on (ports also pin to their
-  owner scheduler until it lands). See `multi-scheduler-runtime.md`
-  "After R6".
-  - **Spawn-placement balancing (M6) -- mechanism landed, daemon OFF, NO-WIN.**
-    Built (`Scheduler::set_spawn_placement_enabled` + round-robin in
-    `drain_spawn_intents`, proven by `tests/spawn_placement_balancing.rs`) but
-    does NOT help serving: M6-ON gives no throughput (the workload is dispatch/
-    copy-bound, not run-queue-bound) and a spawn-time migration RACE (link/
-    monitor/signal forwarding around the override-publish window, NOT a socket
-    sever -- sockets follow the process by residency) breaks serving at scale.
-    Reverted to no shipped change (`DREAM_SPAWN_PLACEMENT=1` is the default-OFF
-    repro). The migration-race hunt is correctly de-prioritised behind dispatch/
-    codegen + per-proc footprint. Detail: `dreamvm-sched.md`. (M6 stays a usable
-    load-spreader for compute trees whose children inherit no I/O.)
+- **(v0.7) Cross-table process migration mid-flight -- the parallelism residual
+  (ADR 0014 "After R6").** A *running* process is not migrated between scheduler
+  tables coherently: migrating a mid-flight I/O-bound process (acceptor/handler)
+  would stall its connection, so the serving daemon keeps static placement (a
+  process stays where it spawned), concentrating `+S N` serving work on the boot
+  scheduler. De-prioritised behind dispatch/codegen + per-proc footprint:
+  cross-core placement yields no throughput on the serving workload (it is
+  dispatch/copy-bound, not run-queue-bound). The `Stealer` seam
+  (`PriorityQueue::stealers()` / `Pool::stealers()`) + override directory are in
+  place; the remaining blocker is preserving a `TrapWaiting` process's in-flight
+  trap future across a move (ADR 0014 invariant #5) + the spawn-time
+  migration-race fix + the migration-FIFO-flush loom harness. The H6
+  port-migration follow-on (ports also pin to their owner scheduler until it
+  lands). See `multi-scheduler-runtime.md` "After R6".
 - **Per-seam loom harnesses (ADR 0014 DoD).** The harnesses named in the
   design's "loom concurrency-test DoD" (work-stealing deque integration,
   `DistInboxRouter` sharding, `PortTable` notify race,
@@ -341,52 +246,16 @@ socket migration (`dreamvm-sched.md`), not the JIT.
   generate yield-safe suspension points. Per ADR 0014 this does NOT
   block multi-scheduler; it slots into the same `Yielded`
   machinery when the JIT becomes a headline execution path.
-- **ring's Gate-2 residual is NOT a per-slot sched/spawn lever -- localised
-  + closed for the substrate lanes (2026-06-14).** A `dreamvm-sched` +
-  `dreamvm-process` profiling pass measured that `ring` runs ~50-90 token
-  hops per `run_one` slot (4000-reduction budget; `ring(100,1000)` =
-  100 000 hops in 1 103 slots), so all per-slot overhead (the
-  `ProcessBifCtx` rebuild's ~15 `Arc` clones + 2 `RwLock<Arc<_>>` reads,
-  the trace/profile hooks, the heap-arena bracket) is amortised ~90x and
-  is immaterial. Built + measured two candidate per-slot reductions (a
-  generation-guarded snapshot cache for the `init_args`/dispatch-table
-  RwLock reads; an `AtomicBool` fast-path gate for the unconditional
-  `system_profile` emits): interleaved A/B (21 reps each) moved
-  single-thread `ring(2000,2000)` by +0.4% (noise) -- **reverted** under
-  "keep only what helps". Also confirmed the empty per-spawn collections
-  already allocate nothing (Rust std lazy), and the `mailbox_tokens`
-  64 B-`Option`-per-message queue costs ~1.4 ns/op (boxing saves ~0.2%).
-  **Lever redirected:** ring's per-hop cost is the dispatch loop
-  (`dreamvm-interp`, the ADR-0018 dispatch-encoding/IR-count lever) + the
-  per-message `Term::copy_into` (`dreamvm-gc`/`dreamvm-term`), the same
-  layers that bound fib/sieve -- not a distinct substrate lever. The
-  per-slot `RwLock` reads stay a real N>1 contention point; revisit only
-  with a multi-scheduler contention measurement. See
-  `docs/process/perf-bar-current-2026-06-14.md` ("ring lever localisation")
-  + `docs/crates/dreamvm-sched.md` / `dreamvm-process.md`.
-- **gen_server's Gate-2 residual is NOT the process-side mailbox -- LEVER
-  CLOSED (do not re-attempt; localised 2026-06-14, `dreamvm-process`/
-  `dreamvm-mailbox` lane).** A profile-guided pass attacked gen_server's
-  "mailbox + dispatch" residual from the mailbox data-structure side and
-  closed it as a non-lever, with `erl_message.c` / `erl_proc_sig_queue.h`
-  comparison: the save-pointer optimisation is present and BEAM-correct (no
-  O(n^2) selective-receive re-scan), enqueue is O(1), the steady-state
-  gen_server reply is a front match, and the whole mailbox round-trip is
-  ~14 ns (criterion `mailbox/front_match`) against ~18-21 us/call (< 0.1%).
-  The token-slot box lever was assessed at mailbox depth ~1 (~0.2% on ring)
-  and redirected: it pays off only at FAN-OUT scale (landed -- see the
-  fan-out send-envelope work in `docs/crates/dreamvm-process.md`).
-  gen_server's residual is the **dispatch loop** (the OTP gen_server
-  interpreted stack, ADR-0018 dispatch-encoding/IR-count) + the per-message
-  `Term::copy_into` -- the same layers that bound ring/fib/sieve, NOT a
-  distinct process-side lever. One genuine forward follow-up (NOT a Gate-2
-  lever, do not chase): `Mailbox` remove-on-match is `VecDeque::remove(i)` =
-  O(n) for a *mid-queue* match where OTP's linked-list
-  `erts_msgq_unlink_msg_set_save_first` is O(1) -- a complexity-class
-  divergence that only bites deep-prefix selective receive
-  (`mailbox/back_match/1000` ~2.7 us), which gen_server does not exercise;
-  the scope doc's standing "hold until profiling shows it matters" verdict
-  is reaffirmed.
+- **(v0.7) ring / gen_server Gate-2 residual = dispatch loop, not a substrate
+  lever.** Profiling localised both to the dispatch loop (`dreamvm-interp`,
+  ADR-0018 dispatch-encoding/IR-count) + the per-message `Term::copy_into`
+  (`dreamvm-gc`/`dreamvm-term`) -- the same layers that bound fib/sieve, not a
+  per-slot sched/spawn or mailbox-data-structure lever. Two open follow-ups,
+  neither a Gate-2 lever: the per-slot `RwLock` reads are a real N>1 contention
+  point (revisit with a multi-scheduler contention measurement); and `Mailbox`
+  remove-on-match is `VecDeque::remove(i)` = O(n) for a *mid-queue* match where
+  OTP's `erts_msgq_unlink_msg_set_save_first` is O(1) -- only bites deep-prefix
+  selective receive, held until profiling shows it matters.
 
 ## GC + reduction model (K3 cluster)
 
@@ -407,52 +276,32 @@ remaining work items.
   now fixed) and (b) it carries GC-correctness regression risk. Real latent
   bug; size `young_limit` to survivors + let `old_limit` decouple so a major
   sweep fires. Needs the GC-stress + `garbage_collect` battery to stay green.
-- **Allocation-pressure GC trigger -- per-BIF budget RESIDUAL.** The
-  mid-slot allocation-pressure trigger landed (a per-slot soft cap armed at
-  `young_limit`; the interpreter's reduction-boundary check forces an early
-  yield so the slot-boundary GC bounds the young gen) and the `need`-parameter
-  question resolved (DREAM's slab-list arena has no contiguous-fit failure
-  analogue; `grow_to_fit` snaps the post-GC limit to an oversized live set).
-  *Residual:* only the per-BIF allocation budget -- a single mega-allocating
-  BIF like `lists:seq/2` builds its list atomically (mirroring OTP's in-BIF
-  `HAlloc`); the dispatch-loop trigger cannot interrupt mid-BIF. See
-  `docs/design/reduction-cost-model.md` "Chunk 1 Residual 2".
-- **(v0.7 perf) Live-tagged x_reg root subset.** Both flip states currently root the
-  full allocated X register file; OTP narrows to the `live` operand only,
-  so DREAM over-conserves binaries in dead registers. The C12 narrowing
-  (`resume_live_x_extent`, narrow to the resume op's live bound) was
-  reverted because the resume op's bound does not reliably describe the live
-  X extent at an arbitrary slot-boundary GC (it caused the GAP-9 UAF -- a
-  missing root). Re-narrowing is a perf lever (~19% sieve N=5000) that
-  reinstates only behind a sound, independently-verified live-X source; the
-  full-rooting snapshot model is correct meanwhile. See
-  `c4-copying-collector.md` 9.11.15 + the GAP-9 root cause.
-- **Dispatch levers (interpreter) -- incremental gains banked, the structural
-  gap is the LEVER STILL OPEN.** Several per-call dispatch costs have been paid
-  down (the `ReturnFrame` shrink 112->32 B via a boxed trace mark; dropping the
-  per-call `return_module` Arc clone (C16) via lazy `None`-frame stamping; the
-  C14 cached `select_val` env check that closed the C4-flip fib regression),
-  banking fib/sieve/list_walk wins -- detail in `docs/crates/dreamvm-interp.md`
-  + `c4-copying-collector.md`. **Remaining intra-module gap** is the dispatch
-  `match` tax (interpreter-vs-threaded-code structural cost) + genuine-move
-  clones (`op_move`, `gc_bif2` owned args) that cannot be borrowed away. Gate 2
-  still fails (sieve/fib/gen_server/ring); these incremental levers narrow but
-  do not close the structural interpreter gap. The remaining stable-Rust
-  encoding/IR levers are exhausted (superinstructions REVERTED, IR move-elim
-  zero on the real corpus, threaded dispatch NO-GO -- see the v0.6-CONTINGENT
-  dispatch-lever entries); per ADR 0018 the structural residual is a Gate-2
-  design decision (see `docs/process/v0.6-readiness-audit.md` Gate-2), with the
-  JIT (`dreamvm-jit-cranelift`) the only path to threaded-code parity.
+- **Allocation-pressure GC trigger -- per-BIF budget residual.** The mid-slot
+  allocation-pressure trigger landed; the residual is only the per-BIF allocation
+  budget -- a single mega-allocating BIF like `lists:seq/2` builds its list
+  atomically (mirroring OTP's in-BIF `HAlloc`), and the dispatch-loop trigger
+  cannot interrupt mid-BIF. See `docs/design/reduction-cost-model.md` "Chunk 1
+  Residual 2".
+- **(v0.7) Live-tagged x_reg root subset.** Both flip states root the full
+  allocated X register file; OTP narrows to the `live` operand only, so DREAM
+  over-conserves binaries in dead registers. Re-narrowing is a perf lever (~19%
+  sieve N=5000) but reinstates only behind a sound, independently-verified live-X
+  source (the C12 `resume_live_x_extent` narrowing caused the GAP-9 UAF); the
+  full-rooting snapshot model is correct meanwhile. See `c4-copying-collector.md`
+  9.11.15 + the GAP-9 root cause.
+- **(v0.7) Dispatch lever (interpreter) -- structural gap.** The remaining
+  intra-module gap is the dispatch `match` tax (interpreter-vs-threaded-code
+  structural cost) + genuine-move clones (`op_move`, `gc_bif2` owned args). The
+  stable-Rust encoding/IR levers are exhausted; per ADR 0018 the structural
+  residual is the JIT (`dreamvm-jit-cranelift`), the only path to threaded-code
+  parity. See `docs/process/v0.6-readiness-audit.md` Gate-2.
 
 ## Arena (C4 copying-collector)
 
-- **Off-heap retention-store rule (discipline, not a task).** Any new
-  long-lived `Term` store must detach at the boundary via
-  `OffHeapTerm`/`copy_into(off_heap)`; a live-arena destination (mailbox send,
-  trap-resume, ETS read copy-out) stays raw and is covered by the debug-build
-  `Term::debug_assert_off_heap` checker. The 3-layer enforcement (armed runtime
-  checker, `OffHeapTerm` newtype on ets/persistent_term/timer, exhaustive
-  `pending_dist_*` GC-rootset destructure) is in place.
+- **Off-heap retention-store rule (standing discipline).** Any new long-lived
+  `Term` store must detach at the boundary via `OffHeapTerm`/`copy_into(off_heap)`;
+  a live-arena destination (mailbox send, trap-resume, ETS read copy-out) stays
+  raw and is covered by the debug-build `Term::debug_assert_off_heap` checker.
 - **Per-pool GC variation** (multi-scheduler concern).
 - **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
   (466 slots); BEAM starts at 0. Subtle but observable.
@@ -460,8 +309,8 @@ remaining work items.
 ## Term representation
 
 - **Narrow `Term` follow-ons (N4, N5) -- GOVERNED BY ADR 0013
-  (Accepted).** The tagged-word flip (N0-N3) landed; `Term` is now a
-  tagged 8-byte word. Remaining on the ADR 0013 roadmap: **N4**
+  (Accepted).** Remaining on the ADR 0013 roadmap (the N0-N3 tagged-word
+  flip is done): **N4**
   (bignum/float boxing perf guard) and **N5** (magic refs -- the
   ETS-compiled-MS / `re:compile` / `binary:compile_pattern`
   `is_reference/1`-true fix, see the magic-ref item below; the boxed-ref
@@ -492,9 +341,6 @@ remaining work items.
   needs DREAM to model the OTP HAMT node fan-out for the size walk only
   (the stored structure stays `imbl`); low-value (flat_size of big maps
   is rarely consumed at exactness) and gated behind a real consumer.
-- **Bit-level binary residuals.** The `Repr::BitBinary` representation
-  is built (see `docs/design/bit-level-binary-representation.md`).
-  Remaining: the zero-copy-send perf follow-on below.
 - **Refc-binary repr / zero-copy send -- bit-binary chunk 6.** The
   `BitBinary` `Arc<[u8]>` backing serves this; binary cloning on send is
   a measured Phoenix HTML broadcast cost. Perf follow-on, behind a
@@ -512,44 +358,19 @@ remaining work items.
   reconnect-on-drop CORRECTNESS already works -- this is cadence polish). Touches
   only coordinator retry bookkeeping, never the wire/handshake/ETF path
   `cbeam_peer.rs` pins; gate on `cbeam_peer` + the dist surface staying green.
-  (Surfaced closing C-6, which was otherwise already-shipped/misframed -- see
-  `docs/process/v0.6-keystones.md` K-C C-6.)
 
-> **Two-node harness LANDED (`ClusterLab`).** The 2-daemon /
-> 2-node-differential residuals below are no longer blocked on test
-> infrastructure: `crates/dreamvm-acceptance/tests/harness/cluster_lab.rs`
-> boots N DREAM daemons on a shared embedded EPMD with the generic
-> `cluster rpc <node> <M> <F>` control plane; r5b/r6/global_converge run on
-> it. Remaining harness increment: the `NodeKind::CBeam` differential-peer
-> path (a real `erl -name` peer on a private EPMD) for the daemon-level
-> ClusterLab consumers that need a C BEAM oracle peer rather than two DREAM
-> daemons.
->
-> **Wire-format C-BEAM differential LANDED (`dreamvm-distribution`).** The
-> wire-layer half of the C-BEAM-peer increment is done:
-> `crates/dreamvm-distribution/tests/cbeam_peer.rs` stands up a real `erl
-> -name` node on a private real C `epmd` (pinned mise OTP 29.0.1) and drives
-> the actual dist protocol DREAM <-> C BEAM in both directions -- handshake +
-> DFLAGS negotiation, ETF-over-dist, pid encode/decode (with creation, both
-> directions), atom cache (`DFLAG_DIST_HDR_ATOM_CACHE`), and 256 KiB
-> fragmentation (`DFLAG_FRAGMENTS`). No wire divergence found; the surfaces
-> flagged as the likeliest real divergences are now pinned against a real C
-> BEAM oracle, not just erly. The ClusterLab `NodeKind::CBeam` increment above
-> is still open for the daemon-level / OTP-application consumers (mnesia,
-> user-`alias/1` 2-node differential).
-
-- **`mnesia_dist` 2-node daemon oracle awaits a clean-acceptance run.** The
-  `spawn_request` reply-mode + custom-tag fix it gated (parse `{reply,
-  error_only|no}` / `{reply_tag, T}` / `{monitor, [{tag, T}]}`, suppress the
-  success reply under `error_only`, honour custom reply/DOWN tags) LANDED and is
-  proven without a daemon by `dreamvm-sched/tests/local_spawn_request.rs` (11/0)
-  + `dreamvm-host-runtime/tests/erpc_spawn_reply_roundtrip.rs` (1/0) + the
-  `process_bifs` units -- all green under `cargo test --workspace`. The full
-  2-node mnesia integration surface (`crates/dreamvm-acceptance/tests/mnesia_dist.rs`)
-  is `#[ignore]`-gated (daemon-spawn, flakes under parallel cargo load) and still
-  needs a clean-env `just acceptance` / `-- --ignored` run to confirm replication
-  end-to-end -- same validation posture as the other daemon oracles (see the
-  liveview env-degradation note below).
+- **ClusterLab `NodeKind::CBeam` differential-peer path -- remaining harness
+  increment.** `cluster_lab.rs` boots N DREAM daemons on a shared embedded EPMD
+  (`cluster rpc`); the wire layer is pinned against a real C BEAM peer by
+  `dreamvm-distribution/tests/cbeam_peer.rs`. Open: a `NodeKind::CBeam` daemon-level
+  peer (a real `erl -name` node on a private EPMD) for the consumers that need a
+  C BEAM oracle peer rather than two DREAM daemons (mnesia, user-`alias/1` 2-node
+  differential).
+- **`mnesia_dist` 2-node daemon oracle -- clean-acceptance run owed.** The
+  `#[ignore]`-gated 2-node mnesia surface
+  (`crates/dreamvm-acceptance/tests/mnesia_dist.rs`, daemon-spawn) still needs a
+  clean-env `just acceptance` / `-- --ignored` run to confirm replication
+  end-to-end.
 - **Distributed-spawn residuals.**
   - **`erts_link_dist_insert` failure window** (degenerate race): OTP
     sends `link_exit_noconnection` if the dist-link insert fails on a
@@ -566,12 +387,10 @@ remaining work items.
   restarting *while* a peer holds its pids (and the dist connection
   never fully drops) requires per-peer-node creation history across
   reconnects. Promote when a real consumer hits it.
-- **Cross-node `{alias, demonitor}` 2-node daemon differential.** The single-
-  daemon legs are pinned (cross-node `demonitor(Ref, [flush])` differentially
-  over a real TLS-dist wire; `DOP_ALIAS_SEND` wired both directions and
-  exercised by every `cluster status`/`app-status` RPC). Remaining: a dedicated
-  user-`alias/1` 2-node differential on `ClusterLab` (the `NodeKind::CBeam`
-  peer path), only re-tests composition of already-pinned legs.
+- **Cross-node `{alias, demonitor}` 2-node daemon differential.** Remaining: a
+  dedicated user-`alias/1` 2-node differential on `ClusterLab` (the
+  `NodeKind::CBeam` peer path); the single-daemon legs (`demonitor(Ref,[flush])`
+  over a real TLS-dist wire, `DOP_ALIAS_SEND` both directions) are already pinned.
 - **`TimerWheel::set_node` has no production caller** (dead-ish pre-1.0 API;
   only matters if dynamic dist-up via `net_kernel:start/1` ever lands, at which
   point DREAM's pre-dist sentinel-keyed timers would epoch-split where OTP's
@@ -688,58 +507,14 @@ remaining work items.
 
 ## BIF surface gap-fill (erlang module)
 
-- **`decode_packet` unknown-header title-casing (FIXED 2026-06-22, test
-  coverage gap closed).** OTP title-cases the `Name` (3rd) element of
-  `{http_header, Bit, Name, Oname, Value}` for unknown HTTP headers (e.g.,
-  `"AB-CD"` -> `"Ab-Cd"`, `"x-request-id"` -> `"X-Request-Id"`). DREAM was
-  passing the raw wire bytes unchanged. Fixed by adding `http_header_title_case`
-  in `crates/dreamvm-bif-erlang/src/decode_packet.rs` and expanding the
-  `httph_unknown_header` test to cover all-uppercase and all-lowercase wire
-  inputs. Practical impact on Bandit/Plug: absorbed (Bandit immediately
-  `String.downcase/1`s all headers), but a real BEAM-compat defect. Fix
-  committed in this session.
-- **`erlang:ref_to_list/1` raised `badarg` on Resource terms (FIXED 2026-06-22).**
-  OTP NIF resources are magic references at the C level (`_TAG_HEADER_REF`), so
-  `ref_to_list/1` formats them as `#Ref<channel.id...>` via `term2list_dsprintf`
-  (`erts/emulator/beam/bif.c:4449-4454`). DREAM stores resources as `Repr::Resource`
-  (a separate term variant), so the `ReprView::Ref` match in `bif_ref_to_list_proc`
-  fell through to `badarg`. Practical consequence: any gen_server crash whose
-  state/last_message contains a resource (e.g., a TLS socket state from
-  `dreamvm-bif-ssl`) triggered a secondary `{error,badarg}` in
-  `Elixir.Inspect.Reference.inspect/2` via Elixir's Logger crash translator, since
-  `is_reference/1` correctly accepts resources (BEAM compat) and protocol dispatch
-  routes them to `Inspect.Reference`. Fix: resource arm in `bif_ref_to_list_proc`
-  formats the Arc pointer as `#Ref<0.addr_lo.addr_hi.0>`. Failing test landed first
-  (`ref_to_list_resource_returns_ref_charlist` in `dreamvm-bif-erlang/src/process.rs`).
-  OTP ref: `erts/emulator/beam/erl_printf_term.c:493-506` (REF_DEF fall-through).
-- **Fabricated-shape sweep for NIF-surface BIFs -- residuals.** The bug
-  class: a shipped NIF-surface BIF whose contract was invented (return
-  shape or argument acceptance diverges from the C `nif_funcs[]` impl) and
-  then pinned by a test that drove an inner helper with a self-invented
-  shape rather than the registered BIF with the OTP wrapper's exact call
-  shape. `prim_buffer`, `prim_inet` shims, `erts_internal`, and
-  `prim_file` were swept and verified clean (return shapes match the OTP
-  C impls / wrapper reply shapes; tests drive the registered BIF through
-  the real `BifTable` with the wrapper call shapes -- see
-  `crates/dreamvm-bif-erlang/tests/{prim_buffer_bifs,erts_internal_bifs,
-  prim_tty_nif_shapes}.rs`, `crates/dreamvm-bif-inet/tests/
-  prim_inet_nif_shapes.rs`, and `crates/dreamvm-bif-file/tests/
-  prim_file_bifs.rs`). The prim_file sweep re-probed the full path-op +
-  time-opt + list_dir surface against the mise-pinned OTP 29.0.1, added
-  the missing `prim_file:list_dir_all/1`, and documented the swept-clean
-  status in `docs/crates/dreamvm-bif-file.md` (the `list_dir/1`
-  undecodable-name skip was VERIFIED already OTP-faithful 2026-06-19 -- the
-  skip-vs-keep-as-binary decision lives in `erly`'s encoding layer
-  `encode_list_dir_ok`/`encode_list_dir_all_ok`, confirmed differentially vs
-  C BEAM `+fnu`; the original "gap" was an `fs_ops`-in-isolation misread).
-  The surviving erts_internal divergence (`prim_tty:wcswidth/1`
-  arg-shape) is deferred under *NIF-surface sweep residuals* below.
+- **NIF-surface sweep residual: `prim_tty:wcswidth/1` arg-shape.** The
+  fabricated-shape sweep (`prim_buffer`/`prim_inet`/`erts_internal`/`prim_file`)
+  is clean; the surviving divergence is `prim_tty:wcswidth/1`'s arg-shape, deferred
+  under *NIF-surface sweep residuals* below.
 - `phash2` for Resources (DREAM-additive extension; stable zero
   hash preserved for now; promote when a consumer observes a
   collision gap).
-- **Tracer side, still open**: IP-tracer port wiring. `call_time` /
-  `call_memory` per-MFA accumulators are now implemented and `eprof` /
-  `cprof` run correctly (differential-tested vs OTP 29.0.1).
+- **Tracer side, still open**: IP-tracer port wiring.
 - **`fprof` trace-event surface**: `fprof` runs as the real OTP module
   but needs `return_to` events + the `{cp, CP}` caller annotation on
   `call` events (the `{trace_ts, Pid, call, {M,F,Arity}, {cp, CP}, TS}`
@@ -750,34 +525,14 @@ remaining work items.
   suspension + resume) on top of the existing
   `erts_internal:breakpoint/4` / `notify_breakpoint_hit/3` stubs.
   Promote when a consumer drives it.
-- `erlang:system_flag(schedulers_online, N)` -- the single-scheduler
-  contract is handled + pinned (accepts N=1, returns the prior value,
-  `system_info(schedulers_online)` consistent, badarg for N=0/N>schedulers;
-  full-VM test in `dreamvm-sched`). The residual is only the multi-scheduler
-  online-count adjustment (N>1), which is tied to the multi-scheduler runtime
-  (defaults N=1) -- a substrate item, not a BIF-surface gap.
+- `erlang:system_flag(schedulers_online, N)` -- the multi-scheduler online-count
+  adjustment (N>1) is tied to the multi-scheduler runtime; the single-scheduler
+  contract is handled. A substrate item, not a BIF-surface gap.
 
 ## Stdlib BIFs
 
-- **2026-06-19 differential-sweep residuals (small, promote-per-consumer).**
-  A broad differential sweep this session closed dozens of real divergences
-  (re/unicode/binary, float-shortest Ryu tie-to-even, lists error-class,
-  ets semantics + EEP-54 cause keys, crypto poly1305 + md4, bit-syntax
-  bignum-float overflow, `erlang:'--'/2` `=:=` vs `==`, math/datetime bounds,
-  ssl cert decode + encode/sign, rand parity, zlib gzip OS byte, uri_string
-  inet parsers, code-server load/which, atomics/counters 64-bit range, ports
-  line/packet framing, timer monotonic-end, the try/after exception-class
-  backbone bug). Residual gaps each degrade honestly (notsup/badarg, never a
-  silent wrong answer), promote per consumer:
-  - **Ports: `in` / `out` (direction) and `overlapped_io`** (Windows-only,
-    accepted+ignored off-Windows) ARE implemented
-    (`dreamvm-port/src/ops.rs:545`), as are spawn/spawn_executable, packet
-    1/2/4, line, stream, exit_status, binary -- all match OTP. `{fd, In, Out}`
-    (a non-spawning port over two already-open inherited descriptors) is now
-    modeled too (B2): the safe-fd subset `In = 0` / `Out = 1`|`2` (the peer
-    `{fd, 0, 1}` case) wires into the spawn-port reader/channel/write
-    machinery; an arbitrary descriptor by number returns `badarg` (no safe
-    no-`unsafe` wrapper -- see the peer bullet below).
+- **2026-06-19 differential-sweep residuals (promote-per-consumer).** Residual
+  gaps each degrade honestly (notsup/badarg, never a silent wrong answer):
   - **`code:which(M)` for genuinely-preloaded modules** returns a disk path,
     not the atom `preloaded` -- DREAM loads its "preloaded" set from real
     `.beam` files (no in-emulator blob). Substrate distinction, not a code-server
@@ -816,18 +571,10 @@ remaining work items.
   order (or compare `maps:to_list` after a sort) for: any large (>32) map,
   and any atom-keyed small map. Small maps keyed only by integers/strings/
   binaries/tuples compare byte-for-byte. This is a test-oracle-curation
-  point, not a runtime fix. Re-verified against pinned OTP 29.0.1 (down to
-  the `erts_cmp_flatmap_keys` C source) plus a full pretty-printer
-  differential corpus (wide-term wrapping, `~P`/`~W` depth truncation,
-  floats, binaries, bitstrings, the printable-string heuristic, atom
-  quoting, bignums, improper lists, `~ts`/`~tp` unicode, integer bases --
-  all byte-identical; map order was the *only* divergence), 2026-06-21.
-  ALSO surfaces in `logger_formatter` `{report, Map}`
-  output: a multi-key atom-keyed report renders its `k: v, ...` pairs in
-  DREAM's term-sorted order vs OTP's atom-table order (confirmed 2026-06-20
-  during the logger/sasl sweep). The `logger` surface itself is byte-faithful
-  -- this is the same non-chaseable map-order divergence flowing through the
-  report formatter, not a logger bug. The
+  point, not a runtime fix. It ALSO surfaces in `logger_formatter`
+  `{report, Map}` output (a multi-key atom-keyed report renders its pairs in
+  DREAM's term-sorted order vs OTP's atom-table order) -- the same
+  non-chaseable map-order divergence, not a logger bug; the
   `dream_logger_surface_diff` battery keeps report probes single-key to stay
   clear of it.
 - **ETS `set` / `bag` iteration order is NOT a BEAM-compat bug (do not
@@ -851,8 +598,7 @@ remaining work items.
   the entire `sofs` relational-algebra surface (its canonical forms are
   `lists:sort`ed) are byte-identical. The `dream_digraph_sofs_diff` battery
   normalises order-sensitive probes (sets sorted, topsort validated
-  structurally) for exactly this reason. Verified against pinned OTP 29.0.1,
-  2026-06-20 during the digraph/digraph_utils/sofs sweep.
+  structurally) for exactly this reason.
 - `maps:filter/2` iterator argument -- intercepts for `map/2`,
   `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` were dropped;
   auto-load path through `maps.beam` works, but no native fast path.
@@ -906,112 +652,32 @@ remaining work items.
 - **Retire the `put_chars`/`setopts`/`getopts` intercepts** that
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
-- **`peer` module substrate -- `standard_io` round-trip DONE.**
-  `peer:start(#{connection => standard_io})` now round-trips end to end:
-  `{ok, Pid, Node}` returns and `peer:call(Pid, erlang, node, [])` answers
-  `Node`, matching OTP 29.0.1 (proved by the now-un-`#[ignore]`d
-  `peer_start_standard_io_round_trip_matches_otp` integration test;
-  `node =:= call`). Three pieces closed it, in order:
-  1. **Self-spawn argv routing -- DONE.** `is_peer_self_spawn` -> `run_as_erl`
-     (`dreamvm-cli/src/main.rs`) routes the peer child argv to the OTP-flag
-     node-boot path instead of a clap usage error. NARROW gate: the adjacent
-     `-user peer` pair plus a leading OTP flag (`peer:command_line/2` ends in
-     `["-user", atom_to_list(?MODULE)]`, `lib/stdlib/src/peer.erl:1137`). Inert
-     for `daemon --name X -name Y` forward-compat and `ct_run`'s `-sname ct`
-     (bare name flags, never `-user peer`).
-  2. **`-user <Mod>` user-process start -- DONE.** DREAM now honours OTP's
-     `-user <Mod>` boot flag (`user_sup:check_flags/3` maps `{user, [User]}` ->
-     `{list_to_atom(User), start, []}`, `start_user/3` does
-     `apply(Mod, start, [])`, `lib/kernel/src/user_sup.erl:124,105`). DREAM
-     bypasses `user_sup` (it installs `user` directly via
-     `register_kernel_io_processes`), so the fix: when init args carry a custom
-     `-user <Mod>` (non-`dreamvm_user_io`), `register_kernel_io_processes` brings
-     up only `standard_error`/`user_drv`/`init`
-     (`dreamvm_user_io:ensure_kernel_io_no_user/0`) and a post-shim
-     `start_custom_user_process` (`daemon_cmd.rs`) applies `<Mod>:start/0` as the
-     `user` process via `dreamvm_user_io:start_user_process/1` (mirrors
-     `user_sup:wait_for_user_p/1`). The default boot stays byte-identical on
-     `ensure_kernel_io/0`. For `-user peer` this runs `peer:start/0`, whose
-     `io_server/0` opens the `{fd, 0, 1}` control port, registers `user`,
-     and writes the `{started, node()}` handshake.
-  3. **fd-port output flush -- DONE.** `Port::write` (`dreamvm-port`) now
-     `flush()`es after `write_all` on the `{fd, 0, 1}` stdout handle. Without it
-     a single quiet `port_command` (peer's lone `{started, node()}` handshake)
-     sat unflushed in `tokio::io::stdout()`'s internal buffer until process exit
-     or another write, so the origin's `peer:start/1` blocked to `timeout`. A
-     chatty user process (multiple writes) masked the bug; peer is quiet.
-  - **`open_port({fd, In, Out}, ...)` modeling -- DONE (B2).** The booted
-    peer child runs `peer:io_server/0`, whose control channel is
-    `open_port({fd, 0, 1}, [eof, binary])` -- a port backed by the running
-    VM's *own* inherited stdin (fd 0) / stdout (fd 1), NOT a spawned
-    subprocess. This is now modeled as a non-spawning port wired into the
-    SAME reader-task / channel / write machinery as spawn ports
-    (`dreamvm-port` `Port::open_fd_streams` / `Port::open_fd`,
-    `PortTable::open_fd_port`, recognised in `ops.rs::open_port` via
-    `fd_port_fds`), honoring `eof` / `binary` / `{packet, N}` / `line`.
-    Safe-fd note: only the inherited STANDARD descriptors have a safe
-    (no-`unsafe`) wrapper -- `In = 0` -> stdin, `Out = 1`/`2` ->
-    stdout/stderr (the peer case is exactly `{fd, 0, 1}`); an arbitrary
-    descriptor by number needs `unsafe` (`FromRawFd`), which the crate
-    forbids, so it surfaces as `badarg` (loud, not silent). With self-spawn
-    argv routing + the `-user <Mod>` user-process start + the fd-port flush all
-    DONE (above), `peer:io_server/0` opens this control port, registers `user`,
-    and the `standard_io` round-trip completes.
-  - `prim_inet:async_accept/2` for the TCP alternative connection path
-    (only `prim_inet:open/{3,4}` stubs exist) -- the `{Port, _}` socket
-    connection mode, distinct from `standard_io`.
-  - The default-dist `peer:start_link/1` end-to-end (child node spawns,
-    connects back via epmd, `nodes()` includes it) requires a full DREAM
-    daemon boot with `-sname` -- blocked on `erl_distribution` /
-    `net_kernel` boot path in DREAM's OTP-AC runner.
-- **`net_kernel:start/1,2` on-demand distribution -- LANDED 2026-06-26 (B1).**
-  A non-distributed node calling `net_kernel:start([Name, shortnames])` /
-  `start(Name, #{name_domain => shortnames})` now brings DREAM's own dist
-  listener up on-demand and returns `{ok, Pid}`, with `node()` -> `Name@host`,
-  `is_alive()` -> `true`, `nodes()` -> `[]`, and a 2nd start ->
-  `{error, {already_started, Pid}}` -- matching OTP 29 (differential test
-  `crates/dreamvm-cli/tests/dream_net_kernel_start_diff.rs`). Mechanism (per
-  `docs/design/b1-net-kernel-start-on-demand-dist.md`): a trap-intercept arm on
-  `net_kernel:start/1,2` (`interp/lib.rs` `try_net_kernel_start`) queues the
-  bring-up + traps on a oneshot reply; `drive_scheduler_until_signal` drains the
-  queue (`lifecycle::drain_net_kernel_start_requests`), runs
-  `bring_up_on_demand_dist` (embed EPMD + `DreamNode::with_epmd`.listen(0) + the
-  daemon's `seed_*` re-stamp + `install_net_kernel_host`), and serves the node
-  each iteration (`serve_on_demand_dist_step`). `erlang:node/0` now reads the
-  seeded `live_node` (falling back to `pid_gen`), so the daemon path is a no-op
-  and the on-demand path reports the started name WITHOUT touching `pid_gen`
-  (existing local pids keep their `home_is_local` locality). The deliberate
-  `prim_inet:open` eafnosupport stub remains for the raw BEAM-native path; the
-  intercept short-circuits before it.
-  RESIDUAL FOLLOW-UPS (genuine engineering, not deferred filler):
-  - **DRY: the dist-leg sequence is DUPLICATED.** `serve_on_demand_dist_step`
-    (`daemon_cmd.rs`) inlines the same accept/flush/poll/disconnect legs that
-    `run_until_signal` runs, because the inline-duplication variant leaves the
-    daemon serve loop BYTE-UNTOUCHED (so it needs no `just acceptance`
-    re-validation -- that gate is env-degraded on this box). Collapse both copies
-    into a shared `serve_dist_step(node, scheduler)` extraction when a CLEAN
-    acceptance gate (liveview + multi-node Phoenix) is available to re-validate
-    the daemon loop. This is the design's PREFERRED variant.
-  - **`net_kernel:start` from the boot `-eval` expression ITSELF hangs.** The
-    `-eval`/escript/`-s` boot expression runs in `BootExecutor::drive_until_exit`,
-    which is inside `runtime.block_on(run_node)`; the layer-9 bring-up needs its
-    own `block_on` and so cannot be driven there (nested-runtime panic). It works
-    from any process the eval SPAWNS, and from application/shell code -- all of
-    which run later in `drive_scheduler_until_signal`. To make the direct
-    boot-eval case work, give `drive_until_exit` an idle hook the daemon supplies
-    to drain + bring up via `tokio::spawn` (the bring-up split into its
-    runtime-needing half + its `&mut Scheduler` half). The differential test uses
-    the spawn shape and documents this.
-  - **`node(self())` / `node(LocalPid)` still returns `nonode@nohost`** for an
-    on-demand-started node: pids minted before the start carry the sentinel node,
-    and `pid_gen` stays `nonode@nohost` (so locality is preserved). `node/0` is
-    correct; `node/1` of a PRE-start local pid diverges from OTP (which reports
-    the started name). Closing it needs a pid-retag / node-index indirection --
-    a larger change than B1's scope.
-  - **The `peer:start(#{connection => standard_io})` round-trip (B2 fd-port +
-    `-user <Mod>` start + fd-port flush) is DONE (above), independent of this
-    `net_kernel:start` gap.** This programmatic-dist gap remains for
-    `peer:start_link/1` over the default (TCP) connection.
+- **`peer` module substrate -- residuals (the `standard_io` round-trip works).**
+  - `prim_inet:async_accept/2` for the TCP alternative connection path (only
+    `prim_inet:open/{3,4}` stubs exist) -- the `{Port, _}` socket connection mode,
+    distinct from `standard_io`.
+  - The default-dist `peer:start_link/1` end-to-end (child node spawns, connects
+    back via epmd, `nodes()` includes it) requires a full DREAM daemon boot with
+    `-sname` -- blocked on the `erl_distribution` / `net_kernel` boot path in
+    DREAM's OTP-AC runner.
+- **`net_kernel:start/1,2` on-demand distribution (B1) -- residual follow-ups.**
+  (B1 landed; mechanism in `docs/design/b1-net-kernel-start-on-demand-dist.md`.)
+  - **DRY: collapse the duplicated dist-leg sequence.** `serve_on_demand_dist_step`
+    (`daemon_cmd.rs`) inlines the same accept/flush/poll/disconnect legs as
+    `run_until_signal`; collapse both into a shared `serve_dist_step(node,
+    scheduler)` extraction when a clean acceptance gate (liveview + multi-node
+    Phoenix) is available to re-validate the daemon loop (the design's preferred
+    variant).
+  - **`net_kernel:start` from the boot `-eval` expression itself hangs** (the
+    layer-9 bring-up needs its own `block_on`, a nested-runtime panic inside
+    `BootExecutor::drive_until_exit`). Works from any process the eval spawns / app
+    / shell code. To make the direct boot-eval case work, give `drive_until_exit`
+    an idle hook the daemon supplies to drain + bring up via `tokio::spawn`.
+  - **`node(self())` / `node(PreStartLocalPid)` returns `nonode@nohost`** for an
+    on-demand-started node: pids minted before the start carry the sentinel and
+    `pid_gen` stays `nonode@nohost` (locality preserved). `node/0` is correct;
+    `node/1` of a pre-start local pid diverges from OTP. Needs a pid-retag /
+    node-index indirection (larger than B1's scope).
   (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
@@ -1021,28 +687,16 @@ remaining work items.
   `erts_internal:breakpoint/4` BIFs above.
 - OTP 27+ native coverage BIFs: `code:coverage_support/0`,
   `code:get_coverage_mode/{0,1}`, `code:get_coverage/2`,
-  `code:reset_coverage/1`, `code:set_coverage_mode/1` -- real
-  implementation. Honest stubs are in place (`coverage_support/0`
-  returns `false` so `cover.erl` falls back to the form-patch path
-  without crashing); native coverage support is the remaining work.
+  `code:reset_coverage/1`, `code:set_coverage_mode/1` -- real implementation
+  (honest stubs are in place; `coverage_support/0` returns `false` so `cover.erl`
+  falls back to the form-patch path without crashing).
 - `OTP_VERSION` file at install root for release tooling (`mix`,
   `kerl`, `mise`, `asdf` read it) -- folded into the CB-4b install layout
   (`docs/design/compat-binary-install-and-arity.md` section 2.2).
 ### Stdlib coverage gaps (2026-06-12)
 
-First-pass sweep: OTP 29.0.1 exports cross-checked against DREAM's
-BIF_REGISTRY + PROCESS_BIF_REGISTRY + ETS_BIF_REGISTRY for all
-high-value modules. Only BIF-backed (nif_error stub in OTP source)
-functions missing from DREAM are classified v0.6-IN; pure-Erlang
-functions auto-load from the OTP code path and are only blocked when
-their BIF dependencies are absent. Methodology: live `erl` probe for
-export lists; OTP source (`~/github/erlang/otp/`) for BIF-backend
-verification; OTP source map `nif_error` lines -> function names.
-
-Two sweeps ran (first-pass high-value modules; second-pass filename/
-file/unicode/re/zlib/lower-priority). Most surfaced gaps were fixed in
-the v0.6 stdlib batches (git log has the per-function detail). REMAINING
-OPEN gaps:
+OTP 29.0.1 BIF-backed exports cross-checked against DREAM's registries.
+Remaining open gaps:
 
 - **`zlib:set_controlling_process/2`** -- needs scheduler pid context
   (BIFs do not receive pid); low priority, deferred until a consumer.
@@ -1059,179 +713,20 @@ OPEN gaps:
 - **`net_kernel:dflag_unicode_io/1`** -- ERLY-OWNED (route to
   `erly-net-kernel-tokio` if a distribution consumer surfaces it).
 
-Modules confirmed gap-free / pure-Erlang-auto-load: `math`, `lists`,
-`maps` (HO paths deferred separately), `calendar`, `proplists`, `dict`,
-`sets`, `ordsets`, `gb_trees`, `gb_sets`, `queue`, `io_lib`, `filename`,
-`string` (unicode API), `sasl`/`release_handler`, `observer`
-(`observer_backend` headless data path), `runtime_tools` (`dbg`,
-`scheduler`, `msacc`, `system_information`).
-(`mnesia`/`inet_db`/`dets`/`logger`/`file`/`re`/
-`zlib`/`unicode`/`net_kernel` swept this campaign; `dialyzer`/`typer` drop-in
-verified.)
-(`zip`/`erl_tar` confirmed clean; `zlib` full BIF surface re-swept -- 2
-divergences fixed: `inflateEnd` data_error on incomplete stream, `deflateEnd`
-data_error on buffered input; `safeInflate` need_dictionary now returns value
-not exception per OTP contract.)
+### Observability backends -- residuals
 
-### stdlib runtime_tools / observer / sasl sweep (2026-06-21)
-
-Per-BIF differential sweep of the previously NOT-YET-SWEPT surfaces vs
-OTP 29.0.1. Differential test: `dream_stdlib_runtime_tools_diff`
-(6 test functions, all green).
-
-Findings:
-
-- **`observer_backend:sys_info/0`** -- CLEAN. 39-key proplist matches OTP.
-- **`observer_backend:get_table_list/2`, `vsn/0`, `get_port_list/0`,
-  `get_socket_list/0`** -- CLEAN. Byte-identical to OTP.
-- **`observer_backend:socket_info/0`** -- NOT a divergence. Calls
-  `socket:info()` which requires the `prim_socket` NIF (esock). Both
-  DREAM and an esock-disabled OTP crash on `maps:take(counters, ...)` --
-  OTP-faithful. Excluded from test.
-- **`dbg` lifecycle** (start/tracer/p/tp/tpl/ltp/ln/ctp/ctpl/stop) --
-  CLEAN.
-- **`scheduler:sample/0`, `sample_all/0`, `utilization/1,2`,
-  `get_sample/0`** -- CLEAN. Shape matches OTP (values vary).
-- **`msacc:available/0`** -- `false` in DREAM (no NIF) vs `true` in
-  OTP. Expected. `start/stop/reset` shape (boolean) matches OTP.
-- **`release_handler:which_releases/0,1`** -- CLEAN after sasl start.
-- **`system_information:sanity_check/0`** -- CLEAN.
-- **`system_information:load_report/2` (pre-built data)** -- CLEAN.
-  The zero-arg form deferred (see below).
-
-Deferred:
-- **(v0.7 perf -- dispatch cliff) `system_information:load_report/0`** -- crashes DREAM's boot-driver
-  watchdog. Root cause: `erl_parse:parse_term/1` on the ~158K-token
-  `system_information` dump takes ~14s in DREAM vs ~34ms in OTP (400x
-  slower). Manifestation of the known Gate-2 dispatch perf wall
-  (`erl_scan`/`erl_parse` hot path). The gen_server path works (tested
-  via `load_report/2` with pre-built term). Fix tracks the Gate-2
-  dispatch lever.
-
-### Headless observability data backends: observer_backend / etop / os_mon (2026-06-21)
-
-Deep differential sweep of the observer/etop/os_mon DATA collection
-paths vs OTP 29.0.1. Differential test: `dream_observer_backend_osmon_diff`
-(3 test functions, all green).
-
-Surfaces swept:
-- **`observer_backend:procs_info/1`** -- CLEAN. Chunk-delivery protocol
-  correct; reassembled list non-empty.
-- **`observer_backend:etop_collect/1`** -- CLEAN. `#etop_info` record
-  (9-element tuple, tag + 8 fields) and `#etop_proc_info` (8-element
-  tuple) match OTP exactly on arity, field types, and memi key set
-  (`total`/`processes`/`ets`/`atom`/`code`/`binary`).
-- **`observer_backend:fetch_stats/2`** -- CLEAN. Periodic stats loop
-  delivers `{stats, 1, SchedWallTime, {{input,In},{output,Out}}, MemList}`
-  matching OTP message shape.
-- **`os_mon` application** -- CLEAN. `application:ensure_all_started(os_mon)`
-  starts cleanly (DREAM's `os_mon:init/1` intercept returns an empty
-  child list so the supervisor boots with no C-port children);
-  `application:stop(os_mon)` stops cleanly.
-- **`memsup:get_memory_data/0`** (with os_mon running) -- KNOWN
-  DOCUMENTED DEVIATION. OTP returns `{Total, Alloc, {WorstPid, Bytes}}`
-  from a live process scan; DREAM returns `{Total, Alloc, undefined}`
-  (system-only shape). The triple arity + Total/Alloc plausibility are
-  asserted; Worst is not compared. Tracked in backlog
-  (`## Known deviations` section of `docs/crates/dreamvm-bif-os-mon.md`).
-- **`memsup:get_system_memory_data/0`** -- CLEAN. All required keys
-  present (`total_memory`, `free_memory`, `system_total_memory`, plus
-  `available_memory`, `buffered_memory`, `cached_memory`, `total_swap`,
-  `free_swap`); `system_total_memory == total_memory` on Linux.
-- **`memsup:get_os_wordsize/0`** -- CLEAN. Returns 64 on x86_64.
-- **`memsup:get_check_interval/0`, `get_sysmem_high_watermark/0`,
-  `get_procmem_high_watermark/0`, `get_helper_timeout/0`** -- CLEAN.
-  All return OTP default-config integers.
-- **`disksup:get_disk_data/0`** -- CLEAN. Non-empty list of
-  `{Id::string(), KiBTotal, Capacity%}` with root mount `"/"` present.
-- **`disksup:get_disk_info/0`** -- CLEAN. Non-empty list of
-  `{Id, KiBTotal, KiBAvailable, Capacity%}` with `KiBAvailable <= KiBTotal`.
-- **`disksup:get_disk_info/1`** (single path) -- CLEAN. Returns a
-  single-entry list for a valid path.
-- **`disksup:get_check_interval/0`, `get_almost_full_threshold/0`** --
-  CLEAN. Return `1_800_000` and `80` respectively.
-- **`cpu_sup:avg1/0`, `avg5/0`, `avg15/0`, `nprocs/0`** -- CLEAN.
-  Non-negative integers (sunify-scaled for avgs; total-process-count
-  for nprocs).
-- **`cpu_sup:util/0`** -- CLEAN. Returns a float in `0.0..100.0`.
-- **`cpu_sup:util/1` with `[]`** -- CLEAN. Returns `{all, Busy::float(),
-  NonBusy::float(), []}` with `Busy + NonBusy ~= 100.0`.
-- **`cpu_sup:util/1` with `[detailed]`** -- CLEAN. Returns
-  `{[CPUIDs], [{State::atom(), Pct::float()}], [{State::atom(), Pct::float()}], []}`.
-  CPU IDs list is NOT the atom `all`; it is the list of integer CPU
-  indices (verified against OTP source and live oracle).
-- **`cpu_sup:util/1` with `[per_cpu]`** -- CLEAN. Returns
-  `[{CPUId::int(), Busy::float(), NonBusy::float(), []}]`.
-- **`etop:start/1` text report** (sort=memory, sort=reductions) -- CLEAN.
-  Column header line contains `Pid`, `Reds`, `Memory`, `MsgQ`, `Current`;
-  separator and report-header lines match OTP format. Sort ordering
-  confirmed correct (highest-memory / most-reductions process at top).
-- **`os:version/0`** -- CLEAN. Returns `{Major, Minor, Release}` (3-tuple of
-  non-negative integers); on Linux parses `/proc/sys/kernel/osrelease` via the
-  OTP `get_number` algorithm (three successive splits on `.`, stop at first
-  non-digit). Verified against OTP 29.0.1 (returns `{7,0,12}` on this host).
-  BIF-table dispatch tests added to `dreamvm-bif-erlang/tests/os_cmd_type_getpid.rs`
-  (`version_0_is_a_non_negative_integer_triple`,
-  `version_0_matches_proc_osrelease_parse_on_linux`).
-- **`os:perf_counter/{0,1}`** -- CLEAN. `/0` returns a positive monotonically
-  increasing integer in native units (nanoseconds, 1e9 Hz on 64-bit Linux);
-  `/1` converts to the given time unit via the same `convert_time` path as
-  `erlang:convert_time_unit/3`, unknown units raise `badarg`. Verified
-  against OTP 29.0.1. BIF-table dispatch tests added
-  (`perf_counter_0_is_a_positive_integer`,
-  `perf_counter_0_is_monotonically_non_decreasing`,
-  `perf_counter_1_millisecond_is_a_non_negative_integer`,
-  `perf_counter_1_second_is_a_non_negative_integer`,
-  `perf_counter_1_unknown_unit_is_badarg`,
-  `perf_counter_1_millisecond_is_consistent_with_perf_counter_0`).
-
-### Observability empirical sweep: recon / statistics / system_info allocators (2026-06-22)
-
-Empirical differential loop: real recon 2.5.x + escript probe on DREAM vs
-OTP 29.0.1. All recon data surfaces clean (proc_count, proc_window,
-proc_info, bin_leak, get_state, node_stats, node_stats_print). One fix
-landed (statistics run_queue, see below). Three allocator-info shapes
-remain divergent.
-
-**FIXED (committed):**
-- **`erlang:statistics(run_queue)` returned total process count** -- was
-  returning `process_table.len()` (e.g., 32) instead of the number of
-  processes WAITING in the scheduler run queue (correct: 0 on idle single-
-  scheduler). Caused `recon:node_stats` to print `{run_queue, 32}` and
-  `run_queue_lengths` to display as the charlist `" "` (ASCII 32 = space).
-  Same bug affected `run_queue_lengths`, `run_queue_lengths_all`,
-  `total_run_queue_lengths`, `total_run_queue_lengths_all`, `run_queues`.
-  Fix: return 0 for the full run-queue key family (correct for
-  single-scheduler DREAM where the executing process is running, not
-  waiting). Oracle: `dreamvm-sched/tests/run_queue_oracle.rs` +
-  `run_queue_probe.beam` fixture.
-
-(The allocator `system_info({allocator, sys_alloc|mseg_alloc})` -> `false`,
-`{allocator, erts_mmap}` -> `badarg`, `system_info(procs|check_io)` gaps that
-this sweep surfaced all LANDED -- `0f5d04eb` / `f134b8be` / `bd514b48` /
-`f9ac1aa8`. The behaviour is OTP-verified: `false` for the disabled
-non-`alloc_util` allocators and `badarg` for the unconfigured supercarrier are
-exactly what `recon_alloc` relies on; see `FALSE_ALLOCATOR_NAMES` +
-`runtime_system_info.rs`.)
+- **(v0.7) `system_information:load_report/0`** crashes DREAM's boot-driver
+  watchdog: `erl_parse:parse_term/1` on the ~158K-token dump takes ~14s vs OTP's
+  ~34ms (the Gate-2 dispatch wall on the `erl_scan`/`erl_parse` hot path). The
+  gen_server `load_report/2` path works. Tracks the Gate-2 dispatch lever.
+- **`memsup:get_memory_data/0` known deviation** -- OTP returns
+  `{Total, Alloc, {WorstPid, Bytes}}` from a live process scan; DREAM returns
+  `{Total, Alloc, undefined}` (system-only). Tracked in
+  `docs/crates/dreamvm-bif-os-mon.md`.
 
 ### Stdlib data-structure differential sweep (2026-06-14)
 
-Empirical differential sweep of the collection/data-structure surface
-against OTP 29.0.1 through the FULL dispatch path (real `.beam` compiled
-by OTP `erlc`, run via `dreamvm-cli run --pa <stdlib>/ebin`, output
-diffed against `erl -noshell`). Exercised: `lists` (foldl/foldr/
-mapfoldl/keyfind/keystore/keytake/keysort/usort/uniq/flatten/zip/zip3/
-unzip/splitwith/partition/split/sublist/search/enumerate/join/merge/
-merge3/umerge/subtract/seq + the key* family + mixed-type term-ordering
-sort), `maps` (fold/map/filter/filtermap/foreach/merge_with/intersect/
-intersect_with/groups_from_list 2+3/from_keys/update_with/take/with/
-without/iterator+next/badkey classes/from_list-dedup/merge-right-wins),
-`sets`/`ordsets`/`orddict`/`dict`/`gb_trees`/`gb_sets`/`queue`/
-`proplists`/`array`/`calendar` core + edge ops, `string` (lexemes/split/
-trim/pad/uppercase/lowercase/casefold/to_graphemes/length/slice/find/
-replace/titlecase/equal-ci/take + nth_lexeme/concat/chr/str), `binary`
-(split/replace/matches/match/copy/part/encode_hex 2-arity/decode_hex/
-first/last/at/bin_to_list/longest_common_prefix/trim_all).
+Remaining residuals from the data-structure / encoding differential sweep:
 
 - **`+pc unicode` runtime flag** -- the `~p` printable-list heuristic
   splits latin1-vs-unicode predicates correctly (default `latin1` per
@@ -1243,31 +738,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   DREAM-side attempt referenced that erly API before it existed and was
   dropped; do the erly side first, then DREAM consumes it (erly-first
   per `docs/stewardship/erly-boundary.md`).
-- **`~ts`/`~tp` non-ASCII output residuals (the `-noshell` standard_io
-  latin1 down-code SHIPPED).** Under `-noshell`/non-tty piped output DREAM
-  now down-codes `io:format("~ts",...)` to latin1 byte-for-byte like C BEAM:
-  the root cause was `dream erl` hardcoding `args.shell = true`, which made
-  OTP `user_sup` start the interactive UTF-8 `user_drv` instead of the dumb
-  latin1 `user`. Fixed by computing `shell` from the flags
-  (`erl_shim_wants_shell`) so `-noshell` routes to the dumb `dreamvm_user_io`
-  server, which now down-codes per OTP `prim_tty:char_to_latin1/2`
-  (threshold `>= 512` -> `\x{HEX}` escape, else low-byte truncate; 233->`e9`,
-  300->`2c`, 8364->`\x{20AC}`). Differential-pinned (`dream_noshell_encoding_diff`).
-  The same latin1 down-code now also covers `io:put_chars/2` and the Elixir
-  `IO.puts`/`IO.write` paths: explicit-device `io:put_chars(standard_io,...)`
-  previously short-circuited straight to host stdout as raw UTF-8 (the
-  `io:format("~ts",...)` GL path already down-coded). Fixed by routing the
-  `standard_io` / `standard_error` device atoms through their io_server (OTP
-  `io:request/3` `standard_io -> group_leader()` / `whereis/1`), with the
-  headless `dreamvm_user_io` server writing its host output via private
-  `dreamvm_host_stdout`/`_stderr` sentinels to avoid the resolution self-loop.
-  Differential-pinned (`dream_elixir_io_latin1_diff`). The `-noshell` escript
-  path is also fixed (routes to headless latin1 `dreamvm_user_io`, not
-  `user_drv`); `io:put_chars/3` export-surface divergence resolved (BIF
-  removed; both differential-pinned in `dream_noshell_encoding_diff`).
-  Remaining residual: the `+pc unicode` `~p` printable-range (erly-first,
-  `erly-io-lib`). For a real interactive tty both VMs use prim_tty/utf8 and
-  already MATCH -- the residual is non-ASCII piped/escript output only.
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
   auto-discover the OTP stdlib `ebin` on the default code path, so a
   module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,
@@ -1278,12 +748,8 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   default is affected. Low priority CLI default-codepath polish.
 
 - `rand:` native module (`dreamvm-bif-erlang::rand_mod`) residual surface.
-  The core seeded-reproducibility spine is OTP-faithful (verified vs pinned
-  OTP 29.0.1): `exsss`/`exrop`/`exsp` `uniform/0,1` + `uniform_s/1,2` (incl.
-  the `?uniform_range` integer path and the `uniform_range/4` multi-word
-  bignum path for `N > 2^58`), `normal/0,2,3`, the `[S0|S1]` improper-list
-  state shape, and `export_seed/0` round-trip all byte-match C BEAM. Residual
-  gaps, none blocking the named reproducibility bar:
+  The seeded-reproducibility spine is OTP-faithful; residual gaps, none blocking
+  the named reproducibility bar:
   - **Handler-map closures + `max` key:** DREAM's handler map omits the
     `next`/`uniform`/`uniform_n`/`jump` fun values (cannot build callable
     funs from the BIF surface) and adds a `max` key to the 58-bit algs that
@@ -1301,13 +767,10 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
   degrades EXACTLY like an esock-disabled OTP build (a first-class OTP mode):
   `socket:open(inet,stream,tcp)` -> `{error,{invalid,{protocol,tcp}}}`,
   `which_sockets` -> `[]`, `info` -> `{error,{load,not_supported}}`,
-  `supports`/`is_supported` -> notsup -- NEVER a silent wrong answer. The fix
-  was running `prim_socket`/`prim_net` `on_load` at boot (the `erl_init`
-  static-NIF analogue, in `dreamvm_boot_driver`) so the persistent_term tables
-  populate. **`gen_tcp`/`gen_udp` with `{inet_backend, socket}` already works**
-  (DREAM's gen_tcp BIFs shadow the module, so the backend option is a no-op).
-  Promote a real `socket_nif` host only if a consumer needs the `socket:*` API
-  directly (gated `dream_socket_module_diff.rs`).
+  `supports`/`is_supported` -> notsup -- NEVER a silent wrong answer
+  (`gen_tcp`/`gen_udp` with `{inet_backend, socket}` works, since DREAM's gen_tcp
+  BIFs shadow the module). Promote a real `socket_nif` host only if a consumer
+  needs the `socket:*` API directly (gated `dream_socket_module_diff.rs`).
 
 - **ssh DREAM-client <-> FOREIGN (OTP/OpenSSH) daemon under load: the escalated
   reader-starvation cliff.** The handshake itself works (DREAM's client completes
@@ -1342,11 +805,10 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
 
 ## File I/O
 
-> The `NodeSubstrate`-over-`ProcessTable` seam (ADR 0015,
-> `docs/design/node-substrate-over-process-table.md`) is built and the
-> file *surface* is OTP-faithful and closed. The remaining structural
-> gate -- booting `file_server_2` *through the kernel supervisor* -- is
-> tracked under Application / OTP (Chain A remainder).
+> The file *surface* is OTP-faithful over the `NodeSubstrate`-over-`ProcessTable`
+> seam (ADR 0015, `docs/design/node-substrate-over-process-table.md`); the
+> remaining structural gate -- booting `file_server_2` *through the kernel
+> supervisor* -- is tracked under Application / OTP (Chain A remainder).
 
 - Async file I/O off scheduler thread (currently blocks). Trigger:
   profiler shows file I/O blocking a scheduler thread. (Long-running I/O
@@ -1358,51 +820,27 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
 - Cover-compiled module support.
-- Boot-preloaded protocol modules are not tracked in the code-server
-  registry, so `code:is_loaded/1` reports `false` and `code:delete/1`
-  is a no-op for them -- which breaks reconsolidation. `Inspect` and
-  `Enumerable` are loaded during DREAM's boot (used while starting
-  Elixir) into a not-registered resident slot. When Elixir's
-  `Mix.Compilers.Protocol` writes the consolidated beam and calls its
-  `reload/1` (= `:code.purge/1` + `:code.delete/1`) before re-querying
-  the protocol, DREAM's `delete` returns `false` (no registry entry),
-  the stale pre-consolidation copy stays resident, and
-  `Protocol.consolidated?(Inspect)` reads `false` where OTP reads
-  `true`. INVISIBLE to dispatch -- `inspect` output is byte-identical
-  to OTP (the protocol corpus + `dream_elixir_stdlib_diff` confirm);
-  only the consolidation-metadata query diverges. The lib-dir half of
-  the consolidation divergence is FIXED (`resolve_dream_root` now
-  honours `$DREAM_OTP_ROOT`, so `code:lib_dir/0` is correct and
-  project-local + post-boot stdlib protocols consolidate); this entry
-  is the remaining boot-module registry gap. Repro (mix project,
-  DREAM vs `mise exec elixir`, after `mix compile`):
-  `:code.is_loaded(Inspect)` -> DREAM `false`, OTP
-  `{file, ".../consolidated/Elixir.Inspect.beam"}`;
-  `:code.delete(Inspect)` -> DREAM `false`, OTP `true`;
-  `Protocol.consolidated?(Inspect)` -> DREAM `false`, OTP `true`.
-  Fix: register the boot-preloaded module set in the code-server
-  registry (`curr` slot with the loaded-from path) at boot so
-  `is_loaded` / `delete` / reload-on-consolidation behave like OTP.
-  Pinned at the lib-dir level by
-  `dream_protocol_consolidation_matches_otp` (`dreamvm-cli`), which
-  asserts the FIXED contract and deliberately omits the two
-  boot-preloaded protocols.
+- Boot-preloaded protocol modules are not tracked in the code-server registry,
+  so `code:is_loaded/1` reports `false` and `code:delete/1` is a no-op for them
+  -- which breaks reconsolidation. `Inspect`/`Enumerable` load during DREAM's boot
+  into a not-registered resident slot; when Elixir's `Mix.Compilers.Protocol`
+  `reload/1`s (`:code.purge/1` + `:code.delete/1`) before re-querying, DREAM's
+  `delete` returns `false`, the stale pre-consolidation copy stays resident, and
+  `Protocol.consolidated?(Inspect)` reads `false` where OTP reads `true`. INVISIBLE
+  to dispatch -- `inspect` output is byte-identical to OTP; only the
+  consolidation-metadata query diverges (the lib-dir half is already done). Fix:
+  register the boot-preloaded module set in the code-server registry (`curr` slot
+  with the loaded-from path) at boot. Pinned at the lib-dir level by
+  `dream_protocol_consolidation_matches_otp` (`dreamvm-cli`).
 
 ## Application / OTP
 
 - **Chain A remainder (#36) -- `file_server_2` native host as the sole
-  front door.** The host SEAM (ADR 0015), the *install* seam, the
-  *daemon boot wiring*, AND the `{open, ...}` streaming-device drive all
-  landed: `dreamvm_host_runtime::install_file_server_2` boots the file
-  host into a live `Scheduler` and installs a `FileDeviceDriver` that
-  gives each `file_io_server` device pid a `ProcessTable` mailbox slot
-  and routes its `io_request` / `file_request`s through
-  `FileHost::handle_device_event` (proven end-to-end on the native host
-  by `crates/dreamvm-host-runtime/tests/file_open_device_read_line.rs`:
-  `{open}` -> device pid -> `get_line` x2 -> `close`). The kernel-boot
-  path serving `file:path_consult/2` -> `file_server_2` -> the
-  `file_io_server` device is green (`net_adm_host_file_probe`,
-  `file_io_server_probe`). The remaining work:
+  front door.** (The host seam (ADR 0015), install seam, daemon boot wiring,
+  and `{open,...}` streaming-device drive are in place; the kernel-boot
+  `file:path_consult/2` -> `file_server_2` -> `file_io_server` device path is
+  green via `dreamvm_host_runtime::install_file_server_2` + `FileDeviceDriver`.)
+  Remaining work:
   1. **erly device `get_until` (the `path_consult` / `consult` /
      `dets` blocker on the NATIVE host).** The erly `file_io_server`
      device (`erly-file-host-core::device`) serves `get_line` /
@@ -1443,32 +881,6 @@ first/last/at/bin_to_list/longest_common_prefix/trim_all).
 - **`ERL_DIST_PORT` inbound EPMD bypass** (skip EPMD registration
   entirely per OTP 23+ `-start_epmd false`; the outbound bypass
   works). Promote when a consumer needs zero-EPMD operation.
-- **`Config.Provider` runtime injection -- DONE (KA-5).** The runtime
-  `application:set_env/3`-after-boot path works on the launcher routes
-  (`dream elixir`/`dream iex`/`dream mix`): a `Config.Reader.read!` of a
-  `config/runtime.exs` merged into application env via the real
-  `application_controller` reads back identically to OTP-29
-  (`Application.get_env` round-trip diffed green). KA-5 also closed the
-  scripted-`erl` asymmetry: `dream erl -noshell -eval/-run/-s` now injects
-  `-boot no_dot_erlang` like the basename-`erl` shim, so the real AC boots
-  on every scripted Erlang path too (`dream_ka5_real_ac_boot_diff`).
-  Booting a full embedded `mix release` via `dream daemon --boot
-  <release>/start.boot` is now ALSO done (`dream_mix_release_embedded_boot`,
-  differential vs OTP-29): the four gaps that blocked it are closed --
-  (1) `{path,Dirs}` `$RELEASE_LIB` boot-var expansion (`--boot-var` /
-  `-boot_var Var Dir` threaded into `BootExecutor`); (2)
-  `erl_prim_loader:get_cwd/0` intercepted to `prim_file:get_cwd/0` (the
-  embedded `code_server:init/3 -> absname` path needs it); (3) the boot
-  driver now DISCARDS `{apply,...}` return values per OTP
-  `init.erl::eval_script` (was crashing on `start_boot`'s benign
-  `{already_started,compiler}`); (4) `sys.config`/`.app` env spliced into
-  `ac_tab` from within the boot script right after
-  `kernelProcess(application_controller)`, so `Config.Provider:boot/0`
-  reads the `elixir` `config_provider_init` map and applies
-  `config/runtime.exs`. End-to-end: deps reach `started`, runtime config
-  applies (`Application.get_env` = the runtime value), a released module
-  fn is callable, the node shuts down clean -- byte-identical to OTP.
-
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
 - pg interpreter wiring: `Signal::Down` -> caller-pid sentinel
@@ -1496,25 +908,15 @@ design). The launcher seams for `erlc` / `escript` / `elixir`/`iex` /
 `dialyzer`/`typer` / `ct_run` and the embedded EPMD (CB-5) are in place;
 the open work is the boot/dispatch perf wall and the P1/P2 ops chunks:
 
-- **The dispatch-loop perf wall (shared by the whole compat-tool tier).**
-  rebar3, Elixir/iex, and typer/dialyzer all boot through the same
-  interpreter dispatch path. RE-MEASURED 2026-06-15 (current main,
-  flip-ON; see `docs/process/devtool-usability-2026-06-15.md`): the
-  earlier cliff is GONE for the usability floor -- `rebar3 version`
-  ~0.80s (was ~12s; the O(1) cross-module-call cache + cons-spine
-  borrow-walk + read-only-operand borrow reader landed it), and Elixir
-  `-e` boots in ~0.72s at ~436 MB with NO OOM (the "OOM under a 3 GB cap"
-  was a stale ulimit, not a memory bug). What remains is the Gate-2
-  *ratio* (~4.4-6.4x slower wall than C BEAM, ~2.6-5x RSS) -- deferred
-  polish, not a usability blocker. Remaining
-  lever: the dispatch `match` tax + the genuine move/store/construct clones
-  (`op_move`, `put_list`, `put_tuple`); fib(35) DREAM ~2.9s / C BEAM 0.15s.
-  Hot workload is `erl_scan`/`erl_parse` during `.app` parsing (687 KB
-  `erl_parse.beam`). This is the Gate-2 dispatch lever (see the
-  v0.6-CONTINGENT dispatch entries); closing it un-ignores
-  `dream_elixir_io_puts_matches_system` and unblocks `iex -S mix` /
-  `mix test` / `mix release`. Detail in
-  `docs/process/rebar3-empirical-investigation.md`.
+- **(v0.7) The dispatch-loop perf wall (shared by the whole compat-tool tier).**
+  rebar3, Elixir/iex, typer/dialyzer all boot through the same interpreter
+  dispatch path; the usability floor is met (boots are fast, no OOM), so what
+  remains is the Gate-2 *ratio* (~4.4-6.4x slower wall than C BEAM, ~2.6-5x RSS).
+  Lever: the dispatch `match` tax + genuine move/store/construct clones
+  (`op_move`, `put_list`, `put_tuple`); hot workload is `erl_scan`/`erl_parse`.
+  Closing it un-ignores `dream_elixir_io_puts_matches_system` and unblocks
+  `iex -S mix` / `mix test` / `mix release`. See the v0.6-CONTINGENT dispatch
+  entries + `docs/process/rebar3-empirical-investigation.md`.
 - **P1 dist/ops:** CB-4 install layout + `which erl` + basename dispatch
   + erlexec-arity table (**spec'd -- see
   `docs/design/compat-binary-install-and-arity.md`**: the per-flag arity
@@ -1577,9 +979,7 @@ Items the design deliberately does NOT own (kept here):
   keys (`run_queue_lengths`/`active_tasks_all`/`microstate_accounting`)
   are classified in the observability design section 4. Architectural
   non-fixes documented there too: `time_warp_mode`/`time_offset` (no
-  multi_time_warp). `kernel_poll` was NOT an architectural non-fix --
-  DREAM's reactor is tokio/epoll, so it now returns `true` matching OTP
-  29 (the legacy `+K` opt-in was removed; kernel poll is always on).
+  multi_time_warp).
 - **NIF-surface sweep residuals.** From the prim_*/erts_internal
   fabricated-shape sweep:
   - **`prim_tty:wcswidth/1` arg-shape** -- OTP C NIF takes a binary of
@@ -1594,65 +994,6 @@ Items the design deliberately does NOT own (kept here):
   non-tail position (erlang_runtime_bifs.rs already uses arithmetic
   pins; the rest of the tree is unaudited).
 
-- **`dbg`-server boot crash on `dbg:tpl`/`dbg:tp` (residual; iex/recon
-  call-tracing blocker).** The chartered bare `[local]` call-trace MESSAGE
-  emit is FIXED -- `erlang:trace_pattern({M,F,'_'}, true, [local])` +
-  `erlang:trace(Pid, true, [call])` now delivers `{trace, Pid, call,
-  {M,F,Args}}` (regression-guarded by the `tpl_bare_local` fixture/oracle in
-  `dreamvm-sched`, OTP 29.0.1-matched; the prior tail-call gap closed earlier).
-  A SEPARATE root-cause divergence was also fixed:
-  `erts_internal:trace_session_create/3` returned a bare resource, but OTP's
-  `session()` is `{StrongRef, {Name, Index}}` (`kernel/src/trace.erl`); dbg /
-  :recon / `trace:process|function` pattern-match that 2-tuple, so the bare
-  resource crashed `trace:session_create/3`. Now returns the OTP-shaped tuple
-  (`session_id_from_term` accepts strong-handle + weak-ref forms); the
-  `trace_session_smoke` fixture pins the shape in real bytecode.
-
-  The call-trace WHITELIST divergence behind the `do_tp` flood is FIXED. OTP
-  treats call-trace patterns as a strict whitelist: a `{trace,_,call,_}` message
-  fires only for a function carrying a trace breakpoint (one installed by
-  `erlang:trace_pattern/3` / `trace:function/4`). DREAM previously implemented a
-  "trace-all when no pattern" simplification -- the `call` flag alone traced
-  every call -- so the live `dbg` server flooded its own tracer with traces of
-  its OWN internals (`dbg:do_tp`, `dbg:req`, `lists:foreach`, `rpc:call`, ...)
-  called in the window between `dbg:p(self(), call)` and `do_tp`'s pattern
-  install, drowning the real `M:F/A` event. `call_trace_active` /
-  `registry_mfa_pattern` / `registry_mfa_trace_active` now return suppress/false
-  when no pattern covers the MFA (incl. the no-pattern session); the
-  `sessions_with_patterns == 0` fast-path returns false (perf-neutral, no extra
-  lock). The VM call-trace path is byte-exact vs OTP 29.0.1 end-to-end:
-  `erlang:trace_pattern(MFA,[{'_',[],[]}],[local])` + `erlang:trace(W,true,
-  [call,{tracer,T}])` delivers exactly `{trace, W, call, {M,F,Args}}` (no flood)
-  on a separate worker, matching `erl`. Regression-guarded by the
-  `tpl_whitelist` fixture/oracle in `dreamvm-sched` (failing-first vs main).
-
-  The live-`dbg`-server residual is FIXED. The two hypotheses on file
-  (dbg relay/handler not forwarding; parked tracees not picking up the
-  session flag) were both WRONG -- a logging-patched `dbg.beam` proved the
-  dbg tracer process received NOTHING (so the relay never had anything to
-  forward), and `trace_info(W, flags)` confirmed the parked worker's `call`
-  flag WAS armed. The real root cause was the EMPTY match-spec: `dbg:tpl(M, F,
-  [])` (and `dbg:tp`) installs the pattern with an empty list `[]`, which OTP
-  treats as the "shortway of specifying `[{'_', [], []}]`" -- enable the call
-  breakpoint with NO match program, tracing unconditionally
-  (`erts/emulator/beam/erl_bif_trace.c::erts_bif_trace_pattern_helper`,
-  `if (is_nil(Pattern) || Pattern == am_true) { on = 1; }`). DREAM's
-  `parse_match_spec` lumped `Nil` with `Cons` and routed `[]` through
-  `MatchSpecValue::MatchSpec(nil)` -- a ZERO-clause match program that matches
-  nothing, so the per-call match-spec evaluation returned `emit = false` and
-  silently suppressed every traced call. The non-empty-MS smoke
-  (`dbg_trace_smoke`) never caught it because it installs a real match-spec.
-  Fix: `parse_match_spec` maps the empty list `[]` to `MatchSpecValue::Enable`
-  (a non-empty list stays a real per-call match-spec). This unblocks `:dbg`,
-  `:recon_trace`, `observer_cli` call tracing, and `et` end-to-end. Regression-
-  guarded failing-first by the `dbg_tpl_empty_ms` fixture +
-  `dbg_tpl_empty_ms_oracle` in dreamvm-sched (OTP 29.0.1-matched: the tracer
-  receives exactly one `{trace, W, call, {M,F,[7]}}`; returns `[]` on main).
-  Owner: dreamvm-bif-erlang. Note:
-  `erlang:match_spec_test/3` (the `dbg:lint_tp` / `ets:test_ms` validation BIF,
-  and the prior et `trace_global` crash) is IMPLEMENTED (interp
-  `runtime_match_spec`, reusing the dreamvm-ets match-spec engine, byte-exact vs
-  OTP 29.0.1 for table/trace/error/return_trace/message shapes).
 - **Dispatch-trace residuals.** `trace_send_bif` is sprinkled at six
   dispatch sites because no shared interp-side wrapper exists around
   `ctx.process_bif_table.dispatch` (different borrow/arg shapes per
@@ -1661,9 +1002,8 @@ Items the design deliberately does NOT own (kept here):
   inline-BIF arms still emit no dispatch events (BIF-table only,
   lower diagnostic value), and the pid-id extraction idiom is
   inconsistent (`u64::from(..id())` vs `as u64`).
-- **Crash-report stacktrace depth/shape (investigate-first).** The `{file,
-  Line}` location slots now populate from the module `Line` chunk. RESIDUAL,
-  investigate-first: the *depth/shape* observation (a `gen_statem` callback
+- **Crash-report stacktrace depth/shape (investigate-first).** The
+  *depth/shape* observation (a `gen_statem` callback
   crash report carried only
   `[{gen_statem,terminate,7,_},{proc_lib,init_p_do_apply,3,_}]` with no frames
   from the deeper raising site) is a separate capture-point question -- those
@@ -1731,65 +1071,31 @@ Items the design deliberately does NOT own (kept here):
 - **`logger_std_h` + `logger_olp` substrate** -- allow OTP's
   default handler to run. Requires `logger_sup` + `logger_olp` as
   real supervised kernel processes (Chain A).
-- **`dream_logger_handler_runtime_matches_otp` PRE-EXISTING RED
-  (`logger_std_h` size-rotation file set).** Surfaced during KA-5's
-  regression sweep; confirmed PRE-EXISTING on the base commit (stash
-  A/B: RED with the KA-5 src changes stashed), so NOT a KA-5/AC-boot
-  regression. On the `--include-ignored` run DREAM emits the std_h
-  file-content lines then STOPS -- the OTP oracle continues with the
-  `ROTFILE rot.log` + `rot.log.0..2` set (50 events, `max_no_bytes` +
-  `max_no_files` armed) and the downstream `logger_disk_log_h`
-  wrap/halt/content/config-shape lines. So the gap is `logger_std_h`'s
-  SIZE-rotation (the `max_no_bytes`-driven `rot.log.N` cycling) not
-  producing the rotated file set; the disk_log lines never run because
-  the rotation section aborts the driver first. `dream_logger_surface`
-  / `_runtime` / `_formatter` (the KA-1 gate trio) are all GREEN -- this
-  is the heavier handler-runtime battery only. Test:
-  `crates/dreamvm-cli/tests/dream_logger_handler_runtime_diff.rs`
-  (`#[ignore]`d, run with `--ignored`).
-- **`user_drv` + `group` full stack.** The io_server protocol
-  phases (user registration, sync io_request round-trip,
-  `io:get_line`/`get_chars`, `-remsh` passthrough) are in; the full
-  user_drv/group stack rides the interactive-shell arc in plan.md.
-  Largest daily-ops pain. The headless `shell:start_interactive/1`
-  raw-mode probe (the `etop`-text blocker) is CLOSED: `dreamvm_user_io`
-  now installs a minimal `user_drv`-shaped responder (`start_user_drv/0`,
-  via `ensure_kernel_io/0`) that answers `{start_shell, Args}` with OTP's
-  exact value for the headless case (`{error, enotsup}` for
-  `{noshell, raw}` on a non-tty, `ok` for cooked), so
-  `etop:start([{output, text}, ...])` reaches its text report instead of
-  exiting `noproc`. Differential-pinned (`dream_etop_user_drv_diff`). The
-  remaining deep work is the FULL interactive `user_drv` gen_statem + tty
-  line-editor / job-control stack (a genuine `prim_tty`-backed REPL on a
-  real tty), which the responder does NOT implement -- it intentionally
-  answers `{error, enotsup}` for any non-`noshell` initial shell rather
-  than half-starting a driver it cannot bring up.
-- **ERTS break-menu (Ctrl+C) info keys.** The Ctrl+C ERTS BREAK menu is
-  wired (`dreamvm-cli::daemon_cmd::handle_break_signal`, differential-pinned
-  by `dream_iex_ctrlc_break_diff`): Ctrl+C on an interactive tty REPL renders
-  OTP's exact `BREAK:` menu, `a`/`q`/`*` HALT the VM (exit 0), `A` halts with
-  an abort-with-dump notice (exit 1), and `c` continues back to the prompt.
-  Root cause was `prim_tty:tty_init/2` using `cfmakeraw` (clears `ISIG`), so the
-  kernel never raised SIGINT and the `0x03` byte reached `user_drv` as data
-  (`exit(group, interrupt)` -> `** (EXIT) interrupted`); now the termios mask
-  matches OTP (leaves `ISIG` on) and the cli SIGINT handler renders the menu.
-  Ctrl+G JCL `q`(uit) also halts cleanly now (`erlang:system_info(break_ignored)`
-  returns `false` instead of raising, which had crashed `user_drv:switch_cmd/3`).
-  RESIDUAL: the info/inspection keys are not yet wired -- `a`/`c` (the exit/resume
-  must-haves) are. An unrecognised key reprints the menu (OTP's "Invalid option"
-  path) rather than acting, so nothing is silently swallowed. To match OTP fully,
-  add: `p` -> proc info, `i` -> system info, `l` -> loaded modules, `v` -> emulator
+- **`logger_std_h` SIZE-rotation gap (`dream_logger_handler_runtime_matches_otp`
+  RED, `#[ignore]`d).** DREAM emits the std_h file-content lines then stops; the
+  OTP oracle continues with the `max_no_bytes`-driven `rot.log.N` rotated file set
+  + the downstream `logger_disk_log_h` lines. The gap is `logger_std_h`'s
+  size-rotation not producing the rotated file set. Test:
+  `crates/dreamvm-cli/tests/dream_logger_handler_runtime_diff.rs` (run `--ignored`).
+- **`user_drv` + `group` full interactive stack.** The io_server protocol phases
+  (user registration, sync io_request round-trip, `io:get_line`/`get_chars`,
+  `-remsh` passthrough) and a minimal headless `user_drv`-shaped responder are in;
+  the remaining deep work is the FULL interactive `user_drv` gen_statem + tty
+  line-editor / job-control stack (a genuine `prim_tty`-backed REPL on a real tty),
+  which rides the interactive-shell arc in plan.md. Largest daily-ops pain.
+- **ERTS break-menu (Ctrl+C) info keys.** The BREAK menu + the exit/resume keys
+  (`a`/`q`/`*`/`A`/`c`) are wired; an unrecognised key reprints the menu (nothing
+  silently swallowed). RESIDUAL: the info/inspection keys are not yet wired -- add
+  `p` -> proc info, `i` -> system info, `l` -> loaded modules, `v` -> emulator
   version, `d` -> distribution info, `D` -> db-tables, `k` -> process killer
-  (`erts/emulator/beam/break.c::do_break` dispatch). Cheap first: `v` (a fixed
-  version line) and `l`/`i` (existing introspection BIFs).
-- **LiveDashboard OS-data page full web-boot acceptance smoke.** The
-  `os_mon` native backend + the `:os_mon` application no-op are closed
-  (O-1..O-6; the `os_mon_callback/0` MFA sequence returns real data
-  end-to-end). The residual is a full Phoenix LiveDashboard *web boot*
-  that drives the OS-data page over HTTP and asserts the rendered metrics
-  -- an acceptance-harness item (heavy + flaky, belongs with the
-  cluster/Phoenix acceptance suite), not an os_mon-backend gap. Candidate
-  when the acceptance harness grows a LiveDashboard page-render probe.
+  (`erts/emulator/beam/break.c::do_break`). Cheap first: `v`, then `l`/`i`
+  (existing introspection BIFs).
+- **LiveDashboard OS-data page full web-boot acceptance smoke.** The os_mon native
+  backend + `:os_mon` no-op are in place; the residual is a full Phoenix
+  LiveDashboard *web boot* that drives the OS-data page over HTTP and asserts the
+  rendered metrics -- an acceptance-harness item (heavy + flaky, belongs with the
+  cluster/Phoenix acceptance suite). Candidate when the harness grows a
+  LiveDashboard page-render probe.
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity.
   Multi-socket production hardware suffers L3 cache misses without
   this. Deferred to v0.7: approach is `core_affinity` crate +
@@ -1822,39 +1128,22 @@ Items the design deliberately does NOT own (kept here):
 
 ### `:public_key` surface
 
-- **`public_key` encode-direction residuals (2026-06-19).** `der_encode/2`,
-  `pem_encode/1`, `pem_entry_encode/2,3`, and `sign/3,4` now land byte-exact vs
-  OTP 29.0.1 for RSA/EC private + public keys and SPKI (see
-  `dreamvm-bif-crypto`). EC-public-key SPKI encode is byte-exact for the three
-  NIST prime curves P-256/P-384/P-521 (differential goldens vs OTP 29.0.1 --
-  `ec_spki_encode_p{256,384,521}_byte_exact_otp`); a non-`namedCurve` ECParam or
-  unmodelled key type raises honest `notsup`. The remaining DEFERRED residual,
-  raising honest `notsup`/`badarg`: `'Certificate'`/`'OTPCertificate'` re-encode
-  -- the decode side lossily renders validity times + extension values, so a
-  byte-exact round-trip is impossible without a non-lossy cert decoder first.
-  Promote per consumer.
-- **`public_key:pkix_path_validation/3` leaf -- residual non-standard
-  cert algorithms.** The `crypto:verify/{5,6}` leaf is now correct for
-  RSA + ECDSA cert signatures (any digest x any wired curve; the
-  digest-curve hard-coupling that silently raised `notsup` on common
-  pairings like P-256/SHA-384 is fixed and KAT-verified against OTP
-  29.0.1). The call chain is documented explicitly in
-  `docs/crates/dreamvm-bif-crypto.md` ("The `crypto:verify/5` ->
-  `pkix_path_validation/3` chain"). Residual leaf gaps that still break
-  a non-standard chain, each raising loud `notsup` (not a silent wrong
-  answer): (a) DSS / ed448 / Ed25519ph / ML-DSA leaf signature
-  algorithms -- `crypto:verify` supports `rsa`/`ecdsa`/Ed25519 (the
-  **Ed25519 EdDSA leaf is resolved**: `crypto:verify(eddsa, none, ...)`
-  via `ed25519-dalek`, KAT-verified against OTP 29.0.1 + RFC 8032 --
-  see "EdDSA (Ed25519) sign/verify" in the crate scope doc); (b)
-  RSASSA-PSS certs that demand a distinct MGF1 md (the `rsa` crate ties
-  MGF1 to the signing digest -- see "Bounded PSS residual"). Promote
-  per consumer: ed448 / Ed25519ph cert chains need a maintained ed448 /
-  prehash-Ed25519 verify backend; ML-DSA needs a PQC backend. Out of
-  immediate v0.6 web-PKI scope.
+- **`public_key` `'Certificate'`/`'OTPCertificate'` re-encode -- deferred residual.**
+  `der_encode/2`/`pem_encode/1`/`pem_entry_encode/2,3`/`sign/3,4` land byte-exact for
+  RSA/EC keys + SPKI; the remaining residual raises honest `notsup`/`badarg`:
+  `'Certificate'`/`'OTPCertificate'` re-encode -- the decode side lossily renders
+  validity times + extension values, so a byte-exact round-trip needs a non-lossy
+  cert decoder first. Promote per consumer.
+- **`public_key:pkix_path_validation/3` leaf -- residual non-standard cert
+  algorithms.** The `crypto:verify/{5,6}` leaf covers RSA + ECDSA + Ed25519;
+  residual leaf gaps each raise loud `notsup`: (a) DSS / ed448 / Ed25519ph / ML-DSA
+  leaf signature algorithms; (b) RSASSA-PSS certs demanding a distinct MGF1 md (the
+  `rsa` crate ties MGF1 to the signing digest -- see "Bounded PSS residual").
+  Promote per consumer: ed448 / Ed25519ph need a prehash backend, ML-DSA a PQC
+  backend. Out of immediate v0.6 web-PKI scope.
 - **`crypto:verify/sign(ecdsa, ...)` exotic-curve backend gap (a real backend
-  gap, not a class bug).** The error-class parity + the wired-curve set
-  (P-256/384/521, KAT-verified vs OTP 29.0.1) are correct. Residual: the
+  gap, not a class bug).** The wired-curve set (P-256/384/521) is correct;
+  residual: the
   Koblitz / brainpool / binary ECDSA families (secp256k1, secp192r1,
   brainpoolP*, sect*/c2*, ...) have no Rust backend and raise an honest
   `error:notsup` where OTP succeeds. Promote per consumer (no internal consumer
@@ -1926,107 +1215,24 @@ across other clusters. This section names them as a coherent set.
 
 # Test infrastructure
 
-- **Stale `.beam` fixture blobs FIXED 2026-06-26 via a `+deterministic` refresh.**
-  27 committed blobs (`dreamvm_net_kernel.beam` + 26 in `dreamvm-test-fixtures/`)
-  were regenerated against the pinned OTP 29.0.1. ROOT CAUSE: they predated the
-  `erlc +deterministic` flag the fixture pipeline now uses (`compile_erl` runs
-  `erlc +deterministic`, added in the "xtask gen-fixtures fix" change); their
-  `.erl` source hashes never changed, so `gen-fixtures` kept skipping them and
-  their pre-deterministic bytes stuck. The refresh is BEHAVIOUR-NEUTRAL: the
-  executable `Code` and `AtU8` (atom-table) chunks are byte-identical old-vs-new
-  across all 27 blobs; only the `CInf` / `Dbgi` / `Line` metadata chunks shrink
-  (deterministic stripping of absolute build-machine paths + timestamps). It is
-  provably an improvement -- deterministic committed blobs, no leaked build paths,
-  smaller. Verified green with the new blobs: `dreamvm-sched` + `dreamvm-interp`
-  (1051 passed / 0 failed), `dreamvm` unicode + proc_lib oracle consumers (6 + 23
-  / 0 failed), `check-fixture-provenance` + `verify-fixtures` (288 ok).
-- **Compile-PIPELINE drift now caught (`compile_pipeline` fingerprint).** The
-  `+deterministic` drift class -- a `.beam` whose `.erl` is unchanged but whose bytes
-  no longer match current output because a COMPILE FLAG / config changed (no OTP bump)
-  -- is now caught: `.provenance.toml` records a `compile_pipeline` fingerprint (the
-  exact erlc flags + scrubbed env, single source of truth in `xtask/src/fixtures.rs`
-  `ERLC_FIXTURE_OPTS`/`ERLC_SCRUBBED_ENV`), and `check-fixture-provenance` fails loud
-  (`STALE PIPELINE` / `MISSING PIPELINE`) when the recorded fingerprint differs from
-  the current pipeline. `gen-fixtures` treats a pipeline change like an OTP change
-  (recompile + rewrite provenance). Cheap: no recompile at gate time. This was the
-  actual root cause of both prior drifts (a flag change, not an OTP bump).
-- **Residual (lower value): byte-for-byte deep verify of every committed `.beam`.**
-  The fingerprint catches a CONFIG change. It does NOT catch a blob that drifts despite
-  identical source + OTP + pipeline config (pure compiler non-determinism), which
-  `+deterministic` is specifically designed to make impossible. Closing that residual
-  needs a deep recompile-and-compare (~one erlc per fixture, ~288) -- too slow for
-  `just gate`; only worth it as an opt-in `cargo xtask verify-fixtures-deep`. Not
-  pulled in: no evidence of a non-determinism class the fingerprint + `+deterministic`
-  miss. Revisit only if a real same-config byte drift is ever observed.
-- **`just acceptance` inter-test resource leakage (2026-06-24).** Under the full
-  serialized acceptance run at the N=CPU default, `liveview_socket_join_render_and_event_diff`
-  intermittently fails with `phx_join -> {"reason":"join crashed"}` + an
-  `{:ssl_error, _, :closed}` Bandit/ThousandIsland WebSocket crash. NOT a LiveView
-  N>1 correctness bug: the test passes 16/16 ISOLATED at both N=1 and N=2 (the
-  headline workload is reliable at the new default). The flake is suite-interaction
-  -- leftover daemons / epmd / ports / node state from the heavy preceding tests
-  (mnesia, ssh, the cluster suites) bleeding into the LiveView test in the
-  serialized sequence. FIX: stronger per-test teardown (kill stray daemons + epmd,
-  release ports/node names) between acceptance tests, or a fixed inter-test
-  settle/cleanup step. Quality item for the headline gate's reliability, not a flip
-  blocker. **STRONGER THAN "intermittent" UNDER LONG-SESSION DEGRADATION (observed
-  2026-06-26):** after a multi-hour orchestration session that spawned many
-  daemons, `liveview_socket_join_render_and_event_diff` failed 5/5 ISOLATED on
-  origin code in BOTH fresh worktrees (slot-1 had passed 1/1 earlier the same
-  session) -- i.e. the flake became UNIVERSAL as global state accumulated (~11
-  leftover dreamvm/beam daemons + /tmp tmpfs at ~68%), independent of code or
-  worktree. This made it briefly LOOK like a code regression (it falsely flagged a
-  serve_dist_step refactor -- see B1 above) until a code-identical repeat-count
-  exonerated the code. SPECIFIC LEAK IDENTIFIED: the 11 leftover daemons were all
-  `dreamvm -sname peer_* -user peer` -- PEER CHILD nodes from the
-  `peer:start(standard_io)` tests (the round-trip + dbg spawns) that are NOT reaped
-  on teardown (peer:stop / test drop does not kill the child node). They hold node
-  names + epmd registrations + ports and accumulate across runs. NEW teardown gap
-  from the peer work this session -- the peer tests must kill their spawned child
-  daemons on exit (an EpmdGuard-style Drop that SIGKILLs the child pid). LESSON:
-  liveview acceptance is NOT a reliable LOCAL gate
-  under accumulated session state; trust it only on a FRESH machine / CI / after a
-  full daemon+tmpfs cleanup. The teardown fix (kill stray daemons/epmd + a settle
-  step, ideally a per-run fresh-tmp + global daemon sweep) is the real fix.
-  **DEGRADATION PERSISTS AFTER DAEMON CLEANUP (2026-06-26):** killing ALL stray
-  `dreamvm`/`epmd` (0 left) did NOT restore liveview -- it still fails 3/3 (and
-  5/5) on origin code in fresh worktrees. So the root cause is DEEPER than leaked
-  daemons (candidates: tmpfs at ~68% / fd exhaustion / a leftover socket or
-  Phoenix-build artifact / some global resource the heavy LV test exhausts over a
-  long session). Cleaning daemons is necessary-not-sufficient; the local box needs
-  a fuller reset (reboot / fresh tmp) to make `just acceptance` trustworthy again.
-  This currently BLOCKS local validation of any daemon-serve-loop change (B1).
-  **TEST-TEARDOWN FIX LANDED (2026-06-26):** `peer_start_standard_io_round_trip_
-  matches_otp` now binds a `PeerChildReaper` RAII guard (mirrors the `EpmdGuard`
-  reap-on-drop pattern) before driving the round-trip. The test uses a
-  deterministic, process-unique node name (`dream_peer_rt_<pid>`, vs the old
-  `peer:random_name()`) so the guard's `pkill -9 -f "sname <name> -user peer"` is
-  scoped to exactly that test's child. The guard fires on drop -- pass, fail, OR
-  panic -- so the committed test no longer leaks a child even when assert_cmd's
-  `.timeout()` SIGKILLs the parent `erl` on a wedged round-trip. Proven: clean pass
-  leaves no child; a forced 10s-timeout wedge (parent SIGKILLed before `peer:stop`)
-  leaves no child after the guard drops. Most of the original 11 leaked children
-  were also manual `peer_dbg_*` debug spawns from root-causing -- one-off artifacts,
-  not the committed test.
-  **SYSTEMATIC GAP FIXED (2026-06-26):** DREAM's `standard_io` peer child now
-  self-halts when its origin dies *uncleanly* (SIGKILL / crash), matching C BEAM.
-  The original hypothesis (a `dreamvm-port` / `tokio::io::stdin()` EOF-propagation
-  break) was WRONG: end-to-end tracing showed the whole EOF chain already works --
-  the fd reader detects EOF, emits `PortMessage::Eof`, the scheduler delivers
-  `{Port, eof}` to the io_server, the receive matches, and `erlang:halt(1)` fires
-  and arms the halt-drain to `RunResult::HaltRequested(1)`. The break was in
-  `dreamvm-cli`'s distributed idle driver `run_until_signal`: on a forced exit
-  (`HaltRequested` / `NodeTerminated`) it UNCONDITIONALLY `task.await`ed the
-  in-flight off-tick dist-accept task, which on an idle `-sname` node is parked on
-  an inbound connection that never arrives -- blocking the process exit forever
-  (child reparents to PID 1). Fix: abort that accept task on the forced-exit path
-  (its teardown-reattach purpose is moot when hard-exiting). Failing-first
-  regression test: `peer_standard_io_child_self_halts_on_unclean_origin_death`
-  (`crates/dreamvm-cli/tests/integration.rs`) -- boots the child over a pipe,
-  closes the write-end without `peer:stop`, asserts exit code 1 within 30s. Latency
-  residual: the child halts in ~0.1-4s (idle-select backstop), not instantly,
-  because `run_until_signal`'s idle select does not wake on the port `data_notify`;
-  prompt wakeup would wire that notify into the select (minor, non-blocking).
+- **(opt-in) byte-for-byte deep verify of every committed `.beam`.** The
+  `compile_pipeline` fingerprint (`check-fixture-provenance`) catches a config
+  change but not a blob that drifts despite identical source + OTP + pipeline config
+  (pure compiler non-determinism, which `+deterministic` is designed to prevent). A
+  deep recompile-and-compare (~one erlc per fixture, ~288) is too slow for `just
+  gate`; only worth it as an opt-in `cargo xtask verify-fixtures-deep`. Revisit only
+  if a real same-config byte drift is observed.
+- **`just acceptance` liveview reliability under accumulated local session state.**
+  `liveview_socket_join_render_and_event_diff` passes 16/16 ISOLATED at N=1/N=2 but
+  degrades to universal failure (`phx_join -> {"reason":"join crashed"}` +
+  `{:ssl_error,_,:closed}`) after a long multi-hour orchestration session, even on
+  origin code in fresh worktrees. The peer-child leak (now reaped by
+  `PeerChildReaper`) was necessary-not-sufficient: killing all stray daemons/epmd
+  does NOT restore it, so the root cause is a DEEPER resource degradation (candidates:
+  tmpfs pressure / fd exhaustion / a leftover socket or Phoenix-build artifact). This
+  BLOCKS local validation of any daemon-serve-loop change. Real fix: stronger
+  per-test teardown + a per-run fresh-tmp / global daemon sweep; meanwhile trust
+  liveview only on a fresh machine / CI.
 - **`loom` concurrency harnesses.** The full list and per-chunk
   mapping is governed by ADR 0014 / `multi-scheduler-runtime.md`
   ("loom concurrency-test DoD"): cross-scheduler MPSC inbox (FIFO +
@@ -2203,38 +1409,25 @@ specific v0.6 use case + wire-up location.
 
 ## Audit round 2 (2026-06-11): cross-crate items with fix locations + decisions
 
-An independent two-round audit landed dozens of in-crate fixes plus a
-build wave. These are the remaining items whose
-fix spans crates a single-crate agent could not touch; each carries its
-OTP citation, fix location, and decision inline. `DECISION:` marks a
-direction already settled.
-
-### Critical (corrupts running processes / production paths)
+These are the remaining cross-crate items (fix spans crates a single-crate agent
+could not touch); each carries its OTP citation, fix location, and decision inline.
 
 ### BEAM-compat divergences (v0.6-IN)
 
-- **`fun erlang:halt/0` via a native HO BIF skips the flush-drain.**
-  The normal `halt` flush-drain landed (the three dynamic-apply sites);
-  the gap is a `fun erlang:halt/0` dispatched by a *native* HO BIF (e.g.
-  `lists:foreach(fun erlang:halt/0, [x])`) reaching `apply_fun_inner`'s
-  static-BIF arm, which takes the immediate `process::exit` body instead
-  of arming the flush-drain. `apply_fun_inner` now threads the
-  `ProcessBifCtx` (see the resolved dynamic-apply gap below), so the
-  unblocker is in place; what remains is adding a `halt` flush-drain
-  pre-check to the external-fun arm (mirror `try_arm_halt_via_apply`).
+- **`fun erlang:halt/0` via a native HO BIF skips the flush-drain.** A
+  `fun erlang:halt/0` dispatched by a *native* HO BIF (e.g.
+  `lists:foreach(fun erlang:halt/0, [x])`) reaches `apply_fun_inner`'s static-BIF
+  arm, which takes the immediate `process::exit` body instead of arming the
+  flush-drain. Add a `halt` flush-drain pre-check to the external-fun arm (mirror
+  `try_arm_halt_via_apply`; `apply_fun_inner` already threads `ProcessBifCtx`).
   Unusual path; low priority.
-- **`*_existing_atom` `.beam` end-to-end differential follow-up.** The
-  `badarg`-on-absent fix SHIPPED (`AtomTable::existing{,_latin1}` + all-paths
-  routing through `ctx.atom_table` at the bif1/bif2/gc_bif + apply + CallExt
-  sites; the four BIFs stay registered as misroute stubs because they are OTP
-  `ubif`s resolved to a `BifRef` at *load* time -- deleting them breaks
-  `erl_scan` loading). Behaviour is covered by constructed-input unit tests
-  against a real node `AtomTable` + `rebar3_probe` exercising it through the
-  scheduler. Residual: a faithful end-to-end `.beam` differential (a literal
-  atom present in the same module -> `list_to_existing_atom` succeeds) belongs
-  in the `dreamvm` integration crate -- the convenience `Vm::run_scheduled`
-  harness builds a fresh atom table that does not share the loader's literals,
-  so it cannot exercise the literal-present case.
+- **`*_existing_atom` `.beam` end-to-end differential to add.** The
+  `badarg`-on-absent behaviour is covered by constructed-input unit tests; the
+  residual is a faithful end-to-end `.beam` differential (a literal atom present in
+  the same module -> `list_to_existing_atom` succeeds) in the `dreamvm` integration
+  crate -- the convenience `Vm::run_scheduled` harness builds a fresh atom table
+  that does not share the loader's literals, so it cannot exercise the
+  literal-present case.
 - **Daemon banner residual:** `NodeTerminated` in `daemon_cmd.rs` drive
   thread uses raw `eprintln!` (not `daemon_enote!`) -- a crash path that
   should be gated on shell mode.
@@ -2242,51 +1435,29 @@ direction already settled.
   `system_version`, the CLI boot/daemon banners, and the CBOR crashdump
   header. Bump `Cargo.toml workspace.package.version` when v0.6
   versioning is decided; the strings self-heal.
-- **Dynamic-apply dispatch consolidation -- Steps 3-4 residual (the core
-  SHIPPED; spans `dreamvm-interp` only).** The `dispatch_resolved_mfa`
-  choke-point landed (Steps 1-2): the direct + the 5 dynamic apply sites
-  (`Apply`/`ApplyLast`, external-fun `call_fun`, `erlang:apply/2,3`) now share
-  ONE intercept chain, the `*_for_apply` shadows are deleted (-1779 lines), and
-  the two real Gate-1 divergences are CLOSED + differential-tested vs OTP 29.0.1
-  (`apply(erlang,hibernate,...)` + `apply(code,{purge,soft_purge},...)` now match
-  the direct call; `apply(maps,iterator,Fun)` fun-order too --
-  `tests/apply_intercept_dispatch.rs`). Remaining narrow follow-ups: (Step 3)
-  the HO-BIF top-level-tail-call `UnsupportedInstruction` arm -- a pathological
-  edge (a bare HO BIF tail-called as a process's whole body); the
-  `APPLY_FUN_TAIL_RETURN` frame already exists to build on. (Step 4) harden the
+- **Dynamic-apply dispatch consolidation -- Steps 3-4 residual (`dreamvm-interp`).**
+  Two narrow follow-ups remain on the consolidated `dispatch_resolved_mfa`
+  choke-point: (Step 3) the HO-BIF top-level-tail-call `UnsupportedInstruction` arm
+  -- a pathological edge (a bare HO BIF tail-called as a process's whole body),
+  build on the existing `APPLY_FUN_TAIL_RETURN` frame; (Step 4) harden the
   `apply_fun_interp_fault` cold path to a typed `system_limit` (the fabricated
-  `apply_fun_interp_fault:*` atom is a silent-divergence smell). Both are
-  non-blocking.
-- **Distributed-spawn name/alias exit 2-node daemon differential**
-  (residual; the live-path name/alias exit resolution + the monitor arm
-  landed, covered by drain/collect-level unit tests only). Add a live
-  `erl -name` peer doing `exit({global,Name},R)`/`exit(Alias,R)`/
-  `demonitor` into a DREAM `-sname` daemon, asserting DREAM's behaviour
-  matches C BEAM. Needs the `TEST_ERL_SNAME`-gated harness shape (search
-  the existing 2-node daemon-differential tests for the pattern). The
-  arity-vs-arglist-badarg part of this entry was retired: empirically
-  (OTP 29.0.1) and per `erts/emulator/beam/bif.c:1068`
-  `erts_internal_spawn_request_4`, an arity-vs-arglist *mismatch* is NOT
-  a `badarg` -- the C BIF only checks `is_atom(M)`/`is_atom(F)`/proper
-  `ArgList`, then spawns the doomed child (success spawn_reply) which
-  crashes `undef` async. The real gap was the missing local
-  `erts_internal:spawn_request/4` BIF (a local `spawn_request` faulted
-  `undef` at the call site); now landed in `dreamvm-bif-erlang`.
-- **Self-mailbox sweep -- pg `demonitor/2` flush (the last consumer; primitive
-  + inet leg SHIPPED).** The `Process::sweep_mailbox`/`ProcessTable::sweep_self_mailbox`
-  primitive + `ProcessBifCtx::flush_mailbox_matching` shipped, and the inet
-  `controlling_process/2` flush is wired (via the interp-intercept pattern,
-  forwarding OTP's `tcp_sync_input/3` message shapes to the new owner; ssl
-  needs no flush, confirmed -- both legs closed). REMAINING: the **pg
-  `demonitor/2`** consumer -- `Remove` queued `{Ref, join|leave, _, _}` from
-  the caller's own mailbox (OTP `pg:flush/1`, `pg.erl:672`), wired the same way
-  (an interp-intercept on `pg:demonitor/2` driving `flush_mailbox_matching`
-  with a Remove predicate). Needs the pg BIF + interp; differential vs C BEAM
-  with a join/leave notification queued before the demonitor.
-- **pg per-scope host isolation -- BIF-dispatch wiring (host half shipped).**
-  The host half is done (`dreamvm-host-runtime` keeps one independent `PgHost`
-  per scope + scope-explicit `*_in` methods; default-scope shims keep existing
-  consumers unchanged). REMAINING seam: `dreamvm-bif-pg::host_dispatch` extracts
+  `apply_fun_interp_fault:*` atom is a silent-divergence smell). Both non-blocking.
+- **Distributed-spawn name/alias exit 2-node daemon differential.** Add a live
+  `erl -name` peer doing `exit({global,Name},R)` / `exit(Alias,R)` / `demonitor`
+  into a DREAM `-sname` daemon, asserting DREAM matches C BEAM (needs the
+  `TEST_ERL_SNAME`-gated harness shape). The live-path name/alias exit resolution +
+  monitor arm are covered by drain/collect-level unit tests only.
+- **Self-mailbox sweep -- pg `demonitor/2` flush (last consumer).** The
+  `sweep_self_mailbox` primitive + `flush_mailbox_matching` and the inet
+  `controlling_process/2` flush leg are in; remaining is the **pg `demonitor/2`**
+  consumer -- `Remove` queued `{Ref, join|leave, _, _}` from the caller's own mailbox
+  (OTP `pg:flush/1`, `pg.erl:672`), wired the same way (an interp-intercept on
+  `pg:demonitor/2` driving `flush_mailbox_matching` with a Remove predicate). Needs
+  the pg BIF + interp; differential vs C BEAM with a join/leave queued before the
+  demonitor.
+- **pg per-scope host isolation -- BIF-dispatch wiring.** (The per-scope `PgHost`
+  host layer + scope-explicit `*_in` methods exist in `dreamvm-host-runtime`.)
+  REMAINING seam: `dreamvm-bif-pg::host_dispatch` extracts
   the scope atom (`extract_scope_atom(&args[0])`) but then DROPS it -- it calls
   the default-scope `handle.join(group, pids)` etc. Wire each `bif_*` to convert
   the extracted scope `&str` to an `erly_symbols::Atom` and call the `*_in`
@@ -2309,32 +1480,18 @@ direction already settled.
   auditor's OTP-29 result (`function_exported(factorial,fact,99) -> false`) before
   acting -- it suggests OTP WOULD register the corrupted arity. Spans ir/sched/
   bif-erlang/interp.
-- **inet option strictness (residual: the strict-unknown flip + `{packet,N>0}`
-  framing).** The closed-socket `setopts/getopts -> {error,einval}` leg and the
-  consumer-option audit+implement chunk are both DONE
-  (`dreamvm-bif-inet/src/tcp.rs` + `resource.rs`, OTP-cited, 6 tests). The
-  acceptance stack is Thousand Island/Bandit (not cowboy/ranch); the options it
-  + ranch/cowboy pass that DREAM silently dropped now apply or round-trip:
-  `reuseaddr`/`linger` (real `SO_REUSEADDR`/`SO_LINGER` via `socket2`),
-  `mode`/`binary`/`list`, `packet`, `buffer`, `delay_send`, `packet_size` (soft
-  store + getopts round-trip). Residuals: (a) flip truly-unknown options from
-  lenient accept-and-ignore to strict `{error,einval}` (OTP `prim_inet:enc_opt`
-  -> throw), gated on a `just acceptance` run since any leftover consumer-passed
-  option would become a hard error; (b) recv-path framing -- **`{packet,line}`
-  and `{packet,1|2|4}` are now honored on the passive `recv` path** (`socket_recv_framed`
-  + `SocketInner::recv_buf`, OTP-cited, differential vs OTP 29.0.1, 9 tests,
-  2026-06-19). Remaining: the `{packet,http|http_bin|asn1|cdr|...}` named modes
-  (a larger token-machine follow-on -- promote per consumer; inets `httpd` /
-  raw-`gen_tcp` HTTP servers), `{mode,list}` (recv delivers binaries not char
-  lists), and active-mode `{active,_}` delivery (still raw for all packet modes).
-  (The `+fnl`/`+fnu`/`+fna` filename-encoding flag is wired through
-  `file:native_name_encoding/0`; **residual:** the `w|i|e` warning-mode suffix
-  is parsed but discarded -- it selects wrongly-coded-name reporting, a channel
-  DREAM does not yet surface. (The `list_dir/1` undecodable-name skip it once
-  referenced is NOT a gap -- already OTP-faithful, verified 2026-06-19.))
-### Resilience / infra
-
-
+- **inet option strictness residuals.** Consumer options
+  (`reuseaddr`/`linger`/`mode`/`binary`/`list`/`packet`/`buffer`/`delay_send`/
+  `packet_size`) apply or round-trip, and `{packet,line}` / `{packet,1|2|4}` are
+  honored on the passive `recv` path. Residuals: (a) flip truly-unknown options from
+  lenient accept-and-ignore to strict `{error,einval}` (OTP `prim_inet:enc_opt` ->
+  throw), gated on a `just acceptance` run (any leftover consumer-passed option
+  becomes a hard error); (b) the `{packet,http|http_bin|asn1|cdr|...}` named modes
+  (a larger token-machine follow-on -- promote per consumer), `{mode,list}` recv
+  (delivers binaries not char lists), and active-mode `{active,_}` delivery (still
+  raw for all packet modes). Also: the `+fnl`/`+fnu`/`+fna` flag is wired, but its
+  `w|i|e` warning-mode suffix is parsed-and-discarded (selects wrongly-coded-name
+  reporting, a channel DREAM does not yet surface).
 ### Test-infra + oracle discipline (ADR 0008)
 
 - **Oracle regenerators -- pg + logger stay spot-check BY DESIGN
@@ -2362,16 +1519,6 @@ direction already settled.
 
 ### Gleam empirical loop (2026-06-22): divergences
 
-- **`application_controller` not started in `erl -noshell -eval` mode
-  (Gleam DIV-1) -- FIXED.** Gleam's generated runner (`hello_gleam@@main:run_module/1`)
-  calls `application:ensure_all_started(hello_gleam)` which routes through
-  `gen_server:call(application_controller, ...)`. DREAM's lazy-load path
-  (no `--boot`) did not start kernel or AC when the `erl` shim was invoked
-  via Gleam's form (b): `erl -pa <ebins> -eval Module:run(M) -noshell -extra`.
-  OTP always starts AC via `start.boot`. Fix: `run_as_erl_tool` now injects
-  `-boot no_dot_erlang` when no `-boot` is present and the flags include
-  `-eval`, `-run`, or `-s` (scripting-mode invocations that need AC). Pinned
-  by `dream_gleam_application_controller_diff.rs`. Fixed in `dreamvm-cli`.
 - **DREAM startup latency 10x slower than OTP for short-lived noshell evals
   (Gleam DIV-2).** `erl -noshell -boot no_dot_erlang -eval 'io:format(...)...'`
   takes ~1.2s on DREAM vs ~0.1s on OTP. Gleam's CLI uses this command to
@@ -2406,44 +1553,6 @@ direction already settled.
   keeps the argv Vec and does not serialise to vm.args text for this
   path. Confirmed: `mix run --no-start -e $'IO.puts("line1")\nIO.puts("line2")'`
   returns exit code 2 on DREAM, 0 on OTP. `crates/dreamvm-cli`.
-- **`erlang:system_info(schedulers)` and `schedulers_online` return 1
-  on DREAM; OTP returns CPU count (D9).** `scheduler_count` defaults to
-  `config.scheduler.scheduler_count.unwrap_or(1)` in `daemon_cmd.rs`.
-  OTP defaults to `nproc` (the host CPU count). Downstream effect:
-  `System.schedulers_online/0` returns 1, ExUnit sets `max_cases: 2`
-  (schedulers * 2) instead of the OTP default `max_cases: 64`, so
-  async test suites run serially and take 10-270x longer. The fix is to
-  read `num_cpus` (or `std::thread::available_parallelism`) when no
-  explicit `+S` flag is present. Fix location: `crates/dreamvm-cli`
-  `SchedulerSet::build` or the `scheduler_count` default in
-  `DaemonConfig`. Note: the `--erl '+S N'` workaround does NOT work
-  because `--erl` args are forwarded after `-extra` and reach the
-  Elixir runtime, not DREAM's VM flag parser.
-- **`erlang:halt/{0,1,2}` delivers DOWN to monitors before VM exits
-  (D28).** When a process calls `erlang:halt(0)` under DREAM's
-  halt-drain model, the calling process is terminated via
-  `DispatchStep::Halt` which exits it with `ExitReason::Normal`. This
-  causes the scheduler to deliver `{DOWN, Ref, process, Pid, normal}`
-  messages to any processes monitoring the caller. In OTP,
-  `erlang:halt` calls `erts_halt` which invokes `erts_exit` directly
-  -- no per-process exit occurs, so no DOWN messages are delivered.
-  Observable symptom: `elixir -e ':erlang.halt(0)'` emits
-  `** (EXIT from #PID<0.53.0>) normal` to stderr. Root cause: Elixir's
-  `Kernel.CLI.exec_fun` spawns a monitor on the eval process; when the
-  eval process exits "normally" via DREAM's halt-drain (instead of the
-  VM hard-exiting), the monitor parent receives `{:DOWN, ref, _, _,
-  :normal}` and calls `print_error({:EXIT, pid}, :normal, [])`.
-  The same prints `:init.stop()` does NOT trigger because `:init.stop`
-  follows the OTP shutdown path (init sends exit signals through the
-  supervision tree) rather than arming the halt-drain on the caller.
-  Fix location: `dreamvm-interp` `terminate_caller_at_halt_site` /
-  `dreamvm-sched` process exit path -- instead of exiting the halt
-  caller as `:normal`, suppress monitor DOWN delivery for the halt
-  path, or route halt through a fast-exit that bypasses the normal
-  monitor-teardown path. This is deeper than GAP-12 (which handles the
-  caller-process slot end); requires the scheduler to recognise that a
-  halt-caller's exit should NOT propagate DOWN to monitors.
-
 ### Cleanups / low
 
 - **Remaining RSA-PSS gaps** (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md, X}`
@@ -2505,7 +1614,7 @@ direction already settled.
 - **"Single-tenant correct" assumption masking real bugs.** Several
   `// single-tenant is fine` comments mark spots where the assumption
   may not hold under multi-VM tests. Sweep + reclassify under
-  per-VM isolation (now Phase 2 landed).
+  per-VM isolation.
 - **Daemon argv-parsing pipeline has too many entry points.**
   vm.args + CLI flags + trailing `--` passthrough + `--sys-config` +
   `dream.toml` + env vars all converge on the same config. Document
@@ -2529,21 +1638,10 @@ direction already settled.
 User-facing documentation gaps. These do not gate the v0.6 code
 work but block external evaluators and BEAM-user migration.
 
-- **`mix test` against DREAM -- complex-suite residuals.** The first-day flow
-  (`mix new` -> `mix compile` -> `mix test`), a GenServer-using multi-module
-  project, AND a multi-module OTP-behaviour suite (GenServer with the full
-  callback set owning `:ets` + Agent + Task/`Task.Supervisor` + Elixir
-  `Registry` with monitor-driven cleanup + `Supervisor` `:one_for_one`
-  crash-restart + `assert_receive`/`refute_receive` + `setup`/`on_exit` +
-  `@tag`-exclusion + doctest) all run GREEN matching C BEAM -- the last is the
-  committed `dream_elixir_mix_project_diff` differential over the
-  `tests/fixtures/otp_zoo` project. That sweep root-caused + fixed a real
-  divergence: `erlang:error/2,3` with `Args = none` (the shape Elixir `raise`
-  lowers to) put the literal atom `none` in the stacktrace top-frame arity slot
-  instead of the integer arity, which corrupted every Elixir crash report
-  (Logger fell back to the raw `** (stop)` dump). Remaining UNVERIFIED, both
-  needing hex deps: `meck`/`code:load_binary/3` mocking and
-  `telemetry`-instrumented tests.
+- **`mix test` against DREAM -- complex-suite residuals.** The first-day flow and
+  a multi-module OTP-behaviour suite run green (`dream_elixir_mix_project_diff` over
+  `tests/fixtures/otp_zoo`). Remaining UNVERIFIED, both needing hex deps:
+  `meck`/`code:load_binary/3` mocking and `telemetry`-instrumented tests.
 - **`tprof` end-to-end** -- gaps documented in the tprof probe;
   fold into `docs/profilers-guide.md` when closed.
 
@@ -2824,22 +1922,17 @@ by referencing an erly API before it existed). DREAM consumes erly via path deps
 to `~/projects/erly` -- a broken erly main breaks every DREAM build.
 
 **ACTIONABLE erly frontier (scoped 2026-06-19, all verified-open in erly source):**
-- **Wave 1 (self-contained leaves, no DREAM change):** DONE 2026-06-19. The
-  `.boot` `$ROOT`/`$<Var>` resolver shipped to erly main as
-  `erly_boot_script::resolve_paths(lookup)` (sans-io, OTP `init.erl::fix_path`
-  parity). DREAM-side consume is gated on the daemon populating
-  `CodePathSources::boot_paths` (today empty -- see
-  `dreamvm-code-server/src/boot.rs::path_dirs`); not dead-code-wired until a live
-  consumer exists. (The `list_dir` leaf was a non-issue -- already OTP-faithful.)
+- **Wave 1 -- DREAM-side `.boot` `$ROOT`/`$<Var>` consume.** The erly resolver
+  (`erly_boot_script::resolve_paths`, OTP `init.erl::fix_path` parity) exists on
+  erly main; DREAM-side consume is gated on the daemon populating
+  `CodePathSources::boot_paths` (today empty --
+  `dreamvm-code-server/src/boot.rs::path_dirs`), not wired until a live consumer
+  exists.
 - **Wave 2 (additive erly API + trivial DREAM consume; erly-first ordering):**
-  - **`+pc unicode` `~p` printable-range wiring** -- the erly-io-lib latin1
-    default is DONE on main (`as_printable_codepoints` + `is_printable_latin1`,
-    oracle-backed; `[256]`->`[256]`, `[233]`->`"e-acute"` confirmed vs OTP). The
-    unicode-range path exists but is unreached: write.rs notes "No consumer wires
-    `+pc unicode`." RESIDUAL = thread a `PrintableRange::Unicode` selector from a
-    DREAM `+pc unicode` flag into `print_single_line`. M/S, erly API tweak +
-    DREAM flag consume. (A prior `fix-printable-latin1-range` branch was discarded
-    2026-06-19 -- superseded by main's split.)
+  - **`+pc unicode` `~p` printable-range wiring** -- the erly-io-lib unicode-range
+    path exists but is unreached (write.rs: "No consumer wires `+pc unicode`").
+    RESIDUAL = thread a `PrintableRange::Unicode` selector from a DREAM `+pc unicode`
+    flag into `print_single_line`. M/S, erly API tweak + DREAM flag consume.
   - **Obsolete `Atom`-chunk signal** -- `erly-beam-format::iff::decode_atom_table`
     (silently falls back to the legacy latin-1 `Atom` chunk; surface it as a
     `BeamError`/enum-flag so the DREAM loader can reject like C BEAM
@@ -2953,19 +2046,6 @@ Enumerate every module + exported function in OTP 29.0.1 stdlib
 (`erts/preloaded/`, `lib/stdlib/`, `lib/kernel/`). Cross-check
 against DREAM's coverage. Surface unmet entries.
 Trigger: anytime; cumulative.
-First sweep landed 2026-06-12: findings in `## Stdlib BIFs / Stdlib
-coverage gaps (2026-06-12)` above. The 2026-06-20 campaign swept
-`file`/`unicode`/`re`/`zlib`/`net_kernel`/`mnesia` (+ binary, string,
-math, ETF, integer/bitop, term-ordering, ets, bit-syntax, lists, maps,
-crypto, ssl, timer, decode_packet, inet_db, dets, logger, eldap, snmp,
-diameter, megaco, ftp, tftp, xref, dialyzer, json, etc.). The 2026-06-21
-campaign swept `filename`, `sasl`/`release_handler`, `observer`
-(`observer_backend` headless path), `runtime_tools` (`dbg`, `scheduler`,
-`msacc`, `system_information`). All clean; one deferred:
-`system_information:load_report/0` crashes the boot-driver watchdog
-(Gate-2 perf wall -- `erl_parse` 400x slower than OTP JIT; gen_server
-path itself works). No modules remain NOT-YET-SWEPT at per-BIF
-resolution in this thread.
 
 ## 2. Tooling persona empirical loop
 Install DREAM via mise. Run a BEAM developer's first-day flow:
@@ -2985,158 +2065,6 @@ dbconnection, presence under heavy churn. Surface the next BIF cliff.
 First investigation round landed (`docs/process/phoenix-feature-investigation.md`).
 Trigger: after each previous round lands.
 
-Round 2 landed 2026-06-14 (acceptance lane). Net-new coverage, all
-differential vs OTP 29.0.1, real app + real `curl` clients, no mocks:
-- **HTTP/2 over TLS** (`crates/dreamvm-acceptance/tests/http2.rs`):
-  server-side ALPN negotiates `h2` end-to-end (WORKS, proven). The
-  HTTP/2 *request* is BLOCKED by the interp sub-byte `bs_match`
-  fall-through bug (see `## Interp correctness (P0)`); the test asserts
-  ALPN and documents the request blocker as a pending state that
-  auto-tightens once the interp fix lands.
-- **Plug pipeline + Phoenix.Router** (plain JSON API, non-LiveView),
-  **Jason encode + decode** (Plug.Parsers round-trip), **Telemetry**
-  (attach + execute + handler counter), **Task** async/await, and
-  **DateTime/Calendar** -- all WORK, byte-identical to C BEAM
-  (`crates/dreamvm-acceptance/tests/phoenix_features.rs`). New app
-  modules: `FeatureController`, `FeatureMetrics`, `/api` routes.
-- **Crash / 500 path**: a deliberately-crashing controller action
-  yields HTTP 500 and the listener survives subsequent requests --
-  matches C BEAM (same test).
-Surfaced gaps: the P0 interp bit-match bug (above) and
-`dream elixir <script>` on-the-fly compile (under `## Stdlib BIFs`).
-
-Round 3 landed 2026-06-22. Broad differential sweep (~25 surface categories)
-vs OTP 29.0.1 + Elixir 1.20.0-rc.6, single-node, BIF-level probes. Net-new
-coverage (full probe list in `## BIF surface gap-fill` and `## Crypto API
-surface`):
-- **`decode_packet` unknown-header title-casing (FIXED):** raw wire bytes
-  passed through unchanged instead of title-casing; now fixed with
-  `http_header_title_case`. 4 new tests. (See `## BIF surface gap-fill`.)
-- **PASS -- all other surfaces:** Phoenix.PubSub subscribe/broadcast,
-  Phoenix.Presence track/untrack/list (churn to 20 processes), Phoenix.Channel
-  join/push, Plug query string parsing (duplicate keys, empty values, encoded
-  chars), Plug.Conn header casing, chunked transfer encoding, GenServer,
-  Supervisor, ETS (set/bag/ordered_set, select/match, update_counter), Registry,
-  Task/Task.Supervisor, Process (monitor/link/send_after/trap_exit), Jason
-  encode/decode, `binary.encode_hex/decode_hex`, `base64.encode/decode`,
-  `crypto.hash` (SHA/MD5), `Enum.group_by/chunk_every`, `Map.merge/3`,
-  `:ets.select/2` match specs, `Process.monitor` + `{:DOWN,...}`,
-  `System.system_time/monotonic_time`, `Plug.Crypto.MessageVerifier` (including
-  cross-VM token compatibility), `:erlang.term_to_binary/binary_to_term`
-  round-trips (maps compare equal despite ordering differences), `phash2` of
-  maps (XOR-fold is order-independent, matches OTP exactly).
-- **Known non-bugs confirmed:** Map key iteration order (`Map.keys/1`) differs
-  from OTP for atom-keyed maps (lexicographic vs atom-table-index), but is
-  documented as acceptable in the map-ordering note below and `phash2` is
-  immune. `term_to_binary` of atom-keyed maps produces different bytes from
-  OTP in theory, but Plug.Crypto tokens are cross-VM compatible (the binary
-  encodes order explicitly; decode rebuilds faithfully).
-
-Round 4 landed 2026-06-22. Mix/Elixir empirical loop vs OTP 29.0.1 +
-Elixir 1.20.0-rc.6, single-node, real hex deps (jason 1.4, decimal 2.1).
-- **PASS -- broad surface:** `mix deps.get`, `mix compile`, `mix test`
-  (20/20 including async, on_exit, assert_raise, capture_io,
-  capture_log, start_supervised, @tag/@moduletag exclusion, doctests),
-  `mix format --check-formatted`, `mix run -e` (single-line), GenServer/
-  Supervisor/DynamicSupervisor lifecycle (restart, kill/restart),
-  Registry (unique), Application env (put/get/delete/fetch_env!),
-  Stream (filter/map/take/iterate/unfold), Task.async_stream,
-  Process dictionary (put/get/delete/get_keys), :io.format / :io_lib,
-  DateTime/NaiveDateTime, term_to_binary round-trips, binary_to_atom,
-  :code.all_loaded, timeout patterns (receive after, GenServer timeout).
-- **Confirmed divergences (filed above):** D1 (`elixir -e` multiline
-  fails), D9 (`schedulers`/`schedulers_online` returns 1, ExUnit
-  max_cases = 2 not 64), D28 (`erlang:halt` emits spurious
-  `** (EXIT from #PID) normal` to stderr via monitor DOWN delivery).
-- **Known non-bugs confirmed:** SortedMap atom-key ordering in JSON
-  encode (`Jason.encode(%{name: ..., age: ...})` key order differs from
-  OTP) -- already documented. String-keyed map output matches OTP.
-
-Round 5 landed 2026-06-22. Ecto/DBConnection/data-stack + broader
-Elixir data/concurrency empirical loop vs OTP 29.0.1 + Elixir
-1.20.0-rc.6 (no SQLite NIF; pure-Elixir surfaces only -- ecto_sqlite3/
-exqlite not in hex cache). 158-test Mix project at /tmp/dream_ecto_loop
-(deps symlinked from jestation); all 158 pass on DREAM after fixes.
-- **PASS -- broad surface:** Ecto.Schema reflection (fields/types/
-  associations/embeds/schema_prefix), Ecto.Changeset (cast, validate_*,
-  traverse_errors, apply_action, put_assoc), Ecto.Query AST (from/where/
-  select/order_by/limit/offset/join/group_by/having/lock/distinct/
-  fragment/subquery/union), Ecto.Multi (append/prepend/merge/error path),
-  DBConnection mock-pool (checkout/checkin/execute/3-tuple return),
-  `:queue` (all BIF ops), `:gb_trees` (balance/insert/lookup/to_list/
-  from_orddict/largest/smallest), `:digraph` + `digraph_utils` (acyclic
-  check, topsort, cyclic components), `:counters` + `:atomics` (inc/dec/
-  add/cas/get/put/info), `:persistent_term` (get/put/get-all/erase/info),
-  large binary message passing (1 MB, 10 MB, 50 MB across process),
-  GenStage producer/consumer backpressure, Decimal arithmetic,
-  Ecto.Type custom casts, `erlang:system_info/1` for garbage_collection
-  / heap_sizes / schedulers / word_size / version / otp_release keys.
-- **FIXED (committed on worktree branch):**
-  - `erlang:system_info(heap_sizes)` returned `undefined` (missing arm);
-    now returns the 137-entry GC table as an integer list matching OTP
-    29.0.1 exactly. Fix: added `heap_sizes_slice()` pub fn to
-    `dreamvm-gc/src/heap.rs`, re-exported, added `"heap_sizes"` arm in
-    `dreamvm-interp/src/dispatch/runtime_system_info.rs`. Unit test added
-    that spot-checks first, middle, and last entries against OTP oracle.
-  - `dreamvm-gc` `NUM_HEAP_SIZES` was 138 (off by one). OTP 29.0.1 on
-    64-bit stops the Fibonacci+20% growth table at `i=137` because
-    `heap_sizes[138]` would exceed `max_heap_size = (1<<53)/8`. Fixed
-    to 137; added `HEAP_SIZE_MAX_WORDS` const; oracle assertions added
-    to existing `heap_sizes_table_matches_otp` test.
-- **Open divergences (new):**
-  - `erlang:system_info(procs)` raises `badarg` on DREAM; OTP returns a
-    UTF-8 binary dump of all process states (`erl_bif_info.c` `am_procs`
-    arm). Priority: low (diagnostic/observer only; no application code
-    calls it). File under BEAM-compat system_info surface.
-  - `erlang:system_info(check_io)` returns `[]` on DREAM; OTP returns a
-    list of poll-set proplists (one per I/O poll thread: poll+epoll x3,
-    with `name`, `primary`, `kernel_poll`, `memory_size`, `max_fds`,
-    `active_fds`, `poll_threads`, etc.). DREAM's tokio I/O is not
-    poll-set visible to the ERTS interface. Priority: low (recon_alloc /
-    observer only). Stub with `[[{name, erts_poll}, {primary, epoll},
-    {kernel_poll, false}, {memory_size, 0}, {total_poll_set_size, 0},
-    {lazy_updates, false}, {pending_updates, 0}, {batch_updates, false},
-    {concurrent_updates, false}, {fallback, false}, {max_fds, 0},
-    {active_fds, 0}, {poll_threads, 0}]]` for shape-compat.
-- **Confirmed pre-existing (not re-filed):** D9 (`schedulers` /
-  `schedulers_online` returns 1); allocator tuple keys (filed in
-  Observability sweep 2026-06-22).
-
-Round 6 landed 2026-06-22. Phoenix LiveView deep wire protocol + channel
-lifecycle empirical loop vs OTP 29.0.1 / Phoenix 1.8.7 / LiveView 1.1.30 /
-Bandit 1.11.1, single-node. New test file:
-`crates/dreamvm-acceptance/tests/liveview_deep_wire.rs` (9 tests, all PASS
-after fixes).
-- **PASS -- full LV wire lifecycle:**
-  - `phx_leave` on LV socket: client leave acknowledged with phx_reply
-    status "ok"; `phx_close` (from `{:socket_close,...}` to transport)
-    arrives before phx_reply -- matches OTP message ordering (LV channel
-    sends socket_close then reply to same transport_pid, FIFO).
-  - `push_event` from `handle_event`: bundled in phx_reply
-    `response.diff.e` array, NOT a separate frame. Matches LV V2 protocol
-    (`phoenix_live_view/lib/phoenix_live_view/diff.ex` @events :e key).
-  - `push_event` from `handle_info`: separate "diff" push with null ref,
-    `{"e":[["name",{payload}]]}`. Matches LV V2 server-push path.
-  - `push_event` + diff in same reply: counter diff AND events array both
-    present in single phx_reply. Correct bundling.
-  - `phx_error` on LV crash: `[join_ref, join_ref, topic, "phx_error", {}]`
-    (both ref slots carry join_ref -- per `phoenix/lib/phoenix/socket.ex:834`).
-    Correct behavior confirmed.
-  - Phoenix heartbeat: null-ref heartbeat on "phoenix" topic acknowledged
-    with phx_reply status "ok". Matches `Phoenix.Socket.heartbeat/1` path.
-  - `phx_leave` on UserSocket Channel (non-LV): acknowledged correctly.
-  - Rendered diff structure: `%{integer_key => dynamic, "p" => parts,
-    "s" => fingerprint}` shape -- int keys for dynamic slots, "p" for
-    static parts map, "s" for top-level fingerprint. All present.
-  - Presence diff triggers re-render: second WS joining increments the
-    present-count dynamic slot on the first WS's topic.
-- **FIXED (committed in this round):**
-  - `erlang:ref_to_list/1` raised badarg on Resource terms: see entry in
-    `## BIF surface gap-fill (erlang module)` above.
-- **Observations confirmed NOT divergences:**
-  - `phx_close` before `phx_leave` reply: correct OTP ordering (LV sends
-    socket_close then reply to same PID; socket processes them FIFO).
-
 ## 5. OTP-version-bump dry run
 Run all DREAM tests against the next OTP minor; surface every
 divergence.
@@ -3145,9 +2073,7 @@ Trigger: when the OTP bump becomes ripe (Phoenix-dep forcing).
 ## 6. Perf bar measurement sweep
 Run the v0.6 perf workloads (Phoenix LiveView under load, ring/fib/
 sieve/gen_server/ets compute, dist throughput, cold start) against
-current main. Record numbers. First v0.6 criterion baseline landed
-(`docs/process/perf-bar-baseline-2026-06-06.md`); ring, sieve, and
-gen_server ping-pong criterion benches added.
+current main. Record numbers.
 Trigger: after substrate cleanups land; rerun on each substrate chunk.
 
 ## 7. Cluster ops smoke
@@ -3157,29 +2083,13 @@ partition + heal; node drain; dynamic add / remove. Plan doc at
 release_handler end-to-end, gated on Chain A.
 Trigger: after `release_handler` scaffolding + Chain A land.
 
-### Sweep results
-
-The 2-node `dreamvm-cli daemon` cluster sweep (connectivity, RPC,
-distributed processes, pg, distributed-app placement, and the OTP
-`global` nodeup map-Info exchange, resolver/locker handshake, and full
-register/sync/whereis/registered_names convergence) is validated live
-against real daemons and differential vs an OTP 29.0.1 `erl -name`
-cluster. The forward cluster-ops backlog is the full `release_handler`
-end-to-end smoke described above; the churn-survival and `global`
-convergence gates stay in acceptance as regression coverage.
-
 ## 8. rebar3 / hex empirical loop
 Erlang-native build flow: `rebar3 new`, `rebar3 compile`, `rebar3
 shell`, `rebar3 eunit`, `rebar3 ct`, `rebar3 release`. Cliff map +
 empirical re-runs in `docs/process/rebar3-empirical-investigation.md`.
 
-State: `rebar3 version`, `rebar3 new lib mylib`, and `rebar3 compile` run
-green. Open blockers: none for `new` or `compile`. Forward surface: `shell`,
-`eunit`, `ct`, `release` not yet exercised through the loop.
-
-Use `REBAR_OFFLINE=1` to skip the inets/httpc dep-fetch cliff (not required
-since the drain fix -- `rebar3 new` boots the inets tree cleanly now -- but
-still useful for hermetic runs).
+Forward surface: `shell`, `eunit`, `ct`, `release` not yet exercised through
+the loop. (`REBAR_OFFLINE=1` skips the inets/httpc dep-fetch for hermetic runs.)
 
 ## 9. Dialyzer / typer empirical
 Run dialyzer over a real Phoenix application using DREAM as the
@@ -3188,40 +2098,15 @@ runtime. Static dependency analysis landed at
 sequence + readiness in `docs/design/dialyzer-typer-compat.md`.
 Trigger: after dialyzer scoping pass lands.
 
-The dialyzer/typer drop-in (launcher + DT-1..DT-5: build PLT on DREAM,
-analyze, typer source mode -- byte-exact vs C BEAM, both VMs) is verified;
-the committed differential `crates/dreamvm-cli/tests/dream_dialyzer_diff.rs`
-(`#[ignore]`d, minutes on the interpreter) covers DT-3 + DT-4. The only
-residual is **DT-6 full-PLT perf** (CONTINGENT): the erts PLT build is
-~525x C BEAM on the interpreter -- a cost boundary, not a capability gap;
-it rides the Gate-2 dispatch lever, not a dialyzer-specific fix.
+Residual: **DT-6 full-PLT perf** (CONTINGENT) -- the erts PLT build is ~525x
+C BEAM on the interpreter, a cost boundary that rides the Gate-2 dispatch lever,
+not a dialyzer-specific fix.
 
 ## 10. Common Test empirical
 Run a real OTP application's `common_test` suite via `ct_run`
 against DREAM. Empirical investigation landed
 (`docs/process/ct-run-empirical-investigation.md`, archaeology;
 superseded by `docs/design/ct-run-compat.md`).
-
-The `ct_run` launcher (DT-CT-1) and the CT runtime blockers it surfaced
-(native dist boot, application_controller `unset_env`, `integer_to_list/2`
-radix-pad, boot-MFA group-leader, top-level/HO-callback trapping tail-call,
-`erlang:append_element/2`, and the `io:format/3` function-form io_request to
-pid devices) are all in place. C BEAM oracle re-captured 2026-06-15:
-`ct:run_test/1` -> `{2,2,{0,0}}`. (The OTP `ct_run` CLI binary crashes early
-in this sandbox -- `*** Terminating erlang` after "Common Test starting", a
-no-tty `-s` shell artifact -- so `ct:run_test/1` is the authoritative C BEAM
-oracle per the design doc.)
-
-**Discovery sweep (2026-06-22):** DT-CT-1 GREEN, DT-CT-2 GREEN, DT-CT-3 GREEN.
-The comprehensive `discovery_SUITE` (DT-CT-4, `dreamvm-cli` integration,
-oracle `{5,3,{1,0}}`) covers all CT surfaces and confirms: init/end callbacks,
-require'd config, ct:pal/log routing, ct:comment, ct:fail, crash, {skip,_},
-groups, and per-testcase timetrap override + over-budget case. DREAM matches
-OTP exactly. The timetrap reason-term divergence recorded at DT-CT-3 filing
-(`failed: {timetrap_timeout,2000,[]}` vs OTP's `failed: timeout`) is FIXED:
-the `process_info(Pid, [current_stacktrace, dictionary])` list-of-keys
-cross-process form now works. The `ct_default_gl` stdout noise (filed below)
-only manifests under rebar3, NOT in standalone `dream ct_run` -- verified.
 
 Remaining forward work:
 - **DT-CT-5**: runtime suite compile (shares `compile:file` prereq with typer
@@ -3356,10 +2241,8 @@ not work items. (Dispatch / worktree / integration lessons live in
 
 # Single-binary OTP bundle -- follow-ups + hardening (2026-06-24)
 
-The embedded-OTP single binary SHIPPED (`dreamvm`, feature `embedded-otp`
-default-on; see `docs/process/v0.6-keystones.md` is NOT where this lives -- the
-design + status is in the auto-memory `project_single_binary_otp_bundle.md`).
-Open items found during/after the build:
+The embedded-OTP single binary (`dreamvm`, feature `embedded-otp` default-on)
+is shipped. Open follow-ups:
 
 - **Elixir's own `.beam` is NOT embedded** (the elixir/iex/mix symlinks dispatch
   but Elixir stdlib is not self-contained). Follow-on: embed Elixir's beam for
@@ -3373,9 +2256,7 @@ Open items found during/after the build:
 
 # Multi-scheduler (N=CPU default) residuals -- v0.7 / follow-up (2026-06-24)
 
-The N=CPU default SHIPPED after closing the cross-scheduler bug cluster
-(5/5b/5c/5d/5e/5f/5g/5h + node-global is_process_alive + the process_info
-request/reply primitive). Known residuals (detail in
+The N=CPU default is shipped. Known residuals (detail in
 `docs/process/v0.6-keystones.md` K-A):
 
 - **io-strand / reader-starvation dispatch cliff** under HEAVY N>1 contention:
@@ -3453,18 +2334,11 @@ comparison is interpreter-vs-JIT and 1.5x is structurally unreachable by any
 v0.6-scoped interpreter lever. The dispatch cliff is ~26x/thread saturation,
 ~46x fib. The real dispatch closer (the type-specializing JIT) is v0.7.
 
-- **State-residency dispatch (RESOLVED 2026-06-22; gate-5 met; banked for
-  v0.7).** The experiment LANDED (`ip`/`fcalls` hoisted into register-resident
-  loop-locals, writeback at boundaries via an inlined bridge): asm confirmed
-  the per-iteration reload, and a quiesced interleaved wall-clock A/B measured
-  a clean **~5% win on tight dispatch loops** (fib28 -4.8%, list-walk -5.3%,
-  8/8 rounds) with NO regression elsewhere (ring -0.1% flat; gen_server within
-  variance, 4/8 rounds faster). Banked v0.7-facing findings: (a) the
-  interpreter had ~5% more road than "levers exhausted" implied, but (b)
-  x-registers were left POINTER-RESIDENT (a `&mut self` borrow conflict) -- the
-  next state-residency lever, and (c) ring being flat shows the boundary
-  flush/reload bridge is not a general message-passing tax, so the remaining
-  big dispatch gap is still the JIT's to close. Owner `dreamvm-interp.md`.
+- **(v0.7) State-residency dispatch -- next lever.** The first state-residency
+  experiment (hoisting `ip`/`fcalls` into register-resident loop-locals) banked a
+  ~5% tight-loop win; the next lever is the x-registers, still POINTER-RESIDENT
+  behind a `&mut self` borrow conflict. The remaining big dispatch gap is the
+  JIT's to close. Owner `dreamvm-interp.md`.
 - **The dispatch cliff -- other cheap squeezes (owner: `dreamvm-interp.md`
   "Gate-2 dispatch performance").** Opportunistic, narrow, never close: sound
   exact-X-register rootset (~19% sieve, reclaims the C12-revert cost --
