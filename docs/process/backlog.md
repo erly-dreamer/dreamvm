@@ -369,10 +369,14 @@ remaining work items.
   + caller-relative GL resolution over `spawn_request` are all wired; `rpc:call/4`/
   `:erpc` run OTP's own code over dist (BEAM-native, via `erly-erpc-host-tokio` +
   `erly-io-host-core`; `erly-rpc-tokio` is NOT used), and the GL-redirection
-  differential 4/4 vs C BEAM; and remote-GL `io:format`/`fwrite` is SYNCHRONOUS
-  (awaits the `{io_reply}` -- error-surfacing + ordering match OTP). REMAINING:
-  remote-GL INPUT returns `eof` (`send_input_request`) -- the remsh input half (own
-  ticket). FORWARD CONSTRAINT (CB-6 `erl_call`): `erl_call` is a thin dist client
+  differential 4/4 vs C BEAM; and BOTH directions of remote-GL I/O are SYNCHRONOUS
+  -- `io:format`/`fwrite` OUTPUT and `io:get_line`/`get_chars` INPUT now route to
+  the remote GL and await the `{io_reply}` (error-surfacing + ordering + returned
+  Data all match OTP; the routing seam delivers whatever the remote GL replies,
+  including `eof` for a non-interactive node). REMAINING: only the interactive
+  `-remsh` DEVICE on the remote node (real keystroke input) -- needs the separate
+  `user_drv`/`prim_tty` interactive stack, ORTHOGONAL to the (now-complete) routing
+  seam. FORWARD CONSTRAINT (CB-6 `erl_call`): `erl_call` is a thin dist client
   with no io-server, so a remote `io:format` whose group_leader is the erl_call
   client will BLOCK (OTP-faithful -- OTP blocks on an alive-but-non-replying GL
   too); erl_call must ship its own io-server (or callers must not redirect a remote
