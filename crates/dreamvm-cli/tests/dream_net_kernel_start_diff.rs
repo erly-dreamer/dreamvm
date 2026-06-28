@@ -229,3 +229,90 @@ fn net_kernel_second_start_reports_already_started() {
          got {dream:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Case 3: pre-start local pids retag to the started node name (residual 3).
+//
+// A pid minted BEFORE net_kernel:start carries the non-distributed identity;
+// after the node comes up, OTP's `node/1` of that pre-start pid reports the
+// started name (OTP tags local pids with a node *index* and updates index 0's
+// name on start, so the retag is observable without rewriting the pid). DREAM
+// keeps the pid generator at `nonode@nohost` for locality (B1), so `node/1`
+// resolves the sentinel against the seeded live node to match OTP. This case
+// captures a pre-start pid (`P0`) and the worker's own pre-start `self()`, then
+// asserts both report the started name after the start, byte-matching OTP.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn net_kernel_start_retags_pre_start_local_pids() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    // --- OTP reference: capture a pre-start pid, start, then node/1 of it ---
+    // Prints `OTP={NodeOfP0, NodeOfSelf}` -- both = otpref3@<host> after start.
+    let otp_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-eval",
+                "P0 = spawn(fun() -> receive _ -> ok end end), \
+                 {ok,_}=net_kernel:start([otpref3,shortnames]), \
+                 io:format(\"OTP=~p~n\",[{node(P0),node(self())}]), halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let otp = tagged_line(&otp_out, "OTP=")
+        .unwrap_or_else(|| panic!("OTP reference produced no OTP= line; got {otp_out:?}"));
+    assert!(
+        otp.starts_with("{otpref3@") && otp.ends_with("}"),
+        "OTP reference must be {{otpref3@host,otpref3@host}}; got {otp:?}"
+    );
+    let otp_host = otp
+        .strip_prefix("{otpref3@")
+        .and_then(|s| s.split(',').next())
+        .expect("otp host part")
+        .to_string();
+
+    // --- DREAM under test: same pre-start-pid capture from a spawned worker ---
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "-eval",
+                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                 spawn(fun() -> \
+                   P0 = spawn(fun() -> receive _ -> ok end end), \
+                   {ok,_}=net_kernel:start([n3,shortnames]), \
+                   io:format(\"RESULT=~p~n\",[{node(P0),node(self())}]), \
+                   halt(0) end), ok.",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let dream = tagged_line(&dream_out, "RESULT=")
+        .unwrap_or_else(|| panic!("DREAM produced no RESULT= line; got {dream_out:?}"));
+
+    // Both the captured pre-start pid and the worker's own pre-start self()
+    // must report the started name n3@<same host as OTP>, matching OTP's retag.
+    let expected = format!("{{n3@{otp_host},n3@{otp_host}}}");
+    assert_eq!(
+        dream, expected,
+        "B1 residual 3: node/1 of a pre-start local pid must retag to the started \
+         name after net_kernel:start.\n  expected: {expected}\n  DREAM:    {dream}"
+    );
+}

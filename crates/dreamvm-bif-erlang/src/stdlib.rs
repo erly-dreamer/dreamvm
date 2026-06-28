@@ -767,12 +767,26 @@ pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, 
 /// OTP source: `bif.c` `node_1`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "node", arity = 1, cost = 1)]
 pub fn bif_node_1(term: Term) -> Result<Term, Exception> {
-    match term.view() {
-        ReprView::Pid(p) => Ok(Term::atom(p.inner().node().clone())),
-        ReprView::Port(p) => Ok(Term::atom(p.inner().node().clone())),
-        ReprView::Ref(r) => Ok(Term::atom(r.inner().node().clone())),
-        _ => Err(Exception::badarg_no_interner()),
+    let node = match term.view() {
+        ReprView::Pid(p) => p.inner().node().clone(),
+        ReprView::Port(p) => p.inner().node().clone(),
+        ReprView::Ref(r) => r.inner().node().clone(),
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    // Mirror `node/0` and `term_to_binary`'s pid-rewrite: a locally-minted
+    // term carries the `nonode@nohost` sentinel even after an on-demand
+    // `net_kernel:start` (the pid generator stays `nonode@nohost` so existing
+    // local pids keep `home_is_local` locality, B1), while the live node atom
+    // carries the started name. Resolve the sentinel against the seeded live
+    // node so `node(LocalPid)` reflects the started name, matching OTP's
+    // local-pid retag. When distribution is not started `live_node` is absent
+    // and the sentinel is returned verbatim (OTP reports `nonode@nohost` too).
+    if node.as_str() == "nonode@nohost"
+        && let Some(live) = crate::lifecycle::live_node_atom()
+    {
+        return Ok(Term::atom(live));
     }
+    Ok(Term::atom(node))
 }
 
 // erlang:node/0 lives in `process.rs` as a process-BIF so it can consult
