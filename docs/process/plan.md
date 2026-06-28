@@ -407,22 +407,21 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**Cross-node {monitor DOWN, exit/2-to-alias} BEAM-compat fixes vs a real C
-peer.** A ClusterLab mesh-readiness FALSE-SKIP (the readiness gate polled the
-prober's own node set, never the peer's -- not a sandbox-network limit) made the
-CBeam differentials self-skip green; fixed (`ClusterLab::peer_connected` queries
-the node's own `erlang:nodes()`), so they now run for real in-sandbox. Running
-them for real surfaced + fixed two genuine divergences the self-skip had masked:
-(1) cross-node monitor DOWN never delivered vs a real C peer -- ROOT CAUSE
-(empirically wire-traced, NOT creation-normalization): DREAM's handshake
-`default_dflags` omitted `DFLAG_DIST_MONITOR`/`_NAME`, so a real `erl` peer skips
-`DOP_MONITOR_P`/`_EXIT` entirely; fix = advertise both (DREAM<->DREAM masked it).
-(2) `exit/2` raised `badarg` on a remote process-alias; fix = accept a ref
-target + route via the alias (new `DistExitTarget::Alias` -> ALTACT exit). Both
-differentials run-for-real + PASS (0 SKIP sentinel); workspace FAILED=0 (614),
-`just acceptance` FAILED=0 (22, incl g1b presence). LESSON re-burned: the
-stale-binary trap -- `cargo build --release -p dreamvm-cli` did not recompile the
-changed `dreamvm-distribution`; `touch`+rebuild forced RED->GREEN.
+**Proper-tail-call fusion for fun calls in tail position (correctness + space).**
+DREAM lowered a tail-position fun call (`call_fun | deallocate D | return`) to the
+NON-tail `CallFun`, pushing a caller `ReturnFrame` where C BEAM's loader fuses the
+triple into `i_call_fun_last` (`emu/ops.tab`). Two OTP-29-verified consequences:
+(1) a spurious extra frame (e.g. `{gen,do_for_proc,2,_}`) in every crash report /
+`process_info(current_stacktrace)` through a tail fun call -- now byte-matches OTP;
+(2) a SPACE leak -- a 2M/20M-iteration tail-fun loop held ~840 MB growing with N,
+now ~310 MB FLAT in N (O(N)->O(1), a real correctness fix, not cosmetic). Fix: a
+length-preserving lowering peephole `fuse_call_fun_last` -> new `CallFunLast`/
+`CallFun2Last` ops through DREAM's existing tail machinery (deallocate, no frame
+push, tail dispatch). Failing-first `.beam` fixture (`call_fun_last_stacktrace`,
+OTP oracle `clean` vs pre-fix `leaked`) + 4 IR unit tests; gate 0, workspace
+FAILED=0 (615), `just acceptance` FAILED=0 (22, Phoenix = closure-heavy). (The
+backlog's specific gen_statem 2-frame crash-report sub-claim was confirmed STALE
+= genuine OTP shape; dispatch-trace + SASL residuals confirmed stale/deferred.)
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 

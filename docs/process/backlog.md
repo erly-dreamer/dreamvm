@@ -862,23 +862,6 @@ Items the design deliberately does NOT own (kept here):
   non-tail position (erlang_runtime_bifs.rs already uses arithmetic
   pins; the rest of the tree is unaudited).
 
-- **Dispatch-trace residuals.** `trace_send_bif` is sprinkled at six
-  dispatch sites because no shared interp-side wrapper exists around
-  `ctx.process_bif_table.dispatch` (different borrow/arg shapes per
-  site) -- a future dispatch path can forget both traces; a
-  consolidating helper is the follow-up. Minor: `Bif1`/`Bif2`/`GcBif`
-  inline-BIF arms still emit no dispatch events (BIF-table only,
-  lower diagnostic value), and the pid-id extraction idiom is
-  inconsistent (`u64::from(..id())` vs `as u64`).
-- **Crash-report stacktrace depth/shape (investigate-first).** The
-  *depth/shape* observation (a `gen_statem` callback
-  crash report carried only
-  `[{gen_statem,terminate,7,_},{proc_lib,init_p_do_apply,3,_}]` with no frames
-  from the deeper raising site) is a separate capture-point question -- those
-  two frames are what OTP itself reports for that crash (the callback's own
-  stack was unwound before `terminate` ran), so verify against an OTP
-  differential before treating it as a DREAM gap rather than the genuine OTP
-  shape.
 - **`-eval` stacktrace bottom-frame fidelity (low; `dreamvm-cli` erl shim).**
   An exception raised + caught inside an `-eval` expression
   (`erl -noshell -eval 'io:format("~p~n",[catch erlang:error(boom)]), halt()'`)
