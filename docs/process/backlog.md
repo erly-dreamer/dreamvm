@@ -1331,17 +1331,19 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   threat model; the loader is OTP-faithful (validates ranges, not arity-vs-body).
   Investigated 2026-06-27 without surfacing an actionable real-world divergence.
   Decline unless a GENUINE consumer (not a hand-corrupted fixture) exhibits it.
-- **inet option strictness residuals.** Consumer options
-  (`reuseaddr`/`linger`/`mode`/`binary`/`list`/`packet`/`buffer`/`delay_send`/
-  `packet_size`) apply/round-trip, and the full packet-mode surface
-  (`{packet,line|1|2|4|http|http_bin|asn1|cdr|sunrm|tpkt|fcgi}`, `{mode,list}`
-  char-list delivery, and active-mode `{active,_}` framed delivery) is honored on
-  both the passive `recv` and active paths. Residuals: (a) flip truly-unknown
-  options from lenient accept-and-ignore to strict `{error,einval}` (OTP
-  `prim_inet:enc_opt` -> throw), gated on a `just acceptance` run (any leftover
-  consumer-passed option becomes a hard error); (b) the `+fnl`/`+fnu`/`+fna` flag is
-  wired, but its `w|i|e` warning-mode suffix is parsed-and-discarded (selects
-  wrongly-coded-name reporting, a channel DREAM does not yet surface).
+- **inet `+fn` warning-mode honoring (sub-chunk, deferred with reason).** The inet
+  option surface is now STRICT: truly-unknown `setopts` options return
+  `{error,einval}` (OTP `prim_inet:enc_opt_val` -> throw, matched exactly for the
+  bare-atom and non-atom-keyed-tuple paths; `binary`/`list` bare atoms stay `ok`),
+  acceptance-validated (Phoenix/Bandit/ranch unaffected). The `+fnl`/`+fnu`/`+fna`
+  flag's `w|i|e` warning-mode suffix is now parsed and carried as
+  `VmFlags::filename_warning_mode` (and `+fnlw`/`+fnlx` now report latin1 like OTP,
+  fixing a prior divergence). REMAINING: honoring the warning mode end-to-end -- the
+  wrongly-coded-name channel in `list_dir` rendering -- which DREAM does not surface
+  at all (renders undecodable names via per-byte latin-1 fallback). Spans
+  `dreamvm-cli` + `dreamvm-bif-file` + erly `fs_ops` (the documented decodable-vs-
+  undecodable gap) and is unobservable on the supported UTF-8 target; the carried
+  config field is the handoff. Deferred with engineering reason, not abandoned.
 ### Test-infra + oracle discipline (ADR 0008)
 
 - **Oracle regenerators -- pg + logger stay spot-check BY DESIGN
