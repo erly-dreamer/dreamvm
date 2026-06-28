@@ -526,10 +526,24 @@ scheduler chunk (`backlog.md:908`). Concretely, loom models (each a
    `dreamvm-resources` so it is loom-buildable; see R1 below).
 2. **Work-stealing deque.** Owner pushes/pops one end while a thief
    steals the other. Assert: every pushed task is dequeued exactly once
-   (no loss, no duplication) across all interleavings. (crossbeam-deque
-   ships its own loom suite; DREAM's harness tests the *integration* --
-   the `PriorityQueue`-over-`Worker` wrapper + the `in_queue` membership
-   set interaction, which is DREAM code.)
+   (no loss, no duplication) across all interleavings. The intent was a
+   harness over the *integration* -- the `PriorityQueue`-over-`Worker`
+   wrapper + the `in_queue` membership-set interaction.
+   **NOT MEANINGFULLY CONSTRUCTIBLE -- declined for a structural reason
+   (2026-06-28 code audit).** Two facts collapse it: (a) crossbeam-deque
+   ships its OWN loom suite, and its `Worker`/`Stealer` use real
+   (non-loom) atomics, so a DREAM loom test cannot explore the push/pop/
+   steal interleavings -- that race is verified upstream, not here; and
+   (b) the `in_queue` membership set (`Pool::in_queue: HashSet<ErlPid>`)
+   is **owner-exclusive** -- every mutation is `&mut self` on the owner
+   scheduler thread. By explicit design (`pool.rs` ~199-218) a `steal`
+   takes the deque token lock-free and CANNOT reach the `&mut` mirror, so
+   it never mutates `in_queue`; the resulting deque/mirror desync is
+   reconciled SINGLE-THREADED by the owner at its slot boundary (the
+   `running ⊆ in_queue` invariant). So there is no DREAM-side concurrent
+   shared-memory race for loom to model -- a harness here would either
+   re-test crossbeam (redundant) or assert a single-threaded invariant
+   (trivial). Same category as #3/#4/#5/#6 below.
 3. **`DistInboxRouter` sharding.** Concurrent `route()` from dist
    threads to N shards; assert each event lands in exactly the shard
    owning its target pid, and `NodeDown` reaches all shards. **DEFERRED

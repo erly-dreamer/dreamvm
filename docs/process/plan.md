@@ -344,7 +344,6 @@ double-fix). `[*]` = a code lane is already in flight.
 6. pg per-scope host-isolation BIF-dispatch wiring -- [CT/ACC | M] -- `### BEAM-compat divergences`
 8. native-record repr (`Repr::NativeRecord`) + put_record/6 -- [CT | XL, trigger-gated] -- `# Concrete v0.6-IN`
 9. inet recv packet named modes / `{mode,list}` / active delivery `[*]` -- [CT | M] -- `### BEAM-compat divergences`
-10. work-stealing-deque loom harness (ADR 0014 DoD residual; other 5 seams landed/deferred/declined per design doc) -- [CT | S] -- `# Test infrastructure`
 11. code-server boot-preloaded protocol registry `[*]` -- [CT | M] -- `## Code loading`
 
 ### T3 -- 2-node / cluster difftests to add (ACC)
