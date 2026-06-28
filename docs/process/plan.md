@@ -94,14 +94,17 @@ order (K-A/K-B/K-C are independent -> attack in parallel; D/E/F follow):
 process surface found DREAM matches OTP 29.0.1 byte-for-byte; every concrete
 remaining backlog entry there is genuinely deferred-with-reason / contingent /
 v0.7, not a fixable gap. So the remaining v0.6 work is NOT single-node parity --
-it is (a) CLUSTER/ACC behaviour, whose VALIDATION must run in CI because the
-DREAM-daemon<->erl mesh self-skips in the constrained main-agent sandbox (the
-cluster code largely exists: Phoenix LiveView clustered + the wire-level
-`cbeam_peer.rs` pass; the daemon-level CBeam differentials + the
-creation-normalization fix run for real only in CI); (b) v0.7-deferred (perf
-wall, busy_port, N4, live-X narrowing); (c) contingent/no-consumer. Closing v0.6
-is now largely a CI-validation exercise + the few cluster-code residuals, not
-new single-node implementation.
+it is (a) CLUSTER/ACC behaviour, which IS validatable in-sandbox via the
+ClusterLab `NodeKind::CBeam` real-C-peer differentials (a false-skip
+mesh-readiness harness bug -- not a sandbox-network limit -- was fixed, so they
+now run for real here; do NOT trust a green cluster differential without
+checking the SKIP sentinel is absent). Running them for real already caught +
+fixed two real BEAM-compat bugs (cross-node monitor DOWN handshake-flag gap;
+`exit/2` to a remote alias). Remaining cluster-code residuals: pg `Signal::Down`
+caller-pid cleanup, pg dist-acceptor-wire oracle. (b) v0.7-deferred (perf wall,
+busy_port, N4, live-X narrowing); (c) contingent/no-consumer. Closing v0.6 is
+now a small set of cluster-code residuals (validatable here) + v0.7/contingent
+tail, not new single-node implementation.
 
 First action: scope/assess K-A (empirical N>1 battery), K-B (Chain A chunk
 breakdown), K-C (erly crate readiness + consumption order) in parallel, then
@@ -404,21 +407,22 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**N5 magic refs (ADR 0013) -- `is_reference/1`-true compiled patterns.**
-`ets:match_spec_compile/1` already returned a real magic ref; this landed the
-other two legs. OTP 29.0.1 returns `re:compile(P) -> {ok, {re_pattern, NSub,
-Unicode, _, MagicRef}}` and `binary:compile_pattern/1 -> {bm|ac, MagicRef}`
-where the inner `MagicRef` is `is_reference/1`-true (DREAM previously returned
-`Resource` terms = false, a real divergence). Fix: a new `Boxed::MagicRef(Ref,
-Arc<dyn Any>)` in `dreamvm-term` that projects as `ReprView::Ref` (so every
-observable -- is_reference, ordering, hash, ~p, ETF -- sees only the ref;
-zero new view arm, zero blast radius), with the program riding in-term
-(leak-free, no side table). re/binary BIFs mint the ref + downcast the payload
-at consume. Validated: failing-first `.beam` differential
-(`compiled_magic_ref_n5_conformance`, OTP-observable + consumer results),
-gate 0, workspace FAILED=0 (614 ok), conformance 5/0. Non-cluster, fully
-validated in-sandbox. Residual: `term_to_binary` round-trip demotes a magic
-ref to a program-less ref (deep edge case; OTP rehydrates via custom ETF).
+**Cross-node {monitor DOWN, exit/2-to-alias} BEAM-compat fixes vs a real C
+peer.** A ClusterLab mesh-readiness FALSE-SKIP (the readiness gate polled the
+prober's own node set, never the peer's -- not a sandbox-network limit) made the
+CBeam differentials self-skip green; fixed (`ClusterLab::peer_connected` queries
+the node's own `erlang:nodes()`), so they now run for real in-sandbox. Running
+them for real surfaced + fixed two genuine divergences the self-skip had masked:
+(1) cross-node monitor DOWN never delivered vs a real C peer -- ROOT CAUSE
+(empirically wire-traced, NOT creation-normalization): DREAM's handshake
+`default_dflags` omitted `DFLAG_DIST_MONITOR`/`_NAME`, so a real `erl` peer skips
+`DOP_MONITOR_P`/`_EXIT` entirely; fix = advertise both (DREAM<->DREAM masked it).
+(2) `exit/2` raised `badarg` on a remote process-alias; fix = accept a ref
+target + route via the alias (new `DistExitTarget::Alias` -> ALTACT exit). Both
+differentials run-for-real + PASS (0 SKIP sentinel); workspace FAILED=0 (614),
+`just acceptance` FAILED=0 (22, incl g1b presence). LESSON re-burned: the
+stale-binary trap -- `cargo build --release -p dreamvm-cli` did not recompile the
+changed `dreamvm-distribution`; `touch`+rebuild forced RED->GREEN.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
