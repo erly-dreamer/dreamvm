@@ -928,15 +928,12 @@ Items the design deliberately does NOT own (kept here):
   lock-free topology has no OTP-shaped locks to count). Verification
   probes already exist (`dbg_tracer_probe`, `recon_probe`,
   `tprof_probe`, `observer_cli_bif_surface`).
-- **SASL error reports + legacy `error_logger` shape.** Routes
-  through OTP's gen_event mechanism; full path needs Chain A
-  kernel boot (event manager). Not a BIF surface gap.
-- **`logger_olp` full smoke** -- BIF primitives verified; the
-  full end-to-end smoke needs OTP `timer` server + live `logger_sup`
-  -- blocked on Chain A.
-- **`logger_std_h` + `logger_olp` substrate** -- allow OTP's
-  default handler to run. Requires `logger_sup` + `logger_olp` as
-  real supervised kernel processes (Chain A).
+- **SASL error reports + legacy `error_logger` shape.** Routes through OTP's
+  gen_event mechanism. Chain-A kernel boot (the `logger_sup`/`logger_olp` /
+  `timer` substrate) is now LANDED, so that is no longer the blocker; the
+  residual is booting the `sasl` app + its supervisor/progress/crash-report
+  formatting and a differential against C BEAM's report shape. Acceptance-class
+  chunk, not a BIF surface gap.
 - **Interactive `user_drv`/`group` residual coverage.** OTP's real
   `user_drv`/`group`/`edlin`/`shell` run on the `prim_tty` NIF surface
   (`dreamvm-bif-erlang/src/prim_tty.rs`); the REPL has pty/pipe differentials, all

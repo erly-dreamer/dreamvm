@@ -333,7 +333,6 @@ double-fix). `[*]` = a code lane is already in flight.
 9. inet recv packet named modes / `{mode,list}` / active delivery `[*]` -- [CT | M] -- `### BEAM-compat divergences`
 10. loom concurrency harnesses (ADR 0014 DoD) -- [CT | L] -- `# Test infrastructure`
 11. code-server boot-preloaded protocol registry `[*]` -- [CT | M] -- `## Code loading`
-12. logger_std_h size-rotation gap -- [CT | M] -- `## Observability / introspection`
 
 ### T3 -- 2-node / cluster difftests to add (ACC)
 13. ClusterLab `NodeKind::CBeam` peer path (enables 14/15) -- [ACC | M] -- `## Distribution`
@@ -396,31 +395,22 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**`binary:replace/4` `{scope, {Pos, Len}}` option.** `binary:replace` raised
-`badarg` on the `{scope, _}` option (only `global` was accepted); it now
-restricts matching to the byte window, mirroring OTP `binary:part` semantics
-(negative `Len` counts backwards; out-of-range -> `badarg`), then offsets the
-matches back into the full subject. `parse_replace_opts` returns
-`(global, Option<(Pos, Len)>)` and a new `resolve_scope` normalizes the range.
-Differential-verified vs C BEAM (positive/negative scope, out-of-range badarg,
-`global` unchanged); unit test `replace_4_scope`; 1122 bif-erlang tests + gate
-green. (`binary:match`/`matches`/`split` `{scope, _}` remain a separate
-follow-on, same helper applies.)
-
-(Earlier this session, in order: period-less `erl -eval`; the `apply/3`
-ETS-BIF module-guard VM-panic fix; launcher default-quiet stdout; the
-`erlang:'!'/2` send-operator BIF; `spawn(M, F, A)` autoloading an unloaded
-target module; tracing logs default to stderr not stdout; the validated
-`mix new`/`compile`/`test` first-day flow; the ASan-root-caused ETS
-object-writer use-after-free; the full ownership-boundary escape-audit pass
-(persistent_term/timers/mailbox/signals verified-safe); the ETS heir-`Data`
-off-heap detach; the runtime store-site off-heap debug checker
-(`Term::debug_assert_off_heap`, guard 3); the ETS `Stored` compile-time
-guard (guard 2, object writers + heir); the `persistent_term` `OffHeap`
-compile-time guard (every table-like store now closes the UAF class at compile
-time); the `monitor/3 {tag, T}` custom DOWN tag (OTP 24+, local + remote via
-the shared signal drain); and the `binary:` `{scope, _}` family
-(`replace`/`match`/`matches`/`split`) -- all on `main`, see the git log.)
+**Signal-message arrival-ordering reshape (chunks 1-3 + bench).** Replaced the
+two side-by-side per-process containers (untyped `Mailbox` FIFO + lockstep
+`mailbox_tokens` + `SignalQueue`) with one arrival-ordered `Inbox`
+(`InboxEntry = Message{term,token} | Signal`) in `dreamvm-process`, so a
+link-propagated EXIT and a later message deliver in true arrival order
+(matching OTP's single outer queue, `erl_proc_sig_queue.c`). Chunk 1 reshaped
+the container behaviour-preserving; chunk 2 flipped the RED
+`signal_message_arrival_order` test green via an in-place drain; chunk 3 deleted
+the now-dead `exit_process` parked-case branch and retired the orphaned
+`Mailbox`/`SignalQueue` structs (-2892 net). Validated: parked battery
+`signal_drain` 7/0, conformance signal-tier 5/0, GC rootset under
+`unsafe-arena`, full workspace FAILED=0, `just acceptance` FAILED=0 (incl
+`g1b_presence_diff_crosses_nodes`). Hot send path ~27% faster; the retired
+mailbox selective-receive micro-bench is re-established as
+`dreamvm-process/benches/inbox_recv.rs`. Optional tail (chunk 5 `.beam`
+breadth) does not block v0.6.
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
