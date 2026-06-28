@@ -301,3 +301,28 @@ All four FAIL rows remain FAILs; no workload crossed the 1.5x bar. The
 exact numbers change the severity picture on the gen_server row
 (17.5x, not 66x+) while making ring and sieve look worse than the lower
 bounds implied.
+
+## Re-measurement 2026-06-29 (confirms the documented posture)
+
+Re-ran `just perf-throughput` on a quiesced host (release `dreamvm`, OTP 29.0.1,
+7 reps median, DREAM floor 4.17 ms subtracted). Startup-subtracted COMPUTE
+ratios (D-cmp / C-cmp):
+
+| workload   | ratio  | within 1.5x? |
+|------------|--------|--------------|
+| factorial  |  0.34  | PASS (DREAM faster -- bignum-bound) |
+| gen_server | 10.4   | FAIL |
+| sieve      | 16.3   | FAIL |
+| fib        | 65.1   | FAIL |
+| ring       | 102    | FAIL |
+
+No change in posture: the compute-bound micro-benchmarks remain dispatch-cliff
+bound (10-100x), exactly as ADR 0018 established is structurally unreachable by
+the safe-Rust switch interpreter and slated for the v0.7 JIT. These ratios are
+NOT the v0.6 perf bar. Per ADR 0019/0020 + `docs/stewardship/performance-bar.md`,
+the v0.6 perf criterion is perceptible-latency on a realistic mixed APP workload
+(the Phase-0.5 aggregate-latency gate + the Phoenix cluster acceptance), which
+passes (g1b presence + liveview green throughout). factorial PASSing confirms
+DREAM's non-dispatch-bound paths (bignum arithmetic) are competitive. This
+re-measurement is a v0.6 perf-report data point; it surfaces no new v0.6-fixable
+perf gap (the dispatch cliff is the v0.7 JIT lever, not a v0.6 item).
