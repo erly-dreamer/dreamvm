@@ -239,12 +239,22 @@ socket migration (`dreamvm-sched.md`), not the JIT.
   migration-race fix + the migration-FIFO-flush loom harness. The H6
   port-migration follow-on (ports also pin to their owner scheduler until it
   lands). See `multi-scheduler-runtime.md` "After R6".
-- **Per-seam loom harnesses (ADR 0014 DoD).** The harnesses named in the
-  design's "loom concurrency-test DoD" (work-stealing deque integration,
-  `DistInboxRouter` sharding, `PortTable` notify race,
-  `AsyncBifVmState` isolation, migration-FIFO flush) still owe coverage.
-  The `SocketDeliveryRegistry` harness is the template.
-  (Also tracked under Test infrastructure.)
+- **Work-stealing-deque loom harness (ADR 0014 DoD residual).** Per the design
+  doc's "loom concurrency-test DoD" (`multi-scheduler-runtime.md` section), of the
+  six named seams ONE is genuinely owed: the work-stealing-deque INTEGRATION
+  harness -- a `#[cfg(loom)]` model of DREAM's `PriorityQueue`-over-`Worker`
+  wrapper + the `in_queue` membership-set interaction (crossbeam-deque ships its
+  own loom suite for the deque itself; DREAM's code is the wrapper), asserting
+  every pushed task is dequeued exactly once across all interleavings. The other
+  five are resolved in the design doc: cross-scheduler MPSC inbox LANDED
+  (`loom_cross_sched_inbox.rs` + the R6 concurrent-drain scenario);
+  `DistInboxRouter` sharding, `PortTable` notify race, and migration-FIFO flush
+  are DEFERRED with engineering reason (the R6 substrate -- N=1 dist shard, ports
+  pin to owner, no cross-table migration -- has no code path to model yet);
+  `AsyncBifVmState` isolation is DECLINED (per-thread `thread_local!` + distinct
+  `Arc` per scheduler = no shared mutable state, so a loom harness would assert a
+  trivially-correct invariant; the 4-thread real-concurrency stress already
+  exercises it). Template: `dreamvm-resources/tests/loom_socket_delivery.rs`.
 - **Mid-run preemption (JIT only).** The *interpreter* preempts at
   function boundaries (`LatencyPolicy::should_yield(fcalls <= 0)` ->
   `InterpError::Yielded`); the gap is **JIT Tier 1**, which does not

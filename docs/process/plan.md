@@ -331,7 +331,7 @@ double-fix). `[*]` = a code lane is already in flight.
 7. magic-ref N5 (is_reference for compiled-MS/re/binary patterns) -- [CT | M] -- `## Term representation`
 8. native-record repr (`Repr::NativeRecord`) + put_record/6 -- [CT | XL, trigger-gated] -- `# Concrete v0.6-IN`
 9. inet recv packet named modes / `{mode,list}` / active delivery `[*]` -- [CT | M] -- `### BEAM-compat divergences`
-10. loom concurrency harnesses (ADR 0014 DoD) -- [CT | L] -- `# Test infrastructure`
+10. work-stealing-deque loom harness (ADR 0014 DoD residual; other 5 seams landed/deferred/declined per design doc) -- [CT | S] -- `# Test infrastructure`
 11. code-server boot-preloaded protocol registry `[*]` -- [CT | M] -- `## Code loading`
 
 ### T3 -- 2-node / cluster difftests to add (ACC)
