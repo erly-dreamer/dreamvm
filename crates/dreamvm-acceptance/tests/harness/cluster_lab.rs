@@ -19,13 +19,19 @@
 //! fixed verbs (`status` / `app-status` / `global-converge`) are
 //! specialisations of.
 //!
-//! # Scope (increment 1)
+//! # Node kinds
 //!
-//! Only the `Dream` node kind: two (or more) real `dreamvm-cli daemon` OS
-//! processes. The differential C-BEAM-peer kind (boot a real `erl` node
-//! alongside the DREAM daemons and assert byte-for-byte parity) is a follow-up
-//! (`// TODO CBeam`). The r5b/r6/global_converge consolidation onto ClusterLab
-//! is a LATER increment too; those tests stay untouched for now.
+//! - [`NodeKind::Dream`]: a real `dreamvm-cli daemon` OS process (the default;
+//!   two or more form the DREAM-DREAM mesh).
+//! - [`NodeKind::CBeam`]: a real `erl -name` C BEAM node (the pinned mise OTP
+//!   29.0.1 `erl`) booted alongside the DREAM daemons and registered against the
+//!   SAME shared embedded EPMD. This is the ADR-0008 differential-oracle peer: a
+//!   test drives the same RPC against a DREAM daemon and a genuine C BEAM node
+//!   and asserts they agree (see `cross_node_alias_demonitor_diff.rs`). A
+//!   `CBeam` spec must follow at least one `Dream` spec (the EPMD owner).
+//!
+//! The r5b/r6/global_converge consolidation onto ClusterLab is a LATER
+//! increment; those tests stay untouched for now.
 //!
 //! # Self-skip convention
 //!
@@ -197,6 +203,9 @@ impl Drop for TempDir {
 
 struct DaemonGuard {
     child: Option<Child>,
+    /// The node name (`name@host`), so the lab can find this guard by name
+    /// for the failover lifecycle ops (`kill9` / `restart` / `is_alive`).
+    name: String,
     /// The `dreamvm-cli` binary, kept so a restart re-spawns the same way.
     bin: PathBuf,
     /// The node's `dream.toml` path (the dist port is pinned in it).
@@ -245,7 +254,13 @@ impl DaemonGuard {
         if self.child.is_some() {
             return Ok(());
         }
-        let mut guard = spawn_daemon(&self.bin, &self.toml, self.sys_config.as_deref(), &self.env)?;
+        let mut guard = spawn_daemon(
+            &self.name,
+            &self.bin,
+            &self.toml,
+            self.sys_config.as_deref(),
+            &self.env,
+        )?;
         // Move the freshly spawned child out of the temporary guard (which then
         // drops without a process to tear down) and adopt it.
         self.child = guard.child.take();
@@ -280,15 +295,21 @@ impl Drop for DaemonGuard {
 // Node specification
 // ---------------------------------------------------------------------------
 
-/// Which kind of node to boot. Increment 1 is `Dream`-only; the C-BEAM
-/// differential peer is a follow-up.
+/// Which kind of node to boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     /// A real `dreamvm-cli daemon` OS process.
     Dream,
-    // TODO CBeam: a real `erl` node booted alongside the DREAM daemons so a
-    // test can drive the same RPC against both and assert byte-for-byte
-    // parity (the ADR-0008 differential peer). Not implemented in increment 1.
+    /// A real `erl -name` C BEAM node (the pinned mise OTP 29.0.1 `erl`),
+    /// booted alongside the DREAM daemons and registered against the SAME
+    /// shared embedded EPMD (`ERL_EPMD_PORT` + `-start_epmd false`). This is
+    /// the ADR-0008 differential peer: a test drives the same RPC against a
+    /// DREAM daemon and a genuine C BEAM node and asserts they agree.
+    ///
+    /// A `CBeam` spec must be preceded by at least one `Dream` spec -- the
+    /// first DREAM daemon binds the embedded EPMD the `erl` node registers
+    /// against (`erl` is told NOT to start its own with `-start_epmd false`).
+    CBeam,
 }
 
 /// How to boot one node in the lab.
@@ -335,6 +356,28 @@ impl NodeSpec {
         Self {
             name: name.into(),
             kind: NodeKind::Dream,
+            start_apps: vec!["kernel".to_owned(), "stdlib".to_owned()],
+            sys_config: None,
+            extra_ebins: Vec::new(),
+            epmd_mode: "auto".to_owned(),
+            start_delay: Duration::ZERO,
+            env: Vec::new(),
+        }
+    }
+
+    /// A `CBeam` node (a real `erl -name` C BEAM peer) running the default
+    /// `kernel`/`stdlib` an `erl` node auto-starts. The differential-oracle peer:
+    /// it registers against the SAME shared embedded EPMD the DREAM daemons own,
+    /// so `cluster rpc` resolves it by name over the real dist wire. Must be
+    /// booted after at least one `Dream` node (the EPMD owner).
+    ///
+    /// `start_apps` is ignored for a `CBeam` node (an `erl` node starts
+    /// `kernel`/`stdlib` itself); `extra_ebins` map to `-pa` code-path entries,
+    /// and `env` / `start_delay` apply as for a `Dream` node.
+    pub fn cbeam(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: NodeKind::CBeam,
             start_apps: vec!["kernel".to_owned(), "stdlib".to_owned()],
             sys_config: None,
             extra_ebins: Vec::new(),
@@ -404,33 +447,49 @@ pub struct ClusterLab {
     /// The shared embedded-EPMD address (`127.0.0.1:<port>`) the probes pass via
     /// `--epmd-address` so a peer's dist port resolves.
     epmd_addr: String,
-    /// The node names, in spec order.
+    /// The node names, in spec order (every kind: `Dream` + `CBeam`).
     node_names: Vec<String>,
-    /// The running daemons, in spec order. Dropped (SIGTERM) before `_dir`.
+    /// The running DREAM daemons (the `Dream`-kind specs). Dropped (SIGTERM)
+    /// before `_dir`.
     daemons: Vec<DaemonGuard>,
+    /// The running C BEAM peers (the `CBeam`-kind specs). Killed on drop. Drops
+    /// after `daemons` (declaration order), but the tear-down of either is
+    /// independent -- each guard reaps its own OS process.
+    cbeam_nodes: Vec<CBeamGuard>,
     _dir: TempDir,
 }
 
 impl ClusterLab {
     /// Boot the cluster from `specs`. Returns `None` (the caller self-skips
     /// green) when the mise OTP toolchain or the `dreamvm-cli` binary is absent,
-    /// or a daemon could not be spawned.
+    /// or a node could not be spawned.
     ///
-    /// All nodes share ONE embedded EPMD on a fixed ephemeral port: the first to
-    /// boot binds it (`epmd_mode = "auto"`), the rest register against it. No
-    /// external `epmd` is started for the DREAM-DREAM shape.
+    /// All nodes share ONE embedded EPMD on a fixed ephemeral port: the first
+    /// DREAM daemon to boot binds it (`epmd_mode = "auto"`), the rest -- DREAM
+    /// daemons and `CBeam` `erl` nodes alike -- register against it. No external
+    /// `epmd` is started.
+    ///
+    /// A [`NodeKind::CBeam`] spec must be preceded by at least one
+    /// [`NodeKind::Dream`] spec (the EPMD owner): a `CBeam` node is told NOT to
+    /// start its own EPMD (`-start_epmd false`), so the shared one must already
+    /// be listening when it boots. The boot waits for the embedded EPMD's TCP
+    /// port before launching each `erl` node and self-skips (returns `None`) if
+    /// it never comes up.
     pub fn boot(specs: &[NodeSpec]) -> Option<Self> {
-        // Increment 1: Dream-only. A non-Dream spec is a programming error in
-        // the harness's current scope -- fail loud rather than silently skip.
+        // A `CBeam` spec with no preceding `Dream` daemon has no EPMD to
+        // register against -- a harness misuse, not an environment gap. Fail
+        // loud rather than self-skip.
+        let mut seen_dream = false;
         for spec in specs {
-            assert_eq!(
-                spec.kind,
-                NodeKind::Dream,
-                "ClusterLab increment 1 supports only NodeKind::Dream (got {:?} for {}). \
-                 The C-BEAM differential peer is a follow-up.",
-                spec.kind,
-                spec.name
-            );
+            match spec.kind {
+                NodeKind::Dream => seen_dream = true,
+                NodeKind::CBeam => assert!(
+                    seen_dream,
+                    "ClusterLab: a NodeKind::CBeam node ({}) must be preceded by at \
+                     least one NodeKind::Dream node (the embedded-EPMD owner)",
+                    spec.name
+                ),
+            }
         }
 
         let Some(otp_root) = mise_otp_root() else {
@@ -457,7 +516,17 @@ impl ClusterLab {
 
         let node_names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
 
-        let mut daemons = Vec::with_capacity(specs.len());
+        // Only DREAM daemons seed each other (the dist mesh). A `CBeam` node is
+        // not a seed: it connects on demand when a `cluster rpc` probe or a
+        // driver send dials it.
+        let dream_names: Vec<String> = specs
+            .iter()
+            .filter(|s| s.kind == NodeKind::Dream)
+            .map(|s| s.name.clone())
+            .collect();
+
+        let mut daemons = Vec::new();
+        let mut cbeam_nodes = Vec::new();
         for spec in specs {
             // A per-node head start so an EPMD-owning predecessor binds the
             // shared port before a later `"auto"` node probes it.
@@ -465,45 +534,76 @@ impl ClusterLab {
                 std::thread::sleep(spec.start_delay);
             }
 
-            // The node's code path: the OTP ebins (so application_controller /
-            // gen_server / supervisor auto-load) + any caller-supplied extras.
-            let mut code_paths = otp_ebins.clone();
-            code_paths.extend(spec.extra_ebins.iter().cloned());
+            match spec.kind {
+                NodeKind::Dream => {
+                    // The node's code path: the OTP ebins (so
+                    // application_controller / gen_server / supervisor auto-load)
+                    // + any caller-supplied extras.
+                    let mut code_paths = otp_ebins.clone();
+                    code_paths.extend(spec.extra_ebins.iter().cloned());
 
-            // Seed the node at every OTHER node so the cluster forms.
-            let seeds: Vec<String> = node_names
-                .iter()
-                .filter(|n| n.as_str() != spec.name)
-                .cloned()
-                .collect();
+                    // Seed the daemon at every OTHER DREAM daemon so the mesh forms.
+                    let seeds: Vec<String> = dream_names
+                        .iter()
+                        .filter(|n| n.as_str() != spec.name)
+                        .cloned()
+                        .collect();
 
-            // Pin the dist port in the toml so a `restart` re-registers
-            // identically (R6 takeover restarts the same node).
-            let toml = write_dream_toml(
-                dir.path(),
-                &spec.name,
-                free_port(),
-                &epmd_addr,
-                &spec.epmd_mode,
-                &code_paths,
-                &seeds,
-                &spec.start_apps,
-            );
-            let sys_config = spec
-                .sys_config
-                .as_ref()
-                .map(|body| write_sys_config(dir.path(), &spec.name, body));
-
-            // `spawn_daemon` records the bin / toml / sys.config / env in the
-            // guard so `restart` can re-launch this exact node after a `kill9`.
-            match spawn_daemon(&bin, &toml, sys_config.as_deref(), &spec.env) {
-                Ok(guard) => daemons.push(guard),
-                Err(e) => {
-                    eprintln!(
-                        "SKIP ClusterLab::boot: could not spawn daemon {}: {e}",
-                        spec.name
+                    // Pin the dist port in the toml so a `restart` re-registers
+                    // identically (R6 takeover restarts the same node).
+                    let toml = write_dream_toml(
+                        dir.path(),
+                        &spec.name,
+                        free_port(),
+                        &epmd_addr,
+                        &spec.epmd_mode,
+                        &code_paths,
+                        &seeds,
+                        &spec.start_apps,
                     );
-                    return None;
+                    let sys_config = spec
+                        .sys_config
+                        .as_ref()
+                        .map(|body| write_sys_config(dir.path(), &spec.name, body));
+
+                    // `spawn_daemon` records the name / bin / toml / sys.config /
+                    // env in the guard so `restart` can re-launch this exact node.
+                    match spawn_daemon(&spec.name, &bin, &toml, sys_config.as_deref(), &spec.env) {
+                        Ok(guard) => daemons.push(guard),
+                        Err(e) => {
+                            eprintln!(
+                                "SKIP ClusterLab::boot: could not spawn daemon {}: {e}",
+                                spec.name
+                            );
+                            return None;
+                        }
+                    }
+                }
+                NodeKind::CBeam => {
+                    // The embedded EPMD (bound by the first DREAM daemon, above)
+                    // must be listening before `erl` boots: `-start_epmd false`
+                    // means `erl` will not bind one itself. A generous budget
+                    // absorbs the daemon's boot latency; if it never comes up the
+                    // cluster cannot form (likely a sandboxed-loopback box), so
+                    // self-skip green.
+                    if !wait_tcp(epmd_port, Duration::from_secs(60)) {
+                        eprintln!(
+                            "SKIP ClusterLab::boot: the shared embedded EPMD never came up on \
+                             {epmd_addr} before booting the CBeam node {} (cluster cannot form).",
+                            spec.name
+                        );
+                        return None;
+                    }
+                    match spawn_cbeam(&otp_root, epmd_port, spec) {
+                        Ok(guard) => cbeam_nodes.push(guard),
+                        Err(e) => {
+                            eprintln!(
+                                "SKIP ClusterLab::boot: could not spawn CBeam node {}: {e}",
+                                spec.name
+                            );
+                            return None;
+                        }
+                    }
                 }
             }
         }
@@ -513,6 +613,7 @@ impl ClusterLab {
             epmd_addr,
             node_names,
             daemons,
+            cbeam_nodes,
             _dir: dir,
         })
     }
@@ -658,13 +759,17 @@ impl ClusterLab {
 
     // -- daemon lifecycle (R6 failover / takeover, global_converge survival) --
 
-    /// The index of the daemon named `node` (panics on an unknown name -- a
-    /// test bug, not an environment gap).
+    /// The index of the DREAM daemon named `node` in `self.daemons` (panics on
+    /// an unknown name -- a test bug, not an environment gap). The failover
+    /// lifecycle ops (`kill9` / `restart` / `is_alive` / `exit_status`) are
+    /// DREAM-daemon-only; a `CBeam` node name is not a daemon and panics here.
     fn daemon_index(&self, node: &str) -> usize {
-        self.node_names
+        self.daemons
             .iter()
-            .position(|n| n == node)
-            .unwrap_or_else(|| panic!("ClusterLab has no node named {node:?}"))
+            .position(|d| d.name == node)
+            .unwrap_or_else(|| {
+                panic!("ClusterLab has no DREAM daemon named {node:?} (CBeam nodes have no failover lifecycle)")
+            })
     }
 
     /// Whether daemon `node`'s OS process is still running (has not crashed /
@@ -889,6 +994,7 @@ fn write_sys_config(dir: &Path, node: &str, body: &str) -> PathBuf {
 /// `--sys-config`. Inherits stdout/stderr so a failing daemon's banner/error is
 /// visible in the test output (dev tooling: loud is good).
 fn spawn_daemon(
+    name: &str,
     bin: &Path,
     toml: &Path,
     sys_config: Option<&Path>,
@@ -909,9 +1015,86 @@ fn spawn_daemon(
         .spawn()?;
     Ok(DaemonGuard {
         child: Some(child),
+        name: name.to_owned(),
         bin: bin.to_owned(),
         toml: toml.to_owned(),
         sys_config: sys_config.map(Path::to_owned),
         env: env.to_vec(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// C BEAM peer guard: one real `erl -name` node (the pinned mise OTP `erl`),
+// registered against the shared embedded EPMD, killed on drop so a panicking
+// assertion never leaks a `beam.smp`. `bin/erl` exec-chains into `beam.smp`
+// (no fork), so the spawned child PID *is* the VM -- killing it reaps the node
+// (the same contract `dreamvm-distribution/tests/cbeam_peer.rs::ErlNode` relies
+// on).
+// ---------------------------------------------------------------------------
+
+struct CBeamGuard {
+    child: Option<Child>,
+    /// The node name (`name@host`), kept for diagnostics / symmetry.
+    name: String,
+}
+
+impl Drop for CBeamGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Wait until `127.0.0.1:port` accepts a TCP connection (the shared embedded
+/// EPMD a DREAM daemon binds is up), or the deadline elapses. Returns whether
+/// it came up. A `CBeam` node must not boot before the EPMD it registers
+/// against exists (`-start_epmd false` means `erl` will not bind one itself).
+fn wait_tcp(port: u16, timeout: Duration) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Boot a real `erl -name` C BEAM node from the pinned mise OTP, registered
+/// against the shared embedded EPMD on `epmd_port`. `extra_ebins` become `-pa`
+/// code-path entries (so an rpc-driven driver module loads), `env` is applied
+/// on top of the inherited environment, and the node idles (`-noinput
+/// -noshell`, no halting `-eval`) until killed on drop.
+fn spawn_cbeam(otp_root: &Path, epmd_port: u16, spec: &NodeSpec) -> std::io::Result<CBeamGuard> {
+    let mut cmd = Command::new(otp_root.join("bin/erl"));
+    cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
+        .arg("-name")
+        .arg(&spec.name)
+        .arg("-setcookie")
+        .arg(COOKIE)
+        // Register against the DREAM-owned embedded EPMD; do not start one.
+        .arg("-start_epmd")
+        .arg("false")
+        .arg("-noinput")
+        .arg("-noshell");
+    for ebin in &spec.extra_ebins {
+        cmd.arg("-pa").arg(ebin);
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    Ok(CBeamGuard {
+        child: Some(child),
+        name: spec.name.clone(),
     })
 }
