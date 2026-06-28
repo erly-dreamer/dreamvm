@@ -407,6 +407,20 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
+**`op_trim` GC hygiene + proper-tail-call surface bounded.** A follow-on probe of
+the tail-call/fusion vein confirmed ALL other proper-tail-call cases are already
+correct (intra/cross-module tail calls, tail `apply/2,3`, tail BIFs -- each flat-
+in-N space + clean stacktrace, ops.tab cross-checked) -- `call_fun_last` was the
+lone outlier. It found + fixed one ADJACENT space gap of a different shape:
+`op_trim` only moved the `y_top` watermark, leaving dropped slots populated, so
+under the copying collector (roots the whole live y_stack) a trimmed-away term
+stayed pinned as a live root -- divergent from OTP's `i_trim` which physically
+releases the words. Fix mirrors `op_allocate`'s grow-clear (nil the shrunk slots);
+regression test `trim_clears_dropped_slot` RED->GREEN; GC rootset under
+unsafe-arena green, workspace FAILED=0 (615). (Residual: the conservative
+full-X-bank / whole-y_stack rootset scan is a documented C6/C9 v0.7 exact-rootset
+perf lever, not a correctness gap.)
+
 **Proper-tail-call fusion for fun calls in tail position (correctness + space).**
 DREAM lowered a tail-position fun call (`call_fun | deallocate D | return`) to the
 NON-tail `CallFun`, pushing a caller `ReturnFrame` where C BEAM's loader fuses the
