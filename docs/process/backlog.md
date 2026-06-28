@@ -279,12 +279,15 @@ observable-vs-latitude split) is decided in
 `docs/design/reduction-cost-model.md`. The entries below are the
 remaining work items.
 
-- **Allocation-pressure GC trigger -- per-BIF budget residual.** The mid-slot
-  allocation-pressure trigger landed; the residual is only the per-BIF allocation
-  budget -- a single mega-allocating BIF like `lists:seq/2` builds its list
-  atomically (mirroring OTP's in-BIF `HAlloc`), and the dispatch-loop trigger
-  cannot interrupt mid-BIF. See `docs/design/reduction-cost-model.md` "Chunk 1
-  Residual 2".
+- **(not v0.6 -- OTP-faithful as-is) per-BIF allocation budget.** The mid-slot
+  allocation-pressure trigger landed (`reduction-cost-model.md` "Chunk 1
+  Residual 2", gates green). It bounds bytecode cons allocation but does NOT
+  interrupt a single mega-allocating BIF (`lists:seq/2` builds its whole list
+  atomically) -- and per the design doc that MIRRORS OTP, where the BIF's own
+  `HAlloc` is the only in-BIF GC point. So there is no OTP-parity gap here; a
+  per-BIF allocation budget would be an ADDITIVE-beyond-OTP resilience feature
+  (bound a pathological single-BIF allocation), not a v0.6 fidelity item.
+  Promote only with a real single-tenant-resilience driver.
 - **(v0.7) Live-tagged x_reg root subset.** Both flip states root the full
   allocated X register file; OTP narrows to the `live` operand only, so DREAM
   over-conserves binaries in dead registers. Re-narrowing is a perf lever (~19%
