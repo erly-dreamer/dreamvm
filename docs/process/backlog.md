@@ -348,16 +348,6 @@ remaining work items.
 
 ## Distribution
 
-- **OTP-style reconnect backoff for `reconnect_dropped` (LOW PRIORITY refinement).**
-  `DreamNode::reconnect_dropped` (`dreamvm-node/src/node.rs:2833`) + the daemon
-  re-dial sweep (`daemon_cmd.rs:7330`) re-dial dropped peers on a FIXED 2s cadence.
-  OTP grows the retry interval (net_kernel setup-timeout / connect retry). Refine:
-  turn `dropped_peers: HashSet` into a map carrying next-attempt-time + attempt
-  count; the sweep skips nodes whose backoff has not elapsed (cite `net_kernel.erl`
-  setup-timeout). Reduces EPMD spam on dead peers. NOT a keystone (the
-  reconnect-on-drop CORRECTNESS already works -- this is cadence polish). Touches
-  only coordinator retry bookkeeping, never the wire/handshake/ETF path
-  `cbeam_peer.rs` pins; gate on `cbeam_peer` + the dist surface staying green.
 
 - **ClusterLab `NodeKind::CBeam` differential-peer path -- remaining harness
   increment.** `cluster_lab.rs` boots N DREAM daemons on a shared embedded EPMD
