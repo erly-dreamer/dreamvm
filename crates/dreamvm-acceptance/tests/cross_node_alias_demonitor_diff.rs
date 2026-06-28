@@ -176,8 +176,8 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
             "connect_peer",
             &[DREAM_NODE],
         );
-        let dream_sees_cbeam = lab.nodes(DREAM_NODE).iter().any(|n| n == CBEAM_NODE);
-        let cbeam_sees_dream = lab.nodes(CBEAM_NODE).iter().any(|n| n == DREAM_NODE);
+        let dream_sees_cbeam = lab.peer_connected(DREAM_NODE, CBEAM_NODE);
+        let cbeam_sees_dream = lab.peer_connected(CBEAM_NODE, DREAM_NODE);
         if dream_sees_cbeam && cbeam_sees_dream {
             break;
         }

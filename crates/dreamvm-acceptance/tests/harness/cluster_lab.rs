@@ -683,8 +683,14 @@ impl ClusterLab {
         }
     }
 
-    /// The node names `node`'s connection enumerates (via the fixed `cluster
-    /// nodes` verb): one name per output line.
+    /// The node names the fixed `cluster nodes <node>` verb enumerates: one
+    /// name per output line.
+    ///
+    /// NOTE: this is the TRANSIENT prober's vantage, not `node`'s. The prober
+    /// dials `node` and reports the set IT ends up connected to (always just
+    /// `[node]`); it never learns `node`'s other peers. To ask whether `node`
+    /// itself is connected to some `peer`, use [`Self::peer_connected`] (which
+    /// queries `node`'s own `erlang:nodes()`).
     pub fn nodes(&self, node: &str) -> Vec<String> {
         let out = Command::new(&self.bin)
             .arg("cluster")
@@ -704,6 +710,25 @@ impl ClusterLab {
                 .filter(|l| !l.is_empty())
                 .collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Whether `node`'s OWN dist connection set -- its authoritative
+    /// `erlang:nodes()`, queried via `cluster rpc` -- currently lists `peer`.
+    ///
+    /// This is the node's own vantage, NOT [`Self::nodes`]. `cluster nodes`
+    /// reports the TRANSIENT prober's connection pool: the prober dials the
+    /// target and never learns the target's other peers, so its set is always
+    /// just `[target]` -- it can never witness a DREAM-daemon <-> C-BEAM link.
+    /// The cross-node differentials need to know that link actually formed, and
+    /// only each node's own `nodes()` reveals it. The reply is the printed term
+    /// (`[peer]` / `[]`); a substring match on the fully-qualified `peer` name
+    /// is unambiguous (node names are `name@host`). A failed dial counts as "not
+    /// connected" so the caller's poll just retries.
+    pub fn peer_connected(&self, node: &str, peer: &str) -> bool {
+        match self.rpc(node, "erlang", "nodes", &[]) {
+            Ok(reply) => reply.contains(peer),
+            Err(_) => false,
         }
     }
 
