@@ -272,7 +272,7 @@ breaks the moment a message crosses a node boundary is a real
 divergence for a *clustered* drop-in BEAM (DREAM's headline workload is
 clustered Phoenix). The cross-node piece is bounded and done: the token
 5-tuple `{Flags, Label, Serial, Sender, LastCnt}` is encoded on send
-(`SeqTraceToken::to_dist_term`) and reconstructed on receive
+(`SeqTraceToken::to_token_tuple`) and reconstructed on receive
 (`SeqTraceToken::try_from_dist_term` -> `apply_inbound_seq_trace_token`),
 gated by 2-node wire round-trips in both directions (inbound decode +
 outbound encode). The **event-emission** surface (the system seq tracer
@@ -798,7 +798,7 @@ real-`.beam`-fixture gate. Dependencies noted.
   token, applies `SeqTraceToken::update_serial_for_send`
   (`serial_prev <- serial_curr`, `++serial_curr`), and forwards it via
   `PendingDistSend::trace_token` to `PeerConnection::send_term` /
-  `send_reg`, which serialise it with `SeqTraceToken::to_dist_term` and
+  `send_reg`, which serialise it with `SeqTraceToken::to_token_tuple` and
   let the erly encoder pick the `_TT` opcode. Decode: the router threads
   the inbound token into `ProcessTable::deliver_external_with_token`,
   which calls `SeqTraceToken::try_from_dist_term` and installs it on the

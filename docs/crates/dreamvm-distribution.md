@@ -102,7 +102,7 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   name, the token rides the dist wire as the trailing 5-tuple `{Flags, Label,
   Serial, Sender, LastCnt}` on the `_TT` control-message opcodes
   (`DOP_SEND_TT` op 12, `DOP_REG_SEND_TT` op 16, `DOP_SEND_SENDER_TT` op 23,
-  `DOP_EXIT_TT` op 13). Encode via `SeqTraceToken::to_dist_term` in
+  `DOP_EXIT_TT` op 13). Encode via `SeqTraceToken::to_token_tuple` in
   `PeerConnection::send_term` / `send_reg`; decode via
   `SeqTraceToken::try_from_dist_term` on the inbound router path
   (`deliver_external_with_token`). Flag bits and field layout are OTP-exact

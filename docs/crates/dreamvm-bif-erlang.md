@@ -2861,14 +2861,6 @@ introspection surfaces. This is the per-surface check mandated by
   OTP uses for the FORCE_SIG_SEND items. See
   `docs/design/observability-o4-introspection.md`.
 
-- **`sequential_trace_token` live 5-tuple path.**
-  The fixed `[]` path (absent token) is correct. The live 5-tuple
-  `{Flags, Label, Serial, Sender, LastCnt}` requires sender Pid from `SeqTraceToken`
-  (layer 7 state) for a non-self pid. `SeqTraceToken` now retains the `sender`
-  field (added with the seq_trace event surface below), so the read is no
-  longer blocked on the missing field -- only on the cross-process exec-state
-  snapshot. Fix together with that snapshot.
-
 - **`process_limit` (262144) and `port_limit` (65536) below OTP 29 defaults.**
   OTP 29.0.1: `process_limit = 1048576`, `port_limit = 524288`. DREAM's values
   reflect actual implementation limits. Low risk for v0.6 single-node; note for
@@ -2924,10 +2916,19 @@ Public emit helpers (called from `dreamvm-interp` + the send BIF):
 
 `SeqTraceToken` gained a `sender: Option<Pid>` field (`SEQ_TRACE_TOKEN_SENDER`).
 `update_serial_for_send(&sender)` stamps it on every send (OTP sets
-`SENDER = p->common.id` in `seq_trace_update_serial`); `to_dist_term` writes
-it to wire index 3 and `try_from_dist_term` decodes it back. This makes the
+`SENDER = p->common.id` in `seq_trace_update_serial`); `to_token_tuple` writes
+it to tuple index 3 and `try_from_dist_term` decodes it back. This makes the
 `Sender` slot of the SEND/RECEIVE events faithful, including cross-node (the
 decoded token carries the originating pid).
+
+`to_token_tuple(&owner)` builds the canonical `{Flags, Label, Serial, From,
+LastCnt}` 5-tuple OTP stores in `SEQ_TRACE_TOKEN(p)` -- shared by the dist wire
+(`dist.c`) and `process_info(P, sequential_trace_token)` /
+`seq_trace:get_token/0` (`erl_bif_info.c` copies `rp->seq_trace_token`
+verbatim). The process_info arm reconstructs it (`[]` when no token); the
+`seq_trace/2` `sequential_trace_token` component clears it (`set_token([])`,
+accepting only `[]`, returning the prior whole token). Differential:
+`seq_trace_*` tests in `tests/process_introspection_differential.rs`.
 
 ### Cross-node
 
