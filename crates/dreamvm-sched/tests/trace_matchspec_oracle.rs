@@ -200,7 +200,7 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
         .process_table_mut()
         .get(&tracer_pid)
         .expect("tracer exists")
-        .mailbox
+        .inbox
         .peek_all()
 }
 

@@ -3247,7 +3247,7 @@ mod gl_routing_tests {
     fn peek_mailbox(table: &ProcessTable, pid: &Pid) -> Vec<Term> {
         table
             .get(pid.inner())
-            .map(|p| p.mailbox.peek_all())
+            .map(|p| p.inbox.peek_all())
             .unwrap_or_default()
     }
 
@@ -3602,7 +3602,7 @@ mod gl_routing_tests {
         // Extract the ReplyAs ref from the io_request in the GL's mailbox.
         let gl_messages = table
             .get(&gl_erl)
-            .map(|p| p.mailbox.peek_all())
+            .map(|p| p.inbox.peek_all())
             .unwrap_or_default();
         assert_eq!(gl_messages.len(), 1, "GL must have received the io_request");
         let ReprView::Tuple(req_fields) = gl_messages[0].view() else {
@@ -3627,7 +3627,7 @@ mod gl_routing_tests {
         // `ProcessTable::send_with_token` doc comment for the full design.
         let caller_msgs = table
             .get(&caller_erl)
-            .map(|p| p.mailbox.peek_all())
+            .map(|p| p.inbox.peek_all())
             .unwrap_or_default();
         assert!(
             caller_msgs.is_empty(),
@@ -3937,7 +3937,7 @@ mod gl_routing_tests {
         // that is ALSO the monitor ref), then deliver the normal io_reply.
         let req = table
             .get(&gl_erl)
-            .and_then(|p| p.mailbox.peek_all().first().cloned())
+            .and_then(|p| p.inbox.peek_all().first().cloned())
             .expect("GL must have received the io_request");
         let ReprView::Tuple(fields) = req.view() else {
             panic!("io_request must be a tuple");
@@ -3968,7 +3968,10 @@ mod gl_routing_tests {
         );
 
         // And the caller's mailbox must NOT carry a leaked DOWN.
-        let mailbox_len = table.get(&caller_erl).map(|p| p.mailbox.len()).unwrap_or(0);
+        let mailbox_len = table
+            .get(&caller_erl)
+            .map(|p| p.inbox.message_len())
+            .unwrap_or(0);
         assert_eq!(
             mailbox_len, 0,
             "no DOWN (or any) message may leak into the caller's mailbox on a clean io_reply"
@@ -4023,7 +4026,7 @@ mod get_line_get_chars_tests {
     ) -> bool {
         let msgs = table
             .get(target)
-            .map(|p| p.mailbox.peek_all())
+            .map(|p| p.inbox.peek_all())
             .unwrap_or_default();
         let Some(req) = msgs.first() else {
             return false;
@@ -4132,7 +4135,7 @@ mod get_line_get_chars_tests {
         // GL must have received the io_request.
         let msgs = table
             .get(&gl_erl)
-            .map(|p| p.mailbox.peek_all())
+            .map(|p| p.inbox.peek_all())
             .unwrap_or_default();
         assert_eq!(msgs.len(), 1, "GL must receive exactly one io_request");
 
@@ -4230,7 +4233,7 @@ mod get_line_get_chars_tests {
 
         let msgs = table
             .get(&gl_erl)
-            .map(|p| p.mailbox.peek_all())
+            .map(|p| p.inbox.peek_all())
             .unwrap_or_default();
         assert_eq!(msgs.len(), 1);
         let ReprView::Tuple(fields) = msgs[0].view() else {
@@ -4519,7 +4522,7 @@ mod pid_device_routing_tests {
     /// Drain the device's single mailbox message.
     fn take_device_msg(table: &mut ProcessTable, device: &Pid) -> Term {
         let proc = table.get_mut(device.inner()).expect("device alive");
-        match proc.mailbox.try_receive(|_| true) {
+        match proc.inbox.try_receive(|_| true) {
             RecvResult::Consumed(msg) => msg,
             other => panic!("device mailbox must hold one io_request, got {other:?}"),
         }

@@ -3456,13 +3456,13 @@ mod tests {
         let _ = outcome;
 
         assert_eq!(
-            pt.get(&sub_a).unwrap().mailbox.len(),
+            pt.get(&sub_a).unwrap().inbox.message_len(),
             1,
             "subscriber A's mailbox must carry the nodeup"
         );
-        assert_eq!(pt.get(&sub_b).unwrap().mailbox.len(), 1);
+        assert_eq!(pt.get(&sub_b).unwrap().inbox.message_len(), 1);
         assert_eq!(
-            pt.get(&other).unwrap().mailbox.len(),
+            pt.get(&other).unwrap().inbox.message_len(),
             0,
             "non-subscriber must not receive a nodeup"
         );
@@ -3526,7 +3526,7 @@ mod tests {
             &at,
         );
 
-        let msgs = pt.get(&sub).expect("subscriber alive").mailbox.peek_all();
+        let msgs = pt.get(&sub).expect("subscriber alive").inbox.peek_all();
         assert_eq!(msgs.len(), 1, "exactly one {{nodedown, Node}} message");
         match msgs[0].view() {
             ReprView::Tuple(elems) => {
@@ -3557,7 +3557,7 @@ mod tests {
             &at,
         );
 
-        let msgs = pt.get(&sub).expect("subscriber alive").mailbox.peek_all();
+        let msgs = pt.get(&sub).expect("subscriber alive").inbox.peek_all();
         assert_eq!(msgs.len(), 1);
         match msgs[0].view() {
             ReprView::Tuple(elems) => {
@@ -3851,7 +3851,7 @@ mod tests {
         );
 
         // Subscriber receives {nodedown, peer@elsewhere}.
-        let msgs = pt.get(&sub).unwrap().mailbox.peek_all();
+        let msgs = pt.get(&sub).unwrap().inbox.peek_all();
         assert_eq!(msgs.len(), 1);
         match msgs[0].view() {
             ReprView::Tuple(elems) => {

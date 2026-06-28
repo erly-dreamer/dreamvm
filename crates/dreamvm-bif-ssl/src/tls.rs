@@ -6142,7 +6142,7 @@ fn ssl_flush_mailbox(table: &mut ProcessTable, old_pid: &Pid, new_pid: &Pid, soc
         // reset to 0, so the next scan starts from the head and sees the
         // full remaining queue. We keep draining until `Suspend` (no match).
         loop {
-            let found = proc.mailbox.try_receive(|msg| is_ssl_socket_msg(msg, sock));
+            let found = proc.inbox.try_receive(|msg| is_ssl_socket_msg(msg, sock));
             match found {
                 RecvResult::Consumed(msg) => drained.push(msg),
                 RecvResult::Suspend => break,

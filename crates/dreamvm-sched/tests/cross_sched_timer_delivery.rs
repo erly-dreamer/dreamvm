@@ -162,7 +162,7 @@ fn timer_delivers_to_sibling_scheduler_target() {
         .process_table()
         .get(&q)
         .expect("Q still alive on its scheduler");
-    let got_timeout = q_proc.mailbox.iter().any(|m| {
+    let got_timeout = q_proc.inbox.message_iter().any(|m| {
         let ReprView::Tuple(t) = m.view() else {
             return false;
         };

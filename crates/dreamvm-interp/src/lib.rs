@@ -18058,7 +18058,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let caller_erl_pid = self.process.pid.inner().clone();
             ctx.table
                 .get_mut(&caller_erl_pid)
-                .and_then(|proc| proc.mailbox.peek_current().cloned())
+                .and_then(|proc| proc.inbox.peek_current().cloned())
         } else {
             None
         };
@@ -18087,7 +18087,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = self.process.pid.inner().clone();
             if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                proc.mailbox.advance_save();
+                proc.inbox.advance_save();
             }
         }
         // Charge 1 reduction per scanned non-matching message.
@@ -18593,7 +18593,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let caller_erl_pid = self.process.pid.inner().clone();
                 ctx.table
                     .get_mut(&caller_erl_pid)
-                    .map(|p| p.mailbox.peek_current().is_some())
+                    .map(|p| p.inbox.peek_current().is_some())
                     .unwrap_or(false)
             } else {
                 false
@@ -18616,7 +18616,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if let Some(ctx) = self.proc_ctx.as_mut() {
                         let caller_erl_pid = self.process.pid.inner().clone();
                         if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                            proc.mailbox.reset_save();
+                            proc.inbox.reset_save();
                         }
                     }
                     return Err(InterpError::Exception(
@@ -18683,7 +18683,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = self.process.pid.inner().clone();
             if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
-                proc.mailbox.reset_save();
+                proc.inbox.reset_save();
             }
         }
         self.process.ip += 1;
@@ -29735,7 +29735,7 @@ mod tests {
         let target = process_table
             .get(&target_erl_pid)
             .expect("target process must exist");
-        let msgs: Vec<Term> = target.mailbox.peek_all();
+        let msgs: Vec<Term> = target.inbox.peek_all();
         assert_eq!(
             msgs.len(),
             1,
@@ -30098,7 +30098,7 @@ mod tests {
         let b_msgs = process_table
             .get(&new_owner)
             .expect("B exists")
-            .mailbox
+            .inbox
             .peek_all();
         assert_eq!(
             b_msgs,
@@ -30110,7 +30110,7 @@ mod tests {
         let a_msgs = process_table
             .get(&old_owner)
             .expect("A exists")
-            .mailbox
+            .inbox
             .peek_all();
         assert_eq!(
             a_msgs,
@@ -30820,8 +30820,8 @@ mod tests {
             .table
             .get(&caller_erl_pid)
             .expect("process alive")
-            .mailbox
-            .len();
+            .inbox
+            .message_len();
         assert_eq!(
             mailbox_len, 0,
             "stale link death must not deliver an EXIT message"
@@ -30912,7 +30912,7 @@ mod tests {
         // non-trapping process anyway, but a stale link must not even reach
         // the delivery arm).
         assert_eq!(
-            proc.mailbox.len(),
+            proc.inbox.message_len(),
             0,
             "severed-link kill must not deliver any message"
         );
@@ -31371,7 +31371,7 @@ mod tests {
             .get_mut(&caller_erl_pid)
             .expect("caller process remains live");
         assert!(
-            proc.mailbox.peek_current().is_some(),
+            proc.inbox.peek_current().is_some(),
             "no-clause receive-after must not consume queued messages"
         );
     }
@@ -32884,25 +32884,21 @@ mod tests {
              (emu/msg_instrs.tab:179, erl_proc_sig_queue.h:2302)."
         );
 
-        // The remaining token queue must still be positionally aligned with the
-        // remaining mailbox: the 3 skipped integers (labels 10, 11, 12) and
-        // their tokens both survive, in order.
+        // Each surviving message must keep its own token: the 3 skipped
+        // integers (labels 10, 11, 12) and their tokens both survive, in order.
+        // The token rides the message entry, so consuming the matched message
+        // cannot disturb the surviving messages' tokens.
         let proc = process_table.get(&caller_erl_pid).expect("process exists");
         assert_eq!(
-            proc.mailbox.len(),
+            proc.inbox.message_len(),
             SKIPPED as usize,
             "3 skipped msgs remain"
         );
-        assert_eq!(
-            proc.mailbox_tokens.len(),
-            SKIPPED as usize,
-            "token queue must stay the same length as the mailbox after consume"
-        );
-        let remaining_labels: Vec<Term> = proc
-            .mailbox_tokens
-            .iter()
-            .map(|t| {
-                t.as_ref()
+        let remaining_labels: Vec<Term> = (0..SKIPPED as usize)
+            .map(|i| {
+                proc.inbox
+                    .message_token(i)
+                    .expect("surviving message")
                     .expect("each skipped msg kept its token")
                     .label
                     .clone()
@@ -32911,7 +32907,7 @@ mod tests {
         assert_eq!(
             remaining_labels,
             vec![Term::int(10), Term::int(11), Term::int(12)],
-            "the surviving tokens must stay positionally aligned with the surviving messages"
+            "each surviving message keeps its own token after the consume"
         );
     }
 

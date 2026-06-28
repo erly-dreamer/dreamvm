@@ -222,8 +222,8 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
         proc_table
             .get(&local_target)
             .expect("local target alive")
-            .mailbox
-            .len(),
+            .inbox
+            .message_len(),
         2,
         "both inbound messages must land in the local mailbox"
     );

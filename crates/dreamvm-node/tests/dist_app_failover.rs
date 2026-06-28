@@ -221,7 +221,7 @@ async fn distributed_app_failover_n2_starts_after_n1_goes_down() {
     let msgs = proc_table2
         .get(&dist_ac_surrogate)
         .expect("surrogate alive")
-        .mailbox
+        .inbox
         .peek_all();
 
     let got_nodedown = msgs.iter().any(|m| match m.view() {

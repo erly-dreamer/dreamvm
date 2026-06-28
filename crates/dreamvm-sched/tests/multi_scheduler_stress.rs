@@ -278,7 +278,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                 .process_table()
                 .get(pid)
                 .expect("receiver still lives on its scheduler");
-            let msgs = proc.mailbox.peek_all();
+            let msgs = proc.inbox.peek_all();
             assert_eq!(
                 msgs.len(),
                 expected_per_receiver,

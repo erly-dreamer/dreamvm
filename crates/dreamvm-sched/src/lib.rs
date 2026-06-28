@@ -1180,7 +1180,11 @@ impl Scheduler {
                 .table
                 .name_of_pid(&pid)
                 .map(|n| n.atom().as_str().to_owned());
-            let mailbox_len = self.table.get(&pid).map(|p| p.mailbox.len()).unwrap_or(0);
+            let mailbox_len = self
+                .table
+                .get(&pid)
+                .map(|p| p.inbox.message_len())
+                .unwrap_or(0);
             let (module_name, ip, kind) = match self.pool.get_task(&pid) {
                 Some(task) => {
                     // dispatch_module is the actually-executing module (set
@@ -1227,7 +1231,7 @@ impl Scheduler {
             if mailbox_len > 0
                 && let Some(proc) = self.table.get(&pid)
             {
-                for (i, msg) in proc.mailbox.peek_all().into_iter().enumerate() {
+                for (i, msg) in proc.inbox.peek_all().into_iter().enumerate() {
                     let rendered = format!("{msg}");
                     // Cap at 2KB per message: long enough for a 6-8 frame
                     // stacktrace with `[{ip, N}]` slots; short enough that
@@ -2661,7 +2665,7 @@ mod tests {
         // own tree down).
         let other = sched.process_table().get(&other_master).unwrap();
         assert!(
-            !other.signal_queue.is_empty(),
+            !other.inbox.signal_is_empty(),
             "the other running master must have a teardown exit signal enqueued"
         );
         // Both apps are deregistered (drain_running_masters cleared `started`,
@@ -2798,7 +2802,7 @@ mod tests {
             .process_table()
             .get(&target_pid)
             .expect("target must still be live (it was parked, not run)");
-        let msgs = proc.mailbox.peek_all();
+        let msgs = proc.inbox.peek_all();
         let msg = msgs.first().expect("timer must deliver a timeout message");
         match msg.view() {
             ReprView::Tuple(elems) if elems.len() == 3 => {
@@ -3508,7 +3512,7 @@ mod tests {
         }]);
 
         let proc = sched.process_table().get(&pid).unwrap();
-        assert_eq!(proc.mailbox.len(), 1, "Send must land in mailbox");
+        assert_eq!(proc.inbox.message_len(), 1, "Send must land in mailbox");
         assert!(
             !sched.process_table_mut().take_pending_wakeups().is_empty(),
             "Send to Waiting process must record a wakeup"
@@ -3561,7 +3565,7 @@ mod tests {
         }]);
 
         let proc = sched.process_table().get(&pid).unwrap();
-        assert_eq!(proc.mailbox.len(), 1, "RegSend must land in mailbox");
+        assert_eq!(proc.inbox.message_len(), 1, "RegSend must land in mailbox");
     }
 
     /// `apply_dist_events` with `DistEvent::RegSend` to an unregistered name
@@ -4391,11 +4395,11 @@ mod tests {
         // just spawned and is Runnable by default, so no separate wakeup entry).
         let proc = sched.process_table().get(&subscriber).unwrap();
         assert_eq!(
-            proc.mailbox.len(),
+            proc.inbox.message_len(),
             1,
             "monitor_nodes subscriber must receive one {{nodeup, Node}} message"
         );
-        match proc.mailbox.peek_all()[0].view() {
+        match proc.inbox.peek_all()[0].view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 let nodeup_idx = sched.env.atom_table().intern("nodeup").unwrap();
                 let peer_idx = sched.env.atom_table().intern("peer@host").unwrap();
@@ -4520,8 +4524,12 @@ mod tests {
         // Read a subscriber's single nodeup Info map as a Vec of (key,value).
         let read_map_info = |sched: &Scheduler, pid: &ErlPid| -> Vec<(Term, Term)> {
             let proc = sched.process_table().get(pid).unwrap();
-            assert_eq!(proc.mailbox.len(), 1, "subscriber gets exactly one nodeup");
-            match proc.mailbox.peek_all()[0].view() {
+            assert_eq!(
+                proc.inbox.message_len(),
+                1,
+                "subscriber gets exactly one nodeup"
+            );
+            match proc.inbox.peek_all()[0].view() {
                 ReprView::Tuple(elems) if elems.len() == 3 => {
                     assert!(
                         matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodeup_idx),
@@ -4587,11 +4595,11 @@ mod tests {
         // --- LIST subscriber `[connection_id]`: `[{connection_id, 42}]`.
         let list_proc = sched.process_table().get(&list_sub).unwrap();
         assert_eq!(
-            list_proc.mailbox.len(),
+            list_proc.inbox.message_len(),
             1,
             "list subscriber gets one nodeup"
         );
-        match list_proc.mailbox.peek_all()[0].view() {
+        match list_proc.inbox.peek_all()[0].view() {
             ReprView::Tuple(elems) if elems.len() == 3 => match elems[2].view() {
                 ReprView::Cons(head, tail) => {
                     assert!(
@@ -4713,8 +4721,8 @@ mod tests {
                 .process_table()
                 .get(&visible_sub)
                 .unwrap()
-                .mailbox
-                .len(),
+                .inbox
+                .message_len(),
             0,
             "a visible-only monitor_nodes subscriber must NOT see a hidden node's nodeup"
         );
@@ -4723,8 +4731,12 @@ mod tests {
         // a flat-map Info).
         let read_node_type = |sched: &Scheduler, pid: &ErlPid| -> Term {
             let proc = sched.process_table().get(pid).unwrap();
-            assert_eq!(proc.mailbox.len(), 1, "subscriber gets exactly one message");
-            match proc.mailbox.peek_all()[0].view() {
+            assert_eq!(
+                proc.inbox.message_len(),
+                1,
+                "subscriber gets exactly one message"
+            );
+            match proc.inbox.peek_all()[0].view() {
                 ReprView::Tuple(elems) if elems.len() == 3 => {
                     let pairs: Vec<(Term, Term)> = match elems[2].view() {
                         ReprView::Map(sm) => sm.iter().cloned().collect(),
@@ -4772,8 +4784,8 @@ mod tests {
                 .process_table()
                 .get(&visible_sub)
                 .unwrap()
-                .mailbox
-                .len(),
+                .inbox
+                .message_len(),
             0,
             "a visible-only subscriber must NOT see a hidden node's nodedown either"
         );
@@ -4783,11 +4795,11 @@ mod tests {
         // second is the nodedown reporting node_type => hidden.
         let hidden_proc = sched.process_table().get(&hidden_sub).unwrap();
         assert_eq!(
-            hidden_proc.mailbox.len(),
+            hidden_proc.inbox.message_len(),
             2,
             "hidden-only subscriber sees both the nodeup and the nodedown"
         );
-        match hidden_proc.mailbox.peek_all()[1].view() {
+        match hidden_proc.inbox.peek_all()[1].view() {
             ReprView::Tuple(elems) if elems.len() == 3 => {
                 assert!(
                     matches!(elems[0].view(), ReprView::Atom(idx) if *idx == nodedown_idx),
@@ -4879,7 +4891,7 @@ mod tests {
         };
 
         let proc = sched.process_table().get(&sub).unwrap();
-        let msgs = proc.mailbox.peek_all();
+        let msgs = proc.inbox.peek_all();
         assert_eq!(
             msgs.len(),
             2,
@@ -5027,11 +5039,11 @@ mod tests {
         // 3. subscriber must have {nodedown, <<"gone@host">>} in its mailbox.
         let sub_proc = sched.process_table().get(&subscriber).unwrap();
         assert_eq!(
-            sub_proc.mailbox.len(),
+            sub_proc.inbox.message_len(),
             1,
             "monitor_nodes subscriber must receive one {{nodedown, Node}} message"
         );
-        match sub_proc.mailbox.peek_all()[0].view() {
+        match sub_proc.inbox.peek_all()[0].view() {
             ReprView::Tuple(elems) if elems.len() == 2 => {
                 let nodedown_idx = sched.env.atom_table().intern("nodedown").unwrap();
                 let gone_idx = sched.env.atom_table().intern("gone@host").unwrap();
@@ -5098,7 +5110,7 @@ mod tests {
         // The message must be in the target's mailbox now.
         let proc = sched.process_table().get(&pid).unwrap();
         assert_eq!(
-            proc.mailbox.len(),
+            proc.inbox.message_len(),
             1,
             "DistEvent::Send drained at run_one slot entry must land in mailbox"
         );
@@ -5144,7 +5156,7 @@ mod tests {
 
         let proc = sched.process_table().get(&pid).unwrap();
         assert_eq!(
-            proc.mailbox.len(),
+            proc.inbox.message_len(),
             1,
             "HostOp::Reply must enqueue the reply term into the caller's mailbox"
         );
@@ -5177,7 +5189,7 @@ mod tests {
 
         let proc = sched.process_table().get(&pid).unwrap();
         assert_eq!(
-            proc.mailbox.len(),
+            proc.inbox.message_len(),
             1,
             "HostOp::Send LocalPid must land in the target mailbox"
         );

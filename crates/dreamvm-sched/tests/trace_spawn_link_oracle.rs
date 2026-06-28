@@ -152,7 +152,7 @@ fn run_spawn_link_scenario() -> Vec<Term> {
         .process_table_mut()
         .get(&tracer_pid)
         .expect("tracer exists")
-        .mailbox
+        .inbox
         .peek_all()
 }
 

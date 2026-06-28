@@ -223,7 +223,12 @@ fn linked_normal_exit_is_noop_for_non_trapping() {
         "partner A must remain alive after a linked normal exit"
     );
     assert_eq!(
-        sched.process_table().get(&pid_a).unwrap().mailbox.len(),
+        sched
+            .process_table()
+            .get(&pid_a)
+            .unwrap()
+            .inbox
+            .message_len(),
         0,
         "partner A's mailbox must be empty: normal exit to non-trapping is a no-op"
     );
@@ -477,7 +482,12 @@ fn demonitor_before_exit_suppresses_down() {
         "observer A must remain alive after demonitor + target exit"
     );
     assert_eq!(
-        sched.process_table().get(&pid_a).unwrap().mailbox.len(),
+        sched
+            .process_table()
+            .get(&pid_a)
+            .unwrap()
+            .inbox
+            .message_len(),
         0,
         "observer A's mailbox must be empty: demonitor before exit suppresses DOWN"
     );
@@ -526,8 +536,8 @@ fn demonitor_flush_scrubs_inflight_down() {
             .process_table()
             .get(&pid_a)
             .unwrap()
-            .signal_queue
-            .is_empty(),
+            .inbox
+            .signal_is_empty(),
         "Signal::Down must be buffered in A's signal queue before flush"
     );
 
@@ -544,8 +554,8 @@ fn demonitor_flush_scrubs_inflight_down() {
             .process_table()
             .get(&pid_a)
             .unwrap()
-            .signal_queue
-            .is_empty(),
+            .inbox
+            .signal_is_empty(),
         "flush must scrub the Signal::Down from the signal queue"
     );
 
@@ -563,7 +573,12 @@ fn demonitor_flush_scrubs_inflight_down() {
     }
 
     assert_eq!(
-        sched.process_table().get(&pid_a).unwrap().mailbox.len(),
+        sched
+            .process_table()
+            .get(&pid_a)
+            .unwrap()
+            .inbox
+            .message_len(),
         0,
         "observer A's mailbox must be empty after demonitor flush"
     );

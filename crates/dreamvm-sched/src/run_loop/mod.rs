@@ -635,12 +635,12 @@ impl Scheduler {
             && self
                 .table
                 .get(&erl_pid)
-                .is_some_and(|proc| (proc.signal_queue.len() as u64) >= sig_cap);
+                .is_some_and(|proc| (proc.inbox.signal_len() as u64) >= sig_cap);
         if sigq_over_cap {
             let sq_len = self
                 .table
                 .get(&erl_pid)
-                .map(|p| p.signal_queue.len())
+                .map(|p| p.inbox.signal_len())
                 .unwrap_or(0);
             tracing::warn!(
                 pid = %erl_pid,
@@ -1316,14 +1316,14 @@ impl Scheduler {
             .load(std::sync::atomic::Ordering::Relaxed);
         let mailbox_over_cap = cap > 0
             && self.table.get(&erl_pid).is_some_and(|proc| {
-                (proc.mailbox.len() as u64) >= cap
+                (proc.inbox.message_len() as u64) >= cap
                     && !matches!(proc.status, ProcessStatus::Exiting(_))
             });
         if mailbox_over_cap {
             let mq_len = self
                 .table
                 .get(&erl_pid)
-                .map(|p| p.mailbox.len())
+                .map(|p| p.inbox.message_len())
                 .unwrap_or(0);
             tracing::warn!(
                 pid = %erl_pid,
@@ -1703,7 +1703,7 @@ impl Scheduler {
             let mailbox_roots_len: usize = self
                 .table
                 .get(&erl_pid)
-                .map(|p| p.mailbox.len())
+                .map(|p| p.inbox.message_len())
                 .unwrap_or(0);
             // Table-global outbound-dist queue terms parked across this GC (the
             // dist-churn UAF fix). Counted so `with_capacity` and the `will_gc`
@@ -1896,7 +1896,7 @@ impl Scheduler {
                         roots.push(v);
                     }
                     roots.push(&mut task.interp.caught_stacktrace);
-                    roots.extend(proc.mailbox.roots_mut());
+                    roots.extend(proc.inbox.roots_mut());
 
                     // C4 rootset completion (design section 2.1 / 9.10 gap 1):
                     // process-resident `Term` state BEYOND the historical
@@ -2083,7 +2083,7 @@ impl Scheduler {
                         report(&format!("pdict[{n}].k"), k);
                         report(&format!("pdict[{n}].v"), v);
                     }
-                    for (n, m) in proc.mailbox.iter().enumerate() {
+                    for (n, m) in proc.inbox.message_iter().enumerate() {
                         report(&format!("mailbox[{n}]"), m);
                     }
                     for (rf, slot) in proc.io_reply_waiters.iter() {
@@ -2168,8 +2168,8 @@ impl Scheduler {
                     let mailbox_words: usize = if proc.flags.message_queue_data_off_heap {
                         0
                     } else {
-                        proc.mailbox
-                            .iter()
+                        proc.inbox
+                            .message_iter()
                             .map(|m| m.heap_word_size() as usize)
                             .sum()
                     };
@@ -2598,7 +2598,7 @@ impl Scheduler {
                             roots.push(v);
                         }
                         roots.push(&mut task.interp.caught_stacktrace);
-                        roots.extend(proc.mailbox.roots_mut());
+                        roots.extend(proc.inbox.roots_mut());
                         // Dist-churn UAF fix: root the table-global outbound-dist
                         // terms across the hibernate full-sweep too (a process can
                         // `! RemotePid` then `hibernate`). Same rationale as the

@@ -9532,7 +9532,7 @@ mod tests {
             .process_table()
             .get(&requester)
             .expect("requester alive");
-        let msgs = proc.mailbox.peek_all();
+        let msgs = proc.inbox.peek_all();
         assert_eq!(
             msgs.len(),
             1,
@@ -9605,7 +9605,7 @@ mod tests {
             .process_table()
             .get(&requester)
             .expect("requester alive");
-        let msgs = proc.mailbox.peek_all();
+        let msgs = proc.inbox.peek_all();
         assert_eq!(msgs.len(), 1, "one default spawn-reply must be delivered");
         let ReprView::Tuple(elems) = msgs[0].view() else {
             panic!("expected a 4-tuple spawn reply");
@@ -9651,7 +9651,7 @@ mod tests {
             .get(&requester)
             .expect("requester alive");
         assert!(
-            proc.mailbox.is_empty(),
+            proc.inbox.message_is_empty(),
             "SPAWN_NO_EMSG must suppress the noconnection error reply entirely"
         );
         // The state is still consumed (the request resolved, just silently).

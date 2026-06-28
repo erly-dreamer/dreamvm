@@ -108,7 +108,7 @@ async fn dream_node_connects_and_routes_reg_send() {
         apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
         if !proc_table
             .get(&echo_pid)
-            .map(|p| p.mailbox.is_empty())
+            .map(|p| p.inbox.message_is_empty())
             .unwrap_or(true)
         {
             break;
@@ -120,7 +120,7 @@ async fn dream_node_connects_and_routes_reg_send() {
         "live_node: routed {routed} message(s); echo mailbox depth = {}",
         proc_table
             .get(&echo_pid)
-            .map(|p| p.mailbox.len())
+            .map(|p| p.inbox.message_len())
             .unwrap_or(0)
     );
 

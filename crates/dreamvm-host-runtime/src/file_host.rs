@@ -513,7 +513,7 @@ impl DriveRustProcess for FileDeviceDriver {
                 // Slot gone (terminated): drop the pid.
                 continue;
             };
-            while let RecvResult::Consumed(msg) = proc.mailbox.try_receive(|_| true) {
+            while let RecvResult::Consumed(msg) = proc.inbox.try_receive(|_| true) {
                 // A closed device_msg channel means the drive task ended; stop
                 // draining (the next slot's apply_lifecycle sees the disconnect
                 // and marks us closed).

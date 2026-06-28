@@ -176,7 +176,7 @@ fn signal_queue_cap_breach_kills_with_typed_reason() {
     // slot. The slot-entry M5 check sees the 40-deep backlog and kills.
     flood_link_signals(&mut sched, &pid, 40);
     assert_eq!(
-        sched.process_table().get(&pid).unwrap().signal_queue.len(),
+        sched.process_table().get(&pid).unwrap().inbox.signal_len(),
         40,
         "flood must have grown the in-transit signal queue to 40"
     );
@@ -233,7 +233,7 @@ fn signal_queue_cap_off_is_byte_for_byte_c_beam() {
         .get(&pid)
         .expect("process must still be alive with the cap off");
     assert_eq!(
-        proc.signal_queue.len(),
+        proc.inbox.signal_len(),
         0,
         "every flooded signal must have drained (no drop, no kill)"
     );
@@ -273,7 +273,7 @@ fn signal_queue_cap_below_threshold_drains_normally() {
         .process_table()
         .get(&pid)
         .expect("under-cap process must survive");
-    assert_eq!(proc.signal_queue.len(), 0, "under-cap signals must drain");
+    assert_eq!(proc.inbox.signal_len(), 0, "under-cap signals must drain");
     assert_eq!(proc.links.len(), 11, "all 11 under-cap signals applied");
 }
 
