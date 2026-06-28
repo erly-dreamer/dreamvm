@@ -407,6 +407,22 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
+**Tail-call `undef` stacktrace omits the tail-caller frame (BEAM-compat).** A
+tail call to an undefined function (`call_ext_only`/`call_fun_last`/apply-last)
+reuses the caller's CP, so by the time the missing callee raises `undef` the
+tail-caller is gone from the stack -- C BEAM omits its frame; DREAM kept it. DREAM
+already synthesizes the missing-callee top frame `{Mod,Fun,Args,[]}` correctly and
+the non-tail caller frame correctly; ONLY the tail-caller retention diverged. Fix:
+`Exception::omit_raise_site_frame` flag set at tail-dispatch sites, honored by
+`build_stacktrace_term`. Real escript differential
+(`dream_escript_undef_stacktrace_matches_otp`) byte-matches OTP across
+call_ext/call_ext_only/missing-export/apply2/apply3/call_fun_last + the uncaught
+exit reason; unit regression; gate 0. (PROCESS NOTE: I first WRONGLY rejected this
+correct fix -- I tested a worktree binary I had not force-rebuilt and read stale
+pre-fix bytes; corrected after a lane pushed back + I re-tested force-fresh. See
+[[feedback_unit_test_vs_real_otp_differential]] -- the stale-binary trap gives
+false NEGATIVES too.)
+
 **`op_trim` GC hygiene + proper-tail-call surface bounded.** A follow-on probe of
 the tail-call/fusion vein confirmed ALL other proper-tail-call cases are already
 correct (intra/cross-module tail calls, tail `apply/2,3`, tail BIFs -- each flat-
