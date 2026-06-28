@@ -1,13 +1,15 @@
-//! Typed signal queue for a DREAM process.
+//! Typed process signals and their drain decision tables.
 //!
 //! # What this module is
 //!
-//! OTP-faithful typed signal queue. BEAM distinguishes *messages* (opaque
-//! `Term` values delivered to the inner queue by the `receive` expression)
-//! from *signals* (typed control operations that the VM processes
-//! preemptively at receive boundaries before scanning for messages). This
-//! module defines the `Signal` enum and the `SignalQueue` container that
-//! lives on each `Process`.
+//! OTP-faithful typed signals. BEAM distinguishes *messages* (opaque `Term`
+//! values delivered to the message queue by the `receive` expression) from
+//! *signals* (typed control operations the VM processes preemptively at receive
+//! boundaries before scanning for messages). This module defines the `Signal`
+//! enum, the message constructors (`down_message*`), and the shared drain
+//! decision tables (`pending_fatal_exit_over`, `has_pending_observable_exit_over`,
+//! `is_high_priority`). The per-process queue that holds signals interleaved
+//! with messages in arrival order is the unified [`crate::inbox::Inbox`].
 //!
 //! # OTP signal taxonomy (cite `erl_proc_sig_queue.h`)
 //!
@@ -48,16 +50,19 @@
 //!
 //! # Signal priority (v0.6-IN)
 //!
-//! `SignalQueue` uses TWO queues to implement kill-signal priority:
+//! The unified `Inbox` keeps kill-signal priority with a SEPARATE small queue
+//! (`is_high_priority` routes into it):
 //!
-//! 1. **High-priority** (`high_prio`): direct kill signals
-//!    (`Signal::Exit { reason: Kill, link_exit: false }`).
-//!    Drained before any normal-priority signal.
-//! 2. **Normal FIFO** (`inner`): all other signals.
+//! 1. **High-priority**: direct kill signals
+//!    (`Signal::Exit { reason: Kill, link_exit: false }`). Drained before any
+//!    arrival-ordered entry -- a direct `kill` legitimately preempts queued
+//!    normal signals AND messages in OTP.
+//! 2. **Arrival-ordered inbox**: all other signals interleaved with messages
+//!    in arrival order.
 //!
 //! OTP reference: the ALTACT signal queue in OTP 27+ is the production
-//! mechanism; DREAM uses the simpler two-queue model which has the same
-//! observable kill-priority semantics without the full ALTACT infrastructure.
+//! mechanism; DREAM uses the simpler model which has the same observable
+//! kill-priority semantics without the full ALTACT infrastructure.
 //!
 //! # v0.3 scope
 //!
@@ -73,8 +78,6 @@
 //! | `Monitor` | `monitor/2` (`bif_monitor_2`) into the target's queue    | interp drain: record observer in `monitors_in`    | no                  |
 //! | `Link`    | `link/1` (`bif_link`) into the target's queue            | interp drain: insert linker into `links`          | no                  |
 //! | `Unlink`  | `unlink/1` (`bif_unlink`) into the target's queue         | interp drain: remove unlinker from `links`        | no                  |
-
-use std::collections::VecDeque;
 
 use dreamvm_term::{AtomIndex, Pid, Ref, Term};
 use erly_symbols::Ref as ErlRef;
@@ -344,187 +347,32 @@ impl Signal {
 }
 
 // ---------------------------------------------------------------------------
-// SignalQueue
-// ---------------------------------------------------------------------------
-
-/// Per-process signal queue with two priority levels.
-///
-/// At v0.3 this is single-threaded; the outer queue for multi-scheduler
-/// concurrent delivery is a v0.5+ concern.
-///
-/// ## Priority model
-///
-/// OTP's kill signal bypasses `trap_exit` and cannot be deferred by other
-/// pending signals. DREAM models this with two queues drained in order:
-///
-/// 1. **High-priority queue** (`high_prio`): holds direct kill signals.
-///    Drained completely before any normal-priority signal.
-/// 2. **Normal FIFO queue** (`inner`): all other signals, FIFO.
-///
-/// `pop()` returns from `high_prio` first; only when that queue is empty
-/// does it return from `inner`.
-#[derive(Debug, Default)]
-pub struct SignalQueue {
-    /// High-priority signals: direct kill (`exit(Pid, kill)`).
-    high_prio: VecDeque<Signal>,
-    /// Normal-priority signals: all non-kill signals in FIFO order.
-    inner: VecDeque<Signal>,
-}
-
-impl SignalQueue {
-    /// Construct an empty signal queue.
-    pub fn new() -> Self {
-        Self {
-            high_prio: VecDeque::new(),
-            inner: VecDeque::new(),
-        }
-    }
-
-    /// Enqueue a signal, routing it to the appropriate priority queue.
-    ///
-    /// A direct kill signal (`Signal::Exit { reason: Kill, link_exit: false }`)
-    /// enters the high-priority queue so it is drained before any pending
-    /// normal-priority signal.  All other signals go to the FIFO queue.
-    pub fn push(&mut self, signal: Signal) {
-        if is_high_priority(&signal) {
-            self.high_prio.push_back(signal);
-        } else {
-            self.inner.push_back(signal);
-        }
-    }
-
-    /// Dequeue the next signal, honouring priority.
-    ///
-    /// Returns from the high-priority queue first; only when that is empty
-    /// does it return from the normal FIFO queue.  Returns `None` when both
-    /// queues are empty.
-    pub fn pop(&mut self) -> Option<Signal> {
-        self.high_prio
-            .pop_front()
-            .or_else(|| self.inner.pop_front())
-    }
-
-    /// Returns `true` if there are no pending signals (either queue).
-    pub fn is_empty(&self) -> bool {
-        self.high_prio.is_empty() && self.inner.is_empty()
-    }
-
-    /// Returns the total number of pending signals across both queues.
-    pub fn len(&self) -> usize {
-        self.high_prio.len() + self.inner.len()
-    }
-
-    /// Iterate the queued signals in drain order (high-priority kills first,
-    /// then the normal FIFO). A read-only view for assertions / introspection;
-    /// it does not consume the queue.
-    pub fn iter(&self) -> impl Iterator<Item = &Signal> {
-        self.high_prio.iter().chain(self.inner.iter())
-    }
-
-    /// Returns `true` if a queued exit signal would terminate the owner when it
-    /// next drains, given the owner's current `trap_exit` flag.
-    ///
-    /// This models OTP's `is_process_alive/1` signal-order discipline
-    /// (`erl_bif_info.c:4078`): when the inspected process has signals
-    /// enqueued, OTP does not read its liveness flag directly -- it routes the
-    /// alive-request *through* the signal queue so any earlier exit signal is
-    /// processed first. If that exit kills the process, the alive-request that
-    /// follows observes a dead process and the BIF answers `false`.
-    ///
-    /// We do not own a trap-and-sync primitive at the BIF layer, so we
-    /// pre-compute the outcome here: scan the queue in drain order
-    /// (high-priority kills first, then FIFO) for the first `Signal::Exit` and
-    /// decide whether it is fatal. The decision mirrors `deliver_exit_signal`
-    /// (`signal_queue.rs` module table):
-    ///
-    /// | reason     | link_exit | trap_exit | fatal? |
-    /// |------------|-----------|-----------|--------|
-    /// | normal     | any       | false     | no (silently consumed, unless normal_kills) |
-    /// | normal     | any       | true      | no (becomes a message) |
-    /// | abnormal   | any       | false     | YES |
-    /// | abnormal   | any       | true      | no (becomes a message) |
-    /// | kill       | false     | any       | YES (direct kill bypasses trap_exit) |
-    /// | kill       | true      | true      | no (trappable, becomes a message) |
-    /// | kill       | true      | false     | YES |
-    ///
-    /// Only the FIRST exit signal in drain order matters: once it is fatal the
-    /// process is dead before any later signal (or the synthetic alive-request)
-    /// is reached. A non-fatal exit (trapped, or a silently-consumed normal) is
-    /// drained without dying, so the scan continues past it.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_bif_info.c:4078` (the
-    /// `ERTS_PSFLG_SIG_Q` branch of `is_process_alive_1`).
-    pub fn pending_fatal_exit(&self, trap_exit: bool) -> bool {
-        // Drain order: high-priority kills, then the normal FIFO.
-        pending_fatal_exit_over(self.high_prio.iter().chain(self.inner.iter()), trap_exit)
-    }
-
-    /// Returns `true` if a queued exit signal would be *observed* by the owner
-    /// when it drains -- i.e. it either terminates the process or (with
-    /// `trap_exit`) becomes an `{'EXIT', From, Reason}` message. A `normal` exit
-    /// to a non-trapping owner is silently consumed and so is NOT observed.
-    ///
-    /// Used by the scheduler to decide whether to interrupt a trap-parked
-    /// (`TrapWaiting`) process. A process blocked inside an async-I/O BIF trap
-    /// (e.g. `gen_tcp:accept` at `infinity`) has no Erlang-level `receive`
-    /// boundary to absorb a signal, and its trap future may never resolve (the
-    /// listen socket is being torn down, so no connection ever arrives). An
-    /// observable exit signal can therefore NEVER be acted on while the process
-    /// stays parked, deadlocking a supervisor that waits for the child to
-    /// terminate. OTP has no such gap: `gen_tcp:accept` there sits in an Erlang
-    /// `receive`, so `erts_proc_notify_new_sig` schedules the process and the
-    /// signal is drained at the receive. DREAM models the blocking BIF as a
-    /// Rust-level trap, so it must abandon the trap and resume the process when an
-    /// observable exit signal lands -- mirroring OTP's "an exit signal aborts a
-    /// blocking BIF" semantics. Non-exit signals (Down/Monitor/Link/...) and a
-    /// silently-consumed `normal` exit stay subject to the K1 contract: they are
-    /// delivered/consumed without a premature wake; the process sees any message
-    /// at its next receive after the trap resolves normally.
-    ///
-    /// The fatal-vs-trapped decision mirrors [`Self::pending_fatal_exit`]'s
-    /// table; this predicate additionally returns `true` for a *trapped* exit
-    /// (one that becomes a message), which `pending_fatal_exit` excludes. A
-    /// silently-consumed `normal` exit (non-trapping owner, no `normal_kills`)
-    /// is drained without effect, so the scan continues past it -- a later exit
-    /// in drain order may still be observable.
-    pub fn has_pending_observable_exit(&self, trap_exit: bool) -> bool {
-        has_pending_observable_exit_over(self.high_prio.iter().chain(self.inner.iter()), trap_exit)
-    }
-
-    /// Remove the first `Signal::Down` whose `ref_id` matches `target_ref`.
-    ///
-    /// Called by `demonitor(Ref, [flush])` to scrub an in-flight
-    /// `Signal::Down` that was enqueued by `exit_process` before the
-    /// observer could drain it.
-    ///
-    /// `Signal::Down` always lands in the normal-priority queue, so this
-    /// scan covers `inner` only.
-    pub fn flush_down_signal(&mut self, target_ref: &ErlRef) {
-        let mut found = false;
-        let old = std::mem::take(&mut self.inner);
-        for sig in old {
-            if !found
-                && let Signal::Down { ref ref_id, .. } = sig
-                && ref_id == target_ref
-            {
-                found = true;
-                continue; // drop the first matching Down
-            }
-            self.inner.push_back(sig);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Priority helper
 // ---------------------------------------------------------------------------
 
 /// Scan `signals` (in drain order) for the first exit signal that would
 /// *terminate* the owner, given its `trap_exit` flag.
 ///
-/// Extracted so both [`SignalQueue`] and the unified [`crate::inbox::Inbox`]
-/// share one decision table. See [`SignalQueue::pending_fatal_exit`] for the
-/// per-reason rationale and OTP citations.
+/// The shared decision table behind [`crate::inbox::Inbox::pending_fatal_exit`],
+/// which drives `is_process_alive/1`'s observed-liveness discipline
+/// (`erts/emulator/beam/erl_bif_info.c:4078`): when the inspected process has
+/// signals enqueued, OTP routes the alive-request *through* the signal queue so
+/// any earlier exit signal is processed first; if that exit kills the process,
+/// the alive-request observes a dead process and the BIF answers `false`. We
+/// pre-compute that outcome here. Only the FIRST exit in drain order matters: a
+/// fatal one kills the process before any later signal is reached; a non-fatal
+/// exit (trapped, or a silently-consumed normal) is drained without dying, so
+/// the scan continues. Per-reason decision (mirrors `deliver_exit_signal`):
+///
+/// | reason   | link_exit | trap_exit | fatal? |
+/// |----------|-----------|-----------|--------|
+/// | normal   | any       | false     | no (silently consumed, unless normal_kills) |
+/// | normal   | any       | true      | no (becomes a message) |
+/// | abnormal | any       | false     | YES |
+/// | abnormal | any       | true      | no (becomes a message) |
+/// | kill     | false     | any       | YES (direct kill bypasses trap_exit) |
+/// | kill     | true      | true      | no (trappable, becomes a message) |
+/// | kill     | true      | false     | YES |
 pub(crate) fn pending_fatal_exit_over<'a>(
     signals: impl Iterator<Item = &'a Signal>,
     trap_exit: bool,
@@ -568,9 +416,17 @@ pub(crate) fn pending_fatal_exit_over<'a>(
 /// Scan `signals` (in drain order) for the first exit signal that would be
 /// *observed* by the owner (terminate, or with `trap_exit` become a message).
 ///
-/// Extracted so both [`SignalQueue`] and the unified [`crate::inbox::Inbox`]
-/// share one decision table. See [`SignalQueue::has_pending_observable_exit`]
-/// for the full rationale.
+/// The shared decision table behind
+/// [`crate::inbox::Inbox::has_pending_observable_exit`], used by the scheduler
+/// to decide whether to interrupt a trap-parked (`TrapWaiting`) process. A
+/// process blocked inside an async-I/O BIF trap (e.g. `gen_tcp:accept` at
+/// `infinity`) has no Erlang-level `receive` boundary to absorb a signal and
+/// its trap future may never resolve, so DREAM must abandon the trap and resume
+/// the process when an observable exit lands -- mirroring OTP's "an exit signal
+/// aborts a blocking BIF". This extends [`pending_fatal_exit_over`]'s table by
+/// additionally returning `true` for a *trapped* exit (one that becomes a
+/// message). A silently-consumed `normal` exit is drained without effect, so
+/// the scan continues past it.
 pub(crate) fn has_pending_observable_exit_over<'a>(
     signals: impl Iterator<Item = &'a Signal>,
     trap_exit: bool,
@@ -733,229 +589,6 @@ mod tests {
     fn make_pid() -> Pid {
         let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
         Pid::new(erly_symbols::Pid::new(node, 1, 0, 0))
-    }
-
-    // -----------------------------------------------------------------------
-    // SignalQueue basic ops
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn new_queue_is_empty() {
-        let q = SignalQueue::new();
-        assert!(q.is_empty());
-        assert_eq!(q.len(), 0);
-    }
-
-    #[test]
-    fn push_then_pop_returns_fifo() {
-        let mut q = SignalQueue::new();
-        let pid = make_pid();
-        q.push(Signal::Link { from: pid.clone() });
-        q.push(Signal::Unlink {
-            from: pid.clone(),
-            id: 1,
-        });
-
-        let first = q.pop().expect("must have first signal");
-        assert!(matches!(first, Signal::Link { .. }));
-        let second = q.pop().expect("must have second signal");
-        assert!(matches!(second, Signal::Unlink { .. }));
-        assert!(q.is_empty());
-    }
-
-    #[test]
-    fn pop_on_empty_returns_none() {
-        let mut q = SignalQueue::new();
-        assert!(q.pop().is_none());
-    }
-
-    #[test]
-    fn len_tracks_queue_size() {
-        let mut q = SignalQueue::new();
-        assert_eq!(q.len(), 0);
-        q.push(Signal::Link { from: make_pid() });
-        assert_eq!(q.len(), 1);
-        q.push(Signal::Unlink {
-            from: make_pid(),
-            id: 1,
-        });
-        assert_eq!(q.len(), 2);
-        q.pop();
-        assert_eq!(q.len(), 1);
-    }
-
-    // -----------------------------------------------------------------------
-    // Kill priority: direct kill jumps ahead of queued normal signals
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn kill_pops_before_queued_normal_signal() {
-        // Normal exit enqueued first, Kill second; Kill must come out first.
-        let mut q = SignalQueue::new();
-        let pid = make_pid();
-
-        q.push(Signal::Exit {
-            from: pid.clone(),
-            reason: ExitReason::Normal,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-        });
-        q.push(Signal::Exit {
-            from: pid.clone(),
-            reason: ExitReason::Kill,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-        });
-
-        let first = q.pop().expect("must have first signal");
-        assert!(
-            matches!(
-                first,
-                Signal::Exit {
-                    reason: ExitReason::Kill,
-                    ..
-                }
-            ),
-            "direct kill must be dequeued before a queued normal exit"
-        );
-        let second = q.pop().expect("must have second signal");
-        assert!(
-            matches!(
-                second,
-                Signal::Exit {
-                    reason: ExitReason::Normal,
-                    ..
-                }
-            ),
-            "normal exit must follow kill"
-        );
-        assert!(q.is_empty());
-    }
-
-    #[test]
-    fn link_propagated_kill_is_not_high_priority() {
-        // A kill arriving via link propagation is trappable; it must NOT
-        // jump the normal queue.
-        let mut q = SignalQueue::new();
-        let pid = make_pid();
-
-        q.push(Signal::Exit {
-            from: pid.clone(),
-            reason: ExitReason::Normal,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-        });
-        q.push(Signal::Exit {
-            from: pid.clone(),
-            reason: ExitReason::Kill,
-            link_exit: true, // link propagation -- NOT high priority
-            normal_kills: false,
-            trace_token: None,
-        });
-
-        let first = q.pop().expect("first signal");
-        assert!(
-            matches!(
-                first,
-                Signal::Exit {
-                    reason: ExitReason::Normal,
-                    ..
-                }
-            ),
-            "link-propagated kill must not jump ahead of a queued normal exit"
-        );
-        let second = q.pop().expect("second signal");
-        assert!(
-            matches!(
-                second,
-                Signal::Exit {
-                    reason: ExitReason::Kill,
-                    link_exit: true,
-                    ..
-                }
-            ),
-            "link-propagated kill must follow in FIFO order"
-        );
-        assert!(q.is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // pending_fatal_exit: drives is_process_alive/1 observed-liveness
-    // -----------------------------------------------------------------------
-
-    fn exit_sig(reason: ExitReason, link_exit: bool, normal_kills: bool) -> Signal {
-        Signal::Exit {
-            from: make_pid(),
-            reason,
-            link_exit,
-            normal_kills,
-            trace_token: None,
-        }
-    }
-
-    #[test]
-    fn pending_fatal_exit_truth_table() {
-        // (reason, link_exit, normal_kills, trap_exit) -> fatal?
-        // Mirrors the deliver_exit_signal table documented on the method.
-        let int = || ExitReason::Abnormal(Term::from(1i64));
-
-        // abnormal, non-trapping -> fatal
-        let mut q = SignalQueue::new();
-        q.push(exit_sig(int(), true, false));
-        assert!(q.pending_fatal_exit(false));
-        // abnormal, trapping -> not fatal (becomes a message)
-        assert!(!q.pending_fatal_exit(true));
-
-        // normal exit -> never fatal (silently consumed / becomes a message)
-        let mut q = SignalQueue::new();
-        q.push(exit_sig(ExitReason::Normal, true, false));
-        assert!(!q.pending_fatal_exit(false));
-        assert!(!q.pending_fatal_exit(true));
-
-        // normal exit with the exit(self, normal) suicide quirk -> fatal only
-        // against a non-trapping owner.
-        let mut q = SignalQueue::new();
-        q.push(exit_sig(ExitReason::Normal, false, true));
-        assert!(q.pending_fatal_exit(false));
-        assert!(!q.pending_fatal_exit(true));
-
-        // direct kill (link_exit=false) -> fatal regardless of trap_exit
-        let mut q = SignalQueue::new();
-        q.push(exit_sig(ExitReason::Kill, false, false));
-        assert!(q.pending_fatal_exit(false));
-        assert!(q.pending_fatal_exit(true));
-
-        // link-propagated kill -> trappable: fatal only when not trapping
-        let mut q = SignalQueue::new();
-        q.push(exit_sig(ExitReason::Kill, true, false));
-        assert!(q.pending_fatal_exit(false));
-        assert!(!q.pending_fatal_exit(true));
-    }
-
-    #[test]
-    fn pending_fatal_exit_empty_and_non_exit_signals() {
-        // Empty queue: nothing fatal.
-        let q = SignalQueue::new();
-        assert!(!q.pending_fatal_exit(false));
-
-        // A non-Exit signal (e.g. a Link request) does not kill.
-        let mut q = SignalQueue::new();
-        q.push(Signal::Link { from: make_pid() });
-        assert!(!q.pending_fatal_exit(false));
-
-        // A non-fatal normal exit followed by a fatal abnormal exit: the scan
-        // must continue past the inert normal and find the abnormal.
-        let mut q = SignalQueue::new();
-        q.push(exit_sig(ExitReason::Normal, true, false));
-        q.push(exit_sig(
-            ExitReason::Abnormal(Term::from(2i64)),
-            true,
-            false,
-        ));
-        assert!(q.pending_fatal_exit(false));
     }
 
     // -----------------------------------------------------------------------

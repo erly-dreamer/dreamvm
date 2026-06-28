@@ -2260,7 +2260,7 @@ impl Process {
     /// process must be interrupted: an observable exit can never be acted on
     /// while the process is parked on a never-resolving async-I/O trap, so it
     /// must abandon the trap and resume. See
-    /// [`SignalQueue::has_pending_observable_exit`].
+    /// [`crate::inbox::Inbox::has_pending_observable_exit`].
     pub fn has_pending_observable_exit(&self) -> bool {
         self.inbox.has_pending_observable_exit(self.flags.trap_exit)
     }

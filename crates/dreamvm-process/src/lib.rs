@@ -28,17 +28,18 @@
 //! here, which is correct: `dreamvm-process` does not need to know about the
 //! interpreter's execution registers to manage the process lifecycle.
 //!
-//! # Signal handling at v0.3
+//! # Signal handling
 //!
-//! At v0.3 each `Process` carries a typed `SignalQueue` (separate from the
-//! message mailbox). Signals (`Exit`, `Down`, `Monitor`, `Link`, `Unlink`)
-//! arrive via `Process::push_signal` and are drained preemptively by the
-//! interpreter at `LoopRec` dispatch boundaries before the message scan.
-//! Signal conversion rules (EXIT message construction, DOWN delivery,
-//! monitor/link table updates) are applied per `erl_proc_sig_queue.c`.
-//! Synchronous dispatch (the v0.2 path in `SignalDispatch`) continues to
-//! serve the existing `ProcessTable::exit_process` propagation path until F1
-//! migrates it to the new signal API.
+//! Each `Process` carries a single arrival-ordered `Inbox` (`inbox` module)
+//! holding messages and typed signals (`Exit`, `Down`, `Monitor`, `Link`,
+//! `Unlink`) in one queue. Signals arrive via `Process::push_signal` and are
+//! drained preemptively by the interpreter at `LoopRec` dispatch boundaries
+//! before the message scan, folding a converted signal-message in at its
+//! arrival slot (not the tail) so signals and messages interleave in arrival
+//! order -- matching OTP's single outer queue. Signal conversion rules (EXIT
+//! message construction, DOWN delivery, monitor/link table updates) are
+//! applied per `erl_proc_sig_queue.c`. The `Signal` enum + its drain decision
+//! tables live in the `signal_queue` module.
 //!
 //! # BEAM-compat citation
 //!
@@ -74,7 +75,7 @@ pub use process::{
     ProcessStatus, PurgeReturnShape, SeqTraceToken, SpawnDefaults, SpawnIntent, SpawnOpts,
     TrapFuture, WaitSignal,
 };
-pub use signal_queue::{Signal, SignalQueue, SystemTaskKind};
+pub use signal_queue::{Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
 pub use table::{
     DistSendTarget, DistSpawnOutcome, DistSpawnReplyState, NameRegError, PendingDistDemonitor,

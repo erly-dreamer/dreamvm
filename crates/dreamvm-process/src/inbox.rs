@@ -570,7 +570,8 @@ impl Inbox {
     }
 
     /// Whether a queued exit signal would terminate the owner at its next
-    /// drain, given `trap_exit`. See [`crate::signal_queue::SignalQueue::pending_fatal_exit`].
+    /// drain, given `trap_exit`. See
+    /// [`crate::signal_queue::pending_fatal_exit_over`] for the decision table.
     pub fn pending_fatal_exit(&self, trap_exit: bool) -> bool {
         pending_fatal_exit_over(self.signal_iter(), trap_exit)
     }

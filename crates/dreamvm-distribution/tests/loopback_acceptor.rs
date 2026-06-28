@@ -140,7 +140,7 @@ async fn dream_accepts_inbound_handshake_and_routes_send() {
 /// This is the differential oracle for cross-node seq_trace token propagation:
 /// the initiator sends a `DOP_SEND_SENDER_TT` control message (the _TT variant
 /// which carries a token 5-tuple) to a local DREAM process. After routing,
-/// the receiver's `mailbox_tokens` entry for that message must be `Some(token)`
+/// the receiver's inbox message-token entry for that message must be `Some(token)`
 /// with the correct `label`, `serial_curr`, `serial_prev`, and `send` flag.
 ///
 /// OTP reference: `dist.c case DOP_SEND_SENDER_TT` (op 23): `token = tuple[4]`,
@@ -244,12 +244,12 @@ async fn dop_send_sender_tt_token_installed_on_receiver() {
 
     assert_eq!(proc.inbox.message_len(), 1, "message must land in mailbox");
 
-    // The mailbox_tokens entry for the first message must be Some with the
+    // The inbox message-token entry for the first message must be Some with the
     // decoded token values from the wire.
     let tok = proc
         .inbox
         .message_token(0)
-        .expect("mailbox_tokens must have one entry")
+        .expect("inbox must have one message-token entry")
         .expect("trace_token for DOP_SEND_SENDER_TT must be Some");
 
     assert_eq!(
@@ -278,7 +278,7 @@ async fn dop_send_sender_tt_token_installed_on_receiver() {
 /// This is the differential oracle for cross-node seq_trace token propagation
 /// on the registered-name send path.  The initiator sends a `DOP_REG_SEND_TT`
 /// control message addressed to a registered name on the DREAM acceptor.  After
-/// routing, the receiver's `mailbox_tokens` entry for that message must be
+/// routing, the receiver's inbox message-token entry for that message must be
 /// `Some(token)` with the correct `label`, `serial_curr`, `serial_prev`, and
 /// `send` flag -- exactly mirroring the `dop_send_sender_tt_token_installed_on_receiver`
 /// check on the pid-targeted path.
@@ -394,12 +394,12 @@ async fn dop_reg_send_tt_token_installed_on_receiver() {
 
     assert_eq!(proc.inbox.message_len(), 1, "message must land in mailbox");
 
-    // The mailbox_tokens entry for the first message must be Some with the
+    // The inbox message-token entry for the first message must be Some with the
     // decoded token values from the wire.
     let tok = proc
         .inbox
         .message_token(0)
-        .expect("mailbox_tokens must have one entry")
+        .expect("inbox must have one message-token entry")
         .expect("trace_token for DOP_REG_SEND_TT must be Some");
 
     assert_eq!(
@@ -601,7 +601,7 @@ async fn dream_rejects_bad_cookie_peer() {
 
 /// `DOP_EXIT_TT` (op 13): inbound seq_trace token is decoded and installed on
 /// the `Signal::Exit` in the receiver's signal queue, and then lands in
-/// `mailbox_tokens` when the signal is drained for a trap_exit process.
+/// the converted message's inbox token when the signal is drained for a trap_exit process.
 ///
 /// This is the differential oracle for cross-node seq_trace token propagation
 /// on the EXIT_TT path.  The initiator sends a `DOP_EXIT_TT` control message
@@ -610,7 +610,7 @@ async fn dream_rejects_bad_cookie_peer() {
 /// must hold a `Signal::Exit` with `trace_token: Some(tok)` where `tok` carries
 /// the correct decoded `label`, `serial_curr`, `serial_prev`, and `send` flag.
 /// When the signal is drained for a trap_exit process, the token must appear in
-/// `mailbox_tokens[0]`.
+/// the inbox message-token at index 0.
 ///
 /// OTP reference: `dist.c case DOP_EXIT_TT` (op 13, confirmed from `dist.h`
 /// and `dist.c:2760-2766`): arity-5 tuple `{13, FromPid, ToPid, TraceToken,
@@ -760,7 +760,7 @@ async fn dop_exit_tt_token_installed_on_receiver() {
     assert!(!tok.print, "SEQ_TRACE_PRINT flag (bit 2) must not be set");
 
     // Phase 2: drain the signal via deliver_exit_signal_with_token to verify
-    // the token lands in mailbox_tokens for a trap_exit process.
+    // the token lands on the converted inbox message for a trap_exit process.
     {
         let proc = proc_table
             .get_mut(&target_pid)
@@ -789,7 +789,7 @@ async fn dop_exit_tt_token_installed_on_receiver() {
     let tok2 = proc
         .inbox
         .message_token(0)
-        .expect("mailbox_tokens must have one entry")
+        .expect("inbox must have one message-token entry")
         .expect("trace_token must be Some after drain for trap_exit process");
 
     assert_eq!(
