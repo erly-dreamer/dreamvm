@@ -396,14 +396,18 @@ remaining work items.
 - **`process_flag(error_handler)` already wired**, but module-loaded
   dispatch fallback still needs more empirical coverage of Elixir's
   `Kernel.ErrorHandler` path.
-- **Process flags stored-but-not-HONORED (runtime effect).** `process_flag/2`
-  now stores every valid flag + returns the prior value (BIF contract correct, no
-  spurious badarg). The remaining gap is the runtime EFFECT for two flags:
-  `priority` (low|normal|high|max) is stored but does not yet drive priority-
-  ordered run queues, and `message_queue_data => off_heap` is stored but the
-  mailbox is not actually off-heaped. Honor each when a consumer needs it
-  (priority scheduling is a real scheduler feature; off-heap mailbox is a
-  heap-policy change) -- both are larger than the BIF contract.
+- **(v0.7) `message_queue_data => off_heap` fragment storage.** The off_heap leg's
+  v0.6 observables are done + differentially verified: `process_info(P,
+  message_queue_data)` returns the mode, and an off_heap mailbox correctly bypasses
+  the `max_heap_size` fold (on-heap victim killed, off_heap sibling survives vs OTP
+  29). What remains is the perf optimization -- storing each message in a per-message
+  heap fragment NOT scanned by the receiver GC -- which is only observable once the C4
+  copying collector is live-wired (S3); the off_heap path is already coded behind
+  `#[cfg(feature="unsafe-arena")]` (`copy_message_home -> Arena::off_heap`), dead code
+  until the collector ships => v0.7. (`priority` low|normal|high|max is a SHIPPED v0.6
+  fidelity feature -- the four-lane PriorityQueue with OTP's max/high-strict +
+  normal/low 1:8 ratio, Task priority synced from flags at every re-enqueue.) See
+  `docs/design/process-flag-priority-and-offheap.md`.
 - **Newly-spawned process scheduling-latency tail under run-queue load --
   re-measure on a clean/CI host.** The 2026-06-21 report (a `Task.async` child not
   run within 30ms ~1/200 under ~200 sleeping procs, N=CPU) did NOT reproduce on a
