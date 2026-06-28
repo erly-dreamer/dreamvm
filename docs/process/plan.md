@@ -89,6 +89,20 @@ order (K-A/K-B/K-C are independent -> attack in parallel; D/E/F follow):
   the v0.6 perf REPORT). Depends on K-B + K-A.
 - **K-F -- Hot-upgrade/relup end-to-end + compat-binary tree completion.**
 
+**v0.6 SINGLE-NODE PARITY: EMPIRICALLY VERIFIED COMPLETE (2026-06-28).** A
+~480-probe differential sweep across the entire single-node BIF / stdlib /
+process surface found DREAM matches OTP 29.0.1 byte-for-byte; every concrete
+remaining backlog entry there is genuinely deferred-with-reason / contingent /
+v0.7, not a fixable gap. So the remaining v0.6 work is NOT single-node parity --
+it is (a) CLUSTER/ACC behaviour, whose VALIDATION must run in CI because the
+DREAM-daemon<->erl mesh self-skips in the constrained main-agent sandbox (the
+cluster code largely exists: Phoenix LiveView clustered + the wire-level
+`cbeam_peer.rs` pass; the daemon-level CBeam differentials + the
+creation-normalization fix run for real only in CI); (b) v0.7-deferred (perf
+wall, busy_port, N4, live-X narrowing); (c) contingent/no-consumer. Closing v0.6
+is now largely a CI-validation exercise + the few cluster-code residuals, not
+new single-node implementation.
+
 First action: scope/assess K-A (empirical N>1 battery), K-B (Chain A chunk
 breakdown), K-C (erly crate readiness + consumption order) in parallel, then
 implement the scoped chunks hardest-first. The landed keystone record (C4 GC,
