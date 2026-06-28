@@ -732,3 +732,55 @@ fn dream_escript_boot_resident_set_matches_otp_lazy_loading() {
         dream.code, otp.code
     );
 }
+
+/// `code:module_status/1` accepts EITHER a single module atom (returns one
+/// status atom) OR a *list* of modules (returns `[{Module, Status}]`). OTP
+/// 29.0.1 `lib/kernel/src/code.erl`:
+///
+/// ```erlang
+/// module_status(Modules) when is_list(Modules) ->
+///     PathFiles = path_files(),
+///     [{M, module_status(M, PathFiles)} || M <- Modules];
+/// module_status(Module) ->
+///     module_status(Module, code:get_path()).
+/// ```
+///
+/// The list form preserves input order and duplicates, returns `[]` for the
+/// empty list, raises `function_clause` (from `is_loaded/1`'s `is_atom(Mod)`
+/// head guard) on a non-atom element, and raises `{bad_generator, Tail}` (the
+/// list-comprehension generator error) on an improper tail. DREAM intercepts
+/// `code:module_status/1` natively, so the native arm must reproduce all of
+/// these. Before the list-form arm landed, DREAM returned `badarg` for every
+/// non-atom argument, so all four list cases below diverged from OTP while the
+/// scalar form already matched.
+///
+/// Differential: run the same probe escript through OTP's `escript` and
+/// `dream escript`, asserting identical stdout + exit code.
+#[test]
+fn dream_escript_code_module_status_list_form_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_escript_code_module_status_list_form_like_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("module_status_list.escript");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         %% Differential probe for code:module_status/1 list-form (+ scalar).\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20show(\"list\", fun() -> code:module_status([lists, dream_no_such_mod_zzz, lists]) end),\n\
+         \x20\x20\x20\x20show(\"empty\", fun() -> code:module_status([]) end),\n\
+         \x20\x20\x20\x20show(\"nonatom\", fun() -> code:module_status([lists, 42]) end),\n\
+         \x20\x20\x20\x20show(\"improper\", fun() -> code:module_status([lists | foo]) end),\n\
+         \x20\x20\x20\x20show(\"scalar\", fun() -> code:module_status(lists) end).\n\
+         \n\
+         show(Label, F) ->\n\
+         \x20\x20\x20\x20R = try F() catch Class:Reason -> {caught, Class, Reason} end,\n\
+         \x20\x20\x20\x20io:format(\"~s=~p~n\", [Label, R]).\n",
+    )
+    .expect("write module_status escript");
+    assert_escript_matches(&otp_root, "module_status_list", &script, &[]);
+}

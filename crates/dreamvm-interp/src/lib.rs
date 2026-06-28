@@ -5892,9 +5892,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // where `Emu` ends up as the emulator string in target info.
         ("objfile_extension", 0) => Some(Ok(charlist_from_str(".beam"))),
 
-        // code:module_status/1 -> Status
+        // code:module_status/1 -> Status | [{Module, Status}]
         //
-        // Returns the status of a single module relative to its object file on disk:
+        // Returns the status of a module (or, in the list form, every module in
+        // the list) relative to its object file on disk:
         //
         //   - `not_loaded`  -- module is not in the registry (no `curr` generation).
         //   - `loaded`      -- module is loaded and the on-disk file has the same MD5,
@@ -5904,8 +5905,12 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //   - `modified`    -- module is loaded and a `.beam` file exists on the path,
         //                      but its MD5 differs from the loaded generation's MD5.
         //
-        // Argument: `Module` -- atom naming the module.
-        // Raises `badarg` if the argument is not an atom.
+        // Argument: `Module :: module() | [module()]`.
+        //   - An atom yields a single `Status` atom (the scalar form).
+        //   - A list yields `[{Module, Status}]`, preserving input order and
+        //     duplicates (`[]` for the empty list). A non-atom element raises
+        //     `function_clause`; an improper tail raises `{bad_generator, Tail}`.
+        //   - Any other scalar (integer, tuple, ...) raises `function_clause`.
         //
         // OTP source: `lib/kernel/src/code.erl:2088-2119` (`module_status/1`).
         // Key OTP rules (lines 2093-2119):
@@ -5924,28 +5929,73 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         //   - Path MD5 comparison uses `code_path.read_module_bytes` (handles .ez
         //     archives transparently) rather than direct `std::fs::read`.
         ("module_status", 1) => {
-            let Some(m) = module_atom(&args[0]) else {
-                // OTP `code.erl:2085` handles a *list* of modules separately
-                // (`module_status(Modules) when is_list(Modules)` -> a per-module
-                // result list); DREAM does not yet implement that form, so a list
-                // argument stays `badarg` (a distinct, separately-tracked gap). A
-                // scalar non-atom falls into the unguarded `module_status(Module)`
-                // clause (2088) and then trips `is_loaded/1`'s `is_atom` guard,
-                // raising `function_clause` -- matched here.
-                if matches!(args[0].view(), ReprView::Nil | ReprView::Cons(..)) {
-                    return Some(Err(Exception::badarg_no_interner()));
-                }
-                return Some(Err(Exception::function_clause_no_interner()));
-            };
+            // OTP `code.erl:2084-2090` dispatches on `is_list/1`:
+            //   module_status(Modules) when is_list(Modules) ->
+            //       PathFiles = path_files(),
+            //       [{M, module_status(M, PathFiles)} || M <- Modules];
+            //   module_status(Module) -> module_status(Module, code:get_path()).
+            // `is_list/1` is true for the empty list AND any cons cell (proper or
+            // improper), so `Nil | Cons` is the list form; an atom is the scalar
+            // form; any other scalar falls into the unguarded `module_status/1`
+            // clause and trips `is_loaded/1`'s `is_atom(Mod)` head guard
+            // (`code.erl:755`) -> `function_clause`.
             let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref().unwrap();
             let path_arc = ctx.code_path.clone();
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
-            let status = code_module_status(&m, server, path);
-            Some(Ok(Term::atom(
-                erly_symbols::Atom::from_utf8(status.as_bytes()).expect("atom"),
-            )))
+            // The per-module status atom, shared by the scalar and list forms so
+            // both observe identical rules (`code_module_status` is OTP's inner
+            // `module_status/2`).
+            let status_atom = |m: &erly_symbols::Atom| -> Term {
+                let status = code_module_status(m, server, path);
+                Term::atom(erly_symbols::Atom::from_utf8(status.as_bytes()).expect("atom"))
+            };
+            match args[0].view() {
+                ReprView::Atom(a) => Some(Ok(status_atom(&a.atom().clone()))),
+                ReprView::Nil => Some(Ok(Term::nil())),
+                ReprView::Cons(..) => {
+                    // List form: `[{M, module_status(M, PathFiles)} || M <- Modules]`.
+                    // Map each element through the same per-module logic, preserving
+                    // input order and duplicates.
+                    let mut pairs: Vec<Term> = Vec::new();
+                    let mut cur: &Term = &args[0];
+                    loop {
+                        match cur.view() {
+                            ReprView::Nil => break,
+                            ReprView::Cons(head, tail) => {
+                                let Some(m) = module_atom(head) else {
+                                    // Non-atom element: `module_status(M, PathFiles)`
+                                    // calls `is_loaded(M)`, whose `is_atom(Mod)` head
+                                    // guard fails -> `function_clause` (consistent with
+                                    // the scalar arm and the other code: intercepts).
+                                    return Some(Err(Exception::function_clause_no_interner()));
+                                };
+                                pairs.push(Term::tuple(vec![
+                                    Term::atom(m.clone()),
+                                    status_atom(&m),
+                                ]));
+                                cur = tail;
+                            }
+                            // Improper tail: OTP's list-comprehension generator
+                            // raises `error:{bad_generator, Tail}`.
+                            _ => {
+                                return Some(Err(Exception::error(Term::tuple(vec![
+                                    atom("bad_generator"),
+                                    cur.clone(),
+                                ]))));
+                            }
+                        }
+                    }
+                    let mut acc = Term::nil();
+                    for pair in pairs.into_iter().rev() {
+                        acc = Term::cons(pair, acc);
+                    }
+                    Some(Ok(acc))
+                }
+                // Scalar non-atom, non-list: `is_loaded/1`'s `is_atom` guard fails.
+                _ => Some(Err(Exception::function_clause_no_interner())),
+            }
         }
 
         _ => None,
@@ -35372,6 +35422,146 @@ mod tests {
         assert!(
             names.contains(&"init".to_owned()),
             "all_loaded must include `init` after register_preloaded; got: {names:?}"
+        );
+    }
+
+    // code:module_status/1 accepts a LIST of modules as well as a single atom.
+    //
+    // OTP 29.0.1 `lib/kernel/src/code.erl`:
+    //   module_status(Modules) when is_list(Modules) ->
+    //       PathFiles = path_files(),
+    //       [{M, module_status(M, PathFiles)} || M <- Modules];
+    //   module_status(Module) -> module_status(Module, code:get_path()).
+    // The list form preserves order + duplicates, returns `[]` for the empty
+    // list, raises `function_clause` on a non-atom element (via `is_loaded/1`'s
+    // `is_atom` guard), and raises `{bad_generator, Tail}` on an improper tail.
+    // The scalar form (regression-guarded here) is unchanged.
+    #[test]
+    fn dispatch_code_bif_module_status_list_form() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+
+        // A preloaded module reports `loaded` (no source path to diff on disk).
+        let loaded = erly_symbols::Atom::from_utf8(b"erlang").expect("atom");
+        code_server
+            .lock()
+            .unwrap()
+            .register_preloaded(loaded.clone());
+        let absent = erly_symbols::Atom::from_utf8(b"dream_no_such_mod_zzz").expect("atom");
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+
+        let call = |process: &mut Process, ctx: &mut ProcessBifCtx, arg: Term| {
+            process.x_regs[0] = arg;
+            dispatch_code_bif(process, ctx, "module_status", 1, &bif_resolver)
+        };
+
+        // Decode a `[{Atom, Atom}, ...]` result into Vec<(name, status)>.
+        let decode_pairs = |term: Term| -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            let mut cur = term;
+            loop {
+                match cur.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(h, t) => {
+                        let ReprOwned::Tuple(pair) = h.into_repr_owned() else {
+                            panic!("list element must be a 2-tuple");
+                        };
+                        assert_eq!(pair.len(), 2, "element must be {{Module, Status}}");
+                        let name = match pair[0].clone().into_repr_owned() {
+                            ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
+                            other => panic!("module must be an atom, got {other:?}"),
+                        };
+                        let status = match pair[1].clone().into_repr_owned() {
+                            ReprOwned::Atom(a) => a.atom().as_str().to_owned(),
+                            other => panic!("status must be an atom, got {other:?}"),
+                        };
+                        out.push((name, status));
+                        cur = t;
+                    }
+                    other => panic!("unexpected term in result list: {other:?}"),
+                }
+            }
+            out
+        };
+
+        // Mixed list, order + duplicates preserved.
+        let list = Term::cons(
+            Term::atom(loaded.clone()),
+            Term::cons(
+                Term::atom(absent.clone()),
+                Term::cons(Term::atom(loaded.clone()), Term::nil()),
+            ),
+        );
+        let Some(Ok(res)) = call(&mut process, &mut ctx, list) else {
+            panic!("module_status(list) must intercept and return a result");
+        };
+        assert_eq!(
+            decode_pairs(res),
+            vec![
+                ("erlang".to_owned(), "loaded".to_owned()),
+                ("dream_no_such_mod_zzz".to_owned(), "not_loaded".to_owned()),
+                ("erlang".to_owned(), "loaded".to_owned()),
+            ],
+            "list form must map each module in order, keeping duplicates"
+        );
+
+        // Empty list -> [].
+        let Some(Ok(empty)) = call(&mut process, &mut ctx, Term::nil()) else {
+            panic!("module_status([]) must intercept");
+        };
+        assert!(decode_pairs(empty).is_empty(), "empty list must yield []");
+
+        // Non-atom element -> function_clause.
+        let bad_elem = Term::cons(Term::int(42), Term::nil());
+        let Some(Err(exc)) = call(&mut process, &mut ctx, bad_elem) else {
+            panic!("module_status([42]) must raise");
+        };
+        assert!(
+            matches!(exc.value.clone().into_repr_owned(),
+                ReprOwned::Atom(a) if a.atom().as_str() == "function_clause"),
+            "non-atom element must raise function_clause, got {:?}",
+            exc.value
+        );
+
+        // Improper tail -> {bad_generator, Tail}.
+        let improper = Term::cons(Term::atom(loaded.clone()), Term::atom(absent.clone()));
+        let Some(Err(exc)) = call(&mut process, &mut ctx, improper) else {
+            panic!("module_status([M | tail]) must raise");
+        };
+        let ReprOwned::Tuple(reason) = exc.value.clone().into_repr_owned() else {
+            panic!("improper-list reason must be a tuple, got {:?}", exc.value);
+        };
+        assert_eq!(reason.len(), 2, "reason must be {{bad_generator, Tail}}");
+        assert!(
+            matches!(reason[0].clone().into_repr_owned(),
+                ReprOwned::Atom(a) if a.atom().as_str() == "bad_generator"),
+            "improper-list reason tag must be bad_generator, got {:?}",
+            reason[0]
+        );
+
+        // Scalar form unchanged: an atom still yields a single status atom.
+        let Some(Ok(scalar)) = call(&mut process, &mut ctx, Term::atom(loaded.clone())) else {
+            panic!("module_status(atom) must intercept");
+        };
+        assert!(
+            matches!(scalar.into_repr_owned(),
+                ReprOwned::Atom(a) if a.atom().as_str() == "loaded"),
+            "scalar form must still return a bare status atom"
         );
     }
 
