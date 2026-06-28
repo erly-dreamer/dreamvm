@@ -828,6 +828,34 @@ Items the design deliberately does NOT own (kept here):
 
 ## Observability / introspection (BEAM-shaped only)
 
+- **`undef` stacktrace top frame is the CALLER, not the missing callee
+  (BEAM-compat bug, precisely characterized 2026-06-28; needs a FOCUSED fix --
+  two lane attempts misdiagnosed it).** When a missing module/function is
+  called, OTP 29.0.1 synthesizes the MISSING CALLEE as the top stacktrace frame
+  `{Mod,Fun,Args,[]}` (Args = the actual args LIST); DREAM omits it and shows the
+  calling function as top. Empirical (`nomod:nofun()` in tail + non-tail context,
+  `dream escript` vs `mise erl`):
+  - OTP TAIL:    `[{nomod,nofun,[],[]}, {tu,main,1,L6}, ...]` (callee leads;
+    tail-caller `tu:tcaller` OMITTED -- tail call reused the caller CP).
+  - OTP NONTAIL: `[{nomod,nofun,[],[]}, {tu,ncaller,0,L4}, {tu,main,1,L7}, ...]`
+    (callee leads; non-tail caller PRESENT).
+  - DREAM (both): `[{tu,<caller>,[],[]}, {..,main,1,..}, ...]` -- NO
+    `{nomod,nofun,...}` frame; the CALLER is shown as top.
+  ROOT (do NOT repeat the failed framing): the bug is the MISSING SYNTHESIS of
+  the callee frame for the missing-MODULE undef path, NOT the omit-caller aspect.
+  DREAM has `Exception::with_synthetic_top_frame` (`dreamvm-interp/src/lib.rs`
+  ~2438) but (a) the missing-module undef path does not reach/apply it (shows the
+  caller instead), and (b) it stamps `Term::int(arity)` where OTP's undef frame
+  carries the actual ARGS LIST. TWO lane attempts fixed only the (separate,
+  correct) tail-caller-omission half (an `omit_raise_site_frame` flag) and left
+  the synthesis wrong -- their unit tests passed while the real escript still
+  diverged (caught by the OTP gold-standard differential). A correct fix must:
+  synthesize `{Mod,Fun,ActualArgsList,[]}` as the undef top frame on the
+  missing-module path; THEN omit the immediate caller frame iff the undef was at
+  a tail-dispatch site; verify with a REAL escript/`.beam` differential byte-
+  matching OTP (a unit test is insufficient -- it slipped twice). Niche (runtime
+  undef is usually a load-time issue) but a genuine fidelity gap.
+
 > **The BEAM observability surface is DECIDED -- see ADR 0016 +
 > `docs/design/beam-observability-surface.md`.** That design consolidates
 > the scattered `erlang:trace/3`, `trace_pattern`, `system_monitor`,
