@@ -37,7 +37,7 @@ use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 use crate::error::DistError;
 use crate::term_conv::etf_to_dream;
@@ -212,6 +212,140 @@ pub(crate) fn normalize_inbound_ref(ref_: ErlRef, local_creation: u32) -> ErlRef
 /// [`normalize_inbound_ref`] with real stale-incarnation detection instead.
 fn strip_ref_creation(ref_: &ErlRef) -> ErlRef {
     ErlRef::new(ref_.node().clone(), 0, ref_.ids()).unwrap_or_else(|_| ref_.clone())
+}
+
+/// Whether an inbound pid/port/ref identified by `(node, creation)` is a
+/// THIS-NODE term that round-tripped through a peer and should have its creation
+/// stripped back to the canonical `0` key shape.
+///
+/// Node-aware (unlike the creation-only envelope normalizers, which only ever
+/// see this-node identity in the `to`/`ref_`/`alias` slot): a payload can carry
+/// a peer's pid whose creation *coincidentally* equals our own incarnation's
+/// (EPMD creations are not globally unique), so the node atom is the load-bearing
+/// discriminator. Strip iff the node atom matches ours AND the creation is the
+/// live one (or already `0`, or we are not yet registered). A foreign node is
+/// never stripped -- its creation is real identity (the task's invariant).
+fn is_this_node_roundtrip(
+    node: &ErlAtom,
+    creation: u32,
+    local_node: &ErlAtom,
+    local_creation: u32,
+) -> bool {
+    if node != local_node {
+        return false;
+    }
+    // Our-node term: creation 0 is already canonical; a live-creation round-trip
+    // strips; an unregistered node (local_creation 0) has no live creation so any
+    // value is treated as ours. A non-matching non-zero creation on our own node
+    // atom is a stale incarnation -- left so the (correctly missing) lookup fails.
+    creation == 0 || local_creation == 0 || creation == local_creation
+}
+
+/// Walk an inbound message payload and normalize every THIS-NODE pid / port /
+/// ref's creation back to `0` -- the symmetric inverse of the outbound
+/// [`LocalNodeIdentity::resolve`](crate::local_identity::LocalNodeIdentity::resolve),
+/// which stamps the live EPMD creation onto every local term during the
+/// `dream->etf` walk.
+///
+/// # Why this exists
+///
+/// The envelope identity fields (`to` / `from` / `alias` / `ref_`) are
+/// normalized at each [`collect_dist_events`] arm. But a this-node pid / port /
+/// ref nested *inside* the message payload (e.g. `{kill_child, ChildPid}`, a
+/// captured `self()` in a closure, a reply pid in a tuple) also comes back from
+/// a real peer bearing the live creation the outbound encoder stamped. Without
+/// this inverse the receiver decodes a this-node pid with creation `N`; a
+/// later `Pid ! Msg` / monitor / link against it then misses the creation-0
+/// process-table key, silently dropping the operation. This was invisible
+/// DREAM<->DREAM (both tolerate creation `0` on the wire) and surfaced only
+/// against a real C BEAM peer, which echoes DREAM's live creation back.
+///
+/// The container set walked here mirrors `LocalNodeIdentity::resolve` exactly
+/// (tuple / list / map / fun env / native-record), so the two are true
+/// inverses: whatever the outbound walk stamps, this strips. Foreign-node and
+/// stale-incarnation identities are preserved -- real identity (see
+/// [`is_this_node_roundtrip`]).
+fn normalize_inbound_payload(
+    term: erly_etf::Term,
+    local_node: &ErlAtom,
+    local_creation: u32,
+) -> erly_etf::Term {
+    use erly_etf::Term as EtfTerm;
+    let recur = |t| normalize_inbound_payload(t, local_node, local_creation);
+    match term {
+        EtfTerm::Pid(p)
+            if is_this_node_roundtrip(p.node(), p.creation(), local_node, local_creation) =>
+        {
+            EtfTerm::Pid(ErlPid::new(p.node().clone(), p.id(), p.serial(), 0))
+        }
+        EtfTerm::Port(p)
+            if is_this_node_roundtrip(p.node(), p.creation(), local_node, local_creation) =>
+        {
+            EtfTerm::Port(ErlPort::new(p.node().clone(), p.id(), 0))
+        }
+        EtfTerm::Reference(r)
+            if is_this_node_roundtrip(r.node(), r.creation(), local_node, local_creation) =>
+        {
+            match ErlRef::new(r.node().clone(), 0, r.ids()) {
+                Ok(stripped) => EtfTerm::Reference(stripped),
+                Err(_) => EtfTerm::Reference(r),
+            }
+        }
+        EtfTerm::Tuple(elems) => EtfTerm::Tuple(elems.into_iter().map(recur).collect()),
+        EtfTerm::List { elements, tail } => EtfTerm::List {
+            elements: elements.into_iter().map(recur).collect(),
+            tail: Box::new(recur(*tail)),
+        },
+        EtfTerm::Map(pairs) => EtfTerm::Map(
+            pairs
+                .into_iter()
+                .map(|(k, v)| (recur(k), recur(v)))
+                .collect(),
+        ),
+        EtfTerm::NewFun(f) => EtfTerm::NewFun(erly_etf::NewFun {
+            pid: match normalize_inbound_payload(EtfTerm::Pid(f.pid), local_node, local_creation) {
+                EtfTerm::Pid(p) => p,
+                _ => unreachable!("normalize of a Pid yields a Pid"),
+            },
+            free_vars: f.free_vars.into_iter().map(recur).collect(),
+            ..f
+        }),
+        EtfTerm::NativeRecord(r) => EtfTerm::NativeRecord(erly_etf::NativeRecord {
+            fields: r
+                .fields
+                .into_iter()
+                .map(|(name, value)| (name, recur(value)))
+                .collect(),
+            ..r
+        }),
+        other => other,
+    }
+}
+
+/// Decode an inbound peer payload to a DREAM term, first normalizing every
+/// this-node pid / port / ref's creation back to `0` (see
+/// [`normalize_inbound_payload`]) when the local node identity is known. The
+/// payload-carrying counterpart to the envelope normalizers; the single choke
+/// point every `collect_dist_events` message/payload decode routes through so a
+/// nested this-node identity is restored to its table-key shape before the
+/// scheduler ever looks it up.
+///
+/// `local_node` is `None` only for a non-distributed VM / unit-test caller with
+/// no registered identity; the nested normalization is then a no-op (there is no
+/// "this node" to match), and decoding proceeds verbatim.
+fn decode_inbound_payload(
+    payload: &erly_etf::Term,
+    atom_table: &Arc<AtomTable>,
+    local_node: Option<&ErlAtom>,
+    local_creation: u32,
+) -> Result<Option<Term>, DistError> {
+    match local_node {
+        Some(node) => etf_to_dream_checked(
+            &normalize_inbound_payload(payload.clone(), node, local_creation),
+            atom_table,
+        ),
+        None => etf_to_dream_checked(payload, atom_table),
+    }
 }
 
 /// Structured trace for pg / data_publisher protocol payloads at the router
@@ -528,6 +662,7 @@ pub fn collect_dist_events(
     msg: &DistMessage,
     atom_table: &Arc<AtomTable>,
     inbox: &DistInboxSender,
+    local_node: Option<&ErlAtom>,
     local_creation: u32,
 ) -> Result<bool, DistError> {
     // `DistEvent` pids/refs use `dreamvm_term` wrappers (ADR 0004); `DistMessage`
@@ -559,7 +694,7 @@ pub fn collect_dist_events(
             let token_term = trace_token
                 .as_ref()
                 .and_then(|t| etf_to_dream(t, atom_table).ok());
-            match etf_to_dream_checked(message, atom_table)? {
+            match decode_inbound_payload(message, atom_table, local_node, local_creation)? {
                 Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
                         to: normalized_to.into(),
@@ -594,7 +729,7 @@ pub fn collect_dist_events(
             let token_term = trace_token
                 .as_ref()
                 .and_then(|t| etf_to_dream(t, atom_table).ok());
-            match etf_to_dream_checked(message, atom_table)? {
+            match decode_inbound_payload(message, atom_table, local_node, local_creation)? {
                 Some(dream_msg) => {
                     inbox.push(DistEvent::Send {
                         to: normalized_to.into(),
@@ -646,8 +781,8 @@ pub fn collect_dist_events(
             let token_term = trace_token
                 .as_ref()
                 .and_then(|t| etf_to_dream(t, atom_table).ok());
-            match etf_to_dream(message, atom_table) {
-                Ok(dream_msg) => {
+            match decode_inbound_payload(message, atom_table, local_node, local_creation) {
+                Ok(Some(dream_msg)) => {
                     inbox.push(DistEvent::RegSend {
                         to_name: to_name.as_str().to_owned(),
                         msg: dream_msg,
@@ -655,6 +790,7 @@ pub fn collect_dist_events(
                     });
                     Ok(true)
                 }
+                Ok(None) => Ok(false),
                 Err(e) => {
                     if matches!(e, DistError::AtomCapExceeded { .. }) {
                         return Err(e);
@@ -884,16 +1020,24 @@ pub fn collect_dist_events(
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: watcher is on a previous incarnation, drop
             };
-            match etf_to_dream(reason, atom_table) {
-                Ok(reason_term) => {
+            match decode_inbound_payload(reason, atom_table, local_node, local_creation) {
+                Ok(Some(reason_term)) => {
                     inbox.push(DistEvent::MonitorPExit {
                         to: normalized_to.into(),
-                        ref_: ref_.clone().into(),
+                        // The monitor ref is DREAM's own (this-node): stamped to
+                        // the live creation on the outbound `MONITOR_P` and echoed
+                        // back here by the peer. Strip it to the creation-0
+                        // `monitors_out` key shape so the watcher's `Signal::Down`
+                        // matches the ref it holds from `monitor/2`. Without this
+                        // the inbound cross-node DOWN misses and is silently
+                        // dropped -- the demonitor divergence this fix closes.
+                        ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
                         from: from_pid.into(),
                         reason: reason_term,
                     });
                     Ok(true)
                 }
+                Ok(None) => Ok(false),
                 Err(e) => {
                     if matches!(e, DistError::AtomCapExceeded { .. }) {
                         return Err(e);
@@ -919,16 +1063,24 @@ pub fn collect_dist_events(
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: watcher is on a previous incarnation, drop
             };
-            match etf_to_dream(reason, atom_table) {
-                Ok(reason_term) => {
+            match decode_inbound_payload(reason, atom_table, local_node, local_creation) {
+                Ok(Some(reason_term)) => {
                     inbox.push(DistEvent::MonitorPExit {
                         to: normalized_to.into(),
-                        ref_: ref_.clone().into(),
+                        // The monitor ref is DREAM's own (this-node): stamped to
+                        // the live creation on the outbound `MONITOR_P` and echoed
+                        // back here by the peer. Strip it to the creation-0
+                        // `monitors_out` key shape so the watcher's `Signal::Down`
+                        // matches the ref it holds from `monitor/2`. Without this
+                        // the inbound cross-node DOWN misses and is silently
+                        // dropped -- the demonitor divergence this fix closes.
+                        ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
                         from: from_pid.into(),
                         reason: reason_term,
                     });
                     Ok(true)
                 }
+                Ok(None) => Ok(false),
                 Err(e) => {
                     if matches!(e, DistError::AtomCapExceeded { .. }) {
                         return Err(e);
@@ -1002,23 +1154,26 @@ pub fn collect_dist_events(
         //
         // OTP citation: `dist.c:2555-2576` (receive handler).
         // -------------------------------------------------------------------
-        DistMessage::AliasSend { alias, message, .. } => match etf_to_dream(message, atom_table) {
-            Ok(dream_msg) => {
-                inbox.push(DistEvent::AliasSend {
-                    // Normalize the wire alias ref to the creation-0 key the
-                    // alias was registered under in `alias_table`.
-                    alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
-                    msg: dream_msg,
-                });
-                Ok(true)
-            }
-            Err(e) => {
-                if matches!(e, DistError::AtomCapExceeded { .. }) {
-                    return Err(e);
+        DistMessage::AliasSend { alias, message, .. } => {
+            match decode_inbound_payload(message, atom_table, local_node, local_creation) {
+                Ok(Some(dream_msg)) => {
+                    inbox.push(DistEvent::AliasSend {
+                        // Normalize the wire alias ref to the creation-0 key the
+                        // alias was registered under in `alias_table`.
+                        alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
+                        msg: dream_msg,
+                    });
+                    Ok(true)
                 }
-                Ok(false)
+                Ok(None) => Ok(false),
+                Err(e) => {
+                    if matches!(e, DistError::AtomCapExceeded { .. }) {
+                        return Err(e);
+                    }
+                    Ok(false)
+                }
             }
-        },
+        }
 
         // -------------------------------------------------------------------
         // SPAWN_REQUEST (op 29/30) -- a remote node requests a local spawn.
@@ -1159,7 +1314,7 @@ pub fn collect_dist_events(
                     let token_term = altact_trace_token
                         .as_ref()
                         .and_then(|t| etf_to_dream(t, atom_table).ok());
-                    match etf_to_dream_checked(payload, atom_table)? {
+                    match decode_inbound_payload(payload, atom_table, local_node, local_creation)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::Send {
                                 to: normalized_to.into(),
@@ -1183,7 +1338,7 @@ pub fn collect_dist_events(
                     let token_term = altact_trace_token
                         .as_ref()
                         .and_then(|t| etf_to_dream(t, atom_table).ok());
-                    match etf_to_dream_checked(payload, atom_table)? {
+                    match decode_inbound_payload(payload, atom_table, local_node, local_creation)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::RegSend {
                                 to_name: name.as_str().to_owned(),
@@ -1197,7 +1352,7 @@ pub fn collect_dist_events(
                 }
                 (false, AltactTarget::Alias(alias)) => {
                     // Alias-targeted message: same as DOP_ALIAS_SEND.
-                    match etf_to_dream_checked(payload, atom_table)? {
+                    match decode_inbound_payload(payload, atom_table, local_node, local_creation)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::AliasSend {
                                 alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
@@ -4288,7 +4443,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let result = collect_dist_events(&msg, &at, &tx, 0);
+        let result = collect_dist_events(&msg, &at, &tx, None, 0);
         drop(tx);
         drop(rx);
 
@@ -4324,7 +4479,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "SEND must push a DistEvent");
@@ -4373,7 +4528,7 @@ mod tests {
             trace_token: None,
         };
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg_link, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg_link, &at, &tx, None, 0).unwrap();
         drop(tx);
         assert!(pushed);
         let events = rx.drain();
@@ -4400,7 +4555,7 @@ mod tests {
             trace_token: None,
         };
         let (tx2, rx2) = DistInbox::new();
-        let _ = collect_dist_events(&msg_direct, &at, &tx2, 0);
+        let _ = collect_dist_events(&msg_direct, &at, &tx2, None, 0);
         drop(tx2);
         let events2 = rx2.drain();
         assert!(
@@ -4511,7 +4666,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         // The event must be dropped (name not in atom table -> can't resolve).
@@ -4728,7 +4883,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        assert!(collect_dist_events(&msg, &at, &tx, 7).unwrap());
+        assert!(collect_dist_events(&msg, &at, &tx, None, 7).unwrap());
         drop(tx);
 
         let outcome = apply_events_to_table(rx.drain(), &mut table, &at);
@@ -4773,7 +4928,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        assert!(collect_dist_events(&msg, &at, &tx, 7).unwrap());
+        assert!(collect_dist_events(&msg, &at, &tx, None, 7).unwrap());
         drop(tx);
 
         let outcome = apply_events_to_table(rx.drain(), &mut table, &at);
@@ -4894,7 +5049,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "REG_SEND with known name must push a DistEvent");
@@ -4937,7 +5092,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "LINK must push a DistEvent");
@@ -4981,7 +5136,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "UNLINK_ID must push a DistEvent");
@@ -5026,7 +5181,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "MONITOR_P with pid target must push a DistEvent");
@@ -5068,7 +5223,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "MONITOR_P with name target must push a DistEvent");
@@ -5108,7 +5263,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P with pid target must push a DistEvent");
@@ -5149,7 +5304,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P with name target must push a DistEvent");
@@ -5187,7 +5342,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "ALTACT name-exit must push a DistEvent");
@@ -5229,7 +5384,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "ALTACT alias-exit must push a DistEvent");
@@ -5305,7 +5460,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P must push a DistEvent");
@@ -5342,7 +5497,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P name target must push a DistEvent");
@@ -5380,7 +5535,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
         drop(tx);
 
         assert!(pushed, "ALIAS_SEND must push a DistEvent");
@@ -5420,7 +5575,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
         drop(tx);
 
         assert!(pushed, "ALTACT alias-exit must push a DistEvent");
@@ -5463,7 +5618,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 7).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 7).unwrap();
         drop(tx);
 
         assert!(pushed, "DEMONITOR_P still pushes (lookup miss is a no-op)");
@@ -5505,7 +5660,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "MONITOR_P_EXIT must push a DistEvent");
@@ -5585,7 +5740,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 0).unwrap();
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 0).unwrap();
         drop(tx);
 
         assert!(pushed, "GROUP_LEADER must push a DistEvent");
@@ -5718,7 +5873,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 2).unwrap(); // local_creation=2
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 2).unwrap(); // local_creation=2
         drop(tx);
 
         assert!(
@@ -5753,7 +5908,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 2).unwrap(); // local_creation=2
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 2).unwrap(); // local_creation=2
         drop(tx);
 
         assert!(pushed, "SEND with matching creation must push a DistEvent");
@@ -5802,7 +5957,7 @@ mod tests {
                 trace_token: None,
             };
             let (tx, rx) = DistInbox::new();
-            let pushed = collect_dist_events(&msg, &at, &tx, local_creation).unwrap();
+            let pushed = collect_dist_events(&msg, &at, &tx, None, local_creation).unwrap();
             drop(tx);
             assert!(
                 !pushed,
@@ -5819,7 +5974,7 @@ mod tests {
                 trace_token: None,
             };
             let (tx, rx) = DistInbox::new();
-            let pushed = collect_dist_events(&msg, &at, &tx, local_creation).unwrap();
+            let pushed = collect_dist_events(&msg, &at, &tx, None, local_creation).unwrap();
             drop(tx);
             assert!(
                 pushed,
@@ -6384,7 +6539,7 @@ mod tests {
         };
 
         let (tx, rx) = DistInbox::new();
-        let pushed = collect_dist_events(&msg, &at, &tx, 2).unwrap(); // local_creation=2
+        let pushed = collect_dist_events(&msg, &at, &tx, None, 2).unwrap(); // local_creation=2
         drop(tx);
 
         assert!(

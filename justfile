@@ -158,10 +158,13 @@ acceptance:
     cargo test -p dreamvm-cli --test dream_logger_handler_runtime_diff -- --ignored --test-threads=1
     cargo test -p dreamvm-cli --test dream_logger_internals_diff -- --ignored --test-threads=1
     cargo test -p dreamvm-acceptance --test mnesia_dist -- --ignored --test-threads=1
-    # GREEN leg only: DREAM's outbound cross-node DOP_ALIAS_SEND to a real C BEAM peer.
-    # The full 4-direction differential (cross_node_alias_demonitor_matches_cbeam) is a
-    # KNOWN-FAILING repro (DREAM-as-alias-owner / cross-node monitor identity-creation
-    # round-trip vs C BEAM -- see that test's doc + backlog `## Distribution`); it stays
-    # #[ignore]d and OUT of the gate until the production fix lands.
+    # Cross-node {alias, demonitor} differential vs a real C BEAM peer, both legs:
+    # the outbound DOP_ALIAS_SEND leg AND the full 4-direction differential
+    # (DREAM-as-alias-owner inbound + cross-node monitor DOWN both directions). The
+    # latter exercised the inbound identity-creation round-trip vs C BEAM and is now
+    # GREEN after the inbound-normalization fix (the symmetric inverse of the
+    # outbound LocalNodeIdentity::resolve: nested-payload pid/ref/port + MONITOR_P_EXIT
+    # ref stripped back to creation 0 before any table lookup).
     cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff -- cross_node_alias_send_dream_to_cbeam_matches_otp --ignored --test-threads=1
+    cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff -- cross_node_alias_demonitor_matches_cbeam --ignored --test-threads=1
     cargo test -p dreamvm-acceptance --test global_converge -- global_cluster_survives_dist_churn_and_converges_when_gap_closes --ignored --test-threads=1

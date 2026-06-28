@@ -427,7 +427,7 @@ impl DistServer {
         // `1`). The authoritative creation for this incarnation is on the listener.
         let local_creation = listener.creation();
         let conn = listener.accept().await?;
-        Ok(Self::build_peer(conn, local_creation))
+        Ok(self.build_peer(conn, local_creation))
     }
 
     /// Accept one inbound connection (returning the established `PeerConnection`),
@@ -444,7 +444,7 @@ impl DistServer {
         // Same rationale as `accept_peer`: listener.creation() is authoritative.
         let local_creation = listener.creation();
         match listener.accept_with_timeout(timeout).await? {
-            Some(conn) => Ok(Some(Self::build_peer(conn, local_creation))),
+            Some(conn) => Ok(Some(self.build_peer(conn, local_creation))),
             None => Ok(None),
         }
     }
@@ -457,7 +457,7 @@ impl DistServer {
     /// current incarnation (from `HandshakeIdentity::creation`); passed
     /// through to `PeerConnection` for stale-pid detection in
     /// `route_events_to_inbox` (task #92).
-    fn build_peer(conn: DistTransport, local_creation: u32) -> (String, PeerConnection) {
+    fn build_peer(&self, conn: DistTransport, local_creation: u32) -> (String, PeerConnection) {
         let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
         let node_str = conn.peer_name();
@@ -468,6 +468,10 @@ impl DistServer {
                 conn,
                 peer_creation,
                 local_creation,
+                // This node's own name -- the discriminator the inbound
+                // payload normalizer uses to identify a this-node pid/ref/port
+                // nested in a peer's message (see `PeerConnection::local_node`).
+                local_node: self.local_node_name().as_str().parse().ok(),
                 negotiated_flags,
                 dist_links: DistLinkTable::new(),
                 dist_monitors: DistMonitorTable::new(),
@@ -483,7 +487,7 @@ impl DistServer {
     /// EPMD-assigned creation for this incarnation), not from `self.identity.creation()`
     /// (which retains the pre-registration placeholder until the server is rebuilt).
     fn register_with_creation(&mut self, conn: DistTransport, local_creation: u32) -> String {
-        let (node_str, peer) = Self::build_peer(conn, local_creation);
+        let (node_str, peer) = self.build_peer(conn, local_creation);
         self.accepted.insert(node_str.clone(), peer);
         node_str
     }

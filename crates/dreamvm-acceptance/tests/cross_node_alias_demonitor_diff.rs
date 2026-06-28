@@ -21,17 +21,21 @@
 //!   (which pins `DOP_REG_SEND`, not `DOP_ALIAS_SEND`). OTP 29.0.1:
 //!   `{alias_probe, first, dropped}`.
 //!
-//! - [`cross_node_alias_demonitor_matches_cbeam`] (`#[ignore]`d, NOT gated --
-//!   **KNOWN-FAILING**): the full 4-direction differential, including DREAM as
-//!   the alias OWNER (inbound `DOP_ALIAS_SEND` from C BEAM) and cross-node
-//!   `monitor`/`demonitor(Ref, [flush, info])` both directions. This surfaced a
-//!   real BEAM-compat divergence (see the test's own doc + backlog `##
-//!   Distribution`): DREAM's locally-minted identity refs carry creation 0 and
-//!   the outbound encoder stamps the live creation, but there is no inbound
-//!   inverse, so a ref round-tripped through a real C BEAM peer misses DREAM's
-//!   creation-0-keyed `alias_table` / `monitors_out`. It works DREAM<->DREAM
-//!   (both tolerate creation 0 on the wire) but not against C BEAM. Un-ignore +
-//!   wire into `just acceptance` once the production fix lands.
+//! - [`cross_node_alias_demonitor_matches_cbeam`] (gated via `just acceptance`):
+//!   the full 4-direction differential, including DREAM as the alias OWNER
+//!   (inbound alias send from C BEAM) and cross-node `monitor`/`demonitor(Ref,
+//!   [flush, info])` both directions. This surfaced a real BEAM-compat
+//!   divergence -- DREAM's locally-minted identity refs/pids carry creation 0 and
+//!   the outbound encoder (`LocalNodeIdentity::resolve`) stamps the live EPMD
+//!   creation, but there was no symmetric INBOUND inverse for terms nested in a
+//!   message payload, nor for the `MONITOR_P_EXIT` ref. A this-node pid/ref
+//!   round-tripped through a real C BEAM peer therefore came back bearing the
+//!   live creation and missed DREAM's creation-0-keyed process table /
+//!   `monitors_out` (it worked DREAM<->DREAM only because both ends tolerate
+//!   creation 0 on the wire). Now GREEN after the inbound normalization landed
+//!   (`router::normalize_inbound_payload` + the `MONITOR_P_EXIT` ref strip):
+//!   every this-node pid/ref/port in an inbound payload is normalized back to
+//!   creation 0 before any scheduler / process-table / alias / monitor lookup.
 //!
 //! # Gating (headless-safe)
 //!
@@ -151,6 +155,46 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
         );
     }
 
+    // Establish the DREAM<->C-BEAM dist connection BEFORE the differential
+    // probes. The probes cross-node-send immediately; DREAM has no
+    // BEAM-triggered auto-connect (a `!` to an unconnected node is dropped, not
+    // auto-dialled like OTP), so a probe's first send would otherwise race the
+    // connect_all mesh and be silently dropped (NoConnection) -- a connectivity
+    // flake unrelated to the alias/monitor semantics under test. Driving
+    // `net_adm:ping/1` from the real OTP node actively dials DREAM, which
+    // accepts; the connection is then usable in both directions. Poll until
+    // each node's connection set lists the other so the probes run on a formed
+    // 2-node cluster.
+    let connect_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // Ping only from the real OTP node: `net_adm:ping/1` there actively
+        // dials. Use `lab.rpc` (Result-returning) rather than `drive` (which
+        // panics on a failed dial) so a transient failure just retries the loop.
+        let _ = lab.rpc(
+            CBEAM_NODE,
+            "alias_demonitor_driver",
+            "connect_peer",
+            &[DREAM_NODE],
+        );
+        let dream_sees_cbeam = lab.nodes(DREAM_NODE).iter().any(|n| n == CBEAM_NODE);
+        let cbeam_sees_dream = lab.nodes(CBEAM_NODE).iter().any(|n| n == DREAM_NODE);
+        if dream_sees_cbeam && cbeam_sees_dream {
+            break;
+        }
+        if Instant::now() >= connect_deadline {
+            eprintln!(
+                "SKIP cross_node_alias_demonitor: DREAM<->C-BEAM connection never \
+                 formed (dream_sees_cbeam={dream_sees_cbeam}, \
+                 cbeam_sees_dream={cbeam_sees_dream}) -- likely a sandboxed-loopback \
+                 environment."
+            );
+            drop(lab);
+            let _ = std::fs::remove_dir_all(&scratch);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
     Some((lab, scratch))
 }
 
@@ -189,41 +233,39 @@ fn cross_node_alias_send_dream_to_cbeam_matches_otp() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-/// KNOWN-FAILING (do NOT wire into `just acceptance`): the full 4-direction
-/// cross-node `{alias, demonitor}` differential.
+/// The full 4-direction cross-node `{alias, demonitor}` differential against a
+/// real C BEAM peer. Gated via `just acceptance` (daemon-spawn, like its
+/// sibling).
 ///
-/// This differential surfaced a real BEAM-compat divergence and is retained as
-/// the ready repro / "failing test before the fix". It asserts the CORRECT
-/// expectation (DREAM must match the C BEAM oracle in every direction); it
-/// currently FAILS on the directions where DREAM is the alias OWNER (inbound
-/// `DOP_ALIAS_SEND` from C BEAM) and on cross-node `monitor`/`demonitor`.
+/// This differential surfaced a real BEAM-compat divergence and asserts the
+/// CORRECT expectation: DREAM must match the C BEAM oracle in every direction.
 ///
-/// # The divergence (measured)
+/// # The divergence it caught (now fixed)
 ///
-///   - alias, owner = DREAM, sender = C BEAM: DREAM gets `timeout` (the inbound
-///     `DOP_ALIAS_SEND` is dropped) vs the OTP `first`.
-///   - alias, owner = C BEAM, sender = DREAM: matches (`first` / `dropped`).
+///   - alias, owner = DREAM, sender = C BEAM: DREAM got `timeout` vs OTP `first`.
+///   - alias, owner = C BEAM, sender = DREAM: matched (`first` / `dropped`).
 ///   - demonitor, monitor = DREAM, child on C BEAM: the remote 'DOWN' never
-///     reaches the DREAM monitorer.
+///     reached the DREAM monitorer.
 ///   - demonitor, monitor = C BEAM, child on DREAM: the remote 'DOWN' never
-///     reaches the C BEAM monitorer.
+///     reached the C BEAM monitorer.
 ///
-/// # Root cause (see backlog `## Distribution`)
+/// # Root cause + fix
 ///
-/// DREAM mints local identity refs (alias refs via `erlang:alias/1`, monitor
-/// refs) with creation 0; the outbound encoder
+/// DREAM mints local identity pids/refs with creation 0; the outbound encoder
 /// (`dreamvm-distribution::local_identity::resolve`) stamps the live
-/// EPMD-assigned creation on the wire, but there is NO inbound inverse. A real C
-/// BEAM peer therefore echoes the live creation back, and the inbound ref misses
-/// DREAM's creation-0-keyed `alias_table` (`resolve_alias`) and `monitors_out`
-/// (the monitor-DOWN match). It works DREAM<->DREAM only because both ends
-/// tolerate creation 0 on the wire. Fixing it is a production change across
-/// `dreamvm-distribution` / `dreamvm-sched` identity handling (normalise an
-/// inbound local-node pid/ref/port's creation back to 0 before table lookups --
-/// the inbound counterpart of `local_identity::resolve`). Un-ignore + gate this
-/// test once that lands.
+/// EPMD-assigned creation onto every local term during the `dream->etf` walk,
+/// but there was NO symmetric inbound inverse for terms nested in a message
+/// PAYLOAD (e.g. `{kill_child, ChildPid}`), nor for the `MONITOR_P_EXIT` ref. A
+/// real C BEAM peer echoes the live creation back, so an inbound this-node
+/// pid/ref came back bearing creation `N` and missed DREAM's creation-0-keyed
+/// process table / `monitors_out`. The fix is the inbound counterpart of
+/// `resolve`: `router::normalize_inbound_payload` walks every inbound message
+/// payload and strips a this-node pid/ref/port's creation back to 0 (and the
+/// `MONITOR_P_EXIT` envelope ref is normalized the same way) before any
+/// scheduler / process-table / alias / monitor lookup. Remote-node creations are
+/// preserved (real identity).
 #[test]
-#[ignore = "KNOWN-FAILING differential: surfaced a real DREAM-vs-C-BEAM cross-node identity-creation round-trip divergence (see test doc + backlog `## Distribution`). Repro only; do not gate."]
+#[ignore = "2-node DREAM + real C BEAM peer daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn cross_node_alias_demonitor_matches_cbeam() {
     let Some((lab, scratch)) = boot_lab() else {
         return;

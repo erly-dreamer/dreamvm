@@ -274,6 +274,15 @@ pub struct PeerConnection {
     /// mode before the first connect, or a non-distributed VM); in that case
     /// `normalize_inbound_pid` falls back to accepting all non-zero creations.
     pub local_creation: u32,
+    /// The local node's name atom, used by [`collect_dist_events`] to identify
+    /// this-node pids/refs/ports nested in an inbound message payload and strip
+    /// their wire creation back to the canonical `0` (the inbound inverse of the
+    /// outbound `LocalNodeIdentity::resolve`). Node identity -- not creation
+    /// alone -- is the discriminator: a peer's pid can carry a creation equal to
+    /// our incarnation's, so only the node atom reliably says "this is ours".
+    /// `None` for a node with no parseable registered name (the nested
+    /// normalization is then a no-op, identical to the non-distributed case).
+    pub local_node: Option<erly_symbols::Atom>,
     /// The capability flags negotiated during the handshake.
     pub negotiated_flags: DFlags,
     /// Distribution-level link table for this connection: `(local_pid,
@@ -436,8 +445,13 @@ impl PeerConnection {
                     // produces at most one DreamDistEvent; using the inbox here is
                     // the structural precursor to the persistent inbox in chunk 3.
                     let (tx, rx) = DistInbox::new();
-                    let pushed =
-                        collect_dist_events(msg.as_ref(), atom_table, &tx, self.local_creation);
+                    let pushed = collect_dist_events(
+                        msg.as_ref(),
+                        atom_table,
+                        &tx,
+                        self.local_node.as_ref(),
+                        self.local_creation,
+                    );
                     drop(tx);
                     // AtomCapExceeded: close the connection -- a flooding peer
                     // tried to exhaust the atom table. Emit a warning and stop
@@ -677,8 +691,13 @@ impl PeerConnection {
                     // `collect_dist_events` pushes at most one event per wire
                     // message. Returns `true` when pushed, `false` for skipped
                     // / unsupported variants.
-                    let pushed_result =
-                        collect_dist_events(msg.as_ref(), atom_table, inbox, self.local_creation);
+                    let pushed_result = collect_dist_events(
+                        msg.as_ref(),
+                        atom_table,
+                        inbox,
+                        self.local_node.as_ref(),
+                        self.local_creation,
+                    );
                     // AtomCapExceeded: close the connection cleanly.
                     // OTP: erts_atom_put -> THE_NON_VALUE -> connection torn down.
                     let pushed = match pushed_result {
@@ -1675,6 +1694,7 @@ impl DistClient {
             conn,
             peer_creation,
             local_creation,
+            local_node: self.identity.node_name.as_str().parse().ok(),
             negotiated_flags,
             dist_links: DistLinkTable::new(),
             dist_monitors: DistMonitorTable::new(),
@@ -1747,6 +1767,7 @@ impl DistClient {
             conn,
             peer_creation,
             local_creation,
+            local_node: self.identity.node_name.as_str().parse().ok(),
             negotiated_flags,
             dist_links: DistLinkTable::new(),
             dist_monitors: DistMonitorTable::new(),

@@ -21,7 +21,17 @@
 -module(alias_demonitor_driver).
 
 -export([start_responder/0, responder/0, child_loop/0,
-         alias_unalias_probe/1, demonitor_flush_probe/1]).
+         connect_peer/1, alias_unalias_probe/1, demonitor_flush_probe/1]).
+
+%% Force a dist connection to `Peer` and report `pong`/`pang`. Used by the test
+%% harness to deterministically establish the DREAM<->C-BEAM connection before
+%% the differential probes run: DREAM has no BEAM-triggered auto-connect (a `!`
+%% to an unconnected node is dropped, not auto-dialled like OTP), so the probe's
+%% first cross-node send would otherwise race the connect_all mesh. Driving this
+%% from the real OTP node (`net_adm:ping/1` actively dials) makes the peer dial
+%% in; DREAM accepts and the connection is then usable in BOTH directions.
+connect_peer(Peer) ->
+    net_adm:ping(Peer).
 
 %% Idempotently start (and register) the `responder` helper on this node. The
 %% peer's probe functions send their requests to `{responder, ThisNode}`.

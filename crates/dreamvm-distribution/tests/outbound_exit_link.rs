@@ -113,7 +113,7 @@ fn link_emits_dop_link_and_receiver_records_link() {
     // 2. Receiver effect: the inbound handler queues Signal::Link on the target.
     let (tx, rx) = DistInbox::new();
     assert!(
-        collect_dist_events(&decoded, &at, &tx, 0).expect("collect"),
+        collect_dist_events(&decoded, &at, &tx, None, 0).expect("collect"),
         "DOP_LINK must push a DistEvent"
     );
     drop(tx);
@@ -187,7 +187,7 @@ fn exit_2_emits_dop_exit2_and_receiver_delivers_exit() {
     // link-propagated).
     let (tx, rx) = DistInbox::new();
     assert!(
-        collect_dist_events(&decoded, &at, &tx, 0).expect("collect"),
+        collect_dist_events(&decoded, &at, &tx, None, 0).expect("collect"),
         "DOP_EXIT2 must push a DistEvent"
     );
     drop(tx);
@@ -245,7 +245,7 @@ fn unlink_emits_dop_unlink_id_and_receiver_acks() {
     // 2. Receiver effect: Signal::Unlink queued + a DOP_UNLINK_ID_ACK reply.
     let (tx, rx) = DistInbox::new();
     assert!(
-        collect_dist_events(&decoded, &at, &tx, 0).expect("collect"),
+        collect_dist_events(&decoded, &at, &tx, None, 0).expect("collect"),
         "DOP_UNLINK_ID must push a DistEvent"
     );
     drop(tx);
@@ -313,7 +313,7 @@ fn unlink_id_ack_routes_to_initiator_unlink_ack() {
     // link iff links_unlinking[from] == id).
     let (tx, rx) = DistInbox::new();
     assert!(
-        collect_dist_events(&decoded, &at, &tx, 0).expect("collect"),
+        collect_dist_events(&decoded, &at, &tx, None, 0).expect("collect"),
         "DOP_UNLINK_ID_ACK must push a DistEvent"
     );
     drop(tx);
@@ -422,7 +422,7 @@ fn local_death_emits_reverse_dop_exit_and_receiver_link_exits() {
 
     let (tx, rx) = DistInbox::new();
     assert!(
-        collect_dist_events(&inbound, &at, &tx, 0).expect("collect"),
+        collect_dist_events(&inbound, &at, &tx, None, 0).expect("collect"),
         "DOP_EXIT must push a DistEvent"
     );
     drop(tx);
