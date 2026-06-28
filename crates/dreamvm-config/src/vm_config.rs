@@ -995,9 +995,30 @@ pub struct VmFlags {
     /// `None` (the default) means the operator did not request an encoding;
     /// the effective value is the locale-auto detection (equivalent to
     /// `+fna`), which is `utf8` on a UTF-8 Linux locale. Surfaced to BEAM via
-    /// `file:native_name_encoding/0`. The `w|i|e` warning-mode suffix is
-    /// parsed but not carried (see [`FilenameEncoding`]).
+    /// `file:native_name_encoding/0`. The companion `w|i|e` warning-mode suffix
+    /// is carried separately in [`VmFlags::filename_warning_mode`].
     pub filename_encoding: Option<FilenameEncoding>,
+
+    /// `+fnu[wie]` / `+fna[wie]` -- the wrongly-coded-name warning mode glued
+    /// onto the `+fnu`/`+fna` flag.
+    ///
+    /// Selects how the emulator reports a filename it cannot decode under the
+    /// chosen encoding: `w` warn (the OTP default), `i` ignore silently, `e`
+    /// error. `None` means either no `+fn*` flag was given or the base was
+    /// `+fnl` (latin-1 has no wrongly-coded concept, so OTP's `case 'l':` never
+    /// consults a warning mode).
+    ///
+    /// Parsed and carried; the honoring (skip/warn/error on wrongly-coded names
+    /// in directory listings) is a deferred sub-chunk: it needs a
+    /// wrongly-coded-name channel DREAM does not yet surface, rooted in the
+    /// latent erly `fs_ops` decodable-vs-undecodable gap (see
+    /// `docs/crates/dreamvm-bif-file.md` Deferred). On the supported UTF-8
+    /// target no wrongly-coded name arises, so the mode is unobservable today.
+    /// Mirrors the parsed-and-stored posture of [`VmFlags::driver_warning`].
+    ///
+    /// OTP reference: `erts/emulator/beam/erl_init.c` (`case 'f':`,
+    /// `ERL_FILENAME_WARNING_{WARNING,IGNORE,ERROR}`).
+    pub filename_warning_mode: Option<FilenameWarningMode>,
 
     /// `+pc latin1|unicode` -- the node-wide printable-character range.
     ///
@@ -1061,10 +1082,8 @@ pub enum PrintableRange {
 ///   `+fn*` flag is given (the default `user_filename_encoding` is `UNKNOWN`
 ///   on non-Windows).
 ///
-/// The `w|i|e` warning-mode suffix is parsed and discarded: DREAM does not yet
-/// surface the wrongly-coded-name warning channel (the filename decode path in
-/// `dreamvm-bif-file` takes a per-byte latin-1 fallback rather than
-/// warning/erroring). Tracked as a residual in `docs/crates/dreamvm-config.md`.
+/// The companion `w|i|e` warning-mode suffix is carried separately as a
+/// [`FilenameWarningMode`] (see [`FilenameEncoding::parse`]).
 ///
 /// OTP reference: `erts/emulator/beam/erl_init.c` (`+fn` parse) +
 /// `erts/emulator/sys/common/erl_sys_common_misc.c`
@@ -1080,27 +1099,66 @@ pub enum FilenameEncoding {
     Auto,
 }
 
+/// The wrongly-coded-name warning mode glued onto a `+fnu`/`+fna` flag.
+///
+/// OTP's `erl_init.c` `case 'f':` maps the `w|i|e` suffix to
+/// `ERL_FILENAME_WARNING_{WARNING,IGNORE,ERROR}`, defaulting to `WARNING` when
+/// the suffix is omitted. It governs how a filename that cannot be decoded
+/// under the chosen encoding is surfaced in directory listings
+/// (`file:list_dir/1`): warn-and-skip, skip-silently, or error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilenameWarningMode {
+    /// `w` (or no suffix) -- emit a warning when a wrongly-coded filename is
+    /// skipped in a directory listing. The OTP default.
+    Warning,
+    /// `i` -- silently ignore (skip) wrongly-coded filenames, no warning.
+    Ignore,
+    /// `e` -- report an error when a wrongly-coded filename is encountered.
+    Error,
+}
+
 impl FilenameEncoding {
-    /// Parse the argument *after* the `+fn` prefix (OTP's `argv[i]+3`).
+    /// Parse the argument *after* the `+fn` prefix (OTP's `argv[i]+3`),
+    /// returning the base encoding and, for `u`/`a`, the warning mode.
     ///
-    /// Accepts `l`, `u`, `u{w|i|e}`, `a`, `a{w|i|e}` -- the glued forms OTP's
-    /// `case 'f':` switch recognises. The optional `w|i|e` warning-mode suffix
-    /// is accepted on `u` and `a` (not `l`; latin-1 has no wrongly-coded
-    /// concept) and discarded -- only the base encoding is carried.
+    /// Mirrors `erl_init.c`'s `case 'f':` exactly:
+    /// - `l<anything>` -> [`Latin1`](Self::Latin1) with no warning mode. OTP's
+    ///   `case 'l':` sets the encoding without reading a suffix and ignores any
+    ///   trailing characters (`+fnl`, `+fnlw`, `+fnlx` all resolve to latin1).
+    /// - `u` / `uw` / `ui` / `ue` -> [`Utf8`](Self::Utf8) with warning mode
+    ///   `Warning` (default / `w`), `Ignore` (`i`), or `Error` (`e`).
+    /// - `a` / `aw` / `ai` / `ae` -> [`Auto`](Self::Auto) with the same warning
+    ///   modes.
     ///
-    /// Returns `None` for anything else (e.g. `+fnl x`, `+fnz`), matching OTP's
-    /// `erts_usage()` rejection (DREAM downgrades the abort to an
-    /// unrecognised-flag warning at the call site rather than exiting).
-    pub fn parse(arg: &str) -> Option<Self> {
+    /// Returns `None` for anything else -- a base that is not `l|u|a`, or a
+    /// `u`/`a` suffix that is not `w|i|e` (e.g. `+fnz`, `+fnuz`). OTP's matching
+    /// arms print a usage error and `erts_usage()`-abort; DREAM downgrades the
+    /// abort to an unrecognised-flag warning at the call site.
+    pub fn parse(arg: &str) -> Option<(Self, Option<FilenameWarningMode>)> {
         let mut chars = arg.chars();
         let base = chars.next()?;
         let suffix = chars.as_str();
-        match (base, suffix) {
-            ('l', "") => Some(Self::Latin1),
-            ('u', "") | ('u', "w") | ('u', "i") | ('u', "e") => Some(Self::Utf8),
-            ('a', "") | ('a', "w") | ('a', "i") | ('a', "e") => Some(Self::Auto),
+        match base {
+            // `case 'l':` ignores any trailing characters.
+            'l' => Some((Self::Latin1, None)),
+            'u' => parse_warning_mode(suffix).map(|m| (Self::Utf8, Some(m))),
+            'a' => parse_warning_mode(suffix).map(|m| (Self::Auto, Some(m))),
             _ => None,
         }
+    }
+}
+
+/// Parse the `w|i|e` warning-mode suffix following a `+fnu`/`+fna` base.
+///
+/// An empty suffix is the OTP default `Warning`
+/// (`erl_init.c`: `warning_type = ERL_FILENAME_WARNING_WARNING`). Any other
+/// string is rejected (OTP's `default:` arm aborts via `erts_usage()`).
+fn parse_warning_mode(suffix: &str) -> Option<FilenameWarningMode> {
+    match suffix {
+        "" | "w" => Some(FilenameWarningMode::Warning),
+        "i" => Some(FilenameWarningMode::Ignore),
+        "e" => Some(FilenameWarningMode::Error),
+        _ => None,
     }
 }
 

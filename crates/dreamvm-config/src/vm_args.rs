@@ -197,7 +197,10 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
         // standard unrecognised-flag warning.
         if let Some(enc_arg) = flag.name.strip_prefix("+fn") {
             match FilenameEncoding::parse(enc_arg) {
-                Some(enc) => flags.filename_encoding = Some(enc),
+                Some((enc, mode)) => {
+                    flags.filename_encoding = Some(enc);
+                    flags.filename_warning_mode = mode;
+                }
                 None => unknown.push(flag.name.clone()),
             }
             continue;
@@ -891,24 +894,34 @@ mod tests {
     }
 
     #[test]
-    fn plus_fn_warning_mode_suffix_is_accepted_and_discarded() {
-        // OTP's glued `w|i|e` warning-mode suffix is parsed; only the base
-        // encoding is carried (the suffix governs wrongly-coded-name warnings,
-        // not the encoding `native_name_encoding/0` reports).
-        for (flag, want) in [
-            ("+fnuw\n", FilenameEncoding::Utf8),
-            ("+fnui\n", FilenameEncoding::Utf8),
-            ("+fnue\n", FilenameEncoding::Utf8),
-            ("+fnaw\n", FilenameEncoding::Auto),
-            ("+fnai\n", FilenameEncoding::Auto),
-            ("+fnae\n", FilenameEncoding::Auto),
+    fn plus_fn_warning_mode_suffix_is_carried() {
+        // OTP's glued `w|i|e` warning-mode suffix selects how a wrongly-coded
+        // filename is reported (`erl_init.c` `case 'f':`); DREAM carries the
+        // resolved mode alongside the base encoding. The default (no suffix) is
+        // `w` (warning), matching `erl_init.c`'s
+        // `warning_type = ERL_FILENAME_WARNING_WARNING`.
+        use crate::FilenameWarningMode::{Error, Ignore, Warning};
+        for (flag, want_enc, want_mode) in [
+            ("+fnu\n", FilenameEncoding::Utf8, Warning),
+            ("+fnuw\n", FilenameEncoding::Utf8, Warning),
+            ("+fnui\n", FilenameEncoding::Utf8, Ignore),
+            ("+fnue\n", FilenameEncoding::Utf8, Error),
+            ("+fna\n", FilenameEncoding::Auto, Warning),
+            ("+fnaw\n", FilenameEncoding::Auto, Warning),
+            ("+fnai\n", FilenameEncoding::Auto, Ignore),
+            ("+fnae\n", FilenameEncoding::Auto, Error),
         ] {
             let args = parse(flag);
             let (flags, unknown) = parse_vm_flags(&args);
             assert_eq!(
                 flags.filename_encoding,
-                Some(want),
-                "flag {flag:?} should resolve to {want:?}"
+                Some(want_enc),
+                "flag {flag:?} should resolve to {want_enc:?}"
+            );
+            assert_eq!(
+                flags.filename_warning_mode,
+                Some(want_mode),
+                "flag {flag:?} should carry warning mode {want_mode:?}"
             );
             assert!(unknown.is_empty(), "flag {flag:?} should be recognised");
         }
@@ -921,17 +934,45 @@ mod tests {
         let args = parse("+fnz\n");
         let (flags, unknown) = parse_vm_flags(&args);
         assert_eq!(flags.filename_encoding, None);
+        assert_eq!(flags.filename_warning_mode, None);
         assert!(unknown.contains(&"+fnz".to_string()));
     }
 
     #[test]
-    fn plus_fnl_does_not_accept_warning_suffix() {
-        // Latin-1 has no wrongly-coded concept, so OTP's `case 'l':` does not
-        // read a suffix; `+fnlw` is malformed and falls through to unknown.
-        let args = parse("+fnlw\n");
+    fn plus_fnu_bad_warning_suffix_pushes_to_unknown() {
+        // A `u`/`a` base with a suffix that is not `w|i|e` is rejected: OTP's
+        // `case 'u':`/`case 'a':` default arm prints "bad type of warnings ..."
+        // and `erts_usage()`-aborts (verified vs OTP 29.0.1: `erl +fnuz` ->
+        // "bad type of warnings for wrongly coded filename: z"). DREAM downgrades
+        // the abort to the unrecognised-flag warning.
+        let args = parse("+fnuz\n");
         let (flags, unknown) = parse_vm_flags(&args);
         assert_eq!(flags.filename_encoding, None);
-        assert!(unknown.contains(&"+fnlw".to_string()));
+        assert_eq!(flags.filename_warning_mode, None);
+        assert!(unknown.contains(&"+fnuz".to_string()));
+    }
+
+    #[test]
+    fn plus_fnl_carries_no_warning_mode_and_ignores_trailing() {
+        // Latin-1 has no wrongly-coded concept: OTP's `case 'l':` sets the
+        // encoding WITHOUT reading a suffix and ignores any trailing characters
+        // (verified vs OTP 29.0.1: `erl +fnl`, `+fnlw`, `+fnlx` all report
+        // `latin1`). DREAM matches: the base is Latin1 and no warning mode is
+        // carried (the channel is irrelevant for latin1).
+        for flag in ["+fnl\n", "+fnlw\n", "+fnlx\n"] {
+            let args = parse(flag);
+            let (flags, unknown) = parse_vm_flags(&args);
+            assert_eq!(
+                flags.filename_encoding,
+                Some(FilenameEncoding::Latin1),
+                "flag {flag:?} should resolve to latin1"
+            );
+            assert_eq!(
+                flags.filename_warning_mode, None,
+                "latin1 carries no warning mode for {flag:?}"
+            );
+            assert!(unknown.is_empty(), "flag {flag:?} should be recognised");
+        }
     }
 
     // -- +pc latin1|unicode (printable_range) ---------------------------------
