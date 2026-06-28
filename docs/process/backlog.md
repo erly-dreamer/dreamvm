@@ -604,11 +604,6 @@ remaining work items.
     `BootExecutor::drive_until_exit`). Works from any process the eval spawns / app
     / shell code. To make the direct boot-eval case work, give `drive_until_exit`
     an idle hook the daemon supplies to drain + bring up via `tokio::spawn`.
-  - **`node(self())` / `node(PreStartLocalPid)` returns `nonode@nohost`** for an
-    on-demand-started node: pids minted before the start carry the sentinel and
-    `pid_gen` stays `nonode@nohost` (locality preserved). `node/0` is correct;
-    `node/1` of a pre-start local pid diverges from OTP. Needs a pid-retag /
-    node-index indirection (larger than B1's scope).
   (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
