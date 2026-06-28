@@ -393,12 +393,6 @@ remaining work items.
 
 ## Process model + signals
 
-- **`sequential_trace_token` live 5-tuple not reconstructable cross-process.**
-  `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`.
-  DREAM now returns `[]` (correct OTP absent-token sentinel). The live
-  5-tuple requires the sender Pid from `SeqTraceToken` (layer 7 state).
-  Full implementation deferred until cross-process execution state is
-  reachable at layer 6. OTP source: `erl_bif_info.c:2161`.
 - **`process_flag(error_handler)` already wired**, but module-loaded
   dispatch fallback still needs more empirical coverage of Elixir's
   `Kernel.ErrorHandler` path.
