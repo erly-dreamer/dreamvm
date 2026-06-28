@@ -65,7 +65,7 @@ use dreamvm_process::ProcessTable;
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{Arena, AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
-use erly_io_lib::format as iolib_format;
+use erly_io_lib::{PrintableRange, format_with_printable_range};
 use erly_symbols::Pid as ErlPid;
 
 /// Reduction cost for `io:format` / `io:fwrite`.
@@ -363,9 +363,25 @@ fn collect_etf_args(args: &Term) -> Option<Vec<EtfTerm>> {
 /// wrong arg type, bad precision) maps to `error:badarg` -- OTP's
 /// `io_lib:format/2` raises `badarg` for the same conditions.
 pub fn format_to_string(format: &Term, args: &Term) -> Result<String, Exception> {
+    render_with_range(format, args, host_printable_range())
+}
+
+/// Render `format` + `args` under an explicit host [`PrintableRange`].
+///
+/// The node-wide range (`+pc`, [`host_printable_range`]) only changes the
+/// `~tp`/`~tP` string-vs-list heuristic for codepoints above Latin-1; plain
+/// `~p`/`~P` always format as Latin-1 regardless. erly-io-lib does that routing
+/// internally, so DREAM just hands it the resolved range. Splitting this out
+/// keeps the range an explicit input the differential tests can pin without
+/// touching the process-global.
+fn render_with_range(
+    format: &Term,
+    args: &Term,
+    range: PrintableRange,
+) -> Result<String, Exception> {
     let fmt = format_string(format).ok_or_else(Exception::badarg_no_interner)?;
     let etf_args = collect_etf_args(args).ok_or_else(Exception::badarg_no_interner)?;
-    iolib_format(&fmt, &etf_args).map_err(|_| Exception::badarg_no_interner())
+    format_with_printable_range(&fmt, &etf_args, range).map_err(|_| Exception::badarg_no_interner())
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +468,43 @@ pub fn set_stdio_default_encoding_unicode(unicode: bool) {
         },
         Ordering::Relaxed,
     );
+}
+
+// Node-wide printable-character range (`+pc latin1|unicode`), surfaced by
+// `io:printable_range/0` and consulted by the `~tp`/`~tP` string-vs-list
+// heuristic. OTP fixes this once at boot from the `+pc` emulator flag and
+// defaults to `latin1` (`erts/emulator/beam/erl_init.c`). DREAM's BIFs are pure
+// functions with no boot-config handle, so the resolved range lives in this
+// process-global the daemon sets at boot -- mirroring `STDIO_DEFAULT_ENCODING`
+// above and `dreamvm-bif-file::set_native_name_encoding`.
+const PRINTABLE_RANGE_LATIN1: u8 = 0;
+const PRINTABLE_RANGE_UNICODE: u8 = 1;
+static PRINTABLE_RANGE: AtomicU8 = AtomicU8::new(PRINTABLE_RANGE_LATIN1);
+
+/// Install the boot-resolved printable range (`+pc latin1|unicode`).
+///
+/// Called once on the daemon boot path after the `+pc` flag is parsed. `unicode`
+/// widens the `~tp`/`~tP` printable-list heuristic to the full Unicode set;
+/// `latin1` (the OTP default, and the value when no `+pc` flag is given) keeps
+/// it Latin-1. Idempotent and safe to call before scheduler threads spawn.
+pub fn set_printable_range_unicode(unicode: bool) {
+    PRINTABLE_RANGE.store(
+        if unicode {
+            PRINTABLE_RANGE_UNICODE
+        } else {
+            PRINTABLE_RANGE_LATIN1
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// The node-wide printable range. `Latin1` until the daemon installs a `+pc
+/// unicode` resolution (the OTP default).
+fn host_printable_range() -> PrintableRange {
+    match PRINTABLE_RANGE.load(Ordering::Relaxed) {
+        PRINTABLE_RANGE_UNICODE => PrintableRange::Unicode,
+        _ => PrintableRange::Latin1,
+    }
 }
 
 /// The boot-installed standard_io / standard_error default encoding. `latin1`
@@ -1393,18 +1446,21 @@ pub fn bif_io_put_chars_1(
 /// erlang:nif_error(undefined).`) backed by the VM's `+pc` startup flag, which
 /// **defaults to `latin1`** (`erts/emulator/beam/erl_init.c`; verified against
 /// OTP 29.0.1: `io:printable_range()` returns `latin1` out of box). The range
-/// governs the `~tp`/`~ts` string-vs-list and quote-escape decisions
-/// (`io_lib:printable_list/1`) and `Elixir.Inspect.Algebra`. DREAM has no
-/// `+pc` flag wired, so it returns the OTP default `latin1`; this keeps `~p`
-/// output (logs, error reports, crash dumps) byte-for-byte OTP-faithful.
+/// governs the `~tp`/`~tP` string-vs-list detection (`io_lib:printable_list/1`)
+/// and `Elixir.Inspect.Algebra`.
 ///
-/// Follow-up: wire a real `+pc unicode` runtime flag if a consumer needs the
-/// unicode codepoint range; `io_lib`'s latin1-vs-unicode predicate split is
-/// already in place (`erly-io-lib::write`).
+/// DREAM wires the `+pc` flag through the node-wide [`host_printable_range`]
+/// global the daemon installs at boot ([`set_printable_range_unicode`]); the BIF
+/// reports it. With no `+pc` flag the global stays `latin1`, keeping `~p` output
+/// (logs, error reports, crash dumps) byte-for-byte OTP-faithful.
 #[dreamvm_bif_macro::bif(module = "io", name = "printable_range", arity = 0, cost = 1)]
 pub fn bif_io_printable_range_0() -> Result<Term, Exception> {
+    let name: &[u8] = match host_printable_range() {
+        PrintableRange::Unicode => b"unicode",
+        PrintableRange::Latin1 => b"latin1",
+    };
     Ok(Term::atom(
-        erly_symbols::Atom::from_utf8(b"latin1").expect("latin1 is valid atom"),
+        erly_symbols::Atom::from_utf8(name).expect("printable_range atom is valid"),
     ))
 }
 
@@ -2416,6 +2472,25 @@ mod tests {
         format_to_string(&estr(f), &elist(args))
     }
 
+    /// Render under an explicit host [`PrintableRange`], bypassing the
+    /// process-global. Lets the `+pc` differential tests pin both ranges without
+    /// mutating shared state (and thus without serialising against other tests).
+    fn fmt_range(f: &str, args: Vec<Term>, range: PrintableRange) -> Result<String, Exception> {
+        render_with_range(&estr(f), &elist(args), range)
+    }
+
+    // Serialises the tests that read or write the node-wide `PRINTABLE_RANGE`
+    // global. Without it, a test that flips the range to `unicode` could race a
+    // sibling asserting the `latin1` default on another thread. Range-independent
+    // formatting tests (ASCII, integers) do not touch the global and need no
+    // lock. `into_inner` shrugs off a poisoned lock so one panicking test does
+    // not cascade-fail the rest (the original panic is the real signal).
+    static RANGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_range() -> std::sync::MutexGuard<'static, ()> {
+        RANGE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     // --- plain text + literal tilde ---------------------------------------
 
     #[test]
@@ -2466,6 +2541,7 @@ mod tests {
         // char (0x20..=0x7E, 0xA0..=0xFF, plus \t\n\v\f\r\b\e). A codepoint
         // above 0xFF keeps the list as `[N]`. The pre-fix heuristic rendered
         // any valid-codepoint list as a string (`[256]` -> "Ā").
+        let _guard = lock_range();
         let l = |xs: Vec<i64>| elist(xs.into_iter().map(Term::from).collect());
 
         // Non-latin1 codepoints stay integer lists.
@@ -2501,6 +2577,7 @@ mod tests {
         // OTP default (+pc latin1, verified against OTP 29.0.1); the BIF must
         // not return `unicode`, or the `~tp`/Inspect paths that consult it
         // diverge from C BEAM. `_inner` is the macro-generated plain-fn body.
+        let _guard = lock_range();
         assert_eq!(bif_io_printable_range_0_inner().unwrap(), atom("latin1"));
     }
 
@@ -2574,11 +2651,11 @@ mod tests {
         // The `t` modifier does NOT widen the printable range on its own.
         // Under the OTP default `printable_range` (latin1), `~tp` of a list
         // of codepoints > 0xFF stays a LIST -- string detection only widens
-        // to the full unicode range under a runtime `+pc unicode`, which is
-        // a separate (currently-unwired) flag. Verified vs OTP 29.0.1:
-        // `+pc latin1` (default) -> `[955,956]`; `+pc unicode` -> "\x{3BB}..".
-        // DREAM honours the default; the `+pc unicode` widening is a tracked
-        // backlog residual (docs/process/backlog.md, erly-first Wave 2).
+        // to the full unicode range under a runtime `+pc unicode`. Verified vs
+        // OTP 29.0.1: `+pc latin1` (default) -> `[955,956]`; `+pc unicode` ->
+        // "\x{3BB}..". The `+pc unicode` widening is exercised by
+        // `tilde_tp_widens_to_string_under_unicode_range` below.
+        let _guard = lock_range();
         let l = elist(vec![Term::from(955i64), Term::from(956i64)]);
         assert_eq!(fmt("~tp", vec![l]).unwrap(), "[955,956]");
 
@@ -2586,6 +2663,61 @@ mod tests {
         // ~tp even at the default range -- they are printable latin1.
         let l2 = elist(vec![Term::from(200i64), Term::from(201i64)]);
         assert_eq!(fmt("~tp", vec![l2]).unwrap(), "\"\u{c8}\u{c9}\"");
+    }
+
+    // --- +pc unicode printable range (differential vs OTP 29.0.1) ----------
+    //
+    // Verified at the pure `io_lib:format/2` level (the layer erly mirrors;
+    // device-encoding escaping is a separate stage):
+    //   +pc unicode  io_lib:format("~tp",[[945,946]]) -> [34,945,946,34] = "αβ"
+    //   +pc latin1   io_lib:format("~tp",[[945,946]]) -> "[945,946]"
+    //   +pc unicode  io_lib:format("~p", [[945,946]]) -> "[945,946]"  (plain ~p
+    //                                                     ignores the range)
+    // The list path only; binary `~tp` under +pc unicode is a separate
+    // pre-existing erly gap and is deliberately not exercised here.
+
+    #[test]
+    fn tilde_tp_widens_to_string_under_unicode_range() {
+        // `~tp` of a Unicode-printable codepoint list renders as a quoted string
+        // when the host range is `unicode` -- the `+pc unicode` widening. Greek
+        // alpha (945) + beta (946) are printable Unicode but not Latin-1.
+        let greek = || elist(vec![Term::from(945i64), Term::from(946i64)]);
+
+        // Unicode range: detected as a string, codepoints emitted literally.
+        assert_eq!(
+            fmt_range("~tp", vec![greek()], PrintableRange::Unicode).unwrap(),
+            "\"\u{3b1}\u{3b2}\""
+        );
+        // Latin1 range (the default): stays an integer list.
+        assert_eq!(
+            fmt_range("~tp", vec![greek()], PrintableRange::Latin1).unwrap(),
+            "[945,946]"
+        );
+        // Plain `~p` ALWAYS ignores the range -- list even under unicode.
+        assert_eq!(
+            fmt_range("~p", vec![greek()], PrintableRange::Unicode).unwrap(),
+            "[945,946]"
+        );
+    }
+
+    #[test]
+    fn printable_range_global_round_trip() {
+        // The node-wide global drives both `io:printable_range/0` and the
+        // wired `format_to_string` path (what the BIF bodies call). Set unicode,
+        // assert it surfaces, restore latin1 before releasing the lock so the
+        // default-asserting siblings see `latin1`.
+        let _guard = lock_range();
+        let greek = || elist(vec![Term::from(945i64), Term::from(946i64)]);
+
+        set_printable_range_unicode(true);
+        assert_eq!(bif_io_printable_range_0_inner().unwrap(), atom("unicode"));
+        assert_eq!(fmt("~tp", vec![greek()]).unwrap(), "\"\u{3b1}\u{3b2}\"");
+        // Plain ~p still ignores the range under the unicode global.
+        assert_eq!(fmt("~p", vec![greek()]).unwrap(), "[945,946]");
+
+        set_printable_range_unicode(false);
+        assert_eq!(bif_io_printable_range_0_inner().unwrap(), atom("latin1"));
+        assert_eq!(fmt("~tp", vec![greek()]).unwrap(), "[945,946]");
     }
 
     // --- ~b ---------------------------------------------------------------

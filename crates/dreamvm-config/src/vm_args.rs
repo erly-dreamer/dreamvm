@@ -23,7 +23,7 @@ use erly_config::VmArgs;
 
 use crate::{
     BootMode, BreakMode, CliOverrides, ConfigError, DriverWarning, FilenameEncoding,
-    SchedulerBindType, VmFlags, substitute_env_vars,
+    PrintableRange, SchedulerBindType, VmFlags, substitute_env_vars,
 };
 
 // ---------------------------------------------------------------------------
@@ -64,6 +64,7 @@ pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
     "+fnl",   // filename_encoding = Latin1
     "+fnu",   // filename_encoding = Utf8 (also +fnuw / +fnui / +fnue)
     "+fna",   // filename_encoding = Auto (also +fnaw / +fnai / +fnae)
+    "+pc",    // printable_range (latin1 | unicode)
 ];
 
 impl CliOverrides {
@@ -166,6 +167,7 @@ impl CliOverrides {
 /// | `+fnl`  | `filename_encoding`    | (glued: `l`)             |
 /// | `+fnu*` | `filename_encoding`    | (glued: `u`, `uw`/`ui`/`ue`) |
 /// | `+fna*` | `filename_encoding`    | (glued: `a`, `aw`/`ai`/`ae`) |
+/// | `+pc`   | `printable_range`      | `latin1` or `unicode`    |
 ///
 /// Unrecognised `+`-prefixed flags are returned separately so the caller
 /// can warn the operator. Malformed values (non-integer where an integer is
@@ -304,6 +306,14 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
             "+K" => match flag.args.first().map(String::as_str) {
                 Some("true") => flags.kernel_poll = Some(true),
                 Some("false") => flags.kernel_poll = Some(false),
+                _ => unknown.push(flag.name.clone()),
+            },
+            // `+pc latin1|unicode` -- node-wide printable-character range. OTP
+            // takes the range word as a separate arg (`erl_init.c` reads the
+            // next argv). An unrecognised word falls through to the unknown list.
+            "+pc" => match flag.args.first().map(String::as_str) {
+                Some("latin1") => flags.printable_range = Some(PrintableRange::Latin1),
+                Some("unicode") => flags.printable_range = Some(PrintableRange::Unicode),
                 _ => unknown.push(flag.name.clone()),
             },
             // Other `+` flags that OTP passes through to the emulator
@@ -831,6 +841,7 @@ mod tests {
             +fnl\n\
             +fnu\n\
             +fna\n\
+            +pc unicode\n\
         ";
         let args = parse(sample);
         let (_flags, unknown) = parse_vm_flags(&args);
@@ -921,6 +932,43 @@ mod tests {
         let (flags, unknown) = parse_vm_flags(&args);
         assert_eq!(flags.filename_encoding, None);
         assert!(unknown.contains(&"+fnlw".to_string()));
+    }
+
+    // -- +pc latin1|unicode (printable_range) ---------------------------------
+
+    #[test]
+    fn plus_pc_absent_printable_range_is_none() {
+        let args = parse("-name n@h\n");
+        let (flags, _) = parse_vm_flags(&args);
+        assert_eq!(flags.printable_range, None);
+    }
+
+    #[test]
+    fn plus_pc_unicode_wires_to_unicode() {
+        let args = parse("+pc unicode\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.printable_range, Some(PrintableRange::Unicode));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_pc_latin1_wires_to_latin1() {
+        let args = parse("+pc latin1\n");
+        let (flags, unknown) = parse_vm_flags(&args);
+        assert_eq!(flags.printable_range, Some(PrintableRange::Latin1));
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_pc_bad_or_missing_value_pushes_to_unknown() {
+        // An unrecognised range word (or no value at all) is rejected -- OTP
+        // aborts; DREAM downgrades to the unknown-flag warning.
+        for input in ["+pc bogus\n", "+pc\n"] {
+            let args = parse(input);
+            let (flags, unknown) = parse_vm_flags(&args);
+            assert_eq!(flags.printable_range, None, "input {input:?}");
+            assert!(unknown.contains(&"+pc".to_string()), "input {input:?}");
+        }
     }
 
     // -- -mode interactive|embedded (#104) ------------------------------------

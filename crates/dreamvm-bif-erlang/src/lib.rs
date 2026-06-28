@@ -148,3 +148,9 @@ pub use vm_registries::{VmRegistries, clear_current_vm, current_vm, set_current_
 // `dreamvm-bif-file::set_native_name_encoding`. See `io_format`'s
 // "Boot-installed standard_io / standard_error default encoding" section.
 pub use io_format::set_stdio_default_encoding_unicode;
+
+// Boot-time installer for the node-wide printable-character range (`+pc
+// latin1|unicode`). The daemon parses the `+pc` flag and calls this so
+// `io:printable_range/0` reports it and the `~tp`/`~tP` heuristic honours it,
+// mirroring `set_stdio_default_encoding_unicode` above.
+pub use io_format::set_printable_range_unicode;

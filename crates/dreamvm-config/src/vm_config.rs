@@ -998,6 +998,13 @@ pub struct VmFlags {
     /// `file:native_name_encoding/0`. The `w|i|e` warning-mode suffix is
     /// parsed but not carried (see [`FilenameEncoding`]).
     pub filename_encoding: Option<FilenameEncoding>,
+
+    /// `+pc latin1|unicode` -- the node-wide printable-character range.
+    ///
+    /// `None` (no flag) means the OTP default (`latin1`); the daemon installs
+    /// the resolved range so `io:printable_range/0` reports it and `~tp`/`~tP`
+    /// honour it. See [`PrintableRange`].
+    pub printable_range: Option<PrintableRange>,
 }
 
 /// The Ctrl-C / break-handler mode (`+Bd` / `+Bi` / `+Bc`).
@@ -1020,6 +1027,20 @@ pub enum DriverWarning {
     Error,
     /// `+W i` -- ignore driver warnings.
     Ignore,
+}
+
+/// Printable-character range (`+pc latin1|unicode`).
+///
+/// Sets the node-wide range `io:printable_range/0` reports and the `~tp`/`~tP`
+/// string-vs-list heuristic consults. OTP defaults to `latin1`
+/// (`erts/emulator/beam/erl_init.c`); `+pc unicode` widens printable-list
+/// detection to the full Unicode set. Plain `~p`/`~P` ignore the range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintableRange {
+    /// `+pc latin1` (the OTP default) -- only Latin-1 codepoints are printable.
+    Latin1,
+    /// `+pc unicode` -- the full Unicode printable set is printable.
+    Unicode,
 }
 
 /// Filename-encoding request (`+fnl` / `+fnu[wie]` / `+fna[wie]`).

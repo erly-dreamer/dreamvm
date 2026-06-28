@@ -589,7 +589,7 @@ fn fixed_erlexec_value_skip(rest: &[String], arity: usize) -> usize {
 fn plus_erlexec_fixed_arity(tok: &str) -> Option<usize> {
     match tok {
         "+Di" | "+IOt" | "+IOp" | "+IOPt" | "+IOPp" | "+IOs" | "+J" | "+S" | "+SP" | "+SDcpu"
-        | "+SDPcpu" | "+SDio" | "+sbt" | "+stbt" => Some(1),
+        | "+SDPcpu" | "+SDio" | "+sbt" | "+stbt" | "+pc" => Some(1),
         _ if tok.len() == 2
             && matches!(
                 tok.as_bytes()[1],
@@ -753,7 +753,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
     let support = match tok {
         // VM/runtime flags DREAM applies or deliberately accepts today.
         "+P" | "+Q" | "+S" | "+t" | "+A" | "+e" | "+zdbbl" | "+Bd" | "+Bi" | "+Bc" | "+B"
-        | "+W" | "+K" | "+stbt" | "+sbt" => Supported,
+        | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" => Supported,
         t if is_supported_glued_scheduler_bind_type(t) => Supported,
         t if is_supported_glued_numeric_vm_flag(t) => Supported,
         t if is_supported_filename_encoding_flag(t) => Supported,
@@ -4798,6 +4798,23 @@ fn configure_vm_flags(
             // locale probe, OTP's ERL_FILENAME_UNKNOWN auto resolution.
             dreamvm_bif_file::set_native_name_encoding(None);
             tracing::info!("+fna: filename encoding auto (locale-detected)");
+        }
+        None => {}
+    }
+
+    // +pc latin1|unicode: install the node-wide printable-character range so
+    // `io:printable_range/0` reports it and the `~tp`/`~tP` string-vs-list
+    // heuristic honours it. OTP fixes this once at boot (`erl_init.c`) and
+    // defaults to latin1; with no `+pc` flag the global stays latin1, so plain
+    // `~p` output (logs, crash reports) is byte-for-byte OTP-faithful.
+    match vm_flags.printable_range {
+        Some(dreamvm_config::PrintableRange::Unicode) => {
+            dreamvm_bif_erlang::set_printable_range_unicode(true);
+            tracing::info!("+pc unicode: printable range set to unicode");
+        }
+        Some(dreamvm_config::PrintableRange::Latin1) => {
+            dreamvm_bif_erlang::set_printable_range_unicode(false);
+            tracing::info!("+pc latin1: printable range set to latin1");
         }
         None => {}
     }

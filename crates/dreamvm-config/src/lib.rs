@@ -110,9 +110,9 @@ pub use vm_config::{
     BootConfig, BootMode, BootTable, BreakMode, CliOverrides, CodeTable, ConfigError, CookieMode,
     CrashdumpConfig, CrashdumpFormat, CrashdumpTable, DistConfig, DistTable, DistTlsParams,
     DistTlsVerify, DreamToml, DriverWarning, EnvOverrides, EpmdMode, FilenameEncoding,
-    HealthConfig, HealthTable, LoggingConfig, LoggingTable, SchedulerBindType, SchedulerConfig,
-    SchedulerTable, SecurityConfig, SecurityTable, SyncNodesConfig, VmConfig, VmFlags, resolve,
-    substitute_env_vars,
+    HealthConfig, HealthTable, LoggingConfig, LoggingTable, PrintableRange, SchedulerBindType,
+    SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable, SyncNodesConfig, VmConfig,
+    VmFlags, resolve, substitute_env_vars,
 };
 
 #[cfg(test)]
