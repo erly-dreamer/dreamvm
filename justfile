@@ -167,4 +167,11 @@ acceptance:
     # ref stripped back to creation 0 before any table lookup).
     cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff -- cross_node_alias_send_dream_to_cbeam_matches_otp --ignored --test-threads=1
     cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff -- cross_node_alias_demonitor_matches_cbeam --ignored --test-threads=1
+    # Cross-node exit/2 (DOP_EXIT2) differential vs a real C BEAM peer: NAMED + ALIASED
+    # exit targets, both directions. Exercises the exit-signal From-pid identity
+    # round-trip in the spawn+exit path (the same this-node creation concern the
+    # inbound-normalization fix covers) plus exit(Alias, Reason) routing. OTP 29.0.1
+    # oracle: {exit_named_probe, true, custom_named_reason} / {exit_alias_probe, true,
+    # custom_alias_reason}.
+    cargo test -p dreamvm-acceptance --test cross_node_exit_named_alias_diff -- cross_node_exit_named_alias_matches_cbeam --ignored --test-threads=1
     cargo test -p dreamvm-acceptance --test global_converge -- global_cluster_survives_dist_churn_and_converges_when_gap_closes --ignored --test-threads=1
