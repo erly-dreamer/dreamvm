@@ -1,0 +1,67 @@
+//! Magic-reference payloads -- the opaque program a compiled object hangs off a
+//! real `reference()`.
+//!
+//! OTP's `ets:match_spec_compile/1`, `re:compile/1`, and
+//! `binary:compile_pattern/1` return MAGIC REFERENCES: terms for which
+//! `is_reference/1` is `true`, that order/compare/print as ordinary refs, but
+//! carry a NIF-internal program (a compiled match-spec, a compiled regex, a
+//! compiled Aho-Corasick pattern). OTP implements them as a `_TAG_HEADER_REF`
+//! ref plus an associated magic binary (`erts_mk_magic_ref`,
+//! `erts/emulator/beam/erl_db.c` / `erl_bif_binary.c`).
+//!
+//! DREAM models the association directly: a magic ref is a boxed `Ref` whose
+//! payload also carries an `Arc<dyn Any + Send + Sync>` -- the compiled program.
+//! The ref's `erly_symbols::Ref` identity drives every observable (is_reference,
+//! ordering, hashing, printing, ETF encode); the program rides along, opaque,
+//! and is dropped with the term (lifetime tied to the term, no leak, no global
+//! side table). The consumer BIF downcasts the payload back to its concrete
+//! program type.
+//!
+//! Per ADR 0013 section 3 (magic refs folded into the narrow-`Term` redesign).
+//! The in-term payload slot is chosen over the ADR's alternative `Ref ->
+//! program` side table because it is leak-free (the program frees with the last
+//! magic ref that carries it) and needs no foundation-tier global mutable state.
+//! The one observable the side table would buy -- a compiled program surviving a
+//! `term_to_binary`/`binary_to_term` round-trip on the same node -- requires
+//! custom ETF encoding regardless and is a deep edge case; a round-tripped magic
+//! ref decodes to an ordinary (program-less) ref here.
+
+use std::any::Any;
+use std::fmt;
+use std::sync::Arc;
+
+/// The opaque compiled program a magic reference carries.
+///
+/// A type-erased `Arc` over the concrete program (`CompiledRegex`,
+/// `CompiledPattern`, a compiled match-spec, ...). `Send + Sync` so a magic ref
+/// is as movable across schedulers as any other `Term`. Cloning is an `Arc`
+/// refcount bump; the program frees when the last magic ref carrying it drops.
+#[derive(Clone)]
+pub struct MagicPayload(Arc<dyn Any + Send + Sync>);
+
+impl MagicPayload {
+    /// Wrap a concrete compiled program as an opaque magic payload.
+    pub fn new<T: Any + Send + Sync>(program: Arc<T>) -> Self {
+        Self(program)
+    }
+
+    /// Borrow the program as `&T`, or `None` if it is not a `T`.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+
+    /// Clone out the program's `Arc<T>`, or `None` if it is not a `T`. The clone
+    /// is an `Arc` refcount bump; the returned handle keeps the program alive
+    /// independent of the magic ref it came from.
+    pub fn downcast_arc<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        Arc::clone(&self.0).downcast::<T>().ok()
+    }
+}
+
+impl fmt::Debug for MagicPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The program is opaque (a NIF-internal handle in OTP terms); never try
+        // to render it.
+        f.write_str("MagicPayload(<opaque>)")
+    }
+}

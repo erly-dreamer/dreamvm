@@ -1861,6 +1861,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compiled_magic_ref_n5_conformance() {
+        // N5 (ADR 0013 section 3): the compiled objects from re:compile/1 and
+        // binary:compile_pattern/1 carry MAGIC references -- `is_reference/1`
+        // true for the inner ref -- and still drive their consumer BIFs.
+        //
+        // The fixture `compiled_magic_ref_test:run/0` asserts (all probed
+        // against OTP 29.0.1):
+        //   re:compile(P)  -> {ok, {re_pattern, NSub, U, _, MagicRef}}
+        //     false = is_reference(MP); true = is_reference(element(5, MP));
+        //     re:run(Subj, MP) byte-matches OTP.
+        //   binary:compile_pattern(B)   -> {bm, MagicRef}
+        //   binary:compile_pattern([B]) -> {ac, MagicRef}
+        //     true = is_reference(element(2, CP)); match/matches/split/replace
+        //     all byte-match OTP.
+        //   ets:match_spec_compile(MS) -> MagicRef (the ref itself)
+        //     true = is_reference(MS); ets:match_spec_run byte-matches OTP.
+        // Returns `pass` on all assertions green; badmatch-crashes otherwise.
+        //
+        // Before N5 these returned Resource terms (re/binary), so the inner
+        // is_reference assertions and the OTP tuple shape both diverged.
+        let mut vm = Vm::new();
+        vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+            "compiled_magic_ref_test",
+        ))
+        .expect("compiled_magic_ref_test.beam must load and lower to IR");
+
+        let result = vm
+            .run_scheduled("compiled_magic_ref_test", "run", &[])
+            .expect("compiled_magic_ref_test:run/0 must complete without error");
+
+        assert_eq!(
+            result,
+            atom_term(&vm, "pass"),
+            "compiled_magic_ref_test:run/0 must return `pass`, got: {:?}",
+            result
+        );
+    }
+
     // -----------------------------------------------------------------------
     // G1b: OTP behaviour end-to-end (gen_server start_link/call/cast/stop)
     //

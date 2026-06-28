@@ -62,6 +62,7 @@ pub mod export_registry;
 mod int_fast;
 pub(crate) mod io_format;
 pub mod lifecycle;
+mod magic_ref;
 mod math_mod;
 pub mod msacc;
 mod numeric;

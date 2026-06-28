@@ -141,6 +141,15 @@ pub(crate) enum Boxed {
     Atom(AtomIndex),
     /// An Erlang reference (160-bit id array; OTP boxes refs too).
     Ref(Ref),
+    /// A MAGIC reference: a real `Ref` (is_reference-true, ref-ordered, prints
+    /// as `#Ref<...>`) that ALSO carries an opaque compiled program (ETS
+    /// match-spec, compiled regex, compiled binary pattern). Projects as
+    /// [`ReprView::Ref`] -- indistinguishable from an ordinary ref to every
+    /// consumer except the BIF that recovers its payload via
+    /// `Term::magic_payload`. The `erly_symbols::Ref` identity drives every term
+    /// observable; the payload rides along, opaque, and frees with the term.
+    /// ADR 0013 section 3 (magic refs).
+    MagicRef(Ref, crate::MagicPayload),
     /// A closure (fun term).
     Fun(FunClosure),
     /// A port identifier -- boxed (canonical identity needs the node table).
@@ -894,6 +903,8 @@ fn clone_boxed(b: &Boxed) -> Boxed {
         Boxed::Float(v) => Boxed::Float(*v),
         Boxed::Atom(a) => Boxed::Atom(a.clone()),
         Boxed::Ref(r) => Boxed::Ref(r.clone()),
+        // The `Ref` identity deep-clones; the payload is an `Arc` refcount bump.
+        Boxed::MagicRef(r, p) => Boxed::MagicRef(r.clone(), p.clone()),
         Boxed::Fun(c) => Boxed::Fun(c.clone()),
         Boxed::Port(p) => Boxed::Port(p.clone()),
         Boxed::Resource(r) => Boxed::Resource(r.clone()),
@@ -933,6 +944,10 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
                 Boxed::Float(v) => ReprView::Float(*v),
                 Boxed::Atom(a) => ReprView::Atom(a),
                 Boxed::Ref(r) => ReprView::Ref(r),
+                // A magic ref projects as an ordinary ref: is_reference-true,
+                // ref-ordered, ref-printed. Only `Term::magic_payload` sees the
+                // program.
+                Boxed::MagicRef(r, _) => ReprView::Ref(r),
                 Boxed::Fun(c) => ReprView::Fun(c),
                 Boxed::Port(p) => ReprView::Port(p),
                 Boxed::Resource(r) => ReprView::Resource(r),
@@ -945,6 +960,22 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
                 Boxed::MatchContext(c) => ReprView::MatchContext(c),
             }
         }
+    }
+}
+
+/// Borrow the opaque magic payload of a MAGIC-ref word, or `None` for any other
+/// shape (including an ordinary boxed `Ref`). SAFE: the unsafe deref is internal
+/// and the borrow is tied to `t`'s lifetime.
+pub(crate) fn magic_payload(t: &Term) -> Option<&crate::MagicPayload> {
+    let w = t.raw_word();
+    match classify(w) {
+        // SAFETY: `w` is a live boxed word owned by `t`; the borrow does not
+        // outlive `t`.
+        Tag::Boxed => match unsafe { boxed_ref(w) } {
+            Boxed::MagicRef(_, p) => Some(p),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1144,6 +1175,9 @@ pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
                 Boxed::Float(v) => ReprViewMut::Float(*v),
                 Boxed::Atom(a) => ReprViewMut::Atom(a),
                 Boxed::Ref(r) => ReprViewMut::Ref(r),
+                // A magic ref mutably-projects as an ordinary ref (the payload
+                // is opaque to the projection surface).
+                Boxed::MagicRef(r, _) => ReprViewMut::Ref(r),
                 Boxed::Fun(c) => ReprViewMut::Fun(c),
                 Boxed::Port(p) => ReprViewMut::Port(p),
                 Boxed::Resource(r) => ReprViewMut::Resource(r),
@@ -1181,6 +1215,10 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
                 Boxed::Float(v) => ReprOwned::Float(v),
                 Boxed::Atom(a) => ReprOwned::Atom(a),
                 Boxed::Ref(r) => ReprOwned::Ref(r),
+                // Consuming a magic ref by value yields its ref identity; the
+                // opaque program is dropped (no owned `ReprOwned` arm carries
+                // it -- consumers that need the program use `magic_payload`).
+                Boxed::MagicRef(r, _) => ReprOwned::Ref(r),
                 Boxed::Fun(c) => ReprOwned::Fun(c),
                 Boxed::Port(p) => ReprOwned::Port(p),
                 Boxed::Resource(r) => ReprOwned::Resource(r),

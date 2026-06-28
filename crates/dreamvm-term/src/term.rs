@@ -46,7 +46,7 @@ use crate::bit_binary::{self, BitBinary};
 use crate::match_context::BinaryMatchContext;
 use crate::resource::ResourceRef;
 use crate::tagged::{self, Boxed};
-use crate::{AtomIndex, Pid, Port, Ref, ReprView};
+use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ReprView};
 
 /// Sentinel generation for atoms constructed via `Term::atom()` that bypass
 /// the atom table. The real atom table uses `generation < 0xFFFF` for live
@@ -1288,6 +1288,32 @@ impl Term {
     #[inline]
     pub fn reference(r: Ref) -> Term {
         Term::from_boxed(Boxed::Ref(r))
+    }
+
+    /// Construct a MAGIC reference `Term`: a real `reference()` (is_reference-
+    /// true, ref-ordered, prints as `#Ref<...>`) that ALSO carries an opaque
+    /// compiled `program`.
+    ///
+    /// OTP returns magic refs from `ets:match_spec_compile/1` (the ref itself),
+    /// `re:compile/1` (as `element(5, {re_pattern, ...})`), and
+    /// `binary:compile_pattern/1` (as `element(2, {bm|ac, Ref})`). The consumer
+    /// BIF recovers `program` via [`Term::magic_payload`]; every term observable
+    /// (is_reference, ordering, hashing, printing, ETF) sees only the `Ref`
+    /// identity. ADR 0013 section 3.
+    #[inline]
+    pub fn magic_reference(r: Ref, program: MagicPayload) -> Term {
+        Term::from_boxed(Boxed::MagicRef(r, program))
+    }
+
+    /// Borrow the opaque magic payload if this term is a MAGIC reference.
+    ///
+    /// Returns `None` for an ordinary reference (or any non-reference). A magic
+    /// ref and an ordinary ref are indistinguishable as Erlang values -- both
+    /// are `is_reference/1`-true and order/print identically -- but only a magic
+    /// ref carries a compiled program.
+    #[inline]
+    pub fn magic_payload(&self) -> Option<&MagicPayload> {
+        crate::tagged::magic_payload(self)
     }
 
     /// Construct an atom `Term` directly from an in-VM [`AtomIndex`].

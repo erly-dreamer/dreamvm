@@ -105,6 +105,8 @@ use std::path::PathBuf;
 
 static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
+static COMPILED_MAGIC_REF_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/compiled_magic_ref_test.beam");
 // cprof differential driver: runs the OTP `cprof` profiler (call-count
 // breakpoints via erlang:trace_pattern(_, true, [call_count]) +
 // erlang:trace_info(_, call_count)) over its own go/1 + helper/1 and returns
@@ -1709,6 +1711,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
     match name {
         "arith" => ARITH_BEAM,
         "compare" => COMPARE_BEAM,
+        "compiled_magic_ref_test" => COMPILED_MAGIC_REF_TEST_BEAM,
         "cprof_driver" => CPROF_DRIVER_BEAM,
         "eprof_driver" => EPROF_DRIVER_BEAM,
         "fprof_driver" => FPROF_DRIVER_BEAM,
@@ -2263,6 +2266,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cfg_reload_driver_v2",
         "closure_spawn_runs",
         "compare",
+        "compiled_magic_ref_test",
         "cons_ops_test",
         "conv_bif_oracle",
         "cprof_driver",

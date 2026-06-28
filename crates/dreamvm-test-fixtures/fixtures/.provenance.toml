@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-06-27T17:47:27Z"
-git_commit       = "7c4e3943ebb163cd2a56b8472d4a3f32e1c6f583"
+generated_at     = "2026-06-28T15:10:09Z"
+git_commit       = "43fcff8f43d316dab3099ff328b3403971e1b29b"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -45,6 +45,7 @@ cfg_reload_driver = "9686b68dee120eb4adac070cb6ec6fa130a5eb3dc157569a82e7d8b9912
 cfg_reload_driver_v2 = "0a753eabc275eb77cd796b2c79217701b98f9fe8f3d5ea38480b0c7a15c8817e"
 closure_spawn_runs = "28bcb37c0d1a6abc7c71daa0ba655869fc854a9d881ff77080d419ff2b80bd79"
 compare = "af05f3ccf4222eefe1279f9201c7bd0797a762da5c7f84f75987ed57e44c4ada"
+compiled_magic_ref_test = "7ebed4e90534f9b14de5dbadfece71adaed81ddf1db6262e96ea1c7e4b96b2f0"
 cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7c"
 conv_bif_oracle = "91a2faa94386f526b4ba41d1353743565b49a330e2984f346e2a76c7d94b31f8"
 cprof_driver = "284c16c53da72871f40ed07c0d000de70779e5a89c6c965a296d28128d657d13"

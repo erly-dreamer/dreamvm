@@ -14,9 +14,10 @@
 //!
 //! DREAM uses the `aho-corasick` crate (BurntSushi) for both arms -- the AC
 //! automaton degenerates correctly to a single-pattern scan and the code is
-//! simpler.  The compiled AC state is stored as a `Repr::Resource` (same
-//! `ErasedResource` pattern as `counters.rs`) and the outer tuple keeps the
-//! OTP shape: `{bm, Resource}` for single-pattern, `{ac, Resource}` for multi.
+//! simpler.  The compiled AC state is carried as the opaque program of a MAGIC
+//! reference (so `is_reference/1` is true for it, matching OTP), and the outer
+//! tuple keeps the OTP shape: `{bm, Ref}` for single-pattern, `{ac, Ref}` for
+//! multi.
 //!
 //! Callers that send a raw binary or list of binaries (no pre-compilation) are
 //! handled inline by building a throw-away automaton on each call -- the same
@@ -25,14 +26,13 @@
 //! OTP source: `lib/stdlib/src/binary.erl`,
 //! `erts/emulator/beam/erl_bif_binary.c`.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use num_bigint::{BigInt as NumBigInt, Sign};
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, ReprOwned, ReprView, ResourceRef, Term};
+use dreamvm_term::{MagicPayload, ReprOwned, ReprView, Term};
 
 fn atom_named(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
@@ -44,13 +44,14 @@ fn atom_named(s: &str) -> Term {
 
 /// An Aho-Corasick automaton compiled from one or more byte patterns.
 ///
-/// Stored as a `Repr::Resource` inside the `{bm, _}` / `{ac, _}` tuple that
-/// `binary:compile_pattern/1` returns.  Both the single- and multi-pattern
-/// arms use the same resource type; the AC automaton handles 1-pattern input
-/// correctly.
+/// Carried as the opaque program of the MAGIC reference inside the `{bm, Ref}` /
+/// `{ac, Ref}` tuple that `binary:compile_pattern/1` returns (matching OTP,
+/// where `element(2, cp())` is a magic ref -- `is_reference/1`-true).  Both the
+/// single- and multi-pattern arms use the same type; the AC automaton handles
+/// 1-pattern input correctly.
 ///
-/// The OTP resource (a `Binary *` wrapping a `BMData` or `ACTrie`) is never
-/// serialisable; `ResourceRef` is likewise opaque to ETF.
+/// The OTP magic binary (a `Binary *` wrapping a `BMData` or `ACTrie`) is never
+/// serialisable; the [`MagicPayload`] is likewise opaque to ETF.
 ///
 /// OTP reference: `erts/emulator/beam/erl_bif_binary.c` `create_bmdata`
 /// (~line 879) and `create_acdata` (~line 700).
@@ -85,12 +86,6 @@ impl CompiledPattern {
         Some(Arc::new(Self { ac, pat_lens }))
     }
 
-    /// Wrap in a `ResourceRef` for storage in `Repr::Resource`.
-    fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
-        let erased: Arc<dyn ErasedResource> = self;
-        ResourceRef::from_erased(erased, std::any::type_name::<CompiledPattern>())
-    }
-
     /// Find matches in `haystack`, returning `(start, length)` pairs.
     ///
     /// When `global` is `false`, stops after the first match.
@@ -107,32 +102,18 @@ impl CompiledPattern {
     }
 }
 
-impl ErasedResource for CompiledPattern {
-    fn is_closed(&self) -> bool {
-        false // memory-only; no OS resource
-    }
-
-    fn force_close(&self) {} // no-op
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
 // ---------------------------------------------------------------------------
 // PatternArg -- parsed pattern argument
 // ---------------------------------------------------------------------------
 
-/// A parsed pattern argument: either raw byte vecs or a cloned `ResourceRef`
-/// pointing to a pre-compiled `CompiledPattern`.
+/// A parsed pattern argument: either raw byte vecs or an `Arc` to a pre-compiled
+/// `CompiledPattern` recovered from a magic ref's payload.
 ///
-/// `ResourceRef` is used rather than `Arc<CompiledPattern>` because stable
-/// Rust provides no safe path from `&T` back to `Arc<T>`.  The `ResourceRef`
-/// keeps the Arc alive for the duration of the BIF call; we downcast at match
-/// sites via `as_erased_any`.
+/// The `Arc` clone (a refcount bump) keeps the compiled automaton alive for the
+/// duration of the BIF call, independent of the magic-ref term it came from.
 enum PatternArg {
     Raw(Vec<Vec<u8>>),
-    Compiled(ResourceRef),
+    Compiled(Arc<CompiledPattern>),
 }
 
 /// Parse a `pattern` BIF argument into a `PatternArg`.
@@ -140,7 +121,8 @@ enum PatternArg {
 /// Accepts:
 /// - A single `binary()`.
 /// - A proper list of `binary()` elements.
-/// - A `{bm, Resource}` or `{ac, Resource}` compiled-pattern tuple.
+/// - A `{bm, Ref}` or `{ac, Ref}` compiled-pattern tuple whose second element is
+///   a magic ref carrying a [`CompiledPattern`].
 ///
 /// Returns `None` on any shape mismatch (callers raise `badarg`).
 ///
@@ -158,13 +140,12 @@ fn parse_pattern(pattern: &Term) -> Option<PatternArg> {
             if tag != "bm" && tag != "ac" {
                 return None;
             }
-            let ReprView::Resource(res) = items[1].view() else {
-                return None;
-            };
-            if res.type_name() != std::any::type_name::<CompiledPattern>() {
-                return None;
-            }
-            Some(PatternArg::Compiled((*res).clone()))
+            // The second element is a magic ref whose payload is the compiled
+            // automaton (OTP: `is_reference(element(2, cp()))` is true).
+            let cp = items[1]
+                .magic_payload()?
+                .downcast_arc::<CompiledPattern>()?;
+            Some(PatternArg::Compiled(cp))
         }
         _ => None,
     }
@@ -226,13 +207,7 @@ fn find_matches(haystack: &[u8], arg: &PatternArg, global: bool) -> Vec<(usize, 
                 None => Vec::new(),
             }
         }
-        PatternArg::Compiled(res) => {
-            let cp = res
-                .as_erased_any()
-                .downcast_ref::<CompiledPattern>()
-                .expect("ResourceRef type_name checked at parse_pattern");
-            cp.find_matches(haystack, global)
-        }
+        PatternArg::Compiled(cp) => cp.find_matches(haystack, global),
     }
 }
 
@@ -262,8 +237,10 @@ fn build_list(parts: Vec<Term>) -> Term {
 
 /// `binary:compile_pattern(Pattern) -> cp()`.
 ///
-/// Returns `{bm, Resource}` for a single binary (or single-element list) or
-/// `{ac, Resource}` for a multi-element list, matching OTP's `cp()` shape.
+/// Returns `{bm, Ref}` for a single binary (or single-element list) or
+/// `{ac, Ref}` for a multi-element list, matching OTP's `cp()` shape -- where
+/// the second element is a MAGIC reference (`is_reference/1`-true) carrying the
+/// compiled automaton.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_compile_pattern_1` (~line 1103) + `do_binary_match_compile`
@@ -273,10 +250,9 @@ pub fn bif_binary_compile_pattern_1(pattern: Term) -> Result<Term, Exception> {
     let (tag, raw_pats) = normalise_compile_pattern_arg(&pattern)?;
     let slices: Vec<&[u8]> = raw_pats.iter().map(|p| p.as_slice()).collect();
     let cp = CompiledPattern::build(&slices).ok_or_else(Exception::badarg_no_interner)?;
-    let resource_ref = cp.into_resource_ref();
     Ok(Term::tuple(vec![
         atom_named(tag),
-        Term::resource(resource_ref),
+        crate::magic_ref::mint_magic_ref(MagicPayload::new(cp)),
     ]))
 }
 
@@ -1483,7 +1459,7 @@ mod tests {
     // compile_pattern/1 -- shape tests
     // -----------------------------------------------------------------------
 
-    /// Single binary -> `{bm, Resource}`.
+    /// Single binary -> `{bm, MagicRef}` (`is_reference(element(2, cp))` true).
     ///
     /// OTP: `binary:compile_pattern(<<"rain">>)` -> `{bm, #Ref<...>}`.
     /// `erl_bif_binary.c` `do_binary_match_compile` ~line 1067: single binary
@@ -1496,10 +1472,13 @@ mod tests {
         };
         assert_eq!(items.len(), 2);
         assert_eq!(items[0], atom_named("bm"));
-        assert!(matches!(items[1].view(), ReprView::Resource(_)));
+        assert!(
+            items[1].is_reference(),
+            "cp() element 2 must be a reference"
+        );
     }
 
-    /// Multi-pattern list -> `{ac, Resource}`.
+    /// Multi-pattern list -> `{ac, MagicRef}` (`is_reference(element(2, cp))`).
     ///
     /// OTP: `binary:compile_pattern([<<"foo">>, <<"bar">>])` -> `{ac, #Ref<...>}`.
     /// `erl_bif_binary.c` ~line 1095: list of N>1 binaries takes the AC path.
@@ -1511,7 +1490,10 @@ mod tests {
             panic!("expected tuple");
         };
         assert_eq!(items[0], atom_named("ac"));
-        assert!(matches!(items[1].view(), ReprView::Resource(_)));
+        assert!(
+            items[1].is_reference(),
+            "cp() element 2 must be a reference"
+        );
     }
 
     /// Empty binary pattern is badarg.

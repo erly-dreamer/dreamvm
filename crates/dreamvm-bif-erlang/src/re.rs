@@ -90,14 +90,18 @@
 //!   (a defined value rather than an internal crash); numeric refs in
 //!   replacements behave identically to OTP.
 //!
-//! Compiled patterns are stored as a `Repr::Resource` wrapping a
-//! [`CompiledRegex`] (`Arc<Regex>`). OTP's MP shape is a 5-tuple
-//! `{re_pattern, _, _, _, BinaryBlob}`; DREAM uses a resource because the
-//! compiled regex has no faithful Erlang-term representation and would
-//! need to be re-compiled on every use otherwise. Callers that pattern-
-//! match the OTP MP shape (rare; mostly internal to `re.erl`) would not
-//! work, but `Elixir.Regex` and `Elixir.Logger.Formatter` treat the MP
-//! as opaque.
+//! Compiled patterns match OTP's `mp()` shape: the 5-tuple
+//! `{re_pattern, NumSubpatterns, Unicode, _, MagicRef}` where the 5th element
+//! is a MAGIC reference (`is_reference/1`-true, ref-ordered) carrying the
+//! compiled [`CompiledRegex`] (`Arc<Regex>`) as its opaque program. OTP holds a
+//! PCRE2 magic binary there; DREAM holds the Rust engine. A caller that
+//! pattern-matches `is_tuple(MP) andalso element(1, MP) == re_pattern` (e.g.
+//! `Elixir.Regex.safe_run/3`) sees the expected shape, and `is_reference(
+//! element(5, MP))` is true, as in OTP. The compiled engine has no faithful
+//! Erlang-term encoding, so a `term_to_binary`/`binary_to_term` round-trip
+//! demotes the magic ref to an ordinary (program-less) ref -- a documented
+//! residual (ADR 0013 section 3); the live, un-round-tripped MP drives every
+//! consumer.
 //!
 //! ## Option coverage (OTP 29 / `erl_bif_re.c` lines 446-532)
 //!
@@ -159,14 +163,14 @@
 //! time). An already-compiled MP created via other means would not carry
 //! the convention in the resource, so these only fire on new compilations.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, ReprOwned, ReprView, ResourceRef, Term};
+use dreamvm_term::{MagicPayload, ReprOwned, ReprView, Term};
 use fancy_regex::{Captures, Match, Regex};
 
-/// Compiled-regex resource backing `Repr::Resource` for `re:compile/2` output.
+/// Compiled-regex program carried by the MAGIC reference at `element(5, MP)` of
+/// `re:compile/2`'s `{re_pattern, ...}` output.
 struct CompiledRegex {
     regex: Regex,
 }
@@ -175,47 +179,32 @@ impl CompiledRegex {
     fn new(regex: Regex) -> Arc<Self> {
         Arc::new(Self { regex })
     }
-
-    fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
-        let erased: Arc<dyn ErasedResource> = self;
-        ResourceRef::from_erased(erased, std::any::type_name::<CompiledRegex>())
-    }
 }
 
-impl ErasedResource for CompiledRegex {
-    fn is_closed(&self) -> bool {
-        false
-    }
-    fn force_close(&self) {}
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// Borrow the compiled regex inside a `Repr::Resource(CompiledRegex)` term.
+/// Borrow the compiled regex inside an OTP `mp()` term -- the
+/// `{re_pattern, NSub, Unicode, _, MagicRef}` 5-tuple `re:compile/2` returns,
+/// whose `element(5)` is a MAGIC reference carrying a [`CompiledRegex`].
 ///
-/// Returns `None` if `term` is not a CompiledRegex resource. The borrow is
+/// Returns `None` if `term` is not such a tuple (e.g. a raw string/binary
+/// pattern, handled by the run-side compile-on-the-fly path). The borrow is
 /// tied to `term`'s lifetime; no `Arc` clone or Regex clone is needed -- the
 /// caller's stack frame keeps `term` alive for the duration of the helper
-/// call.
-///
-/// Iter-54 (post-iter-52 issues queue): the previous shape returned
-/// `Arc<CompiledRegex>` via a `regex::Regex` clone per call -- cheap (regex
-/// crate's internal `Arc`) but not free. The closure form below skips the
-/// clone entirely. Hot path: a `Logger.Formatter`-style pre-compiled MP
-/// invoked once per log call.
+/// call. Hot path: a `Logger.Formatter`-style pre-compiled MP invoked once per
+/// log call.
 fn with_regex<F, R>(term: &Term, f: F) -> Option<R>
 where
     F: FnOnce(&Regex) -> R,
 {
-    let ReprView::Resource(res) = term.view() else {
+    let ReprView::Tuple(elems) = term.view() else {
         return None;
     };
-    if res.type_name() != std::any::type_name::<CompiledRegex>() {
+    if elems.len() != 5 {
         return None;
     }
-    let any_ref: &dyn Any = res.as_erased_any();
-    let cr = any_ref.downcast_ref::<CompiledRegex>()?;
+    if !matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "re_pattern") {
+        return None;
+    }
+    let cr = elems[4].magic_payload()?.downcast_ref::<CompiledRegex>()?;
     Some(f(&cr.regex))
 }
 
@@ -1531,7 +1520,23 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
                 ]);
                 return Ok(ok_tuple(exported));
             }
-            let mp = Term::resource(CompiledRegex::new(re).into_resource_ref());
+            // OTP's `mp()` is the 5-tuple `{re_pattern, NumSubpatterns, Unicode,
+            // _, MagicRef}` (probed OTP 29.0.1: `(a)(b)c` -> `{re_pattern,2,0,0,
+            // #Ref<...>}`, `[unicode]` -> `{re_pattern,0,1,0,#Ref<...>}`).
+            // `NumSubpatterns` is the capture-group count (excluding group 0);
+            // the 4th field is 0 in every probed case. The 5th element is a
+            // MAGIC reference (`is_reference/1`-true) carrying the compiled
+            // engine; OTP holds the PCRE2 magic binary there.
+            let nsub = re.captures_len().saturating_sub(1) as i64;
+            let unicode = i64::from(flags.unicode);
+            let magic = crate::magic_ref::mint_magic_ref(MagicPayload::new(CompiledRegex::new(re)));
+            let mp = Term::tuple(vec![
+                atom_named("re_pattern"),
+                Term::int(nsub),
+                Term::int(unicode),
+                Term::int(0),
+                magic,
+            ]);
             Ok(ok_tuple(mp))
         }
         Err(e) => Ok(error_tuple(compile_error_reason(&e))),
@@ -1711,9 +1716,9 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     let search_bytes: &[u8] = &subject_bytes[opts.offset..];
     let subj = Subject::decode_at(search_bytes, opts.offset);
 
-    // Path A: `re` is a compiled MP (Resource). Use the regex by borrow --
-    // no Arc/Regex clone needed. This is the hot path (a pre-compiled MP
-    // invoked once per log call).
+    // Path A: `re` is a compiled MP (the `{re_pattern, ...}` 5-tuple whose
+    // element 5 is a magic ref). Use the regex by borrow -- no Arc/Regex clone
+    // needed. This is the hot path (a pre-compiled MP invoked once per log call).
     if let Some(result) = with_regex(re, |rgx| run_with_regex(rgx, &subj, &opts)) {
         return Ok(result);
     }
@@ -3034,6 +3039,24 @@ mod tests {
     fn ok_tag() -> &'static str {
         "ok"
     }
+    /// Assert `mp` is OTP's `mp()` shape: the `{re_pattern, NSub, U, _, MagicRef}`
+    /// 5-tuple whose element 5 is a (magic) reference -- `is_reference/1`-true,
+    /// exactly as OTP 29.0.1.
+    fn assert_mp_shape(mp: &Term) {
+        match mp.view() {
+            ReprView::Tuple(t) if t.len() == 5 => {
+                assert!(
+                    matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "re_pattern"),
+                    "MP head must be re_pattern, got {mp:?}"
+                );
+                assert!(
+                    t[4].is_reference(),
+                    "MP element 5 must be a (magic) reference, got {mp:?}"
+                );
+            }
+            other => panic!("expected re_pattern 5-tuple MP, got {other:?}"),
+        }
+    }
 
     #[test]
     fn compile_simple_pattern_returns_ok_mp() {
@@ -3043,7 +3066,7 @@ mod tests {
                 assert!(
                     matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == ok_tag())
                 );
-                assert!(matches!(elems[1].view(), ReprView::Resource(_)));
+                assert_mp_shape(&elems[1]);
             }
             _ => panic!("expected {{ok, MP}}, got {:?}", r),
         }
@@ -3385,7 +3408,7 @@ mod tests {
                 assert!(
                     matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == ok_tag())
                 );
-                assert!(matches!(elems[1].view(), ReprView::Resource(_)));
+                assert_mp_shape(&elems[1]);
             }
             _ => panic!("expected {{ok, MP}}, got {:?}", r),
         }
@@ -3572,7 +3595,7 @@ mod tests {
             bin("placeholder-encoded-blob"),
         ]);
         let mp = bif_re_import_1_inner(exported).unwrap();
-        assert!(matches!(mp.view(), ReprView::Resource(_)));
+        assert_mp_shape(&mp);
         // Confirm the resource is a usable, real (matching) regex.
         let r = bif_re_run_2_inner(bin("say hello world"), mp).unwrap();
         match r.view() {
@@ -4287,7 +4310,7 @@ mod tests {
                     "expected {{ok, MP}}, got {:?}",
                     r
                 );
-                assert!(matches!(elems[1].view(), ReprView::Resource(_)));
+                assert_mp_shape(&elems[1]);
             }
             _ => panic!("expected {{ok, MP}}, got {:?}", r),
         }

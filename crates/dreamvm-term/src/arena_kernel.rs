@@ -249,6 +249,7 @@ pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term
         | Boxed::Float(_)
         | Boxed::Atom(_)
         | Boxed::Ref(_)
+        | Boxed::MagicRef(..)
         | Boxed::Port(_)
         | Boxed::Resource(_)
         | Boxed::Pid(_)
