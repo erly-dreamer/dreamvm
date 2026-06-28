@@ -1075,11 +1075,26 @@ Items the design deliberately does NOT own (kept here):
 > v0.6-IN for `runnable_procs`/`scheduler`/`exclusive` emission). Fix
 > locations below.
 
-- **`{busy_port, true}` + `{busy_dist_port, true}` live trigger.** The
-  `system_monitor` option + message shape exist; what remains is the
-  actual back-pressure instrumentation on the port + dist send paths
-  (DREAM has no port back-pressure today, so the signal never fires).
-  The live trigger pairs with ADR-0014 dist work.
+- **(v0.7) `{busy_port, true}` + `{busy_dist_port, true}` live trigger.** The
+  `system_monitor` option round-trips and the message shape is pinned + already
+  OTP-29-correct (a 4-tuple `{monitor, SusPid, busy_(dist_)port, Port}` with a BARE
+  port term -- OTP 29 dropped the old `{Node, Port}` dist form; `build_busy_port_
+  monitor_msg`, `dreamvm-sched/.../helpers.rs`, already builds the bare form). The
+  trigger itself is ~5% of the work; it only means anything atop a port-output-queue
+  back-pressure SUBSTRATE that DREAM does not have: `port_command` writes
+  synchronously to the host fd (no sized output queue -- `busy_limits_*` are parsed-
+  then-discarded, `port_info(queue_size)` reads 0), and there is no busy-port flag /
+  per-port suspend list / suspend-sender-on-busy / resume-on-drain (the only VM
+  suspend is the `erlang:suspend_process/2` debugger BIF, not port flow-control). Per
+  OTP: byte-size watermark hysteresis (`erl_port_task.c`) + `erts_save_suspend_
+  process_on_port` (`io.c`) for ports; `dep->qsize` vs `erts_dist_buf_busy_limit`
+  (1 MB, `+zdbbl`) for dist (`dist.c`). DESCOPED to v0.7: this is flow-control / perf-
+  shaping (a new scheduler suspend/resume axis) + brushes the scheduler suspend path,
+  belongs with v0.7 perf/scheduler/io_uring -- NOT v0.6 OTP-fidelity. Honestly
+  degraded today (no badarg, no silent wrong answer; the rare monitor message just
+  never fires), so v0.6's bar is met. 5-chunk plan: port queue+watermark -> busy
+  flag+suspend/resume -> busy_port trigger+diff -> dist qsize back-pressure -> busy_
+  dist_port trigger+diff.
 - **`system_profile` residual emitters + async dispatch.** `runnable_procs` is
   correct: an edge-triggered `{profile,Pid,active|inactive,Mfa,Ts}` fires on a TRUE
   runnable<->non-runnable transition (a reduction-budget yield stays runnable and
