@@ -38,7 +38,13 @@
 //! version; the reader's accepted-version check is the single gate.
 
 use std::io::{Read, Write};
+use std::str::FromStr;
 
+use erly_crashdump::{
+    CrashDumpHeader, DistributionSummary, EtsTableEntry, LoadedModuleEntry, LoadedModulesSummary,
+    MfaArgs, MfaArgsKind, ProcessEntry, ProcessState, SchedulerInfo as ErlySchedulerInfo,
+};
+use erly_symbols::{Atom, NodeName, Pid};
 use serde::{Deserialize, Serialize};
 
 use crate::event::LogEvent;
@@ -367,202 +373,285 @@ pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
 /// Emit a [`CrashDump`] in the OTP-faithful text format understood by
 /// `crashdump_viewer:start/1` and `:recon` dump tools.
 ///
-/// ## Why this is hand-rolled and not delegated to `erly-crashdump-encode`
+/// ## The text format is the encoder's, not a hand-rolled duplicate
 ///
-/// `erly-crashdump-encode` is the OTP `erl_crash.dump` text-format encoder
-/// (`erly_crashdump_encode::encode(&erly_crashdump::CrashDump<'_>) -> String`).
-/// The intent of Chunk 3 was to delegate this emitter to it. That delegation
-/// is blocked by an erly-side API wall, not by a DREAM-side modelling gap:
+/// `erly_crashdump_encode::encode(&erly_crashdump::CrashDump<'_>) -> String`
+/// is the OTP `erl_crash.dump` text-format encoder, cited line-by-line to the
+/// emulator's writer (`erl_crash_dump.c`, `break.c`, `erl_db.c`, `io.c`,
+/// `dist.c`). This function maps DREAM's owned [`CrashDump`] model into the
+/// encoder's input via the producer builder
+/// ([`erly_crashdump::CrashDump::builder`]) and hands it to `encode`, so the
+/// format lives in exactly one place. The encoder owns section ordering, the
+/// mandatory `=memory` / `=loaded_modules` / `=atoms` frames, and the `=end`
+/// terminator.
 ///
-/// `erly_crashdump::CrashDump<'a>` -- the encoder's *input* type -- has **no
-/// public constructor**. It is the *output* of `erly_crashdump::from_bytes`
-/// (the reader), carries `pub(crate)` internal fields (`atom_hints`,
-/// `local_node_atom`, `truncated`, `parse_warnings`, ...), and the encode
-/// crate's own round-trip tests obtain one only by parsing existing dump text
-/// first. A producer (DREAM) cannot build that value from its owned
-/// [`CrashDump`] model: there is no struct literal we are allowed to write and
-/// no builder to call.
+/// Earlier this emitter was hand-rolled because the encoder's input type had
+/// no public constructor (it was only the *output* of `from_bytes`, the
+/// reader). The erly-side producer builder closed that gap: a live VM holds
+/// structured state, not dump bytes, and the builder fills the parse-only
+/// bookkeeping with empty defaults so the encoder consumes a producer-built
+/// value unchanged.
 ///
-/// Two workarounds were considered and rejected:
+/// ## Section mapping (DREAM model -> erly builder)
 ///
-/// - **Serde-deserialize into the opaque type** (the type derives serde and
-///   the private fields are not `#[serde(skip)]`). This would couple DREAM to
-///   erly-crashdump's *private* wire shape -- an internal refactor of those
-///   `pub(crate)` fields would silently break DREAM's emitter. A worse
-///   coupling than this hand-rolled emitter; rejected.
-/// - **An erly-side public constructor / builder.** The correct fix, but a
-///   cross-repo change to a path-dependency consumed live by every concurrent
-///   DREAM build -- out of this chunk's blast radius. Tracked in the backlog
-///   as the unblocking step; see `docs/crates/dreamvm-logging.md`.
+/// - General info -> [`CrashDumpHeader`] (`dump_version` pinned to `0.5`,
+///   `triggering_thread` to `scheduler:1` -- DREAM runs a single scheduler
+///   loop and has no taint tracking, so `taints` is `None`).
+/// - [`CrashDump::processes`] -> [`ProcessEntry`] (`.processes`).
+/// - [`CrashDump::modules`] -> [`LoadedModulesSummary`] (`.loaded_modules`).
+/// - [`CrashDump::ets_tables`] -> [`EtsTableEntry`] (`.ets_tables`).
+/// - [`CrashDump::schedulers`] -> [`ErlySchedulerInfo`] (`.schedulers`).
+/// - [`CrashDump::node`] -> [`DistributionSummary`] (`.distribution`);
+///   absent node maps to `=no_distribution`.
+/// - [`CrashDump::atom_count`] -> `header.atom_count` (DREAM holds the count,
+///   not the atom-name list, so the `=atoms` body stays empty).
 ///
-/// So this hand-rolled emitter stays canonical. It already produces output
-/// that round-trips through `erly_crashdump::from_bytes` (the *reader*) -- the
-/// `erly_roundtrip` tests below prove that, and the
-/// `fence::emit_text_matches_encoder_via_reader` fence proves DREAM's text is
-/// field-equivalent to what `erly_crashdump_encode::encode` produces for the
-/// same logical dump (compared after a reader round-trip, since the encoder's
-/// input cannot be constructed directly). The
-/// `fence::encoder_consumability_gap` test documents the API wall so the gap
-/// is discoverable from the test suite.
-///
-/// ## Format reference
-///
-/// The text format is line-oriented with `=section_name[:id]` headers.
-/// Field names and value formats are taken directly from:
-///
-/// - `erts/emulator/beam/erl_crash_dump.c` -- the top-level writer
-///   (`do_crash_dump`, lines ~560-693: header, Slogan, System version,
-///   Taints, Atoms, Calling Thread).
-/// - `erts/emulator/beam/break.c` -- `print_process_info` (the `=proc:Pid`
-///   section, lines ~247-430): State, Name, Spawned as, Current call,
-///   Message queue length, Reductions, Stack+heap, OldHeap, Memory fields;
-///   and the module loop (lines ~518-560): `=mod:name`, Current size,
-///   Old size.
-/// - `lib/observer/src/crashdump_viewer.erl` -- the consumer; its
-///   `tag_to_atom/1` clause list (lines ~3293-3329) is the authoritative
-///   set of recognised section headers. `tag_to_atom("end") -> ?ende` means
-///   the file terminator written to disk is the literal text `=end\n`.
-///
-/// ## What is emitted vs omitted
-///
-/// Only the sections that can be populated from the DREAM [`CrashDump`]
-/// model are emitted:
-///
-/// - File header (`=erl_crash_dump:0.5`, timestamp, Slogan, System version,
-///   Taints, Atoms).
-/// - `=proc:<Pid>` per process in [`CrashDump::processes`].
-/// - `=mod:<name>` per module in [`CrashDump::modules`].
-/// - `=end` terminator.
-///
-/// Sections not yet in the DREAM model (memory, schedulers, ETS, distribution)
-/// are deliberately absent rather than fabricated; `crashdump_viewer` treats
-/// missing optional sections as empty, not as an error.
-///
-/// ## Calling Thread line
-///
-/// OTP prints `Calling Thread: scheduler:N` or a thread name. DREAM does not
-/// have a calling-thread concept in the dump model, so the line is omitted.
-/// `crashdump_viewer` does not require it.
+/// Identity fields DREAM stores as strings (pids, registered names, node
+/// names) are parsed back into the typed `erly_symbols` forms; an entry whose
+/// identity does not parse is dropped rather than fabricated. [`CrashDump`]'s
+/// `recent_log` has no OTP `erl_crash.dump` section (its analogue is the SASL
+/// log on disk) and is not emitted here -- it is carried in the CBOR dump and
+/// rendered by `dream crashdump`.
 ///
 /// ## Any I/O error is returned as a `String`
 ///
 /// The same error-as-string convention as [`write_crashdump`], keeping the
 /// fatal-fault path allocation-light and panic-free.
 pub fn emit_text<W: Write>(dump: &CrashDump, w: &mut W) -> Result<(), String> {
-    macro_rules! wln {
-        ($($arg:tt)*) => {
-            writeln!(w, $($arg)*).map_err(|e| format!("crashdump text write failed: {e}"))?
-        };
-    }
-
-    // --- Header ---
-    // OTP: `erl_crash_dump.c::do_crash_dump`, line ~566:
-    //   erts_cbprintf(to, to_arg, "=erl_crash_dump:0.5\n%s", ctime(&now));
-    // We emit a fixed DREAM-compatible timestamp from the stored `created`
-    // field rather than calling ctime(3); the viewer accepts any string on
-    // the second line.
-    wln!("=erl_crash_dump:0.5");
-    wln!("{}", dump.created);
-    // OTP: `erts_cbprintf(to, to_arg, "Slogan: ");` then the reason string.
-    wln!("Slogan: {}", dump.slogan);
-    // OTP: `erts_cbprintf(to, to_arg, "System version: ");` then
-    // `erts_print_system_version` (the emulator version string).
-    wln!("System version: {}", dump.system_version);
-    // OTP: `erts_cbprintf(to, to_arg, "Taints: ");` followed by a list of
-    // tainted modules.  DREAM has no taint tracking; emit an empty line to
-    // satisfy the parser.
-    wln!("Taints: ");
-    // OTP: `erts_cbprintf(to, to_arg, "Atoms: %d\n", atom_table_size());`
-    // Always emit: erly-crashdump treats this as a mandatory field.  When the
-    // atom count is not known at capture time, emit 0; the reader validates
-    // the integer shape, not the accuracy of the count.
-    wln!("Atoms: {}", dump.atom_count.unwrap_or(0));
-    // OTP: `erts_cbprintf(to, to_arg, "Calling Thread: ");` + the scheduler id
-    // or thread name.  `break.c` writes `scheduler:N` for emulator threads.
-    // erly-crashdump parses this as a mandatory header field
-    // (`parse/header.rs::parse_header`).  DREAM uses a single-threaded
-    // scheduler loop; emit `scheduler:1` as the canonical value.  The
-    // `crashdump_viewer` OTP tool does not require this field, but
-    // erly-crashdump does -- so we emit it unconditionally to satisfy both.
-    wln!("Calling Thread: scheduler:1");
-
-    // --- Per-process sections ---
-    // OTP: `break.c::print_process_info`, called from `erts_deep_process_dump`.
-    //   erts_print(to, to_arg, "=proc:%T\n", p->common.id);
-    //   erts_print(to, to_arg, "State: "); ...
-    //   erts_print(to, to_arg, "Name: %T\n", ...);
-    //   erts_print(to, to_arg, "Spawned as: %T:%T/%bpu\n", ...);
-    //   erts_print(to, to_arg, "Current call: %T:%T/%bpu\n", ...);
-    //   erts_print(to, to_arg, "Message queue length: %d\n", len);
-    //   erts_print(to, to_arg, "Reductions: %beu\n", p->reds);
-    //   erts_print(to, to_arg, "Stack+heap: %beu\n", p->heap_sz);
-    //   erts_print(to, to_arg, "OldHeap: %bpu\n", ...);
-    //   erts_print(to, to_arg, "Memory: %beu\n", erts_process_memory(...));
-    for proc in &dump.processes {
-        wln!("=proc:{}", proc.pid);
-        wln!("State: {}", proc.state);
-        if let Some(ref name) = proc.registered_name {
-            wln!("Name: {name}");
-        }
-        if let Some(ref mfa) = proc.spawned_as {
-            wln!("Spawned as: {mfa}");
-        }
-        if let Some(ref mfa) = proc.current_function {
-            wln!("Current call: {mfa}");
-        }
-        if let Some(mql) = proc.message_queue_len {
-            wln!("Message queue length: {mql}");
-        }
-        if let Some(reds) = proc.reductions {
-            wln!("Reductions: {reds}");
-        }
-        if let Some(words) = proc.stack_heap_words {
-            wln!("Stack+heap: {words}");
-            // OTP emits OldHeap as a separate field (old generation size);
-            // DREAM's model does not distinguish generations -- emit 0 so the
-            // viewer parses a valid integer and does not skip the section.
-            wln!("OldHeap: 0");
-        }
-    }
-
-    // --- Per-module sections ---
-    // OTP: `break.c`, the module loop (~line 521):
-    //   erts_print(to, to_arg, "=mod:");
-    //   erts_print(to, to_arg, "%T", make_atom(modp->module));
-    //   erts_print(to, to_arg, "\n");
-    //   erts_print(to, to_arg, "Current size: %d\n", code_size(&modp->curr));
-    //   // if old code:
-    //   erts_print(to, to_arg, "Old size: %d\n", code_size(&modp->old));
-    for module in &dump.modules {
-        wln!("=mod:{}", module.name);
-        if let Some(sz) = module.current_size_bytes {
-            wln!("Current size: {sz}");
-        }
-        if let Some(old_sz) = module.old_size_bytes {
-            wln!("Old size: {old_sz}");
-        }
-    }
-
-    // --- Terminator ---
-    // OTP: `erl_crash_dump.c::do_crash_dump` line ~693:
-    //   erts_cbprintf(to, to_arg, "=end\n");
-    // `crashdump_viewer.erl` tag_to_atom("end") -> ?ende (line ~3302); the
-    // `?ende` macro is the Erlang atom `ende` -- the *atom name* used
-    // internally. The *text written to the file* is the literal `=end\n`.
-    wln!("=end");
-
-    Ok(())
+    let text = render_otp_text(dump);
+    w.write_all(text.as_bytes())
+        .map_err(|e| format!("crashdump text write failed: {e}"))
 }
 
-/// Convenience: emit the OTP text crashdump to a `Vec<u8>` and return it.
+/// Convenience: render the OTP text crashdump to an owned `String`.
 ///
 /// Useful for tests and for callers that need the text in memory before
 /// writing to disk (e.g. to check the budget before flushing).
 pub fn crashdump_to_text(dump: &CrashDump) -> String {
-    let mut buf = Vec::new();
-    // emit_text only fails on I/O; Vec<u8> never fails I/O.
-    emit_text(dump, &mut buf).expect("emit_text into Vec cannot fail");
-    String::from_utf8(buf).expect("OTP text dump is always valid UTF-8")
+    render_otp_text(dump)
+}
+
+/// Map DREAM's owned [`CrashDump`] into the erly producer builder and encode
+/// it to the OTP text format.
+///
+/// The borrowed `&'a str` fields of [`EtsTableEntry`] (the table type) are
+/// backed by `ets_types`, an owned `Vec<String>` that outlives the
+/// `encode` call: the built `erly_crashdump::CrashDump` and `ets_types` share
+/// this function's scope, so the borrow is valid for the whole encode.
+fn render_otp_text(dump: &CrashDump) -> String {
+    // Owned backing for the borrowed `&'a str` table-type field. The encoded
+    // string is produced before this Vec drops, so the borrow holds.
+    let ets_types: Vec<String> = dump
+        .ets_tables
+        .iter()
+        .map(|t| t.table_type.clone())
+        .collect();
+
+    let header = CrashDumpHeader {
+        // OTP's current crash-dump format version; `crashdump_viewer`
+        // accepts up to 0.5 (erl_crash_dump.c:566).
+        dump_version: "0.5".to_string(),
+        created: dump.created.clone(),
+        slogan: dump.slogan.clone(),
+        system_version: dump.system_version.clone(),
+        // The header carries a u32 count; DREAM's optional u64 saturates.
+        atom_count: dump
+            .atom_count
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+            .unwrap_or(0),
+        // DREAM runs a single scheduler loop (break.c writes `scheduler:N`).
+        triggering_thread: "scheduler:1".to_string(),
+        // DREAM has no NIF/driver taint tracking; the line is absent.
+        taints: None,
+    };
+
+    let processes: Vec<ProcessEntry<'static>> =
+        dump.processes.iter().filter_map(map_process).collect();
+
+    let modules: Vec<LoadedModuleEntry> = dump
+        .modules
+        .iter()
+        .filter_map(|m| {
+            Some(LoadedModuleEntry {
+                module: Atom::from_str(&m.name).ok()?,
+                current_code_size: m.current_size_bytes.unwrap_or(0),
+                old_code_size: m.old_size_bytes,
+            })
+        })
+        .collect();
+    let loaded_modules = LoadedModulesSummary {
+        // OTP's `Current code:` total; DREAM has no separate aggregate, so
+        // sum the per-module current sizes.
+        total_bytes: modules.iter().map(|m| m.current_code_size).sum(),
+        old_total_bytes: None,
+        modules,
+    };
+
+    let ets_tables: Vec<EtsTableEntry<'_>> = dump
+        .ets_tables
+        .iter()
+        .zip(ets_types.iter())
+        .map(|(t, ty)| EtsTableEntry {
+            owner: Pid::from_str(&t.owner).ok(),
+            registered_name: Atom::from_str(&t.name).ok(),
+            table_type: ty.as_str(),
+            size: t.object_count.unwrap_or(0),
+            // DREAM stores word count; the reader stores `Words * 8` and the
+            // encoder divides back, so feed words*8 to round-trip the count.
+            memory_bytes: t.words.unwrap_or(0).saturating_mul(8),
+            // DREAM does not capture protection; the encoder omits an empty
+            // `Protection:` line.
+            protection: "",
+            table_id: None,
+            buckets: None,
+            chain_length_avg: None,
+            chain_length_max: None,
+            chain_length_min: None,
+            chain_length_std_dev: None,
+            chain_length_expected_std_dev: None,
+            fixed: None,
+            compressed: None,
+            write_concurrency: None,
+            read_concurrency: None,
+        })
+        .collect();
+
+    let schedulers: Vec<ErlySchedulerInfo> = dump
+        .schedulers
+        .iter()
+        .map(|s| ErlySchedulerInfo {
+            scheduler_id: s.id,
+            sleep_info_flags: String::new(),
+            sleep_info_aux_work: String::new(),
+            current_port: None,
+            run_queue_max_length: 0,
+            run_queue_high_length: 0,
+            run_queue_normal_length: s
+                .run_queue_len
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                .unwrap_or(0),
+            run_queue_low_length: 0,
+            run_queue_port_length: 0,
+            run_queue_flags: String::new(),
+            current_process: s
+                .current_process
+                .as_deref()
+                .and_then(|p| Pid::from_str(p).ok()),
+            current_process_state: None,
+            current_process_program_counter: None,
+        })
+        .collect();
+
+    let distribution = map_distribution(dump.node.as_ref());
+
+    let built = erly_crashdump::CrashDump::builder(header)
+        .processes(processes)
+        .loaded_modules(loaded_modules)
+        .ets_tables(ets_tables)
+        .schedulers(schedulers)
+        .distribution(distribution)
+        .build();
+
+    erly_crashdump_encode::encode(&built)
+}
+
+/// Map one DREAM [`ProcessInfo`] to an erly [`ProcessEntry`]. Returns `None`
+/// when the pid string does not parse (a malformed identity is dropped rather
+/// than fabricated).
+fn map_process(p: &ProcessInfo) -> Option<ProcessEntry<'static>> {
+    Some(ProcessEntry {
+        pid: Pid::from_str(&p.pid).ok()?,
+        registered_name: p
+            .registered_name
+            .as_deref()
+            .and_then(|n| Atom::from_str(n).ok()),
+        state: map_process_state(&p.state),
+        spawned_as: p.spawned_as.as_deref().and_then(parse_mfa),
+        last_scheduled_in_for: None,
+        current_call: p.current_function.as_deref().and_then(parse_mfa),
+        message_queue_length: p
+            .message_queue_len
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+            .unwrap_or(0),
+        heap_fragment_count: None,
+        heap_fragment_data: None,
+        last_calls: Vec::new(),
+        heap_total_words: p.stack_heap_words.unwrap_or(0),
+        // DREAM does not distinguish heap generations; no old-heap line.
+        old_heap_words: None,
+        links: Vec::new(),
+        monitors: Vec::new(),
+        reductions: p.reductions.unwrap_or(0),
+        memory_bytes: None,
+        program_counter: None,
+        spawned_by: None,
+        internal_state: None,
+        heap_unused: None,
+        old_heap_unused: None,
+        bin_vheap: None,
+        old_bin_vheap: None,
+        bin_vheap_unused: None,
+        old_bin_vheap_unused: None,
+    })
+}
+
+/// Map DREAM's `State:` string to the erly [`ProcessState`] enum. The names
+/// match OTP's dumper output (`erl_process_dump.c::dump_process_state`); an
+/// unrecognised string is carried verbatim as [`ProcessState::Other`].
+fn map_process_state(state: &str) -> ProcessState {
+    match state {
+        "Running" => ProcessState::Running,
+        "Scheduled" => ProcessState::Scheduled,
+        "Waiting" => ProcessState::Waiting,
+        "Suspended" => ProcessState::Suspended,
+        "Garbing" => ProcessState::Garbing,
+        "Exiting" => ProcessState::Exiting,
+        "Non Existing" => ProcessState::NonExisting,
+        "Undefined" => ProcessState::Undefined,
+        other => ProcessState::Other(other.to_string()),
+    }
+}
+
+/// Parse a `module:function/arity` string (DREAM's `spawned_as` /
+/// `current_function` shape) into [`MfaArgs`]. Returns `None` when the string
+/// is not in that canonical form, so a non-conforming value is dropped rather
+/// than emitted as a malformed `Spawned as:` line.
+fn parse_mfa(s: &str) -> Option<MfaArgs<'static>> {
+    let (mf, arity_str) = s.rsplit_once('/')?;
+    let arity: u8 = arity_str.trim().parse().ok()?;
+    let (module, function) = mf.split_once(':')?;
+    Some(MfaArgs {
+        module: Atom::from_str(module).ok()?,
+        function: Atom::from_str(function).ok()?,
+        args: MfaArgsKind::Arity(arity),
+    })
+}
+
+/// Map DREAM's optional [`NodeInfo`] to an erly [`DistributionSummary`].
+/// Absent node -> `no_distribution`. Peers are bucketed by their visibility
+/// string; unparseable node names are dropped.
+fn map_distribution(node: Option<&NodeInfo>) -> DistributionSummary {
+    let Some(node) = node else {
+        return DistributionSummary {
+            no_distribution: true,
+            ..DistributionSummary::default()
+        };
+    };
+    let mut dist = DistributionSummary {
+        local_node: NodeName::parse(&node.name).ok(),
+        ..DistributionSummary::default()
+    };
+    for peer in &node.peers {
+        let Ok(name) = NodeName::parse(&peer.name) else {
+            continue;
+        };
+        match peer.visibility.as_str() {
+            "visible" => dist.visible_nodes.push(name),
+            "hidden" => dist.hidden_nodes.push(name),
+            _ => dist.not_connected_nodes.push(name),
+        }
+    }
+    dist
 }
 
 /// Read a [`CrashDump`] back from CBOR on `r`, validating the magic tag and
@@ -895,12 +984,19 @@ mod tests {
         assert!(text.contains("Reductions: 987654"), "{text}");
         // Stack+heap.
         assert!(text.contains("Stack+heap: 2584"), "{text}");
-        // OldHeap placeholder (0 -- DREAM does not track old-gen separately).
-        assert!(text.contains("OldHeap: 0"), "{text}");
+        // DREAM does not track old-gen separately, so no `OldHeap:` line is
+        // emitted (the encoder writes it only when an old heap is present;
+        // the reader treats its absence as "no old heap", not an error).
+        assert!(!text.contains("OldHeap:"), "{text}");
     }
 
-    /// `crashdump_to_text` emits `Current size:` for modules that have a known
-    /// code size, and `Old size:` for modules with old (not-yet-purged) code.
+    /// `crashdump_to_text` emits `Current size:` for every `=mod:` section and
+    /// `Old size:` only for modules with old (not-yet-purged) code.
+    ///
+    /// The encoder's `Current size:` is a mandatory per-module line (the field
+    /// is a non-optional `u64`), so a module whose size DREAM did not capture
+    /// is rendered as `Current size: 0` rather than omitted. `Old size:` stays
+    /// optional, so a module without old code emits no `Old size:` line.
     ///
     /// Source: `erts/emulator/beam/break.c` module loop (~line 526).
     #[test]
@@ -924,12 +1020,13 @@ mod tests {
         assert!(text.contains("Current size: 8192"), "{text}");
         assert!(text.contains("Old size: 4096"), "{text}");
         assert!(text.contains("=mod:nosize"), "{text}");
-        // nosize has no size fields -- verify we don't fabricate 0s.
-        // The only "Current size" or "Old size" in the dump is for mymod.
-        let current_size_count = text.matches("Current size:").count();
+        // nosize has no captured size -> `Current size: 0` (the field is
+        // mandatory in the OTP format). Only `Old size:` stays optional.
+        assert!(text.contains("Current size: 0"), "{text}");
+        let old_size_count = text.matches("Old size:").count();
         assert_eq!(
-            current_size_count, 1,
-            "exactly one Current size line (for mymod); got {current_size_count}"
+            old_size_count, 1,
+            "exactly one Old size line (for mymod); got {old_size_count}"
         );
     }
 
@@ -1142,154 +1239,136 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Fidelity fence vs erly-crashdump-encode + the encoder consumability gap
+    // Producer fidelity: DREAM model -> encoder -> reader round-trip
     // -------------------------------------------------------------------------
 
-    /// Fence: DREAM's `emit_text` produces field-equivalent output to
-    /// `erly_crashdump_encode::encode`, and a standing record of *why* the
-    /// encoder is not yet the canonical emitter.
+    /// The producer path -- DREAM's owned [`CrashDump`] mapped through the erly
+    /// builder and `erly_crashdump_encode::encode` -- round-trips: every field
+    /// the reader recovers carries the value DREAM put into the model.
     ///
-    /// Chunk 3's goal was to replace `emit_text` with a converter to
-    /// `erly_crashdump::CrashDump<'_>` + `erly_crashdump_encode::encode`. That
-    /// converter is impossible to write outside the `erly-crashdump` crate:
-    /// `CrashDump<'a>` has no public constructor (see the `emit_text` module
-    /// docs). So instead of flipping the canonical emitter, we *fence* the two
-    /// emitters against each other through the one type both can reach -- the
-    /// reader's parse output -- and document the wall.
+    /// This is the regression fence that replaces the old emitter-vs-encoder
+    /// comparison. `emit_text` *is* the encoder now (it builds an
+    /// `erly_crashdump::CrashDump` via the producer builder and hands it to
+    /// `encode`), so the meaningful proof is no longer "two emitters agree" but
+    /// "the encoded text the producer emits parses back to the producer's own
+    /// values." When the encoder's input could only come from the reader, this
+    /// round-trip was impossible to write; the producer builder closed that gap.
     mod fence {
         use super::*;
 
-        /// The encoder is unconsumable by a producer: there is no public way to
-        /// build its `erly_crashdump::CrashDump<'_>` input.
-        ///
-        /// This test does not assert a behaviour so much as *pin the gap*: the
-        /// only construction path is `erly_crashdump::from_bytes` (parse text),
-        /// which is circular for an emitter that exists to *produce* that text.
-        /// If a future erly release adds a public builder/constructor, this
-        /// test's premise changes and the converter swap (backlog) unblocks.
-        ///
-        /// We prove the wall operationally: the encoder accepts only what the
-        /// reader produces, and the reader is the sole source of a `CrashDump`.
+        /// `emit_text` output parses cleanly and recovers DREAM's source field
+        /// values across the header, processes, modules, ETS, and distribution
+        /// sections the producer mapped.
         #[test]
-        fn encoder_consumability_gap() {
-            // The encoder's input can be obtained ONLY by parsing dump text.
-            // There is no `CrashDump::new`, no `Default`, no builder -- a
-            // producer cannot synthesise one from its own model. We assert the
-            // round-trip the encoder *does* support, which is the same circular
-            // path its own tests use.
-            let dream_text = crashdump_to_text(&representative_dump());
-            let from_reader = erly_crashdump::from_bytes(dream_text.as_bytes())
-                .expect("reader is the only constructor of the encoder's input");
-            // And that reader output can be fed back to the encoder.
-            let re_encoded = erly_crashdump_encode::encode(&from_reader);
+        fn producer_round_trips_through_reader() {
+            let dump = representative_dump();
+            let text = crashdump_to_text(&dump);
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .unwrap_or_else(|e| panic!("emit_text output must parse: {e}\n---\n{text}\n---"));
+
+            // Header: the values DREAM supplied survive the round-trip.
+            assert_eq!(cd.header.dump_version, "0.5");
+            assert_eq!(cd.header.slogan, dump.slogan);
+            assert_eq!(cd.header.system_version, dump.system_version);
+            assert_eq!(cd.header.atom_count as u64, dump.atom_count.unwrap());
+            assert_eq!(cd.header.triggering_thread, "scheduler:1");
+            assert!(!cd.is_truncated());
+
+            // Processes: count + the load-bearing fields DREAM populated.
+            assert_eq!(cd.processes.processes.len(), dump.processes.len());
+            let p0 = &cd.processes.processes[0];
+            let src0 = &dump.processes[0];
+            assert_eq!(format!("<0.{}.{}>", p0.pid.id(), p0.pid.serial()), src0.pid);
+            assert_eq!(
+                p0.registered_name.as_ref().map(|a| a.as_str()),
+                src0.registered_name.as_deref()
+            );
+            assert_eq!(p0.state, ProcessState::Running);
+            assert_eq!(
+                p0.message_queue_length as u64,
+                src0.message_queue_len.unwrap()
+            );
+            assert_eq!(p0.reductions, src0.reductions.unwrap());
+            assert_eq!(p0.heap_total_words, src0.stack_heap_words.unwrap());
+            let mfa = p0.spawned_as.as_ref().expect("spawned_as survives");
+            assert_eq!(mfa.module.as_str(), "acceptance");
+            assert_eq!(mfa.function.as_str(), "init");
+            assert!(matches!(mfa.args, MfaArgsKind::Arity(1)));
+
+            // Loaded modules: name + current size from DREAM's ModuleInfo.
+            assert_eq!(cd.loaded_modules.modules.len(), dump.modules.len());
+            let m = &cd.loaded_modules.modules[0];
+            assert_eq!(m.module.as_str(), dump.modules[0].name);
+            assert_eq!(
+                m.current_code_size,
+                dump.modules[0].current_size_bytes.unwrap()
+            );
+
+            // ETS: owner, name, object count, and word count round-trip. The
+            // encoder emits `Words: memory_bytes / 8`, so the recovered word
+            // count (stored back as memory_bytes * 8 by the reader) equals
+            // DREAM's source word count times 8.
+            assert_eq!(cd.ets_tables.tables.len(), dump.ets_tables.len());
+            let t = &cd.ets_tables.tables[0];
+            let src_ets = &dump.ets_tables[0];
+            assert_eq!(
+                t.registered_name.as_ref().map(|a| a.as_str()),
+                Some(src_ets.name.as_str())
+            );
+            assert_eq!(t.table_type, src_ets.table_type);
+            assert_eq!(t.size, src_ets.object_count.unwrap());
+            assert_eq!(t.memory_bytes, src_ets.words.unwrap() * 8);
+
+            // Distribution: the local node name survives; the visible peer is
+            // bucketed by its visibility string.
+            let node = dump.node.as_ref().unwrap();
+            assert_eq!(
+                cd.distribution.local_node.as_ref().map(|n| n.as_str()),
+                Some(node.name.as_str())
+            );
             assert!(
-                re_encoded.starts_with("=erl_crash_dump:0.5\n"),
-                "encoder consumes only reader output; got:\n{re_encoded}"
+                cd.distribution
+                    .visible_nodes
+                    .iter()
+                    .any(|n| n.as_str() == node.peers[0].name),
+                "visible peer must round-trip"
             );
         }
 
-        /// Fidelity fence: for the same logical dump, DREAM's `emit_text` and
-        /// `erly_crashdump_encode::encode` carry the same load-bearing field
-        /// values.
-        ///
-        /// Because the encoder's input can only come from the reader, we
-        /// compare *after* a reader round-trip on both sides:
-        ///
-        /// 1. `emit_text(dump)` -> reader -> `dream_cd`  (DREAM's emitter).
-        /// 2. `encode(dream_cd)` -> reader -> `encoder_cd`  (erly's encoder).
-        ///
-        /// If the two emitters disagree on any field the reader recovers, step 2
-        /// loses or changes it and the assertions below fire. This is the
-        /// regression fence the task asked for: it pins `emit_text`'s output to
-        /// be byte/section-faithful to the encoder, so a future swap to the
-        /// encoder is provably non-regressing.
-        ///
-        /// Intentional diffs (documented): the encoder always emits a `=memory`,
-        /// `=loaded_modules` (with `Current code:` total), and `=atoms` section
-        /// frame even when empty, and orders sections in OTP's canonical order.
-        /// DREAM's `emit_text` omits sections it has no data for. These are
-        /// structural framing differences, not field-value differences -- the
-        /// comparison below is on recovered field *values*, which match.
+        /// A node with no distribution maps to the `=no_distribution` sentinel,
+        /// which round-trips as `no_distribution`.
         #[test]
-        fn emit_text_matches_encoder_via_reader() {
-            let dump = representative_dump();
+        fn absent_node_round_trips_as_no_distribution() {
+            let dump = CrashDump::new("boot crash", "now", "DREAM test");
+            assert!(dump.node.is_none());
+            let text = crashdump_to_text(&dump);
+            let cd =
+                erly_crashdump::from_bytes(text.as_bytes()).expect("emit_text output must parse");
+            assert!(cd.distribution.no_distribution);
+        }
 
-            // Side 1: DREAM's emitter, normalised through the reader.
-            let dream_text = crashdump_to_text(&dump);
-            let dream_cd = erly_crashdump::from_bytes(dream_text.as_bytes())
-                .expect("emit_text output must parse");
-
-            // Side 2: erly's encoder fed the reader output, normalised again.
-            let encoder_text = erly_crashdump_encode::encode(&dream_cd);
-            let encoder_cd = erly_crashdump::from_bytes(encoder_text.as_bytes())
-                .expect("encoder output must parse");
-
-            // Header field values match.
-            assert_eq!(dream_cd.header.slogan, encoder_cd.header.slogan);
-            assert_eq!(
-                dream_cd.header.system_version,
-                encoder_cd.header.system_version
+        /// A process whose pid string is malformed is dropped rather than
+        /// emitted as a broken `=proc:` section (no fabrication).
+        #[test]
+        fn unparseable_pid_is_dropped() {
+            let mut dump = CrashDump::new("x", "now", "DREAM test");
+            dump.processes = vec![ProcessInfo {
+                pid: "not-a-pid".to_string(),
+                registered_name: None,
+                state: "Waiting".to_string(),
+                spawned_as: None,
+                current_function: None,
+                reductions: None,
+                stack_heap_words: None,
+                message_queue_len: None,
+            }];
+            let text = crashdump_to_text(&dump);
+            let cd =
+                erly_crashdump::from_bytes(text.as_bytes()).expect("emit_text output must parse");
+            assert!(
+                cd.processes.processes.is_empty(),
+                "a process with an unparseable pid must not be emitted"
             );
-            assert_eq!(dream_cd.header.atom_count, encoder_cd.header.atom_count);
-            assert_eq!(
-                dream_cd.header.triggering_thread,
-                encoder_cd.header.triggering_thread
-            );
-
-            // Processes: count + every field the reader recovers.
-            assert_eq!(
-                dream_cd.processes.processes.len(),
-                encoder_cd.processes.processes.len(),
-                "process count must match across emitters"
-            );
-            for (a, b) in dream_cd
-                .processes
-                .processes
-                .iter()
-                .zip(encoder_cd.processes.processes.iter())
-            {
-                assert_eq!(a.pid.id(), b.pid.id());
-                assert_eq!(a.pid.serial(), b.pid.serial());
-                assert_eq!(a.state, b.state);
-                assert_eq!(
-                    a.registered_name.as_ref().map(|n| n.as_str()),
-                    b.registered_name.as_ref().map(|n| n.as_str())
-                );
-                assert_eq!(a.message_queue_length, b.message_queue_length);
-                assert_eq!(a.reductions, b.reductions);
-                assert_eq!(a.heap_total_words, b.heap_total_words);
-                assert_eq!(
-                    a.spawned_as.as_ref().map(|m| (
-                        m.module.as_str().to_string(),
-                        m.function.as_str().to_string()
-                    )),
-                    b.spawned_as.as_ref().map(|m| (
-                        m.module.as_str().to_string(),
-                        m.function.as_str().to_string()
-                    ))
-                );
-            }
-
-            // Loaded modules: name + current size match.
-            assert_eq!(
-                dream_cd.loaded_modules.modules.len(),
-                encoder_cd.loaded_modules.modules.len(),
-                "module count must match across emitters"
-            );
-            for (a, b) in dream_cd
-                .loaded_modules
-                .modules
-                .iter()
-                .zip(encoder_cd.loaded_modules.modules.iter())
-            {
-                assert_eq!(a.module.as_str(), b.module.as_str());
-                assert_eq!(a.current_code_size, b.current_code_size);
-                assert_eq!(a.old_code_size, b.old_code_size);
-            }
-
-            // Both must be complete (non-truncated) dumps.
-            assert!(!dream_cd.is_truncated());
-            assert!(!encoder_cd.is_truncated());
         }
     }
 }
