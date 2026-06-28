@@ -65,6 +65,20 @@ pub fn probe(bytes: &[u8]) -> bool;
 
 pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError>;
 
+/// Producer-side builder: assemble a `CrashDump` from structured VM
+/// state (no source bytes to parse) so `erly-crashdump-encode` can
+/// serialise it. `from_bytes` is the reader; this is the writer's door.
+/// Fills the parse-only bookkeeping (section index, atom hints, parse
+/// warnings, lazy term sections) with empty defaults. Used by a live
+/// BEAM-compatible VM emitting its own `erl_crash.dump`.
+pub fn CrashDump::builder(header: CrashDumpHeader) -> CrashDumpBuilder<'_>;
+// CrashDumpBuilder setters (chainable, each takes producer-held data):
+//   .atoms(Vec<Atom>) .loaded_modules(LoadedModulesSummary)
+//   .processes(Vec<ProcessEntry>) .ports(Vec<PortEntry>)
+//   .ets_tables(Vec<EtsTableEntry>) .distribution(DistributionSummary)
+//   .memory(MemoryInfo) .schedulers(Vec<SchedulerInfo>)
+//   .local_node(Atom) .truncated(bool) .build() -> CrashDump
+
 /// Building blocks for the cross-process heap resolver (Open Q5).
 /// Parse a single inline term from crashdump heap text.
 /// Returns the parsed `TermValue` and the remaining unparsed input,

@@ -23,11 +23,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod build;
 mod error;
 mod index;
 mod parse;
 mod types;
 
+pub use build::CrashDumpBuilder;
 pub use error::CrashDumpError;
 pub use index::{AtomHints, SectionIndex, SectionRef};
 pub use parse::term::{parse_heap_entry, parse_inline_term};
