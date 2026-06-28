@@ -436,10 +436,10 @@ remaining work items.
   conformance, GC-under-copying-collector, and multi-node Phoenix acceptance. Two
   optional tail items per `docs/design/signal-message-arrival-ordering.md`: chunk 4 --
   a criterion A/B re-confirmation of the message hot path (chunk 1 already measured
-  ~27% faster, so this is corroboration, not a gate); re-establish an `Inbox`
-  selective-receive micro-bench to replace the one retired with the old mailbox
-  benches. chunk 5 -- optional `.beam`-fixture breadth for arrival-order edge cases.
-  None block v0.6.
+  ~27% faster, so this is corroboration, not a gate; the `Inbox` selective-receive
+  micro-bench retired with the old mailbox benches is RE-ESTABLISHED as
+  `dreamvm-process/benches/inbox_recv.rs`). chunk 5 -- optional `.beam`-fixture
+  breadth for arrival-order edge cases. None block v0.6.
 
 ## BIF surface gap-fill (erlang module)
 
