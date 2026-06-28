@@ -425,29 +425,16 @@ remaining work items.
   `dream_elixir_concurrency_diff.rs`'s `task.shutdown_exit` probe awaits the
   link-exit deterministically rather than sleeping.
 
-- **v0.6-FIDELITY -- signal-vs-message arrival ordering (non-parked targets).**
-  DREAM splits the inbound queue: plain messages land in the Mailbox, typed
-  signals (link-EXIT, monitor-DOWN) sit in a separate per-process SignalQueue and
-  convert to a mailbox message only at the next `LoopRec` (`drain_signals`),
-  appended to the mailbox TAIL. OTP keeps both in ONE arrival-ordered queue
-  (`erl_proc_sig_queue.c`) and folds a converted signal in AT ITS ARRIVAL slot
-  (`convert_to_msg`'s `*next_sig = msg`), not the tail -- so a signal that arrives
-  before a later message but drains after it is processed out of causal order. The
-  PARKED (`Waiting`) trapping case is fixed (`exit_process` converts a parked
-  trapper's link-EXIT at exit time); the NON-PARKED (Runnable/Running) target
-  remains (it takes `exit_process`'s deferred `push_signal` path and drains to the
-  tail). Narrow -- needs the queued-window race; idle gen_servers/supervisors are
-  `Waiting` (the fixed case), so no known real consumer hits the residual and
-  v0.6's "no known incompatibilities" bar is met. PINNED: RED repro
-  `crates/dreamvm-sched/tests/signal_message_arrival_order.rs` (`#[ignore]`d; fails
-  under `--ignored`) + full design `docs/design/signal-message-arrival-ordering.md`.
-  Fix = unify mailbox + signal queue into one ordered `VecDeque<InboxEntry{Message
-  |Signal}>` with in-place drain (5-chunk plan in the doc). It reshapes the VM's
-  hottest data structure + the C4 GC rootset (a missed root = UAF), so it ships as
-  its OWN gated lane -- criterion A/B (Box the Signal variant; watch per-send cost)
-  + GC-stress + acceptance on a clean env -- NOT folded into an unrelated session.
-  Removing the `#[ignore]` is the DoD. Also retires the parked special-case branch
-  + the `mailbox_tokens` lockstep footgun.
+- **(cleanup) signal-ordering chunk 3-4 follow-ons.** The unified-inbox arrival-order
+  fix is LANDED + validated (the `signal_message_arrival_order` test is green,
+  conformance + GC-under-copying-collector + multi-node Phoenix acceptance green; hot
+  send path ~27% faster). Remaining is low-risk cleanup, per
+  `docs/design/signal-message-arrival-ordering.md`: chunk 3 -- delete the now-redundant
+  `exit_process` parked-case immediate-conversion branch (`table.rs` ~4029; the unified
+  in-place drain covers parked + non-parked through one path) + retire the orphaned
+  `dreamvm_mailbox::Mailbox` + `dreamvm_process::SignalQueue` (production-unused, logic
+  now in `Inbox`); chunk 4 -- criterion A/B confirmation of the message hot path
+  (chunk 1 already measured ~27% faster). Net simplification.
 
 ## BIF surface gap-fill (erlang module)
 
