@@ -4779,7 +4779,10 @@ fn configure_vm_flags(
     // concrete value for `+fnl`/`+fnu` and leaves the override unset for `+fna`
     // and the no-flag case, so the BIF's locale probe runs -- byte-identical to
     // OTP's `ERL_FILENAME_UNKNOWN` auto path. The `w|i|e` warning-mode suffix
-    // is already discarded at parse time (see `dreamvm_config::FilenameEncoding`).
+    // is now parsed and carried as `VmFlags::filename_warning_mode`
+    // (`dreamvm_config::FilenameWarningMode`); honoring it end-to-end (the
+    // wrongly-coded-name channel in `list_dir` rendering) is a deferred
+    // sub-chunk spanning this crate + `dreamvm-bif-file` + erly `fs_ops`.
     match vm_flags.filename_encoding {
         Some(dreamvm_config::FilenameEncoding::Latin1) => {
             dreamvm_bif_file::set_native_name_encoding(Some(
