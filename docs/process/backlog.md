@@ -1335,6 +1335,24 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   config field is the handoff. Deferred with engineering reason, not abandoned.
 ### Test-infra + oracle discipline (ADR 0008)
 
+- **ClusterLab `NodeKind::CBeam` daemon-level differentials self-skip in
+  loopback-constrained sandboxes -- CI runs them for real.** The
+  `cross_node_alias_demonitor_diff` + `cross_node_exit_named_alias_diff`
+  differentials boot a full DREAM daemon + a real `erl` peer and rely on the
+  daemon-level auto-connect mesh (`cluster ping` pong both directions). In a
+  sandboxed-loopback environment (e.g. the main-agent session host) that mesh
+  does not form, so the tests SELF-SKIP GREEN (printing
+  `SKIP ... connection never formed`) rather than fail -- the same posture as
+  `mnesia_dist`. They run for REAL in CI / the worktree-agent environment (that
+  is where the creation-normalization divergence was caught and the fix
+  confirmed). DO NOT read a green `cargo test` of these in a constrained sandbox
+  as a real C-peer pass -- check stderr for the SKIP sentinel. The in-sandbox
+  DREAM<->C-BEAM proof is the WIRE-level `dreamvm-distribution/tests/cbeam_peer.rs`
+  (`dream_connects_to_real_cbeam_and_round_trips`), which uses a direct
+  `PeerConnection` (no daemon mesh) and passes for real here (full handshake23 +
+  creation exchange). Possible follow-up: teach ClusterLab a loopback-robust
+  C-peer connect (explicit `net_kernel:connect_node` from the erl side, or a
+  hostname/epmd tweak) so the daemon-level differentials run in-sandbox too.
 - **Oracle regenerators -- pg + logger stay spot-check BY DESIGN
   (principled-deferred).** The Required-tier generators are full/partial
   regenerators driving the pinned OTP over the committed input set; pg +
