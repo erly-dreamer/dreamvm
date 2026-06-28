@@ -744,9 +744,21 @@ Remaining residuals from the data-structure / encoding differential sweep:
   works). Promote when a consumer needs zero-EPMD operation.
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
-- pg interpreter wiring: `Signal::Down` -> caller-pid sentinel
-  cleanup pending scheduler context slot.
-- pg dist-acceptor-wire oracle.
+- **pg dist-acceptor-wire oracle (deferred-with-reason, NOT a behavioural gap).**
+  Both prior pg residuals were investigated 2026-06-28 and are groom-only: pg
+  runs as REAL OTP `pg.beam` bytecode in DREAM (the native `PgHostBifDispatch`
+  is deliberately UNWIRED), so the `Signal::Down` native cleanup entry was STALE
+  -- the observable behaviour (member-death `{Ref,leave,...}` notify,
+  subscriber-death without wedging the scope) is already byte-identical to OTP
+  29.0.1, and wiring the native intercept would SHADOW working bytecode (see
+  [[project_pg_demonitor_flush_already_bytecode]] + the demonitor-flush diff).
+  The remaining item is only a FORMALIZED oracle for the native `PgHost` dist
+  acceptor -- a Z3 scope boundary (`docs/crates/dreamvm-bif-pg.md:209-213`)
+  deferred behind C5 (TLS dist) + D3 (canary/rollback). Real cross-node pg wire
+  behaviour is already covered without it: `pg_cross_node_convergence` (two real
+  DreamNodes over real dist, both directions + leave-propagation), `pg_host_wiring`,
+  and the 3-node Phoenix.PubSub + Presence acceptance. Promote only if the native
+  substrate path is revived; otherwise retire with it.
 ## Compat-binary tree
 
 > **DECIDED -- see `docs/design/compat-binary-tree.md`.** That design
