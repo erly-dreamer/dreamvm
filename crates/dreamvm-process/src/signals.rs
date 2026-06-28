@@ -188,6 +188,40 @@ fn exit_message(from_pid: &Pid, reason: Term, atom_table: &AtomTable) -> Term {
 }
 
 // ---------------------------------------------------------------------------
+// ExitDelivery
+// ---------------------------------------------------------------------------
+
+/// The outcome of classifying an inbound exit signal against a target, with
+/// the trap-exit message (when any) decoupled from WHERE it is enqueued.
+///
+/// [`SignalDispatch::deliver_exit_signal_with_token`] enqueues a `Trapped`
+/// message at the target's mailbox tail -- correct for the parked-case and
+/// distribution delivery paths, where the exit is the newest arrival. The
+/// receive-time signal drain instead folds the converted message in at the
+/// signal's ARRIVAL slot ([`crate::Process::convert_signal_in_place_with_token`]),
+/// preserving causal order against a later-arriving message. Both share the
+/// identical trap_exit / kill / normal-exit decision via
+/// [`SignalDispatch::classify_exit_signal`]; only the placement differs.
+pub enum ExitDelivery {
+    /// The target is now terminating: its status has been set to `Exiting` and
+    /// any pending trap future dropped. No mailbox message.
+    Died,
+    /// The target traps exits: the signal converts to this `{'EXIT', From,
+    /// Reason}` message (with its optional seq_trace token). The target's
+    /// `Waiting -> Runnable` wake has already been applied.
+    Trapped {
+        /// The `{'EXIT', From, Reason}` message envelope.
+        msg: Term,
+        /// The seq_trace token to ride the message (`Some` only for a
+        /// `DOP_EXIT_TT` / `DOP_EXIT2_TT` cross-node exit).
+        token: Option<SeqTraceToken>,
+    },
+    /// The signal was silently consumed (a `normal` exit reaching a non-trapping
+    /// target without `normal_kills`): the target stays alive, no message.
+    Absorbed,
+}
+
+// ---------------------------------------------------------------------------
 // SignalDispatch
 // ---------------------------------------------------------------------------
 
@@ -410,6 +444,63 @@ impl SignalDispatch {
         atom_table: &AtomTable,
         trace_token: Option<SeqTraceToken>,
     ) -> bool {
+        // Tail-enqueue delivery: classify the exit, and on a trap_exit message
+        // append it to the target's mailbox tail. This is the parked-case /
+        // distribution path -- the target is parked (Waiting) or the exit is the
+        // newest arrival, so the tail IS its arrival position. The receive-time
+        // drain uses `classify_exit_signal` directly to fold the message in at
+        // the signal's arrival slot instead (see `ExitDelivery`).
+        match Self::classify_exit_signal(
+            target,
+            from_pid,
+            reason,
+            link_exit,
+            normal_kills,
+            atom_table,
+            trace_token,
+        ) {
+            ExitDelivery::Died => true,
+            ExitDelivery::Trapped { msg, token } => {
+                target.push_with_token(msg, token);
+                false
+            }
+            ExitDelivery::Absorbed => false,
+        }
+    }
+
+    /// Classify an inbound exit signal against `target`, applying the status
+    /// side-effects (terminate, or `Waiting -> Runnable` wake) but NOT enqueuing
+    /// any trap message -- the converted message is returned in
+    /// [`ExitDelivery::Trapped`] so the caller chooses where it lands (mailbox
+    /// tail vs the signal's arrival slot). This is the shared decision core of
+    /// [`Self::deliver_exit_signal_with_token`] and the receive-time signal
+    /// drain.
+    ///
+    /// The trap_exit / kill / normal-exit rules are OTP's
+    /// `handle_exit_signal` (`erl_proc_sig_queue.c`):
+    ///
+    /// - A direct `exit/2` kill (`op == EXIT`) bypasses trap_exit and
+    ///   terminates with reason `killed`. A link-propagated kill
+    ///   (`op == EXIT_LINKED`) is a trappable abnormal exit whose reason stays
+    ///   `kill`; it falls through to the abnormal arm.
+    /// - A `normal` exit is silently consumed unless trap_exit is set, or the
+    ///   `normal_kills` flag (the `exit(self(), normal)` self-exit quirk,
+    ///   `erl_proc_sig_queue.c:4758-4763`) demands termination with reason
+    ///   `normal`.
+    /// - A link-propagated `Kill` reason converts to the atom `kill`, NOT
+    ///   `killed`: the kill->killed rewrite is guarded by `op == EXIT`
+    ///   (`erl_proc_sig_queue.c:4767`).
+    ///
+    /// Returns the [`ExitDelivery`] the caller acts on.
+    pub fn classify_exit_signal(
+        target: &mut Process,
+        from_pid: &Pid,
+        reason: ExitReason,
+        link_exit: bool,
+        normal_kills: bool,
+        atom_table: &AtomTable,
+        trace_token: Option<SeqTraceToken>,
+    ) -> ExitDelivery {
         // A direct `exit/2` kill (op == EXIT) bypasses trap_exit and converts
         // to reason `killed`. A link-propagated kill (op == EXIT_LINKED) is a
         // trappable abnormal exit whose reason stays `kill`; it falls through
@@ -423,7 +514,7 @@ impl SignalDispatch {
             // the table -- a small but real window where the I/O work keeps
             // running on a process the rest of the system thinks is dying.
             target.pending_trap = None;
-            return true;
+            return ExitDelivery::Died;
         }
 
         // Normal exit: silently consumed unless trap_exit is set or the
@@ -432,12 +523,14 @@ impl SignalDispatch {
             if target.flags.trap_exit {
                 let reason_term = reason.term_clone(atom_table);
                 let msg = exit_message(from_pid, reason_term, atom_table);
-                target.push_with_token(msg, trace_token);
                 // Waiting process wakes up to receive the message.
                 if target.status == ProcessStatus::Waiting {
                     target.status = ProcessStatus::Runnable;
                 }
-                return false;
+                return ExitDelivery::Trapped {
+                    msg,
+                    token: trace_token,
+                };
             }
             if normal_kills {
                 // exit(self(), normal) on a non-trapping process terminates it
@@ -447,10 +540,10 @@ impl SignalDispatch {
                 // Same trap-drop discipline as the kill arm above: dying
                 // process should not retain a pending trap future.
                 target.pending_trap = None;
-                return true;
+                return ExitDelivery::Died;
             }
             // trap_exit = false and no normal_kills: silently consumed.
-            return false;
+            return ExitDelivery::Absorbed;
         }
 
         // Abnormal exit (including a link-propagated kill, which reaches here
@@ -467,11 +560,13 @@ impl SignalDispatch {
                 reason.term_clone(atom_table)
             };
             let msg = exit_message(from_pid, reason_term, atom_table);
-            target.push_with_token(msg, trace_token);
             if target.status == ProcessStatus::Waiting {
                 target.status = ProcessStatus::Runnable;
             }
-            false
+            ExitDelivery::Trapped {
+                msg,
+                token: trace_token,
+            }
         } else {
             // Non-trapping process dies. A link-propagated kill records an
             // abnormal (non-normal) status to match its `kill` reason term.
@@ -485,7 +580,7 @@ impl SignalDispatch {
             // any pending trap future on a dying process drops now so its
             // tokio JoinHandle cancels the spawned task immediately.
             target.pending_trap = None;
-            true
+            ExitDelivery::Died
         }
     }
 

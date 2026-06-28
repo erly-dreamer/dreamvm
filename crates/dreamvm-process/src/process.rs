@@ -2318,30 +2318,48 @@ impl Process {
     /// the `ErlMessage` struct (`erl_message.c:802`); DREAM uses a parallel
     /// `VecDeque` for the same purpose.
     pub fn push_with_token(&mut self, msg: dreamvm_term::Term, token: Option<SeqTraceToken>) {
-        // C4 copying send (S1 seam): a message crossing into this process's
-        // mailbox is copied into the RECEIVER's arena -- OTP's `copy_struct`
-        // (`erl_message.c`), so the sender can GC its own heap independently.
-        // Under RAII the receiver arena is the calling scheduler thread's one
-        // cons pool, so `copy_into` is behaviourally `clone` (it lands green);
-        // when the C4 flip lands, the body of `copy_into` targets this
-        // process's young heap and this site is already correct. See
-        // `docs/design/c4-copying-collector.md` section 3.1.
-        // Under the C4 flip the destination depends on the mailbox mode:
-        //
-        // - ON-HEAP msgq (default): copy into THIS (receiver) process's young
-        //   `Region` -- we hold `&mut self`, so the receiver is parked and
-        //   bumping its region does not race its scheduler thread. The message is
-        //   a GC root and counts toward the heap (and `max_heap_size`), matching
-        //   OTP's on-heap msgq.
-        // - OFF-HEAP msgq: the message lives in its OWN fragment, NOT the process
-        //   heap (`erl_message.c:667-686`), and is never folded into
-        //   `total_heap_size` / `max_heap_size`. So copy into the heap-
-        //   independent off-heap `Box`-RAII form -- a victim flooded with
-        //   off-heap messages must NOT have them inflate its `Region` (which
-        //   would wrongly trip `max_heap_size`).
-        //
-        // Under flip-OFF `Arena` is inert and `copy_into` is `clone`, so all arms
-        // are behaviour-identical there.
+        let (msg, token) = self.copy_message_home(msg, token);
+        self.inbox.push_message(msg, token);
+    }
+
+    /// Copy a message term and its optional seq_trace token into THIS process's
+    /// message-home arena, returning the homed term and boxed token.
+    ///
+    /// Shared by [`Process::push_with_token`] (tail enqueue) and
+    /// [`Process::convert_signal_in_place_with_token`] (the receive-time signal
+    /// fold): a converted signal-message must take the same C4 copy path a sent
+    /// message does, or it would dangle once the producer GCs.
+    ///
+    /// C4 copying send (S1 seam): a message crossing into this process's
+    /// mailbox is copied into the RECEIVER's arena -- OTP's `copy_struct`
+    /// (`erl_message.c`), so the sender can GC its own heap independently.
+    /// Under RAII the receiver arena is the calling scheduler thread's one
+    /// cons pool, so `copy_into` is behaviourally `clone` (it lands green);
+    /// when the C4 flip lands, the body of `copy_into` targets this
+    /// process's young heap and this site is already correct. See
+    /// `docs/design/c4-copying-collector.md` section 3.1.
+    /// Under the C4 flip the destination depends on the mailbox mode:
+    ///
+    /// - ON-HEAP msgq (default): copy into THIS (receiver) process's young
+    ///   `Region` -- we hold `&mut self`, so the receiver is parked and
+    ///   bumping its region does not race its scheduler thread. The message is
+    ///   a GC root and counts toward the heap (and `max_heap_size`), matching
+    ///   OTP's on-heap msgq.
+    /// - OFF-HEAP msgq: the message lives in its OWN fragment, NOT the process
+    ///   heap (`erl_message.c:667-686`), and is never folded into
+    ///   `total_heap_size` / `max_heap_size`. So copy into the heap-
+    ///   independent off-heap `Box`-RAII form -- a victim flooded with
+    ///   off-heap messages must NOT have them inflate its `Region` (which
+    ///   would wrongly trip `max_heap_size`).
+    ///
+    /// Under flip-OFF `Arena` is inert and `copy_into` is `clone`, so all arms
+    /// are behaviour-identical there.
+    #[inline]
+    fn copy_message_home(
+        &mut self,
+        msg: dreamvm_term::Term,
+        token: Option<SeqTraceToken>,
+    ) -> (dreamvm_term::Term, Option<Box<SeqTraceToken>>) {
         #[cfg(feature = "unsafe-arena")]
         let mut dest = if self.flags.message_queue_data_off_heap {
             dreamvm_term::Arena::off_heap()
@@ -2365,7 +2383,46 @@ impl Process {
         // null pointer rather than a full 64-byte inline `SeqTraceToken`. The
         // token rides the `InboxEntry::Message`, so message and token are
         // pushed (and later removed) together -- no positional-lockstep queue.
-        self.inbox.push_message(msg, token.map(Box::new));
+        (msg, token.map(Box::new))
+    }
+
+    /// Fold a drained signal's converted Exit/Down message into the inbox at
+    /// the signal's own arrival slot (`index`), instead of the tail.
+    ///
+    /// The receive-time counterpart of [`Process::push_with_token`]: the
+    /// message takes the same C4 copy path ([`Process::copy_message_home`], so
+    /// it is heap-independent of the producer) but lands at `index` -- the slot
+    /// [`Process::take_next_queued_signal`] vacated -- so a converted message
+    /// keeps its arrival position relative to surrounding messages, matching OTP
+    /// `convert_to_msg`. See `docs/design/signal-message-arrival-ordering.md`
+    /// section D.
+    pub fn convert_signal_in_place_with_token(
+        &mut self,
+        index: usize,
+        msg: dreamvm_term::Term,
+        token: Option<SeqTraceToken>,
+    ) {
+        let (msg, token) = self.copy_message_home(msg, token);
+        self.inbox.convert_signal_in_place(index, msg, token);
+    }
+
+    /// Pop the next high-priority signal (a direct kill) for the receive-time
+    /// drain. See [`Inbox::pop_high_prio_signal`].
+    pub fn pop_high_prio_signal(&mut self) -> Option<Signal> {
+        self.inbox.pop_high_prio_signal()
+    }
+
+    /// Take the first arrival-ordered signal entry (with its slot index) for the
+    /// receive-time drain to fold in place. See
+    /// [`Inbox::take_next_queued_signal`].
+    pub fn take_next_queued_signal(&mut self) -> Option<(usize, Signal)> {
+        self.inbox.take_next_queued_signal()
+    }
+
+    /// Settle a non-converting drained signal's vacated slot. See
+    /// [`Inbox::discard_signal_slot`].
+    pub fn discard_signal_slot(&mut self, index: usize) {
+        self.inbox.discard_signal_slot(index);
     }
 
     /// Consume the matched message at the save pointer together with its

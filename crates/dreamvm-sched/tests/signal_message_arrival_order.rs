@@ -36,20 +36,21 @@
 //!    (so it is non-parked when W dies; the parked-case fix does not fire).
 //! 2. W exits abnormally -> a link-EXIT signal lands in T's signal queue
 //!    while T is Runnable (`exit_process` deferred path).
-//! 3. S then sends T a plain message M (lands directly in T's mailbox).
-//! 4. T runs: at `LoopRec` it drains the EXIT to the mailbox TAIL, behind M,
-//!    then matches the head -> sees M first.
+//! 3. S then sends T a plain message M (lands behind the EXIT in the inbox).
+//! 4. T runs: at `LoopRec` the drain folds the EXIT into the message queue at
+//!    its arrival slot (ahead of M), then matches the head -> sees the EXIT.
 //!
-//! OTP order: `{'EXIT', W, crashed}` then M.
-//! DREAM order (today): M then `{'EXIT', W, crashed}` -- the bug.
+//! OTP order: `{'EXIT', W, crashed}` then M. DREAM now matches; before the fix
+//! DREAM tail-appended the converted EXIT and saw M first (the pinned bug).
 //!
-//! # Status: RED, tracked
+//! # Status: GREEN (fixed)
 //!
-//! This test is `#[ignore]`d pending the structural fix (unify the mailbox and
-//! signal queue into one arrival-ordered queue, per
-//! `docs/design/signal-message-arrival-ordering.md`). It is committed RED so
-//! the divergence is pinned regardless of when the fix lands. Remove the
-//! `#[ignore]` when the unified-queue chunk lands.
+//! The structural fix landed: messages and signals share one arrival-ordered
+//! [`dreamvm_process::Inbox`] (chunk 1), and the receive-time `drain_signals`
+//! folds a converted Exit/DOWN signal into the message queue AT ITS ARRIVAL
+//! SLOT instead of the tail (chunk 2), matching OTP `convert_to_msg`. See
+//! `docs/design/signal-message-arrival-ordering.md`. This test was committed
+//! RED first and pins the invariant against regression.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -111,8 +112,6 @@ fn receive_return_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::
 // Non-parked target: deferred link-EXIT must be seen BEFORE a later message.
 // ---------------------------------------------------------------------------
 #[test]
-#[ignore = "RED: residual arrival-order bug for non-parked targets; \
-            tracked by docs/design/signal-message-arrival-ordering.md"]
 fn nonparked_link_exit_before_later_message() {
     let mut sched = make_scheduler();
     let (t_module, run_idx) = receive_return_module(sched.atom_table());
@@ -172,13 +171,14 @@ fn nonparked_link_exit_before_later_message() {
         .expect("T in table")
         .push_with_token(Term::atom_indexed(late_idx.clone()), None);
 
-    // Step 3 (T runs): drains the EXIT (-> mailbox tail, behind M in DREAM),
-    // then matches the mailbox head. The first message T consumes is the
-    // Exited return value.
+    // Step 3 (T runs): the drain folds the EXIT into the message queue at its
+    // arrival slot (ahead of M), then matches the head. The first message T
+    // consumes is the Exited return value.
     let first = run_until_exit(&mut sched, &t);
 
     // OTP: the link-EXIT arrived first, so the first message is
-    // `{'EXIT', W, crashed}`. DREAM today returns `late_msg` -- the bug.
+    // `{'EXIT', W, crashed}` -- and DREAM now matches (it returned `late_msg`
+    // before the fix).
     match first.view() {
         ReprView::Tuple(elems) if elems.len() == 3 => match elems[0].view() {
             ReprView::Atom(a) => assert_eq!(

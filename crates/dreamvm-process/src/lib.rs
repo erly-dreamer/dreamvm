@@ -75,7 +75,7 @@ pub use process::{
     TrapFuture, WaitSignal,
 };
 pub use signal_queue::{Signal, SignalQueue, SystemTaskKind};
-pub use signals::{ExitReason, MonitorRef, SignalDispatch};
+pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
 pub use table::{
     DistSendTarget, DistSpawnOutcome, DistSpawnReplyState, NameRegError, PendingDistDemonitor,
     PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistSend,

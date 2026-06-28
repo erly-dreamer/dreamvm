@@ -35,7 +35,9 @@ use dreamvm_ir::{
 };
 use dreamvm_mailbox::SweepAction;
 use dreamvm_persistent_term::PersistentTermTable;
-use dreamvm_process::{DebugFuture, ProcessTable, Signal, SignalDispatch, SystemTaskKind};
+use dreamvm_process::{
+    DebugFuture, ExitDelivery, ProcessTable, Signal, SignalDispatch, SystemTaskKind,
+};
 use dreamvm_term::{
     AtomIndex, BifRef, FunClosure, Pid, Port as DreamPort, ReprOwned, ReprView, Term,
 };
@@ -20578,6 +20580,29 @@ fn call_function_inner<P: SchedulingPolicy>(
 // drain_signals -- shared signal-queue drain (A.15)
 // ---------------------------------------------------------------------------
 
+/// How a single drained signal settles the CALLER's own inbox slot.
+///
+/// Other-process side-effects (unlink acks, system-task replies, the watcher's
+/// monitor/link set mutations) are applied inline in the drain's match arms;
+/// this captures ONLY how the caller's own arrival slot is settled, so the
+/// post-match settle runs exactly once. A converted Exit/Down message is folded
+/// in at the signal's arrival position ([`Process::convert_signal_in_place_with_token`]);
+/// everything else discards the vacated slot ([`Process::discard_signal_slot`]).
+/// Keeping the take (in [`Process::take_next_queued_signal`]) and this single
+/// settle separate is what makes the in-place fold a true positional swap with
+/// no save-pointer double-adjust -- see
+/// `docs/design/signal-message-arrival-ordering.md` section D.
+enum DrainOutcome {
+    /// Fold a converted Exit/Down message into the signal's arrival slot.
+    Convert {
+        msg: Term,
+        token: Option<dreamvm_process::SeqTraceToken>,
+    },
+    /// A non-converting signal (monitor/link/unlink mutation, or a silenced /
+    /// discarded exit/down): settle the vacated slot only.
+    Discard,
+}
+
 /// Drain and handle all pending signals for `caller_erl_pid`.
 ///
 /// Shared by two dispatch-loop sites:
@@ -20616,21 +20641,34 @@ fn drain_signals(
     caller_erl_pid: &erly_symbols::Pid,
 ) -> Result<(), InterpError> {
     loop {
-        let signal = ctx
-            .table
-            .get_mut(caller_erl_pid)
-            .and_then(|p| p.next_signal());
-        match signal {
+        // Acquire the next signal to drain: a high-priority kill first (it
+        // preempts and is NOT part of the arrival-ordered deque, so it carries
+        // no slot `index`), else the first arrival-ordered signal entry with its
+        // physical slot `index`. The signal is removed from the deque now; the
+        // caller's slot is settled exactly once at the bottom of the loop, in
+        // place for a converted Exit/Down message and by discard otherwise.
+        let drained = ctx.table.get_mut(caller_erl_pid).and_then(|p| {
+            if let Some(sig) = p.pop_high_prio_signal() {
+                Some((None, sig))
+            } else {
+                p.take_next_queued_signal().map(|(i, sig)| (Some(i), sig))
+            }
+        });
+        let (index, signal): (Option<usize>, Signal) = match drained {
             None => break,
-            Some(Signal::Exit {
+            Some(item) => item,
+        };
+
+        let outcome = match signal {
+            Signal::Exit {
                 from,
                 reason,
                 link_exit,
                 normal_kills,
                 trace_token,
-            }) => {
+            } => {
                 // Capture the actual exit reason as a Term before
-                // `deliver_exit_signal` consumes the `ExitReason`. OTP
+                // `classify_exit_signal` consumes the `ExitReason`. OTP
                 // preserves `xsigd->reason` through `erts_set_self_exiting`
                 // and only rewrites `kill` to `killed` when the op is a direct
                 // `exit/2` (`op == ERTS_SIG_Q_OP_EXIT`,
@@ -20649,45 +20687,57 @@ fn drain_signals(
                 } else {
                     reason.term_clone(ctx.atom_table)
                 };
-                let died = if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    // A link-propagated exit (DOP_EXIT or local link death,
-                    // ERTS_SIG_Q_OP_EXIT_LINKED) is only acted on when the link
-                    // is still ACTIVE in this process's link set. OTP looks the
-                    // link up (`erts_link_tree_lookup`) and ignores AND destroys
-                    // the signal -- no death, no `{'EXIT',...}` message -- in
-                    // EITHER of two cases (`erl_proc_sig_queue.c:4674-4685`):
-                    //
-                    //   1. the link is gone (`if (!lnk) ignore = destroy = !0;`);
-                    //   2. the link is present but `unlinking` is set, i.e. this
-                    //      process called `unlink(from)` and is awaiting the ack
-                    //      (`if (((ErtsILink *) lnk)->unlinking)
-                    //        ignore = destroy = !0; /* No longer active */`).
-                    //
-                    // Case 2 is the unlink-before-kill BEAM-compat invariant:
-                    // `unlink/1` severs the caller's half from the caller's view
-                    // immediately (it sets `unlinking` without deleting the link
-                    // from the tree, `bif.c::unlink_1`), so a `kill` exit walking
-                    // back over the now-severed link must be discarded -- the
-                    // caller stays alive and never propagates the kill onward to
-                    // its other links. Without this, the caller dies `killed` and
-                    // cascades the kill onto every still-linked sibling.
-                    //
-                    // When the link IS active OTP removes it before delivery
-                    // (`erl_proc_sig_queue.c:4714`, `erts_link_tree_delete`).
-                    // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) never consults the
-                    // link set; it always applies.
-                    if link_exit {
-                        let unlinking = proc.links_unlinking.contains_key(from.inner());
-                        let had_link = proc.links.remove(from.inner());
-                        if !had_link || unlinking {
-                            // Stale or severed link: the signal has no effect.
-                            // The peer is now dead, so no UnlinkAck will ever
-                            // arrive; drop the in-flight unlink bookkeeping too.
-                            proc.links_unlinking.remove(from.inner());
-                            continue;
-                        }
+                let Some(proc) = ctx.table.get_mut(caller_erl_pid) else {
+                    // Caller gone mid-drain: the signal is already taken and the
+                    // inbox is gone with the process, so there is nothing to
+                    // settle.
+                    continue;
+                };
+                // A link-propagated exit (DOP_EXIT or local link death,
+                // ERTS_SIG_Q_OP_EXIT_LINKED) is only acted on when the link
+                // is still ACTIVE in this process's link set. OTP looks the
+                // link up (`erts_link_tree_lookup`) and ignores AND destroys
+                // the signal -- no death, no `{'EXIT',...}` message -- in
+                // EITHER of two cases (`erl_proc_sig_queue.c:4674-4685`):
+                //
+                //   1. the link is gone (`if (!lnk) ignore = destroy = !0;`);
+                //   2. the link is present but `unlinking` is set, i.e. this
+                //      process called `unlink(from)` and is awaiting the ack
+                //      (`if (((ErtsILink *) lnk)->unlinking)
+                //        ignore = destroy = !0; /* No longer active */`).
+                //
+                // Case 2 is the unlink-before-kill BEAM-compat invariant:
+                // `unlink/1` severs the caller's half from the caller's view
+                // immediately (it sets `unlinking` without deleting the link
+                // from the tree, `bif.c::unlink_1`), so a `kill` exit walking
+                // back over the now-severed link must be discarded -- the
+                // caller stays alive and never propagates the kill onward to
+                // its other links. Without this, the caller dies `killed` and
+                // cascades the kill onto every still-linked sibling.
+                //
+                // When the link IS active OTP removes it before delivery
+                // (`erl_proc_sig_queue.c:4714`, `erts_link_tree_delete`).
+                // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) never consults the
+                // link set; it always applies.
+                let ignored = if link_exit {
+                    let unlinking = proc.links_unlinking.contains_key(from.inner());
+                    let had_link = proc.links.remove(from.inner());
+                    if !had_link || unlinking {
+                        // Stale or severed link: the signal has no effect. The
+                        // peer is now dead, so no UnlinkAck will ever arrive;
+                        // drop the in-flight unlink bookkeeping too.
+                        proc.links_unlinking.remove(from.inner());
+                        true
+                    } else {
+                        false
                     }
-                    SignalDispatch::deliver_exit_signal_with_token(
+                } else {
+                    false
+                };
+                if ignored {
+                    DrainOutcome::Discard
+                } else {
+                    match SignalDispatch::classify_exit_signal(
                         proc,
                         &from,
                         reason,
@@ -20695,34 +20745,43 @@ fn drain_signals(
                         normal_kills,
                         ctx.atom_table,
                         trace_token,
-                    )
-                } else {
-                    false
-                };
-                if died {
-                    // A death caused by an exit *signal* is UNCATCHABLE: OTP
-                    // routes it through `erts_set_self_exiting` directly, never
-                    // through `handle_error`/`c_p->catches`
-                    // (`erl_proc_sig_queue.c:4768-4782`). Mark the exception
-                    // `EXF_PANIC` so `raise_exception` bypasses every enclosing
-                    // catch/try frame. Without this, a `kill` (or any abnormal
-                    // exit to a non-trapping process) drained at a `LoopRec` /
-                    // `Wait` / `WaitTimeout` boundary would surface as an
-                    // ordinary `exit:Reason` exception that a `try` around the
-                    // `receive` could catch -- so a force-killed process would
-                    // refuse to die. Contrast a synchronous `erlang:exit/1` BIF
-                    // CALL, which is a normal catchable exit (it does not come
-                    // through this signal-drain path).
-                    return Err(InterpError::Exception(
-                        dreamvm_error::Exception::exit(reason_term).with_panic(),
-                    ));
+                    ) {
+                        ExitDelivery::Died => {
+                            // A death caused by an exit *signal* is UNCATCHABLE:
+                            // OTP routes it through `erts_set_self_exiting`
+                            // directly, never through `handle_error`/
+                            // `c_p->catches` (`erl_proc_sig_queue.c:4768-4782`).
+                            // Mark the exception `EXF_PANIC` so `raise_exception`
+                            // bypasses every enclosing catch/try frame. Without
+                            // this, a `kill` (or any abnormal exit to a
+                            // non-trapping process) drained at a `LoopRec` /
+                            // `Wait` / `WaitTimeout` boundary would surface as an
+                            // ordinary `exit:Reason` exception that a `try`
+                            // around the `receive` could catch -- so a
+                            // force-killed process would refuse to die. Contrast
+                            // a synchronous `erlang:exit/1` BIF CALL, which is a
+                            // normal catchable exit (it does not come through
+                            // this signal-drain path).
+                            return Err(InterpError::Exception(
+                                dreamvm_error::Exception::exit(reason_term).with_panic(),
+                            ));
+                        }
+                        // trap_exit: fold `{'EXIT', From, Reason}` in at the
+                        // signal's arrival slot, not the mailbox tail.
+                        ExitDelivery::Trapped { msg, token } => {
+                            DrainOutcome::Convert { msg, token }
+                        }
+                        // normal exit, no trap, no normal_kills: silently
+                        // consumed -- no message, just settle the slot.
+                        ExitDelivery::Absorbed => DrainOutcome::Discard,
+                    }
                 }
             }
-            Some(Signal::Down {
+            Signal::Down {
                 ref_id,
                 pid,
                 reason,
-            }) => {
+            } => {
                 // Audit B1 (2026-06-04): gate the mailbox push on the
                 // origin monitor still being live in `monitors_out`. OTP's
                 // `erl_proc_sig_queue.c::handle_monitor_down` (lines
@@ -20741,93 +20800,101 @@ fn drain_signals(
                     .map(|proc| proc.monitors_out.contains_key(&ref_id))
                     .unwrap_or(false);
                 if !still_subscribed {
-                    // Discard: matches OTP's behaviour after a
-                    // demonitor pre-cleared the origin.
-                    continue;
-                }
-                // F11: if this DOWN ref has a pending io_reply_waiters slot,
-                // the GL died before replying. Fill the slot with
-                // {error, terminated} so the IoReplyFuture resolves
-                // immediately with an error instead of hanging until process
-                // exit. OTP's execute_request/3 handles `{'DOWN', Mref, _, _,
-                // _} -> {ErrorTag, terminated}` for exactly this case.
-                if let Some(proc) = ctx.table.get_mut(caller_erl_pid)
-                    && let Some(slot) = proc.io_reply_waiters.remove(&ref_id)
-                {
-                    let terminated_atom = Term::atom_indexed(
-                        ctx.atom_table
-                            .intern("terminated")
-                            .expect("atom table cap exceeded"),
-                    );
-                    let error_atom = Term::atom_indexed(
-                        ctx.atom_table
-                            .intern("error")
-                            .expect("atom table cap exceeded"),
-                    );
-                    let error_term = Term::tuple(vec![error_atom, terminated_atom]);
-                    if let Ok(mut guard) = slot.lock() {
-                        *guard = Some(error_term);
+                    // Discard: matches OTP's behaviour after a demonitor
+                    // pre-cleared the origin. Settle the vacated slot at the
+                    // bottom of the loop.
+                    DrainOutcome::Discard
+                } else {
+                    // F11: if this DOWN ref has a pending io_reply_waiters slot,
+                    // the GL died before replying. Fill the slot with
+                    // {error, terminated} so the IoReplyFuture resolves
+                    // immediately with an error instead of hanging until process
+                    // exit. OTP's execute_request/3 handles `{'DOWN', Mref, _, _,
+                    // _} -> {ErrorTag, terminated}` for exactly this case.
+                    if let Some(proc) = ctx.table.get_mut(caller_erl_pid)
+                        && let Some(slot) = proc.io_reply_waiters.remove(&ref_id)
+                    {
+                        let terminated_atom = Term::atom_indexed(
+                            ctx.atom_table
+                                .intern("terminated")
+                                .expect("atom table cap exceeded"),
+                        );
+                        let error_atom = Term::atom_indexed(
+                            ctx.atom_table
+                                .intern("error")
+                                .expect("atom table cap exceeded"),
+                        );
+                        let error_term = Term::tuple(vec![error_atom, terminated_atom]);
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some(error_term);
+                        }
                     }
-                }
-                // The DOWN `Object`: for a remote `monitor(process, {Name,
-                // Node})` name-target monitor it is `{Name, Node}` (OTP keeps
-                // `ERTS_ML_FLG_NAME` on the origin and `make_down_message`
-                // builds `{Name, node}` regardless of the resolved pid -- the
-                // wire `DOP_MONITOR_P_EXIT` / nodedown carries a pid, but the
-                // watcher reports the name form). Absent from `name_monitors_
-                // out` -> a plain pid-target monitor reports the pid.
-                let name_object = ctx
-                    .table
-                    .get(caller_erl_pid)
-                    .and_then(|proc| proc.name_monitors_out.get(&ref_id).cloned())
-                    .map(|(name_idx, node_idx)| {
-                        Term::tuple(vec![
-                            Term::atom_indexed(name_idx),
-                            Term::atom_indexed(node_idx),
-                        ])
-                    });
-                let object = name_object.unwrap_or_else(|| Term::pid(pid.clone()));
-                // OTP 24+ `monitor/3 {tag, T}`: take the custom DOWN tag (a
-                // one-shot, so `remove` both reads it and cleans it up) and use
-                // it as the message's first element; absent -> default `'DOWN'`.
-                let msg = match ctx.table.monitor_tags.remove(&ref_id) {
-                    Some(tag) => dreamvm_process::signal_queue::down_message_with_object_tagged(
-                        &ref_id,
-                        tag,
-                        object,
-                        reason,
-                        ctx.atom_table,
-                    ),
-                    None => dreamvm_process::signal_queue::down_message_with_object(
-                        &ref_id,
-                        object,
-                        reason,
-                        ctx.atom_table,
-                    ),
-                };
-                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    proc.push_with_token(msg, None);
-                    // Down is a one-shot; clear monitors_out (+ the name-target
-                    // override) so a later demonitor on the same ref correctly
-                    // returns "already cancelled" rather than walking a stale
-                    // entry.
-                    proc.monitors_out.remove(&ref_id);
-                    proc.name_monitors_out.remove(&ref_id);
+                    // The DOWN `Object`: for a remote `monitor(process, {Name,
+                    // Node})` name-target monitor it is `{Name, Node}` (OTP keeps
+                    // `ERTS_ML_FLG_NAME` on the origin and `make_down_message`
+                    // builds `{Name, node}` regardless of the resolved pid -- the
+                    // wire `DOP_MONITOR_P_EXIT` / nodedown carries a pid, but the
+                    // watcher reports the name form). Absent from `name_monitors_
+                    // out` -> a plain pid-target monitor reports the pid.
+                    let name_object = ctx
+                        .table
+                        .get(caller_erl_pid)
+                        .and_then(|proc| proc.name_monitors_out.get(&ref_id).cloned())
+                        .map(|(name_idx, node_idx)| {
+                            Term::tuple(vec![
+                                Term::atom_indexed(name_idx),
+                                Term::atom_indexed(node_idx),
+                            ])
+                        });
+                    let object = name_object.unwrap_or_else(|| Term::pid(pid.clone()));
+                    // OTP 24+ `monitor/3 {tag, T}`: take the custom DOWN tag (a
+                    // one-shot, so `remove` both reads it and cleans it up) and use
+                    // it as the message's first element; absent -> default `'DOWN'`.
+                    let msg = match ctx.table.monitor_tags.remove(&ref_id) {
+                        Some(tag) => {
+                            dreamvm_process::signal_queue::down_message_with_object_tagged(
+                                &ref_id,
+                                tag,
+                                object,
+                                reason,
+                                ctx.atom_table,
+                            )
+                        }
+                        None => dreamvm_process::signal_queue::down_message_with_object(
+                            &ref_id,
+                            object,
+                            reason,
+                            ctx.atom_table,
+                        ),
+                    };
+                    if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                        // Down is a one-shot; clear monitors_out (+ the name-target
+                        // override) so a later demonitor on the same ref correctly
+                        // returns "already cancelled" rather than walking a stale
+                        // entry.
+                        proc.monitors_out.remove(&ref_id);
+                        proc.name_monitors_out.remove(&ref_id);
+                    }
+                    // Fold the DOWN message in at the signal's arrival slot, not the
+                    // mailbox tail.
+                    DrainOutcome::Convert { msg, token: None }
                 }
             }
-            Some(Signal::Monitor { ref_id, by }) => {
+            Signal::Monitor { ref_id, by } => {
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     let observer_erl_pid = by.inner().clone();
                     proc.monitors_in.insert(ref_id, observer_erl_pid);
                 }
+                DrainOutcome::Discard
             }
-            Some(Signal::Link { from }) => {
+            Signal::Link { from } => {
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     let from_erl_pid = from.inner().clone();
                     proc.links.insert(from_erl_pid);
                 }
+                DrainOutcome::Discard
             }
-            Some(Signal::Unlink { from, id }) => {
+            Signal::Unlink { from, id } => {
                 // OTP async unlink protocol: the target receives a
                 // `Signal::Unlink { id, from }` and must:
                 // 1. Remove `from` from its link set (if present and not
@@ -20896,8 +20963,9 @@ fn drain_signals(
                         ctx.signal_wakeups.push(from_erl_pid);
                     }
                 }
+                DrainOutcome::Discard
             }
-            Some(Signal::UnlinkAck { from, id }) => {
+            Signal::UnlinkAck { from, id } => {
                 // OTP async unlink protocol: the initiator receives the ack and
                 // removes the target from its own link set.
                 //
@@ -20918,8 +20986,9 @@ fn drain_signals(
                     }
                     // Else: stale ack (id mismatch or no pending entry); discard.
                 }
+                DrainOutcome::Discard
             }
-            Some(Signal::SetGroupLeader { new_leader }) => {
+            Signal::SetGroupLeader { new_leader } => {
                 // OTP `handle_group_leader` (`erl_proc_sig_queue.c:5299`):
                 // `erts_set_group_leader` sets `c_p->group_leader`.  The
                 // signal carries no reply reference at the dist level (the
@@ -20927,12 +20996,13 @@ fn drain_signals(
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     proc.group_leader = Some(new_leader.into_inner());
                 }
+                DrainOutcome::Discard
             }
-            Some(Signal::SystemTask {
+            Signal::SystemTask {
                 request_id,
                 requester,
                 kind,
-            }) => {
+            } => {
                 // v0.6 stub: deliver {RequestId, ok} to the requester without
                 // performing the real task.  Real action wiring is a follow-up.
                 //
@@ -20969,6 +21039,29 @@ fn drain_signals(
                         req_proc.status = dreamvm_process::ProcessStatus::Runnable;
                         ctx.signal_wakeups.push(requester_erl);
                     }
+                }
+                DrainOutcome::Discard
+            }
+        };
+
+        // Settle the caller's own arrival slot exactly once. A converted
+        // Exit/DOWN message folds in at the signal's slot `index` (arrival
+        // order, matching OTP `convert_to_msg`); a high-priority kill carries no
+        // `index` and never reaches here (it returned via the death path), but
+        // defensively a None-index Convert falls back to a tail push. Every
+        // non-converting signal just settles the vacated slot.
+        match outcome {
+            DrainOutcome::Convert { msg, token } => {
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    match index {
+                        Some(i) => proc.convert_signal_in_place_with_token(i, msg, token),
+                        None => proc.push_with_token(msg, token),
+                    }
+                }
+            }
+            DrainOutcome::Discard => {
+                if let (Some(i), Some(proc)) = (index, ctx.table.get_mut(caller_erl_pid)) {
+                    proc.discard_signal_slot(i);
                 }
             }
         }

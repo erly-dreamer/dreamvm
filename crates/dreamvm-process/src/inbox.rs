@@ -457,6 +457,88 @@ impl Inbox {
         }
     }
 
+    /// Pop the next high-priority signal (a direct kill), if any.
+    ///
+    /// High-priority signals live OUTSIDE the arrival-ordered deque -- a direct
+    /// kill legitimately preempts queued messages and signals -- so draining one
+    /// never touches the deque or the save pointer. A kill is untrappable, so it
+    /// never converts to a message; the caller terminates the owner and is done.
+    pub fn pop_high_prio_signal(&mut self) -> Option<Signal> {
+        self.high_prio.pop_front()
+    }
+
+    /// Take the first arrival-ordered signal entry out of the deque for
+    /// draining, returning its physical `index` alongside the owned [`Signal`].
+    ///
+    /// The removal is a PLAIN [`VecDeque::remove`] that deliberately does NOT
+    /// adjust the save pointer. The caller drains the signal and then settles
+    /// the slot exactly once, which is what keeps the save-pointer arithmetic
+    /// trivial and free of off-by-one:
+    ///
+    /// - [`Inbox::convert_signal_in_place`] re-inserts the converted message at
+    ///   the SAME `index`. The plain remove shifted every following entry down
+    ///   by one; the insert shifts them back. The two are positionally inverse,
+    ///   so the net layout is the original with the signal replaced by its
+    ///   message in place, and the save pointer -- untouched by both -- still
+    ///   addresses the same physical slot. This mirrors OTP `convert_to_msg`'s
+    ///   `*next_sig = msg`.
+    /// - [`Inbox::discard_signal_slot`] settles a non-converting signal (the
+    ///   monitor/link/unlink mutations, or a silenced / discarded exit/down) by
+    ///   applying the removal's deferred save-pointer adjustment.
+    ///
+    /// Deferring the adjustment off the removal is what lets the convert path be
+    /// a true in-place swap while the discard path keeps the prior
+    /// [`Inbox::remove_entry`] save-pointer semantics, with no double-adjust to
+    /// get wrong at the `index == save_ptr - 1` boundary.
+    pub fn take_next_queued_signal(&mut self) -> Option<(usize, Signal)> {
+        let i = self
+            .entries
+            .iter()
+            .position(|e| matches!(e, InboxEntry::Signal(_)))?;
+        match self.entries.remove(i).expect("index in-bounds") {
+            InboxEntry::Signal(sig) => Some((i, *sig)),
+            InboxEntry::Message { .. } => unreachable!("position matched a Signal"),
+        }
+    }
+
+    /// Fold a drained signal's converted message into the slot the signal
+    /// occupied, mirroring OTP `convert_to_msg`'s `*next_sig = msg`.
+    ///
+    /// `index` is the slot [`Inbox::take_next_queued_signal`] removed the signal
+    /// from. Re-inserting the message there reoccupies it: the take's plain
+    /// remove and this insert are positionally inverse, so the net physical
+    /// layout is the original with the signal now a message at its arrival
+    /// position, and the save pointer (untouched by both operations) still
+    /// addresses the same physical slot. The converted message therefore lands
+    /// AHEAD of every message that arrived after the signal and BEHIND every
+    /// message that arrived before it -- arrival order, not the tail.
+    pub fn convert_signal_in_place(
+        &mut self,
+        index: usize,
+        term: Term,
+        token: Option<Box<SeqTraceToken>>,
+    ) {
+        self.entries
+            .insert(index, InboxEntry::Message { term, token });
+        self.message_count += 1;
+    }
+
+    /// Settle a non-converting drained signal: apply the save-pointer
+    /// adjustment the [`Inbox::take_next_queued_signal`] removal deferred.
+    ///
+    /// A signal removed strictly before the save pointer shifts the message the
+    /// pointer addresses down by one, so the pointer must follow it down to keep
+    /// addressing the same message -- the invariant [`Inbox::remove_entry`]
+    /// maintains. A signal at or after the pointer leaves it untouched. `index`
+    /// is the original removal index and the save pointer is still its pre-take
+    /// value (the take did not adjust it), so this reproduces `remove_entry`'s
+    /// condition exactly.
+    pub fn discard_signal_slot(&mut self, index: usize) {
+        if index < self.save_ptr {
+            self.save_ptr -= 1;
+        }
+    }
+
     /// Whether any signal is pending (either queue).
     pub fn signal_is_empty(&self) -> bool {
         self.high_prio.is_empty()
@@ -769,6 +851,81 @@ mod tests {
         // physically ahead by draining it and confirming the message remains.
         assert!(matches!(ib.next_signal(), Some(Signal::Exit { .. })));
         assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(100)));
+    }
+
+    // -- chunk 2: in-place signal->message fold -----------------------------
+
+    #[test]
+    fn take_then_convert_folds_message_at_signal_arrival_slot() {
+        // Arrival order: msg(1), signal, msg(2). Draining the signal and
+        // converting it to msg(99) must place 99 at the signal's OWN slot ->
+        // [1, 99, 2], not the tail. This is the chunk-2 in-place fold (OTP
+        // `convert_to_msg`'s `*next_sig = msg`).
+        let mut ib = Inbox::new();
+        ib.push_message(int(1), None);
+        ib.push_signal(exit_sig(ExitReason::Abnormal(int(7)), true));
+        ib.push_message(int(2), None);
+        let (i, sig) = ib.take_next_queued_signal().expect("a queued signal");
+        assert_eq!(i, 1, "signal sits at its arrival slot");
+        assert!(matches!(sig, Signal::Exit { .. }));
+        ib.convert_signal_in_place(i, int(99), None);
+        assert_eq!(ib.message_len(), 3);
+        let order: Vec<Term> = ib.drain_messages().collect();
+        assert_eq!(
+            order,
+            vec![int(1), int(99), int(2)],
+            "converted message keeps the signal's arrival position, not the tail"
+        );
+    }
+
+    #[test]
+    fn take_then_discard_settles_save_ptr_like_remove() {
+        // A rejected message parks the save pointer past it AND a skipped signal
+        // (ptr = 2). Taking + discarding the signal must pull the pointer back
+        // to 1 so a later message is still found -- parity with the
+        // `next_signal` / `remove_entry` path the non-converting drain replaces.
+        let mut ib = Inbox::new();
+        ib.push_message(int(1), None);
+        ib.push_signal(exit_sig(ExitReason::Normal, true));
+        assert_eq!(ib.try_receive(msg_match(99)), RecvResult::Suspend);
+        assert_eq!(ib.save_ptr(), 2, "scanned msg(1) + skipped signal -> ptr=2");
+        let (i, _sig) = ib.take_next_queued_signal().expect("a queued signal");
+        assert_eq!(i, 1);
+        ib.discard_signal_slot(i);
+        assert_eq!(
+            ib.save_ptr(),
+            1,
+            "discarding a signal before the pointer pulls it back"
+        );
+        ib.push_message(int(2), None);
+        assert_eq!(ib.try_receive(msg_match(2)), RecvResult::Consumed(int(2)));
+    }
+
+    #[test]
+    fn high_prio_kill_drains_before_queued_signals_without_index() {
+        // A direct kill preempts: it drains first via `pop_high_prio_signal`,
+        // carrying no deque slot, while a normal-priority signal waits in the
+        // arrival-ordered deque for `take_next_queued_signal`.
+        let mut ib = Inbox::new();
+        ib.push_signal(exit_sig(ExitReason::Normal, true)); // queued (link prop)
+        ib.push_signal(exit_sig(ExitReason::Kill, false)); // direct kill -> high prio
+        assert!(matches!(
+            ib.pop_high_prio_signal(),
+            Some(Signal::Exit {
+                reason: ExitReason::Kill,
+                ..
+            })
+        ));
+        assert!(ib.pop_high_prio_signal().is_none());
+        let (i, sig) = ib.take_next_queued_signal().expect("the queued signal");
+        assert_eq!(i, 0);
+        assert!(matches!(
+            sig,
+            Signal::Exit {
+                reason: ExitReason::Normal,
+                ..
+            }
+        ));
     }
 
     // -- sweep folds tokens away (no lockstep) ------------------------------
