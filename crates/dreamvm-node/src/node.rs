@@ -90,7 +90,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::client::DistClient;
@@ -156,6 +156,66 @@ pub struct SeedDialOutcome {
     pub connected: Vec<String>,
     /// `(seed_name, error)` for each seed whose dial failed this sweep.
     pub failed: Vec<(String, String)>,
+}
+
+/// First retry interval applied to a dropped peer after its first failed
+/// re-dial. Matches the daemon's 2-second sweep cadence so the early retries
+/// stay prompt (a flapping peer heals within seconds).
+const RECONNECT_BACKOFF_BASE: Duration = Duration::from_secs(2);
+
+/// Ceiling on the reconnect retry interval. A permanently-dead peer is re-dialed
+/// at most once per minute -- enough to heal if it ever returns, gentle enough
+/// not to spam EPMD or storm connections.
+const RECONNECT_BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+/// Growing-backoff schedule for re-dialing one dropped distribution peer.
+///
+/// The first re-dial after a `nodedown` fires on the next sweep
+/// ([`next_attempt`](Self::next_attempt) starts `None` = due immediately), so a
+/// transient blip heals quickly. Each *failed* dial pushes the next attempt out
+/// by a doubling interval (`2s -> 4s -> 8s -> ... -> 60s` cap), so a peer that
+/// stays down is re-dialed on a log-spaced schedule rather than every sweep. A
+/// successful reconnect removes the peer from `dropped_peers` entirely, so the
+/// backoff resets if it later drops again.
+///
+/// OTP's `net_kernel` has no such loop (reconnection is demand- or nodeup-
+/// driven); this backoff is what keeps DREAM's daemon-level auto-heal -- the
+/// `libcluster` static-seed pattern -- from degenerating into a tight retry
+/// storm against a permanently-dead or flapping peer.
+#[derive(Debug)]
+struct ReconnectBackoff {
+    /// Earliest instant the next dial may fire. `None` = due immediately (a
+    /// freshly-dropped peer, retried on the very next sweep).
+    next_attempt: Option<Instant>,
+    /// Interval added to `now` after the next failed dial. Doubles each failure
+    /// from [`RECONNECT_BACKOFF_BASE`] up to [`RECONNECT_BACKOFF_CAP`].
+    backoff: Duration,
+}
+
+impl ReconnectBackoff {
+    /// A freshly-dropped peer: due on the next sweep, base backoff.
+    fn new() -> Self {
+        Self {
+            next_attempt: None,
+            backoff: RECONNECT_BACKOFF_BASE,
+        }
+    }
+
+    /// Whether the peer's backoff window has elapsed at `now` (so it is a dial
+    /// candidate this sweep).
+    fn is_due(&self, now: Instant) -> bool {
+        match self.next_attempt {
+            None => true,
+            Some(at) => now >= at,
+        }
+    }
+
+    /// Record a failed dial at `now`: defer the next attempt by the current
+    /// interval, then grow the interval (capped) for the attempt after that.
+    fn record_failure(&mut self, now: Instant) {
+        self.next_attempt = Some(now + self.backoff);
+        self.backoff = (self.backoff * 2).min(RECONNECT_BACKOFF_CAP);
+    }
 }
 
 /// Stale link/monitor cleanup payload for a peer-restart reconnect.
@@ -431,19 +491,28 @@ pub struct DreamNode {
     /// over DREAM's distribution -- the leg that closes cross-node convergence
     /// (ERLY-4 / G1). `None` whenever `pg_host` is `None`.
     pg_outbound: Option<PgOutboundEvents>,
-    /// Nodes that left the pool since boot and have not yet reconnected.
+    /// Nodes that left the pool since boot, keyed to their reconnect backoff.
     ///
-    /// Populated by [`nodedown_fanout`] when a peer is removed. The daemon's
-    /// periodic reconnect sweep calls [`reconnect_dropped`] to re-dial any
-    /// node in this set that is no longer in the pool, closing the auto-
-    /// reconnect loop for both seed and non-seed peers.
+    /// Populated by [`nodedown_fanout`] (via [`mark_dropped`]) when a peer is
+    /// removed. The daemon's periodic reconnect sweep calls
+    /// [`reconnect_dropped`] to re-dial any node here that is no longer in the
+    /// pool *and* whose backoff window has elapsed, closing the auto-reconnect
+    /// loop for both seed and non-seed peers without hammering a dead one.
     ///
-    /// OTP analogue: `net_kernel` retries via `connect_node/1` with a
-    /// backoff after observing `nodedown` on a previously-connected peer.
-    /// DREAM approximates this with a fixed 2-second sweep from the daemon
-    /// (fast enough to heal a flapping node within seconds, slow enough not
-    /// to spam EPMD on a permanently-dead peer).
-    dropped_peers: std::collections::HashSet<String>,
+    /// # OTP analogue
+    ///
+    /// `net_kernel` does NOT periodically re-dial a node that has dropped:
+    /// after `nodedown`, reconnection is either demand-driven (a send to the
+    /// disconnected node auto-connects, unless `dist_auto_connect = never`) or,
+    /// in a `connect_all` mesh, nodeup-driven via `global` when the peer comes
+    /// back up. DREAM's daemon adds an operational auto-heal sweep -- the
+    /// `libcluster` static-seed / distributed-Elixir pattern -- so a
+    /// transiently-dropped peer rejoins without operator action. To stay a
+    /// well-behaved cluster citizen rather than a tight retry loop, each peer
+    /// carries a [`ReconnectBackoff`]: the retry interval grows after every
+    /// failed dial (capped), so a permanently-dead or flapping peer is no
+    /// longer re-dialed every 2s forever (EPMD lookup spam, connection storms).
+    dropped_peers: HashMap<String, ReconnectBackoff>,
 
     /// The `ERL_DIST_PORT` value (task #108): when `Some`, the node binds on
     /// this exact port without registering with EPMD, and dials peers by
@@ -578,7 +647,7 @@ impl DreamNode {
             pending_nodeups: std::collections::VecDeque::new(),
             pg_host: None,
             pg_outbound: None,
-            dropped_peers: std::collections::HashSet::new(),
+            dropped_peers: HashMap::new(),
             erl_dist_port: None,
             peer_creations: HashMap::new(),
             pending_restart_fanouts: std::collections::VecDeque::new(),
@@ -2805,39 +2874,70 @@ impl DreamNode {
         });
 
         // Record the dropped node for the periodic reconnect sweep.
-        // `reconnect_dropped` redials any node in this set that is not
-        // currently in the pool, so both seed and non-seed peers reconnect
-        // automatically after `net_tick_timeout` or a clean disconnect.
-        self.dropped_peers.insert(node.to_owned());
+        // `reconnect_dropped` redials any node here that is not currently in
+        // the pool and whose backoff window has elapsed, so both seed and
+        // non-seed peers reconnect automatically after `net_tick_timeout` or a
+        // clean disconnect -- without re-dialing a dead one every sweep.
+        self.mark_dropped(node.to_owned());
+    }
+
+    /// Record `node` as dropped so the reconnect sweep re-dials it.
+    ///
+    /// A peer already tracked keeps its current [`ReconnectBackoff`] schedule:
+    /// a duplicate `nodedown` for a still-down peer must not reset a grown
+    /// retry interval back to the base, or a flapping peer would defeat the
+    /// backoff entirely.
+    fn mark_dropped(&mut self, node: String) {
+        self.dropped_peers
+            .entry(node)
+            .or_insert_with(ReconnectBackoff::new);
+    }
+
+    /// Dropped peers whose backoff window has elapsed at `now` and that are not
+    /// already back in the pool -- the dial candidates for a reconnect sweep.
+    ///
+    /// Split out from [`reconnect_dropped`] so the backoff schedule is unit-
+    /// testable without driving real EPMD / TCP dials. A peer equal to this
+    /// node's own name is never a candidate (a node does not dial itself).
+    fn due_dropped_peers(&self, now: Instant) -> Vec<String> {
+        self.dropped_peers
+            .iter()
+            .filter(|(node, backoff)| {
+                node.as_str() != self.local_name.as_str()
+                    && !self.pool.contains_key(*node)
+                    && backoff.is_due(now)
+            })
+            .map(|(node, _)| node.clone())
+            .collect()
     }
 
     /// Re-dial every previously-connected node that has since dropped out of
-    /// the pool.
+    /// the pool and whose [`ReconnectBackoff`] window has elapsed at `now`.
     ///
     /// This is the auto-reconnect sweep called by the daemon's periodic
-    /// reconnect timer.  It mirrors the existing `dial_seeds` path but
-    /// targets nodes in [`Self::dropped_peers`] rather than a static seed
-    /// list, so nodes that were never configured as seeds (they dialed in
-    /// initially) are also healed after a disconnect.
+    /// reconnect timer.  It mirrors the existing `dial_seeds` path but targets
+    /// nodes in [`Self::dropped_peers`] rather than a static seed list, so nodes
+    /// that were never configured as seeds (they dialed in initially) are also
+    /// healed after a disconnect.
     ///
-    /// On a successful re-dial the node is removed from `dropped_peers` (it
-    /// is now live in the pool; if it drops again `nodedown_fanout` adds it
-    /// back).  Failed dials are left in `dropped_peers` for the next sweep.
+    /// On a successful re-dial the node is removed from `dropped_peers` (it is
+    /// now live in the pool; if it drops again `nodedown_fanout` re-adds it with
+    /// a fresh backoff). A failed dial grows the peer's backoff so a permanently-
+    /// dead peer is re-dialed on a log-spaced schedule, not every sweep.
+    ///
+    /// `now` is the daemon's monotonic clock (`Instant::now()`), threaded in so
+    /// the schedule is deterministic under test.
     ///
     /// # OTP analogue
     ///
-    /// `lib/kernel/src/net_kernel.erl` retries previously-up peers by
-    /// calling `connect_node/1` after a `nodedown` event, with the kernel's
-    /// own reconnect timer as the trigger.  DREAM approximates this with the
-    /// daemon's fixed-interval `reconnect_interval` sweep.
-    pub async fn reconnect_dropped(&mut self) -> SeedDialOutcome {
-        // Snapshot the set to avoid borrow conflicts while we dial.
-        let candidates: Vec<String> = self
-            .dropped_peers
-            .iter()
-            .filter(|n| !self.pool.contains_key(*n) && n.as_str() != self.local_name.as_str())
-            .cloned()
-            .collect();
+    /// None directly: `net_kernel` does not re-dial a dropped node on a timer
+    /// (reconnection is demand-driven, or nodeup-driven via `global` in a
+    /// `connect_all` mesh). This sweep is DREAM's daemon-level auto-heal -- the
+    /// `libcluster` static-seed pattern -- with backoff so it behaves like a
+    /// well-mannered cluster manager rather than a tight retry loop.
+    pub async fn reconnect_dropped(&mut self, now: Instant) -> SeedDialOutcome {
+        // Snapshot the due set to avoid borrow conflicts while we dial.
+        let candidates = self.due_dropped_peers(now);
 
         let mut outcome = SeedDialOutcome::default();
         for node in candidates {
@@ -2847,6 +2947,9 @@ impl DreamNode {
                     outcome.connected.push(node);
                 }
                 Err(e) => {
+                    if let Some(backoff) = self.dropped_peers.get_mut(&node) {
+                        backoff.record_failure(now);
+                    }
                     outcome.failed.push((node, e.to_string()));
                 }
             }
@@ -2862,6 +2965,7 @@ impl DreamNode {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::{
@@ -2872,7 +2976,10 @@ mod tests {
 
     use dreamvm_distribution::NodeDownCause;
 
-    use super::{DreamNode, PeerDirection, PendingRestartFanout};
+    use super::{
+        DreamNode, PeerDirection, PendingRestartFanout, RECONNECT_BACKOFF_BASE,
+        RECONNECT_BACKOFF_CAP, ReconnectBackoff,
+    };
     use crate::error::NodeCoordError;
 
     // -----------------------------------------------------------------------
@@ -4048,6 +4155,118 @@ mod tests {
         assert!(
             node.pending_restart_fanouts.is_empty(),
             "no pool entry, so no fanout even on creation change"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Dropped-peer reconnect backoff
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn reconnect_backoff_doubles_each_failure_then_caps() {
+        let mut backoff = ReconnectBackoff::new();
+        let t0 = Instant::now();
+
+        // A freshly-dropped peer is due immediately -- the first re-dial fires
+        // on the very next sweep, so a transient blip heals promptly.
+        assert!(backoff.is_due(t0), "fresh drop must be due immediately");
+
+        // Each failed dial defers the next attempt by a doubling interval,
+        // capped: 2s, 4s, 8s, 16s, 32s, then 60s forever.
+        let expected_gaps = [2u64, 4, 8, 16, 32, 60, 60];
+        backoff.record_failure(t0);
+        let mut now = t0;
+        for (step, gap) in expected_gaps.iter().enumerate() {
+            assert!(
+                !backoff.is_due(now),
+                "step {step}: peer must wait out its {gap}s backoff"
+            );
+            now += Duration::from_secs(*gap);
+            assert!(backoff.is_due(now), "step {step}: due after {gap}s");
+            backoff.record_failure(now);
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_throttles_a_permanently_dead_peer() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+
+        // A non-seed peer that dialed in once, then died for good.
+        let dead = "ghost@localhost".to_string();
+        node.mark_dropped(dead.clone());
+
+        // Drive the daemon's 2-second reconnect sweep across a 60s window. The
+        // dead peer's dial always fails, so each *due* sweep records a failure
+        // and grows the backoff. We tally only the dials that actually fire --
+        // a fixed-2s cadence would dial on every sweep.
+        let base = Instant::now();
+        let sweep = Duration::from_secs(2);
+        let window = Duration::from_secs(60);
+
+        let mut sweeps = 0u32;
+        let mut dials = 0u32;
+        let mut elapsed = Duration::ZERO;
+        while elapsed <= window {
+            let now = base + elapsed;
+            sweeps += 1;
+            for peer in node.due_dropped_peers(now) {
+                dials += 1;
+                node.dropped_peers
+                    .get_mut(&peer)
+                    .expect("due peer is tracked")
+                    .record_failure(now);
+            }
+            elapsed += sweep;
+        }
+
+        assert!(
+            sweeps >= 30,
+            "sanity: a 2s sweep over 60s runs ~31 times, got {sweeps}"
+        );
+        // Backoff (2,4,8,16,32s) lands 5 dials before the window closes;
+        // a fixed-2s redial would have fired on all ~31 sweeps.
+        assert!(
+            dials <= 6,
+            "growing backoff must throttle a dead peer to a handful of dials \
+             over 60s (fixed-2s would be {sweeps}); got {dials}"
+        );
+        // The peer is never forgotten -- it stays available to heal if it
+        // ever returns (unlike a give-up policy).
+        assert!(
+            node.dropped_peers.contains_key(&dead),
+            "a dead peer is throttled, not evicted"
+        );
+    }
+
+    #[test]
+    fn due_dropped_peers_skips_self() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let now = Instant::now();
+
+        // The local node's own name is never a dial candidate, even if it
+        // somehow lands in the dropped set (a node does not dial itself).
+        node.mark_dropped("dream@localhost".to_string());
+        assert!(
+            node.due_dropped_peers(now).is_empty(),
+            "a node never dials itself"
+        );
+
+        // A tracked peer that is not in the pool and is due gets dialed.
+        node.mark_dropped("peer@localhost".to_string());
+        assert_eq!(
+            node.due_dropped_peers(now),
+            vec!["peer@localhost".to_string()],
+            "a tracked, not-yet-reconnected peer is due"
+        );
+    }
+
+    #[test]
+    fn backoff_constants_are_ordered() {
+        assert!(
+            RECONNECT_BACKOFF_BASE < RECONNECT_BACKOFF_CAP,
+            "base interval must be below the cap"
         );
     }
 }

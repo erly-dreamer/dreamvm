@@ -7436,8 +7436,9 @@ async fn run_until_signal(
                     daemon_note!("dreamvm daemon: connected to seed {name}");
                 }
             }
-            // Reconnect previously-connected non-seed peers.
-            let dropped = node.reconnect_dropped().await;
+            // Reconnect previously-connected non-seed peers (growing backoff
+            // per peer, so a permanently-dead one is not re-dialed every sweep).
+            let dropped = node.reconnect_dropped(Instant::now()).await;
             for name in &dropped.connected {
                 daemon_note!("dreamvm daemon: reconnected to {name}");
             }
