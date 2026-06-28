@@ -173,6 +173,32 @@ pub struct Exception {
     /// live call stack at raise time. Boxed to keep the common-case
     /// `Exception` pointer-sized, matching the other materialised-term slots.
     pub provided_stacktrace: Option<Box<Term>>,
+
+    /// Omit the live raise-site (running-`ip`) frame when materialising the
+    /// stacktrace.
+    ///
+    /// Set only when a dispatch failure (`undef`) is raised at a TAIL-call
+    /// site -- `call_ext_only`, `call_fun_last`, the `apply`-last forms, and
+    /// the tail `apply/2,3` intercepts. A tail call does NOT save the caller's
+    /// continuation pointer (BEAM emits `i_call_ext_only` / `i_call_fun_last`,
+    /// which reuse the current frame's CP rather than pushing a new one), so
+    /// the calling function is gone from the stack by the time the missing
+    /// callee raises `undef`. OTP's `build_stacktrace` therefore reports
+    /// `[{M, F, A, []} | CallerOfTheTailCaller...]` with the tail-caller's own
+    /// frame absent.
+    ///
+    /// DREAM keeps the running position in `cur_module`/`process.ip` separate
+    /// from the saved-CP `call_stack`, so the raise-site frame would otherwise
+    /// be pushed unconditionally. This flag suppresses it for the tail-undef
+    /// case, matching C BEAM byte-for-byte. The synthesised callee MFA
+    /// (`synthetic_top_frame`) still leads the trace; only the discarded
+    /// tail-caller frame is dropped.
+    ///
+    /// `false` for every non-tail dispatch (the caller's CP IS live, so its
+    /// frame must appear) and for every exception that is not a dispatch
+    /// failure (inline opcodes such as `badmatch` / `badarith` raise from
+    /// within the running function, which stays on the stack).
+    pub omit_raise_site_frame: bool,
 }
 
 impl Exception {
@@ -259,6 +285,7 @@ impl Exception {
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
+            omit_raise_site_frame: false,
         }
     }
 
@@ -390,6 +417,7 @@ impl Exception {
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
+            omit_raise_site_frame: false,
         }
     }
 
@@ -528,6 +556,21 @@ impl Exception {
         args_or_arity: dreamvm_term::Term,
     ) -> Self {
         self.synthetic_top_frame = Some(Box::new((m, f, args_or_arity)));
+        self
+    }
+
+    /// Mark this exception as raised at a TAIL-call dispatch site, so the live
+    /// raise-site (running-`ip`) frame is omitted from the materialised
+    /// stacktrace.
+    ///
+    /// See [`Self::omit_raise_site_frame`]: a tail call discards the calling
+    /// function's continuation, so OTP's stacktrace does not list the
+    /// tail-caller. Chain this onto an `undef`-with-MFA exception raised from
+    /// `call_ext_only` / `call_fun_last` / the `apply`-last forms. A no-op for
+    /// non-tail dispatch (do not call it there).
+    #[must_use]
+    pub fn with_omitted_raise_site_frame(mut self) -> Self {
+        self.omit_raise_site_frame = true;
         self
     }
 
@@ -775,6 +818,7 @@ impl Exception {
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
+            omit_raise_site_frame: false,
         }
     }
 
@@ -807,6 +851,7 @@ impl Exception {
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
+            omit_raise_site_frame: false,
         }
     }
 
@@ -846,6 +891,7 @@ impl Exception {
             captured_stack: None,
             top_frame_error_info: Some(Box::new(error_info_map)),
             provided_stacktrace: None,
+            omit_raise_site_frame: false,
         }
     }
 
@@ -865,6 +911,7 @@ impl Exception {
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
+            omit_raise_site_frame: false,
         }
     }
 
@@ -886,6 +933,7 @@ impl Exception {
             captured_stack: None,
             top_frame_error_info: None,
             provided_stacktrace: None,
+            omit_raise_site_frame: false,
         }
     }
 

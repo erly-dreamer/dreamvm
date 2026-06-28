@@ -9643,6 +9643,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Signal the D1b auto-load hook for a cross-module miss.
+    ///
+    /// `is_tail` is `true` when the originating dispatch was a TAIL call
+    /// (`call_ext_only` / `call_fun_last` / an `apply`-last form): a tail call
+    /// discards the calling function's CP, so the eventual `undef` must omit
+    /// the live raise-site frame to match OTP's `build_stacktrace`. See
+    /// [`Exception::omit_raise_site_frame`].
+    #[allow(clippy::too_many_arguments)]
     fn signal_autoload(
         &mut self,
         site: &'static str,
@@ -9651,6 +9658,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         args_or_arity: Term,
         autoload_possible: bool,
+        is_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
         let function_name: &str = function_atom.atom().as_str();
         if !autoload_possible || self.process.autoload_already_failed(&target_module) {
@@ -9671,6 +9679,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Term::atom_indexed(function_atom.clone()),
                 self.args_list_for_undef(arity),
             );
+            let exc = if is_tail {
+                exc.with_omitted_raise_site_frame()
+            } else {
+                exc
+            };
             return Err(InterpError::Exception(exc));
         }
         trace_dispatch(
@@ -13487,6 +13500,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         eff_arity,
                         apply_a.clone(),
                         can_autoload,
+                        is_tail,
                     ));
                 }
                 // Not a native BIF: dispatch into the user module. The
@@ -13552,13 +13566,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // pattern-matching on undef stacktraces (call_h,
                     // gen_server terminate) can detect the unexported
                     // callback. apply_a is the original args list.
-                    return Some(Err(InterpError::Exception(
-                        Exception::undef_with_mfa_no_interner(
-                            apply_m.clone(),
-                            apply_f.clone(),
-                            apply_a.clone(),
-                        ),
-                    )));
+                    let exc = Exception::undef_with_mfa_no_interner(
+                        apply_m.clone(),
+                        apply_f.clone(),
+                        apply_a.clone(),
+                    );
+                    // Tail apply/3 discarded the caller's CP -- omit the
+                    // raise-site frame so the trace matches OTP (the
+                    // synthesised callee MFA is the new innermost frame).
+                    let exc = if is_tail {
+                        exc.with_omitted_raise_site_frame()
+                    } else {
+                        exc
+                    };
+                    return Some(Err(InterpError::Exception(exc)));
                 }
                 Some(Ok(DispatchStep::Continue))
             }
@@ -13739,6 +13760,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         eff_arity,
                         self.process.x_regs[1].clone(),
                         true,
+                        is_tail,
                     ))
                 } else {
                     // Autoload failed (or impossible). For an external fun
@@ -13752,13 +13774,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ReprView::Fun(f) if f.fun_label == u32::MAX
                     );
                     if is_external {
-                        Some(Err(InterpError::Exception(
-                            Exception::undef_with_mfa_no_interner(
-                                Term::atom_indexed(target_module),
-                                Term::atom_indexed(target_function),
-                                self.process.x_regs[1].clone(),
-                            ),
-                        )))
+                        let exc = Exception::undef_with_mfa_no_interner(
+                            Term::atom_indexed(target_module),
+                            Term::atom_indexed(target_function),
+                            self.process.x_regs[1].clone(),
+                        );
+                        // Tail apply/2 discarded the caller's CP -- omit the
+                        // raise-site frame to match OTP's tail-undef trace.
+                        let exc = if is_tail {
+                            exc.with_omitted_raise_site_frame()
+                        } else {
+                            exc
+                        };
+                        Some(Err(InterpError::Exception(exc)))
                     } else {
                         Some(Err(InterpError::Exception(
                             dreamvm_error::Exception::badfun_no_interner(
@@ -15931,6 +15959,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         dest_arity,
                         Term::int(dest_arity as i64),
                         can_autoload,
+                        false,
                     );
                 }
                 // Check process_flag(error_handler, M) before raising undef.
@@ -16088,6 +16117,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         target_function.clone(),
                         dest_arity,
                         Term::int(dest_arity as i64),
+                        false,
                         false,
                     );
                 }
@@ -16318,6 +16348,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         dest_arity,
                         Term::int(dest_arity as i64),
                         can_autoload,
+                        true,
                     );
                 }
                 trace_dispatch(
@@ -16327,12 +16358,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::Undef,
                 );
+                // Tail `call_ext_only` discarded the caller's CP -- omit the
+                // raise-site frame so the undef trace matches OTP.
                 return Err(InterpError::Exception(
                     Exception::undef_with_mfa_no_interner(
                         Term::atom_indexed(target_module),
                         Term::atom_indexed(target_function),
                         self.args_list_for_undef(dest_arity),
-                    ),
+                    )
+                    .with_omitted_raise_site_frame(),
                 ));
             }
         } else {
@@ -16393,6 +16427,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         dest_arity,
                         Term::int(dest_arity as i64),
                         false,
+                        true,
                     );
                 }
                 trace_dispatch(
@@ -16402,12 +16437,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::Undef,
                 );
+                // Tail `call_ext_only` discarded the caller's CP -- omit the
+                // raise-site frame so the undef trace matches OTP.
                 return Err(InterpError::Exception(
                     Exception::undef_with_mfa_no_interner(
                         Term::atom_indexed(target_module),
                         Term::atom_indexed(target_function),
                         self.args_list_for_undef(dest_arity),
-                    ),
+                    )
+                    .with_omitted_raise_site_frame(),
                 ));
             }
         }
@@ -19335,6 +19373,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 arity,
                                 args_list,
                                 true,
+                                dealloc.is_some(),
                             );
                         }
                         let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
@@ -19393,6 +19432,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         arity,
                         args_list,
                         true,
+                        dealloc.is_some(),
                     );
                 }
                 let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
@@ -19622,6 +19662,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         *arity,
                         Term::int(*arity as i64),
                         ctx.code_server.is_some(),
+                        false,
                     );
                 } else {
                     // No self.proc_ctx: no code server reachable, no auto-load
@@ -19740,6 +19781,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         *arity,
                         Term::int(*arity as i64),
                         can_autoload,
+                        true,
                     );
                 };
                 // Deallocate Y-slots before the tail-jump into the callee, which
@@ -19778,12 +19820,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             *arity,
                             DispatchOutcome::Undef,
                         );
+                        // Tail `apply` (apply_last) discarded the caller's CP --
+                        // omit the raise-site frame so the trace matches OTP.
                         return Err(InterpError::Exception(
                             dreamvm_error::Exception::undef_with_mfa_no_interner(
                                 Term::atom_indexed(mod_idx.clone()),
                                 Term::atom_indexed(fun_idx.clone()),
                                 self.args_list_for_undef(*arity),
-                            ),
+                            )
+                            .with_omitted_raise_site_frame(),
                         ));
                     }
                 }
@@ -21791,6 +21836,12 @@ fn build_stacktrace_term(
     top_frame_args: Option<&Term>,
     synthetic_top_frame: Option<&(Term, Term, Term)>,
     top_frame_error_info: Option<&Term>,
+    // When `true`, the live raise-site (running-`ip`) frame is omitted. Set for
+    // an `undef` raised at a TAIL-call site, where the calling function's CP was
+    // discarded by the tail call -- OTP's trace lists the synthesised callee MFA
+    // followed directly by the tail-caller's caller. See
+    // `Exception::omit_raise_site_frame`.
+    omit_raise_site_frame: bool,
 ) -> Term {
     // Read the backtrace depth cap from the VM-wide SpawnDefaults so that
     // `erlang:system_flag(backtrace_depth, N)` takes effect on subsequent
@@ -21906,13 +21957,18 @@ fn build_stacktrace_term(
     } else {
         (top_frame_args, top_extra)
     };
-    push_frame(
-        cur_module,
-        cur_ip,
-        raise_site_args,
-        raise_site_extra,
-        &mut frames,
-    );
+    // A tail-call `undef` discarded the calling function's CP, so OTP's trace
+    // does NOT list the tail-caller (the synthesised callee MFA above is the
+    // new innermost frame). Skip the live raise-site frame in that case.
+    if !omit_raise_site_frame {
+        push_frame(
+            cur_module,
+            cur_ip,
+            raise_site_args,
+            raise_site_extra,
+            &mut frames,
+        );
+    }
 
     // Walk the call stack from top (most recent caller) to bottom.
     // `call_stack` is ordered bottom-to-top (index 0 = outermost), so we
@@ -22070,7 +22126,8 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
             // process_info reads the live trace as a BEAM term -- callers
             // pattern-match `[{M, F, A, []} | _]` per OTP -- so the location
             // slot stays empty (no `with_ip_diagnostic`).
-            let trace = build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, None);
+            let trace =
+                build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, None, false);
             Some(Term::tuple(vec![key.clone(), trace]))
         }
         "current_function" | "current_location" => {
@@ -22815,6 +22872,7 @@ fn raise_exception<P: SchedulingPolicy>(
                 exc.top_frame_args.as_deref(),
                 exc.synthetic_top_frame.as_deref(),
                 exc.top_frame_error_info.as_deref(),
+                exc.omit_raise_site_frame,
             ),
         };
 
@@ -22955,6 +23013,7 @@ fn raise_exception<P: SchedulingPolicy>(
                     exc.top_frame_args.as_deref(),
                     exc.synthetic_top_frame.as_deref(),
                     exc.top_frame_error_info.as_deref(),
+                    exc.omit_raise_site_frame,
                 ),
             };
             let mut exc = exc;
@@ -26334,7 +26393,7 @@ mod tests {
             })
             .collect();
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, None);
+        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, None, false);
 
         // Count list elements.
         let mut count = 0usize;
@@ -26404,7 +26463,8 @@ mod tests {
         // error(my_reason, [1, 2]) -- the Args list for the top frame.
         let args_list = Term::cons(Term::from(1i64), Term::cons(Term::from(2i64), Term::nil()));
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, None);
+        let trace =
+            build_stacktrace_term(&module, 0, &call_stack, Some(&args_list), None, None, false);
 
         // Innermost (head) frame must carry the Args LIST as its 3rd element,
         // not the integer arity 2.
@@ -26479,7 +26539,7 @@ mod tests {
         // error(Exc, none, ...) -- the atom `none`, NOT a list.
         let none_args =
             Term::atom(erly_symbols::Atom::from_utf8(b"none").expect("none is a valid atom"));
-        let trace = build_stacktrace_term(&module, 0, &[], Some(&none_args), None, None);
+        let trace = build_stacktrace_term(&module, 0, &[], Some(&none_args), None, None, false);
 
         let head = match trace.view() {
             ReprView::Cons(pair_h, _) => pair_h,
@@ -26553,7 +26613,7 @@ mod tests {
         // The error_info map: an empty map #{} is a valid EEP-54 map term.
         let map = Term::map_from_sorted_map(SortedMap::new(vec![]));
 
-        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, Some(&map));
+        let trace = build_stacktrace_term(&module, 0, &call_stack, None, None, Some(&map), false);
 
         // Top (head) frame: Extra must be `[{error_info, #{}}]`.
         let head = match trace.view() {
@@ -26643,8 +26703,15 @@ mod tests {
             Term::nil(),
         );
 
-        let trace =
-            build_stacktrace_term(&module, 0, &[], Some(&args), Some(&synthetic), Some(&map));
+        let trace = build_stacktrace_term(
+            &module,
+            0,
+            &[],
+            Some(&args),
+            Some(&synthetic),
+            Some(&map),
+            false,
+        );
 
         let ReprView::Cons(head, tail) = trace.view() else {
             panic!("expected non-empty stacktrace, got {trace:?}");
@@ -26672,6 +26739,120 @@ mod tests {
             second_frame[3],
             Term::nil(),
             "error_info must stay on the synthetic top frame only"
+        );
+    }
+
+    /// A tail-call `undef` discards the calling function's CP, so OTP's
+    /// `build_stacktrace` lists the synthesised callee MFA followed directly
+    /// by the tail-caller's *caller* -- the tail-caller's own frame is gone.
+    /// `omit_raise_site_frame` reproduces that: with the flag set, the live
+    /// raise-site (running-`ip`) frame is dropped; without it, the frame
+    /// stays (the body-call case, where the caller's CP is live).
+    ///
+    /// Differentially verified on OTP 29.0.1: `fun() -> nonexistent:foo() end`
+    /// in tail position yields `[{nonexistent,foo,[],[]}, {Caller,...}]` with
+    /// the tail-caller absent; in body position the tail-caller is present.
+    #[test]
+    fn build_stacktrace_term_omits_raise_site_frame_for_tail_undef() {
+        use dreamvm_ir::FunctionIr;
+
+        let atom_table = make_atom_table();
+        let mod_name = atom_table.intern("tail_undef_mod").unwrap();
+        let raise_site_fn = atom_table.intern("tail_caller").unwrap();
+        let caller_fn = atom_table.intern("outer").unwrap();
+        let atom = |name: &[u8]| {
+            Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
+        };
+
+        // Two functions: `tail_caller/0` at ip 0 (the raise site) and
+        // `outer/0` at ip 2 (the surviving caller frame).
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        label_offsets.insert(Label(1), 0usize);
+        label_offsets.insert(Label(2), 2usize);
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![
+                FunctionIr {
+                    name: raise_site_fn,
+                    arity: 0,
+                    entry: Label(1),
+                },
+                FunctionIr {
+                    name: caller_fn,
+                    arity: 0,
+                    entry: Label(2),
+                },
+            ],
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::Return,
+                Instruction::Label { n: 2 },
+                Instruction::Return,
+            ],
+            label_offsets,
+        );
+
+        // The surviving caller frame (`outer/0`, ip 2). `return_module: None`
+        // falls back to `cur_module` here, which is the right owner.
+        let call_stack = vec![ReturnFrame {
+            return_ip: 2,
+            return_module: None,
+            caller_y_top: 0,
+            return_trace: None,
+        }];
+
+        // The synthesised undef callee MFA `{missing_mod, missing_fn, []}`.
+        let synthetic = (atom(b"missing_mod"), atom(b"missing_fn"), Term::nil());
+
+        let frames_of = |trace: &Term| -> Vec<(Term, Term)> {
+            let mut out = Vec::new();
+            let mut cur = trace.clone();
+            loop {
+                match cur.view() {
+                    ReprView::Nil => break,
+                    ReprView::Cons(h, t) => {
+                        let frame = h.clone();
+                        let next = t.clone();
+                        match frame.view() {
+                            ReprView::Tuple(e) if e.len() == 4 => {
+                                out.push((e[0].clone(), e[1].clone()))
+                            }
+                            other => panic!("expected 4-tuple frame, got {other:?}"),
+                        }
+                        cur = next;
+                    }
+                    other => panic!("malformed stacktrace tail: {other:?}"),
+                }
+            }
+            out
+        };
+
+        // BODY case (flag false): raise-site frame `tail_caller/0` IS present.
+        let body =
+            build_stacktrace_term(&module, 0, &call_stack, None, Some(&synthetic), None, false);
+        let body_frames = frames_of(&body);
+        assert_eq!(
+            body_frames,
+            vec![
+                (atom(b"missing_mod"), atom(b"missing_fn")),
+                (atom(b"tail_undef_mod"), atom(b"tail_caller")),
+                (atom(b"tail_undef_mod"), atom(b"outer")),
+            ],
+            "body-call undef keeps the raise-site frame (caller CP is live)"
+        );
+
+        // TAIL case (flag true): raise-site frame `tail_caller/0` is OMITTED;
+        // the synthesised callee MFA leads straight into the surviving caller.
+        let tail =
+            build_stacktrace_term(&module, 0, &call_stack, None, Some(&synthetic), None, true);
+        let tail_frames = frames_of(&tail);
+        assert_eq!(
+            tail_frames,
+            vec![
+                (atom(b"missing_mod"), atom(b"missing_fn")),
+                (atom(b"tail_undef_mod"), atom(b"outer")),
+            ],
+            "tail-call undef drops the raise-site frame (caller CP was discarded by the tail call)"
         );
     }
 
@@ -27495,7 +27676,7 @@ mod tests {
             label_offsets,
         );
 
-        let trace = build_stacktrace_term(&module, 0, &[], None, None, None);
+        let trace = build_stacktrace_term(&module, 0, &[], None, None, None, false);
 
         let head = match trace.view() {
             ReprView::Cons(pair_h, _pair_t) => pair_h,
