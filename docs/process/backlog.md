@@ -385,26 +385,6 @@ remaining work items.
   restarting *while* a peer holds its pids (and the dist connection
   never fully drops) requires per-peer-node creation history across
   reconnects. Promote when a real consumer hits it.
-- **Inbound local-identity creation NOT normalized for a real C BEAM peer
-  (BEAM-compat divergence, surfaced by the `NodeKind::CBeam` differential).**
-  DREAM mints local identity refs (`erlang:alias/1` alias refs, monitor refs)
-  with creation 0; `dreamvm-distribution::local_identity::resolve` stamps the
-  live EPMD-assigned creation on the wire OUTBOUND, but there is NO inbound
-  inverse. A real OTP-29 `erl` peer echoes that live creation back, so the
-  inbound ref misses DREAM's creation-0-keyed `alias_table` (`resolve_alias`,
-  the inbound `DistEvent::AliasSend` drop) and `monitors_out` (the cross-node
-  monitor-DOWN match). Measured against a real C BEAM peer (the new
-  `crates/dreamvm-acceptance/tests/cross_node_alias_demonitor_diff.rs` ::
-  `cross_node_alias_demonitor_matches_cbeam`, `#[ignore]`d KNOWN-FAILING repro):
-  DREAM-as-alias-owner drops the inbound `DOP_ALIAS_SEND` (`timeout` vs OTP
-  `first`); BOTH cross-node `monitor`/`demonitor(Ref,[flush,info])` directions
-  never deliver the 'DOWN'. Works DREAM<->DREAM only because both ends tolerate
-  creation 0 on the wire. Likely fix: normalize an inbound local-node
-  pid/ref/port's creation back to 0 (the inbound counterpart of
-  `local_identity::resolve`) before scheduler/process-table lookups -- a
-  `dreamvm-distribution` / `dreamvm-sched` change. Also affects DREAM-daemon-side
-  `gen_server:call` / `rpc:call` reply-via-alias TO a C node. Un-ignore + gate
-  the repro once fixed.
 - **`TimerWheel::set_node` has no production caller** (dead-ish pre-1.0 API;
   only matters if dynamic dist-up via `net_kernel:start/1` ever lands, at which
   point DREAM's pre-dist sentinel-keyed timers would epoch-split where OTP's

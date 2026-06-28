@@ -335,15 +335,6 @@ double-fix). `[*]` = a code lane is already in flight.
 11. code-server boot-preloaded protocol registry `[*]` -- [CT | M] -- `## Code loading`
 
 ### T3 -- 2-node / cluster difftests to add (ACC)
-13. cross-node local-identity inbound creation normalization -- BEAM-compat fix
-    the CBeam differential surfaced: DREAM mints local aliases/monitor-refs at
-    creation 0 but has no inbound inverse for the alias-OWNER `DOP_ALIAS_SEND`
-    and monitor/demonitor DOWN directions, so they silently fail against a real C
-    node. Production fix in flight; failing repro
-    `cross_node_alias_demonitor_matches_cbeam` ready -- [CT/ACC | M] -- `## Distribution`
-14. cross-node `{alias,demonitor}` 2-node differential -- alias-send leg GREEN
-    (CBeam peer landed, in `just acceptance`); the demonitor leg is gated on #13
-    -- [ACC | M] -- `## Distribution`
 15. distributed-spawn name/alias exit 2-node differential (CBeam peer now exists) -- [ACC | M] -- `### BEAM-compat divergences`
 16. ranch echo round-trip (after Chain A) -- [ACC | M] -- `## Network / TLS`
 17. pg dist-acceptor-wire oracle + `Signal::Down` cleanup -- [ACC/CT | M] -- `## pg`
@@ -402,22 +393,20 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**Signal-message arrival-ordering reshape (chunks 1-3 + bench).** Replaced the
-two side-by-side per-process containers (untyped `Mailbox` FIFO + lockstep
-`mailbox_tokens` + `SignalQueue`) with one arrival-ordered `Inbox`
-(`InboxEntry = Message{term,token} | Signal`) in `dreamvm-process`, so a
-link-propagated EXIT and a later message deliver in true arrival order
-(matching OTP's single outer queue, `erl_proc_sig_queue.c`). Chunk 1 reshaped
-the container behaviour-preserving; chunk 2 flipped the RED
-`signal_message_arrival_order` test green via an in-place drain; chunk 3 deleted
-the now-dead `exit_process` parked-case branch and retired the orphaned
-`Mailbox`/`SignalQueue` structs (-2892 net). Validated: parked battery
-`signal_drain` 7/0, conformance signal-tier 5/0, GC rootset under
-`unsafe-arena`, full workspace FAILED=0, `just acceptance` FAILED=0 (incl
-`g1b_presence_diff_crosses_nodes`). Hot send path ~27% faster; the retired
-mailbox selective-receive micro-bench is re-established as
-`dreamvm-process/benches/inbox_recv.rs`. Optional tail (chunk 5 `.beam`
-breadth) does not block v0.6.
+**Cross-node inbound local-identity creation normalization (BEAM-compat).** The
+`NodeKind::CBeam` real-C-peer differential surfaced a hidden divergence: DREAM
+mints local pids/aliases/monitor-refs at creation 0 and the outbound ETF walk
+(`local_identity::resolve`) stamps the live EPMD creation, but there was no
+inbound inverse -- so a real C BEAM peer echoing the live creation back made
+DREAM-as-alias-owner drop inbound `DOP_ALIAS_SEND` and both cross-node
+monitor/demonitor DOWN directions never deliver (invisible in DREAM<->DREAM,
+which tolerates creation 0 on both ends). Fix: `normalize_inbound_payload`
+recursively strips every THIS-NODE pid/port/ref creation back to 0 at the
+inbound `collect_dist_events` seam, node-aware (`is_this_node_roundtrip` keys on
+the node atom, never touching remote creations). `cross_node_alias_demonitor_matches_cbeam`
+now GREEN (3/3 isolated vs a real OTP-29 peer) + both differential legs gated
+into `just acceptance`; conformance identity tier 5/0, workspace FAILED=0,
+acceptance FAILED=0 (full Phoenix cluster rides on cross-node identity).
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
