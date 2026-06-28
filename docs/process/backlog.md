@@ -429,16 +429,17 @@ remaining work items.
   `dream_elixir_concurrency_diff.rs`'s `task.shutdown_exit` probe awaits the
   link-exit deterministically rather than sleeping.
 
-- **(cleanup) signal-ordering chunk 3-4 follow-ons.** The unified-inbox arrival-order
-  fix is LANDED + validated (the `signal_message_arrival_order` test is green,
-  conformance + GC-under-copying-collector + multi-node Phoenix acceptance green; hot
-  send path ~27% faster). Remaining is low-risk cleanup, per
-  `docs/design/signal-message-arrival-ordering.md`: chunk 3 -- delete the now-redundant
-  `exit_process` parked-case immediate-conversion branch (`table.rs` ~4029; the unified
-  in-place drain covers parked + non-parked through one path) + retire the orphaned
-  `dreamvm_mailbox::Mailbox` + `dreamvm_process::SignalQueue` (production-unused, logic
-  now in `Inbox`); chunk 4 -- criterion A/B confirmation of the message hot path
-  (chunk 1 already measured ~27% faster). Net simplification.
+- **(optional) signal-ordering chunk 4-5 residual.** The unified-inbox arrival-order
+  reshape is LANDED end-to-end (chunks 1-3): behavior + in-place drain + the cleanup
+  (parked-case branch deleted, orphaned `dreamvm_mailbox::Mailbox` +
+  `dreamvm_process::SignalQueue` retired). Validated against the full workspace,
+  conformance, GC-under-copying-collector, and multi-node Phoenix acceptance. Two
+  optional tail items per `docs/design/signal-message-arrival-ordering.md`: chunk 4 --
+  a criterion A/B re-confirmation of the message hot path (chunk 1 already measured
+  ~27% faster, so this is corroboration, not a gate); re-establish an `Inbox`
+  selective-receive micro-bench to replace the one retired with the old mailbox
+  benches. chunk 5 -- optional `.beam`-fixture breadth for arrival-order edge cases.
+  None block v0.6.
 
 ## BIF surface gap-fill (erlang module)
 
