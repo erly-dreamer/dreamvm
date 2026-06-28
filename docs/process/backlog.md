@@ -350,6 +350,28 @@ remaining work items.
 ## Distribution
 
 
+- **Cross-node monitor DOWN not delivered vs a real C BEAM peer (BEAM-compat
+  bug).** Surfaced 2026-06-28 once the ClusterLab mesh-readiness false-skip was
+  fixed and `cross_node_alias_demonitor_matches_cbeam` ran for real (3/3
+  deterministic FAIL; the C->C oracle confirms the driver correct). The alias
+  legs pass (the inbound creation-normalization fix covers REG_SEND/ALIAS_SEND
+  payloads), but cross-node `monitor`/`demonitor(Ref,[flush,info])` DOWN never
+  delivers in EITHER direction (DREAM-monitors-C and C-monitors-DREAM): the
+  monitor DOWN signal is not queued, so `wait_down_queued/2` returns false.
+  `normalize_inbound_payload` (`dreamvm-distribution/router.rs`) normalizes
+  payload pids/refs but evidently NOT the `DOP_MONITOR_P` setup target / the
+  `DOP_MONITOR_P_EXIT` ref path through the daemon. Repro (KNOWN-FAILING,
+  NOT gated): `crates/dreamvm-acceptance/tests/cross_node_alias_demonitor_diff.rs
+  :: cross_node_alias_demonitor_matches_cbeam`. dist + sched work; complements
+  the creation-normalization fix (which only closed the alias-send leg E2E).
+- **`erlang:exit/2` rejects a remote process-alias target (badarg vs accept).**
+  Surfaced 2026-06-28 (`cross_node_exit_named_alias_matches_cbeam`, 3/3 FAIL on
+  this leg; the other 3 legs -- named both directions, alias C->DREAM -- match).
+  DREAM's `exit/2` raises `badarg` on `exit(RemoteAlias, Reason)`; OTP 24+
+  accepts a process-alias as an `exit/2` target (delivers the exit signal via
+  the alias). Repro (KNOWN-FAILING, NOT gated):
+  `crates/dreamvm-acceptance/tests/cross_node_exit_named_alias_diff.rs`. BIF +
+  dist alias-routing work.
 - **Distributed-spawn residuals.**
   - **`erts_link_dist_insert` failure window** (degenerate race): OTP
     sends `link_exit_noconnection` if the dist-link insert fails on a

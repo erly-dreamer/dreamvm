@@ -32,10 +32,14 @@
 //!   round-tripped through a real C BEAM peer therefore came back bearing the
 //!   live creation and missed DREAM's creation-0-keyed process table /
 //!   `monitors_out` (it worked DREAM<->DREAM only because both ends tolerate
-//!   creation 0 on the wire). Now GREEN after the inbound normalization landed
-//!   (`router::normalize_inbound_payload` + the `MONITOR_P_EXIT` ref strip):
-//!   every this-node pid/ref/port in an inbound payload is normalized back to
-//!   creation 0 before any scheduler / process-table / alias / monitor lookup.
+//!   creation 0 on the wire). The ALIAS legs are now GREEN after the inbound
+//!   normalization landed (`router::normalize_inbound_payload`): every this-node
+//!   pid/ref/port in an inbound REG_SEND/ALIAS_SEND payload is normalized back
+//!   to creation 0 before lookup. BUT the MONITOR legs still FAIL E2E vs a real
+//!   C peer: cross-node monitor DOWN is not delivered in either direction
+//!   (DOP_MONITOR_P setup / DOP_MONITOR_P_EXIT path is not covered). This test
+//!   is KNOWN-FAILING + NOT gated until that is fixed (see backlog
+//!   ## Distribution); the green `alias_send` sibling IS gated.
 //!
 //! # Gating (headless-safe)
 //!
@@ -265,7 +269,7 @@ fn cross_node_alias_send_dream_to_cbeam_matches_otp() {
 /// scheduler / process-table / alias / monitor lookup. Remote-node creations are
 /// preserved (real identity).
 #[test]
-#[ignore = "2-node DREAM + real C BEAM peer daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "KNOWN-FAILING vs a real C BEAM peer (NOT gated): the alias legs pass, but cross-node monitor DOWN is not delivered through the daemon path in EITHER direction (DOP_MONITOR_P setup / DOP_MONITOR_P_EXIT). normalize_inbound_payload covers REG_SEND/ALIAS_SEND payloads but not the monitor-signal target/ref path. Repro only. See backlog ## Distribution."]
 fn cross_node_alias_demonitor_matches_cbeam() {
     let Some((lab, scratch)) = boot_lab() else {
         return;

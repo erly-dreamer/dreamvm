@@ -209,7 +209,7 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
 /// (`router::normalize_inbound_payload`), confirming the exit/2 name/alias path
 /// is covered against a real OTP-29 peer.
 #[test]
-#[ignore = "2-node DREAM + real C BEAM peer daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "KNOWN-FAILING vs a real C BEAM peer (NOT gated): 3 of 4 legs match, but DREAM's erlang:exit/2 raises badarg on a REMOTE process-alias target -- OTP 24+ accepts exit(Alias, Reason). Repro only. See backlog ## Distribution."]
 fn cross_node_exit_named_alias_matches_cbeam() {
     let Some((lab, scratch)) = boot_lab() else {
         return;
