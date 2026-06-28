@@ -359,13 +359,6 @@ remaining work items.
 ## Distribution
 
 
-- **ClusterLab `NodeKind::CBeam` differential-peer path -- remaining harness
-  increment.** `cluster_lab.rs` boots N DREAM daemons on a shared embedded EPMD
-  (`cluster rpc`); the wire layer is pinned against a real C BEAM peer by
-  `dreamvm-distribution/tests/cbeam_peer.rs`. Open: a `NodeKind::CBeam` daemon-level
-  peer (a real `erl -name` node on a private EPMD) for the consumers that need a
-  C BEAM oracle peer rather than two DREAM daemons (mnesia, user-`alias/1` 2-node
-  differential).
 - **Distributed-spawn residuals.**
   - **`erts_link_dist_insert` failure window** (degenerate race): OTP
     sends `link_exit_noconnection` if the dist-link insert fails on a
@@ -392,10 +385,6 @@ remaining work items.
   restarting *while* a peer holds its pids (and the dist connection
   never fully drops) requires per-peer-node creation history across
   reconnects. Promote when a real consumer hits it.
-- **Cross-node `{alias, demonitor}` 2-node daemon differential.** Remaining: a
-  dedicated user-`alias/1` 2-node differential on `ClusterLab` (the
-  `NodeKind::CBeam` peer path); the single-daemon legs (`demonitor(Ref,[flush])`
-  over a real TLS-dist wire, `DOP_ALIAS_SEND` both directions) are already pinned.
 - **Inbound local-identity creation NOT normalized for a real C BEAM peer
   (BEAM-compat divergence, surfaced by the `NodeKind::CBeam` differential).**
   DREAM mints local identity refs (`erlang:alias/1` alias refs, monitor refs)

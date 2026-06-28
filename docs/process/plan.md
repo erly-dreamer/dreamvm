@@ -335,9 +335,16 @@ double-fix). `[*]` = a code lane is already in flight.
 11. code-server boot-preloaded protocol registry `[*]` -- [CT | M] -- `## Code loading`
 
 ### T3 -- 2-node / cluster difftests to add (ACC)
-13. ClusterLab `NodeKind::CBeam` peer path (enables 14/15) -- [ACC | M] -- `## Distribution`
-14. cross-node `{alias,demonitor}` 2-node differential -- [ACC | M] -- `## Distribution`
-15. distributed-spawn name/alias exit 2-node differential -- [ACC | M] -- `### BEAM-compat divergences`
+13. cross-node local-identity inbound creation normalization -- BEAM-compat fix
+    the CBeam differential surfaced: DREAM mints local aliases/monitor-refs at
+    creation 0 but has no inbound inverse for the alias-OWNER `DOP_ALIAS_SEND`
+    and monitor/demonitor DOWN directions, so they silently fail against a real C
+    node. Production fix in flight; failing repro
+    `cross_node_alias_demonitor_matches_cbeam` ready -- [CT/ACC | M] -- `## Distribution`
+14. cross-node `{alias,demonitor}` 2-node differential -- alias-send leg GREEN
+    (CBeam peer landed, in `just acceptance`); the demonitor leg is gated on #13
+    -- [ACC | M] -- `## Distribution`
+15. distributed-spawn name/alias exit 2-node differential (CBeam peer now exists) -- [ACC | M] -- `### BEAM-compat divergences`
 16. ranch echo round-trip (after Chain A) -- [ACC | M] -- `## Network / TLS`
 17. pg dist-acceptor-wire oracle + `Signal::Down` cleanup -- [ACC/CT | M] -- `## pg`
 18. LiveDashboard OS-data web-boot smoke -- [ACC | M] -- `## Observability / introspection`
