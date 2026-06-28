@@ -6720,12 +6720,15 @@ pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
         | Instruction::CallExt { arity, .. }
         | Instruction::CallExtOnly { arity, .. } => *arity as usize,
         // The fun term lives in X[arity]; the args occupy X[0..arity).
-        Instruction::CallFun { arity } => *arity as usize + 1,
+        Instruction::CallFun { arity } | Instruction::CallFunLast { arity, .. } => {
+            *arity as usize + 1
+        }
         // The args occupy X[0..arity); the fun is in `fun_reg` (named explicitly,
         // read by `op_call_fun2` via `eval_register`), which can sit anywhere, so
         // the bound covers both. (A `Y` fun_reg contributes 0 -- the Y stack is
         // rooted separately.)
-        Instruction::CallFun2 { arity, fun_reg } => {
+        Instruction::CallFun2 { arity, fun_reg }
+        | Instruction::CallFun2Last { arity, fun_reg, .. } => {
             (*arity as usize).max(x_index_plus_one(fun_reg))
         }
         // M in X[arity], F in X[arity+1], args in X[0..arity).
@@ -8717,6 +8720,8 @@ enum DispatchSite {
     ApplyLast,
     /// External-fun `call_fun` arm -- non-tail; `{M,F,Args}` top frame.
     CallFun,
+    /// External-fun `call_fun_last` arm -- tail; `{M,F,Args}` top frame.
+    CallFunLast,
     /// `erlang:apply/2` external-fun intercept -- carries `is_tail`; `{M,F,Args}`.
     Apply2 { is_tail: bool },
     /// `erlang:apply/3` intercept -- carries `is_tail`; `{M,F,Args}` top frame.
@@ -8728,7 +8733,7 @@ impl DispatchSite {
     fn is_tail(self) -> bool {
         match self {
             DispatchSite::CallExt | DispatchSite::Apply | DispatchSite::CallFun => false,
-            DispatchSite::CallExtOnly | DispatchSite::ApplyLast => true,
+            DispatchSite::CallExtOnly | DispatchSite::ApplyLast | DispatchSite::CallFunLast => true,
             DispatchSite::Apply2 { is_tail } | DispatchSite::Apply3 { is_tail } => is_tail,
         }
     }
@@ -8749,6 +8754,7 @@ impl DispatchSite {
             DispatchSite::Apply => "Apply",
             DispatchSite::ApplyLast => "ApplyLast",
             DispatchSite::CallFun => "CallFun",
+            DispatchSite::CallFunLast => "CallFunLast",
             DispatchSite::Apply2 { is_tail: false } => "ApplyFun",
             DispatchSite::Apply2 { is_tail: true } => "ApplyFunLast",
             DispatchSite::Apply3 { is_tail: false } => "CallExtApply3",
@@ -10212,6 +10218,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Instruction::CallFun { arity } => self.op_call_fun(arity, module),
 
             Instruction::CallFun2 { arity, fun_reg } => self.op_call_fun2(arity, fun_reg, module),
+
+            Instruction::CallFunLast { arity, dealloc } => {
+                self.op_call_fun_last(arity, dealloc, module)
+            }
+
+            Instruction::CallFun2Last {
+                arity,
+                fun_reg,
+                dealloc,
+            } => self.op_call_fun2_last(arity, fun_reg, dealloc, module),
 
             Instruction::Apply { arity } => self.op_apply(arity, module),
 
@@ -19108,7 +19124,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // grown bank, < X_REG_COUNT) yields nil rather than panicking on a raw
         // index -- the eager-1024 read contract, preserved after the right-size.
         let fun_term = read_x(self.process, arity_usize);
-        self.dispatch_call_fun_term(fun_term, *arity, "CallFun")
+        self.dispatch_call_fun_term(fun_term, *arity, "CallFun", None)
+    }
+
+    /// Opcode helper for [`Instruction::CallFunLast`] -- the tail-call form of
+    /// `call_fun` (the C BEAM `i_call_fun_last`, fused from
+    /// `call_fun | deallocate D | return`). Deallocates `dealloc` Y-slots and
+    /// dispatches the fun in tail position so the call grows no stack frame and
+    /// leaves no caller frame in the callee's stacktrace.
+    fn op_call_fun_last(
+        &mut self,
+        arity: &u32,
+        dealloc: &u16,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let arity_usize = *arity as usize;
+        let fun_term = read_x(self.process, arity_usize);
+        self.dispatch_call_fun_term(fun_term, *arity, "CallFunLast", Some(*dealloc))
     }
 
     /// Shared dispatch body for `CallFun` and `CallFun2`. Both opcodes
@@ -19131,6 +19164,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fun_term: Term,
         arity: u32,
         label: &'static str,
+        // `Some(d)` for the tail-call forms (`call_fun_last` / `call_fun2_last`):
+        // deallocate `d` Y-slots and dispatch in tail position (no new
+        // `ReturnFrame`), so the call grows no stack and leaves no caller frame
+        // in the callee's stacktrace -- matching the C BEAM `i_call_fun_last`.
+        // `None` for the non-tail `call_fun` / `call_fun2`.
+        dealloc: Option<u16>,
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = arity as usize;
         let closure = match fun_term.view() {
@@ -19185,7 +19224,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // [x2=Args] -- identical to the call_fun arg layout).
             //
             // On `FallThrough` dispatch into the user module / autoload below.
-            match self.dispatch_resolved_mfa(&mod_name, &fun_name, arity, DispatchSite::CallFun) {
+            // A tail call (`call_fun_last`) routes through the tail dispatch
+            // site so a BIF/intercept target tail-returns through the caller
+            // frame (subsuming the `dealloc` operand, as for `ApplyLast`).
+            let bif_site = if dealloc.is_some() {
+                DispatchSite::CallFunLast
+            } else {
+                DispatchSite::CallFun
+            };
+            match self.dispatch_resolved_mfa(&mod_name, &fun_name, arity, bif_site) {
                 MfaDispatchOutcome::Handled(step) => return step,
                 MfaDispatchOutcome::FallThrough => {
                     // Not a native BIF: dispatch into the user module.
@@ -19205,13 +19252,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         arity,
                                         DispatchOutcome::UserModule,
                                     );
-                                    self.process.call_stack.push(ReturnFrame {
-                                        return_ip: self.process.ip + 1,
-                                        return_module: Some(Arc::clone(&self.cur_module)),
-                                        caller_y_top: self.process.y_top,
-                                        return_trace: None,
-                                    });
-                                    self.cur_module = Arc::clone(target_mod);
+                                    let target = Arc::clone(target_mod);
+                                    match dealloc {
+                                        Some(d) => {
+                                            // Tail call: deallocate Y-slots, push
+                                            // no frame, and stamp the current
+                                            // module onto the caller frame so the
+                                            // eventual return restores it (inlined
+                                            // `stamp_caller_return_module` -- the
+                                            // `proc_ctx` borrow is still live, so
+                                            // the &mut self method call is not).
+                                            self.process.y_top =
+                                                self.process.y_top.saturating_sub(d as usize);
+                                            if let Some(frame) = self.process.call_stack.last_mut()
+                                                && frame.return_module.is_none()
+                                            {
+                                                frame.return_module =
+                                                    Some(Arc::clone(&self.cur_module));
+                                            }
+                                        }
+                                        None => {
+                                            self.process.call_stack.push(ReturnFrame {
+                                                return_ip: self.process.ip + 1,
+                                                return_module: Some(Arc::clone(&self.cur_module)),
+                                                caller_y_top: self.process.y_top,
+                                                return_trace: None,
+                                            });
+                                        }
+                                    }
+                                    self.cur_module = target;
                                     self.process.ip = ip;
                                     true
                                 } else {
@@ -19322,12 +19391,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             for (i, env_t) in closure.env.iter().enumerate() {
                 self.process.x_regs[arity_usize + i] = env_t.clone();
             }
-            self.process.call_stack.push(ReturnFrame {
-                return_ip: self.process.ip + 1,
-                return_module: Some(Arc::clone(&self.cur_module)),
-                caller_y_top: self.process.y_top,
-                return_trace: None,
-            });
+            match dealloc {
+                Some(d) => {
+                    // Tail call: deallocate Y-slots and dispatch without pushing
+                    // a `ReturnFrame`, so the call grows no stack and leaves no
+                    // caller frame in the callee's stacktrace. Stamp the current
+                    // module onto the caller frame (only matters cross-module)
+                    // so the eventual return restores it -- mirroring
+                    // `op_apply_last` / `CallExtOnly`.
+                    self.process.y_top = self.process.y_top.saturating_sub(d as usize);
+                    self.stamp_caller_return_module();
+                }
+                None => {
+                    self.process.call_stack.push(ReturnFrame {
+                        return_ip: self.process.ip + 1,
+                        return_module: Some(Arc::clone(&self.cur_module)),
+                        caller_y_top: self.process.y_top,
+                        return_trace: None,
+                    });
+                }
+            }
             self.process.ip = entry_ip;
             self.cur_module = target_module;
         }
@@ -19349,7 +19432,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let fun_term = eval_register(*fun_reg, self.process)?;
-        self.dispatch_call_fun_term(fun_term, *arity, "CallFun2")
+        self.dispatch_call_fun_term(fun_term, *arity, "CallFun2", None)
+    }
+
+    /// Opcode helper for [`Instruction::CallFun2Last`] -- the tail-call form of
+    /// `call_fun2` (the C BEAM `i_call_fun2_last`, fused from
+    /// `call_fun2 | deallocate D | return`).
+    fn op_call_fun2_last(
+        &mut self,
+        arity: &u32,
+        fun_reg: &Register,
+        dealloc: &u16,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let _ = module;
+        let fun_term = eval_register(*fun_reg, self.process)?;
+        self.dispatch_call_fun_term(fun_term, *arity, "CallFun2Last", Some(*dealloc))
     }
 
     /// apply {arity} -- call M:F(args) where M=X[arity], F=X[arity+1].

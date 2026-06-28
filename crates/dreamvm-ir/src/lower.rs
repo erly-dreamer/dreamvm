@@ -193,6 +193,28 @@ pub fn lower(
         }
     }
 
+    // Post-pass: fuse the fun last-call triples.
+    //
+    // The C BEAM loader collapses `call_fun Arity | deallocate D | return` into
+    // a single `i_call_fun_last Arity D` (and the `call_fun2` analogue) --
+    // `erts/emulator/beam/emu/ops.tab`. The fused op is a tail call: it
+    // deallocates the frame *before* invoking the fun, so a fun call in tail
+    // position grows no stack and leaves no caller frame in the callee's
+    // stacktrace. Without it, every polymorphic tail fun call (e.g.
+    // `gen:do_for_proc/2`, hence every `gen_server:call` to a named server)
+    // accumulates a stale frame -- an O(N) stack on tail-fun loops and an extra
+    // frame in `process_info(_, current_stacktrace)` / crash-report client
+    // stacktraces vs C BEAM.
+    //
+    // Length-preserving in-place fusion keeps `label_offsets` / `line_map`
+    // (both keyed by IR index) valid: only index `i` is rewritten; the now-dead
+    // `Deallocate` + `Return` at `i+1` / `i+2` are never reached (the tail call
+    // transfers control to the fun, which returns through the original caller).
+    // Strict adjacency is safe because labels are their own `Instruction::Label`
+    // entries -- a label between the ops would break the triple match, exactly
+    // as it breaks the C BEAM loader's contiguous-pattern transform.
+    fuse_call_fun_last(&mut instructions);
+
     // Post-pass: verify every label reference resolves.
     check_label_refs(&instructions, &label_offsets)?;
 
@@ -303,6 +325,43 @@ fn resolve_frame_file(
 
 /// Walk all label references in the lowered instruction stream and verify
 /// each one exists in `label_offsets`. Label::NO_FAIL (0) is always valid.
+/// Fuse `CallFun`/`CallFun2` + `Deallocate` + `Return` triples into the
+/// `CallFunLast`/`CallFun2Last` tail-call ops, mirroring the C BEAM loader's
+/// `call_fun ... deallocate D ... return => i_call_fun_last Arity D` transform.
+///
+/// Length-preserving: only the `CallFun*` slot at `i` is rewritten; the dead
+/// `Deallocate`/`Return` at `i+1`/`i+2` are left in place so IR-index-keyed
+/// side tables (`label_offsets`, `line_map`) stay valid. Strict adjacency
+/// matching is sound because `Instruction::Label` is its own stream entry, so
+/// any label between the ops breaks the triple (just as it would in the C BEAM
+/// loader's contiguous pattern).
+fn fuse_call_fun_last(instructions: &mut [Instruction]) {
+    if instructions.len() < 3 {
+        return;
+    }
+    for i in 0..instructions.len() - 2 {
+        let (Instruction::Deallocate { n }, Instruction::Return) =
+            (&instructions[i + 1], &instructions[i + 2])
+        else {
+            continue;
+        };
+        let dealloc = *n;
+        let fused = match &instructions[i] {
+            Instruction::CallFun { arity } => Instruction::CallFunLast {
+                arity: *arity,
+                dealloc,
+            },
+            Instruction::CallFun2 { arity, fun_reg } => Instruction::CallFun2Last {
+                arity: *arity,
+                fun_reg: *fun_reg,
+                dealloc,
+            },
+            _ => continue,
+        };
+        instructions[i] = fused;
+    }
+}
+
 fn check_label_refs(
     instructions: &[Instruction],
     label_offsets: &LabelOffsets,
@@ -3913,5 +3972,86 @@ fn mismatch(op: Opcode, name: &'static str, reason: &str) -> IrError {
     IrError::OperandMismatch {
         opcode: op,
         reason: format!("operand {name}: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod fuse_call_fun_last_tests {
+    use super::*;
+
+    /// `call_fun | deallocate D | return` fuses into `CallFunLast` in place;
+    /// the now-dead `Deallocate`/`Return` are left untouched (length-preserving
+    /// so IR-index-keyed side tables stay valid).
+    #[test]
+    fn fuses_call_fun_triple_in_place() {
+        let mut code = vec![
+            Instruction::CallFun { arity: 1 },
+            Instruction::Deallocate { n: 2 },
+            Instruction::Return,
+        ];
+        fuse_call_fun_last(&mut code);
+        assert_eq!(
+            code[0],
+            Instruction::CallFunLast {
+                arity: 1,
+                dealloc: 2
+            }
+        );
+        assert_eq!(code[1], Instruction::Deallocate { n: 2 });
+        assert_eq!(code[2], Instruction::Return);
+    }
+
+    /// The `call_fun2` analogue fuses into `CallFun2Last`, carrying `fun_reg`.
+    #[test]
+    fn fuses_call_fun2_triple() {
+        let mut code = vec![
+            Instruction::CallFun2 {
+                arity: 3,
+                fun_reg: Register::X(5),
+            },
+            Instruction::Deallocate { n: 4 },
+            Instruction::Return,
+        ];
+        fuse_call_fun_last(&mut code);
+        assert_eq!(
+            code[0],
+            Instruction::CallFun2Last {
+                arity: 3,
+                fun_reg: Register::X(5),
+                dealloc: 4
+            }
+        );
+    }
+
+    /// A non-tail `call_fun` (not followed by `deallocate | return`) is left as
+    /// the plain `CallFun` -- only the strict triple fuses.
+    #[test]
+    fn leaves_non_tail_call_fun_untouched() {
+        let mut code = vec![
+            Instruction::CallFun { arity: 1 },
+            Instruction::Return, // no Deallocate between -> not the triple
+        ];
+        let before = code.clone();
+        fuse_call_fun_last(&mut code);
+        assert_eq!(code, before);
+    }
+
+    /// A label between the ops (its own stream entry) breaks the triple, so the
+    /// `call_fun` is NOT fused -- a jump target after the call must keep the
+    /// non-tail return semantics.
+    #[test]
+    fn label_between_ops_blocks_fusion() {
+        let mut code = vec![
+            Instruction::CallFun { arity: 1 },
+            Instruction::Label { n: 42 },
+            Instruction::Deallocate { n: 1 },
+            Instruction::Return,
+        ];
+        let before = code.clone();
+        fuse_call_fun_last(&mut code);
+        assert_eq!(
+            code, before,
+            "a label between the ops must block the fusion"
+        );
     }
 }

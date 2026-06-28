@@ -1324,6 +1324,38 @@ pub enum Instruction {
         fun_reg: Register,
     },
 
+    /// `call_fun {arity} | deallocate D | return` -- tail-call the fun in
+    /// X[arity] with X[0..arity-1] as args, releasing `dealloc` Y-slots first.
+    ///
+    /// The fused last-call form of [`CallFun`]. The C BEAM loader collapses a
+    /// `call_fun Arity | deallocate D | return` triple into a single
+    /// `i_call_fun_last Arity D` (`erts/emulator/beam/emu/ops.tab`); DREAM
+    /// mirrors that fusion so a fun call in tail position grows no stack frame
+    /// (O(1) tail loops) and leaves no caller frame in the callee's
+    /// stacktrace -- matching C BEAM. Without it, every `gen:do_for_proc/2`
+    /// (and any polymorphic tail fun call) leaves a stale frame on the stack.
+    CallFunLast {
+        /// Arity of the call (also the X-register index holding the fun).
+        arity: u32,
+        /// Number of Y-register slots to release before the tail call.
+        dealloc: u16,
+    },
+
+    /// `call_fun2 {tag, arity, fun_reg} | deallocate D | return` -- the fused
+    /// last-call form of [`CallFun2`].
+    ///
+    /// OTP source: `erts/emulator/beam/emu/ops.tab`
+    /// `call_fun2 Tag Arity Func | deallocate D | return =>
+    /// i_call_fun2_last Tag Arity Func D`.
+    CallFun2Last {
+        /// Arity of the call.
+        arity: u32,
+        /// Register holding the fun term.
+        fun_reg: Register,
+        /// Number of Y-register slots to release before the tail call.
+        dealloc: u16,
+    },
+
     /// `apply {arity}` -- apply M:F(args) where M=X[arity], F=X[arity+1].
     ///
     /// X[0..arity-1] are the arguments; X[arity] is the module atom; X[arity+1]
