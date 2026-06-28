@@ -8377,15 +8377,27 @@ async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Schedule
 /// bookkeeping; an unreachable peer (`Ok(false)`) silently drops the signal
 /// (OTP `exit/2` is best-effort and always returned `true` to the caller).
 async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    use dreamvm_process::DistExitTarget;
+
     let pending = scheduler.process_table_mut().take_pending_dist_exits();
     if pending.is_empty() {
         return;
     }
     for entry in pending {
-        match node
-            .send_exit2(&entry.target_node, &entry.from, &entry.to, &entry.reason)
-            .await
-        {
+        // Pid target -> DOP_EXIT2; alias (ref) target -> DOP_ALTACT_SIG_SEND
+        // exit. OTP `send_exit_signal_bif` routes both through
+        // `erts_dsig_send_exit2`.
+        let result = match entry.to {
+            DistExitTarget::Pid(to) => {
+                node.send_exit2(&entry.target_node, &entry.from, &to, &entry.reason)
+                    .await
+            }
+            DistExitTarget::Alias(alias) => {
+                node.send_exit2_alias(&entry.target_node, &entry.from, alias, &entry.reason)
+                    .await
+            }
+        };
+        match result {
             Ok(_) => {}
             Err(e) => {
                 tracing::debug!(

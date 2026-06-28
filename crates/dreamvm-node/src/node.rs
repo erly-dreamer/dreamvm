@@ -1905,6 +1905,34 @@ impl DreamNode {
         }
     }
 
+    /// Send `erlang:exit/2` to a remote process ALIAS (a reference), routed
+    /// through `DOP_ALTACT_SIG_SEND`. The alias-target sibling of
+    /// [`send_exit2`](Self::send_exit2).
+    ///
+    /// Returns `Ok(false)` when there is no connection to `target_node` (the
+    /// alias's owning node) -- the caller drops the best-effort exit signal.
+    ///
+    /// OTP: `bif.c::send_exit_signal_bif` `is_external_ref(id)` arm ->
+    /// `erts_dsig_send_exit2` (`dist.c:1805-1822`, the ALTACT exit-alias form).
+    pub async fn send_exit2_alias(
+        &mut self,
+        target_node: &str,
+        from: &ErlPid,
+        alias: erly_symbols::Ref,
+        reason: &Term,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        let atom_table = Arc::clone(&self.atom_table);
+        if let Some(peer) = self.pool.get_mut(target_node) {
+            peer.conn
+                .send_exit2_alias(from, alias, reason, local_id.as_ref(), &atom_table)
+                .await
+                .map_err(NodeCoordError::Transport)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Send `DOP_UNLINK_ID` to the peer owning `target_node` and remove the
     /// `(local, remote)` entry from the connection's `dist_links` table.
     ///

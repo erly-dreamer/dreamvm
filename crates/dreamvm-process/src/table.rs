@@ -678,13 +678,32 @@ impl PendingDistLink {
     }
 }
 
-/// One pending outbound `DOP_EXIT2` to a remote pid.
+/// The target of a remote `erlang:exit/2` signal: a remote process pid, or a
+/// remote process alias (a reference).
 ///
-/// Produced by `erlang:exit/2` when the target pid lives on a remote node.
+/// OTP `exit/2` accepts an external pid *or* an external ref (a process alias)
+/// as its target (`bif.c::send_exit_signal_bif`: the `is_external_pid(id) ||
+/// is_external_ref(id)` arm both route through `erts_dsig_send_exit2`). The pid
+/// target ships as `{DOP_EXIT2, From, ToPid, Reason}` (or its payload variant);
+/// the alias target ships as a `DOP_ALTACT_SIG_SEND` exit signal whose `To` is
+/// the alias ref (`ERTS_DOP_ALTACT_SIG_FLG_EXIT | ERTS_DOP_ALTACT_SIG_FLG_ALIAS`,
+/// `dist.c:1805-1822`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistExitTarget {
+    /// A remote process pid -> `DOP_EXIT2`.
+    Pid(ErlPid),
+    /// A remote process alias ref -> `DOP_ALTACT_SIG_SEND` exit signal.
+    Alias(ErlRef),
+}
+
+/// One pending outbound `DOP_EXIT2` to a remote pid (or alias).
+///
+/// Produced by `erlang:exit/2` when the target lives on a remote node.
 /// The BIF parks the exit intent here; the daemon drains the queue and calls
-/// `DreamNode::send_exit2`, which emits `{DOP_EXIT2, From, To, Reason}` (or the
-/// `DOP_PAYLOAD_EXIT2` variant when `DFLAG_EXIT_PAYLOAD` is negotiated -- the
-/// encoder picks the opcode). `exit/2` is NOT link-propagated and creates no
+/// `DreamNode::send_exit2` (pid target -> `{DOP_EXIT2, From, To, Reason}`, or the
+/// `DOP_PAYLOAD_EXIT2` variant when `DFLAG_EXIT_PAYLOAD` is negotiated) or
+/// `DreamNode::send_exit2_alias` (alias target -> `DOP_ALTACT_SIG_SEND` exit).
+/// `exit/2` is NOT link-propagated and creates no
 /// local bookkeeping: the signal is one-directional, mirroring OTP's
 /// `erts_dsig_send_exit2` (`dist.c:1787`), which `exit_2` (`bif.c:1862`) routes
 /// through for an external pid. If the peer is unreachable the signal is
@@ -698,8 +717,8 @@ pub struct PendingDistExit {
     pub target_node: String,
     /// The signalling process (the `exit/2` caller).
     pub from: ErlPid,
-    /// The remote process receiving the exit2 signal.
-    pub to: ErlPid,
+    /// The remote process (pid) or alias (ref) receiving the exit2 signal.
+    pub to: DistExitTarget,
     /// The exit reason term (in-VM form; ETF-encoded at send time).
     pub reason: Term,
 }
@@ -7668,7 +7687,7 @@ mod tests {
         t.pending_dist_exits.push(PendingDistExit {
             target_node: "n@h".to_string(),
             from: pid(3),
-            to: pid(4),
+            to: DistExitTarget::Pid(pid(4)),
             reason: exit_reason.clone(),
         });
         t.pending_dist_link_exits.push(PendingDistLinkExit {

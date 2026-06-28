@@ -30,6 +30,7 @@ use dreamvm_process::ProcessTable;
 // `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
 use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox, DistInboxSender};
 use dreamvm_term::{Pid as DreamPid, Term};
+use erly_erldist::AltactTarget;
 use erly_erldist_tls_tokio::{
     TlsConnectOptions, connect as tls_connect, connect_at as tls_connect_at,
 };
@@ -66,7 +67,13 @@ use crate::transport::DistTransport;
 /// `DFLAG_SEND_SENDER`, `DFLAG_ALIAS` (process-alias delivery via
 /// `DOP_ALIAS_SEND`, op 33 -- required for `gen_server:call` / `rpc:call`
 /// replies when the caller uses an alias-tagged `From`; see OTP's
-/// `gen.erl:549-550`), and `DFLAG_FRAGMENTS` (send-side fragmentation of
+/// `gen.erl:549-550`), `DFLAG_DIST_MONITOR` + `DFLAG_DIST_MONITOR_NAME`
+/// (cross-node `monitor/2` via `DOP_MONITOR_P` / `DOP_MONITOR_P_EXIT`, by pid
+/// and by registered name -- both in OTP's `DFLAG_DIST_HOPEFULLY`; without them
+/// a real C peer's `erts_dsig_send_monitor` / `erts_dsig_send_m_exit` skip the
+/// monitor DOPs and silently downgrade a cross-node monitor to connection
+/// supervision only, so its `DOWN` never arrives until nodedown), and
+/// `DFLAG_FRAGMENTS` (send-side fragmentation of
 /// payloads exceeding 64 KiB into `DIST_FRAG_HEADER`/`DIST_FRAG_CONT` frames
 /// and inbound reassembly), and `DFLAG_ALTACT_SIG` (the OTP-28+ unified signal
 /// op 37 that replaces `ALIAS_SEND` for alias-targeted and priority signals)
@@ -157,6 +164,8 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
         | DFlag::BigSeqTraceLabels.bits() // allow non-small seq_trace labels on the wire
         | DFlag::Alias.bits() // DOP_ALIAS_SEND (op 33): cross-node alias delivery (v0.6)
         | DFlag::Spawn.bits() // enable DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY (v0.6)
+        | DFlag::DistMonitor.bits() // DOP_MONITOR_P / DOP_MONITOR_P_EXIT: cross-node pid monitor (v0.6)
+        | DFlag::DistMonitorName.bits() // name-target cross-node monitor (v0.6)
         | DFlag::Fragments.bits() // send-side frag + inbound reassembly (v0.6)
         | DFlag::AltactSig.bits(); // OTP-28+ unified signal (op 37, v0.6)
     if published {
@@ -995,6 +1004,46 @@ impl PeerConnection {
             })
             .await?;
         Ok(())
+    }
+
+    /// Send an `erlang:exit/2` signal targeting a remote process ALIAS.
+    ///
+    /// The alias-ref analogue of [`send_exit2`](Self::send_exit2): OTP routes
+    /// `exit(ExternalAliasRef, Reason)` through `erts_dsig_send_exit2`, which
+    /// emits a `DOP_ALTACT_SIG_SEND` exit signal (`ERTS_DOP_ALTACT_SIG_FLG_EXIT
+    /// | ERTS_DOP_ALTACT_SIG_FLG_ALIAS`) whose `To` is the alias ref and whose
+    /// payload is the exit reason (`dist.c:1805-1822`). Returns `Ok(false)` when
+    /// the peer has not negotiated `DFLAG_ALTACT_SIG` (no legacy wire form
+    /// carries an exit to an alias, so the signal is dropped -- `exit/2` is
+    /// best-effort and always returns `true` to the caller).
+    ///
+    /// The alias ref names the OWNING peer node and is preserved verbatim (it is
+    /// foreign identity); only `from` and any local terms in `reason` are
+    /// creation-stamped via `resolve_local`.
+    pub async fn send_exit2_alias(
+        &mut self,
+        from: &ErlPid,
+        alias: ErlRef,
+        reason: &Term,
+        local_id: Option<&LocalNodeIdentity>,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<bool, DistError> {
+        if !self.negotiated_flags.contains(DFlag::AltactSig) {
+            return Ok(false);
+        }
+        let wire_from = resolve_local_pid(from.clone(), local_id);
+        let reason_etf = resolve_local(dream_to_etf(reason, atom_table)?, local_id);
+        self.conn
+            .send(DistMessage::AltactSigSend {
+                from: wire_from,
+                to: AltactTarget::Alias(alias),
+                is_exit: true,
+                prio: false,
+                payload: reason_etf,
+                trace_token: None,
+            })
+            .await?;
+        Ok(true)
     }
 
     /// Send `DOP_UNLINK_ID` to the peer and remove the dist-side link entry.
@@ -2004,6 +2053,40 @@ mod tests {
             visible.contains(DFlag::AltactSig),
             "DFLAG_ALTACT_SIG must be present regardless of the Published toggle"
         );
+    }
+
+    /// `default_dflags` must advertise `DFLAG_DIST_MONITOR` (0x08) and
+    /// `DFLAG_DIST_MONITOR_NAME` (0x20).
+    ///
+    /// Without them a real C BEAM peer's `erts_dsig_send_monitor`
+    /// (`dist.c:1532`) and `erts_dsig_send_m_exit` (`dist.c:1505`) take the
+    /// `~ctx->dflags & (DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME)` early
+    /// return -- it skips `DOP_MONITOR_P` / `DOP_MONITOR_P_EXIT` entirely and
+    /// "reduce[s] this monitor to only supervise the connection", so a
+    /// cross-node `monitor/2` never receives its `DOWN` until nodedown. Both
+    /// flags are in OTP's `DFLAG_DIST_HOPEFULLY` (`dist.h:105-106`) and thus the
+    /// `DFLAG_DIST_DEFAULT` every stock node advertises. DREAM<->DREAM masked
+    /// this because DREAM's own monitor send does not gate on the flag.
+    ///
+    /// OTP reference: `erts/emulator/beam/erl_dflags.h:33,35`
+    /// (`DFLAG_DIST_MONITOR = 0x08`, `DFLAG_DIST_MONITOR_NAME = 0x20`);
+    /// `dist.h:105-106` (`DFLAG_DIST_HOPEFULLY`).
+    #[test]
+    fn default_dflags_includes_dist_monitor() {
+        for published in [false, true] {
+            let flags = default_dflags(published);
+            assert!(
+                flags.contains(DFlag::DistMonitor),
+                "DFLAG_DIST_MONITOR must be advertised (published={published}); without \
+                 it an OTP peer never sends DOP_MONITOR_P / DOP_MONITOR_P_EXIT and a \
+                 cross-node monitor DOWN is silently dropped"
+            );
+            assert!(
+                flags.contains(DFlag::DistMonitorName),
+                "DFLAG_DIST_MONITOR_NAME must be advertised (published={published}) for \
+                 name-target cross-node monitors"
+            );
+        }
     }
 
     /// A small message (payload < `FRAGMENT_SIZE`) must encode as a single

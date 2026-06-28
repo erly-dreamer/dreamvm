@@ -24,22 +24,14 @@
 //! - [`cross_node_alias_demonitor_matches_cbeam`] (gated via `just acceptance`):
 //!   the full 4-direction differential, including DREAM as the alias OWNER
 //!   (inbound alias send from C BEAM) and cross-node `monitor`/`demonitor(Ref,
-//!   [flush, info])` both directions. This surfaced a real BEAM-compat
-//!   divergence -- DREAM's locally-minted identity refs/pids carry creation 0 and
-//!   the outbound encoder (`LocalNodeIdentity::resolve`) stamps the live EPMD
-//!   creation, but there was no symmetric INBOUND inverse for terms nested in a
-//!   message payload, nor for the `MONITOR_P_EXIT` ref. A this-node pid/ref
-//!   round-tripped through a real C BEAM peer therefore came back bearing the
-//!   live creation and missed DREAM's creation-0-keyed process table /
-//!   `monitors_out` (it worked DREAM<->DREAM only because both ends tolerate
-//!   creation 0 on the wire). The ALIAS legs are now GREEN after the inbound
-//!   normalization landed (`router::normalize_inbound_payload`): every this-node
-//!   pid/ref/port in an inbound REG_SEND/ALIAS_SEND payload is normalized back
-//!   to creation 0 before lookup. BUT the MONITOR legs still FAIL E2E vs a real
-//!   C peer: cross-node monitor DOWN is not delivered in either direction
-//!   (DOP_MONITOR_P setup / DOP_MONITOR_P_EXIT path is not covered). This test
-//!   is KNOWN-FAILING + NOT gated until that is fixed (see backlog
-//!   ## Distribution); the green `alias_send` sibling IS gated.
+//!   [flush, info])` both directions. This surfaced two real BEAM-compat
+//!   divergences, both now fixed (see the function doc for the full root cause):
+//!   the ALIAS legs needed the inbound creation-normalization
+//!   (`router::normalize_inbound_payload`), and the MONITOR legs needed DREAM to
+//!   advertise `DFLAG_DIST_MONITOR` / `DFLAG_DIST_MONITOR_NAME` in the handshake
+//!   (without them a real C peer skips `DOP_MONITOR_P` / `DOP_MONITOR_P_EXIT`
+//!   entirely). Now GREEN in all four directions; gated, like the green
+//!   `alias_send` sibling.
 //!
 //! # Gating (headless-safe)
 //!
@@ -255,21 +247,32 @@ fn cross_node_alias_send_dream_to_cbeam_matches_otp() {
 ///
 /// # Root cause + fix
 ///
-/// DREAM mints local identity pids/refs with creation 0; the outbound encoder
-/// (`dreamvm-distribution::local_identity::resolve`) stamps the live
-/// EPMD-assigned creation onto every local term during the `dream->etf` walk,
-/// but there was NO symmetric inbound inverse for terms nested in a message
-/// PAYLOAD (e.g. `{kill_child, ChildPid}`), nor for the `MONITOR_P_EXIT` ref. A
-/// real C BEAM peer echoes the live creation back, so an inbound this-node
-/// pid/ref came back bearing creation `N` and missed DREAM's creation-0-keyed
-/// process table / `monitors_out`. The fix is the inbound counterpart of
-/// `resolve`: `router::normalize_inbound_payload` walks every inbound message
-/// payload and strips a this-node pid/ref/port's creation back to 0 (and the
-/// `MONITOR_P_EXIT` envelope ref is normalized the same way) before any
-/// scheduler / process-table / alias / monitor lookup. Remote-node creations are
-/// preserved (real identity).
+/// Two independent bugs:
+///
+/// 1. ALIAS legs -- DREAM mints local identity pids/refs with creation 0; the
+///    outbound encoder (`dreamvm-distribution::local_identity::resolve`) stamps
+///    the live EPMD-assigned creation onto every local term during the
+///    `dream->etf` walk, but there was NO symmetric inbound inverse for terms
+///    nested in a message PAYLOAD (e.g. `{kill_child, ChildPid}`). A real C BEAM
+///    peer echoes the live creation back, so an inbound this-node pid/ref came
+///    back bearing creation `N` and missed DREAM's creation-0-keyed tables.
+///    Fixed by `router::normalize_inbound_payload`, the inbound counterpart of
+///    `resolve`: it strips a this-node pid/ref/port's creation back to 0 before
+///    any scheduler / process-table / alias / monitor lookup (remote-node
+///    creations preserved as real identity).
+///
+/// 2. MONITOR legs -- DREAM's handshake `default_dflags` omitted
+///    `DFLAG_DIST_MONITOR` (0x08) and `DFLAG_DIST_MONITOR_NAME` (0x20). A real C
+///    peer's `erts_dsig_send_monitor` (`dist.c:1532`) and `erts_dsig_send_m_exit`
+///    (`dist.c:1505`) take a `~ctx->dflags & (DFLAG_DIST_MONITOR |
+///    DFLAG_DIST_MONITOR_NAME)` early return when neither is negotiated -- they
+///    skip `DOP_MONITOR_P` / `DOP_MONITOR_P_EXIT` entirely and "reduce this
+///    monitor to only supervise the connection", so the cross-node DOWN never
+///    arrives (in either direction). DREAM<->DREAM masked it because DREAM's own
+///    monitor send does not gate on the flag. Fixed by advertising both flags
+///    (both are in OTP's `DFLAG_DIST_HOPEFULLY`, `dist.h:105-106`).
 #[test]
-#[ignore = "KNOWN-FAILING vs a real C BEAM peer (NOT gated): the alias legs pass, but cross-node monitor DOWN is not delivered through the daemon path in EITHER direction (DOP_MONITOR_P setup / DOP_MONITOR_P_EXIT). normalize_inbound_payload covers REG_SEND/ALIAS_SEND payloads but not the monitor-signal target/ref path. Repro only. See backlog ## Distribution."]
+#[ignore = "2-node DREAM + real C BEAM peer daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn cross_node_alias_demonitor_matches_cbeam() {
     let Some((lab, scratch)) = boot_lab() else {
         return;

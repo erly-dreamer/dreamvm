@@ -3103,7 +3103,7 @@ pub fn do_exit_2(
             .push(dreamvm_process::PendingDistExit {
                 target_node: target.node().as_str().to_string(),
                 from: caller.inner().clone(),
-                to: target.clone(),
+                to: dreamvm_process::DistExitTarget::Pid(target.clone()),
                 reason: reason_term,
             });
         return Ok(cached_atom!("true"));
@@ -3207,6 +3207,65 @@ pub fn do_exit_2(
         }
     }
     // Dead target: silently ignore (exit/2 always returns true).
+    Ok(cached_atom!("true"))
+}
+
+/// Route an `erlang:exit/2` (or `exit_signal/2`) signal whose target is a
+/// process ALIAS (a reference) rather than a pid.
+///
+/// OTP `bif.c::send_exit_signal_bif` accepts an internal OR external ref as the
+/// `exit/2` target -- a ref is never `badarg`:
+///
+/// - `is_internal_ref(id)` -> `erts_proc_sig_send_exit`: the alias is resolved
+///   by the signal queue; an inactive / deactivated alias is a silent no-op.
+/// - `is_external_ref(id)` -> `erts_dsig_send_exit2` to the alias's node (with
+///   `DFLAG_ALTACT_SIG` this is a `DOP_ALTACT_SIG_SEND` exit whose `To` is the
+///   alias ref, `dist.c:1805-1822`).
+///
+/// In every case the BIF returns `true`. `normal_kills` is always `false` for an
+/// alias target: OTP's `exit2_suicide` flag compares `c_p->common.id == id`, and
+/// `id` is the ref (never equal to a pid), so the self-exit quirk cannot fire
+/// even when the alias resolves to the caller. The local delivery therefore uses
+/// the `exit_signal/2` shape (`do_exit_signal_2`, `normal_kills = false`).
+///
+/// OTP source: `erts/emulator/beam/bif.c::send_exit_signal_bif`
+/// (`is_internal_pid(id) || is_internal_ref(id)` and `is_external_pid(id) ||
+/// is_external_ref(id)` arms).
+fn route_exit_to_alias(
+    caller: &Pid,
+    alias: &ErlRef,
+    reason: Term,
+    table: &mut ProcessTable,
+    signal_wakeups: &mut Vec<ErlPid>,
+) -> Result<Term, Exception> {
+    // A locally-minted ref carries the boot sentinel `nonode@nohost` (see the
+    // node-atom substitution contract on `nonode_atom`), NOT the live node name;
+    // a genuinely remote alias bears a concrete peer node name. Mirror
+    // `ProcessTable::deliver_send`'s `ReprView::Ref` discriminator.
+    let is_local =
+        alias.node() == table.local_node() || alias.node().as_str() == nonode_atom().as_str();
+    if is_local {
+        // Local alias: resolve to the owning pid and deliver a (non-suicide)
+        // exit signal. An inactive / expired alias resolves to `None` -> silent
+        // no-op, still returns `true` (OTP drops a signal to a deactivated
+        // alias).
+        if let Some(target) = table.resolve_alias(alias) {
+            return do_exit_signal_2(caller, &target, reason, table, signal_wakeups);
+        }
+        return Ok(cached_atom!("true"));
+    }
+    // Remote alias: park a `DOP_ALTACT_SIG_SEND` exit routed via the alias ref;
+    // the daemon drains it through `DreamNode::send_exit2_alias`. Like the
+    // remote-pid `exit/2`, this creates no local bookkeeping and is best-effort
+    // (an unreachable peer drops the signal; `exit/2` still returns `true`).
+    table
+        .pending_dist_exits
+        .push(dreamvm_process::PendingDistExit {
+            target_node: alias.node().as_str().to_string(),
+            from: caller.inner().clone(),
+            to: dreamvm_process::DistExitTarget::Alias(alias.clone()),
+            reason,
+        });
     Ok(cached_atom!("true"))
 }
 
@@ -8690,16 +8749,26 @@ fn shim_exit_2(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
-    let target_erl: ErlPid = match args[0].view() {
-        ReprView::Pid(p) => p.inner().clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
     // Wakeups cannot be passed through the `ProcessBifFn` signature directly.
     // We collect them locally then stash on `ProcessTable::pending_wakeups`;
     // the interp drains that buffer into `ProcessBifCtx::signal_wakeups` after
     // each process-BIF dispatch so the scheduler sees them.
     // OTP: `erts_proc_notify_new_sig` is called after the signal is enqueued.
     let mut local_wakeups = Vec::new();
+    let target_erl: ErlPid = match args[0].view() {
+        ReprView::Pid(p) => p.inner().clone(),
+        // OTP `exit/2` accepts a process ALIAS (a ref) as the target -- never
+        // `badarg`. Route it via the alias (local resolve or remote
+        // ALTACT_SIG exit). See `route_exit_to_alias`.
+        ReprView::Ref(r) => {
+            let alias = r.inner().clone();
+            let result =
+                route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
+            table.pending_wakeups.extend(local_wakeups);
+            return result.map(BifReturn::Term);
+        }
+        _ => return Err(Exception::badarg_no_interner()),
+    };
     let result = do_exit_2(
         caller,
         &target_erl,
@@ -8800,11 +8869,22 @@ fn shim_exit_signal_2(
     table: &mut ProcessTable,
 ) -> Result<BifReturn, Exception> {
     debug_assert_eq!(args.len(), 2);
+    let mut local_wakeups = Vec::new();
     let target_erl: ErlPid = match args[0].view() {
         ReprView::Pid(p) => p.inner().clone(),
+        // `exit_signal/2` shares `exit/2`'s target validation (OTP
+        // `send_exit_signal_bif`): a process alias (ref) is a valid target. The
+        // only `exit/2` vs `exit_signal/2` difference is the self-suicide quirk,
+        // which never applies to an alias target, so the routing is identical.
+        ReprView::Ref(r) => {
+            let alias = r.inner().clone();
+            let result =
+                route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
+            table.pending_wakeups.extend(local_wakeups);
+            return result.map(BifReturn::Term);
+        }
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let mut local_wakeups = Vec::new();
     let result = do_exit_signal_2(
         caller,
         &target_erl,
@@ -8829,11 +8909,19 @@ fn shim_exit_signal_3(
         ReprView::Nil | ReprView::Cons(_, _) => {}
         _ => return Err(Exception::badarg_no_interner()),
     }
+    let mut local_wakeups = Vec::new();
     let target_erl: ErlPid = match args[0].view() {
         ReprView::Pid(p) => p.inner().clone(),
+        // A process alias (ref) is a valid `exit_signal/3` target, same as /2.
+        ReprView::Ref(r) => {
+            let alias = r.inner().clone();
+            let result =
+                route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
+            table.pending_wakeups.extend(local_wakeups);
+            return result.map(BifReturn::Term);
+        }
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let mut local_wakeups = Vec::new();
     let result = do_exit_signal_2(
         caller,
         &target_erl,
@@ -11531,7 +11619,10 @@ mod tests {
         let pending = pt.take_pending_dist_exits();
         assert_eq!(pending.len(), 1, "one PendingDistExit must be queued");
         assert_eq!(pending[0].from, a_erl);
-        assert_eq!(pending[0].to, remote);
+        assert_eq!(
+            pending[0].to,
+            dreamvm_process::DistExitTarget::Pid(remote.clone())
+        );
         assert_eq!(pending[0].target_node, "n2@host");
         assert!(
             is_atom_named(&pending[0].reason, "kill"),

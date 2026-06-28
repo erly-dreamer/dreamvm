@@ -34,13 +34,22 @@
 //!   - `{exit_named_probe, true, custom_named_reason}`
 //!   - `{exit_alias_probe, true, custom_alias_reason}`
 //!
-//! # Relation to the inbound-normalization fix
+//! # The divergences it caught (now fixed)
 //!
-//! This path round-trips a this-node pid (the exit signal's `From`) through a
-//! real C BEAM peer and back into a comparison on the originating node, the same
-//! creation-stamp concern the sibling `cross_node_alias_demonitor_diff`
-//! surfaced. With `router::normalize_inbound_payload` landed, this differential
-//! is expected GREEN -- confirming the exit/2 name/alias path is covered.
+//! The NAMED legs round-trip a this-node pid (the exit signal's `From`) through
+//! a real C BEAM peer, the same creation-stamp concern the sibling
+//! `cross_node_alias_demonitor_diff` surfaced -- covered by
+//! `router::normalize_inbound_payload`.
+//!
+//! The ALIAS leg surfaced a BIF bug: DREAM's `erlang:exit/2` raised `badarg` on
+//! a remote process-alias (ref) target. OTP 24+ accepts a process alias as an
+//! `exit/2` target (`bif.c::send_exit_signal_bif`: the `is_external_ref(id)` arm
+//! routes through `erts_dsig_send_exit2`, which under `DFLAG_ALTACT_SIG` emits a
+//! `DOP_ALTACT_SIG_SEND` exit whose `To` is the alias ref). Fixed by accepting a
+//! ref target in `exit/2` / `exit_signal/2,3` and routing it via the alias (a
+//! local alias resolves through the alias table; a remote alias parks a
+//! `DistExitTarget::Alias` that the daemon flushes as an ALTACT exit). All four
+//! legs are now GREEN.
 //!
 //! # Gating (headless-safe)
 //!
@@ -205,11 +214,12 @@ fn boot_lab() -> Option<(ClusterLab, PathBuf)> {
 /// siblings).
 ///
 /// Asserts the CORRECT expectation: DREAM must match the C BEAM oracle exactly
-/// in every direction. Expected GREEN with the inbound-normalization fix landed
-/// (`router::normalize_inbound_payload`), confirming the exit/2 name/alias path
-/// is covered against a real OTP-29 peer.
+/// in every direction. GREEN once the NAMED path's identity round-trip
+/// (`router::normalize_inbound_payload`) and the ALIASED path's `exit/2`
+/// ref-target acceptance (route `exit(Alias, Reason)` via the alias, including
+/// the remote `DOP_ALTACT_SIG_SEND` exit form) both landed.
 #[test]
-#[ignore = "KNOWN-FAILING vs a real C BEAM peer (NOT gated): 3 of 4 legs match, but DREAM's erlang:exit/2 raises badarg on a REMOTE process-alias target -- OTP 24+ accepts exit(Alias, Reason). Repro only. See backlog ## Distribution."]
+#[ignore = "2-node DREAM + real C BEAM peer daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn cross_node_exit_named_alias_matches_cbeam() {
     let Some((lab, scratch)) = boot_lab() else {
         return;
