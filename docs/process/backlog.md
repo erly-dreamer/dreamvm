@@ -647,16 +647,6 @@ Remaining open gaps:
 
 Remaining residuals from the data-structure / encoding differential sweep:
 
-- **`+pc unicode` runtime flag** -- the `~p` printable-list heuristic
-  splits latin1-vs-unicode predicates correctly (default `latin1` per
-  OTP's `printable_range`); a runtime `+pc unicode` flag to widen the
-  predicate is the remaining follow-up. **Erly-first blocker:** wiring
-  the flag through DREAM's `io_format` needs `erly-io-lib` to first
-  expose a printable-range-aware format entry point (a
-  `format_with_printable_range` + `PrintableRange` surface). An earlier
-  DREAM-side attempt referenced that erly API before it existed and was
-  dropped; do the erly side first, then DREAM consumes it (erly-first
-  per `docs/stewardship/erly-boundary.md`).
 - **NOTE (dreamvm-cli, NOT this crate):** `dreamvm-cli run` does not
   auto-discover the OTP stdlib `ebin` on the default code path, so a
   module calling a pure-Erlang stdlib fn (e.g. `lists:map/2`,
@@ -1203,20 +1193,6 @@ specific v0.6 use case + wire-up location.
 - **`erly-crashdump`** -- OTP `erl_crash.dump` reader. Already wired
   as the round-trip oracle for `dreamvm-logging`'s `emit_text` (DREAM's
   hand-rolled OTP-text emitter).
-- **Swap `dreamvm-logging::emit_text` to `erly-crashdump-encode`**
-  (Chunk 3 residual). BLOCKED on an erly-side change:
-  `erly_crashdump::CrashDump<'a>` -- the encoder's input -- has no
-  public constructor (reader-output-only, `pub(crate)` internals), so
-  DREAM cannot build it from its owned `CrashDump` model. The
-  encoder is wired as a dev-dep and fenced against `emit_text` for
-  field-equivalence (`crashdump.rs::tests::fence`); the swap is
-  mechanical once erly grows a public `CrashDump` builder/constructor.
-  Unblocking step: add that builder to `erly-crashdump` (erly pool
-  slot + erly main merge), then convert `dreamvm_logging::CrashDump ->
-  erly_crashdump::CrashDump<'_>` in a thin `emit_text` wrapper (keep
-  the signature so `daemon_cmd.rs` is untouched) and keep the
-  DREAM-only `recent_log` section emitted DREAM-side. The fence test
-  guarantees the swap is non-regressing.
 - **`erly-process-info-tokio`** + **`erly-system-info-tokio`** --
   async cross-node introspection clients. Wire into
   `dreamvm-host-runtime` for cluster-ops queries.
