@@ -435,3 +435,227 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
          DREAM output:\n{dream_text}\n---\nOTP output:\n{otp_text}"
     );
 }
+
+/// A second supervisor probe that produces a CLEAN `=PROGRESS REPORT==` (no
+/// crash): a permanent child that starts and stays alive. `supervisor:report_progress/2`
+/// renders the full `started: [...]` field set the SASL handler must match
+/// byte-for-byte (pid, id, mfargs, restart_type, significant, shutdown,
+/// child_type). The child sleeps then halts the node so the test does not hang.
+const PROGRESS_PROBE_SRC: &str = r#"-module(ka2_progress_probe).
+-behaviour(supervisor).
+-export([go/0, init/1, child_start/0]).
+
+go() ->
+    {ok, _Sup} = supervisor:start_link({local, ka2_progress_probe}, ?MODULE, sup),
+    timer:sleep(300),
+    io:format("KA2_PROGRESS_DONE~n"),
+    halt().
+
+init(sup) ->
+    Child = #{id => steady,
+              start => {?MODULE, child_start, []},
+              restart => permanent, shutdown => 1000, type => worker},
+    {ok, {#{strategy => one_for_one, intensity => 1, period => 5}, [Child]}}.
+
+child_start() ->
+    {ok, spawn_link(fun() -> timer:sleep(infinity) end)}.
+"#;
+
+/// Compile a named probe module into `dir`.
+fn compile_module(erlc: &Path, dir: &Path, name: &str, src: &str) {
+    let path = dir.join(format!("{name}.erl"));
+    std::fs::write(&path, src).expect("write probe .erl");
+    let status = Command::new(erlc)
+        .arg("-o")
+        .arg(dir)
+        .arg(&path)
+        .status()
+        .unwrap_or_else(|e| panic!("spawn erlc for {name}: {e}"));
+    assert!(status.success(), "erlc failed for {name}");
+}
+
+/// Mask `<num.num.num>` pids to `<PID>` so the structural progress-report
+/// field set diffs without tripping on per-VM pid serials. ASCII-only scan, no
+/// regex dependency.
+fn mask_pids(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            let mut dots = 0usize;
+            let mut ok = true;
+            while j < bytes.len() && bytes[j] != b'>' {
+                match bytes[j] {
+                    b'.' => dots += 1,
+                    c if c.is_ascii_digit() => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if ok && dots == 2 && j < bytes.len() && bytes[j] == b'>' && j > i + 1 {
+                out.push_str("<PID>");
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Extract the multi-line `=PROGRESS REPORT==` block for supervisor `sup`'s
+/// `started:` child report: the `supervisor: {local,SUP}` line through the line
+/// that closes the `started: [...]` list (ends with `]`). Pids are masked.
+/// Returns the order-stable field set the SASL handler rendered.
+fn extract_started_block(text: &str, sup: &str) -> Option<String> {
+    let masked = mask_pids(text);
+    let lines: Vec<&str> = masked.lines().collect();
+    let anchor = format!("supervisor: {{local,{sup}}}");
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim() != anchor {
+            continue;
+        }
+        // A progress report's anchor line is immediately followed by `started:`;
+        // a supervisor (child_terminated) report is followed by `errorContext:`.
+        if !lines
+            .get(i + 1)
+            .is_some_and(|n| n.trim_start().starts_with("started:"))
+        {
+            continue;
+        }
+        let mut block = vec![line.trim_end().to_string()];
+        for next in &lines[i + 1..] {
+            let t = next.trim_end();
+            block.push(t.to_string());
+            if t.ends_with(']') {
+                return Some(block.join("\n"));
+            }
+        }
+    }
+    None
+}
+
+/// KA-2 (formatting fidelity): the `=PROGRESS REPORT==` `started:` child report
+/// the SASL/supervised-logger handler renders on a supervisor child start must
+/// match OTP's field set byte-for-byte (order included), not just emit the
+/// header marker. This pins the "exact sasl-handler formatting across report
+/// types" facet for the progress-report shape -- the richest field set
+/// (pid/id/mfargs/restart_type/significant/shutdown/child_type).
+///
+/// Progress reports are `info`-level; the default handler logs `notice`+ unless
+/// the primary level is lowered, so both VMs boot with `-kernel logger_level
+/// info` to surface them (the load-bearing knob a SASL user sets to see
+/// progress).
+#[test]
+fn dream_supervisor_progress_report_field_set_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: dream_supervisor_progress_report_field_set_matches_otp requires \
+             mise-pinned OTP 29.0.1 (run `mise install`)"
+        );
+        return;
+    };
+    let Some(erlc) = erlc_path(&otp_root) else {
+        eprintln!("skip: KA-2 progress-report diff requires erlc from the pinned OTP install");
+        return;
+    };
+    let ebins = collect_otp_ebin_dirs(&otp_root);
+    assert!(
+        !ebins.is_empty(),
+        "OTP install at {} has no lib/*/ebin directories",
+        otp_root.display()
+    );
+
+    let probe_dir = tempdir("progress");
+    compile_module(&erlc, &probe_dir, "ka2_progress_probe", PROGRESS_PROBE_SRC);
+    let probe_eval = "ka2_progress_probe:go().";
+
+    // --- OTP reference: erl -boot start_sasl -kernel logger_level info -------
+    let mut otp_cmd = Command::new(otp_root.join("bin/erl"));
+    otp_cmd
+        .arg("-boot")
+        .arg("start_sasl")
+        .arg("-kernel")
+        .arg("logger_level")
+        .arg("info");
+    for ebin in &ebins {
+        otp_cmd.arg("-pa").arg(ebin);
+    }
+    let otp_out = otp_cmd
+        .arg("-pa")
+        .arg(&probe_dir)
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(probe_eval)
+        .output()
+        .expect("spawn OTP erl -boot start_sasl (logger_level info)");
+    let otp_text = combine(&otp_out);
+    let otp_block = extract_started_block(&otp_text, "ka2_progress_probe").unwrap_or_else(|| {
+        panic!("OTP oracle drifted: no =PROGRESS REPORT== started block for ka2_progress_probe\n{otp_text}")
+    });
+
+    // Oracle sanity: the reference block must carry the full field set, else a
+    // truncated OTP render would let a vacuous diff pass.
+    for field in [
+        "started:",
+        "{id,steady}",
+        "{mfargs,{ka2_progress_probe,child_start,[]}}",
+        "{restart_type,permanent}",
+        "{significant,false}",
+        "{shutdown,1000}",
+        "{child_type,worker}]",
+    ] {
+        assert!(
+            otp_block.contains(field),
+            "OTP oracle drifted: progress block missing `{field}`\n{otp_block}"
+        );
+    }
+
+    // --- DREAM: dream daemon --start sasl -kernel logger_level info ----------
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd
+        .arg("daemon")
+        .arg("--start")
+        .arg("sasl")
+        .arg("--vm-args")
+        .arg("/dev/null")
+        .arg("--");
+    for ebin in &ebins {
+        dream_cmd.arg("-pa").arg(ebin);
+    }
+    let dream_out = dream_cmd
+        .arg("-pa")
+        .arg(&probe_dir)
+        .arg("-kernel")
+        .arg("logger_level")
+        .arg("info")
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(probe_eval)
+        // Quiet DREAM's own tracing-subscriber diagnostic mirror so the
+        // OTP-faithful report stream stands alone.
+        .env("DREAM_LOG", "error")
+        .output()
+        .expect("spawn dream daemon --start sasl (logger_level info)");
+    let dream_text = combine(&dream_out);
+    let dream_block = extract_started_block(&dream_text, "ka2_progress_probe").unwrap_or_else(|| {
+        panic!(
+            "DREAM did not emit a =PROGRESS REPORT== started block for ka2_progress_probe \
+             through the supervised logger.\nDREAM output:\n{dream_text}\n---\nOTP output:\n{otp_text}"
+        )
+    });
+
+    let _ = std::fs::remove_dir_all(&probe_dir);
+
+    assert_eq!(
+        dream_block, otp_block,
+        "DREAM's =PROGRESS REPORT== `started:` field set diverges from OTP \
+         (byte-faithful field set + order).\nDREAM block:\n{dream_block}\n---\nOTP block:\n{otp_block}"
+    );
+}
