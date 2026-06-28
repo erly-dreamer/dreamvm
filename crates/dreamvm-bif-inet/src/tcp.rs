@@ -2925,18 +2925,28 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
 /// raised exception, matching OTP's `prim_inet:setopts` error model.
 pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
     match opt.view() {
-        // Bare-atom options. `binary` / `list` are aliases for `{mode, binary}` /
-        // `{mode, list}` (OTP `inet:con_add` line 3130-3132). Other bare atoms
-        // (`inet`, `inet6`, ...) are accepted-and-ignored.
+        // Bare-atom options. `binary` / `list` are the ONLY valid bare atoms:
+        // OTP's `prim_inet:enc_opt_val` special-cases `[binary|_]` / `[list|_]`
+        // into `{mode, binary}` / `{mode, list}` and rejects every other bare
+        // atom via the `enc_opt_val([_|_], _) -> throw(einval)` clause
+        // (`erts/preloaded/src/prim_inet.erl:2407-2417`). So bare `inet`,
+        // `inet6`, `reuseaddr`, `nodelay`, ... all yield `{error, einval}` on
+        // `setopts` (verified against OTP 29.0.1) -- they are address-family or
+        // tuple-only options that are never valid as bare setopts atoms.
         ReprView::Atom(a) => Ok(match a.atom().as_str() {
             "binary" => SetoptsEntry::Soft(SoftOptSet::BinaryMode(true)),
             "list" => SetoptsEntry::Soft(SoftOptSet::BinaryMode(false)),
-            _ => SetoptsEntry::Other,
+            _ => SetoptsEntry::Reject,
         }),
         ReprView::Tuple(elems) if elems.len() == 2 => {
             let key = match elems[0].view() {
                 ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => return Ok(SetoptsEntry::Other),
+                // A `{NonAtom, Val}` option name is rejected: OTP's
+                // `enc_opt_val(_, _, Opt, _)` guards `when is_atom(Opt)` and the
+                // fallthrough clause `throw(einval)`s (prim_inet.erl:2419-2429).
+                // Verified vs OTP 29.0.1: `{123, foo}` / `{"str", foo}` ->
+                // `{error, einval}`.
+                _ => return Ok(SetoptsEntry::Reject),
             };
             match key.as_str() {
                 "active" => Ok(match parse_active_value_ext(&elems[1]) {
@@ -4756,6 +4766,77 @@ mod tests {
             "expected {{error, einval}} for out-of-range count, got {r:?}"
         );
 
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
+    /// A genuinely-unknown option rejects the whole `setopts` call with
+    /// `{error, einval}`, matching OTP `prim_inet:enc_opt_val` -> `throw(einval)`
+    /// (`erts/preloaded/src/prim_inet.erl:2419-2429`). Two shapes reject:
+    /// an unrecognised `{Key, Val}` tuple (`type_opt_1(Key) -> undefined`), and
+    /// any bare atom other than `binary`/`list` (the `enc_opt_val([_|_], _) ->
+    /// throw(einval)` clause). Verified against OTP 29.0.1:
+    ///   inet:setopts(S, [{bogus, 1}]) -> {error, einval}
+    ///   inet:setopts(S, [inet])       -> {error, einval}
+    ///   inet:setopts(S, [reuseaddr])  -> {error, einval}
+    /// (`binary`/`list` are the only valid bare atoms and stay `ok`.)
+    #[test]
+    fn setopts_unknown_option_returns_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let assert_einval = |opts: Term, label: &str| {
+            let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+            let listener_rref_t = rref_term(&listen_result);
+            let r = bif_setopts_2_inner(listener_rref_t.clone(), opts)
+                .expect("unknown option must NOT raise; it returns {error, einval}");
+            assert!(
+                matches!(r.view(), ReprView::Tuple(t) if t.len() == 2
+                    && matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
+                    && matches!(t[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval")),
+                "{label}: expected {{error, einval}}, got {r:?}"
+            );
+            let _ = bif_close_1_inner(listener_rref_t);
+        };
+
+        // Unrecognised {Key, Val} tuple.
+        assert_einval(
+            list(vec![Term::tuple(vec![atom_term("bogus_opt"), int(1)])]),
+            "unknown tuple option",
+        );
+        // Bare atoms other than binary/list reject.
+        assert_einval(list(vec![atom_term("inet")]), "bare inet atom");
+        assert_einval(list(vec![atom_term("reuseaddr")]), "bare reuseaddr atom");
+        // A valid option followed by an unknown one still rejects the whole call.
+        assert_einval(
+            list(vec![
+                Term::tuple(vec![atom_term("nodelay"), atom_term("true")]),
+                Term::tuple(vec![atom_term("totally_made_up"), atom_term("x")]),
+            ]),
+            "mixed valid + unknown",
+        );
+    }
+
+    /// The only valid bare-atom `setopts` options (`binary`/`list`) keep working
+    /// after the strict-unknown-atom flip; they are NOT swept into the einval
+    /// rejection (OTP `enc_opt_val([binary|_])` / `([list|_])` special clauses).
+    #[test]
+    fn setopts_bare_binary_list_still_ok() {
+        let rt = rt();
+        let _g = rt.enter();
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+        let r = bif_setopts_2_inner(listener_rref_t.clone(), list(vec![atom_term("binary")]))
+            .expect("bare binary must not raise");
+        assert!(
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "bare binary should return ok, got {r:?}"
+        );
+        let r = bif_setopts_2_inner(listener_rref_t.clone(), list(vec![atom_term("list")]))
+            .expect("bare list must not raise");
+        assert!(
+            matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+            "bare list should return ok, got {r:?}"
+        );
         let _ = bif_close_1_inner(listener_rref_t);
     }
 
