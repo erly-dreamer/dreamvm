@@ -608,7 +608,9 @@ impl SignalDispatch {
 
     /// Set `priority`.
     ///
-    /// Returns the previous priority. At v0.2 this has no scheduling effect.
+    /// Returns the previous priority. The new priority takes effect at the
+    /// process's next re-enqueue, when the scheduler syncs `flags.priority`
+    /// into `Task.priority` (see `dreamvm-sched::Scheduler::sync_task_priority`).
     pub fn process_flag_priority(
         process: &mut Process,
         prio: crate::process::ProcessPriority,

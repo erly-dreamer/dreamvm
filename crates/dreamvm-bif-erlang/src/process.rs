@@ -91,12 +91,17 @@
 //!   and installed on `ProcessTable` via `set_export_lookup`).
 //!
 //! - `process_flag/2` RUNTIME EFFECTS (not the BIF contract -- all flags below
-//!   store + return the prior value already): `priority` is stored but does not
-//!   yet drive priority-ordered scheduling, and `message_queue_data => off_heap`
-//!   is stored but the mailbox is not actually off-heaped. Honoring those
-//!   effects is separate larger work (multi-queue scheduler / off-heap mailbox)
-//!   tracked in the backlog; `sensitive` / `async_dist` are stored for honest
-//!   read-back with no functional effect yet.
+//!   store + return the prior value already): `priority` IS honored -- it drives
+//!   the four-level priority run queue (`dreamvm-sched::queue::PriorityQueue`)
+//!   via `Task.priority`, synced from `flags.priority` at each re-enqueue, so a
+//!   `high` process is picked before a `normal` one under contention.
+//!   `message_queue_data => off_heap` is honored for its two OTP-observable
+//!   effects (`process_info(message_queue_data)` reports the mode; an off_heap
+//!   mailbox is uncounted by `max_heap_size`); the remaining fragment-storage
+//!   leg (skip GC scan of a big mailbox) is coded behind the `unsafe-arena` C4
+//!   flip and rides the copying-collector live-wiring (v0.7 perf). See
+//!   `docs/design/process-flag-priority-and-offheap.md`. `sensitive` /
+//!   `async_dist` are stored for honest read-back with no functional effect yet.
 
 #![allow(clippy::too_many_arguments)]
 

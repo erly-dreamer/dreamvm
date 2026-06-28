@@ -557,8 +557,8 @@ impl MonitorNodesOpts {
 
 /// Per-process behavioural flags.
 ///
-/// Set by `process_flag/2`. Most flags are BEAM-faithful; `priority` is accepted
-/// but has no scheduling effect at v0.2 (deferred to v0.3+ multi-queue scheduler).
+/// Set by `process_flag/2`. The flags are BEAM-faithful; `priority` drives the
+/// scheduler's four-level priority run queue (`dreamvm-sched::queue`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessFlags {
     /// Whether this process traps exit signals as messages.
@@ -579,11 +579,14 @@ pub struct ProcessFlags {
     /// `docs/crates/dreamvm-gc.md`).
     pub min_heap_size: usize,
 
-    /// Process priority.
+    /// Process priority (`low | normal | high | max`).
     ///
-    /// Accepted by `process_flag/2` for BEAM API surface completeness. Has no
-    /// scheduling effect at v0.2 (the single-pool scheduler runs a simple FIFO;
-    /// multi-queue priority scheduling lands at v0.3+).
+    /// Honored by the scheduler: it is mirrored into `Task.priority` (synced
+    /// from this field at each re-enqueue) which selects the lane in
+    /// `dreamvm-sched::queue::PriorityQueue` -- strict `Max`/`High`, plus the
+    /// BEAM 1:8 `Normal`/`Low` fairness ratio. A change via
+    /// `process_flag(priority, P)` takes effect at the process's next
+    /// scheduling decision, matching OTP `erts_set_process_priority`.
     pub priority: ProcessPriority,
 
     /// `process_flag(async_dist, Bool)` per-process flag (OTP 26+).
@@ -1202,8 +1205,8 @@ pub enum ProcessPriority {
 
 /// Options for `Process::spawn` / `Process::spawn_link`.
 ///
-/// At v0.2 the meaningful options are `min_heap_size` and `priority` (the
-/// latter accepted but without scheduling effect). Future options (pool
+/// `min_heap_size` and `priority` both take effect at spawn -- `priority`
+/// places the child at its run-queue lane directly. Future options (pool
 /// affinity, sandbox policy, tenant tag) land at later milestones.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOpts {
@@ -1211,7 +1214,8 @@ pub struct SpawnOpts {
     /// (233 term slots, BEAM default).
     pub min_heap_size: Option<usize>,
 
-    /// Initial priority. Stored in `ProcessFlags`; no scheduling effect at v0.2.
+    /// Initial priority. Stored in `ProcessFlags` and used to place the child
+    /// at its priority lane in the scheduler run queue at spawn.
     pub priority: Option<ProcessPriority>,
 
     /// Per-spawn `max_heap_size` limit in words.  When `Some`, overrides the
