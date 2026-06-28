@@ -818,7 +818,7 @@ async fn dop_exit_tt_token_installed_on_receiver() {
 /// `SeqTraceToken` and the peer on the far end decodes it back to the same fields.
 ///
 /// DREAM (the acceptor) calls [`PeerConnection::send_term`] with a `Some(token)`
-/// argument; `send_term` serialises the token via `SeqTraceToken::to_dist_term`
+/// argument; `send_term` serialises the token via `SeqTraceToken::to_token_tuple`
 /// (the OTP 5-tuple `{Flags, Label, Serial, Sender, LastCnt}`) and selects the
 /// `_TT` opcode -- `DOP_SEND_SENDER_TT` (op 23) when `DFLAG_SEND_SENDER` is
 /// negotiated (the default), else `DOP_SEND_TT` (op 12).  The initiator polls,

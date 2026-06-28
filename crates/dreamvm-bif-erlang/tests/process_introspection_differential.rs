@@ -30,7 +30,7 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BIF_REGISTRY, ProcessBifTable};
+use dreamvm_bif_erlang::{BIF_REGISTRY, ProcessBifTable, process_info_single_key};
 use dreamvm_process::{ProcessStatus, ProcessTable, SpawnOpts};
 use dreamvm_term::{FunClosure, FunKind, Pid, ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
@@ -2164,4 +2164,148 @@ fn process_info_message_queue_data_default_is_on_heap() {
         }
         other => panic!("expected {{message_queue_data, off_heap}}, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// seq_trace token reconstruction
+//
+// `process_info(P, sequential_trace_token)` reports the live token verbatim,
+// and the `seq_trace/2` `sequential_trace_token` whole-token component clears
+// it (`set_token([])`). These are the read/clear legs of `seq_trace:get_token/0`
+// (= `element(2, process_info(self(), sequential_trace_token))`) and
+// `seq_trace:set_token/1`.
+//
+// OTP 29.0.1 oracle, captured with NO interleaved I/O so the serial counters
+// are not perturbed by io:format's group-leader sends (which mutate the live
+// token mid-probe):
+//
+//   no token        -> process_info -> {sequential_trace_token, []}
+//   set_token(label,17), set_token('receive',true), set_token(print,true)
+//                    -> {sequential_trace_token, {6, 17, 0, self(), 0}}
+//                       (Flags=recv|print=6, Label=17, Serial=0, From=self(),
+//                        LastCnt=0)
+//   seq_trace:set_token([]) -> returns the prior {6,17,0,self(),0}, clears it;
+//                       process_info after -> {sequential_trace_token, []}
+//   erlang:seq_trace(sequential_trace_token, 7) -> badarg
+// ---------------------------------------------------------------------------
+
+/// Drive `erlang:seq_trace/2` through the `ProcessBifTable`.
+fn seq_trace_set(
+    bt: &ProcessBifTable,
+    caller: &Pid,
+    table: &mut ProcessTable,
+    comp: &str,
+    val: Term,
+) -> Result<Term, dreamvm_error::Exception> {
+    call_proc(bt, "seq_trace", 2, caller, &[atom_term(comp), val], table)
+}
+
+/// Read `process_info(Pid, sequential_trace_token)` and unwrap the
+/// `{sequential_trace_token, Value}` 2-tuple to its `Value`.
+fn pi_seq_token(table: &mut ProcessTable, pid: &Pid) -> Term {
+    let res = process_info_single_key(
+        pid,
+        Term::pid(pid.clone()),
+        atom_term("sequential_trace_token"),
+        table,
+    )
+    .expect("process_info sequential_trace_token");
+    match res.into_repr_owned() {
+        ReprOwned::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(elems[0], atom_term("sequential_trace_token"), "pi key tag");
+            elems[1].clone()
+        }
+        other => panic!("expected {{sequential_trace_token, _}}, got {other:?}"),
+    }
+}
+
+/// Assert a token 5-tuple equals `{Flags, Label, Serial, From, LastCnt}`, with
+/// the `From` slot compared against `owner` (OTP reports `self()` for a token
+/// that has not yet sent a message -- `new_seq_trace_token`'s initial `From`).
+fn assert_token_tuple(tok: &Term, flags: i64, label: Term, serial: i64, owner: &Pid, lastcnt: i64) {
+    match tok.view() {
+        ReprView::Tuple(e) if e.len() == 5 => {
+            assert_eq!(e[0], int(flags), "Flags");
+            assert_eq!(e[1], label, "Label");
+            assert_eq!(e[2], int(serial), "Serial");
+            assert_eq!(e[3], Term::pid(owner.clone()), "From =:= self()");
+            assert_eq!(e[4], int(lastcnt), "LastCnt");
+        }
+        other => panic!("expected a {{F,L,S,From,Lc}} 5-tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn process_info_sequential_trace_token_reconstructs_live_token() {
+    let bt = ProcessBifTable::new();
+    let mut table = make_table();
+    let pid = spawn_in(&mut table);
+
+    // Baseline: no token -> [].
+    assert_eq!(
+        pi_seq_token(&mut table, &pid),
+        Term::nil(),
+        "no-token process_info -> {{sequential_trace_token, []}}"
+    );
+
+    // set_token(label,17) returns the default prior label 0.
+    assert_eq!(
+        seq_trace_set(&bt, &pid, &mut table, "label", int(17)).unwrap(),
+        int(0),
+        "prior label is the default 0"
+    );
+    seq_trace_set(&bt, &pid, &mut table, "receive", atom_term("true")).unwrap();
+    seq_trace_set(&bt, &pid, &mut table, "print", atom_term("true")).unwrap();
+
+    // process_info now reconstructs {6, 17, 0, self(), 0}.
+    let tok = pi_seq_token(&mut table, &pid);
+    assert_token_tuple(&tok, 6, int(17), 0, &pid, 0);
+}
+
+#[test]
+fn seq_trace_set_token_empty_clears_and_returns_prior() {
+    let bt = ProcessBifTable::new();
+    let mut table = make_table();
+    let pid = spawn_in(&mut table);
+
+    seq_trace_set(&bt, &pid, &mut table, "label", int(17)).unwrap();
+    seq_trace_set(&bt, &pid, &mut table, "receive", atom_term("true")).unwrap();
+    seq_trace_set(&bt, &pid, &mut table, "print", atom_term("true")).unwrap();
+
+    // seq_trace(sequential_trace_token, []) returns the prior whole token and
+    // clears it.
+    let prior =
+        seq_trace_set(&bt, &pid, &mut table, "sequential_trace_token", Term::nil()).unwrap();
+    assert_token_tuple(&prior, 6, int(17), 0, &pid, 0);
+
+    // After the clear, process_info reports [] again.
+    assert_eq!(
+        pi_seq_token(&mut table, &pid),
+        Term::nil(),
+        "token cleared -> []"
+    );
+
+    // Clearing an already-absent token returns [] (not a default 5-tuple).
+    let again =
+        seq_trace_set(&bt, &pid, &mut table, "sequential_trace_token", Term::nil()).unwrap();
+    assert_eq!(again, Term::nil(), "clear with no token -> []");
+}
+
+#[test]
+fn seq_trace_sequential_trace_token_rejects_non_nil_value() {
+    let bt = ProcessBifTable::new();
+    let mut table = make_table();
+    let pid = spawn_in(&mut table);
+
+    // A non-[] value to the whole-token component is badarg (OTP THE_NON_VALUE).
+    assert!(
+        seq_trace_set(&bt, &pid, &mut table, "sequential_trace_token", int(7)).is_err(),
+        "seq_trace(sequential_trace_token, 7) -> badarg"
+    );
+    // ...and it must NOT materialize a token (process_info still []).
+    assert_eq!(
+        pi_seq_token(&mut table, &pid),
+        Term::nil(),
+        "rejected whole-token set leaves no token"
+    );
 }

@@ -985,13 +985,22 @@ impl SeqTraceToken {
         self.sender = Some(sender.clone());
     }
 
-    /// Encode the token as the BEAM distribution wire tuple `{Flags, Label, Serial, Sender, LastCnt}`.
+    /// Encode the token as the BEAM `{Flags, Label, Serial, Sender, LastCnt}`
+    /// 5-tuple -- the single canonical term form OTP stores in
+    /// `SEQ_TRACE_TOKEN(p)`.
     ///
-    /// This is the 5-tuple embedded in `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` /
-    /// `DOP_REG_SEND_TT` control messages on the Erlang distribution wire.
+    /// Two callers share this one shape because OTP uses one object for both:
+    /// it is the 5-tuple embedded in `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` /
+    /// `DOP_REG_SEND_TT` control messages on the Erlang distribution wire
+    /// (`dist.c`), AND the value `process_info(P, sequential_trace_token)` /
+    /// `seq_trace:get_token/0` reports (`erl_bif_info.c` does a `copy_struct` of
+    /// `rp->seq_trace_token` verbatim).
+    ///
     /// OTP's encoder writes the sender's `p->common.id` into position 4
-    /// (`SEQ_TRACE_TOKEN_SENDER`); here we accept `sender_pid` as an argument
-    /// since `SeqTraceToken` does not store the pid (v0.6 simplification).
+    /// (`SEQ_TRACE_TOKEN_SENDER`). `owner_pid` is the fallback for a token that
+    /// has not yet recorded a sender: `new_seq_trace_token` stamps the owning
+    /// process's own pid as the initial `From`, so a freshly
+    /// `seq_trace(label, ...)`-set token reads `From = self()`.
     ///
     /// Flag bit layout (OTP `erl_process.h:1811-1820`):
     /// - bit 0 (`0x01`): `SEQ_TRACE_SEND`
@@ -1006,7 +1015,7 @@ impl SeqTraceToken {
     /// `erl_trace.h:32-34` `ERTS_TRACE_FLG_*` base values;
     /// `dist.c:1643-1693` emit path for `_TT` opcodes;
     /// `erl_process.h:1443-1447` `SEQ_TRACE_T_*` accessor macros.
-    pub fn to_dist_term(&self, sender_pid: &Pid) -> dreamvm_term::Term {
+    pub fn to_token_tuple(&self, owner_pid: &Pid) -> dreamvm_term::Term {
         let ts_bits: i64 = if self.timestamp {
             0x08 // SEQ_TRACE_NOW_TS
         } else if self.strict_monotonic_timestamp {
@@ -1021,9 +1030,10 @@ impl SeqTraceToken {
             | (if self.print { 0x04 } else { 0 })
             | ts_bits;
         // Prefer the token's own sender field (stamped at send time by
-        // `update_serial_for_send`); fall back to the caller-supplied pid for
-        // a token that has not yet recorded a sender.
-        let sender = self.sender.clone().unwrap_or_else(|| sender_pid.clone());
+        // `update_serial_for_send`); fall back to the owning process's pid for
+        // a token that has not yet recorded a sender (OTP's `new_seq_trace_token`
+        // initial `From = p->common.id`).
+        let sender = self.sender.clone().unwrap_or_else(|| owner_pid.clone());
         dreamvm_term::Term::tuple(vec![
             dreamvm_term::Term::int(flags),
             self.label.clone(),

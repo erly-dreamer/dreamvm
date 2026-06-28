@@ -5296,22 +5296,28 @@ fn bif_process_info(
         // Stub: callers (observer, crashdump) treat this as opaque list metadata.
         Ok(Term::tuple(vec![key, Term::nil()]))
     } else if is_atom_named(&key, "sequential_trace_token") {
-        // OTP: `{sequential_trace_token, [] | {Flags, Label, Serial, Sender, LastCnt}}`
-        // -- the active sequential trace token or `[]` when none is set.
-        // OTP source: `erl_bif_info.c:2161` `ERTS_PI_IX_SEQUENTIAL_TRACE_TOKEN`.
+        // OTP: `{sequential_trace_token, [] | {Flags, Label, Serial, From, LastCnt}}`
+        // -- the active sequential trace token verbatim, or `[]` when none is set.
+        // OTP source: `erl_bif_info.c:2161` `ERTS_PI_IX_SEQUENTIAL_TRACE_TOKEN`
+        // (`copy_struct(rp->seq_trace_token, ...)`; `have_no_seqtrace` reads `[]`).
         //
-        // OTP probe (29.0.1): `erlang:process_info(self(), sequential_trace_token)`
-        // returns `{sequential_trace_token,[]}` when no seq-trace token is set.
-        // The prior `not_implemented` atom was a BEAM-compat divergence: callers
-        // (e.g. `seq_trace:get_token/0` and `proc_lib` crash reports) expect
-        // `[]` to mean "no token" and pattern-match the 5-tuple for a live token.
-        // `not_implemented` is not `[]` and not a 5-tuple, so it breaks both paths.
+        // `seq_trace:get_token/0` is `element(2, process_info(self(),
+        // sequential_trace_token))`, so this arm is what reconstructs the live
+        // token for both the `self()` and cross-process callers (the `self()`
+        // path falls through here -- `process_info_self_exec_state` does not own
+        // this key). The 5-tuple field order matches `to_token_tuple`: `{Flags,
+        // Label, Serial(=serial_curr), From, LastCnt(=serial_prev)}`. The `From`
+        // fallback for a not-yet-sent token is the owning pid, matching OTP's
+        // `new_seq_trace_token` initial `From = p->common.id`.
         //
-        // The full 5-tuple requires `SeqTraceToken` sender Pid (layer 7 state not
-        // accessible here). Return `[]` (correct OTP absent-token sentinel); the
-        // full live-token path is deferred until cross-process exec-state is
-        // reachable from layer 6. See docs/crates/dreamvm-bif-erlang.md *Deferred*.
-        Ok(Term::tuple(vec![key, Term::nil()]))
+        // OTP probe (29.0.1): no token -> `{sequential_trace_token,[]}`; after
+        // `seq_trace:set_token(label,17)`, `set_token('receive',true)`,
+        // `set_token(print,true)` -> `{sequential_trace_token,{6,17,0,self(),0}}`.
+        let value = match proc.flags.seq_trace_token.as_ref() {
+            None => Term::nil(),
+            Some(token) => token.to_token_tuple(&Pid::new(target_erl.clone())),
+        };
+        Ok(Term::tuple(vec![key, value]))
     } else if is_atom_named(&key, "catchlevel") {
         // OTP: `{catchlevel, N}` -- depth of active `catch` expressions on the
         // process stack.  OTP source: `erl_bif_info.c`

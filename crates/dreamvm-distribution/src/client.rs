@@ -1082,7 +1082,7 @@ impl PeerConnection {
     /// `trace_token` carries the sender's active `seq_trace` token (already updated
     /// via `SeqTraceToken::update_serial_for_send`). When `Some`, the token is
     /// serialized as a 5-tuple `{Flags, Label, Serial, SenderPid, LastCnt}` using
-    /// `SeqTraceToken::to_dist_term` and attached to the control message, causing the
+    /// `SeqTraceToken::to_token_tuple` and attached to the control message, causing the
     /// peer to decode a `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` opcode and install the
     /// token on the receiving process via `ERL_MESSAGE_TOKEN`.
     ///
@@ -1124,7 +1124,7 @@ impl PeerConnection {
             let sender_pid = from
                 .cloned()
                 .unwrap_or_else(|| dreamvm_term::Pid::new(to.clone()));
-            let token_term = token.to_dist_term(&sender_pid);
+            let token_term = token.to_token_tuple(&sender_pid);
             dream_to_etf(&token_term, atom_table).ok()
         } else {
             None
@@ -1160,7 +1160,7 @@ impl PeerConnection {
     ///
     /// When `trace_token` is `Some`, the sender has an active seq_trace token;
     /// the token is serialized as a 5-tuple `{Flags, Label, Serial, SenderPid,
-    /// LastCnt}` via `SeqTraceToken::to_dist_term` and the wire opcode is
+    /// LastCnt}` via `SeqTraceToken::to_token_tuple` and the wire opcode is
     /// `DOP_REG_SEND_TT` (op 16).  Without a token, the plain `DOP_REG_SEND`
     /// (op 6) opcode is used.  The erly encoder picks the opcode automatically
     /// based on whether `trace_token` is `Some`.
@@ -1203,7 +1203,7 @@ impl PeerConnection {
         // emits `{DOP_REG_SEND_TT, sender, am_Empty, remote, token}`.
         let etf_token: Option<erly_etf::Term> = if let Some(token) = trace_token {
             let sender_pid = from.clone();
-            let token_term = token.to_dist_term(&sender_pid);
+            let token_term = token.to_token_tuple(&sender_pid);
             dream_to_etf(&token_term, atom_table).ok()
         } else {
             None

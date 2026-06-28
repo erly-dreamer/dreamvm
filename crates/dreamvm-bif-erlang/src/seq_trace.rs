@@ -23,7 +23,7 @@
 //! the token as the trailing 5-tuple `{Flags, Label, Serial, Sender, LastCnt}`
 //! on the dist `_TT` opcodes (`DOP_SEND_TT` / `DOP_REG_SEND_TT` /
 //! `DOP_SEND_SENDER_TT` / `DOP_EXIT_TT`), encoded via
-//! `SeqTraceToken::to_dist_term` and decoded via
+//! `SeqTraceToken::to_token_tuple` and decoded via
 //! `SeqTraceToken::try_from_dist_term` (see `dreamvm-distribution`). OTP's
 //! standalone `DOP_SEQ_TRACE_TOKEN` op 6 is unused in the modern protocol; the
 //! `_TT`-opcode carrier is the BEAM-faithful mechanism. The `seq_trace` *event*
@@ -108,6 +108,33 @@ fn bif_seq_trace_2(
         ReprView::Atom(a) => a.atom().as_str().to_string(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+
+    // `sequential_trace_token` is the WHOLE-token component, not a field setter.
+    // OTP `erts_seq_trace` (the `am_sequential_trace_token` arm) accepts ONLY
+    // `[]` as the value: it clears the token (`SEQ_TRACE_TOKEN(p) = NIL`) and
+    // returns the PRIOR whole token (the `{Flags, Label, Serial, From, LastCnt}`
+    // 5-tuple, or `[]` when none) -- it does NOT materialize a default token. A
+    // non-`[]` value is `THE_NON_VALUE` -> badarg. This is the clear leg of
+    // `seq_trace:set_token/1` (the `set_token([])` save-and-restore idiom; the
+    // tuple form decomposes into per-field `set_token2` calls in Erlang).
+    //
+    // OTP probe (29.0.1): `erlang:seq_trace(sequential_trace_token, 7)` ->
+    // badarg; `set_token([])` after `set_token(label,17)`/`receive`/`print`
+    // returns `{6,17,0,self(),0}` and leaves the token cleared.
+    if comp_str == "sequential_trace_token" {
+        if !matches!(value.view(), ReprView::Nil) {
+            return Err(Exception::badarg_no_interner());
+        }
+        let pid = caller.inner().clone();
+        let Some(proc) = table.get_mut(&pid) else {
+            return Err(Exception::badarg_no_interner());
+        };
+        let prior = match proc.flags.seq_trace_token.take() {
+            Some(token) => token.to_token_tuple(&Pid::new(pid.clone())),
+            None => nil(),
+        };
+        return Ok(prior);
+    }
 
     // OTP `erts_seq_trace` validates the VALUE before materializing a token:
     // an invalid flag value or a malformed `serial` tuple returns BADARG
@@ -460,7 +487,7 @@ pub fn get_system_seq_tracer() -> Option<ErlPid> {
 ///
 /// The three forms are mutually exclusive; `now` (`timestamp`) wins, then
 /// strict-monotonic, then monotonic -- the same precedence
-/// `SeqTraceToken::to_dist_term` encodes. Returns `0` when no TS flag is set
+/// `SeqTraceToken::to_token_tuple` encodes. Returns `0` when no TS flag is set
 /// (the event stays the 3-element `{seq_trace, Label, Info}` shape).
 fn token_ts_type(token: &SeqTraceToken) -> u32 {
     use dreamvm_trace::flags as trace_flags;
