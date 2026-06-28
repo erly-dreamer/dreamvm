@@ -784,3 +784,97 @@ fn dream_escript_code_module_status_list_form_like_otp() {
     .expect("write module_status escript");
     assert_escript_matches(&otp_root, "module_status_list", &script, &[]);
 }
+
+/// Real-`.beam` differential for the `undef` stacktrace shape (BEAM-compat).
+///
+/// When code calls a missing module/function, OTP synthesises the MISSING
+/// CALLEE as the innermost stacktrace frame `{Mod, Fun, Args, []}` (via
+/// `call_error_handler` -> `error_handler:undefined_function/3`). Two things
+/// must match C BEAM byte-for-byte and BOTH were divergences DREAM had to close:
+///
+///   1. **Synthesised callee frame.** The trace leads with `{Mod, Fun, Args,
+///      []}` for the function that was undefined. `Args` is the actual
+///      argument LIST when the arity is known (`nomod:nofun()` -> `[]`,
+///      `lists:nonexistent(1, 2)` -> `[1, 2]`), NOT the integer arity.
+///
+///   2. **Tail-caller omission.** A TAIL-position undef (`call_ext_only` /
+///      `apply`-last) reuses the caller's continuation, so the tail-caller's
+///      own frame is GONE -- OTP lists the synthesised callee followed directly
+///      by the tail-caller's *caller*. A NON-tail undef (the call result is
+///      consumed) keeps the caller frame.
+///
+/// `tu.erl` is compiled by OTP's own `erlc` to a real `.beam`; `dream escript`
+/// loads those exact bytes and runs `tu:probe/0` on DREAM's VM, while OTP's
+/// `escript` runs the same `.beam` on C BEAM. `probe/0` catches three undef
+/// flavours and keeps only the USER-MODULE prefix of each trace (frames in
+/// `[tu, nomod, lists]`), dropping the escript/`erl_eval`/boot tail frames that
+/// differ by design between the two runtimes. The remaining prefix -- the
+/// synthesised callee frame plus the correct caller frames WITH their source
+/// lines -- must be identical. A regression on either half (missing synthetic
+/// frame, integer arity instead of args, or a stray tail-caller frame) flips
+/// the stdout and fails the assertion.
+#[test]
+fn dream_escript_undef_stacktrace_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_escript_undef_stacktrace_matches_otp requires mise OTP 29.0.1");
+        return;
+    };
+    let dir = tempdir();
+    // Compile the probe module with OTP's own erlc -> a real `.beam` fixture
+    // that BOTH runtimes load. Line numbers in the trace come from this source,
+    // so both VMs report the same `{file, line}` for each caller frame.
+    //
+    //   line 3: tcaller/0  -- TAIL undef (no args)
+    //   line 4: ncaller/0  -- NON-tail undef (result consumed by `1 + _`)
+    //   line 5: acaller/0  -- TAIL undef WITH args (lists:nonexistent(1, 2))
+    let tu_src = "-module(tu).\n\
+                  -export([probe/0]).\n\
+                  tcaller() -> nomod:nofun().\n\
+                  ncaller() -> 1 + nomod:nofun().\n\
+                  acaller() -> lists:nonexistent(1, 2).\n\
+                  probe() ->\n\
+                  \x20\x20\x20\x20[user_prefix(catch tcaller()),\n\
+                  \x20\x20\x20\x20\x20user_prefix(catch ncaller()),\n\
+                  \x20\x20\x20\x20\x20user_prefix(catch acaller())].\n\
+                  user_prefix({'EXIT', {undef, Stack}}) ->\n\
+                  \x20\x20\x20\x20{undef, [F || F = {M, _, _, _} <- Stack,\n\
+                  \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20lists:member(M, [tu, nomod, lists])]};\n\
+                  user_prefix(Other) -> Other.\n";
+    let _beam = make_module_beam(&otp_root, &dir, "tu", tu_src);
+
+    // Source escript: add the fixture dir to the code path so both VMs locate
+    // `tu.beam`, then print `tu:probe/0`. `~0p` keeps each term on one line so
+    // the stdout comparison is a single exact byte match.
+    let script = dir.join("undef_trace.escript");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env escript\n\
+             %%! -pa {dir}\n\
+             main(_) -> io:format(\"~0p~n\", [tu:probe()]).\n",
+            dir = dir.display(),
+        ),
+    )
+    .expect("write undef_trace escript");
+
+    // Sanity: OTP must actually emit the synthesised callee frame + the args
+    // list, so the differential is meaningful (not "both empty").
+    let otp = run_otp_escript(&otp_root, &script, &[]);
+    assert!(
+        otp.stdout.contains("{nomod,nofun,[],[]}")
+            && otp.stdout.contains("{lists,nonexistent,[1,2],[]}"),
+        "sanity: OTP undef trace must carry the synthesised callee frames; got {:?}",
+        otp.stdout
+    );
+    // The tail-caller frames (tcaller/0, acaller/0) must be ABSENT, the
+    // non-tail caller (ncaller/0) PRESENT -- proves OTP's tail-omission shape.
+    assert!(
+        !otp.stdout.contains("{tu,tcaller")
+            && !otp.stdout.contains("{tu,acaller")
+            && otp.stdout.contains("{tu,ncaller,0,"),
+        "sanity: OTP omits tail-callers, keeps the non-tail caller; got {:?}",
+        otp.stdout
+    );
+
+    assert_escript_matches(&otp_root, "undef_stacktrace", &script, &[]);
+}
