@@ -18512,9 +18512,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         //
         // Decrementing y_top by N makes Y(0)..Y(N-1) inaccessible,
         // leaving old Y(N..) re-indexed as new Y(0..) as BEAM requires.
-        // Do NOT truncate y_stack: latent data above y_top is preserved
-        // so outer-catch frames can still see it.
-        self.process.y_top = self.process.y_top.saturating_sub(words);
+        //
+        // Clear the dropped slots to nil. OTP's `i_trim N` does `E += N`,
+        // physically releasing those words: the heap terms they referenced
+        // become unreachable and collectable. DREAM keeps `y_stack` as a Vec
+        // and (under the default copying collector) roots its ENTIRE live
+        // extent, so a dropped-but-uncleared slot stays a GC root and pins a
+        // dead term for the rest of the frame's execution -- an O(big) space
+        // leak vs C BEAM whenever a trimmed slot held the sole reference to a
+        // large term and the frame then runs long / GCs (e.g. a `trim`
+        // followed by a deep non-tail call). Nil-ing the dropped region is the
+        // shrink-side mirror of `op_allocate`, which already nils every slot it
+        // grows into for exactly this reason. Safe against catch unwind: the
+        // compiler only trims slots its liveness analysis proved dead on every
+        // continuation of this function, the exception edge included, so no
+        // same-function catch handler reads a trimmed slot; outer-frame catch
+        // slots live at lower indices and are untouched. Do NOT truncate
+        // y_stack itself (latent data ABOVE the old y_top -- e.g. a caller's
+        // re-exposed frame on return -- is still preserved).
+        let old_top = self.process.y_top;
+        let new_top = old_top.saturating_sub(words);
+        for slot in &mut self.process.y_stack[new_top..old_top] {
+            *slot = dreamvm_term::Term::nil();
+        }
+        self.process.y_top = new_top;
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -28446,6 +28467,61 @@ mod tests {
             result,
             Term::from(30i64),
             "trim: Y(0) after trim should be old Y(2) = 30"
+        );
+    }
+
+    // Trim must nil the slots it drops -- the shrink-side mirror of Allocate's
+    // grow-side clear. The default copying collector roots the ENTIRE live
+    // y_stack extent (C6 UAF-avoidance), so a dropped-but-uncleared slot keeps
+    // its heap term pinned as a GC root for the rest of the frame -- an O(big)
+    // space leak vs C BEAM, whose `i_trim N` (`E += N`) physically releases the
+    // words. A heap-bearing tuple in the dropped slot makes a stale root real.
+    #[test]
+    fn trim_clears_dropped_slot() {
+        let bif_table = BifTable::new();
+        let big = Term::tuple(vec![Term::from(1i64), Term::from(2i64), Term::from(3i64)]);
+        // Allocate 2, write a heap tuple to Y(0) and 7 to Y(1), then trim 1:
+        // drop Y(0) (the tuple), renumber old Y(1) -> new Y(0).
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 2,
+                live: 0,
+            },
+            Instruction::Move {
+                src: Operand::Literal(big.clone()),
+                dst: Register::Y(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(7i64)),
+                dst: Register::Y(1),
+            },
+            Instruction::Trim {
+                words: 1,
+                remaining: 1,
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::Y(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        // Renumber: surviving Y(0) is old Y(1) = 7.
+        assert_eq!(
+            result,
+            Term::from(7i64),
+            "trim: new Y(0) should be old Y(1)"
+        );
+        // The dropped slot (DREAM Vec index 1, above the post-trim watermark)
+        // must be nil, not the stale tuple the GC rootset would otherwise pin.
+        assert_eq!(
+            process.y_stack[1],
+            Term::nil(),
+            "trim must nil the dropped slot (got {:?}) so the conservative \
+             y_stack rootset cannot retain the trimmed-away heap term",
+            process.y_stack[1]
         );
     }
 
