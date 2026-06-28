@@ -43,5 +43,9 @@ criterion = { workspace = true }
 name = "send_envelope"
 harness = false
 
+[[bench]]
+name = "inbox_recv"
+harness = false
+
 [lints]
 workspace = true
