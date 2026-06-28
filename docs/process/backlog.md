@@ -913,12 +913,18 @@ Items the design deliberately does NOT own (kept here):
   lock-free topology has no OTP-shaped locks to count). Verification
   probes already exist (`dbg_tracer_probe`, `recon_probe`,
   `tprof_probe`, `observer_cli_bif_surface`).
-- **SASL error reports + legacy `error_logger` shape.** Routes through OTP's
-  gen_event mechanism. Chain-A kernel boot (the `logger_sup`/`logger_olp` /
-  `timer` substrate) is now LANDED, so that is no longer the blocker; the
-  residual is booting the `sasl` app + its supervisor/progress/crash-report
-  formatting and a differential against C BEAM's report shape. Acceptance-class
-  chunk, not a BIF surface gap.
+- **SASL / `error_logger` reports -- SINGLE-NODE FIDELITY DONE; residual is
+  acceptance-class only.** Empirically verified 2026-06-28 (`dream daemon --start
+  sasl` vs `erl -boot start_sasl`, force-fresh binary, every report type diffed):
+  PROGRESS / CRASH / SUPERVISOR reports + legacy `error_logger`
+  (`error_report`/`info_report`/`warning_report`/`*_msg`) all render BYTE-IDENTICAL
+  to OTP 29.0.1 (modulo per-VM pids/timestamps/heap) -- DREAM runs OTP's own
+  `logger_std_h`/`proc_lib`/`supervisor`/`error_logger` `.beam` over the supervised
+  `logger`. The crash-report stacktrace reflects the tail-undef fix (no spurious
+  tail-caller frame). Guarded by `dream_supervisor_progress_report_field_set_matches_otp`
+  (byte-diffs the supervisor progress-report field set vs OTP) + the existing KA-2
+  routing suite. The ONLY remaining surface is multi-node / Phoenix-handler-install
+  report routing -- an acceptance-class item, not a single-node BIF/report gap.
 - **Interactive `user_drv`/`group` residual coverage.** OTP's real
   `user_drv`/`group`/`edlin`/`shell` run on the `prim_tty` NIF surface
   (`dreamvm-bif-erlang/src/prim_tty.rs`); the REPL has pty/pipe differentials, all
