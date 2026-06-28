@@ -14,7 +14,7 @@ use erly_etf::Term;
 
 use crate::error::IoLibError;
 use crate::float;
-use crate::write;
+use crate::write::{self, PrintableRange};
 
 /// Field-width adjustment.
 #[derive(Clone, Copy, PartialEq)]
@@ -39,7 +39,25 @@ struct Spec {
 }
 
 /// Render `format` against `args`. Entry point for `io_lib:format/2`.
+///
+/// Uses the default host printable range ([`PrintableRange::Latin1`], i.e.
+/// `+pc latin1`). Callers that honour `+pc unicode` use
+/// [`format_with_printable_range`].
 pub fn format(format: &str, args: &[Term]) -> Result<String, IoLibError> {
+    format_with_printable_range(format, args, PrintableRange::Latin1)
+}
+
+/// Render `format` against `args` with an explicit host [`PrintableRange`].
+///
+/// `range` mirrors `io:printable_range/0` (the `+pc` emulator flag): the
+/// `t`-modified controls (`~tp`/`~tP`) treat the wider Unicode printable set
+/// as strings when `range` is [`PrintableRange::Unicode`]; plain `~p`/`~P`
+/// are always Latin-1 regardless (OTP `io_lib_pretty.erl` routing).
+pub fn format_with_printable_range(
+    format: &str,
+    args: &[Term],
+    range: PrintableRange,
+) -> Result<String, IoLibError> {
     let bytes = format.as_bytes();
     let mut out = String::new();
     let mut arg_idx = 0usize;
@@ -59,7 +77,7 @@ pub fn format(format: &str, args: &[Term]) -> Result<String, IoLibError> {
         i += 1; // consume `~`
         let (spec, next_i) = collect_cseq(format, i, args, &mut arg_idx, cseq_start)?;
         i = next_i;
-        render_control(&mut out, &spec, args, &mut arg_idx)?;
+        render_control(&mut out, &spec, args, &mut arg_idx, range)?;
     }
 
     if arg_idx != args.len() {
@@ -227,6 +245,7 @@ fn render_control(
     spec: &Spec,
     args: &[Term],
     arg_idx: &mut usize,
+    range: PrintableRange,
 ) -> Result<(), IoLibError> {
     let c = spec.control;
     match c {
@@ -273,7 +292,7 @@ fn render_control(
         }
         'p' => {
             let arg = take_arg(args, arg_idx, 'p')?;
-            let s = write::print_single_line(arg, -1, spec.strings, spec.unicode);
+            let s = write::print_single_line(arg, -1, spec.strings, spec.unicode, range);
             out.push_str(&term_field(&s, spec));
         }
         'P' => {
@@ -284,7 +303,7 @@ fn render_control(
                 control: 'P',
                 value: dv,
             })?;
-            let s = write::print_single_line(arg, depth, spec.strings, spec.unicode);
+            let s = write::print_single_line(arg, depth, spec.strings, spec.unicode, range);
             out.push_str(&term_field(&s, spec));
         }
         'e' => {

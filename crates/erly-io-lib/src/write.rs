@@ -25,6 +25,24 @@ use erly_etf::{BigInt, Sign, Term};
 
 use crate::float::fwrite_g_shortest;
 
+/// The printable-character range that decides which codepoints `~p`/`~tp`
+/// treat as part of a string (rendered `"..."`) versus a raw integer list.
+///
+/// Mirrors OTP's `io:printable_range/0` (set by the `+pc` emulator flag,
+/// `erl(1)`). The default is `Latin1`; `Unicode` is only reachable when the
+/// emulator is started with `+pc unicode`. Per OTP's `io_lib_pretty.erl`
+/// routing the range is consulted *only* by the `t`-modified controls
+/// (`~tp`/`~tP`); plain `~p`/`~P` are always Latin1 (see
+/// [`print_single_line`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PrintableRange {
+    /// `+pc latin1` (default): only Latin-1 codepoints are printable.
+    #[default]
+    Latin1,
+    /// `+pc unicode`: the full Unicode printable set is printable.
+    Unicode,
+}
+
 /// Rendering mode selector.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -32,8 +50,12 @@ pub(crate) enum Mode {
     Write,
     /// `~p`: printable lists/binaries render as strings; `strings`
     /// controls whether detection is enabled (the `l` modifier disables it);
-    /// `unicode` is true for the `t` modifier.
-    Print { strings: bool, unicode: bool },
+    /// `list_range` is the *effective* range for printable-list detection
+    /// (already combined with the `t` modifier -- see [`print_single_line`]).
+    Print {
+        strings: bool,
+        list_range: PrintableRange,
+    },
 }
 
 /// Render a term with no depth limit in write mode (`io_lib:write/1`).
@@ -56,13 +78,40 @@ pub fn write_limited(term: &Term, depth: i32) -> String {
 }
 
 /// Entry point used by the `~p` directive. Single-line pretty form.
-pub(crate) fn print_single_line(term: &Term, depth: i32, strings: bool, unicode: bool) -> String {
+///
+/// `unicode` is the `t` modifier (`~tp`); `range` is the host
+/// [`PrintableRange`] (`io:printable_range/0`). OTP's `io_lib_pretty.erl`
+/// only consults the printable range for the `t`-modified controls: plain
+/// `~p` formats with `latin1` encoding and always uses the Latin-1 predicate,
+/// while `~tp` defers to `io_lib:printable_list/1 -> io:printable_range/0`.
+/// So the *effective* list range is `Unicode` only when both the `t` modifier
+/// is present and the host range is `Unicode`; otherwise it is `Latin1`.
+pub(crate) fn print_single_line(
+    term: &Term,
+    depth: i32,
+    strings: bool,
+    unicode: bool,
+    range: PrintableRange,
+) -> String {
     let mut out = String::new();
     if depth == 0 {
         out.push_str("...");
         return out;
     }
-    write_term(&mut out, term, depth, Mode::Print { strings, unicode });
+    let list_range = if unicode && matches!(range, PrintableRange::Unicode) {
+        PrintableRange::Unicode
+    } else {
+        PrintableRange::Latin1
+    };
+    write_term(
+        &mut out,
+        term,
+        depth,
+        Mode::Print {
+            strings,
+            list_range,
+        },
+    );
     out
 }
 
@@ -161,9 +210,12 @@ fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
 fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode: Mode) {
     // Print mode: printable-list detection. OTP's pretty path only treats a
     // *proper* list (Nil tail) made of printable codepoints as a string.
-    if let Mode::Print { strings: true, .. } = mode
+    if let Mode::Print {
+        strings: true,
+        list_range,
+    } = mode
         && matches!(tail, Term::Nil)
-        && let Some(codepoints) = as_printable_codepoints(elements)
+        && let Some(codepoints) = as_printable_codepoints(elements, list_range)
     {
         write_quoted_string(out, &codepoints);
         return;
@@ -409,31 +461,38 @@ fn bigint_decimal(digits: &[u8]) -> String {
 // Printable-string detection (io_lib_pretty single-line path)
 // ---------------------------------------------------------------------------
 
-/// Returns the codepoints if `elements` is a printable proper-list string per
-/// `io_lib:printable_latin1_list/1` -- the predicate OTP's `~p` uses under the
-/// default `printable_range` (`+pc latin1`).
+/// Returns the codepoints if `elements` is a printable proper-list string for
+/// the given `range` -- `io_lib:printable_latin1_list/1` for [`Latin1`] and
+/// `io_lib:printable_unicode_list/1` for [`Unicode`].
 ///
 /// OTP routing (`lib/stdlib/src/io_lib_pretty.erl::printable_list/4`,
 /// `lib/stdlib/src/io_lib_format.erl`): `~p` formats with `encoding => latin1`
 /// and the `latin1` clause of `printable_list/4` calls `printable_latin1_list/1`
 /// *unconditionally* -- so `~p` is ALWAYS the latin1 range. `~tp` formats with
 /// `encoding => unicode`, whose clause defers to `io_lib:printable_list/1` ->
-/// `io:printable_range/0` (default `latin1`); the unicode codepoint range is
-/// only reached under `+pc unicode`. No consumer wires `+pc unicode`, so the
-/// latin1 predicate is the byte-for-byte OTP default for both controls.
+/// `io:printable_range/0`; the unicode codepoint range is reached only under
+/// `+pc unicode`. The caller ([`print_single_line`]) folds that routing into
+/// the effective `range` it passes here.
 ///
 /// `printable_latin1_list/1`: every element a printable latin1 char --
 /// `0x20..=0x7E`, `0xA0..=0xFF`, plus the named escapes `\t \n \v \f \r \b \e`.
-fn as_printable_codepoints(elements: &[Term]) -> Option<Vec<u32>> {
+///
+/// [`Latin1`]: PrintableRange::Latin1
+/// [`Unicode`]: PrintableRange::Unicode
+fn as_printable_codepoints(elements: &[Term], range: PrintableRange) -> Option<Vec<u32>> {
     if elements.is_empty() {
         // The empty list is `[]`, never `""` -- handled by Term::Nil; an
         // empty `elements` slice cannot occur for a List variant.
         return None;
     }
+    let printable = match range {
+        PrintableRange::Latin1 => is_printable_latin1,
+        PrintableRange::Unicode => is_printable_unicode,
+    };
     let mut cps = Vec::with_capacity(elements.len());
     for el in elements {
         let c = small_int_value(el)?;
-        if !is_printable_latin1(c) {
+        if !printable(c) {
             return None;
         }
         cps.push(c);
@@ -467,6 +526,21 @@ fn small_int_value(t: &Term) -> Option<u32> {
 /// `io_lib:printable_latin1_list/1` per-char predicate.
 fn is_printable_latin1(c: u32) -> bool {
     matches!(c, 0x20..=0x7E | 0xA0..=0xFF) || is_named_escape(c)
+}
+
+/// `io_lib:printable_unicode_list/1` per-char predicate (the `+pc unicode`
+/// range). OTP `lib/stdlib/src/io_lib.erl::printable_unicode_list/1`: printable
+/// ASCII `0x20..=0x7E`, then the Unicode printable set excluding the surrogate
+/// block (`0xD800..=0xDFFF`) and the non-characters `0xFFFE`/`0xFFFF` --
+/// `0xA0..=0xD7FF`, `0xE000..=0xFFFD`, `0x10000..=0x10FFFF` -- plus the same
+/// named escapes as latin1 (`\t \n \v \f \r \b \e`).
+fn is_printable_unicode(c: u32) -> bool {
+    matches!(c,
+        0x20..=0x7E
+        | 0xA0..=0xD7FF
+        | 0xE000..=0xFFFD
+        | 0x10000..=0x10FFFF
+    ) || is_named_escape(c)
 }
 
 /// The control characters with named escapes that both printable predicates
@@ -510,7 +584,7 @@ mod tests {
     use erly_etf::{NewFun, Term};
     use erly_symbols::{Atom, Pid};
 
-    use super::{print_single_line, write};
+    use super::{PrintableRange, print_single_line, write};
 
     fn node() -> Atom {
         Atom::from_utf8(b"nonode@nohost").unwrap()
@@ -525,7 +599,10 @@ mod tests {
     fn local_pid_renders_three_field_otp_form() {
         let pid = Term::Pid(Pid::new(node(), 42, 0, 0));
         assert_eq!(write(&pid), "<0.42.0>");
-        assert_eq!(print_single_line(&pid, -1, true, false), "<0.42.0>");
+        assert_eq!(
+            print_single_line(&pid, -1, true, false, PrintableRange::Latin1),
+            "<0.42.0>"
+        );
     }
 
     #[test]
@@ -573,7 +650,7 @@ mod tests {
         let f = local_new_fun("clop", 42, 130_099_583);
         assert_eq!(write(&f), "#Fun<clop.42.130099583>");
         assert_eq!(
-            print_single_line(&f, -1, true, false),
+            print_single_line(&f, -1, true, false, PrintableRange::Latin1),
             "#Fun<clop.42.130099583>"
         );
     }
@@ -584,5 +661,69 @@ mod tests {
     fn local_closure_quotes_module_atom() {
         let f = local_new_fun("has space", 0, 5);
         assert_eq!(write(&f), "#Fun<'has space'.0.5>");
+    }
+
+    /// A proper list of integer codepoints (`tail = Nil`).
+    fn charlist(cps: &[i32]) -> Term {
+        Term::List {
+            elements: cps.iter().map(|&c| Term::Integer(c)).collect(),
+            tail: Box::new(Term::Nil),
+        }
+    }
+
+    // The `+pc` printable-range gap. A CJK codepoint (中, U+4E2D) is printable
+    // under the Unicode range but not under Latin-1. OTP's `io_lib_pretty.erl`
+    // only consults the range for the `t`-modified controls (`~tp`), and plain
+    // `~p` is always Latin-1 regardless of the host range. Differential against
+    // OTP 29.0.1 `io_lib:format`:
+    //   +pc unicode, "~tp", [[20013]]  -> "\"中\""  (codepoints [34,20013,34])
+    //   +pc latin1,  "~tp", [[20013]]  -> "[20013]"
+    //   +pc unicode, "~p",  [[20013]]  -> "[20013]" (plain ~p ignores the range)
+    #[test]
+    fn cjk_codepoint_printable_under_unicode_escaped_under_latin1() {
+        let cjk = charlist(&[0x4E2D]); // 中
+        // ~tp under +pc unicode: detected as a printable string.
+        assert_eq!(
+            print_single_line(&cjk, -1, true, true, PrintableRange::Unicode),
+            "\"\u{4E2D}\""
+        );
+        // ~tp under +pc latin1: CJK is not Latin-1 printable -> raw list.
+        assert_eq!(
+            print_single_line(&cjk, -1, true, true, PrintableRange::Latin1),
+            "[20013]"
+        );
+        // Plain ~p (no `t` modifier) is always Latin-1, even when the host
+        // range is Unicode -- the routing fold in `print_single_line`.
+        assert_eq!(
+            print_single_line(&cjk, -1, true, false, PrintableRange::Unicode),
+            "[20013]"
+        );
+    }
+
+    // A Latin-1 printable char (e-acute, U+00E9) is in both ranges, so `~tp`
+    // renders it as a string under either host range.
+    #[test]
+    fn latin1_printable_char_is_string_under_both_ranges() {
+        let e_acute = charlist(&[0xE9]); // é
+        assert_eq!(
+            print_single_line(&e_acute, -1, true, true, PrintableRange::Unicode),
+            "\"\u{E9}\""
+        );
+        assert_eq!(
+            print_single_line(&e_acute, -1, true, true, PrintableRange::Latin1),
+            "\"\u{E9}\""
+        );
+    }
+
+    // The Unicode predicate excludes the surrogate block and the non-characters
+    // 0xFFFE/0xFFFF (OTP `printable_unicode_list/1`): such a codepoint keeps the
+    // list out of the printable-string form even under the Unicode range.
+    #[test]
+    fn non_character_codepoint_not_printable_under_unicode() {
+        let non_char = charlist(&[0xFFFF, 0x41]); // 0xFFFF is a non-character
+        assert_eq!(
+            print_single_line(&non_char, -1, true, true, PrintableRange::Unicode),
+            "[65535,65]"
+        );
     }
 }

@@ -12,6 +12,11 @@
 //!   supported (`~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b ~x ~X ~# ~+ ~n ~i ~~`)
 //!   with field-width / precision / pad-char / left-adjust modifiers, the
 //!   `~*` argument-supplied numeric modifier, and the `t` / `l` modifiers.
+//!   Defaults the host printable range to [`PrintableRange::Latin1`].
+//! - [`format_with_printable_range`](fn@format_with_printable_range) -- as
+//!   [`format`], but the caller supplies the host [`PrintableRange`]
+//!   (`io:printable_range/0`, set by the `+pc` emulator flag) that the
+//!   `t`-modified `~tp`/`~tP` controls consult.
 //! - [`write`](fn@write) -- `io_lib:write/1`: the canonical non-pretty term rendering.
 //! - [`write_limited`] -- `io_lib:write/2`: depth-limited `write`.
 //!
@@ -31,5 +36,5 @@ mod format;
 mod write;
 
 pub use error::IoLibError;
-pub use format::format;
-pub use write::{write, write_limited};
+pub use format::{format, format_with_printable_range};
+pub use write::{PrintableRange, write, write_limited};
