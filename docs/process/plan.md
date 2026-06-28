@@ -328,7 +328,6 @@ double-fix). `[*]` = a code lane is already in flight.
 
 ### T2 -- substantial, mostly CT
 6. pg per-scope host-isolation BIF-dispatch wiring -- [CT/ACC | M] -- `### BEAM-compat divergences`
-7. magic-ref N5 (is_reference for compiled-MS/re/binary patterns) -- [CT | M] -- `## Term representation`
 8. native-record repr (`Repr::NativeRecord`) + put_record/6 -- [CT | XL, trigger-gated] -- `# Concrete v0.6-IN`
 9. inet recv packet named modes / `{mode,list}` / active delivery `[*]` -- [CT | M] -- `### BEAM-compat divergences`
 10. work-stealing-deque loom harness (ADR 0014 DoD residual; other 5 seams landed/deferred/declined per design doc) -- [CT | S] -- `# Test infrastructure`
@@ -392,20 +391,21 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**Cross-node inbound local-identity creation normalization (BEAM-compat).** The
-`NodeKind::CBeam` real-C-peer differential surfaced a hidden divergence: DREAM
-mints local pids/aliases/monitor-refs at creation 0 and the outbound ETF walk
-(`local_identity::resolve`) stamps the live EPMD creation, but there was no
-inbound inverse -- so a real C BEAM peer echoing the live creation back made
-DREAM-as-alias-owner drop inbound `DOP_ALIAS_SEND` and both cross-node
-monitor/demonitor DOWN directions never deliver (invisible in DREAM<->DREAM,
-which tolerates creation 0 on both ends). Fix: `normalize_inbound_payload`
-recursively strips every THIS-NODE pid/port/ref creation back to 0 at the
-inbound `collect_dist_events` seam, node-aware (`is_this_node_roundtrip` keys on
-the node atom, never touching remote creations). `cross_node_alias_demonitor_matches_cbeam`
-now GREEN (3/3 isolated vs a real OTP-29 peer) + both differential legs gated
-into `just acceptance`; conformance identity tier 5/0, workspace FAILED=0,
-acceptance FAILED=0 (full Phoenix cluster rides on cross-node identity).
+**N5 magic refs (ADR 0013) -- `is_reference/1`-true compiled patterns.**
+`ets:match_spec_compile/1` already returned a real magic ref; this landed the
+other two legs. OTP 29.0.1 returns `re:compile(P) -> {ok, {re_pattern, NSub,
+Unicode, _, MagicRef}}` and `binary:compile_pattern/1 -> {bm|ac, MagicRef}`
+where the inner `MagicRef` is `is_reference/1`-true (DREAM previously returned
+`Resource` terms = false, a real divergence). Fix: a new `Boxed::MagicRef(Ref,
+Arc<dyn Any>)` in `dreamvm-term` that projects as `ReprView::Ref` (so every
+observable -- is_reference, ordering, hash, ~p, ETF -- sees only the ref;
+zero new view arm, zero blast radius), with the program riding in-term
+(leak-free, no side table). re/binary BIFs mint the ref + downcast the payload
+at consume. Validated: failing-first `.beam` differential
+(`compiled_magic_ref_n5_conformance`, OTP-observable + consumer results),
+gate 0, workspace FAILED=0 (614 ok), conformance 5/0. Non-cluster, fully
+validated in-sandbox. Residual: `term_to_binary` round-trip demotes a magic
+ref to a program-less ref (deep edge case; OTP rehydrates via custom ETF).
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
 
@@ -432,8 +432,8 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 - **C4 collector flag-day is the `Term`-rep exclusion window.** No other
   `Term`-touching chunk may run concurrent with the C4 cons-variant
   ownership flip (the RAII-cons -> GC-owned young-heap flag-day). The
-  remaining Term-rep work (N4 bignum/float guard, N5 magic refs,
-  native-record) serializes around it (ADR 0013 / the N3 playbook).
+  remaining Term-rep work (N4 bignum/float guard, native-record)
+  serializes around it (ADR 0013 / the N3 playbook).
 - **`apply_fun` external-fun trap path -- DONE.** Multi-item
   `ets:foldl/foldr` (and the native lists/maps HO BIFs) now trap+resume
   across every item: `ApplyFunContinuation::EtsFold` carries the

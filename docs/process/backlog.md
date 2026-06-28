@@ -314,16 +314,20 @@ remaining work items.
 
 ## Term representation
 
-- **Narrow `Term` follow-ons (N4, N5) -- GOVERNED BY ADR 0013
-  (Accepted).** Remaining on the ADR 0013 roadmap (the N0-N3 tagged-word
-  flip is done): **N4**
-  (bignum/float boxing perf guard) and **N5** (magic refs -- the
-  ETS-compiled-MS / `re:compile` / `binary:compile_pattern`
-  `is_reference/1`-true fix, see the magic-ref item below; the boxed-ref
-  payload gains a magic-payload slot + a `Ref -> program` side table).
-  **Read ADR 0013 + `docs/design/narrow-term-n3-playbook.md` before
-  touching any Term-representation / magic-ref / X-reg-scale item
-  below;** Term-rep changes still serialize (no two run concurrent).
+- **Narrow `Term` follow-on N4 -- GOVERNED BY ADR 0013 (Accepted).**
+  Remaining on the ADR 0013 roadmap (N0-N3 tagged-word flip done; N5 magic
+  refs LANDED -- `Boxed::MagicRef` projecting as `ReprView::Ref` so
+  `is_reference/1` is true for `ets:match_spec_compile` / `re:compile` /
+  `binary:compile_pattern`, OTP-29 observable-matched): **N4** (bignum/float
+  boxing perf guard). N4 is a PERF guard, not an OTP-parity gap -- gate it on
+  the perf bar (likely v0.7/contingent). **Read ADR 0013 +
+  `docs/design/narrow-term-n3-playbook.md` before touching any
+  Term-representation / X-reg-scale item below;** Term-rep changes still
+  serialize (no two run concurrent).
+  - N5 residual (deep edge case): a `term_to_binary` round-trip demotes a magic
+    ref to a program-less ordinary ref (OTP rehydrates the magic NIF resource
+    via custom ETF). Promote only if a real consumer serializes a compiled
+    pattern across the wire and re-runs it.
 
 - **Native-record "always false" site inventory.** DREAM has no
   native-record (OTP 29) representation; the stance is encoded in
