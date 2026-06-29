@@ -145,11 +145,17 @@ rot after each sweep; the groomed backlog sections are the source of truth.
   pre-ship docs. This IS the bulk of the backlog; the v0.6 exit criterion is
   emptying it. Count != effort: most are small (one BIF, one error shape),
   but the weeks concentrate in TWO KEYSTONES:
-  - **Chain A** -- booting `file_server_2` + `logger` + `timer` through the
-    *real* kernel supervisor (Application/OTP). Gates a cluster: ~8
-    observability items (SASL reports, `logger_olp`, `user_drv`), several
-    Application/OTP items (AC boot, `Config.Provider`, `mix release
-    --mode embedded`), and the file-I/O front door. Highest-leverage unblock.
+  - **Chain A (largely landed -- residuals now tracked individually below).**
+    Booting `file_server_2` + `logger` + `timer` through the *real* kernel
+    supervisor was the original keystone; the load-bearing parts have shipped:
+    the supervised `logger` (SASL PROGRESS/CRASH/SUPERVISOR + legacy
+    `error_logger` reports are single-node byte-identical to OTP 29.0.1), the
+    native file front door (KA-3, byte-faithful `get_until` on every path), and
+    the AC/OTP boot path. What remains is NOT a single keystone -- it is the
+    individually-tracked v0.6-IN items: the observability trace crates
+    (`dreamvm-trace` / `dreamvm-bif-runtime-tools`), `system_profile` residual
+    emitters, multi-node report routing, and small Application/OTP polish (see
+    the `## Observability`, `## Application / OTP`, and Distribution sections).
   - **Erly-consumption substrate (smaller than the original ~14-crate estimate)**
     -- `erly-erpc-host-tokio` + `erly-io-host-core` are WIRED (rpc/erpc + GL I/O
     work over dist; `erly-rpc-tokio` turned out unused); the remaining named
