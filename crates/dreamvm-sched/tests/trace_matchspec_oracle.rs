@@ -305,6 +305,20 @@ fn assert_call(t: &Term, expected_arg: i64, expected_appended: Option<&str>) {
     }
 }
 
+/// Assert `t` is `{trace, Pid, return_to, {trace_matchspec, run_classify, 0}}`
+/// -- the `return_to` event the traced classify/1 produces when it returns to
+/// its caller `run_classify/0`.
+fn assert_return_to(t: &Term) {
+    let ReprView::Tuple(elems) = t.view() else {
+        panic!("expected return_to tuple, got {t:?}");
+    };
+    assert_eq!(elems.len(), 4, "return_to tuple arity: {t:?}");
+    assert_atom(&elems[0], "trace");
+    assert_is_pid(&elems[1]);
+    assert_atom(&elems[2], "return_to");
+    assert_caller_mfa(&elems[3], "trace_matchspec", "run_classify", 0);
+}
+
 fn assert_return_from(t: &Term, expected_ret: &str) {
     let ReprView::Tuple(elems) = t.view() else {
         panic!("expected return_from tuple, got {t:?}");
@@ -467,9 +481,169 @@ fn ms_process_dump() -> Term {
     list(vec![tuple(vec![head, guard, body])])
 }
 
+fn ms_enable_return_to() -> Term {
+    // [{'_', [], [{enable_trace, return_to}]}]
+    // The `{enable_trace, Flag}` action turns the `return_to` trace flag ON for
+    // the calling process. After classify/1's call event, the process gains
+    // F_TRACE_RETURN_TO, so each classify/1 returning to run_classify/0 emits a
+    // `return_to` event -- including the triggering classify(5), since the
+    // return happens after the flag is applied.
+    let head = atom("_");
+    let guard = Term::nil();
+    let body = list(vec![tuple(vec![atom("enable_trace"), atom("return_to")])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
+fn ms_disable_call() -> Term {
+    // [{'_', [], [{disable_trace, call}]}]
+    // The `{disable_trace, Flag}` action turns the `call` trace flag OFF for the
+    // calling process. OTP applies it AFTER the current call event (so
+    // classify(5) still emits), then subsequent classify/1 calls find the flag
+    // cleared and emit nothing.
+    let head = atom("_");
+    let guard = Term::nil();
+    let body = list(vec![tuple(vec![atom("disable_trace"), atom("call")])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
 // ---------------------------------------------------------------------------
 // Oracle tests
 // ---------------------------------------------------------------------------
+
+/// `{enable_trace, return_to}` (self form) arms `return_to` tracing on the
+/// calling process from within the traced call. OTP 29.0.1 (probed): all three
+/// classify/1 calls emit a `call` event followed by a `return_to` to
+/// `run_classify/0` -- 6 messages, the triggering classify(5) included (the
+/// flag is applied after the call event but before the return).
+///
+/// OTP source: `erl_db_util.c:2824` `matchEnableTrace` ->
+/// `update_tracee_flags(c_p, ..., 0, F_TRACE_RETURN_TO)`; `erl_trace.c:1280`
+/// re-reads the post-PAM flags so the current frame's return is armed.
+#[test]
+fn oracle_enable_trace_return_to_arms_return_to() {
+    let msgs = run_scenario(ms_enable_return_to());
+    assert_eq!(
+        msgs.len(),
+        6,
+        "expected 3 call + 3 return_to (enable_trace(return_to)); got {msgs:?}"
+    );
+    assert_call(&msgs[0], 5, None);
+    assert_return_to(&msgs[1]);
+    assert_call(&msgs[2], 0, None);
+    assert_return_to(&msgs[3]);
+    assert_call(&msgs[4], -3, None);
+    assert_return_to(&msgs[5]);
+}
+
+/// `{disable_trace, call}` (self form) turns `call` tracing OFF mid-stream. OTP
+/// 29.0.1 (probed): only the triggering classify(5) emits a `call` event (the
+/// flag is cleared AFTER the current event); the subsequent classify(0) /
+/// classify(-3) find `call` disabled and emit nothing -- 1 message total.
+///
+/// OTP source: `erl_db_util.c:2850` `matchDisableTrace` ->
+/// `update_tracee_flags(c_p, ..., F_TRACE_CALLS, 0)`; the breakpoint gate then
+/// skips the cleared process on later calls.
+#[test]
+fn oracle_disable_trace_call_stops_after_first() {
+    let msgs = run_scenario(ms_disable_call());
+    assert_eq!(
+        msgs.len(),
+        1,
+        "expected only classify(5)'s call event (disable_trace(call)); got {msgs:?}"
+    );
+    assert_call(&msgs[0], 5, None);
+}
+
+/// Cross-process `{enable_trace, P, Flag}` (3-arg form): the action sets the
+/// flag on a DIFFERENT process P's PCB. OTP 29.0.1 (probed): `enable_trace(B,
+/// call)` from within process A's traced call sets `call` on B
+/// (`trace_info(B, flags) -> {flags,[call]}`); the observable is B's flag state
+/// (OTP does not retroactively trace B's already-running breakpoints). This
+/// pins the flag mutation: B starts with no trace flags and gains exactly
+/// `TRACE_CALLS` after A runs the action.
+///
+/// OTP source: `erl_db_util.c:2835` `matchEnableTrace2` ->
+/// `set_tracee_flags(tmpp, ..., 0, F_TRACE_CALLS)` on the looked-up process.
+#[test]
+fn oracle_enable_trace_cross_process_sets_target_flags() {
+    let (mut sched, module) = build_sched();
+    let tracer_pid = spawn_parked(&mut sched);
+    // B: a parked process whose PCB flags we assert on. It never runs classify.
+    let b_pid = spawn_parked(&mut sched);
+    assert_eq!(
+        sched
+            .process_table_mut()
+            .get(&b_pid)
+            .expect("B exists")
+            .flags
+            .trace_flags,
+        0,
+        "B must start with no trace flags"
+    );
+
+    // [{'_', [], [{enable_trace, BPid, call}]}] -- the 3-arg P form with B's
+    // literal pid as the target.
+    let b_term = Term::pid(dreamvm_term::Pid::new(b_pid.clone()));
+    let ms_term = {
+        let head = atom("_");
+        let guard = Term::nil();
+        let body = list(vec![tuple(vec![
+            atom("enable_trace"),
+            b_term,
+            atom("call"),
+        ])]);
+        list(vec![tuple(vec![head, guard, body])])
+    };
+    install_pattern(&sched, ms_term);
+
+    let run_fn = sched.atom_table().intern("run_classify").expect("intern");
+    let tracee_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&tracee_pid)
+            .expect("tracee exists");
+        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    {
+        let vm = sched.vm_registries();
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(0);
+        reg.tracees.insert(
+            tracee_pid.clone(),
+            (dreamvm_trace::flags::TRACE_CALLS, tracer_pid.clone()),
+        );
+    }
+
+    for _ in 0..50_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == tracee_pid => break,
+            RunResult::Exception(pid, err) if pid == tracee_pid => panic!("tracee raised: {err:?}"),
+            RunResult::Drained => break,
+            _ => {}
+        }
+    }
+
+    // B gained exactly TRACE_CALLS from the cross-process enable_trace action.
+    assert_eq!(
+        sched
+            .process_table_mut()
+            .get(&b_pid)
+            .expect("B exists")
+            .flags
+            .trace_flags,
+        dreamvm_trace::flags::TRACE_CALLS,
+        "enable_trace(B, call) must set TRACE_CALLS on B's PCB"
+    );
+}
 
 /// A guard match spec gates whether the `call` event fires. OTP 29.0.1: only
 /// `classify(5)` (N > 0) is traced -> exactly one `call` message.

@@ -667,6 +667,39 @@ pub enum Expr {
     /// on the calling process, and leaves `am_true` on the stack.
     Silent(Box<Expr>),
 
+    /// `{enable_trace, Flag}` / `{enable_trace, P, Flag}` -- turn the trace flag
+    /// `Flag` ON for the calling process (2-arg form) or process `P` (3-arg
+    /// form, a pid / registered name / port spec). Evaluates to `true`.
+    ///
+    /// The `flag` operand evaluates to a flag atom (`call`, `send`, `return_to`,
+    /// ...); the optional `proc` operand evaluates to the target process spec.
+    /// Both are evaluated expressions (OTP `dmc_enable_trace` compiles them via
+    /// `dmc_expr`), so a bound `'$1'` flag/proc is legal. Flag resolution +
+    /// application to the PCB happen at the trace dispatch site (the interpreter
+    /// owns the flag table and the process table), so this form only records the
+    /// operand terms in [`TraceActions`].
+    ///
+    /// OTP: `dmc_enable_trace` (`erl_db_util.c:5157`) -> `matchEnableTrace`
+    /// (`erl_db_util.c:2824`, 2-arg, on `c_p`) / `matchEnableTrace2`
+    /// (`erl_db_util.c:2835`, 3-arg, on the looked-up process). An unresolvable
+    /// flag atom yields `FAIL_TERM` with no flag change (probed: a normal `call`
+    /// event, no flag mutation).
+    EnableTrace {
+        flag: Box<Expr>,
+        proc: Option<Box<Expr>>,
+    },
+
+    /// `{disable_trace, Flag}` / `{disable_trace, P, Flag}` -- turn the trace
+    /// flag `Flag` OFF for the calling process / process `P`. The clearing
+    /// mirror of [`Expr::EnableTrace`]; evaluates to `true`.
+    ///
+    /// OTP: `dmc_disable_trace` (`erl_db_util.c:5209`) -> `matchDisableTrace` /
+    /// `matchDisableTrace2` (`erl_db_util.c:2850-2879`).
+    DisableTrace {
+        flag: Box<Expr>,
+        proc: Option<Box<Expr>>,
+    },
+
     /// `{caller}` -- the `{M, F, Arity}` of the function that CALLED the traced
     /// function, or the atom `undefined` when the caller is unknown. A
     /// VALUE-producing form (like `{self}`): it pushes the caller MFA tuple onto
@@ -723,7 +756,7 @@ pub enum Expr {
 /// `message`/`true`/`false`/`[]` are NOT actions: the body's return value *is*
 /// the match-spec result (OTP's `pam_result`), so they are carried by
 /// [`TraceMatchResult::message`], not this struct.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct TraceActions {
     /// `{return_trace}` seen -- emit `return_from` on the call's return.
     pub return_trace: bool,
@@ -732,6 +765,33 @@ pub struct TraceActions {
     /// `{silent, true}` / `{silent, false}` seen, with the resolved boolean.
     /// `None` when no `silent` action ran (leave the flag unchanged).
     pub silent: Option<bool>,
+    /// `{enable_trace, _}` / `{disable_trace, _}` actions, in evaluation order
+    /// (OTP applies each as the body evaluates). Each carries the raw operand
+    /// terms; flag-atom resolution and PCB application happen at the trace
+    /// dispatch site, which owns the flag table and the process table.
+    pub flag_ops: Vec<TraceFlagAction>,
+}
+
+/// One `{enable_trace, _}` / `{disable_trace, _}` action's raw operands.
+///
+/// The match-spec engine records the EVALUATED operand terms here (the flag
+/// atom and the optional target process spec) without interpreting them; the
+/// interpreter resolves the flag atom to a `trace_flags` bit (via the canonical
+/// flag table) and applies the set/clear to the target PCB. This keeps
+/// `dreamvm-ets` free of trace-flag-table knowledge, mirroring how `{caller}` /
+/// `{process_dump}` carry pre-resolved terms across the layer boundary.
+///
+/// OTP: `matchEnableTrace` / `matchDisableTrace` (+ the `2` variants) in
+/// `erl_db_util.c:2824-2879`.
+#[derive(Debug, Clone)]
+pub struct TraceFlagAction {
+    /// `true` for `enable_trace` (set the bit), `false` for `disable_trace`.
+    pub enable: bool,
+    /// The evaluated flag operand (expected to be a flag atom such as `call`).
+    pub flag: Term,
+    /// The evaluated target process spec for the 3-arg form (a pid / registered
+    /// name / port), or `None` for the 2-arg form (the calling process).
+    pub proc: Option<Term>,
 }
 
 /// The outcome of running a trace match-spec against a traced call's argument
@@ -1711,6 +1771,28 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
         // OTP: `dmc_silent` (`erl_db_util.c:5430`) compiles the operand then
         // emits `matchSilent`.
         ("silent", 1) if trace_dialect() => Ok(Expr::Silent(Box::new(compile_expr(&args[0])?))),
+        // `{enable_trace, Flag}` / `{enable_trace, P, Flag}` -- set a trace flag
+        // on the calling process / process P. OTP: `dmc_enable_trace`
+        // (`erl_db_util.c:5157`) accepts arity 2 (flag only) and 3 (proc + flag),
+        // compiling each operand via `dmc_expr`; any other arity is an error.
+        ("enable_trace", 1) if trace_dialect() => Ok(Expr::EnableTrace {
+            flag: Box::new(compile_expr(&args[0])?),
+            proc: None,
+        }),
+        ("enable_trace", 2) if trace_dialect() => Ok(Expr::EnableTrace {
+            proc: Some(Box::new(compile_expr(&args[0])?)),
+            flag: Box::new(compile_expr(&args[1])?),
+        }),
+        // `{disable_trace, Flag}` / `{disable_trace, P, Flag}` -- clear a trace
+        // flag. OTP: `dmc_disable_trace` (`erl_db_util.c:5209`), same arity rules.
+        ("disable_trace", 1) if trace_dialect() => Ok(Expr::DisableTrace {
+            flag: Box::new(compile_expr(&args[0])?),
+            proc: None,
+        }),
+        ("disable_trace", 2) if trace_dialect() => Ok(Expr::DisableTrace {
+            proc: Some(Box::new(compile_expr(&args[0])?)),
+            flag: Box::new(compile_expr(&args[1])?),
+        }),
         // `{caller}` -- the caller frame's `{M, F, Arity}` (O4e). Zero-arg
         // value-producing form, trace dialect only.
         // OTP: `dmc_caller` (`erl_db_util.c:5327`) requires exactly the 1-tuple
@@ -2016,6 +2098,13 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
         // `process_dump` take no operand; `{silent, Bool}` checks its operand.
         Expr::ReturnTrace | Expr::ExceptionTrace | Expr::Caller | Expr::ProcessDump => Ok(()),
         Expr::Silent(a) => check_expr_vars(a, bound),
+        Expr::EnableTrace { flag, proc } | Expr::DisableTrace { flag, proc } => {
+            check_expr_vars(flag, bound)?;
+            if let Some(p) = proc {
+                check_expr_vars(p, bound)?;
+            }
+            Ok(())
+        }
         Expr::Seq(exprs) => {
             for e in exprs {
                 check_expr_vars(e, bound)?;
@@ -2738,7 +2827,9 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         // nested inside a tuple constructor, which OTP allows and which
         // contributes only its `true` value).
         Expr::ReturnTrace | Expr::ExceptionTrace => Some(crate::table::atom_term("true")),
-        Expr::Silent(_) => Some(crate::table::atom_term("true")),
+        Expr::Silent(_) | Expr::EnableTrace { .. } | Expr::DisableTrace { .. } => {
+            Some(crate::table::atom_term("true"))
+        }
         // Body sequence: evaluate all, return last (guard-mode: no side
         // effects collected; trace bodies go through `eval_trace_body`).
         Expr::Seq(exprs) => {
@@ -2875,6 +2966,27 @@ fn eval_trace_body(
                 && let Some(b) = term_as_bool(&v)
             {
                 actions.silent = Some(b);
+            }
+            crate::table::atom_term("true")
+        }
+        Expr::EnableTrace { flag, proc } | Expr::DisableTrace { flag, proc } => {
+            // Record the action's evaluated operands; the interpreter resolves
+            // the flag atom to a `trace_flags` bit and applies the set/clear to
+            // the target PCB after the match decision (it owns the flag table +
+            // process table). OTP's `matchEnableTrace`/`matchDisableTrace`
+            // (`erl_db_util.c:2824-2879`) mutate the process flags inline and
+            // push `am_true`; an unresolvable flag pushes `FAIL_TERM` with no
+            // change, which the dispatch site mirrors by skipping the op.
+            let enable = matches!(e, Expr::EnableTrace { .. });
+            if let Some(flag_term) = eval_expr(flag, args, bindings, env) {
+                let proc_term = proc
+                    .as_ref()
+                    .and_then(|p| eval_expr(p, args, bindings, env));
+                actions.flag_ops.push(TraceFlagAction {
+                    enable,
+                    flag: flag_term,
+                    proc: proc_term,
+                });
             }
             crate::table::atom_term("true")
         }

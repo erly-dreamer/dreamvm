@@ -216,12 +216,34 @@ fn maybe_emit_call_trace(
             Err(_) => return CallTraceDecision::emit(),
         };
         let res = compiled.run_trace(args_list, &env);
+        // Resolve each `{enable_trace, _}` / `{disable_trace, _}` action's flag
+        // atom to a `trace_flags` bitmask via the canonical flag table. An
+        // unresolvable flag atom is dropped (no flag change), mirroring OTP's
+        // `matchEnableTrace` FAIL_TERM no-op (`erl_db_util.c:2831`, probed: a
+        // bogus flag yields a normal `call` event with the flags unchanged).
+        let flag_ops: Vec<dreamvm_trace::message::TraceFlagOp> = res
+            .actions
+            .flag_ops
+            .iter()
+            .filter_map(|op| {
+                let bits = match op.flag.view() {
+                    ReprView::Atom(a) => dreamvm_trace::flags::flag_from_atom(a.atom().as_str()),
+                    _ => None,
+                }?;
+                Some(dreamvm_trace::message::TraceFlagOp {
+                    enable: op.enable,
+                    flags: bits,
+                    target: op.proc.clone(),
+                })
+            })
+            .collect();
         CallTraceDecision {
             emit: res.should_emit(),
             message: res.appended_message(),
             return_trace: res.actions.return_trace || res.actions.exception_trace,
             exception_trace: res.actions.exception_trace,
             silent: res.actions.silent,
+            flag_ops,
         }
     };
 
@@ -247,6 +269,38 @@ fn maybe_emit_call_trace(
             proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_SILENT;
         } else {
             proc.flags.trace_flags &= !dreamvm_trace::flags::TRACE_SILENT;
+        }
+    }
+
+    // Apply the `{enable_trace, _}` / `{disable_trace, _}` actions to the target
+    // PCB's trace flags (OTP: `matchEnableTrace` / `matchDisableTrace` call
+    // `update_tracee_flags` / `set_tracee_flags`, `erl_db_util.c:2824-2879`).
+    // The 2-arg self form targets the calling process; the 3-arg form targets
+    // the resolved process spec. Like OTP, the mutation is applied AFTER the
+    // PAM run; subsequent traced calls (and the return path) read the updated
+    // flags. The current call event was already shaped above -- matching DREAM's
+    // existing post-PAM `silent` application (flags that reshape the CURRENT
+    // event, i.e. arity/timestamp/silent, take effect from the NEXT event; see
+    // the residual note in `docs/design/observability-*`).
+    for op in &decision.flag_ops {
+        let target_pid = match &op.target {
+            None => Some(current_pid.clone()),
+            // 3-arg `{enable_trace, P, Flag}`: resolve a pid target. Registered
+            // name / port targets are a documented bounded residual (the trace
+            // dispatch site does not reach the name registry).
+            Some(spec) => match spec.view() {
+                ReprView::Pid(p) => Some(p.inner().clone()),
+                _ => None,
+            },
+        };
+        if let Some(pid) = target_pid
+            && let Some(proc) = table.get_mut(&pid)
+        {
+            if op.enable {
+                proc.flags.trace_flags |= op.flags;
+            } else {
+                proc.flags.trace_flags &= !op.flags;
+            }
         }
     }
 

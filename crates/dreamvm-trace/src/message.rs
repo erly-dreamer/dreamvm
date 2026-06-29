@@ -130,6 +130,32 @@ pub struct CallTraceDecision {
     pub exception_trace: bool,
     /// `{silent, Bool}` requested -- toggle `F_TRACE_SILENT` on the tracee.
     pub silent: Option<bool>,
+    /// `{enable_trace, _}` / `{disable_trace, _}` actions, in evaluation order:
+    /// the caller applies each to the target process's `trace_flags`. The flag
+    /// atom has already been resolved to a `trace_flags` bitmask (an
+    /// unresolvable flag is dropped, mirroring OTP's `FAIL_TERM` no-op), so the
+    /// L6 trace layer applies them without flag-table knowledge.
+    pub flag_ops: Vec<TraceFlagOp>,
+}
+
+/// One resolved `{enable_trace, _}` / `{disable_trace, _}` action: a set/clear of
+/// a `trace_flags` bitmask on the calling process or a named target.
+///
+/// The flag atom is already resolved to bits (by the interpreter, which owns the
+/// flag table); the target is `None` for the 2-arg self form or the process-spec
+/// term (a pid) for the 3-arg form. OTP: `matchEnableTrace` / `matchDisableTrace`
+/// (+ `2` variants), `erl_db_util.c:2824-2879`.
+#[derive(Debug, Clone)]
+pub struct TraceFlagOp {
+    /// `true` sets the bits (`enable_trace`), `false` clears them
+    /// (`disable_trace`).
+    pub enable: bool,
+    /// The `trace_flags` bitmask to set/clear (already resolved from the flag
+    /// atom).
+    pub flags: u32,
+    /// The 3-arg form's target process spec (a pid), or `None` for the 2-arg
+    /// form (the calling process).
+    pub target: Option<Term>,
 }
 
 impl CallTraceDecision {

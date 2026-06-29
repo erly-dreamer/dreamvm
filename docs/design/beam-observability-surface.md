@@ -516,9 +516,14 @@ the replay harness needs `dreamvm-sched`).
    dispatcher through `emit_exception_from_event`; `dbg:tpl(M,F,x)` (the
    `x`/`[{'_',[],[{exception_trace}]}]` shorthand) now byte-matches OTP
    29.0.1 on both caught and uncaught raises. `enable_trace`/`disable_trace`
-   are the sole remaining O1 follow-on action; an uncaught `exit/1` and a
-   fully-uncaught armed frame BELOW an `apply_fun` barrier are documented
-   narrow gaps (see O1f in section 9).**
+   LANDED (O1g): the 2-arg self form (`{enable_trace, Flag}` /
+   `{disable_trace, Flag}`) sets/clears the flag on the calling process and the
+   3-arg form (`{enable_trace, P, Flag}`) on a pid target `P`, both via the
+   shared TRACE-dialect engine + the trace dispatch site's flag application.
+   An uncaught `exit/1` and a fully-uncaught armed frame BELOW an `apply_fun`
+   barrier remain documented narrow gaps (see O1f in section 9); the 3-arg
+   form's registered-name/port target resolution is a documented residual
+   (see O1g in section 9).**
 2. **Trace timestamp flags** (`timestamp`/`monotonic_timestamp`/
    `strict_monotonic_timestamp` -> the `{trace_ts, ...}` 5-tuple shape).
    **LANDED (O2).**
@@ -673,12 +678,48 @@ real-`.beam`-fixture gate. Dependencies noted.
   `exit/1` (which never captures a stack, so the run-once guard does not arm)
   and a fully-uncaught armed frame sitting BELOW an `apply_fun` barrier from the
   raise site are not covered; the caught path covers all classes including exit.
-  The sole remaining O1 action is `enable_trace`/`disable_trace` (toggle
-  per-process trace flags). The `{caller}` and `{process_dump}` actions LANDED
+  The `{caller}` and `{process_dump}` actions LANDED
   (O4e) -- they are self-reads at the trace dispatch site (the interpreter
   resolves the caller MFA + the backtrace binary, reusing O4b's builder, and
   threads them through `MatchEnv`), so they did NOT need the O4 layer-7 snapshot
   signal after all. `{process_dump}` unblocks O5's `:dbg` smoke.*
+- **O1g -- `enable_trace` / `disable_trace` match-spec actions. LANDED.**
+  `{enable_trace, Flag}` / `{disable_trace, Flag}` set/clear the trace flag
+  `Flag` (any `erlang:trace/3` flag: `call`, `send`, `'receive'`, `procs`,
+  `return_to`, `arity`, `silent`, the timestamp flags, ...) on the calling
+  process; `{enable_trace, P, Flag}` / `{disable_trace, P, Flag}` on a target
+  process `P`. The TRACE-dialect engine (`dreamvm-ets`) records each action's
+  evaluated operand terms in `TraceActions::flag_ops` without flag-table
+  knowledge; the interpreter resolves the flag atom to a `trace_flags` bit via
+  the canonical `dreamvm-trace::flags` table and applies the set/clear to the
+  target PCB at the trace dispatch site (which owns the process table). An
+  unresolvable flag atom is a no-op with a normal `call` event (mirroring OTP's
+  `matchEnableTrace` FAIL_TERM path, `erl_db_util.c:2831`; probed live).
+  Verified against OTP 29.0.1 in `trace_matchspec_oracle.rs`:
+  `oracle_enable_trace_return_to_arms_return_to` (enabling `return_to` from
+  within a traced call arms `return_to` on all three classify/1 returns,
+  including the triggering call), `oracle_disable_trace_call_stops_after_first`
+  (disabling `call` lets the triggering call emit, then silences the rest), and
+  `oracle_enable_trace_cross_process_sets_target_flags` (the 3-arg pid form sets
+  exactly `TRACE_CALLS` on a second process's PCB).
+  - **Ordering note (shared with `{silent,_}`):** OTP re-reads the process
+    flags AFTER the PAM run (`erl_trace.c:1280`), so a flag that reshapes or
+    suppresses the CURRENT (triggering) call event -- `arity`, `silent`, the
+    timestamp flags -- takes effect on that event too. DREAM applies the flag
+    side-effects AFTER building the current event (the same post-PAM ordering
+    the pre-existing `{silent,_}` action uses), so those reshape-self flags take
+    effect from the NEXT event onward; flags whose effect is on FUTURE events
+    (`send`/`'receive'`/`procs`/`return_to`/`call`-disable) are byte-exact. This
+    is a single, separately-trackable post-PAM-current-event re-read item that
+    spans `silent` + `enable_trace` + `disable_trace`, best fixed once at the
+    shared emit path rather than piecemeal.
+  - **Residual:** the 3-arg `{enable_trace, P, Flag}` target `P` is resolved
+    only when it is a pid term; a registered-name atom or port spec is not
+    resolved at the trace dispatch site (no name-registry reach there) and is
+    left unapplied. OTP itself sets the flag but does NOT retroactively fire the
+    target's already-installed breakpoints (probed: `trace_info(B, flags)`
+    flips, but B's in-flight calls are not traced), so the pid form's observable
+    -- the target's flag state -- is the faithful part DREAM ships.
 - **O2 -- Trace event completeness. LANDED.** Three trace-surface gaps
   closed on top of O1's match-spec evaluation:
   - **Timestamp flags** -- `timestamp` / `monotonic_timestamp` /

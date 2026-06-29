@@ -19,8 +19,11 @@ mirroring OTP's single `db_prog_match` serving both ETS `select` and
 ETS (table) dialect; `compile_trace_match_spec` / `MatchSpec::run_trace`
 (returning a `TraceMatchResult` + `TraceActions`) is the trace dialect.
 The trace dialect adds the body special forms (`{message, X}`,
-`{return_trace}`, `{exception_trace}`, `{silent, Bool}`, and -- O4e --
-`{caller}` / `{process_dump}`) behind a thread-local dialect flag (OTP's
+`{return_trace}`, `{exception_trace}`, `{silent, Bool}`,
+`{enable_trace, [P,] Flag}` / `{disable_trace, [P,] Flag}` (O1g; the engine
+records each as a `TraceFlagAction` operand pair in `TraceActions::flag_ops`,
+the interpreter resolves the flag atom + applies it to the target PCB), and
+-- O4e -- `{caller}` / `{process_dump}`) behind a thread-local dialect flag (OTP's
 `DCOMP_TRACE` gate), and the engine gained list (cons) match-head patterns +
 an empty-body `[]` form (the `dbg:tp(M,F,A,[])` default, pam_result = `true`)
 that ETS heads never exercised. The interpreter (L7, sees both ETS and the L6

@@ -3291,6 +3291,10 @@ pub fn emit_call_event_ms_silent(
         if let Some(s) = d.silent {
             aggregate.silent = Some(s);
         }
+        // enable_trace / disable_trace ops accumulate across sessions in
+        // evaluation order (OTP applies each PAM action as it runs; DREAM
+        // applies the aggregated list once after the session walk).
+        aggregate.flag_ops.extend(d.flag_ops.iter().cloned());
         aggregate.emit |= d.emit;
     }
 
