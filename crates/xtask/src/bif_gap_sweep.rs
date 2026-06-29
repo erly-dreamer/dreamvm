@@ -102,10 +102,14 @@ const INTERP_DISPATCH_BIFS: &[(&str, &str, u32)] = &[
     ("erlang", "loaded", 0),
     ("erlang", "module_loaded", 1),
     ("erlang", "purge_module", 1),
+    ("erlang", "call_on_load_function", 1),
+    ("erlang", "delete_module", 1),
     // ports.
     ("erlang", "open_port", 2),
     ("erlang", "port_close", 1),
     ("erlang", "port_command", 2),
+    ("erlang", "port_get_data", 1),
+    ("erlang", "port_set_data", 2),
     ("erlang", "port_command", 3),
     ("erlang", "port_connect", 2),
     ("erlang", "port_control", 3),
@@ -540,25 +544,36 @@ mod tests {
         }
     }
 
-    /// Guard against the allow-list accidentally claiming a confirmed residual
-    /// gap as implemented. These six `erlang:*` MFAs fall through to the
-    /// `nif_error(undefined)` stub on DREAM (verified live: they raise
-    /// `error:undefined` where OTP returns a value or `badarg`), so listing one
-    /// here would HIDE a real gap.
+    /// After the 2026-06-29 BIF burn-down, the four interp-dispatch-served
+    /// residuals are implemented and ALLOW-LISTED here; `setnode/2` and
+    /// `dist_get_stat/1` are served by the flat `BIF_REGISTRY` (honest-`badarg`
+    /// stubs) and are auto-detected, so they stay OUT of this hand-mirrored
+    /// interp-dispatch list. Guards both that the burn-down's allow-list entries
+    /// did not regress and that the list keeps to its purpose (interp dispatch
+    /// only, not registry BIFs).
     #[test]
-    fn interp_dispatch_allow_list_excludes_confirmed_residual_gaps() {
+    fn interp_dispatch_allow_list_reflects_bif_burndown() {
         let listed: HashSet<(&str, &str, u32)> = INTERP_DISPATCH_BIFS.iter().copied().collect();
+        // Implemented via interp dispatch -> must be allow-listed.
         for mfa in [
             ("erlang", "call_on_load_function", 1),
             ("erlang", "delete_module", 1),
-            ("erlang", "dist_get_stat", 1),
             ("erlang", "port_get_data", 1),
             ("erlang", "port_set_data", 2),
-            ("erlang", "setnode", 2),
         ] {
             assert!(
+                listed.contains(&mfa),
+                "{}:{}/{} is interp-dispatch-served and must be allow-listed",
+                mfa.0,
+                mfa.1,
+                mfa.2
+            );
+        }
+        // Served by the flat `BIF_REGISTRY` -> auto-detected, NOT hand-listed here.
+        for mfa in [("erlang", "setnode", 2), ("erlang", "dist_get_stat", 1)] {
+            assert!(
                 !listed.contains(&mfa),
-                "{}:{}/{} is a confirmed residual gap and must NOT be allow-listed",
+                "{}:{}/{} is BIF_REGISTRY-served; do not hand-list it in INTERP_DISPATCH_BIFS",
                 mfa.0,
                 mfa.1,
                 mfa.2
