@@ -18,6 +18,7 @@ use crate::address::{
     bif_parse_ipv4strict_address_1_shim, bif_parse_ipv6_address_1_shim,
     bif_parse_ipv6strict_address_1_shim, bif_parse_strict_address_1_shim,
 };
+use crate::getifaddrs::bif_getifaddrs_0_shim;
 use crate::resolve::{
     bif_getaddr_2_shim, bif_getaddr_tm_3_shim, bif_getaddrs_2_shim, bif_getaddrs_tm_3_shim,
     bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim, bif_gethostbyaddr_tm_2_shim,
@@ -333,6 +334,19 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 3,
         func: bif_inet_info_1_shim,
+    },
+    // `inet:getifaddrs/0` -- shadowed because DREAM sockets are Resources, so
+    // the default `inet` backend's `prim_inet:getifaddrs(Socket)` (guards
+    // `is_port(Socket)`, prim_inet.erl:1108) `function_clause`s. Native walk
+    // over `getifaddrs(3)`; same `{ok, [{Ifname, Ifopts}]}` shape. `peer:
+    // maybe_listen/1` calls `inet:getifaddrs()` on the default-dist path. See
+    // the body in `getifaddrs.rs`.
+    BifEntry {
+        module: "inet",
+        function: "getifaddrs",
+        arity: 0,
+        cost: 30,
+        func: bif_getifaddrs_0_shim,
     },
     // v0.5 Phase 3 (iter 44): minimal stub to unblock the kernel
     // on_load chain's downstream child boot via inet_db. Returns

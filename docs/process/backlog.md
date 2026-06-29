@@ -631,44 +631,59 @@ remaining work items.
   shortnames])` -> `{ok, Pid}`, `node()` becomes `origin@host`, `is_alive()` is
   `true`. Each peer mode then hits a distinct, deeper residual:
   - **Default-dist `peer:start_link/1`** (no `connection` option; child connects
-    back via Erlang distribution, `nodes()` includes it). Now blocked on
-    **`erlang:port_close/1` not delivering the linked `{'EXIT', Port, normal}`
-    exit signal to the (trapping) owner.** OTP's `erts_port_exit(BIF_P, 0, ...)`
-    terminates the port and propagates a `normal` exit over the open-time atomic
-    owner<->port link; the trapping owner receives `{'EXIT', Port, normal}`.
-    DREAM's `port_close` arm in `dreamvm-interp::try_intercept_port` (the
-    `("port_close", 1)` case, ~`lib.rs:13462`) discards the returned owner and
-    sends nothing, so `peer:init/1`'s `catch erlang:port_close(Port), receive
-    {'EXIT', Port, _} -> undefined end` (origin gen_server init) blocks forever
-    and `peer:start_link` never returns. Reproduce: `dream erl` (clean CWD -- no
-    stray `dream.toml`!) + a spawned worker doing `net_kernel:start` then
-    `peer:start_link(#{name=>peer1, host=>"<host>", args=>["-setcookie",C]})`.
-    Verify the port leg in isolation: `process_flag(trap_exit,true),
-    P=open_port({spawn_executable,"/bin/sleep"},[{args,["30"]},hide,binary]),
-    catch erlang:port_close(P), receive {'EXIT',P,R}->R after 5000->timeout end`
-    -> OTP `normal`, DREAM `timeout`. The fix lives in the interp port_close arm
-    + the port/owner link/exit-signal delivery (process/sched), NOT in the peer
-    or net_kernel surface. Downstream of that fix, the child-node connect-back
-    chain (`-user peer -origin <b64>` peer-side channel handler, `-detached`
-    survival after stdin EOF, dist connect-back from a dynamically-distributed
-    child, `gen_server:call(Origin, {starting,_})` / `group_leader` over dist) is
-    UNVERIFIED and may surface further gaps. (`-detached` flag rejection was a
-    real prerequisite bug, now FIXED: `check_compat_flag_support` classified it
-    `RaiseNotYet`; it is now `Passthrough` -- DREAM honours the headless intent
-    via `erl_shim_wants_shell`, mirroring `-nohup`/`-no_epmd`.)
+    back via Erlang distribution, `nodes()` includes it). The `port_close` and
+    `getifaddrs` prerequisites BELOW are now FIXED (2026-06-29). With B1's
+    `net_kernel:start` bringing `is_alive()` true from a worker, the default-dist
+    path no longer hangs and no longer `function_clause`s -- it advances to a
+    clean `peer:start_link(...) -> {'EXIT', timeout}` while waiting for the child
+    node to connect back. Reproduce (clean CWD -- no stray `dream.toml`!): `dream
+    erl` + a spawned worker doing `net_kernel:start([origin,shortnames])` then
+    `peer:start_link(#{name=>peer1, host=>"<host>", args=>["-setcookie",C]})` ->
+    `{'EXIT',timeout}` (was: hang forever). REMAINING residual is the child-node
+    connect-back chain (`-user peer -origin <b64>` peer-side channel handler,
+    `-detached` survival after stdin EOF, dist connect-back from a
+    dynamically-distributed child, `gen_server:call(Origin, {starting,_})` /
+    `group_leader` over dist) -- UNVERIFIED; the child exec's a real node and the
+    handshake/exec/connect-back has not been traced end-to-end. (`-detached` flag
+    rejection was a real prerequisite bug, FIXED earlier:
+    `check_compat_flag_support` classified it `RaiseNotYet`; it is now
+    `Passthrough` via `erl_shim_wants_shell`, mirroring `-nohup`/`-no_epmd`.)
+    - **`erlang:port_close/1` link-exit -- FIXED 2026-06-29.** OTP's
+      `erts_port_exit(BIF_P, 0, ...)` terminates the port with reason `normal`
+      and propagates it over the open-time atomic owner<->port link; a trapping
+      owner receives `{'EXIT', Port, normal}`, a non-trapping owner is unaffected.
+      DREAM's `port_close` arm in `dreamvm-interp::try_intercept_port` discarded
+      the owner and sent nothing, so `peer:init/1`'s `catch erlang:port_close(P),
+      receive {'EXIT', P, _} -> ...` blocked forever. Fix is INTERP-LOCAL: the
+      arm captures the closed port + owner from `port_close`, and after the
+      `port_table` borrow ends, gates on the owner's `trap_exit` and delivers
+      `{'EXIT', Port, normal}` via the existing `deliver_send` path (no
+      `dreamvm-process`/`-sched` change). `dreamvm-port::ops::port_exit_message`
+      builds the tuple. Isolated repro now byte-matches OTP (`normal`); a
+      non-trapping owner stays alive with no message. Residual: under an active
+      seq_trace token on the owner, `deliver_send` bumps the owner's send serial
+      (the message path's caller-side update) -- a fully-faithful version would
+      reuse `deliver_port_badsig`'s direct `push_with_token`, but that needs a
+      `deliver_port_exit` sibling in the reserved `dreamvm-process` table. Covered
+      by `crates/dreamvm-cli/tests/dream_port_exit_getifaddrs_diff.rs`.
   - **TCP alternative connection (`connection => Port` / `{Ip,Port}`)** -- the
     `{Port, _}` socket mode, distinct from `standard_io` and from default-dist
     (it is an alt-connection over a socket, so `nodes()` does NOT include the
-    child). `prim_inet:async_accept/2` is NOT the blocker -- it is already wired
-    (`dreamvm-bif-inet` `n_async_accept_2`). The blocker is earlier:
-    `peer:maybe_listen/1` calls `inet:getifaddrs()` -> `inet:inet_withsocket/2`
-    -> `prim_inet:getifaddrs(Socket)`, which raises **no-function-clause** at
-    `prim_inet.erl:1108` because DREAM's `prim_inet:open` returns a `Ref`-shaped
-    socket and `prim_inet:getifaddrs/1`'s clause guards on `is_port`. `peer:init/1`
-    crashes there. `inet:getifaddrs/0` is broken standalone in DREAM for the same
-    reason (independent of peer). Fix is an `inet:getifaddrs/0` /
-    `prim_inet:getifaddrs/1` intercept in `dreamvm-bif-inet` returning the
-    interface list for DREAM's ref-socket form.
+    child). `prim_inet:async_accept/2` is already wired (`dreamvm-bif-inet`
+    `n_async_accept_2`). The `inet:getifaddrs()` blocker BELOW is now FIXED, so
+    `peer:maybe_listen/1` no longer crashes; the alt-connection child-spawn /
+    accept path is UNVERIFIED beyond that.
+    - **`inet:getifaddrs/0` -- FIXED 2026-06-29.** `peer:maybe_listen/1` calls
+      `inet:getifaddrs()` -> default `inet` backend ->
+      `prim_inet:getifaddrs(Socket)`, which `function_clause`d at
+      `prim_inet.erl:1108` because DREAM's socket is `Ref`-shaped and the clause
+      guards `is_port`. `inet:getifaddrs/0` was also broken standalone. Fix:
+      native `inet:getifaddrs/0` BIF in `dreamvm-bif-inet`
+      (`crates/dreamvm-bif-inet/src/getifaddrs.rs`) shadowing the Erlang path,
+      walking the host's `getifaddrs(3)` and returning the OTP
+      `{ok, [{Ifname, Ifopts}]}` shape. Byte-matches OTP 29.0.1 on the same host
+      (interface names, flags, addrs, hwaddr). Covered by the diff test above +
+      module unit tests.
 - **`net_kernel:start/1,2` on-demand distribution (B1) -- residual follow-ups.**
   (B1 landed; mechanism in `docs/design/b1-net-kernel-start-on-demand-dist.md`.)
   - **DRY: collapse the duplicated dist-leg sequence.** `serve_on_demand_dist_step`

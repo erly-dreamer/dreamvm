@@ -70,6 +70,11 @@
 mod address;
 mod atoms;
 mod dispatch;
+// Native `inet:getifaddrs/0` host-interface enumeration. Carries its own
+// module-scoped `#[allow(unsafe_code)]` for the `getifaddrs(3)` FFI walk (ADR
+// 0021). DREAM sockets are Resources, so OTP's `prim_inet:getifaddrs(Socket)`
+// `function_clause`s -- this shadows the Erlang path.
+mod getifaddrs;
 mod http_parser;
 // `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt pass-through. The
 // single unsafe module in this crate; see its doc comment and Cargo.toml for

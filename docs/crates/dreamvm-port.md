@@ -141,7 +141,16 @@ See `docs/crates/dreamvm-bif-erlang.md` ("the VM-owned env table") for the
 env model and the documented `std::env` boundary. The crate depends on
 `dreamvm-resources` (layer 5, downward) for `env_store`.
 - `port_command/2`: async stdin write via `trap_io` / `BifReturn::Trap`.
-- `port_close/1`: close the port; delivers `{Port, closed}` to owner.
+- `port_close/1`: close the port and propagate the `normal` port-exit over the
+  open-time owner<->port link. A trapping owner receives `{'EXIT', Port, normal}`
+  (built by `ops::port_exit_message`); a non-trapping owner is unaffected (OTP
+  silently absorbs a `normal` link-exit). The `{Port, closed}` ack is NOT sent
+  here -- that belongs solely to the bang-op `Port ! {Owner, close}` form. The
+  interp `port_close` arm (`dreamvm-interp::try_intercept_port`) gates on the
+  owner's `trap_exit` and delivers via the existing `ProcessTable::deliver_send`
+  path, mirroring the async EOF path's `Scheduler::deliver_port_exit_signal`
+  (the synchronous BIF cannot reach the scheduler method, so it reuses the table
+  send API -- interp-local, no `dreamvm-process`/`-sched` change).
 - `port_connect/2`: transfer port ownership to a new Pid. Registered in BIF
   registry; delivery of `{Port, connected}` to old owner is caller-driven.
 - `port_info/1`: returns

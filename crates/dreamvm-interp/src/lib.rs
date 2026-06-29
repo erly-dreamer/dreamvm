@@ -13372,6 +13372,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // always valid here.
         let handle = tokio::runtime::Handle::current();
 
+        // `erlang:port_close/1` terminates the port with reason `normal` and
+        // propagates the exit over the open-time owner<->port link. Captured
+        // here (port + owner) and delivered AFTER the match, once the
+        // `port_table` borrow of `ctx` ends, so the owner-mailbox send can
+        // reborrow `ctx.table`. See the post-match block below.
+        let mut port_close_link_exit: Option<(erly_symbols::Port, erly_symbols::Pid)> = None;
+
         let result: Result<dreamvm_error::BifReturn, dreamvm_error::Exception> =
             match (func_name, arity) {
                 // erlang:ports/0 -- return a list of all currently-open Port terms.
@@ -13471,10 +13478,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // `call_deliver_port_exit` is reached with `bang_op != 0`).
                     // The `{Port, closed}` ack belongs solely to the bang-op
                     // `Port ! {Owner, close}` form, handled in `handle_port_bang`.
-                    // `closed_info` here only gates the already-closed -> badarg
-                    // check inside `port_close`; we discard it and send nothing.
+                    // `closed_info` carries the closed port and its owner. The
+                    // `{Port, closed}` ack is NOT sent here (bang-op only), but
+                    // the link-propagated `{'EXIT', Port, normal}` to a trapping
+                    // owner IS: OTP's `erts_port_exit(BIF_P, 0, ...)` terminates
+                    // the port with reason `normal` and propagates it over the
+                    // atomic owner<->port link (`erl_bif_port.c` `erts_link_
+                    // create`; `io.c` `terminate_port` link-exit). We capture the
+                    // (port, owner) and deliver after the match (below), once the
+                    // `port_table` borrow releases `ctx`.
                     match dreamvm_port::ops::port_close(args[0].clone(), port_table, &handle) {
-                        Ok((result_term, _closed_info)) => {
+                        Ok((result_term, closed_info)) => {
+                            port_close_link_exit = closed_info;
                             Ok(dreamvm_error::BifReturn::Term(result_term))
                         }
                         Err(exc) => Err(exc),
@@ -13536,6 +13551,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 _ => return None,
             };
+
+        // Port-close link-exit delivery. The `port_table` borrow of `ctx` has
+        // ended (its last use was inside the match), so we can reborrow
+        // `ctx.table` to deliver the exit signal to the owner's mailbox.
+        //
+        // OTP: `erts_internal_port_close_1` -> `erts_port_exit(BIF_P, 0, ...)`
+        // terminates the port with reason `normal`, propagated over the
+        // open-time owner<->port link (`erl_bif_port.c` `erts_link_create`;
+        // `io.c` `terminate_port`). A TRAPPING owner receives `{'EXIT', Port,
+        // normal}`; a non-trapping owner is unaffected -- OTP's exit-signal
+        // path silently absorbs a `normal` link-exit
+        // (`erl_proc_sig_queue.c` `classify`/`handle_exit_signal`). Reusing the
+        // existing `deliver_send` message path keeps this interp-local (no
+        // `dreamvm-process` / `dreamvm-sched` change), mirroring how
+        // `dispatch_port_bang_op` delivers the `{Port, closed}` / `{Port,
+        // connected}` acks.
+        if let Some((closed_port, owner)) = port_close_link_exit {
+            let trapping = ctx
+                .table
+                .get(&owner)
+                .map(|p| p.flags.trap_exit)
+                .unwrap_or(false);
+            if trapping {
+                let msg = dreamvm_port::ops::port_exit_message(&closed_port, "normal");
+                let owner_term = Term::pid(dreamvm_term::Pid::new(owner.clone()));
+                if let Ok(Some(target)) = ctx.table.deliver_send(&owner, &owner_term, msg, false) {
+                    ctx.wakeups.push(target);
+                }
+            }
+        }
 
         trace_dispatch(
             if is_tail { "CallExtOnly" } else { "CallExt" },

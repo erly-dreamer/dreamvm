@@ -119,6 +119,26 @@ pub fn port_closed_message(port_id: &ErlPort) -> Term {
     Term::tuple(vec![port_term, closed])
 }
 
+/// Build `{'EXIT', Port, Reason}` -- the link-propagated port-exit signal a
+/// trapping owner receives when the port terminates.
+///
+/// `erlang:port_close/1` terminates the port with reason `normal`
+/// (`erts_port_exit(BIF_P, 0, ...)`); the owner is atomically linked to the
+/// port at open time (`erl_bif_port.c` `erts_link_create`), so OTP propagates
+/// the exit over that link. A trapping owner sees `{'EXIT', Port, normal}`; a
+/// non-trapping owner ignores a `normal` exit (the caller gates on
+/// `trap_exit`). `Reason` is an atom (`normal`).
+///
+/// OTP: `erts/emulator/beam/io.c` `terminate_port` -> link-exit propagation;
+/// `erl_proc_sig_queue.c` exit-signal -> `{'EXIT', From, Reason}` conversion
+/// for a trapping process.
+pub fn port_exit_message(port_id: &ErlPort, reason: &str) -> Term {
+    let port_term = Term::from(Port::new(port_id.clone()));
+    let exit_atom = atom_term("EXIT");
+    let reason_atom = atom_term(reason);
+    Term::tuple(vec![exit_atom, port_term, reason_atom])
+}
+
 /// Build `{Port, {exit_status, N}}`.
 ///
 /// OTP: `erts/emulator/beam/io.c` `deliver_exit_status`.

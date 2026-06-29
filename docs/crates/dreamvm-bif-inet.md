@@ -76,6 +76,20 @@ BIF list:
   the prim_inet clause never matches and the call would otherwise crash with
   `function_clause`. A listen socket reports all-zero (never transfers); a
   closed socket or unknown stat name yields `{error, einval}`.
+- `inet:getifaddrs/0` -- host interface enumeration. Intercepted for the same
+  `is_port`-guard reason as `getstat`: the default `inet` backend delegates to
+  `prim_inet:getifaddrs(Socket)` (guarded `when is_port(S)`, `prim_inet.erl:1108`)
+  and DREAM sockets are resources, so the clause never matches and the call
+  `function_clause`s -- and `inet:getifaddrs/0` was broken standalone too. The
+  native BIF (`getifaddrs.rs`) walks the host's `getifaddrs(3)` and returns the
+  OTP `{ok, [{Ifname, Ifopts}]}` shape (per interface `{flags, [_]}` then each
+  address's `{addr,_}`/`{netmask,_}`/`{broadaddr|dstaddr,_}`, `{hwaddr,[_]}`
+  last). The flag list + ordering follow OTP's `IFGET_FLAGS`/`bitenumlist`
+  (`running` is IFF_UP-emulated, not the OS IFF_RUNNING). Carries the crate's
+  only other module-scoped `#[allow(unsafe_code)]` for the FFI walk (ADR 0021).
+  Byte-matches OTP 29.0.1 on the same host in
+  `dreamvm-cli/tests/dream_port_exit_getifaddrs_diff.rs`. Unblocks
+  `peer:maybe_listen/1` (peer alt-connection / default-dist listen path).
 - `inet:peername/1`, `inet:sockname/1` -- address info.
 
 Open-time soft options (`{mode, _}`, `{packet, _}`, `{header, _}`, ...) passed
