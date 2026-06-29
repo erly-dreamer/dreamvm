@@ -45,6 +45,7 @@
 
 pub mod async_bif;
 pub mod cross_sched;
+pub mod decoupled_inbox;
 pub mod dist_inbox;
 pub mod env_store;
 mod erased;
