@@ -1514,13 +1514,38 @@ work but block external evaluators and BEAM-user migration.
 Promoted from CONTINGENT: a large fraction of real Erlang/OTP apps use mnesia
 for state, so "drop-in" implies it. DREAM already has `dream_mnesia_deep_diff`
 coverage; the explicit v0.6 scope, each driven to a real OTP 29.0.1 differential:
-- **Local tables:** `ram_copies` / `disc_copies` / `disc_only_copies` create +
-  schema; `set` / `ordered_set` / `bag`; `write` / `read` / `delete` /
-  `match_object` / `select` / `index_read`; dirty ops (`dirty_write` /
-  `dirty_read` / `dirty_index_read`).
-- **Transactions:** `transaction/1` (commit + abort + retry), `activity`,
-  `sync_transaction`, nested transactions, read/write/sticky_write locks; the
-  transaction-vs-dirty isolation boundary.
+- **Local tables -- VERIFIED byte-identical.** `ram_copies` / `disc_copies` /
+  `disc_only_copies` create + schema; `set` / `ordered_set` / `bag`; `write` /
+  `read` / `delete` / `match_object` / `select` / `index_read`; dirty ops
+  (`dirty_write` / `dirty_read` / `dirty_index_read` / `dirty_select` /
+  `dirty_match_object` / `dirty_update_counter`). Covered by
+  `dream_mnesia_advanced_diff` (RAM schema) + `dream_mnesia_deep_diff` (disc
+  schema, cross-restart persistence) + `dream_mnesia_ops_diff`.
+- **Transactions -- VERIFIED byte-identical (single-scheduler + non-contended).**
+  `transaction/1` commit + abort + exception-abort/rollback, `transaction/2`
+  retry-budget arity (int + `infinity`), `activity`, `sync_transaction`, nested
+  transactions, write/sticky_write/read lock MODES; read-your-writes inside a
+  transaction; explicit lock acquisition (`lock({table|record},read|write)`,
+  `read_lock_table/1`, `write_lock_table/1`); the transaction-vs-dirty isolation
+  boundary; lock-free concurrent (disjoint-key) transactions. Single-process and
+  one-contended-writer surface in `dream_mnesia_advanced_diff` +
+  `dream_mnesia_concurrency_diff`.
+  - **OPEN -- contended transactions wedge cross-scheduler.** N transactions
+    serializing on a single write-locked key: under >=2 schedulers some wedge
+    permanently in the `mnesia_locker` lock-grant `receive` and never commit
+    (OTP always completes all N; DREAM completes a non-deterministic subset).
+    DREAM does NOT lose updates -- the completed transactions are serialized
+    correctly (final value == number completed) -- but the wedged ones never
+    wake. This is the bare-`receive` manifestation of the documented
+    multi-scheduler "proactive wakeup-other poking" residual
+    (`docs/design/multi-scheduler-runtime.md`): a parked scheduler whose only
+    blocked work is a bare `receive` (no `after` timer to bound it) misses the
+    cross-scheduler grant poke. Scheduler-layer rework, NOT a mnesia gap.
+    Reproducer: `dream_mnesia_concurrency_diff.rs`'s `#[ignore]`d
+    `dream_mnesia_contended_txn_cross_scheduler_matches_otp` (pinned
+    `DREAM_SCHEDULERS=2`, fails reliably; un-ignore when the rework lands).
+    Elevated severity now that mnesia is v0.6-IN: hot-row / counter transactions
+    are a common drop-in pattern, and release builds default to N=cores.
 - **Distributed:** table replication across a 2-node DREAM cluster
   (`add_table_copy`, `change_config`), `mnesia:wait_for_tables`, and the
   partition/merge path (`set_master_nodes`) at the level the release-handler
@@ -1528,8 +1553,10 @@ coverage; the explicit v0.6 scope, each driven to a real OTP 29.0.1 differential
 - **Fix-on-trigger (note):** the fragmented-table `mnesia_frag` deep API beyond
   basic frag access; the `mnesia_frag` parallel-load flake is a harness
   contention artifact, not a behaviour gap.
-Deliverable: a dedicated mnesia conformance battery + scope doc; sequence after
-the local-table differential lands.
+Deliverable: a dedicated mnesia conformance battery + scope doc. Local-table +
+single-node transaction differential has LANDED (advanced/deep/ops/concurrency
+diff files); owed: the distributed-replication battery + scope doc, and the
+contended-transaction fix (gated on the multi-scheduler wakeup rework above).
 
 ## Large-map (HAMT) representation -- v0.6-IN (perf root-cause rule)
 
