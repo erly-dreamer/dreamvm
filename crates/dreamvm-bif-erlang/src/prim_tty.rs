@@ -952,46 +952,24 @@ pub fn bif_prim_tty_isprint(cp: Term) -> Result<Term, Exception> {
 /// mode (this crashed user_drv under a real pty). `wcswidth/1` is the
 /// asymmetric sibling: that one DOES return `{ok, Cols}`.
 ///
-/// Phase 1 uses a coarse but correct-for-ASCII heuristic. A full
-/// implementation would pull `unicode-width` -- deferred to Phase 5
-/// (polish) since the immediate need is REPL prompt + ASCII echo.
+/// DREAM calls the host libc `wcwidth(3)` (see [`crate::wcwidth_ffi`]) in the
+/// OTP-faithful `LC_CTYPE` locale, so the width comes from the SAME glibc tables
+/// the host's C BEAM uses -- not a Rust-side UAX#11 table, which disagrees with
+/// glibc on regional-indicator / heavy-heart / combining codepoints.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcwidth", arity = 1, cost = 1)]
 pub fn bif_prim_tty_wcwidth(cp: Term) -> Result<Term, Exception> {
     let ReprView::Int(n) = cp.view() else {
         return Err(badarg());
     };
-    let width = u32::try_from(n)
-        .ok()
-        .and_then(char::from_u32)
-        .map(width_estimate);
-    match width {
-        Some(-1) => Ok(err_tuple(cached_atom!(NOT_PRINTABLE, b"not_printable"))),
-        Some(w) => Ok(Term::int(w as i64)),
-        None => Err(badarg()),
-    }
-}
-
-/// Conservative wcwidth estimate. Covers ASCII + the common CJK
-/// ranges; everything else gets 1. A real implementation would pull
-/// `unicode-width` -- punted to Phase 5.
-fn width_estimate(c: char) -> i32 {
-    let cp = c as u32;
-    if c.is_control() {
-        -1
-    } else if (0x1100..=0x115F).contains(&cp) // Hangul Jamo
-        || (0x2E80..=0x303E).contains(&cp)    // CJK Radicals + symbols
-        || (0x3041..=0x33FF).contains(&cp)    // Hiragana / Katakana / CJK
-        || (0x3400..=0x4DBF).contains(&cp)    // CJK Extension A
-        || (0x4E00..=0x9FFF).contains(&cp)    // CJK Unified Ideographs
-        || (0xAC00..=0xD7A3).contains(&cp)    // Hangul Syllables
-        || (0xF900..=0xFAFF).contains(&cp)    // CJK Compatibility
-        || (0xFE30..=0xFE4F).contains(&cp)    // CJK Compatibility Forms
-        || (0xFF00..=0xFF60).contains(&cp)    // Fullwidth Forms
-        || (0xFFE0..=0xFFE6).contains(&cp)
-    {
-        2
-    } else {
-        1
+    // OTP `wcwidth_nif` reads the codepoint with `enif_get_int` (a C `int`):
+    // values that do not fit are a badarg, anything else is passed straight to
+    // `wcwidth((wchar_t)i)` with no codepoint filtering.
+    let Ok(i) = i32::try_from(n) else {
+        return Err(badarg());
+    };
+    match crate::wcwidth_ffi::wcwidth(i) {
+        -1 => Ok(err_tuple(cached_atom!(NOT_PRINTABLE, b"not_printable"))),
+        w => Ok(Term::int(w as i64)),
     }
 }
 
@@ -1001,9 +979,12 @@ fn width_estimate(c: char) -> i32 {
 
 /// `prim_tty:wcswidth(List) -> {ok, Cols} | {error, Reason}`.
 ///
-/// OTP source: `prim_tty_nif.c::wcswidth_nif`. Sum of `wcwidth` over
-/// the list. Stops at the first non-printable, returning -1 in OTP;
-/// DREAM mirrors via `{error, enotsup}`.
+/// OTP source: `prim_tty_nif.c::wcswidth_nif`. Calls libc `wcswidth`, which
+/// returns -1 if ANY character is non-printable and the column sum otherwise;
+/// on -1 OTP returns `{error, not_printable}`. DREAM sums the host
+/// [`crate::wcwidth_ffi::wcwidth`] over the list and bails to
+/// `{error, not_printable}` at the first non-printable character -- the same
+/// total for an all-printable list, the same error otherwise.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcswidth", arity = 1, cost = 1)]
 pub fn bif_prim_tty_wcswidth(list: Term) -> Result<Term, Exception> {
     let mut total: i64 = 0;
@@ -1016,12 +997,12 @@ pub fn bif_prim_tty_wcswidth(list: Term) -> Result<Term, Exception> {
                 let ReprView::Int(n) = head.view() else {
                     return Err(badarg());
                 };
-                let Some(c) = u32::try_from(n).ok().and_then(char::from_u32) else {
+                let Ok(i) = i32::try_from(n) else {
                     return Err(badarg());
                 };
-                let w = width_estimate(c);
+                let w = crate::wcwidth_ffi::wcwidth(i);
                 if w < 0 {
-                    return Ok(err_tuple(atom_enotsup()));
+                    return Ok(err_tuple(cached_atom!(NOT_PRINTABLE, b"not_printable")));
                 }
                 total += w as i64;
                 cursor = tail;
@@ -1396,11 +1377,54 @@ mod tests {
         assert_eq!(r, Term::int(1));
     }
 
+    /// Assert a `wcwidth` BIF return is `{error, not_printable}`.
+    fn assert_not_printable(r: &Term, label: &str) {
+        let ReprView::Tuple(elems) = r.view() else {
+            panic!("{label}: expected {{error, not_printable}}, got {r:?}");
+        };
+        let (ReprView::Atom(e), ReprView::Atom(reason)) = (elems[0].view(), elems[1].view()) else {
+            panic!("{label}: expected {{error, not_printable}}, got {r:?}");
+        };
+        assert_eq!(e.atom().as_str(), "error", "{label}");
+        assert_eq!(reason.atom().as_str(), "not_printable", "{label}");
+    }
+
+    /// The `wcwidth/1` BIF returns the SAME host's C BEAM widths because both
+    /// call libc `wcwidth(3)` in the OTP-faithful `LC_CTYPE` locale.
+    ///
+    /// The coarse pre-FFI table this replaced got combining marks and
+    /// zero-width characters wrong (returned 1 where glibc returns 0) and had
+    /// no notion of regional indicators -- this asserts the host-faithful
+    /// values instead. Which regime is active depends on whether the host has a
+    /// generated UTF-8 locale; both regimes match THIS host's C BEAM, which is
+    /// the property under test (see `wcwidth_ffi.rs`).
     #[test]
-    fn wcwidth_cjk_is_bare_two() {
-        // U+4E2D '中'
-        let r = bif_prim_tty_wcwidth_inner(Term::int(0x4E2D)).expect("BIF return");
-        assert_eq!(r, Term::int(2));
+    fn wcwidth_matches_host_libc_tables() {
+        // (codepoint, width under a UTF-8 locale, label). The UTF-8-locale
+        // values are the host glibc 2.4x tables, cross-checked against a C
+        // `setlocale(LC_CTYPE,"C.utf8"); wcwidth(cp)` probe.
+        let cases = [
+            (0x0041u32, 1, "ASCII 'A'"),
+            (0x1F1E6, 1, "regional indicator U+1F1E6"),
+            (0x2764, 1, "heavy black heart U+2764"),
+            (0x4E00, 2, "CJK U+4E00"),
+            (0xFF01, 2, "fullwidth '!' U+FF01"),
+            (0x0301, 0, "combining acute U+0301"),
+            (0x200B, 0, "zero-width space U+200B"),
+        ];
+        let utf8 = crate::wcwidth_ffi::locale_is_utf8();
+        for (cp, utf8_width, label) in cases {
+            let r = bif_prim_tty_wcwidth_inner(Term::int(cp as i64)).expect("BIF return");
+            if utf8 {
+                assert_eq!(r, Term::int(utf8_width), "{label} under UTF-8 locale");
+            } else if cp < 0x80 {
+                // ASCII keeps width 1 even in the "C" locale.
+                assert_eq!(r, Term::int(1), "{label} under C locale");
+            } else {
+                // C-locale glibc returns -1 for non-ASCII; so does C BEAM here.
+                assert_not_printable(&r, label);
+            }
+        }
     }
 
     #[test]
@@ -1423,15 +1447,20 @@ mod tests {
 
     #[test]
     fn wcswidth_mixed_sums() {
-        // "Hi中" = 1+1+2 = 4
+        // "Hi中": 1+1+2 = 4 under a UTF-8 locale. In the "C" locale glibc
+        // reports the CJK char as non-printable, so wcswidth short-circuits to
+        // {error, not_printable} -- exactly as the host's C BEAM does.
         let chars = ['H', 'i', '中'];
         let mut acc = Term::nil();
         for c in chars.iter().rev() {
             acc = Term::cons(Term::int(*c as i64), acc);
         }
         let r = bif_prim_tty_wcswidth_inner(acc).expect("BIF return");
-        let inner = unwrap_ok_tuple(&r);
-        assert_eq!(inner, &Term::int(4));
+        if crate::wcwidth_ffi::locale_is_utf8() {
+            assert_eq!(unwrap_ok_tuple(&r), &Term::int(4));
+        } else {
+            assert_not_printable(&r, "wcswidth(\"Hi中\") under C locale");
+        }
     }
 
     #[test]

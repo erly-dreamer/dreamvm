@@ -159,6 +159,16 @@ if SCEN == "history":
 elif SCEN == "cursordel":
     seq = [b"a", b"b", b"c", b"d", b"e", b"\x01", b"\x04"]
     cleanup = b"\x05\x0b"   # Ctrl-E (end) then Ctrl-K (kill to EOL)
+elif SCEN == "widechar":
+    # Exercise both non-ASCII column widths in one line, then Ctrl-A (home) and
+    # Ctrl-E (end) so the cursor-move redraw depends on the total column count:
+    #   - U+4E2D CJK (UTF-8 e4 b8 ad) is TWO columns (wide)
+    #   - U+0301 combining acute (UTF-8 cc 81) is ZERO columns: it stacks on the
+    #     preceding 'e'
+    # The old coarse table got the combining mark wrong (counted it as 1), so
+    # this redraw discriminates the libc `wcwidth(3)` fix end-to-end.
+    seq = [b"a", b"\xe4\xb8\xad", b"e", b"\xcc\x81", b"b", b"\x01", b"\x05"]
+    cleanup = b"\x05\x0b"   # Ctrl-E (end) then Ctrl-K (kill to EOL)
 else:
     sys.stderr.write("BAD_SCENARIO\n"); kill(); sys.exit(3)
 out = b""
@@ -208,6 +218,12 @@ fn capture_edits(
         .env("PATH", pinned_path())
         .env("RUST_LOG", "off")
         .env("DREAM_SCHEDULERS", "1")
+        // Pin a generated UTF-8 locale for BOTH VMs so `setlocale(LC_CTYPE,"")`
+        // resolves identically (the inherited LANG may name an ungenerated
+        // locale that silently falls back to "C"). With UTF-8 active, libc
+        // `wcwidth` reports wide chars as 2 columns -- the path the widechar
+        // scenario exercises. ASCII scenarios are locale-invariant.
+        .env("LC_ALL", "C.utf8")
         .env("SCENARIO", scenario)
         .output()
         .expect("spawn pty driver");
@@ -278,6 +294,16 @@ fn history_recall_ctrl_p_matches_otp() {
 #[test]
 fn cursor_home_delete_forward_matches_otp() {
     assert_edits_match("cursordel", "curdel");
+}
+
+/// WIDE CHARACTER COLUMN MATH: type `a` `中` `b`, then Ctrl-A (home) and Ctrl-E
+/// (end). The cursor-move redraw must treat the CJK `中` as TWO columns -- this
+/// is the `prim_tty:wcwidth/1` -> libc `wcwidth(3)` path. Asserts DREAM's
+/// wide-aware cursor redraw is byte-identical to C BEAM (both call the same host
+/// `wcwidth` in the pinned `C.utf8` locale).
+#[test]
+fn wide_char_cursor_columns_match_otp() {
+    assert_edits_match("widechar", "wide");
 }
 
 /// Render a hex edit stream as the byte string it decodes to, for legible diff

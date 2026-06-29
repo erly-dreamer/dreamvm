@@ -720,6 +720,26 @@ perf-unsafe (ADR 0009). Inflate and one-shot `compress`/`uncompress`/`zip`/`unzi
 `gzip` stay on safe flate2. Differential: `tests/zlib_deflate_params_oracle.rs`
 (byte-exact vs OTP 29.0.1 across the param change).
 
+## Necessary-FFI: libc `wcwidth(3)` (`src/wcwidth_ffi.rs`, ADR 0021)
+
+The second audited `#[allow(unsafe_code)]` module, `wcwidth_ffi`, calls the host
+libc `wcwidth(3)` (via a one-line `extern "C"` -- the `libc` crate omits the
+prototype) for the `prim_tty:wcwidth/1` BIF (and the `wcswidth/1` sum). OTP's
+`prim_tty_nif.c::wcwidth_nif` calls the SYSTEM libc `wcwidth`, so REPL column
+math comes from the host's glibc tables; matching the SAME host's C BEAM byte-
+for-byte requires calling the SAME function. No safe wrapper exists (`std` /
+`socket2` / `rustix` expose nothing for `wcwidth`), and the `unicode-width` crate
+(UAX#11) is NOT a substitute: it disagrees with host glibc on regional-indicator
+`U+1F1E6` and heavy-heart `U+2764` (width 1 in glibc, not in `unicode-width`).
+The module also runs `setlocale(LC_CTYPE, "")` once (guarded by `Once`) before
+the first lookup, mirroring OTP's `setlocale_nif`, so the locale -- and therefore
+the widths -- match the host's C BEAM in every locale regime (UTF-8 host: wide /
+combining tables; a "C"-locale host: not_printable for non-ASCII, which C BEAM
+also returns). Necessary-FFI unsafe per ADR 0021, NOT perf-unsafe (ADR 0009).
+Differential: in-module `wcwidth_matches_host_libc_tables` (host-libc-faithful
+widths, regime-aware) + `tests/dream_erl_lineedit_diff.rs::wide_char_cursor_columns_match_otp`
+(end-to-end pty redraw byte-match vs OTP 29.0.1 for a wide + combining line).
+
 ## Dependencies
 
 - `dreamvm-atom-table` (workspace dep, added F1). `AtomTable` used in

@@ -937,26 +937,17 @@ Items the design deliberately does NOT own (kept here):
   byte-exact vs OTP over a real pty (which also guards terminfo `tigetstr`/`tputs` +
   `wcwidth` column math against drift): ctrl-C break, TAB completion/listing, edit
   chords (Ctrl-P history + Ctrl-A/Ctrl-D cursor), job control (`^G` multi-shell
-  start/list/connect + SIGWINCH rewrap + SIGSTOP/SIGCONT resume), ONLCR, smoke. OPEN:
-  (1) coarse `wcwidth` tables (ASCII + common CJK only; emoji/combining columns
-  wrong) -- v0.6-IN: implement the libc `wcwidth` FFI (scope discipline #2 + ADR
-  0021). The byte-correct path is already established: OTP's `wcwidth_nif` calls the
-  SYSTEM libc `wcwidth(wc)` (host-glibc tables) and `npwcwidth` layers
-  `unicode_util:is_wide/1` on top, so to match the SAME HOST's C BEAM, DREAM's
-  `wcwidth` BIF must return what host libc returns -- NOT the `unicode-width` crate
-  (UAX#11), which was verified on glibc 2.43 to disagree (regional-indicator
-  U+1F1E6 and heavy-heart U+2764 are width 1 in libc but not in `unicode-width`).
-  So `unicode-width` is the wrong remedy; the right one is a thin libc `wcwidth`
-  FFI gated under ADR 0021 (necessary-FFI: no safe wrapper, module-isolated). The
-  only observable surface is the live REPL column math (cursor placement), guarded
-  by the pty harness `dream_erl_lineedit_diff.rs`. (The raw `prim_tty:wcwidth/1`
-  BIF itself is not a headless differential -- OTP's stub raises `undef` until the
-  tty NIF loads, DREAM must answer always -- so the FFI is validated through the
-  pty column math, not a bare-BIF diff.) (2) `prim_tty:wcswidth/1`
-  arg-shape differs from OTP (codepoint-int list vs OTP's 4-byte-LE wchar_t
-  binary) -- off all boot paths; fixing it breaks DREAM callers, deferred. (The
-  literal Ctrl-Z keystroke can't be driven under a headless orphaned-pgrp pty --
-  a kernel rule, not a DREAM gap; manual-verified.)
+  start/list/connect + SIGWINCH rewrap + SIGSTOP/SIGCONT resume), ONLCR, smoke,
+  wide + combining column math (the libc `wcwidth(3)` FFI under ADR 0021,
+  `src/wcwidth_ffi.rs` with a `Once`-guarded `setlocale(LC_CTYPE,"")` mirroring
+  OTP's `setlocale_nif`, makes column math byte-match the SAME host's C BEAM glibc
+  tables in every locale regime; guarded by
+  `dream_erl_lineedit_diff.rs::wide_char_cursor_columns_match_otp` + the
+  regime-aware unit oracle `wcwidth_matches_host_libc_tables`). OPEN (residual):
+  `prim_tty:wcswidth/1` arg-shape differs from OTP (codepoint-int list vs OTP's
+  4-byte-LE wchar_t binary) -- off all boot paths; fixing it breaks DREAM callers,
+  deferred. (The literal Ctrl-Z keystroke can't be driven under a headless
+  orphaned-pgrp pty -- a kernel rule, not a DREAM gap; manual-verified.)
 - **ERTS break-menu (Ctrl+C) -- residuals after the state-key landing.** The
   state-access keys `l`/`i`/`p`/`d`/`D` now render live DREAM state in the OTP
   `break.c` layout via the VM-introspection seam (`SubstrateQuery::BreakInfo` ->
@@ -982,8 +973,8 @@ Items the design deliberately does NOT own (kept here):
   restores it on shell exit / VM halt. Scope: AUDIT every VM exit path (normal
   `halt`/`init:stop`, break `a`-abort, SIGINT/SIGTERM, escript end, panic/crash)
   and restore the original tty mode on each -- a single RAII/atexit-style guard
-  installed at `tty_init` is the clean shape. Lives in `prim_tty.rs`; SEQUENCE
-  AFTER the wcwidth FFI lands (same file). Validate with a pty harness asserting
+  installed at `tty_init` is the clean shape. Lives in `prim_tty.rs` -- now
+  UNBLOCKED (the wcwidth FFI has landed). Validate with a pty harness asserting
   `ECHO` is back on after each exit path. Related: the break-menu input sweep
   (above) -- Ctrl+C/Ctrl+D/EOF should exit like OTP, currently ignored.
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity.

@@ -41,6 +41,13 @@ flate2 = { workspace = true }
 # feature-unification yields ONE libz-sys build == the zlib flate2 already
 # links == OTP-byte-identical.
 libz-sys = { version = "1", default-features = false }
+# libc: host `wcwidth(3)` + `setlocale(LC_CTYPE, "")` for the `prim_tty:wcwidth/1`
+# BIF, used ONLY by `wcwidth_ffi.rs`. OTP's `wcwidth_nif` calls the system libc
+# `wcwidth` so column math matches the host's glibc tables; no safe Rust wrapper
+# exposes `wcwidth(3)`. Necessary-FFI unsafe per ADR 0021 (one audited module
+# behind `#[allow(unsafe_code)]`), NOT perf-unsafe (ADR 0009). Mirrors
+# `dreamvm-bif-inet`'s `raw_sockopt.rs` libc pattern.
+libc = "0.2"
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

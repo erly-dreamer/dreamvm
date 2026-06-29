@@ -1,12 +1,16 @@
 //! `dreamvm-bif-erlang`: `erlang:` module BIFs, v0.2.
 // Safe Rust is the default. The workspace forbids `unsafe`; this crate downgrades
-// that to `unsafe_code = "deny"` (in `Cargo.toml`) so exactly ONE audited module
-// -- `zlib_deflate_ffi` -- can open it with a narrow `#[allow(unsafe_code)]`.
-// That module wraps libz-sys's `z_stream` for `zlib:deflateParams/3` mid-stream
-// continuity, the ONLY way to match OTP's live `deflateParams` (no safe wrapper
-// exists; the C zlib backend errors and the pure-Rust zlib-rs backend is not
-// byte-identical to OTP). This is necessary-FFI unsafe per ADR 0021, NOT
-// perf-unsafe (ADR 0009). No `unsafe` appears anywhere else in the crate.
+// that to `unsafe_code = "deny"` (in `Cargo.toml`) so two audited modules can each
+// open it with a narrow `#[allow(unsafe_code)]`:
+// - `zlib_deflate_ffi` wraps libz-sys's `z_stream` for `zlib:deflateParams/3`
+//   mid-stream continuity, the ONLY way to match OTP's live `deflateParams` (no
+//   safe wrapper exists; the C zlib backend errors and the pure-Rust zlib-rs
+//   backend is not byte-identical to OTP).
+// - `wcwidth_ffi` calls the host libc `wcwidth(3)` for `prim_tty:wcwidth/1` so
+//   REPL column math matches the same host's C BEAM glibc tables (no safe wrapper
+//   exists; `unicode-width`'s UAX#11 disagrees with glibc).
+// Both are necessary-FFI unsafe per ADR 0021, NOT perf-unsafe (ADR 0009). No
+// `unsafe` appears anywhere else in the crate.
 //!
 //! ## What this crate is
 //!
@@ -83,6 +87,7 @@ pub mod trace;
 mod type_tests;
 mod unicode;
 pub mod vm_registries;
+mod wcwidth_ffi;
 mod zlib_deflate_ffi;
 mod zlib_mod;
 
