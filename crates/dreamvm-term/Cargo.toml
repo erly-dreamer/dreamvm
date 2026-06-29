@@ -54,6 +54,14 @@ criterion = { workspace = true }
 name = "term_copy"
 harness = false
 
+# Map point-lookup + single-key insert cost across the flat-vs-HAMT boundary
+# (the large-map / Phoenix.Presence lever): documents that crossing the
+# 32-entry `MAP_SMALL_MAP_LIMIT` promotes flat -> HAMT and keeps insert off the
+# O(n) flat-shift cliff.
+[[bench]]
+name = "map_ops"
+harness = false
+
 # Narrow-Term N3 (ADR 0013 section 4): the workspace default is
 # `unsafe_code = "forbid"`. This crate cannot inherit `[lints] workspace =
 # true` and also override `unsafe_code`, so it inlines the workspace rust
