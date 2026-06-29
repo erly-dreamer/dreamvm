@@ -59,7 +59,15 @@ fn boot_apply_failure_exits_cleanly_without_tokio_panic_or_raw_tuple() {
     // boot-apply, so the trigger just has to be truly missing.
     let mut cmd = Command::new(dream_bin());
     cmd.arg("erl")
-        .args(["-noshell", "-s", "no_such_module_xyz", "start", "-s", "init", "stop"])
+        .args([
+            "-noshell",
+            "-s",
+            "no_such_module_xyz",
+            "start",
+            "-s",
+            "init",
+            "stop",
+        ])
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
 
