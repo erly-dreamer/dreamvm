@@ -2141,9 +2141,28 @@ not work items. (Dispatch / worktree / integration lessons live in
 The embedded-OTP single binary (`dreamvm`, feature `embedded-otp` default-on)
 is shipped. Open follow-ups:
 
-- **Elixir's own `.beam` is NOT embedded** (the elixir/iex/mix symlinks dispatch
-  but Elixir stdlib is not self-contained). Follow-on: embed Elixir's beam for
-  full `mix`/`iex` self-containment (Daniel scoped v0.6 to "OTP erlang code").
+- **Embed Elixir's `.beam` -- v0.6-IN (scope confirmed 2026-06-29).** Mirror the
+  `embedded-otp` mechanism for Elixir so `elixir`/`iex`/`mix` are self-contained
+  (today the symlinks dispatch but the Elixir stdlib must be found on disk). Add an
+  `embedded-elixir` Cargo feature (default-on) + a `DREAM_EMBED_ELIXIR_ROOT` build
+  override, packing Elixir's installed `lib/*/ebin` (elixir, eex, ex_unit, iex,
+  logger, mix) + priv into the binary via `build.rs` -- reusing the OTP packer's
+  machinery (the self-invalidating pack stamp + the embedded-version-vs-`mise.toml`
+  guard that fails the build on drift). Boot resolves Elixir modules from the
+  embedded blob exactly as it does OTP. Elixir is pinned in `mise.toml`
+  (1.20.0-rc.6-otp-29), so the guard catches drift the same way. The
+  `EmbeddedOtp` cached-`ZipArchive` lookup path (the 12s->0.7s cold-boot fix)
+  should be shared, not duplicated, so an Elixir-heavy boot does not re-parse a
+  second central directory per module.
+- **Gleam embedding -- NOT the same shape (declined, with reasoning).** Unlike OTP
+  and Elixir, Gleam has no system-installed runtime stdlib for DREAM to bundle: the
+  `gleam` compiler is an external Rust binary, and a compiled Gleam program vendors
+  `gleam_stdlib` (a hex dep) into its OWN build output as plain `.beam` that runs on
+  bare OTP. DREAM already runs Gleam-compiled `.beam` (it is just BEAM bytecode), so
+  there is nothing VM-level to embed analogous to the OTP/Elixir stdlib. The only
+  conceivable analog -- bundling `gleam_stdlib.beam` -- is a per-project dependency,
+  not a system runtime, so it does not belong in the binary. Revisit only if a
+  concrete "run a Gleam build with zero on-disk deps" need appears.
 - **epp `-include_lib` materializes headers to a TEMP FILE** (epp opens non-raw,
   needs a `file_io_server` device, not a raw fd). Works, but a smell: per-include
   temp-file write + cleanup-on-kill risk. Follow-up: a proper in-memory
