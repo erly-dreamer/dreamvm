@@ -293,8 +293,16 @@ socket migration (`dreamvm-sched.md`), not the JIT.
   daemon compute path's `steal_on` returns to `n > 1`). The migration MECHANISM is
   intact and exercised by its harnesses (`steal_on_idle`, `migration_handoff`,
   `fairness_redistribution_oracle`) via explicit `set_steal_enabled(true)`; only
-  the production default is off. ADR-0022 is plausibly v0.6-able; the bridge holds
-  v0.6 either way.
+  the production default is off. DECISION (2026-06-29): the ADR-0022 decoupled
+  build is DEFERRED to early-v0.7 -- the bridge makes v0.6 CORRECT, and the build's
+  payoff (re-enabling work-stealing safely) only buys back compute-parallel
+  SCALING, which is dispatch-cliff/JIT-bound = v0.7-perf-territory; so it is the
+  right v0.7 enabler, not a v0.6 requirement. Scoped bounded (~3-6 days, loom-proven
+  70%->85% on the risky `ingest()` fold/save_ptr-under-concurrent-enqueue invariant;
+  full plan + size in `docs/design/decoupled-delivery-plan.md`, loom harness
+  `crates/dreamvm-resources/tests/loom_decoupled_inbox.rs`). When it lands, also fold
+  in the `port_close` `deliver_port_exit_signal` seq_trace-faithful sibling (reserved
+  `dreamvm-process`).
 - **Mid-run preemption (JIT only).** The *interpreter* preempts at
   function boundaries (`LatencyPolicy::should_yield(fcalls <= 0)` ->
   `InterpError::Yielded`); the gap is **JIT Tier 1**, which does not
@@ -671,6 +679,11 @@ remaining work items.
        io_server), but the dist branch BLOCKS on a synchronous
        `gen_server:call(OriginProcess, {starting,node()})` whose reply must arrive
        over the dist receive loop -- which is not running yet at L2501.
+    NOTE: gap (A) is a BROADER v0.6-IN distribution-parity hole, not peer-only -- a
+    `dream` node cannot DIAL another FROM BEAM (`net_adm:ping`=`pang`; libcluster's
+    epmd strategy + `:rpc` to an undialed node trip the same wall; the mesh only
+    ever forms via the Rust seed-dial / reconnect sweep). IN FLIGHT 2026-06-29: the
+    `connectnode` lane is implementing (A).
     PLAN (a dedicated B1-follow-on substrate lane, NOT a bounded conflict-safe cli
     fix): (A) wire BEAM-triggered outbound connect -- implement
     `net_kernel:connect_node/1` (the `{connect, ...}` host clause / auto-connect
@@ -1442,10 +1455,14 @@ could not touch); each carries its OTP citation, fix location, and decision inli
 
 ### BEAM-compat divergences (v0.6-IN)
 
-- **Workspace Cargo version is stale (0.4.0).** Leaks into
-  `system_version`, the CLI boot/daemon banners, and the CBOR crashdump
-  header. Bump `Cargo.toml workspace.package.version` when v0.6
-  versioning is decided; the strings self-heal.
+- **Workspace Cargo version is stale (0.4.0) -- label DECIDED `0.6.0-dev`, NOT YET
+  APPLIED.** Leaks into `system_version`, the CLI boot/daemon banners, and the CBOR
+  crashdump header (ships "DREAM 0.4.0" today; vanity, decoupled from
+  `otp_release="29"`). Decision (2026-06-29): bump
+  `Cargo.toml workspace.package.version -> "0.6.0-dev"` (the honest in-progress
+  pre-1.0 label; flip to `0.6.0` at the v0.6 tag, `1.0.0` after soak). TODO: apply
+  it (full rebuild + workspace; watch the `dream_erl_smoke` banner test); the
+  strings self-heal.
 - **pg per-scope host isolation -- cross-node multi-scope routing.** Single-node
   per-scope BIF dispatch is wired (each `dreamvm-bif-pg::host_dispatch` `bif_*`
   routes to the named scope via the `*_in` host methods; `subscriber_map` records
