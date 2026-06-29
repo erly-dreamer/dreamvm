@@ -407,6 +407,20 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
+**escript / `-eval` boot-tail stacktrace fidelity (BEAM-compat).** A caught
+stacktrace in an escript / `-eval` bottomed out at DREAM's internal
+`{dreamvm_boot_driver,handle_apply,3}` / `eval_script` (and an extra
+`{erl_eval,do_eval_str,1}` on `-eval`) where OTP shows `{init,start_it,1,[]}` /
+`{init,start_em,1,[]}` / `{init,do_boot,3,[]}` (`erts/preloaded/src/init.erl`).
+Fix: `rewrite_boot_driver_tail` at the `build_stacktrace_term` seam substitutes
+the faithful `init` tail when a boot-rooted process's frame vector bottoms out at
+the driver tail (spawned/`proc_lib` processes untouched; serves both a caught
+`Stack` and `current_stacktrace`). Two real differentials
+(`dream_escript_boot_tail_stacktrace_matches_otp`,
+`dream_erl_eval_boot_tail_stacktrace_matches_c_beam`) byte-match OTP; RED->GREEN
+on a force-fresh binary; the undef differential (same seam) unregressed; gate 0,
+workspace FAILED=0 (615).
+
 **Tail-call `undef` stacktrace omits the tail-caller frame (BEAM-compat).** A
 tail call to an undefined function (`call_ext_only`/`call_fun_last`/apply-last)
 reuses the caller's CP, so by the time the missing callee raises `undef` the
