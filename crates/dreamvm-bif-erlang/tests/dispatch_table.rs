@@ -291,6 +291,12 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "inet_udp"
                     | "prim_inet"
                     | "string"
+                    // v0.6 BEAM-triggered outbound connect: dreamvm_dist:connect_node/1
+                    // is the DREAM-internal primitive the net_kernel surrogate
+                    // (`dreamvm_net_kernel.erl`) routes `net_kernel:connect_node/1`
+                    // through -- it enqueues the dial for the daemon serve loop and
+                    // traps until it resolves. See `crate::lifecycle`.
+                    | "dreamvm_dist"
             ),
             "unexpected module on entry {}:{}/{}",
             entry.module,

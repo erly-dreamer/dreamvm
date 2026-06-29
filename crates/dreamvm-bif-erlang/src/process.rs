@@ -1071,7 +1071,21 @@ fn bif_send_3(
     // OTP source: `erts/emulator/beam/erl_message.c` `erts_send_message` +
     // `erts/emulator/beam/bif.c:2526` `do_send` (`SEND_NOCONNECT` arm).
     if noconnect && send_target_unconnected_remote(&to, table) {
-        return Ok(cached_atom!("noconnect"));
+        // OTP's `[noconnect]` does not AUTO-connect, but it DOES buffer onto a
+        // connection that is already being set up (PENDING) rather than drop.
+        // `gen:call` relies on this: it monitors `{Name, Node}` (which triggers
+        // the connect, marking the node pending) then sends `[noconnect]`,
+        // expecting the message to ride the pending connection. So if an
+        // auto-connect to the target node is in flight, fall through to
+        // `deliver_send` (which queues a `pending_dist_sends` entry the daemon
+        // flushes once the dial completes); only short-circuit to the atom
+        // `noconnect` when no connection is pending. This is the leg that makes
+        // `net_adm:ping/1` round-trip the `{is_auth, _}` call. OTP source:
+        // `erts/emulator/beam/erl_message.c` `erts_send_message` (the
+        // `ERTS_DSP_NO_LOCK` / pending-connection buffer path).
+        if !send_target_connect_pending(&to) {
+            return Ok(cached_atom!("noconnect"));
+        }
     }
 
     // Perform the send via the shared resolver (mirrors bif_send/2 logic,
@@ -1106,6 +1120,26 @@ fn send_target_unconnected_remote(to: &Term, table: &ProcessTable) -> bool {
         return false;
     }
     !crate::lifecycle::is_node_connected_bif(node_str)
+}
+
+/// Whether `to`'s target node has an auto-connect in flight -- the condition
+/// under which an `erlang:send/3 [noconnect]` to an otherwise-unconnected remote
+/// BUFFERS (queues a pending dist send) rather than returning the atom
+/// `noconnect`, matching OTP's `[noconnect]`-on-a-pending-connection semantics.
+///
+/// Same target shapes as [`send_target_unconnected_remote`]; consults the
+/// BIF-layer pending-auto-connect set (set by the monitor auto-connect hook).
+fn send_target_connect_pending(to: &Term) -> bool {
+    let node_atom = match to.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
+            ReprView::Atom(a) => a.atom().clone(),
+            _ => return false,
+        },
+        ReprView::Pid(p) => p.inner().node().clone(),
+        ReprView::Port(p) => p.inner().node().clone(),
+        _ => return false,
+    };
+    crate::lifecycle::is_connect_pending(node_atom.as_str())
 }
 
 /// Parse the `erlang:send/3` options list into `(noconnect, nosuspend)`.
@@ -3508,6 +3542,19 @@ fn monitor_setup(
                     caller_proc
                         .name_monitors_out
                         .insert(mref.clone(), (name_idx.clone(), node_idx.clone()));
+                }
+                // Auto-connect: monitoring `{Name, Node}` on a not-yet-connected
+                // node TRIGGERS the connection in OTP (`erts_monitor` ->
+                // `erts_dsig_prepare` initiates setup). DREAM's dist transport
+                // lives at layer 9, so enqueue the dial for the daemon serve loop
+                // (it dials BEFORE flushing this PendingDistMonitor, so the
+                // monitor rides a live link). This is the `gen:call({Name, Node},
+                // ...)` connect leg `net_adm:ping/1` depends on. Marking the node
+                // pending also lets the gen:call's subsequent `[noconnect]` send
+                // BUFFER onto the pending connection rather than drop (OTP's
+                // `[noconnect]`-on-a-pending-connection semantics).
+                if !crate::lifecycle::is_node_connected_bif(node_atom.as_str()) {
+                    crate::lifecycle::enqueue_auto_connect(node_atom.as_str());
                 }
                 return Ok(term_ref);
             }

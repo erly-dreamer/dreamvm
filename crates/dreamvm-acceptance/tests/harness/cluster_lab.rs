@@ -347,6 +347,13 @@ pub struct NodeSpec {
     /// dir (e.g. `MNESIA_DIST_BASE` for the distributed-mnesia probe). Empty by
     /// default.
     pub env: Vec<(String, String)>,
+    /// When `true`, this node is booted with NO `[cluster] seed_nodes` -- it does
+    /// not dial any peer at boot and forms no auto-mesh. Used by the
+    /// BEAM-triggered-connect differential, where the test wants the nodes
+    /// ISOLATED until a `net_kernel:connect_node` / `net_adm:ping` from inside the
+    /// VM establishes the link. `false` (the default) keeps the seed-each-other
+    /// mesh behaviour every other shape relies on.
+    pub no_seed: bool,
 }
 
 impl NodeSpec {
@@ -362,6 +369,7 @@ impl NodeSpec {
             epmd_mode: "auto".to_owned(),
             start_delay: Duration::ZERO,
             env: Vec::new(),
+            no_seed: false,
         }
     }
 
@@ -384,6 +392,7 @@ impl NodeSpec {
             epmd_mode: "auto".to_owned(),
             start_delay: Duration::ZERO,
             env: Vec::new(),
+            no_seed: false,
         }
     }
 
@@ -426,6 +435,15 @@ impl NodeSpec {
     /// EPMD-owning predecessor binds the shared port first.
     pub fn after(mut self, delay: Duration) -> Self {
         self.start_delay = delay;
+        self
+    }
+
+    /// Boot this node with NO seed nodes (no auto-mesh). When every node in a
+    /// cluster is `isolated`, the daemons share an EPMD but never dial each
+    /// other, so a peer link forms ONLY when a BEAM process inside the VM
+    /// triggers it (`net_kernel:connect_node` / `net_adm:ping` / auto-connect).
+    pub fn isolated(mut self) -> Self {
+        self.no_seed = true;
         self
     }
 }
@@ -542,12 +560,20 @@ impl ClusterLab {
                     let mut code_paths = otp_ebins.clone();
                     code_paths.extend(spec.extra_ebins.iter().cloned());
 
-                    // Seed the daemon at every OTHER DREAM daemon so the mesh forms.
-                    let seeds: Vec<String> = dream_names
-                        .iter()
-                        .filter(|n| n.as_str() != spec.name)
-                        .cloned()
-                        .collect();
+                    // Seed the daemon at every OTHER DREAM daemon so the mesh
+                    // forms -- unless this node is `isolated`, in which case it
+                    // boots with NO seeds and dials no one (the
+                    // BEAM-triggered-connect differential wants the nodes apart
+                    // until the VM itself establishes the link).
+                    let seeds: Vec<String> = if spec.no_seed {
+                        Vec::new()
+                    } else {
+                        dream_names
+                            .iter()
+                            .filter(|n| n.as_str() != spec.name)
+                            .cloned()
+                            .collect()
+                    };
 
                     // Pin the dist port in the toml so a `restart` re-registers
                     // identically (R6 takeover restarts the same node).

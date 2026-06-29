@@ -7412,6 +7412,16 @@ async fn run_until_signal(
             accept_task = Some(tokio::spawn(acceptor.accept()));
         }
 
+        // 3a-pre. BEAM-triggered outbound connect (net_kernel:connect_node/1 +
+        //     the gen:call auto-connect leg). The BIF layer cannot reach the
+        //     node, so it parks the dial on the connect queue; we drain + dial
+        //     here BEFORE the send/monitor flush so a connection a
+        //     `connect_node` / `gen:call` just triggered is UP before the
+        //     buffered `[noconnect]` send + the monitor flush ride it -- OTP's
+        //     "the monitor sets up the connection, then the message rides it"
+        //     ordering.
+        drain_beam_connect_requests(node).await;
+
         // 3a. Flush any outbound dist sends accumulated by `bif_send` /
         //     `bif_send_3` for remote pids or `{Name, Node}` targets. The
         //     BIF body cannot reach the node (it only sees `&mut
@@ -7871,6 +7881,10 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
 
     let node = &mut dist.node;
 
+    // BEAM-triggered outbound connect, BEFORE the send/monitor flush (same
+    // ordering rationale as run_until_signal).
+    drain_beam_connect_requests(node).await;
+
     // Flush outbound dist work parked by the BIF layer. KEEP this order: the
     // spawn-reply-before-link-exit ordering is load-bearing (see run_until_signal).
     flush_pending_dist_sends(node, scheduler).await;
@@ -8227,6 +8241,54 @@ fn halt_from_break(code: i32) -> ! {
     // from the break menu strand the terminal in raw mode.
     dreamvm_bif_erlang::prim_tty::force_restore_tty();
     std::process::exit(code);
+}
+
+/// Drain BEAM-triggered connect requests and dial each via `DreamNode::connect`.
+///
+/// The serve-loop half of the `net_kernel:connect_node/1` + auto-connect bridge
+/// (the inbound twin of `drain_disconnect_requests`). The BIF layer (the
+/// `dreamvm_dist:connect_node` trap + the monitor auto-connect hook) cannot
+/// reach the node at layer 9, so it parks a [`dreamvm_bif_erlang::ConnectReq`]
+/// on the connect queue. Here we drain it, dial each peer not already in the
+/// pool, and -- for an explicit `connect_node` request -- answer its one-shot
+/// reply with `true` (connected, or already connected) or `false` (dial
+/// failed), which the trapped BIF resolves to `net_kernel:connect_node`'s
+/// boolean. An auto-connect request (no reply) just establishes the link so the
+/// buffered `gen:call` send + the monitor flush that follow ride it.
+///
+/// Always clears the node from the pending-auto-connect set so a later
+/// `[noconnect]` send stops buffering once the dial resolves.
+///
+/// OTP source: `lib/kernel/src/net_kernel.erl` `setup/5` (the dial the
+/// `{connect, _, Node}` handle_call drives).
+async fn drain_beam_connect_requests(node: &mut DreamNode) {
+    for req in dreamvm_bif_erlang::drain_connect_requests() {
+        let connected = if node.is_connected(&req.node) {
+            true
+        } else {
+            match node.connect(&req.node).await {
+                Ok(()) => {
+                    daemon_note!("dreamvm daemon: BEAM-triggered connect to {}", req.node);
+                    true
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        peer = %req.node,
+                        err = %e,
+                        "daemon: BEAM-triggered connect dial failed"
+                    );
+                    false
+                }
+            }
+        };
+        // Stop buffering `[noconnect]` sends to this node now the dial resolved.
+        dreamvm_bif_erlang::clear_connect_pending(&req.node);
+        if let Some(reply) = req.reply {
+            // A dropped receiver means the caller (the trapped BIF) already gave
+            // up; ignore. The reply is the `connect_node/1` boolean.
+            let _ = reply.send(connected);
+        }
+    }
 }
 
 /// Drain `pending_dist_sends` accumulated by `bif_send` / `bif_send_3` and
