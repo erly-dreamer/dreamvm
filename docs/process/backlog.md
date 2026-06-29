@@ -745,20 +745,15 @@ Remaining residuals from the data-structure / encoding differential sweep:
 ## pg (Phoenix.PubSub / Phoenix.Tracker substrate)
 
 - **pg dist-acceptor-wire oracle (deferred-with-reason, NOT a behavioural gap).**
-  Both prior pg residuals were investigated 2026-06-28 and are groom-only: pg
-  runs as REAL OTP `pg.beam` bytecode in DREAM (the native `PgHostBifDispatch`
-  is deliberately UNWIRED), so the `Signal::Down` native cleanup entry was STALE
-  -- the observable behaviour (member-death `{Ref,leave,...}` notify,
-  subscriber-death without wedging the scope) is already byte-identical to OTP
-  29.0.1, and wiring the native intercept would SHADOW working bytecode (see
-  [[project_pg_demonitor_flush_already_bytecode]] + the demonitor-flush diff).
-  The remaining item is only a FORMALIZED oracle for the native `PgHost` dist
-  acceptor -- a Z3 scope boundary (`docs/crates/dreamvm-bif-pg.md:209-213`)
-  deferred behind C5 (TLS dist) + D3 (canary/rollback). Real cross-node pg wire
-  behaviour is already covered without it: `pg_cross_node_convergence` (two real
-  DreamNodes over real dist, both directions + leave-propagation), `pg_host_wiring`,
-  and the 3-node Phoenix.PubSub + Presence acceptance. Promote only if the native
-  substrate path is revived; otherwise retire with it.
+  A FORMALIZED oracle for the native `PgHost` dist acceptor -- a Z3 scope boundary
+  (`docs/crates/dreamvm-bif-pg.md:209-213`) deferred behind C5 (TLS dist) + D3
+  (canary/rollback). Real cross-node pg wire behaviour is already covered without it
+  (`pg_cross_node_convergence` -- two real DreamNodes over real dist, both directions
+  + leave-propagation; `pg_host_wiring`; the 3-node Phoenix.PubSub + Presence
+  acceptance), and pg runs as REAL `pg.beam` bytecode with the native
+  `PgHostBifDispatch` deliberately UNWIRED (wiring the native intercept would SHADOW
+  working bytecode -- see [[project_pg_demonitor_flush_already_bytecode]]). Promote
+  only if the native substrate path is revived; otherwise retire with it.
 ## Compat-binary tree
 
 > **DECIDED -- see `docs/design/compat-binary-tree.md`.** That design
@@ -816,12 +811,6 @@ Items the design deliberately does NOT own (kept here):
   mode (Ctrl-C handler shape fixed at v0.5; wiring requires SIGINT
   handler install at daemon startup, and `+Bi`/`+Bd`/`+Bc` are only
   observable via a live pty -- do not destabilise the v0.5 handler).
-  (`+W` was previously mis-listed here as a "port/driver warning knob";
-  it is in fact the `error_logger` warning-map flag and is now WIRED:
-  `+W w|i|e` -> `error_logger:warning_map/0` returns `warning|info|error`,
-  byte-matching OTP 29.0.1, guarded by `dream_warning_map_flag_diff.rs`.
-  Source of truth: `erl_init.c::erl_start` `case 'W'` ->
-  `erts_error_logger_warnings`; `erl_bif_info.c::error_logger_warning_map_0`.)
 - **`.erlang` startup file** (#101) -- the `.boot`-script path works
   (script ends with `{apply,{c,erlangrc,[]}}`); the lazy-load path
   (no `--boot`) is blocked on Chain C eager-stdlib: stdlib not preloaded,
@@ -1292,11 +1281,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   `system_version`, the CLI boot/daemon banners, and the CBOR crashdump
   header. Bump `Cargo.toml workspace.package.version` when v0.6
   versioning is decided; the strings self-heal.
-- **Distributed-spawn name/alias exit 2-node daemon differential.** Add a live
-  `erl -name` peer doing `exit({global,Name},R)` / `exit(Alias,R)` / `demonitor`
-  into a DREAM `-sname` daemon, asserting DREAM matches C BEAM (needs the
-  `TEST_ERL_SNAME`-gated harness shape). The live-path name/alias exit resolution +
-  monitor arm are covered by drain/collect-level unit tests only.
 - **pg per-scope host isolation -- cross-node multi-scope routing.** Single-node
   per-scope BIF dispatch is wired (each `dreamvm-bif-pg::host_dispatch` `bif_*`
   routes to the named scope via the `*_in` host methods; `subscriber_map` records
