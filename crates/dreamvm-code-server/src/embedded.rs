@@ -47,6 +47,18 @@ use std::sync::Arc;
 /// filesystem.
 pub const EMBEDDED_OTP_ROOT: &str = "/__dream_embedded_otp__";
 
+/// The sentinel virtual root for the embedded Elixir set.
+///
+/// Elixir ships as a set of OTP applications (`elixir`, `eex`, `ex_unit`,
+/// `iex`, `logger`, `mix`) under `<install>/lib/<app>/ebin` -- the exact same
+/// layout as OTP's own `lib/`. The embedded Elixir blob therefore reuses
+/// [`EmbeddedOtp`] verbatim, distinguished only by this root: code-path entries
+/// and `-elixir_root`-expanded paths that begin with this prefix are served
+/// from the embedded Elixir ZIP. Kept disjoint from [`EMBEDDED_OTP_ROOT`] so a
+/// single [`CodePath`](crate::CodePath) can register both blobs and route each
+/// virtual path to the archive that owns it.
+pub const EMBEDDED_ELIXIR_ROOT: &str = "/__dream_embedded_elixir__";
+
 /// Owns an `Arc` clone of the blob so the cached [`zip::ZipArchive`] is not
 /// self-referential (it would otherwise borrow `EmbeddedOtp::blob`). Derefs to
 /// the byte slice, satisfying `Cursor`'s `AsRef<[u8]>` bound.
@@ -68,6 +80,11 @@ type CachedArchive = zip::ZipArchive<Cursor<BlobBytes>>;
 /// [`EmbeddedOtp::from_zip_bytes`].
 #[derive(Clone)]
 pub struct EmbeddedOtp {
+    /// The virtual root this archive answers to (one of [`EMBEDDED_OTP_ROOT`]
+    /// or [`EMBEDDED_ELIXIR_ROOT`]). A path is "owned" by this archive only when
+    /// it lives under this prefix; the prefix is stripped to form the in-archive
+    /// entry key. Lets one type back both the embedded OTP and Elixir blobs.
+    root: &'static str,
     /// The deflate ZIP blob: entries keyed by path-relative-to-OTP-root.
     blob: Arc<std::borrow::Cow<'static, [u8]>>,
     /// The ZIP central directory, parsed ONCE and shared across clones.
@@ -112,10 +129,28 @@ impl EmbeddedOtp {
     /// (`&'static [u8]`), but an owned `Vec<u8>` works too (tests, a runtime
     /// archive read from disk). The bytes are validated lazily on first lookup.
     pub fn from_zip_bytes(bytes: impl Into<std::borrow::Cow<'static, [u8]>>) -> Self {
+        Self::from_zip_bytes_with_root(bytes, EMBEDDED_OTP_ROOT)
+    }
+
+    /// Build an embedded handle from a deflate ZIP blob served under `root`.
+    ///
+    /// Same as [`from_zip_bytes`](Self::from_zip_bytes) but with an explicit
+    /// virtual root, so the Elixir blob can be registered under
+    /// [`EMBEDDED_ELIXIR_ROOT`] while the OTP blob keeps [`EMBEDDED_OTP_ROOT`].
+    pub fn from_zip_bytes_with_root(
+        bytes: impl Into<std::borrow::Cow<'static, [u8]>>,
+        root: &'static str,
+    ) -> Self {
         Self {
+            root,
             blob: Arc::new(bytes.into()),
             archive: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// The virtual root this archive answers to.
+    pub fn root(&self) -> &'static str {
+        self.root
     }
 
     /// Run `f` against the parsed-once ZIP archive, initializing it on first use.
@@ -183,7 +218,7 @@ impl EmbeddedOtp {
             }
             Some(
                 dirs.into_iter()
-                    .map(|rel| Path::new(EMBEDDED_OTP_ROOT).join(rel))
+                    .map(|rel| Path::new(self.root).join(rel))
                     .collect(),
             )
         })
@@ -252,7 +287,7 @@ impl EmbeddedOtp {
     /// relative path with forward slashes, or `None` if `path` is not under the
     /// embedded root.
     fn strip_root(&self, path: &Path) -> Option<String> {
-        let rel = path.strip_prefix(EMBEDDED_OTP_ROOT).ok()?;
+        let rel = path.strip_prefix(self.root).ok()?;
         // ZIP entries use forward slashes; on the platforms DREAM targets
         // `PathBuf` already uses `/`, but normalise to be explicit.
         Some(rel.to_string_lossy().replace('\\', "/"))
@@ -395,6 +430,27 @@ mod tests {
             ],
             "one entry per app, sorted, releases/ excluded"
         );
+    }
+
+    /// An archive built under [`EMBEDDED_ELIXIR_ROOT`] serves its entries from
+    /// that prefix and disowns the OTP prefix -- so an OTP and an Elixir blob
+    /// registered side by side never shadow each other.
+    #[test]
+    fn elixir_root_archive_owns_only_its_prefix() {
+        let blob = make_zip(&[("lib/elixir/ebin/Elixir.Enum.beam", b"ENUM")]);
+        let elixir = EmbeddedOtp::from_zip_bytes_with_root(blob, EMBEDDED_ELIXIR_ROOT);
+        assert_eq!(elixir.root(), EMBEDDED_ELIXIR_ROOT);
+
+        let dir = Path::new(EMBEDDED_ELIXIR_ROOT).join("lib/elixir/ebin");
+        assert_eq!(
+            elixir.read_module_bytes(&dir, "Elixir.Enum").as_deref(),
+            Some(&b"ENUM"[..])
+        );
+        // The same logical entry under the OTP root is NOT owned.
+        let otp_dir = Path::new(EMBEDDED_OTP_ROOT).join("lib/elixir/ebin");
+        assert!(elixir.read_module_bytes(&otp_dir, "Elixir.Enum").is_none());
+        assert!(!elixir.owns(&otp_dir));
+        assert!(elixir.owns(&dir));
     }
 
     #[test]

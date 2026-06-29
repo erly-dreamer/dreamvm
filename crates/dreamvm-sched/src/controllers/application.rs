@@ -1534,10 +1534,7 @@ pub fn kernel_app_keys_from_code_path(
         // the synthetic `kernelProcess(application_controller)` start, and the
         // shell boot wedges on `gen_server:call(application_controller, ...)`
         // with `{noproc, ...}`.
-        let bytes = match code_path
-            .embedded_otp()
-            .and_then(|e| e.read_file(&candidate))
-        {
+        let bytes = match code_path.embedded_read_file(&candidate) {
             Some(b) => b,
             None => match std::fs::read(&candidate) {
                 Ok(b) => b,

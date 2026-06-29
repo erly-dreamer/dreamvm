@@ -3409,8 +3409,7 @@ fn dispatch_erl_prim_loader(
             let cp_guard = ctx.code_path.as_deref().map(|rw| rw.read().unwrap());
             let embedded_entries = cp_guard
                 .as_deref()
-                .and_then(|cp| cp.embedded_otp())
-                .and_then(|e| e.list_dir(virtual_path));
+                .and_then(|cp| cp.embedded_list_dir(virtual_path));
             match embedded_entries {
                 Some(names) => {
                     let mut list = Term::nil();
@@ -3459,7 +3458,7 @@ fn dispatch_erl_prim_loader(
                 .as_deref()
                 .and_then(|cp| {
                     cp.read_file_from_primary_archive(virtual_path)
-                        .or_else(|| cp.embedded_otp().and_then(|e| e.read_file(virtual_path)))
+                        .or_else(|| cp.embedded_read_file(virtual_path))
                 })
                 .map(|bytes| Term::tuple(vec![atom("ok"), Term::binary(bytes)]))
         }
@@ -3481,7 +3480,7 @@ fn dispatch_erl_prim_loader(
             let cp_guard = ctx.code_path.as_deref().map(|rw| rw.read().unwrap());
             let from_mem = cp_guard.as_deref().and_then(|cp| {
                 cp.read_file_from_primary_archive(virtual_path)
-                    .or_else(|| cp.embedded_otp().and_then(|e| e.read_file(virtual_path)))
+                    .or_else(|| cp.embedded_read_file(virtual_path))
             });
             drop(cp_guard);
             let full_name = charlist(&path);
@@ -12224,11 +12223,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bytes = {
             let ctx = self.proc_ctx.as_ref()?;
             let cp = ctx.code_path.as_deref()?.read().unwrap();
-            let embedded = cp.embedded_otp()?;
-            if !embedded.owns(virtual_path) {
+            if !cp.embedded_owns(virtual_path) {
                 return None;
             }
-            embedded.read_file(virtual_path)
+            cp.embedded_read_file(virtual_path)
         };
 
         if is_read_file {

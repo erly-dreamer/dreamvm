@@ -3195,6 +3195,18 @@ fn configure_code_path(
         scheduler.code_path_mut().set_embedded_otp(embedded.clone());
     }
 
+    // Register the embedded Elixir set so virtual `<EMBEDDED_ELIXIR_ROOT>/...`
+    // entries -- added to the path at runtime by `elixir:start/2`'s
+    // `code:add_pathsa`, and named by the `-elixir_root`/`-pa` flags
+    // `elixir_root_flags` emits when no on-disk Elixir is found -- resolve from
+    // the in-memory blob. Independent of the OTP source: Elixir runs on top of
+    // whichever OTP is in play, and the archive only ever serves its own
+    // disjoint virtual root, so registering it unconditionally is safe (and
+    // cheap: the central directory is parsed lazily on first lookup).
+    if let Some(elixir) = crate::embedded_elixir::embedded_elixir() {
+        scheduler.code_path_mut().set_embedded_elixir(elixir);
+    }
+
     // Sticky-dir and preloaded-module initialisation for OTP lib dirs.
     //
     // OTP's `code_server` sticks all OTP lib dirs at startup

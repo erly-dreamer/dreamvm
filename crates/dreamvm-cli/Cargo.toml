@@ -98,7 +98,7 @@ tokio = { workspace = true, features = ["signal"] }
 # the live copying collector. Build with `--no-default-features` for the
 # `Box`-RAII reference collector (the ADR-0008 differential oracle / a
 # flip-OFF comparison). See `docs/design/c4-copying-collector.md` (9.11.18).
-default = ["unsafe-arena", "embedded-otp"]
+default = ["unsafe-arena", "embedded-otp", "embedded-elixir"]
 # Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]
 # Embed the full OTP `.beam` set (lib/*/ebin, named-boot scripts, .app
@@ -110,6 +110,15 @@ unsafe-arena = ["dreamvm/unsafe-arena"]
 # `--no-default-features` (or without this feature) to drop the build-time OTP
 # dependency entirely; such a build boots only with an explicit OTP root.
 embedded-otp = []
+# Embed the pinned Elixir stdlib (`lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin`
+# + each app's `priv`) into the binary as a compressed (deflate) ZIP, mirroring
+# `embedded-otp`, so `elixir`/`iex`/`mix` run with no Elixir install on disk and
+# no DREAM_ELIXIR_ROOT set. DEFAULT ON. Built by `build.rs` from the build-time
+# Elixir root (DREAM_ELIXIR_ROOT / DREAM_EMBED_ELIXIR_ROOT, else the
+# `elixir`/`iex`/`mix` on PATH); served under a virtual root distinct from OTP's.
+# Build with `--no-default-features` (or without this feature) to drop the
+# build-time Elixir dependency; such a build runs Elixir only with a disk install.
+embedded-elixir = []
 # Enable the OTP-interpreter boot path (loads application_controller.beam
 # instead of the Rust-AC stub). Off by default during the Chain A transition;
 # flip once the OTP AC gen_server boot is wired end-to-end.

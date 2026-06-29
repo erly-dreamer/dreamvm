@@ -99,6 +99,12 @@ pub struct CodePath {
     /// [`EMBEDDED_OTP_ROOT`](crate::EMBEDDED_OTP_ROOT) are served from the
     /// in-memory blob rather than the filesystem. Cheap to clone (`Arc`-backed).
     embedded: Option<crate::EmbeddedOtp>,
+    /// The embedded Elixir set, if this build carries one. Independent of the
+    /// OTP source: Elixir runs on top of whichever OTP is in play, and its
+    /// sibling app ebins (`<EMBEDDED_ELIXIR_ROOT>/lib/<app>/ebin`) are added to
+    /// the path at runtime by `elixir:start/2`'s `code:add_pathsa`, then served
+    /// from this blob. Distinguished from `embedded` purely by virtual root.
+    embedded_elixir: Option<crate::EmbeddedOtp>,
 }
 
 /// The set of path sources that feed [`CodePath::from_sources`].
@@ -138,6 +144,7 @@ impl CodePath {
             dirs: dirs.into_iter().collect(),
             primary_archive: None,
             embedded: None,
+            embedded_elixir: None,
         }
     }
 
@@ -172,6 +179,7 @@ impl CodePath {
             dirs,
             primary_archive: None,
             embedded: None,
+            embedded_elixir: None,
         }
     }
 
@@ -187,9 +195,43 @@ impl CodePath {
         self.embedded = Some(embedded);
     }
 
-    /// The embedded OTP set, if one has been registered.
-    pub fn embedded_otp(&self) -> Option<&crate::EmbeddedOtp> {
-        self.embedded.as_ref()
+    /// Register the embedded Elixir set as the in-memory source for virtual
+    /// code-path entries under [`EMBEDDED_ELIXIR_ROOT`](crate::EMBEDDED_ELIXIR_ROOT).
+    ///
+    /// Called once at boot when the build carries an embedded Elixir blob.
+    /// Independent of [`set_embedded_otp`](Self::set_embedded_otp): both blobs
+    /// can be registered at once, each serving only paths under its own virtual
+    /// root.
+    pub fn set_embedded_elixir(&mut self, embedded: crate::EmbeddedOtp) {
+        self.embedded_elixir = Some(embedded);
+    }
+
+    /// Every registered embedded archive (OTP, then Elixir). Resolution that
+    /// must consult "the embedded set" iterates this -- each archive owns a
+    /// disjoint virtual root, so the first that recognises a path wins with no
+    /// ambiguity.
+    fn embedded_archives(&self) -> impl Iterator<Item = &crate::EmbeddedOtp> {
+        self.embedded.iter().chain(self.embedded_elixir.iter())
+    }
+
+    /// Read a file (e.g. a `.app` resource, a `priv/` data file, or an
+    /// `include/` header) from whichever embedded archive owns `path`, or `None`
+    /// when no embedded archive owns it.
+    pub fn embedded_read_file(&self, path: &std::path::Path) -> Option<Vec<u8>> {
+        self.embedded_archives().find_map(|e| e.read_file(path))
+    }
+
+    /// List the immediate children of the virtual directory `path` from
+    /// whichever embedded archive owns it (the `erl_prim_loader:list_dir/1`
+    /// shape), or `None` when no embedded archive owns it.
+    pub fn embedded_list_dir(&self, path: &std::path::Path) -> Option<Vec<String>> {
+        self.embedded_archives().find_map(|e| e.list_dir(path))
+    }
+
+    /// True when `path` lives under any registered embedded archive's virtual
+    /// root.
+    pub fn embedded_owns(&self, path: &std::path::Path) -> bool {
+        self.embedded_archives().any(|e| e.owns(path))
     }
 
     /// Register an escript primary archive.
@@ -418,8 +460,9 @@ impl CodePath {
             // embedded root resolves from the in-memory blob; the returned path
             // is the virtual `<dir>/<module>.beam` (callers needing bytes use
             // `read_module_bytes`, which routes the same virtual dir back here).
-            if let Some(embedded) = &self.embedded
-                && embedded.read_module_bytes(dir, module.as_str()).is_some()
+            if self
+                .embedded_archives()
+                .any(|e| e.read_module_bytes(dir, module.as_str()).is_some())
             {
                 return Some(dir.join(&filename));
             }
@@ -481,8 +524,9 @@ impl CodePath {
             // bytes from the in-memory blob (lazy: only the referenced module is
             // inflated). Checked first so an embedded entry never falls through
             // to a (necessarily absent) disk read.
-            if let Some(embedded) = &self.embedded
-                && let Some(bytes) = embedded.read_module_bytes(dir, module.as_str())
+            if let Some(bytes) = self
+                .embedded_archives()
+                .find_map(|e| e.read_module_bytes(dir, module.as_str()))
             {
                 return Some(bytes);
             }
@@ -525,17 +569,14 @@ impl CodePath {
     /// wins; the filename is taken verbatim (no extension appended).
     pub fn where_is_file(&self, filename: &str) -> Option<PathBuf> {
         for dir in &self.dirs {
-            // Case 0: embedded OTP virtual dir. An `.app` resource (or any
-            // sibling file) inside the embedded set resolves to its virtual
-            // path; `read_file_at` serves the bytes.
-            if let Some(embedded) = &self.embedded {
-                let virtual_path = dir.join(filename);
-                if embedded.read_file(&virtual_path).is_some() {
-                    return Some(virtual_path);
-                }
+            let candidate = dir.join(filename);
+            // Case 0: embedded virtual dir (OTP or Elixir). An `.app` resource
+            // (or any sibling file) inside an embedded set resolves to its
+            // virtual path; `embedded_read_file` serves the bytes.
+            if self.embedded_read_file(&candidate).is_some() {
+                return Some(candidate);
             }
             // Case 1: regular directory.
-            let candidate = dir.join(filename);
             if candidate.is_file() {
                 return Some(candidate);
             }

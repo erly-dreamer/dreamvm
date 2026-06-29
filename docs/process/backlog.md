@@ -2207,19 +2207,28 @@ not work items. (Dispatch / worktree / integration lessons live in
 The embedded-OTP single binary (`dreamvm`, feature `embedded-otp` default-on)
 is shipped. Open follow-ups:
 
-- **Embed Elixir's `.beam` -- v0.6-IN (scope confirmed 2026-06-29).** Mirror the
-  `embedded-otp` mechanism for Elixir so `elixir`/`iex`/`mix` are self-contained
-  (today the symlinks dispatch but the Elixir stdlib must be found on disk). Add an
-  `embedded-elixir` Cargo feature (default-on) + a `DREAM_EMBED_ELIXIR_ROOT` build
-  override, packing Elixir's installed `lib/*/ebin` (elixir, eex, ex_unit, iex,
-  logger, mix) + priv into the binary via `build.rs` -- reusing the OTP packer's
-  machinery (the self-invalidating pack stamp + the embedded-version-vs-`mise.toml`
-  guard that fails the build on drift). Boot resolves Elixir modules from the
-  embedded blob exactly as it does OTP. Elixir is pinned in `mise.toml`
-  (1.20.0-rc.6-otp-29), so the guard catches drift the same way. The
-  `EmbeddedOtp` cached-`ZipArchive` lookup path (the 12s->0.7s cold-boot fix)
-  should be shared, not duplicated, so an Elixir-heavy boot does not re-parse a
-  second central directory per module.
+- **Embed Elixir's `.beam` -- SHIPPED (2026-06-29).** `dreamvm` now self-contains
+  the pinned Elixir stdlib (feature `embedded-elixir`, default-on; build override
+  `DREAM_EMBED_ELIXIR_ROOT`), mirroring `embedded-otp`. `build.rs` packs Elixir's
+  `lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin` (+ `include`/`priv`) into
+  `embedded_elixir.zip` (~6.9 MB; binary ~79 MB with OTP+Elixir) reusing the OTP
+  packer verbatim -- same self-invalidating pack stamp + a version-vs-`mise.toml`
+  guard (the mise `-otp-<major>` suffix is stripped before comparing the pin to the
+  install's `VERSION`; verified to fail the build on a wrong-version root). The
+  `EmbeddedOtp` cached-`ZipArchive` lookup is shared, not duplicated: the type now
+  carries its virtual root (`EMBEDDED_OTP_ROOT` / `EMBEDDED_ELIXIR_ROOT`), and
+  `CodePath` registers both blobs and routes each virtual path to the archive that
+  owns it (no per-lookup re-parse). Runtime resolution: when no on-disk Elixir is
+  found, `elixir_root_flags` emits `-elixir_root <EMBEDDED_ELIXIR_ROOT>/lib`, whose
+  `elixir:start/2` `code:add_pathsa`s the sibling ebins under the virtual root;
+  those resolve from the blob. PROVEN self-contained in-sandbox: `dream iex
+  --version` and `dream elixir -e` (Enum/IO/Kernel/String/Map) run with NO disk
+  Elixir on PATH and no `DREAM_*_ROOT`, byte-identical to the mise disk Elixir.
+  Residuals (both expected, not blockers): (1) hex/mix project deps are still
+  per-project, not embedded -- only the stdlib is bundled; (2) the embedded
+  `-elixir_root` uses a clean `<root>/lib` (no `bin/..` shim, since archive keys
+  are `lib/...`), so `mix release`'s `Code.delete_paths` eex-prune edge may differ
+  from disk Elixir -- the core `elixir`/`iex`/`mix` CLI surface is unaffected.
 - **Gleam embedding -- NOT the same shape (declined, with reasoning).** Unlike OTP
   and Elixir, Gleam has no system-installed runtime stdlib for DREAM to bundle: the
   `gleam` compiler is an external Rust binary, and a compiled Gleam program vendors

@@ -1,89 +1,118 @@
 //! Build script for `dreamvm-cli`.
 //!
-//! When the `embedded-otp` feature is ON (the default), this reads the pinned
-//! OTP `lib/` tree at build time, packs the `.beam` / `.app` / `.boot` set into
-//! a single deflate ZIP, and writes it to `$OUT_DIR/embedded_otp.zip`. The
-//! crate `include_bytes!`s that file so the resulting `dreamvm` binary is
-//! self-contained: it boots with no OTP install on disk and no `DREAM_OTP_ROOT`
-//! set (see `src/embedded_otp.rs` and the runtime wiring in `daemon_cmd.rs`).
+//! Packs two build-time archives, each behind a default-on feature:
 //!
-//! When the feature is OFF (`--no-default-features`), this skips the OTP read
-//! entirely -- no build-time OTP dependency, no embed -- and writes an empty
+//!   - `embedded-otp`: the pinned OTP `lib/` tree (`.beam` / `.app` / `.boot`),
+//!     written to `$OUT_DIR/embedded_otp.zip`.
+//!   - `embedded-elixir`: the pinned Elixir stdlib
+//!     (`lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin` + each app's `priv`),
+//!     written to `$OUT_DIR/embedded_elixir.zip`.
+//!
+//! The crate `include_bytes!`s each file so the resulting `dreamvm` binary is
+//! self-contained: it boots with no OTP install on disk and no `DREAM_OTP_ROOT`
+//! set, and runs `elixir`/`iex`/`mix` with no Elixir install on disk and no
+//! `DREAM_ELIXIR_ROOT` set (see `src/embedded_otp.rs`, `src/embedded_elixir.rs`,
+//! and the runtime wiring in `daemon_cmd.rs`). Elixir ships as a set of OTP
+//! applications under the same `lib/<app>/ebin` layout, so the Elixir archive
+//! reuses the OTP packer verbatim -- it differs only in source root, the
+//! `mise.toml` pin it guards against, and the virtual root it is served under.
+//!
+//! When a feature is OFF (`--no-default-features`), this skips that read
+//! entirely -- no build-time dependency, no embed -- and writes an empty
 //! placeholder so `include_bytes!` still resolves.
 //!
 //! ## Incrementality
 //!
-//! Packing ~50 MB is not free, so the archive is cached: it is rebuilt only
-//! when the resolved OTP root, the build-time env that selects it, or this
-//! script itself changes. A sidecar `$OUT_DIR/embedded_otp.stamp` records the
-//! `(build-script hash, otp_root, otp_version, licenses-mtime)` the cached zip
-//! was built from; a matching stamp short-circuits the repack. The build-script
-//! hash is the key that makes a change to the PACKING LOGIC self-invalidate --
-//! edit this file and the stamp no longer matches, so the zip is repacked.
+//! Packing tens of MB is not free, so each archive is cached: it is rebuilt
+//! only when the resolved source root, the build-time env that selects it, or
+//! this script itself changes. A sidecar `.stamp` records the `(build-script
+//! hash, root, version, licenses-mtime)` the cached zip was built from; a
+//! matching stamp short-circuits the repack. The build-script hash is the key
+//! that makes a change to the PACKING LOGIC self-invalidate -- edit this file
+//! and the stamp no longer matches, so the zip is repacked.
 //! `cargo:rerun-if-env-changed` covers the env knobs; we deliberately do NOT
-//! emit a `rerun-if-changed` over the OTP tree's thousands of files (that would
-//! re-stat the whole install every build) -- the OTP install is immutable per
-//! version, so the version stamp is the correctness key. Bump the pinned OTP (a
-//! new root/version) and the stamp mismatch forces a repack.
+//! emit a `rerun-if-changed` over the source trees' thousands of files (that
+//! would re-stat the whole install every build) -- an install is immutable per
+//! version, so the version stamp is the correctness key. Bump a pinned version
+//! (a new root/version) and the stamp mismatch forces a repack.
 //!
 //! ## Version guard
 //!
-//! The embedded OTP MUST be the version pinned in the workspace `mise.toml`
-//! (`erlang = "X.Y.Z"`) -- a mismatched stdlib would not match the differential
-//! oracle's reference. The script reads that pin and fails the build loud on
-//! mismatch, so a wrong `erl` on PATH or a stale `DREAM_EMBED_OTP_ROOT` cannot
-//! silently ship a wrong-version binary.
+//! Each embedded archive MUST be the version pinned in the workspace
+//! `mise.toml` (`erlang = "X.Y.Z"` / `elixir = "X.Y.Z-otp-N"`) -- a mismatched
+//! stdlib would not match the differential oracle's reference. The script reads
+//! that pin and fails the build loud on mismatch, so a wrong `erl`/`elixir` on
+//! PATH or a stale `DREAM_EMBED_*_ROOT` cannot silently ship a wrong-version
+//! binary. (mise names Elixir versions with an `-otp-<major>` suffix the
+//! install's own `VERSION` file omits; the guard strips it before comparing.)
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
-    let zip_out = out_dir.join("embedded_otp.zip");
-    let stamp_out = out_dir.join("embedded_otp.stamp");
-
-    // Re-run when the OTP-selecting env changes.
+    // Re-run when this script, the pins, or the license dirs change.
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../../licenses/otp");
     println!("cargo:rerun-if-changed=../../mise.toml");
-    println!("cargo:rerun-if-env-changed=DREAM_OTP_ROOT");
-    println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ROOT");
+    println!("cargo:rerun-if-changed=../../licenses/otp");
+    println!("cargo:rerun-if-changed=../../licenses/elixir");
     println!("cargo:rerun-if-env-changed=PATH");
 
-    let embedding = std::env::var_os("CARGO_FEATURE_EMBEDDED_OTP").is_some();
-    if !embedding {
-        // Feature OFF: no build-time OTP dependency. Write an empty placeholder
-        // so `include_bytes!("embedded_otp.zip")` still resolves at compile time
-        // (the runtime never consults it -- the embed module is feature-gated).
-        write_if_changed(&zip_out, &[]);
-        let _ = std::fs::remove_file(&stamp_out);
+    embed_otp();
+    embed_elixir();
+}
+
+/// Static description of one embedded archive (the bits that differ between the
+/// OTP and Elixir packs; discovery + version reading stay per-source).
+struct EmbedConfig {
+    /// `$OUT_DIR`-relative zip name (`include_bytes!`'d by the runtime module).
+    zip_name: &'static str,
+    /// `$OUT_DIR`-relative stamp name (the incremental cache key sidecar).
+    stamp_name: &'static str,
+    /// In-repo `licenses/<subdir>` attribution dir, always embedded.
+    license_subdir: &'static str,
+    /// Human label for the size / diagnostic notes.
+    kind: &'static str,
+}
+
+const OTP: EmbedConfig = EmbedConfig {
+    zip_name: "embedded_otp.zip",
+    stamp_name: "embedded_otp.stamp",
+    license_subdir: "otp",
+    kind: "embedded-otp",
+};
+
+const ELIXIR: EmbedConfig = EmbedConfig {
+    zip_name: "embedded_elixir.zip",
+    stamp_name: "embedded_elixir.stamp",
+    license_subdir: "elixir",
+    kind: "embedded-elixir",
+};
+
+/// Pack the OTP tree when `embedded-otp` is on, else write a placeholder.
+fn embed_otp() {
+    println!("cargo:rerun-if-env-changed=DREAM_OTP_ROOT");
+    println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ROOT");
+
+    if std::env::var_os("CARGO_FEATURE_EMBEDDED_OTP").is_none() {
+        write_placeholder(&OTP);
         return;
     }
 
     let root = match discover_otp_root() {
         Some(r) => r,
-        None => {
-            // Feature ON but OTP unfindable: hard fail with actionable guidance.
-            // (A silent empty embed would defeat the whole "self-contained"
-            // promise and surface as "module not found" at runtime instead.)
-            panic!(
-                "dreamvm-cli: the `embedded-otp` feature is ON but no OTP install \
-                 was found at build time. Set DREAM_OTP_ROOT (or DREAM_EMBED_OTP_ROOT) \
-                 to an OTP install root, or ensure a working `erl` is on PATH. \
-                 To build without embedding OTP, pass `--no-default-features`."
-            );
-        }
+        None => panic!(
+            "dreamvm-cli: the `embedded-otp` feature is ON but no OTP install \
+             was found at build time. Set DREAM_OTP_ROOT (or DREAM_EMBED_OTP_ROOT) \
+             to an OTP install root, or ensure a working `erl` is on PATH. \
+             To build without embedding OTP, pass `--no-default-features`."
+        ),
     };
     let version = otp_version(&root);
 
     // Version guard: a wrong-OTP embed is a correctness violation, not a cache
     // miss -- it would ship a binary whose stdlib does not match the differential
-    // oracle's pinned reference. The pin lives in the workspace `mise.toml`
-    // (`erlang = "X.Y.Z"`); if the discovered OTP root reports a different
-    // version, fail the build LOUD rather than silently bake in the wrong one.
-    // A missing/unreadable pin (or a root we cannot version) downgrades to a
-    // warning -- we cannot assert against a reference we cannot read.
-    match pinned_otp_version() {
+    // oracle's pinned reference. A missing/unreadable pin downgrades to a warning.
+    match pinned_tool_version("erlang") {
         Some(pinned) if version != pinned => panic!(
             "dreamvm-cli: embedded OTP version mismatch -- mise.toml pins \
              erlang = \"{pinned}\" but the OTP root at {root} reports \"{version}\". \
@@ -99,18 +128,70 @@ fn main() {
         ),
     }
 
-    // Cache check: a matching stamp means the existing zip is current. The stamp
-    // keys on the OTP root + version, the in-repo license dir's newest mtime
-    // (so a license update repacks), AND a hash of THIS build script's source.
-    // The script-source hash is what makes a packing-LOGIC change (e.g. adding
-    // include/ + priv/) self-invalidate: any edit to `build.rs` changes the hash,
-    // so the stamp mismatches and forces a repack even when the OTP root/version
-    // is unchanged. This replaces the old hand-bumped `PACK_FORMAT_VERSION`
-    // constant, which silently shipped a stale blob whenever someone changed the
-    // packing set but forgot to bump it. No `rerun-if-changed` over the OTP tree.
+    write_embed(&OTP, &root, &version);
+}
+
+/// Pack the Elixir stdlib when `embedded-elixir` is on, else write a
+/// placeholder. Mirrors [`embed_otp`]; Elixir's `lib/<app>/ebin` layout matches
+/// OTP's, so the only differences are discovery, the version source, and the
+/// pin (whose mise `-otp-<major>` suffix is stripped before comparing).
+fn embed_elixir() {
+    println!("cargo:rerun-if-env-changed=DREAM_ELIXIR_ROOT");
+    println!("cargo:rerun-if-env-changed=DREAM_EMBED_ELIXIR_ROOT");
+
+    if std::env::var_os("CARGO_FEATURE_EMBEDDED_ELIXIR").is_none() {
+        write_placeholder(&ELIXIR);
+        return;
+    }
+
+    let root = match discover_elixir_root() {
+        Some(r) => r,
+        None => panic!(
+            "dreamvm-cli: the `embedded-elixir` feature is ON but no Elixir \
+             install was found at build time. Set DREAM_ELIXIR_ROOT (or \
+             DREAM_EMBED_ELIXIR_ROOT) to an Elixir install root, or ensure \
+             `elixir`/`iex`/`mix` is on PATH. To build without embedding Elixir, \
+             pass `--no-default-features` (or drop the `embedded-elixir` feature)."
+        ),
+    };
+    let version = elixir_version(&root);
+
+    match pinned_tool_version("elixir").map(|p| normalize_elixir_pin(&p)) {
+        Some(pinned) if version != pinned => panic!(
+            "dreamvm-cli: embedded Elixir version mismatch -- mise.toml pins \
+             elixir = \"{pinned}\" (normalized) but the Elixir root at {root} \
+             reports \"{version}\". A wrong-version embedded Elixir will not match \
+             the differential oracle. Point DREAM_ELIXIR_ROOT / \
+             DREAM_EMBED_ELIXIR_ROOT at the pinned {pinned} install (run \
+             `mise install`), or bump mise.toml deliberately.",
+            root = root.display()
+        ),
+        Some(_) => {}
+        None => println!(
+            "cargo:warning=embedded-elixir: could not read the pinned elixir \
+             version from mise.toml; skipping the version guard (embedding {version})"
+        ),
+    }
+
+    write_embed(&ELIXIR, &root, &version);
+}
+
+/// Pack `root` into `cfg`'s archive, short-circuiting when the cached zip's
+/// stamp still matches `(build-script hash, root, version, licenses-mtime)`.
+///
+/// The script-source hash makes a packing-LOGIC change self-invalidate: any
+/// edit to `build.rs` changes the hash, so the stamp mismatches and forces a
+/// repack even when the source root/version is unchanged. No `rerun-if-changed`
+/// over the source tree.
+fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str) {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let zip_out = out_dir.join(cfg.zip_name);
+    let stamp_out = out_dir.join(cfg.stamp_name);
+
     let script_hash = build_script_hash();
-    let licenses_mtime =
-        newest_mtime(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses/otp"));
+    let licenses_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../licenses/{}", cfg.license_subdir));
+    let licenses_mtime = newest_mtime(&licenses_dir);
     let want_stamp = format!(
         "h{:016x}\n{}\n{}\n{}\n",
         script_hash,
@@ -121,25 +202,36 @@ fn main() {
     if zip_out.is_file()
         && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
     {
-        emit_size_note(&zip_out);
+        emit_size_note(cfg.kind, &zip_out);
         return;
     }
 
-    let zip_bytes = pack_otp(&root).unwrap_or_else(|e| {
+    let zip_bytes = pack_tree(root, cfg.license_subdir).unwrap_or_else(|e| {
         panic!(
-            "dreamvm-cli: failed to pack embedded OTP from {}: {e}",
+            "dreamvm-cli: failed to pack {} from {}: {e}",
+            cfg.kind,
             root.display()
         )
     });
-    std::fs::write(&zip_out, &zip_bytes).expect("write embedded_otp.zip");
-    std::fs::write(&stamp_out, want_stamp).expect("write embedded_otp.stamp");
-    emit_size_note(&zip_out);
+    std::fs::write(&zip_out, &zip_bytes).unwrap_or_else(|e| panic!("write {}: {e}", cfg.zip_name));
+    std::fs::write(&stamp_out, want_stamp)
+        .unwrap_or_else(|e| panic!("write {}: {e}", cfg.stamp_name));
+    emit_size_note(cfg.kind, &zip_out);
 }
 
-fn emit_size_note(zip: &Path) {
+/// Feature OFF: no build-time dependency. Write an empty placeholder so
+/// `include_bytes!` still resolves at compile time (the runtime never consults
+/// it -- the embed module is feature-gated).
+fn write_placeholder(cfg: &EmbedConfig) {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    write_if_changed(&out_dir.join(cfg.zip_name), &[]);
+    let _ = std::fs::remove_file(out_dir.join(cfg.stamp_name));
+}
+
+fn emit_size_note(kind: &str, zip: &Path) {
     if let Ok(meta) = std::fs::metadata(zip) {
         println!(
-            "cargo:warning=embedded-otp: packed OTP archive is {:.1} MB",
+            "cargo:warning={kind}: packed archive is {:.1} MB",
             meta.len() as f64 / 1024.0 / 1024.0
         );
     }
@@ -175,6 +267,39 @@ fn discover_otp_root() -> Option<PathBuf> {
     root.is_dir().then_some(root)
 }
 
+/// Resolve the Elixir install root (the directory containing `lib/elixir/ebin`)
+/// at build time, mirroring the runtime `discover_elixir_root`: explicit env
+/// first, else `elixir`/`iex`/`mix` on PATH resolved to its real path and walked
+/// up two levels (`<root>/bin/elixir` -> `<root>`).
+fn discover_elixir_root() -> Option<PathBuf> {
+    for key in ["DREAM_EMBED_ELIXIR_ROOT", "DREAM_ELIXIR_ROOT"] {
+        if let Some(v) = std::env::var_os(key) {
+            let p = PathBuf::from(v);
+            if p.join("lib").join("elixir").join("ebin").is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for name in ["elixir", "iex", "mix"] {
+        for dir in std::env::split_paths(&path_var) {
+            let bin = dir.join(name);
+            if !bin.is_file() {
+                continue;
+            }
+            let Ok(real) = bin.canonicalize() else {
+                continue;
+            };
+            if let Some(root) = real.parent().and_then(Path::parent)
+                && root.join("lib").join("elixir").join("ebin").is_dir()
+            {
+                return Some(root.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 /// Read the OTP version string from the install root. Prefers the precise
 /// `releases/<rel>/OTP_VERSION` (e.g. `"29.0.1"`), where `<rel>` is the release
 /// directory named in `start_erl.data`'s second field; falls back to a
@@ -192,11 +317,11 @@ fn otp_version(root: &Path) -> String {
     // releases/<rel>/OTP_VERSION carries the full patch version (OTP appends a
     // trailing "**" on a patched build; strip it).
     if let Some(rel) = &rel_field
-        && let Some(v) = read_otp_version_file(&releases.join(rel).join("OTP_VERSION"))
+        && let Some(v) = read_version_file(&releases.join(rel).join("OTP_VERSION"))
     {
         return v;
     }
-    if let Some(v) = read_otp_version_file(&root.join("OTP_VERSION")) {
+    if let Some(v) = read_version_file(&root.join("OTP_VERSION")) {
         return v;
     }
     if let Some(rel) = rel_field {
@@ -207,26 +332,48 @@ fn otp_version(root: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Read and normalize an `OTP_VERSION` file: trim whitespace and the trailing
-/// `**` patch marker. Returns `None` when the file is absent or empty.
-fn read_otp_version_file(path: &Path) -> Option<String> {
+/// Read the Elixir version from `<root>/VERSION` (e.g. `"1.20.0-rc.6"`). This is
+/// the value the install's own `elixir.app` carries as `vsn`, and what the mise
+/// pin reduces to once its `-otp-<major>` suffix is stripped.
+fn elixir_version(root: &Path) -> String {
+    read_version_file(&root.join("VERSION")).unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Read and normalize a version file: trim whitespace and the trailing `**`
+/// patch marker (OTP's `OTP_VERSION` convention; harmless for Elixir's plain
+/// `VERSION`). Returns `None` when the file is absent or empty.
+fn read_version_file(path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let v = raw.trim().trim_end_matches('*').trim();
     (!v.is_empty()).then(|| v.to_string())
 }
 
-/// Read the pinned Erlang/OTP version from the workspace `mise.toml`
-/// (`erlang = "X.Y.Z"` under `[tools]`). Returns `None` when the file or key
-/// is absent/unreadable, in which case the version guard downgrades to a
-/// warning. Simple line scan rather than a TOML dep -- the pin is a flat
-/// `key = "value"` entry; a trailing `# comment` is tolerated by reading the
-/// first quoted run.
-fn pinned_otp_version() -> Option<String> {
+/// Strip a trailing `-otp-<digits>` from a mise Elixir pin so it compares to the
+/// install's own `VERSION`. mise names Elixir versions `<x.y.z[-rc.N]>-otp-<N>`
+/// (e.g. `1.20.0-rc.6-otp-29`); the install carries only `1.20.0-rc.6`. A pin
+/// without the suffix passes through unchanged.
+fn normalize_elixir_pin(pin: &str) -> String {
+    if let Some(idx) = pin.rfind("-otp-") {
+        let (head, tail) = pin.split_at(idx);
+        let suffix = &tail["-otp-".len()..];
+        if !head.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return head.to_string();
+        }
+    }
+    pin.to_string()
+}
+
+/// Read a pinned tool version from the workspace `mise.toml` (`<key> = "X.Y.Z"`
+/// under `[tools]`). Returns `None` when the file or key is absent/unreadable,
+/// in which case the version guard downgrades to a warning. Simple line scan
+/// rather than a TOML dep -- the pin is a flat `key = "value"` entry; a trailing
+/// `# comment` is tolerated by reading the first quoted run.
+fn pinned_tool_version(key: &str) -> Option<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mise.toml");
     let text = std::fs::read_to_string(&path).ok()?;
     for line in text.lines() {
-        // Require an actual `erlang = ...` assignment (not `erlang_foo = ...`).
-        let Some(rest) = line.trim().strip_prefix("erlang") else {
+        // Require an actual `<key> = ...` assignment (not `<key>_foo = ...`).
+        let Some(rest) = line.trim().strip_prefix(key) else {
             continue;
         };
         let Some(rest) = rest.trim_start().strip_prefix('=') else {
@@ -243,11 +390,11 @@ fn pinned_otp_version() -> Option<String> {
 }
 
 /// A stable hash of this build script's own source bytes, folded into the
-/// archive stamp so any change to the packing logic forces a repack (replaces
-/// the former hand-bumped `PACK_FORMAT_VERSION`). `DefaultHasher` is not
-/// portable across toolchains, but the stamp is per-`OUT_DIR` build state -- it
-/// never travels -- so a same-host hash is exactly the right granularity: it
-/// only has to detect "this script changed since the cached zip was packed."
+/// archive stamp so any change to the packing logic forces a repack.
+/// `DefaultHasher` is not portable across toolchains, but the stamp is
+/// per-`OUT_DIR` build state -- it never travels -- so a same-host hash is
+/// exactly the right granularity: it only has to detect "this script changed
+/// since the cached zip was packed."
 fn build_script_hash() -> u64 {
     use std::hash::{Hash, Hasher};
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs");
@@ -257,30 +404,28 @@ fn build_script_hash() -> u64 {
     hasher.finish()
 }
 
-/// Pack the OTP set into a deflate ZIP keyed by path-relative-to-root.
+/// Pack an OTP-shaped `lib/` tree (OTP or Elixir) into a deflate ZIP keyed by
+/// path-relative-to-root.
 ///
 /// Included:
 ///   - `lib/*/ebin/*`            -- every app's `.beam` + `.app` + siblings
-///     (this also covers `lib/erts-*/ebin`, the preloaded module sources).
-///   - `releases/*/*.boot|.script` -- named-boot scripts (`no_dot_erlang`, ...).
-///   - `bin/*.boot`              -- the install-root boot copies.
-///   - `LICENSE.txt` / `NOTICE*` -- OTP's own license/attribution, if present.
-fn pack_otp(root: &Path) -> std::io::Result<Vec<u8>> {
+///     (for OTP this also covers `lib/erts-*/ebin`, the preloaded sources).
+///   - `lib/*/include/**`        -- `.hrl` headers (`-include_lib(...)`).
+///   - `lib/*/priv/**`           -- app data read via `code:priv_dir(App)`,
+///     EXCLUDING native NIF libs.
+///   - `releases/*/*.boot|.script` + `bin/*.boot` -- named-boot scripts (OTP
+///     only; Elixir ships none, so these dirs are simply absent).
+///   - `LICENSE*` / `NOTICE*`    -- the install's own license/attribution.
+///   - in-repo `licenses/<subdir>/` -- the Apache-2.0 attribution that travels
+///     with the bundle even from a mise/kerl layout with no top-level LICENSE.
+fn pack_tree(root: &Path, license_subdir: &str) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
         let opts =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-        // Per OTP app, pack:
-        //   - ebin/*        : the `.beam` + `.app` set (flat in practice).
-        //   - include/**    : `.hrl` headers (`-include_lib(...)` -- epp opens
-        //                     these via `code:lib_dir(App)` + `file:open`).
-        //   - priv/**       : app data files read via `code:priv_dir(App)`,
-        //                     EXCLUDING native NIF libs (`.so`/`.dll`/`.dylib`/
-        //                     `.a`) -- NIFs are out of v0.6 scope and arch-
-        //                     specific, no point embedding non-portable blobs.
-        // include/ and priv/ are recursed (they can nest); ebin stays flat.
+        // Per app, pack ebin/* (flat) + include/** + priv/** (recursed).
         let lib = root.join("lib");
         if lib.is_dir() {
             for app in sorted_dir(&lib)? {
@@ -326,8 +471,8 @@ fn pack_otp(root: &Path) -> std::io::Result<Vec<u8>> {
             }
         }
 
-        // OTP LICENSE / NOTICE (Apache-2.0 sec.4 attribution travels with the
-        // bundle when the upstream install ships it).
+        // The install's own LICENSE / NOTICE (Apache-2.0 sec.4 attribution
+        // travels with the bundle when the upstream install ships it).
         for name in ["LICENSE.txt", "LICENSE", "NOTICE", "NOTICE.md"] {
             let p = root.join(name);
             if p.is_file() {
@@ -335,16 +480,16 @@ fn pack_otp(root: &Path) -> std::io::Result<Vec<u8>> {
             }
         }
 
-        // Always embed the in-repo OTP attribution (`licenses/otp/`) so the
+        // Always embed the in-repo attribution (`licenses/<subdir>/`) so the
         // binary carries the Apache-2.0 LICENSE + NOTICE even when the upstream
-        // OTP install root (e.g. a mise/kerl layout) ships no top-level LICENSE.
-        // Path: `<crate>/../../licenses/otp`.
-        let repo_licenses = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses/otp");
+        // install root (e.g. a mise/kerl layout) ships no top-level LICENSE.
+        let repo_licenses =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../licenses/{license_subdir}"));
         if repo_licenses.is_dir() {
             for file in sorted_dir(&repo_licenses)? {
                 if file.is_file() {
                     let name = file.file_name().unwrap_or_default().to_string_lossy();
-                    zip.start_file(format!("licenses/otp/{name}"), opts)?;
+                    zip.start_file(format!("licenses/{license_subdir}/{name}"), opts)?;
                     zip.write_all(&std::fs::read(&file)?)?;
                 }
             }

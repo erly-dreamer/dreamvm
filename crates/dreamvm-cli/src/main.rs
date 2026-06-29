@@ -408,19 +408,43 @@ fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
 /// `elixir`/`iex` launchers. Returns an empty vector (no `-elixir_root`/`-pa`)
 /// when no Elixir install can be discovered; the resolver emits the diagnostic.
 fn elixir_root_flags() -> Vec<String> {
-    match discover_elixir_root() {
-        Some(root) => {
-            let lib = elixir_root_lib(&root);
-            let elixir_ebin = lib.join("elixir").join("ebin");
-            vec![
-                "-elixir_root".to_string(),
-                lib.to_string_lossy().into_owned(),
-                "-pa".to_string(),
-                elixir_ebin.to_string_lossy().into_owned(),
-            ]
-        }
-        None => Vec::new(),
+    if let Some(root) = discover_elixir_root() {
+        let lib = elixir_root_lib(&root);
+        return elixir_root_flag_pair(&lib);
     }
+
+    // No on-disk Elixir: fall back to the build-time-embedded stdlib (mirrors
+    // the embedded-OTP fallback). The blob is served under the virtual root, so
+    // `-elixir_root <EMBEDDED_ELIXIR_ROOT>/lib` makes `elixir:start/2`
+    // `code:add_pathsa` the sibling app ebins as `<root>/<app>/ebin` -- those
+    // land under the virtual root and resolve from the in-memory archive
+    // (registered on the code path in `daemon_cmd::configure_code_path`). The
+    // embedded root uses no `bin/..` shim: archive entries are keyed `lib/...`,
+    // which `Path::strip_prefix` matches only against a clean `<root>/lib`.
+    if crate::embedded_elixir::embedded_elixir().is_some() {
+        let lib = Path::new(dreamvm_code_server::EMBEDDED_ELIXIR_ROOT).join("lib");
+        return elixir_root_flag_pair(&lib);
+    }
+
+    eprintln!(
+        "dreamvm: no Elixir installation found (DREAM_ELIXIR_ROOT is unset, no \
+         `elixir`/`iex`/`mix` with a lib/elixir/ebin is on PATH, and this build \
+         carries no embedded Elixir). Set DREAM_ELIXIR_ROOT to an Elixir install \
+         root."
+    );
+    Vec::new()
+}
+
+/// The `-elixir_root <lib> -pa <lib>/elixir/ebin` flag pair for an Elixir lib
+/// dir (on-disk `<root>/bin/../lib` or the virtual `<root>/lib`).
+fn elixir_root_flag_pair(lib: &Path) -> Vec<String> {
+    let elixir_ebin = lib.join("elixir").join("ebin");
+    vec![
+        "-elixir_root".to_string(),
+        lib.to_string_lossy().into_owned(),
+        "-pa".to_string(),
+        elixir_ebin.to_string_lossy().into_owned(),
+    ]
 }
 
 /// The Elixir `-elixir_root` lib directory for an install root, in the EXACT
@@ -455,8 +479,11 @@ fn elixir_root_lib(root: &Path) -> PathBuf {
 /// resolved `bin/elixir` up to `<root>` and re-joins `lib` at use sites so the
 /// `$ROOT`-shaped layout is explicit.
 ///
-/// Returns `None` (with a diagnostic) when no install is found, rather than
-/// guessing -- a wrong root would load a mismatched Elixir against the OTP.
+/// Returns `None` when no on-disk install is found, rather than guessing -- a
+/// wrong root would load a mismatched Elixir against the OTP. The "no Elixir
+/// found" diagnostic is left to [`elixir_root_flags`], which prints it only when
+/// the build also carries no embedded Elixir stdlib (an explicit but invalid
+/// `DREAM_ELIXIR_ROOT` still warns here, since the user named a bad root).
 fn discover_elixir_root() -> Option<PathBuf> {
     if let Ok(root) = std::env::var("DREAM_ELIXIR_ROOT") {
         let p = PathBuf::from(root);
@@ -487,11 +514,6 @@ fn discover_elixir_root() -> Option<PathBuf> {
         }
     }
 
-    eprintln!(
-        "dreamvm: no Elixir installation found (DREAM_ELIXIR_ROOT is unset and \
-         no `elixir`/`iex`/`mix` with a lib/elixir/ebin is on PATH). Set \
-         DREAM_ELIXIR_ROOT to an Elixir install root."
-    );
     None
 }
 
@@ -797,6 +819,10 @@ pub(crate) mod health_probe;
 // Build-time-embedded OTP set (the `embedded-otp` feature): lets the binary
 // boot with no OTP install on disk. Shared with `daemon_cmd`.
 pub(crate) mod embedded_otp;
+// Build-time-embedded Elixir stdlib (the `embedded-elixir` feature): lets the
+// binary run elixir/iex/mix with no Elixir install on disk. Shared with
+// `daemon_cmd`.
+pub(crate) mod embedded_elixir;
 
 // ---------------------------------------------------------------------------
 // Exit codes

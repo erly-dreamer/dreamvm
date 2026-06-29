@@ -92,7 +92,7 @@ pub use boot::{
     interpret_boot_script, parse_boot_script,
 };
 pub use code_path::{CodePath, CodePathSources, OBJFILE_EXTENSION};
-pub use embedded::{EMBEDDED_OTP_ROOT, EmbeddedOtp};
+pub use embedded::{EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedOtp};
 pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
     CodeServer, CodeServerError, EnsureLoaded, LoadResult, LoadedFilename, ModuleEntry,
