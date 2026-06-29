@@ -72,13 +72,24 @@
 //! ## Termios save/restore invariant
 //!
 //! The `ShellState` resource snapshots the existing termios in `tty_init`
-//! and restores it on `Drop`. This is the resilience invariant: even if
-//! DREAM crashes mid-session, the user's terminal returns to cooked mode
-//! when the process exits and the resource is reaped.
+//! and restores it on `Drop` / `force_close`. That covers the paths where the
+//! resource is actually reaped: GC reclaim and an orderly return from `main`.
+//!
+//! It does NOT cover `std::process::exit`, which terminates without running
+//! destructors -- so `erlang:halt`, the break-menu abort keys, signal handlers,
+//! and panics would otherwise strand the terminal in raw mode (typed chars
+//! hidden until a manual `reset`). For those, `tty_init` also records the
+//! initial cooked termios in a process-global snapshot ([`INITIAL_TTY_MODE`])
+//! and every VM exit path calls [`force_restore_tty`] before exiting. This
+//! mirrors ERTS's `erl_sys_initial_tty_mode` + `sys_tty_reset()`, which ERTS
+//! invokes before EVERY `exit()` (`erts/emulator/sys/unix/sys.c`,
+//! `erts_exit_finalize`). The two layers together are the resilience invariant:
+//! however DREAM exits, the user's terminal returns to cooked mode.
 //!
 //! OTP sources:
 //! - `lib/kernel/src/prim_tty.erl` (`-nifs(...)` table, `init/1` body)
 //! - `erts/emulator/nifs/common/prim_tty_nif.c` (`nif_funcs[]`)
+//! - `erts/emulator/sys/unix/sys.c` (`sys_tty_reset`, `erl_sys_initial_tty_mode`)
 
 use std::any::Any;
 use std::os::fd::BorrowedFd;
@@ -155,6 +166,52 @@ fn ok_tuple(value: Term) -> Term {
 /// device, so without this the result/echo lines staircase: every `\n`
 /// drops a line without returning the cursor to column 0.
 static TTY_RAW_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+/// Process-global snapshot of the initial COOKED termios, captured the first
+/// time `tty_init/2` puts a real terminal into raw mode, paired with the output
+/// fd it was applied to. Mirrors ERTS's `erl_sys_initial_tty_mode`
+/// (`erts/emulator/sys/unix/sys.c`): ERTS saves the terminal's mode at startup
+/// and `sys_tty_reset()` restores it before EVERY `exit()`
+/// (`erts_exit_finalize`), so the terminal never ends up stranded in raw mode.
+///
+/// DREAM needs the same global because its exit paths
+/// (`erlang:halt`, the break-menu abort keys, signal handlers, panics) call
+/// `std::process::exit`, which does NOT run destructors -- so `ShellState`'s
+/// `Drop` / `force_close` tty-restore never fires. [`force_restore_tty`] reads
+/// this snapshot and restores it, independent of whether the owning
+/// `ShellState` resource is still alive.
+///
+/// `None` until a tty is actually put into raw mode; restoring when `None`
+/// (headless daemon, pipes, files, `-noshell`) is a no-op.
+static INITIAL_TTY_MODE: std::sync::OnceLock<Mutex<Option<(i32, Termios)>>> =
+    std::sync::OnceLock::new();
+
+fn initial_tty_mode() -> &'static Mutex<Option<(i32, Termios)>> {
+    INITIAL_TTY_MODE.get_or_init(|| Mutex::new(None))
+}
+
+/// Restore the terminal to the COOKED mode captured at `tty_init/2`, on the fd
+/// it was applied to. This is DREAM's `sys_tty_reset`: call it on EVERY VM exit
+/// path so a `std::process::exit` (which skips `ShellState`'s `Drop`) never
+/// leaves the terminal in raw mode.
+///
+/// Idempotent and safe to call when no interactive tty was ever raised: a `None`
+/// snapshot is a no-op, and re-applying the cooked termios when already cooked
+/// is harmless. Errors are swallowed (the fd may be closed or no longer a tty by
+/// the time we exit -- restoration is moot then), matching OTP's best-effort
+/// `sys_tty_reset` and `ShellState::force_close`.
+pub fn force_restore_tty() {
+    let snapshot = initial_tty_mode()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some((fd, ref termios_cooked)) = snapshot {
+        let _ = termios::tcsetattr(std_borrowed_fd(fd), OptionalActions::Drain, termios_cooked);
+        // The kernel owns NL -> CR-NL again; the direct-to-stdout fast path
+        // stops cooking. Mirrors `ShellState::force_close`.
+        TTY_RAW_OUTPUT.store(false, Ordering::Relaxed);
+    }
+}
 
 /// True while the ERTS break handler owns the tty (the `BREAK:` menu is up,
 /// waiting for one key). OTP runs `do_break` with thread-progress blocked, so
@@ -483,6 +540,15 @@ pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception
             // maps NL -> CR-NL. The direct-to-stdout fast path must cook `\n`
             // itself from here on (see `cook_stdout_nl`).
             TTY_RAW_OUTPUT.store(true, Ordering::Relaxed);
+            // Record the initial COOKED mode + fd process-globally so any exit
+            // path can restore it via `force_restore_tty`, even when the owning
+            // `ShellState` is gone (mirrors ERTS `erl_sys_initial_tty_mode`).
+            // First raw-init wins: a later re-init on the same terminal does not
+            // overwrite the original cooked snapshot with an already-raw one.
+            let mut initial = initial_tty_mode().lock().unwrap_or_else(|p| p.into_inner());
+            if initial.is_none() {
+                *initial = Some((state.fd_out, current.clone()));
+            }
         }
 
         Ok(atom_ok())
@@ -2118,5 +2184,34 @@ mod tests {
             panic!()
         };
         assert_eq!(a.atom().as_str(), "error");
+    }
+
+    /// `force_restore_tty` is the call wired into every VM exit path (halt,
+    /// break-menu abort, signal handlers, panic hook). Those paths fire whether
+    /// or not an interactive tty was ever raised -- a headless daemon, a pipe, a
+    /// `-noshell` escript -- so the call MUST be a harmless no-op when no raw tty
+    /// is up (no snapshot, no panic), and idempotent when called more than once
+    /// (e.g. a halt BIF restore followed by the `run` chokepoint restore).
+    ///
+    /// Under `cargo test` the process stdin is not a tty, so `tty_init` never
+    /// populates the global cooked snapshot; this exercises exactly the
+    /// snapshot-is-`None` path that the non-interactive exit sites hit. The
+    /// behavioural proof that a populated snapshot is actually restored lives in
+    /// the `dream_iex_ctrlc_break_diff::exit_paths_restore_cooked_tty` PTY test.
+    #[test]
+    fn force_restore_tty_is_noop_without_raw_tty() {
+        // No interactive tty was raised in this test process: the snapshot is
+        // absent, so restoring must do nothing and must not panic.
+        assert!(
+            initial_tty_mode()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "test precondition: no raw tty snapshot should exist under cargo test"
+        );
+        // Idempotent + panic-free across repeated calls (mirrors multiple exit
+        // sites firing the restore in sequence).
+        force_restore_tty();
+        force_restore_tty();
     }
 }

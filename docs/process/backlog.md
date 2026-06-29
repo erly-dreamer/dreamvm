@@ -1004,21 +1004,6 @@ Items the design deliberately does NOT own (kept here):
   live port COUNT, not OTP's per-port `=port:` blocks (the port table exposes no
   per-port snapshot). Both `k`/`d`/`o` are honest partial-but-real renders, not
   blank screens.
-- **Break-menu / VM exit leaves the tty in raw mode (echo not restored) -- general
-  exit-path termios-restore bug; ROOT-CAUSED, fix routed to another lane.** Quitting
-  the break menu with `a` (or any `std::process::exit` while a raw interactive tty is
-  up: `q`/`A`/Ctrl+D/second-Ctrl+C/`erlang:halt`) returns to the shell with ECHO/
-  ICANON still cleared -- typed chars are hidden until a manual `reset`. Root cause:
-  `halt_from_break` (and other exit paths) call `std::process::exit`, which does NOT
-  run destructors, so `ShellState`'s `Drop`/`force_close` tty-restore in
-  `crates/dreamvm-bif-erlang/src/prim_tty.rs` (which holds the saved cooked
-  `saved_termios` snapshot) never fires. OTP avoids this because `erts_exit_finalize`
-  calls `sys_tty_reset()` (restoring `erl_sys_initial_tty_mode`) before EVERY `exit()`
-  (`erl_init.c` / `sys.c::sys_tty_reset`). FIX: a single restore-the-initial-tty-mode
-  call on every VM exit path, mirroring `sys_tty_reset` -- cleanest as a `pub fn
-  force_restore_tty()` on `prim_tty` (walks the ShellState registry -> `force_close`)
-  invoked from `halt_from_break` + a process-wide atexit hook. `prim_tty.rs` is now
-  free (the wcwidth FFI has landed) -- this is the next prim_tty.rs work.
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity.
   Multi-socket production hardware suffers L3 cache misses without
   this. Deferred to v0.7: approach is `core_affinity` crate +

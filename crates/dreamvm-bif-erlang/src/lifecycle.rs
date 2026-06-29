@@ -529,6 +529,7 @@ fn flush_std_io() {
 // immediate-exit fallthrough for off-slot callers.
 #[bif(module = "erlang", name = "halt", arity = 0, cost = 1)]
 pub fn bif_halt_0() -> Result<Term, Exception> {
+    crate::prim_tty::force_restore_tty();
     flush_std_io();
     std::process::exit(0)
 }
@@ -562,18 +563,25 @@ pub fn bif_halt_0() -> Result<Term, Exception> {
 pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
     match parse_halt_status(&status)? {
         HaltAction::ExitCode(code) => {
+            // Restore the terminal to cooked mode (our `sys_tty_reset`) before
+            // the destructor-skipping `process::exit`, then flush stdio.
+            crate::prim_tty::force_restore_tty();
             // Integer status defaults to flush=true; flush stdio before exit.
             flush_std_io();
             std::process::exit(code)
         }
         // `abort` exits via abort() (OTP ERTS_ABORT_EXIT -> abort()); no flush.
-        HaltAction::Abort => std::process::abort(),
+        HaltAction::Abort => {
+            crate::prim_tty::force_restore_tty();
+            std::process::abort()
+        }
         HaltAction::SloganExit(slogan) => {
             tracing::warn!(
                 slogan = %slogan,
                 "erlang:halt/1 called with crash dump slogan -- \
                  DREAM does not write erl_crash.dump; exiting with code 1"
             );
+            crate::prim_tty::force_restore_tty();
             flush_std_io();
             std::process::exit(1)
         }
@@ -614,19 +622,27 @@ pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
     let flush = parse_halt_options(&options)?;
     match parse_halt_status(&status)? {
         HaltAction::ExitCode(code) => {
+            // Restore cooked tty before the destructor-skipping exit (our
+            // `sys_tty_reset`). Independent of `flush`: the terminal must be
+            // returned to cooked mode regardless of the io-drain flag.
+            crate::prim_tty::force_restore_tty();
             if flush {
                 flush_std_io();
             }
             std::process::exit(code)
         }
         // `abort` always aborts (OTP ERTS_ABORT_EXIT -> abort()); flush N/A.
-        HaltAction::Abort => std::process::abort(),
+        HaltAction::Abort => {
+            crate::prim_tty::force_restore_tty();
+            std::process::abort()
+        }
         HaltAction::SloganExit(slogan) => {
             tracing::warn!(
                 slogan = %slogan,
                 "erlang:halt/2 called with crash dump slogan -- \
                  DREAM does not write erl_crash.dump; exiting with code 1"
             );
+            crate::prim_tty::force_restore_tty();
             // Slogan form is the crash-dump path; OTP still flushes on exit.
             flush_std_io();
             std::process::exit(1)

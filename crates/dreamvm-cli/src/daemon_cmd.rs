@@ -345,7 +345,16 @@ pub struct DaemonArgs {
 
 /// Run the daemon. Returns the process exit code.
 pub fn run(args: DaemonArgs) -> std::process::ExitCode {
-    match run_inner(args) {
+    let result = run_inner(args);
+    // The VM is done. Restore cooked tty unconditionally before returning the
+    // ExitCode -- the interactive `halt`/`init:stop` and post-boot SIGTERM
+    // paths terminate by returning from `main` (the interp halt-drain surfaces
+    // `HaltRequested`), where detached scheduler threads holding the shell
+    // `ShellState` are reaped by `exit()` without running Drop. This is the
+    // return-from-main half of our `sys_tty_reset`; the `process::exit`/abort
+    // and break-menu paths restore at their own call sites. Idempotent.
+    dreamvm_bif_erlang::prim_tty::force_restore_tty();
+    match result {
         Ok(code) => std::process::ExitCode::from(code),
         Err(DaemonError { code, message }) => {
             eprintln!("error: {message}");
@@ -475,7 +484,15 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
         crashdump_format: None,
         erl_flags,
     };
-    match run_inner(args) {
+    let result = run_inner(args);
+    // VM finished. Restore cooked tty before returning (the launcher half of our
+    // `sys_tty_reset`): `iex`/`erl`/`elixir` exit interactively via the interp
+    // halt-drain (`HaltRequested`) which returns up this stack rather than
+    // through `process::exit`, so detached scheduler threads holding the shell
+    // `ShellState` are reaped by `exit()` without running Drop. Idempotent and a
+    // no-op when no raw tty was raised (`-noshell`, escript, pipes). See `run`.
+    dreamvm_bif_erlang::prim_tty::force_restore_tty();
+    match result {
         Ok(code) => std::process::ExitCode::from(code),
         Err(DaemonError { code, message }) => {
             eprintln!("error: {message}");
@@ -1125,6 +1142,10 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     let panic_dump_seconds = config.crashdump.dump_seconds;
     let panic_dump_format = config.crashdump.format;
     std::panic::set_hook(Box::new(move |info| {
+        // Restore the terminal to cooked mode first (our `sys_tty_reset`): a
+        // panic unwinds/aborts past `ShellState`'s Drop, so without this the
+        // PANIC message and the operator's shell are stranded in raw mode.
+        dreamvm_bif_erlang::prim_tty::force_restore_tty();
         // Restore the default panic output so the operator still sees the message.
         let location = info.location().map(|l| format!("{l}")).unwrap_or_default();
         let payload = info
@@ -2354,6 +2375,9 @@ async fn run_node(
             };
             term.recv().await;
             daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
+            // Restore cooked tty before the destructor-skipping exit, in case an
+            // interactive shell booted into raw mode before this fired.
+            dreamvm_bif_erlang::prim_tty::force_restore_tty();
             std::process::exit(0);
         })
     };
@@ -8178,6 +8202,11 @@ fn handle_break_signal() {
 #[cfg(unix)]
 fn halt_from_break(code: i32) -> ! {
     dreamvm_bif_erlang::prim_tty::set_break_active(false);
+    // OTP's `do_break` resets the terminal to its initial cooked mode before
+    // `erts_exit`. `process::exit` skips `ShellState`'s Drop, so restore the
+    // tty explicitly here (our `sys_tty_reset`) -- otherwise abort/Ctrl+D/EOF
+    // from the break menu strand the terminal in raw mode.
+    dreamvm_bif_erlang::prim_tty::force_restore_tty();
     std::process::exit(code);
 }
 
