@@ -795,7 +795,17 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // to init; DREAM owns the dist/epmd lifecycle and honours the intent).
         // Classifying them keeps the discovery surface complete -- a recognised
         // flag must land in a class, not silently fall through as "unknown".
-        | "-smp" | "-smpenable" | "-smpauto" | "-nohup" | "-no_epmd" => Passthrough,
+        //
+        // `-detached` (erlexec.c -- run the VM in the background, detached from
+        // the controlling terminal, injecting `-noshell -noinput`). DREAM owns
+        // its own process lifecycle and already honours the headless intent via
+        // `erl_shim_wants_shell` (the `-detached` arm forces no-shell/no-input).
+        // The peer-node default-distribution path spawns the child with
+        // `-detached -peer_detached`; the origin manages the spawn_executable
+        // port and the child connects back over Erlang distribution, so faithful
+        // behaviour is to accept the flag and run headless, not to refuse it.
+        | "-smp" | "-smpenable" | "-smpauto" | "-nohup" | "-no_epmd"
+        | "-detached" => Passthrough,
 
         // Recognised erlexec/front-end flags whose OTP behaviour DREAM does
         // not yet reproduce. Failing loud is the CB-4f discovery discipline.
@@ -805,7 +815,6 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-emu_flavor"
         | "-epmd"
         | "-start_epmd"
-        | "-detached"
         | "-make"
         | "-compile"
         | "-S"
@@ -11186,11 +11195,11 @@ mod tests {
 
     #[test]
     fn compat_support_names_the_calling_tool() {
-        let err = check_compat_flag_support("elixir", &flags(&["-detached"]))
-            .expect_err("-detached is recognised but not yet supported");
+        let err = check_compat_flag_support("elixir", &flags(&["-emu_type"]))
+            .expect_err("-emu_type is recognised but not yet supported");
         assert_eq!(
             err.message,
-            "dream: elixir: flag '-detached' not yet supported"
+            "dream: elixir: flag '-emu_type' not yet supported"
         );
     }
 
@@ -11327,6 +11336,24 @@ mod tests {
     fn compat_support_accepts_nohup_and_no_epmd() {
         check_compat_flag_support("erl", &flags(&["-nohup", "-no_epmd", "-noshell"]))
             .expect("-nohup/-no_epmd are recognised passthrough flags");
+    }
+
+    /// `-detached` is a recognised passthrough flag: erlexec runs the VM in the
+    /// background detached from the terminal and injects `-noshell -noinput`.
+    /// DREAM owns its own process lifecycle and honours the headless intent via
+    /// `erl_shim_wants_shell` (`-detached` forces no-shell/no-input), so the
+    /// faithful response is to accept it, not refuse it. The peer-node
+    /// default-distribution path spawns the child with `-detached -peer_detached`.
+    #[test]
+    fn compat_support_accepts_detached() {
+        check_compat_flag_support("erl", &flags(&["-detached", "-noshell"]))
+            .expect("-detached is a recognised passthrough flag");
+        // ... and it still suppresses the shell (erlexec rewrites it to
+        // -noshell -noinput; user_sup's keymember(detached, ...) gate).
+        assert!(
+            !erl_shim_wants_shell(&flags(&["-detached"])),
+            "-detached must run headless (no shell/input)"
+        );
     }
 
     // CB-4f (Elixir follow-up): Elixir/iex/mix CLI flag classification. The

@@ -626,13 +626,49 @@ remaining work items.
   shadow OTP `io.beam`. The io_server protocol substrate (phases
   A-D) is in place; confirm it has proven solid before retiring.
 - **`peer` module substrate -- residuals (the `standard_io` round-trip works).**
-  - `prim_inet:async_accept/2` for the TCP alternative connection path (only
-    `prim_inet:open/{3,4}` stubs exist) -- the `{Port, _}` socket connection mode,
-    distinct from `standard_io`.
-  - The default-dist `peer:start_link/1` end-to-end (child node spawns, connects
-    back via epmd, `nodes()` includes it) requires a full DREAM daemon boot with
-    `-sname` -- blocked on the `erl_distribution` / `net_kernel` boot path in
-    DREAM's OTP-AC runner.
+  Rechecked 2026-06-29 after B1 (`net_kernel:start`) landed. The `net_kernel`
+  blocker is GONE: an eval-spawned worker calls `net_kernel:start([origin,
+  shortnames])` -> `{ok, Pid}`, `node()` becomes `origin@host`, `is_alive()` is
+  `true`. Each peer mode then hits a distinct, deeper residual:
+  - **Default-dist `peer:start_link/1`** (no `connection` option; child connects
+    back via Erlang distribution, `nodes()` includes it). Now blocked on
+    **`erlang:port_close/1` not delivering the linked `{'EXIT', Port, normal}`
+    exit signal to the (trapping) owner.** OTP's `erts_port_exit(BIF_P, 0, ...)`
+    terminates the port and propagates a `normal` exit over the open-time atomic
+    owner<->port link; the trapping owner receives `{'EXIT', Port, normal}`.
+    DREAM's `port_close` arm in `dreamvm-interp::try_intercept_port` (the
+    `("port_close", 1)` case, ~`lib.rs:13462`) discards the returned owner and
+    sends nothing, so `peer:init/1`'s `catch erlang:port_close(Port), receive
+    {'EXIT', Port, _} -> undefined end` (origin gen_server init) blocks forever
+    and `peer:start_link` never returns. Reproduce: `dream erl` (clean CWD -- no
+    stray `dream.toml`!) + a spawned worker doing `net_kernel:start` then
+    `peer:start_link(#{name=>peer1, host=>"<host>", args=>["-setcookie",C]})`.
+    Verify the port leg in isolation: `process_flag(trap_exit,true),
+    P=open_port({spawn_executable,"/bin/sleep"},[{args,["30"]},hide,binary]),
+    catch erlang:port_close(P), receive {'EXIT',P,R}->R after 5000->timeout end`
+    -> OTP `normal`, DREAM `timeout`. The fix lives in the interp port_close arm
+    + the port/owner link/exit-signal delivery (process/sched), NOT in the peer
+    or net_kernel surface. Downstream of that fix, the child-node connect-back
+    chain (`-user peer -origin <b64>` peer-side channel handler, `-detached`
+    survival after stdin EOF, dist connect-back from a dynamically-distributed
+    child, `gen_server:call(Origin, {starting,_})` / `group_leader` over dist) is
+    UNVERIFIED and may surface further gaps. (`-detached` flag rejection was a
+    real prerequisite bug, now FIXED: `check_compat_flag_support` classified it
+    `RaiseNotYet`; it is now `Passthrough` -- DREAM honours the headless intent
+    via `erl_shim_wants_shell`, mirroring `-nohup`/`-no_epmd`.)
+  - **TCP alternative connection (`connection => Port` / `{Ip,Port}`)** -- the
+    `{Port, _}` socket mode, distinct from `standard_io` and from default-dist
+    (it is an alt-connection over a socket, so `nodes()` does NOT include the
+    child). `prim_inet:async_accept/2` is NOT the blocker -- it is already wired
+    (`dreamvm-bif-inet` `n_async_accept_2`). The blocker is earlier:
+    `peer:maybe_listen/1` calls `inet:getifaddrs()` -> `inet:inet_withsocket/2`
+    -> `prim_inet:getifaddrs(Socket)`, which raises **no-function-clause** at
+    `prim_inet.erl:1108` because DREAM's `prim_inet:open` returns a `Ref`-shaped
+    socket and `prim_inet:getifaddrs/1`'s clause guards on `is_port`. `peer:init/1`
+    crashes there. `inet:getifaddrs/0` is broken standalone in DREAM for the same
+    reason (independent of peer). Fix is an `inet:getifaddrs/0` /
+    `prim_inet:getifaddrs/1` intercept in `dreamvm-bif-inet` returning the
+    interface list for DREAM's ref-socket form.
 - **`net_kernel:start/1,2` on-demand distribution (B1) -- residual follow-ups.**
   (B1 landed; mechanism in `docs/design/b1-net-kernel-start-on-demand-dist.md`.)
   - **DRY: collapse the duplicated dist-leg sequence.** `serve_on_demand_dist_step`
