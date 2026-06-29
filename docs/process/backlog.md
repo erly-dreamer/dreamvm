@@ -921,11 +921,18 @@ Items the design deliberately does NOT own (kept here):
   `phoenix.js` / `phoenix_html.js` / `phoenix_live_view.js` from each dep's
   `_build/.../priv/static/` at COMPILE TIME, and those `.js` assets are NOT copied
   into `_build` by `mix deps.compile` in this tree (they exist under
-  `deps/<app>/priv/static/`). Force-recompiling the deps did not place them; a
-  clean `_build` (or an explicit dep-priv asset step in `acceptance-fixtures`) is
-  needed first, else `just acceptance`'s `mix compile` fails. Integrating as-is
-  would BREAK the acceptance gate. Promote once acceptance-fixtures reliably
-  provisions the dep priv/static `.js` assets.
+  `deps/<app>/priv/static/`). ROOT CAUSE (2026-06-29): `_build/.../lib/<app>/priv`
+  is a SYMLINK to `deps/<app>/priv` that mix creates when it COMPILES that dep;
+  on a FRESH build every dep compiles so every symlink exists (the lane's clean
+  worktree worked), but on an EXISTING `_build`, adding `phoenix_live_dashboard`
+  only recompiles IT -- the unchanged `phoenix_html`/`phoenix_live_view` deps keep
+  their stale `_build` with NO priv symlink, so their `.js` is unreachable.
+  `mix deps.compile phoenix_html phoenix_live_view --force` creates the symlinks
+  and it then compiles. So: works on a fresh provision (likely CI); breaks on a
+  cached `_build`. ROBUST FIX before integrating: have `acceptance-fixtures` force
+  a clean dep build (or `mix deps.compile --force` the asset deps), else
+  `just acceptance`'s `mix compile` fails on a stale tree. Integrating as-is would
+  BREAK the acceptance gate on cached-`_build` runners.
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity.
   Multi-socket production hardware suffers L3 cache misses without
   this. Deferred to v0.7: approach is `core_affinity` crate +
