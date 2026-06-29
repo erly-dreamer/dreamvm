@@ -1471,14 +1471,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
 
 ### BEAM-compat divergences (v0.6-IN)
 
-- **Workspace Cargo version is stale (0.4.0) -- label DECIDED `0.6.0-dev`, NOT YET
-  APPLIED.** Leaks into `system_version`, the CLI boot/daemon banners, and the CBOR
-  crashdump header (ships "DREAM 0.4.0" today; vanity, decoupled from
-  `otp_release="29"`). Decision (2026-06-29): bump
-  `Cargo.toml workspace.package.version -> "0.6.0-dev"` (the honest in-progress
-  pre-1.0 label; flip to `0.6.0` at the v0.6 tag, `1.0.0` after soak). TODO: apply
-  it (full rebuild + workspace; watch the `dream_erl_smoke` banner test); the
-  strings self-heal.
 - **pg per-scope host isolation -- cross-node multi-scope routing.** Single-node
   per-scope BIF dispatch is wired (each `dreamvm-bif-pg::host_dispatch` `bif_*`
   routes to the named scope via the `*_in` host methods; `subscriber_map` records
