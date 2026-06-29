@@ -8140,6 +8140,17 @@ fn desplice_and_track_deleted(ctx: &mut ProcessBifCtx<'_>, module: AtomIndex) {
     if let Some(lookup) = ctx.table.export_lookup() {
         lookup.unregister_module(module.atom());
     }
+    // Cancel any EARLIER same-slot load of this module: the slot-end drain
+    // reconciles `loaded_modules` (register) against `deleted_modules`
+    // (unregister) as unordered sets, with loads winning ties so that a
+    // `code:delete(M)` THEN reload-on-call in one slot leaves M present. But that
+    // tie-break is only correct when the load is the LATER op. A module loaded
+    // (e.g. `code:ensure_loaded`) and THEN deleted in the same slot must end up
+    // deleted -- so drop the stale load here, leaving only the delete. Without
+    // this, the drain re-registers the just-deleted version and the follow-up
+    // autoload short-circuits on the stale authoritative entry, serving the old
+    // code where OTP reloads the newer `.beam` from the path.
+    ctx.loaded_modules.retain(|dm| dm.name != module);
     ctx.deleted_modules.push(module);
 }
 
@@ -8229,6 +8240,14 @@ fn splice_and_track_loaded(ctx: &mut ProcessBifCtx<'_>, dm: Arc<DreamModule>) {
             .collect();
         lookup.register_module_functions(&module_atom, &functions);
     }
+    // Cancel any EARLIER same-slot delete of this module: a `code:delete(M)`
+    // followed by a reload of M in the same slot must leave M present (the
+    // newly-loaded version wins). Dropping the pending delete here makes the
+    // slot-end drain register the reload without a racing unregister, and keeps
+    // the load/delete reconciliation order-correct (last op wins) rather than
+    // relying on the unordered-set tie-break alone. Mirror of
+    // `desplice_and_track_deleted`'s `loaded_modules` cancel.
+    ctx.deleted_modules.retain(|name| *name != dm.name);
     ctx.loaded_modules.push(dm);
 }
 
@@ -8892,6 +8911,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // next reduction with a consistent stack". The reply is delivered to the
         // requester's trap cell; the requester resumes at its next slot.
         self.serve_pending_introspect();
+
+        // Finish a parked `code:purge` / `soft_purge` live-frame scan whose
+        // cross-process verdicts have now all been collected (observability O4d).
+        // The scan was parked + trapped in `try_purge_orchestrate` pass 1; the
+        // trap future gated this resume on every reply cell being delivered, so
+        // the verdicts are in hand. Compute + apply them and write the result into
+        // `X[0]`, at the post-call IP the trap convention left us at, before any
+        // slot instruction runs -- so the resumed `code:purge` call observes its
+        // own return value. A near-free `is_none` probe on every other slot.
+        self.maybe_finish_purge_scan();
 
         // Clear the hibernate-parked marker the instant before the resumed MFA
         // executes: a same-slot introspect was already served above WITH the
@@ -11707,17 +11736,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         };
 
-        // Pass 2: resuming with collected verdicts. The in-flight scan state is
-        // parked on the layer-6 `Process` (this process's own table entry).
-        let self_erl_probe = self.process.pid.inner().clone();
-        let resuming = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.table.get(&self_erl_probe))
-            .is_some_and(|p| p.pending_purge_scan.is_some());
-        if resuming {
-            return Some(self.finish_purge_orchestrate(is_tail));
-        }
+        // Pass 2 (collect verdicts + act) does NOT run here. It is driven at slot
+        // entry by `maybe_finish_purge_scan`, once the trap future has gated the
+        // resume on every cross-process reply cell being delivered. Driving pass 2
+        // from the slot-entry finisher -- rather than re-dispatching THIS call
+        // instruction -- is what makes it robust across dispatch sites: a
+        // `code:purge/1` reached via `erlang:apply/3` (erl_eval / the shell)
+        // resumes at the apply trampoline's continuation, not this call site, so a
+        // re-dispatch would never re-enter the orchestrator, skip pass 2, and wedge
+        // the VM with `code:purge/1` never returning.
 
         // Pass 1: validate the module argument and the code server.
         let module_term = self.process.x_regs[0].clone();
@@ -11824,21 +11851,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .await
         });
 
-        // Resume by RE-DISPATCHING the same call instruction (resume_ip = ip):
-        // pass 2 re-enters `try_purge_orchestrate`, finds `pending_purge_scan`
-        // Some, and collects. The tail/non-tail distinction does not matter for
-        // the resume IP (we re-run the call either way); it is threaded only so
-        // pass 2's `finish_intercept_value` returns correctly.
-        let resume_ip = self.process.ip;
-        Some(Err(InterpError::Trapped {
-            resume_ip,
-            future: dreamvm_process::DebugFuture(trap_future),
-        }))
+        // Trap via the canonical trapping-BIF convention (`bif_trap_step`): the
+        // future gates the resume on every reply cell being delivered, then the
+        // process resumes at the POST-call IP. That IP is correct for a direct
+        // `call_ext` AND for `erlang:apply/3` (erl_eval / the shell), whose call
+        // site is the apply trampoline -- the same convention every other trapping
+        // BIF uses. The slot-entry finisher (`maybe_finish_purge_scan`) then
+        // collects the verdicts and writes the result to X[0], exactly as a
+        // trapping BIF delivers its result. (The previous "resume_ip =
+        // self.process.ip, re-dispatch this call" convention only held for
+        // `call_ext` and silently skipped pass 2 on the apply path, hanging the
+        // VM -- e.g. `code:delete` then `code:purge` from the shell.)
+        Some(self.bif_trap_step(trap_future, is_tail))
     }
 
     /// Pass 2 of the purge orchestration: collect the per-process verdicts and
     /// act (observability O4d). See [`Self::try_purge_orchestrate`].
-    fn finish_purge_orchestrate(&mut self, is_tail: bool) -> Result<DispatchStep, InterpError> {
+    ///
+    /// Called from the slot-entry finisher [`Self::maybe_finish_purge_scan`] once
+    /// the trap future has gated the resume on every cross-process reply cell
+    /// being delivered, so the verdicts are in hand. Returns the `code:purge` /
+    /// `soft_purge` return value (the shaped boolean / `{WasOld, DidKill}` tuple);
+    /// the finisher writes it into `X[0]` at the post-call IP the trap convention
+    /// left the process at -- no `finish_intercept_value` / IP advance here (the
+    /// `bif_trap_step` trap already positioned the IP past the call).
+    fn apply_purge_scan_verdict(&mut self) -> Term {
         use dreamvm_process::PurgeReturnShape;
         let atom = |s: &str| {
             Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
@@ -11855,10 +11892,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Some(s) => s,
             // Defensive: lost the state (should not happen). Degrade to the safe
             // answer rather than panic on user-facing infrastructure.
-            None => {
-                let value = atom("false");
-                return self.finish_intercept_value(value, is_tail);
-            }
+            None => return atom("false"),
         };
         // Build the hard-purge return in the caller's expected shape:
         // `erts_code_purger:purge/1` -> `{WasOld, DidKill}`; `code:purge/1` ->
@@ -11926,16 +11960,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Some(n) => n.clone(),
             None => {
                 // No resolvable name: nothing to remove; safe answer.
-                let value = if scan.is_hard {
+                return if scan.is_hard {
                     shaped(scan.had_old, false)
                 } else {
                     atom("true")
                 };
-                return self.finish_intercept_value(value, is_tail);
             }
         };
 
-        let value = if scan.is_hard {
+        if scan.is_hard {
             // Hard purge: kill the processes holding live old frames, then
             // remove the old generation. `code:purge/1` returns `true` iff a
             // process was killed; `erts_code_purger:purge/1` returns
@@ -11963,8 +11996,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 atom("true")
             }
-        };
-        self.finish_intercept_value(value, is_tail)
+        }
+    }
+
+    /// Slot-entry finisher for a parked `code:purge` / `soft_purge` live-frame
+    /// scan (observability O4d). When the trapped purge orchestrator's
+    /// cross-process scan has resolved (the trap future gated this resume on every
+    /// reply cell being delivered), collect the verdicts, act (kill old-code
+    /// holders for a hard purge / refuse a soft purge), and write the return value
+    /// into `X[0]`. Runs BEFORE the slot body in [`Self::run`] so the resumed
+    /// `code:purge` call observes its own result at the post-call IP.
+    ///
+    /// A no-op for the overwhelming majority of slots: a single field probe
+    /// (`pending_purge_scan.is_none()`) and return. Only a process resuming from a
+    /// purge trap carries the scan.
+    fn maybe_finish_purge_scan(&mut self) {
+        let self_erl = self.process.pid.inner().clone();
+        let has_scan = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.table.get(&self_erl))
+            .is_some_and(|p| p.pending_purge_scan.is_some());
+        if !has_scan {
+            return;
+        }
+        let value = self.apply_purge_scan_verdict();
+        self.process.x_regs[0] = value;
     }
 
     /// Try the `init:*` intercept (iter 18). DREAM has no init process so the

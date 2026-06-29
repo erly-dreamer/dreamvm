@@ -753,23 +753,6 @@ Remaining residuals from the data-structure / encoding differential sweep:
 
 ## Code loading
 
-- **`code:delete`/`code:purge` post-delete semantics -- v0.6-IN (re-confirmed
-  2026-06-29 by the bif6 lane).** Two real divergences, both pre-existing and
-  shared by `code:delete/1` and `erlang:delete_module/1` (the dispatch-table
-  invalidation itself is correct -- `function_exported`/`module_loaded` flip
-  true->false; these are about what happens NEXT):
-  - **No auto-reload of a newer `.beam` after delete.** OTP, on the first call to
-    a deleted module, auto-reloads a newer version from the code path (delete ->
-    call -> new version; `after=2`). DREAM serves the retained OLD code-server
-    generation instead (`after=1`), even across a slot boundary. A real
-    `code:delete`-then-call divergence.
-  - **`code:purge` after a delete on a `load_binary`'d module HANGS.** Confirmed
-    `code:delete` + `code:purge` hangs too -- a liveness bug, not just a wrong
-    value. Differentials that exercise delete must avoid `purge` until this lands.
-  Root-cause likely in the code-server generation/purge path (the retained-old-gen
-  + purge-wait machinery), not the dispatch-table hook. Needs its own focused lane;
-  pin a failing reproducer first (the bif6 `dream_delete_module_diff` regression
-  deliberately scopes AROUND this, asserting only the delete-contract part).
 - `.boot` `$ROOT` / `$<Var>` placeholder resolution. ERLY-OWNED on
   the `erly-boot-script` side; DREAM consumes.
 - Cover-compiled module support.
