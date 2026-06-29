@@ -99,6 +99,41 @@ v0.6 -> v0.9 milestone arc). Every live entry is one of:
   so a cold pickup sees the decline (multi-tenant, WASM, embedded, the
   esock/`socket_nif` surface, Rust-native gen_server hosting, `:lcnt`).
 
+## v0.6 scope disciplines (2026-06-29)
+
+Three rules sharpen what counts as v0.6-done. They govern grooming and
+classification; apply them when promoting or demoting any entry.
+
+1. **Perf root-cause rule.** A perf item is v0.6-DONE only if EITHER (a) it
+   is fast enough, OR (b) we have root-caused EXACTLY why it is slow AND that
+   cause is a known v0.7 fundamental (the interpreter dispatch cliff / 56-byte
+   boxed `Term` -> the JIT, or multi-scheduler migration). "Slow, we never
+   pinned why" is NOT a v0.6 exit -- it is v0.6 investigation work until the
+   cause is known. Any easy + SAFE win we can take, we take in v0.6; only
+   systematically-hard / larger-design / JIT-dependent residuals defer. Every
+   v0.7 perf deferral below must carry an explicit root-cause attribution; an
+   entry that cannot name its cause is mis-filed and is v0.6 investigation.
+
+2. **"Can't byte-match" is not a deferral.** For a FUNCTIONAL surface, "we
+   can't reproduce C BEAM's exact bytes" is never a reason to leave it
+   unimplemented. A user hitting a dead-or-wrong-output feature is a worse
+   divergence than a faithful implementation whose absolute VM-internal values
+   (heap words, `code_size`, table bytes, GC/io counts) differ. Implement the
+   behavior + shape; document the VM-internal values as such -- the posture
+   taken for `statistics(io)` / `statistics(garbage_collection)`. This governs
+   the break-menu state keys, `wcwidth` column math, and every other surface
+   where a deferral cited "can't byte-match."
+
+3. **100% BIF coverage bar.** v0.6 targets 100% of the BIF surface a STANDARD
+   OTP 29 build exposes. Where OTP only provides a BIF through an OPTIONAL NIF
+   that can be absent (socket_nif, zstd, exotic-curve crypto), DREAM matching
+   the NIF-absent OTP behavior -- honest `notsup` with the exact error shape --
+   COUNTS as covered (it is a real OTP build mode). The number we drive to ZERO:
+   any BIF where DREAM `notsup`/`badarg`s but a standard build SUCCEEDS. Tooling:
+   `cargo xtask bif-gap-sweep` + the stdlib-coverage sweep; the explicit gap
+   list lives under `## BIF coverage to 100%` at the end of v0.6-IN. (Coverage
+   != byte-match on VM-internal values.)
+
 ## Milestone map (2026-06-22)
 
 Shape of the live work items (excludes anti-coast Research threads
@@ -364,10 +399,14 @@ remaining work items.
   -- `io:format`/`fwrite` OUTPUT and `io:get_line`/`get_chars` INPUT now route to
   the remote GL and await the `{io_reply}` (error-surfacing + ordering + returned
   Data all match OTP; the routing seam delivers whatever the remote GL replies,
-  including `eof` for a non-interactive node). REMAINING: only the interactive
-  `-remsh` DEVICE on the remote node (real keystroke input) -- needs the separate
-  `user_drv`/`prim_tty` interactive stack, ORTHOGONAL to the (now-complete) routing
-  seam. FORWARD CONSTRAINT (CB-6 `erl_call`): `erl_call` is a thin dist client
+  including `eof` for a non-interactive node). REMAINING (v0.6-IN, scope locked
+  2026-06-29): the interactive `-remsh` DEVICE on the remote node (real keystroke
+  input) -- the remote-GL routing seam is complete; this is the remaining
+  interactive `user_drv`/`prim_tty` device on the remote node, ORTHOGONAL to the
+  routing seam. `-remsh` into a running node is a daily cluster-ops action and part
+  of the multi-node "feels the same" story, so it is v0.6, not deferred. Builds atop
+  the existing interactive tty stack (the local REPL `user_drv`/`prim_tty` is
+  byte-exact over a pty). FORWARD CONSTRAINT (CB-6 `erl_call`): `erl_call` is a thin dist client
   with no io-server, so a remote `io:format` whose group_leader is the erl_call
   client will BLOCK (OTP-faithful -- OTP blocks on an alive-but-non-replying GL
   too); erl_call must ship its own io-server (or callers must not redirect a remote
@@ -894,70 +933,41 @@ Items the design deliberately does NOT own (kept here):
   chords (Ctrl-P history + Ctrl-A/Ctrl-D cursor), job control (`^G` multi-shell
   start/list/connect + SIGWINCH rewrap + SIGSTOP/SIGCONT resume), ONLCR, smoke. OPEN:
   (1) coarse `wcwidth` tables (ASCII + common CJK only; emoji/combining columns
-  wrong) -- DEFERRAL RE-VERIFIED 2026-06-29. The raw `prim_tty:wcwidth/1` /
-  `wcswidth/1` BIFs are NOT a clean headless differential: OTP's NIF stubs raise
-  `undef` until the tty NIF actually loads (no tty -> `erl -noshell` raises
-  `undef`), whereas DREAM must answer them always (its real `prim_tty.beam`
-  `npwcwidth/2` calls `wcwidth/1` on every echoed char). So the ONLY observable
-  divergence is the live REPL column math (cursor placement), reachable solely
-  through the pty harness (`dream_erl_lineedit_diff.rs`, which IS automatable).
-  And the deferral's named remedy is wrong for strict byte-match: OTP's
-  `wcwidth_nif` calls the SYSTEM libc `wcwidth(wc)` (host-glibc tables), and
-  `npwcwidth` then layers `unicode_util:is_wide/1` on top -- so to byte-match the
-  SAME HOST's C BEAM, DREAM's `wcwidth` BIF must return what host libc returns,
-  NOT what the `unicode-width` crate (UAX#11) returns. Verified on glibc 2.43:
-  libc gives regional-indicator U+1F1E6 width 1 and heavy-heart U+2764 width 1,
-  where `unicode-width` disagrees -- so `unicode-width` would fix the gross
-  combining(0)/emoji(2) cases but introduce fresh divergences. The byte-correct
-  fix is libc `wcwidth` FFI (ADR 0021 necessary-FFI), a real architectural
-  decision, not a table swap -- hence still deferred. (2) `prim_tty:wcswidth/1`
+  wrong) -- v0.6-IN: implement the libc `wcwidth` FFI (scope discipline #2 + ADR
+  0021). The byte-correct path is already established: OTP's `wcwidth_nif` calls the
+  SYSTEM libc `wcwidth(wc)` (host-glibc tables) and `npwcwidth` layers
+  `unicode_util:is_wide/1` on top, so to match the SAME HOST's C BEAM, DREAM's
+  `wcwidth` BIF must return what host libc returns -- NOT the `unicode-width` crate
+  (UAX#11), which was verified on glibc 2.43 to disagree (regional-indicator
+  U+1F1E6 and heavy-heart U+2764 are width 1 in libc but not in `unicode-width`).
+  So `unicode-width` is the wrong remedy; the right one is a thin libc `wcwidth`
+  FFI gated under ADR 0021 (necessary-FFI: no safe wrapper, module-isolated). The
+  only observable surface is the live REPL column math (cursor placement), guarded
+  by the pty harness `dream_erl_lineedit_diff.rs`. (The raw `prim_tty:wcwidth/1`
+  BIF itself is not a headless differential -- OTP's stub raises `undef` until the
+  tty NIF loads, DREAM must answer always -- so the FFI is validated through the
+  pty column math, not a bare-BIF diff.) (2) `prim_tty:wcswidth/1`
   arg-shape differs from OTP (codepoint-int list vs OTP's 4-byte-LE wchar_t
   binary) -- off all boot paths; fixing it breaks DREAM callers, deferred. (The
   literal Ctrl-Z keystroke can't be driven under a headless orphaned-pgrp pty --
   a kernel rule, not a DREAM gap; manual-verified.)
-- **ERTS break-menu (Ctrl+C) state-access info keys -- needs a VM-introspection
-  seam.** The BREAK menu + exit/resume keys (`a`/`q`/`*`/`A`/`c`) and `v` (emulator
-  version) are wired. RESIDUAL: the state-access keys `p` (proc info), `i` (system
-  info), `l` (loaded modules), `d` (distribution), `D` (db-tables), `k` (process
-  killer) all walk LIVE VM state (process table / code server / node / ETS) that the
-  SIGINT/break handler cannot reach -- under N=cores the scheduler runs on dedicated
-  threads, so there is no synchronised snapshot reachable from the handler. Wiring
-  them needs a real VM-introspection seam INTO the break path (not a quick fill).
-  DEFERRAL RE-VERIFIED 2026-06-29 against `erts/emulator/beam/break.c`: the
-  byte-match objection extends to ALL six keys, not just `i`/`p`. Each dumps
-  VM-internal sizes/counts that differ in kind from DREAM's Rust representation --
-  `l` (`loaded()`) prints `Current code:`/`Old code:` and per-module BEAM
-  `code_size` byte counts; `i` (`info()`) prints atom/module/export/allocator
-  internals; `p` prints per-process heap/stack/reductions; `d`/`D` print
-  node/dist-table and ETS-table internal sizes. None can byte-match C BEAM, so
-  serving them would be a LOUD divergence (BEAM-compat violation) for low-value
-  dev-debugging convenience. Deferred behind the introspection seam.
-- **LiveDashboard OS-data web-boot smoke -- IMPLEMENTED + proven; BLOCKED on
-  acceptance-build asset provisioning.** The smoke itself is DONE and was proven
-  to render for real: a gated `live_dashboard_os_data.rs` boots a dist-less DREAM
-  daemon with `phoenix_live_dashboard` + `:os_mon` enabled, GETs `/dashboard/os_mon`,
-  and asserts the OS-data page renders native /proc metrics (memory 124.4 GB / disk
-  86% via the DREAM os_mon backend). Deterministic (the `OSMonPage.mount` proplist
-  renders in the DEAD/static pass -- a plain GET carries fully-rendered metrics, no
-  live WS). The work is preserved on the local branch
-  `preserved/livedashboard-os-data-smoke` (cherry-pickable once unblocked). NOT
-  integrated because it does not compile in the canonical acceptance build tree:
-  `phoenix_live_dashboard 0.8.7`'s `controllers/assets.ex:21` `File.read!`s
-  `phoenix.js` / `phoenix_html.js` / `phoenix_live_view.js` from each dep's
-  `_build/.../priv/static/` at COMPILE TIME, and those `.js` assets are NOT copied
-  into `_build` by `mix deps.compile` in this tree (they exist under
-  `deps/<app>/priv/static/`). ROOT CAUSE (2026-06-29): `_build/.../lib/<app>/priv`
-  is a SYMLINK to `deps/<app>/priv` that mix creates when it COMPILES that dep;
-  on a FRESH build every dep compiles so every symlink exists (the lane's clean
-  worktree worked), but on an EXISTING `_build`, adding `phoenix_live_dashboard`
-  only recompiles IT -- the unchanged `phoenix_html`/`phoenix_live_view` deps keep
-  their stale `_build` with NO priv symlink, so their `.js` is unreachable.
-  `mix deps.compile phoenix_html phoenix_live_view --force` creates the symlinks
-  and it then compiles. So: works on a fresh provision (likely CI); breaks on a
-  cached `_build`. ROBUST FIX before integrating: have `acceptance-fixtures` force
-  a clean dep build (or `mix deps.compile --force` the asset deps), else
-  `just acceptance`'s `mix compile` fails on a stale tree. Integrating as-is would
-  BREAK the acceptance gate on cached-`_build` runners.
+- **ERTS break-menu (Ctrl+C) state-access info keys -- v0.6-IN, implement
+  faithfully (perf-unrelated; scope discipline #2).** The BREAK menu + exit/resume
+  keys (`a`/`q`/`*`/`A`/`c`) and `v` (emulator version) are wired. REMAINING: the
+  state-access keys `p` (proc info), `i` (system info), `l` (loaded modules), `d`
+  (distribution), `D` (db-tables), `k` (process killer). These walk LIVE VM state
+  (process table / code server / node / ETS); under N=cores the scheduler runs on
+  dedicated threads, so the work is a real VM-introspection seam INTO the break path
+  (request/reply into the schedulers, the same primitive `process_info` cross-node
+  already uses), not a quick fill. Per discipline #2 the byte-match objection does
+  NOT defer this: `l`/`i`/`p`/`d`/`D` dump VM-internal sizes/counts (`code_size`
+  bytes, atom/module/allocator internals, per-process heap/stack/reductions, table
+  sizes) that legitimately differ from C BEAM -- but a user pressing `i` and getting
+  NOTHING is a worse divergence than a faithful dump whose absolute internal sizes
+  differ. Implement the menus against DREAM's real state via the introspection seam;
+  render the OTP layout/labels; document the VM-internal numbers as DREAM-native
+  (the `statistics(io)` posture). `erts/emulator/beam/break.c` is the layout
+  reference.
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity.
   Multi-socket production hardware suffers L3 cache misses without
   this. Deferred to v0.7: approach is `core_affinity` crate +
@@ -1465,6 +1475,56 @@ work but block external evaluators and BEAM-user migration.
 - **`tprof` end-to-end** -- gaps documented in the tprof probe;
   fold into `docs/profilers-guide.md` when closed.
 
+## mnesia -- v0.6-IN drop-in state store (scope locked 2026-06-29)
+
+Promoted from CONTINGENT: a large fraction of real Erlang/OTP apps use mnesia
+for state, so "drop-in" implies it. DREAM already has `dream_mnesia_deep_diff`
+coverage; the explicit v0.6 scope, each driven to a real OTP 29.0.1 differential:
+- **Local tables:** `ram_copies` / `disc_copies` / `disc_only_copies` create +
+  schema; `set` / `ordered_set` / `bag`; `write` / `read` / `delete` /
+  `match_object` / `select` / `index_read`; dirty ops (`dirty_write` /
+  `dirty_read` / `dirty_index_read`).
+- **Transactions:** `transaction/1` (commit + abort + retry), `activity`,
+  `sync_transaction`, nested transactions, read/write/sticky_write locks; the
+  transaction-vs-dirty isolation boundary.
+- **Distributed:** table replication across a 2-node DREAM cluster
+  (`add_table_copy`, `change_config`), `mnesia:wait_for_tables`, and the
+  partition/merge path (`set_master_nodes`) at the level the release-handler
+  smoke needs.
+- **Fix-on-trigger (note):** the fragmented-table `mnesia_frag` deep API beyond
+  basic frag access; the `mnesia_frag` parallel-load flake is a harness
+  contention artifact, not a behaviour gap.
+Deliverable: a dedicated mnesia conformance battery + scope doc; sequence after
+the local-table differential lands.
+
+## Large-map (HAMT) representation -- v0.6-IN (perf root-cause rule)
+
+Promoted from v0.6-CONTINGENT by scope discipline #1: the cause is KNOWN and is
+NOT the JIT or an unfigured-out larger design -- DREAM backs every map with a
+flat sorted vec, so maps > 32 entries are O(n) on insert/lookup where C BEAM
+transitions to a HAMT. A well-understood data-structure implementation that hits
+the HEADLINE (Phoenix.Presence with many users), so it does not get to hide in
+v0.7. Functionally correct today; the work is the >32-entry HAMT backing. (The
+`erts_internal:map_*` iteration-ORDER divergence stays a documented non-chaseable
+caveat -- this entry is about COST, not order.) Scope as a `dreamvm-term` chunk
+(Term-rep changes serialize per ADR 0013; read the N3 playbook first).
+
+## BIF coverage to 100% (scope discipline #3)
+
+The explicit gap list, driven to zero. Run `cargo xtask bif-gap-sweep` + the
+stdlib-coverage research thread; each surviving entry is either implemented or
+classified honest-`notsup`-matching-an-OTP-build-mode with a citation. The number
+that must reach zero: any BIF where DREAM `notsup`/`badarg`s but a STANDARD OTP 29
+build SUCCEEDS. Known clusters already itemized elsewhere in this file feed it:
+- the crypto / `public_key` exotic-curve + PQC tail (implement where a Rust
+  backend exists -- e.g. `k256` for secp256k1 -- else honest `notsup`);
+- `jiffy` arity-2 + option matrix; `re` PCRE2 residue + `{newline, cr|any}`;
+- the per-module residuals under `## Stdlib BIFs` / `## BIF surface gap-fill`.
+NIF-absent surfaces (`zstd`, `socket`/`prim_socket`) stay honest-`notsup`-matching
+-a-NIF-absent-OTP-build -- COVERED per the bar, not gaps. Deliverable: a tracked
+count (DREAM-notsup-but-standard-OTP-succeeds == 0), with the sweep wired so a
+future OTP bump re-surfaces drift.
+
 ---
 
 # v0.6-CONTINGENT -- gated on perf bar
@@ -1602,9 +1662,6 @@ says it does. "We might need this someday" is not a trigger.
   appears under multi-scheduler.
 - **Lock-free atom-table read path** (hazard-pointer). Trigger:
   atom intern throughput in profiles.
-- **HAMT transition for maps > 32 entries.** Functionally correct
-  today; performance diverges on large maps. Trigger:
-  Phoenix.Presence with many users in perf bar.
 - **`decentralized_counters` for ETS.** Trigger: counter contention.
 - **TLS session resumption.** Correctness-acceptable; trigger:
   high-connection-rate deployment.
@@ -1826,8 +1883,6 @@ permanently out of v0.6.
 Reclassified from OUT to CONTINGENT (the "no consumer" deferral
 didn't hold up to scrutiny):
 
-- **`:mnesia`** -- CONTINGENT (trigger: any application using
-  mnesia for state).
 - **`:ssh` + `:ssh_sftp`** -- CONTINGENT (trigger: any operator
   who wants SSH-based introspection or any application using SSH).
 - **Atom GC** -- CONTINGENT (trigger: production node with long-
@@ -2146,15 +2201,20 @@ v0.6-scoped interpreter lever. The dispatch cliff is ~26x/thread saturation,
   ~5% tight-loop win; the next lever is the x-registers, still POINTER-RESIDENT
   behind a `&mut self` borrow conflict. The remaining big dispatch gap is the
   JIT's to close. Owner `dreamvm-interp.md`.
-- **The dispatch cliff -- other cheap squeezes (owner: `dreamvm-interp.md`
-  "Gate-2 dispatch performance").** Opportunistic, narrow, never close: sound
-  exact-X-register rootset (~19% sieve, reclaims the C12-revert cost --
-  needs an interp-lowering live-X source); reduction/yield-check batching;
-  immediate fast-path tightening. EXHAUSTED + proven insufficient (do not
-  re-attempt): IR move-elim (erlc pre-coalesces), operand pre-resolution
-  (done), inline superinstructions (codegen-layout regression),
-  switch->threaded dispatch (NO-GO: nightly + measured regression, see
-  `docs/design/threaded-dispatch-feasibility.md`).
+- **The dispatch cliff -- cheap squeezes, SPLIT by scope discipline #1
+  (owner: `dreamvm-interp.md` "Gate-2 dispatch performance").** Narrow wins that
+  never close the cliff (the JIT does), triaged:
+  - **v0.6-IN (easy + safe, take them):** reduction/yield-check batching;
+    immediate fast-path tightening. Known-cause, low-risk, no representation
+    change -- per discipline #1 these are v0.6, not deferred.
+  - **v0.7 (known-but-risky):** the sound exact-X-register rootset (~19% sieve,
+    reclaims the C12-revert cost) needs an independently-verified interp-lowering
+    live-X source; the last attempt caused the GAP-9 UAF, so it stays v0.7 behind
+    a sound mechanism, not a quick win.
+  - **EXHAUSTED + proven insufficient (do not re-attempt):** IR move-elim (erlc
+    pre-coalesces), operand pre-resolution (done), inline superinstructions
+    (codegen-layout regression), switch->threaded dispatch (NO-GO: nightly +
+    measured regression, `docs/design/threaded-dispatch-feasibility.md`).
 - **The real ceiling-raiser: the JIT -- v0.7 (owner: `dreamvm-jit-cranelift.md`
   "Current state -> Gate-2").** A tiered cranelift method JIT (GC stack
   maps, deopt, non-leaf call ABI, reduction accounting) that keeps unboxed
