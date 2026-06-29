@@ -1511,11 +1511,20 @@ caveat -- this entry is about COST, not order.) Scope as a `dreamvm-term` chunk
 
 ## BIF coverage to 100% (scope discipline #3)
 
-The explicit gap list, driven to zero. Run `cargo xtask bif-gap-sweep` + the
-stdlib-coverage research thread; each surviving entry is either implemented or
-classified honest-`notsup`-matching-an-OTP-build-mode with a citation. The number
-that must reach zero: any BIF where DREAM `notsup`/`badarg`s but a STANDARD OTP 29
-build SUCCEEDS. Known clusters already itemized elsewhere in this file feed it:
+The explicit gap list, driven to zero. The number that must reach zero: any BIF
+where DREAM `notsup`/`badarg`s but a STANDARD OTP 29 build SUCCEEDS.
+
+FIRST DELIVERABLE -- make the sweep trustworthy. `cargo xtask bif-gap-sweep` today
+OVER-reports badly: it diffs OTP imports against the `#[bif]` REGISTRY only, so
+every BIF served via an interp-dispatch intercept shows as a false gap. The
+2026-06-29 run flagged 46 "missing" MFAs, but a spot-check empirically DISPROVED
+them -- `erlang:apply/3`, `spawn/4`, `system_info/1`, `memory/1`, `ports/0`,
+`module_loaded/1`, `statistics/1` (and the rest of that list) all answer correctly
+on DREAM. So step 1 is teaching the sweep to consult the interp intercept table
+(and the opcode-dispatched set it already warns about) so its count is real; then
+the surviving residual is the actual burn-down list. Each surviving entry is then
+either implemented or classified honest-`notsup`-matching-an-OTP-build-mode with a
+citation. Known clusters already itemized elsewhere in this file feed it:
 - the crypto / `public_key` exotic-curve + PQC tail (implement where a Rust
   backend exists -- e.g. `k256` for secp256k1 -- else honest `notsup`);
 - `jiffy` arity-2 + option matrix; `re` PCRE2 residue + `{newline, cr|any}`;
