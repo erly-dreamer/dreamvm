@@ -1533,25 +1533,42 @@ caveat -- this entry is about COST, not order.) Scope as a `dreamvm-term` chunk
 The explicit gap list, driven to zero. The number that must reach zero: any BIF
 where DREAM `notsup`/`badarg`s but a STANDARD OTP 29 build SUCCEEDS.
 
-FIRST DELIVERABLE -- make the sweep trustworthy. `cargo xtask bif-gap-sweep` today
-OVER-reports badly: it diffs OTP imports against the `#[bif]` REGISTRY only, so
-every BIF served via an interp-dispatch intercept shows as a false gap. The
-2026-06-29 run flagged 46 "missing" MFAs, but a spot-check empirically DISPROVED
-them -- `erlang:apply/3`, `spawn/4`, `system_info/1`, `memory/1`, `ports/0`,
-`module_loaded/1`, `statistics/1` (and the rest of that list) all answer correctly
-on DREAM. So step 1 is teaching the sweep to consult the interp intercept table
-(and the opcode-dispatched set it already warns about) so its count is real; then
-the surviving residual is the actual burn-down list. Each surviving entry is then
-either implemented or classified honest-`notsup`-matching-an-OTP-build-mode with a
-citation. Known clusters already itemized elsewhere in this file feed it:
+The sweep is now interp-aware (`cargo xtask bif-gap-sweep`). It consults the
+`INTERP_DISPATCH_BIFS` allow-list in `crates/xtask/src/bif_gap_sweep.rs` -- the
+hand-mirrored set of `erlang:*` MFAs served by interp-dispatch intercepts,
+dispatch-loop opcodes (`apply`/`spawn`), or `erlang.beam` wrappers backed by a
+registered `erts_internal`/native BIF -- so those no longer over-report. The
+2026-06-29 run dropped from 46 false "missing" MFAs to a TRUE residual of 7
+(empirically confirmed live: the surviving `erlang:*` MFAs raise `error:undefined`
+from the `nif_error` stub on DREAM where OTP returns a value or `badarg`; rerun
+the sweep + spot-check before treating any as actionable).
+
+TRUE residual (2026-06-29) -- the burn-down list:
+- `erlang:delete_module/1` (code_server, init) -- OTP returns `undefined` for an
+  unknown module; DREAM crashes. Pairs with the code-loading family.
+- `erlang:call_on_load_function/1` (code_server, init) -- on-load machinery.
+- `erlang:dist_get_stat/1` (dist_util) -- distribution link stats.
+- `erlang:port_get_data/1`, `erlang:port_set_data/2` (inet_db, inet_tls_dist) --
+  port data slots; `try_intercept_port` covers the other port BIFs but not these.
+- `erlang:setnode/2` (dist_util, net_kernel) -- older dist setup form (`setnode/3`
+  is already served).
+- `wxe_util:queue_cmd/16` -- OUT-OF-DOMAIN (wx GUI NIF). Not an "OTP-succeeds" gap:
+  it raises `error:undef` on a headless OTP 29 build too. Leave visible; not
+  actionable for parity.
+
+So the actionable count is SIX `erlang:*` BIFs. Each is then either implemented or
+classified honest-`notsup`-matching-an-OTP-build-mode with a citation. Known
+clusters already itemized elsewhere in this file feed it:
 - the crypto / `public_key` exotic-curve + PQC tail (implement where a Rust
   backend exists -- e.g. `k256` for secp256k1 -- else honest `notsup`);
 - `jiffy` arity-2 + option matrix; `re` PCRE2 residue + `{newline, cr|any}`;
 - the per-module residuals under `## Stdlib BIFs` / `## BIF surface gap-fill`.
 NIF-absent surfaces (`zstd`, `socket`/`prim_socket`) stay honest-`notsup`-matching
--a-NIF-absent-OTP-build -- COVERED per the bar, not gaps. Deliverable: a tracked
-count (DREAM-notsup-but-standard-OTP-succeeds == 0), with the sweep wired so a
-future OTP bump re-surfaces drift.
+-a-NIF-absent-OTP-build -- COVERED per the bar, not gaps. Deliverable: drive the
+tracked count (DREAM-notsup-but-standard-OTP-succeeds) to zero -- now SIX `erlang:*`
+BIFs plus whatever the crypto/`re`/`jiffy`/stdlib clusters surface. The sweep is
+wired to re-surface drift on a future OTP bump; rerun it (and update
+`INTERP_DISPATCH_BIFS` if an intercept is added/removed) to refresh the residual.
 
 ---
 

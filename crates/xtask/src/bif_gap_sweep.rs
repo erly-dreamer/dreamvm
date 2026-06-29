@@ -48,6 +48,86 @@ use std::path::{Path, PathBuf};
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use erly_beam_format::ParsedBeam;
 
+/// `erlang:*` MFAs DREAM serves correctly that the registry-only filter
+/// cannot see, so the sweep over-reports them as gaps.
+///
+/// The gap test excludes `erlang:*` from the on-disk export filter because
+/// OTP's `erlang.beam` carries `nif_error(undefined)` stub bodies for its
+/// native BIFs -- autoloading the `.beam` "succeeds" but the stub crashes at
+/// run time, so an unimplemented `erlang:*` BIF *is* a real gap. That blanket
+/// exclusion is too coarse: most `erlang.beam` exports are NOT pure stubs.
+/// They are served one of three ways the `#[bif]` registries don't capture:
+///
+///   1. dispatch-loop opcodes (`apply`, the `spawn` family) -- handled by
+///      `dreamvm-interp`'s `try_intercept_apply{2,3}` and the spawn opcode
+///      handlers, not as BIFs.
+///   2. interp-dispatch intercepts -- `dispatch_runtime_bif` and the
+///      `dispatch/` sub-dispatchers (`runtime_code_loading`, `runtime_memory`,
+///      `runtime_statistics`, `runtime_system_info`, `runtime_match_spec`) plus
+///      the `try_intercept_*` family (`port`, `hibernate`,
+///      `check_process_code`, ...).
+///   3. real `erlang.beam` wrapper bodies that delegate to a registered
+///      `erts_internal:*` / native BIF (`port_control/3`, `process_display/2`,
+///      `suspend_process/2`, `display_string/1`, `purge_module/1`, ...).
+///
+/// There is no single runtime table to read for (1) and (2): the intercepts
+/// are scattered `match (func, arity)` arms across `dreamvm-interp`. This list
+/// mirrors them by hand -- exactly as the `pg` host-dispatch MFAs are mirrored
+/// in `known_bifs` -- and MUST be kept in sync when an intercept is added or
+/// removed. Every entry was confirmed live against DREAM: each returns a value
+/// or `badarg` (the real implementation ran), never the `error:undefined`
+/// stub crash that marks a genuine gap.
+///
+/// Direction of the sync obligation: adding an intercept without listing it
+/// here is a harmless false gap caught at the next sweep; removing an
+/// intercept without delisting it HIDES a real gap, so audit deletions.
+const INTERP_DISPATCH_BIFS: &[(&str, &str, u32)] = &[
+    // apply / spawn -- dispatch-loop opcodes.
+    ("erlang", "apply", 2),
+    ("erlang", "apply", 3),
+    ("erlang", "spawn", 2),
+    ("erlang", "spawn", 4),
+    ("erlang", "spawn_link", 2),
+    ("erlang", "spawn_link", 4),
+    ("erlang", "spawn_opt", 5),
+    ("erlang", "spawn_request", 5),
+    // code loading / module metadata.
+    ("erlang", "check_old_code", 1),
+    ("erlang", "check_process_code", 2),
+    ("erlang", "finish_after_on_load", 2),
+    ("erlang", "finish_loading", 1),
+    ("erlang", "get_module_info", 1),
+    ("erlang", "get_module_info", 2),
+    ("erlang", "load_module", 2),
+    ("erlang", "loaded", 0),
+    ("erlang", "module_loaded", 1),
+    ("erlang", "purge_module", 1),
+    // ports.
+    ("erlang", "open_port", 2),
+    ("erlang", "port_close", 1),
+    ("erlang", "port_command", 2),
+    ("erlang", "port_command", 3),
+    ("erlang", "port_connect", 2),
+    ("erlang", "port_control", 3),
+    ("erlang", "port_info", 1),
+    ("erlang", "port_info", 2),
+    ("erlang", "ports", 0),
+    // system / introspection.
+    ("erlang", "display_string", 1),
+    ("erlang", "garbage_collect", 2),
+    ("erlang", "match_spec_test", 3),
+    ("erlang", "memory", 0),
+    ("erlang", "memory", 1),
+    ("erlang", "process_display", 2),
+    ("erlang", "setnode", 3),
+    ("erlang", "statistics", 1),
+    ("erlang", "suspend_process", 2),
+    ("erlang", "system_info", 1),
+    // process control -- hibernate.
+    ("erlang", "hibernate", 0),
+    ("erlang", "hibernate", 3),
+];
+
 /// `(callee_function, arity) -> set of caller module names`.
 type ModuleMfaCallers = Vec<((String, u32), BTreeSet<String>)>;
 
@@ -201,14 +281,18 @@ pub fn cmd_bif_gap_sweep() -> Result<(), String> {
          `nif_error(undef)` stubs)."
     );
     println!(
-        "- `erlang:*` is reported in full -- the sweep does NOT account for `erlang:*`\n  \
-         intercepts in `dispatch_runtime_bif` / `dispatch_erts_internal_bif` (e.g.\n  \
-         `module_loaded/1`, `system_info/1`, `finish_loading/1`). Expect false positives\n  \
-         in the `erlang` section; sort by caller count to find the real cliffs."
+        "- `erlang:*` MFAs served by interp dispatch (`dispatch_runtime_bif` + the\n  \
+         `dispatch/` sub-dispatchers + the `try_intercept_*` family), by dispatch-loop\n  \
+         opcodes (`apply`, the `spawn` family), or by `erlang.beam` wrappers that delegate\n  \
+         to a registered `erts_internal`/native BIF are accounted for via the\n  \
+         `INTERP_DISPATCH_BIFS` allow-list and do NOT appear here. That list is\n  \
+         hand-maintained and must be kept in sync as intercepts change."
     );
     println!(
-        "- `apply`-style sites (`erlang:apply/{{2,3}}`, fun invocation) are handled by\n  \
-         the dispatch loop as opcodes, not BIFs. They will appear as gaps here."
+        "- A surviving `erlang:*` gap is therefore a genuine residual: DREAM has no native\n  \
+         BIF and falls through to the `erlang.beam` `nif_error(undefined)` stub, crashing\n  \
+         where OTP returns a value. Confirm a survivor with a live `-noshell -eval` call\n  \
+         before treating it as real (it should raise `error:undefined`, not `badarg`)."
     );
     println!();
     println!("## Gaps grouped by called module");
@@ -322,6 +406,11 @@ fn known_bifs() -> HashSet<(String, String, u32)> {
     for e in dreamvm_bif_erlang::PROCESS_BIF_REGISTRY {
         set.insert((e.module.into(), e.function.into(), e.arity));
     }
+    // `erlang:*` MFAs served by interp dispatch / opcodes / erts_internal-backed
+    // wrappers rather than a flat BIF registry. See `INTERP_DISPATCH_BIFS`.
+    for (m, f, a) in INTERP_DISPATCH_BIFS {
+        set.insert(((*m).into(), (*f).into(), *a));
+    }
 
     set
 }
@@ -426,6 +515,55 @@ mod tests {
             known.contains(&("pg".to_string(), "get_members".to_string(), 2)),
             "pg:get_members/2 must be known"
         );
+    }
+
+    /// `known_bifs` must absorb the `INTERP_DISPATCH_BIFS` allow-list so the
+    /// interp-dispatch / opcode / erts_internal-backed `erlang:*` surface drops
+    /// out of the gap report. A representative entry from each family guards
+    /// against the merge loop silently regressing.
+    #[test]
+    fn known_bifs_includes_interp_dispatch_allow_list() {
+        let known = known_bifs();
+        for (m, f, a) in [
+            ("erlang", "apply", 3),       // opcode
+            ("erlang", "spawn", 4),       // opcode
+            ("erlang", "system_info", 1), // interp dispatch
+            ("erlang", "module_loaded", 1),
+            ("erlang", "ports", 0),        // try_intercept_port
+            ("erlang", "port_control", 3), // erts_internal-backed wrapper
+            ("erlang", "hibernate", 0),    // try_intercept_hibernate
+        ] {
+            assert!(
+                known.contains(&(m.to_string(), f.to_string(), a)),
+                "{m}:{f}/{a} must be absorbed from INTERP_DISPATCH_BIFS"
+            );
+        }
+    }
+
+    /// Guard against the allow-list accidentally claiming a confirmed residual
+    /// gap as implemented. These six `erlang:*` MFAs fall through to the
+    /// `nif_error(undefined)` stub on DREAM (verified live: they raise
+    /// `error:undefined` where OTP returns a value or `badarg`), so listing one
+    /// here would HIDE a real gap.
+    #[test]
+    fn interp_dispatch_allow_list_excludes_confirmed_residual_gaps() {
+        let listed: HashSet<(&str, &str, u32)> = INTERP_DISPATCH_BIFS.iter().copied().collect();
+        for mfa in [
+            ("erlang", "call_on_load_function", 1),
+            ("erlang", "delete_module", 1),
+            ("erlang", "dist_get_stat", 1),
+            ("erlang", "port_get_data", 1),
+            ("erlang", "port_set_data", 2),
+            ("erlang", "setnode", 2),
+        ] {
+            assert!(
+                !listed.contains(&mfa),
+                "{}:{}/{} is a confirmed residual gap and must NOT be allow-listed",
+                mfa.0,
+                mfa.1,
+                mfa.2
+            );
+        }
     }
 
     /// The pg host-dispatch MFAs are mirrored by hand (pg has no flat
