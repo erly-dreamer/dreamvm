@@ -974,6 +974,19 @@ Items the design deliberately does NOT own (kept here):
   render the OTP layout/labels; document the VM-internal numbers as DREAM-native
   (the `statistics(io)` posture). `erts/emulator/beam/break.c` is the layout
   reference.
+- **Terminal not restored on VM exit -- v0.6-IN fidelity bug (2026-06-29,
+  hands-on).** After exiting via the break menu's `a` (abort) -- and likely other
+  exit paths -- the shell returns with the tty still in RAW mode: keystrokes are
+  not echoed until a manual `reset`. DREAM applies the line-editor termios in
+  `prim_tty.rs` (`tty_init`/`tty_set`, clearing `ECHO`/`ICANON`) but does not
+  restore the saved original termios on exit; OTP saves the entry termios and
+  restores it on shell exit / VM halt. Scope: AUDIT every VM exit path (normal
+  `halt`/`init:stop`, break `a`-abort, SIGINT/SIGTERM, escript end, panic/crash)
+  and restore the original tty mode on each -- a single RAII/atexit-style guard
+  installed at `tty_init` is the clean shape. Lives in `prim_tty.rs`; SEQUENCE
+  AFTER the wcwidth FFI lands (same file). Validate with a pty harness asserting
+  `ECHO` is back on after each exit path. Related: the break-menu input sweep
+  (above) -- Ctrl+C/Ctrl+D/EOF should exit like OTP, currently ignored.
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity.
   Multi-socket production hardware suffers L3 cache misses without
   this. Deferred to v0.7: approach is `core_affinity` crate +
