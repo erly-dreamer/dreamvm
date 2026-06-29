@@ -837,10 +837,17 @@ Items the design deliberately does NOT own (kept here):
 
 - **Statistics key-parity context (subsumed by ADR 0016).** Per-key
   detail + OTP 29.0.1 citations in
-  `docs/process/key-parity-sweep-2026-06-12.md`. The fix-now keys
-  (`statistics(garbage_collection|io)`) and the DEFER-to-multi-scheduler
-  keys (`run_queue_lengths`/`active_tasks_all`/`microstate_accounting`)
-  are classified in the observability design section 4. Architectural
+  `docs/process/key-parity-sweep-2026-06-12.md`. The former fix-now keys
+  are resolved: `statistics(garbage_collection)` is shape-correct
+  (`{NGCs, WordsReclaimed, 0}`, not a gap) and `statistics(io)` now
+  reports a live cumulative `{{input,In},{output,Out}}` summed over the
+  port-driver bytes (`dreamvm_port::io_accounting`) and the console
+  byte counters on `VmRegistries` (`io:format`/`io:put_chars` output +
+  `prim_tty:read_nif` stdin input). Still uncounted: file/socket bytes
+  via the `file`/`inet` BIFs (they bypass both chokepoints). Remaining
+  context = the DEFER-to-multi-scheduler keys
+  (`run_queue_lengths`/`active_tasks_all`/`microstate_accounting`),
+  classified in the observability design section 4. Architectural
   non-fixes documented there too: `time_warp_mode`/`time_offset` (no
   multi_time_warp).
 - **NIF-surface sweep residuals.** From the prim_*/erts_internal

@@ -871,6 +871,10 @@ fn read_once(fd: BorrowedFd<'_>, n_req: usize) -> (Term, bool) {
     match rustix::io::read(fd, &mut buf[..]) {
         Ok(0) => (err_tuple(atom_closed()), false),
         Ok(n) => {
+            // Account the console-input bytes for `erlang:statistics(io)`'s
+            // `{input, In}` half. This is the single host-stdin `read(2)`
+            // chokepoint; `n` is the exact byte count that entered the VM.
+            crate::vm_registries::current_or_fallback().add_io_input(n as u64);
             buf.truncate(n);
             (ok_tuple(Term::binary(buf)), true)
         }

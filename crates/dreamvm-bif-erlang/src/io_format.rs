@@ -598,15 +598,17 @@ fn format_and_write(
     let s = format_to_string(format, args)?;
     match device {
         Device::Stdout => {
-            let _ = std::io::stdout().write_all(&crate::prim_tty::cook_stdout_nl(
-                &encode_for_device(&s, enc),
-            ));
+            let encoded = encode_for_device(&s, enc);
+            let cooked = crate::prim_tty::cook_stdout_nl(&encoded);
+            count_console_output(cooked.len());
+            let _ = std::io::stdout().write_all(&cooked);
             Ok(BifReturn::Term(atom_ok()))
         }
         Device::Stderr => {
-            let _ = std::io::stderr().write_all(&crate::prim_tty::cook_stdout_nl(
-                &encode_for_device(&s, enc),
-            ));
+            let encoded = encode_for_device(&s, enc);
+            let cooked = crate::prim_tty::cook_stdout_nl(&encoded);
+            count_console_output(cooked.len());
+            let _ = std::io::stderr().write_all(&cooked);
             Ok(BifReturn::Term(atom_ok()))
         }
         Device::PrimFileFd(fd_term) => {
@@ -1380,6 +1382,21 @@ fn iodata_to_bytes(chars: &Term) -> Result<Vec<u8>, Exception> {
     Ok(buf)
 }
 
+/// Record `n` bytes against the cumulative console-output byte counter that
+/// `erlang:statistics(io)` reports (the `{output, Out}` half).
+///
+/// Called with the exact byte length handed to the host stdout / stderr
+/// `write_all` -- i.e. the post-cook (`cook_stdout_nl`), post-encode bytes that
+/// actually leave the VM, which is what OTP's port output accounting measures.
+/// File (`PrimFileFd`) and io_server-forwarded writes are NOT counted here: a
+/// `PrimFileFd` is file I/O (out of the console scope), and an io_server
+/// forward ultimately reaches a host fd through this same path when the server
+/// issues its own `put_chars` to a `dreamvm_host_*` sentinel, so counting at
+/// the forward too would double-count.
+fn count_console_output(n: usize) {
+    crate::vm_registries::current_or_fallback().add_io_output(n as u64);
+}
+
 /// Write IoData bytes to the chosen host stdio.
 ///
 /// `Device::IoServer` is handled as a stdout fallback here: `io:put_chars`
@@ -1392,10 +1409,14 @@ fn put_chars_to(device: Device, chars: &Term) -> Result<Term, Exception> {
     let bytes = iodata_to_bytes(chars)?;
     match device {
         Device::Stdout | Device::IoServer(_) => {
-            let _ = std::io::stdout().write_all(&crate::prim_tty::cook_stdout_nl(&bytes));
+            let cooked = crate::prim_tty::cook_stdout_nl(&bytes);
+            count_console_output(cooked.len());
+            let _ = std::io::stdout().write_all(&cooked);
         }
         Device::Stderr => {
-            let _ = std::io::stderr().write_all(&crate::prim_tty::cook_stdout_nl(&bytes));
+            let cooked = crate::prim_tty::cook_stdout_nl(&bytes);
+            count_console_output(cooked.len());
+            let _ = std::io::stderr().write_all(&cooked);
         }
         Device::PrimFileFd(fd_term) => {
             dreamvm_bif_file::write_prim_file_fd(&fd_term, &bytes)?;
@@ -4952,5 +4973,83 @@ mod pid_device_routing_tests {
             ),
             other => panic!("dead device pid must return Term(ok), got {other:?}"),
         }
+    }
+
+    /// Read `erlang:statistics(io)`'s `{{input,In},{output,Out}}` shape via the
+    /// `gather_io_bytes/2` BIF and return `(In, Out)`, asserting the shape.
+    fn read_io_byte_totals() -> (i64, i64) {
+        let r = crate::erts_internal::bif_erts_internal_gather_io_bytes_inner(
+            Term::nil(),
+            Term::int(1),
+        )
+        .expect("gather_io_bytes must not error");
+        let ReprView::Tuple(outer) = r.view() else {
+            panic!("statistics(io) must be a 2-tuple, got {r:?}");
+        };
+        assert_eq!(outer.len(), 2, "statistics(io) outer arity");
+        let extract = |t: &Term, tag: &str| -> i64 {
+            let ReprView::Tuple(pair) = t.view() else {
+                panic!("{tag} element must be a 2-tuple, got {t:?}");
+            };
+            assert_eq!(pair.len(), 2, "{tag} pair arity");
+            assert!(
+                matches!(pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == tag),
+                "{tag} tag mismatch: {:?}",
+                pair[0]
+            );
+            match pair[1].view() {
+                ReprView::Int(n) => n,
+                other => panic!("{tag} count must be an integer, got {other:?}"),
+            }
+        };
+        (extract(&outer[0], "input"), extract(&outer[1], "output"))
+    }
+
+    /// `erlang:statistics(io)`'s output counter must advance by at least the
+    /// number of bytes a console write emits -- a live cumulative counter, not
+    /// the historical frozen `{{input,0},{output,0}}` stub.
+    ///
+    /// DELTA-based (the absolute value is VM-internal and not byte-matchable to
+    /// C BEAM): take a Before snapshot, write a known-N-byte payload to the
+    /// console output device, take an After snapshot, and assert the output
+    /// total advanced by at least N while the shape stays `{{input,Int},
+    /// {output,Int}}`. Fails on the pre-fix stub (After == Before == 0).
+    #[test]
+    fn statistics_io_output_counter_advances_on_console_write() {
+        // `dreamvm_host_stdout` is the private host-sink sentinel the user_io
+        // server writes to; it classifies to `Device::Stdout` and reaches the
+        // raw host-fd write path that feeds the output counter.
+        // Install a private per-thread VM so the counter read/write is
+        // isolated from the process-wide fallback other parallel tests share.
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(Arc::clone(&vm));
+
+        let (mut table, caller, _device) = make_table_caller_and_device();
+        let host_stdout = atom("dreamvm_host_stdout");
+
+        // A known ASCII payload: in the default (non-raw) console mode
+        // `cook_stdout_nl` is a no-op, so the bytes written equal the payload
+        // length. 26 bytes.
+        let payload = "abcdefghijklmnopqrstuvwxyz";
+        let n = payload.len() as i64;
+
+        let (_in_before, out_before) = read_io_byte_totals();
+
+        let ret = bif_io_put_chars_2_inner(&caller, host_stdout, estr(payload), &mut table)
+            .expect("put_chars to the host sink must not error");
+        assert!(
+            matches!(ret, BifReturn::Term(ref t) if matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok")),
+            "put_chars to a host sink returns ok, got {ret:?}"
+        );
+
+        let (_in_after, out_after) = read_io_byte_totals();
+
+        assert!(
+            out_after - out_before >= n,
+            "statistics(io) output counter must advance by >= {n} bytes \
+             (before={out_before}, after={out_after}); the pre-fix stub froze it at 0"
+        );
+
+        crate::vm_registries::clear_current_vm();
     }
 }

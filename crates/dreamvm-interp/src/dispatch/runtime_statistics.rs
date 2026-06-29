@@ -132,19 +132,34 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
                 int(0),
             ]))
         }
-        // `{{input, TotalBytesIn}, {output, TotalBytesOut}}` -- node-wide port
-        // I/O byte counters.
+        // `{{input, TotalBytesIn}, {output, TotalBytesOut}}` -- node-wide I/O
+        // byte counters, summed over DREAM's two host-byte sources.
         //
         // OTP: `erl_bif_info.c::statistics_1` (`am_io` arm) sums the global
-        // `bytes_in` / `bytes_out` aggregates. DREAM's
-        // `dreamvm_port::io_accounting::totals()` accumulates bytes at the port
-        // write (output) and drain (input) chokepoints. Exact for port-driver
-        // traffic; DREAM's `inet`/`file` BIFs bypass the port layer and are out
-        // of scope for this counter (see io_accounting module docs).
+        // `bytes_in` / `bytes_out` aggregates -- every byte that crossed the
+        // port I/O layer. DREAM splits that flow across two chokepoints, both
+        // counted here:
+        //
+        //   1. `dreamvm_port::io_accounting::totals()` -- bytes through the
+        //      port driver layer: `port_command/2` output and port-message
+        //      input (spawned ports, the `{fd, 0, 1}` console handshake port).
+        //   2. The console (`standard_io` / `standard_error` / host stdin)
+        //      byte counters on `VmRegistries` -- `io:format` / `io:put_chars`
+        //      output via the raw `std::io::stdout`/`stderr` fast path (which
+        //      bypasses the port driver), plus `prim_tty:read_nif` stdin input.
+        //      Without this term a `-noshell` `io:format` -- the common case --
+        //      left the output counter frozen at 0.
+        //
+        // The two sources are disjoint (a given byte takes exactly one path),
+        // so summing does not double-count. File and socket I/O via the
+        // `file`/`inet` BIFs still bypass both chokepoints and remain out of
+        // scope (see the `io_accounting` module docs).
         "io" => {
-            let (bytes_in, bytes_out) = dreamvm_port::io_accounting::totals();
-            let input = tuple(vec![atom("input"), int(bytes_in as i64)]);
-            let output = tuple(vec![atom("output"), int(bytes_out as i64)]);
+            let (port_in, port_out) = dreamvm_port::io_accounting::totals();
+            let (con_in, con_out) =
+                dreamvm_bif_erlang::vm_registries::current_or_fallback().io_byte_totals();
+            let input = tuple(vec![atom("input"), int((port_in + con_in) as i64)]);
+            let output = tuple(vec![atom("output"), int((port_out + con_out) as i64)]);
             Some(tuple(vec![input, output]))
         }
         // `RunQueueLength` -- number of processes waiting in the scheduler run
@@ -297,5 +312,51 @@ mod tests {
                  got {other:?}"
             ),
         }
+    }
+
+    /// Extract `(In, Out)` from `statistics(io)`'s `{{input,In},{output,Out}}`.
+    fn io_pair(t: &Term) -> (i64, i64) {
+        let ReprView::Tuple(outer) = t.view() else {
+            panic!("statistics(io) must be a 2-tuple, got {t:?}");
+        };
+        assert_eq!(outer.len(), 2, "statistics(io) outer arity");
+        let take = |e: &Term| -> i64 {
+            let ReprView::Tuple(p) = e.view() else {
+                panic!("statistics(io) element must be a 2-tuple, got {e:?}");
+            };
+            match p[1].view() {
+                ReprView::Int(n) => n,
+                other => panic!("statistics(io) count must be an integer, got {other:?}"),
+            }
+        };
+        (take(&outer[0]), take(&outer[1]))
+    }
+
+    /// `statistics(io)`'s output total includes the console (`io:format`) byte
+    /// flow, not just port-driver bytes -- the v0.6 fix for the historical
+    /// frozen `{{input,0},{output,0}}` on a `-noshell` `io:format`.
+    ///
+    /// DELTA-based (the absolute is VM-internal, not byte-matchable to C BEAM):
+    /// the console counter the `io:format` host-write path feeds lives on
+    /// `VmRegistries`; bumping it must be reflected in the summed `statistics(io)`
+    /// output total. Off-slot the BIF reads the same process-wide fallback the
+    /// bump targets, so the `>= N` delta holds (robust to sibling port traffic).
+    #[test]
+    fn statistics_io_includes_console_output_bytes() {
+        let (_in_before, out_before) =
+            io_pair(&stats("io").expect("statistics(io) must return Some"));
+
+        let n = 64u64;
+        dreamvm_bif_erlang::vm_registries::current_or_fallback().add_io_output(n);
+
+        let (_in_after, out_after) =
+            io_pair(&stats("io").expect("statistics(io) must return Some"));
+
+        assert!(
+            out_after - out_before >= n as i64,
+            "statistics(io) output must include the console byte flow: \
+             advanced by {} (expected >= {n}); the pre-fix path only summed port bytes",
+            out_after - out_before
+        );
     }
 }

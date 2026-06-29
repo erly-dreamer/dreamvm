@@ -87,7 +87,7 @@
 //! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) | Returns `ok`; dirty-scheduler compat stub |
 //! | `erts_internal:flush_monitor_messages/3` | WIRED (task #124) | `crate::process` (`wants_process = true`); drains `{_, Ref, _, _, _}` from caller's mailbox |
 //! | `erts_internal:spawn_init/1` | WIRED (task #124) | Returns `ok`; DREAM's spawn path doesn't use spawn_request protocol |
-//! | `erts_internal:gather_io_bytes/2` | STUB | Returns `{{input,0},{output,0}}`; no per-scheduler I/O accounting |
+//! | `erts_internal:gather_io_bytes/2` | WIRED | Returns live cumulative console (stdin/stdout/stderr) byte counters from `VmRegistries`; file/socket port bytes not yet counted |
 //! | `erts_internal:gather_sched_wall_time_result/1` | STUB | Returns `[]`; no wall-time accumulators |
 //! | `erts_internal:await_sched_wall_time_modifications/2` | STUB | Returns `false`; short-circuits the scheduler ack wait |
 //! | `erts_internal:system_flag_scheduler_wall_time/1` | STUB | Returns `false` (previous state); wall-time always disabled |
@@ -2287,10 +2287,10 @@ pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
 //
 // - `gather_io_bytes/2` -- pure Erlang in OTP: drives a per-scheduler message
 //   round-trip (started by C `statistics(io)` trap -> `erts_request_io_bytes`)
-//   to accumulate per-scheduler byte counts.  DREAM returns
-//   `{{input, 0}, {output, 0}}` (all-zeros stub): no per-scheduler I/O
-//   accounting infrastructure; callers only check shape, not magnitude.
-//   Classification: STUB.
+//   to accumulate per-scheduler byte counts.  DREAM reports live cumulative
+//   console byte counters from `VmRegistries` (`io_input_bytes` /
+//   `io_output_bytes`): monotonic, never reset.  Console I/O only -- file and
+//   socket port bytes are not yet counted.  Classification: WIRED (console).
 //
 // - `gather_sched_wall_time_result/1` -- pure Erlang: collects per-scheduler
 //   wall-time messages and returns them as a list.  DREAM returns `[]`
@@ -2316,14 +2316,35 @@ pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
 
 /// `erts_internal:gather_io_bytes(Ref, No) -> {{input, In}, {output, Out}}`.
 ///
-/// Collects per-scheduler byte-count acknowledgement messages sent by
-/// `erts_request_io_bytes` in the C runtime.  Called from `erlang:statistics(io)`.
+/// In OTP this collects per-scheduler byte-count acknowledgement messages sent
+/// by `erts_request_io_bytes` in the C runtime, summing each scheduler's
+/// `io.in` / `io.out` counters.  Called from `erlang:statistics(io)`.
 ///
-/// DREAM stub: no per-scheduler I/O accounting; returns `{{input, 0}, {output, 0}}`.
-/// Callers only inspect the shape (two 2-tuples) and the magnitude is informational.
+/// DREAM reports the live cumulative console (standard_io / standard_error /
+/// host stdin) byte counters held on [`VmRegistries`]: the OUTPUT total
+/// advances at every raw host-fd write the `io:format` / `io:put_chars` path
+/// performs, and the INPUT total advances at every host-stdin `read(2)` the
+/// `prim_tty:read_nif` reader performs. Both are monotonic for the life of the
+/// node (never reset).
 ///
-/// Classification: STUB -- zero values are a well-shaped, safe answer; callers
-/// cannot distinguish "not tracked" from "nothing sent/received yet".
+/// NOTE: this BIF is OTP's `statistics(io)` *trap target*, but DREAM
+/// short-circuits `erlang:statistics(io)` at the interpreter dispatch
+/// (`dreamvm-interp::dispatch::runtime_statistics`) and never traps here on the
+/// normal path. The authoritative node-wide total is assembled there by
+/// SUMMING two disjoint sources: the port-driver bytes
+/// (`dreamvm_port::io_accounting`) and these console counters. This BIF can
+/// only see the console half (its crate does not depend on `dreamvm-port`), so
+/// a direct `erts_internal:gather_io_bytes/2` call returns the console portion
+/// only -- a documented, rarely-exercised corner, not the user-facing path.
+///
+/// What is counted node-wide: port-driver I/O + console I/O. File and socket
+/// I/O via the `file`/`inet` BIFs bypass both chokepoints and are NOT counted
+/// (out of scope for v0.6 -- a clean shared placement does not exist without
+/// contorting those paths).
+///
+/// The absolute value is VM-internal (boot console I/O differs from C BEAM)
+/// and is NOT byte-matchable to C BEAM, exactly like the GC counters; a
+/// differential comparison must use deltas around a known-size write/read.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:159`;
 /// trap target of `erts/emulator/beam/erl_bif_info.c:4299`
@@ -2335,9 +2356,9 @@ pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erts_internal_gather_io_bytes(_ref: Term, _no: Term) -> Result<Term, Exception> {
-    // {{input, 0}, {output, 0}}
-    let input_tuple = Term::tuple(vec![atom_named("input"), Term::int(0)]);
-    let output_tuple = Term::tuple(vec![atom_named("output"), Term::int(0)]);
+    let (input, output) = crate::vm_registries::current_or_fallback().io_byte_totals();
+    let input_tuple = Term::tuple(vec![atom_named("input"), Term::int(input as i64)]);
+    let output_tuple = Term::tuple(vec![atom_named("output"), Term::int(output as i64)]);
     Ok(Term::tuple(vec![input_tuple, output_tuple]))
 }
 
@@ -4160,36 +4181,63 @@ mod tests {
         assert_eq!(r, atom_named("ok"));
     }
 
-    // ---- gather_io_bytes/2 (stub) ----
+    // ---- gather_io_bytes/2 (wired -- live console byte counters) ----
 
-    /// gather_io_bytes returns {{input,0},{output,0}} regardless of arguments.
+    /// Extract `(In, Out)` from a `{{input,In},{output,Out}}` result, asserting
+    /// the OTP shape (two `{atom, integer}` 2-tuples).
+    fn gather_io_pair(r: &Term) -> (i64, i64) {
+        let ReprView::Tuple(outer) = r.view() else {
+            panic!("gather_io_bytes must return a 2-tuple, got {r:?}");
+        };
+        assert_eq!(outer.len(), 2, "outer must be a 2-tuple");
+        let take = |t: &Term, tag: &str| -> i64 {
+            let ReprView::Tuple(pair) = t.view() else {
+                panic!("{tag} element must be a 2-tuple, got {t:?}");
+            };
+            assert_eq!(pair.len(), 2, "{tag} pair arity");
+            assert_eq!(pair[0], atom_named(tag), "{tag} tag mismatch");
+            match pair[1].view() {
+                ReprView::Int(n) => n,
+                other => panic!("{tag} count must be an integer, got {other:?}"),
+            }
+        };
+        (take(&outer[0], "input"), take(&outer[1], "output"))
+    }
+
+    /// gather_io_bytes reports the live cumulative console byte counters held on
+    /// `VmRegistries`, not the historical `{{input,0},{output,0}}` stub.
     ///
-    /// DREAM has no per-scheduler I/O accounting.  The result is a well-shaped
-    /// stub matching the OTP return contract (two 2-tuples with tagged integers).
-    /// Callers (erlang:statistics/1 via a C trap) only check the shape.
+    /// DELTA-based: snapshot, bump the VM input/output counters by known
+    /// amounts (the same helpers the `io:format` / `prim_tty:read_nif` paths
+    /// call), and assert the BIF's reported totals advanced by exactly those
+    /// amounts while keeping the `{{input,Int},{output,Int}}` shape. The
+    /// absolute values are VM-internal (not byte-matchable to C BEAM), so the
+    /// test asserts the delta, never an absolute.
     #[test]
-    fn gather_io_bytes_returns_zero_totals() {
-        // OTP calls gather_io_bytes(Ref, NumSchedulers).  DREAM ignores both.
-        let r = bif_erts_internal_gather_io_bytes_inner(nil(), int(1)).unwrap();
-        if let ReprView::Tuple(outer) = r.view() {
-            assert_eq!(outer.len(), 2, "outer must be a 2-tuple");
-            // First element: {input, 0}
-            if let ReprView::Tuple(inp) = outer[0].view() {
-                assert_eq!(inp[0], atom_named("input"), "first tag must be input");
-                assert_eq!(inp[1], int(0), "input count must be 0");
-            } else {
-                panic!("first element must be a tuple, got {:?}", outer[0]);
-            }
-            // Second element: {output, 0}
-            if let ReprView::Tuple(out) = outer[1].view() {
-                assert_eq!(out[0], atom_named("output"), "second tag must be output");
-                assert_eq!(out[1], int(0), "output count must be 0");
-            } else {
-                panic!("second element must be a tuple, got {:?}", outer[1]);
-            }
-        } else {
-            panic!("gather_io_bytes must return a 2-tuple, got {:?}", r);
-        }
+    fn gather_io_bytes_reports_live_counters() {
+        // Install a private per-thread VM so the BIF read and the counter bumps
+        // hit isolated state -- the process-wide fallback is shared across
+        // parallel tests, which would make an exact-delta assertion flaky.
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
+
+        let (in_before, out_before) =
+            gather_io_pair(&bif_erts_internal_gather_io_bytes_inner(nil(), int(1)).unwrap());
+
+        vm.add_io_input(7);
+        vm.add_io_output(11);
+
+        let (in_after, out_after) =
+            gather_io_pair(&bif_erts_internal_gather_io_bytes_inner(nil(), int(1)).unwrap());
+
+        assert_eq!(in_after - in_before, 7, "input counter must advance by 7");
+        assert_eq!(
+            out_after - out_before,
+            11,
+            "output counter must advance by 11"
+        );
+
+        crate::vm_registries::clear_current_vm();
     }
 
     // ---- gather_sched_wall_time_result/1 (stub) ----

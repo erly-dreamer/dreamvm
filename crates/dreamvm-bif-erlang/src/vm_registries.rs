@@ -56,7 +56,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use dreamvm_trace::registry::SessionMap;
@@ -297,6 +297,43 @@ pub struct VmRegistries {
     /// `ErtsTracer` (`erl_bif_trace.c` accepts `is_internal_port(tracer)` in
     /// the tracer-validation path).
     pub port_tracers: RwLock<HashMap<erly_symbols::Pid, erly_symbols::Port>>,
+
+    // -----------------------------------------------------------------------
+    // Cumulative I/O byte counters -- `erlang:statistics(io)`
+    // -----------------------------------------------------------------------
+    //
+    // OTP accumulates every byte the runtime receives from / sends to ALL
+    // ports in per-scheduler `io.in` / `io.out` counters
+    // (`erts/emulator/beam/erl_port_task.c`, `erl_io_queue`), gathered by
+    // `erts_request_io_bytes` -> `erts_internal:gather_io_bytes/2` and
+    // returned by `statistics(io)` as `{{input, In}, {output, Out}}`.
+    // The counters are monotonic for the life of the node and never reset.
+    //
+    // DREAM tracks the console (standard_io / standard_error) byte flow:
+    // the OUTPUT counter advances at every raw host-fd write performed by the
+    // `io:format` / `io:put_chars` path (`io_format.rs`), and the INPUT
+    // counter advances at every host-stdin `read(2)` performed by the
+    // `prim_tty:read_nif` reader (`prim_tty.rs`). File and socket port bytes
+    // are NOT yet counted -- DREAM's file/socket I/O does not flow through a
+    // single shared port-write chokepoint, so a clean placement does not
+    // exist without contorting those paths. Console I/O is the v0.6 floor and
+    // moves the counter off the historical frozen `0` (see the doc on
+    // `add_io_output` / `add_io_input`).
+    //
+    // The ABSOLUTE value is VM-internal (boot I/O differs from C BEAM) and is
+    // NOT byte-matchable to C BEAM, exactly like GC counts; callers that
+    // compare must use deltas, not absolutes.
+    //
+    // Both counters use `Relaxed` ordering: they are statistical counters with
+    // no happens-before obligation to other memory, and a slightly stale read
+    // under concurrency only undercounts a count that is informational anyway.
+    /// Cumulative bytes read from the console input device (host stdin) since
+    /// node start. Advanced by `prim_tty:read_nif`. Read by `statistics(io)`.
+    pub io_input_bytes: AtomicU64,
+    /// Cumulative bytes written to the console output devices (host stdout /
+    /// stderr) since node start. Advanced by the `io:format` / `io:put_chars`
+    /// host-fd write path. Read by `statistics(io)`.
+    pub io_output_bytes: AtomicU64,
 }
 
 impl VmRegistries {
@@ -322,7 +359,41 @@ impl VmRegistries {
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
             port_tracers: RwLock::new(HashMap::new()),
+            io_input_bytes: AtomicU64::new(0),
+            io_output_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Add `n` bytes to the cumulative console-output byte counter.
+    ///
+    /// Called from the `io:format` / `io:put_chars` host-fd write path with the
+    /// exact byte length handed to the host stdout/stderr `write_all`. A no-op
+    /// when `n == 0`. See [`Self::io_output_bytes`].
+    pub fn add_io_output(&self, n: u64) {
+        if n != 0 {
+            self.io_output_bytes.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Add `n` bytes to the cumulative console-input byte counter.
+    ///
+    /// Called from `prim_tty:read_nif` with the exact byte length of a host
+    /// `read(2)`. A no-op when `n == 0`. See [`Self::io_input_bytes`].
+    pub fn add_io_input(&self, n: u64) {
+        if n != 0 {
+            self.io_input_bytes.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Snapshot the cumulative `(input, output)` console byte counts.
+    ///
+    /// The pair that `erlang:statistics(io)` reports via
+    /// `erts_internal:gather_io_bytes/2`.
+    pub fn io_byte_totals(&self) -> (u64, u64) {
+        (
+            self.io_input_bytes.load(Ordering::Relaxed),
+            self.io_output_bytes.load(Ordering::Relaxed),
+        )
     }
 }
 
