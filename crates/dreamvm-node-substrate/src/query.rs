@@ -52,6 +52,37 @@ use std::sync::mpsc::{Sender, channel};
 
 use erly_symbols::{Atom, Pid};
 
+/// Which ERTS break-menu state dump a [`SubstrateQuery::BreakInfo`] asks for.
+///
+/// Each variant maps one-to-one onto a `do_break` info key
+/// (`erts/emulator/beam/break.c`): the keys that walk *live* VM state the
+/// SIGINT/break handler thread cannot reach directly (it does not own the
+/// `ProcessTable` / code server / ETS registry under ADR 0014). The handler
+/// sends one of these over the [`SubstrateQuery`] channel and blocks on a
+/// one-shot reply the scheduler fills at its next slot boundary -- the same
+/// cross-thread handshake the `IsProcessAlive` / `Whereis` reads use.
+///
+/// The scheduler-side renderer (`dreamvm_sched::Scheduler::render_break_info`)
+/// walks DREAM's real tables and emits the OTP `break.c` layout. Absolute
+/// numbers (heap words, code sizes, table object counts) are DREAM-native, the
+/// `statistics(io)` posture: a faithful dump of DREAM's own internals beats a
+/// blank screen when the operator presses the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakInfoKind {
+    /// `p` -- per-process info (`break.c::process_info` / `print_process_info`).
+    ProcInfo,
+    /// `i` -- system info (`break.c::info`: memory / atom / module counts).
+    SystemInfo,
+    /// `l` -- loaded modules (`break.c::loaded`: current/old code sizes).
+    Loaded,
+    /// `d` -- distribution info (`break.c`/`dist.c::distribution_info`).
+    Distribution,
+    /// `D` -- ETS tables (`break.c`/`erl_db.c::db_info`).
+    DbTables,
+    /// `k` -- process killer listing (`break.c::process_killer`).
+    ProcessKiller,
+}
+
 /// An authoritative read request the host sends to the scheduler drain.
 ///
 /// Each variant carries a one-shot reply `Sender` the scheduler fills under its
@@ -86,6 +117,21 @@ pub enum SubstrateQuery {
         /// The one-shot reply channel the scheduler fills with the resolved pid.
         reply: Sender<Option<Pid>>,
     },
+
+    /// Render an ERTS break-menu state dump from live VM state.
+    ///
+    /// The SIGINT/break handler (`dreamvm-cli`) issues this when the user
+    /// presses an info key (`p`/`i`/`l`/`d`/`D`/`k`) at the break menu. The
+    /// scheduler walks its `ProcessTable` / code server / ETS registry under
+    /// `&mut self` and replies with the rendered text in the OTP `break.c`
+    /// layout. Unlike the liveness reads, this carries no pid/name -- the
+    /// `kind` selects which dump to render. See [`query_break_info`].
+    BreakInfo {
+        /// Which state dump to render.
+        kind: BreakInfoKind,
+        /// The one-shot reply channel the scheduler fills with rendered text.
+        reply: Sender<String>,
+    },
 }
 
 /// Issue an authoritative `is_process_alive` round-trip: send the query, block
@@ -117,6 +163,29 @@ pub(crate) fn query_is_process_alive(tx: &Sender<SubstrateQuery>, pid: &Pid) -> 
 /// Returns `None` if the query channel or the reply is dropped (scheduler
 /// shutting down): an unresolvable name during shutdown reads as unregistered,
 /// the safe degrade for a registry lookup.
+/// Issue a break-menu info-dump round-trip: send the [`SubstrateQuery::BreakInfo`]
+/// request, block the calling (break-handler) thread on the one-shot reply.
+///
+/// Returns `None` if the query channel is gone or the scheduler does not answer
+/// within the bound -- the break handler then prints nothing for that key and
+/// returns to the shell rather than wedging on a dead/stuck scheduler. The
+/// bound matters here (unlike the liveness reads, which run while BEAM code is
+/// active so the scheduler is provably draining): the break menu fires while
+/// the shell sits idle at the prompt, and although the daemon drive loop
+/// re-enters `run_one` -- and thus `drain_substrate_queries` -- at least every
+/// ~10ms park cap, a wedged scheduler must not strand the handler forever.
+pub fn query_break_info(tx: &Sender<SubstrateQuery>, kind: BreakInfoKind) -> Option<String> {
+    use std::time::Duration;
+    let (reply, reply_rx) = channel::<String>();
+    if tx.send(SubstrateQuery::BreakInfo { kind, reply }).is_err() {
+        return None; // scheduler gone: nothing to render
+    }
+    // 5s is generous: the drive loop drains queries every <=10ms even when
+    // idle, so a healthy scheduler answers near-instantly. The bound only
+    // guards a genuinely stuck scheduler.
+    reply_rx.recv_timeout(Duration::from_secs(5)).ok()
+}
+
 pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<Pid> {
     let (reply, reply_rx) = channel::<Option<Pid>>();
     if tx

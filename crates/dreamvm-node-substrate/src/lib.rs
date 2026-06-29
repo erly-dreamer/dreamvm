@@ -52,7 +52,7 @@ use erly_node_substrate::{
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 pub use host_op::{HostOp, MonitorTarget as HostMonitorTarget, SendDest, SpawnReplyResponse};
-pub use query::SubstrateQuery;
+pub use query::{BreakInfoKind, SubstrateQuery, query_break_info};
 
 /// The mailbox-sentinel message tag the scheduler forwards a dist node-UP event
 /// under, for the net_kernel host to lift to a

@@ -42,6 +42,7 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-sched.md`.
 
+mod break_info;
 pub mod controllers;
 mod environment;
 mod io;
@@ -73,6 +74,7 @@ pub use controllers::application::{
     pack_app_descriptor_etf, pack_app_descriptor_term,
 };
 pub use controllers::boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
+pub use dreamvm_node_substrate::{BreakInfoKind, SubstrateQuery, query_break_info};
 pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
 pub use migration::MigratableProcess;

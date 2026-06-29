@@ -1803,6 +1803,9 @@ impl Scheduler {
     ///   no-op.
     /// - [`SubstrateQuery::Whereis`] -> `ProcessTable::whereis_name(name)`,
     ///   resolved to a pid (or `None` for an unregistered / non-pid name).
+    /// - [`SubstrateQuery::BreakInfo`] -> `Scheduler::render_break_info(kind)`,
+    ///   walking the live tables to render the ERTS break-menu state dump (the
+    ///   `p`/`i`/`l`/`d`/`D`/`k` keys). See `break_info.rs`.
     ///
     /// # Cross-scheduler note (N>1, ADR 0014)
     ///
@@ -1830,6 +1833,14 @@ impl Scheduler {
                         _ => None,
                     };
                     let _ = reply.send(resolved);
+                }
+                dreamvm_node_substrate::SubstrateQuery::BreakInfo { kind, reply } => {
+                    // The break-menu state dumps (`p`/`i`/`l`/`d`/`D`/`k`): the
+                    // SIGINT handler cannot reach the live tables, so it round-
+                    // trips here and we render under `&self` on the scheduler
+                    // thread. See `break_info.rs`. A dropped reply (handler timed
+                    // out / shell exited) is a benign no-op.
+                    let _ = reply.send(self.render_break_info(kind));
                 }
             }
         }

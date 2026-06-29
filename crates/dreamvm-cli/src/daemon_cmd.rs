@@ -6644,6 +6644,13 @@ async fn drive_scheduler_until_signal(
         (primary, set_schedulers) // siblings = the remaining N-1 (empty at N=1)
     };
 
+    // Publish the scheduler's authoritative-read query sender so the SIGINT
+    // break handler can round-trip the state-dump info keys (`p`/`i`/`l`/`d`/
+    // `D`/`k`) to the scheduler thread (it cannot read the live tables
+    // directly under ADR 0014). Set BEFORE the drive thread spawns so a Ctrl+C
+    // racing boot still finds a live sender. See `handle_break_signal`.
+    set_break_query_sender(scheduler.substrate_query_sender());
+
     // -1 means "no halt requested yet"; i32 because HaltRequested carries i32.
     let halt_code = Arc::new(AtomicI32::new(i32::MIN));
     let halt_code_drive = Arc::clone(&halt_code);
@@ -7913,6 +7920,38 @@ async fn wait_for_shutdown() {
     }
 }
 
+/// The scheduler's [`dreamvm_sched::SubstrateQuery`] sender, published by
+/// [`drive_scheduler_until_signal`] once the primary scheduler is built.
+///
+/// The break handler runs on the tokio SIGINT task, which does not own the
+/// `ProcessTable` / code server / ETS registry (ADR 0014). To render the
+/// state-dump info keys it round-trips a `SubstrateQuery::BreakInfo` to the
+/// scheduler thread over this sender and blocks on the reply -- the same
+/// authoritative-read hatch the global host's liveness reads use (ADR 0015
+/// C10). `None` until the scheduler is up (a Ctrl+C during early boot finds no
+/// sender and the info keys reprint the menu, never wedging).
+static BREAK_QUERY_TX: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::mpsc::Sender<dreamvm_sched::SubstrateQuery>>>,
+> = std::sync::OnceLock::new();
+
+/// Publish the scheduler query sender for the break handler. Called once per
+/// boot from [`drive_scheduler_until_signal`].
+fn set_break_query_sender(tx: std::sync::mpsc::Sender<dreamvm_sched::SubstrateQuery>) {
+    let slot = BREAK_QUERY_TX.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+}
+
+/// Render a break-menu state dump by round-tripping a query to the scheduler.
+/// Returns `None` if no scheduler sender is published yet or the scheduler does
+/// not answer within the query bound -- the handler then reprints the menu
+/// rather than rendering nothing, so the key is never silently swallowed.
+#[cfg(unix)]
+fn break_info(kind: dreamvm_sched::BreakInfoKind) -> Option<String> {
+    let slot = BREAK_QUERY_TX.get()?;
+    let tx = slot.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+    dreamvm_sched::query_break_info(&tx, kind)
+}
+
 /// Render the ERTS `BREAK:` menu, read ONE key, and dispatch it -- DREAM's
 /// equivalent of `erts/emulator/beam/break.c::do_break`. OTP routes SIGINT to
 /// this handler (not to the shell process); the menu lets the user abort,
@@ -7930,17 +7969,21 @@ async fn wait_for_shutdown() {
 ///                       crash dump is the documented follow-up)
 ///   `c`              -> continue: return to the shell
 ///   `v`              -> print the emulator version, return to the shell
+///   `p`/`i`/`l`/`d`/`D`/`k` -> render the live-state dump, return to the shell
 ///   `\n`             -> reprint nothing, read again (OTP loops on newline)
 ///   any other key    -> reprint the menu and read again
 ///
 /// `v` (version) is static -- it needs no live VM state, so it renders here in
-/// the signal path exactly as OTP's `do_break` does. The remaining info keys
+/// the signal path exactly as OTP's `do_break` does. The state-dump info keys
 /// (`p`/`i`/`l`/`d`/`D`/`k`) all walk live VM state (process table, code server,
 /// node, ETS) that this handler does not hold: it runs in the SIGINT path with
-/// the BEAM scheduler either parked at the daemon-loop await OR running on its
-/// own threads (the N=cores interactive path), with no synchronised snapshot
-/// reachable here. Wiring them needs a VM-introspection seam into the break
-/// handler -- filed as a follow-up in `docs/process/backlog.md`. An unrecognised
+/// the BEAM scheduler running on its own thread (ADR 0014). They round-trip a
+/// [`dreamvm_sched::SubstrateQuery::BreakInfo`] to the scheduler thread over the
+/// authoritative-read hatch (the same primitive the global host's liveness
+/// reads use, ADR 0015 C10); the scheduler renders the OTP `break.c` layout
+/// from DREAM's real tables (`Scheduler::render_break_info`) and replies. The
+/// absolute numbers are DREAM-native (heap words, code sizes, table counts) --
+/// the `statistics(io)` posture, documented at the renderer. An unrecognised
 /// key falls through to OTP's "Invalid option" reprint, so those keys are never
 /// silently swallowed -- they reprint the menu rather than acting as code.
 #[cfg(unix)]
@@ -8014,6 +8057,34 @@ fn handle_break_signal() {
                         .as_bytes(),
                     );
                     break;
+                }
+                // State-dump info keys. OTP `do_break` renders each from live VM
+                // state and `return;`s to the shell. DREAM cannot read the live
+                // tables on this SIGINT thread (ADR 0014), so it round-trips a
+                // `SubstrateQuery::BreakInfo` to the scheduler (see `break_info`)
+                // and writes the rendered dump, cooking `\n` -> `\r\n` for the
+                // raw tty. A `None` result (no scheduler up yet / it did not
+                // answer in the bound) falls back to reprinting the menu so the
+                // key is never silently swallowed.
+                key @ (b'p' | b'i' | b'l' | b'd' | b'D' | b'k') => {
+                    use dreamvm_sched::BreakInfoKind;
+                    let kind = match key {
+                        b'p' => BreakInfoKind::ProcInfo,
+                        b'i' => BreakInfoKind::SystemInfo,
+                        b'l' => BreakInfoKind::Loaded,
+                        b'd' => BreakInfoKind::Distribution,
+                        b'D' => BreakInfoKind::DbTables,
+                        _ => BreakInfoKind::ProcessKiller,
+                    };
+                    match break_info(kind) {
+                        Some(text) => {
+                            write_all(text.replace('\n', "\r\n").as_bytes());
+                            break;
+                        }
+                        None => {
+                            write_all(MENU);
+                        }
+                    }
                 }
                 // newline: OTP loops without reprinting.
                 b'\n' | b'\r' => continue,

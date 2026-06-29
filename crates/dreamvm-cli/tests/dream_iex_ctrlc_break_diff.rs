@@ -445,6 +445,131 @@ fn break_menu_v_prints_emulator_version() {
     );
 }
 
+/// PTY driver for the `(l)oaded` state-access key. Same shape as the `v`
+/// driver, but presses `l` (loaded-module dump) after raising the BREAK menu.
+/// Output line: `LOUT_HEX=<hex>` -- bytes written in response to the `l` key.
+const PTY_DRIVER_LKEY: &str = r#"
+import os, sys, pty, select, time, signal, errno
+CMD = sys.argv[1:]
+HARD_CAP = 50.0
+PROMPT_WAIT = 40.0
+start = time.time()
+pid, fd = pty.fork()
+if pid == 0:
+    env = dict(os.environ); env["TERM"] = "xterm-256color"
+    os.execvpe(CMD[0], CMD, env); os._exit(127)
+def alive():
+    try:
+        w, _ = os.waitpid(pid, os.WNOHANG); return w == 0
+    except OSError:
+        return False
+def drain(t):
+    got = b""; dl = time.time() + t
+    while time.time() < dl:
+        if time.time() - start > HARD_CAP: break
+        r,_,_ = select.select([fd], [], [], 0.2)
+        if fd in r:
+            try: ch = os.read(fd, 8192)
+            except OSError as e:
+                if e.errno == errno.EIO: break
+                raise
+            if not ch: break
+            got += ch
+    return got
+def kill():
+    try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+    except OSError: pass
+buf = b""
+dl = start + PROMPT_WAIT
+while b"iex(1)>" not in buf:
+    if time.time() > dl or time.time() - start > HARD_CAP:
+        sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
+    buf += drain(1.0)
+# Ctrl+C: raise the BREAK menu, then drain (and discard) the menu render.
+os.write(fd, b"\x03")
+drain(4.0)
+# 'l': dump loaded modules, returning to the shell.
+os.write(fd, b"l")
+lout = drain(4.0)
+# Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
+try:
+    os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a")
+except OSError:
+    pass
+drain(2.0)
+kill()
+sys.stdout.write("LOUT_HEX=" + lout.hex() + "\n")
+"#;
+
+/// Run the `l`-key PTY driver and return the bytes the handler wrote.
+fn capture_lkey(py: &Path, driver: &Path, bin: &Path, dir: &Path) -> Option<Vec<u8>> {
+    let link = dir.join("iex");
+    let _ = std::fs::remove_file(&link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
+
+    let out = Command::new("timeout")
+        .arg("70")
+        .arg(py)
+        .arg(driver)
+        .arg(&link)
+        .env("PATH", pinned_path())
+        .env("RUST_LOG", "off")
+        .env("DREAM_SCHEDULERS", "1")
+        .output()
+        .expect("spawn l-key pty driver");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lhex = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("LOUT_HEX=").map(str::to_owned))?;
+    Some(hex::decode(&lhex))
+}
+
+/// The BREAK-menu `(l)oaded` state-access key, end to end over a real PTY.
+///
+/// After Ctrl+C raises the menu, pressing `l` must render the OTP
+/// `break.c::loaded` layout -- the `Current code:` / `Old code:` totals header
+/// -- sourced from DREAM's live code server via the break-info introspection
+/// seam (the scheduler renders it; the SIGINT handler cannot read the code
+/// server directly under ADR 0014). This is the state-access half of the break
+/// menu that was a blank no-op before this lane.
+///
+/// Differential shape mirrors the `v`-key test: the *layout* is OTP's
+/// `break.c::loaded` source contract (`Current code:` header); the absolute
+/// sizes are DREAM-native (estimated from the IR instruction count), so we
+/// assert the structural OTP contract, not the numbers. As the `a`-halts note
+/// above explains, OTP's `user_drv` reader steals the post-menu key over this
+/// fork()ed harness, so we do not oracle OTP's own break-`l`; DREAM pauses its
+/// tty reader for the break and renders deterministically.
+#[test]
+fn break_menu_l_dumps_loaded_modules() {
+    let (Some(_otp_root), Some(_otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3())
+    else {
+        eprintln!(
+            "skip: break_menu_l_dumps_loaded_modules needs the mise-pinned OTP 29.0.1 + \
+             Elixir + python3 (run `mise install`)"
+        );
+        return;
+    };
+
+    let dir = tempdir("lkey");
+    let driver = dir.join("pty_driver_l.py");
+    let mut f = std::fs::File::create(&driver).expect("write l pty driver");
+    f.write_all(PTY_DRIVER_LKEY.as_bytes())
+        .expect("write l driver body");
+    drop(f);
+
+    let lout = capture_lkey(&py, &driver, &dream_bin(), &dir)
+        .expect("DREAM iex produced no LOUT_HEX line (failed to reach a prompt)");
+    let lout_str = String::from_utf8_lossy(&lout);
+
+    assert!(
+        lout_str.contains("Current code:") && lout_str.contains("Old code:"),
+        "DREAM BREAK-menu `l` did not render the OTP loaded-module header.\n\
+         --- DREAM `l` output ---\n{lout_str}\n--- raw bytes ---\n{lout:?}"
+    );
+}
+
 /// Minimal local hex helpers (the crate has no `hex` dev-dependency).
 mod hex {
     pub fn encode(s: &str) -> String {

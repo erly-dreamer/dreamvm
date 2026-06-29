@@ -957,23 +957,22 @@ Items the design deliberately does NOT own (kept here):
   binary) -- off all boot paths; fixing it breaks DREAM callers, deferred. (The
   literal Ctrl-Z keystroke can't be driven under a headless orphaned-pgrp pty --
   a kernel rule, not a DREAM gap; manual-verified.)
-- **ERTS break-menu (Ctrl+C) state-access info keys -- v0.6-IN, implement
-  faithfully (perf-unrelated; scope discipline #2).** The BREAK menu + exit/resume
-  keys (`a`/`q`/`*`/`A`/`c`) and `v` (emulator version) are wired. REMAINING: the
-  state-access keys `p` (proc info), `i` (system info), `l` (loaded modules), `d`
-  (distribution), `D` (db-tables), `k` (process killer). These walk LIVE VM state
-  (process table / code server / node / ETS); under N=cores the scheduler runs on
-  dedicated threads, so the work is a real VM-introspection seam INTO the break path
-  (request/reply into the schedulers, the same primitive `process_info` cross-node
-  already uses), not a quick fill. Per discipline #2 the byte-match objection does
-  NOT defer this: `l`/`i`/`p`/`d`/`D` dump VM-internal sizes/counts (`code_size`
-  bytes, atom/module/allocator internals, per-process heap/stack/reductions, table
-  sizes) that legitimately differ from C BEAM -- but a user pressing `i` and getting
-  NOTHING is a worse divergence than a faithful dump whose absolute internal sizes
-  differ. Implement the menus against DREAM's real state via the introspection seam;
-  render the OTP layout/labels; document the VM-internal numbers as DREAM-native
-  (the `statistics(io)` posture). `erts/emulator/beam/break.c` is the layout
-  reference.
+- **ERTS break-menu (Ctrl+C) -- residuals after the state-key landing.** The
+  state-access keys `l`/`i`/`p`/`d`/`D` now render live DREAM state in the OTP
+  `break.c` layout via the VM-introspection seam (`SubstrateQuery::BreakInfo` ->
+  `Scheduler::render_break_info`, the authoritative-read hatch `process_info`'s
+  cross-thread reads use, ADR 0015 C10; absolute numbers DREAM-native per discipline
+  #2, the `statistics(io)` posture; 6 sched unit tests + a PTY `l` diff). REMAINING:
+  - **(`k`) interactive process-killer sub-loop** -- `k` renders the process
+    listing read-only; the interactive `(k)ill (n)ext (r)eturn` sub-loop needs a
+    multi-key read/dispatch protocol threaded back through the break handler.
+  - **(`d`) connected-node enumeration** -- `d` shows the local sysname +
+    distributed-or-not, but not the connected-node/dist-entry table (owned by the
+    `DreamNode` daemon task, not the scheduler the seam reaches).
+  - **break-menu INPUT-surface sweep** -- match `break.c`'s full accepted-input
+    set, not just the letter keys: Ctrl+C / Ctrl+D (EOF) / second-SIGINT /
+    default-key behavior should exit-or-act like OTP. Confirmed by hand that
+    Ctrl+C / Ctrl+D inside the break menu do NOT exit DREAM where OTP exits.
 - **Terminal not restored on VM exit -- v0.6-IN fidelity bug (2026-06-29,
   hands-on).** After exiting via the break menu's `a` (abort) -- and likely other
   exit paths -- the shell returns with the tty still in RAW mode: keystrokes are

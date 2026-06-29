@@ -1,0 +1,374 @@
+//! ERTS break-menu state-dump rendering (the `p`/`i`/`l`/`d`/`D`/`k` keys).
+//!
+//! The SIGINT/break handler (`dreamvm-cli`) runs on the tokio signal task,
+//! which under ADR 0014 does not own the `ProcessTable`, code server, or ETS
+//! registry -- those live on the scheduler thread. So the handler cannot
+//! snapshot live VM state directly. Instead it sends a
+//! [`dreamvm_node_substrate::SubstrateQuery::BreakInfo`] over the existing
+//! authoritative-read hatch (the same request/reply primitive `process_info`'s
+//! cross-thread `IsProcessAlive` / `Whereis` reads use, ADR 0015 C10) and
+//! blocks on a one-shot reply. `drain_substrate_queries` calls
+//! [`Scheduler::render_break_info`] here, on the scheduler thread, where the
+//! live tables are reachable under `&self`.
+//!
+//! # Faithful layout, DREAM-native numbers
+//!
+//! Each renderer emits the `erts/emulator/beam/break.c` layout (labels, field
+//! order, section markers) but fills it from DREAM's real live state. The
+//! absolute numbers it reports -- heap words, code sizes, ETS object counts --
+//! are DREAM's own internals and legitimately differ from C BEAM's (DREAM packs
+//! terms differently, estimates code size from the IR instruction count, etc.).
+//! This is the `statistics(io)` posture: a faithful dump of DREAM's internals
+//! is a better answer to "the operator pressed `i`" than a blank screen, and
+//! the numbers being DREAM-native is documented rather than papered over.
+//!
+//! All renderers emit `\n` line endings; the break handler cooks them to
+//! `\r\n` for the raw tty (`prim_tty` clears `OPOST`).
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use dreamvm_node_substrate::BreakInfoKind;
+
+use crate::Scheduler;
+
+impl Scheduler {
+    /// Render the break-menu state dump selected by `kind` from live VM state.
+    ///
+    /// Called from `drain_substrate_queries` on the scheduler thread in
+    /// response to a [`dreamvm_node_substrate::SubstrateQuery::BreakInfo`]. The
+    /// returned `String` is shipped back over the query's one-shot reply and
+    /// written to the tty by the break handler. See the module docs for the
+    /// DREAM-native-numbers posture.
+    pub fn render_break_info(&self, kind: BreakInfoKind) -> String {
+        match kind {
+            BreakInfoKind::Loaded => self.render_break_loaded(),
+            BreakInfoKind::SystemInfo => self.render_break_system_info(),
+            BreakInfoKind::ProcInfo => self.render_break_proc_info(),
+            BreakInfoKind::Distribution => self.render_break_distribution(),
+            BreakInfoKind::DbTables => self.render_break_db_tables(),
+            BreakInfoKind::ProcessKiller => self.render_break_process_killer(),
+        }
+    }
+
+    /// Collect the loaded-module set the same way `fill_crashdump` does: the
+    /// code server's two-version registry, supplemented by the interpreter
+    /// dispatch table for modules registered directly (the boot driver / tests)
+    /// that never went through `code_server`. Each entry is
+    /// `(name, current_size_bytes, old_size_bytes)`.
+    ///
+    /// Sizes are DREAM-native estimates (`instruction_count * word_size`); the
+    /// loader does not retain the raw `.beam` chunk lengths, so an exact C-BEAM
+    /// byte count is not available. The relative sizes are meaningful.
+    fn module_size_set(&self) -> Vec<(String, u64, Option<u64>)> {
+        let mut modules: Vec<(String, u64, Option<u64>)> = self
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .module_snapshot()
+            .into_iter()
+            .map(|m| (m.name, m.current_size_bytes.unwrap_or(0), m.old_size_bytes))
+            .collect();
+
+        let covered: HashSet<String> = modules.iter().map(|(n, _, _)| n.clone()).collect();
+        let dispatch = Arc::clone(self.env.modules.read().unwrap().dispatch_table());
+        for (_, dm) in dispatch.iter() {
+            let name = dm.name.atom().as_str().to_owned();
+            if !covered.contains(&name) {
+                let size = (dm.instructions.len() * std::mem::size_of::<usize>()) as u64;
+                modules.push((name, size, None));
+            }
+        }
+        modules.sort_by(|a, b| a.0.cmp(&b.0));
+        modules
+    }
+
+    /// `l` -- loaded modules. OTP `break.c::loaded`: prints the current/old code
+    /// totals, then one line per module `"<name> <cur>[ (<old> old)]"`.
+    fn render_break_loaded(&self) -> String {
+        let modules = self.module_size_set();
+        let cur_total: u64 = modules.iter().map(|(_, c, _)| *c).sum();
+        let old_total: u64 = modules.iter().filter_map(|(_, _, o)| *o).sum();
+
+        let mut out = String::new();
+        // DREAM-native: sizes estimated from the IR instruction count, not the
+        // raw .beam chunk length (see module_size_set).
+        let _ = writeln!(out, "Current code: {cur_total}");
+        let _ = writeln!(out, "Old code: {old_total}");
+        for (name, cur, old) in &modules {
+            match old {
+                Some(o) if *o != 0 => {
+                    let _ = writeln!(out, "{name} {cur} ({o} old)");
+                }
+                _ => {
+                    let _ = writeln!(out, "{name} {cur}");
+                }
+            }
+        }
+        out
+    }
+
+    /// `i` -- system info. OTP `break.c::info` dumps memory areas, atom / module
+    /// / export / register / fun tables, the node + dist tables, and every
+    /// allocator's internal arenas. Those allocator internals have no DREAM
+    /// analogue (DREAM uses Rust's allocator, not the ERTS slab allocators), so
+    /// this renders the cross-implementation-meaningful counts DREAM tracks. All
+    /// numbers are DREAM-native; the block is labelled as such so an operator is
+    /// not misled into comparing them against C BEAM's allocator dump.
+    fn render_break_system_info(&self) -> String {
+        let atoms = self.env.atom_table.len() as u64;
+        let processes = self.table.iter_pids().count() as u64;
+        let modules = self.module_size_set();
+        let module_count = modules.len() as u64;
+        let code_words: u64 = modules.iter().map(|(_, c, _)| *c).sum::<u64>() / 8;
+        let ets_tables = self
+            .env
+            .ets_registry
+            .read()
+            .expect("ets registry lock poisoned")
+            .ets_snapshot()
+            .len() as u64;
+        let proc_heap_words: u64 = self
+            .table
+            .process_snapshot()
+            .iter()
+            .map(|s| s.stack_heap_words)
+            .sum();
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "=system_info (DREAM-native; counts/sizes are DREAM's internals, not C BEAM's)"
+        );
+        let _ = writeln!(out, "Atoms: {atoms}");
+        let _ = writeln!(out, "Processes: {processes}");
+        let _ = writeln!(out, "Modules: {module_count}");
+        let _ = writeln!(out, "ETS tables: {ets_tables}");
+        let _ = writeln!(out, "Code (words): {code_words}");
+        let _ = writeln!(out, "Process heap (words): {proc_heap_words}");
+        out
+    }
+
+    /// Render one process in the `break.c::print_process_info` layout. Shared by
+    /// the `p` (proc info) and `k` (process killer) dumps. `current_function` is
+    /// resolved from the scheduler task pool (the live program counter), exactly
+    /// as `fill_crashdump` does it.
+    fn render_one_process(&self, out: &mut String, s: &dreamvm_process::ProcessSnapshot) {
+        let current_function = self
+            .table
+            .iter_pids()
+            .find(|pid| format!("{pid}") == s.pid)
+            .and_then(|pid| self.pool.get_task(&pid))
+            .and_then(|task| {
+                let module = task
+                    .interp
+                    .dispatch_module
+                    .as_ref()
+                    .or(task.interp.module.as_ref())?;
+                let func = module.function_at_ip(task.interp.ip)?;
+                Some(format!(
+                    "{}:{}/{}",
+                    module.name.atom().as_str(),
+                    func.name.atom().as_str(),
+                    func.arity
+                ))
+            });
+
+        let _ = writeln!(out, "=proc:{}", s.pid);
+        let _ = writeln!(out, "State: {}", s.state);
+        if let Some(name) = &s.registered_name {
+            let _ = writeln!(out, "Name: {name}");
+        }
+        if let Some(spawned) = &s.spawned_as {
+            let _ = writeln!(out, "Spawned as: {spawned}");
+        }
+        if let Some(cf) = &current_function {
+            let _ = writeln!(out, "Current call: {cf}");
+        }
+        let _ = writeln!(out, "Message queue length: {}", s.message_queue_len);
+        let _ = writeln!(out, "Reductions: {}", s.reductions);
+        // DREAM-native: words over young+old heap; DREAM has no separate stack
+        // segment (the call stack lives in the interpreter frame), so this is a
+        // heap-words count, not C BEAM's stack+heap arena size.
+        let _ = writeln!(out, "Stack+heap: {}", s.stack_heap_words);
+    }
+
+    /// `p` -- proc info. OTP `break.c::process_info` walks every live process
+    /// and prints its `print_process_info` block.
+    fn render_break_proc_info(&self) -> String {
+        let mut out = String::new();
+        for s in self.table.process_snapshot() {
+            self.render_one_process(&mut out, &s);
+        }
+        out
+    }
+
+    /// `d` -- distribution info. OTP `break.c`/`dist.c::distribution_info`:
+    /// prints `=node:<sysname>`, then `=no_distribution` when the node is not
+    /// alive (`nonode@nohost`), else one entry per connected dist node.
+    ///
+    /// DREAM-native limitation: the connected-node / dist-entry table is owned
+    /// by the node task in the daemon loop (`DreamNode`), not by the scheduler
+    /// this seam reaches, so the connected-node enumeration is not rendered
+    /// here. The load-bearing parts -- the local node's sysname and the
+    /// distributed-vs-not verdict -- are faithful, which is the common
+    /// interactive case (`dream erl` / `iex` run `nonode@nohost`).
+    fn render_break_distribution(&self) -> String {
+        let node = self.table.local_node();
+        let mut out = String::new();
+        let _ = writeln!(out, "=node:{node}");
+        if node.as_str() == "nonode@nohost" {
+            let _ = writeln!(out, "=no_distribution");
+        }
+        out
+    }
+
+    /// `D` -- ETS tables. OTP `break.c`/`erl_db.c::db_info`: prints one block
+    /// per table -- `=ets:<owner>`, then Table / Name / Objects / Type.
+    ///
+    /// DREAM-native: `Words` (table memory) is not tracked in the ETS snapshot,
+    /// so it is omitted rather than fabricated; the object count and type are
+    /// faithful.
+    fn render_break_db_tables(&self) -> String {
+        let tables = self
+            .env
+            .ets_registry
+            .read()
+            .expect("ets registry lock poisoned")
+            .ets_snapshot();
+        let mut out = String::new();
+        for t in tables {
+            let _ = writeln!(out, "=ets:{}", t.owner);
+            let _ = writeln!(out, "Table: {}", t.name);
+            let _ = writeln!(out, "Name: {}", t.name);
+            let _ = writeln!(out, "Objects: {}", t.object_count);
+            let _ = writeln!(out, "Type: {}", t.table_type);
+        }
+        out
+    }
+
+    /// `k` -- process killer. OTP `break.c::process_killer` prints a "Process
+    /// Information" header then walks processes, prompting `(k)ill (n)ext
+    /// (r)eturn` per process and reading a key to act.
+    ///
+    /// DREAM renders the header + the process listing (real live state) but does
+    /// NOT drive the interactive kill sub-loop: that needs a multi-key
+    /// read/dispatch protocol threaded back through the break handler, which is
+    /// a documented follow-up. The user still gets a faithful process listing;
+    /// no process is killed from here. This is the documented-stub posture the
+    /// task allows for `k`.
+    fn render_break_process_killer(&self) -> String {
+        let mut out = String::new();
+        out.push_str("\n\nProcess Information\n\n");
+        out.push_str("--------------------------------------------------\n");
+        for s in self.table.process_snapshot() {
+            self.render_one_process(&mut out, &s);
+        }
+        out.push_str(
+            "(process killer is read-only in DREAM; the interactive (k)ill loop is a follow-up)\n",
+        );
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_node_substrate::BreakInfoKind;
+
+    use crate::Scheduler;
+
+    /// A fresh scheduler is never empty: ADR 0012 keeps the
+    /// `application_controller` placeholder process registered, so the
+    /// state-dump renderers always have at least one process / the live tables
+    /// to walk. These tests prove the seam returns real OTP-layout text (not the
+    /// blank screen that the break menu showed before this lane), which is the
+    /// whole point: a faithful DREAM-native dump beats nothing.
+    fn scheduler() -> Scheduler {
+        Scheduler::new(AtomTable::default(), BifTable::new())
+    }
+
+    /// `l` -- loaded modules. OTP `break.c::loaded` opens with the two code
+    /// totals. The numbers are DREAM-native, but the labels and structure are
+    /// the OTP contract.
+    #[test]
+    fn loaded_renders_otp_code_totals_header() {
+        let out = scheduler().render_break_info(BreakInfoKind::Loaded);
+        assert!(
+            out.contains("Current code:") && out.contains("Old code:"),
+            "loaded dump missing OTP code-total header:\n{out}"
+        );
+    }
+
+    /// `i` -- system info. Must surface DREAM's real atom/process counts under
+    /// the DREAM-native banner, never an empty render.
+    #[test]
+    fn system_info_renders_live_counts() {
+        let out = scheduler().render_break_info(BreakInfoKind::SystemInfo);
+        assert!(
+            out.contains("DREAM-native"),
+            "missing native banner:\n{out}"
+        );
+        assert!(out.contains("Atoms:"), "missing Atoms line:\n{out}");
+        assert!(out.contains("Processes:"), "missing Processes line:\n{out}");
+    }
+
+    /// `p` -- proc info. The AC placeholder guarantees at least one `=proc:`
+    /// block with the OTP field labels.
+    #[test]
+    fn proc_info_renders_at_least_one_process_block() {
+        let out = scheduler().render_break_info(BreakInfoKind::ProcInfo);
+        assert!(out.contains("=proc:"), "no =proc: block:\n{out}");
+        assert!(out.contains("State:"), "no State: field:\n{out}");
+        assert!(
+            out.contains("Reductions:") && out.contains("Stack+heap:"),
+            "missing OTP proc fields:\n{out}"
+        );
+    }
+
+    /// `d` -- distribution. A non-distributed node renders `=node:nonode@nohost`
+    /// then `=no_distribution`, matching `dist.c::distribution_info`.
+    #[test]
+    fn distribution_renders_no_distribution_for_local_node() {
+        let out = scheduler().render_break_info(BreakInfoKind::Distribution);
+        assert!(
+            out.contains("=node:nonode@nohost"),
+            "missing local node line:\n{out}"
+        );
+        assert!(
+            out.contains("=no_distribution"),
+            "non-distributed node must report =no_distribution:\n{out}"
+        );
+    }
+
+    /// `D` -- ETS tables. A fresh node may have boot tables; the renderer must
+    /// not panic and any block it emits carries the OTP `=ets:` marker. (We do
+    /// not assert a specific table exists -- that depends on boot state -- only
+    /// that the renderer runs and is well-formed.)
+    #[test]
+    fn db_tables_renders_without_panic() {
+        let out = scheduler().render_break_info(BreakInfoKind::DbTables);
+        for line in out.lines().filter(|l| l.starts_with("=")) {
+            assert!(line.starts_with("=ets:"), "stray section marker: {line}");
+        }
+    }
+
+    /// `k` -- process killer. Documented read-only stub: renders the OTP header
+    /// + the process listing, and says so.
+    #[test]
+    fn process_killer_is_documented_readonly_listing() {
+        let out = scheduler().render_break_info(BreakInfoKind::ProcessKiller);
+        assert!(
+            out.contains("Process Information"),
+            "missing OTP killer header:\n{out}"
+        );
+        assert!(out.contains("=proc:"), "killer must list processes:\n{out}");
+        assert!(
+            out.contains("read-only"),
+            "killer stub must document itself:\n{out}"
+        );
+    }
+}
