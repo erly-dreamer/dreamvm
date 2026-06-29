@@ -3641,6 +3641,26 @@ fn monitor_setup(
                         .monitors_out
                         .insert(mref.clone(), target_erl.clone());
                 }
+                // Auto-connect: monitoring a REMOTE PID on a not-yet-connected
+                // node TRIGGERS the connection in OTP, exactly as the
+                // `{Name, Node}` form above does (`erts_monitor` ->
+                // `erts_dsig_prepare` initiates setup for either monitor target
+                // shape). The `{Name, Node}` path already enqueues the dial; the
+                // raw remote-PID path did not, so a `gen:call`/`gen_server:call`
+                // to a remote PID -- which `gen.erl::do_call/4` opens with
+                // `erlang:monitor(process, Pid)` BEFORE the request send -- never
+                // dialled the peer, and the call stalled to its timeout. This is
+                // the leg the default-dist `peer:start/0` handshake rides:
+                // `gen_server:call(OriginProcess, {starting, node()})` (and the
+                // `monitor(process, OriginProcess)` in peer's origin-link process)
+                // both reference the origin by raw PID. Enqueue the dial for the
+                // daemon serve loop (it dials BEFORE flushing this
+                // `PendingDistMonitor`, so the monitor rides a live link) and mark
+                // the node pending so the subsequent `[noconnect]` request send
+                // BUFFERS onto the forming connection rather than dropping.
+                if !crate::lifecycle::is_node_connected_bif(target_erl.node().as_str()) {
+                    crate::lifecycle::enqueue_auto_connect(target_erl.node().as_str());
+                }
             } else if !table.home_is_local(&target_erl)
                 && table.try_route_cross_sched(CrossSchedSignal::Monitor {
                     target: Pid::new(target_erl.clone()),

@@ -354,6 +354,16 @@ pub struct NodeSpec {
     /// VM establishes the link. `false` (the default) keeps the seed-each-other
     /// mesh behaviour every other shape relies on.
     pub no_seed: bool,
+    /// When `true`, `ERL_EPMD_PORT=<shared epmd port>` is set on this daemon's OS
+    /// environment in addition to the `[dist] epmd` toml entry. The daemon itself
+    /// resolves the identical address either way (env and file agree), so this is
+    /// inert for the daemon -- but any OS process the daemon RE-EXECS inherits the
+    /// env var. The `peer:start_link` boot-concurrency shape needs this: the peer
+    /// child is a fresh `dreamvm` re-exec with peer's own argv (no `--epmd-address`
+    /// / no toml), so without the inherited `ERL_EPMD_PORT` it would default to
+    /// 4369 and never find the cluster's ephemeral shared EPMD. `false` (the
+    /// default) leaves the env untouched, matching every non-peer shape.
+    pub export_epmd_env: bool,
 }
 
 impl NodeSpec {
@@ -370,6 +380,7 @@ impl NodeSpec {
             start_delay: Duration::ZERO,
             env: Vec::new(),
             no_seed: false,
+            export_epmd_env: false,
         }
     }
 
@@ -393,6 +404,7 @@ impl NodeSpec {
             start_delay: Duration::ZERO,
             env: Vec::new(),
             no_seed: false,
+            export_epmd_env: false,
         }
     }
 
@@ -444,6 +456,16 @@ impl NodeSpec {
     /// triggers it (`net_kernel:connect_node` / `net_adm:ping` / auto-connect).
     pub fn isolated(mut self) -> Self {
         self.no_seed = true;
+        self
+    }
+
+    /// Also export `ERL_EPMD_PORT=<shared epmd port>` on this daemon's OS
+    /// environment so any process it RE-EXECS (notably a `peer:start_link` child,
+    /// a fresh `dreamvm` with peer's own argv and no toml) inherits the cluster's
+    /// ephemeral shared EPMD instead of defaulting to 4369. Inert for the daemon
+    /// itself (env and the `[dist] epmd` toml entry resolve the same address).
+    pub fn export_epmd_env(mut self) -> Self {
+        self.export_epmd_env = true;
         self
     }
 }
@@ -592,9 +614,20 @@ impl ClusterLab {
                         .as_ref()
                         .map(|body| write_sys_config(dir.path(), &spec.name, body));
 
+                    // Optionally export ERL_EPMD_PORT so a process the daemon
+                    // RE-EXECS (a `peer:start_link` child) inherits the shared
+                    // ephemeral EPMD. Inert for the daemon itself; only the
+                    // opted-in node carries it, so no other shape is affected.
+                    let mut daemon_env = spec.env.clone();
+                    if spec.export_epmd_env && !daemon_env.iter().any(|(k, _)| k == "ERL_EPMD_PORT")
+                    {
+                        daemon_env.push(("ERL_EPMD_PORT".to_owned(), epmd_port.to_string()));
+                    }
+
                     // `spawn_daemon` records the name / bin / toml / sys.config /
                     // env in the guard so `restart` can re-launch this exact node.
-                    match spawn_daemon(&spec.name, &bin, &toml, sys_config.as_deref(), &spec.env) {
+                    match spawn_daemon(&spec.name, &bin, &toml, sys_config.as_deref(), &daemon_env)
+                    {
                         Ok(guard) => daemons.push(guard),
                         Err(e) => {
                             eprintln!(

@@ -2498,7 +2498,23 @@ async fn run_node(
     // has its handshake write flushed by the upcoming serve loop. The default
     // `dreamvm_user_io` `user` was already registered in
     // `register_kernel_io_processes`; this runs only for a non-default `-user`.
-    if let Some(user_mod) = custom_user_mod(&scheduler) {
+    //
+    // ONLY on the non-distributed path. A DEFAULT-DISTRIBUTION peer child
+    // (`peer:start(#{name => ...})` with no `connection` option) runs its
+    // `-user peer` process through a SYNCHRONOUS `gen_server:call(OriginProcess,
+    // {starting, node()})` over dist -- which cannot complete until the daemon
+    // serve loop (`run_until_signal`) is live to dial the origin (the call's
+    // `monitor` parks a BEAM-triggered connect), flush the gen_call send, and
+    // deliver the reply. Pumping it to completion here, before dist is even
+    // bound, deadlocks (the origin observes `{'EXIT', timeout}`). On the
+    // distributed path the start is therefore DEFERRED and spawned concurrently
+    // with the serve loop below (`spawn_custom_user_process_concurrent`, after
+    // the dist listener + sync_nodes barrier). The non-distributed standard_io
+    // peer (`peer:start(#{connection => standard_io})`, no node name) has no
+    // dist dependency, so it stays on the byte-identical synchronous path here.
+    if config.node.is_none()
+        && let Some(user_mod) = custom_user_mod(&scheduler)
+    {
         start_custom_user_process(&mut scheduler, &user_mod)?;
     }
 
@@ -2932,6 +2948,22 @@ async fn run_node(
         dreamvm_bif_erlang::update_node_pool(node.nodes_with_ids(), node.nodes_hidden_with_ids());
     }
     run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps)?;
+
+    // OTP `-user <Mod>` on the DISTRIBUTED path: spawn `<Mod>:start/0` NOW, to
+    // run concurrently with the serve loop below. Deferred from the early
+    // (pre-dist) boot point because a default-dist peer child's
+    // `gen_server:call(OriginProcess, {starting, node()})` needs the serve loop
+    // live to complete (see the `config.node.is_none()` guard at the synchronous
+    // call site). Spawned (not pumped to completion) so the boot driver returns
+    // immediately and `run_until_signal` -- which the very next line enters --
+    // drives the `-user` process alongside the dist receive loop, the
+    // BEAM-triggered connect drain, and the pending-dist-send flush. The dist
+    // listener is bound and the sync_nodes barrier has run by here, so the
+    // child's connect-back has a reachable origin the instant the serve loop
+    // services its parked connect request.
+    if let Some(user_mod) = custom_user_mod(&scheduler) {
+        spawn_custom_user_process_concurrent(&mut scheduler, &user_mod)?;
+    }
 
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
     // then tear the node down cleanly (drop peer connections; EPMD is not
@@ -5827,6 +5859,80 @@ fn start_custom_user_process(scheduler: &mut Scheduler, user_mod: &str) -> Resul
         .map_err(|e| DaemonError::load(format!("-user {user_mod} start: {e}")))?;
 
     daemon_note!("dreamvm daemon: user process started via {user_mod}:start/0 (-user flag)");
+    Ok(())
+}
+
+/// Honour OTP's `-user <Mod>` boot flag on the DISTRIBUTED path by SPAWNING
+/// `<Mod>:start/0` as a free-running BEAM process that the daemon serve loop
+/// (`run_until_signal`) drives concurrently with the dist receive loop -- as
+/// opposed to [`start_custom_user_process`], which pumps it to completion inline
+/// on the boot driver.
+///
+/// # Why a concurrent spawn (the boot-concurrency fix)
+///
+/// A DEFAULT-DISTRIBUTION peer child (`peer:start(#{name => ...})` with no
+/// `connection` option) re-execs this binary with `-user peer -origin
+/// <Base64OriginPid>`. Its `peer:start/0` dist branch makes a SYNCHRONOUS
+/// `gen_server:call(OriginProcess, {starting, node()})` over Erlang
+/// distribution (`lib/stdlib/src/peer.erl::start_peer_channel_handler/0`, the
+/// `{ok, [[Base64EncProc]]}` clause). Completing that call requires the daemon
+/// serve loop to be live: the call's `monitor(OriginProcess)` parks a
+/// BEAM-triggered connect request that `drain_beam_connect_requests` dials, the
+/// gen_call message rides a `pending_dist_send` that `flush_pending_dist_sends`
+/// flushes, and the `ok` reply arrives over `DreamNode::poll_all`. Driving the
+/// `-user` process to completion BEFORE that loop starts (the
+/// `start_custom_user_process` path) deadlocks -- none of those legs runs -- and
+/// the origin's `peer:start_link/1` surfaces `{'EXIT', timeout}`.
+///
+/// Spawning instead leaves `dreamvm_user_io:start_user_process/1` (which applies
+/// `<Mod>:start/0` and settles `user`) running in its own process. The boot
+/// driver issues the `erlang:spawn/3` and returns; the spawned process is left
+/// runnable for the immediately-following `run_until_signal` to drive. The
+/// `erlang:spawn/3` indirection (rather than `Scheduler::spawn`) keeps the exact
+/// auto-load + process-setup path `start_user_process` already exercises.
+///
+/// Used only on the distributed path; the non-distributed standard_io peer stays
+/// on the synchronous [`start_custom_user_process`] path (no dist dependency).
+fn spawn_custom_user_process_concurrent(
+    scheduler: &mut Scheduler,
+    user_mod: &str,
+) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use dreamvm_sched::BootExecutor;
+    use erly_symbols::Atom;
+
+    let mod_atom = Atom::from_utf8(user_mod.as_bytes())
+        .map_err(|_| DaemonError::load("-user <Mod> start: atom table exhausted"))?;
+
+    // `erlang:spawn(dreamvm_user_io, start_user_process, [Mod])`: the boot
+    // driver applies this inline, the spawn returns a pid immediately, and the
+    // driver exits -- leaving `start_user_process(Mod)` runnable in its own
+    // process for the serve loop to drive.
+    let script = BootScript {
+        name: "user_process_spawn".into(),
+        version: "1.0".into(),
+        instructions: vec![BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"erlang").expect("static atom"),
+            function: Atom::from_utf8(b"spawn").expect("static atom"),
+            args: vec![
+                erly_etf::Term::Atom(Atom::from_utf8(b"dreamvm_user_io").expect("static atom")),
+                erly_etf::Term::Atom(Atom::from_utf8(b"start_user_process").expect("static atom")),
+                erly_etf::Term::List {
+                    elements: vec![erly_etf::Term::Atom(mod_atom)],
+                    tail: Box::new(erly_etf::Term::Nil),
+                },
+            ],
+        })],
+    };
+
+    BootExecutor::new(scheduler)
+        .run(&script)
+        .map_err(|e| DaemonError::load(format!("-user {user_mod} spawn: {e}")))?;
+
+    daemon_note!(
+        "dreamvm daemon: user process spawned via {user_mod}:start/0 \
+         (-user flag, concurrent with dist serve loop)"
+    );
     Ok(())
 }
 
