@@ -537,6 +537,140 @@ pub(crate) fn dispatch_code_loading_bif(
             Some(Ok(if has_old { atom("true") } else { atom("false") }))
         }
 
+        // erlang:delete_module(Module) -> true | undefined
+        //
+        // The raw BIF that `code_server`'s `{delete, Mod}` handler and
+        // `init` call (the public `code:delete/1` wrapper is intercepted
+        // separately in `dispatch_code_bif`). OTP makes Module's *current*
+        // code "old" -- the curr -> old promotion -- without killing any
+        // process:
+        //   - argument not an atom        -> badarg
+        //   - module not loaded (no curr) -> undefined
+        //   - an old generation exists    -> badarg ("must be purged first")
+        //   - curr present, old free      -> promote curr -> old; true
+        //
+        // CRITICAL (the DREAM dispatch-invalidation hazard): like
+        // `code:delete/1`, deleting the current code MUST drop the module
+        // from the interp dispatch table (`desplice_and_track_deleted`), so
+        // the next external call misses and auto-loads fresh `.beam` bytes
+        // rather than serving the stale pre-delete copy. Without this DREAM
+        // would keep dispatching deleted code where OTP re-loads on next call.
+        //
+        // OTP source: `erts/emulator/beam/beam_bif_load.c:679`
+        //   (`delete_module_1`).
+        ("delete_module", 1) => {
+            let m_atom = match args[0].view() {
+                ReprView::Atom(a) => a.atom().clone(),
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+
+            // What `delete_module/1` resolves to against the two-version
+            // registry, decided while the code-server lock is held and acted
+            // on after it is released.
+            enum Outcome {
+                /// Module had no current version -> `undefined`.
+                NotLoaded,
+                /// An old generation is occupied -> `badarg` (purge first).
+                OldOccupied,
+                /// Promoted curr -> old; drop from dispatch and return `true`.
+                Deleted,
+            }
+
+            // Clone the Arc so the guard does not borrow `ctx` (we need `ctx`
+            // mutably again for the dispatch desplice). Mirrors `code:delete`.
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
+            let outcome = match server_guard.as_deref_mut() {
+                // No code server -> nothing is loaded.
+                None => Outcome::NotLoaded,
+                Some(server) => match server.entry_mut(&m_atom) {
+                    None => Outcome::NotLoaded,
+                    Some(entry) => match (&entry.curr, &entry.old) {
+                        (None, None) => Outcome::NotLoaded,
+                        // An old generation already exists: must purge first.
+                        (_, Some(_)) => Outcome::OldOccupied,
+                        // Current present, old free: promote curr -> old.
+                        (Some(_), None) => {
+                            entry.old = entry.curr.take();
+                            entry.repr_old = entry.repr.take();
+                            Outcome::Deleted
+                        }
+                    },
+                },
+            };
+            drop(server_guard);
+
+            match outcome {
+                Outcome::NotLoaded => Some(Ok(atom("undefined"))),
+                Outcome::OldOccupied => Some(Err(Exception::badarg_no_interner())),
+                Outcome::Deleted => {
+                    // Invalidate the interp dispatch table for the deleted
+                    // module (the OTP delete-then-reload-on-next-call contract).
+                    if let Ok(idx) = ctx.atom_table.intern(m_atom.as_str()) {
+                        crate::desplice_and_track_deleted(ctx, idx);
+                    }
+                    Some(Ok(atom("true")))
+                }
+            }
+        }
+
+        // erlang:call_on_load_function(Module) -> term()
+        //
+        // Invoked by `code_server:schedule_on_load/4` and `init`'s
+        // `run_on_load_handler/2`, each in a spawned process whose exit value
+        // is the result; the caller then drives `finish_after_on_load/2`. In
+        // OTP this runs the module's `-on_load` function and returns its value
+        // (`ok` on success), raising `badarg` if the module is not loaded or
+        // has no on_load function (`beam_bif_load.c:793`).
+        //
+        // DREAM does not execute user on_load bodies: the on_load side effects
+        // OTP modules rely on are NIF loads that DREAM supplies via native
+        // BIFs instead (crypto, prim_*, asn1rt_nif, ...), so running them would
+        // fail `load_nif` and unload modules DREAM serves correctly. DREAM's
+        // code-loading intercepts never enter `code_server:schedule_on_load/4`,
+        // so this BIF is never reached on the live load path; it exists so a
+        // `code_server` / `init` body that *does* reach it gets the
+        // load-context answer it expects (run on_load, use the result to decide
+        // keep vs unload) rather than an `undef` crash. The faithful behaviour
+        // for DREAM's model is to report on_load as succeeded for a loaded
+        // module that has one (so the caller's `finish_after_on_load(M, true)`
+        // keeps it), and to raise `badarg` otherwise -- matching OTP's badarg
+        // for an absent module / absent on_load.
+        //
+        // Known divergence: OTP's on_load slot is one-shot (cleared once the
+        // load finalises), so a *post-load* manual `call_on_load_function(M)`
+        // raises `badarg` in OTP whereas DREAM returns `ok`. No real program
+        // calls this BIF after a load completes -- only code_server/init call
+        // it, inside the load window -- so this does not affect any live path.
+        //
+        // OTP source: `erts/emulator/beam/beam_bif_load.c:793`
+        //   (`call_on_load_function_1`); `lib/kernel/src/code_server.erl:1392`,
+        //   `erts/preloaded/src/init.erl:1907` (callers).
+        ("call_on_load_function", 1) => {
+            let m_atom = match args[0].view() {
+                ReprView::Atom(a) => a.atom().clone(),
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            // The module must be loaded and carry an on_load directive.
+            let has_on_load = ctx
+                .code_server
+                .as_deref()
+                .map(|mu| mu.lock().unwrap())
+                .as_deref()
+                .and_then(|cs| cs.entry(&m_atom))
+                .and_then(|entry| entry.repr.as_deref())
+                .map(|repr| dreamvm_code_server::CodeServer::on_load_function(repr).is_some())
+                .unwrap_or(false);
+            if has_on_load {
+                // DREAM treats the on_load as succeeded (native BIFs supply the
+                // side effects); the caller's finish_after_on_load(M, true)
+                // keeps the module.
+                Some(Ok(atom("ok")))
+            } else {
+                Some(Err(Exception::badarg_no_interner()))
+            }
+        }
+
         _ => None,
     }
 }

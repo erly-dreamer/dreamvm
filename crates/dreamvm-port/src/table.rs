@@ -32,7 +32,7 @@ use dreamvm_error::{BifReturn, Exception};
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 use tokio::sync::Notify;
 
-use dreamvm_term::Term;
+use dreamvm_term::{OffHeapTerm, Term};
 
 use crate::ip_tracer::IpTracerPort;
 use crate::port::{Port, PortConfig, PortMessage};
@@ -91,6 +91,22 @@ pub struct PortTable {
     /// separates the backing maps but shares the `PortIdGenerator` so the ID
     /// spaces do not collide.
     ram_files: HashMap<u64, (RamFilePort, ErlPort, ErlPid)>,
+    /// Per-port opaque data slot (`erlang:port_set_data/2` /
+    /// `erlang:port_get_data/1`).
+    ///
+    /// OTP gives every port one opaque term slot, initialised to `undefined`
+    /// (`erts/emulator/beam/erl_bif_port.c::erts_init_port_data`). `inet_db`
+    /// uses it to stamp a socket port with its inet module
+    /// (`register_socket/2` / `lookup_socket/1`). DREAM stores the term
+    /// off-heap (`OffHeapTerm`) so it outlives the setting process's heap and
+    /// GC, exactly as `persistent_term` does; a key absent from this map means
+    /// the port has its default `undefined` data. The map is keyed by the same
+    /// numeric port ID as `ports` / `ip_tracers` / `ram_files`, and entries are
+    /// dropped when the port is removed.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_port.c:644` (init),
+    /// `:687` (`port_set_data_2`), `:734` (`port_get_data_1`).
+    port_data: HashMap<u64, OffHeapTerm>,
     id_gen: PortIdGenerator,
     /// Shared wakeup notifier fired by port reader tasks on every data arrival.
     ///
@@ -132,6 +148,7 @@ impl PortTable {
             ports: HashMap::new(),
             ip_tracers: HashMap::new(),
             ram_files: HashMap::new(),
+            port_data: HashMap::new(),
             id_gen: PortIdGenerator::local(),
             data_notify: Arc::new(Notify::new()),
             max_ports: Self::DEFAULT_MAX_PORTS,
@@ -393,6 +410,7 @@ impl PortTable {
         // ram_file ports have no child to reap: just drop the entry. OTP's
         // `ll_close` calls `port_close/1` then expects the owner to receive
         // `{Port, closed}` (caller-delivered, as for spawn ports).
+        self.port_data.remove(&port_id);
         if let Some((_, id, owner)) = self.ram_files.remove(&port_id) {
             return Some((id, owner));
         }
@@ -427,6 +445,7 @@ impl PortTable {
 
         let mut closed = Vec::with_capacity(owned.len());
         for key in owned {
+            self.port_data.remove(&key);
             if let Some(mut port) = self.ports.remove(&key) {
                 port.close(handle);
                 closed.push((port.id, port.owner_pid.clone()));
@@ -442,6 +461,7 @@ impl PortTable {
             .map(|(k, _)| *k)
             .collect();
         for key in ram_owned {
+            self.port_data.remove(&key);
             if let Some((_, id, o)) = self.ram_files.remove(&key) {
                 closed.push((id, o));
             }
@@ -536,7 +556,58 @@ impl PortTable {
     /// OTP: the terminated port is removed from the port table in
     /// `erts_deliver_port_exit` -> `terminate_port` (`erts/emulator/beam/io.c`).
     pub fn remove_port(&mut self, port_id: u64) -> bool {
+        self.port_data.remove(&port_id);
         self.ports.remove(&port_id).is_some() || self.ram_files.remove(&port_id).is_some()
+    }
+
+    /// `true` if the numeric ID names any live port (spawn, ram_file, or IP
+    /// tracer) -- the set OTP's `data_lookup_port` resolves before reading or
+    /// writing the per-port data slot. Used by [`Self::set_port_data`] /
+    /// [`Self::get_port_data`] to distinguish "no data set" (return
+    /// `undefined`) from "no such port" (`badarg`).
+    fn port_exists(&self, port_id: u64) -> bool {
+        self.ports.contains_key(&port_id)
+            || self.ram_files.contains_key(&port_id)
+            || self.ip_tracers.contains_key(&port_id)
+    }
+
+    /// `erlang:port_set_data(Port, Data)` -- store `data` in the port's opaque
+    /// data slot.
+    ///
+    /// Returns `true` if the port exists (data stored), `false` if the ID names
+    /// no live port (the caller raises `badarg`, matching OTP's
+    /// `data_lookup_port` failure). The term is detached off-heap so it
+    /// survives the setting process's heap and GC.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_port.c:687` (`port_set_data_2`).
+    pub fn set_port_data(&mut self, port_id: u64, data: &Term) -> bool {
+        if !self.port_exists(port_id) {
+            return false;
+        }
+        self.port_data.insert(port_id, OffHeapTerm::detach(data));
+        true
+    }
+
+    /// `erlang:port_get_data(Port)` -- read the port's opaque data slot.
+    ///
+    /// Returns `Some(term)` for a live port -- the stored term copied into the
+    /// caller's arena, or `undefined` if nothing was ever set (OTP initialises
+    /// every port's slot to `am_undefined`). Returns `None` if the ID names no
+    /// live port (the caller raises `badarg`).
+    ///
+    /// OTP source: `erts/emulator/beam/erl_bif_port.c:734` (`port_get_data_1`),
+    /// `:644` (`erts_init_port_data` -- default `am_undefined`).
+    pub fn get_port_data(&self, port_id: u64) -> Option<Term> {
+        if !self.port_exists(port_id) {
+            return None;
+        }
+        let term = match self.port_data.get(&port_id) {
+            Some(off) => off.as_term().copy_into(&mut dreamvm_term::Arena::current()),
+            None => Term::atom(
+                erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is a valid atom"),
+            ),
+        };
+        Some(term)
     }
 
     /// Iterate over the `erly_symbols::Port` identifiers of all open ports.

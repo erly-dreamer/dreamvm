@@ -1585,31 +1585,45 @@ registered `erts_internal`/native BIF -- so those no longer over-report. The
 from the `nif_error` stub on DREAM where OTP returns a value or `badarg`; rerun
 the sweep + spot-check before treating any as actionable).
 
-TRUE residual (2026-06-29) -- the burn-down list:
-- `erlang:delete_module/1` (code_server, init) -- OTP returns `undefined` for an
-  unknown module; DREAM crashes. Pairs with the code-loading family.
-- `erlang:call_on_load_function/1` (code_server, init) -- on-load machinery.
-- `erlang:dist_get_stat/1` (dist_util) -- distribution link stats.
-- `erlang:port_get_data/1`, `erlang:port_set_data/2` (inet_db, inet_tls_dist) --
-  port data slots; `try_intercept_port` covers the other port BIFs but not these.
-- `erlang:setnode/2` (dist_util, net_kernel) -- older dist setup form (`setnode/3`
-  is already served).
+TRUE residual (2026-06-29) -- the burn-down list. The six `erlang:*` BIFs are
+now CLOSED (implemented + differential-verified against OTP 29.0.1):
+- `erlang:delete_module/1`, `erlang:call_on_load_function/1`,
+  `erlang:port_get_data/1`, `erlang:port_set_data/2` -- served as interp-dispatch
+  intercepts (`delete_module`/`call_on_load_function` in
+  `dispatch::runtime_code_loading`; the port-data slot in `try_intercept_port` +
+  a `PortTable` `OffHeapTerm` slot). `delete_module/1` drops the module from the
+  interp dispatch table (the `code:delete` `desplice_and_track_deleted` hook).
+- `erlang:dist_get_stat/1`, `erlang:setnode/2` -- `#[bif]` honest-`badarg` stubs
+  (DREAM never enters `dist_util`/`net_kernel`; node activation is daemon-driven).
+  The sweep auto-detects these via `BIF_REGISTRY`, so its `erlang` residual
+  already dropped 6 -> 4.
+
+ALLOW-LIST FOLLOW-ON (xtask-owned, not done here per lane boundary): the four
+interp-intercept MFAs are empirically closed but the sweep still counts them
+because they are not in the `INTERP_DISPATCH_BIFS` allow-list in
+`crates/xtask/src/bif_gap_sweep.rs`. Append these four (sorted) to take the
+sweep's `erlang` residual to 0:
+`("erlang", "call_on_load_function", 1)`, `("erlang", "delete_module", 1)`,
+`("erlang", "port_get_data", 1)`, `("erlang", "port_set_data", 2)`.
+
 - `wxe_util:queue_cmd/16` -- OUT-OF-DOMAIN (wx GUI NIF). Not an "OTP-succeeds" gap:
   it raises `error:undef` on a headless OTP 29 build too. Leave visible; not
   actionable for parity.
 
-So the actionable count is SIX `erlang:*` BIFs. Each is then either implemented or
-classified honest-`notsup`-matching-an-OTP-build-mode with a citation. Known
-clusters already itemized elsewhere in this file feed it:
+The six `erlang:*` BIFs are closed; remaining work is the allow-list append above
+plus whatever the crypto/`re`/`jiffy`/stdlib clusters surface. Each is then either
+implemented or classified honest-`notsup`-matching-an-OTP-build-mode with a
+citation. Known clusters already itemized elsewhere in this file feed it:
 - the crypto / `public_key` exotic-curve + PQC tail (implement where a Rust
   backend exists -- e.g. `k256` for secp256k1 -- else honest `notsup`);
 - `jiffy` arity-2 + option matrix; `re` PCRE2 residue + `{newline, cr|any}`;
 - the per-module residuals under `## Stdlib BIFs` / `## BIF surface gap-fill`.
 NIF-absent surfaces (`zstd`, `socket`/`prim_socket`) stay honest-`notsup`-matching
 -a-NIF-absent-OTP-build -- COVERED per the bar, not gaps. Deliverable: drive the
-tracked count (DREAM-notsup-but-standard-OTP-succeeds) to zero -- now SIX `erlang:*`
-BIFs plus whatever the crypto/`re`/`jiffy`/stdlib clusters surface. The sweep is
-wired to re-surface drift on a future OTP bump; rerun it (and update
+tracked count (DREAM-notsup-but-standard-OTP-succeeds) to zero -- the six
+`erlang:*` BIFs are closed (above); remaining is the `INTERP_DISPATCH_BIFS`
+allow-list append plus whatever the crypto/`re`/`jiffy`/stdlib clusters surface.
+The sweep is wired to re-surface drift on a future OTP bump; rerun it (and update
 `INTERP_DISPATCH_BIFS` if an intercept is added/removed) to refresh the residual.
 
 ---

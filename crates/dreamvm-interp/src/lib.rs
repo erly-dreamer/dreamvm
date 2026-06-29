@@ -13068,6 +13068,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 | ("port_connect", 2)
                 | ("port_info", 1)
                 | ("port_info", 2)
+                | ("port_get_data", 1)
+                | ("port_set_data", 2)
         );
         if !is_port_bif {
             return None;
@@ -13228,6 +13230,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // `erts_internal.erl:271`.
                 ("port_info", 2) => {
                     dreamvm_port::ops::port_info_2(args[0].clone(), args[1].clone(), port_table)
+                        .map(dreamvm_error::BifReturn::Term)
+                }
+                // port_set_data/2 + port_get_data/1 -- the per-port opaque data
+                // slot. Both `erlang:` and `erts_internal:` surfaces accept
+                // them (the `erlang.beam` bodies are `nif_error(undefined)`
+                // stubs over the C BIFs). `inet_db:register_socket/2` /
+                // `lookup_socket/1` use them to stamp a socket port with its
+                // inet module.
+                //
+                // OTP: `erts/emulator/beam/erl_bif_port.c:687` / `:734`.
+                ("port_set_data", 2) => {
+                    dreamvm_port::ops::port_set_data(args[0].clone(), args[1].clone(), port_table)
+                        .map(dreamvm_error::BifReturn::Term)
+                }
+                ("port_get_data", 1) => {
+                    dreamvm_port::ops::port_get_data(args[0].clone(), port_table)
                         .map(dreamvm_error::BifReturn::Term)
                 }
                 _ => return None,

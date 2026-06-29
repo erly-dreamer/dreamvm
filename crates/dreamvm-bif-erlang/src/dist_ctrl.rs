@@ -71,6 +71,31 @@ pub fn bif_dist_ctrl_set_opt_3(_dhandle: Term, _opt: Term, _val: Term) -> Result
     Err(badarg())
 }
 
+/// `erlang:dist_get_stat(DHandle) -> {ok, Received, Sent, Pending}`.
+///
+/// OTP returns the live in/out byte counters and the pending output-queue
+/// size for a distribution channel, looked up from `DHandle` via
+/// `erts_dhandle_to_dist_entry`; an unrecognised or stale handle raises
+/// `badarg` (`erts/emulator/beam/dist.c:4488` `dist_get_stat_1`). Its sole
+/// caller is `dist_util:getstat/1`, the generic distribution supervision loop
+/// that decides whether a connection needs a keep-alive tick.
+///
+/// DREAM never runs `dist_util`: distribution is carried by
+/// `dreamvm-distribution` + erly-erldist directly, so the OTP-default
+/// `inet_tcp_dist` / `inet_tls_dist` controller gen_servers (and the
+/// `dist_util` loop that drives them) are never entered -- the same reason
+/// the sibling `dist_ctrl_*` BIFs above are honest `badarg` stubs. There is
+/// no `DHandle` reachable from DREAM bytecode that names a tracked channel,
+/// so every call raises `badarg`, matching OTP's behaviour for an
+/// unrecognised handle. A caller reaching this in DREAM is itself a bug.
+///
+/// OTP source: `erts/emulator/beam/dist.c:4488` (`dist_get_stat_1`);
+/// `lib/kernel/src/dist_util.erl` `getstat/1`.
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dist_get_stat", arity = 1, cost = 1)]
+pub fn bif_dist_get_stat_1(_dhandle: Term) -> Result<Term, Exception> {
+    Err(badarg())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +132,13 @@ mod tests {
     #[test]
     fn set_opt_returns_badarg() {
         assert!(bif_dist_ctrl_set_opt_3_inner(make_term(), make_term(), make_term()).is_err());
+    }
+
+    #[test]
+    fn dist_get_stat_returns_badarg() {
+        // DREAM never enters dist_util; no DHandle is reachable, so the BIF
+        // raises badarg for any argument -- matching OTP's behaviour for an
+        // unrecognised dist handle.
+        assert!(bif_dist_get_stat_1_inner(make_term()).is_err());
     }
 }

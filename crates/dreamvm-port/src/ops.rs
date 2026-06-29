@@ -923,6 +923,43 @@ pub fn port_close(
 }
 
 // ---------------------------------------------------------------------------
+// port_set_data/2 + port_get_data/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:port_set_data(Port, Data) -> true`.
+///
+/// Stores `data` in the port's opaque data slot. Raises `badarg` when `Port`
+/// is not a port term or does not name a live port -- mirroring OTP's
+/// `data_lookup_port` failure (`erts/emulator/beam/erl_bif_port.c:695`). On
+/// success returns the atom `true`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_port.c:687` (`port_set_data_2`).
+pub fn port_set_data(
+    port_term: Term,
+    data: Term,
+    table: &mut PortTable,
+) -> Result<Term, Exception> {
+    let port_id = extract_port_id(&port_term)?;
+    if table.set_port_data(port_id, &data) {
+        Ok(atom_term("true"))
+    } else {
+        Err(badarg())
+    }
+}
+
+/// `erlang:port_get_data(Port) -> Data`.
+///
+/// Returns the term stored by `port_set_data/2`, or `undefined` if nothing was
+/// ever set (OTP initialises every port's slot to `undefined`). Raises
+/// `badarg` when `Port` is not a port term or does not name a live port.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_port.c:734` (`port_get_data_1`).
+pub fn port_get_data(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
+    let port_id = extract_port_id(&port_term)?;
+    table.get_port_data(port_id).ok_or_else(badarg)
+}
+
+// ---------------------------------------------------------------------------
 // port_info/1-2
 // ---------------------------------------------------------------------------
 
@@ -1938,6 +1975,42 @@ mod tests {
         ]);
         let result = open_port(port_name, Term::nil(), test_owner(), &mut table, &handle);
         assert!(result.is_err(), "invalid port name must raise badarg");
+    }
+
+    #[test]
+    fn port_data_slot_default_get_set_roundtrip_and_badarg() {
+        let mut table = PortTable::new();
+        // A ram_file port needs no OS child -- ideal for exercising the slot.
+        let erl_port = table.register_ram_file(true, test_owner());
+        let port_term = Term::from(Port::new(erl_port));
+
+        // Default before any set: OTP initialises the slot to `undefined`.
+        let got = port_get_data(port_term.clone(), &table).expect("live port");
+        assert!(
+            matches!(got.view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"),
+            "fresh port data must default to undefined"
+        );
+
+        // Set then get returns the stored atom (the inet_db register_socket use).
+        let stored = atom_term("inet_tcp");
+        assert!(matches!(
+            port_set_data(port_term.clone(), stored, &mut table).expect("set ok").view(),
+            ReprView::Atom(a) if a.atom().as_str() == "true"
+        ));
+        let got = port_get_data(port_term.clone(), &table).expect("live port");
+        assert!(
+            matches!(got.view(), ReprView::Atom(a) if a.atom().as_str() == "inet_tcp"),
+            "port_get_data must return the stored term"
+        );
+
+        // A non-port term raises badarg on both get and set.
+        assert!(port_get_data(atom_term("not_a_port"), &table).is_err());
+        assert!(port_set_data(atom_term("not_a_port"), atom_term("x"), &mut table).is_err());
+
+        // A port term whose id names no live port raises badarg.
+        let dead = Term::from(Port::new(test_port_id(999_999)));
+        assert!(port_get_data(dead.clone(), &table).is_err());
+        assert!(port_set_data(dead, atom_term("x"), &mut table).is_err());
     }
 
     #[test]
