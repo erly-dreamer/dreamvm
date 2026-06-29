@@ -350,7 +350,6 @@ double-fix). `[*]` = a code lane is already in flight.
 11. code-server boot-preloaded protocol registry `[*]` -- [CT | M] -- `## Code loading`
 
 ### T3 -- 2-node / cluster difftests to add (ACC)
-16. ranch echo round-trip (after Chain A) -- [ACC | M] -- `## Network / TLS`
 17. pg dist-acceptor-wire oracle + `Signal::Down` cleanup -- [ACC/CT | M] -- `## pg`
 18. LiveDashboard OS-data web-boot smoke -- [ACC | M] -- `## Observability / introspection`
 

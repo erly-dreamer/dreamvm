@@ -17,6 +17,22 @@ that already landed. The cowboy follow-on plan (especially
 
 ---
 
+## Re-verification (2026-06-29)
+
+Re-run on current `main` to confirm the RESOLVED verdict still holds after the
+B1 (`net_kernel:start` / kernel supervisor) and B2 (`file_server_2` native file
+front door) work landed: the real ranch 2.2.0 lib (same pinned tarball,
+recompiled against mise OTP 29.0.1) drives the `ranch_app:start/2` ->
+`ranch:start_listener/5` -> `ranch_echo_protocol` -> `gen_tcp` client echo
+round-trip via `dream escript` (which boots the OTP `application_controller`,
+needed for ranch's `application:get_env/1` profiling probe). Result: **5/5 PASS,
+deterministic**, byte-identical echo, matching the C BEAM oracle. The committed
+`ranch_acceptor_model_echo` fixture stays green on the regular gate. No
+additional BIF gaps. (Note: `dream run` is not a valid harness here -- it does
+not start the `application_controller`, so `ranch_app`'s `application:get_env/1`
+profiling probe raises `undef`. The escript / kernel-boot path is the faithful
+driver, as in the original 2026-06-13 verification.)
+
 ## Empirical verification (2026-06-13)
 
 The static "FAIL (not reached)" verdict at the bottom of this doc predates

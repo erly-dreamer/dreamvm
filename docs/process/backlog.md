@@ -741,11 +741,6 @@ Remaining residuals from the data-structure / encoding differential sweep:
   `crates/dreamvm/tests/tcp_active_idle_park_liveness.rs`, OTP 29.0.1
   differential `{delivered, ~800}`). So the residual ssh stall is the
   single-scheduler dispatch-cliff above, NOT a missing active-mode delivery wake.
-- **Ranch echo round-trip probe** -- static investigation complete;
-  B1 (prim_tty kernel supervisor) and B2 (file_server_2) are the
-  ordered blockers. Once both land, un-ignore the ranch probe and
-  confirm no additional BIF gaps. See
-  `docs/process/ranch-verify-investigation.md`.
 - TLS session resumption (correctness-acceptable today; perf
   CONTINGENT).
 - SNI server-side `{sni_fun, F}` callback -- rejected at `ssl:listen`
