@@ -948,35 +948,60 @@ Items the design deliberately does NOT own (kept here):
   4-byte-LE wchar_t binary) -- off all boot paths; fixing it breaks DREAM callers,
   deferred. (The literal Ctrl-Z keystroke can't be driven under a headless
   orphaned-pgrp pty -- a kernel rule, not a DREAM gap; manual-verified.)
-- **ERTS break-menu (Ctrl+C) -- residuals after the state-key landing.** The
-  state-access keys `l`/`i`/`p`/`d`/`D` now render live DREAM state in the OTP
-  `break.c` layout via the VM-introspection seam (`SubstrateQuery::BreakInfo` ->
-  `Scheduler::render_break_info`, the authoritative-read hatch `process_info`'s
-  cross-thread reads use, ADR 0015 C10; absolute numbers DREAM-native per discipline
-  #2, the `statistics(io)` posture; 6 sched unit tests + a PTY `l` diff). REMAINING:
-  - **(`k`) interactive process-killer sub-loop** -- `k` renders the process
-    listing read-only; the interactive `(k)ill (n)ext (r)eturn` sub-loop needs a
-    multi-key read/dispatch protocol threaded back through the break handler.
-  - **(`d`) connected-node enumeration** -- `d` shows the local sysname +
-    distributed-or-not, but not the connected-node/dist-entry table (owned by the
-    `DreamNode` daemon task, not the scheduler the seam reaches).
-  - **break-menu INPUT-surface sweep** -- match `break.c`'s full accepted-input
-    set, not just the letter keys: Ctrl+C / Ctrl+D (EOF) / second-SIGINT /
-    default-key behavior should exit-or-act like OTP. Confirmed by hand that
-    Ctrl+C / Ctrl+D inside the break menu do NOT exit DREAM where OTP exits.
-- **Terminal not restored on VM exit -- v0.6-IN fidelity bug (2026-06-29,
-  hands-on).** After exiting via the break menu's `a` (abort) -- and likely other
-  exit paths -- the shell returns with the tty still in RAW mode: keystrokes are
-  not echoed until a manual `reset`. DREAM applies the line-editor termios in
-  `prim_tty.rs` (`tty_init`/`tty_set`, clearing `ECHO`/`ICANON`) but does not
-  restore the saved original termios on exit; OTP saves the entry termios and
-  restores it on shell exit / VM halt. Scope: AUDIT every VM exit path (normal
-  `halt`/`init:stop`, break `a`-abort, SIGINT/SIGTERM, escript end, panic/crash)
-  and restore the original tty mode on each -- a single RAII/atexit-style guard
-  installed at `tty_init` is the clean shape. Lives in `prim_tty.rs` -- now
-  UNBLOCKED (the wcwidth FFI has landed). Validate with a pty harness asserting
-  `ECHO` is back on after each exit path. Related: the break-menu input sweep
-  (above) -- Ctrl+C/Ctrl+D/EOF should exit like OTP, currently ignored.
+- **ERTS break-menu (Ctrl+C) -- residuals after the state-key + input-surface
+  landing.** All state-access keys now render live
+  DREAM state in the OTP `break.c` layout via the VM-introspection seam: the break
+  handler (`dreamvm-cli::daemon_cmd`) round-trips a
+  `dreamvm_node_substrate::SubstrateQuery::BreakInfo` to the scheduler thread over
+  the authoritative-read hatch (the same request/reply primitive `process_info`'s
+  cross-thread liveness reads use, ADR 0015 C10), and `Scheduler::render_break_info`
+  (`dreamvm-sched::break_info`) walks the live process table / code server / ETS
+  registry and replies. Wired: `l` (loaded: `Current code:`/`Old code:` totals +
+  per-module sizes), `i` (system info: live atom/process/module/ETS counts under a
+  DREAM-native banner), `p` (proc info: `=proc:` blocks with State/Spawned as/Current
+  call/Message queue/Reductions/Stack+heap), `d` (distribution: `=node:<sysname>` +
+  `=no_distribution` for a local node), `D` (db-tables: `=ets:` blocks with
+  Table/Name/Objects/Type). Absolute numbers are DREAM-native (heap words, IR-derived
+  code sizes, table object counts) and labelled as such -- the `statistics(io)`
+  posture. The FULL `do_break` input surface is now swept, not just the visible
+  letters: the hidden keys `o` (port info -> live port count) and `m` (no-op
+  return) are accepted (not "Invalid option"), and the CONTROL paths match OTP --
+  Ctrl+D exits (OTP runs the break in cooked mode where Ctrl+D is canonical EOF ->
+  `erts_exit(0)`; DREAM reads raw, maps the 0x04 byte to the same exit) and a
+  SECOND Ctrl+C exits (OTP's re-entrant `break_requested` -> `erts_exit(ERTS_INTR_
+  EXIT)` -> exit 0; DREAM mirrors it with a sibling SIGINT watch task, since the
+  synchronous read loop on the tokio signal task cannot otherwise observe the
+  second SIGINT). `\n`/`\r` loop without reprint; unrecognised keys reprint
+  "Invalid option" + menu. Proof: 7 `dreamvm-sched` unit tests over
+  `render_break_info` + 5 end-to-end PTY diffs (`break_menu_l_dumps_loaded_modules`,
+  `break_menu_v_prints_emulator_version`, `iex_ctrlc_raises_break_menu_and_a_halts`,
+  `break_menu_ctrl_d_exits`, `break_menu_second_ctrl_c_exits`) driving the keys
+  through real `iex` over a PTY.
+  RESIDUALS (DREAM-native limits, documented in-code): (1) `k` (process killer)
+  renders the OTP "Process Information" header + the live process listing but is
+  READ-ONLY -- the interactive `(k)ill (n)ext (r)eturn` sub-loop needs a multi-key
+  read/dispatch protocol threaded back through the break handler (follow-up); (2)
+  `d` renders the local node's sysname + distributed-vs-not verdict but NOT the
+  connected-node/dist-entry enumeration -- that table is owned by the `DreamNode`
+  task in the daemon loop, not the scheduler this seam reaches; (3) `o` renders the
+  live port COUNT, not OTP's per-port `=port:` blocks (the port table exposes no
+  per-port snapshot). Both `k`/`d`/`o` are honest partial-but-real renders, not
+  blank screens.
+- **Break-menu / VM exit leaves the tty in raw mode (echo not restored) -- general
+  exit-path termios-restore bug; ROOT-CAUSED, fix routed to another lane.** Quitting
+  the break menu with `a` (or any `std::process::exit` while a raw interactive tty is
+  up: `q`/`A`/Ctrl+D/second-Ctrl+C/`erlang:halt`) returns to the shell with ECHO/
+  ICANON still cleared -- typed chars are hidden until a manual `reset`. Root cause:
+  `halt_from_break` (and other exit paths) call `std::process::exit`, which does NOT
+  run destructors, so `ShellState`'s `Drop`/`force_close` tty-restore in
+  `crates/dreamvm-bif-erlang/src/prim_tty.rs` (which holds the saved cooked
+  `saved_termios` snapshot) never fires. OTP avoids this because `erts_exit_finalize`
+  calls `sys_tty_reset()` (restoring `erl_sys_initial_tty_mode`) before EVERY `exit()`
+  (`erl_init.c` / `sys.c::sys_tty_reset`). FIX: a single restore-the-initial-tty-mode
+  call on every VM exit path, mirroring `sys_tty_reset` -- cleanest as a `pub fn
+  force_restore_tty()` on `prim_tty` (walks the ShellState registry -> `force_close`)
+  invoked from `halt_from_break` + a process-wide atexit hook. `prim_tty.rs` is now
+  free (the wcwidth FFI has landed) -- this is the next prim_tty.rs work.
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity.
   Multi-socket production hardware suffers L3 cache misses without
   this. Deferred to v0.7: approach is `core_affinity` crate +

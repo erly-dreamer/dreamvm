@@ -81,6 +81,9 @@ pub enum BreakInfoKind {
     DbTables,
     /// `k` -- process killer listing (`break.c::process_killer`).
     ProcessKiller,
+    /// `o` -- port info (`break.c::port_info`). A hidden key: `do_break` accepts
+    /// it but it is not shown in the menu helpstring.
+    PortInfo,
 }
 
 /// An authoritative read request the host sends to the scheduler drain.

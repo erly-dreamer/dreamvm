@@ -570,6 +570,161 @@ fn break_menu_l_dumps_loaded_modules() {
     );
 }
 
+/// PTY driver for the break-menu CONTROL-PATH exit keys. Raises the BREAK menu
+/// (Ctrl+C), then sends a configurable byte sequence (`argv[1]`, hex-encoded --
+/// `04` for Ctrl+D, `03` for a second Ctrl+C) and reports whether the child
+/// exits. `argv[2:]` is the launch command. Output line: `HALTED=<0|1>`.
+const PTY_DRIVER_EXIT: &str = r#"
+import os, sys, pty, select, time, signal, errno
+AFTER = bytes.fromhex(sys.argv[1])
+CMD = sys.argv[2:]
+HARD_CAP = 50.0
+PROMPT_WAIT = 40.0
+start = time.time()
+pid, fd = pty.fork()
+if pid == 0:
+    env = dict(os.environ); env["TERM"] = "xterm-256color"
+    os.execvpe(CMD[0], CMD, env); os._exit(127)
+def alive():
+    try:
+        w, _ = os.waitpid(pid, os.WNOHANG); return w == 0
+    except OSError:
+        return False
+def drain(t):
+    got = b""; dl = time.time() + t
+    while time.time() < dl:
+        if time.time() - start > HARD_CAP: break
+        r,_,_ = select.select([fd], [], [], 0.2)
+        if fd in r:
+            try: ch = os.read(fd, 8192)
+            except OSError as e:
+                if e.errno == errno.EIO: break
+                raise
+            if not ch: break
+            got += ch
+    return got
+def kill():
+    try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+    except OSError: pass
+buf = b""
+dl = start + PROMPT_WAIT
+while b"iex(1)>" not in buf:
+    if time.time() > dl or time.time() - start > HARD_CAP:
+        sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
+    buf += drain(1.0)
+# Raise the BREAK menu, drain the render.
+os.write(fd, b"\x03")
+drain(4.0)
+# Send the control-path exit input under test.
+try:
+    os.write(fd, AFTER)
+except OSError:
+    pass
+drain(4.0)
+halted = 0
+for _ in range(20):
+    if not alive():
+        halted = 1
+        break
+    time.sleep(0.2)
+kill()
+sys.stdout.write("HALTED=" + str(halted) + "\n")
+"#;
+
+/// Run the control-path exit probe: raise the menu, send `after_hex`, report
+/// whether DREAM exited.
+fn capture_exit_probe(
+    py: &Path,
+    driver: &Path,
+    bin: &Path,
+    dir: &Path,
+    after_hex: &str,
+) -> Option<bool> {
+    let link = dir.join("iex");
+    let _ = std::fs::remove_file(&link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
+
+    let out = Command::new("timeout")
+        .arg("70")
+        .arg(py)
+        .arg(driver)
+        .arg(after_hex)
+        .arg(&link)
+        .env("PATH", pinned_path())
+        .env("RUST_LOG", "off")
+        .env("DREAM_SCHEDULERS", "1")
+        .output()
+        .expect("spawn exit-probe pty driver");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let halted = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("HALTED=").map(str::to_owned))?;
+    Some(halted == "1")
+}
+
+/// Set up the exit-probe driver file once for the control-path tests.
+fn write_exit_driver(dir: &Path) -> PathBuf {
+    let driver = dir.join("pty_driver_exit.py");
+    let mut f = std::fs::File::create(&driver).expect("write exit pty driver");
+    f.write_all(PTY_DRIVER_EXIT.as_bytes())
+        .expect("write exit driver body");
+    drop(f);
+    driver
+}
+
+/// Ctrl+D at the break prompt EXITS the VM (control-path key, not a letter).
+///
+/// OTP runs `do_break` with the terminal reset to its initial COOKED mode
+/// (`erts_do_break_handling`), so Ctrl+D is the canonical VEOF: `sys_get_key`
+/// reads EOF (`<= 0`) and `do_break` calls `erts_exit(0)`. Confirmed by hand to
+/// be broken in DREAM before this lane (Ctrl+D was ignored). DREAM reads the
+/// break in raw mode, so Ctrl+D arrives as byte 0x04; the handler maps it to the
+/// same exit, so the user-visible behaviour matches OTP.
+#[test]
+fn break_menu_ctrl_d_exits() {
+    let (Some(_otp_root), Some(_otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3())
+    else {
+        eprintln!("skip: break_menu_ctrl_d_exits needs the mise-pinned OTP + Elixir + python3");
+        return;
+    };
+    let dir = tempdir("ctrld");
+    let driver = write_exit_driver(&dir);
+    let halted = capture_exit_probe(&py, &driver, &dream_bin(), &dir, "04")
+        .expect("DREAM iex produced no HALTED line (failed to reach a prompt)");
+    assert!(
+        halted,
+        "DREAM did not exit on Ctrl+D at the BREAK menu (OTP treats it as EOF -> exit)"
+    );
+}
+
+/// A SECOND Ctrl+C at the break prompt EXITS the VM.
+///
+/// OTP's break runs in cooked mode (ISIG on); a second Ctrl+C delivers SIGINT,
+/// `break_requested()` sees the flag still set and calls
+/// `erts_exit(ERTS_INTR_EXIT)` (-> `exit(0)`). Confirmed by hand to be broken in
+/// DREAM before this lane (the second Ctrl+C was swallowed by the synchronous
+/// read loop). DREAM mirrors OTP with a sibling SIGINT watch task that exits on
+/// the next Ctrl+C while the menu is up.
+#[test]
+fn break_menu_second_ctrl_c_exits() {
+    let (Some(_otp_root), Some(_otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3())
+    else {
+        eprintln!(
+            "skip: break_menu_second_ctrl_c_exits needs the mise-pinned OTP + Elixir + python3"
+        );
+        return;
+    };
+    let dir = tempdir("ctrlc2");
+    let driver = write_exit_driver(&dir);
+    let halted = capture_exit_probe(&py, &driver, &dream_bin(), &dir, "03")
+        .expect("DREAM iex produced no HALTED line (failed to reach a prompt)");
+    assert!(
+        halted,
+        "DREAM did not exit on a second Ctrl+C at the BREAK menu (OTP re-entrant break exits)"
+    );
+}
+
 /// Minimal local hex helpers (the crate has no `hex` dev-dependency).
 mod hex {
     pub fn encode(s: &str) -> String {

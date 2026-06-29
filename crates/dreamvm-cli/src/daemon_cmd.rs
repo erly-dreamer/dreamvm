@@ -8001,6 +8001,28 @@ fn handle_break_signal() {
     // `prim_tty` reader honours).
     dreamvm_bif_erlang::prim_tty::set_break_active(true);
 
+    // Second-Ctrl+C-exits, OTP-faithful. OTP's break runs with the terminal in
+    // cooked mode (ISIG on), so a second Ctrl+C delivers SIGINT to the signal
+    // dispatcher thread; `break_requested()` sees the flag still set (we are
+    // inside `do_break`) and calls `erts_exit(ERTS_INTR_EXIT)`, which maps to
+    // `exit(0)`. DREAM reads the break synchronously on this tokio signal task,
+    // so the main SIGINT stream cannot observe a second Ctrl+C while we are in
+    // the read loop. We mirror OTP with a sibling task: a fresh SIGINT stream
+    // (tokio broadcasts a signal to every stream) that exits the moment a second
+    // Ctrl+C arrives. It is aborted on the continue path so a later, separate
+    // Ctrl+C re-opens the menu instead of exiting. Created AFTER the first
+    // Ctrl+C was consumed, so it waits for the NEXT delivery, not the one that
+    // opened the menu.
+    let second_intr_watch = tokio::runtime::Handle::try_current().ok().map(|h| {
+        h.spawn(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut intr) = signal(SignalKind::interrupt()) {
+                let _ = intr.recv().await;
+                halt_from_break(0);
+            }
+        })
+    });
+
     let write_all = |bytes: &[u8]| {
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -8035,6 +8057,15 @@ fn handle_break_signal() {
             Ok(_) => match byte[0] {
                 // a / q / * -> abort (halt the VM, exit 0).
                 b'a' | b'q' | b'*' => halt_from_break(0),
+                // Ctrl+D -> exit. OTP runs `do_break` with the terminal reset to
+                // its initial COOKED mode (`erts_do_break_handling` ->
+                // `tcsetattr(.., erl_sys_initial_tty_mode)`), so Ctrl+D is the
+                // canonical VEOF: `read` returns 0, `sys_get_key` returns <= 0,
+                // and `do_break` calls `erts_exit(0)`. DREAM reads the break in
+                // RAW mode (VMIN=1), so Ctrl+D arrives as the byte 0x04 rather
+                // than as EOF; we map it to the same exit so the user-visible
+                // behaviour matches (pressing Ctrl+D at the break prompt quits).
+                0x04 => halt_from_break(0),
                 // A -> abort with crash dump. A full dump is a follow-up; halt
                 // with a non-zero code so the abort-with-dump request is visible.
                 b'A' => {
@@ -8043,6 +8074,11 @@ fn handle_break_signal() {
                 }
                 // c -> continue: return to the shell.
                 b'c' => break,
+                // m -> return to the shell with no output. A hidden key: OTP
+                // `do_break`'s `case 'm': return;` accepts it silently (it is not
+                // listed in the menu helpstring). Without this arm DREAM would
+                // reject `m` as "Invalid option", diverging from OTP.
+                b'm' => break,
                 // v -> emulator version. OTP `do_break` prints
                 // `Erlang (BEAM) emulator version <ERTS_VSN>\n` (EMULATOR="BEAM",
                 // ERLANG_VERSION = the ERTS version = `system_info(version)`) and
@@ -8066,7 +8102,10 @@ fn handle_break_signal() {
                 // raw tty. A `None` result (no scheduler up yet / it did not
                 // answer in the bound) falls back to reprinting the menu so the
                 // key is never silently swallowed.
-                key @ (b'p' | b'i' | b'l' | b'd' | b'D' | b'k') => {
+                // `o` (port info) is a hidden key like `m`: accepted by
+                // `do_break` (`case 'o': port_info(...); return;`) but not shown
+                // in the helpstring.
+                key @ (b'p' | b'i' | b'l' | b'd' | b'D' | b'k' | b'o') => {
                     use dreamvm_sched::BreakInfoKind;
                     let kind = match key {
                         b'p' => BreakInfoKind::ProcInfo,
@@ -8074,6 +8113,7 @@ fn handle_break_signal() {
                         b'l' => BreakInfoKind::Loaded,
                         b'd' => BreakInfoKind::Distribution,
                         b'D' => BreakInfoKind::DbTables,
+                        b'o' => BreakInfoKind::PortInfo,
                         _ => BreakInfoKind::ProcessKiller,
                     };
                     match break_info(kind) {
@@ -8111,7 +8151,12 @@ fn handle_break_signal() {
         }
     }
 
-    // Continue path: release the reader gate so the shell resumes normally.
+    // Continue path: stop watching for a second Ctrl+C (a later, independent
+    // Ctrl+C must re-open the menu, not exit) and release the reader gate so the
+    // shell resumes normally.
+    if let Some(watch) = second_intr_watch {
+        watch.abort();
+    }
     dreamvm_bif_erlang::prim_tty::set_break_active(false);
 }
 

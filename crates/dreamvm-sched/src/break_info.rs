@@ -49,6 +49,7 @@ impl Scheduler {
             BreakInfoKind::Distribution => self.render_break_distribution(),
             BreakInfoKind::DbTables => self.render_break_db_tables(),
             BreakInfoKind::ProcessKiller => self.render_break_process_killer(),
+            BreakInfoKind::PortInfo => self.render_break_port_info(),
         }
     }
 
@@ -271,6 +272,20 @@ impl Scheduler {
         );
         out
     }
+
+    /// `o` -- port info. A hidden break key (`do_break` accepts it but the menu
+    /// helpstring does not list it): OTP `break.c::port_info` dumps the port
+    /// table. DREAM renders the live port count from the scheduler's port table.
+    ///
+    /// DREAM-native: a minimal real dump (the count), not OTP's per-port
+    /// `=port:` blocks -- the port table exposes no per-port snapshot, and the
+    /// load-bearing faithful behaviour is that `o` is ACCEPTED and shows real
+    /// state, not that it is silently rejected as an invalid option. A full
+    /// per-port listing is a follow-up, consistent with the `k`/`d` residuals.
+    fn render_break_port_info(&self) -> String {
+        let count = self.io.port_table.len();
+        format!("Port count: {count}\n")
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +384,18 @@ mod tests {
         assert!(
             out.contains("read-only"),
             "killer stub must document itself:\n{out}"
+        );
+    }
+
+    /// `o` -- port info (hidden key). A fresh node has no ports, so the count is
+    /// 0; the renderer must still produce the real `Port count:` line (the key
+    /// is accepted and shows live state, never rejected as invalid).
+    #[test]
+    fn port_info_renders_live_port_count() {
+        let out = scheduler().render_break_info(BreakInfoKind::PortInfo);
+        assert!(
+            out.contains("Port count:"),
+            "port info must report a live count:\n{out}"
         );
     }
 }
