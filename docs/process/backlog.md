@@ -914,7 +914,8 @@ Items the design deliberately does NOT own (kept here):
   and asserts the OS-data page renders native /proc metrics (memory 124.4 GB / disk
   86% via the DREAM os_mon backend). Deterministic (the `OSMonPage.mount` proplist
   renders in the DEAD/static pass -- a plain GET carries fully-rendered metrics, no
-  live WS). The work is preserved on the lane branch (commit 735b0e8c). NOT
+  live WS). The work is preserved on the local branch
+  `preserved/livedashboard-os-data-smoke` (cherry-pickable once unblocked). NOT
   integrated because it does not compile in the canonical acceptance build tree:
   `phoenix_live_dashboard 0.8.7`'s `controllers/assets.ex:21` `File.read!`s
   `phoenix.js` / `phoenix_html.js` / `phoenix_live_view.js` from each dep's
