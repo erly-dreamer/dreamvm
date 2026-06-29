@@ -933,7 +933,29 @@ Items the design deliberately does NOT own (kept here):
   `dreamvm-bif-runtime-tools`; `:lcnt` is OUT (DREAM's per-scheduler
   lock-free topology has no OTP-shaped locks to count). Verification
   probes already exist (`dbg_tracer_probe`, `recon_probe`,
-  `tprof_probe`, `observer_cli_bif_surface`).
+  `tprof_probe`, `observer_cli_bif_surface`). NOTE: the call-trace match-spec
+  action surface is now complete -- `{message}`/`{return_trace}`/`{silent}`/
+  `{caller}`/`{process_dump}` (O1), `{exception_trace}` exception_from (O1f), and
+  `{enable_trace}`/`{disable_trace}` (O1g) all evaluate at the call site
+  (`trace_matchspec_oracle`, 13 scenarios, OTP-29 differential).
+- **`return_to` is OVER-emitted -- v0.6-IN trace-fidelity bug (surfaced 2026-06-29
+  by the traceactions lane).** The gate (`dreamvm-interp/src/lib.rs` ~11040) fires
+  `{trace,P,return_to,{M,F,A}}` on EVERY return while `TRACE_RETURN_TO` is set,
+  without checking the function being RETURNED FROM had a local-call breakpoint.
+  OTP emits `return_to` only when returning from a TRACED function (`erl_trace.c`
+  return-to semantics). Repro (return_to set from the start, no enable_trace): a
+  fun-wrapped tracee gets a spurious `return_to {M,'-fun-1-',1}`; byte-diverges
+  from C BEAM. Masked by the oracle harness's flat call structure (entry calls the
+  traced fn directly), exposed by a `dream run` differential. Fix: gate `return_to`
+  on the returned-from frame actually being call-breakpointed. Bounded; own lane
+  (touches the interp return path -- sequence away from other `interp/lib.rs` lanes).
+- **Trace match-spec actions that reshape the CURRENT triggering event take effect
+  from the NEXT event (post-PAM simplification).** `{silent,_}` (pre-existing),
+  `{enable_trace,_}`, `{disable_trace,_}` mutate flags read AFTER the current call
+  event, so a flag change is observed from the next event, not retroactively on the
+  triggering one. OTP re-reads flags for the current event post-PAM
+  (`erl_trace.c:1280`). One follow-on spanning silent + enable + disable; low
+  priority (the next-event observable is correct; only the triggering event differs).
 - **SASL / `error_logger` reports -- SINGLE-NODE FIDELITY DONE; residual is
   acceptance-class only.** Empirically verified 2026-06-28 (`dream daemon --start
   sasl` vs `erl -boot start_sasl`, force-fresh binary, every report type diffed):
