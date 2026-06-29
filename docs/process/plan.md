@@ -407,6 +407,21 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
+**`+W` error_logger warning-map flag (BEAM-compat).** A rigorous re-verify of
+three "deferred-with-reason" residuals found `+W` was MIS-CATALOGUED as a
+deferred "driver warning knob" -- it is actually the `error_logger:warning_map/0`
+flag (`erl_init.c case 'W'` -> `erts_error_logger_warnings`). DREAM hardcoded
+`warning`; OTP returns `error`/`info`/`warning` per `+W e|i|w`. Fixed: renamed the
+mis-named `driver_warning` -> `warning_map` through `dreamvm-config`, threaded the
+parsed flag into a `dreamvm-logging` process-global the BIF reads. Pty-free
+single-node differential `dream_warning_map_flag_diff` byte-matches OTP (verified
+myself empirically too, force-fresh binary); gate 0, workspace FAILED=0 (616). The
+other two residuals re-confirmed SOUNDLY DEFERRED with evidence: user_drv wcwidth
+(OTP uses libc `wcwidth`, NOT UAX#11/`unicode-width` -- byte-match needs a libc
+FFI / ADR-0021 decision, the backlog's proposed remedy was wrong, now corrected);
+ERTS break-menu state keys (all six dump VM-internal sizes that differ in kind
+from DREAM's Rust IR -- cannot byte-match).
+
 **escript / `-eval` boot-tail stacktrace fidelity (BEAM-compat).** A caught
 stacktrace in an escript / `-eval` bottomed out at DREAM's internal
 `{dreamvm_boot_driver,handle_apply,3}` / `eval_script` (and an extra
