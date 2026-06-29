@@ -128,6 +128,15 @@ pub struct CallTraceDecision {
     pub return_trace: bool,
     /// `{exception_trace}` requested -- arm `return_from` + `exception_from`.
     pub exception_trace: bool,
+    /// The breakpoint that emitted this call message was a `[local]`
+    /// (`dbg:tpl`) pattern. OTP arms a `return_to` event for the call when the
+    /// matched breakpoint is local AND the process carries the `return_to`
+    /// flag (`erl_trace.c:1300` -- `local && (tracee_flags & F_TRACE_RETURN_TO)`).
+    /// The process-flag half is checked by the interpreter at the call site;
+    /// this field carries the `local` half the registry knows. `false` when no
+    /// breakpoint matched, the match spec returned `false`, or the covering
+    /// pattern is `global` (`dbg:tp`, which never arms `return_to`).
+    pub return_to: bool,
     /// `{silent, Bool}` requested -- toggle `F_TRACE_SILENT` on the tracee.
     pub silent: Option<bool>,
     /// `{enable_trace, _}` / `{disable_trace, _}` actions, in evaluation order:

@@ -242,6 +242,10 @@ fn maybe_emit_call_trace(
             message: res.appended_message(),
             return_trace: res.actions.return_trace || res.actions.exception_trace,
             exception_trace: res.actions.exception_trace,
+            // `return_to` is not a match-spec action; it is armed by the
+            // breakpoint scope (`[local]`) in `maybe_emit_call_trace`, which
+            // overwrites this default once it knows the covering pattern.
+            return_to: false,
             silent: res.actions.silent,
             flag_ops,
         }
@@ -1638,11 +1642,25 @@ pub struct ReturnTraceMark {
     pub function: String,
     /// Callee arity.
     pub arity: u32,
-    /// The tracer pid to deliver `return_from` / `exception_from` to.
+    /// The tracer pid to deliver `return_from` / `return_to` / `exception_from`
+    /// to.
     pub tracer: erly_symbols::Pid,
     /// `true` when `{exception_trace}` (not just `{return_trace}`) was set, so
     /// an exception unwinding through this frame emits `exception_from`.
     pub exception: bool,
+    /// `true` when a `{return_trace}` / `{exception_trace}` match-spec action
+    /// armed this frame: on `Return`, emit `{trace, Pid, return_from, MFA,
+    /// RetVal}` for the callee. A mark may exist with `return_from == false`
+    /// when ONLY `return_to` is armed (a plain `[local]` breakpoint with no
+    /// match-spec return action, but the process carries the `return_to` flag).
+    pub return_from: bool,
+    /// `true` when the callee carried a `[local]` call-trace breakpoint AND the
+    /// process has the `return_to` flag set: on `Return`, emit `{trace, Pid,
+    /// return_to, {M,F,A}}` for the CALLER (the frame being returned TO). This
+    /// is the gate OTP applies in `i_return_to_trace` -- the marker is pushed
+    /// at the call site only for locally-breakpointed callees, so a return from
+    /// an untraced frame never fires `return_to` even while the flag is set.
+    pub return_to: bool,
 }
 
 /// A pending `{trace, Pid, exception_from, {M,F,Arity}, {Class,Value}}` event,
@@ -9601,10 +9619,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return self.return_terminal();
                 }
                 if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL {
-                    // `{return_trace}`-armed tail-call trace frame (see
-                    // `op_call_only` / `op_return`): fire `return_from`, then
-                    // re-return through the real caller frame below.
-                    self.emit_tail_trace_return_from(frame.return_trace);
+                    // `[local]`-breakpointed tail-call trace frame (see
+                    // `op_call_only` / `op_return`): fire `return_from` then
+                    // `return_to`, then re-return through the real caller frame
+                    // below.
+                    if let Some(mark) = frame.return_trace {
+                        self.emit_tail_trace_return_from(&mark);
+                        self.emit_tail_trace_return_to(&mark);
+                    }
                     return self.tail_return_step();
                 }
                 tracing::trace!(
@@ -10896,8 +10918,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// The return value is `x_regs[0]` (the callee's result). Muted while the
     /// tracee carries `F_TRACE_SILENT`, matching the non-tail `return_from`
     /// path in `op_return`. OTP: `erts_trace_return` (`erl_trace.c:1062`).
-    fn emit_tail_trace_return_from(&mut self, mark: Option<Box<ReturnTraceMark>>) {
-        let Some(mark) = mark else { return };
+    fn emit_tail_trace_return_from(&mut self, mark: &ReturnTraceMark) {
+        if !mark.return_from {
+            return;
+        }
         let Some(ctx) = self.proc_ctx.as_deref_mut() else {
             return;
         };
@@ -10922,6 +10946,56 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             mark.arity,
             ret_val,
         );
+    }
+
+    /// Emit `{trace, Pid, return_to, {M,F,A}}` for a tail-call trace frame (the
+    /// [`TAIL_TRACE_RETURN_SENTINEL`] frame `op_call_only` / `call_ext_only`
+    /// push for a `[local]`-breakpointed callee under the `return_to` flag).
+    ///
+    /// A tail call replaces the callee's stack frame, so the locally-traced
+    /// callee returns DIRECTLY to whatever the tail-calling chain would have
+    /// returned to. The reported MFA is therefore the first NON-sentinel return
+    /// target below this sentinel -- resolved by walking past any stacked
+    /// trace frames (mirroring OTP's `i_return_to_trace` cpp-walk that skips
+    /// `return_trace` / `i_return_to_trace` frames before reading the real CP).
+    /// Muted under `F_TRACE_SILENT`, like every other call/return trace event.
+    fn emit_tail_trace_return_to(&mut self, mark: &ReturnTraceMark) {
+        if !mark.return_to {
+            return;
+        }
+        // Walk past stacked sentinel frames to the real return target.
+        let target = self.process.call_stack.iter().rev().find_map(|f| {
+            if f.return_ip == TAIL_TRACE_RETURN_SENTINEL || f.return_ip == APPLY_FUN_RETURN_SENTINEL
+            {
+                None
+            } else {
+                let module = f.return_module.as_ref().unwrap_or(&self.cur_module);
+                module
+                    .function_at_ip(f.return_ip)
+                    .map(|fi| (module.name.atom().as_str().to_string(), fi))
+                    .map(|(m, fi)| (m, fi.name.atom().as_str().to_string(), fi.arity))
+            }
+        });
+        let Some((mod_name, f, a)) = target else {
+            // No real frame below: the traced tail chain returns to process
+            // exit; OTP has no caller MFA to report here.
+            return;
+        };
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return;
+        };
+        use dreamvm_bif_erlang::trace::emit_return_to_event;
+        use dreamvm_trace::flags::TRACE_SILENT;
+        let cur_pid = self.process.pid.inner().clone();
+        let silent = ctx
+            .table
+            .get(&cur_pid)
+            .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
+            .unwrap_or(false);
+        if silent {
+            return;
+        }
+        emit_return_to_event(ctx.table, &cur_pid, &mark.tracer, &mod_name, &f, a);
     }
 
     /// Drain the `exception_from` events [`raise_exception`] staged on
@@ -10979,14 +11053,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return self.return_terminal();
                 }
                 if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL {
-                    // A `{return_trace}`-armed local TAIL call (`op_call_only`)
-                    // inserted this trace-only frame. Fire `return_from` for the
-                    // tail-called callee, then re-return through the REAL caller
-                    // frame below so the tail call's continuation is reached and
-                    // the trace frame is invisible to control flow. The y_top /
+                    // A `[local]`-breakpointed TAIL call (`op_call_only` /
+                    // `call_ext_only`) inserted this trace-only frame. Fire
+                    // `return_from` for the tail-called callee, then (if the
+                    // process carries `return_to`) `return_to` for the real
+                    // continuation below -- OTP orders `return_from` before
+                    // `return_to`. Finally re-return through the REAL caller
+                    // frame so the tail call's continuation is reached and the
+                    // trace frame is invisible to control flow. The y_top /
                     // module restore is owned by the real frame -- this frame
                     // touches neither.
-                    self.emit_tail_trace_return_from(frame.return_trace);
+                    if let Some(mark) = frame.return_trace {
+                        self.emit_tail_trace_return_from(&mark);
+                        self.emit_tail_trace_return_to(&mark);
+                    }
                     return self.op_return(module);
                 }
                 // Per-Return trace (companion to `tail_return`). The tail trace
@@ -11030,7 +11110,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // the call. OTP: `erts_trace_return` (`erl_trace.c:1062`) fires
                 // `{trace, Pid, return_from, {M,F,Arity}, RetVal}` BEFORE the
                 // `return_to` event. The return value is X[0].
-                if let Some(mark) = frame.return_trace
+                // The frame's trace mark (if any) drives BOTH `return_from` (for
+                // the callee, fired now) and `return_to` (for the caller, fired
+                // after the module switch below). Bound once so both consumers
+                // share it.
+                let return_mark = frame.return_trace;
+                if let Some(mark) = &return_mark
+                    && mark.return_from
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
                     use dreamvm_bif_erlang::trace::emit_return_from_event;
@@ -11089,41 +11175,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                 }
 
-                // Chain B: emit return_to trace event if TRACE_RETURN_TO is set.
-                // OTP: `erts_trace_return_to` in erl_trace.c:1038.
-                if self.process.trace_flags != 0
+                // Chain B: emit `return_to` ONLY when the frame just popped was
+                // armed at its call site -- i.e. the callee carried a `[local]`
+                // call-trace breakpoint AND the process had the `return_to`
+                // flag. OTP gates this the same way: the `beam_return_to_trace`
+                // marker is pushed at the call to a locally-breakpointed
+                // function (`beam_bp.c:1221`), so a return from an untraced
+                // frame never fires `return_to` even while the flag is set
+                // (`erts_trace_return_to`, `erl_trace.c:1038`). The reported MFA
+                // is the CALLER (the function being returned TO), resolved at the
+                // restored return IP in the now-active caller module.
+                if let Some(mark) = &return_mark
+                    && mark.return_to
                     && let Some(ctx) = self.proc_ctx.as_deref_mut()
                 {
-                    use dreamvm_bif_erlang::trace::{emit_return_to_event, process_trace_pair};
-                    use dreamvm_trace::flags::TRACE_RETURN_TO;
+                    use dreamvm_bif_erlang::trace::emit_return_to_event;
+                    use dreamvm_trace::flags::TRACE_SILENT;
 
                     let cur_pid = self.process.pid.inner().clone();
-                    let (tf, tracer) = process_trace_pair(ctx.table, &cur_pid);
-                    if tf & TRACE_RETURN_TO != 0
-                        && let Some(tracer_pid) = tracer
-                    {
-                        // Find the MFA at the return IP in the now-active module.
-                        let (m, f, a) = self
+                    let silent = ctx
+                        .table
+                        .get(&cur_pid)
+                        .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
+                        .unwrap_or(false);
+                    if !silent {
+                        // The MFA being returned TO: the function at the restored
+                        // return IP in the now-active (caller) module.
+                        let (f, a) = self
                             .cur_module
                             .function_at_ip(self.process.ip)
-                            .map(|fi| {
-                                (
-                                    fi.name.atom().as_str().to_string(),
-                                    fi.name.atom().as_str().to_string(),
-                                    fi.arity,
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                (
-                                    self.cur_module.name.atom().as_str().to_string(),
-                                    "unknown".to_string(),
-                                    0,
-                                )
-                            });
-                        // Name is the module name and func name; get module name separately.
+                            .map(|fi| (fi.name.atom().as_str().to_string(), fi.arity))
+                            .unwrap_or_else(|| ("unknown".to_string(), 0));
                         let mod_name = self.cur_module.name.atom().as_str().to_string();
-                        emit_return_to_event(ctx.table, &cur_pid, &tracer_pid, &mod_name, &f, a);
-                        let _ = m;
+                        emit_return_to_event(ctx.table, &cur_pid, &mark.tracer, &mod_name, &f, a);
                     }
                 }
             }
@@ -11495,7 +11579,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &call_args,
             trace_ctx,
         );
-        if !decision.return_trace {
+        // `return_to` arms only when the matched breakpoint was `[local]`
+        // (`decision.return_to`) AND this process carries the `return_to` flag
+        // (OTP `erl_trace.c:1300`). The flag half is read from the live PCB
+        // flags (the same source the emission gate consults), not the cached
+        // `self.process.trace_flags`, so a mid-run `enable_trace` is honoured.
+        let return_to = decision.return_to
+            && dreamvm_bif_erlang::trace::process_trace_pair(ctx.table, &cur_pid).0
+                & dreamvm_trace::flags::TRACE_RETURN_TO
+                != 0;
+        if !decision.return_trace && !return_to {
             return None;
         }
         let tracer = ctx
@@ -11508,6 +11601,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             arity: callee_arity,
             tracer,
             exception: decision.exception_trace,
+            return_from: decision.return_trace,
+            return_to,
         }))
     }
 
@@ -16100,7 +16195,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     &call_args,
                                     trace_ctx,
                                 );
-                                if decision.return_trace {
+                                // `return_to` arms when the cross-module callee
+                                // carried a `[local]` breakpoint and this
+                                // process has the `return_to` flag (OTP
+                                // `erl_trace.c:1300`). A `[local]` pattern fires
+                                // on external calls too, so this path arms it
+                                // symmetrically with the local-call seam.
+                                let return_to = decision.return_to
+                                    && dreamvm_bif_erlang::trace::process_trace_pair(
+                                        ctx.table, &cur_pid,
+                                    )
+                                    .0 & dreamvm_trace::flags::TRACE_RETURN_TO
+                                        != 0;
+                                if decision.return_trace || return_to {
                                     let tracer = ctx
                                         .table
                                         .get(&cur_pid)
@@ -16112,6 +16219,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             arity: dest_arity,
                                             tracer,
                                             exception: decision.exception_trace,
+                                            return_from: decision.return_trace,
+                                            return_to,
                                         }));
                                     }
                                 }
@@ -16477,7 +16586,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     &call_args,
                                     trace_ctx,
                                 );
-                                if decision.return_trace
+                                // `return_to` arms on a cross-module TAIL call to
+                                // a `[local]`-breakpointed callee, same as the
+                                // non-tail path; the synthetic sentinel frame
+                                // below carries it.
+                                let return_to = decision.return_to
+                                    && dreamvm_bif_erlang::trace::process_trace_pair(
+                                        ctx.table, &cur_pid,
+                                    )
+                                    .0 & dreamvm_trace::flags::TRACE_RETURN_TO
+                                        != 0;
+                                if (decision.return_trace || return_to)
                                     && let Some(tracer) =
                                         ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone())
                                 {
@@ -16487,6 +16606,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         arity: dest_arity,
                                         tracer,
                                         exception: decision.exception_trace,
+                                        return_from: decision.return_trace,
+                                        return_to,
                                     }));
                                 }
                             }

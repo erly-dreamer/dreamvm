@@ -596,58 +596,148 @@ fn gc_trace_start_emitted_before_end() {
 // return_to trace: TRACE_RETURN_TO
 // ---------------------------------------------------------------------------
 
-/// The return_to trace emits `{trace, Pid, return_to, {M, F, Arity}}` when a
-/// traced process pops a call frame (non-tail Return opcode).
+/// The `return_to` trace emits `{trace, Pid, return_to, {M, F, Arity}}` ONLY
+/// when returning from a function that carried a `[local]` call-trace
+/// breakpoint -- NOT for every return while the process merely has the
+/// `return_to` flag set. OTP arms the `beam_return_to_trace` marker at the call
+/// site of a locally-breakpointed callee (`beam_bp.c:1221`), so a return from
+/// an untraced frame never fires `return_to`; the reported MFA is the CALLER
+/// (the frame being returned TO). See `erts_trace_return_to`, `erl_trace.c:1038`,
+/// and the `local && F_TRACE_RETURN_TO` gate at `erl_trace.c:1300`.
 ///
-/// Strategy: run `trace_events:add/2` (simple A + B call with a Return),
-/// set TRACE_RETURN_TO, check the tracer receives the event.
+/// Strategy: install a `[local]` breakpoint on `add/2` ONLY, set
+/// `TRACE_CALLS | TRACE_RETURN_TO` (OTP requires the `call` flag for the
+/// breakpoint to fire, and only a fired LOCAL breakpoint arms `return_to`), run
+/// `call_add/2` (which calls `add/2` twice, both non-tail), and assert every
+/// `return_to` reports the caller `call_add/2`. `call_add/2` itself has no
+/// breakpoint, so its own return to the spawn entry must NOT fire `return_to`.
 #[test]
 fn return_to_trace_event_emitted() {
+    use dreamvm_trace::registry::{MatchSpecValue, MfaKey};
+
     let (mut sched, module) = build_sched_with_trace_events();
 
-    let tracer_pid = spawn_tracer_process(&mut sched);
+    // Raw process: never scheduled, accumulates trace messages in its mailbox.
+    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
 
-    // call_add/2 calls add/2 internally, so when add/2 returns to call_add/2,
-    // a return_to event fires (the call_stack pop hits the Some(frame) arm).
-    let add_fn = sched.atom_table().intern("call_add").expect("intern");
+    // Install a `[local]` call-trace breakpoint on `{trace_events, add, 2}`
+    // ONLY -- the function being RETURNED FROM. Both `patterns` and
+    // `local_patterns` must be populated: `return_to` arms only for LOCAL
+    // breakpoints.
+    {
+        let vm = sched.vm_registries();
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
+        let key = MfaKey {
+            module: "trace_events".to_string(),
+            function: "add".to_string(),
+            arity: 2,
+        };
+        reg.patterns.insert(key.clone(), MatchSpecValue::Enable);
+        reg.local_patterns.insert(key);
+        vm.sessions_with_patterns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    let call_add_fn = sched.atom_table().intern("call_add").expect("intern");
     let target_pid = sched.spawn(
         module,
         EntryPoint {
-            function: add_fn,
+            function: call_add_fn,
             args: vec![Term::int(3), Term::int(4)],
         },
         SpawnOpts::default(),
     );
 
-    // Set TRACE_RETURN_TO on the target.
+    let flags = trace_flags::TRACE_CALLS | trace_flags::TRACE_RETURN_TO;
     {
         let proc = sched
             .process_table_mut()
             .get_mut(&target_pid)
             .expect("exists");
-        proc.flags.trace_flags |= trace_flags::TRACE_RETURN_TO;
+        proc.flags.trace_flags |= flags;
         proc.flags.tracer = Some(tracer_pid.clone());
     }
-    // Note: trace_flags are synced from the PCB to task.interp.trace_flags
-    // at the START of each scheduler slot -- no explicit sync needed here.
+    // Register the tracee in the default session's tracees map so the session
+    // walk resolves the per-session tracer (mirrors erlang:trace/3).
+    {
+        let vm = sched.vm_registries();
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(0);
+        reg.tracees
+            .insert(target_pid.clone(), (flags, tracer_pid.clone()));
+    }
 
-    let result = drive_until_both_exit(&mut sched, &target_pid, &tracer_pid, 5_000);
-    let msg = result.expect("tracer must receive return_to trace event");
+    // Drive the tracee to exit; the raw tracer accumulates every trace message.
+    for _ in 0..5_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == target_pid => break,
+            RunResult::Exception(pid, err) if pid == target_pid => {
+                panic!("target raised exception: {err:?}");
+            }
+            _ => {}
+        }
+    }
 
-    // Shape: {trace, Pid, return_to, {M, F, Arity}}
-    if let ReprView::Tuple(elems) = msg.view() {
-        assert_eq!(elems.len(), 4, "trace tuple must have 4 elements");
-        assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "return_to"),
-            "third element must be 'return_to', got {:?}",
-            elems[2]
+    let messages = sched
+        .process_table()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .inbox
+        .peek_all();
+
+    // Partition into `call` (for add/2) and `return_to` (to call_add/2) events.
+    let event_kind = |m: &Term| -> Option<String> {
+        if let ReprView::Tuple(elems) = m.view()
+            && elems.len() >= 3
+            && let ReprView::Atom(a) = elems[2].view()
+        {
+            return Some(a.atom().as_str().to_string());
+        }
+        None
+    };
+    let return_tos: Vec<&Term> = messages
+        .iter()
+        .filter(|m| event_kind(m).as_deref() == Some("return_to"))
+        .collect();
+
+    // `add/2` is called twice (both non-tail), so it returns to `call_add/2`
+    // twice -- two `return_to` events. The exact count is bytecode-determined;
+    // the load-bearing invariant is that EVERY `return_to` targets the locally
+    // -breakpointed callee's caller, `call_add/2`, and none targets an untraced
+    // frame's caller (the over-emission bug this guards against).
+    assert!(
+        !return_tos.is_empty(),
+        "tracer must receive at least one return_to event; got {messages:?}"
+    );
+    for rt in &return_tos {
+        let ReprView::Tuple(elems) = rt.view() else {
+            panic!("return_to event must be a tuple; got {rt:?}");
+        };
+        assert_eq!(
+            elems.len(),
+            4,
+            "return_to tuple must have 4 elements: {rt:?}"
         );
-        // elems[3] is {M, F, Arity}
+        let ReprView::Tuple(mfa) = elems[3].view() else {
+            panic!("return_to element 4 must be {{M,F,A}}; got {:?}", elems[3]);
+        };
+        assert_eq!(mfa.len(), 3, "return_to MFA must be a 3-tuple: {rt:?}");
         assert!(
-            matches!(elems[3].view(), ReprView::Tuple(t) if t.len() == 3),
-            "fourth element must be a 3-tuple {{M, F, Arity}}"
+            matches!(mfa[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace_events"),
+            "return_to MFA module must be trace_events; got {:?}",
+            mfa[0]
         );
-    } else {
-        panic!("expected trace tuple, got {msg:?}");
+        assert!(
+            matches!(mfa[1].view(), ReprView::Atom(a) if a.atom().as_str() == "call_add"),
+            "return_to must report the CALLER call_add/2, not the returned-from \
+             frame or an untraced frame; got {:?}",
+            mfa[1]
+        );
+        assert!(
+            matches!(mfa[2].view(), ReprView::Int(2)),
+            "return_to caller arity must be 2; got {:?}",
+            mfa[2]
+        );
     }
 }

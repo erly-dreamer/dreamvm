@@ -933,17 +933,23 @@ Items the design deliberately does NOT own (kept here):
   `{caller}`/`{process_dump}` (O1), `{exception_trace}` exception_from (O1f), and
   `{enable_trace}`/`{disable_trace}` (O1g) all evaluate at the call site
   (`trace_matchspec_oracle`, 13 scenarios, OTP-29 differential).
-- **`return_to` is OVER-emitted -- v0.6-IN trace-fidelity bug (surfaced 2026-06-29
-  by the traceactions lane).** The gate (`dreamvm-interp/src/lib.rs` ~11040) fires
-  `{trace,P,return_to,{M,F,A}}` on EVERY return while `TRACE_RETURN_TO` is set,
-  without checking the function being RETURNED FROM had a local-call breakpoint.
-  OTP emits `return_to` only when returning from a TRACED function (`erl_trace.c`
-  return-to semantics). Repro (return_to set from the start, no enable_trace): a
-  fun-wrapped tracee gets a spurious `return_to {M,'-fun-1-',1}`; byte-diverges
-  from C BEAM. Masked by the oracle harness's flat call structure (entry calls the
-  traced fn directly), exposed by a `dream run` differential. Fix: gate `return_to`
-  on the returned-from frame actually being call-breakpointed. Bounded; own lane
-  (touches the interp return path -- sequence away from other `interp/lib.rs` lanes).
+- **`return_to` over-emission FIXED (2026-06-29).** `return_to` now fires ONLY
+  when returning from a callee that carried a `[local]` call-trace breakpoint AND
+  the process holds the `return_to` flag -- the OTP gate (`local && F_TRACE_RETURN_TO`,
+  `erl_trace.c:1300`; marker pushed at the call site in `beam_bp.c:1221`). The arm
+  is recorded per-frame on the `ReturnTraceMark` (now carries `return_from` +
+  `return_to` bits) by `local_call_trace` / the `call_ext` trace seams; `op_return`
+  (+ the tail-call `TAIL_TRACE_RETURN_SENTINEL` path) consults the popped frame's
+  mark instead of the bare process flag. `CallTraceDecision.return_to` carries the
+  `local`-scope half from `maybe_emit_call_trace`. Verified byte-for-byte vs OTP
+  29.0.1 across nested-call, tail-call, and `[call]`/`[return_to]`/`[call,return_to]`
+  flag-combo `dream escript` differentials; covered by the rewritten
+  `trace_hooks::return_to_trace_event_emitted` (now installs a real `[local]`
+  breakpoint) + the two `trace_matchspec_oracle` return_to scenarios.
+  FOLLOW-ON (minor, untested edge): a chain of MULTIPLE stacked locally-traced TAIL
+  calls each emits its own `return_to` for the shared real target; OTP's
+  `i_return_to_trace` collapses the walk. Single-traced-frame tail chains match
+  exactly. Revisit only if a stacked-tail oracle demands it.
 - **Trace match-spec actions that reshape the CURRENT triggering event take effect
   from the NEXT event (post-PAM simplification).** `{silent,_}` (pre-existing),
   `{enable_trace,_}`, `{disable_trace,_}` mutate flags read AFTER the current call

@@ -3254,7 +3254,7 @@ pub fn emit_call_event_ms_silent(
             // `Some(Disable)`, so no call message is emitted. Call-trace
             // patterns are a strict whitelist (OTP semantics): a function
             // without an installed breakpoint is never traced.
-            let decision = match registry_mfa_pattern(reg, module, function, arity) {
+            let mut decision = match registry_mfa_pattern(reg, module, function, arity) {
                 // No breakpoint covers this MFA on this session -- suppress.
                 // (`registry_mfa_pattern` returns `Some(Disable)`, never `None`,
                 // for the no-coverage case; the `None` arm is defensive.)
@@ -3269,13 +3269,31 @@ pub fn emit_call_event_ms_silent(
                         // message, but still surface return_trace/silent --
                         // OTP returns return_flags even on am_false
                         // (`erl_trace.c:1273`). Carry the decision forward so
-                        // the aggregate reflects it.
+                        // the aggregate reflects it. `return_to` is NOT armed on
+                        // the `false` path (OTP returns before the `local &&
+                        // F_TRACE_RETURN_TO` check at `erl_trace.c:1295-1302`).
                         targets.push((session_tracer, d));
                         continue;
                     }
                     d
                 }
             };
+
+            // return_to arming (`local` half): a `[local]` breakpoint that
+            // emits a call message arms the process's `return_to` event (OTP
+            // `erl_trace.c:1300`). The covering pattern's scope is tracked in
+            // `reg.local_patterns` against the exact key the wildcard
+            // precedence resolved to. A `global` (`dbg:tp`) breakpoint never
+            // arms `return_to`. The process-flag half (`F_TRACE_RETURN_TO`) is
+            // checked by the interpreter at the call site.
+            let key = MfaKey {
+                module: module.to_string(),
+                function: function.to_string(),
+                arity,
+            };
+            decision.return_to = covering_pattern_key(reg, &key)
+                .map(|k| reg.local_patterns.contains(&k))
+                .unwrap_or(false);
 
             targets.push((session_tracer, decision));
         }
@@ -3288,6 +3306,7 @@ pub fn emit_call_event_ms_silent(
     for (_, d) in &emit_targets {
         aggregate.return_trace |= d.return_trace;
         aggregate.exception_trace |= d.exception_trace;
+        aggregate.return_to |= d.return_to;
         if let Some(s) = d.silent {
             aggregate.silent = Some(s);
         }

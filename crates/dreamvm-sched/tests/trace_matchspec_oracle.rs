@@ -117,14 +117,18 @@ fn install_pattern(sched: &Scheduler, ms_term: Term) {
     {
         let mut map = vm.trace.write().unwrap();
         let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
-        reg.patterns.insert(
-            MfaKey {
-                module: "trace_matchspec".to_string(),
-                function: "classify".to_string(),
-                arity: 1,
-            },
-            MatchSpecValue::MatchSpec(ms_term),
-        );
+        let key = MfaKey {
+            module: "trace_matchspec".to_string(),
+            function: "classify".to_string(),
+            arity: 1,
+        };
+        reg.patterns
+            .insert(key.clone(), MatchSpecValue::MatchSpec(ms_term));
+        // `[local]` scope (the helper's doc + the OTP probe both use `dbg:tpl`).
+        // `return_to` only arms for LOCAL breakpoints (OTP `erl_trace.c:1300`),
+        // so the scope must be recorded here or the `return_to` scenarios see a
+        // `global` pattern and never arm.
+        reg.local_patterns.insert(key);
     }
     // Bump the "sessions with patterns" fast-path counter ON THIS SCHEDULER'S
     // VM. We must write to `sched.vm_registries()` directly rather than via the
