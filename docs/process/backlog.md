@@ -665,12 +665,29 @@ remaining work items.
     monitor arm; the raw remote-PID monitor arm now also enqueues the dial + marks
     the node pending so the `[noconnect]` send buffers onto the forming connection
     (`dreamvm-bif-erlang/process.rs`).
-    RESIDUAL (forward-looking, NOT peer-blocking): the NATIVE `net_kernel` host (the
-    `dream erl -sname` interactive / `net_kernel:start`-brought-up path) still
-    replies `{error, not_supported}` to `{connect, _}` -- the daemon path uses the
-    surrogate (handled). Closing this second front door needs an async reply from
-    the host drive task; `host-runtime -> bif-erlang` is a DEV-only dep today, so a
-    layer check comes first. (`-detached` flag rejection was FIXED earlier:
+    RESIDUAL -- INTERACTIVE-DIST CONNECT (forward-looking, NOT peer-blocking; ON THE
+    `-remsh` PATH so v0.6-relevant). The NATIVE `net_kernel` host (the `dream erl
+    -sname` interactive / `net_kernel:start`-brought-up path) cannot DIAL OUT: the
+    daemon path uses the surrogate + serve-loop drain (handled), but the interactive
+    path has neither. Scoped 2026-06-29; THREE coupled sub-problems:
+    (1) `net_kernel_host.rs` replies `{error, not_supported}` to `{connect, _}`
+    (ADR 0015 C11 deliberately deferred the connection-control surface).
+    (2) Layer seam: `host-runtime -> dreamvm-bif-erlang` is a DEV-ONLY dep, so the
+    production drive task cannot call `lifecycle::request_connect_node` directly --
+    EITHER promote the dep (check-layers must bless it as a same-layer DAG edge) OR
+    route the enqueue through a lower SHARED crate (e.g. land the connect queue in
+    `dreamvm-resources` instead of `dreamvm-bif-erlang::lifecycle`). Prefer the
+    layer-clean shared-crate route unless check-layers blesses the promotion.
+    (3) Interactive serve-loop DRAIN: `drain_beam_connect_requests` lives ONLY in the
+    daemon serve loop (`daemon_cmd.rs::run_until_signal`); the interactive `dream
+    erl` path never drains the connect queue. EMPIRICAL (2026-06-29): `dream erl
+    -sname X -eval 'net_kernel:start(...), net_kernel:connect_node(T)'` fails with
+    "run queue drained while boot driver still alive" -- the connect blocks (no
+    drain), the run queue empties, the boot driver bails. (This is likely the same
+    root as the separately-logged "net_kernel boot-eval-DIRECT hang" residual.) So
+    the fix must wire a drain (+ the dist receive loop) into the interactive path,
+    not just enqueue. Multi-issue substrate piece; needs the layer decision settled
+    FIRST. (`-detached` flag rejection was FIXED earlier:
     `check_compat_flag_support` now classifies it `Passthrough` via
     `erl_shim_wants_shell`, mirroring `-nohup`/`-no_epmd`.)
     - **`erlang:port_close/1` link-exit -- FIXED 2026-06-29.** OTP's
