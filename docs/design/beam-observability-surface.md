@@ -503,13 +503,22 @@ the replay harness needs `dreamvm-sched`).
    (`return_trace`, `exception_trace`, `message`, `caller`, `silent`,
    `enable_trace`/`disable_trace`, `process_dump`). *Largest gap;
    unblocks correct `:dbg`/`:recon` call tracing.* **LANDED (O1):
-   guards + `{message}` + `{return_trace}` + `{exception_trace}` (normal-
-   return half) + `{silent}` via the shared TRACE-dialect ETS engine.
-   `{caller}` + `{process_dump}` LANDED (O4e) as self-reads at the trace
-   dispatch site (the interpreter resolves the caller MFA + backtrace
-   binary in-context and threads them through `MatchEnv` -- no layer-7
-   snapshot signal needed). `enable_trace`/`disable_trace` +
-   `exception_from`-on-raise still to sequence.**
+   guards + `{message}` + `{return_trace}` + `{exception_trace}` (both the
+   normal-return `return_from` half AND the on-raise `exception_from` half)
+   + `{silent}` via the shared TRACE-dialect ETS engine. `{caller}` +
+   `{process_dump}` LANDED (O4e) as self-reads at the trace dispatch site
+   (the interpreter resolves the caller MFA + backtrace binary in-context
+   and threads them through `MatchEnv` -- no layer-7 snapshot signal
+   needed). The `exception_from`-on-raise half (O1f): `raise_exception`
+   stages an `exception_from` event for each `{exception_trace}`-armed
+   frame it unwinds past (the caught-truncate span and the uncaught
+   error/throw span above the nearest `apply_fun` barrier), drained by the
+   dispatcher through `emit_exception_from_event`; `dbg:tpl(M,F,x)` (the
+   `x`/`[{'_',[],[{exception_trace}]}]` shorthand) now byte-matches OTP
+   29.0.1 on both caught and uncaught raises. `enable_trace`/`disable_trace`
+   are the sole remaining O1 follow-on action; an uncaught `exit/1` and a
+   fully-uncaught armed frame BELOW an `apply_fun` barrier are documented
+   narrow gaps (see O1f in section 9).**
 2. **Trace timestamp flags** (`timestamp`/`monotonic_timestamp`/
    `strict_monotonic_timestamp` -> the `{trace_ts, ...}` 5-tuple shape).
    **LANDED (O2).**
@@ -642,13 +651,33 @@ real-`.beam`-fixture gate. Dependencies noted.
   exact message sequence OTP 29.0.1 produces for the guard-gate /
   return_trace / message / message-false scenarios (pids pinned
   structurally), plus the O4e `{caller}` / `{process_dump}` scenarios.
-  *Follow-on (sequenced, not deferred): the `exception_from`-on-raise
-  half of `{exception_trace}` hooks the catch-search unwind path; the
-  `enable_trace`/`disable_trace` actions toggle per-process trace flags.
-  The `{caller}` and `{process_dump}` actions LANDED (O4e) -- they are
-  self-reads at the trace dispatch site (the interpreter resolves the
-  caller MFA + the backtrace binary, reusing O4b's builder, and threads
-  them through `MatchEnv`), so they did NOT need the O4 layer-7 snapshot
+  *Follow-on O1f -- `exception_from`-on-raise. LANDED.* The on-raise half of
+  `{exception_trace}` hooks the catch-search unwind path: `raise_exception`
+  (`dreamvm-interp/src/lib.rs`) stages a `PendingExceptionFrom` for every
+  `{exception_trace}`-armed `ReturnTraceMark` (the `exception` bit O1 already
+  set on the frame) in the span the exception unwinds past -- the
+  `[target_depth..]` truncate range on the CAUGHT path (correct even across an
+  `apply_fun` barrier, since the truncate handles the whole abandoned range in
+  one shot), and the span above the nearest `APPLY_FUN_RETURN_SENTINEL` on the
+  UNCAUGHT error/throw path (run-once via the existing `captured_stack.is_none`
+  guard). `raise_exception` has no process-table handle, so it stages onto
+  `ProcessImpl::pending_exception_from`; the two dispatcher call sites drain it
+  through `emit_exception_from_event` (the `{trace, Pid, exception_from,
+  {M,F,Arity}, {Class,Value}}` 5-tuple, OTP `erts_trace_exception`
+  `erl_trace.c:1131`), honoring `F_TRACE_SILENT` like `return_from`. Gate: the
+  `oracle_exception_trace_emits_exception_from_{caught,uncaught}` scenarios in
+  `trace_matchspec_oracle.rs` (committed `boom/1` + `run_boom_{caught,uncaught}`
+  fixtures), pinned against OTP 29.0.1; end-to-end, a `dream escript` running
+  the real `dbg:tpl(M,F,x)` shorthand byte-matches OTP on both caught and
+  uncaught raises. KNOWN narrow gaps (documented, not silent): an uncaught
+  `exit/1` (which never captures a stack, so the run-once guard does not arm)
+  and a fully-uncaught armed frame sitting BELOW an `apply_fun` barrier from the
+  raise site are not covered; the caught path covers all classes including exit.
+  The sole remaining O1 action is `enable_trace`/`disable_trace` (toggle
+  per-process trace flags). The `{caller}` and `{process_dump}` actions LANDED
+  (O4e) -- they are self-reads at the trace dispatch site (the interpreter
+  resolves the caller MFA + the backtrace binary, reusing O4b's builder, and
+  threads them through `MatchEnv`), so they did NOT need the O4 layer-7 snapshot
   signal after all. `{process_dump}` unblocks O5's `:dbg` smoke.*
 - **O2 -- Trace event completeness. LANDED.** Three trace-surface gaps
   closed on top of O1's match-spec evaluation:

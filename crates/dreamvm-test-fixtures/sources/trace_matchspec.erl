@@ -17,6 +17,7 @@
 %%   - erts/emulator/nifs/common/erl_tracer_nif.c (trace tuple shape)
 -module(trace_matchspec).
 -export([classify/1, run_classify/0]).
+-export([boom/1, run_boom_caught/0, run_boom_uncaught/0]).
 
 %% A function whose single integer argument we trace + match on.
 %% Returns a tag atom so `return_from` carries an observable value.
@@ -31,3 +32,23 @@ run_classify() ->
     B = classify(0),
     C = classify(-3),
     {A, B, C}.
+
+%% A traced function that RAISES, for the `{exception_trace}` action's
+%% `exception_from`-on-unwind half (observability O1 follow-on). The reason is
+%% an observable term so `exception_from` carries `{error, {boom, N}}`.
+boom(N) when N > 0 -> error({boom, N}).
+
+%% Caught: the exception unwinds past the `{exception_trace}`-armed `boom/1`
+%% frame to this `try`, which catches it. OTP 29.0.1 traces:
+%%   {trace, P, call, {trace_matchspec, boom, [7]}}
+%%   {trace, P, exception_from, {trace_matchspec, boom, 1}, {error, {boom, 7}}}
+run_boom_caught() ->
+    try boom(7)
+    catch C:R -> {caught, C, R}
+    end.
+
+%% Uncaught: the exception propagates out of `run_boom_uncaught/0` to process
+%% termination. OTP 29.0.1 traces the same call + exception_from pair with
+%% reason `{error, {boom, 9}}`.
+run_boom_uncaught() ->
+    boom(9).

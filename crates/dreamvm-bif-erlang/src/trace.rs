@@ -3415,16 +3415,56 @@ pub fn emit_return_from_event(
     route_trace_event(table, tracee, tracer, msg);
 }
 
-// NOTE: `exception_from` emission (the 5-tuple `{trace, Pid, exception_from,
-// {M,F,Arity}, {Class,Value}}` from OTP's `erts_trace_exception`,
-// `erl_trace.c:1131`) is the follow-on half of `{exception_trace}`: it fires
-// as an exception unwinds through each return-traced frame, which hooks the
-// catch-search unwind path (a separate, risk-bearing change). O1 lands the
-// `{exception_trace}` compile + arming + the `return_from`-on-normal-return
-// half (exception_trace is a strict superset of return_trace -- a function
-// that returns normally produces `return_from` under both). The on-raise
-// `exception_from` emission is sequenced with the unwind wiring in
-// `docs/design/beam-observability-surface.md` section 9.
+/// Emit `{trace, Pid, exception_from, {M,F,Arity}, {Class,Value}}` when an
+/// exception unwinds through a frame armed with the `{exception_trace}`
+/// match-spec action.
+///
+/// The follow-on half of `{exception_trace}`: O1 landed the
+/// `return_from`-on-normal-return half (exception_trace is a strict superset
+/// of return_trace -- a function that returns normally produces `return_from`
+/// under both); this fires `exception_from` instead when the traced call
+/// raises rather than returns. The interpreter's `raise_exception` collects the
+/// armed-frame marks it unwinds past and the dispatcher drains them here, so
+/// the events land in OTP's order (innermost frame first, after the `call`).
+///
+/// `Class` is the exception class atom (`error` / `exit` / `throw`) and `Value`
+/// is the reason term, exactly as they stand at unwind time (an uncaught
+/// `throw` is still `{throw, V}` here -- OTP promotes it to `{nocatch, V}` only
+/// at process termination, one layer up).
+///
+/// OTP: `erts_trace_exception` (`erl_trace.c:1131`, builds the
+/// `{Class, Value}` info tuple and routes it through the same `send_to_tracer`
+/// path as `return_from`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_exception_from_event(
+    table: &mut ProcessTable,
+    tracee: &ErlPid,
+    tracer: &ErlPid,
+    module: &str,
+    function: &str,
+    arity: u32,
+    class: Term,
+    value: Term,
+) {
+    let mfa = Term::tuple(vec![
+        atom_named(module),
+        atom_named(function),
+        Term::int(arity as i64),
+    ]);
+    let class_value = Term::tuple(vec![class, value]);
+    let ts = tracee_ts_type(table, tracee);
+    let msg = finish_trace_message(
+        vec![
+            atom_named("trace"),
+            Term::pid(DreamPid::new(tracee.clone())),
+            atom_named("exception_from"),
+            mfa,
+            class_value,
+        ],
+        ts,
+    );
+    route_trace_event(table, tracee, tracer, msg);
+}
 
 // ---------------------------------------------------------------------------
 // emit_send_event -- called by the interpreter's op_send hook

@@ -400,10 +400,15 @@ path). On `Return`, `op_return` reads the mark and emits
 unless the process is in silent mode. Tail calls reuse the frame and so do not
 arm per-iteration return traces -- the same limitation as OTP's
 last-call-optimised return tracing (no CP is pushed). The
-`exception_from`-on-raise half of `{exception_trace}` is the documented
-follow-on (hooks the catch-search unwind path). The differential oracle is
-`dreamvm-sched/tests/trace_matchspec_oracle.rs` (real `trace_matchspec.beam`
-run, OTP-29.0.1-probed sequences).
+`exception_from`-on-raise half of `{exception_trace}` is LANDED: when the
+traced call RAISES instead of returning, `raise_exception` stages an
+`exception_from` event for every armed `ReturnTraceMark` it unwinds past (onto
+`ProcessImpl::pending_exception_from`), which the dispatcher drains through
+`emit_exception_from_event` -- `{trace, Pid, exception_from, {M,F,Arity},
+{Class,Value}}` (OTP `erts_trace_exception`), also silent-gated. The differential
+oracle is `dreamvm-sched/tests/trace_matchspec_oracle.rs` (real
+`trace_matchspec.beam` run, OTP-29.0.1-probed sequences -- `return_from`,
+`exception_from` caught + uncaught).
 
 **v0.6 observability O4e -- `{caller}` + `{process_dump}` trace actions.**
 The two O1-deferred trace match-spec actions, wired as SELF-reads at the

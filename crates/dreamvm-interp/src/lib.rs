@@ -1591,6 +1591,32 @@ pub struct ReturnTraceMark {
     pub exception: bool,
 }
 
+/// A pending `{trace, Pid, exception_from, {M,F,Arity}, {Class,Value}}` event,
+/// staged by [`raise_exception`] as it unwinds past an `{exception_trace}`-armed
+/// frame and drained by the dispatcher once the process table (the trace
+/// router) is back in reach.
+///
+/// `raise_exception` has only `&mut ProcessImpl` (no `ProcessBifCtx`/table), so
+/// it cannot emit directly; it records the marks it abandons here and the two
+/// `raise_exception` call sites flush them through `emit_exception_from_event`.
+/// OTP fires these from `handle_error` while it still holds `c_p`; DREAM defers
+/// by one step to keep the table borrow off the unwind path.
+#[derive(Debug, Clone)]
+pub struct PendingExceptionFrom {
+    /// Callee module the exception is propagating out of.
+    pub module: String,
+    /// Callee function.
+    pub function: String,
+    /// Callee arity.
+    pub arity: u32,
+    /// Tracer pid to deliver `exception_from` to.
+    pub tracer: erly_symbols::Pid,
+    /// Exception class atom (`error` / `exit` / `throw`) at unwind time.
+    pub class: Term,
+    /// Exception reason term.
+    pub value: Term,
+}
+
 // ---------------------------------------------------------------------------
 // ProcessImpl<P> and Process alias
 // ---------------------------------------------------------------------------
@@ -1998,6 +2024,12 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// OTP source: `erl_process.h` -- `F_TRACE_*` flags sit directly on the
     /// process control block (`Process.flags`).
     pub trace_flags: u32,
+
+    /// `exception_from` events staged by [`raise_exception`] as it unwinds past
+    /// `{exception_trace}`-armed frames, drained + emitted by the dispatcher at
+    /// the two `raise_exception` call sites. Empty on the common (untraced)
+    /// path -- a single `Vec::is_empty` check costs nothing.
+    pub pending_exception_from: Vec<PendingExceptionFrom>,
 
     /// Fast-path cache of `Process.flags.save_calls_depth`, synced at slot entry.
     ///
@@ -6776,6 +6808,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             caught_stacktrace: Term::nil(),
             caught_class: dreamvm_error::Class::Error,
             trace_flags: 0,
+            pending_exception_from: Vec::new(),
             save_calls_depth: None,
             gc_live_hint: None,
             alloc_words: 0,
@@ -8960,7 +8993,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.terminate_on_resume = false;
             self.process.resume_via_sentinel_return = false;
             let cur = &*self.cur_module;
-            match raise_exception(self.process, cur, exc) {
+            let raise_res = raise_exception(self.process, cur, exc);
+            // Emit any `exception_from` events the unwind staged before acting
+            // on the verdict (the Err arm returns, so flush first).
+            self.flush_pending_exception_from();
+            match raise_res {
                 Ok((handler_ip, handler_mod)) => {
                     self.cur_module = handler_mod;
                     self.process.ip = handler_ip;
@@ -9182,7 +9219,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.ip = ip;
                     self.process.fcalls = fcalls;
                     let cur = &*self.cur_module;
-                    match raise_exception(self.process, cur, exc) {
+                    let raise_res = raise_exception(self.process, cur, exc);
+                    // Emit any staged `exception_from` events before acting on
+                    // the verdict (the Err arm returns, so flush first).
+                    self.flush_pending_exception_from();
+                    match raise_res {
                         Ok((handler_ip, handler_mod)) => {
                             self.cur_module = handler_mod;
                             self.process.ip = handler_ip;
@@ -10827,6 +10868,47 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             mark.arity,
             ret_val,
         );
+    }
+
+    /// Drain the `exception_from` events [`raise_exception`] staged on
+    /// `process.pending_exception_from` while unwinding past `{exception_trace}`
+    /// -armed frames, emitting each through the trace router (the process
+    /// table). Called at the two `raise_exception` sites once the table borrow
+    /// is back in reach. Honors `TRACE_SILENT` (the `{silent,true}` match-spec
+    /// action mutes call/return/exception events alike), mirroring the
+    /// `return_from` path. A no-op (and zero allocation) on the common untraced
+    /// path -- the staging vec is empty.
+    fn flush_pending_exception_from(&mut self) {
+        if self.process.pending_exception_from.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut self.process.pending_exception_from);
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return;
+        };
+        use dreamvm_bif_erlang::trace::emit_exception_from_event;
+        use dreamvm_trace::flags::TRACE_SILENT;
+        let cur_pid = self.process.pid.inner().clone();
+        let silent = ctx
+            .table
+            .get(&cur_pid)
+            .map(|p| p.flags.trace_flags & TRACE_SILENT != 0)
+            .unwrap_or(false);
+        if silent {
+            return;
+        }
+        for ev in events {
+            emit_exception_from_event(
+                ctx.table,
+                &cur_pid,
+                &ev.tracer,
+                &ev.module,
+                &ev.function,
+                ev.arity,
+                ev.class,
+                ev.value,
+            );
+        }
     }
 
     /// return
@@ -22897,6 +22979,56 @@ fn process_info_targets_self(pid_term: &Term, self_pid: &Pid) -> bool {
     }
 }
 
+/// Map an exception class (`error` / `exit` / `throw`) to its OTP atom term,
+/// for the `{Class, Value}` info tuple of an `exception_from` trace event.
+fn class_atom_term(class: dreamvm_error::Class) -> Term {
+    let s = match class {
+        dreamvm_error::Class::Error => "error",
+        dreamvm_error::Class::Exit => "exit",
+        dreamvm_error::Class::Throw => "throw",
+    };
+    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("ascii class atom"))
+}
+
+/// Stage an `exception_from` event for every `{exception_trace}`-armed frame in
+/// `call_stack[start..]`, innermost-first (the order OTP's `handle_error` walks
+/// the stack). The dispatcher drains [`ProcessImpl::pending_exception_from`]
+/// through `emit_exception_from_event` once the trace router (the process
+/// table) is reachable again.
+///
+/// `start` is the depth the exception unwinds TO: the catch-frame depth on the
+/// caught path, or the boundary above the nearest `apply_fun` barrier on the
+/// uncaught path.
+fn stage_exception_from<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    start: usize,
+    class: dreamvm_error::Class,
+    value: &Term,
+) {
+    if process.call_stack.len() <= start {
+        return;
+    }
+    // Read the armed marks first (immutable borrow), then push (mutable). The
+    // borrow of `call_stack` ends with the loop, so the subsequent
+    // `pending_exception_from.append` does not overlap it.
+    let mut staged: Vec<PendingExceptionFrom> = Vec::new();
+    for frame in process.call_stack[start..].iter().rev() {
+        if let Some(mark) = &frame.return_trace
+            && mark.exception
+        {
+            staged.push(PendingExceptionFrom {
+                module: mark.module.clone(),
+                function: mark.function.clone(),
+                arity: mark.arity,
+                tracer: mark.tracer.clone(),
+                class: class_atom_term(class),
+                value: value.clone(),
+            });
+        }
+    }
+    process.pending_exception_from.append(&mut staged);
+}
+
 /// Handle a raised exception, routing it to the nearest catch/try frame.
 ///
 /// If `process.catch_stack` is non-empty, pops the topmost frame, sets up
@@ -23034,6 +23166,15 @@ fn raise_exception<P: SchedulingPolicy>(
 
         // Unwind the call stack to the depth it was at the catch/try entry.
         let target_depth = frame.stack_depth as usize;
+        // `{exception_trace}` (observability O1 follow-on): the frames in
+        // `[target_depth..]` are the ones the exception unwinds past on its way
+        // to this handler. Stage an `exception_from` event for each that was
+        // armed with `{exception_trace}` BEFORE the truncate discards them, so
+        // the dispatcher can emit them once the trace router is back in reach.
+        // OTP `handle_error` walks exactly this span. This is correct even
+        // across an `apply_fun` barrier: the truncate handles the whole
+        // abandoned range in one shot at the level that actually owns the catch.
+        stage_exception_from(process, target_depth, exc.class, &exc.value);
         if process.call_stack.len() > target_depth {
             process.call_stack.truncate(target_depth);
         }
@@ -23172,6 +23313,25 @@ fn raise_exception<P: SchedulingPolicy>(
                     exc.omit_raise_site_frame,
                 ),
             };
+            // `{exception_trace}` (observability O1 follow-on), UNCAUGHT half:
+            // stage `exception_from` for the armed frames the exception unwinds
+            // past on its way to process termination. Collect only frames above
+            // the nearest `apply_fun` barrier -- those below belong to an outer
+            // dispatch-loop level and unwind there. The `captured_stack.is_none`
+            // guard above makes this run exactly once per uncaught error/throw
+            // (a re-raise across an `apply_fun` barrier skips this capture
+            // block), so frames are never double-emitted. KNOWN GAP: an uncaught
+            // `exit/1` (which never captures a stack) and a fully-uncaught
+            // exception whose armed frame sits BELOW an `apply_fun` barrier from
+            // the raise site are not covered; the common direct-call case
+            // (`dbg:tpl(M,F,x)` on `error(...)`, caught or uncaught) is.
+            let uncaught_start = process
+                .call_stack
+                .iter()
+                .rposition(|f| f.return_ip == APPLY_FUN_RETURN_SENTINEL)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            stage_exception_from(process, uncaught_start, exc.class, &exc.value);
             let mut exc = exc;
             exc.captured_stack = Some(Box::new(stacktrace_term));
             Err(InterpError::Exception(exc))

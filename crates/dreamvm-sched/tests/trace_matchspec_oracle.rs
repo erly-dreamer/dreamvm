@@ -444,6 +444,17 @@ fn ms_fprof_cp() -> Term {
     list(vec![tuple(vec![head, guard, body])])
 }
 
+fn ms_exception_trace() -> Term {
+    // [{'_', [], [{exception_trace}]}]
+    // `dbg:tpl(M, F, x)`'s expansion. A superset of `{return_trace}`: a normal
+    // return emits `return_from`, an exception unwinding through the frame emits
+    // `exception_from` with `{Class, Value}`.
+    let head = atom("_");
+    let guard = Term::nil();
+    let body = list(vec![tuple(vec![atom("exception_trace")])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
 fn ms_process_dump() -> Term {
     // [{'_', [], [{message, {process_dump}}]}]
     // The `{process_dump}` action (O4e) yields a text-backtrace binary.
@@ -670,4 +681,206 @@ fn oracle_process_dump_action_appends_backtrace_binary() {
             "dump must name the caller frame run_classify/0; got:\n{dump}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// `{exception_trace}` on-raise (`exception_from`) -- O1 follow-on
+// ---------------------------------------------------------------------------
+
+/// Run a `boom/1`-tracing scenario: install the `{exception_trace}` pattern on
+/// `{trace_matchspec, boom, 1}` and run `entry_fn` (`run_boom_caught/0` or
+/// `run_boom_uncaught/0`), returning the tracer's ordered mailbox. Unlike
+/// `run_scenario`, an UNCAUGHT exception terminating the tracee is an expected
+/// end (the trace events are emitted during the unwind, before the exit).
+fn run_boom(entry_fn: &str) -> Vec<Term> {
+    use std::sync::atomic::Ordering;
+
+    let (mut sched, module) = build_sched();
+    let tracer_pid = spawn_parked(&mut sched);
+
+    // Install the exception_trace pattern on boom/1.
+    {
+        let vm = sched.vm_registries();
+        {
+            let mut map = vm.trace.write().unwrap();
+            let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
+            reg.patterns.insert(
+                MfaKey {
+                    module: "trace_matchspec".to_string(),
+                    function: "boom".to_string(),
+                    arity: 1,
+                },
+                MatchSpecValue::MatchSpec(ms_exception_trace()),
+            );
+        }
+        vm.sessions_with_patterns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let run_fn = sched.atom_table().intern(entry_fn).expect("intern");
+    let tracee_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&tracee_pid)
+            .expect("tracee exists");
+        proc.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    {
+        let vm = sched.vm_registries();
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(0);
+        reg.tracees.insert(
+            tracee_pid.clone(),
+            (dreamvm_trace::flags::TRACE_CALLS, tracer_pid.clone()),
+        );
+    }
+
+    for _ in 0..50_000 {
+        match sched.run_one() {
+            // Both a normal exit (caught) and an uncaught-exception exit end the
+            // run: the trace events fired during the unwind, before termination.
+            RunResult::Exited(pid, _, _) if pid == tracee_pid => break,
+            RunResult::Exception(pid, _) if pid == tracee_pid => break,
+            RunResult::Drained => break,
+            _ => {}
+        }
+    }
+
+    sched
+        .process_table_mut()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .inbox
+        .peek_all()
+}
+
+/// Assert `t` is `{trace, Pid, call, {trace_matchspec, boom, [Arg]}}`.
+fn assert_boom_call(t: &Term, expected_arg: i64) {
+    let ReprView::Tuple(elems) = t.view() else {
+        panic!("expected trace tuple, got {t:?}");
+    };
+    assert_eq!(elems.len(), 4, "call tuple arity: {t:?}");
+    assert_atom(&elems[0], "trace");
+    assert_is_pid(&elems[1]);
+    assert_atom(&elems[2], "call");
+    let ReprView::Tuple(mfa) = elems[3].view() else {
+        panic!("expected mfa tuple, got {:?}", elems[3]);
+    };
+    assert_eq!(mfa.len(), 3);
+    assert_atom(&mfa[0], "trace_matchspec");
+    assert_atom(&mfa[1], "boom");
+    let ReprView::Cons(h, t2) = mfa[2].view() else {
+        panic!("expected args list, got {:?}", mfa[2]);
+    };
+    assert!(
+        matches!(h.view(), ReprView::Int(n) if n == expected_arg),
+        "arg: {h:?}"
+    );
+    assert!(matches!(t2.view(), ReprView::Nil), "single-arg list");
+}
+
+/// Assert `t` is `{trace, Pid, exception_from, {trace_matchspec, boom, 1},
+/// {error, {boom, N}}}` -- the OTP 29.0.1 shape.
+fn assert_boom_exception_from(t: &Term, expected_n: i64) {
+    let ReprView::Tuple(elems) = t.view() else {
+        panic!("expected exception_from tuple, got {t:?}");
+    };
+    assert_eq!(elems.len(), 5, "exception_from arity: {t:?}");
+    assert_atom(&elems[0], "trace");
+    assert_is_pid(&elems[1]);
+    assert_atom(&elems[2], "exception_from");
+    // {trace_matchspec, boom, 1}
+    let ReprView::Tuple(mfa) = elems[3].view() else {
+        panic!("expected mfa tuple, got {:?}", elems[3]);
+    };
+    assert_eq!(mfa.len(), 3);
+    assert_atom(&mfa[0], "trace_matchspec");
+    assert_atom(&mfa[1], "boom");
+    assert!(matches!(mfa[2].view(), ReprView::Int(1)), "arity must be 1");
+    // {error, {boom, N}}
+    let ReprView::Tuple(cv) = elems[4].view() else {
+        panic!("expected {{Class,Value}} tuple, got {:?}", elems[4]);
+    };
+    assert_eq!(
+        cv.len(),
+        2,
+        "{{Class,Value}} must be a 2-tuple: {:?}",
+        elems[4]
+    );
+    assert_atom(&cv[0], "error");
+    let ReprView::Tuple(reason) = cv[1].view() else {
+        panic!("expected {{boom,N}} reason, got {:?}", cv[1]);
+    };
+    assert_eq!(reason.len(), 2, "reason must be {{boom, N}}: {:?}", cv[1]);
+    assert_atom(&reason[0], "boom");
+    assert!(
+        matches!(reason[1].view(), ReprView::Int(n) if n == expected_n),
+        "reason N: {:?}",
+        reason[1]
+    );
+}
+
+/// `{exception_trace}` on a CAUGHT raise: the exception unwinds past the armed
+/// `boom/1` frame to the `try` in `run_boom_caught/0`. OTP 29.0.1:
+/// ```text
+/// {trace,P,call,{trace_matchspec,boom,[7]}}
+/// {trace,P,exception_from,{trace_matchspec,boom,1},{error,{boom,7}}}
+/// ```
+#[test]
+fn oracle_exception_trace_emits_exception_from_caught() {
+    let msgs = run_boom("run_boom_caught");
+    assert_eq!(
+        msgs.len(),
+        2,
+        "expected call + exception_from; got {msgs:?}"
+    );
+    assert_boom_call(&msgs[0], 7);
+    assert_boom_exception_from(&msgs[1], 7);
+}
+
+/// `{exception_trace}` on an UNCAUGHT raise: the exception propagates out of
+/// `run_boom_uncaught/0` to process termination, firing `exception_from` on the
+/// way. OTP 29.0.1 traces the same call + exception_from pair, reason
+/// `{error, {boom, 9}}`.
+#[test]
+fn oracle_exception_trace_emits_exception_from_uncaught() {
+    let msgs = run_boom("run_boom_uncaught");
+    assert_eq!(
+        msgs.len(),
+        2,
+        "expected call + exception_from; got {msgs:?}"
+    );
+    assert_boom_call(&msgs[0], 9);
+    assert_boom_exception_from(&msgs[1], 9);
+}
+
+/// Regression: `{exception_trace}` is a strict superset of `{return_trace}` --
+/// when the traced call RETURNS NORMALLY it must still emit `return_from`, not
+/// `exception_from`. (Same OTP semantics the `oracle_return_trace_*` test pins
+/// for `{return_trace}`; this guards that adding the on-raise half did not
+/// regress the on-return half under the `{exception_trace}` action.)
+#[test]
+fn oracle_exception_trace_emits_return_from_on_normal_return() {
+    // classify/1 never raises; trace it with {exception_trace}.
+    let msgs = run_scenario(ms_exception_trace());
+    assert_eq!(
+        msgs.len(),
+        6,
+        "expected 3 call + 3 return_from; got {msgs:?}"
+    );
+    assert_call(&msgs[0], 5, None);
+    assert_return_from(&msgs[1], "positive");
+    assert_call(&msgs[2], 0, None);
+    assert_return_from(&msgs[3], "zero");
+    assert_call(&msgs[4], -3, None);
+    assert_return_from(&msgs[5], "negative");
 }
