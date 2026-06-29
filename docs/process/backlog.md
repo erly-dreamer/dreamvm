@@ -907,12 +907,24 @@ Items the design deliberately does NOT own (kept here):
   them needs a real VM-introspection seam INTO the break path (not a quick fill); and
   `i`/`p` cannot byte-match C BEAM anyway (allocator/heap-internal dumps differ in
   kind). Low-value dev-debugging convenience; deferred behind the introspection seam.
-- **LiveDashboard OS-data page full web-boot acceptance smoke.** The os_mon native
-  backend + `:os_mon` no-op are in place; the residual is a full Phoenix
-  LiveDashboard *web boot* that drives the OS-data page over HTTP and asserts the
-  rendered metrics -- an acceptance-harness item (heavy + flaky, belongs with the
-  cluster/Phoenix acceptance suite). Candidate when the harness grows a
-  LiveDashboard page-render probe.
+- **LiveDashboard OS-data web-boot smoke -- IMPLEMENTED + proven; BLOCKED on
+  acceptance-build asset provisioning.** The smoke itself is DONE and was proven
+  to render for real: a gated `live_dashboard_os_data.rs` boots a dist-less DREAM
+  daemon with `phoenix_live_dashboard` + `:os_mon` enabled, GETs `/dashboard/os_mon`,
+  and asserts the OS-data page renders native /proc metrics (memory 124.4 GB / disk
+  86% via the DREAM os_mon backend). Deterministic (the `OSMonPage.mount` proplist
+  renders in the DEAD/static pass -- a plain GET carries fully-rendered metrics, no
+  live WS). The work is preserved on the lane branch (commit 735b0e8c). NOT
+  integrated because it does not compile in the canonical acceptance build tree:
+  `phoenix_live_dashboard 0.8.7`'s `controllers/assets.ex:21` `File.read!`s
+  `phoenix.js` / `phoenix_html.js` / `phoenix_live_view.js` from each dep's
+  `_build/.../priv/static/` at COMPILE TIME, and those `.js` assets are NOT copied
+  into `_build` by `mix deps.compile` in this tree (they exist under
+  `deps/<app>/priv/static/`). Force-recompiling the deps did not place them; a
+  clean `_build` (or an explicit dep-priv asset step in `acceptance-fixtures`) is
+  needed first, else `just acceptance`'s `mix compile` fails. Integrating as-is
+  would BREAK the acceptance gate. Promote once acceptance-fixtures reliably
+  provisions the dep priv/static `.js` assets.
 - **`+stbt` scheduler bind type** -- NUMA-aware CPU affinity.
   Multi-socket production hardware suffers L3 cache misses without
   this. Deferred to v0.7: approach is `core_affinity` crate +
