@@ -34,11 +34,16 @@
     start/0, join/1, running_nodes/0,
     make_ram/1, make_disc_pair/2, schema_to_disc/0,
     twrite/3, tread/2, sync_twrite/3, dwrite/3, dread/2,
-    wait_tables/1, tables/0, where_to_read/1, table_storage/2, stop/0
+    wait_tables/1, tables/0, where_to_read/1, table_storage/2, stop/0,
+    %% online schema-change replication + master-nodes + partition/heal
+    make_local/0, add_copy/2, c_ram_nodes/0, cwrite/2, cread/1,
+    set_master_all/2, set_master_tab/1, clear_master/0,
+    disconnect/1, heal/1
 ]).
 
 -record(t, {k, v}).
 -record(d, {k, v}).
+-record(c, {k, v}).
 
 %% --- spawn_request primitive -------------------------------------------------
 
@@ -155,7 +160,83 @@ dread(Tab, K) ->
     end.
 
 mkrec(t, K, V) -> #t{k = K, v = V};
-mkrec(d, K, V) -> #d{k = K, v = V}.
+mkrec(d, K, V) -> #d{k = K, v = V};
+mkrec(c, K, V) -> #c{k = K, v = V}.
+
+%% --- online schema-change replication: create-here-then-add_table_copy -------
+%%
+%% The create-time placement path (`make_ram(both)`) replicates by listing both
+%% nodes in the storage option at create time. This is the OTHER replication
+%% path: create the table on THIS node only, then `add_table_copy/3` materialises
+%% a second copy on a peer that is already in the cluster -- mnesia's online
+%% schema-change op (it copies the existing rows + keeps the new copy in sync).
+
+%% Create `c` as ram_copies on THIS node only (single-node placement). OTP:
+%% {atomic, ok} -> ok; idempotent re-create -> already_exists.
+make_local() ->
+    case mnesia:create_table(c, [{attributes, record_info(fields, c)}, {ram_copies, [node()]}]) of
+        {atomic, ok} -> ok;
+        {aborted, {already_exists, c}} -> already_exists;
+        Other -> Other
+    end.
+
+%% Add a ram_copies copy of `c` to Node (the online replication op). OTP:
+%% {atomic, ok} -> ok; a copy that already exists -> {aborted, {already_exists,
+%% c, Node}} -> already_exists.
+add_copy(Node, Storage) when is_atom(Node), is_atom(Storage) ->
+    case mnesia:add_table_copy(c, Node, Storage) of
+        {atomic, ok} -> ok;
+        {aborted, {already_exists, c, Node}} -> already_exists;
+        Other -> Other
+    end.
+
+%% The sorted ram_copies residency of `c` -- before add it is [ThisNode], after
+%% add it is both nodes. OTP renders the node-name atoms.
+c_ram_nodes() -> lists:sort(mnesia:table_info(c, ram_copies)).
+
+cwrite(K, V) ->
+    Fun = fun() -> mnesia:write(c, mkrec(c, K, V), write) end,
+    case mnesia:transaction(Fun) of {atomic, ok} -> ok; E -> E end.
+
+cread(K) ->
+    Fun = fun() -> mnesia:read(c, K) end,
+    case mnesia:transaction(Fun) of
+        {atomic, [Rec]} -> {ok, element(3, Rec)};
+        {atomic, []} -> not_found;
+        E -> E
+    end.
+
+%% --- master-nodes: conflict-resolution policy for the partition/merge path ---
+%%
+%% `set_master_nodes` records which copy wins when mnesia detects a table loaded
+%% on diverged nodes after a partition (the release-handler / forced-load shape).
+%% Each form returns the bare atom `ok` on OTP.
+
+set_master_all(N1, N2) when is_atom(N1), is_atom(N2) ->
+    mnesia:set_master_nodes([N1, N2]).
+
+set_master_tab(Node) when is_atom(Node) ->
+    mnesia:set_master_nodes(c, [Node]).
+
+clear_master() ->
+    mnesia:set_master_nodes([]).
+
+%% --- partition + heal --------------------------------------------------------
+%%
+%% A net split (`erlang:disconnect_node/1` -> true) drops the peer from each
+%% node's mnesia `running_db_nodes` (the partition is observed). A bare net
+%% reconnect does NOT remerge mnesia -- the documented bring-up/remerge path is
+%% `change_config(extra_db_nodes, [Peer])`, which reconnects the dist link AND
+%% re-establishes the mnesia db_node membership so `running_db_nodes` reconverges
+%% to both nodes. OTP: disconnect -> true; heal -> {ok, [Peer]}.
+
+disconnect(Node) when is_atom(Node) -> erlang:disconnect_node(Node).
+
+heal(Node) when is_atom(Node) ->
+    case mnesia:change_config(extra_db_nodes, [Node]) of
+        {ok, Ns} -> {ok, lists:sort(Ns)};
+        Err -> Err
+    end.
 
 %% A generous load budget: a healthy replica loads in ms, but under
 %% full-workspace parallel load (a dozen sibling daemons starving the
@@ -165,6 +246,7 @@ mkrec(d, K, V) -> #d{k = K, v = V}.
 %% `{timeout, [_]}` and fails the caller's `ok` assertion.
 wait_tables(ram) -> mnesia:wait_for_tables([t], 60000);
 wait_tables(disc) -> mnesia:wait_for_tables([d], 60000);
+wait_tables(c) -> mnesia:wait_for_tables([c], 60000);
 wait_tables(all) -> mnesia:wait_for_tables([t, d], 60000).
 
 tables() -> lists:sort(mnesia:system_info(tables)).

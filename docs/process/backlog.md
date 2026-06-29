@@ -1567,17 +1567,46 @@ coverage; the explicit v0.6 scope, each driven to a real OTP 29.0.1 differential
     migration disabled on every shared path including `dream escript`). Now in
     the battery (un-`#[ignore]`d): `dream_mnesia_concurrency_diff.rs`'s
     `dream_mnesia_contended_txn_cross_scheduler_matches_otp` (`DREAM_SCHEDULERS=2`).
-- **Distributed:** table replication across a 2-node DREAM cluster
-  (`add_table_copy`, `change_config`), `mnesia:wait_for_tables`, and the
-  partition/merge path (`set_master_nodes`) at the level the release-handler
-  smoke needs.
+- **Distributed -- VERIFIED on a live 2-node DREAM cluster.** The
+  `mnesia_dist.rs` battery boots two real `dreamvm` daemons over real dist and
+  drives each probe against the OTP 29.0.1 oracle:
+  - `change_config(extra_db_nodes, [N])` cluster form + `system_info(
+    running_db_nodes)` agreement; create-time replicated `ram_copies` /
+    `disc_copies` placement + replicated transactional / `sync_transaction` /
+    `dirty` read/write both directions + `wait_for_tables`
+    (`two_node_mnesia_replicates_matching_otp`).
+  - `add_table_copy(Tab, N, ram_copies)` ONLINE replication (create on N3 alone
+    -> add a copy to N4: pre-existing rows carry across, both-direction writes
+    flow through the new copy, duplicate add aborts `{already_exists, Tab, N}`);
+    `set_master_nodes/1,2` (all / per-table / clear -> `ok`); and a
+    partition/heal convergence at the release-handler bar
+    (`two_node_mnesia_add_table_copy_set_master_partition_matching_otp`).
+  - Partition mechanism note: a bare `erlang:disconnect_node/1` between two
+    ClusterLab daemons does NOT yield an observable sustained partition -- the
+    daemons are mutual cluster seeds and `dreamvm-node`'s `ReconnectBackoff`
+    re-dials a freshly-dropped LIVE peer on the next sweep, so the link self-heals
+    in a sub-second blip and mnesia never sees a lasting `nodedown`. That is
+    DREAM's additive libcluster-style daemon auto-heal (a documented ADDITIVE
+    divergence from OTP's `net_kernel`, which leaves `disconnect_node` severed
+    until demand/nodeup -- NOT a mnesia gap). The battery therefore drives the
+    partition with a hard `kill9` (sustained outage: mnesia observes the real
+    `nodedown` and drops the peer from `running_db_nodes`; survivor keeps serving
+    its replica) and heals via `restart` + `change_config(extra_db_nodes, [N])`
+    (membership reconverges, the table re-replicates onto the returned node, a
+    post-heal write flows across). Both tests `#[ignore]` (2-node daemon spawn;
+    run via `just acceptance` / `cargo test -- --ignored`) and self-skip green in
+    a loopback-constrained sandbox.
 - **Fix-on-trigger (note):** the fragmented-table `mnesia_frag` deep API beyond
   basic frag access; the `mnesia_frag` parallel-load flake is a harness
   contention artifact, not a behaviour gap.
 Deliverable: a dedicated mnesia conformance battery + scope doc. Local-table +
 single-node transaction differential has LANDED (advanced/deep/ops/concurrency
 diff files, incl. the contended-transaction case fixed for v0.6 by the ADR-0022
-placement-only bridge); owed: the distributed-replication battery + scope doc.
+placement-only bridge); the distributed-replication battery has LANDED
+(`mnesia_dist.rs`: cluster form + create-time replication + `add_table_copy` +
+`set_master_nodes` + partition/heal, all driven on a live 2-node DREAM cluster
+against the OTP 29.0.1 oracle). Owed: the standalone scope doc consolidating the
+mnesia surface.
 
 ## BIF coverage to 100% (scope discipline #3)
 
