@@ -862,47 +862,6 @@ Items the design deliberately does NOT own (kept here):
   non-tail position (erlang_runtime_bifs.rs already uses arithmetic
   pins; the rest of the tree is unaudited).
 
-- **`-eval` stacktrace bottom-frame fidelity (low; `dreamvm-cli` erl shim).**
-  An exception raised + caught inside an `-eval` expression
-  (`erl -noshell -eval 'io:format("~p~n",[catch erlang:error(boom)]), halt()'`)
-  carries `{erl_eval,do_eval_str,1,[{file,"erl_eval.erl"},{line,2462}]}` as the
-  bottom stack frame where C BEAM carries `{init,start_it,1,[]}`. Root cause:
-  DREAM dispatches `-eval` through `erl_eval:eval_str/1` (`do_eval_str`),
-  whereas OTP's `init:start_it({eval,Bin})` scans the form and calls
-  `erl_eval:exprs/2` directly under `init:start_it/1`. The synthetic-init-frame
-  machinery already caps this for the badarg-propagation case
-  (`dream_erl_eval_init_stop_badarg_reports_init_frame`), but not for a
-  user-`catch`'d trace. The faithful fix is to make `-eval` mirror
-  `init:start_it` (scan + `parse_exprs` + `erl_eval:exprs`) instead of
-  `eval_str` -- which would also align eval-error propagation (start_it raises;
-  eval_str catches-and-returns `{error,_}`). Deferred: narrow (bottom frame
-  only, `-eval` only, caught-and-inspected only), no crash, and the fix is a
-  non-trivial boot-instruction refactor. (A separate, even narrower nuance:
-  for a bare `catch erlang:error(X)` evaluated purely in `erl_eval`, DREAM adds
-  a top `{erlang,error,[X],[]}` frame OTP omits; absent once the call sits in a
-  compiled function, so it is an erl_eval-internal apply-frame detail, recorded
-  here for completeness.)
-- **escript boot-tail stacktrace fidelity (low; `dreamvm-cli` escript shim).**
-  The escript-main process's stacktrace tail carries
-  `{dreamvm_boot_driver,handle_apply,3,...}` + `{dreamvm_boot_driver,eval_script,1,...}`
-  where C BEAM carries `{init,start_it,1,[]}` + `{init,start_em,1,[]}` +
-  `{init,do_boot,3,[]}`. The escript analogue of the `-eval` bottom-frame entry
-  above; surfaces only in a stacktrace captured at the top level of `main/1`
-  (e.g. a `sys:replace_state` crashing-fun `{'EXIT',{_,St}}` the script inspects,
-  or the *client* stacktrace in a `gen_server` crash report whose caller is the
-  escript main process). Bounded: escript-main process only -- any `proc_lib`-
-  spawned OTP process (the whole supervision tree) already shows the correct
-  `{proc_lib,init_p_do_apply,3,...}` / `{proc_lib,init_p,...}` tail byte-for-byte
-  (verified on a fresh worktree binary vs OTP 29.0.1). Same synthetic-boot-frame
-  family as the `-eval` entry; the faithful fix mirrors `init:start_it`/`do_boot`
-  through the escript boot path. No crash, never observed by spawned processes.
-  Synthetic-frame injection into the caught `Stack` term in `handle_apply`
-  was investigated and ruled out: the issue is the *real BEAM call stack* of
-  the escript-main process, not the error term. Injecting into the error term
-  would not affect `erlang:process_info(self(), current_stacktrace)` or
-  `erlang:get_stacktrace()` calls from user code. The faithful fix requires
-  routing the escript main through OTP's own `init:start_it` / `do_boot`
-  call chain, which is a non-trivial boot-infrastructure refactor.
 - **Trace-tool attach (`:dbg`, `:recon`/`:redbug`, `:tprof`, `:fprof`/
   `:eprof`/`:msacc`/`:cprof`, `:lcnt`, `observer_cli`/`etop`) -- all
   classified in ADR 0016 / the observability design** (roadmap O1-O8):

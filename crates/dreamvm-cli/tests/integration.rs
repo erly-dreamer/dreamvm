@@ -3617,6 +3617,85 @@ fn dream_erl_eval_without_trailing_period_matches_c_beam() {
     );
 }
 
+/// Boot-tail fidelity: a stacktrace captured by a `-noshell -eval` expression
+/// bottoms out in OTP's preloaded `init` boot chain -- `{init,start_it,1,[]}`,
+/// `{init,start_em,1,[]}`, `{init,do_boot,3,[]}` -- NOT in DREAM's internal
+/// boot driver.
+///
+/// OTP's `init:start_it({eval,Bin})` scans/parses the expression and calls
+/// `erl_eval:exprs/6` directly, so a trace bottoms out
+/// `{erl_eval,exprs,6,_}` then the three `init` frames. DREAM walks the boot
+/// script through `dreamvm_boot_driver` and evaluates the `-eval` string via
+/// `erl_eval:do_eval_str/1`, so an untreated trace leaked
+/// `{erl_eval,do_eval_str,1,_}`, `{dreamvm_boot_driver,handle_apply,3,_}`,
+/// `{dreamvm_boot_driver,eval_script,1,_}` instead. The stacktrace-materialiser
+/// drops the DREAM-only `do_eval_str` helper frame and substitutes the `init`
+/// tail (`erts/preloaded/src/init.erl`), so the FULL caught trace -- captured
+/// here by `catch erlang:error(boom)` and printed with `~p` -- must be
+/// byte-identical to C BEAM's. Because DREAM runs OTP's own `erl_eval.beam`,
+/// the user-level frames above the tail already match; this pins the boot tail.
+#[cfg(unix)]
+#[test]
+fn dream_erl_eval_boot_tail_stacktrace_matches_c_beam() {
+    let Some(otp_root) = mise_otp_root_dir() else {
+        eprintln!(
+            "skip: dream_erl_eval_boot_tail_stacktrace_matches_c_beam requires \
+             mise-pinned OTP 29.0.1"
+        );
+        return;
+    };
+    let real_erl = otp_root.join("bin/erl");
+    if !real_erl.is_file() {
+        eprintln!("skip: pinned OTP erl missing at {}", real_erl.display());
+        return;
+    }
+
+    // `catch erlang:error(boom)` yields `{'EXIT', {boom, Stacktrace}}`; print
+    // the whole term so the boot tail (init chain, empty `Loc`) is in the diff.
+    let expr = r#"X = (catch erlang:error(boom)), io:format("~p~n", [X]), halt(0)"#;
+    let mut eval_args: Vec<std::ffi::OsString> =
+        vec!["-noshell".into(), "-eval".into(), expr.into()];
+    for ebin in collect_ebins_from_root(&otp_root) {
+        eval_args.push("-pa".into());
+        eval_args.push(ebin.as_os_str().to_owned());
+    }
+
+    let mut c_erl = std::process::Command::new(&real_erl);
+    c_erl.args(&eval_args);
+    let c_erl = command_output_with_timeout(
+        c_erl,
+        std::time::Duration::from_secs(30),
+        "C BEAM erl boot-tail eval",
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
+    let mut dream = std::process::Command::new(&bin);
+    dream.arg("erl").arg("--").args(&eval_args);
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(30),
+        "DREAM erl boot-tail eval",
+    );
+
+    assert!(
+        c_erl.stdout.contains("{init,start_it,1,[]}"),
+        "C BEAM oracle should show the init boot tail; got:\n{}",
+        c_erl.stdout
+    );
+    assert_eq!(
+        dream.status.code(),
+        c_erl.status.code(),
+        "exit code differs from C BEAM. DREAM stderr:\n{}",
+        dream.stderr
+    );
+    assert_eq!(
+        dream.stdout, c_erl.stdout,
+        "`-eval` caught-stacktrace boot tail must match C BEAM (init chain, no \
+         dreamvm_boot_driver / erl_eval:do_eval_str leak). DREAM stdout:\n{}\nstderr:\n{}",
+        dream.stdout, dream.stderr
+    );
+}
+
 /// `lists:foldl/3` (and any module fn whose name+arity collides with an ETS
 /// BIF) evaluated via the shell / `-eval` path must NOT be mis-dispatched into
 /// the ETS table. `erl_eval` lowers `lists:foldl(Fun, Acc, List)` to

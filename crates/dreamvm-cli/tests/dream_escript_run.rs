@@ -421,6 +421,44 @@ fn dream_escript_stacktrace_file_is_verbatim_absolute_path_like_otp() {
     assert_escript_matches(&otp_root, "stacktrace-file", &script, &[]);
 }
 
+/// Boot-tail fidelity: a stacktrace caught in an escript `main/1` bottoms out
+/// in OTP's preloaded `init` boot chain -- `{init,start_it,1,[]}`,
+/// `{init,start_em,1,[]}`, `{init,do_boot,3,[]}` -- NOT in DREAM's internal
+/// boot driver.
+///
+/// `dream escript` walks the boot script through `dreamvm_boot_driver`
+/// (DREAM's analogue of `init:do_boot/3 -> start_em/1 -> start_it/1`), so an
+/// untreated trace leaked `{dreamvm_boot_driver,handle_apply,3,_}` /
+/// `{dreamvm_boot_driver,eval_script,1,_}` where C BEAM shows the `init` chain
+/// (`erts/preloaded/src/init.erl`). The `escript,run,2` / `escript,start,1`
+/// frames above the tail already matched; only the boot tail differed.
+///
+/// The escript module name is per-run (`<base>__escript__<digits>`), so the
+/// in-script `norm/1` collapses the user `main/1` frame to `'SCRIPT'` and
+/// drops every `Loc`; the diff then pins the module/fun/arity chain --
+/// including the `init` tail -- byte-for-byte against OTP's own escript.
+#[test]
+fn dream_escript_boot_tail_stacktrace_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_escript_boot_tail_stacktrace_matches_otp requires mise OTP 29.0.1");
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("boot_tail.escript");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         main(_) ->\n\
+         \x20   St = try erlang:error(boom) catch error:boom:T -> T end,\n\
+         \x20   io:format(\"~p~n\", [[norm(F) || F <- St]]),\n\
+         \x20   halt(0).\n\
+         norm({_M, main, 1, _}) -> {'SCRIPT', main, 1};\n\
+         norm({M, F, A, _}) -> {M, F, A}.\n",
+    )
+    .expect("write boot_tail escript");
+    assert_escript_matches(&otp_root, "boot-tail", &script, &[]);
+}
+
 /// Regression: the interactive-boot + crypto:start surface.
 ///
 /// This pins the lane that re-applied `init:get_argument(mode) -> error`

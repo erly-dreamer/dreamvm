@@ -21993,6 +21993,12 @@ fn build_stacktrace_term(
         push_frame(m, ret_frame.return_ip, None, None, &mut frames);
     }
 
+    // A boot-rooted process (escript / -eval / -run) bottoms its stack out in
+    // DREAM's boot driver; OTP shows the preloaded `init` boot chain there.
+    // Substitute the OTP-faithful `init` tail so a user's trace never leaks
+    // DREAM's internal driver module.
+    rewrite_boot_driver_tail(&mut frames, cap);
+
     // Materialise as an Erlang list (cons-chain), most-recent frame first.
     // Build from the tail end so the final list has most-recent frame at head.
     let mut list = Term::nil();
@@ -22000,6 +22006,83 @@ fn build_stacktrace_term(
         list = Term::cons(entry, list);
     }
     list
+}
+
+/// Rewrite the DREAM boot-driver tail of a freshly-built stacktrace into the
+/// OTP `init` boot chain.
+///
+/// A process rooted at the DREAM boot driver (`dream escript`, `dream erl
+/// -eval`, `-run`/`-s`) bottoms its call stack out in
+/// `dreamvm_boot_driver:handle_apply/3` then `dreamvm_boot_driver:eval_script/1`
+/// -- DREAM's analogue of OTP's `init:do_boot/3 -> start_em/1 -> start_it/1`
+/// chain (`erts/preloaded/src/init.erl`, the preloaded boot module). C BEAM
+/// reports that `init` chain at the bottom of any boot-rooted process's
+/// stacktrace, both for a caught exception's trace AND for
+/// `process_info(_, current_stacktrace)`. Leaking DREAM's internal driver
+/// module there is an OTP-fidelity divergence, so we substitute the synthetic
+/// tail OTP would show: `{init,start_it,1,[]}`, `{init,start_em,1,[]}`,
+/// `{init,do_boot,3,[]}` -- all with an empty `Loc`, matching OTP (the
+/// preloaded `init` frames carry no `{file, line}`).
+///
+/// The `-eval` path additionally routes through `erl_eval:do_eval_str/1` (the
+/// driver evaluates the expression string via that helper) where OTP's
+/// `init:start_it({eval,Bin})` calls `erl_eval:exprs/6` directly. We drop the
+/// `do_eval_str` frame so the eval trace bottoms out exactly as OTP's does
+/// (`erl_eval:exprs/6` directly above the `init` tail).
+///
+/// Only fires when the driver tail is actually present at the bottom of
+/// `frames`. A non-boot process (any spawned process) bottoms out at its spawn
+/// entry, never the driver, so this never touches a non-boot stacktrace. When
+/// the backtrace-depth `cap` truncated the trace before reaching the driver
+/// tail, the frames are absent and the rewrite is a no-op (matching OTP, which
+/// caps the same way); the `cap` guard on the appended `init` frames likewise
+/// reproduces OTP's truncation at the boot tail.
+fn rewrite_boot_driver_tail(frames: &mut Vec<Term>, cap: usize) {
+    let boot_driver = erly_symbols::Atom::from_utf8(b"dreamvm_boot_driver").expect("ascii atom");
+    let eval_script = erly_symbols::Atom::from_utf8(b"eval_script").expect("ascii atom");
+    let handle_apply = erly_symbols::Atom::from_utf8(b"handle_apply").expect("ascii atom");
+    let erl_eval = erly_symbols::Atom::from_utf8(b"erl_eval").expect("ascii atom");
+    let do_eval_str = erly_symbols::Atom::from_utf8(b"do_eval_str").expect("ascii atom");
+
+    // Match a `{Module, Fun, Arity, _Loc}` frame tuple by module + fun atom and
+    // integer arity (the `_Loc` slot is ignored).
+    let frame_is = |frame: &Term, m: &erly_symbols::Atom, f: &erly_symbols::Atom, a: i64| -> bool {
+        frame.as_tuple().is_some_and(|e| {
+            e.len() == 4
+                && e[0].as_atom().is_some_and(|ai| ai.atom() == m)
+                && e[1].as_atom().is_some_and(|ai| ai.atom() == f)
+                && e[2].as_int() == Some(a)
+        })
+    };
+
+    let n = frames.len();
+    if n < 2
+        || !frame_is(&frames[n - 1], &boot_driver, &eval_script, 1)
+        || !frame_is(&frames[n - 2], &boot_driver, &handle_apply, 3)
+    {
+        return;
+    }
+    frames.truncate(n - 2);
+    if frames
+        .last()
+        .is_some_and(|f| frame_is(f, &erl_eval, &do_eval_str, 1))
+    {
+        frames.pop();
+    }
+
+    let init = erly_symbols::Atom::from_utf8(b"init").expect("ascii atom");
+    for (fun, arity) in [("start_it", 1i64), ("start_em", 1), ("do_boot", 3)] {
+        if frames.len() >= cap {
+            break;
+        }
+        let f = erly_symbols::Atom::from_utf8(fun.as_bytes()).expect("ascii atom");
+        frames.push(Term::tuple(vec![
+            Term::atom(init.clone()),
+            Term::atom(f),
+            Term::int(arity),
+            Term::nil(),
+        ]));
+    }
 }
 
 /// Build the `{Key, Value}` reply for `erlang:process_info(self(), Key)` for
