@@ -812,10 +812,16 @@ the open work is the boot/dispatch perf wall and the P1/P2 ops chunks:
 Items the design deliberately does NOT own (kept here):
 
 - **VM flag wiring from `vm.args`**: `+Bd`/`+Bi`/`+Bc` (break mode),
-  `+W`, `+K`, `+M*`. Accepted, logged, explicitly not wired: break
+  `+K`, `+M*`. Accepted, logged, explicitly not wired: break
   mode (Ctrl-C handler shape fixed at v0.5; wiring requires SIGINT
-  handler install at daemon startup) and driver warning mode (`+W`; port
-  layer not wired to a warning-level knob).
+  handler install at daemon startup, and `+Bi`/`+Bd`/`+Bc` are only
+  observable via a live pty -- do not destabilise the v0.5 handler).
+  (`+W` was previously mis-listed here as a "port/driver warning knob";
+  it is in fact the `error_logger` warning-map flag and is now WIRED:
+  `+W w|i|e` -> `error_logger:warning_map/0` returns `warning|info|error`,
+  byte-matching OTP 29.0.1, guarded by `dream_warning_map_flag_diff.rs`.
+  Source of truth: `erl_init.c::erl_start` `case 'W'` ->
+  `erts_error_logger_warnings`; `erl_bif_info.c::error_logger_warning_map_0`.)
 - **`.erlang` startup file** (#101) -- the `.boot`-script path works
   (script ends with `{apply,{c,erlangrc,[]}}`); the lazy-load path
   (no `--boot`) is blocked on Chain C eager-stdlib: stdlib not preloaded,
@@ -892,11 +898,27 @@ Items the design deliberately does NOT own (kept here):
   chords (Ctrl-P history + Ctrl-A/Ctrl-D cursor), job control (`^G` multi-shell
   start/list/connect + SIGWINCH rewrap + SIGSTOP/SIGCONT resume), ONLCR, smoke. OPEN:
   (1) coarse `wcwidth` tables (ASCII + common CJK only; emoji/combining columns
-  wrong) -- pull `unicode-width` when a differential surfaces a wide-glyph
-  misalignment; (2) `prim_tty:wcswidth/1` arg-shape differs from OTP (codepoint-int
-  list vs OTP's 4-byte-LE wchar_t binary) -- off all boot paths; fixing it breaks
-  DREAM callers, deferred. (The literal Ctrl-Z keystroke can't be driven under a
-  headless orphaned-pgrp pty -- a kernel rule, not a DREAM gap; manual-verified.)
+  wrong) -- DEFERRAL RE-VERIFIED 2026-06-29. The raw `prim_tty:wcwidth/1` /
+  `wcswidth/1` BIFs are NOT a clean headless differential: OTP's NIF stubs raise
+  `undef` until the tty NIF actually loads (no tty -> `erl -noshell` raises
+  `undef`), whereas DREAM must answer them always (its real `prim_tty.beam`
+  `npwcwidth/2` calls `wcwidth/1` on every echoed char). So the ONLY observable
+  divergence is the live REPL column math (cursor placement), reachable solely
+  through the pty harness (`dream_erl_lineedit_diff.rs`, which IS automatable).
+  And the deferral's named remedy is wrong for strict byte-match: OTP's
+  `wcwidth_nif` calls the SYSTEM libc `wcwidth(wc)` (host-glibc tables), and
+  `npwcwidth` then layers `unicode_util:is_wide/1` on top -- so to byte-match the
+  SAME HOST's C BEAM, DREAM's `wcwidth` BIF must return what host libc returns,
+  NOT what the `unicode-width` crate (UAX#11) returns. Verified on glibc 2.43:
+  libc gives regional-indicator U+1F1E6 width 1 and heavy-heart U+2764 width 1,
+  where `unicode-width` disagrees -- so `unicode-width` would fix the gross
+  combining(0)/emoji(2) cases but introduce fresh divergences. The byte-correct
+  fix is libc `wcwidth` FFI (ADR 0021 necessary-FFI), a real architectural
+  decision, not a table swap -- hence still deferred. (2) `prim_tty:wcswidth/1`
+  arg-shape differs from OTP (codepoint-int list vs OTP's 4-byte-LE wchar_t
+  binary) -- off all boot paths; fixing it breaks DREAM callers, deferred. (The
+  literal Ctrl-Z keystroke can't be driven under a headless orphaned-pgrp pty --
+  a kernel rule, not a DREAM gap; manual-verified.)
 - **ERTS break-menu (Ctrl+C) state-access info keys -- needs a VM-introspection
   seam.** The BREAK menu + exit/resume keys (`a`/`q`/`*`/`A`/`c`) and `v` (emulator
   version) are wired. RESIDUAL: the state-access keys `p` (proc info), `i` (system
@@ -904,9 +926,16 @@ Items the design deliberately does NOT own (kept here):
   killer) all walk LIVE VM state (process table / code server / node / ETS) that the
   SIGINT/break handler cannot reach -- under N=cores the scheduler runs on dedicated
   threads, so there is no synchronised snapshot reachable from the handler. Wiring
-  them needs a real VM-introspection seam INTO the break path (not a quick fill); and
-  `i`/`p` cannot byte-match C BEAM anyway (allocator/heap-internal dumps differ in
-  kind). Low-value dev-debugging convenience; deferred behind the introspection seam.
+  them needs a real VM-introspection seam INTO the break path (not a quick fill).
+  DEFERRAL RE-VERIFIED 2026-06-29 against `erts/emulator/beam/break.c`: the
+  byte-match objection extends to ALL six keys, not just `i`/`p`. Each dumps
+  VM-internal sizes/counts that differ in kind from DREAM's Rust representation --
+  `l` (`loaded()`) prints `Current code:`/`Old code:` and per-module BEAM
+  `code_size` byte counts; `i` (`info()`) prints atom/module/export/allocator
+  internals; `p` prints per-process heap/stack/reductions; `d`/`D` print
+  node/dist-table and ETS-table internal sizes. None can byte-match C BEAM, so
+  serving them would be a LOUD divergence (BEAM-compat violation) for low-value
+  dev-debugging convenience. Deferred behind the introspection seam.
 - **LiveDashboard OS-data web-boot smoke -- IMPLEMENTED + proven; BLOCKED on
   acceptance-build asset provisioning.** The smoke itself is DONE and was proven
   to render for real: a gated `live_dashboard_os_data.rs` boots a dist-less DREAM

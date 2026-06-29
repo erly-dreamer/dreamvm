@@ -196,28 +196,60 @@ pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
     Ok(term)
 }
 
-/// `error_logger:warning_map/0` -> `warning`.
+/// The node-wide `error_logger` warning-map mode, set from the `+W` emulator
+/// flag at node boot and read back by `error_logger:warning_map/0`. Mirrors
+/// OTP's `erts_error_logger_warnings` C global (`erl_init.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarningMapMode {
+    /// `+W w` / default -- warnings stay `warning`.
+    Warning,
+    /// `+W i` -- warnings are mapped to `info`.
+    Info,
+    /// `+W e` -- warnings are mapped to `error`.
+    Error,
+}
+
+/// Process-global warning-map mode. `0` = `warning` (OTP default), `1` =
+/// `info`, `2` = `error`. Set once at node boot from `+W`; default `warning`
+/// matches `erts_error_logger_warnings = am_warning`.
+static WARNING_MAP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Install the `+W` warning-map mode so `error_logger:warning_map/0` reports it.
+/// Called once at node boot (`configure_vm_flags`). Without a `+W` flag the
+/// default (`warning`) is left untouched.
+pub fn set_warning_map(mode: WarningMapMode) {
+    let code = match mode {
+        WarningMapMode::Warning => 0,
+        WarningMapMode::Info => 1,
+        WarningMapMode::Error => 2,
+    };
+    WARNING_MAP.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `error_logger:warning_map/0` -> `warning` | `info` | `error`.
 ///
 /// OTP source: `lib/kernel/src/error_logger.erl:180` -- NIF stub backed by
-/// `erts/emulator/beam/erl_bif_info.c:4327` (`error_logger_warning_map_0`);
-/// listed in `erts/emulator/beam/bif.tab:471`.
+/// `erts/emulator/beam/erl_bif_info.c:4327` (`error_logger_warning_map_0`),
+/// which returns the `erts_error_logger_warnings` global; listed in
+/// `erts/emulator/beam/bif.tab:471`. The global is set by the `+W <w|i|e>`
+/// emulator flag (`erts/emulator/beam/erl_init.c::erl_start` `case 'W'`),
+/// defaulting to `am_warning` (`erl_init.c:1352`).
 ///
-/// Returns the atom that OTP's `-W` flag selects for warning-level events:
-/// `warning` (default), `error`, or `info`. DREAM has no `-W` flag
-/// plumbing; the default is always `warning`.
+/// DREAM threads the parsed `+W` flag into [`set_warning_map`] at node boot
+/// (`configure_vm_flags`); this reads it back. With no `+W` the default is
+/// `warning`.
 ///
 /// Called by `error_logger:maybe_map_warnings/3` (`error_logger.erl:332`)
-/// when a warning-level event is routed through the legacy gen_event path.
-/// Returning `warning` is correct for the default configuration and keeps
-/// `maybe_map_warnings/3` on the fast (no-op remap) path.
-///
-/// OTP default: `erts_error_logger_warnings = am_warning`
-/// (`erts/emulator/beam/erl_init.c:1352`).
+/// when a warning-level event is routed through the legacy gen_event path:
+/// `+W e` makes warnings render as `error` reports, `+W i` as `info`.
 #[dreamvm_bif_macro::bif(module = "error_logger", name = "warning_map", arity = 0, cost = 1)]
 pub fn bif_error_logger_warning_map_0() -> Result<Term, Exception> {
-    Ok(Term::atom(
-        Atom::from_utf8(b"warning").expect("static atom"),
-    ))
+    let name: &[u8] = match WARNING_MAP.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => b"info",
+        2 => b"error",
+        _ => b"warning",
+    };
+    Ok(Term::atom(Atom::from_utf8(name).expect("static atom")))
 }
 
 // ---------------------------------------------------------------------------
@@ -347,17 +379,34 @@ mod tests {
         );
     }
 
-    /// `error_logger:warning_map/0` returns the atom `warning`.
-    ///
-    /// OTP `erl_init.c:1352` sets the default to `am_warning`; `erl_bif_info.c:4327`
-    /// returns it. DREAM has no `-W` flag, so `warning` is always correct.
-    /// This test pins the default so any future env-aware wiring is a deliberate change.
-    #[test]
-    fn warning_map_returns_warning_atom() {
-        let got = bif_error_logger_warning_map_0_inner().expect("infallible accessor");
-        match got.view() {
-            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "warning"),
-            other => panic!("expected atom `warning`, got {other:?}"),
+    fn warning_map_atom() -> String {
+        match bif_error_logger_warning_map_0_inner()
+            .expect("infallible accessor")
+            .view()
+        {
+            ReprView::Atom(a) => a.atom().as_str().to_owned(),
+            other => panic!("expected an atom, got {other:?}"),
         }
+    }
+
+    /// `error_logger:warning_map/0` defaults to `warning` and tracks the `+W`
+    /// mode threaded in via [`set_warning_map`].
+    ///
+    /// OTP `erl_init.c:1352` sets the default to `am_warning`; `+W <w|i|e>`
+    /// (`erl_init.c` `case 'W'`) maps it to `warning`/`info`/`error`, returned
+    /// by `erl_bif_info.c:4327`. Single test (shared process-global state) that
+    /// restores the default so no sibling test observes a stale mode.
+    #[test]
+    fn warning_map_tracks_plus_w_flag() {
+        assert_eq!(warning_map_atom(), "warning", "default is warning (no +W)");
+
+        set_warning_map(WarningMapMode::Info);
+        assert_eq!(warning_map_atom(), "info", "+W i -> info");
+
+        set_warning_map(WarningMapMode::Error);
+        assert_eq!(warning_map_atom(), "error", "+W e -> error");
+
+        set_warning_map(WarningMapMode::Warning);
+        assert_eq!(warning_map_atom(), "warning", "+W w -> warning");
     }
 }

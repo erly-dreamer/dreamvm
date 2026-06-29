@@ -22,8 +22,8 @@
 use erly_config::VmArgs;
 
 use crate::{
-    BootMode, BreakMode, CliOverrides, ConfigError, DriverWarning, FilenameEncoding,
-    PrintableRange, SchedulerBindType, VmFlags, substitute_env_vars,
+    BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, PrintableRange,
+    SchedulerBindType, VmFlags, WarningMap, substitute_env_vars,
 };
 
 // ---------------------------------------------------------------------------
@@ -57,7 +57,7 @@ pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
     "+Bd",    // break_mode = Default
     "+Bi",    // break_mode = Ignore
     "+Bc",    // break_mode = Cooperative
-    "+W",     // driver_warning (w/e/i)
+    "+W",     // warning_map (w/e/i)
     "+K",     // kernel_poll (no-op on tokio)
     "+stbt",  // scheduler_bind_type (no-op)
     "+sbt",   // scheduler_bind_type alias
@@ -160,7 +160,7 @@ impl CliOverrides {
 /// | `+Bd`   | `break_mode`           | (none)                   |
 /// | `+Bi`   | `break_mode`           | (none)                   |
 /// | `+Bc`   | `break_mode`           | (none)                   |
-/// | `+W`    | `driver_warning`       | `w`, `e`, or `i`         |
+/// | `+W`    | `warning_map`          | `w`, `e`, or `i`         |
 /// | `+K`    | `kernel_poll`          | `true` or `false`        |
 /// | `+stbt` / `+stbtX` | `scheduler_bind_type`  | bind-type string         |
 /// | `+sbt` / `+sbtX`   | `scheduler_bind_type`  | bind-type string         |
@@ -301,9 +301,9 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
             "+Bi" => flags.break_mode = Some(BreakMode::Ignore),
             "+Bc" => flags.break_mode = Some(BreakMode::Cooperative),
             "+W" => match flag.args.first().map(String::as_str) {
-                Some("w") => flags.driver_warning = Some(DriverWarning::Warn),
-                Some("e") => flags.driver_warning = Some(DriverWarning::Error),
-                Some("i") => flags.driver_warning = Some(DriverWarning::Ignore),
+                Some("w") => flags.warning_map = Some(WarningMap::Warning),
+                Some("e") => flags.warning_map = Some(WarningMap::Error),
+                Some("i") => flags.warning_map = Some(WarningMap::Info),
                 _ => unknown.push(flag.name.clone()),
             },
             "+K" => match flag.args.first().map(String::as_str) {
@@ -626,13 +626,13 @@ mod tests {
     #[test]
     fn plus_w_modes() {
         let (f, _) = parse_vm_flags(&parse("+W w\n"));
-        assert_eq!(f.driver_warning, Some(DriverWarning::Warn));
+        assert_eq!(f.warning_map, Some(WarningMap::Warning));
 
         let (f, _) = parse_vm_flags(&parse("+W e\n"));
-        assert_eq!(f.driver_warning, Some(DriverWarning::Error));
+        assert_eq!(f.warning_map, Some(WarningMap::Error));
 
         let (f, _) = parse_vm_flags(&parse("+W i\n"));
-        assert_eq!(f.driver_warning, Some(DriverWarning::Ignore));
+        assert_eq!(f.warning_map, Some(WarningMap::Info));
     }
 
     #[test]

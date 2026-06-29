@@ -967,11 +967,13 @@ pub struct VmFlags {
     /// future wiring is typesafe.
     pub break_mode: Option<BreakMode>,
 
-    /// `+W w|e|i` -- driver/port warning mode.
+    /// `+W w|e|i` -- the `error_logger` warning-map mode.
     ///
-    /// `w` = warn (default), `e` = error (treat warnings as errors),
-    /// `i` = ignore. Parsed and stored; not yet wired into the port layer.
-    pub driver_warning: Option<DriverWarning>,
+    /// OTP's `+W` sets how warning-level events are mapped for the legacy
+    /// `error_logger` surface, read back via `error_logger:warning_map/0`:
+    /// `w` = `warning` (default), `e` = `error`, `i` = `info`. Wired into the
+    /// `error_logger:warning_map/0` BIF at node boot (`configure_vm_flags`).
+    pub warning_map: Option<WarningMap>,
 
     /// `+K true|false` -- kernel-poll enable/disable.
     ///
@@ -1014,7 +1016,7 @@ pub struct VmFlags {
     /// latent erly `fs_ops` decodable-vs-undecodable gap (see
     /// `docs/crates/dreamvm-bif-file.md` Deferred). On the supported UTF-8
     /// target no wrongly-coded name arises, so the mode is unobservable today.
-    /// Mirrors the parsed-and-stored posture of [`VmFlags::driver_warning`].
+    /// Mirrors the parsed-and-stored posture of other filename-mode flags.
     ///
     /// OTP reference: `erts/emulator/beam/erl_init.c` (`case 'f':`,
     /// `ERL_FILENAME_WARNING_{WARNING,IGNORE,ERROR}`).
@@ -1039,15 +1041,20 @@ pub enum BreakMode {
     Cooperative,
 }
 
-/// Driver/port warning mode (`+W`).
+/// The `error_logger` warning-map mode (`+W`).
+///
+/// OTP's `+W` flag sets how warning-level `error_logger` events are mapped,
+/// read back via `error_logger:warning_map/0`
+/// (`erts/emulator/beam/erl_init.c::erl_start` `case 'W'` ->
+/// `erts_error_logger_warnings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DriverWarning {
-    /// `+W w` -- emit warnings (the OTP default).
-    Warn,
-    /// `+W e` -- treat driver warnings as errors.
+pub enum WarningMap {
+    /// `+W w` -- warnings stay `warning` (the OTP default).
+    Warning,
+    /// `+W e` -- warnings are mapped to `error`.
     Error,
-    /// `+W i` -- ignore driver warnings.
-    Ignore,
+    /// `+W i` -- warnings are mapped to `info`.
+    Info,
 }
 
 /// Printable-character range (`+pc latin1|unicode`).

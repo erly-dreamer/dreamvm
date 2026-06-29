@@ -4763,11 +4763,20 @@ fn configure_vm_flags(
             "+Bd/+Bi/+Bc flag accepted; Ctrl-C handler shape is fixed at v0.5"
         );
     }
-    if let Some(w) = vm_flags.driver_warning {
-        tracing::info!(
-            warning_mode = ?w,
-            "+W flag accepted; driver warning mode is not wired at v0.5"
-        );
+    // +W w|i|e: the `error_logger` warning-map mode, read back by
+    // `error_logger:warning_map/0` (and consulted by
+    // `error_logger:maybe_map_warnings/3` to remap warning reports to
+    // error/info). OTP source: `erl_init.c::erl_start` `case 'W'` ->
+    // `erts_error_logger_warnings`; `erl_bif_info.c::error_logger_warning_map_0`.
+    if let Some(w) = vm_flags.warning_map {
+        use dreamvm_config::WarningMap;
+        let mode = match w {
+            WarningMap::Warning => dreamvm_logging::WarningMapMode::Warning,
+            WarningMap::Info => dreamvm_logging::WarningMapMode::Info,
+            WarningMap::Error => dreamvm_logging::WarningMapMode::Error,
+        };
+        dreamvm_logging::set_warning_map(mode);
+        tracing::info!(warning_map = ?w, "+W: error_logger warning-map mode set");
     }
 
     // +fnl / +fnu[wie] / +fna[wie]: install the filename encoding the

@@ -83,6 +83,8 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
 
 // Re-export the operator-facing surface: subscriber init, ring read, config.
 pub use backend::{configure, recent_events, set_format_depth, set_primary_level};
+// The `+W` warning-map setter, threaded from `configure_vm_flags` at node boot.
+pub use bifs::{WarningMapMode, set_warning_map};
 // Re-export the crashdump surface (Z2): the model + writer/reader/JSON render
 // that `dreamvm-cli`'s `crashdump` subcommand consumes.
 pub use boot_preamble::make_logger_preamble;
