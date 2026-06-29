@@ -11,9 +11,9 @@ defmodule DreamAcceptance.MixProject do
   # code path at the mise OTP/Elixir `lib/*/ebin` dirs plus this app's
   # built `ebin`.
   #
-  # Versions track `mise.toml` (OTP 28.3, Elixir 1.19.4-otp-28). A dependency
-  # or toolchain bump is a deliberate change with a fixture regen, never a
-  # silent drift (ADR 0008).
+  # Versions track `mise.toml` (OTP 29.0.1, Elixir 1.20.0-rc.6-otp-29). A
+  # dependency or toolchain bump is a deliberate change with a fixture regen,
+  # never a silent drift (ADR 0008).
 
   def project do
     [
@@ -30,7 +30,10 @@ defmodule DreamAcceptance.MixProject do
   def application do
     [
       mod: {DreamAcceptance.Application, []},
-      extra_applications: [:logger]
+      # :os_mon is started so LiveDashboard's OS-data page is enabled and its
+      # cpu_sup/memsup/disksup callback resolves (DREAM serves it natively via
+      # the os_mon no-op + dreamvm-bif-os-mon /proc backend).
+      extra_applications: [:logger, :os_mon]
     ]
   end
 
@@ -44,7 +47,13 @@ defmodule DreamAcceptance.MixProject do
       {:phoenix_live_view, "~> 1.0"},
       {:phoenix_pubsub, "~> 2.1"},
       {:jason, "~> 1.4"},
-      {:bandit, "~> 1.5"}
+      {:bandit, "~> 1.5"},
+      # Observability: LiveDashboard drives the os_mon-backed OS-data page over
+      # HTTP (the v0.6 observability headline). It pulls telemetry_metrics; the
+      # OS-data page reads cpu_sup/memsup/disksup, served natively by
+      # dreamvm-bif-os-mon. See acceptance/tests/live_dashboard_os_data.rs.
+      {:phoenix_live_dashboard, "~> 0.8"},
+      {:telemetry_metrics, "~> 1.0"}
     ]
   end
 end

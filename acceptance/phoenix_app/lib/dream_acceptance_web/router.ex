@@ -6,6 +6,7 @@ defmodule DreamAcceptanceWeb.Router do
 
   use Phoenix.Router
   import Phoenix.LiveView.Router
+  import Phoenix.LiveDashboard.Router
   import Plug.Conn
 
   pipeline :browser do
@@ -37,6 +38,18 @@ defmodule DreamAcceptanceWeb.Router do
     pipe_through :browser
 
     live "/", PageLive, :index
+  end
+
+  # Phoenix LiveDashboard. The OS-data page (`/dashboard/os_mon`) renders the
+  # os_mon-backed CPU / memory / disk metrics that `dreamvm-bif-os-mon` serves
+  # natively from /proc. The page fetches its metrics during `mount/2` (run on
+  # the dead/static HTTP render too), so a plain GET produces fully-rendered
+  # metrics -- no live socket needed. Driven by
+  # `crates/dreamvm-acceptance/tests/live_dashboard_os_data.rs`.
+  scope "/" do
+    pipe_through :browser
+
+    live_dashboard "/dashboard"
   end
 
   scope "/api", DreamAcceptanceWeb do

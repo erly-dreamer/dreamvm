@@ -92,6 +92,15 @@ acceptance-fixtures:
     cd acceptance/phoenix_app && mise exec -- mix local.hex --force --if-missing
     cd acceptance/phoenix_app && mise exec -- mix local.rebar --force --if-missing
     cd acceptance/phoenix_app && mise exec -- mix deps.get
+    # Force-recompile every dep before the app so each dep's
+    # `_build/<env>/lib/<app>/priv` symlink is (re)created. LiveDashboard's
+    # `controllers/assets.ex` does a compile-time `File.read!` of
+    # phoenix.js / phoenix_html.js / phoenix_live_view.js from those priv dirs;
+    # on a CACHED `_build` only the changed dep recompiles, so unchanged
+    # asset-providing deps keep a stale `_build` dir with no priv symlink and
+    # `mix compile` fails ENOENT. Force-all is safe here: this is the rare
+    # one-time fixture-build step, not a per-commit gate.
+    cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix deps.compile --force
     cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
     @echo "Built acceptance app ebin under acceptance/phoenix_app/_build/"
 
@@ -145,6 +154,7 @@ acceptance:
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_deep_wire -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features -- --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 -- --test-threads=1
+    RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test live_dashboard_os_data -- --test-threads=1
     # Daemon-spawn / OTP-oracle tests: gated #[ignore] in default cargo test to avoid
     # parallel-load flakes; run serially here under their own --test-threads=1.
     cargo test -p dreamvm-cli --test dream_erl_smoke -- --ignored --test-threads=1
