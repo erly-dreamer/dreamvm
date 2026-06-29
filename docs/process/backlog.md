@@ -1579,18 +1579,6 @@ single-node transaction differential has LANDED (advanced/deep/ops/concurrency
 diff files, incl. the contended-transaction case fixed for v0.6 by the ADR-0022
 placement-only bridge); owed: the distributed-replication battery + scope doc.
 
-## Large-map (HAMT) representation -- v0.6-IN (perf root-cause rule)
-
-Promoted from v0.6-CONTINGENT by scope discipline #1: the cause is KNOWN and is
-NOT the JIT or an unfigured-out larger design -- DREAM backs every map with a
-flat sorted vec, so maps > 32 entries are O(n) on insert/lookup where C BEAM
-transitions to a HAMT. A well-understood data-structure implementation that hits
-the HEADLINE (Phoenix.Presence with many users), so it does not get to hide in
-v0.7. Functionally correct today; the work is the >32-entry HAMT backing. (The
-`erts_internal:map_*` iteration-ORDER divergence stays a documented non-chaseable
-caveat -- this entry is about COST, not order.) Scope as a `dreamvm-term` chunk
-(Term-rep changes serialize per ADR 0013; read the N3 playbook first).
-
 ## BIF coverage to 100% (scope discipline #3)
 
 The explicit gap list, driven to zero. The number that must reach zero: any BIF
