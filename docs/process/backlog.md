@@ -638,85 +638,41 @@ remaining work items.
   blocker is GONE: an eval-spawned worker calls `net_kernel:start([origin,
   shortnames])` -> `{ok, Pid}`, `node()` becomes `origin@host`, `is_alive()` is
   `true`. Each peer mode then hits a distinct, deeper residual:
-  - **Default-dist `peer:start_link/1`** (no `connection` option; child connects
-    back via Erlang distribution, `nodes()` includes it). The `port_close` and
-    `getifaddrs` prerequisites BELOW are now FIXED (2026-06-29). With B1's
-    `net_kernel:start` bringing `is_alive()` true from a worker, the default-dist
-    path no longer hangs and no longer `function_clause`s -- it advances to a
-    clean `peer:start_link(...) -> {'EXIT', timeout}` while waiting for the child
-    node to connect back. Reproduce (clean CWD -- no stray `dream.toml`!): `dream
-    erl` + a spawned worker doing `net_kernel:start([origin,shortnames])` then
-    `peer:start_link(#{name=>peer1, host=>"<host>", args=>["-setcookie",C]})` ->
-    `{'EXIT',timeout}` (was: hang forever). The connect-back chain is now TRACED
-    END-TO-END (2026-06-29, peer-connectback lane). What WORKS: the child exec's a
-    real `dream` node, boots with `-name peer1@host -detached -peer_detached -user
-    peer -origin <b64>`, honours `-user peer` (peer:start/0 runs as the user
-    slot), becomes distributed (binds a dist port + registers with EPMD). What
-    FAILS: the child halts with exit code 1 (peer:start/0's `catch _:_ ->
-    erlang:halt(1)`) because its connect-back `gen_server:call(OriginProcess,
-    {starting, node()})` cannot ESTABLISH the dist connection back to the origin.
-    Two coupled SUBSTRATE gaps, both deliberately deferred in-tree (now triggered
-    by this consumer):
-    1. **BEAM-triggered outbound connect is unwired** (the immediate failure).
-       `crates/dreamvm-host-runtime/src/net_kernel_host.rs` explicitly DEFERS the
-       connection-control surface: `{connect, ...}` -> `{error, not_supported}`.
-       `erts_internal:new_connection/1` is a stub returning a placeholder DHandle
-       (`erts_internal.rs`, task #118). Empirically `net_adm:ping(OtherDreamNode)`
-       = `pang`: one `dream` daemon cannot dial another from BEAM. Native
-       `DreamNode::connect` (dreamvm-node) DOES work dream<->dream (proven by the
-       `tls_mesh`/`r5b_dist_app_placement` acceptance tests + the pg/Presence
-       mesh), but only fires from the Rust-side seed dial (`wait_sync_nodes`,
-       `sync_nodes_mandatory/optional`) or the reconnect sweep -- never from a BEAM
-       process referencing a remote node. So messaging over an ALREADY-ESTABLISHED
-       connection works; the missing primitive is connection ESTABLISHMENT from
-       BEAM.
-    2. **Boot-time concurrency of the dist `-user peer` process** (the next blocker
-       even if #1 lands). `start_custom_user_process` runs `peer:start/0`
-       SYNCHRONOUSLY in the boot driver at `daemon_cmd.rs::run_node` (~L2501),
-       BEFORE the dist listener bind (~L2643), the native peer dial
-       (`wait_sync_nodes`, ~L2899), and the serve loop (`run_until_signal`,
-       later). The standard_io peer:start/0 returns immediately (spawns an
-       io_server), but the dist branch BLOCKS on a synchronous
-       `gen_server:call(OriginProcess, {starting,node()})` whose reply must arrive
-       over the dist receive loop -- which is not running yet at L2501.
-    NOTE: gap (A) was a BROADER v0.6-IN distribution-parity hole, not peer-only --
-    before it landed, a `dream` node could not DIAL another FROM BEAM
-    (`net_adm:ping`=`pang`; libcluster's epmd strategy + `:rpc` to an undialed node
-    tripped the same wall; the mesh only ever formed via the Rust seed-dial /
-    reconnect sweep). (A) unblocks all of them.
-    PLAN: (A) wire BEAM-triggered outbound connect, (B) run the dist `-user peer`
-    process concurrently with the serve loop.
-    **(A) LANDED 2026-06-29 (connectnode lane).** BEAM-triggered outbound connect
-    works from inside the daemon: `net_kernel:connect_node/1 -> true` (dials the
-    peer + `nodes()` lists it) and `net_adm:ping/1 -> pong`/`pang` (the gen:call
-    auto-connect leg), byte-matching OTP 29.0.1. Mechanism: a connect queue +
-    reply correlation in `dreamvm-bif-erlang::lifecycle` (`ConnectReq` with an
-    optional `oneshot`), drained by the daemon serve loop's
-    `drain_beam_connect_requests` (BEFORE the send/monitor flush) which dials via
-    `DreamNode::connect` and answers the one-shot. `connect_node` routes through
-    the `dreamvm_net_kernel` surrogate's new `{connect, _, Node}` handle_call ->
-    `dreamvm_dist:connect_node/1` (a trapping BIF). `net_adm:ping`'s gen:call
-    auto-connects: the monitor BIF's remote-name arm enqueues the dial, and
-    `send/3 [noconnect]` buffers onto the pending connection instead of dropping
-    (the OTP `[noconnect]`-on-a-pending-connection rule). Covered by
-    `crates/dreamvm-acceptance/tests/beam_triggered_connect_diff.rs` (3 isolated
-    daemons, no seed mesh). Seed-mesh + reconnect NOT regressed (tls_mesh /
-    cluster_lab_smoke / global_converge / r5b green). RESIDUAL: the NATIVE
-    `net_kernel` host (the non-distributed / `net_kernel:start`-brought-up path,
-    i.e. `dream erl -sname` interactive) still replies `{error, not_supported}` to
-    `{connect, _}` -- the daemon path uses the surrogate (handled), but a second
-    front door remains; closing it needs an async reply from the host drive task
-    (host-runtime -> bif-erlang is currently a DEV-only dep, so a layer check is
-    needed first). **(B) STILL OPEN (gap #2):** run the dist `-user peer` process
-    CONCURRENTLY with the dist serve loop (defer/spawn it so peer:start/0's
-    synchronous connect-back can send AND receive its reply while dist is live),
-    instead of synchronously at `daemon_cmd.rs::run_node` L2501 -- restructures the
-    daemon boot sequence. With (A) landed, the peer child's connect-back
-    `gen_server:call(OriginProcess, {starting, node()})` can now ESTABLISH the dist
-    connection; (B) remains to make the boot concurrency work. (`-detached`
-    flag rejection was a real prerequisite bug, FIXED earlier:
-    `check_compat_flag_support` classified it `RaiseNotYet`; it is now
-    `Passthrough` via `erl_shim_wants_shell`, mirroring `-nohup`/`-no_epmd`.)
+  - **Default-dist `peer:start_link/1` -- DONE 2026-06-29.** A `dream` node starts a
+    default-distribution peer child (`peer:start_link(#{name=>..., host=>...,
+    args=>...})`) and the child connects back over Erlang distribution: `{ok, Pid,
+    Node}` with the child in the origin's `nodes()`, byte-matching OTP 29.0.1
+    (verified against two real `erl` nodes + the `peer_boot_concurrency_diff`
+    acceptance test driving the real `peer:start_link/1` ->
+    `started=peerchild@host|connected=true`, passing for real not self-skip). Two
+    coupled substrate gaps were in the path, both closed:
+    (A) BEAM-triggered outbound connect (connectnode lane): the daemon serve loop
+    drains BEAM-triggered connect requests (`drain_beam_connect_requests`) + dials
+    via `DreamNode::connect`; `net_kernel:connect_node/1 -> true`, `net_adm:ping ->
+    pong`/`pang`. This was a BROADER v0.6 distribution-parity win, not peer-only --
+    libcluster's epmd strategy + `:rpc` to an undialed node tripped the same wall.
+    (B) Boot concurrency (peer-boot-concurrency lane): `start_custom_user_process`
+    ran `peer:start/0` synchronously at `daemon_cmd.rs::run_node` BEFORE the dist
+    serve loop, so the child's connect-back `gen_server:call(OriginProcess,
+    {starting, node()})` deadlocked to `{'EXIT', timeout}`. Fix: gate the
+    synchronous start to the non-distributed path (`config.node.is_none()` --
+    standard_io peer unchanged); on the distributed path DEFER + SPAWN the `-user`
+    process immediately before `run_until_signal` so the serve loop drives it
+    concurrently with the dist receive loop (preserving the boot-order invariants:
+    spawn lands AFTER the listener bind + `wait_sync_nodes` barrier + node-pool
+    snapshot push). Plus a second fix: `gen.erl::do_call` monitors the remote PID
+    BEFORE the request send, but DREAM only auto-connected the `{Name, Node}`
+    monitor arm; the raw remote-PID monitor arm now also enqueues the dial + marks
+    the node pending so the `[noconnect]` send buffers onto the forming connection
+    (`dreamvm-bif-erlang/process.rs`).
+    RESIDUAL (forward-looking, NOT peer-blocking): the NATIVE `net_kernel` host (the
+    `dream erl -sname` interactive / `net_kernel:start`-brought-up path) still
+    replies `{error, not_supported}` to `{connect, _}` -- the daemon path uses the
+    surrogate (handled). Closing this second front door needs an async reply from
+    the host drive task; `host-runtime -> bif-erlang` is a DEV-only dep today, so a
+    layer check comes first. (`-detached` flag rejection was FIXED earlier:
+    `check_compat_flag_support` now classifies it `Passthrough` via
+    `erl_shim_wants_shell`, mirroring `-nohup`/`-no_epmd`.)
     - **`erlang:port_close/1` link-exit -- FIXED 2026-06-29.** OTP's
       `erts_port_exit(BIF_P, 0, ...)` terminates the port with reason `normal`
       and propagates it over the open-time atomic owner<->port link; a trapping
