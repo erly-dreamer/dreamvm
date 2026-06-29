@@ -126,6 +126,12 @@ fn balanced_workload_redistributes() {
     assert_eq!(set.len(), N);
 
     let mut schedulers = set.into_schedulers();
+    // Steal-on-idle: opt IN to exercise the redistribution mechanism. Production
+    // defaults it OFF (ADR 0022 placement-only bridge); this oracle tests the
+    // mechanism, so it enables it explicitly.
+    for s in schedulers.iter_mut() {
+        s.set_steal_enabled(true);
+    }
 
     // Load + register the real fixture (shared module registry -> every sibling
     // resolves `fairness_balanced:spin/1`).
@@ -377,6 +383,11 @@ fn producer_consumer_redistributes_under_push_rebalance() {
         }),
     );
     let mut schedulers = set.into_schedulers();
+    // Steal-on-idle / push-rebalance: opt IN (production defaults it OFF per ADR
+    // 0022's placement-only bridge; this oracle tests the mechanism).
+    for s in schedulers.iter_mut() {
+        s.set_steal_enabled(true);
+    }
 
     let module = load_and_register(&mut schedulers[0], "fairness_producer_consumer");
     let spin = schedulers[0]

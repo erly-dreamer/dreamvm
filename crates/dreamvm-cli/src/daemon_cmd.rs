@@ -6630,7 +6630,17 @@ async fn drive_scheduler_until_signal(
         //     inherited socket for serving. Steal-on-idle gives the parallel-compute
         //     win WITHOUT it -- the safe lever stands alone.
         // Inert at N=1 (no siblings, no steal state installed).
-        let steal_on = n > 1;
+        //
+        // PLACEMENT-ONLY BRIDGE (ADR 0022): held OFF for v0.6. Steal-on-idle
+        // migrates a process between per-scheduler tables, and the
+        // per-scheduler-inbox delivery transport breaks per-sender-pair message
+        // FIFO across that move (the mnesia contended-transaction wedge under
+        // N>=2, root-caused 2026-06-29). `dreamvm-sched`'s `steal_enabled` now
+        // defaults OFF for the same reason; this explicit `false` keeps the
+        // daemon compute path from re-enabling it (the K-A rationale above stands
+        // for when migration is safe again). Returns to `n > 1` when ADR 0022's
+        // decoupled per-process delivery lands and migration is always FIFO-safe.
+        let steal_on = false;
         for s in set_schedulers.iter_mut() {
             s.set_steal_enabled(steal_on);
         }

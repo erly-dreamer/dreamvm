@@ -458,10 +458,26 @@ pub struct Scheduler {
     steal: Option<migration::StealState>,
 
     /// Whether the idle-arm steal trigger is allowed to fire (multi-scheduler M2).
-    /// `true` in production. A test (or a deterministic settle-to-fixpoint that
-    /// must not introduce fresh migration churn) can pause stealing via
-    /// [`Self::set_steal_enabled`]; while paused, the idle arm just parks. Pausing
-    /// does not tear down the installed `steal` state, so it can be resumed.
+    ///
+    /// **Default OFF -- the v0.6 placement-only bridge (ADR 0022).** Steal-on-idle
+    /// process migration moves a process between per-scheduler `ProcessTable`s, and
+    /// the per-scheduler-inbox delivery transport breaks per-sender-pair message
+    /// FIFO across that move (the receiver's inbound messages split across the old
+    /// home's forward-on-miss and the new home's direct route, draining at
+    /// different slot boundaries -- the mnesia contended-transaction wedge under
+    /// N>=2, root-caused 2026-06-29). Until message delivery is decoupled from
+    /// scheduler placement (ADR 0022's decoupled per-process `Inbox` producer),
+    /// migration is unsafe, so it defaults OFF and the runtime distributes load by
+    /// PLACEMENT only (the design's R6 posture). Both migration mechanisms
+    /// (`try_steal_on_idle` pull + `try_push_rebalance` push) gate on this flag, so
+    /// the default disables both on every path that shares it
+    /// (`dream escript`/`run`/`-eval`/the daemon compute path).
+    ///
+    /// Flipped back to default-ON when ADR 0022's decoupled delivery lands.
+    /// [`Self::set_steal_enabled`] still enables it explicitly -- the migration
+    /// MECHANISM is intact and its harnesses (`steal_on_idle`,
+    /// `migration_handoff`, ...) opt in to exercise it; only the production default
+    /// is off.
     steal_enabled: bool,
 
     /// Whether freshly-spawned children are distributed across sibling schedulers
@@ -701,7 +717,9 @@ impl Scheduler {
             // No siblings at construction; SchedulerSet installs the steal state
             // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
             steal: None,
-            steal_enabled: true,
+            // Placement-only bridge (ADR 0022): migration defaults OFF; see the
+            // `steal_enabled` field doc. Harnesses opt in via set_steal_enabled.
+            steal_enabled: false,
             spawn_placement_enabled: false,
             spawn_placement_cursor: 0,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
@@ -789,7 +807,9 @@ impl Scheduler {
             // SchedulerSet installs the steal state after building all siblings
             // (it needs every sibling's stealers + notifies first).
             steal: None,
-            steal_enabled: true,
+            // Placement-only bridge (ADR 0022): migration defaults OFF; see the
+            // `steal_enabled` field doc. Harnesses opt in via set_steal_enabled.
+            steal_enabled: false,
             spawn_placement_enabled: false,
             // Seed the fan-out cursor from this sibling's home so concurrent
             // spawn bursts on different schedulers start at different siblings.

@@ -38,20 +38,25 @@
 //! - **Retry-budget arity:** `transaction/2` with an integer budget and
 //!   `infinity` commits identically to `transaction/1` with no contention.
 //!
-//! ## Known divergence parked out of the green battery
+//! ## Contended multi-writer concurrency (green via the ADR-0022 bridge)
 //!
 //! The *contended* multi-writer case (N transactions serializing on a single
-//! write-locked key) exposes a real DREAM scheduler bug: under >=2 schedulers,
-//! some contended transactions wedge permanently in the locker's lock-grant
-//! `receive`. DREAM does not lose updates (the transactions that DO complete are
-//! serialized correctly -- final value == number completed), but the wedged ones
-//! never wake. This is the bare-`receive` manifestation of the documented
-//! multi-scheduler "proactive wakeup-other poking" residual (a cross-scheduler
-//! grant poke is missed by a parked scheduler whose only blocked work is a bare
-//! `receive` with no `after` timer to bound it). It is a scheduler-layer rework,
-//! not a mnesia gap, so the reproducer lives in the `#[ignore]`d
-//! `dream_mnesia_contended_txn_cross_scheduler_matches_otp` below and in the
-//! `## mnesia` backlog section -- it is NOT in the green battery.
+//! write-locked key) is also covered, by
+//! `dream_mnesia_contended_txn_cross_scheduler_matches_otp` below. Under >=2
+//! schedulers it previously wedged: some transactions never completed (DREAM did
+//! not lose updates -- the completed ones serialized correctly -- but the wedged
+//! ones never made progress). The 2026-06-29 root-cause investigation traced this
+//! NOT to a cross-scheduler wakeup gap (the bare-`receive` wakeup fires; that path
+//! is pinned by `dreamvm-sched`'s `cross_sched_bare_receive_wakeup` test) but to
+//! steal-on-idle process MIGRATION breaking per-sender-pair message FIFO: when a
+//! transaction process migrates between scheduler tables mid-protocol, its inbound
+//! messages split across the old home's forward-on-miss and the new home's direct
+//! route and reorder, corrupting mnesia's locker/tm handshake. The v0.6 fix is the
+//! ADR-0022 placement-only bridge (`dreamvm-sched`'s `steal_enabled` defaults OFF,
+//! so migration is disabled and the runtime distributes load by placement); the
+//! proper fix is ADR-0022's decoupled per-process delivery. With the bridge the
+//! contended case is deterministically byte-identical to OTP, so its reproducer is
+//! un-ignored and runs in the battery.
 //!
 //! ## Why differential, not golden
 //!
@@ -293,27 +298,28 @@ fn dream_mnesia_concurrency_matches_otp() {
     );
 }
 
-/// Regression reproducer for the cross-scheduler contended-transaction wedge.
+/// Contended multi-writer transactions serialize byte-identically to OTP under
+/// multiple schedulers (pinned via `DREAM_SCHEDULERS=2`): `N` transactions each
+/// increment one write-locked key, so a correct VM commits all `N`
+/// (`workers_done == N`, final value `N`).
 ///
-/// `#[ignore]`d because it currently FAILS on DREAM: under >=2 schedulers
-/// (pinned here via `DREAM_SCHEDULERS=2`) some of the `N` transactions
-/// contending on one write-locked key wedge permanently in the `mnesia_locker`
-/// lock-grant `receive` and never commit, so `workers_done < N` where OTP always
-/// reports `N`. DREAM does not lose updates (the completed transactions are
-/// serialized correctly -- `counter_final == workers_done`), but the wedged ones
-/// never wake.
+/// This previously WEDGED under >=2 schedulers (some transactions never
+/// completed, `workers_done < N`). The 2026-06-29 root-cause investigation found
+/// it was NOT a cross-scheduler wakeup gap -- the bare-`receive` wakeup fires
+/// correctly (pinned by `dreamvm-sched`'s `cross_sched_bare_receive_wakeup` test).
+/// The wedge was steal-on-idle process MIGRATION breaking per-sender-pair message
+/// FIFO: a transaction process migrating between scheduler tables mid-protocol had
+/// its inbound messages split across the old home's forward-on-miss and the new
+/// home's direct route, reordering them and corrupting the `mnesia_locker`/
+/// `mnesia_tm` handshake.
 ///
-/// Root cause is the documented multi-scheduler "proactive wakeup-other poking"
-/// residual (`docs/design/multi-scheduler-runtime.md`): a parked scheduler whose
-/// only blocked work is a bare `receive` (no `after` timer to bound it) misses a
-/// cross-scheduler grant poke. It is a scheduler-layer rework, not a mnesia gap.
-/// See the `## mnesia` backlog section. Un-ignore once that rework lands.
-///
-/// Run manually with: `cargo test -p dreamvm-cli --test dream_mnesia_concurrency_diff
-/// -- --ignored`.
+/// Fixed for v0.6 by the ADR-0022 placement-only bridge: `dreamvm-sched`'s
+/// `steal_enabled` defaults OFF, disabling migration on every path that shares it
+/// (including this `dream escript` path), so the runtime distributes load by
+/// placement and FIFO holds. The proper fix is ADR-0022's decoupled per-process
+/// delivery, after which migration re-enables and stays FIFO-safe. The test is now
+/// part of the battery (no longer `#[ignore]`d).
 #[test]
-#[ignore = "reproduces the cross-scheduler contended-mnesia-transaction wedge; \
-            blocked on the multi-scheduler wakeup rework -- see ## mnesia backlog"]
 fn dream_mnesia_contended_txn_cross_scheduler_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.1");

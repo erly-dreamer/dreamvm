@@ -280,6 +280,21 @@ socket migration (`dreamvm-sched.md`), not the JIT.
   migration-race fix + the migration-FIFO-flush loom harness. The H6
   port-migration follow-on (ports also pin to their owner scheduler until it
   lands). See `multi-scheduler-runtime.md` "After R6".
+  **Migration is DISABLED in v0.6 (ADR-0022 placement-only bridge).**
+  `dreamvm-sched`'s `steal_enabled` defaults OFF because the per-scheduler-inbox
+  delivery transport breaks per-sender-pair message FIFO across a process move
+  (the mnesia contended-transaction wedge, root-caused 2026-06-29 -- see the
+  `## mnesia` section). The proper fix is **ADR-0022's decoupled per-process
+  delivery** (the `Inbox` producer becomes pid-addressable lock-free MPSC; a
+  cross-scheduler send enqueues DIRECTLY into the receiver's `Inbox`, so there is
+  one ordered queue + one consumer and FIFO holds by construction; forward-on-miss
+  + the per-scheduler-inbox delivery drain are removed). Once that lands, migration
+  is ALWAYS FIFO-safe and `steal_enabled` returns to default-ON (and the
+  daemon compute path's `steal_on` returns to `n > 1`). The migration MECHANISM is
+  intact and exercised by its harnesses (`steal_on_idle`, `migration_handoff`,
+  `fairness_redistribution_oracle`) via explicit `set_steal_enabled(true)`; only
+  the production default is off. ADR-0022 is plausibly v0.6-able; the bridge holds
+  v0.6 either way.
 - **Mid-run preemption (JIT only).** The *interpreter* preempts at
   function boundaries (`LatencyPolicy::should_yield(fcalls <= 0)` ->
   `InterpError::Yielded`); the gap is **JIT Tier 1**, which does not
@@ -1515,22 +1530,21 @@ coverage; the explicit v0.6 scope, each driven to a real OTP 29.0.1 differential
   boundary; lock-free concurrent (disjoint-key) transactions. Single-process and
   one-contended-writer surface in `dream_mnesia_advanced_diff` +
   `dream_mnesia_concurrency_diff`.
-  - **OPEN -- contended transactions wedge cross-scheduler.** N transactions
-    serializing on a single write-locked key: under >=2 schedulers some wedge
-    permanently in the `mnesia_locker` lock-grant `receive` and never commit
-    (OTP always completes all N; DREAM completes a non-deterministic subset).
-    DREAM does NOT lose updates -- the completed transactions are serialized
-    correctly (final value == number completed) -- but the wedged ones never
-    wake. This is the bare-`receive` manifestation of the documented
-    multi-scheduler "proactive wakeup-other poking" residual
-    (`docs/design/multi-scheduler-runtime.md`): a parked scheduler whose only
-    blocked work is a bare `receive` (no `after` timer to bound it) misses the
-    cross-scheduler grant poke. Scheduler-layer rework, NOT a mnesia gap.
-    Reproducer: `dream_mnesia_concurrency_diff.rs`'s `#[ignore]`d
-    `dream_mnesia_contended_txn_cross_scheduler_matches_otp` (pinned
-    `DREAM_SCHEDULERS=2`, fails reliably; un-ignore when the rework lands).
-    Elevated severity now that mnesia is v0.6-IN: hot-row / counter transactions
-    are a common drop-in pattern, and release builds default to N=cores.
+  - **Contended transactions -- FIXED for v0.6 via the ADR-0022 bridge.** N
+    transactions serializing on a single write-locked key now commit all N
+    byte-identical to OTP under >=2 schedulers. This previously wedged (a
+    non-deterministic subset never committed; no lost updates, but the wedged
+    ones never progressed). The 2026-06-29 root cause was NOT a cross-scheduler
+    wakeup gap (the bare-`receive` wakeup fires -- pinned by `dreamvm-sched`'s
+    `cross_sched_bare_receive_wakeup`) but steal-on-idle process MIGRATION
+    breaking per-sender-pair message FIFO: a transaction process migrating
+    between scheduler tables mid-protocol had its inbound messages split across
+    the old home's forward-on-miss and the new home's direct route, reordering
+    them and corrupting the locker/tm handshake. The v0.6 fix is the ADR-0022
+    placement-only bridge (`dreamvm-sched` `steal_enabled` defaults OFF ->
+    migration disabled on every shared path including `dream escript`). Now in
+    the battery (un-`#[ignore]`d): `dream_mnesia_concurrency_diff.rs`'s
+    `dream_mnesia_contended_txn_cross_scheduler_matches_otp` (`DREAM_SCHEDULERS=2`).
 - **Distributed:** table replication across a 2-node DREAM cluster
   (`add_table_copy`, `change_config`), `mnesia:wait_for_tables`, and the
   partition/merge path (`set_master_nodes`) at the level the release-handler
@@ -1540,8 +1554,8 @@ coverage; the explicit v0.6 scope, each driven to a real OTP 29.0.1 differential
   contention artifact, not a behaviour gap.
 Deliverable: a dedicated mnesia conformance battery + scope doc. Local-table +
 single-node transaction differential has LANDED (advanced/deep/ops/concurrency
-diff files); owed: the distributed-replication battery + scope doc, and the
-contended-transaction fix (gated on the multi-scheduler wakeup rework above).
+diff files, incl. the contended-transaction case fixed for v0.6 by the ADR-0022
+placement-only bridge); owed: the distributed-replication battery + scope doc.
 
 ## Large-map (HAMT) representation -- v0.6-IN (perf root-cause rule)
 

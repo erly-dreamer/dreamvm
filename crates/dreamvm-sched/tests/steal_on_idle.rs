@@ -104,8 +104,7 @@ fn imbalanced_workload_redistributes_across_idle_siblings() {
     let placement_for_resolver = Arc::clone(&placement);
 
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
-    // Steal-on-idle ENABLED (the production build path): the steal state is wired
-    // onto every scheduler.
+    // The steal state is wired onto every scheduler.
     let set = SchedulerSet::build_with_home_of(
         primary,
         N,
@@ -120,6 +119,12 @@ fn imbalanced_workload_redistributes_across_idle_siblings() {
     assert_eq!(set.len(), N);
 
     let mut schedulers = set.into_schedulers();
+    // Steal-on-idle: opt IN to exercise the migration mechanism. Production
+    // defaults it OFF (ADR 0022 placement-only bridge -- migration is not yet
+    // FIFO-safe), so harnesses that test the mechanism enable it explicitly.
+    for s in schedulers.iter_mut() {
+        s.set_steal_enabled(true);
+    }
 
     // Seed ALL M CPU-bound processes onto scheduler 0 -- the imbalance.
     let seeded = spawn_busy_loops(&mut schedulers[0], M);
