@@ -8899,6 +8899,81 @@ enum MfaDispatchOutcome {
     FallThrough,
 }
 
+// ===========================================================================
+// S7: JIT live-wiring seam -- the `LeafJitHook` inversion-of-control trait.
+//
+// `dreamvm-jit-cranelift` depends on `dreamvm-interp` (it calls `call_function`
+// as its deopt fallback), so the interpreter CANNOT depend on the JIT crate --
+// that is a Cargo dependency cycle. Instead the interpreter defines this trait
+// + a process-wide factory slot; the JIT crate implements the trait; the
+// top-level VM registers the factory at startup. `op_call` consults the
+// per-thread hook before entering a local callee's body: a JIT-compiled leaf is
+// run as a black-box `args -> result` and the interpreter never enters its body.
+// Entirely behind `unsafe-jit` (default OFF) per ADR 0009.
+// ===========================================================================
+
+/// The interpreter's seam to a leaf-function JIT (S7). See the module-level
+/// comment above for why this is an inversion-of-control trait rather than a
+/// direct call into the JIT crate.
+#[cfg(feature = "unsafe-jit")]
+pub trait LeafJitHook: Send {
+    /// Run `(module, func/arity)` as a JIT-compiled leaf over `args`, or return
+    /// `None` if it is not JIT-compilable (or compilation declined) -- in which
+    /// case the interpreter executes the callee normally. The implementation
+    /// owns its cache/compiler behind interior mutability; a Tier-1 leaf is
+    /// side-effect-free, so the only output is the returned `Term` (the callee's
+    /// `x_regs[0]`). A returned `Err` is the callee raising -- propagated as if
+    /// the interpreter had run it.
+    fn try_call(
+        &self,
+        module: &DreamModule,
+        func: &AtomIndex,
+        arity: u32,
+        args: &[Term],
+        bif_table: &dreamvm_bif_erlang::BifTable,
+    ) -> Option<Result<Term, InterpError>>;
+}
+
+#[cfg(feature = "unsafe-jit")]
+type LeafJitFactory = fn() -> Box<dyn LeafJitHook>;
+
+#[cfg(feature = "unsafe-jit")]
+static LEAF_JIT_FACTORY: std::sync::OnceLock<LeafJitFactory> = std::sync::OnceLock::new();
+
+/// Register the process-wide factory that builds a per-thread [`LeafJitHook`].
+/// Called once at VM startup by the top-level crate (which depends on both the
+/// interpreter and the JIT). First registration wins; later calls are ignored.
+#[cfg(feature = "unsafe-jit")]
+pub fn register_leaf_jit_factory(factory: LeafJitFactory) {
+    let _ = LEAF_JIT_FACTORY.set(factory);
+}
+
+#[cfg(feature = "unsafe-jit")]
+thread_local! {
+    /// This scheduler thread's JIT hook, lazily built from the registered
+    /// factory on first use. `None` until a factory is registered (the
+    /// thread-local gives per-scheduler-thread cache ownership for free, with no
+    /// change to the reserved scheduler crate).
+    static LEAF_JIT_HOOK: std::cell::RefCell<Option<Box<dyn LeafJitHook>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` against this thread's leaf-JIT hook, lazily creating it from the
+/// registered factory. `None` when no factory is registered. Re-entrant under a
+/// shared borrow is safe (deopt falls back to `call_function`, and a leaf has no
+/// nested `op_call`, so it cannot recurse into a `borrow_mut`).
+#[cfg(feature = "unsafe-jit")]
+fn with_leaf_jit_hook<R>(f: impl FnOnce(&dyn LeafJitHook) -> R) -> Option<R> {
+    let factory = *LEAF_JIT_FACTORY.get()?;
+    LEAF_JIT_HOOK.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = Some(factory());
+        }
+        let guard = cell.borrow();
+        guard.as_deref().map(f)
+    })
+}
+
 /// One scheduler slot's worth of bytecode dispatch over a single process.
 ///
 /// Borrows the running `ProcessImpl`, the current module, the BIF table, and
@@ -11607,6 +11682,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// call {arity, label}
     /// Opcode helper for [`Instruction::Call`] (extracted iter 42 Stage 2).
+    /// S7: try to satisfy a LOCAL call to `target_ip`/`arity` via the per-thread
+    /// leaf JIT. Returns `Some(result)` only when a hook is registered AND the
+    /// callee compiled as a leaf; otherwise `None` (the interpreter runs it).
+    /// Fail-safe: if the function cannot be identified or the arity disagrees,
+    /// it returns `None`, so a miss is at worst a missed optimisation.
+    #[cfg(feature = "unsafe-jit")]
+    fn try_jit_local_leaf(
+        &self,
+        target_ip: usize,
+        arity: u32,
+    ) -> Option<Result<Term, InterpError>> {
+        let func = self.cur_module.function_at_ip(target_ip)?;
+        if func.arity != arity {
+            return None;
+        }
+        let name = func.name.clone();
+        let args = self.process.x_regs.get(..arity as usize)?;
+        with_leaf_jit_hook(|hook| {
+            hook.try_call(&self.cur_module, &name, arity, args, self.bif_table)
+        })
+        .flatten()
+    }
+
     fn op_call(
         &mut self,
         arity: &u32,
@@ -11615,6 +11713,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let target_ip = resolve_label(&self.cur_module, *label)?;
+
+        // S7: if the local callee is a JIT-compiled leaf, run it as a black-box
+        // `args -> result` and skip the body entirely. A non-tail `call`'s
+        // return point is `ip + 1`, so we write `x_regs[0]` and advance -- no
+        // frame push, no body. Falls through to normal dispatch when there is no
+        // hook registered or the callee is not JIT'd. Leaf = no nested calls, so
+        // there is no return-trace / frame bookkeeping to preserve.
+        #[cfg(feature = "unsafe-jit")]
+        if let Some(result) = self.try_jit_local_leaf(target_ip, *arity) {
+            self.process.x_regs[0] = result?;
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
 
         // O1: local-call trace + call_count/time/memory. Shared with the
         // tail-call form (`op_call_only`). Returns the `{return_trace}` mark
@@ -26617,6 +26728,107 @@ mod tests {
         assert!(
             matches!(err, InterpError::InvalidLabel(_)),
             "expected InvalidLabel, got: {err:?}"
+        );
+    }
+
+    // S7 seam: a registered LeafJitHook intercepts a LOCAL call to a leaf and
+    // supplies the result; the interpreter never enters the callee's body.
+    #[cfg(feature = "unsafe-jit")]
+    struct InterceptS7LeafMock;
+    #[cfg(feature = "unsafe-jit")]
+    impl LeafJitHook for InterceptS7LeafMock {
+        fn try_call(
+            &self,
+            _module: &DreamModule,
+            func: &AtomIndex,
+            arity: u32,
+            _args: &[Term],
+            _bif_table: &BifTable,
+        ) -> Option<Result<Term, InterpError>> {
+            // Intercept only the uniquely-named test leaf; return None for
+            // everything else so the registered factory is harmless to the rest
+            // of the suite (it is process-wide + first-wins).
+            if arity == 1 && func.atom().as_str() == "s7_leaf" {
+                Some(Ok(Term::int(999)))
+            } else {
+                None
+            }
+        }
+    }
+    #[cfg(feature = "unsafe-jit")]
+    fn s7_mock_factory() -> Box<dyn LeafJitHook> {
+        Box::new(InterceptS7LeafMock)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn s7_op_call_routes_a_local_leaf_through_the_jit_hook() {
+        register_leaf_jit_factory(s7_mock_factory);
+        let atom_table = make_atom_table();
+        let modname = atom_table.intern("test").unwrap();
+        let main = atom_table.intern("s7_main").unwrap();
+        let leaf = atom_table.intern("s7_leaf").unwrap();
+
+        // main/0: x0 = 0; call s7_leaf/1 (return to the Return); return x0.
+        // s7_leaf/1's REAL body returns 7 -- so a result of 999 PROVES the hook
+        // intercepted the call and the body never ran.
+        let instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: modname.clone(),
+                function: main.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Move {
+                src: Operand::Literal(Term::int(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Call {
+                arity: 1,
+                label: Label(4),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 3 },
+            Instruction::FuncInfo {
+                module: modname.clone(),
+                function: leaf.clone(),
+                arity: 1,
+            },
+            Instruction::Label { n: 4 },
+            Instruction::Move {
+                src: Operand::Literal(Term::int(7)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        label_offsets.insert(Label(1), 0);
+        label_offsets.insert(Label(2), 2);
+        label_offsets.insert(Label(3), 6);
+        label_offsets.insert(Label(4), 8);
+        let functions = vec![
+            dreamvm_ir::FunctionIr {
+                name: main,
+                arity: 0,
+                entry: Label(2),
+            },
+            dreamvm_ir::FunctionIr {
+                name: leaf,
+                arity: 1,
+                entry: Label(4),
+            },
+        ];
+        let module = DreamModule::with_defaults(modname, functions, instrs, label_offsets);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.ip = 3; // main's Move (after L1/FuncInfo/L2)
+        let result = run(&mut process, &module, &bif_table, None)
+            .expect("run must succeed with the hook intercepting s7_leaf/1");
+        assert_eq!(
+            result,
+            Term::int(999),
+            "the JIT hook must intercept s7_leaf/1 (its real body returns 7)"
         );
     }
 

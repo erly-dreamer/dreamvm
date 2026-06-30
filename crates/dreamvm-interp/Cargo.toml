@@ -12,6 +12,13 @@ unsafe-arena = [
     "dreamvm-bif-erlang/unsafe-arena",
     "dreamvm-mailbox/unsafe-arena",
 ]
+# S7 JIT live-wiring SEAM (ADR 0009; default OFF). Compiles the `LeafJitHook`
+# inversion-of-control trait + the per-thread hook + the factory slot + the
+# `op_call` interception. NO new dependency -- the seam is self-contained;
+# `dreamvm-jit-cranelift` (which depends on THIS crate) implements the trait and
+# the top-level `dreamvm` crate registers the factory, breaking the cycle. The
+# default build sees none of this.
+unsafe-jit = []
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
