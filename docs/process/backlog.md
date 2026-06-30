@@ -744,6 +744,24 @@ remaining work items.
     L2659 would hit residual (a). (`-detached` flag rejection was FIXED earlier:
     `check_compat_flag_support` now classifies it `Passthrough` via
     `erl_shim_wants_shell`, mirroring `-nohup`/`-no_epmd`.)
+    (d) **Elixir launcher dist flags -- DONE 2026-06-30 (elixir-dist-flags lane).**
+    `dream elixir/iex --name X --cookie C` gave `nonode@nohost` (OTP gives a
+    distributed node) -- `main.rs::elixir_erl_flags` dumped ALL user args after
+    `-extra`, so OTP `bin/elixir`'s dist switches reached the `:elixir` CLI as plain
+    (ignored) args instead of being translated to erl flags BEFORE `-extra`. FIX
+    (dreamvm-cli only): ported `bin/elixir`'s parse loop
+    (`parse_elixir_launcher_args` -> erl-pre / elixir-post / iex-mode, verified
+    switch-for-switch vs `ELIXIR_CLI_DRY_RUN=1`): `--name`/`--sname` -> `-name`/
+    `-sname`, `--cookie` -> `-setcookie`, `--erl "SW"` -> spliced, `--erl-config`/
+    `--vm-args`/`--boot`/`--boot-var`/`--hidden`/`--logger-*-reports` translated, all
+    BEFORE `-extra`; `-pa`/`-pz`/`-e`/`--no-halt`/`+iex` stay AFTER (Elixir-side); the
+    injected `-boot no_dot_erlang` yields to a user `-boot`. `mix --name` correctly
+    NOT distributed (`-S` terminates parsing, matching OTP `bin/mix`); the distributed
+    path is `elixir -S mix --name`. Verified: my own `dream elixir --name` ->
+    alive=true node=elx@127.0.0.1, `iex --sname` -> alive=true; diff test 4/0
+    (failing-first proven); gate + workspace 630/0. FOLLOW-ON (separate lane):
+    `$ELIXIR_ERL_OPTIONS` env-var splice not yet honored (bin/elixir splices it before
+    `$ERL`); not a dist-flag blocker.
     - **`erlang:port_close/1` link-exit -- FIXED 2026-06-29.** OTP's
       `erts_port_exit(BIF_P, 0, ...)` terminates the port with reason `normal`
       and propagates it over the open-time atomic owner<->port link; a trapping
