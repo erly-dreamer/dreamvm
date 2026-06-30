@@ -535,6 +535,11 @@ enum NetKernelRequest {
     /// routes `monitor_nodes` through the emulator process flag; the host form
     /// is DREAM's substrate-side subscription -- the C11 capability.)
     MonitorNodes { flag: bool },
+    /// `{is_auth, _Node}` -> `yes` (`net_kernel.erl:1229`). This is the call
+    /// `net_adm:ping/1` makes: `gen:call({net_kernel, Node}, '$gen_call',
+    /// {is_auth, FromNode})` and matches `yes -> pong; _ -> pang`. A connected
+    /// node always answers `yes` (OTP ignores the node argument).
+    IsAuth,
 }
 
 impl NetKernelRequest {
@@ -564,6 +569,10 @@ impl NetKernelRequest {
                         let flag = bool_of(&elems[1])?;
                         Some(NetKernelRequest::MonitorNodes { flag })
                     }
+                    // `{is_auth, _Node}` -- the auth probe `net_adm:ping/1`
+                    // sends. The node argument is ignored (OTP always answers
+                    // `yes` for a connected node).
+                    ("is_auth", 2) => Some(NetKernelRequest::IsAuth),
                     _ => None,
                 }
             }
@@ -613,6 +622,8 @@ fn serve(
             }
             atom("ok")
         }
+        // net_kernel.erl:1229 -- handle_call({is_auth, _Node}, ...) -> yes.
+        NetKernelRequest::IsAuth => atom("yes"),
     }
 }
 

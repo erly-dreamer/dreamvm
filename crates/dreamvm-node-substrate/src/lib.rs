@@ -242,10 +242,11 @@ impl DreamSubstrateTx {
     ///   alias tag as the first element), matching the OTP 24+ caller's
     ///   `receive {[alias | Mref], Reply}`.
     ///
-    /// In DREAM both forms deliver to a *local* mailbox (the caller is
-    /// DREAM-local): there is no dist transport, no peer node, no `Trap`. The
-    /// alias tag is preserved verbatim because the caller pattern-matches the
-    /// whole `[alias | Mref]` cons, not the bare ref.
+    /// The built term is identical whether the caller is local or remote; only
+    /// the *delivery* differs (see [`Self::reply_gen_call`]): a local caller
+    /// gets a direct mailbox enqueue, a remote caller gets the same term routed
+    /// back over dist. The alias tag is preserved verbatim because the caller
+    /// pattern-matches the whole `[alias | Mref]` cons, not the bare ref.
     fn build_gen_reply(tag: &GenCallTag, reply: DreamTerm) -> DreamTerm {
         match tag {
             GenCallTag::Mref(mref) => {
@@ -473,8 +474,38 @@ impl NodeSubstrate for DreamSubstrateTx {
     ) -> Result<(), Self::Error> {
         let reply = self.to_dream(&reply)?;
         let msg = Self::build_gen_reply(&envelope.tag, reply);
-        self.push(HostOp::Reply {
-            to: envelope.from_pid.clone(),
+
+        // A LOCAL caller is a direct mailbox enqueue (the `gen_server:call` from
+        // a DREAM-local process). A REMOTE caller -- an inbound `'$gen_call'`
+        // that arrived over distribution (e.g. an OTP peer's `net_adm:ping`
+        // doing `gen:call({net_kernel, DreamNode}, ...)`) -- cannot be answered
+        // with a local `ProcessTable::send`: the reply has to ride dist back to
+        // the caller's node, or the caller's `receive {Tag, Reply}` hangs
+        // forever. Route it onto the same `HostOp::Send` path the daemon flushes,
+        // mirroring OTP `gen:reply/2` (`lib/stdlib/src/gen.erl`):
+        //   - an alias tag `[alias | Mref]` -> `Alias ! {Tag, Reply}`, which over
+        //     dist is `DOP_ALIAS_SEND` to the Mref alias on the caller's node;
+        //   - a bare `Mref` tag -> `To ! {Tag, Reply}`, i.e. `DOP_SEND` to the
+        //     caller pid.
+        if self.is_local_pid(&envelope.from_pid) {
+            return self.push(HostOp::Reply {
+                to: envelope.from_pid.clone(),
+                msg,
+            });
+        }
+
+        let dest = match &envelope.tag {
+            // The Mref was minted (and the alias registered) on the caller's
+            // node, so `mref.node()` names the peer the daemon dials.
+            GenCallTag::Alias(mref) => SendDest::AliasRef {
+                peer_node: mref.node().clone(),
+                alias_ref: mref.clone(),
+            },
+            GenCallTag::Mref(_) => SendDest::RemotePid(envelope.from_pid.clone()),
+        };
+        self.push(HostOp::Send {
+            from: self.send_from(),
+            dest,
             msg,
         })
     }

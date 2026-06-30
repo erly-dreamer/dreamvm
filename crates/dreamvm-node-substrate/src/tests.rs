@@ -146,6 +146,87 @@ fn reply_gen_call_alias_builds_improper_list_tag() {
     );
 }
 
+/// A pid on a DIFFERENT node -- a remote `'$gen_call'` caller (e.g. an OTP
+/// peer's `net_adm:ping` reaching the native `net_kernel` host over dist).
+fn remote_pid(id: u32) -> Pid {
+    Pid::new(atom("peer@host"), id, 0, 0)
+}
+
+/// A ref minted on a different node -- the alias an OTP 24+ remote `gen:call`
+/// registers; `ref.node()` names the peer the reply dials.
+fn remote_ref(id: u32) -> Ref {
+    Ref::new(atom("peer@host"), 0, &[id, 0, 0]).expect("valid ref")
+}
+
+#[test]
+fn reply_gen_call_remote_alias_routes_over_dist_as_alias_send() {
+    // A REMOTE caller cannot be answered with a local mailbox enqueue: the
+    // reply must ride dist back. For an OTP 24+ alias tag, that is a
+    // DOP_ALIAS_SEND to the Mref alias on the caller's node (OTP gen:reply/2).
+    // Without this, an inbound `net_adm:ping` to the native net_kernel host
+    // hangs forever (the bug this lane fixes).
+    let (mut sub, rx) = substrate();
+    let mref = remote_ref(42);
+    let envelope = GenCallEnvelope {
+        from_pid: remote_pid(7),
+        tag: GenCallTag::Alias(mref.clone()),
+        request: EtfTerm::Tuple(vec![
+            EtfTerm::Atom(atom("is_auth")),
+            EtfTerm::Atom(atom("n")),
+        ]),
+    };
+
+    sub.reply_gen_call(&envelope, EtfTerm::Atom(atom("yes")))
+        .expect("reply queues");
+
+    match rx.try_recv().expect("a HostOp was pushed") {
+        HostOp::Send {
+            dest:
+                SendDest::AliasRef {
+                    peer_node,
+                    alias_ref,
+                },
+            ..
+        } => {
+            assert_eq!(
+                peer_node,
+                atom("peer@host"),
+                "alias send targets the peer node"
+            );
+            assert_eq!(alias_ref, mref, "alias is the gen:call Mref");
+        }
+        other => panic!("expected HostOp::Send AliasRef for a remote alias caller, got {other:?}"),
+    }
+}
+
+#[test]
+fn reply_gen_call_remote_mref_routes_over_dist_as_remote_pid_send() {
+    // A remote caller with a bare-Mref tag (the pre-alias gen:call shape) gets
+    // a DOP_SEND to the caller pid carrying `{Mref, Reply}` (OTP gen:reply/2's
+    // `To ! {Tag, Reply}`).
+    let (mut sub, rx) = substrate();
+    let caller = remote_pid(9);
+    let envelope = GenCallEnvelope {
+        from_pid: caller.clone(),
+        tag: GenCallTag::Mref(remote_ref(99)),
+        request: EtfTerm::Atom(atom("nodename")),
+    };
+
+    sub.reply_gen_call(&envelope, EtfTerm::Atom(atom("dream@host")))
+        .expect("reply queues");
+
+    match rx.try_recv().expect("a HostOp was pushed") {
+        HostOp::Send {
+            dest: SendDest::RemotePid(p),
+            ..
+        } => assert_eq!(
+            p, caller,
+            "remote-mref reply targets the caller pid over dist"
+        ),
+        other => panic!("expected HostOp::Send RemotePid for a remote mref caller, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // the channel push contract
 // ---------------------------------------------------------------------------
