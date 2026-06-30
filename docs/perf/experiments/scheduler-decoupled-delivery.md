@@ -73,12 +73,28 @@ prerequisite enabler for it.
    short-circuits with no lock). Standalone-tested (6 tests). NOT yet wired into
    spawn/exit/send -- that lands WITH the sub-chunk-3 reroute so writes + reads
    arrive together (no dead writes).
-3. **(M) NEXT -- the live-path reroute.** Wire the directory (set at
-   spawn/`install_migrated`, remove at exit, gated on N>1) + reroute the send path
-   (`table.rs:2119`, `drain.rs:944-1112`):
-   cross-scheduler arm enqueues directly into the receiver's producer + pokes via
-   the existing `wake_home`; delete the FIFO-sensitive Send/signal arms from the
-   per-scheduler-inbox drain.
+3. **Part A (directory population) DONE 2026-06-30; Part B (send reroute) NEXT.**
+   - **Part A (write-only, safe in isolation -- nothing reads the directory yet,
+     so zero delivery/FIFO impact).** `ProcessTable` holds an
+     `Option<Arc<InboxDirectory>>` (`install_inbox_directory`, mirroring
+     `install_cross_sched_outbox`; `None` at +S1) and maintains it across the
+     lifecycle: `spawn_impl` + `install_migrated` publish the resident process's
+     `inbox.producer()` (idempotent re-set on migration); `exit_process` +
+     `remove_process_halted` scrub it in the SAME path that removes the `Process`
+     (the temporary monitor/observer remove+reinsert dances are deliberately NOT
+     hooked, so the directory tracks exactly the live set). N=1 byte-identical
+     (every set/remove is a `None`-guarded no-op). 2 tests: the directory's handle
+     IS the resident process's own producer (`Arc::ptr_eq`) + staging through it
+     reaches the live inbox after `ingest`; the +S1 no-directory path is a no-op.
+     Full crate 175/0 + clippy green.
+   - **Part B (the FIFO-critical reroute) NEXT.** Reroute the cross-scheduler send
+     arm (`table.rs:2119`, `drain.rs:944-1112`): resolve the receiver's producer
+     via the directory + stage DIRECTLY into it + poke via the existing
+     `wake_home`; delete the FIFO-sensitive Send/signal arms from the
+     per-scheduler-inbox drain. This changes LIVE N>1 delivery; its correctness is
+     a multi-daemon TIMING property (per-sender FIFO across migration), so it is
+     gated on the mnesia contended-txn reproducer (S=2,4) + the acceptance suite +
+     criterion -- a unit test cannot catch a cross-scheduler FIFO race.
 4. **(M, mostly deletion)** strip the second delivery path (forward-on-miss
    `drain.rs:819-849`, `pending_migration_arrivals`, override-publish-for-delivery).
 5. **(S)** two semantic touches: `Demonitor` -> queued `Signal::Demonitor`;
