@@ -268,3 +268,45 @@ fn iex_sname_flag_starts_distributed_node() {
         "`iex --sname` must distribute too; got {line:?}\nstderr:\n{stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Case 5: `$ELIXIR_ERL_OPTIONS` is spliced into the erl args (before
+// `-s elixir start_cli`), so an env-supplied `-name` distributes the node --
+// the `bin/elixir` env-splice contract.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_erl_options_env_is_spliced_into_erl_flags() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    // No `--name` on the CLI; the node name comes ONLY from $ELIXIR_ERL_OPTIONS.
+    let node = "dreamelxenv@127.0.0.1";
+    let mut cmd = Command::new(dream_bin());
+    cmd.arg("elixir")
+        .args(["--cookie", "dreamck", "-e", DIST_EVAL])
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .env("ELIXIR_ERL_OPTIONS", format!("-name {node}"));
+    let run = run_bounded(cmd, Duration::from_secs(40));
+    assert!(
+        !run.timed_out,
+        "dream elixir with $ELIXIR_ERL_OPTIONS timed out; stderr:\n{}",
+        run.stderr
+    );
+    let line = dist_line(&run.stdout).unwrap_or_else(|| {
+        panic!(
+            "no DIST line in stdout.\nstdout:\n{}\nstderr:\n{}",
+            run.stdout, run.stderr
+        )
+    });
+    assert_eq!(
+        line,
+        format!("DIST alive=true node={node}"),
+        "$ELIXIR_ERL_OPTIONS=`-name ..` must be spliced into the erl args so the \
+         node distributes (bin/elixir env-splice contract).\nstderr:\n{}",
+        run.stderr
+    );
+}

@@ -604,6 +604,11 @@ fn assemble_elixir_launcher(user_args: Vec<String>) -> Vec<String> {
         flags.push("no_dot_erlang".to_string());
     }
     flags.extend(elixir_root_flags());
+    // `bin/elixir` splices `$ELIXIR_ERL_OPTIONS` into the erl args right after the
+    // `-pa <ebin>` prefix and BEFORE `-s elixir start_cli` (the arg-derived dist
+    // flags in `erl_pre` land AFTER `start_cli`). Verified against the launcher's
+    // `ELIXIR_CLI_DRY_RUN=1` output. Whitespace-split, like the `--erl` switch.
+    flags.extend(elixir_erl_options_env());
     if !parsed.iex_mode {
         flags.push("-s".to_string());
         flags.push("elixir".to_string());
@@ -613,6 +618,19 @@ fn assemble_elixir_launcher(user_args: Vec<String>) -> Vec<String> {
     flags.push("-extra".to_string());
     flags.extend(parsed.elixir_post);
     flags
+}
+
+/// The `$ELIXIR_ERL_OPTIONS` env var, whitespace-split into erl flag tokens (the
+/// real `bin/elixir` splices it into the emulator args verbatim). Empty/unset ->
+/// no tokens. Mirrors the `--erl` switch's whitespace splitting; a value needing
+/// embedded whitespace in a single token is not supported (neither does the
+/// shell-word case arise in practice for emulator flags).
+fn elixir_erl_options_env() -> Vec<String> {
+    std::env::var("ELIXIR_ERL_OPTIONS")
+        .ok()
+        .into_iter()
+        .flat_map(|v| v.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .collect()
 }
 
 /// Shared `-elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin` prefix for the
