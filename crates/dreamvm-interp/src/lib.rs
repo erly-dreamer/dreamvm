@@ -6599,7 +6599,7 @@ fn maybe_arm_halt_drain(
             // `halt_cell` (run loop) is already first-writer-wins for the
             // cross-scheduler case; this is the same rule at the per-process
             // arming site. See the residual note in
-            // `docs/process/escript-verify-investigation.md` on the
+            // the escript-verify investigation (git history) on the
             // run-past-halt divergence the drain design still carries.
             if req.is_none() {
                 *req = Some(code);
@@ -34681,7 +34681,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // code:ensure_modules_loaded/1 -- plural list form (escript/io_lib unblock).
     //
-    // B2 from docs/process/escript-verify-investigation.md: io_lib:format/2
+    // B2 (escript-verify io_lib:format/2 finding):
     // calls `code:ensure_modules_loaded([io_lib_format, io_lib_pretty, string,
     // unicode])` on every invocation.  Without this intercept the call falls
     // through to code.beam which tries to contact the code_server gen_server

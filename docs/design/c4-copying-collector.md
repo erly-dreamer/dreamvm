@@ -4071,8 +4071,7 @@ base), so the soak tree is strictly cleaner than C15's. `just gate` green; the
 `--no-default-features` flip-OFF differential build is intact. The 12 ignored are
 environment / known-issue self-skips unrelated to the flip (PLT-dependent
 dialyzer, prebuilt Elixir IO, live-cluster harness, the deferred-GC
-`garbage_collect/0` item, etc.). Full numbers + flip-sensitive site list in
-`docs/process/c4-flip-on-workspace-soak-2026-06-14.md`.
+`garbage_collect/0` item, etc.). Full numbers + flip-sensitive site list are in git history (the 2026-06-14 workspace soak).
 
 **Verdict: the shipped default-ON C4 copying-collector flip is COMPREHENSIVELY
 SOUND across the workspace.**

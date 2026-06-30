@@ -106,9 +106,7 @@ wrapper) is the shape.
 
 ### `file_server_2` host seam -- DECIDED (2026-06-12)
 
-The `erly-file-host` open question (plan.md) is settled, BUT a
-2026-06-12 build investigation (`docs/process/file-server-2-host-investigation.md`)
-CORRECTED the original "near-zero-cost `SupervisedFileHost` clone" framing.
+The `erly-file-host` open question (plan.md) is settled, BUT a 2026-06-12 build investigation CORRECTED the original "near-zero-cost `SupervisedFileHost` clone" framing.
 The erly side is consumable (`erly-file-host-tokio::FileHost::with_substrate`
 + `handle_mailbox_event` decode the full `file_server_2` request set and
 reply via `NodeSubstrate::reply_gen_call` -- erly held up ADR-0034); the

@@ -14,8 +14,7 @@ net_kernel, erpc, file) target instead of a concrete erly node (erly ADR
 (DREAM)" as a target implementor. DREAM's half -- a `NodeSubstrate` impl
 over its `ProcessTable` -- was never built.
 
-A 2026-06-12 build investigation
-(`docs/process/file-server-2-host-investigation.md`) hit this gap head-on
+A 2026-06-12 build investigation hit this gap head-on
 trying to register `file_server_2` (erly's `FileHost`). The findings:
 
 - No DREAM `NodeSubstrate` impl exists; pg only *looks* like a precedent.
@@ -211,7 +210,6 @@ section. This amendment is the binding record.
 
 - `docs/design/node-substrate-over-process-table.md` -- the full design
   (this ADR is the core commitment).
-- `docs/process/file-server-2-host-investigation.md` -- the gap analysis.
 - `docs/crates/dreamvm-node-substrate.md` -- the pre-existing scope doc.
 - ADR 0011 (north star), ADR 0014 (multi-scheduler runtime: per-scheduler
   lock-free `ProcessTable`), ADR 0004 (identity types), ADR 0008

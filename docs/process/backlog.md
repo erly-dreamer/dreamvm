@@ -1805,9 +1805,7 @@ perf-rig work that still gates CONTINGENT triggers:
   headless browser; cross-node fan-out/presence is measured single-node only.
   Each is a rig-extension, not a Gate-2 lever. (The Tracker `down_replicas/1`
   heartbeat crash that previously blocked presence churn was the cross-module
-  HO-BIF tail-call dispatch bug, fixed 2026-06-14 -- see
-  `docs/process/tracker-presence-investigation-2026-06-14.md`; guarded by the
-  `cross_module_ho_fun` regression test.)
+  HO-BIF tail-call dispatch bug, fixed 2026-06-14, guarded by the `cross_module_ho_fun` regression test.)
 
 ---
 
@@ -1989,9 +1987,7 @@ not a dialyzer-specific fix.
 
 ## 10. Common Test empirical
 Run a real OTP application's `common_test` suite via `ct_run`
-against DREAM. Empirical investigation landed
-(`docs/process/ct-run-empirical-investigation.md`, archaeology;
-superseded by `docs/design/ct-run-compat.md`).
+against DREAM. Empirical investigation landed (archaeology; superseded by `docs/design/ct-run-compat.md`).
 
 Remaining forward work:
 - **DT-CT-5**: runtime suite compile (shares `compile:file` prereq with typer

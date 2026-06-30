@@ -192,8 +192,7 @@ OTP's `erl_compile.beam`.
      first-writer-wins on the per-process halt arming (the VM-global `halt_cell`
      was already first-writer-wins) makes the observable exit code match OTP.
      Residual: the run-past-halt itself (a script that prints after `halt`)
-     remains a documented drain-design divergence -- see
-     `docs/process/escript-verify-investigation.md`.
+     remains a documented drain-design divergence (CB-2; exit code faithful via first-writer-wins).
 
   And one shared launcher fix: **OTP-tool launcher quiet mode**
   (`daemon_cmd.rs::QUIET_LAUNCHER` / `notes_quiet`). `escript`/`erlc`/`erl`

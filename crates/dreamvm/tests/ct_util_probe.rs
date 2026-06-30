@@ -23,7 +23,7 @@
 //!
 //! ## Investigation reference
 //!
-//! `docs/process/ct-run-empirical-investigation.md`
+//! `docs/design/ct-run-compat.md`
 //!
 //! ## Skips cleanly when OTP 29.0.1 is not installed
 //!
@@ -159,7 +159,7 @@ fn ct_run_b1_b4_bif_probe() {
              / B4 io:format/3+prim_file / ct_logs:log_timestamp/1 smoke\n\
              First failure:\n  {e}\n\n\
              Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace.\n\
-             See docs/process/ct-run-empirical-investigation.md for blocker history."
+             See docs/design/ct-run-compat.md (ct-run blocker history in git)."
         );
     }
 }

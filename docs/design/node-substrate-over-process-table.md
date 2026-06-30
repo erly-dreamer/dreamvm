@@ -27,8 +27,7 @@ The concrete design for DREAM's implementation of erly's
 `ProcessTable`. It is the seam that lets an erly OTP-service host
 (starting with `erly-file-host`'s `file_server_2`) register as a named
 DREAM process and **synchronously reply** to a DREAM BEAM caller's
-`gen_server:call` -- the exact gap the build investigation
-(`docs/process/file-server-2-host-investigation.md`) isolated.
+`gen_server:call` -- the exact gap the Chain-A build investigation isolated.
 
 It is also DREAM's north-star convergence seam (ADR 0011 /
 `docs/stewardship/erly-boundary.md`): the same impl that serves

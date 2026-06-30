@@ -465,8 +465,7 @@ hand-authored term literals.
     `exit({'unexpected command in bootfile', What})`. The old "mnesia +
     others currently fail" note conflated *application-start* interp/BIF
     bugs (`erlang:setelement/3`, `caller_y_top`, the `ets:foldl`
-    HO-BIF frame -- all since fixed, see
-    `docs/process/mnesia-smoke-investigation.md`) with boot-instruction
+    HO-BIF frame -- all since fixed) with boot-instruction
     coverage; the instruction set itself was never the gap.
   - *`beam_lib:chunks/2` streaming-file reads:* proven by
     `crates/dreamvm/tests/beam_lib_chunks_probe.rs`. The filename-input

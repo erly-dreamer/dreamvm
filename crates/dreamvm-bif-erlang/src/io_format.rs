@@ -4407,7 +4407,7 @@ mod get_line_get_chars_tests {
 // prim_file fd routing tests (B4)
 // ---------------------------------------------------------------------------
 //
-// B4 from ct-run-empirical-investigation.md: io:format/3 with a
+// B4 (ct-run io:format/3 finding): io:format/3 with a
 // `{file_descriptor, prim_file, _}` device argument was silently routing to
 // stdout. classify_device now detects the prim_file fd shape and produces
 // Device::PrimFileFd; format_and_write routes the formatted output through
