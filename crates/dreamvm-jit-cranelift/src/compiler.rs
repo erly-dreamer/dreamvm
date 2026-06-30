@@ -64,9 +64,11 @@ use dreamvm_term::{AtomIndex, Term};
 use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK};
 use crate::shims::{
     shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_is_atom, shim_is_binary,
-    shim_is_eq_exact, shim_is_float, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt,
-    shim_is_map, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_tuple,
-    shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_select_val,
+    shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
+    shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map, shim_is_nil,
+    shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_reference,
+    shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
+    shim_select_val,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -265,6 +267,11 @@ impl JitCompiler {
         jit_builder.symbol("shim_is_float", shim_is_float as *const u8);
         jit_builder.symbol("shim_is_number", shim_is_number as *const u8);
         jit_builder.symbol("shim_is_binary", shim_is_binary as *const u8);
+        jit_builder.symbol("shim_is_reference", shim_is_reference as *const u8);
+        jit_builder.symbol("shim_is_port", shim_is_port as *const u8);
+        jit_builder.symbol("shim_is_function", shim_is_function as *const u8);
+        jit_builder.symbol("shim_is_boolean", shim_is_boolean as *const u8);
+        jit_builder.symbol("shim_is_bitstring", shim_is_bitstring as *const u8);
         jit_builder.symbol("shim_select_val", shim_select_val as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
@@ -481,6 +488,11 @@ fn compile_one(
         is_float: declare_shim(jit_module, "shim_is_float", &sig)?,
         is_number: declare_shim(jit_module, "shim_is_number", &sig)?,
         is_binary: declare_shim(jit_module, "shim_is_binary", &sig)?,
+        is_reference: declare_shim(jit_module, "shim_is_reference", &sig)?,
+        is_port: declare_shim(jit_module, "shim_is_port", &sig)?,
+        is_function: declare_shim(jit_module, "shim_is_function", &sig)?,
+        is_boolean: declare_shim(jit_module, "shim_is_boolean", &sig)?,
+        is_bitstring: declare_shim(jit_module, "shim_is_bitstring", &sig)?,
         select_val: declare_shim(jit_module, "shim_select_val", &sig)?,
     };
 
@@ -918,7 +930,12 @@ fn compile_one(
             | Instruction::IsMap { fail, src }
             | Instruction::IsFloat { fail, src }
             | Instruction::IsNumber { fail, src }
-            | Instruction::IsBinary { fail, src } => {
+            | Instruction::IsBinary { fail, src }
+            | Instruction::IsReference { fail, src }
+            | Instruction::IsPort { fail, src }
+            | Instruction::IsFunction { fail, src }
+            | Instruction::IsBoolean { fail, src }
+            | Instruction::IsBitstring { fail, src } => {
                 if block_terminated {
                     continue;
                 }
@@ -932,8 +949,13 @@ fn compile_one(
                     Instruction::IsFloat { .. } => shim_ids.is_float,
                     Instruction::IsNumber { .. } => shim_ids.is_number,
                     Instruction::IsBinary { .. } => shim_ids.is_binary,
-                    // The outer pattern restricts `instr` to exactly the nine
-                    // variants above; no other case is reachable.
+                    Instruction::IsReference { .. } => shim_ids.is_reference,
+                    Instruction::IsPort { .. } => shim_ids.is_port,
+                    Instruction::IsFunction { .. } => shim_ids.is_function,
+                    Instruction::IsBoolean { .. } => shim_ids.is_boolean,
+                    Instruction::IsBitstring { .. } => shim_ids.is_bitstring,
+                    // The outer pattern restricts `instr` to exactly the
+                    // type-test variants above; no other case is reachable.
                     _ => unreachable!("type-test arm reached with non-type-test instruction"),
                 };
                 let e = encode_cmp_operand(&mut state, src);
@@ -1116,6 +1138,11 @@ struct ShimIds {
     is_float: FuncId,
     is_number: FuncId,
     is_binary: FuncId,
+    is_reference: FuncId,
+    is_port: FuncId,
+    is_function: FuncId,
+    is_boolean: FuncId,
+    is_bitstring: FuncId,
     select_val: FuncId,
 }
 
@@ -1487,6 +1514,33 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         }
         Instruction::IsBinary { src, .. } => {
             if is_y_reg(src) { Some("IsBinary-YReg") } else { None }
+        }
+        Instruction::IsReference { src, .. } => {
+            if is_y_reg(src) {
+                Some("IsReference-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::IsPort { src, .. } => {
+            if is_y_reg(src) { Some("IsPort-YReg") } else { None }
+        }
+        Instruction::IsFunction { src, .. } => {
+            if is_y_reg(src) {
+                Some("IsFunction-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::IsBoolean { src, .. } => {
+            if is_y_reg(src) { Some("IsBoolean-YReg") } else { None }
+        }
+        Instruction::IsBitstring { src, .. } => {
+            if is_y_reg(src) {
+                Some("IsBitstring-YReg")
+            } else {
+                None
+            }
         }
 
         // --- SelectVal: deopt if src is a Y-register ---

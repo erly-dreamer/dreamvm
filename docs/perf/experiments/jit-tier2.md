@@ -8,7 +8,8 @@
   cross-instruction optimization.
 - **Branch**: `perf/jit-tier2` (sub-chunks stack off it; nothing merges to main
   until the trigger holds + a re-measure confirms the gap is in template reach)
-- **Status**: idea -- **the trigger is now effectively armed for the app classes**
+- **Status**: BUILD STARTED. **S0 DONE 2026-06-30** (the leaf type-test cohort
+  widening); S1-S7 remain. The trigger is effectively armed for the app classes.
 
 ## Current state
 
@@ -40,8 +41,19 @@ documented microbench floor, report-only, never a gate.
 
 ## Sub-chunks (ordered; readiness S0-S3 precede specialization S4-S7)
 
-- **S0 (S)** widen the leaf opcode set (cheap type-test cohorts: IsReference/
-  IsPort/IsFunction/IsBitstring/IsBoolean + TestArity/SelectTupleArity).
+- **S0 (S) DONE 2026-06-30.** Widened the leaf type-test cohort with 5 new
+  single-operand predicates -- `IsReference` (incl `Resource`), `IsPort`,
+  `IsFunction`, `IsBoolean` (the atom-name `true`/`false` test), `IsBitstring`
+  (the `Binary | BitBinary` superset) -- each a shim mirroring the interpreter's
+  `dispatch::guards::is_*` exactly, wired through the existing cohort codegen +
+  pre-scan (Y-reg-only deopt). 5 equivalence tests pass the REAL JIT-vs-interp
+  differential under `--features unsafe-jit` (22/22 suite); default build +
+  clippy green both feature states. Behind `unsafe-jit` (default OFF), on
+  `perf/jit-tier2` -- cannot regress the shipped build. **S0b follow-on** (not
+  single-operand booleans, sized separately): `IsFunction2` (carries arity),
+  `TestArity`, `SelectTupleArity`; plus a fun/Resource positive-case builder for
+  the `is_function`/`is_reference` pass paths (negatives + interp-equivalence
+  cover them today).
   **Sizing (crate read 2026-06-30, ready to start):** the single-operand
   type-test cohort is already a clean template -- `IsNil`/`IsList`/`IsTuple`/
   `IsMap`/`IsFloat`/`IsPid` codegen identically (encode src operand -> call the

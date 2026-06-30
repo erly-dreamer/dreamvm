@@ -758,6 +758,142 @@ fn is_binary_equivalence() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// IsReference / IsPort / IsFunction / IsBoolean / IsBitstring -- the S0 cohort
+// (JIT Tier-2 readiness: widen the leaf type-test set). Each shim mirrors the
+// interpreter's `dispatch::guards::is_*` exactly, so JIT == interp is the oracle.
+// ---------------------------------------------------------------------------
+
+fn ref_term() -> Term {
+    let node = erly_symbols::Atom::known("nonode@nohost");
+    Term::reference(dreamvm_term::Ref(
+        erly_symbols::Ref::new(node, 0, &[7]).expect("valid ref"),
+    ))
+}
+
+fn port_term() -> Term {
+    let node = erly_symbols::Atom::known("nonode@nohost");
+    Term::port(dreamvm_term::Port(erly_symbols::Port::new(node, 99, 5)))
+}
+
+#[test]
+fn is_reference_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isref_mod",
+        "isref_fn",
+        |fail| Instruction::IsReference {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (ref_term(), true),
+            (Term::int(7), false),
+            (atom_term(&table, "r"), false),
+            (port_term(), false), // a port is NOT a reference
+        ],
+    );
+}
+
+#[test]
+fn is_port_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isport_mod",
+        "isport_fn",
+        |fail| Instruction::IsPort {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (port_term(), true),
+            (Term::int(7), false),
+            (ref_term(), false), // a reference is NOT a port
+        ],
+    );
+}
+
+#[test]
+fn is_function_equivalence() {
+    // Positive (a real fun) needs a `FunClosure` builder; the negative cases
+    // prove the wiring (the opcode is JIT-supported, not deopted), the fail-
+    // branch direction, and JIT == interp. A fun-positive case is a documented
+    // follow-on (the interpreter guard is the transitive C BEAM oracle either way).
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isfun_mod",
+        "isfun_fn",
+        |fail| Instruction::IsFunction {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (Term::int(7), false),
+            (atom_term(&table, "f"), false),
+            (Term::nil(), false),
+        ],
+    );
+}
+
+#[test]
+fn is_boolean_equivalence() {
+    // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),
+    // not a single repr tag. Both the pass atoms and a non-bool atom are covered.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isbool_mod",
+        "isbool_fn",
+        |fail| Instruction::IsBoolean {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (atom_term(&table, "true"), true),
+            (atom_term(&table, "false"), true),
+            (atom_term(&table, "maybe"), false), // a non-bool atom fails
+            (Term::int(1), false),               // 1 is not the atom true
+        ],
+    );
+}
+
+#[test]
+fn is_bitstring_equivalence() {
+    // `is_bitstring` is the SUPERSET of `is_binary`: a byte-aligned binary AND a
+    // sub-byte bitstring both pass.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let sub_byte = Term::bitstring(std::sync::Arc::from(vec![0b101u8]), 0, 3); // <<5:3>>
+    assert_type_test(
+        &table,
+        &bif,
+        "isbitstr_mod",
+        "isbitstr_fn",
+        |fail| Instruction::IsBitstring {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (bin_term(), true),           // byte-aligned binary is a bitstring
+            (Term::binary(vec![]), true), // empty binary is a bitstring
+            (sub_byte, true),             // sub-byte bitstring <<5:3>> is a bitstring
+            (Term::int(0), false),
+            (atom_term(&table, "b"), false),
+        ],
+    );
+}
+
 /// A function chaining two NEW cohort opcodes (`IsTuple` then `IsMap` via a
 /// nested branch) must JIT-compile end to end and match the interpreter --
 /// exercising multiple new fail-label branches in one function, the way real
