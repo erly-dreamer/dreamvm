@@ -43,7 +43,7 @@ Related:
 - `docs/crates/dreamvm-term.md` -- `Repr` shape + the Deferred note this
   doc retires.
 - `docs/crates/dreamvm-interp.md` -- the `bs_*` opcode arms.
-- `docs/process/opcode-coverage-audit-2026-06-06.md` -- binary opcode
+- `docs/process/coverage-status.md` -- binary opcode
   coverage table.
 - `docs/process/backlog.md` *Term representation* -- the "Bit-level
   binary / sub-binary representation" and "Refc-binary repr" entries

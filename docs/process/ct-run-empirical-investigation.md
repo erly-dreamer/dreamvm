@@ -106,7 +106,7 @@ touches the ?now macro in `test_server_ctrl` also crashes.
 delegating to `erlang:timestamp/0`'s implementation (identical semantics;
 OTP docs: "equivalent to `erlang:timestamp/0`"). Single-arm BIF; low risk.
 
-**Backlog cross-reference:** `docs/process/stdlib-coverage-sweep.md` lists
+**Backlog cross-reference:** `docs/process/coverage-status.md` lists
 `os:timestamp/0` in the `os` partial section (6/21 covered, `timestamp`
 among the 15 gaps). Not yet in `backlog.md` as a v0.6-IN item; should be
 promoted.
@@ -140,7 +140,7 @@ initialisation.
 `system_info(otp_release)`. OTP source: `init.erl:808` -- `script_id` is
 set from the boot script name + OTP release tuple during the boot sequence.
 
-**Backlog cross-reference:** `docs/process/stdlib-coverage-sweep.md` `init`
+**Backlog cross-reference:** `docs/process/coverage-status.md` `init`
 section: "3/23, 20 gaps"; `script_id` is among the 20. Not flagged as
 v0.6-IN because the init-process gap was not previously exercised by a
 consumer. Promote to v0.6-IN.
@@ -170,7 +170,7 @@ called at line 68 of `test_server.erl`, before `init:script_id/0` at line
 **Fix:** add `("objfile_extension", 0)` to `dispatch_code_bif` returning the
 charlist `".beam"`. OTP source: `init.erl:1843-1845`.
 
-**Backlog cross-reference:** `docs/process/stdlib-coverage-sweep.md` `code`
+**Backlog cross-reference:** `docs/process/coverage-status.md` `code`
 section lists `code:objfile_extension/0` under the gaps (missing from
 `dispatch_code_bif`). Low-effort fix; single return value.
 
@@ -205,7 +205,7 @@ via the I/O request protocol to the device pid.
    `lib/kernel/src/file_io_server.erl`) for encoding-aware I/O on
    `file:open/2` without `raw`. This is Chain A work.
 
-**Backlog cross-reference:** `io` section in `stdlib-coverage-sweep.md`:
+**Backlog cross-reference:** `io` section in `coverage-status.md`:
 "all fread, get_*, scan_*, parse_* are missing. Root cause: DREAM has no OTP
 I/O server." The prim_file fd mis-routing is a narrower symptom of the same
 gap. Fixing option 1 unblocks CT log file writing without a full I/O server.

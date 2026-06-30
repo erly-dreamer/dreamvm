@@ -169,7 +169,7 @@ tokio pool can be smaller -- its job is I/O multiplexing, not BEAM
 execution, so it does not need to scale 1:1 with scheduler threads.
 `erlang:system_info(schedulers)` / `schedulers_online` /
 `logical_processors` report `N` (fixing the `multi_scheduling ->
-disabled` parity bug, `key-parity-sweep-2026-06-12.md:74`, also called
+disabled` parity bug, `coverage-status.md`, also called
 out in the decomposition's Chunk 8).
 
 ## Run queues and work-stealing

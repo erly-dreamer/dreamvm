@@ -44,7 +44,7 @@ through `dialyzer_cl`, `dialyzer_analysis_callgraph`, `dialyzer_coordinator`,
 `dialyzer_worker`, `dialyzer_succ_typings`, `dialyzer_typesig`,
 `dialyzer_dataflow`, and supporting modules. For each external OTP module
 called, cross-checked against DREAM's coverage in
-`docs/process/stdlib-coverage-sweep.md` and the live crate tree.
+`docs/process/coverage-status.md` and the live crate tree.
 
 ---
 
@@ -106,7 +106,7 @@ Core Erlang AST (or a backend opaque form). Without this, dialyzer cannot
 parse any module.
 
 **DREAM status:** `beam_lib` is classified AUTO-LOAD in
-`stdlib-coverage-sweep.md` (line 86). The module itself loads fine. The
+`coverage-status.md`. The module itself loads fine. The
 blocker is `beam_lib:chunks/2`, which internally calls `file:read_file/1`
 and does binary pattern matching to extract named chunks.
 
@@ -193,7 +193,7 @@ It calls `io:request/1` on a `file` device -- this requires the group_leader
 I/O server protocol to be operational for file-backed I/O.
 
 **First hard gap:** DREAM's `file:consult/1` was not confirmed in
-`stdlib-coverage-sweep.md` (the `file` section at line 221 does not list
+`coverage-status.md` (the `file` section did not list
 `consult`). This is a gap. **The dialyzer config file would not be readable.**
 Workaround: skip config file reading (dialyzer degrades gracefully --
 config is optional).
@@ -205,7 +205,7 @@ config is optional).
 
 **DREAM status:** `filename` is AUTO-LOAD (pure Erlang). `filename:basedir/3`
 calls `os:type/0`. In DREAM, `os:type/0` is listed as a gap in
-`stdlib-coverage-sweep.md` (line 362: `type/0` missing from `os`).
+`coverage-status.md` (`type/0` was missing from `os` at the time).
 
 **Gap:** `os:type/0` is missing. `dialyzer_cl:get_default_output_plt/0` will
 fail when computing the default PLT path. **Workaround: pass `--output_plt`
@@ -236,7 +236,7 @@ works.** `file:list_dir/1` is in scope per the file crate.
 PLT search.
 
 **DREAM status:** `code:add_path/z/a` and `code:lib_dir` are wired in
-`dispatch_code_bif` per `stdlib-coverage-sweep.md:195`. **Not a blocker.**
+`dispatch_code_bif` per `coverage-status.md`. **Not a blocker.**
 
 #### 13. `digraph` and `digraph_utils`
 
@@ -247,7 +247,7 @@ with ETS-backed data. `digraph:new/0`, `add_vertex`, `add_edge`, `vertices`,
 `topsort`, `reaching`, `subgraph`.
 
 **DREAM status:** `digraph` and `digraph_utils` are **not listed** in
-`stdlib-coverage-sweep.md`. They are pure Erlang modules in stdlib that
+`coverage-status.md`. They are pure Erlang modules in stdlib that
 use ETS internally (`digraph` creates named ETS tables of type `set` and
 `bag`).
 
@@ -267,7 +267,7 @@ should be run before relying on it.
 `sofs:relation`, `sofs:converse`, `sofs:family_union`, etc.
 
 **DREAM status:** `sofs` is classified AUTO-LOAD in
-`stdlib-coverage-sweep.md:117` (83 exports, pure stdlib). **Not a blocker.**
+`coverage-status.md` (83 exports, pure stdlib). **Not a blocker.**
 
 #### 15. `erlang:fun_info/2`
 
@@ -399,7 +399,7 @@ command line. This fully bypasses the failing path.
 **Fix effort:** Trivial. `os:type/0` returns a static `{unix, linux}` tuple
 (platform determined at compile time). One `#[bif]` entry in
 `dreamvm-bif-erlang/src/stdlib.rs` (same file as `os:system_time`).
-Reference: `stdlib-coverage-sweep.md` BL-STDLIB-07.
+Reference: `coverage-status.md` BL-STDLIB-07.
 
 ### Blocker 2 (LOW): `file:consult/1` for dialyzer config
 

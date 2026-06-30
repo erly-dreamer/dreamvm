@@ -253,7 +253,7 @@ shows the read-lock on the slot-entry path matters.
 `scheduler_info` (`run_loop/mod.rs:314`) gains real values:
 `scheduler_count: N`, `scheduler_id: self.id`, `smp_support: true`,
 fixing the `multi_scheduling -> disabled` parity bug noted in
-`docs/process/key-parity-sweep-2026-06-12.md:74`.
+`docs/process/coverage-status.md`.
 
 ## Hard parts, ranked
 

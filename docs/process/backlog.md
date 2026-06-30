@@ -888,7 +888,7 @@ Items the design deliberately does NOT own (kept here):
 
 - **Statistics key-parity context (subsumed by ADR 0016).** Per-key
   detail + OTP 29.0.1 citations in
-  `docs/process/key-parity-sweep-2026-06-12.md`. The former fix-now keys
+  `docs/process/coverage-status.md`. The former fix-now keys
   are resolved: `statistics(garbage_collection)` is shape-correct
   (`{NGCs, WordsReclaimed, 0}`, not a gap) and `statistics(io)` now
   reports a live cumulative `{{input,In},{output,Out}}` summed over the
@@ -1319,7 +1319,7 @@ specific v0.6 use case + wire-up location.
   `ErtsRecordEntry` table staged across code loads, module-load-time
   registration. Trigger: a real OTP 29 consumer compiles with native
   records (`is_native_record` always branches away in current OTP
-  stdlib). See `docs/process/opcode-coverage-audit-2026-06-06.md`.
+  stdlib). See `docs/process/coverage-status.md`.
 
 ## Audit round 2 (2026-06-11): cross-crate items with fix locations + decisions
 
@@ -1435,7 +1435,7 @@ could not touch); each carries its OTP citation, fix location, and decision inli
 # Cross-cutting design observations
 
 - **Opcode coverage at 91.7% (132 active; 11 unsupported).** The
-  coverage audit (`docs/process/opcode-coverage-audit-2026-06-06.md`)
+  coverage audit (`docs/process/coverage-status.md`)
   surfaced 11 gaps: `set_tuple_element/3` (pre-OTP-29 `.beam` only;
   zero impact on OTP 29 compiled code), `executable_line/2` and
   `debug_line/4` (coverage-instrumentation-only), native-record opcodes
