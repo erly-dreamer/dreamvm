@@ -50,6 +50,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::inbox_directory::InboxDirectory;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::ExportLookup;
 use dreamvm_mailbox::SweepAction;
@@ -1342,6 +1343,14 @@ pub struct ProcessTable {
     /// sibling scheduler reports `false`, and [`Self::try_route_cross_sched`]
     /// enqueues a [`CrossSchedSignal`] onto that sibling's inbox `Sender`.
     cross_sched: Option<CrossSchedOutbox>,
+    /// The shared `pid -> Arc<InboxProducer>` cross-scheduler addressing map
+    /// (decoupled-delivery sub-chunk 2/3, ADR 0022). `None` at `+S 1` (the
+    /// resident `&mut` delivery path is authoritative -> zero population cost);
+    /// `Some` when the `Environment` installs the shared directory at N>1. This
+    /// table publishes its resident processes' producer handles here at spawn /
+    /// `install_migrated` and scrubs them at exit, so any sender on any scheduler
+    /// can reach a receiver's `Inbox` without `&mut` on this table.
+    inbox_directory: Option<Arc<InboxDirectory>>,
 }
 
 /// The per-scheduler cross-scheduler outbox: how *this* table reaches the
@@ -1444,6 +1453,7 @@ impl ProcessTable {
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             max_processes: Self::DEFAULT_MAX_PROCESSES,
             cross_sched: None,
+            inbox_directory: None,
         }
     }
 
@@ -1493,6 +1503,7 @@ impl ProcessTable {
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             max_processes: Self::DEFAULT_MAX_PROCESSES,
             cross_sched: None,
+            inbox_directory: None,
         }
     }
 
@@ -2302,6 +2313,18 @@ impl ProcessTable {
         });
     }
 
+    /// Install the shared cross-scheduler inbox directory (decoupled-delivery,
+    /// ADR 0022). The `Environment` creates ONE `Arc<InboxDirectory>` and installs
+    /// a clone into every sibling table at N>1, so a sender on any scheduler can
+    /// resolve a receiver's `Arc<InboxProducer>` without `&mut` on the owning
+    /// table. Not installed at `+S 1` (the resident path is authoritative; no
+    /// population cost). Idempotent re-publish is safe (the producer handle is
+    /// migration-stable). Must be called before spawning into this table for the
+    /// directory to see those processes.
+    pub fn install_inbox_directory(&mut self, directory: Arc<InboxDirectory>) {
+        self.inbox_directory = Some(directory);
+    }
+
     /// Install the cross-scheduler wakeup poke (multi-scheduler R6).
     ///
     /// `wake_home(home)` wakes the scheduler at `home` so a parked sibling drains
@@ -2536,6 +2559,14 @@ impl ProcessTable {
     /// identity sets (pids / refs), not pointers into any table -- identity is
     /// location-independent, so no rewriting is needed on the new home.
     pub fn install_migrated(&mut self, pid: ErlPid, process: Process) {
+        // Decoupled-delivery (ADR 0022): re-publish the migrated process's
+        // producer into the shared directory. Idempotent -- the producer handle
+        // is migration-stable, so this re-inserts the SAME `Arc` (the directory's
+        // re-set does not double-count). Keeps the entry present even if a
+        // process ever entered a table via migration without a prior spawn-set.
+        if let Some(dir) = &self.inbox_directory {
+            dir.set(pid.clone(), process.inbox.producer());
+        }
         self.processes.insert(pid, process);
     }
 
@@ -2784,6 +2815,13 @@ impl ProcessTable {
         if link_to_parent && let Some(ref p_pid) = parent {
             // Add the link from child to parent before inserting.
             process.links.insert(p_pid.clone());
+        }
+
+        // Decoupled-delivery (ADR 0022): publish the new process's producer
+        // handle into the shared directory so a cross-scheduler send can reach
+        // it the instant it exists. No-op at +S 1 (directory not installed).
+        if let Some(dir) = &self.inbox_directory {
+            dir.set(erl_pid.clone(), process.inbox.producer());
         }
 
         self.processes.insert(erl_pid.clone(), process);
@@ -4230,6 +4268,12 @@ impl ProcessTable {
             proc.status = ProcessStatus::Exited;
         }
         self.processes.remove(pid);
+        // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
+        // the shared directory in the same path that removes the `Process`. No-op
+        // at +S 1, and for a never-published pid.
+        if let Some(dir) = &self.inbox_directory {
+            dir.remove(pid);
+        }
     }
 
     /// Remove a halt-caller process from the table WITHOUT delivering exit
@@ -4330,6 +4374,12 @@ impl ProcessTable {
             proc.status = ProcessStatus::Exited;
         }
         self.processes.remove(pid);
+        // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
+        // the shared directory in the same path that removes the `Process`. No-op
+        // at +S 1, and for a never-published pid.
+        if let Some(dir) = &self.inbox_directory {
+            dir.remove(pid);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4899,6 +4949,54 @@ mod tests {
         let pid = t.spawn(SpawnOpts::default());
         let proc = t.get(&pid).expect("process must be in table");
         assert_eq!(proc.status, ProcessStatus::Runnable);
+    }
+
+    // -- decoupled-delivery directory population (ADR 0022, sub-chunk 3) ------
+
+    #[test]
+    fn inbox_directory_tracks_live_processes_and_routes_to_them() {
+        use crate::inbox_directory::InboxDirectory;
+        let mut t = table();
+        let dir = Arc::new(InboxDirectory::new());
+        t.install_inbox_directory(Arc::clone(&dir));
+
+        // Spawn publishes the resident process's producer into the directory.
+        let pid = t.spawn(SpawnOpts::default());
+        assert_eq!(dir.len(), 1, "spawn publishes one producer");
+        let dir_producer = dir.get(&pid).expect("directory has the entry");
+        // The directory's handle IS the resident process's own producer.
+        let live_producer = t.get(&pid).expect("resident").inbox.producer();
+        assert!(
+            Arc::ptr_eq(&dir_producer, &live_producer),
+            "directory points at the resident process's own producer"
+        );
+        // End-to-end: staging through the directory handle reaches the live
+        // inbox after the consumer ingests -- the whole point of the directory.
+        dir_producer.stage_message(Term::int(42), None);
+        t.get_mut(&pid).expect("resident").inbox.ingest();
+        assert_eq!(t.get(&pid).expect("resident").inbox.message_len(), 1);
+
+        // Exit scrubs the entry, in the same path that removes the Process.
+        t.exit_process(&pid, ExitReason::Normal);
+        assert!(dir.is_empty(), "exit scrubs the producer");
+        assert!(dir.get(&pid).is_none());
+    }
+
+    #[test]
+    fn inbox_directory_not_installed_is_a_noop() {
+        // +S 1: no directory installed; spawn/exit never touch it (no panic) and
+        // the resident delivery path is unchanged.
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        assert_eq!(
+            t.get(&pid).expect("resident").status,
+            ProcessStatus::Runnable
+        );
+        t.exit_process(&pid, ExitReason::Normal);
+        assert!(
+            t.get(&pid).is_none(),
+            "process removed normally without a directory"
+        );
     }
 
     /// C4 copying-collector S3a' -- the slot-stable-arena precondition the S3b
