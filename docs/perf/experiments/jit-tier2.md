@@ -208,7 +208,54 @@ documented microbench floor, report-only, never a gate.
   interp at the failing IP). No speculative OSR needed for a BeamAsm-shaped tier.
 - **S7 (M)** scheduler hot-loop integration (hotness counter per MFA,
   compile-on-Nth-call, `run_or_interpret`) + `unsafe-jit` into CI with ADR-0009
-  >=20% criterion evidence.
+  >=20% criterion evidence. **THE UNLOCK -- see the grounded design below.**
+
+## S7 live-wiring design (settled 2026-06-30; grounded in the seams)
+
+**Why this is the keystone of the JIT lever:** today `dreamvm-jit-cranelift` is
+NOT a dependency of `dreamvm-interp` / `-process` / `-sched` / `dreamvm`, and
+nothing calls `run_or_interpret`. The ENTIRE Tier-1 leaf surface (S0-S1, maps,
+guards, records, 1+2-arg `Bif`/`GcBif`; 37/37 differential) is proven-correct
+but EXECUTED BY NOTHING. S7 is what makes any of it run. Until S7 lands, JIT
+"progress" is foundation, not perf.
+
+**The integration seam.** `run_or_interpret(cache, compiler, module, fn, arity,
+args, bif_table) -> Result<Term>` is already a call-level "args -> result"
+interface (`compiler.rs:2253`). Hook the interp call path (`op_call` /
+`op_call_ext` / `call_function`): when the target is a JIT-compiled leaf, gather
+`x_regs[0..arity]`, call `run_or_interpret`, write `x_regs[0]`, and RETURN without
+pushing a frame or entering the body. A leaf function IS a black-box "args ->
+result" (no side effects, no calls), so this is faithful.
+
+**KEY SAFETY RESULT -- no S2 needed for the first increment.** `Jump` (and all
+backward control flow) is UNSUPPORTED in the pre-scan, so every JIT-compiled
+function is straight-line / forward-only by construction -> it terminates in
+bounded steps -> it CANNOT starve the scheduler. Reduction accounting (S2) only
+matters for loops, which a JIT'd function has none of. So the minimal live wiring
+is reduction-safe WITHOUT S2. (S2 is still owed once S3 admits loops/back-edges.)
+
+**GC safety** holds from the slot-boundary model (S1's premise): a leaf runs to
+completion within one slot (no mid-function GC), its shim allocations land in the
+process's own `Arena::current()`, and the result sits in `x_regs[0]` as a normal
+root at the next slot boundary. Deopt re-runs the whole leaf in the interp from
+ORIGINAL args (sound because Tier-1 leaves are side-effect-free).
+
+**The one real open design question: cache ownership.** Compiled code is pure
+native, keyed by `(module, fn, arity)` -> SHAREABLE across processes/schedulers;
+`JitCompiler` (the Cranelift context) is stateful. So: a VM-global read-mostly
+`JitCache` (shared) + a per-scheduler `JitCompiler` + a hotness counter
+(compile-on-Nth-call, NOT first, to skip cold functions). All behind the
+`unsafe-jit` feature (default OFF -- compilation is always safe, only execution
+needs the gate), entering CI only past the ADR-0009 >=20% criterion, which needs
+a quiet-host bench.
+
+**Minimal first increment** (bounded, feature-gated, testable): (1) add
+`dreamvm-jit-cranelift` as an `unsafe-jit`-gated dep of `dreamvm-interp`; (2) hold
+the VM-global cache + per-scheduler compiler; (3) intercept `op_call` to a
+JIT-compiled loop-free leaf -> run + write `x_regs[0]` + skip the body; (4) a
+live-VM differential test (a `.beam` whose leaf is exercised both interp-only and
+JIT-on, asserting identical results + process state). S3 (inter-function calls)
+and S4-S6 (specialization) build ON this.
 
 ## Attribution target
 
