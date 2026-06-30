@@ -287,16 +287,31 @@ miss). Proven by `s7_op_call_routes_a_local_leaf_through_the_jit_hook` (a mock
 hook supplies 999 where the real body returns 7). Default build untouched (513
 tests), unsafe-jit green (514), clippy+fmt clean both states.
 
-**Remaining S7 steps** (build ON the landed seam): (a) implement `LeafJitHook`
-for a `CraneliftJit` in `dreamvm-jit-cranelift` (wraps `JitCache`+`JitCompiler`
-in interior mutability, drives `run_or_interpret`) + expose the factory fn;
-(b) in the top-level `dreamvm` crate, `register_leaf_jit_factory(...)` at startup
-behind `unsafe-jit`; (c) the tail-call path (`op_call_only` -> run + `x_regs[0]`
-+ `op_return`) and optionally `op_call_ext` (needs target-module resolution);
-(d) a live-VM differential test (a `.beam` leaf run interp-only vs JIT-on,
-identical results) + the ADR-0009 >=20% criterion bench on a quiet host before
-`unsafe-jit` enters CI. S3 (inter-function calls) and S4-S6 (specialization)
-build ON this.
+**S7 (a) + (b) + live composition LANDED 2026-06-30 -- THE JIT IS NOW LIVE
+(behind `unsafe-jit`):**
+- (a) `CraneliftLeafJit` impls `LeafJitHook` (`compiler.rs`): per-thread
+  `RefCell<JitCache>`+`RefCell<JitCompiler>`; `try_call` resolves to a compiled
+  code pointer + `execute_jit`, or returns `None` to let the interp run the
+  callee IN-LOOP (NOT `call_function` -- that runs context-free, wrong for a
+  non-leaf with side effects). Borrows released before `execute_jit` (deopt
+  re-entrancy). + `leaf_jit_factory()`. Test
+  `cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf`.
+- (b) `Vm::new()` calls `register_leaf_jit_factory(leaf_jit_factory)` behind
+  `unsafe-jit` (optional `dep:dreamvm-jit-cranelift`); default build neither
+  compiles cranelift nor installs the hook.
+- live composition test `s7_live_call_function_runs_a_jitted_leaf`: register the
+  real factory, `call_function` a `main/0` that calls a JIT-able `leaf/0` -> 42
+  through the full chain (seam -> per-thread hook -> Cranelift). The whole chain
+  executes end-to-end. Default builds untouched; all suites green; clippy+fmt
+  clean.
+
+**Remaining S7:** (c) the tail-call path (`op_call_only` -> run + `x_regs[0]` +
+`op_return`) and optionally `op_call_ext` (needs target-module resolution);
+(d) the ADR-0009 >=20% criterion bench on a quiet host (the actual speedup proof
++ the gate for `unsafe-jit` into CI) -- a real `.beam` whose hot path calls a
+JIT-able leaf, interp-only vs JIT-on. Also worth: a hotness counter
+(compile-on-Nth, not first). S3 (inter-function calls) and S4-S6 (specialization)
+build ON this live foundation.
 
 ## Attribution target
 
