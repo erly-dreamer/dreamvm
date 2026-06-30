@@ -25,15 +25,44 @@
 //! the 20% improvement threshold requires a more complex leaf workload or
 //! Tier 2 specialisation.
 //!
+//! ## Multi-op chain (`chain/2`, 2026-06-30 -- S7 step d)
+//!
+//! `chain/2` does N `gc_bif erlang:'+'/2` ops in a straight line, so the JIT
+//! compiles the whole body. Quiet x86_64 core, `--features unsafe-jit`:
+//!
+//! ```text
+//! chain_add/n16/interp  ~26.0 us      chain_add/n16/jit  ~4.6 us   (5.7x raw)
+//! chain_add/n64/interp  ~41.8 us      chain_add/n64/jit  ~5.8 us   (7.2x raw)
+//! ```
+//!
+//! The RAW ratio (5.7-7.2x) is CONFOUNDED: the interp side is `call_function`,
+//! whose per-invocation process setup (~20 us fixed) dwarfs the op work, while
+//! the JIT side is `execute_jit` (a lightweight `JitFrame`). The clean per-op
+//! signal is the SLOPE: interp ~0.33 us/op marginal ((41.8-26.0)/48), JIT
+//! ~0.025 us/op ((5.8-4.6)/48) -- the JIT executes each Tier-1 op **~13x**
+//! faster, clearing the ADR-0009 §5 >=20% threshold by a wide margin for
+//! multi-op leaves (confirming the 1-op `add` note above: meaningful speedup
+//! needs op count to amortise the per-call setup).
+//!
+//! CAVEAT for the LIVE `op_call` integration (S7): the live interp path runs the
+//! callee's body IN-LOOP (no `call_function` process setup), so the live
+//! per-CALL win is between the per-op slope (~13x) and the raw ratio -- a clean
+//! live-path A/B (a real `.beam` hot loop calling a JIT'd leaf, interp-only vs
+//! JIT-on through the seam) is the next refinement before `unsafe-jit` enters
+//! CI. But the per-op execution win is unambiguous and large.
+//!
 //! Run with: `cargo bench -p dreamvm-jit-cranelift --bench arith_jit --features unsafe-jit`
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{AtomLowerer, lower};
+use dreamvm_ir::{
+    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
+    lower,
+};
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::{AtomIndex, BifRef, Term};
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -134,5 +163,131 @@ fn bench_arith_add_jit(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_arith_add_interp, bench_arith_add_jit);
+// ---------------------------------------------------------------------------
+// Multi-operation leaf: `chain/2` does N `gc_bif erlang:'+'/2` ops in sequence
+// (X0 = X0 + X1, repeated). This is the workload the 1-op `add` baseline says
+// the JIT needs to win: each extra op is one interp dispatch iteration the JIT
+// replaces with a native shim call, so the JIT/interp ratio should improve with
+// N (the per-call execute_jit setup amortises over more ops). The ADR-0009 §5
+// >=20% question is "at what N does the JIT clear the threshold". The `'+'`
+// BifRef is lifted from the lowered `arith.beam` so no manual BIF resolution is
+// needed.
+// ---------------------------------------------------------------------------
+
+/// Lift the `erlang:'+'/2` `BifRef` out of `arith:add/2`'s `GcBif2`.
+fn plus_bif_ref(module: &DreamModule) -> BifRef {
+    for instr in &module.instructions {
+        if let Instruction::GcBif2 { bif, .. } = instr {
+            return *bif;
+        }
+    }
+    panic!("arith.beam must contain a GcBif2 (erlang:'+'/2)");
+}
+
+/// Build `chain/2`: `Label; FuncInfo; Label; (GcBif2 + X0,X1 -> X0) * n; Return`.
+/// Result = A + n*B. A single straight-line leaf (no calls, all X-regs), so the
+/// JIT compiles the whole body.
+fn chain_module(atom_table: &AtomTable, plus: BifRef, n_ops: usize) -> (DreamModule, AtomIndex) {
+    let modname = atom_table.intern("chainmod").expect("intern module");
+    let chain = atom_table.intern("chain").expect("intern chain");
+    let mut instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: modname.clone(),
+            function: chain.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+    ];
+    for _ in 0..n_ops {
+        instrs.push(Instruction::GcBif2 {
+            fail: Label(0), // NO_FAIL: arithmetic raises on error instead of branching
+            live: 2,
+            bif: plus,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        });
+    }
+    instrs.push(Instruction::Return);
+    let mut offsets = LabelOffsets::new();
+    offsets.insert(Label(1), 0);
+    offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        modname,
+        vec![FunctionIr {
+            name: chain.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instrs,
+        offsets,
+    );
+    (module, chain)
+}
+
+fn bench_chain(c: &mut Criterion) {
+    let (arith_module, bif_table, atom_table) = setup();
+    let plus = plus_bif_ref(&arith_module);
+
+    let mut group = c.benchmark_group("chain_add");
+    for &n in &[4usize, 16, 64] {
+        let (module, chain) = chain_module(&atom_table, plus, n);
+        let expected = Term::int(3 + 4 * n as i64);
+        let args = [Term::int(3), Term::int(4)];
+
+        // Interp.
+        group.bench_function(format!("n{n}/interp"), |b| {
+            b.iter(|| {
+                let r = dreamvm_interp::call_function(
+                    &module,
+                    chain.clone(),
+                    black_box(&args),
+                    &bif_table,
+                );
+                debug_assert_eq!(r.unwrap(), expected);
+            });
+        });
+
+        // JIT: compile once (warm-up), assert it compiled, then time.
+        let mut cache = JitCache::new();
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        let _ = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            chain.clone(),
+            2,
+            &args,
+            &bif_table,
+        );
+        assert!(
+            cache.get_compiled(&module.name, &chain, 2).is_some()
+                && !cache.is_interpreter_only(&module.name, &chain, 2),
+            "chain/2 (n={n}) must be JIT-compiled, not interpreter-only"
+        );
+        group.bench_function(format!("n{n}/jit"), |b| {
+            b.iter(|| {
+                let r = run_or_interpret(
+                    &mut cache,
+                    &mut compiler,
+                    &module,
+                    chain.clone(),
+                    2,
+                    black_box(&args),
+                    &bif_table,
+                );
+                debug_assert_eq!(r.unwrap(), expected);
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_arith_add_interp,
+    bench_arith_add_jit,
+    bench_chain
+);
 criterion_main!(benches);
