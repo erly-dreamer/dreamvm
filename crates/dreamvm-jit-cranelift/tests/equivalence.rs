@@ -1466,6 +1466,44 @@ fn put_map_exact_equivalence() {
 }
 
 #[test]
+fn has_map_fields_equivalence() {
+    // A guard: src is a map containing BOTH keys -> pass (1); a missing key or a
+    // non-map -> fail (0). JIT == interp.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let key_a = Term::atom_indexed(table.intern("a").expect("a"));
+    let key_b = Term::atom_indexed(table.intern("b").expect("b"));
+    let (module, func) = branch_module(
+        &table,
+        "hmf_mod",
+        "hmf_fn",
+        1,
+        Term::int(1),
+        Term::int(0),
+        |fail| Instruction::HasMapFields {
+            fail,
+            src: Operand::Register(Register::X(0)),
+            keys: vec![
+                Operand::Literal(key_a.clone()),
+                Operand::Literal(key_b.clone()),
+            ],
+        },
+    );
+    let both = Term::map_from_pairs(vec![
+        (key_a.clone(), Term::int(1)),
+        (key_b.clone(), Term::int(2)),
+    ]);
+    let r = assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&both), &bif);
+    assert_eq!(r, Term::int(1), "both keys present -> pass");
+    let partial = Term::map_from_pairs(vec![(key_a.clone(), Term::int(1))]);
+    let r =
+        assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&partial), &bif);
+    assert_eq!(r, Term::int(0), "b missing -> fail");
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&Term::int(7)), &bif);
+    assert_eq!(r, Term::int(0), "non-map -> fail");
+}
+
+#[test]
 fn is_boolean_equivalence() {
     // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),
     // not a single repr tag. Both the pass atoms and a non-bool atom are covered.

@@ -1158,6 +1158,37 @@ mod shims_impl {
         0
     }
 
+    /// `has_map_fields {fail, src, [key]}` -- returns 1 if `src` is a map
+    /// containing EVERY key, else 0 (the codegen branches to fail). View-only (no
+    /// writes, no allocation). Mirrors `dispatch::maps::has_map_fields` across
+    /// both reps. The keys are pinned as a `&[u64]` slice (one encoding per key).
+    pub extern "C" fn shim_has_map_fields(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        keys_ptr: u64,
+        count: u64,
+    ) -> u64 {
+        let count = count as usize;
+        let m = unsafe { decode_operand(frame, src_enc) };
+        let keys: &[u64] = unsafe { std::slice::from_raw_parts(keys_ptr as *const u64, count) };
+        let all_present = match m.view() {
+            ReprView::Map(sm) => {
+                let entries = sm.as_slice();
+                keys.iter().all(|&k_enc| {
+                    let key = unsafe { decode_operand(frame, k_enc) };
+                    entries.binary_search_by(|(k, _)| k.cmp(&key)).is_ok()
+                })
+            }
+            ReprView::HamtMap(hamt) => keys.iter().all(|&k_enc| {
+                let key = unsafe { decode_operand(frame, k_enc) };
+                hamt.get(&key).is_some()
+            }),
+            _ => false, // not a map -> fail
+        };
+        u64::from(all_present)
+    }
+
     // -----------------------------------------------------------------------
     // Exception helpers
     // -----------------------------------------------------------------------
@@ -1199,6 +1230,7 @@ mod shims_impl {
     pub use shim_get_list as shim_get_list_impl;
     pub use shim_get_tl as shim_get_tl_impl;
     pub use shim_get_map_elements as shim_get_map_elements_impl;
+    pub use shim_has_map_fields as shim_has_map_fields_impl;
     pub use shim_get_tuple_element as shim_get_tuple_element_impl;
     pub use shim_is_atom as shim_is_atom_impl;
     pub use shim_put_list as shim_put_list_impl;
@@ -1284,6 +1316,7 @@ mod shims_safe {
     safe_stub!(shim_get_tl_impl);
     safe_stub!(shim_get_list_impl);
     safe_stub!(shim_get_map_elements_impl);
+    safe_stub!(shim_has_map_fields_impl);
     safe_stub!(shim_put_list_impl);
     safe_stub!(shim_put_map_assoc_impl);
     safe_stub!(shim_put_map_exact_impl);
@@ -1325,6 +1358,7 @@ pub use shims_impl::{
     shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
     shim_get_map_elements_impl as shim_get_map_elements,
+    shim_has_map_fields_impl as shim_has_map_fields,
     shim_put_list_impl as shim_put_list,
     shim_put_map_assoc_impl as shim_put_map_assoc,
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,
@@ -1356,6 +1390,7 @@ pub use shims_safe::{
     shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
     shim_get_map_elements_impl as shim_get_map_elements,
+    shim_has_map_fields_impl as shim_has_map_fields,
     shim_put_list_impl as shim_put_list,
     shim_put_map_assoc_impl as shim_put_map_assoc,
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,

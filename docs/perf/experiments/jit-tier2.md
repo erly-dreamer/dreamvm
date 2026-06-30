@@ -113,7 +113,19 @@ documented microbench floor, report-only, never a gate.
   `Map` rep (sorted-Vec merge -> `map_from_sorted_unchecked`, no off-heap) and
   DEOPTS `HamtMap` / non-map / (exact) missing-key to the interp (which does the
   off-heap insert + badmap/fail). `put_map_*` is pure, so the deopt re-run is
-  sound. 2 tests; 35/35 suite. The map-op surface is COMPLETE (read+assoc+exact).
+  sound. 2 tests; 35/35 suite.
+- **`HasMapFields` DONE 2026-06-30** -- a map guard: src is a map with EVERY key
+  present (continue) else fail. View-only (no writes), both reps; the cleanest of
+  the map ops. 1 test (both present -> pass; missing key / non-map -> fail);
+  36/36 suite. **The map-op family is now COMPLETE** (has-fields, get, assoc,
+  exact). **The entire COMMON value-transform / guard / data-access / map
+  leaf-opcode surface is now JIT'd (~21 ops this turn).** What remains is a
+  DIFFERENT CLASS, not the "decode operands -> compute -> write/branch" pattern:
+  `MakeFun3` (closure construction with free-var capture -- the module is in
+  `ShimCtx` so a shim could resolve the lambda, but it is more involved), the
+  DREAM-specific record ops (`Repr::NativeRecord`), the stateful bit-syntax match
+  machines (`BsStartMatch4`/`BsMatch`/`BsGetTail`), `Bif0` (compile-time MFA
+  resolution), and S3 (calls) / S7 (live-VM integration).
 - **`GetMapElements` DONE 2026-06-30** -- the ALL-OR-NOTHING multi-key map read.
   The `(key, dst)` pairs are pinned FLAT (`[key_enc, dst_idx, ...]`, reusing
   `pin_encodings`); `shim_get_map_elements` resolves all keys (replicating BOTH

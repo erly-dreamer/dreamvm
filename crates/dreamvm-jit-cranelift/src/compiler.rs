@@ -64,8 +64,9 @@ use dreamvm_term::{AtomIndex, Term};
 use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK};
 use crate::shims::{
     shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_get_hd, shim_get_list,
-    shim_get_map_elements, shim_get_tl, shim_get_tuple_element, shim_is_atom, shim_is_binary,
-    shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
+    shim_get_map_elements, shim_get_tl, shim_get_tuple_element, shim_has_map_fields, shim_is_atom,
+    shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float,
+    shim_is_function,
     shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
     shim_is_nil,
     shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_reference,
@@ -294,6 +295,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_get_tl", shim_get_tl as *const u8);
         jit_builder.symbol("shim_get_list", shim_get_list as *const u8);
         jit_builder.symbol("shim_get_map_elements", shim_get_map_elements as *const u8);
+        jit_builder.symbol("shim_has_map_fields", shim_has_map_fields as *const u8);
         jit_builder.symbol("shim_put_list", shim_put_list as *const u8);
         jit_builder.symbol("shim_put_map_assoc", shim_put_map_assoc as *const u8);
         jit_builder.symbol("shim_put_map_exact", shim_put_map_exact as *const u8);
@@ -541,6 +543,7 @@ fn compile_one(
         get_tl: declare_shim(jit_module, "shim_get_tl", &sig)?,
         get_list: declare_shim(jit_module, "shim_get_list", &sig)?,
         get_map_elements: declare_shim(jit_module, "shim_get_map_elements", &sig)?,
+        has_map_fields: declare_shim(jit_module, "shim_has_map_fields", &sig)?,
         put_list: declare_shim(jit_module, "shim_put_list", &sig)?,
         put_map_assoc: declare_shim(jit_module, "shim_put_map_assoc", &sig)?,
         put_map_exact: declare_shim(jit_module, "shim_put_map_exact", &sig)?,
@@ -1169,6 +1172,42 @@ fn compile_one(
             // map reps), writes all on success (ret 0 -> continue) or branches to
             // fail on any miss / non-map (ret 1). View-only -> no GC safepoint.
             // Y src / key / dst deopted by the pre-scan.
+            // `has_map_fields {fail, src, [key]}` -- a guard: src is a map with
+            // EVERY key present (continue) else fail. View-only -> no GC
+            // safepoint. Keys pinned as a `&[u64]` slice. Y src/key deopted.
+            Instruction::HasMapFields { fail, src, keys } => {
+                if block_terminated {
+                    continue;
+                }
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let encs: Vec<u64> = keys
+                    .iter()
+                    .map(|k| encode_cmp_operand(&mut state, k))
+                    .collect();
+                let count = keys.len() as u64;
+                let kptr = state.pin_encodings(encs);
+                let kpv = builder.ins().iconst(I64, kptr as i64);
+                let cv = builder.ins().iconst(I64, count as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.has_map_fields,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    kpv,
+                    cv
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                // ret==1: all keys present (continue); ret==0: miss/non-map -> fail.
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
             Instruction::GetMapElements { fail, src, pairs } => {
                 if block_terminated {
                     continue;
@@ -1584,6 +1623,7 @@ struct ShimIds {
     get_tl: FuncId,
     get_list: FuncId,
     get_map_elements: FuncId,
+    has_map_fields: FuncId,
     put_list: FuncId,
     put_map_assoc: FuncId,
     put_map_exact: FuncId,
@@ -2069,6 +2109,14 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::GetMapElements { src, pairs, .. } => {
             if is_y_reg(src) || pairs.iter().any(|(k, d)| is_y_reg(k) || reg_is_y(*d)) {
                 Some("GetMapElements-YReg")
+            } else {
+                None
+            }
+        }
+        // has_map_fields: a guard; deopt if the src or any key is a Y-register.
+        Instruction::HasMapFields { src, keys, .. } => {
+            if is_y_reg(src) || keys.iter().any(is_y_reg) {
+                Some("HasMapFields-YReg")
             } else {
                 None
             }
