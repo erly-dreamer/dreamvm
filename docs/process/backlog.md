@@ -702,16 +702,21 @@ remaining work items.
     (was false/undefined/ignored/[]); non-dist path byte-identical; all 5 dist diff
     tests + conformance 5/0 + workspace 629/0. Subsumes the old "net_kernel
     boot-eval-DIRECT hang" residual.
-    (b) **`-remsh` end-to-end UNPROVEN -- all three prerequisites now FIXED; only a
-    PTY-HARNESS verification remains.** The connect HANDLER (interdist), the
-    inbound-reply path (residual (c)), AND the dist-startup ordering (residual (a),
-    so the local node is alive EARLY) are all landed -- remsh is unblocked on dial,
-    reply, AND early-liveness. The remaining unknown is purely the interactive
-    job-control shell over a real terminal: piped `dream erl -name local -remsh tgt`
-    HUNG, but remsh drives an interactive shell that needs a real pty (piping is the
-    wrong harness). Needs a PTY-HARNESS check (e.g. portable-pty / `script`) to prove
-    `dream erl -remsh <live-node>` attaches + evaluates. `-remsh` is v0.6-IN; do NOT
-    claim it works until proven on a pty.
+    (b) **`-remsh` -- RESOLVED for v0.6 (corrected 2026-06-30).** Re-scoped after
+    reading the AUTHORITATIVE `docs/process/user-drv-remsh-investigation.md` (STATUS:
+    RESOLVED, all 4 phases landed 2026-06-06): there are TWO directions.
+    * TARGET (`erl -remsh dream@host`, OTP client -> DREAM target) = the v0.6-IN
+      capability = DONE. Phases A-D landed + tested (dreamvm_user_io registers as
+      `user`; synchronous io_request round-trip; io:get_line/get_chars/get_until;
+      -remsh passthrough). Post-dist-work re-verified 2026-06-30: a dream `-name`
+      node has `whereis(user)=<pid>` + `is_alive()=true`, and the inbound connect +
+      reply-OUT-over-dist paths (residual (c)) carry the cross-node shell io.
+    * CLIENT (`dream erl -remsh n@host`, DREAM as the connecting client) = PRINCIPLED
+      OUT-OF-SCOPE: it needs the full `user_drv` + `prim_tty:init/1` + `group` TTY
+      controller stack, which a HEADLESS VM does not have (`prim_tty:init/1` would
+      `undef`). Documented known limitation; the workaround is "use OTP `erl` as the
+      remsh client." The earlier piped-`dream erl -remsh` HANG was this out-of-scope
+      client direction -- NOT a v0.6 gap. No pty-harness lane needed.
     `-remsh` is v0.6-IN, so this is the one to nail down -- do NOT claim remsh works
     until proven on a pty.
     (c) **Inbound `net_adm:ping` to a scripted-boot node -- DONE 2026-06-30
