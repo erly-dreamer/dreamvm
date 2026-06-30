@@ -1803,13 +1803,12 @@ now CLOSED (implemented + differential-verified against OTP 29.0.1):
   The sweep auto-detects these via `BIF_REGISTRY`, so its `erlang` residual
   already dropped 6 -> 4.
 
-ALLOW-LIST FOLLOW-ON (xtask-owned, not done here per lane boundary): the four
-interp-intercept MFAs are empirically closed but the sweep still counts them
-because they are not in the `INTERP_DISPATCH_BIFS` allow-list in
-`crates/xtask/src/bif_gap_sweep.rs`. Append these four (sorted) to take the
-sweep's `erlang` residual to 0:
-`("erlang", "call_on_load_function", 1)`, `("erlang", "delete_module", 1)`,
-`("erlang", "port_get_data", 1)`, `("erlang", "port_set_data", 2)`.
+ALLOW-LIST FOLLOW-ON -- DONE (verified 2026-06-30). The four interp-intercept MFAs
+(`call_on_load_function/1`, `delete_module/1`, `port_get_data/1`,
+`port_set_data/2`) are in the `INTERP_DISPATCH_BIFS` allow-list in
+`crates/xtask/src/bif_gap_sweep.rs`. `cargo xtask bif-gap-sweep` now reports ZERO
+`erlang:*` residual; the sole remaining gap is `wxe_util:queue_cmd/16`
+(out-of-domain wx GUI NIF, below).
 
 - `wxe_util:queue_cmd/16` -- OUT-OF-DOMAIN (wx GUI NIF). Not an "OTP-succeeds" gap:
   it raises `error:undef` on a headless OTP 29 build too. Leave visible; not
