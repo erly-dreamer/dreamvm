@@ -42,6 +42,23 @@ documented microbench floor, report-only, never a gate.
 
 - **S0 (S)** widen the leaf opcode set (cheap type-test cohorts: IsReference/
   IsPort/IsFunction/IsBitstring/IsBoolean + TestArity/SelectTupleArity).
+  **Sizing (crate read 2026-06-30, ready to start):** the single-operand
+  type-test cohort is already a clean template -- `IsNil`/`IsList`/`IsTuple`/
+  `IsMap`/`IsFloat`/`IsPid` codegen identically (encode src operand -> call the
+  per-type shim -> branch on the bool) at `compiler.rs:908-945`, with the
+  pre-scan deopting only a Y-reg src (`compiler.rs:1456-1503`). The IR variants
+  to add ALL EXIST (`dreamvm-ir/src/lib.rs`: `IsReference` :2223, `IsPort` :2235,
+  `IsBinary` :2247, `IsFunction` :2259, `IsBoolean` :2285, `IsBitstring` :2333).
+  So the bounded, clean part of S0 is 6 more boolean type-test cohorts, each:
+  (1) a shim in `shims.rs` mirroring the existing `is_nil`/`is_tuple` shims;
+  (2) a `ShimIds` field + registration; (3) add the variant to the cohort match
+  + shim-id selection (`compiler.rs:915-930`); (4) flip its pre-scan arm from
+  "unsupported" to "deopt-only-on-Y-reg"; (5) a real-`.beam` JIT-vs-interp
+  differential per type test. `IsFunction2` (carries `arity`) + `TestArity` +
+  `SelectTupleArity` are NOT single-operand booleans (arity extraction /
+  multi-target branch) -- size them as a SEPARATE S0b follow-on, not the first
+  brick. Everything here is behind `unsafe-jit` (default OFF), lands on
+  `perf/jit-tier2`, and cannot regress the shipped build.
 - **S1 (L)** data-access opcodes (GetTupleElement/GetHd/GetTl/PutList/PutTuple)
   -- forces **real per-BB GC stack-map emission** (Cranelift `stack_map` +
   rootset handoff to the C4 collector). The biggest correctness gap; prereq.
