@@ -60,14 +60,19 @@ counts as a win even with a null perf result.
 The two headline closers are **co-equal** (similar urgency, work in parallel):
 
 - **R6 scheduler scaling -- BUILD UNDERWAY on `perf/decoupled-delivery`.** ADR
-  0022 is ACCEPTED; the branch is open. Sub-chunk 1 (the `Inbox` outer/inner
-  split -- `InboxProducer` + `Inbox::ingest()`, the FIFO-sensitive core / plan
-  Q1) is implemented + proven in ISOLATION (6 tests; the plan's riskiest unknown
-  Q6 de-risked) but NOT yet wired into the send path. **Resume at sub-chunk 2**
-  (sharded `pid -> Arc<InboxProducer>` directory in `table.rs`, mirroring
-  `MigrationOverride`) **then sub-chunk 3** (reroute the cross-sched send arm into
-  the producer + delete forward-on-miss), then loom #1/#6 + the mnesia
-  contended-txn reproducer (S=2,4) + criterion A/B before merge to `main`.
+  0022 is ACCEPTED. Sub-chunks 1 + 2 are DONE on the branch (tested, not yet
+  wired): **(1)** the `Inbox` outer/inner split (`InboxProducer` +
+  `Inbox::ingest()`, the FIFO-sensitive core / plan Q1) -- isolation-tested AND
+  **loom-proven** (harness #1's 3 scenarios green; the riskiest unknown Q6
+  retired); **(2)** the sharded `pid -> Arc<InboxProducer>` `InboxDirectory`
+  (`dreamvm-process/src/inbox_directory.rs`, mirrors `MigrationOverride`;
+  standalone-tested). **Resume at sub-chunk 3 -- the live-path reroute**: wire the
+  directory (set at spawn/`install_migrated`, remove at exit, gated on N>1) +
+  reroute the cross-sched send arm (`table.rs:2119`, `drain.rs:944`) into the
+  producer + delete forward-on-miss, then loom #6 + the mnesia contended-txn
+  reproducer (S=2,4) + the acceptance suite + criterion A/B (no N=1 regression)
+  before merge to `main`. This sub-chunk carries the FIFO-critical live-path
+  change + the heavy validation DoD -- a focused multi-daemon/quiet-host session.
   Plan: `docs/design/decoupled-delivery-plan.md`; logbook (on the branch):
   `docs/perf/experiments/scheduler-decoupled-delivery.md`. Then
   [[experiments/scheduler-socket-pin]] builds on it.
@@ -83,7 +88,8 @@ co-load starvation; [[experiments/meter-fix]]). The differential-testing tail
 runs in parallel (the backlog).
 
 First action when resuming v0.7: `git checkout perf/decoupled-delivery` and
-continue at sub-chunk 2 (the producer directory), OR pick up the JIT on its own
+continue at sub-chunk 3 (the live-path reroute -- a focused multi-daemon session
+with the mnesia reproducer + criterion DoD), OR pick up the JIT on its own
 branch. A/B against the rig on a quiet host once a lever's reroute lands.
 
 The v0.6 keystone record below (C4 GC, substrate arcs, the K-A..K-F keystones)
