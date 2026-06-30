@@ -71,7 +71,8 @@ use crate::shims::{
     shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_reference,
     shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x,
     shim_move_x_y, shim_move_y_x,
-    shim_put_list, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_test_arity,
+    shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_tuple,
+    shim_select_tuple_arity, shim_select_val, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -294,6 +295,8 @@ impl JitCompiler {
         jit_builder.symbol("shim_get_list", shim_get_list as *const u8);
         jit_builder.symbol("shim_get_map_elements", shim_get_map_elements as *const u8);
         jit_builder.symbol("shim_put_list", shim_put_list as *const u8);
+        jit_builder.symbol("shim_put_map_assoc", shim_put_map_assoc as *const u8);
+        jit_builder.symbol("shim_put_map_exact", shim_put_map_exact as *const u8);
         jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
@@ -539,6 +542,8 @@ fn compile_one(
         get_list: declare_shim(jit_module, "shim_get_list", &sig)?,
         get_map_elements: declare_shim(jit_module, "shim_get_map_elements", &sig)?,
         put_list: declare_shim(jit_module, "shim_put_list", &sig)?,
+        put_map_assoc: declare_shim(jit_module, "shim_put_map_assoc", &sig)?,
+        put_map_exact: declare_shim(jit_module, "shim_put_map_exact", &sig)?,
         put_tuple: declare_shim(jit_module, "shim_put_tuple", &sig)?,
     };
 
@@ -1252,6 +1257,53 @@ fn compile_one(
                 );
             }
 
+            // `put_map_assoc` / `put_map_exact {fail, src, dst, [(key, val)]}` --
+            // build a new map from `src` (S1b-class allocating). The JIT handles
+            // ONLY the small `Map` rep (sorted-Vec merge); `HamtMap` (off-heap
+            // C1.6 insert discipline), a non-map src, and (for exact) a missing
+            // key all DEOPT to the interpreter (ret 1 -> deopt_block; put_map_* is
+            // pure, so the re-run is sound). The (key, val) pairs are pinned FLAT.
+            Instruction::PutMapAssoc {
+                src, dst, pairs, ..
+            }
+            | Instruction::PutMapExact {
+                src, dst, pairs, ..
+            } => {
+                if block_terminated {
+                    continue;
+                }
+                let di = match dst {
+                    Register::X(i) => *i,
+                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                };
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let mut flat: Vec<u64> = Vec::with_capacity(pairs.len() * 2);
+                for (key_op, val_op) in pairs {
+                    flat.push(encode_cmp_operand(&mut state, key_op));
+                    flat.push(encode_cmp_operand(&mut state, val_op));
+                }
+                let count = pairs.len() as u64;
+                let pptr = state.pin_encodings(flat);
+                let pv = builder.ins().iconst(I64, pptr as i64);
+                let packed = (count << 32) | (di as u64);
+                let pkv = builder.ins().iconst(I64, packed as i64);
+                let shim_id = match instr {
+                    Instruction::PutMapAssoc { .. } => shim_ids.put_map_assoc,
+                    Instruction::PutMapExact { .. } => shim_ids.put_map_exact,
+                    _ => unreachable!("outer pattern restricts to PutMap{{Assoc,Exact}}"),
+                };
+                let ret = call_shim!(
+                    builder, jit_module, shim_id, frame_ptr, ctx_ptr, sv, pv, pkv
+                );
+                let cont = builder.create_block();
+                // ret==0: handled (small Map); ret==1: HamtMap/non-map/miss -> deopt.
+                builder.ins().brif(ret, deopt_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
             // `is_tagged_tuple {fail, src, arity, tag}` -- a tuple of `arity`
             // whose element 0 is the atom `tag` (a guard; branches to fail on
             // mismatch). View-only -> no GC safepoint. The tag atom rides the
@@ -1533,6 +1585,8 @@ struct ShimIds {
     get_list: FuncId,
     get_map_elements: FuncId,
     put_list: FuncId,
+    put_map_assoc: FuncId,
+    put_map_exact: FuncId,
     put_tuple: FuncId,
 }
 
@@ -1990,6 +2044,17 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
                 None
             }
         }
+        // put_map_assoc / put_map_exact: deopt if src, dst, or any key/value is a
+        // Y-register (the shim reads/writes X-registers via the operand encoding).
+        Instruction::PutMapAssoc { src, dst, pairs, .. }
+        | Instruction::PutMapExact { src, dst, pairs, .. } => {
+            if is_y_reg(src) || reg_is_y(*dst) || pairs.iter().any(|(k, v)| is_y_reg(k) || is_y_reg(v))
+            {
+                Some("PutMap-YReg")
+            } else {
+                None
+            }
+        }
         // is_tagged_tuple: a guard; deopt only on a Y-reg src (the tag is a
         // pinned literal, the arity a u32 field).
         Instruction::IsTaggedTuple { src, .. } => {
@@ -2051,8 +2116,6 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::CallFun2Last { .. } => Some("CallFun2Last"),
         Instruction::Apply { .. } => Some("Apply"),
         Instruction::ApplyLast { .. } => Some("ApplyLast"),
-        Instruction::PutMapAssoc { .. } => Some("PutMapAssoc"),
-        Instruction::PutMapExact { .. } => Some("PutMapExact"),
         Instruction::UpdateRecord { .. } => Some("UpdateRecord"),
         Instruction::Catch { .. } => Some("Catch"),
         Instruction::CatchEnd { .. } => Some("CatchEnd"),

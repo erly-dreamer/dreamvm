@@ -107,6 +107,13 @@ documented microbench floor, report-only, never a gate.
   literal-operand encoding (a pinned `Term`), compared to `elems[0]` by `Term`
   equality. 1 equivalence test (right tag/arity -> pass; wrong tag, wrong arity,
   non-tuple, bare atom -> fail); 32/32 suite.
+- **`PutMapAssoc` + `PutMapExact` DONE 2026-06-30** -- the map-BUILD ops. The
+  GC-discipline concern (the interp's `HamtMap` arm does the C1.6 off-heap
+  `copy_into` insert) is AVOIDED, not fought: the JIT handles ONLY the small
+  `Map` rep (sorted-Vec merge -> `map_from_sorted_unchecked`, no off-heap) and
+  DEOPTS `HamtMap` / non-map / (exact) missing-key to the interp (which does the
+  off-heap insert + badmap/fail). `put_map_*` is pure, so the deopt re-run is
+  sound. 2 tests; 35/35 suite. The map-op surface is COMPLETE (read+assoc+exact).
 - **`GetMapElements` DONE 2026-06-30** -- the ALL-OR-NOTHING multi-key map read.
   The `(key, dst)` pairs are pinned FLAT (`[key_enc, dst_idx, ...]`, reusing
   `pin_encodings`); `shim_get_map_elements` resolves all keys (replicating BOTH

@@ -1005,6 +1005,83 @@ mod shims_impl {
         0
     }
 
+    /// `put_map_assoc {fail, src, dst, [(key, val)]}` -- build a new map from
+    /// `src` with each `(key, val)` inserted/updated. JIT handles ONLY the small
+    /// `Map` rep (sorted-Vec binary-search merge -> `map_from_sorted_unchecked`,
+    /// no off-heap); for the `HamtMap` rep (which needs the C1.6 off-heap insert
+    /// discipline) and for a non-map src (badmap/fail), returns 1 to DEOPT -- the
+    /// interpreter handles those, and `put_map_assoc` is pure so the re-run is
+    /// sound. The pairs are pinned FLAT (`[key_enc, val_enc, ...]`). Mirrors
+    /// `dispatch::maps::put_map_assoc`'s small-`Map` arm exactly.
+    pub extern "C" fn shim_put_map_assoc(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        pairs_ptr: u64,
+        packed: u64,
+    ) -> u64 {
+        let count = (packed >> 32) as usize;
+        let dst_idx = (packed & 0xffff_ffff) as usize;
+        let m = unsafe { decode_operand(frame, src_enc) };
+        match m.view() {
+            ReprView::Map(sm) => {
+                let mut merged: Vec<(Term, Term)> = sm.as_slice().to_vec();
+                let pairs: &[u64] =
+                    unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
+                for i in 0..count {
+                    let k = unsafe { decode_operand(frame, pairs[2 * i]) };
+                    let v = unsafe { decode_operand(frame, pairs[2 * i + 1]) };
+                    match merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
+                        Ok(idx) => merged[idx].1 = v,
+                        Err(idx) => merged.insert(idx, (k, v)),
+                    }
+                }
+                let new_map = Term::map_from_sorted_unchecked(merged);
+                unsafe { x_write(frame, dst_idx, new_map) };
+                0
+            }
+            _ => 1, // HamtMap (off-heap discipline) or non-map -> deopt to interp
+        }
+    }
+
+    /// `put_map_exact {fail, src, dst, [(key, val)]}` -- like `put_map_assoc` but
+    /// EVERY key must already exist in `src` (else fail). JIT handles ONLY the
+    /// small `Map` rep: all-or-nothing key validation, then update in place ->
+    /// `map_from_sorted_unchecked`. Returns 1 to DEOPT for `HamtMap` / non-map /
+    /// a missing key (the interpreter handles the off-heap update + the
+    /// fail/badkey path; pure, so the re-run is sound). Mirrors the small-`Map`
+    /// arm of `dispatch::maps::put_map_exact`.
+    pub extern "C" fn shim_put_map_exact(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        pairs_ptr: u64,
+        packed: u64,
+    ) -> u64 {
+        let count = (packed >> 32) as usize;
+        let dst_idx = (packed & 0xffff_ffff) as usize;
+        let m = unsafe { decode_operand(frame, src_enc) };
+        match m.view() {
+            ReprView::Map(sm) => {
+                let mut merged: Vec<(Term, Term)> = sm.as_slice().to_vec();
+                let pairs: &[u64] =
+                    unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
+                for i in 0..count {
+                    let k = unsafe { decode_operand(frame, pairs[2 * i]) };
+                    let v = unsafe { decode_operand(frame, pairs[2 * i + 1]) };
+                    match merged.binary_search_by(|(ek, _)| ek.cmp(&k)) {
+                        Ok(idx) => merged[idx].1 = v,
+                        Err(_) => return 1, // key absent -> deopt (interp raises/fails)
+                    }
+                }
+                let new_map = Term::map_from_sorted_unchecked(merged);
+                unsafe { x_write(frame, dst_idx, new_map) };
+                0
+            }
+            _ => 1, // HamtMap / non-map -> deopt to interp
+        }
+    }
+
     /// `is_tagged_tuple {fail, src, arity, tag}` -- returns 1 if `src` is a tuple
     /// of EXACTLY `arity` elements whose first element is the atom `tag`. Mirrors
     /// `guards::is_tagged_tuple`. View-only (reads the arity + element 0, no
@@ -1125,6 +1202,8 @@ mod shims_impl {
     pub use shim_get_tuple_element as shim_get_tuple_element_impl;
     pub use shim_is_atom as shim_is_atom_impl;
     pub use shim_put_list as shim_put_list_impl;
+    pub use shim_put_map_assoc as shim_put_map_assoc_impl;
+    pub use shim_put_map_exact as shim_put_map_exact_impl;
     pub use shim_put_tuple as shim_put_tuple_impl;
     pub use shim_is_binary as shim_is_binary_impl;
     pub use shim_is_bitstring as shim_is_bitstring_impl;
@@ -1206,6 +1285,8 @@ mod shims_safe {
     safe_stub!(shim_get_list_impl);
     safe_stub!(shim_get_map_elements_impl);
     safe_stub!(shim_put_list_impl);
+    safe_stub!(shim_put_map_assoc_impl);
+    safe_stub!(shim_put_map_exact_impl);
     safe_stub!(shim_put_tuple_impl);
     safe_stub!(shim_is_eq_exact_impl);
     safe_stub!(shim_is_ge_impl);
@@ -1244,7 +1325,9 @@ pub use shims_impl::{
     shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
     shim_get_map_elements_impl as shim_get_map_elements,
-    shim_put_list_impl as shim_put_list, shim_put_tuple_impl as shim_put_tuple,
+    shim_put_list_impl as shim_put_list,
+    shim_put_map_assoc_impl as shim_put_map_assoc,
+    shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,
     shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
@@ -1273,7 +1356,9 @@ pub use shims_safe::{
     shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
     shim_get_map_elements_impl as shim_get_map_elements,
-    shim_put_list_impl as shim_put_list, shim_put_tuple_impl as shim_put_tuple,
+    shim_put_list_impl as shim_put_list,
+    shim_put_map_assoc_impl as shim_put_map_assoc,
+    shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,
     shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,

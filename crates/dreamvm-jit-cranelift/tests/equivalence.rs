@@ -1352,6 +1352,119 @@ fn get_map_elements_equivalence() {
     assert_eq!(r, Term::int(10), "large (HamtMap) map, all keys present -> a's value");
 }
 
+/// Build a single-`put_map_*` module: `X0 = put_map_*(X0, pairs)`, then return X0.
+fn put_map_module(
+    table: &AtomTable,
+    module_name: &str,
+    func_name: &str,
+    op: Instruction,
+) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let module_atom = table.intern(module_name).expect("intern module");
+    let func_atom = table.intern(func_name).expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        op,
+        Instruction::Return,
+        Instruction::Label { n: 4 }, // the fail target (unreached for small maps)
+        Instruction::Move {
+            src: Operand::Literal(Term::int(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(4), 5);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    (module, func_atom)
+}
+
+#[test]
+fn put_map_assoc_equivalence() {
+    // Small-map assoc: {a:1, b:2} #{a => 10, c => 30} -> {a:10, b:2, c:30}. The
+    // JIT-built map must equal the interpreter's (the small-Map sorted-Vec merge).
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let key_a = Term::atom_indexed(table.intern("a").expect("a"));
+    let key_b = Term::atom_indexed(table.intern("b").expect("b"));
+    let key_c = Term::atom_indexed(table.intern("c").expect("c"));
+    let (module, func) = put_map_module(
+        &table,
+        "pma_mod",
+        "pma_fn",
+        Instruction::PutMapAssoc {
+            fail: Label(4),
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+            pairs: vec![
+                (Operand::Literal(key_a.clone()), Operand::Literal(Term::int(10))),
+                (Operand::Literal(key_c.clone()), Operand::Literal(Term::int(30))),
+            ],
+        },
+    );
+    let src = Term::map_from_pairs(vec![
+        (key_a.clone(), Term::int(1)),
+        (key_b.clone(), Term::int(2)),
+    ]);
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&src), &bif);
+    let expected = Term::map_from_pairs(vec![
+        (key_a.clone(), Term::int(10)),
+        (key_b.clone(), Term::int(2)),
+        (key_c.clone(), Term::int(30)),
+    ]);
+    assert_eq!(r, expected, "put_map_assoc updates a + inserts c");
+}
+
+#[test]
+fn put_map_exact_equivalence() {
+    // Small-map exact: {a:1, b:2} #{a := 10, b := 20} (both keys exist) ->
+    // {a:10, b:20}. The JIT-built map must equal the interpreter's.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let key_a = Term::atom_indexed(table.intern("a").expect("a"));
+    let key_b = Term::atom_indexed(table.intern("b").expect("b"));
+    let (module, func) = put_map_module(
+        &table,
+        "pme_mod",
+        "pme_fn",
+        Instruction::PutMapExact {
+            fail: Label(4),
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+            pairs: vec![
+                (Operand::Literal(key_a.clone()), Operand::Literal(Term::int(10))),
+                (Operand::Literal(key_b.clone()), Operand::Literal(Term::int(20))),
+            ],
+        },
+    );
+    let src = Term::map_from_pairs(vec![
+        (key_a.clone(), Term::int(1)),
+        (key_b.clone(), Term::int(2)),
+    ]);
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&src), &bif);
+    let expected = Term::map_from_pairs(vec![
+        (key_a.clone(), Term::int(10)),
+        (key_b.clone(), Term::int(20)),
+    ]);
+    assert_eq!(r, expected, "put_map_exact updates both existing keys");
+}
+
 #[test]
 fn is_boolean_equivalence() {
     // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),
