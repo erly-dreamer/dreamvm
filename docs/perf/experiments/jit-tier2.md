@@ -114,9 +114,19 @@ documented microbench floor, report-only, never a gate.
   `Term::map_get`), writes all on success (ret 0 -> continue) or branches to fail
   on any miss / non-map (ret 1). View-only -> no GC safepoint. 1 equivalence test
   with 4 cases incl. a LARGE (>32-entry `HamtMap`) map exercising the second
-  lookup arm; 33/33 suite. **Remaining: `Bif0`** (zero-arg BIF -- needs
-  compile-time MFA->`BifRef` resolution, unlike `bif1`'s pre-resolved index; the
-  one genuinely-different leaf op left). After it, what remains IS structural --
+  lookup arm; 33/33 suite. **Remaining: `Bif0`** -- the ONE genuinely-different
+  leaf op (verified, not a pattern-mirror). Its IR carries an unresolved
+  `ExtFunc` MFA, not a pre-resolved `BifRef` like `bif1`/`bif2`. Two paths, both
+  real work: (a) compile-time resolution via `bif_table.lookup(m,f,0)` (public) +
+  `is_pdict_bif` deopt -- but `JitCompiler::new(_bif_table)` DELIBERATELY does not
+  store the table (underscore-prefixed, "API consistency"), so this needs
+  threading `bif_table` into the compiler (architectural); (b) runtime resolution
+  in the shim (pass the two `AtomIndex`es, `ctx.bif_table.lookup`) -- but the
+  pdict zero-arg BIFs (`get/0` etc.) read the process dictionary the `JitFrame`
+  cannot reach, so the shim must deopt them, on top of Trap/ApplyFunCall/exception
+  handling. Lowest-value leaf op (0-arg BIFs are rare in hot loops); a legitimate
+  scoped follow-on, not a turn-tail pattern-mirror. After it, what remains IS
+  structural --
   `PutMap*`/`MakeFun3` (allocating + capture), the record/bit-syntax ops, and S3
   (inter-function calls) / S7 (live-VM integration). (The `is_reference`
   `Resource` arm has no
