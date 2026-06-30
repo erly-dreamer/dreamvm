@@ -262,10 +262,9 @@ socket migration (`dreamvm-sched.md`), not the JIT.
   IO/timers" with an ad-hoc, growing retry-on-`Drained` list (trap futures,
   sockets, ports, receive-timer -- each a point-fix); a unified predicate ("any
   process parked on an unresolved external condition -> not done") would be cleaner.
-  This is now CLEANLINESS-ONLY, not a bug: the B-CT-TSSPIN inverse failure
-  (test_server timetrap busy-spin -- the CT MVP gate) is CLOSED -- the boot driver
-  parks on a pending timer (locked by `boot_driver_parks_on_pending_timer_does_not_
-  spin`). See `docs/process/design-review-2026-06-15.md` #2.
+  CLEANLINESS-ONLY, not a bug (the prior test_server-timetrap busy-spin is gone --
+  the boot driver parks on pending timers). See
+  `docs/process/design-review-2026-06-15.md` #2.
 - **(v0.7) Cross-table process migration mid-flight -- the parallelism residual
   (ADR 0014 "After R6").** A *running* process is not migrated between scheduler
   tables coherently: migrating a mid-flight I/O-bound process (acceptor/handler)
@@ -363,11 +362,9 @@ remaining work items.
 ## Term representation
 
 - **Narrow `Term` follow-on N4 -- GOVERNED BY ADR 0013 (Accepted).**
-  Remaining on the ADR 0013 roadmap (N0-N3 tagged-word flip done; N5 magic
-  refs LANDED -- `Boxed::MagicRef` projecting as `ReprView::Ref` so
-  `is_reference/1` is true for `ets:match_spec_compile` / `re:compile` /
-  `binary:compile_pattern`, OTP-29 observable-matched): **N4** (bignum/float
-  boxing perf guard). N4 is a PERF guard, not an OTP-parity gap -- gate it on
+  The remaining item on the ADR 0013 roadmap (N0-N3 + N5 landed): **N4**
+  (bignum/float boxing perf guard). N4 is a PERF guard, not an OTP-parity gap -- gate
+  it on
   the perf bar (likely v0.7/contingent). **Read ADR 0013 +
   `docs/design/narrow-term-n3-playbook.md` before touching any
   Term-representation / X-reg-scale item below;** Term-rep changes still
@@ -456,21 +453,16 @@ remaining work items.
 
 ## Process model + signals
 
-- **`process_flag(error_handler)` already wired**, but module-loaded
-  dispatch fallback still needs more empirical coverage of Elixir's
-  `Kernel.ErrorHandler` path.
-- **(v0.7) `message_queue_data => off_heap` fragment storage.** The off_heap leg's
-  v0.6 observables are done + differentially verified: `process_info(P,
-  message_queue_data)` returns the mode, and an off_heap mailbox correctly bypasses
-  the `max_heap_size` fold (on-heap victim killed, off_heap sibling survives vs OTP
-  29). What remains is the perf optimization -- storing each message in a per-message
-  heap fragment NOT scanned by the receiver GC -- which is only observable once the C4
-  copying collector is live-wired (S3); the off_heap path is already coded behind
-  `#[cfg(feature="unsafe-arena")]` (`copy_message_home -> Arena::off_heap`), dead code
-  until the collector ships => v0.7. (`priority` low|normal|high|max is a SHIPPED v0.6
-  fidelity feature -- the four-lane PriorityQueue with OTP's max/high-strict +
-  normal/low 1:8 ratio, Task priority synced from flags at every re-enqueue.) See
-  `docs/design/process-flag-priority-and-offheap.md`.
+- **Module-loaded `error_handler` dispatch fallback** needs more empirical coverage
+  of Elixir's `Kernel.ErrorHandler` path (`process_flag(error_handler)` itself is
+  wired).
+- **(v0.7) `message_queue_data => off_heap` fragment storage.** The v0.6 observables
+  (`process_info(P, message_queue_data)` mode + the `max_heap_size` fold bypass) are in
+  place; what remains is the perf optimization -- storing each message in a per-message
+  heap fragment NOT scanned by the receiver GC -- only observable once the C4 copying
+  collector is live-wired (S3). The off_heap path is already coded behind
+  `#[cfg(feature="unsafe-arena")]` (`copy_message_home -> Arena::off_heap`), dead until
+  the collector ships => v0.7. See `docs/design/process-flag-priority-and-offheap.md`.
 - **Newly-spawned process scheduling-latency tail under run-queue load --
   re-measure on a clean/CI host.** The 2026-06-21 report (a `Task.async` child not
   run within 30ms ~1/200 under ~200 sleeping procs, N=CPU) did NOT reproduce on a
@@ -492,17 +484,12 @@ remaining work items.
   `dream_elixir_concurrency_diff.rs`'s `task.shutdown_exit` probe awaits the
   link-exit deterministically rather than sleeping.
 
-- **(optional) signal-ordering chunk 4-5 residual.** The unified-inbox arrival-order
-  reshape is LANDED end-to-end (chunks 1-3): behavior + in-place drain + the cleanup
-  (parked-case branch deleted, orphaned `dreamvm_mailbox::Mailbox` +
-  `dreamvm_process::SignalQueue` retired). Validated against the full workspace,
-  conformance, GC-under-copying-collector, and multi-node Phoenix acceptance. Two
-  optional tail items per `docs/design/signal-message-arrival-ordering.md`: chunk 4 --
-  a criterion A/B re-confirmation of the message hot path (chunk 1 already measured
-  ~27% faster, so this is corroboration, not a gate; the `Inbox` selective-receive
-  micro-bench retired with the old mailbox benches is RE-ESTABLISHED as
-  `dreamvm-process/benches/inbox_recv.rs`). chunk 5 -- optional `.beam`-fixture
-  breadth for arrival-order edge cases. None block v0.6.
+- **(optional) signal-ordering chunk 4-5 residual.** Two optional tail items on the
+  unified-inbox arrival-order reshape (chunks 1-3 landed), per
+  `docs/design/signal-message-arrival-ordering.md`: chunk 4 -- a criterion A/B
+  re-confirmation of the message hot path (corroboration, not a gate; bench at
+  `dreamvm-process/benches/inbox_recv.rs`); chunk 5 -- optional `.beam`-fixture breadth
+  for arrival-order edge cases. None block v0.6.
 
 ## BIF surface gap-fill (erlang module)
 
@@ -853,9 +840,8 @@ the open work is the boot/dispatch perf wall and the P1/P2 ops chunks:
   `iex -S mix` / `mix test` / `mix release`. See the v0.6-CONTINGENT dispatch
   entries + `docs/process/rebar3-empirical-investigation.md`.
 - **P1 dist/ops:** CB-4 drop-in basename-dispatch + erlexec arity/flag fidelity
-  is DONE (CB-4a positional erlexec-arity scan, CB-4c basename dispatch for all 10
-  frontends + `dreamvm link` relative symlinks, CB-4f flag-support classifier --
-  all in `dreamvm-cli`, differential-tested vs OTP 29.0.1). REMAINING is the
+  landed (positional erlexec-arity scan, basename dispatch for all 10 frontends +
+  `dreamvm link` relative symlinks, flag-support classifier). REMAINING is the
   non-v0.6 packaging tail: **CB-4b** (FHS/`$ROOT` install layout -- DE-EMPHASISED;
   a test PATH dir suffices for validation, a real installer is packaging) and
   **CB-4d** (`erts-<vsn>` shim -- CONTINGENT). Plus **CB-6** `erl_call` subcommand
