@@ -64,31 +64,52 @@ ones, not the old roadmap prose:
   already done. See [[experiments/scheduler-decoupled-delivery]] (~3-6 day
   enabler) and [[experiments/scheduler-socket-pin]].
 
-## The v0.7 lever map + sequencing
+## The v0.7 lever map
 
 Two orthogonal gap-closers (dispatch ratio AND parallel scaling) plus a
-native-code track. GC is a measured non-factor -- not a v0.7 lever.
+native-code track. GC is a measured non-factor -- not a v0.7 lever. **Nothing
+ships until v0.7, and we work things in parallel** -- so this is a set, not a
+priority queue. There is no artificial "do X before Y"; the only ordering that
+matters is genuine technical dependency (noted explicitly below). The two
+headline closers -- the JIT and R6 scheduler scaling -- are similar urgency;
+pick up either (or both, in parallel) freely.
 
-1. **Make the meter trustworthy (first, small).** Reconcile the app-latency
-   verdict tooling + co-load methodology with ADR 0020 (see `status.md` + the
-   backlog Application-latency residuals). The rig is the v0.7 progress
-   instrument; it must measure the right thing before we A/B against it.
-2. **Parallel scaling (R6) -- co-headline.** [[experiments/scheduler-decoupled-delivery]]
-   (the enabler, re-arms steal -> compute scaling) then
-   [[experiments/scheduler-socket-pin]] (serving scaling). Highest-confidence win.
-3. **The type-specializing JIT (Tier 2) -- the dispatch keystone.**
-   [[experiments/jit-tier2]]. Orthogonal to R6; run alongside.
-4. **NIFs -- the native-code track.** [[experiments/nif-abi]] (decide the A/B/C
-   ABI fork first). Mostly independent.
-5. **Secondary / late:** [[experiments/narrow-term-immediate-identity]] (atom/pid/
-   port immediates), [[experiments/cold-start]] (boot bytecode; high leverage for
-   the Gleam/escript/mix noshell story), [[experiments/dist-io-uring]] (erly-owned,
-   marginal), [[experiments/dispatch-levers]] (mostly spent -- residual only).
-6. **In parallel, always:** the differential-testing tail (see the backlog).
+- **Parallel scaling (R6) -- headline.** [[experiments/scheduler-decoupled-delivery]]
+  (re-arms steal -> compute scaling) + [[experiments/scheduler-socket-pin]]
+  (serving scaling). *True dependency*: socket-pin's migration is only FIFO-safe
+  after decoupled-delivery lands -- so within R6, decoupled-delivery comes first;
+  R6 as a whole has no ordering vs the JIT.
+- **The type-specializing JIT (Tier 2) -- headline.** [[experiments/jit-tier2]].
+  Orthogonal to R6; run alongside. (Its precondition -- narrow-`Term` -- already
+  shipped.)
+- **NIFs -- the native-code track.** [[experiments/nif-abi]]. Decide the A/B/C
+  ABI fork (NIF-0) before the rest of its own chunks; independent of the others.
+- **Make the meter trustworthy.** Reconcile the app-latency verdict tooling +
+  co-load basket with the decided methodology ([[experiments/meter-fix]]). Useful
+  early so A/B numbers are trustworthy, but not a gate on starting other levers.
+- **Secondary:** [[experiments/narrow-term-immediate-identity]] (atom/pid/port
+  immediates), [[experiments/cold-start]] (boot bytecode; high leverage for the
+  Gleam/escript/mix noshell story), [[experiments/dist-io-uring]] (erly-owned,
+  marginal), [[experiments/dispatch-levers]] (mostly spent -- residual only).
+- **In parallel, always:** the differential-testing tail (see the backlog).
 
 Deeper, not-yet-measured wins surfaced by the data-model investigations live in
-`investigate-later.md` -- the queue of levers to scope when the headline ones land
-or stall.
+`investigate-later.md` -- the queue of levers to scope when capacity allows.
+
+## A negative perf result is not a failure
+
+Two outcomes both count as wins, and neither is auto-discarded:
+
+- **It improved performance.** Land it (with ADR-0009 criterion evidence if it
+  added unsafe).
+- **It did NOT improve performance but DID improve readability/clarity.** Still a
+  win -- readability is a first-class goal (it compounds; reader-cost is real).
+  Keep it; consider landing it on its readability merit alone, decoupled from the
+  perf result. Record both the (null) perf number and the readability gain.
+
+Only a change that improves neither perf nor readability is a true dead end -- and
+even then, **park the branch, don't delete it** (per the retention policy): the
+code or the negative result may seed a later idea.
 
 ## The meter -- how we measure
 
@@ -122,6 +143,9 @@ wall-clock proxy** (the C12-C16 lesson).
 2. Open / update `experiments/<lever>.md` (the template) -- hypothesis, method.
 3. A/B against the relevant rig on a quiet host; record before -> after in the
    file's Result section.
-4. Land if it clears the bar (with ADR-0009 criterion evidence if it adds unsafe);
-   otherwise **park the branch + write the negative result** -- do not delete it.
+4. Land if it clears the perf bar (with ADR-0009 criterion evidence if it adds
+   unsafe), OR if it improves readability even with a null perf result (a
+   readability win is still a win -- land it on that merit). Otherwise **park the
+   branch + write the result** (perf number AND any readability note) -- do not
+   delete it.
 5. Only delete the branch once merged to `main`.

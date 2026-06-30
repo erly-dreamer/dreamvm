@@ -55,15 +55,34 @@ we can get it in safe Rust, with unsafe wins behind feature-gated variants.**
    refcounted binaries) is in scope if the measured payoff justifies it. v0.7 is
    explicitly an experimentation program; some levers will not pan out, and a
    negative result is a durable asset (see the branch-retention discipline below).
+   **A readability win counts as a win.** If an experiment does not move
+   performance but improves readability/clarity, that is a positive outcome, not
+   something to discard -- readability is a first-class goal (reader-cost
+   compounds), and such a change may land on its readability merit alone,
+   decoupled from the null perf result. Only a change that improves neither perf
+   nor readability is a dead end -- and even then the branch is parked, not
+   deleted.
 
 4. **Perf is GATED in v0.7, but on the application classes, not the synthetic
    proxies.** The application-latency rig (formerly "Phase 0.5") is the v0.7
-   progress meter and the release gate. The synthetic dispatch proxies (fib,
-   max-rate saturation) remain report-only DIAGNOSTICS (ADR 0019/0020) -- they are
-   at the interpreter floor and the JIT closes them, but they do not gate. The
-   v0.7 ship criterion: the application-latency aggregate reaches parity-or-best
-   AND throughput scales with `+S` AND NIFs are functional. (The precise numeric
-   gate is set when the meter is reconciled with ADR 0020; see `docs/perf/`.)
+   progress meter and the release gate. Settled gate composition (the methodology
+   decision, `docs/perf/experiments/meter-fix.md`):
+   - **The gating basket is the real-application classes only** -- `pingpong`,
+     `fanout`, `presence`, `http` -- run concurrently (the realistic mix). The
+     aggregate geomean + anti-cliff + zero-error condition are computed over
+     these and only these.
+   - **The synthetic dispatch proxies (fib, max-rate saturation) are report-only
+     DIAGNOSTICS** (ADR 0019/0020): run in ISOLATION, never as concurrent
+     co-load (co-load starves the gating classes on one scheduler and distorts
+     them), reported but never gating. They are at the interpreter floor the JIT
+     closes.
+   - **`+S`:** matched `+S1` is the primary dispatch-isolated gate; `+S{4,32}`
+     are the scaling gate.
+   The v0.7 ship criterion: the application-latency aggregate reaches
+   parity-or-best at `+S1` AND the basket scales toward parity across `+S` AND
+   NIFs are functional. The verdict tooling enforces the diagnostic exclusion
+   (`perf_app_latency_verdict.py`, unit-tested); the basket-recomposition (stop
+   running the diagnostics as co-load) is the remaining meter-fix chunk.
 
 5. **Measure everything; keep the lab notebook.** Every lever is an experiment
    with a `perf/<lever>` branch and a `docs/perf/experiments/<lever>.md` logbook,

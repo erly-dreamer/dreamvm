@@ -122,13 +122,15 @@ Two levers, named by in-VM attribution + the scaling axis:
   v0.6 drop-in story or pulls R6 forward is a stewardship question (`backlog.md`
   `## Application-latency`). At +S32 pingpong p99 also regressed (127 -> 185ms).
 
-TOOLING NOTE: `scripts/perf_app_latency_verdict.py` (header "ADR 0019") still folds
-`saturation` into the aggregate + anti-cliff; ADR 0020 demotes it to a
-report-only diagnostic. Doesn't change PASS/FAIL (fanout-mixed + the gating
-latency classes already breach), but the rig should match the governing ADR --
-tracked in `backlog.md` `## Application-latency`. The deeper methodology question (the
-synthetic saturation class CONTAMINATES the gating latency classes via +S1
-co-load even when excluded from the verdict math) is flagged there too.
+METHODOLOGY (decided + partly landed; see `experiments/meter-fix.md` + ADR 0023):
+the gating basket is the real-app classes only (pingpong/fanout/presence/http);
+the synthetic proxies (saturation, fib) are report-only DIAGNOSTICS, run isolated,
+never co-load. The verdict tooling now enforces this -- `perf_app_latency_verdict.py`
+excludes `saturation`/`fib` from the aggregate, anti-cliff, and zero-error
+condition (unit-test-proven). REMAINING: the basket-recomposition (stop running
+the diagnostics as concurrent co-load, which is what inflated fanout 3.9x->96x);
+until that lands the gating numbers are still measured under co-load (known
+over-pessimism). The +S1 figure is the dispatch gate; +S{4,32} the scaling gate.
 
 ## Distribution throughput, Class-3 (`perf-dist-throughput.sh`)
 
@@ -160,8 +162,9 @@ The application-latency aggregate run is taken (2026-06-30, above). What remains
 measurement DEBT but two findings the run surfaced, tracked in `backlog.md`
 `## Application-latency`:
 
-- Reconcile `perf_app_latency_verdict.py` (+ the basket co-load) with ADR 0020's
-  saturation-as-diagnostic scope.
-- Adjudicate the parallel-scaling (R6) finding against the v0.6 drop-in story --
-  is "throughput flat across `+S`" acceptable for v0.6, or does it pull R6
-  forward? A stewardship call, not an interpreter lever.
+- Meter-fix (`experiments/meter-fix.md`): the verdict-tooling exclusion of the
+  synthetic diagnostics LANDED; the basket-recomposition (stop co-loading them)
+  remains.
+- The parallel-scaling (R6) finding is the [[experiments/scheduler-decoupled-delivery]]
+  + [[experiments/scheduler-socket-pin]] program -- a v0.7 headline (similar
+  urgency to the JIT per ADR 0023), not a v0.6 question.

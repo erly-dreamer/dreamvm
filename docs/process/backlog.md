@@ -235,35 +235,25 @@ errors) -- as ADR 0019 predicted. The real-application latency classes cluster
 at a coherent 2.9-3.9x ISOLATED floor (pingpong 2.94, http 3.47, presence 3.70,
 fanout 3.89); the mixed-basket cliff numbers are the synthetic saturation
 diagnostic (70x) + single-`+S1` co-load starvation inflating fanout to 96x (not
-a pg-mesh bug -- isolated fanout is 3.89x). The run surfaced the residual work:
+a pg-mesh bug -- isolated fanout is 3.89x). The methodology is now DECIDED (ADR
+0023 + `docs/perf/experiments/meter-fix.md`): the gating basket is the real-app
+classes only; synthetic proxies are isolated diagnostics. Remaining work lives in
+`docs/perf/experiments/meter-fix.md`:
 
-- [ ] **Reconcile the verdict tooling with ADR 0020.** `perf_app_latency_verdict.py`
-      (header "ADR 0019") still folds `saturation` into the aggregate +
-      anti-cliff; ADR 0020 demotes the synthetic max-rate proxies (fib,
-      saturation) to report-only DIAGNOSTICS. Exclude them from the verdict math
-      (keep them reported), update `test_perf_app_latency_verdict.py`. Doesn't flip
-      PASS/FAIL today (the gating latency classes + co-load fanout already
-      breach), but the load-bearing core must match the governing ADR.
-- [ ] **Decouple the synthetic co-load from the gating classes (methodology).**
-      Even excluded from the verdict math, running `saturation` (a max-rate
-      empty-bounce stressor) CONCURRENTLY at +S1 starves the latency classes and
-      contaminates their measured p99 (fanout 3.89x isolated -> 96x in basket).
-      Either drop the synthetic classes from the CO-LOAD basket (not just the
-      verdict) or gate at a realistic `+S` -- an ADR-0019/0020 amendment, since
-      it changes what the gate measures.
-- [ ] **Adjudicate the parallel-scaling (R6) finding vs the v0.6 drop-in story.**
-      DREAM throughput is ~flat across `+S` (saturation 489->583->600/s at
-      +S1/4/32) while C BEAM scales ~3.9x. A drop-in runs `+S=ncpu` and expects
-      core-scaling; the flat curve points at a hot-path serialization point
-      (`dreamvm-sched.md` R6). R6 is currently filed v0.7 -- decide whether
-      "throughput does not scale with cores" is acceptable for the v0.6 drop-in
-      claim or pulls R6 forward. Stewardship call.
+- [ ] **Basket recomposition** -- stop running the synthetic diagnostics
+      (`saturation`, `fib`) as concurrent co-load (the verdict-math exclusion
+      landed; the co-load that inflated fanout 3.9x->96x has not). Drive only the
+      4 real-app classes concurrently for the gate; run the diagnostics isolated.
+      Touches `ws_load.rs` `run_mixed` + `perf-app-latency.sh`.
 - [ ] Switch attribution sampling from the standalone-aligned-node form to
-      in-daemon `-eval`/cluster-rpc sampling into the live node (the script's
-      current form is portable + identical on both legs, but in-daemon is more
-      faithful).
+      in-daemon `-eval`/cluster-rpc sampling into the live node (more faithful;
+      portable today).
 - [ ] Follow-on (CI hygiene, not the gate): an acceptance-tier N>1 WS-serving
       test so "0 errors at `+S32`" is CI-asserted, not just documented.
+
+The parallel-scaling (R6) finding is the v0.7 [[scheduler-decoupled-delivery]] +
+[[scheduler-socket-pin]] program (a headline, similar urgency to the JIT per ADR
+0023) -- seeded in `docs/perf/experiments/`, not a v0.6 question.
 
 ## Substrate / scheduler readiness
 

@@ -115,14 +115,15 @@ def test_case_a_all_ones_pass():
 #     even though the weighted geomean alone might be < 1.5.
 # ---------------------------------------------------------------------------
 def test_case_b_anticliff_fail():
-    print("case (b) one 26x class, small weight -> FAIL on cond 2:")
-    # saturation at 26x but weight 1; everyone else ~1.0 at large weight, so the
-    # ln-space geomean is dominated by the 1.0s and stays under 1.5 -- the
-    # ANTI-CLIFF floor is what must catch this.
+    print("case (b) one 26x GATING class, small weight -> FAIL on cond 2:")
+    # fanout (a gating class) at 26x but weight 1; everyone else ~1.0 at large
+    # weight, so the ln-space geomean is dominated by the 1.0s and stays under
+    # 1.5 -- the ANTI-CLIFF floor is what must catch this. saturation is present
+    # but at 1.0 and is a DIAGNOSTIC (must not affect the verdict either way).
     classes = [
         latency_class("pingpong", 1.0, weight=80),
-        throughput_class("saturation", 26.0, weight=1),
-        latency_class("fanout", 1.0, weight=80),
+        throughput_class("saturation", 1.0, weight=1),
+        latency_class("fanout", 26.0, weight=1),
         latency_class("presence", 1.0, weight=80),
         latency_class("http", 1.0, weight=80),
     ]
@@ -144,19 +145,21 @@ def test_case_b_anticliff_fail():
 # ---------------------------------------------------------------------------
 def test_case_c_aggregate_just_over_fail():
     print("case (c) aggregate just over 1.5, all classes < 3.0 -> FAIL on cond 1:")
-    # Every class at 1.6: each r_c is under the 3.0 cliff, but the geomean of
-    # all-1.6 is exactly 1.6 > 1.5.
+    # Every GATING class at 1.6: each r_c is under the 3.0 cliff, but the geomean
+    # of all-1.6 is exactly 1.6 > 1.5. saturation is set to a wild 50x to PROVE
+    # the diagnostic is excluded -- if it gated, cond 2 would fail and the
+    # aggregate would blow past 1.6.
     classes = [
         latency_class("pingpong", 1.6),
-        throughput_class("saturation", 1.6),
+        throughput_class("saturation", 50.0),
         latency_class("fanout", 1.6),
         latency_class("presence", 1.6),
         latency_class("http", 1.6),
     ]
     r = compute_verdict(classes)
-    check("aggregate ~1.6 (> 1.5)", approx(r["aggregate"], 1.6, tol=0.001), f"agg={r['aggregate']}")
+    check("aggregate ~1.6 (> 1.5), saturation excluded", approx(r["aggregate"], 1.6, tol=0.001), f"agg={r['aggregate']}")
     check("cond 1 (aggregate) FAILS", r["cond_aggregate"] is False)
-    check("cond 2 (anti-cliff) PASSES (all < 3.0)", r["cond_anticliff"])
+    check("cond 2 (anti-cliff) PASSES (50x saturation is a diagnostic)", r["cond_anticliff"])
     check("zero errors", r["cond_errors"])
     check("FAIL overall (via cond 1 only)", r["pass"] is False)
 
@@ -205,12 +208,13 @@ def test_case_d_errors_gate():
 # a silent divide-by-zero or a spurious pass.
 # ---------------------------------------------------------------------------
 def test_case_e_degenerate_class():
-    print("edge: degenerate (zero-metric) class -> FAIL loud:")
+    print("edge: degenerate (zero-metric) GATING class -> FAIL loud:")
     classes = [
         latency_class("pingpong", 1.0),
-        # saturation leg produced zero throughput on DREAM (boot/all-errored).
-        {"class": "saturation", "dream": 0.0, "cbeam": 1000.0, "errors": 0},
-        latency_class("fanout", 1.0),
+        throughput_class("saturation", 1.0),
+        # fanout (a GATING latency class) has a degenerate (zero) denominator --
+        # the C BEAM leg produced no usable p99 (boot/all-errored) -> r = inf.
+        {"class": "fanout", "dream": 100.0, "cbeam": 0.0, "errors": 0},
         latency_class("presence", 1.0),
         latency_class("http", 1.0),
     ]
@@ -222,6 +226,32 @@ def test_case_e_degenerate_class():
     check("FAIL overall", r["pass"] is False)
 
 
+# ---------------------------------------------------------------------------
+# (f) saturation is a DIAGNOSTIC: a wild saturation ratio + a degenerate/errored
+#     saturation leg must NOT gate (ADR 0020 + the meter-fix methodology). The
+#     gating real-app classes alone decide.
+# ---------------------------------------------------------------------------
+def test_case_f_saturation_is_diagnostic():
+    print("case (f) saturation diagnostic -> never gates:")
+    classes = [
+        latency_class("pingpong", 1.0),
+        # saturation catastrophic AND degenerate AND errored -- all ignored.
+        {"class": "saturation", "dream": 0.0, "cbeam": 1000.0, "errors": 9},
+        latency_class("fanout", 1.0),
+        latency_class("presence", 1.0),
+        latency_class("http", 1.0),
+    ]
+    r = compute_verdict(classes)
+    check("aggregate near 1.0 (saturation excluded)", approx(r["aggregate"], 1.0, tol=0.05), f"agg={r['aggregate']}")
+    check("cond 1 PASSES", r["cond_aggregate"])
+    check("cond 2 PASSES (no inf from the diagnostic)", r["cond_anticliff"])
+    check("cond 3 PASSES (diagnostic errors not counted)", r["cond_errors"])
+    check("total_errors == 0 (diagnostic errors excluded)", r["total_errors"] == 0)
+    check("PASS overall", r["pass"] is True)
+    sat = next(pc for pc in r["per_class"] if pc["class"] == "saturation")
+    check("saturation row marked non-gating", sat["gating"] is False)
+
+
 def main():
     print(f"application-latency verdict self-test (bar={AGGREGATE_BAR}, anti-cliff={ANTI_CLIFF_BAR})")
     print()
@@ -231,6 +261,7 @@ def main():
     test_case_c_aggregate_just_over_fail()
     test_case_d_errors_gate()
     test_case_e_degenerate_class()
+    test_case_f_saturation_is_diagnostic()
     print()
     if _FAILURES:
         print(f"FAILED: {len(_FAILURES)} check(s): {', '.join(_FAILURES)}")

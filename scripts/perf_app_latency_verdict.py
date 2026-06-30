@@ -69,6 +69,19 @@ CLASS_DIRECTION = {
     "http": "latency",
 }
 
+# Synthetic dispatch-isolating proxies. Per ADR 0020 (and the methodology
+# decision in docs/perf/experiments/meter-fix.md), these are REPORT-ONLY
+# DIAGNOSTICS: their ratio is computed and shown, but they are EXCLUDED from the
+# aggregate geomean, the anti-cliff floor, and the zero-error condition. They are
+# the throughput/dispatch proxies (a real app does not generate a max-rate
+# stressor as part of its latency-sensitive interaction mix), grouped with `fib`
+# at the interpreter floor the JIT closes. Only the real-application classes
+# (pingpong / fanout / presence / http) gate. The rig should ALSO stop running
+# the diagnostics as concurrent co-load (they starve the gating classes at +S1);
+# that basket-recomposition is the remaining meter-fix chunk -- this verdict
+# layer is correct either way.
+DIAGNOSTIC_CLASSES = {"saturation", "fib"}
+
 AGGREGATE_BAR = 1.5
 ANTI_CLIFF_BAR = 3.0
 
@@ -155,12 +168,16 @@ def compute_verdict(classes, weights=None):
         errors = int(c.get("errors", 0) or 0)
         weight = float(c.get("weight", weights.get(name, 0)))
         ratio = class_ratio(direction, dream_v, cbeam_v)
-        ratio_pass = math.isfinite(ratio) and ratio <= ANTI_CLIFF_BAR
+        # Diagnostics are reported but do NOT gate (no aggregate / anti-cliff /
+        # error contribution). Everything else is a gating real-application class.
+        gating = name not in DIAGNOSTIC_CLASSES
+        ratio_pass = (not gating) or (math.isfinite(ratio) and ratio <= ANTI_CLIFF_BAR)
 
-        total_errors += errors
-        if ratio > max_ratio:
-            max_ratio = ratio
-        ratios_weights.append((ratio, weight))
+        if gating:
+            total_errors += errors
+            if ratio > max_ratio:
+                max_ratio = ratio
+            ratios_weights.append((ratio, weight))
         per_class.append(
             {
                 "class": name,
@@ -171,6 +188,7 @@ def compute_verdict(classes, weights=None):
                 "weight": weight,
                 "errors": errors,
                 "ratio_pass": ratio_pass,
+                "gating": gating,
             }
         )
 
@@ -206,13 +224,18 @@ def render_report(result, scheduler_label="+S1", gating=True):
     )
     lines.append(head)
     for pc in result["per_class"]:
-        verdict = "ok" if pc["ratio_pass"] else "CLIFF>3.0"
+        if not pc.get("gating", True):
+            verdict = "diag"  # reported, does not gate (ADR 0020)
+        elif pc["ratio_pass"]:
+            verdict = "ok"
+        else:
+            verdict = "CLIFF>3.0"
         dream_s = "-" if pc["dream"] is None else f"{pc['dream']:.1f}"
         cbeam_s = "-" if pc["cbeam"] is None else f"{pc['cbeam']:.1f}"
         lines.append(
             f"  {pc['class']:<12}{pc['direction']:>11}{dream_s:>14}"
             f"{cbeam_s:>14}{_fmt_ratio(pc['ratio']):>9}"
-            f"{int(pc['weight']):>6}{pc['errors']:>6}{verdict:>8}"
+            f"{int(pc['weight']):>6}{pc['errors']:>6}{verdict:>10}"
         )
     lines.append("")
     lines.append(f"  aggregate (weighted geomean) : {_fmt_ratio(result['aggregate'])}")
