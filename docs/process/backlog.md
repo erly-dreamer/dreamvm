@@ -222,29 +222,42 @@ verdict. Attribution is portable in-VM counters
 identical on both VMs -- this host has no `perf`/`flamegraph`); an OS
 flamegraph is an opt-in `PERF=1` confirmation where the host permits.
 
-Remaining work (the rig itself -- `/api/work` endpoint + differential test,
-`mixed`-mode load driver, `scripts/perf-phase05-aggregate.sh` +
-`phase05_attribution.escript` + `phase05_verdict.py` -- is on `main`):
-- [ ] **The quiesced-host run (the actual gate measurement).** Run
-      `scripts/perf-phase05-aggregate.sh` on a dedicated quiet box (mise OTP +
-      release `dreamvm-cli` + acceptance ebins) and write
-      `docs/process/perf-phase05-aggregate-<date>.md` (verbatim output, the
-      `+S1` gating verdict, the `+S{4,32}` scaling axis, the per-class
-      attribution table). The dev box is shared/noisy + has no `perf`, so the
-      verdict is not trustworthy here -- this is the one step that needs a real
-      host. Then flip `remaining-perf-rigs.md` S2 DESIGN-ONLY -> LANDED.
+The gate measurement was TAKEN on 2026-06-30 (steward-cleared dev box; the
+report is `docs/process/perf-phase05-aggregate-2026-06-30.md`, summary folded
+into `perf-status.md`). The +S1 verdict is FAIL (aggregate geomean 8.44, 0
+errors) -- as ADR 0019 predicted. The real-application latency classes cluster
+at a coherent 2.9-3.9x ISOLATED floor (pingpong 2.94, http 3.47, presence 3.70,
+fanout 3.89); the mixed-basket cliff numbers are the synthetic saturation
+diagnostic (70x) + single-`+S1` co-load starvation inflating fanout to 96x (not
+a pg-mesh bug -- isolated fanout is 3.89x). The run surfaced the residual work:
+
+- [ ] **Reconcile the verdict tooling with ADR 0020.** `phase05_verdict.py`
+      (header "ADR 0019") still folds `saturation` into the aggregate +
+      anti-cliff; ADR 0020 demotes the synthetic max-rate proxies (fib,
+      saturation) to report-only DIAGNOSTICS. Exclude them from the verdict math
+      (keep them reported), update `test_phase05_verdict.py`. Doesn't flip
+      PASS/FAIL today (the gating latency classes + co-load fanout already
+      breach), but the load-bearing core must match the governing ADR.
+- [ ] **Decouple the synthetic co-load from the gating classes (methodology).**
+      Even excluded from the verdict math, running `saturation` (a max-rate
+      empty-bounce stressor) CONCURRENTLY at +S1 starves the latency classes and
+      contaminates their measured p99 (fanout 3.89x isolated -> 96x in basket).
+      Either drop the synthetic classes from the CO-LOAD basket (not just the
+      verdict) or gate at a realistic `+S` -- an ADR-0019/0020 amendment, since
+      it changes what the gate measures.
+- [ ] **Adjudicate the parallel-scaling (R6) finding vs the v0.6 drop-in story.**
+      DREAM throughput is ~flat across `+S` (saturation 489->583->600/s at
+      +S1/4/32) while C BEAM scales ~3.9x. A drop-in runs `+S=ncpu` and expects
+      core-scaling; the flat curve points at a hot-path serialization point
+      (`dreamvm-sched.md` R6). R6 is currently filed v0.7 -- decide whether
+      "throughput does not scale with cores" is acceptable for the v0.6 drop-in
+      claim or pulls R6 forward. Stewardship call.
 - [ ] Switch attribution sampling from the standalone-aligned-node form to
       in-daemon `-eval`/cluster-rpc sampling into the live node (the script's
       current form is portable + identical on both legs, but in-daemon is more
-      faithful; documented in the escript header).
+      faithful).
 - [ ] Follow-on (CI hygiene, not the gate): an acceptance-tier N>1 WS-serving
       test so "0 errors at `+S32`" is CI-asserted, not just documented.
-
-Honest expectation: likely FAILS at `+S1` on the saturation + fanout classes
-(the per-class `r_c` > 3.0 ceiling fires), naming the dispatch/scheduler lever
-on a real app -- the evidence ADR 0019 says re-arms substrate-vs-JIT. A pass
-needs the dispatch cliff (`dreamvm-interp.md` "Gate-2 dispatch") and/or R6
-socket migration (`dreamvm-sched.md`), not the JIT.
 
 ## Substrate / scheduler readiness
 

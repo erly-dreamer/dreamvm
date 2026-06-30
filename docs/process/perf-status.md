@@ -21,8 +21,9 @@ homes:
 > means DREAM is 46x slower. All numbers are verbatim from the committed rigs
 > (`scripts/perf-throughput.sh`, `-spawn-rss.sh`, `-cold-start.sh`,
 > `-dist-throughput.sh`, `-phoenix-liveview-load.sh`); no fabricated numbers.
-> The dev box is shared + has no `perf`, so these are INDICATIVE; the release
-> gate needs a re-run on a quiesced host (the one un-run Phase-0.5 step).
+> The dev box has no `perf` (attribution is portable in-VM counters). The
+> Phase-0.5 aggregate run owed by earlier revisions of this doc has now been
+> taken on the (steward-cleared) dev box -- see `## Phase 0.5 aggregate gate`.
 
 ## Compute microbenches (`perf-throughput.sh`) -- DIAGNOSTICS, not v0.6 gates
 
@@ -74,6 +75,54 @@ RTT-bound (pingpong). The lever is the same dispatch-encoding / IR-count + per-
 message mailbox/copy path -- NOT the JIT for fanout's within-reach part; the
 saturation tail is the interpreter-vs-JIT floor (v0.7).
 
+## Phase 0.5 aggregate gate (+S1, run 2026-06-30) -- the v0.6 app REPORT
+
+The ADR-0019 weighted mixed basket (compute + GC + JSON + ETS + messaging at
+once) on the real `dream_acceptance` Phoenix app, DREAM vs OTP 29.0.1 at matched
+`+S`. Verbatim run + full tables: `perf-phase05-aggregate-2026-06-30.md`.
+
+**Verdict: FAIL at the +S1 gating pass (aggregate geomean 8.44; 0 errors).**
+Expected per ADR 0019 -- this is a REPORT, not a ship-gate. The closers are v0.7.
+
+Real-application latency classes, measured in ISOLATION (the true dispatch floor):
+
+| class (isolated, `+S1`) | r_c (p99) | band |
+|-------------------------|-----------|------|
+| pingpong | **2.94x** | the coherent ~3x interpreter dispatch floor |
+| http `/api/work` | **3.47x** | " |
+| presence | **3.70x** | " |
+| fanout | **3.89x** | " (DREAM 164ms vs C BEAM 42ms) |
+
+The two mixed-basket "cliff" numbers are artifacts, NOT real-app pathologies:
+
+- `saturation` 70x is the synthetic max-rate proxy -- a DIAGNOSTIC, not a gate
+  (ADR 0020). Same family as fib/sieve; the interpreter-vs-JIT floor.
+- `fanout` 96x in the basket is single-`+S1`-scheduler CO-LOAD STARVATION: the
+  saturation class starves the fanout clients on one scheduler, inflating
+  DREAM's fanout p99 from 164ms (isolated) to 1.76s (~11x). Not a pg-mesh bug.
+
+Two levers, named by in-VM attribution + the scaling axis:
+
+- **Dispatch density (JIT, v0.7):** DREAM burned **18.0x** the reductions of C
+  BEAM at +S1 for less delivered work -- the per-op interpreter / 56-byte boxed
+  `Term` cost (ADR 0013/0017/0018). GC is NOT a factor (DREAM reclaimed 2.4M
+  words vs C BEAM 857M; the C4 collector is not the bottleneck).
+- **Parallel scaling (R6 scheduler, currently v0.7):** DREAM throughput is ~FLAT
+  across `+S` (saturation 489 -> 583 -> 600/s at +S1/4/32) while C BEAM scales
+  ~3.9x (34.3k -> 127.8k -> 134.0k/s). A drop-in runs `+S=ncpu` and expects
+  throughput to scale with cores; the flat curve points at a hot-path
+  serialization point (`dreamvm-sched.md`). Whether this is acceptable for the
+  v0.6 drop-in story or pulls R6 forward is a stewardship question (`backlog.md`
+  `## Phase 0.5`). At +S32 pingpong p99 also regressed (127 -> 185ms).
+
+TOOLING NOTE: `scripts/phase05_verdict.py` (header "ADR 0019") still folds
+`saturation` into the aggregate + anti-cliff; ADR 0020 demotes it to a
+report-only diagnostic. Doesn't change PASS/FAIL (fanout-mixed + the gating
+latency classes already breach), but the rig should match the governing ADR --
+tracked in `backlog.md` `## Phase 0.5`. The deeper methodology question (the
+synthetic saturation class CONTAMINATES the gating latency classes via +S1
+co-load even when excluded from the verdict math) is flagged there too.
+
 ## Distribution throughput, Class-3 (`perf-dist-throughput.sh`)
 
 Small-msg RTT **~1.15-1.46x** (median ~1.46x, host-noise-dominated -- on the bar
@@ -97,9 +146,14 @@ lever is erly-owned, the dist-client RTT path). Large-msg wire-format across the
   (`dreamvm-sched.md`) + narrow-`Term` (ADR 0013). v0.6 ships on functional
   parity + perceptible app LATENCY (Phase 0.5 report), NOT the dispatch ratio.
 
-## Owed measurement
+## Residual follow-ons (no longer blocking the report)
 
-The one un-run release-gate step: the **quiesced-host Phase-0.5 aggregate run**
-(`scripts/perf-phase05-aggregate.sh` on a dedicated quiet box) -- the dev box is
-shared + has no `perf`, so the `+S1` gating verdict here is indicative, not
-laboratory-grade. See the `## Phase 0.5` section in `backlog.md`.
+The Phase-0.5 aggregate run is taken (2026-06-30, above). What remains is not a
+measurement DEBT but two findings the run surfaced, tracked in `backlog.md`
+`## Phase 0.5`:
+
+- Reconcile `phase05_verdict.py` (+ the basket co-load) with ADR 0020's
+  saturation-as-diagnostic scope.
+- Adjudicate the parallel-scaling (R6) finding against the v0.6 drop-in story --
+  is "throughput flat across `+S`" acceptable for v0.6, or does it pull R6
+  forward? A stewardship call, not an interpreter lever.

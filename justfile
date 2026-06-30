@@ -75,7 +75,7 @@ test:
 # `dreamvm-cli` first. Like the criterion benches, this is a measurement tool,
 # not a gate -- it spawns an external OTP toolchain and takes tens of seconds.
 # Env knobs: REPS (median over N, default 7), WARMUP, BAR, DREAM_BIN, FIXTURES.
-# See scripts/perf-throughput.sh header + docs/process/perf-throughput-2026-06-12.md.
+# See scripts/perf-throughput.sh header + docs/process/perf-status.md.
 perf-throughput:
     bash scripts/perf-throughput.sh
 
