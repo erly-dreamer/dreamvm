@@ -628,12 +628,6 @@ remaining work items.
 - **`peer` module substrate -- residuals.** `standard_io` and default-dist
   `peer:start_link/1` both work (the child connects back over Erlang distribution and
   appears in the origin's `nodes()`). Remaining:
-  - **TCP alternative connection (`connection => Port` / `{Ip,Port}`)** -- the
-    `{Port, _}` socket mode, distinct from `standard_io` and from default-dist (an
-    alt-connection over a socket, so `nodes()` does NOT include the child).
-    `prim_inet:async_accept/2` is wired (`dreamvm-bif-inet` `n_async_accept_2`) and
-    `peer:maybe_listen/1` no longer crashes; the alt-connection child-spawn / accept
-    path is UNVERIFIED beyond that. (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
   - **`port_close` seq_trace-faithful exit signal (reserved-crate residual).** A
     trapping port owner receives `{'EXIT', Port, normal}` correctly, but under an
     active seq_trace token on the owner the `deliver_send` path bumps the owner's send
