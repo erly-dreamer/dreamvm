@@ -92,15 +92,18 @@ The two headline closers are **co-equal** (similar urgency, work in parallel):
   stack map (corrected): DREAM's GC is SLOT-BOUNDARY only, so a JIT'd allocation
   is identical to the interpreter's proven `put_*` (bumps the same slot-collected
   arena), and the JIT is standalone (live-VM GC-survival is an S7 concern). All
-  JIT-vs-interp differential green under `unsafe-jit` (31/31); cannot regress the
-  shipped build. **The mechanical value-transform opcode surface (S0+S0b+S1) is
-  now EXHAUSTED.** What remains is STRUCTURAL, not mechanical: **S3** (inter-
-  function calls -- JIT->JIT ABI + JIT->interp trampoline + yield-safe suspension;
-  XL, the structural cliff that breaks the leaf-only assumption) and **S7**
-  (scheduler hot-loop integration -- the first time the JIT runs in the live VM,
-  where GC-survival + reduction accounting become testable). Those are focused
-  structural sessions, not opcode-widening. [[experiments/jit-tier2]]. Orthogonal
-  to R6 -- run alongside.
+  shipped build. Plus **`IsTaggedTuple`** (a leaf tag-guard). 32/32 JIT-vs-interp
+  differential. **The clean template-mirror leaf surface is done** (~16 ops this
+  turn). Two MODERATE leaf ops remain (doable, but each with a real wrinkle, not
+  a template-mirror): **`Bif0`** (zero-arg BIF -- needs compile-time MFA->BifRef
+  resolution, unlike `bif1`'s pre-resolved index) and **`GetMapElements`**
+  (multi-key all-or-nothing read -- the shim must replicate BOTH the small-`Map`
+  binary-search and the `HamtMap` lookup, no unified `Term::map_get`). After
+  those it is STRUCTURAL: `PutMap*`/`MakeFun3` (allocating + capture), the
+  record/bit-syntax ops, **S3** (inter-function calls -- the leaf-only-breaking
+  cliff) and **S7** (live-VM scheduler integration, where GC-survival + reduction
+  accounting become testable). Resume at `Bif0`/`GetMapElements` (moderate) or a
+  structural session. [[experiments/jit-tier2]]. Orthogonal to R6 -- run alongside.
 
 Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
 **meter-fix** is DONE (both chunks: verdict math + basket recomposition --
