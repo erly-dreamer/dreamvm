@@ -55,12 +55,27 @@ prerequisite enabler for it.
    isolation: 6 tests prove the arrival-order fold, the in-place signal->message
    fold landing at the signal's arrival slot post-ingest, high-prio-kill routing,
    the m_buf `save_ptr` invariant, and 4-thread concurrent `Send`+`Sync`
-   delivery. NOT yet wired into the send path (sub-chunks 2-4). Full crate 167/0
-   + benches + clippy green.
-2. **(S)** sharded `pid -> Arc<InboxProducer>` directory (`table.rs`), mirroring
-   `MigrationOverride` (`cross_sched.rs:686`); populated at spawn/install_migrated,
-   scrubbed at exit.
-3. **(M)** reroute the send path (`table.rs:2119`, `drain.rs:944-1112`):
+   delivery. NOT yet wired into the send path (sub-chunks 3-4). Full crate +
+   benches + clippy green. **Q6 is now LOOM-PROVEN, not just isolation-tested**:
+   loom harness #1 (`dreamvm-resources/tests/loom_decoupled_inbox.rs`, the
+   pre-existing risk-retirement prototype `decoupled_inbox.rs`) passes all 3
+   scenarios green under exhaustive interleaving -- concurrent-enqueue FIFO +
+   save_ptr selective receive, the in-place fold's arrival position, and kill
+   preemption. The real `Inbox::ingest` was refined to the prototype's single-lock
+   take-then-route shape, so the shipped impl matches the loom-proven model.
+2. **(S) DONE 2026-06-30.** Sharded `pid -> Arc<InboxProducer>` directory
+   (`dreamvm-process/src/inbox_directory.rs`, `InboxDirectory`), a deliberate
+   mirror of `MigrationOverride` (`cross_sched.rs:686`): 16-way `RwLock<HashMap>`
+   shards, `is_empty()` atomic fast-path guard, `pid.id()%SHARDS` indexing,
+   exit-scrub lifecycle. Value is `Arc<InboxProducer>`; published at spawn (any
+   live process can receive cross-scheduler), N=1-byte-identical (population
+   gated on N>1 by the sub-chunk-3 wiring -> at +S1 `is_empty()` stays true, `get`
+   short-circuits with no lock). Standalone-tested (6 tests). NOT yet wired into
+   spawn/exit/send -- that lands WITH the sub-chunk-3 reroute so writes + reads
+   arrive together (no dead writes).
+3. **(M) NEXT -- the live-path reroute.** Wire the directory (set at
+   spawn/`install_migrated`, remove at exit, gated on N>1) + reroute the send path
+   (`table.rs:2119`, `drain.rs:944-1112`):
    cross-scheduler arm enqueues directly into the receiver's producer + pokes via
    the existing `wake_home`; delete the FIFO-sensitive Send/signal arms from the
    per-scheduler-inbox drain.
