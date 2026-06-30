@@ -527,11 +527,10 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
 - **Phase 1b pty test race.** One path hangs on the dev-container pty's
   master-to-slave forwarding limit. `#[ignore]`'d; un-ignore once the
   substrate change is confirmed sound under the multi_thread runtime.
-- **`Inspect.Reference` format divergence.** DREAM's `ref_to_list`
-  emits literal node-name codepoints vs OTP's numeric channel.
-  ASCII-only "happens to work"; non-ASCII node names hit
-  ArgumentError via Elixir's `IO.iodata_to_binary`. See
-  `docs/process/inspect-reference-investigation.md`.
+- **`Inspect.Reference` non-ASCII node-name residual.** The production
+  `ref_to_list` divergence is fixed (numeric channel_no); the remaining
+  low-priority residual is non-ASCII node names hitting ArgumentError via
+  Elixir's `IO.iodata_to_binary`.
 - **CLI panic on user-supplied input** -- UX failure; partially
   addressed (too-long app name now returns usage error).
 
