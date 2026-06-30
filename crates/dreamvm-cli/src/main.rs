@@ -300,20 +300,7 @@ fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
 /// without `.erlang` evaluation (which Elixir does not want anyway). The
 /// named-boot resolver (CB-0) maps the bare name to `$ROOT/bin/no_dot_erlang.boot`.
 fn elixir_erl_flags(user_args: Vec<String>) -> Vec<String> {
-    let mut flags = vec![
-        "-noshell".to_string(),
-        "-boot".to_string(),
-        "no_dot_erlang".to_string(),
-    ];
-    flags.extend(elixir_root_flags());
-    flags.extend([
-        "-s".to_string(),
-        "elixir".to_string(),
-        "start_cli".to_string(),
-        "-extra".to_string(),
-    ]);
-    flags.extend(user_args);
-    flags
+    assemble_elixir_launcher(user_args)
 }
 
 /// CB-3: assemble the `erl_flags` vector for an `elixirc` invocation -- the
@@ -335,7 +322,7 @@ fn elixir_erl_flags(user_args: Vec<String>) -> Vec<String> {
 fn elixirc_erl_flags(user_args: Vec<String>) -> Vec<String> {
     let mut args = vec!["+elixirc".to_string()];
     args.extend(user_args);
-    elixir_erl_flags(args)
+    assemble_elixir_launcher(args)
 }
 
 /// CB-3: assemble the `erl_flags` vector for an `iex` invocation -- the
@@ -362,21 +349,19 @@ fn elixirc_erl_flags(user_args: Vec<String>) -> Vec<String> {
 /// `application_controller` is up before `application:ensure_all_started(elixir)`
 /// runs (see `elixir_erl_flags` for the rationale).
 fn iex_erl_flags(user_args: Vec<String>) -> Vec<String> {
-    let mut flags = vec![
-        "-noshell".to_string(),
-        "-boot".to_string(),
-        "no_dot_erlang".to_string(),
-    ];
-    flags.extend(elixir_root_flags());
-    flags.extend([
-        "-user".to_string(),
-        "elixir".to_string(),
-        "-extra".to_string(),
+    // `bin/iex` is literally `elixir --no-halt --erl "-user elixir" +iex "$@"`.
+    // Expressing it as that exact launcher argv lets the shared parser do the
+    // work: `--erl "-user elixir"` becomes the `-user elixir` pre-`-extra` pair,
+    // `+iex` flips MODE (suppressing `-s elixir start_cli`), and `--no-halt`
+    // plus `+iex` land after `-extra` -- all without a bespoke assembly path.
+    let mut args = vec![
         "--no-halt".to_string(),
+        "--erl".to_string(),
+        "-user elixir".to_string(),
         "+iex".to_string(),
-    ]);
-    flags.extend(user_args);
-    flags
+    ];
+    args.extend(user_args);
+    assemble_elixir_launcher(args)
 }
 
 /// CB-3: assemble the `erl_flags` vector for a `mix` invocation -- `mix` is
@@ -401,7 +386,233 @@ fn iex_erl_flags(user_args: Vec<String>) -> Vec<String> {
 fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
     let mut args = vec!["-S".to_string(), "mix".to_string()];
     args.extend(user_args);
-    elixir_erl_flags(args)
+    assemble_elixir_launcher(args)
+}
+
+/// The two argument buckets the `bin/elixir` shell launcher's parse loop
+/// produces from the user's CLI argv.
+///
+/// `bin/elixir` does not forward every argument verbatim past `-extra`: a fixed
+/// set of *launcher* switches (`--name`, `--cookie`, `--erl`, ...) are
+/// translated into Erlang *emulator* flags that must precede `-extra`, while the
+/// rest (`-e`, `-r`, `+iex`, a script path, ...) are copied past `-extra` for
+/// the `:elixir` CLI to read. Distribution flags live in the first bucket:
+/// putting `--name X` past `-extra` is exactly the bug where `elixir --name X`
+/// starts a `nonode@nohost` VM instead of a distributed node.
+struct ElixirLauncherArgs {
+    /// Emulator flags placed BEFORE `-extra`, in launcher order: the `--erl` /
+    /// `--hidden` / `--logger-*` passthrough bucket (`$ERL`) first, then the
+    /// `erl_set` bucket (`-name`, `-sname`, `-setcookie`, `-config`,
+    /// `-args_file`, `-boot`, `-boot_var`).
+    erl_pre: Vec<String>,
+    /// Plain args placed AFTER `-extra` for the `:elixir` CLI parser.
+    elixir_post: Vec<String>,
+    /// `+iex` switched the launcher's `MODE` to `iex`, which suppresses the
+    /// `-s elixir start_cli` dispatch (IEx is driven by `-user elixir` + `+iex`).
+    iex_mode: bool,
+}
+
+/// Faithful port of the `bin/elixir` shell launcher's argument parser
+/// (the `while` loop over `$@`), verified switch-for-switch against the real
+/// launcher via `ELIXIR_CLI_DRY_RUN=1`.
+///
+/// Three buckets, mirroring the shell's `C` (copy past `-extra`), `$ERL`
+/// (raw erl passthrough, before `-extra`) and `erl_set` (translated erl flags,
+/// before `-extra`) accumulation:
+///
+/// | launcher switch                       | becomes                              | bucket   |
+/// |---------------------------------------|--------------------------------------|----------|
+/// | `--name N` / `--sname N`              | `-name N` / `-sname N`               | erl_set  |
+/// | `--cookie C`                          | `-setcookie C`                       | erl_set  |
+/// | `--erl-config F`                      | `-config F`                          | erl_set  |
+/// | `--vm-args F`                         | `-args_file F`                       | erl_set  |
+/// | `--boot F`                            | `-boot F`                            | erl_set  |
+/// | `--boot-var V D`                      | `-boot_var V D`                      | erl_set  |
+/// | `--erl "SW..."`                       | `SW...` (whitespace-split)           | $ERL     |
+/// | `--hidden`                            | `-hidden`                            | $ERL     |
+/// | `--logger-otp-reports B`              | `-logger handle_otp_reports B`       | $ERL     |
+/// | `--logger-sasl-reports B`             | `-logger handle_sasl_reports B`      | $ERL     |
+/// | `+elixirc` / `+iex`                   | copied verbatim                      | post     |
+/// | `-v --no-halt --color --no-color`     | copied verbatim                      | post     |
+/// | `-e -r -pr -pa -pz --eval --remsh`    | flag + arg copied verbatim           | post     |
+/// | `--dot-iex --dbg`                     | flag + arg copied verbatim           | post     |
+/// | `--rpc-eval N C`                      | flag + 2 args copied verbatim        | post     |
+///
+/// `--logger-*` only emit when the value is exactly `true`/`false` (the shell
+/// guards on it). The final `*` default case is load-bearing: the first
+/// unrecognised token (a script path, a bare value, an unknown `--flag`)
+/// terminates the loop and copies *all* remaining args past `-extra`, so e.g.
+/// `elixir foo.exs --name x` leaves `--name x` as script arguments -- matching
+/// OTP exactly.
+///
+/// `--pipe-to` (detached `run_erl` daemon mode) is deliberately left out of this
+/// table: DREAM has no `run_erl`, so it falls through the default case to the
+/// post-`-extra` stream where `check_elixir_cli_flag_support` (in `daemon_cmd`)
+/// raises a clean "not yet supported" gap report instead of silently
+/// mis-running.
+fn parse_elixir_launcher_args(user_args: Vec<String>) -> ElixirLauncherArgs {
+    let mut erl_passthrough: Vec<String> = Vec::new(); // $ERL bucket
+    let mut erl_set: Vec<String> = Vec::new(); // translated erl flags
+    let mut elixir_post: Vec<String> = Vec::new();
+    let mut iex_mode = false;
+
+    let mut i = 0;
+    while i < user_args.len() {
+        let arg = user_args[i].as_str();
+        // How many of the *following* args this switch additionally owns.
+        match arg {
+            "+elixirc" | "-v" | "--no-halt" | "--color" | "--no-color" => {
+                elixir_post.push(user_args[i].clone());
+                i += 1;
+            }
+            "+iex" => {
+                iex_mode = true;
+                elixir_post.push(user_args[i].clone());
+                i += 1;
+            }
+            "-e" | "-r" | "-pr" | "-pa" | "-pz" | "--eval" | "--remsh" | "--dot-iex" | "--dbg" => {
+                // Copy the switch and its single operand verbatim past -extra.
+                push_copy(&user_args, &mut i, &mut elixir_post, 2);
+            }
+            "--rpc-eval" => {
+                push_copy(&user_args, &mut i, &mut elixir_post, 3);
+            }
+            "--hidden" => {
+                erl_passthrough.push("-hidden".to_string());
+                i += 1;
+            }
+            "--logger-otp-reports" | "--logger-sasl-reports" => {
+                let handler = if arg == "--logger-otp-reports" {
+                    "handle_otp_reports"
+                } else {
+                    "handle_sasl_reports"
+                };
+                if let Some(val) = user_args.get(i + 1)
+                    && (val == "true" || val == "false")
+                {
+                    erl_passthrough.push("-logger".to_string());
+                    erl_passthrough.push(handler.to_string());
+                    erl_passthrough.push(val.clone());
+                }
+                i += 2;
+            }
+            "--erl" => {
+                if let Some(switches) = user_args.get(i + 1) {
+                    erl_passthrough.extend(switches.split_whitespace().map(str::to_string));
+                }
+                i += 2;
+            }
+            "--cookie" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-setcookie", 1);
+            }
+            "--name" | "--sname" => {
+                // `--name`/`--sname` -> `-name`/`-sname` (strip one leading dash).
+                let flag = arg[1..].to_string();
+                push_erl_set(&user_args, &mut i, &mut erl_set, &flag, 1);
+            }
+            "--erl-config" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-config", 1);
+            }
+            "--vm-args" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-args_file", 1);
+            }
+            "--boot" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-boot", 1);
+            }
+            "--boot-var" => {
+                push_erl_set(&user_args, &mut i, &mut erl_set, "-boot_var", 2);
+            }
+            // `--pipe-to PIPEDIR LOGDIR` (detached `run_erl` daemon mode) is NOT
+            // translated here: DREAM has no `run_erl`, and the post-`-extra`
+            // Elixir-CLI classifier (`check_elixir_cli_flag_support`) already
+            // raises a clean "not yet supported" for it. Letting it fall through
+            // to the default case below routes it past `-extra` where that
+            // classifier sees and rejects it -- preserving the established gap
+            // report rather than silently mis-running.
+            //
+            // First unrecognised token: copy it and everything after it past
+            // `-extra` and stop parsing (the launcher's `*` default case).
+            _ => {
+                elixir_post.extend(user_args[i..].iter().cloned());
+                break;
+            }
+        }
+    }
+
+    // erl_pre = $ERL bucket first, then the erl_set bucket (launcher order).
+    let mut erl_pre = erl_passthrough;
+    erl_pre.extend(erl_set);
+
+    ElixirLauncherArgs {
+        erl_pre,
+        elixir_post,
+        iex_mode,
+    }
+}
+
+/// Copy `count` tokens (the switch plus its operands) from `args[*i..]` into
+/// `dst` verbatim, bounded by the end of the slice (the launcher's inner copy
+/// loop is guarded the same way), and advance `*i` past them.
+fn push_copy(args: &[String], i: &mut usize, dst: &mut Vec<String>, count: usize) {
+    let end = (*i + count).min(args.len());
+    dst.extend(args[*i..end].iter().cloned());
+    *i = end;
+}
+
+/// Translate a launcher switch into an `erl_set` emulator flag: push `flag`
+/// followed by `operands` of the switch's arguments, then advance past the
+/// switch and its operands. Missing trailing operands are tolerated.
+fn push_erl_set(
+    args: &[String],
+    i: &mut usize,
+    dst: &mut Vec<String>,
+    flag: &str,
+    operands: usize,
+) {
+    dst.push(flag.to_string());
+    let start = *i + 1;
+    let end = (start + operands).min(args.len());
+    dst.extend(args[start..end].iter().cloned());
+    *i = start + operands;
+}
+
+/// Assemble the full `erl` flag vector for an Elixir-family launcher, mirroring
+/// the `exec` line `bin/elixir` builds:
+///
+/// ```text
+/// erl -noshell -elixir_root LIB -pa EBIN [-s elixir start_cli] <erl_pre> -extra <elixir_post>
+/// ```
+///
+/// with two DREAM-specific adjustments:
+///
+/// - `-boot no_dot_erlang` is injected (right after `-noshell`) so the
+///   `application_controller` is up before `application:ensure_all_started(elixir)`
+///   runs -- the real `bin/elixir` relies on `erlexec`'s default `start.boot`,
+///   which DREAM's no-`-boot` path does not start (see `elixir_erl_flags`). This
+///   injection *yields* to a user-supplied boot: when the parsed `erl_pre` (from
+///   `--boot` or `--erl "-boot ..."`) already carries a `-boot`, DREAM emits no
+///   default, matching OTP (which never adds its own `-boot` either).
+/// - in `iex` MODE (`+iex` seen), `-s elixir start_cli` is omitted; IEx is driven
+///   by the `-user elixir` pair (which arrives via `--erl "-user elixir"`).
+fn assemble_elixir_launcher(user_args: Vec<String>) -> Vec<String> {
+    let parsed = parse_elixir_launcher_args(user_args);
+    let user_supplied_boot = parsed.erl_pre.iter().any(|f| f == "-boot");
+
+    let mut flags = vec!["-noshell".to_string()];
+    if !user_supplied_boot {
+        flags.push("-boot".to_string());
+        flags.push("no_dot_erlang".to_string());
+    }
+    flags.extend(elixir_root_flags());
+    if !parsed.iex_mode {
+        flags.push("-s".to_string());
+        flags.push("elixir".to_string());
+        flags.push("start_cli".to_string());
+    }
+    flags.extend(parsed.erl_pre);
+    flags.push("-extra".to_string());
+    flags.extend(parsed.elixir_post);
+    flags
 }
 
 /// Shared `-elixir_root <ROOT>/lib -pa <ROOT>/lib/elixir/ebin` prefix for the
@@ -2812,6 +3023,292 @@ mod unit_tests {
         elixir_args.extend(user_args);
         let via_elixir = elixir_erl_flags(elixir_args);
         assert_eq!(via_mix, via_elixir);
+    }
+
+    // -- CB-3: bin/elixir launcher distribution-flag translation --
+    //
+    // The `bin/elixir` shell launcher translates `--name`/`--sname`/`--cookie`/
+    // `--erl`/... into Erlang emulator flags emitted BEFORE `-extra`; the rest
+    // of the user's args stay after `-extra`. Every expectation below is the
+    // exact `ELIXIR_CLI_DRY_RUN=1 elixir ...` output (sans the `erl -noshell
+    // -elixir_root .. -pa ..` prefix), verified against the real launcher.
+
+    /// The slice between `-extra`'s predecessors and `-extra` itself: every erl
+    /// flag the launcher emitted before `-extra`, with the fixed
+    /// `-s elixir start_cli` dispatch (when present) stripped so a test can
+    /// assert purely on the *translated* flags.
+    fn erl_pre_of(flags: &[String]) -> Vec<String> {
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        let dispatch = flags
+            .windows(3)
+            .position(|w| w == ["-s", "elixir", "start_cli"]);
+        let start = match dispatch {
+            Some(p) => p + 3,
+            None => {
+                // iex MODE: pre-flags begin right after the `-user elixir` pair.
+                flags
+                    .windows(2)
+                    .position(|w| w == ["-user", "elixir"])
+                    .map(|p| p + 2)
+                    .unwrap_or(0)
+            }
+        };
+        flags[start..extra].to_vec()
+    }
+
+    fn elixir_post_of(flags: &[String]) -> Vec<String> {
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        flags[extra + 1..].to_vec()
+    }
+
+    #[test]
+    fn elixir_name_cookie_translate_to_erl_flags_before_extra() {
+        // ELIXIR_CLI_DRY_RUN: --name X --cookie C  ->  -name X -setcookie C
+        // BEFORE -extra; the -e payload stays after.
+        let flags = elixir_erl_flags(vec![
+            "--name".into(),
+            "x@127.0.0.1".into(),
+            "--cookie".into(),
+            "ck".into(),
+            "-e".into(),
+            "code".into(),
+        ]);
+        assert_eq!(
+            erl_pre_of(&flags),
+            vec!["-name", "x@127.0.0.1", "-setcookie", "ck"]
+        );
+        assert_eq!(elixir_post_of(&flags), vec!["-e", "code"]);
+    }
+
+    #[test]
+    fn elixir_sname_translates_and_strips_one_dash() {
+        // --sname bar -> -sname bar
+        let flags = elixir_erl_flags(vec![
+            "--sname".into(),
+            "bar".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(erl_pre_of(&flags), vec!["-sname", "bar"]);
+        assert_eq!(elixir_post_of(&flags), vec!["-e", "x"]);
+    }
+
+    #[test]
+    fn elixir_erl_passthrough_precedes_erl_set_bucket() {
+        // --erl "FLAGS" splices verbatim and, per the launcher, the $ERL bucket
+        // precedes the erl_set (-name/...) bucket regardless of CLI order.
+        // ELIXIR_CLI_DRY_RUN: --name X --erl "-proto_dist inet_tcp"
+        //   -> -proto_dist inet_tcp -name X
+        let flags = elixir_erl_flags(vec![
+            "--name".into(),
+            "x@h".into(),
+            "--erl".into(),
+            "-proto_dist inet_tcp".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(
+            erl_pre_of(&flags),
+            vec!["-proto_dist", "inet_tcp", "-name", "x@h"]
+        );
+    }
+
+    #[test]
+    fn elixir_hidden_vmargs_erlconfig_boot_translate() {
+        // ELIXIR_CLI_DRY_RUN: --hidden --vm-args vm.args --erl-config sys.config
+        //   --boot myboot  ->  -hidden -args_file vm.args -config sys.config -boot myboot
+        let flags = elixir_erl_flags(vec![
+            "--hidden".into(),
+            "--vm-args".into(),
+            "vm.args".into(),
+            "--erl-config".into(),
+            "sys.config".into(),
+            "--boot".into(),
+            "myboot".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(
+            erl_pre_of(&flags),
+            vec![
+                "-hidden",
+                "-args_file",
+                "vm.args",
+                "-config",
+                "sys.config",
+                "-boot",
+                "myboot"
+            ]
+        );
+    }
+
+    #[test]
+    fn elixir_boot_var_translates_with_two_operands() {
+        // --boot-var FOO /bar -> -boot_var FOO /bar
+        let flags = elixir_erl_flags(vec![
+            "--boot-var".into(),
+            "FOO".into(),
+            "/bar".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(erl_pre_of(&flags), vec!["-boot_var", "FOO", "/bar"]);
+    }
+
+    #[test]
+    fn elixir_logger_reports_translate_only_for_bool() {
+        // --logger-otp-reports true --logger-sasl-reports false
+        //   -> -logger handle_otp_reports true -logger handle_sasl_reports false
+        let flags = elixir_erl_flags(vec![
+            "--logger-otp-reports".into(),
+            "true".into(),
+            "--logger-sasl-reports".into(),
+            "false".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert_eq!(
+            erl_pre_of(&flags),
+            vec![
+                "-logger",
+                "handle_otp_reports",
+                "true",
+                "-logger",
+                "handle_sasl_reports",
+                "false"
+            ]
+        );
+        // A non-bool value emits nothing (the shell guards on true/false).
+        let flags2 = elixir_erl_flags(vec![
+            "--logger-otp-reports".into(),
+            "maybe".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert!(erl_pre_of(&flags2).is_empty());
+    }
+
+    #[test]
+    fn elixir_pa_pz_stay_after_extra_not_erl_flags() {
+        // -pa/-pz are Elixir-side code-path switches (C=2), NOT erl -pa flags:
+        // they must land after -extra verbatim.
+        let flags = elixir_erl_flags(vec![
+            "-pa".into(),
+            "/p1".into(),
+            "-pz".into(),
+            "/p2".into(),
+            "script.exs".into(),
+        ]);
+        assert!(erl_pre_of(&flags).is_empty());
+        assert_eq!(
+            elixir_post_of(&flags),
+            vec!["-pa", "/p1", "-pz", "/p2", "script.exs"]
+        );
+    }
+
+    #[test]
+    fn elixir_positional_first_keeps_trailing_flags_after_extra() {
+        // The launcher's `*` default: the first unrecognised token (a script
+        // path) terminates parsing -- a trailing --name is then a script arg,
+        // NOT a distribution flag. ELIXIR_CLI_DRY_RUN confirms:
+        //   foo.exs --name x  ->  -extra foo.exs --name x
+        let flags = elixir_erl_flags(vec!["foo.exs".into(), "--name".into(), "x".into()]);
+        assert!(erl_pre_of(&flags).is_empty());
+        assert_eq!(elixir_post_of(&flags), vec!["foo.exs", "--name", "x"]);
+    }
+
+    #[test]
+    fn elixir_user_boot_yields_default_no_dot_erlang() {
+        // A user --boot suppresses DREAM's injected `-boot no_dot_erlang` so the
+        // emulator sees a single boot script (matching OTP, which injects none).
+        let flags = elixir_erl_flags(vec![
+            "--boot".into(),
+            "myboot".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        let boots: Vec<&String> = flags
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| *f == "-boot" && i + 1 < flags.len())
+            .map(|(i, _)| &flags[i + 1])
+            .collect();
+        assert_eq!(boots, vec!["myboot"], "exactly one -boot, the user's");
+        assert!(!flags.iter().any(|f| f == "no_dot_erlang"));
+    }
+
+    #[test]
+    fn elixir_erl_boot_also_yields_default_no_dot_erlang() {
+        // The same yield via --erl "-boot ...".
+        let flags = elixir_erl_flags(vec![
+            "--erl".into(),
+            "-boot mystart".into(),
+            "-e".into(),
+            "x".into(),
+        ]);
+        assert!(!flags.iter().any(|f| f == "no_dot_erlang"));
+        assert!(flags.windows(2).any(|w| w == ["-boot", "mystart"]));
+    }
+
+    #[test]
+    fn elixir_no_dist_flags_still_injects_default_boot() {
+        // The common case is unchanged: no user boot -> `-boot no_dot_erlang`.
+        let flags = elixir_erl_flags(vec!["-e".into(), "x".into()]);
+        assert_eq!(&flags[0..3], &["-noshell", "-boot", "no_dot_erlang"]);
+    }
+
+    #[test]
+    fn iex_sname_translates_before_extra_keeps_iex_tail() {
+        // iex --sname x --cookie ck -S mix
+        //   -> -user elixir -sname x -setcookie ck -extra --no-halt +iex -S mix
+        let flags = iex_erl_flags(vec![
+            "--sname".into(),
+            "x".into(),
+            "--cookie".into(),
+            "ck".into(),
+            "-S".into(),
+            "mix".into(),
+        ]);
+        // iex MODE: no start_cli, -user elixir installed, dist flags before -extra.
+        assert!(!flags.windows(3).any(|w| w == ["-s", "elixir", "start_cli"]));
+        assert!(flags.windows(2).any(|w| w == ["-user", "elixir"]));
+        assert_eq!(erl_pre_of(&flags), vec!["-sname", "x", "-setcookie", "ck"]);
+        assert_eq!(
+            elixir_post_of(&flags),
+            vec!["--no-halt", "+iex", "-S", "mix"]
+        );
+    }
+
+    #[test]
+    fn mix_name_before_s_is_translated_after_s_is_script_arg() {
+        // `mix` is `elixir -S mix <args>`: -S terminates launcher parsing, so a
+        // `mix --name x` puts --name past -extra (script-side, matching OTP's
+        // bin/mix shebang). The distributed path is `elixir --name X -S mix`.
+        let flags = mix_erl_flags(vec!["--name".into(), "x".into(), "compile".into()]);
+        assert!(erl_pre_of(&flags).is_empty());
+        assert_eq!(
+            elixir_post_of(&flags),
+            vec!["-S", "mix", "--name", "x", "compile"]
+        );
+
+        // The realistic distributed-mix invocation does translate --name.
+        let flags2 = elixir_erl_flags(vec![
+            "--name".into(),
+            "foo@h".into(),
+            "-S".into(),
+            "mix".into(),
+            "compile".into(),
+        ]);
+        assert_eq!(erl_pre_of(&flags2), vec!["-name", "foo@h"]);
+        assert_eq!(elixir_post_of(&flags2), vec!["-S", "mix", "compile"]);
+    }
+
+    #[test]
+    fn elixirc_name_translates_keeps_elixirc_mode_word() {
+        // elixirc --name X foo.ex -> -name X before -extra; +elixirc foo.ex after.
+        let flags = elixirc_erl_flags(vec!["--name".into(), "x@h".into(), "foo.ex".into()]);
+        assert_eq!(erl_pre_of(&flags), vec!["-name", "x@h"]);
+        assert_eq!(elixir_post_of(&flags), vec!["+elixirc", "foo.ex"]);
     }
 
     // -- arg parser (pre-existing tests) --
