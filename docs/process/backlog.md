@@ -682,25 +682,36 @@ remaining work items.
     PASSES after (`connect_node->true`, target in `nodes()`), byte-matching OTP
     29.0.1 on my own 2-node oracle. No regression (`beam_triggered`/`peer_boot` 1/0).
     THREE residuals surfaced (none blocking; all forward-looking):
-    (a) **Distribution-STARTUP ordering** (orthogonal -- net_kernel STARTUP, not the
-    connect surface). `-eval`/`-s`/`-run` MFAs dispatch at the shim phase
-    (`run_node` ~L2475) BEFORE the dist bring-up block (~L2659+: qualify name ->
-    install_native_net_kernel_host -> DreamNode -> run_until_signal). So on the bare
-    `-noshell -name X -eval` minimal boot the node isn't alive yet
-    (`is_alive()=false`, `whereis(net_kernel)=undefined`) -> `connect_node` ->
-    `ignored` and a `net_kernel:start` there wedges BootExecutor ("run queue drained
-    while boot driver still alive"). OTP brings net_kernel up from `-name` during
-    kernel-app start, BEFORE `init` runs `-eval`. Fix = boot-sequence reorder (bring
-    dist up before the shim MFA dispatch); reaches BootExecutor (RESERVED
-    `dreamvm-sched/src`) for the net_kernel:start-during-eval sub-case. Own lane,
-    gated by a -remsh + Elixir-release e2e. Subsumes the old "net_kernel
+    (a) **Distribution-STARTUP ordering -- DONE 2026-06-30 (dist-startup-ordering
+    lane).** OTP brings net_kernel up from `-name`/`-sname` during kernel-app start,
+    BEFORE `init` runs `-eval`/`-s`/`-run`; DREAM dispatched those MFAs at the shim
+    phase BEFORE the dist bring-up, so a bare `-noshell -name X -eval` minimal boot
+    had `is_alive()=false`, `whereis(net_kernel)=undefined`, `connect_node->ignored`,
+    and a `net_kernel:start` there wedged BootExecutor. FIX (daemon_cmd.rs ONLY -- no
+    sched/BootExecutor touch needed): on the DISTRIBUTED path, DEFER the shim
+    `-eval`/`-s`/`-run` MFAs to run AFTER the full dist bring-up, concurrently with
+    the serve loop (`spawn_erl_shim_flags_concurrent` inserted right before
+    `run_until_signal`, gating the synchronous shim dispatch on `config.node.is_none()`
+    -- mirrors the 2871ab7b `-user` deferral). The net_kernel:start-during-eval wedge
+    DISSOLVED (the MFA no longer runs under the synchronous BootExecutor; net_kernel
+    is already up). Subtle catch: a bare `erlang:spawn(M,F,Args)` bypasses the interp
+    call-dispatch intercepts (broke `-s init stop`); fixed by wrapping each MFA as
+    `erlang:spawn(erlang, apply, [M,F,Args])` (the apply/3 indirection fires the
+    intercept, matching the boot driver). Verified: my own OTP differential
+    `-noshell -name X -eval` -> `ALIVE=true NK=true CONNECT=true NODES=[target]`
+    (was false/undefined/ignored/[]); non-dist path byte-identical; all 5 dist diff
+    tests + conformance 5/0 + workspace 629/0. Subsumes the old "net_kernel
     boot-eval-DIRECT hang" residual.
-    (b) **`-remsh` end-to-end UNPROVEN (reply side now unblocked).** The connect
-    HANDLER is fixed AND the inbound-reply path is fixed (residual (c) below), so
-    remsh is now unblocked on both the dial and the reply side. But piped `dream erl
-    -name local -remsh tgt` HUNG (timed out) -- still unresolved: pty artifact (remsh
-    wants a real terminal) vs the dist-startup-ordering gap (a) (remsh needs the
-    local node alive EARLY to dial). Needs a PTY-HARNESS check to disambiguate.
+    (b) **`-remsh` end-to-end UNPROVEN -- all three prerequisites now FIXED; only a
+    PTY-HARNESS verification remains.** The connect HANDLER (interdist), the
+    inbound-reply path (residual (c)), AND the dist-startup ordering (residual (a),
+    so the local node is alive EARLY) are all landed -- remsh is unblocked on dial,
+    reply, AND early-liveness. The remaining unknown is purely the interactive
+    job-control shell over a real terminal: piped `dream erl -name local -remsh tgt`
+    HUNG, but remsh drives an interactive shell that needs a real pty (piping is the
+    wrong harness). Needs a PTY-HARNESS check (e.g. portable-pty / `script`) to prove
+    `dream erl -remsh <live-node>` attaches + evaluates. `-remsh` is v0.6-IN; do NOT
+    claim it works until proven on a pty.
     `-remsh` is v0.6-IN, so this is the one to nail down -- do NOT claim remsh works
     until proven on a pty.
     (c) **Inbound `net_adm:ping` to a scripted-boot node -- DONE 2026-06-30
