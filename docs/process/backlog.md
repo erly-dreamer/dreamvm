@@ -759,9 +759,12 @@ remaining work items.
     NOT distributed (`-S` terminates parsing, matching OTP `bin/mix`); the distributed
     path is `elixir -S mix --name`. Verified: my own `dream elixir --name` ->
     alive=true node=elx@127.0.0.1, `iex --sname` -> alive=true; diff test 4/0
-    (failing-first proven); gate + workspace 630/0. FOLLOW-ON (separate lane):
-    `$ELIXIR_ERL_OPTIONS` env-var splice not yet honored (bin/elixir splices it before
-    `$ERL`); not a dist-flag blocker.
+    (failing-first proven); gate + workspace 630/0. `$ELIXIR_ERL_OPTIONS` env-var
+    splice -- DONE 2026-06-30 (`1fb54c41`): honored in `assemble_elixir_launcher`
+    (after `-pa`, before `-s elixir start_cli`, whitespace-split like `--erl`),
+    verified `ELIXIR_ERL_OPTIONS="-name n@h"` -> distributed node. Two-node
+    `dream elixir --name` CLUSTERING e2e-verified + guarded by
+    `dream_elixir_cluster_diff` (ping->pong + Node.list + cross-node erpc).
     - **`erlang:port_close/1` link-exit -- FIXED 2026-06-29.** OTP's
       `erts_port_exit(BIF_P, 0, ...)` terminates the port with reason `normal`
       and propagates it over the open-time atomic owner<->port link; a trapping
