@@ -665,29 +665,51 @@ remaining work items.
     monitor arm; the raw remote-PID monitor arm now also enqueues the dial + marks
     the node pending so the `[noconnect]` send buffers onto the forming connection
     (`dreamvm-bif-erlang/process.rs`).
-    RESIDUAL -- INTERACTIVE-DIST CONNECT (forward-looking, NOT peer-blocking; ON THE
-    `-remsh` PATH so v0.6-relevant). The NATIVE `net_kernel` host (the `dream erl
-    -sname` interactive / `net_kernel:start`-brought-up path) cannot DIAL OUT: the
-    daemon path uses the surrogate + serve-loop drain (handled), but the interactive
-    path has neither. Scoped 2026-06-29; THREE coupled sub-problems:
-    (1) `net_kernel_host.rs` replies `{error, not_supported}` to `{connect, _}`
-    (ADR 0015 C11 deliberately deferred the connection-control surface).
-    (2) Layer seam: `host-runtime -> dreamvm-bif-erlang` is a DEV-ONLY dep, so the
-    production drive task cannot call `lifecycle::request_connect_node` directly --
-    EITHER promote the dep (check-layers must bless it as a same-layer DAG edge) OR
-    route the enqueue through a lower SHARED crate (e.g. land the connect queue in
-    `dreamvm-resources` instead of `dreamvm-bif-erlang::lifecycle`). Prefer the
-    layer-clean shared-crate route unless check-layers blesses the promotion.
-    (3) Interactive serve-loop DRAIN: `drain_beam_connect_requests` lives ONLY in the
-    daemon serve loop (`daemon_cmd.rs::run_until_signal`); the interactive `dream
-    erl` path never drains the connect queue. EMPIRICAL (2026-06-29): `dream erl
-    -sname X -eval 'net_kernel:start(...), net_kernel:connect_node(T)'` fails with
-    "run queue drained while boot driver still alive" -- the connect blocks (no
-    drain), the run queue empties, the boot driver bails. (This is likely the same
-    root as the separately-logged "net_kernel boot-eval-DIRECT hang" residual.) So
-    the fix must wire a drain (+ the dist receive loop) into the interactive path,
-    not just enqueue. Multi-issue substrate piece; needs the layer decision settled
-    FIRST. (`-detached` flag rejection was FIXED earlier:
+    NATIVE-HOST OUTBOUND CONNECT -- DONE 2026-06-30 (interactive-dist-connect lane).
+    On the SCRIPTED-BOOT path (Elixir / iex / release `.boot`, or any `erl` that
+    injects `-boot no_dot_erlang`) the `dreamvm_net_kernel` BEAM shim is not started,
+    so the NATIVE `net_kernel` host owns the name and replied `{error,not_supported}`
+    to `{connect,_,Node}` -- so `net_kernel:connect_node/1` could not DIAL OUT. Fixed:
+    the native host now parks the dial on a SHARED connect queue relocated to
+    `dreamvm-resources` (`connect_queue`) -- the same queue the daemon serve loop
+    already drains (`drain_beam_connect_requests`, no new drain wiring needed). Seam
+    (Daniel-approved): `host-runtime(8)->resources(5)` downward, `bif-erlang(6)` stays
+    a dev-only host-runtime dep (NOT promoted); `bif-erlang::lifecycle` keeps its
+    front doors as liveness-gated shims delegating to the shared queue; the queue's
+    reply is a `Box<dyn FnOnce(bool)+Send>` callback so resources stays tokio-free.
+    `cargo xtask check-layers: ok`. Verified: `interactive_dist_connect_diff`
+    (acceptance, OTP-vs-OTP oracle-gated) FAILED pre-fix (`{error,not_supported}`),
+    PASSES after (`connect_node->true`, target in `nodes()`), byte-matching OTP
+    29.0.1 on my own 2-node oracle. No regression (`beam_triggered`/`peer_boot` 1/0).
+    THREE residuals surfaced (none blocking; all forward-looking):
+    (a) **Distribution-STARTUP ordering** (orthogonal -- net_kernel STARTUP, not the
+    connect surface). `-eval`/`-s`/`-run` MFAs dispatch at the shim phase
+    (`run_node` ~L2475) BEFORE the dist bring-up block (~L2659+: qualify name ->
+    install_native_net_kernel_host -> DreamNode -> run_until_signal). So on the bare
+    `-noshell -name X -eval` minimal boot the node isn't alive yet
+    (`is_alive()=false`, `whereis(net_kernel)=undefined`) -> `connect_node` ->
+    `ignored` and a `net_kernel:start` there wedges BootExecutor ("run queue drained
+    while boot driver still alive"). OTP brings net_kernel up from `-name` during
+    kernel-app start, BEFORE `init` runs `-eval`. Fix = boot-sequence reorder (bring
+    dist up before the shim MFA dispatch); reaches BootExecutor (RESERVED
+    `dreamvm-sched/src`) for the net_kernel:start-during-eval sub-case. Own lane,
+    gated by a -remsh + Elixir-release e2e. Subsumes the old "net_kernel
+    boot-eval-DIRECT hang" residual.
+    (b) **`-remsh` end-to-end UNPROVEN.** The connect HANDLER is fixed, but piped
+    `dream erl -name local -remsh tgt` HUNG (timed out) -- pty artifact (remsh wants
+    a real terminal) vs the same startup-ordering gap (remsh needs the local node
+    alive EARLY to dial). Needs a pty-harness check. `-remsh` is v0.6-IN, so this is
+    the one to nail down -- do NOT claim remsh works until proven.
+    (c) **Inbound `is_auth` on the native host.** On scripted-boot the native host
+    owns `net_kernel` but does not answer `{is_auth,Node}` (only the BEAM shim does),
+    so a PEER's `net_adm:ping` TO a scripted-boot (Elixir/Phoenix) dream node returns
+    `pang` (outbound ping FROM dream works). ON the v0.6 Phoenix-clustering headline.
+    One-line fix: add `handle_call({is_auth,_},_,S) -> {reply, yes, S}` (OTP
+    net_kernel.erl:1229; the `dreamvm_net_kernel.erl` shim already does it at L72) to
+    `net_kernel_host::serve()`. FAST FOLLOW-ON (lead picking up).
+    VERIFY-ITEM (Elixir-release): confirm a release boot brings dist up BEFORE
+    `run_start_apps` -- a dist-dependent Application start callback running before
+    L2659 would hit residual (a). (`-detached` flag rejection was FIXED earlier:
     `check_compat_flag_support` now classifies it `Passthrough` via
     `erl_shim_wants_shell`, mirroring `-nohup`/`-no_epmd`.)
     - **`erlang:port_close/1` link-exit -- FIXED 2026-06-29.** OTP's
