@@ -314,13 +314,21 @@ process-setup confound that inflates the raw 5.7-7.2x. **Clears ADR-0009 §5's
 setup must amortise over op count). So the JIT genuinely delivers; the S7 effort
 is justified.
 
-**Remaining S7:** (c) the tail-call path (`op_call_only` -> run + `x_regs[0]` +
-`op_return`) and optionally `op_call_ext` (needs target-module resolution); (d')
-the CLEAN LIVE-PATH A/B -- a real `.beam` hot loop calling a JIT'd leaf,
+**S7 (c) LANDED 2026-06-30:** the tail-call `op_call_only` JIT path (run +
+`x_regs[0]` + `op_return` through the caller's frame -- a tail call pushes no
+frame so the leaf's result IS the caller's). + a tracing/breakpoint guard on the
+shared `try_jit_local_leaf` (fixes `op_call` too): when any breakpoint is set the
+JIT STEPS ASIDE so `[local]` traces fire. Test
+`s7_op_call_only_routes_a_tail_called_leaf_through_the_jit_hook`.
+
+**Remaining S7:** optionally `op_call_ext` (needs target-module resolution);
+(d') the CLEAN LIVE-PATH A/B -- a real `.beam` hot loop calling a JIT'd leaf,
 interp-only vs JIT-on THROUGH THE SEAM (the bench's interp baseline is
 `call_function`, heavier than the live in-loop body, so the live per-CALL win is
 between the per-op slope ~13x and the raw ratio); this is the gate for
-`unsafe-jit` into CI. Also worth: a hotness counter (compile-on-Nth, not first).
+`unsafe-jit` into CI. Also worth: a hotness counter (compile-on-Nth, not first);
+closing the call_count/call_time/call_memory profiling gap on JIT'd leaves
+(currently the breakpoint guard covers breakpoints, not fine-grained profiling).
 S3 (inter-function calls) and S4-S6 (specialization) build ON this live,
 now-validated foundation.
 
