@@ -3,11 +3,13 @@
 - **Lever**: decouple message *delivery* from scheduler *placement* (ADR 0022),
   so cross-table process migration is per-sender-FIFO-safe by construction and
   steal-on-idle can be turned back ON.
-- **Branch**: `perf/decoupled-delivery`
-- **Status**: designed + scoped, not started. ADR 0022 *Proposed*; full plan in
+- **Branch**: `perf/decoupled-delivery` (open; ADR 0022 ACCEPTED 2026-06-30)
+- **Status**: BUILD STARTED. Sub-chunk 1 (the `Inbox` outer/inner split, the
+  FIFO-sensitive core / plan Q1) is implemented + proven in ISOLATION on the
+  branch -- NOT yet wired into the send path. ADR 0022 *Accepted*; full plan in
   `docs/design/decoupled-delivery-plan.md` (~3-6 days, ~800-1200 lines net,
   ~70% confidence). The placement-only bridge (`steal_enabled` default OFF)
-  already landed and holds correctness.
+  already landed and holds correctness in the interim.
 
 ## Current state -- why stealing is OFF (the flat-+S serialization root)
 
@@ -41,11 +43,20 @@ prerequisite enabler for it.
 
 ## Sub-chunks (ordered, from the plan)
 
-1. **(M)** `Inbox` outer/inner split (`dreamvm-process/src/inbox.rs`): a
-   thread-safe outer producer (`Arc<Mutex<Vec<InboxEntry>>>`, the sanctioned
-   first cut) + `ingest()` folding outer->inner before each receive scan; reuse
-   the arrival-order/save_ptr/high-prio-kill fold UNCHANGED. The FIFO-sensitive
-   core (plan Q1).
+1. **(M) DONE (in isolation) 2026-06-30.** `Inbox` outer/inner split
+   (`dreamvm-process/src/inbox.rs`): `InboxProducer` = thread-safe
+   `Arc<Mutex<Vec<InboxEntry>>>` outer producer (the sanctioned first cut,
+   mirroring `cross_sched::Channel`) + `Inbox::producer()` (a migration-stable
+   cloneable handle) + `Inbox::ingest()` folding outer->inner via the existing
+   `push_message`/`push_signal`, so the arrival-order/save_ptr/high-prio-kill
+   fold is reused UNCHANGED. Behaviour-preserving by construction (ingest =
+   deferred batch push at the tail; never disturbs `save_ptr`). The FIFO-sensitive
+   core (plan Q1) -- the plan's riskiest unknown (Q6) is now de-risked in
+   isolation: 6 tests prove the arrival-order fold, the in-place signal->message
+   fold landing at the signal's arrival slot post-ingest, high-prio-kill routing,
+   the m_buf `save_ptr` invariant, and 4-thread concurrent `Send`+`Sync`
+   delivery. NOT yet wired into the send path (sub-chunks 2-4). Full crate 167/0
+   + benches + clippy green.
 2. **(S)** sharded `pid -> Arc<InboxProducer>` directory (`table.rs`), mirroring
    `MigrationOverride` (`cross_sched.rs:686`); populated at spawn/install_migrated,
    scrubbed at exit.
