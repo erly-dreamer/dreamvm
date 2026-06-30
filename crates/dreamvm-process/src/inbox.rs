@@ -148,19 +148,14 @@ impl InboxProducer {
     }
 
     /// Take the whole staged buffer (FIFO), leaving it empty. Consumer-side,
-    /// called by [`Inbox::ingest`].
+    /// called by [`Inbox::ingest`]. The lock is held only for the `mem::take`;
+    /// routing then runs lock-free on the returned `Vec` -- the single-lock shape
+    /// the loom-proven prototype (`dreamvm_resources::decoupled_inbox`) models.
+    /// On the empty (N=1 hot) path the take swaps in a fresh `Vec::new()` (which
+    /// does not allocate), so an empty ingest is just one lock + a header swap.
     fn take_staged(&self) -> Vec<InboxEntry> {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
         std::mem::take(&mut *guard)
-    }
-
-    /// Whether nothing is currently staged. Lets the consumer skip the fold's
-    /// allocation on the common empty path.
-    fn staged_is_empty(&self) -> bool {
-        self.staged
-            .lock()
-            .expect("inbox producer poisoned")
-            .is_empty()
     }
 }
 
@@ -246,11 +241,9 @@ impl Inbox {
     /// already-scanned-or-parked position -- exactly the invariant a direct
     /// `push_message` between receives relies on (BEAM's `m_buf` optimisation).
     pub fn ingest(&mut self) {
-        // Fast path: nothing staged -> no lock-take of an empty buffer's
-        // contents beyond the cheap is_empty check.
-        if self.producer.staged_is_empty() {
-            return;
-        }
+        // One lock acquisition: take the whole staged buffer, then route it
+        // lock-free. On the empty (N=1) path this is a single lock + a
+        // non-allocating header swap, then the loop runs zero times.
         for entry in self.producer.take_staged() {
             match entry {
                 InboxEntry::Message { term, token } => self.push_message(term, token),
