@@ -120,12 +120,20 @@ documented microbench floor, report-only, never a gate.
   36/36 suite. **The map-op family is now COMPLETE** (has-fields, get, assoc,
   exact). **The entire COMMON value-transform / guard / data-access / map
   leaf-opcode surface is now JIT'd (~21 ops this turn).** What remains is a
-  DIFFERENT CLASS, not the "decode operands -> compute -> write/branch" pattern:
-  `MakeFun3` (closure construction with free-var capture -- the module is in
-  `ShimCtx` so a shim could resolve the lambda, but it is more involved), the
-  DREAM-specific record ops (`Repr::NativeRecord`), the stateful bit-syntax match
-  machines (`BsStartMatch4`/`BsMatch`/`BsGetTail`), `Bif0` (compile-time MFA
-  resolution), and S3 (calls) / S7 (live-VM integration).
+  DIFFERENT CLASS, not the "decode operands -> compute -> write/branch" pattern.
+  Every remaining leaf op was VERIFIED (read the interp + the JIT frame/compiler),
+  and each has a genuine blocker -- NOT premature fences:
+  - **`MakeFun3`**: env-capture is easy, but `op_make_fun3` stamps
+    `creator: Some(self.process.pid)` into the `FunClosure` (for
+    `term_to_binary`/distribution round-trip), and `JitFrame` carries ONLY
+    registers (`x_regs`/`y_regs`/`fcalls`/`status`), NO process pid -- setting
+    `creator` correctly needs a frame-layout change (architectural).
+  - **`Bif0`**: `JitCompiler::new(_bif_table)` deliberately does not store the
+    table -> compile-time MFA->`BifRef` resolution needs threading it in
+    (architectural); the runtime path needs pdict-BIF deopt.
+  - The DREAM-specific record ops (`Repr::NativeRecord`) + the stateful bit-syntax
+    match machines (`BsStartMatch4`/`BsMatch`/`BsGetTail`) are a different kind.
+  - **S3** (inter-function calls) / **S7** (live-VM integration) are structural.
 - **`GetMapElements` DONE 2026-06-30** -- the ALL-OR-NOTHING multi-key map read.
   The `(key, dst)` pairs are pinned FLAT (`[key_enc, dst_idx, ...]`, reusing
   `pin_encodings`); `shim_get_map_elements` resolves all keys (replicating BOTH
