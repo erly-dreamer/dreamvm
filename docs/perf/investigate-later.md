@@ -115,12 +115,17 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
 - **~26-deep `try_intercept_*` string-compare chain ahead of the BIF table**
   (`lib.rs:15402-15546`) walked on every external call. **M-L** -- gate on the
   module atom first / perfect hash.
-- **Instruction enum width** `[PARTLY LANDED on perf/instruction-shrink -- see
-  branches.md]` (`dreamvm-ir/src/lib.rs:239`, 592 variants) -- ~one cache line per
-  instruction even for a trivial `Move`. **Measured 96B; DONE: box the `MakeFun3`
-  payload -> 72B** (A/B-confirmed modest win). **M-L still open** -- box the other
-  rare wide variants (BsMatch, GcBif3), intern `Operand` literals to u32; matters
-  because the 18x reduction density makes per-instruction footprint load-bearing.
+- **Instruction enum is 96B wide** (`dreamvm-ir/src/lib.rs:239`, 592 variants, no
+  `size_of` bound; measured 2026-06-30 -- worse than the earlier ~72-80B
+  estimate). `Operand` is 16B, so a 6-operand or Vec+operands variant sets the
+  width; >1.5 cache lines per instruction even for a trivial `Move`. **M-L** --
+  box the rare wide variants + intern `Operand` literals to u32; matters because
+  the 18x reduction density makes per-instruction footprint load-bearing.
+  CODEGEN-SENSITIVE (the C12-C16 lesson: perturbing the dispatch match layout
+  regresses LLVM): land it as a measured experiment with a dispatch-bench A/B,
+  not blind. Approach: a per-variant size diag to find the giant(s) (the `Boxed`
+  136->56 shrink is the template), box them, add a `size_of::<Instruction>()`
+  guard, A/B `dreamvm-interp/benches/dispatch.rs`.
 - **Per-instruction `CostModel::cost()` is a second full 592-variant match** on
   the hot path (`lib.rs:9177`) -- fold the reduction charge into each dispatch
   arm. **M** (careful A/B -- the C12-C16 lesson: perturbing the match layout
