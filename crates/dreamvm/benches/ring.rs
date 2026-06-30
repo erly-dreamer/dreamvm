@@ -16,7 +16,7 @@
 //
 // Performance budget: within 1.5x C BEAM on each variant.
 //   C BEAM baseline: TODO -- add `scripts/perf-throughput.sh` ring timer.
-//   See `docs/process/perf-status.md`.
+//   See `docs/perf/status.md`.
 //
 // Note: `Vm::run_scheduled` constructs a fresh Scheduler per call (per its
 // current contract). The setup cost is measured by criterion's per-iteration

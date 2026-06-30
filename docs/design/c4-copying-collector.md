@@ -4144,7 +4144,7 @@ The section 10 / ADR-0009 table above is the **internal** ON-vs-OFF criterion
 (DREAM-flip-OFF vs DREAM-flip-ON), which proves the `>=20%` graduation bar.
 This section records the **DREAM-vs-C-BEAM** named-workload numbers from the
 shipped default-ON build, i.e. the perf-bar (Gate 2) measurement. Source:
-`docs/process/perf-status.md` (the committed
+`docs/perf/status.md` (the committed
 `scripts/perf-throughput.sh` + `scripts/perf-spawn-rss.sh` rigs, mise-pinned
 OTP 29.0.1, release `dreamvm-cli` with `default = ["unsafe-arena"]`).
 

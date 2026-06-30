@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase-0.5 aggregate-perf-gate verdict math (ADR 0019).
+"""application-latency aggregate-perf-gate verdict math (ADR 0019).
 
 This module is the LOAD-BEARING correctness core of the aggregate gate. It is
 deliberately split out of the orchestrator shell script so it can be unit-tested
@@ -8,7 +8,7 @@ quiesced host + minutes of boot; this host is noisy). The orchestrator imports
 nothing -- it pipes a JSON payload to `main()` on stdin -- but the test suite
 imports `compute_verdict` directly.
 
-THE METRIC (decided in ADR 0019 / docs/process/backlog.md "## Phase 0.5"):
+THE METRIC (decided in ADR 0019 / docs/process/backlog.md "## application-latency"):
 
   Per class c, a single ratio r_c, lower-is-better:
     - throughput classes  -> r_c = CBEAM_throughput / DREAM_throughput

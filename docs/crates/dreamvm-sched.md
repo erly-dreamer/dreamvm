@@ -1659,7 +1659,7 @@ dispatch table) behind a generation counter and gated the unconditional
 "keep only what helps" discipline. ring's per-hop cost lives in the
 dispatch loop (`dreamvm-interp`) and the per-message heap copy
 (`dreamvm-gc`/`dreamvm-term`), not in sched/process spawn-or-hand-off
-code. See `docs/process/perf-status.md`
+code. See `docs/perf/status.md`
 ("ring lever localisation"). The per-slot `RwLock` reads remain a real
 (if currently immaterial) N>1 contention point; revisit them only with a
 multi-scheduler contention measurement, not a single-thread perf goal.

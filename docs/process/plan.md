@@ -85,7 +85,7 @@ order (K-A/K-B/K-C are independent -> attack in parallel; D/E/F follow):
   through the erly agent-pool worktree discipline.)
 - **K-D -- Observability O5-O8** (IP-tracer port + `:dbg`, `seq_trace` cross-node,
   trace differential oracle, `dreamvm-trace` extraction). Partly depends on K-B.
-- **K-E -- Phase-0.5 perf rig run** (quiesced-host aggregate-latency measurement;
+- **K-E -- application-latency perf rig run** (quiesced-host aggregate-latency measurement;
   the v0.6 perf REPORT). Depends on K-B + K-A.
 - **K-F -- Hot-upgrade/relup end-to-end + compat-binary tree completion.**
 

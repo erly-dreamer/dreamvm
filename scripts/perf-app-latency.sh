@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# perf-phase05-aggregate.sh -- the Phase-0.5 AGGREGATE application perf gate
-# (ADR 0019; docs/process/backlog.md "## Phase 0.5"). The HARD v0.6
+# perf-app-latency.sh -- the application-latency AGGREGATE application perf gate
+# (ADR 0019; docs/process/backlog.md "## application-latency"). The HARD v0.6
 # release-readiness perf gate.
 #
 # WHAT THIS IS
@@ -20,8 +20,8 @@
 #   weighted basket) instead of per-mode runs, (2) it snapshots the in-VM
 #   attribution counters ON THE LIVE WORKLOAD VMs before + after each load
 #   window (see ATTRIBUTION below), and (3) the verdict math is the geomean
-#   aggregate in scripts/phase05_verdict.py (offline-unit-tested by
-#   scripts/test_phase05_verdict.py).
+#   aggregate in scripts/perf_app_latency_verdict.py (offline-unit-tested by
+#   scripts/test_perf_app_latency_verdict.py).
 #
 # ATTRIBUTION (live-node, not a standalone idle baseline)
 #   The attribution stage answers "if the basket missed, was it GC, scheduler,
@@ -40,7 +40,7 @@
 #   reductions-delta is the dispatch+mailbox proxy, gc-delta is GC, and the
 #   C BEAM scheduler_wall_time active/total is scheduler utilisation.
 #
-# THE METRIC (ADR 0019, see scripts/phase05_verdict.py for the authority)
+# THE METRIC (ADR 0019, see scripts/perf_app_latency_verdict.py for the authority)
 #   Per class c, a single lower-is-better ratio r_c:
 #     - saturation (throughput class) : r_c = CBEAM_throughput / DREAM_throughput
 #     - everyone else (latency class) : r_c = DREAM_p99 / CBEAM_p99
@@ -66,11 +66,11 @@
 #   (dreamvm-sched.md), not the JIT.
 #
 # USAGE
-#   scripts/perf-phase05-aggregate.sh                  # full gate, +S{1,4,32}
-#   SCHED_LIST="1" scripts/perf-phase05-aggregate.sh   # just the +S1 gate
-#   CLIENTS=64 DURATION_MS=10000 scripts/perf-phase05-aggregate.sh
-#   PERF=1 scripts/perf-phase05-aggregate.sh           # opt-in perf record (if perf exists)
-#   DREAM_BIN=/path/to/dreamvm-cli scripts/perf-phase05-aggregate.sh
+#   scripts/perf-app-latency.sh                  # full gate, +S{1,4,32}
+#   SCHED_LIST="1" scripts/perf-app-latency.sh   # just the +S1 gate
+#   CLIENTS=64 DURATION_MS=10000 scripts/perf-app-latency.sh
+#   PERF=1 scripts/perf-app-latency.sh           # opt-in perf record (if perf exists)
+#   DREAM_BIN=/path/to/dreamvm-cli scripts/perf-app-latency.sh
 #
 # ENV OVERRIDES
 #   SCHED_LIST   space-separated matched +S counts to run (default "1 4 32").
@@ -87,7 +87,7 @@
 #                remaining-perf-rigs.md S4 fallback when systemd-run is absent).
 #   MEM_CAP      systemd MemoryMax per VM when systemd-run --user works (default 4G).
 #   COOKIE       shared distribution cookie for the named VMs + the attribution
-#                probers (default phase05cookie). Both legs use the SAME cookie.
+#                probers (default applatencycookie). Both legs use the SAME cookie.
 #   PERF         if set AND `perf` exists, wrap the DREAM daemon in `perf record`;
 #                else a printed note ("this host has no perf").
 #   DREAM_BIN    release dreamvm-cli path (default: auto-built).
@@ -119,14 +119,14 @@ WORK_N="${WORK_N:-64}"
 WORK_SIZE="${WORK_SIZE:-4}"
 VSZ_CAP="${VSZ_CAP:-8}"
 MEM_CAP="${MEM_CAP:-4G}"
-COOKIE="${COOKIE:-phase05cookie}"
+COOKIE="${COOKIE:-applatencycookie}"
 
-VERDICT_PY="$SCRIPT_DIR/phase05_verdict.py"
+VERDICT_PY="$SCRIPT_DIR/perf_app_latency_verdict.py"
 
-fail() { echo "perf-phase05: $*" >&2; exit 1; }
-note() { echo "perf-phase05: $*" >&2; }
+fail() { echo "perf-app-latency: $*" >&2; exit 1; }
+note() { echo "perf-app-latency: $*" >&2; }
 # Self-skip-green: print a note and exit 0 (the rig must NOT fail in a bare env).
-skip_green() { echo "perf-phase05: SKIP (green): $*" >&2; echo "  OVERALL: SKIPPED (prerequisite absent) -- exit 0"; exit 0; }
+skip_green() { echo "perf-app-latency: SKIP (green): $*" >&2; echo "  OVERALL: SKIPPED (prerequisite absent) -- exit 0"; exit 0; }
 
 # ---------------------------------------------------------------------------
 # Tooling preflight -- SELF-SKIP-GREEN on any missing prerequisite.
@@ -240,7 +240,7 @@ PERF_PREFIX=()
 if [ -n "${PERF:-}" ]; then
   if command -v perf >/dev/null 2>&1; then
     note "PERF=1: wrapping DREAM daemon in 'perf record' (OS flamegraph confirmation)"
-    PERF_PREFIX=( perf record -g -o "perf-phase05.data" -- )
+    PERF_PREFIX=( perf record -g -o "perf-app-latency.data" -- )
   else
     note "PERF=1 requested but this host has no 'perf' -- skipping the OS flamegraph (note)"
   fi
@@ -250,7 +250,7 @@ fi
 # Temp workspace + HTTPS PKI (self-signed CA + localhost leaf). Same as the
 # sibling rig; the client always offers a leaf cert.
 # ---------------------------------------------------------------------------
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/dream-phase05.XXXXXX")"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/dream-app-latency.XXXXXX")"
 DREAM_PID=""; CBEAM_PID=""; EPMD_PORT=""
 # shellcheck disable=SC2329  # invoked indirectly via the EXIT trap below.
 cleanup() {
@@ -290,7 +290,7 @@ note "private epmd on $EPMD_ADDR; shared cookie '$COOKIE'"
 
 note "minting HTTPS PKI in $TMP ..."
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/ca.key" -out "$TMP/ca.pem" \
-  -subj "/CN=dream-phase05-ca" -days 2 >/dev/null 2>&1 || fail "CA gen failed"
+  -subj "/CN=dream-app-latency-ca" -days 2 >/dev/null 2>&1 || fail "CA gen failed"
 openssl req -newkey rsa:2048 -nodes -keyout "$TMP/leaf.key" -out "$TMP/leaf.csr" \
   -subj "/CN=localhost" >/dev/null 2>&1 || fail "leaf CSR failed"
 cat > "$TMP/san.ext" <<EOF
@@ -319,7 +319,7 @@ write_sys_config() {
         {keyfile, "${KEY}"},
         {thousand_island_options, [{num_acceptors, 20}]}
       ]},
-      {secret_key_base, <<"acceptance-phase05-secret-not-for-production-padding-padding-padding">>},
+      {secret_key_base, <<"acceptance-applatency-secret-not-for-production-padding-padding-padding">>},
       {pubsub_server, 'Elixir.DreamAcceptance.PubSub'},
       {live_view, [{signing_salt, <<"acceptance">>}]},
       {url, [{host, <<"localhost">>}]}
@@ -495,7 +495,7 @@ run_mixed_against() {
 # ===========================================================================
 echo
 echo "================================================================"
-echo " Phase-0.5 AGGREGATE application perf gate -- DREAM vs C BEAM"
+echo " application-latency AGGREGATE application perf gate -- DREAM vs C BEAM"
 echo "================================================================"
 echo "  app     : dream_acceptance (real TLS WS + HTTP /api/work; mixed basket)"
 echo "  DREAM   : $DREAM_BIN (shipped flip-ON)"

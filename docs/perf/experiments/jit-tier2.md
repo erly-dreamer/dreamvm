@@ -1,0 +1,105 @@
+# Type-specializing JIT (Tier 2) -- the dispatch-ratio keystone
+
+- **Lever**: a BeamAsm-shaped Tier 2 over the shipped Tier 1 Cranelift JIT --
+  emit type-guarded specialized fast paths over the narrow tagged `Term`, keep
+  unboxed immediates (small int, nil, boxed-pointer-by-value) in Cranelift
+  registers across an instruction window, deopt to the generic shim on guard
+  failure. Not a tracing/optimizing JIT; mirrors BeamAsm's near-zero
+  cross-instruction optimization.
+- **Branch**: `perf/jit-tier2` (sub-chunks stack off it; nothing merges to main
+  until the trigger holds + a re-measure confirms the gap is in template reach)
+- **Status**: idea -- **the trigger is now effectively armed for the app classes**
+
+## Current state
+
+Tier 1 (`crates/dreamvm-jit-cranelift`, doc `dreamvm-jit-cranelift.md:19-58`):
+leaf-function opcode subset only; **shim dispatch, not register specialization**
+-- it emits `extern "C"` calls to Rust shims (`shims.rs`) doing the same `Term`
+ops the interpreter does (pre-narrow, `Term` couldn't pass through registers).
+No `Call`/`CallExt` (leaf only, permanent fallback otherwise); **no GC
+safepoints emitted** (per-BB stack maps are documented-but-unimplemented,
+`:363-373`); **no reduction accounting** (`fcalls` init 4000, never decremented
+-- a correctness gap, now v0.7); `unsafe-jit` Cargo feature default-OFF (ADR
+0009); standalone -- no `dreamvm_jit` reference in interp or sched yet.
+
+`dreamvm-types` (the flat `Copy` `Type` lattice with `classify`/`meet`/`join`/
+`satisfies`) was built explicitly for JIT guard tables and **has no live
+consumer yet** -- it waits for Tier 2.
+
+## Hypothesis
+
+Narrow-`Term` already banked the immediate-clone win (fib's clones were 100%
+small-int, now register-resident immediates -- see [[narrow-term-immediate-identity]]).
+The 2026-06-30 app-latency run still shows **18x reduction density** and a
+**2.9-3.9x** isolated dispatch floor on real classes, with **GC ruled out**. A
+~2-4x template JIT (ADR 0017's measured BeamAsm ceiling) is *in reach* for a
+~3x gap -- the first time the ADR-0018 trigger arithmetic ("gap within
+template-JIT reach") actually closes for a real workload class. **Explicit
+non-goal**: Tier 2 does NOT close fib (~45x; even 4x leaves ~12x) -- fib is the
+documented microbench floor, report-only, never a gate.
+
+## Sub-chunks (ordered; readiness S0-S3 precede specialization S4-S7)
+
+- **S0 (S)** widen the leaf opcode set (cheap type-test cohorts: IsReference/
+  IsPort/IsFunction/IsBitstring/IsBoolean + TestArity/SelectTupleArity).
+- **S1 (L)** data-access opcodes (GetTupleElement/GetHd/GetTl/PutList/PutTuple)
+  -- forces **real per-BB GC stack-map emission** (Cranelift `stack_map` +
+  rootset handoff to the C4 collector). The biggest correctness gap; prereq.
+- **S2 (M)** reduction accounting in the shims (decrement `fcalls`, charge
+  per-BIF cost, backward-branch anti-spin) -- correctness.
+- **S3 (XL)** inter-function calls: JIT->JIT call ABI + JIT->interp trampoline +
+  yield-safe suspension. The structural cliff; must be incremental.
+- **S4 (L)** type-guarded specialization via `dreamvm-types` -- emit a `Type`
+  guard + specialized fast path (small-int arith inlined to a tagged-word ALU op
+  on the `i61`, skipping the shim) + deopt on `satisfies` failure. The lattice's
+  first live consumer; the actual Tier 2 core.
+- **S5 (M)** register-allocate guard-proven immediates across the window
+  (bounded to the immediate cohort until boxed interiors are unboxed).
+- **S6 (M)** guard-failure deopt mid-function (reconstruct interp X/Y, resume in
+  interp at the failing IP). No speculative OSR needed for a BeamAsm-shaped tier.
+- **S7 (M)** scheduler hot-loop integration (hotness counter per MFA,
+  compile-on-Nth-call, `run_or_interpret`) + `unsafe-jit` into CI with ADR-0009
+  >=20% criterion evidence.
+
+## Attribution target
+
+Dispatch microbenches (`perf-throughput.sh`: fib/sieve/ring/gen_server,
+re-measured) -- fib is the reported floor, NOT the gate. The real target is the
+**app-latency rig** (the four isolated latency classes, currently 2.9-3.9x) and
+the **in-VM reduction-density delta** (currently 18x) dropping toward parity on
+the specialized hot paths.
+
+## Risks
+
+- **Specialization buys nothing over boxed interiors** -- the register win is
+  bounded to immediates; tuple/list/map-heavy code still pays the boxed-pointer +
+  shim cost. Profile the app classes' opcode mix before S4/S5; the
+  boxed-interior unbox may be a precursor (see [[narrow-term-immediate-identity]]
+  and the data-model investigations).
+- GC-safepoint correctness (S1): first place the JIT meets the C4 collector; a
+  missed root is a UAF. High blast radius.
+- `unsafe` execution surface grows; Cranelift regalloc may not hold immediates
+  across a window under pressure -- measure, don't assume.
+- Multi-quarter effort (S3 alone is XL) for a contingent win.
+
+## Dependencies / sequencing -- the explicit trigger (ADR 0017/0018)
+
+Arms iff ALL hold: (1) narrow-`Term` landed -- **SATISFIED** for immediates;
+(2) interpreter dispatch levers exhausted -- the **analysis** is exhausted
+(superinstructions measured+reverted, threaded dispatch a measured regression --
+see [[dispatch-levers]]); (3) re-measured under the multi-scheduler daemon --
+**done 2026-06-30**; (4) residual dispatch-attributable AND within ~2-4x template
+reach -- **TRUE for app classes (2.9-3.9x)**, FALSE for fib. JIT *correctness*
+items (S2 reduction accounting, Trap-shim) are owed regardless.
+
+This is the **keystone dispatch lever for v0.7** (narrow-`Term`, the old
+keystone, already shipped and unblocked it). Sequence it alongside the R6
+scheduler program (orthogonal lever, different gap).
+
+## Safe/unsafe
+
+JIT codegen is inherently unsafe (emit + execute native code) -- gated by the
+`unsafe-jit` feature, default OFF (ADR 0009): **compilation always safe; only
+execution needs the gate**, and `unsafe-jit` enters CI only with >=20% criterion
+evidence on a realistic workload. Tier 2's specialized paths + guard-deopt are
+additional unsafe execution behind the same gate.

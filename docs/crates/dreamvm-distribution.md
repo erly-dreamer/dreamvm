@@ -873,7 +873,7 @@ by the async round-trip machinery (oneshot channel-hop + `select!` driver loop
 + read/write syscalls, p50 ~16 us), not the few-hundred-ns of encode
 allocations. Closing this bar needs the async RTT path itself (an erly-side
 deeper change), not a per-message allocation tweak. See
-`docs/process/perf-status.md` Section 4.
+`docs/perf/status.md` Section 4.
 
 ## Test strategy
 

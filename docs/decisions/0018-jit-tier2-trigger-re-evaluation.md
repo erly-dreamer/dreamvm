@@ -18,7 +18,7 @@ boxed-`Term` representation being the measured root cause -- a cost below
 the JIT that a ~2x BeamAsm-class template JIT cannot recover.
 
 Two findings since ADR 0017 and the post-N3 re-measurement
-(`docs/process/perf-status.md`) change the calculus
+(`docs/perf/status.md`) change the calculus
 enough to warrant re-adjudicating the trigger explicitly rather than
 leaving it to the next ad-hoc reading:
 
@@ -372,7 +372,7 @@ discipline applied to perf -- the opposite of a silent scope cut.
 - ADR 0009 (feature-gated unsafe) -- governs a `become`/handler-table
   threaded-dispatch experiment if it ever needs `unsafe` or a feature
   gate (the `unsafe-threaded-dispatch` gate named in `performance-bar.md`).
-- `docs/process/perf-status.md` -- the re-measurement this
+- `docs/perf/status.md` -- the re-measurement this
   ADR re-adjudicates; gets the trigger-refinement + microbench-floor note.
 - `docs/stewardship/performance-bar.md`, `docs/design/02-roadmap.md` --
   get the fib microbench-floor note.

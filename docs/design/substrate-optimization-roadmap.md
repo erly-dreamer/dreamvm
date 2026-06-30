@@ -18,7 +18,7 @@ that owns its detail and magnitude. The five sources:
   bitstrings; five chunks (1-5) plus a refc/zero-copy follow-on (6).
 
 The adjudicated v0.6 perf bar (`scripts/perf-throughput.sh`; the 2026-06-12
-numbers below, current state in `docs/process/perf-status.md`): factorial 0.68x **PASS**
+numbers below, current state in `docs/perf/status.md`): factorial 0.68x **PASS**
 (bignum-bound, tells us nothing about dispatch); gen_server 17.5x, ring
 98x, fib 125x, sieve 1513x **FAIL**; per-idle-process resident floor
 248 kB vs 2.4 kB. This roadmap is the plan to close the four FAILs.

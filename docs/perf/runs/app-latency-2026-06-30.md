@@ -1,9 +1,9 @@
-# Phase 0.5 aggregate application perf gate -- run 2026-06-30
+# Application-latency aggregate application perf gate -- run 2026-06-30
 
-The one un-run release-readiness measurement (backlog `## Phase 0.5`): the
-quiesced-host run of `scripts/perf-phase05-aggregate.sh`. This is the dated
+The one un-run release-readiness measurement (backlog `## Application-latency`): the
+quiesced-host run of `scripts/perf-app-latency.sh`. This is the dated
 PROVENANCE artifact (verbatim rig output + the verdict). The ANALYSIS and the
-current-state summary live in `perf-status.md` (`## Phase 0.5 aggregate gate`);
+current-state summary live in `perf-status.md` (`## Application-latency aggregate gate`);
 this file is the audit record that doc points back to. When the gate is re-run,
 this artifact is retired and replaced by the new dated run (one current
 provenance file at a time, per the consolidation discipline).
@@ -66,8 +66,10 @@ on real interactions -- explainable, no cliff.
 **Attribution names two distinct levers:**
 
 - Dispatch density: DREAM burned 18.0x the reductions of C BEAM at +S1 (8.72B vs
-  0.48B) for less delivered work -- the per-op interpreter/narrow-`Term` cost
-  (the JIT lever, v0.7; ADR 0013/0017/0018).
+  0.48B) for less delivered work -- the per-op interpreter dispatch cost (the JIT
+  lever, v0.7; ADR 0017/0018). NOTE: the narrow-`Term` width flip already shipped,
+  so this is NOT a `Term`-width gap; the residual representation cost is the boxed
+  *interiors* (see `docs/perf/investigate-later.md`).
 - GC is NOT a factor: DREAM reclaimed 2.4M words vs C BEAM's 857M; 8.7k
   collections vs 663k. The C4 copying collector is not the bottleneck here.
 
@@ -79,12 +81,12 @@ curve points at a serialization point in the hot path (the R6 scheduler /
 run-queue lever, `dreamvm-sched.md`). At +S32 DREAM's pingpong p99 also REGRESSED
 (127ms -> 185ms), a scheduler-overhead/migration signal. This is currently filed
 v0.7, but its bearing on the drop-in story is a stewardship question (see
-`backlog.md` `## Phase 0.5`).
+`backlog.md` `## Application-latency`).
 
 ## Verbatim rig output (curated -- boot-progress lines elided)
 
 ```
- Phase-0.5 AGGREGATE application perf gate -- DREAM vs C BEAM
+ application-latency AGGREGATE application perf gate -- DREAM vs C BEAM
   app     : dream_acceptance (real TLS WS + HTTP /api/work; mixed basket)
   DREAM   : release dreamvm flip-ON ; C BEAM : mise OTP 29.0.1
   host    : Linux x86_64, 32 CPUs
@@ -107,6 +109,6 @@ v0.7, but its bearing on the drop-in story is a stewardship question (see
 ```
 
 Full raw log was captured at run time; the tables above are verbatim from the
-rig's own formatted output (`scripts/perf-phase05-aggregate.sh`). All passes:
+rig's own formatted output (`scripts/perf-app-latency.sh`). All passes:
 zero request errors on both legs, and the DREAM result byte-matched C BEAM on
 every class (no BEAM-compat divergence under load).

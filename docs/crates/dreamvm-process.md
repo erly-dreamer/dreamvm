@@ -44,7 +44,7 @@ redefine it.
   it was fixed -- a per-process deep clone of the global `BifTable` (~126 kB).
   Per-process RSS dropped ~174 kB -> ~11.5 kB once the BIF-table clone was
   shared via `Arc`. See `docs/crates/dreamvm-interp.md` (`ProcessImpl::bif_table`
-  / `x_regs`) and `docs/process/perf-status.md`.
+  / `x_regs`) and `docs/perf/status.md`.
 - **mailbox** (`dreamvm_mailbox::Mailbox`): FIFO with BEAM selective-receive.
 - **mailbox_tokens** (`VecDeque<Option<Box<SeqTraceToken>>>`): the per-message
   seq_trace token, positionally parallel to `mailbox`. The token is `Box`ed so
@@ -488,7 +488,7 @@ already allocate nothing until first use (Rust std `HashMap`/`BTreeSet`/
 after the X-register right-size. The dominant per-message cost on the
 ring (gen_server-shaped, mailbox depth ~1) is `Term::copy_into`
 (`dreamvm-gc`/`dreamvm-term`), not the process-crate bookkeeping. See
-`docs/process/perf-status.md` ("ring lever localisation").
+`docs/perf/status.md` ("ring lever localisation").
 
 ### send-envelope fan-out lever (2026-06-14, DONE)
 

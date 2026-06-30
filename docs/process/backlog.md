@@ -9,7 +9,7 @@ everything queued behind it.
 the symlinked interfaces, multi-node Phoenix LiveView with cross-node presence
 (`just acceptance` 23/23 green), no fidelity regressions, and an empty
 BEAM-shaped parity backlog. Perf is a REPORT not a gate (ADR 0020): the
-Phase-0.5 aggregate rig was run 2026-06-30 and FAILS at +S1 as predicted --
+application-latency aggregate rig was run 2026-06-30 and FAILS at +S1 as predicted --
 the dispatch-ratio close (JIT) and the parallel-scaling close (R6) are v0.7,
 not v0.6 blockers. v0.6 is an INTERNAL milestone gate, not a public release.
 
@@ -26,7 +26,7 @@ v0.6 per ADR 0007. See `docs/design/02-roadmap.md`.
 > parallelism) is reframed per ADR 0019/0020: the dispatch-bound throughput
 > RATIOS are v0.7 (the JIT/perf release), NOT a v0.6 task. v0.6's perf bar is
 > **perceptible latency on real interactions** (ADR 0020) -- a REPORT, not a
-> gate -- measured on the Phase-0.5 application rig (run 2026-06-30: FAILS at
+> gate -- measured on the application-latency application rig (run 2026-06-30: FAILS at
 > +S1 as ADR 0019 predicted; the real-app latency classes sit at a coherent
 > 2.9-3.9x isolated dispatch floor, closed by the v0.7 JIT + R6 levers; see
 > `perf-status.md`). The in-scope state-residency dispatch experiment
@@ -186,13 +186,20 @@ rot after each sweep; the groomed backlog sections are the source of truth.
 > compat-binary drop-in tree landed (`erl`/`erlc`/`escript`/`elixir`/`iex`/
 > `mix` basename dispatch + flag fidelity, CB-4 + `dreamvm link`
 > copy-anywhere; the boot-time usability floor is met). What remains under
-> the v0.6-era headers below is v0.7: the perf REPORT + levers (Phase 0.5,
+> the v0.6-era headers below is v0.7: the perf REPORT + levers (Application-latency,
 > Gate-2 ratio, R6 scheduler scaling, the JIT) and the standing
 > differential-testing residuals. dialyzer's erts-PLT full build remains a
 > per-instruction substrate cliff (a v0.7 ratio concern). FHS/`$ROOT`
 > system-install layout is packaging, not a milestone goal.
 
-## Phase 0.5 -- aggregate application latency gate (ADR 0019/0020)
+## Application-latency -- aggregate application latency gate (ADR 0019/0020)
+
+> **Perf work now lives in `docs/perf/`** -- the v0.7 program + bar (ADR 0023:
+> parity-or-best-safe-Rust, not 1.5x), the lab notebook (`experiments/`), the
+> dated runs (`runs/`), and the deeper-investigation queue
+> (`investigate-later.md`). This was the "Phase 0.5" rig, renamed
+> application-latency. The open residuals below are the meter-reconciliation
+> work; the lever seeds are in `docs/perf/experiments/`.
 
 > The v0.6 perf commitment (ADR 0020, refining 0019): **perceptible LATENCY
 > on real interactions** on a realistic mixed Phoenix/OTP app (compute + IO +
@@ -222,7 +229,7 @@ identical on both VMs -- this host has no `perf`/`flamegraph`); an OS
 flamegraph is an opt-in `PERF=1` confirmation where the host permits.
 
 The gate measurement was TAKEN on 2026-06-30 (steward-cleared dev box; the
-report is `docs/process/perf-phase05-aggregate-2026-06-30.md`, summary folded
+report is `docs/perf/runs/app-latency-2026-06-30.md`, summary folded
 into `perf-status.md`). The +S1 verdict is FAIL (aggregate geomean 8.44, 0
 errors) -- as ADR 0019 predicted. The real-application latency classes cluster
 at a coherent 2.9-3.9x ISOLATED floor (pingpong 2.94, http 3.47, presence 3.70,
@@ -230,11 +237,11 @@ fanout 3.89); the mixed-basket cliff numbers are the synthetic saturation
 diagnostic (70x) + single-`+S1` co-load starvation inflating fanout to 96x (not
 a pg-mesh bug -- isolated fanout is 3.89x). The run surfaced the residual work:
 
-- [ ] **Reconcile the verdict tooling with ADR 0020.** `phase05_verdict.py`
+- [ ] **Reconcile the verdict tooling with ADR 0020.** `perf_app_latency_verdict.py`
       (header "ADR 0019") still folds `saturation` into the aggregate +
       anti-cliff; ADR 0020 demotes the synthetic max-rate proxies (fib,
       saturation) to report-only DIAGNOSTICS. Exclude them from the verdict math
-      (keep them reported), update `test_phase05_verdict.py`. Doesn't flip
+      (keep them reported), update `test_perf_app_latency_verdict.py`. Doesn't flip
       PASS/FAIL today (the gating latency classes + co-load fanout already
       breach), but the load-bearing core must match the governing ADR.
 - [ ] **Decouple the synthetic co-load from the gating classes (methodology).**
@@ -359,7 +366,7 @@ remaining work items.
   structural cost) + genuine-move clones (`op_move`, `gc_bif2` owned args). The
   stable-Rust encoding/IR levers are exhausted; per ADR 0018 the structural
   residual is the JIT (`dreamvm-jit-cranelift`), the only path to threaded-code
-  parity. See ADR 0019/0020 + `docs/process/perf-status.md`.
+  parity. See ADR 0019/0020 + `docs/perf/status.md`.
 
 ## Arena (C4 copying-collector)
 
@@ -1658,7 +1665,7 @@ says it does. "We might need this someday" is not a trigger.
   `arg_reg`) -- and narrow-`Term` NaN-boxing stay available, but the trigger
   is now the spawn-TIME axis (ring), NOT memory: at ~4.0 kB/proc (~40 MB at
   10k procs, well below the 32 kB floor estimate) the footprint case is gone.
-  Authoritative measurement: `docs/process/perf-status.md`.
+  Authoritative measurement: `docs/perf/status.md`.
 - **CATree ETS backend.** Trigger: concurrent ETS contention
   appears under multi-scheduler.
 - **Lock-free atom-table read path** (hazard-pointer). Trigger:
@@ -1682,10 +1689,15 @@ says it does. "We might need this someday" is not a trigger.
 
 ## Perf-bar measurement infrastructure -- remaining rigs
 
+> **The rigs are the meter; the perf home is `docs/perf/`** (rig designs:
+> `docs/design/remaining-perf-rigs.md`; how-to-read: `docs/perf/README.md`).
+> Follow-on rig work is tracked alongside the levers it feeds in
+> `docs/perf/experiments/`.
+
 The exact C-BEAM-relative compute/memory harnesses
 (`scripts/perf-throughput.sh`, `scripts/perf-spawn-rss.sh`) exist; the
 authoritative post-flip verdict and per-workload levers live in
-`docs/process/perf-status.md` and the v0.6 readiness
+`docs/perf/status.md` and the v0.6 readiness
 audit. The ETS-contention, multi-scheduler-contention, and cold-start
 criterion rigs have landed (`crates/dreamvm-ets/benches/ets_ops.rs`,
 `crates/dreamvm/benches/sched_contention.rs`,
@@ -1735,7 +1747,7 @@ perf-rig work that still gates CONTINGENT triggers:
   The actionable lever is therefore ERLY-OWNED (async RTT path) -- routed
   below; the zero-copy cleanup is preserved on its branch but not merged
   (it does not move this bar). See
-  `docs/process/perf-status.md` Section 4.
+  `docs/perf/status.md` Section 4.
 
 - **Phoenix-under-load load rig** (Class-1) -- blocks the HAMT large-map
   trigger + the X-register-scale trigger + the Class-1 bar. Specified in
@@ -1762,7 +1774,7 @@ perf-rig work that still gates CONTINGENT triggers:
   the JIT. The Class-1 `fanout` mode (PubSub broadcast amplification,
   1 publish -> N LV diffs) is a more modest ~2-3x, the within-reach part of
   the same dispatch+copy lever. See
-  `docs/process/perf-status.md`.
+  `docs/perf/status.md`.
 - **Class-1 fan-out envelope residual is DISPATCH-bound, not copy-bound
   (2026-06-14).** Re-measured after the large-binary message-copy share +
   the `copy_into` immediate fast path: fan-out and saturation moved by ZERO
@@ -2128,6 +2140,12 @@ is shipped. Open follow-ups:
 
 # Multi-scheduler (N=CPU default) residuals -- v0.7 / follow-up (2026-06-24)
 
+> **The parallel-scaling (R6) program is now seeded in `docs/perf/`** -- see
+> `experiments/scheduler-decoupled-delivery.md` (the steal re-enabler) +
+> `scheduler-socket-pin.md` (serving scaling). The flat-+S root is two
+> redistribution mechanisms switched OFF, not a missing primitive. Residuals
+> below feed those seeds.
+
 The N=CPU default is shipped. Known residuals (multi-scheduler, K-A):
 
 - **io-strand / reader-starvation dispatch cliff** under HEAVY N>1 contention:
@@ -2177,6 +2195,14 @@ Ongoing context; each awaits a forcing function.
 
 # Performance (Gate-2) -- dispatch-ratio residual is v0.7; one v0.6 lever open
 
+> **MIGRATED to `docs/perf/`.** The v0.7 perf program (the type-specializing
+> JIT keystone, the R6 scheduler-scaling co-headline, narrow-Term residual,
+> dispatch levers, cold-start, dist/io_uring, NIFs) is seeded in
+> `docs/perf/experiments/`; the bar is ADR 0023 (parity-or-best-safe-Rust); the
+> deeper unmeasured data-model wins (atomic-refcount, boxed-term arena, flat
+> tuples, refc binaries, ErlPid keying, ETS keyed-select) are in
+> `docs/perf/investigate-later.md`. The text below is retained as orientation.
+
 Per the PRIORITY note at the top + ADR 0019/0020: the dispatch-bound
 throughput RATIOS are v0.7 (the JIT/perf release), not a v0.6 task. v0.6's
 perf bar is perceptible latency on real interactions (a REPORT, not a gate).
@@ -2198,7 +2224,7 @@ v0.6, see the fidelity/perf line below).
 
 **Reframed bar (ADR 0019/0020 -- DECIDED, no longer "reserved for Daniel"):**
 the bar is per-workload-class and v0.6's commitment is perceptible LATENCY on
-the real-application aggregate (Phase 0.5), not the dispatch ratios. The
+the real-application aggregate (Application-latency), not the dispatch ratios. The
 dispatch-dominated proxies (fib + message-saturation + sieve + ring) are
 tracked DIAGNOSTICS -- the oracle is BeamAsm-JIT (`emu_flavor=jit`), so the
 comparison is interpreter-vs-JIT and 1.5x is structurally unreachable by any
@@ -2238,10 +2264,10 @@ v0.6-scoped interpreter lever. The dispatch cliff is ~26x/thread saturation,
   (socket-resource migration so a process keeps in-flight async I/O across
   schedulers) is scaling-hygiene, NOT a per-thread-gap closer. Required
   before any "app workloads pass under parallel load" claim is honest.
-- **Phase 0.5 -- the aggregate application latency rig.** The v0.6
+- **Application-latency -- the aggregate application latency rig.** The v0.6
   perceptible-latency confirmation (ADR 0019/0020) -- a REPORT, not a hard
   1.5x throughput gate. Full design, metric, attribution, and the sequenced
-  work items live in the `## Phase 0.5 -- aggregate application latency gate`
+  work items live in the `## Application-latency -- aggregate application latency gate`
   section under `# v0.6-IN`. Decided: geomean-of-per-class-ratios over the
   GATING real-app classes, gated at `+S1`, in-VM counter attribution; the
   synthetic dispatch proxies (fib, max-rate saturation) are report-only

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for the Phase-0.5 verdict math (scripts/phase05_verdict.py).
+"""Unit tests for the application-latency verdict math (scripts/perf_app_latency_verdict.py).
 
 This is the load-bearing offline validation of the aggregate gate: the full
 live run needs a quiesced host and minutes of boot, so the verdict math itself
 must be proven correct WITHOUT a live run. The cases below feed synthetic
 per-class measurements straight into `compute_verdict` and assert the verdict.
 
-Run: python3 scripts/test_phase05_verdict.py   (exit 0 = all green)
+Run: python3 scripts/test_perf_app_latency_verdict.py   (exit 0 = all green)
 
 Cases (the four the task names, plus a couple of edge guards):
   (a) all classes ~1.0                              -> PASS
@@ -25,7 +25,7 @@ sys.dont_write_bytecode = True
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from phase05_verdict import (  # noqa: E402
+from perf_app_latency_verdict import (  # noqa: E402
     AGGREGATE_BAR,
     ANTI_CLIFF_BAR,
     class_ratio,
@@ -223,7 +223,7 @@ def test_case_e_degenerate_class():
 
 
 def main():
-    print(f"Phase-0.5 verdict self-test (bar={AGGREGATE_BAR}, anti-cliff={ANTI_CLIFF_BAR})")
+    print(f"application-latency verdict self-test (bar={AGGREGATE_BAR}, anti-cliff={ANTI_CLIFF_BAR})")
     print()
     test_primitives()
     test_case_a_all_ones_pass()

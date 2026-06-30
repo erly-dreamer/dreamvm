@@ -21,7 +21,7 @@
 //
 // Performance budget: within 1.5x C BEAM for per-call latency.
 //   C BEAM baseline: TODO -- add `scripts/perf-throughput.sh` ping-pong timer.
-//   See `docs/process/perf-status.md`.
+//   See `docs/perf/status.md`.
 
 #![allow(missing_docs)]
 

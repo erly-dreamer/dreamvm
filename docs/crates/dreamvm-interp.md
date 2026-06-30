@@ -82,11 +82,11 @@ own interpreter is already computed-goto threaded code (the pinned `erl`
 reports `emu_flavor=jit`, so the comparison is interpreter-vs-JIT and the
 1.5x target is structurally unreachable by any v0.6-scoped interpreter
 lever). The production commitment is the **aggregate application gate**
-(Phase 0.5, a hard v0.6 release-readiness gate): benchmark a *realistic*
+(Application-latency, a hard v0.6 release-readiness gate): benchmark a *realistic*
 mixed app (compute+IO+messaging+GC) under parallel load within ~1.5x of the
 BeamAsm oracle, with flamegraph attribution. Most production BEAM is
 message/IO/GC-bound (where C4 + the scheduler + the mailbox are already
-competitive and the dispatch cliff barely shows); Phase 0.5 measures it
+competitive and the dispatch cliff barely shows); Application-latency measures it
 rather than asserting it. The DREAM Cranelift JIT is the named 1.x
 ceiling-raiser, not a v0.6 lever (its ~2x-4x ceiling cannot close ~26x-46x);
 interpreter IR/dispatch-encoding rework is closed as a v0.6 lever (measured
@@ -661,7 +661,7 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
     scheduler-shared X array save/restored at context switch, OTP's
     `ErtsSchedulerData.x_reg_array` / `arg_reg`) remains available if the
     per-process residual ever dominates again. See
-    `docs/process/perf-status.md`.
+    `docs/perf/status.md`.
   - `bif_table: Option<Arc<BifTable>>` -- shared handle to the global BIF
     dispatch table, used by `BifProcess::apply_fun` for recursive dispatch from
     BIF code. **Shared, not per-process:** the scheduler holds ONE
@@ -1005,7 +1005,7 @@ dominant per-call cost on large OTP stdlib modules (gen_server, supervisor,
 code_server: dozens to ~200 functions). The intra-module `op_call` (fib) path
 is unaffected -- this is the *cross-module* lever, complementary to the
 `Term`-representation / `cur_module`-Arc work that targets fib (see
-`docs/process/perf-status.md`).
+`docs/perf/status.md`).
 
 `DreamModule::resolve_function` (in `dreamvm-ir`) replaces the scan with a
 lazily-built `(name, arity) -> entry_ip` cache: the first call into a module

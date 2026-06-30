@@ -5,6 +5,13 @@ Date: 2026-06-19
 
 Amends ADR 0017 and ADR 0018 (both still in effect; all three apply).
 
+> Note (2026-06-30): the "Phase 0.5" aggregate gate this ADR introduced is now
+> called the **application-latency** rig/gate (the "Phase 0.5" marker was shed --
+> it read like a version). Scripts: `scripts/perf-app-latency.sh` +
+> `perf_app_latency_verdict.py`. Home: `docs/perf/`. The v0.6 "within 1.5x" bar
+> here is superseded for v0.7 by ADR 0023 (parity-or-best-safe-Rust). This ADR
+> body is left as the point-in-time record; the term mapping lives here.
+
 ## Context
 
 ADR 0017 deferred JIT Tier 2 out of the v0.6 critical path; ADR 0018
@@ -123,7 +130,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
 
 ADR 0013 (narrow Term), ADR 0017 (JIT Tier 2 scope), ADR 0018 (trigger
 re-evaluation); `docs/design/threaded-dispatch-feasibility.md`;
-`docs/process/perf-status.md`;
+`docs/perf/status.md`;
 `docs/stewardship/performance-bar.md`;
 `docs/crates/dreamvm-interp.md` "Gate-2 dispatch performance";
 `~/github/erlang/otp/erts/emulator/beam/beam_emu.c`;

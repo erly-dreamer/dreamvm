@@ -37,7 +37,7 @@ throughput ratio (ADR 0020, refining 0019).** v0.6 is the "give it a try,
 it should feel basically the same" milestone; "feels the same" is a latency
 claim, not a throughput-ratio claim. The bar: the p99 of real
 request/message round-trips stays in the same order of magnitude as C BEAM
-and below human-perception thresholds, measured on the Phase 0.5 realistic-
+and below human-perception thresholds, measured on the Application-latency realistic-
 application rig. Four workload classes are still measured against C BEAM on
 the pinned OTP, and the bar is **per-workload-class** (ADR 0019): the
 realistic-application aggregate is the commitment, while the
@@ -55,7 +55,7 @@ mailbox ordering, monitor/signal timing, GC-pause latency spikes). A
 throughput RATIO is v0.7 perf. The standing differential-parity sweep is
 the v0.6 critical path; perf numbers are a REPORT for v0.6, not a gate.
 
-**The aggregate application rig (Phase 0.5, ADR 0019/0020).** The v0.6 perf
+**The aggregate application rig (Application-latency, ADR 0019/0020).** The v0.6 perf
 commitment is measured on a realistic mixed-workload Phoenix/OTP app
 (compute + IO + messaging + GC) under parallel load on a quiesced host,
 measured against OTP 29.0.1 BeamAsm with per-workload attribution
@@ -116,7 +116,7 @@ measured regression (switch->threaded dispatch) or a multi-quarter
 post-v0.6 effort (DREAM's own JIT, whose ~2x-4x ceiling cannot close
 ~26x-46x anyway). These workloads are documented at the structural floor;
 the deviation is flagged loud, never hidden. The production-grade
-commitment lives in the **aggregate application gate** (Phase 0.5, ADR
+commitment lives in the **aggregate application gate** (Application-latency, ADR
 0019) -- a realistic mixed app within ~1.5x -- not on the dispatch
 microbenches, which are not representative production paths.
 

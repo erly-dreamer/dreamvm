@@ -143,7 +143,7 @@ release.** The five gates below are met: the BEAM-shaped parity backlog is
 empty, the symlinked compat-binary tree is drop-in, the multi-node Phoenix
 LiveView cross-node-presence acceptance is green (`just acceptance` 23/23),
 and there are no open fidelity regressions. **Honest scope assessment:** v0.6
-deliberately defers PERFORMANCE to v0.7. The Phase 0.5 aggregate perf rig was
+deliberately defers PERFORMANCE to v0.7. The Application-latency aggregate perf rig was
 run (2026-06-30) and FAILS at +S1 as ADR 0019 predicted -- the real-app
 latency classes sit at a coherent 2.9-3.9x isolated interpreter-dispatch
 floor; the dispatch-ratio close (the type-specializing JIT) and the
@@ -184,12 +184,12 @@ v0.7 (the JIT). Five gates:
 **v0.6 perf posture (ADR 0020, refining 0019).** The v0.6 perf bar is
 **perceptible latency on real interactions** -- the p99 of real
 request/message round-trips stays in the same order of magnitude as
-C BEAM and below human-perception thresholds, measured on the Phase 0.5
+C BEAM and below human-perception thresholds, measured on the Application-latency
 realistic-application rig (run 2026-06-30: the mixed-basket aggregate FAILS
 at +S1 as predicted; the real-app latency classes isolate to a coherent
 2.9-3.9x dispatch floor -- pingpong 2.94x, http 3.47x, presence 3.70x,
 fanout 3.89x -- closed by the v0.7 JIT + R6 levers; see
-`docs/process/perf-status.md`). The
+`docs/perf/status.md`). The
 dispatch-isolating synthetic proxies (fib ~45x, sieve ~10x, ring ~54x,
 max-rate saturation ~26-56x) are tracked DIAGNOSTICS, NOT gates: the
 oracle is BeamAsm (a JIT), so the dispatch-bound bar is interpreter-vs-JIT
@@ -207,13 +207,17 @@ the standing differential-parity sweep IS the v0.6 critical path.
 The substrate-buildout session landed the four programs the perf
 numbers pointed at. Status against the v0.6 perf gate:
 
-- **Narrow-`Term` (ADR 0013).** N0-N3 step 3 LANDED (shrink-the-enum,
-  constructor-wrapping pre-pass, dense node-index table + immediate
-  pid/port packing, golden-vector oracle + `ReprView` projection +
-  match-site migration). **N3 step 4 -- the tagged-word flip taking
-  `Term` 56 -> 8 bytes -- is the single biggest remaining perf lever**
-  (the boxed `Term` is the measured root cause of the 17x-1500x
-  throughput gap and the 248 kB/proc memory floor). N4/N5 follow.
+- **Narrow-`Term` (ADR 0013): N0-N5 LANDED.** The full arc shipped --
+  shrink-the-enum, constructor pre-pass, dense node-index table,
+  golden-vector oracle + `ReprView` projection + match-site migration,
+  **the N3-step-4 tagged-word flip (`Term` 56 -> 8 bytes,
+  `size_of::<Term>()==8` compile-asserted)**, and N5 magic refs. This
+  closed the per-proc memory floor (~4.0 kB/proc) and banked the
+  immediate-small-int win, and it UNBLOCKED the JIT (ADR 0017's
+  precondition). The residual narrow-`Term` work (immediate atom/pid/port,
+  the boxed *interiors*) is a v0.7 secondary lever, NOT the keystone --
+  the post-N3 re-measurement (2026-06-30) shows the dominant remaining
+  dispatch lever is the JIT. See `docs/perf/`.
 - **Multi-scheduler runtime (ADR 0014): R1-R6 COMPLETE.** The N-thread
   runtime over `Arc<Environment>` with work-stealing + per-scheduler
   MPSC inbox + `fcalls` carry-forward is in.
@@ -225,8 +229,10 @@ numbers pointed at. Status against the v0.6 perf gate:
   `system_monitor` busy/long_message_queue, and the cross-process
   `process_info` introspection-signal substrate. O4d-O8 remain.
 
-After N3 step 4 lands, the bar is RE-MEASURED under the multi-scheduler
-daemon; only then does any JIT Tier 2 trigger get evaluated (ADR 0017).
+N3 step 4 landed and the bar was RE-MEASURED under the multi-scheduler
+daemon (the 2026-06-30 application-latency run, `docs/perf/`); the JIT
+Tier 2 trigger (ADR 0017) is now effectively armed for the real-app
+classes -- it is the v0.7 dispatch keystone.
 
 ### v0.6 work clusters
 
@@ -243,11 +249,11 @@ Detailed entries live in `docs/process/backlog.md`. The clusters:
   trigger, live-tagged x_reg root subset, per-pool GC variation, and
   the `erlang:garbage_collect/0` deferred-GC bug (gated on preemption
   wiring).
-- **Term representation.** Bit-level binary / sub-binary
-  representation LANDED (chunks 1-5); the narrow-`Term` tagged-word
-  flip (ADR 0013 N3 step 4) is the headline remaining lever; Map HAMT
-  for >32 entries with OTP-faithful sorted-key comparison and X-register
-  file scale are perf-bar CONTINGENT.
+- **Term representation.** Bit-level binary / sub-binary representation
+  LANDED (chunks 1-5); the narrow-`Term` tagged-word flip (ADR 0013 N3
+  step 4) LANDED + Map HAMT for >32 entries LANDED. The v0.7 residual is
+  immediate atom/pid/port packing + the boxed-interior arena work (see
+  `docs/perf/`), a secondary lever behind the JIT and R6.
 - **Distribution.** `rpc:call/4` end-to-end; fragmentation
   (`DOP_*_FRAG`); group leader and I/O routing; remote spawn
   (`DOP_SPAWN_REQUEST/REPLY`); alias send; OTP-28 unified signal;

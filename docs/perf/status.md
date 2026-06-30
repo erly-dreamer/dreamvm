@@ -12,18 +12,20 @@ homes:
   `docs/crates/dreamvm-interp.md` ("Gate-2 dispatch performance"),
   `docs/crates/dreamvm-jit-cranelift.md` ("Current state -> Gate-2"),
   `docs/crates/dreamvm-sched.md` ("Gate-2 parallelism -- R6").
-- **The decision:** ADR 0017 (JIT Tier 2 deferred -- the gap is the 56-byte
-  boxed `Term` representation cost, not a missing JIT; a template JIT buys only
-  ~2x and cannot close a 10-50x gap), ADR 0018 (the interpreter dispatch levers
-  are exhausted), ADR 0013/0014 (the substrate program that is closing it).
+- **The decision:** ADR 0017 (JIT Tier 2 deferred until narrow-`Term` landed --
+  a template JIT over a boxed `Term` buys only ~2x; specialization needs the
+  narrow word *first*). That precondition is now MET (the `Term` flip shipped),
+  so for v0.7 the JIT is the live dispatch lever, not a deferred one
+  ([[experiments/jit-tier2]]). ADR 0018 (the interpreter dispatch levers are
+  exhausted), ADR 0013/0014 (the substrate program), ADR 0023 (the v0.7 bar).
 
 > Convention: ratio = DREAM / C BEAM, **lower is better; <= 1.5 PASSES**; "46x"
 > means DREAM is 46x slower. All numbers are verbatim from the committed rigs
 > (`scripts/perf-throughput.sh`, `-spawn-rss.sh`, `-cold-start.sh`,
 > `-dist-throughput.sh`, `-phoenix-liveview-load.sh`); no fabricated numbers.
 > The dev box has no `perf` (attribution is portable in-VM counters). The
-> Phase-0.5 aggregate run owed by earlier revisions of this doc has now been
-> taken on the (steward-cleared) dev box -- see `## Phase 0.5 aggregate gate`.
+> application-latency aggregate run owed by earlier revisions of this doc has now been
+> taken on the (steward-cleared) dev box -- see `## Application-latency aggregate gate`.
 
 ## Compute microbenches (`perf-throughput.sh`) -- DIAGNOSTICS, not v0.6 gates
 
@@ -61,7 +63,7 @@ the dispatch cliff on the boot path, not a separate gap.
 
 ## Phoenix LiveView under load, Class-1 (`perf-phoenix-liveview-load.sh`) -- the v0.6 app gate
 
-The real v0.6 gate is the application aggregate (Phase 0.5), not the proxies.
+The real v0.6 gate is the application aggregate (Application-latency), not the proxies.
 
 | Mode       | Current (matched `+S 1`) | Verdict | Note |
 |------------|--------------------------|---------|------|
@@ -75,11 +77,11 @@ RTT-bound (pingpong). The lever is the same dispatch-encoding / IR-count + per-
 message mailbox/copy path -- NOT the JIT for fanout's within-reach part; the
 saturation tail is the interpreter-vs-JIT floor (v0.7).
 
-## Phase 0.5 aggregate gate (+S1, run 2026-06-30) -- the v0.6 app REPORT
+## Application-latency aggregate gate (+S1, run 2026-06-30) -- the v0.6 app REPORT
 
 The ADR-0019 weighted mixed basket (compute + GC + JSON + ETS + messaging at
 once) on the real `dream_acceptance` Phoenix app, DREAM vs OTP 29.0.1 at matched
-`+S`. Verbatim run + full tables: `perf-phase05-aggregate-2026-06-30.md`.
+`+S`. Verbatim run + full tables: `runs/app-latency-2026-06-30.md`.
 
 **Verdict: FAIL at the +S1 gating pass (aggregate geomean 8.44; 0 errors).**
 Expected per ADR 0019 -- this is a REPORT, not a ship-gate. The closers are v0.7.
@@ -104,22 +106,27 @@ The two mixed-basket "cliff" numbers are artifacts, NOT real-app pathologies:
 Two levers, named by in-VM attribution + the scaling axis:
 
 - **Dispatch density (JIT, v0.7):** DREAM burned **18.0x** the reductions of C
-  BEAM at +S1 for less delivered work -- the per-op interpreter / 56-byte boxed
-  `Term` cost (ADR 0013/0017/0018). GC is NOT a factor (DREAM reclaimed 2.4M
-  words vs C BEAM 857M; the C4 collector is not the bottleneck).
+  BEAM at +S1 for less delivered work -- the per-op interpreter dispatch cost
+  (the closer is the type-specializing JIT; ADR 0017/0018). NOTE: the narrow-
+  `Term` width flip already shipped (`size_of::<Term>()==8`, compile-asserted),
+  so this is NOT a `Term`-width problem; the residual representation cost is the
+  boxed *interiors* (tuple/map/atom/binary still heap-`Box`, the secondary lever
+  [[narrow-term-immediate-identity]] + the boxed-arena work in
+  `investigate-later.md`). GC is NOT a factor (DREAM reclaimed 2.4M words vs C
+  BEAM 857M; the C4 collector is not the bottleneck on this workload).
 - **Parallel scaling (R6 scheduler, currently v0.7):** DREAM throughput is ~FLAT
   across `+S` (saturation 489 -> 583 -> 600/s at +S1/4/32) while C BEAM scales
   ~3.9x (34.3k -> 127.8k -> 134.0k/s). A drop-in runs `+S=ncpu` and expects
   throughput to scale with cores; the flat curve points at a hot-path
   serialization point (`dreamvm-sched.md`). Whether this is acceptable for the
   v0.6 drop-in story or pulls R6 forward is a stewardship question (`backlog.md`
-  `## Phase 0.5`). At +S32 pingpong p99 also regressed (127 -> 185ms).
+  `## Application-latency`). At +S32 pingpong p99 also regressed (127 -> 185ms).
 
-TOOLING NOTE: `scripts/phase05_verdict.py` (header "ADR 0019") still folds
+TOOLING NOTE: `scripts/perf_app_latency_verdict.py` (header "ADR 0019") still folds
 `saturation` into the aggregate + anti-cliff; ADR 0020 demotes it to a
 report-only diagnostic. Doesn't change PASS/FAIL (fanout-mixed + the gating
 latency classes already breach), but the rig should match the governing ADR --
-tracked in `backlog.md` `## Phase 0.5`. The deeper methodology question (the
+tracked in `backlog.md` `## Application-latency`. The deeper methodology question (the
 synthetic saturation class CONTAMINATES the gating latency classes via +S1
 co-load even when excluded from the verdict math) is flagged there too.
 
@@ -137,22 +144,23 @@ lever is erly-owned, the dist-client RTT path). Large-msg wire-format across the
   quiesced host), dist small-msg, the pingpong app class.
 - **FAIL (the dispatch cliff):** fib/sieve/ring/gen_server compute proxies, and
   the Class-1 saturation/fanout app modes. All attribute to the **interpreter
-  dispatch cost + the 56-byte boxed `Term` representation** (ADR 0013/0017) --
-  the SAME root across micro and app. The v0.6-scoped interpreter levers
+  dispatch cost** (the narrow-`Term` width flip already landed; the residual
+  representation cost is the boxed interiors, not the `Term` word) -- the SAME
+  root across micro and app. The v0.6-scoped interpreter levers
   (IR move-elim, operand pre-resolution, superinstruction encoding,
   switch->threaded dispatch) are EXHAUSTED + proven insufficient (ADR 0018).
 - **The closer is v0.7:** the type-specializing tiered cranelift JIT
   (`dreamvm-jit-cranelift.md`) + R6 socket-resource migration
   (`dreamvm-sched.md`) + narrow-`Term` (ADR 0013). v0.6 ships on functional
-  parity + perceptible app LATENCY (Phase 0.5 report), NOT the dispatch ratio.
+  parity + perceptible app LATENCY (Application-latency report), NOT the dispatch ratio.
 
 ## Residual follow-ons (no longer blocking the report)
 
-The Phase-0.5 aggregate run is taken (2026-06-30, above). What remains is not a
+The application-latency aggregate run is taken (2026-06-30, above). What remains is not a
 measurement DEBT but two findings the run surfaced, tracked in `backlog.md`
-`## Phase 0.5`:
+`## Application-latency`:
 
-- Reconcile `phase05_verdict.py` (+ the basket co-load) with ADR 0020's
+- Reconcile `perf_app_latency_verdict.py` (+ the basket co-load) with ADR 0020's
   saturation-as-diagnostic scope.
 - Adjudicate the parallel-scaling (R6) finding against the v0.6 drop-in story --
   is "throughput flat across `+S`" acceptable for v0.6, or does it pull R6

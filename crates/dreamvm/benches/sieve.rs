@@ -14,7 +14,7 @@
 //
 // Performance budget: within 1.5x C BEAM.
 //   C BEAM baseline: TODO -- add `scripts/perf-throughput.sh` sieve timer.
-//   See `docs/process/perf-status.md`.
+//   See `docs/perf/status.md`.
 //
 // Note: sieve:run(N) uses `Vm::call` (single-process, no scheduler), which is
 // the correct path since sieve has no spawn/receive. This matches the shape of

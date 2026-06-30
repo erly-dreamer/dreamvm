@@ -16,7 +16,7 @@
 //
 // Performance budget: within 1.5x C BEAM.
 //   C BEAM baseline: see `scripts/perf-throughput.sh` fib row.
-//   See `docs/process/perf-status.md` for the current verdict.
+//   See `docs/perf/status.md` for the current verdict.
 
 #![allow(missing_docs)]
 

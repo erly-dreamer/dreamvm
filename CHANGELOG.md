@@ -77,10 +77,10 @@ copying collector default-on (the GC-spine milestone); HAMT backing for maps
 >32 entries (byte-identical to OTP 29.0.1); cross-scheduler `process_info`
 request/reply RESUME primitive.
 
-### Perf -- the Phase 0.5 report (FAIL at +S1, expected; closers are v0.7)
+### Perf -- the Application-latency report (FAIL at +S1, expected; closers are v0.7)
 
 The ADR-0019 aggregate application-latency rig landed + was first run
-2026-06-30 (`docs/process/perf-status.md`). Real-application latency classes
+2026-06-30 (`docs/perf/status.md`). Real-application latency classes
 cluster at a coherent 2.9-3.9x isolated interpreter-dispatch floor; the
 dispatch-ratio close (the JIT) and the parallel-scaling close (R6) are v0.7.
 Per ADR 0020 perf is a REPORT, so it does not gate the milestone.

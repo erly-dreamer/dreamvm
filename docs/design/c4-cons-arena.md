@@ -16,7 +16,7 @@ Audience: the implementor extending or finishing C4. Read this
 end-to-end before touching the cons allocation path.
 
 C4 is the single highest-leverage remaining perf lever per
-`docs/process/perf-status.md`: sieve is the worst-FAIL
+`docs/perf/status.md`: sieve is the worst-FAIL
 workload (~1043x vs C BEAM) and its residual is exactly cons-cell
 allocation churn + GC spine work. N3 step 4 (ADR 0013) did the
 *enabling* half -- cons is now a `0b001`-tagged pointer in

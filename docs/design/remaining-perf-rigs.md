@@ -20,10 +20,10 @@ remaining bar-class harness status from
 - **Class-1 Phoenix LiveView under load** -- LANDED. The cold-start half is
   `crates/dreamvm-acceptance/tests/perf.rs`'s `g3a_cold_start...`; the
   *under-load* half shipped as `scripts/perf-phoenix-liveview-load.sh`
-  (per-class isolated) + `scripts/perf-phase05-aggregate.sh` (the ADR-0019
-  weighted mixed basket) + `phase05_verdict.py`. The Phase-0.5 aggregate gate
-  was first run 2026-06-30 -- see `docs/process/perf-status.md`
-  (`## Phase 0.5 aggregate gate`) + the dated provenance artifact.
+  (per-class isolated) + `scripts/perf-app-latency.sh` (the ADR-0019
+  weighted mixed basket) + `perf_app_latency_verdict.py`. The application-latency aggregate gate
+  was first run 2026-06-30 -- see `docs/perf/status.md`
+  (`## Application-latency aggregate gate`) + the dated provenance artifact.
 
 This document specified how to build both under resource guards. Both the
 Class-3 rig (Section 1) and the Class-1 Phoenix-under-load rig (Section 2) are
@@ -302,11 +302,11 @@ numbers.
 ## 2. Phoenix-under-load rig (Class-1) -- LANDED
 
 > Status: LANDED as `scripts/perf-phoenix-liveview-load.sh` (per-class
-> isolated DREAM-vs-CBEAM) + `scripts/perf-phase05-aggregate.sh` (the
-> ADR-0019 weighted mixed basket) + `scripts/phase05_verdict.py`. The design
+> isolated DREAM-vs-CBEAM) + `scripts/perf-app-latency.sh` (the
+> ADR-0019 weighted mixed basket) + `scripts/perf_app_latency_verdict.py`. The design
 > below is the spec it was built to; what shipped follows it with the
 > attribution stage extended to live-VM in-VM counters (no `perf` on the dev
-> host). First gate run: 2026-06-30 (`docs/process/perf-status.md`).
+> host). First gate run: 2026-06-30 (`docs/perf/status.md`).
 
 ### 2.1 Bar + triggers
 
@@ -530,7 +530,7 @@ self-protection.
 | Rig | Form | Reuses | Guards |
 | --- | ---- | ------ | ------ |
 | Dist throughput (Class-3) -- **LANDED** | `scripts/perf-dist-throughput.sh` + `dreamvm-cli` `dist_storm` example driver + `dreamvm-etf/benches/dist_codec.rs` criterion | acceptance EPMD/daemon shapes (private epmd, plaintext-dist daemon); `erly-erldist-tokio` + `erly-rpc-tokio` connect/RPC (the `cluster status` path); `mise` `erl` responder + baseline | `systemd-run MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback; bounded counts + timeouts + kill-on-drop EXIT trap |
-| Phoenix under load (Class-1) -- **LANDED** | `scripts/perf-phoenix-liveview-load.sh` (per-class) + `scripts/perf-phase05-aggregate.sh` (mixed basket) + `phase05_verdict.py` + the `ws_load.rs` / `ws-load-client` driver | `start_cluster_with_acceptance_app`; `tls_client.rs` WS client; `phoenix_app/`; `mise` `erl` + acceptance ebins oracle | systemd-run `MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback + bounded counts + kill-on-drop |
+| Phoenix under load (Class-1) -- **LANDED** | `scripts/perf-phoenix-liveview-load.sh` (per-class) + `scripts/perf-app-latency.sh` (mixed basket) + `perf_app_latency_verdict.py` + the `ws_load.rs` / `ws-load-client` driver | `start_cluster_with_acceptance_app`; `tls_client.rs` WS client; `phoenix_app/`; `mise` `erl` + acceptance ebins oracle | systemd-run `MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback + bounded counts + kill-on-drop |
 
 Both: MEASUREMENT rigs (no asserted numbers; the bar lives in
 `performance-bar.md`), C-BEAM-relative within 1.5x, startup-subtracted

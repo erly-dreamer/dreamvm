@@ -21,7 +21,7 @@ the v0.6 perf bar fails on the **throughput-bound application path**, not
 just compute microbenches. Phoenix LiveView under *saturation* (a pipeline
 of in-flight requests) is ~52-70x slower than C BEAM -- the SAME order as
 the fib/sieve dispatch microbenches -- and PubSub fan-out is ~2-3x over the
-1.5x bar (`docs/process/perf-status.md` Gate-2 verdict). The earlier "the dispatch
+1.5x bar (`docs/perf/status.md` Gate-2 verdict). The earlier "the dispatch
 cliff does not carry into the app path" reading held only for the
 latency-bound synchronous floor. Once the workload is throughput-bound, the
 dispatch cliff carries straight through. So "can a threaded-dispatch rewrite
@@ -434,10 +434,10 @@ regression on record, not just "empirically uncertain."
 - ADR 0009 (`0009-...`) -- the unsafe/feature-gate + >=20%-realistic-workload
   bar a future GO would have to clear (and the nightly-channel question it
   does not even cover).
-- `docs/process/perf-status.md` -- the saturation
+- `docs/perf/status.md` -- the saturation
   (~52-70x) + fan-out (~2-3x) measurement that made this question
   load-bearing.
-- `docs/process/perf-status.md` -- Gate-2 verdict; the
+- `docs/perf/status.md` -- Gate-2 verdict; the
   per-workload residual localisation (dispatch + mailbox/copy, NOT dispatch
   alone) that defeats the app-fraction GO argument.
 - `crates/dreamvm-interp/src/lib.rs` -- `Dispatcher` (~6617), `run` (~6718,
