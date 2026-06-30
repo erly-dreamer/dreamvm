@@ -430,6 +430,13 @@ impl Vm {
     /// Performance: under 100us cold (atom-table init + BIF inventory walk
     /// + empty registry allocation).
     pub fn new() -> Self {
+        // S7: register the Cranelift leaf JIT as the interpreter's per-thread
+        // hook factory (process-wide, first-wins via `OnceLock`). Behind
+        // `unsafe-jit` (default OFF), so the default VM never installs it and the
+        // interpreter's `op_call` seam stays a no-op.
+        #[cfg(feature = "unsafe-jit")]
+        dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
+
         // Build the runtime once at construction. A failure here is an
         // unrecoverable init fault (no OS threads / fd exhaustion), so
         // fail-fast is correct: there is no VM to run without it.
