@@ -220,12 +220,41 @@ but EXECUTED BY NOTHING. S7 is what makes any of it run. Until S7 lands, JIT
 "progress" is foundation, not perf.
 
 **The integration seam.** `run_or_interpret(cache, compiler, module, fn, arity,
-args, bif_table) -> Result<Term>` is already a call-level "args -> result"
-interface (`compiler.rs:2253`). Hook the interp call path (`op_call` /
-`op_call_ext` / `call_function`): when the target is a JIT-compiled leaf, gather
-`x_regs[0..arity]`, call `run_or_interpret`, write `x_regs[0]`, and RETURN without
-pushing a frame or entering the body. A leaf function IS a black-box "args ->
-result" (no side effects, no calls), so this is faithful.
+args, bif_table) -> Result<Term>` is a call-level "args -> result" interface
+(`compiler.rs:2253`). Hook the interp call path (`op_call` etc.): when the target
+is a JIT-compiled leaf, gather `x_regs[0..arity]`, run it, write `x_regs[0]`, and
+RETURN without entering the body. A leaf IS a black-box "args -> result" (no
+side effects, no calls), so this is faithful. For non-tail `op_call` the return
+point is `ip+1`, so the JIT path is exactly `x_regs[0] = result; ip += 1` (no
+frame push); for tail `op_call_only` it is `x_regs[0] = result;` then the normal
+`op_return` (pop frame, `ip = frame.return_ip`).
+
+**ARCHITECTURAL BLOCKER (found at implementation, corrects the naive design):**
+the interp CANNOT call `run_or_interpret` directly -- `dreamvm-jit-cranelift`
+already depends on `dreamvm-interp` (uses `call_function` as its deopt fallback),
+so an interp->jit dependency is a Cargo CYCLE. Resolution = inversion of control:
+- `dreamvm-interp` defines a `pub trait LeafJitHook { fn try_call(&self, module,
+  func, arity, args) -> Option<Result<Term, InterpError>> }` (None => "not JIT'd,
+  interp runs it"), a thread-local `Option<Box<dyn LeafJitHook>>`, and a global
+  `OnceLock` FACTORY slot (`register_jit_factory(fn() -> Box<dyn LeafJitHook>)`).
+  It depends on nothing new. The op_call hook lazily inits the thread-local from
+  the factory on first use per scheduler thread.
+- `dreamvm-jit-cranelift` impls `LeafJitHook` (it already depends on interp) over
+  its `JitCache`+`JitCompiler`, and exposes the factory fn.
+- the top-level `dreamvm` crate (depends on both) calls `register_jit_factory`
+  at VM startup, behind `unsafe-jit`.
+This breaks the cycle AND -- because the thread-local lazy-inits itself inside
+the interp -- needs ZERO changes to the RESERVED `dreamvm-sched`/`-process`. The
+thread-local also gives per-scheduler-thread cache ownership for free (simpler
+than the VM-global shared cache; revisit sharing later).
+
+**Local-call MFA lookup:** `op_call` targets a label, not an MFA, so the hook
+needs a `label -> (function atom, arity)` reverse map over `cur_module.functions`
+(precompute once per module). `op_call_ext` carries the `ExtFunc` MFA directly
+but also needs the target MODULE resolved/loaded -- so `op_call` (local, callee
+in `cur_module`) is the simpler FIRST target despite the reverse lookup. NB the
+hot recursion spine (fib) is NOT a leaf (it self-calls) so it is never JIT'd;
+the JIT'd functions are the LEAF helpers a hot function calls.
 
 **KEY SAFETY RESULT -- no S2 needed for the first increment.** `Jump` (and all
 backward control flow) is UNSUPPORTED in the pre-scan, so every JIT-compiled
@@ -249,13 +278,25 @@ native, keyed by `(module, fn, arity)` -> SHAREABLE across processes/schedulers;
 needs the gate), entering CI only past the ADR-0009 >=20% criterion, which needs
 a quiet-host bench.
 
-**Minimal first increment** (bounded, feature-gated, testable): (1) add
-`dreamvm-jit-cranelift` as an `unsafe-jit`-gated dep of `dreamvm-interp`; (2) hold
-the VM-global cache + per-scheduler compiler; (3) intercept `op_call` to a
-JIT-compiled loop-free leaf -> run + write `x_regs[0]` + skip the body; (4) a
-live-VM differential test (a `.beam` whose leaf is exercised both interp-only and
-JIT-on, asserting identical results + process state). S3 (inter-function calls)
-and S4-S6 (specialization) build ON this.
+**Minimal first increment -- THE SEAM LANDED 2026-06-30** (`dreamvm-interp`,
+behind the new `unsafe-jit` feature, default OFF): the `LeafJitHook` trait +
+`register_leaf_jit_factory` + the per-thread lazily-built hook + the `op_call`
+interception (`function_at_ip` -> MFA -> hook; JIT'd leaf runs as
+`args -> result`, `x_regs[0]` written, body skipped; fail-safe to interp on any
+miss). Proven by `s7_op_call_routes_a_local_leaf_through_the_jit_hook` (a mock
+hook supplies 999 where the real body returns 7). Default build untouched (513
+tests), unsafe-jit green (514), clippy+fmt clean both states.
+
+**Remaining S7 steps** (build ON the landed seam): (a) implement `LeafJitHook`
+for a `CraneliftJit` in `dreamvm-jit-cranelift` (wraps `JitCache`+`JitCompiler`
+in interior mutability, drives `run_or_interpret`) + expose the factory fn;
+(b) in the top-level `dreamvm` crate, `register_leaf_jit_factory(...)` at startup
+behind `unsafe-jit`; (c) the tail-call path (`op_call_only` -> run + `x_regs[0]`
++ `op_return`) and optionally `op_call_ext` (needs target-module resolution);
+(d) a live-VM differential test (a `.beam` leaf run interp-only vs JIT-on,
+identical results) + the ADR-0009 >=20% criterion bench on a quiet host before
+`unsafe-jit` enters CI. S3 (inter-function calls) and S4-S6 (specialization)
+build ON this.
 
 ## Attribution target
 
