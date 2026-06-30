@@ -47,6 +47,7 @@
 //! from the two-container version. See the module-level audit in the design doc.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use dreamvm_term::Term;
 
@@ -85,6 +86,85 @@ pub enum InboxEntry {
 }
 
 // ---------------------------------------------------------------------------
+// InboxProducer -- the thread-safe outer staging buffer (ADR 0022)
+// ---------------------------------------------------------------------------
+
+/// The producer end of an [`Inbox`]: a thread-safe staging buffer any sender on
+/// any scheduler can enqueue into WITHOUT `&mut` on the owning scheduler's
+/// `ProcessTable`.
+///
+/// This is the ADR-0022 decoupling of message DELIVERY from scheduler
+/// PLACEMENT. The owning scheduler (the single consumer) folds the staged
+/// entries into the inner arrival-ordered deque via [`Inbox::ingest`] before
+/// each receive scan / signal drain; the handle (`Arc<InboxProducer>`) is
+/// STABLE across migration, so a sender holding a clone keeps enqueuing into the
+/// same buffer regardless of which scheduler currently owns the process. That
+/// stability is what makes cross-table migration FIFO-safe by construction: one
+/// ordered queue, one consumer, no second delivery path.
+///
+/// First cut: `Mutex<Vec<InboxEntry>>` (the ADR-0022-sanctioned shape, mirroring
+/// the existing per-scheduler `cross_sched::Channel`). A lock-free MPSC swap
+/// behind this same boundary is a later, loom-gated change that needs no
+/// DREAM-side `unsafe`. `InboxEntry` is `Send` (its `Term` is a tagged `u64`;
+/// heap-independence across the thread hop is the caller's off-heap-detach
+/// discipline -- identical to the cross-sched `Send` contract), so the buffer is
+/// `Send + Sync` with no wrapper.
+///
+/// Producers MUST off-heap-detach any heap-carried term BEFORE staging it (the
+/// same contract `ProcessTable`'s cross-sched send already honours), so the
+/// staged entry is heap-independent of the sender's arena across the hop.
+pub struct InboxProducer {
+    /// Newly-arrived entries awaiting the consumer's next [`Inbox::ingest`], in
+    /// producer-arrival (lock-acquisition) order.
+    staged: Mutex<Vec<InboxEntry>>,
+}
+
+impl InboxProducer {
+    /// A fresh, empty producer handle.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            staged: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Stage a message for the owning process. Arrival order among concurrent
+    /// producers is the lock-acquisition order (the `Mutex` serialises them),
+    /// which is the order [`Inbox::ingest`] folds them into the inner deque.
+    pub fn stage_message(&self, term: Term, token: Option<Box<SeqTraceToken>>) {
+        self.staged
+            .lock()
+            .expect("inbox producer poisoned")
+            .push(InboxEntry::Message { term, token });
+    }
+
+    /// Stage a signal for the owning process. High-priority routing (a direct
+    /// kill preempting) is applied by [`Inbox::ingest`] via [`Inbox::push_signal`]
+    /// at fold time, so it is identical to a directly-pushed signal.
+    pub fn stage_signal(&self, signal: Signal) {
+        self.staged
+            .lock()
+            .expect("inbox producer poisoned")
+            .push(InboxEntry::Signal(Box::new(signal)));
+    }
+
+    /// Take the whole staged buffer (FIFO), leaving it empty. Consumer-side,
+    /// called by [`Inbox::ingest`].
+    fn take_staged(&self) -> Vec<InboxEntry> {
+        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        std::mem::take(&mut *guard)
+    }
+
+    /// Whether nothing is currently staged. Lets the consumer skip the fold's
+    /// allocation on the common empty path.
+    fn staged_is_empty(&self) -> bool {
+        self.staged
+            .lock()
+            .expect("inbox producer poisoned")
+            .is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Inbox
 // ---------------------------------------------------------------------------
 
@@ -118,6 +198,11 @@ pub struct Inbox {
     /// Cached count of [`InboxEntry::Message`] entries in `entries`, so
     /// `message_len` / `message_is_empty` stay O(1) on the hot path.
     message_count: usize,
+    /// The thread-safe outer staging buffer (ADR 0022): any sender on any
+    /// scheduler stages into this; the owning scheduler folds it into `entries`
+    /// via [`Inbox::ingest`] before each scan. STABLE across migration -- the
+    /// `Arc` moves with the process, so producer handles stay valid.
+    producer: Arc<InboxProducer>,
 }
 
 impl Inbox {
@@ -128,6 +213,49 @@ impl Inbox {
             high_prio: VecDeque::new(),
             save_ptr: 0,
             message_count: 0,
+            producer: InboxProducer::new(),
+        }
+    }
+
+    // -- producer / ingest (cross-scheduler delivery, ADR 0022) -------------
+
+    /// A cloneable handle to this inbox's thread-safe producer end. A sender on
+    /// any scheduler stages messages/signals through it WITHOUT `&mut` on the
+    /// owning scheduler; the handle stays valid across migration (the `Arc`
+    /// moves with the process). The sharded `pid -> Arc<InboxProducer>`
+    /// addressing directory (a later sub-chunk) hands these out at spawn.
+    pub fn producer(&self) -> Arc<InboxProducer> {
+        Arc::clone(&self.producer)
+    }
+
+    /// Fold every staged entry into the inner arrival-ordered deque, in the
+    /// producer-arrival order the staging buffer recorded.
+    ///
+    /// Consumer-side: the owning scheduler calls this before each receive scan /
+    /// signal drain, so the inner `entries` is the COMPLETE arrival-ordered
+    /// queue at scan time and every existing message/signal helper (the
+    /// selective-receive `save_ptr` scan, the in-place signal->message fold, the
+    /// high-priority preempt) operates over it UNCHANGED. The fold reuses
+    /// [`Inbox::push_message`] / [`Inbox::push_signal`], so it is behaviourally
+    /// a deferred batch of those calls -- arrival order, `message_count`, and
+    /// high-priority routing are all identical to a directly-pushed entry.
+    ///
+    /// `save_ptr` is deliberately untouched: a staged entry folds in at the
+    /// TAIL (it arrived after everything already in `entries`), and appending at
+    /// the tail never disturbs a save pointer that addresses an
+    /// already-scanned-or-parked position -- exactly the invariant a direct
+    /// `push_message` between receives relies on (BEAM's `m_buf` optimisation).
+    pub fn ingest(&mut self) {
+        // Fast path: nothing staged -> no lock-take of an empty buffer's
+        // contents beyond the cheap is_empty check.
+        if self.producer.staged_is_empty() {
+            return;
+        }
+        for entry in self.producer.take_staged() {
+            match entry {
+                InboxEntry::Message { term, token } => self.push_message(term, token),
+                InboxEntry::Signal(signal) => self.push_signal(*signal),
+            }
         }
     }
 
@@ -958,5 +1086,135 @@ mod tests {
         assert_eq!(ib.message_len(), 1);
         assert!(ib.flush_first_matching_message(msg_match(5)));
         assert!(!ib.flush_first_matching_message(msg_match(5)));
+    }
+
+    // -- producer / ingest: the ADR-0022 outer/inner delivery split ---------
+
+    #[test]
+    fn ingest_folds_staged_messages_in_arrival_order() {
+        // Staging via the producer end + ingest is behaviourally identical to
+        // direct push_message: the staged FIFO order is the deque order.
+        let mut ib = Inbox::new();
+        let p = ib.producer();
+        p.stage_message(int(1), None);
+        p.stage_message(int(2), None);
+        p.stage_message(int(3), None);
+        // Nothing is visible until the consumer ingests.
+        assert_eq!(ib.message_len(), 0, "staged entries are invisible pre-ingest");
+        ib.ingest();
+        assert_eq!(ib.message_len(), 3);
+        let order: Vec<Term> = ib.drain_messages().collect();
+        assert_eq!(order, vec![int(1), int(2), int(3)]);
+    }
+
+    #[test]
+    fn ingest_empty_is_a_noop() {
+        let mut ib = Inbox::new();
+        ib.push_message(int(7), None);
+        ib.ingest(); // nothing staged
+        assert_eq!(ib.message_len(), 1);
+        assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(7)));
+    }
+
+    #[test]
+    fn ingest_preserves_signal_message_arrival_order_for_the_fold() {
+        // Stage msg(1), a signal, msg(2) through the producer. After ingest the
+        // inner deque must be [msg(1), signal, msg(2)] so the chunk-2 in-place
+        // fold (take + convert) lands the converted message at the signal's
+        // arrival slot -> [1, 99, 2], not the tail. This proves ingest feeds the
+        // FIFO-sensitive fold core exactly as direct pushes would.
+        let mut ib = Inbox::new();
+        let p = ib.producer();
+        p.stage_message(int(1), None);
+        p.stage_signal(exit_sig(ExitReason::Abnormal(int(7)), true));
+        p.stage_message(int(2), None);
+        ib.ingest();
+        let (i, sig) = ib.take_next_queued_signal().expect("the staged signal");
+        assert_eq!(i, 1, "signal folded in at its arrival slot");
+        assert!(matches!(sig, Signal::Exit { .. }));
+        ib.convert_signal_in_place(i, int(99), None);
+        let order: Vec<Term> = ib.drain_messages().collect();
+        assert_eq!(order, vec![int(1), int(99), int(2)]);
+    }
+
+    #[test]
+    fn ingest_routes_high_prio_kill_to_the_preempt_queue() {
+        // A direct kill staged through the producer must still land in the
+        // high-priority queue at ingest, preempting any normal-priority signal.
+        let mut ib = Inbox::new();
+        let p = ib.producer();
+        p.stage_signal(exit_sig(ExitReason::Normal, true)); // link-prop -> deque
+        p.stage_signal(exit_sig(ExitReason::Kill, false)); // direct kill -> high prio
+        ib.ingest();
+        assert!(matches!(
+            ib.pop_high_prio_signal(),
+            Some(Signal::Exit {
+                reason: ExitReason::Kill,
+                ..
+            })
+        ));
+        assert!(ib.pop_high_prio_signal().is_none());
+        // The normal-priority signal waits in the arrival-ordered deque.
+        let (_i, sig) = ib.take_next_queued_signal().expect("the queued signal");
+        assert!(matches!(
+            sig,
+            Signal::Exit {
+                reason: ExitReason::Normal,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ingest_after_parked_save_ptr_finds_the_new_message() {
+        // The m_buf invariant under ingest: a receive miss parks save_ptr at the
+        // tail; a message staged + ingested AFTER that lands beyond the park
+        // point and must be found on the next scan (and the already-rejected
+        // ones stay unscanned). Appending at the tail never disturbs save_ptr.
+        let mut ib = Inbox::new();
+        ib.push_message(int(1), None);
+        ib.push_message(int(2), None);
+        assert_eq!(ib.try_receive(|_| false), RecvResult::Suspend);
+        assert_eq!(ib.save_ptr(), 2, "miss parks save_ptr at the tail");
+        // A new message arrives cross-scheduler (staged) and is ingested.
+        ib.producer().stage_message(int(3), None);
+        ib.ingest();
+        assert_eq!(ib.save_ptr(), 2, "ingest's tail-append leaves save_ptr put");
+        assert_eq!(ib.try_receive(msg_match(3)), RecvResult::Consumed(int(3)));
+        assert_eq!(ib.save_ptr(), 0, "consume resets save_ptr");
+        // 1 and 2 are still queued, in order, never wrongly skipped.
+        let rest: Vec<Term> = ib.drain_messages().collect();
+        assert_eq!(rest, vec![int(1), int(2)]);
+    }
+
+    #[test]
+    fn producer_handle_delivers_across_threads() {
+        // The producer is Send + Sync: a sender on another OS thread stages into
+        // the same buffer the owning "scheduler" thread later ingests. This is
+        // the cross-scheduler delivery the ADR-0022 split exists for.
+        let mut ib = Inbox::new();
+        let p = ib.producer();
+        let handles: Vec<_> = (0..4)
+            .map(|n| {
+                let p = Arc::clone(&p);
+                std::thread::spawn(move || p.stage_message(int(n), None))
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("staging thread panicked");
+        }
+        ib.ingest();
+        assert_eq!(ib.message_len(), 4, "all four cross-thread sends delivered");
+        // The set is intact (order among concurrent producers is lock-order,
+        // which the test does not pin -- only that nothing is lost or duplicated).
+        let mut got: Vec<i64> = ib
+            .drain_messages()
+            .map(|t| match t.view() {
+                ReprView::Int(v) => v,
+                _ => panic!("non-int message"),
+            })
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![0, 1, 2, 3]);
     }
 }
