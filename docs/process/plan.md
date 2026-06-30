@@ -59,20 +59,32 @@ counts as a win even with a null perf result.
 
 The two headline closers are **co-equal** (similar urgency, work in parallel):
 
-- **R6 scheduler scaling** -- DREAM throughput is flat across `+S` while C BEAM
-  scales ~3.9x. The root is bounded (two redistribution mechanisms switched OFF,
-  not a missing primitive): [[experiments/scheduler-decoupled-delivery]] (the
-  ~3-6 day steal re-enabler, ADR 0022) then [[experiments/scheduler-socket-pin]].
+- **R6 scheduler scaling -- BUILD UNDERWAY on `perf/decoupled-delivery`.** ADR
+  0022 is ACCEPTED; the branch is open. Sub-chunk 1 (the `Inbox` outer/inner
+  split -- `InboxProducer` + `Inbox::ingest()`, the FIFO-sensitive core / plan
+  Q1) is implemented + proven in ISOLATION (6 tests; the plan's riskiest unknown
+  Q6 de-risked) but NOT yet wired into the send path. **Resume at sub-chunk 2**
+  (sharded `pid -> Arc<InboxProducer>` directory in `table.rs`, mirroring
+  `MigrationOverride`) **then sub-chunk 3** (reroute the cross-sched send arm into
+  the producer + delete forward-on-miss), then loom #1/#6 + the mnesia
+  contended-txn reproducer (S=2,4) + criterion A/B before merge to `main`.
+  Plan: `docs/design/decoupled-delivery-plan.md`; logbook (on the branch):
+  `docs/perf/experiments/scheduler-decoupled-delivery.md`. Then
+  [[experiments/scheduler-socket-pin]] builds on it.
 - **The type-specializing JIT (Tier 2)** -- the dispatch-ratio closer, unblocked
-  now that narrow-`Term` shipped: [[experiments/jit-tier2]].
+  now that narrow-`Term` shipped. S0 is sized + ready (the leaf type-test cohort
+  template + the exact recipe): [[experiments/jit-tier2]]. Orthogonal to R6;
+  start on `perf/jit-tier2` when capacity allows.
 
-Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first) and the
-small **meter-fix** basket-recomposition ([[experiments/meter-fix]]). The
-differential-testing tail runs in parallel (the backlog).
+Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
+**meter-fix** is DONE (both chunks: verdict math + basket recomposition --
+`saturation` no longer co-loads, so the rig measures real-app latency, not
+co-load starvation; [[experiments/meter-fix]]). The differential-testing tail
+runs in parallel (the backlog).
 
-First action when picking up v0.7: open a `perf/<lever>` branch off `main` for
-decoupled-delivery and/or the JIT, log it in `docs/perf/experiments/`, and A/B
-against the rig on a quiet host.
+First action when resuming v0.7: `git checkout perf/decoupled-delivery` and
+continue at sub-chunk 2 (the producer directory), OR pick up the JIT on its own
+branch. A/B against the rig on a quiet host once a lever's reroute lands.
 
 The v0.6 keystone record below (C4 GC, substrate arcs, the K-A..K-F keystones)
 is HISTORICAL -- all landed; durable detail in the design docs:
