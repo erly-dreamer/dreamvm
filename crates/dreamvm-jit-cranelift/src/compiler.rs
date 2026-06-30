@@ -2291,6 +2291,91 @@ pub fn run_or_interpret(
     call_function(module, function, args, bif_table)
 }
 
+/// A live [`dreamvm_interp::LeafJitHook`] backed by Cranelift (S7 step a).
+///
+/// Holds this scheduler thread's `JitCache` + `JitCompiler` behind interior
+/// mutability (the trait takes `&self`; a `Dispatcher` borrows the hook shared).
+/// Per-thread and never shared across threads, so the non-`Send` `JitCompiler`
+/// (it owns a `JITModule`) is sound here.
+#[cfg(feature = "unsafe-jit")]
+pub struct CraneliftLeafJit {
+    cache: std::cell::RefCell<JitCache>,
+    compiler: std::cell::RefCell<JitCompiler>,
+}
+
+#[cfg(feature = "unsafe-jit")]
+impl CraneliftLeafJit {
+    /// Build this thread's hook. `None` if Cranelift cannot initialise.
+    fn new() -> Option<Self> {
+        let compiler = JitCompiler::new(Arc::new(BifTable::new())).ok()?;
+        Some(Self {
+            cache: std::cell::RefCell::new(JitCache::new()),
+            compiler: std::cell::RefCell::new(compiler),
+        })
+    }
+}
+
+#[cfg(feature = "unsafe-jit")]
+impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
+    fn try_call(
+        &self,
+        module: &DreamModule,
+        func: &AtomIndex,
+        arity: u32,
+        args: &[Term],
+        bif_table: &BifTable,
+    ) -> Option<Result<Term, InterpError>> {
+        // Resolve to a compiled code pointer, or `None` to let the interpreter
+        // run the callee IN-LOOP. Returning `None` (not `call_function`) is
+        // load-bearing: `call_function` runs in a FRESH context without the
+        // current process, so a non-leaf with side effects must NOT be delegated
+        // to it -- only a leaf that actually compiled is run here. The cache /
+        // compiler borrows are released before `execute_jit` so a deopt's
+        // re-entrant `call_function` cannot double-borrow.
+        let code_ptr = {
+            let mut cache = self.cache.borrow_mut();
+            if cache.is_interpreter_only(&module.name, func, arity) {
+                return None;
+            }
+            if !cache.is_known(&module.name, func, arity) {
+                let mut compiler = self.compiler.borrow_mut();
+                match compiler.compile_function(module, func.clone(), arity) {
+                    Ok(compiled) => {
+                        cache
+                            .compiled
+                            .insert(cache_key(&module.name, func, arity), compiled);
+                    }
+                    Err(_) => {
+                        // Not a JIT-able leaf (calls / unsupported op) -> interp.
+                        cache.mark_interpreter_only(&module.name, func, arity);
+                        return None;
+                    }
+                }
+            }
+            cache.get_compiled(&module.name, func, arity)?.code_ptr
+        };
+        // Native leaf: shims allocate into the running process's thread-local
+        // arena; the caller writes the returned `Term` to `x_regs[0]`.
+        Some(execute_jit(
+            code_ptr,
+            func.clone(),
+            arity,
+            module,
+            args,
+            bif_table,
+        ))
+    }
+}
+
+/// The factory the top-level VM registers via
+/// [`dreamvm_interp::register_leaf_jit_factory`]. Builds this thread's hook;
+/// fail-fast if Cranelift cannot initialise (a host/ISA problem, not a runtime
+/// condition).
+#[cfg(feature = "unsafe-jit")]
+pub fn leaf_jit_factory() -> Box<dyn dreamvm_interp::LeafJitHook> {
+    Box::new(CraneliftLeafJit::new().expect("Cranelift JIT failed to initialise"))
+}
+
 /// Execute native code at `code_ptr` with the given arguments.
 ///
 /// # Safety

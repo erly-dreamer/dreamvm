@@ -94,3 +94,5 @@ mod frame;
 mod shims;
 
 pub use compiler::{CompiledFunction, JitCache, JitCompiler, JitError, run_or_interpret};
+#[cfg(feature = "unsafe-jit")]
+pub use compiler::{CraneliftLeafJit, leaf_jit_factory};

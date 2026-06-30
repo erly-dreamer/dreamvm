@@ -1712,3 +1712,94 @@ fn is_any_native_record_always_fails_equivalence() {
         assert_eq!(r, Term::int(0), "no term satisfies a native-record guard");
     }
 }
+
+// ---------------------------------------------------------------------------
+// S7 step (a): CraneliftLeafJit (the live LeafJitHook)
+// ---------------------------------------------------------------------------
+
+/// The Cranelift-backed hook runs a JIT-able leaf natively (returning its
+/// result) and DECLINES a non-leaf (returns `None` so the interpreter runs it
+/// in-loop with the real process). This is the `try_call` contract the S7 seam
+/// in `dreamvm-interp` depends on.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let jit = dreamvm_jit_cranelift::leaf_jit_factory();
+
+    // A JIT-able leaf: `konst/0 -> 42` (Move literal + Return).
+    let modname = table.intern("s7_mod").expect("intern module");
+    let konst = table.intern("konst").expect("intern konst");
+    let konst_instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: modname.clone(),
+            function: konst.clone(),
+            arity: 0,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(42)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut konst_offsets = dreamvm_ir::LabelOffsets::new();
+    konst_offsets.insert(Label(1), 0);
+    konst_offsets.insert(Label(2), 2);
+    let konst_module = DreamModule::with_defaults(
+        modname.clone(),
+        vec![FunctionIr {
+            name: konst.clone(),
+            arity: 0,
+            entry: Label(2),
+        }],
+        konst_instrs,
+        konst_offsets,
+    );
+    match jit.try_call(&konst_module, &konst, 0, &[], &bif) {
+        Some(Ok(t)) => assert_eq!(
+            t,
+            Term::int(42),
+            "a JIT-able leaf must run natively and return its result"
+        ),
+        other => panic!("expected Some(Ok(42)) from the JIT'd leaf, got {other:?}"),
+    }
+
+    // A NON-leaf: `caller/0` contains a `Call` -> the JIT cannot compile it ->
+    // the hook must DECLINE so the interpreter runs it (with the real process).
+    let caller = table.intern("caller").expect("intern caller");
+    let caller_instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: modname.clone(),
+            function: caller.clone(),
+            arity: 0,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Call {
+            arity: 0,
+            label: Label(2),
+        },
+        Instruction::Return,
+    ];
+    let mut caller_offsets = dreamvm_ir::LabelOffsets::new();
+    caller_offsets.insert(Label(1), 0);
+    caller_offsets.insert(Label(2), 2);
+    let caller_module = DreamModule::with_defaults(
+        modname,
+        vec![FunctionIr {
+            name: caller.clone(),
+            arity: 0,
+            entry: Label(2),
+        }],
+        caller_instrs,
+        caller_offsets,
+    );
+    assert!(
+        jit.try_call(&caller_module, &caller, 0, &[], &bif)
+            .is_none(),
+        "a non-leaf must be declined (None) so the interpreter runs it"
+    );
+}

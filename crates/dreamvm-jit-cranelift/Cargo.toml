@@ -35,7 +35,9 @@ harness = false
 # benchmarks and integration tests once benchmark evidence is collected.
 # The JIT *compilation* path (Cranelift IR generation) is always safe; only
 # the *execution* step (calling the generated native code) requires this gate.
-unsafe-jit = []
+# Enables the interpreter's S7 live-wiring seam so `CraneliftLeafJit` can
+# implement `dreamvm_interp::LeafJitHook`.
+unsafe-jit = ["dreamvm-interp/unsafe-jit"]
 
 # Per ADR 0009 §4: the default build forbids unsafe_code (enforced via
 # `#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]` in lib.rs).
