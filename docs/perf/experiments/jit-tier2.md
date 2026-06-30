@@ -100,11 +100,21 @@ documented microbench floor, report-only, never a gate.
   before overwrite). Y operands deopted by the pre-scan. 2 equivalence tests pass
   the JIT-vs-interp differential (`[7|8]`; `{7,8,99}` with X0 as element+dst);
   31/31 suite under `unsafe-jit`; default + clippy green both feature states.
-  **S1 is COMPLETE** (read-only + allocating data access). The mechanical
-  value-transform opcode surface (S0+S0b+S1) is now EXHAUSTED. (The `is_reference`
-  `Resource` arm has no dedicated positive case -- building a `ResourceRef` needs
-  a custom `ErasedResource` impl; covered transitively by interp-equivalence since
-  both the shim and the guard match `Ref | Resource`.)
+  **S1 is COMPLETE** (read-only + allocating data access).
+- **`IsTaggedTuple` DONE 2026-06-30** (an additional leaf guard, not strictly
+  S0/S1): a tuple of `arity` whose element 0 is the atom `tag` -- view-only,
+  branches to fail on mismatch like the type-test cohort. The tag atom rides the
+  literal-operand encoding (a pinned `Term`), compared to `elems[0]` by `Term`
+  equality. 1 equivalence test (right tag/arity -> pass; wrong tag, wrong arity,
+  non-tuple, bare atom -> fail); 32/32 suite. **Remaining mechanical leaf ops**
+  (the surface was NOT fully exhausted): `Bif0` (zero-arg BIF, mirrors the
+  existing `bif1`/`bif2` shims) and the map-read `GetMapElements` (multi-key
+  lookup). After those, what remains IS structural -- `PutMap*`/`MakeFun3`
+  (allocating + capture), the record/bit-syntax ops, and S3 (inter-function
+  calls) / S7 (live-VM integration). (The `is_reference` `Resource` arm has no
+  dedicated positive case -- building a `ResourceRef` needs a custom
+  `ErasedResource` impl; covered transitively by interp-equivalence since both
+  the shim and the guard match `Ref | Resource`.)
   **Sizing (crate read 2026-06-30, ready to start):** the single-operand
   type-test cohort is already a clean template -- `IsNil`/`IsList`/`IsTuple`/
   `IsMap`/`IsFloat`/`IsPid` codegen identically (encode src operand -> call the

@@ -1220,6 +1220,46 @@ fn put_tuple_equivalence() {
 }
 
 #[test]
+fn is_tagged_tuple_equivalence() {
+    // A tuple of arity 2 whose element 0 is the atom `rec` passes; a wrong tag,
+    // wrong arity, or non-tuple fails. JIT == interp throughout.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let tag = table.intern("rec").expect("intern tag");
+    let other = table.intern("other").expect("intern other");
+    let rec = |n: i64| Term::tuple(vec![Term::atom_indexed(tag.clone()), Term::int(n)]);
+    assert_type_test(
+        &table,
+        &bif,
+        "itt_mod",
+        "itt_fn",
+        |fail| Instruction::IsTaggedTuple {
+            fail,
+            src: Operand::Register(Register::X(0)),
+            arity: 2,
+            tag: tag.clone(),
+        },
+        &[
+            (rec(5), true), // {rec, 5} -- arity 2, tag rec
+            (
+                Term::tuple(vec![Term::atom_indexed(other.clone()), Term::int(5)]),
+                false,
+            ), // wrong tag
+            (
+                Term::tuple(vec![
+                    Term::atom_indexed(tag.clone()),
+                    Term::int(5),
+                    Term::int(6),
+                ]),
+                false,
+            ), // wrong arity
+            (Term::int(7), false),          // non-tuple
+            (atom_term(&table, "rec"), false), // a bare atom, not a tuple
+        ],
+    );
+}
+
+#[test]
 fn is_boolean_equivalence() {
     // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),
     // not a single repr tag. Both the pass atoms and a non-bool atom are covered.

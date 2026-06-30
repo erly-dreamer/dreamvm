@@ -69,7 +69,8 @@ use crate::shims::{
     shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
     shim_is_nil,
     shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_reference,
-    shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
+    shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x,
+    shim_move_x_y, shim_move_y_x,
     shim_put_list, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_test_arity,
 };
 
@@ -278,6 +279,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_is_boolean", shim_is_boolean as *const u8);
         jit_builder.symbol("shim_is_bitstring", shim_is_bitstring as *const u8);
         jit_builder.symbol("shim_test_arity", shim_test_arity as *const u8);
+        jit_builder.symbol("shim_is_tagged_tuple", shim_is_tagged_tuple as *const u8);
         jit_builder.symbol(
             "shim_select_tuple_arity",
             shim_select_tuple_arity as *const u8,
@@ -527,6 +529,7 @@ fn compile_one(
         is_boolean: declare_shim(jit_module, "shim_is_boolean", &sig)?,
         is_bitstring: declare_shim(jit_module, "shim_is_bitstring", &sig)?,
         test_arity: declare_shim(jit_module, "shim_test_arity", &sig)?,
+        is_tagged_tuple: declare_shim(jit_module, "shim_is_tagged_tuple", &sig)?,
         select_tuple_arity: declare_shim(jit_module, "shim_select_tuple_arity", &sig)?,
         select_val: declare_shim(jit_module, "shim_select_val", &sig)?,
         get_tuple_element: declare_shim(jit_module, "shim_get_tuple_element", &sig)?,
@@ -1202,6 +1205,46 @@ fn compile_one(
                 );
             }
 
+            // `is_tagged_tuple {fail, src, arity, tag}` -- a tuple of `arity`
+            // whose element 0 is the atom `tag` (a guard; branches to fail on
+            // mismatch). View-only -> no GC safepoint. The tag atom rides the
+            // literal-operand encoding (a pinned `Term`). Y src deopted by the
+            // pre-scan.
+            Instruction::IsTaggedTuple {
+                fail,
+                src,
+                arity,
+                tag,
+            } => {
+                if block_terminated {
+                    continue;
+                }
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let av = builder.ins().iconst(I64, *arity as i64);
+                let tag_e = encode_cmp_operand(
+                    &mut state,
+                    &Operand::Literal(Term::atom_indexed(tag.clone())),
+                );
+                let tv = builder.ins().iconst(I64, tag_e as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.is_tagged_tuple,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    av,
+                    tv
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
             // `select_tuple_arity {src, fail, [(arity, label)]}` -- a multi-way
             // branch on a tuple's arity. Mirrors `SelectVal`: the case arities
             // are pinned as `Term::int(arity)` so the shared `(Term, u32)`
@@ -1434,6 +1477,7 @@ struct ShimIds {
     is_boolean: FuncId,
     is_bitstring: FuncId,
     test_arity: FuncId,
+    is_tagged_tuple: FuncId,
     select_tuple_arity: FuncId,
     select_val: FuncId,
     get_tuple_element: FuncId,
@@ -1898,6 +1942,15 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
                 None
             }
         }
+        // is_tagged_tuple: a guard; deopt only on a Y-reg src (the tag is a
+        // pinned literal, the arity a u32 field).
+        Instruction::IsTaggedTuple { src, .. } => {
+            if is_y_reg(src) {
+                Some("IsTaggedTuple-YReg")
+            } else {
+                None
+            }
+        }
 
         // --- SelectVal / SelectTupleArity: deopt if src is a Y-register ---
         Instruction::SelectVal { src, .. } => {
@@ -1922,7 +1975,6 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::CallOnly { .. } => Some("CallOnly"),
         Instruction::CallExt { .. } => Some("CallExt"),
         Instruction::CallExtOnly { .. } => Some("CallExtOnly"),
-        Instruction::IsTaggedTuple { .. } => Some("IsTaggedTuple"),
         Instruction::IsAnyNativeRecord { .. } => Some("IsAnyNativeRecord"),
         Instruction::IsNativeRecord { .. } => Some("IsNativeRecord"),
         Instruction::GetRecordElements { .. } => Some("GetRecordElements"),
