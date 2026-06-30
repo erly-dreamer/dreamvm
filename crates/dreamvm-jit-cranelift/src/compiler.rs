@@ -70,7 +70,7 @@ use crate::shims::{
     shim_is_nil,
     shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_reference,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
-    shim_select_tuple_arity, shim_select_val, shim_test_arity,
+    shim_put_list, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -129,6 +129,8 @@ pub struct CompiledFunction {
     pub _pinned_literals: Vec<Box<Term>>,
     /// `select_val` case tables kept alive for the compiled code.
     pub _pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
+    /// `put_tuple` element-encoding slices kept alive for the compiled code.
+    pub _pinned_encodings: Vec<Box<Vec<u64>>>,
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
@@ -288,6 +290,8 @@ impl JitCompiler {
         jit_builder.symbol("shim_get_hd", shim_get_hd as *const u8);
         jit_builder.symbol("shim_get_tl", shim_get_tl as *const u8);
         jit_builder.symbol("shim_get_list", shim_get_list as *const u8);
+        jit_builder.symbol("shim_put_list", shim_put_list as *const u8);
+        jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
         Ok(Self { jit_module })
@@ -383,6 +387,7 @@ fn declare_shim(
 struct State {
     pinned_literals: Vec<Box<Term>>,
     pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
+    pinned_encodings: Vec<Box<Vec<u64>>>,
     label_blocks: HashMap<u32, Block>,
 }
 
@@ -391,6 +396,7 @@ impl State {
         Self {
             pinned_literals: Vec::new(),
             pinned_cases: Vec::new(),
+            pinned_encodings: Vec::new(),
             label_blocks: HashMap::new(),
         }
     }
@@ -406,6 +412,17 @@ impl State {
         let b = Box::new(cases);
         let data_ptr = b.as_ptr() as u64;
         self.pinned_cases.push(b);
+        data_ptr
+    }
+
+    /// Pin a `put_tuple` element-encoding slice (one `u64` operand encoding per
+    /// element), returning the data pointer. The boxed `Vec` is kept alive for
+    /// the compiled code's lifetime; literal-element pointers inside the
+    /// encodings are separately pinned via [`Self::pin_literal`].
+    fn pin_encodings(&mut self, encs: Vec<u64>) -> u64 {
+        let b = Box::new(encs);
+        let data_ptr = b.as_ptr() as u64;
+        self.pinned_encodings.push(b);
         data_ptr
     }
 }
@@ -516,6 +533,8 @@ fn compile_one(
         get_hd: declare_shim(jit_module, "shim_get_hd", &sig)?,
         get_tl: declare_shim(jit_module, "shim_get_tl", &sig)?,
         get_list: declare_shim(jit_module, "shim_get_list", &sig)?,
+        put_list: declare_shim(jit_module, "shim_put_list", &sig)?,
+        put_tuple: declare_shim(jit_module, "shim_put_tuple", &sig)?,
     };
 
     // Declare the function.
@@ -1134,6 +1153,55 @@ fn compile_one(
                 block_terminated = false;
             }
 
+            // `put_list {head, tail, dst}` -- allocate `[head | tail]` into the
+            // arena (S1b). SAFE without a stack map: DREAM's GC is slot-boundary
+            // only, so this allocation is identical to the interpreter's -- it
+            // bumps the same slot-collected arena. Always succeeds, so no branch.
+            // Y operands deopted by the pre-scan.
+            Instruction::PutList { head, tail, dst } => {
+                if block_terminated {
+                    continue;
+                }
+                let di = match dst {
+                    Register::X(i) => *i,
+                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                };
+                let he = encode_cmp_operand(&mut state, head);
+                let te = encode_cmp_operand(&mut state, tail);
+                let hv = builder.ins().iconst(I64, he as i64);
+                let tv = builder.ins().iconst(I64, te as i64);
+                let dv = builder.ins().iconst(I64, di as i64);
+                call_shim!(
+                    builder, jit_module, shim_ids.put_list, frame_ptr, ctx_ptr, hv, tv, dv
+                );
+            }
+
+            // `put_tuple {dst, elements}` -- allocate a tuple (S1b). The element
+            // operand encodings are pinned as a `&[u64]` slice (one per element);
+            // the shim decodes each + builds the tuple. `packed = (count << 32) |
+            // dst`. Always succeeds (no branch). Y operands deopted by the pre-scan.
+            Instruction::PutTuple { dst, elements } => {
+                if block_terminated {
+                    continue;
+                }
+                let di = match dst {
+                    Register::X(i) => *i,
+                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                };
+                let encs: Vec<u64> = elements
+                    .iter()
+                    .map(|e| encode_cmp_operand(&mut state, e))
+                    .collect();
+                let count = encs.len() as u64;
+                let eptr = state.pin_encodings(encs);
+                let epv = builder.ins().iconst(I64, eptr as i64);
+                let packed = (count << 32) | (di as u64);
+                let pv = builder.ins().iconst(I64, packed as i64);
+                call_shim!(
+                    builder, jit_module, shim_ids.put_tuple, frame_ptr, ctx_ptr, epv, pv, zero
+                );
+            }
+
             // `select_tuple_arity {src, fail, [(arity, label)]}` -- a multi-way
             // branch on a tuple's arity. Mirrors `SelectVal`: the case arities
             // are pinned as `Term::int(arity)` so the shared `(Term, u32)`
@@ -1327,6 +1395,7 @@ fn compile_one(
         arity: func_ir.arity,
         _pinned_literals: state.pinned_literals,
         _pinned_cases: state.pinned_cases,
+        _pinned_encodings: state.pinned_encodings,
     })
 }
 
@@ -1371,6 +1440,8 @@ struct ShimIds {
     get_hd: FuncId,
     get_tl: FuncId,
     get_list: FuncId,
+    put_list: FuncId,
+    put_tuple: FuncId,
 }
 
 // ---------------------------------------------------------------------------
@@ -1811,6 +1882,22 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
                 None
             }
         }
+        // put_list allocates (S1b); supported with X/literal operands + X dst.
+        Instruction::PutList { head, tail, dst } => {
+            if is_y_reg(head) || is_y_reg(tail) || reg_is_y(*dst) {
+                Some("PutList-YReg")
+            } else {
+                None
+            }
+        }
+        // put_tuple allocates (S1b); deopt if the dst or ANY element is a Y-reg.
+        Instruction::PutTuple { dst, elements } => {
+            if reg_is_y(*dst) || elements.iter().any(is_y_reg) {
+                Some("PutTuple-YReg")
+            } else {
+                None
+            }
+        }
 
         // --- SelectVal / SelectTupleArity: deopt if src is a Y-register ---
         Instruction::SelectVal { src, .. } => {
@@ -1835,8 +1922,6 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::CallOnly { .. } => Some("CallOnly"),
         Instruction::CallExt { .. } => Some("CallExt"),
         Instruction::CallExtOnly { .. } => Some("CallExtOnly"),
-        Instruction::PutList { .. } => Some("PutList"),
-        Instruction::PutTuple { .. } => Some("PutTuple"),
         Instruction::IsTaggedTuple { .. } => Some("IsTaggedTuple"),
         Instruction::IsAnyNativeRecord { .. } => Some("IsAnyNativeRecord"),
         Instruction::IsNativeRecord { .. } => Some("IsNativeRecord"),

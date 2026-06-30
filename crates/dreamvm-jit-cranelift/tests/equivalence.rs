@@ -1125,6 +1125,101 @@ fn get_list_equivalence() {
 }
 
 #[test]
+fn put_list_equivalence() {
+    // S1b: allocate a cons. X0 = [X0 | X1]. The JIT-allocated cons must equal the
+    // interpreter's, proving the allocating shim builds the right cell (DREAM's
+    // GC is slot-boundary, so this allocation is identical to the interpreter's).
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("pl_mod").expect("intern module");
+    let func_atom = table.intern("pl_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::PutList {
+            head: Operand::Register(Register::X(0)),
+            tail: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    let args = [Term::int(7), Term::int(8)];
+    let r = assert_jit_matches_interp(&module, func_atom, 2, &args, &bif);
+    assert_eq!(
+        r,
+        Term::cons(Term::int(7), Term::int(8)),
+        "put_list builds [7 | 8]"
+    );
+}
+
+#[test]
+fn put_tuple_equivalence() {
+    // S1b: allocate a tuple {X0, X1, 99}. X0 is BOTH a source element and the
+    // dst, so the shim must decode all elements BEFORE overwriting dst (matching
+    // the interpreter). The JIT-built tuple must equal the interpreter's.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("pt_mod").expect("intern module");
+    let func_atom = table.intern("pt_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::PutTuple {
+            dst: Register::X(0),
+            elements: vec![
+                Operand::Register(Register::X(0)),
+                Operand::Register(Register::X(1)),
+                Operand::Literal(Term::int(99)),
+            ],
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    let args = [Term::int(7), Term::int(8)];
+    let r = assert_jit_matches_interp(&module, func_atom, 2, &args, &bif);
+    assert_eq!(
+        r,
+        Term::tuple(vec![Term::int(7), Term::int(8), Term::int(99)]),
+        "put_tuple builds {{7, 8, 99}}"
+    );
+}
+
+#[test]
 fn is_boolean_equivalence() {
     // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),
     // not a single repr tag. Both the pass atoms and a non-bool atom are covered.

@@ -944,6 +944,68 @@ mod shims_impl {
     }
 
     // -----------------------------------------------------------------------
+    // Shim: allocating data construction (S1b)
+    //
+    // Builds a new cons/tuple into the process arena and writes it to `dst`.
+    // SAFE without a GC stack map: DREAM's GC is SLOT-BOUNDARY only (never
+    // mid-instruction -- `charge_alloc_words` just counts; the only collector
+    // trigger is the scheduler's slot-boundary GC). So this allocation is
+    // IDENTICAL to the interpreter's `dispatch::data::put_*` -- it bumps the same
+    // slot-collected arena, and by the time GC runs (next slot boundary, after
+    // the JIT leaf function has returned) the result lives in the stored
+    // X-registers, which the existing rootset covers. (Live-VM GC-survival is an
+    // S7 integration concern; the JIT is standalone today.) Never fails -> the
+    // shim returns 0 and the codegen does not branch. Y src/dst deopted by the
+    // pre-scan.
+    // -----------------------------------------------------------------------
+
+    /// `put_list {head, tail, dst}` -- allocate `[head | tail]` into the arena
+    /// and write it to `dst`. Mirrors `dispatch::data::put_list`.
+    pub extern "C" fn shim_put_list(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        head_enc: u64,
+        tail_enc: u64,
+        dst_idx: u64,
+    ) -> u64 {
+        let head = unsafe { decode_operand(frame, head_enc) };
+        let tail = unsafe { decode_operand(frame, tail_enc) };
+        let cons = Term::cons(head, tail);
+        unsafe { x_write(frame, dst_idx as usize, cons) };
+        0
+    }
+
+    /// `put_tuple {dst, elements}` -- allocate a tuple of the given elements into
+    /// the arena and write it to `dst`. The element operand encodings are pinned
+    /// as a `&[u64]` slice (one per element); the shim decodes each from the
+    /// frame, builds the tuple, and stores it. Mirrors `dispatch::data::put_tuple`.
+    /// `packed = (count << 32) | dst_idx`. Slot-boundary GC, like `put_list`.
+    pub extern "C" fn shim_put_tuple(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        elems_ptr: u64,
+        packed: u64,
+        _unused: u64,
+    ) -> u64 {
+        let count = (packed >> 32) as usize;
+        let dst_idx = (packed & 0xffff_ffff) as usize;
+        let mut terms = Vec::with_capacity(count);
+        if elems_ptr != 0 && count != 0 {
+            // SAFETY: elems_ptr was produced by `state.pin_encodings`, which keeps
+            // the Vec alive in `CompiledFunction._pinned_encodings`; the slice is
+            // valid for `count` u64 encodings.
+            let encs: &[u64] =
+                unsafe { std::slice::from_raw_parts(elems_ptr as *const u64, count) };
+            for &enc in encs {
+                terms.push(unsafe { decode_operand(frame, enc) });
+            }
+        }
+        let tuple = Term::tuple(terms);
+        unsafe { x_write(frame, dst_idx, tuple) };
+        0
+    }
+
+    // -----------------------------------------------------------------------
     // Exception helpers
     // -----------------------------------------------------------------------
 
@@ -985,6 +1047,8 @@ mod shims_impl {
     pub use shim_get_tl as shim_get_tl_impl;
     pub use shim_get_tuple_element as shim_get_tuple_element_impl;
     pub use shim_is_atom as shim_is_atom_impl;
+    pub use shim_put_list as shim_put_list_impl;
+    pub use shim_put_tuple as shim_put_tuple_impl;
     pub use shim_is_binary as shim_is_binary_impl;
     pub use shim_is_bitstring as shim_is_bitstring_impl;
     pub use shim_is_boolean as shim_is_boolean_impl;
@@ -1062,6 +1126,8 @@ mod shims_safe {
     safe_stub!(shim_get_hd_impl);
     safe_stub!(shim_get_tl_impl);
     safe_stub!(shim_get_list_impl);
+    safe_stub!(shim_put_list_impl);
+    safe_stub!(shim_put_tuple_impl);
     safe_stub!(shim_is_eq_exact_impl);
     safe_stub!(shim_is_ge_impl);
     safe_stub!(shim_is_lt_impl);
@@ -1096,7 +1162,9 @@ pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
-    shim_get_tuple_element_impl as shim_get_tuple_element, shim_is_atom_impl as shim_is_atom,
+    shim_get_tuple_element_impl as shim_get_tuple_element,
+    shim_put_list_impl as shim_put_list, shim_put_tuple_impl as shim_put_tuple,
+    shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,
@@ -1121,7 +1189,9 @@ pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
-    shim_get_tuple_element_impl as shim_get_tuple_element, shim_is_atom_impl as shim_is_atom,
+    shim_get_tuple_element_impl as shim_get_tuple_element,
+    shim_put_list_impl as shim_put_list, shim_put_tuple_impl as shim_put_tuple,
+    shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,

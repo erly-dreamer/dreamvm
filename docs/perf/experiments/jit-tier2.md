@@ -81,15 +81,30 @@ documented microbench floor, report-only, never a gate.
   pre-scan; `GetList` packs `(hd<<32)|tl` into one ABI slot. 5 equivalence tests
   (incl. both `get_list` writes) pass the JIT-vs-interp differential (29/29 suite
   under `unsafe-jit`); default + clippy green both feature states.
-- **S1b (allocating data access) -- the real GC-stack-map work.** `PutList`/
-  `PutTuple` allocate on the process heap, so an allocation mid-leaf-function CAN
-  trigger GC, and the JIT frame's live X/Y `Term`s must be findable as roots ->
-  Cranelift `stack_map` emission + rootset handoff to the C4 collector, validated
-  with Miri/ASan. This is the high-blast-radius prereq (a missed root is a UAF) --
-  a focused session. (The `is_reference` `Resource` arm has no dedicated positive
-  case -- building a `ResourceRef` needs a custom `ErasedResource` impl; covered
-  transitively by interp-equivalence since both the shim and the guard match
-  `Ref | Resource`.)
+- **S1b (allocating data access) DONE 2026-06-30 -- needed NO GC stack map.**
+  `PutList`/`PutTuple` allocate a cons/tuple into the arena + write to `dst`.
+  KEY INSIGHT (corrected -- the original "needs stack maps + Miri/ASan" framing
+  was WRONG on two counts): (1) **DREAM's GC is SLOT-BOUNDARY only, never
+  mid-instruction** -- `charge_alloc_words` just counts; the only collector
+  trigger is the scheduler's slot-boundary GC. So a JIT'd allocation is IDENTICAL
+  to the interpreter's `dispatch::data::put_*` -- it bumps the same
+  slot-collected arena, and by the time GC runs (next slot boundary, after the
+  leaf function returned) the result lives in the stored X-registers (existing
+  rootset). No stack map. (2) The JIT is **standalone -- not wired into the live
+  VM yet** (`run_or_interpret` has no sched/interp caller; that is S7), so the
+  live-VM GC-survival question is an S7 integration concern, not an S1b blocker.
+  `PutList` is a 2-operand allocating shim (no failure mode -> no branch);
+  `PutTuple` pins the element operand encodings as a `&[u64]` slice (new
+  `pin_encodings`, mirroring `pin_cases`) + a shim that decodes each + builds the
+  tuple (decode-all-THEN-write, so a dst that is also a source element is read
+  before overwrite). Y operands deopted by the pre-scan. 2 equivalence tests pass
+  the JIT-vs-interp differential (`[7|8]`; `{7,8,99}` with X0 as element+dst);
+  31/31 suite under `unsafe-jit`; default + clippy green both feature states.
+  **S1 is COMPLETE** (read-only + allocating data access). The mechanical
+  value-transform opcode surface (S0+S0b+S1) is now EXHAUSTED. (The `is_reference`
+  `Resource` arm has no dedicated positive case -- building a `ResourceRef` needs
+  a custom `ErasedResource` impl; covered transitively by interp-equivalence since
+  both the shim and the guard match `Ref | Resource`.)
   **Sizing (crate read 2026-06-30, ready to start):** the single-operand
   type-test cohort is already a clean template -- `IsNil`/`IsList`/`IsTuple`/
   `IsMap`/`IsFloat`/`IsPid` codegen identically (encode src operand -> call the
