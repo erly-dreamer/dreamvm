@@ -134,6 +134,22 @@ pub fn get_default_cookie() -> String {
         .unwrap_or_default()
 }
 
+/// Read the default cookie from a specific VM's store.
+///
+/// The companion read for [`seed_default_cookie`]: where [`get_default_cookie`]
+/// resolves the thread-current VM (correct for BEAM-side reads), this reads the
+/// store of the `vm` handed in. Used by the on-demand `net_kernel:start`
+/// distribution bring-up, which runs on the boot-pump thread where the
+/// thread-current VM is not reliably the scheduler's, so it must read the
+/// scheduler's `Arc<VmRegistries>` directly. Returns an empty string when the
+/// store has not been seeded.
+pub fn get_default_cookie_for(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>) -> String {
+    vm.cookies
+        .read()
+        .map(|s| s.default_cookie.clone())
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // Node pool store (for erlang:nodes/{0,1,2})
 // ---------------------------------------------------------------------------

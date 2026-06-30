@@ -66,6 +66,25 @@ use erly_symbols::{Atom, Pid as ErlPid};
 
 use crate::{EntryPoint, InterpError, RunResult, Scheduler};
 
+/// A caller-supplied idle hook invoked by [`drive_until_exit`] each time the
+/// run queue drains while the boot driver is still alive.
+///
+/// The hook is handed the live `&mut Scheduler` and returns `true` when it made
+/// progress that may unblock a parked process (so the driver naps briefly and
+/// re-drives `run_one` rather than treating the drain as a wedge), or `false`
+/// when it had nothing to do (so the existing trap/port/timer wedge handling
+/// runs unchanged).
+///
+/// The only consumer is the non-daemon `dream erl` boot path, which supplies a
+/// hook that brings DREAM's own distribution up on-demand when a boot-eval
+/// expression calls `net_kernel:start/1,2` (the hook drains the
+/// `net_kernel:start` request queue, binds the listener, and serves a dist
+/// step). The hook lives entirely in `dreamvm-cli`; this crate knows nothing of
+/// distribution or tokio -- it only calls the closure on drain. In-process boots
+/// (daemon boot directives, tests) pass no hook, so the drain arm stays
+/// byte-identical there.
+pub type BootIdleHook<'a> = dyn FnMut(&mut Scheduler) -> bool + 'a;
+
 // ---------------------------------------------------------------------------
 // BootExecError
 // ---------------------------------------------------------------------------
@@ -247,6 +266,10 @@ pub struct BootExecutor<'a> {
     /// into the `Vars` map keyed by the variable name; `fix_path/2` / `add_var/2`
     /// then substitute `$Var` from it. DREAM mirrors that map here.
     boot_vars: std::collections::HashMap<String, std::path::PathBuf>,
+    /// Optional on-drain hook (see [`BootIdleHook`]). `None` for in-process
+    /// boots; supplied by the non-daemon `dream erl` path to drive on-demand
+    /// `net_kernel:start` distribution bring-up.
+    idle_hook: Option<&'a mut BootIdleHook<'a>>,
 }
 
 impl<'a> BootExecutor<'a> {
@@ -258,7 +281,18 @@ impl<'a> BootExecutor<'a> {
             apply_slot_budget: DEFAULT_APPLY_SLOT_BUDGET,
             root_dir: None,
             boot_vars: std::collections::HashMap::new(),
+            idle_hook: None,
         }
+    }
+
+    /// Install an on-drain [`BootIdleHook`]. The hook fires whenever the run
+    /// queue drains with the boot driver still alive; it lets the caller drive
+    /// out-of-band work (the on-demand `net_kernel:start` distribution bring-up)
+    /// that a parked boot-eval expression is waiting on. Without a hook the
+    /// drain arm is unchanged.
+    pub fn with_idle_hook(mut self, hook: &'a mut BootIdleHook<'a>) -> Self {
+        self.idle_hook = Some(hook);
+        self
     }
 
     /// Override the default slot budget. Mainly useful for tests that want a
@@ -315,6 +349,7 @@ impl<'a> BootExecutor<'a> {
             apply_slot_budget,
             root_dir,
             boot_vars,
+            idle_hook,
         } = self;
 
         // Seed `erl_prim_loader`'s loader config before the boot script runs.
@@ -471,7 +506,7 @@ impl<'a> BootExecutor<'a> {
             driver_proc.group_leader = Some(user_pid);
         }
 
-        match drive_until_exit(scheduler, &driver_pid, apply_slot_budget) {
+        match drive_until_exit(scheduler, &driver_pid, apply_slot_budget, idle_hook) {
             DriveOutcome::Returned(_value) => Ok(()),
             DriveOutcome::HaltRequested(code) => Err(BootExecError::HaltRequested(code)),
             DriveOutcome::Abnormal(reason_term) => Err(boot_failed_to_error(&reason_term)),
@@ -840,7 +875,12 @@ enum DriveOutcome {
 /// progress when another process sends it a message (a normal kernel boot
 /// pattern). The slot budget bounds the wait so a regression that wedges
 /// fails loudly rather than hanging.
-fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -> DriveOutcome {
+fn drive_until_exit(
+    scheduler: &mut Scheduler,
+    target: &ErlPid,
+    budget: usize,
+    mut idle_hook: Option<&mut BootIdleHook<'_>>,
+) -> DriveOutcome {
     // Separate wall-clock budget for time spent sleeping on Drained retries
     // (TrapWaiting trap-resume / receive-after timer pump). Without this cap,
     // the slot budget interacts pathologically with the sleep paths: 1_000_000
@@ -926,6 +966,33 @@ fn drive_until_exit(scheduler: &mut Scheduler, target: &ErlPid, budget: usize) -
                 return DriveOutcome::HaltRequested(code);
             }
             RunResult::Drained => {
+                // B1: on-demand `net_kernel:start` bring-up. The idle hook is
+                // supplied only by the non-daemon `dream erl` boot path; it
+                // drains the `net_kernel:start` request queue, brings DREAM's
+                // own distribution up, and serves one dist step. A
+                // `net_kernel:start` issued from the boot-eval expression itself
+                // traps the boot driver -- without this the driver parks
+                // `TrapWaiting`, the run queue drains, and the boot hangs to the
+                // retry budget (the bug this fixes). When the hook reports
+                // progress (it brought distribution up or served a step), nap
+                // briefly so the next `run_one`'s `resume_completed_traps`
+                // re-polls the now-resolvable trap and the parked driver wakes,
+                // then loop -- the same bounded-retry idiom the trap/port/timer
+                // branches below use. This MUST precede the cross-scheduler
+                // branch so an on-demand start issued at `+S N` (outbox
+                // installed) is still serviced rather than parked. Inert when no
+                // hook is installed (in-process boots, tests): `idle_hook` is
+                // `None`, so the arm below is byte-identical there.
+                if let Some(hook) = idle_hook.as_deref_mut()
+                    && hook(scheduler)
+                {
+                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    retry_sleep_ms_total += 1;
+                    continue;
+                }
                 // K-A multi-scheduler retry (must precede the trap/port/timer
                 // branches below): at `+S N` (N>1, `has_cross_sched_outbox`) the
                 // sibling scheduler threads run RUNNABLE processes this driver loop
@@ -1673,7 +1740,7 @@ mod tests {
         });
 
         let start = Instant::now();
-        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET);
+        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET, None);
         let elapsed = start.elapsed();
         feeder.join().expect("feeder thread");
 
@@ -1816,7 +1883,7 @@ mod tests {
         );
 
         // The boot pump must recover the stranded waiter rather than wedging.
-        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET);
+        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET, None);
         match outcome {
             DriveOutcome::Returned(value) => match value.view() {
                 ReprView::Tuple(elems) if elems.len() == 2 && atom_str(&elems[0]) == Some("ok") => {
@@ -1912,7 +1979,7 @@ mod tests {
         const PARK_BUDGET: usize = 256;
 
         let start = Instant::now();
-        let outcome = drive_until_exit(&mut sched, &target, PARK_BUDGET);
+        let outcome = drive_until_exit(&mut sched, &target, PARK_BUDGET, None);
         let elapsed = start.elapsed();
 
         match outcome {

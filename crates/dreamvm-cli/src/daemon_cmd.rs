@@ -2486,6 +2486,32 @@ async fn run_node(
     // bound, and `run_until_signal` services the parked connect on its next
     // iteration. (Mirrors the `-user` deferral landed for default-dist
     // `peer:start_link` boot-concurrency.)
+    // B1: seed the configured cookie (`-setcookie` / `ERL_COOKIE` / `dream.toml`)
+    // into the cookie store now, BEFORE the shim runs, so an on-demand
+    // `net_kernel:start` from a boot-eval expression authenticates with it --
+    // matching OTP, which remembers `-setcookie` and applies it when
+    // `net_kernel:start` brings distribution up. This does NOT change
+    // `erlang:get_cookie/0`, which still returns `nocookie` until `is_alive`
+    // flips (it is gated on `is_alive_override`), so a pre-dist node is
+    // unchanged. Only when explicitly configured; absent, the on-demand bring-up
+    // falls back to `~/.erlang.cookie` (then a minted default), matching a
+    // cookieless node. Idempotent with the daemon's own cookie seed on the
+    // distributed path (same value).
+    if let Some(explicit_cookie) = config.cookie.as_deref() {
+        dreamvm_bif_erlang::lifecycle::seed_default_cookie(
+            &scheduler.vm_registries(),
+            explicit_cookie,
+        );
+    }
+
+    // B1: distribution brought up on-demand by a `net_kernel:start/1,2` issued
+    // from a synchronous boot-eval expression (`-eval`/`-s`/`-run`/escript). The
+    // shim's drain hook populates this; it is then handed to the post-shim
+    // idle/serve loop so a non-halting `-noshell` node keeps distribution alive
+    // (matching OTP, where `net_kernel:start` brings the node up for good). Stays
+    // `None` for the overwhelmingly common case (no boot-eval `net_kernel:start`),
+    // keeping the loop below byte-identical.
+    let mut on_demand_dist: Option<OnDemandDist> = None;
     let (shim_exit, shim_siblings) = if config.node.is_none() {
         let shim_scheduler_count = resolve_scheduler_count(config.scheduler.scheduler_count);
         run_erl_shim_flags_scaled(
@@ -2493,6 +2519,7 @@ async fn run_node(
             &args,
             effective_vm_args,
             shim_scheduler_count,
+            &mut on_demand_dist,
         )?
     } else {
         // Distributed path: defer. No siblings here (the shim is single-threaded
@@ -2712,6 +2739,7 @@ async fn run_node(
             scheduler_count,
             args.shutdown_time,
             shim_siblings,
+            on_demand_dist,
         )
         .await;
         daemon_note!("dreamvm daemon: shutdown complete");
@@ -4152,6 +4180,7 @@ fn run_erl_shim_flags_scaled(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
     scheduler_count: usize,
+    on_demand_dist: &mut Option<OnDemandDist>,
 ) -> Result<(Option<u8>, ShimSiblings), DaemonError> {
     use dreamvm_sched::{RunResult, SchedulerSet};
     use std::sync::Arc;
@@ -4161,7 +4190,7 @@ fn run_erl_shim_flags_scaled(
     if n <= 1 {
         // Single-scheduler: no siblings to spawn -- byte-identical to the
         // pre-K-A synchronous shim path.
-        let exit = run_erl_shim_flags(scheduler, args, effective_vm_args)?;
+        let exit = run_erl_shim_flags(scheduler, args, effective_vm_args, on_demand_dist)?;
         return Ok((exit, ShimSiblings::none()));
     }
 
@@ -4222,7 +4251,7 @@ fn run_erl_shim_flags_scaled(
 
     // Run the shim synchronously on the primary. The siblings steal its spawned
     // compute children concurrently.
-    let exit = run_erl_shim_flags(scheduler, args, effective_vm_args)?;
+    let exit = run_erl_shim_flags(scheduler, args, effective_vm_args, on_demand_dist)?;
 
     if exit.is_some() {
         // Halt requested: the node is exiting. Tear the siblings down now and hand
@@ -4245,12 +4274,13 @@ fn run_erl_shim_flags(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
+    on_demand_dist: &mut Option<OnDemandDist>,
 ) -> Result<Option<u8>, DaemonError> {
     let s_entries = collect_shim_entries(args, effective_vm_args)?;
     if s_entries.is_empty() {
         return Ok(None);
     }
-    run_erl_shim_inner(scheduler, &s_entries)
+    run_erl_shim_inner(scheduler, &s_entries, on_demand_dist)
 }
 
 /// Collect the ordered stream of `-s` / `-run` / `-eval` / `-noshell` flags from
@@ -4311,6 +4341,7 @@ fn collect_shim_entries(
 fn run_erl_shim_inner(
     scheduler: &mut Scheduler,
     entries: &[(String, Vec<String>)],
+    on_demand_dist: &mut Option<OnDemandDist>,
 ) -> Result<Option<u8>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use dreamvm_sched::{BootExecError, BootExecutor};
@@ -4342,7 +4373,21 @@ fn run_erl_shim_inner(
         instructions,
     };
 
-    match BootExecutor::new(scheduler).run(&script) {
+    // B1: install the on-demand `net_kernel:start` drain hook so a boot-eval
+    // expression that calls `net_kernel:start/1,2` directly (the boot driver
+    // traps inline) brings distribution up + resolves rather than hanging. The
+    // hook captures `on_demand_dist` (handed back to the idle/serve loop so a
+    // non-halting `-noshell` node keeps distribution) and the runtime handle
+    // (the bring-up is async). On the daemon's own boot directives this code is
+    // never reached -- only the `-eval`/`-s`/`-run` shim installs the hook.
+    let handle = tokio::runtime::Handle::current();
+    let mut idle_hook =
+        move |sched: &mut Scheduler| pump_on_demand_dist_boot(sched, on_demand_dist, &handle);
+
+    match BootExecutor::new(scheduler)
+        .with_idle_hook(&mut idle_hook)
+        .run(&script)
+    {
         Ok(()) => Ok(None),
         Err(BootExecError::HaltRequested(code)) => {
             // halt() / init:stop() was called during shim execution. This is
@@ -6865,6 +6910,7 @@ async fn drive_scheduler_until_signal(
     scheduler_count: usize,
     shutdown_time_ms: Option<u64>,
     shim_siblings: ShimSiblings,
+    boot_on_demand_dist: Option<OnDemandDist>,
 ) -> u8 {
     use dreamvm_sched::{RunResult, SchedulerSet};
     use std::sync::Arc;
@@ -7052,8 +7098,11 @@ async fn drive_scheduler_until_signal(
             // brings it up; `Some` thereafter for the process lifetime. While
             // `None` the activation drain below is an empty-Vec no-op, so the
             // reduction batch stays byte-identical for code that never starts
-            // distribution.
-            let mut on_demand: Option<OnDemandDist> = None;
+            // distribution. Seeded from `boot_on_demand_dist` when a synchronous
+            // boot-eval `net_kernel:start` already brought distribution up before
+            // this loop took over -- the hand-off that keeps a non-halting
+            // `-noshell` node distributed (matching OTP).
+            let mut on_demand: Option<OnDemandDist> = boot_on_demand_dist;
 
             let finish = |code: Option<i32>| {
                 if let Some(c) = code {
@@ -8089,7 +8138,21 @@ async fn bring_up_on_demand_dist(
         format!("{}@{}", req.name, local_hostname_for_node(&[]))
     };
 
-    let cookie = resolve_on_demand_cookie();
+    // Prefer a cookie already seeded into this scheduler's store -- the
+    // configured `-setcookie` / `ERL_COOKIE` / `dream.toml` value, seeded at boot
+    // before the shim ran. OTP's `net_kernel:start` remembers the configured
+    // cookie and authenticates with it; mirror that. Fall back to
+    // `~/.erlang.cookie` (then a minted default) for a node started without an
+    // explicit cookie. Read from the scheduler's `Arc<VmRegistries>` directly
+    // (not the thread-current VM): this runs on the boot-pump thread, where the
+    // thread-current VM is not reliably the scheduler's.
+    let seeded_cookie =
+        dreamvm_bif_erlang::lifecycle::get_default_cookie_for(&scheduler.vm_registries());
+    let cookie = if seeded_cookie.is_empty() {
+        resolve_on_demand_cookie()
+    } else {
+        seeded_cookie
+    };
 
     // EPMD: standard 127.0.0.1:4369, overridable via the OTP-standard
     // `ERL_EPMD_PORT` env (honoured by real `epmd`/`erl`, and what the
@@ -8149,6 +8212,60 @@ async fn bring_up_on_demand_dist(
         },
         supervisor_pid,
     ))
+}
+
+/// Pump on-demand `net_kernel:start` work from the SYNCHRONOUS boot pump
+/// ([`dreamvm_sched::BootExecutor`]'s drain hook), used by the non-daemon
+/// `dream erl` path so a `net_kernel:start/1,2` issued from a boot-eval
+/// expression (`-eval`/`-s`/`-run`/escript) does not hang.
+///
+/// Mirrors the daemon serve loop's inline drain (`drive_scheduler_until_signal`,
+/// the `drain_net_kernel_start_requests` + `serve_on_demand_dist_step` block) but
+/// wraps the async bring-up/serve in [`tokio::task::block_in_place`]: this runs on
+/// the `runtime.block_on(run_node(..))` thread (the boot pump is synchronous,
+/// inside the outer `block_on`), where a bare `handle.block_on` would panic
+/// (runtime-within-runtime). `block_in_place` hands the worker back to the tokio
+/// pool while we block on the bounded bring-up (epmd register + listener bind) and
+/// per-step serve, so the IO driver keeps ticking on the other worker threads.
+///
+/// Returns `true` when it drove any work (a request was answered, or an active
+/// node was served a step), so the [`dreamvm_sched::BootIdleHook`] caller naps and
+/// re-drives `run_one` to resume the now-resolvable trap; `false` when there was
+/// nothing to do, so the boot driver's existing wedge handling runs unchanged.
+fn pump_on_demand_dist_boot(
+    scheduler: &mut Scheduler,
+    on_demand: &mut Option<OnDemandDist>,
+    handle: &tokio::runtime::Handle,
+) -> bool {
+    let mut progressed = false;
+    for req in dreamvm_bif_erlang::drain_net_kernel_start_requests() {
+        if on_demand.is_some() {
+            // Already distributed: the intercept's whereis guard normally
+            // answers `already_started` synchronously; this is a belt-and-braces
+            // race guard so the caller never hangs.
+            let _ = req.reply.send(Err("already_started".to_owned()));
+            progressed = true;
+            continue;
+        }
+        let result = tokio::task::block_in_place(|| {
+            handle.block_on(bring_up_on_demand_dist(scheduler, &req, handle))
+        });
+        match result {
+            Ok((dist, pid)) => {
+                *on_demand = Some(dist);
+                let _ = req.reply.send(Ok(pid));
+            }
+            Err(e) => {
+                let _ = req.reply.send(Err(e));
+            }
+        }
+        progressed = true;
+    }
+    if let Some(dist) = on_demand.as_mut() {
+        tokio::task::block_in_place(|| handle.block_on(serve_on_demand_dist_step(dist, scheduler)));
+        progressed = true;
+    }
+    progressed
 }
 
 /// Drive one distribution serving step for an on-demand node (B1).

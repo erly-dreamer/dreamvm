@@ -84,6 +84,44 @@ impl Drop for EpmdGuard {
     }
 }
 
+/// A real OTP peer node (`erl -sname <node>`) on the private epmd, kept alive
+/// for the test and reaped on drop. Used to exercise the on-demand bring-up's
+/// cross-node serving (connect + handshake + ping/pong).
+struct PeerGuard {
+    peer: Child,
+}
+
+impl PeerGuard {
+    fn start(otp_root: &Path, epmd_port: u16, node: &str, cookie: &str) -> std::io::Result<Self> {
+        let peer = Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-sname",
+                node,
+                "-setcookie",
+                cookie,
+                // Stay alive well past the test, then halt so a missed kill
+                // does not leak a daemon.
+                "-eval",
+                "timer:sleep(60000), halt().",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        // Give the peer time to register with epmd before the pinger dials it.
+        std::thread::sleep(Duration::from_millis(1500));
+        Ok(Self { peer })
+    }
+}
+
+impl Drop for PeerGuard {
+    fn drop(&mut self) {
+        let _ = self.peer.kill();
+        let _ = self.peer.wait();
+    }
+}
+
 /// Run a command to completion and return trimmed stdout (ignores exit code).
 fn stdout_of(cmd: &mut Command) -> String {
     let out = cmd.output().expect("spawn failed");
@@ -314,5 +352,205 @@ fn net_kernel_start_retags_pre_start_local_pids() {
         dream, expected,
         "B1 residual 3: node/1 of a pre-start local pid must retag to the started \
          name after net_kernel:start.\n  expected: {expected}\n  DREAM:    {dream}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Case 4: net_kernel:start called DIRECTLY in the synchronous boot-eval path
+// (NOT from a spawned worker) must terminate and bring distribution up,
+// matching OTP -- it must not hang.
+//
+// This is the regression guard for the boot-`-eval`-direct hang: pre-fix, a
+// `net_kernel:start` issued inline in a `-eval` traps the boot driver, the run
+// queue drains, and the synchronous boot pump wedges (no RESULT, the watchdog
+// halts at its budget). Post-fix, the boot pump's on-demand-dist drain hook
+// brings distribution up and resolves the trap, so the eval observes
+// `{ok, Pid}` and prints RESULT before halting. The OTP reference calls it
+// inline in the `init` eval (which can block on the start directly).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn net_kernel_start_from_boot_eval_directly_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    // --- OTP reference: net_kernel:start inline in the init eval ---
+    let otp_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-eval",
+                "{ok,P}=net_kernel:start([otpref4,shortnames]), \
+                 io:format(\"OTP=~p~n\",[{is_pid(P),node(),is_alive(),nodes()}]), halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let otp = tagged_line(&otp_out, "OTP=")
+        .unwrap_or_else(|| panic!("OTP reference produced no OTP= line; got {otp_out:?}"));
+    assert!(
+        otp.starts_with("{true,otpref4@") && otp.ends_with(",true,[]}"),
+        "OTP reference must be {{true,otpref4@host,true,[]}}; got {otp:?}"
+    );
+    let otp_host = otp
+        .strip_prefix("{true,otpref4@")
+        .and_then(|s| s.split(',').next())
+        .expect("otp host part")
+        .to_string();
+
+    // --- DREAM under test: net_kernel:start DIRECTLY in the boot-eval ---
+    // A spawned watchdog guarantees the node exits within a bound even if a
+    // regression makes the inline start hang, so the test fails fast on a
+    // missing RESULT rather than blocking forever.
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "-eval",
+                "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                 {ok,P}=net_kernel:start([d1,shortnames]), \
+                 io:format(\"RESULT=~p~n\",[{is_pid(P),node(),is_alive(),nodes()}]), \
+                 halt(0).",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let dream = tagged_line(&dream_out, "RESULT=").unwrap_or_else(|| {
+        panic!("DREAM produced no RESULT= line (boot-eval-direct hang?); got {dream_out:?}")
+    });
+
+    let expected = format!("{{true,d1@{otp_host},true,[]}}");
+    assert_eq!(
+        dream, expected,
+        "B1: a DIRECT boot-eval net_kernel:start must bring up the listener + \
+         identity matching OTP, not hang.\n  expected: {expected}\n  DREAM:    {dream}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Case 5: a DIRECT boot-eval net_kernel:start, then a cross-node net_adm:ping
+// to a real OTP peer over the same private epmd, must return `pong` and fold
+// the peer into nodes/0 -- the full on-demand bring-up serving inbound/outbound
+// dist while the boot driver is parked on the ping reply, with the configured
+// `-setcookie` honoured by the on-demand bring-up. The OTP reference does the
+// same ping from a real `erl`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn net_kernel_start_from_boot_eval_pings_otp_peer() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+
+    let epmd_port = free_port();
+    let _epmd = match EpmdGuard::start(&otp_root, epmd_port) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start a private epmd ({e})");
+            return;
+        }
+    };
+
+    // Resolve the local short host the same way both runtimes will, via an OTP
+    // reference start (so the peer node name we register matches the host DREAM
+    // qualifies its own name with).
+    let host_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-eval",
+                "{ok,_}=net_kernel:start([hostref,shortnames]), \
+                 io:format(\"HOST=~s~n\",[lists:nth(2, string:split(atom_to_list(node()),\"@\"))]), halt().",
+            ])
+            .stderr(Stdio::null()),
+    );
+    let host = tagged_line(&host_out, "HOST=")
+        .unwrap_or_else(|| panic!("OTP reference produced no HOST= line; got {host_out:?}"))
+        .to_string();
+
+    let cookie = "b1pingcookie";
+    let peer_node = format!("b1peer@{host}");
+
+    // Start a real OTP peer that stays alive for the test, registered on the
+    // private epmd with the shared cookie. Reaped on drop.
+    let _peer = match PeerGuard::start(&otp_root, epmd_port, &peer_node, cookie) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("skip: could not start an OTP peer node ({e})");
+            return;
+        }
+    };
+
+    // --- OTP reference: inline net_kernel:start then ping the peer ---
+    let otp_out = stdout_of(
+        Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "-noshell",
+                "-setcookie",
+                cookie,
+                "-eval",
+                &format!(
+                    "{{ok,_}}=net_kernel:start([otpref5,shortnames]), \
+                     R=net_adm:ping('{peer_node}'), \
+                     io:format(\"OTP=~p~n\",[{{R,nodes()}}]), halt()."
+                ),
+            ])
+            .stderr(Stdio::null()),
+    );
+    // The OTP reference IS the oracle: capture its exact `~p` rendering of
+    // `{ping_result, nodes()}` and require DREAM to match it byte-for-byte.
+    let otp = tagged_line(&otp_out, "OTP=")
+        .unwrap_or_else(|| panic!("OTP reference produced no OTP= line; got {otp_out:?}"))
+        .to_string();
+    assert!(
+        otp.starts_with("{pong,") && otp.contains("b1peer@"),
+        "OTP reference must ping the peer ({{pong, [peer]}}); got {otp:?}"
+    );
+
+    // --- DREAM under test: DIRECT boot-eval start then ping the same peer ---
+    let dream_out = stdout_of(
+        Command::new(dream_bin())
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .args([
+                "erl",
+                "-noshell",
+                "-setcookie",
+                cookie,
+                "-eval",
+                &format!(
+                    "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+                     {{ok,_}}=net_kernel:start([d2,shortnames]), \
+                     R=net_adm:ping('{peer_node}'), \
+                     io:format(\"RESULT=~p~n\",[{{R,nodes()}}]), halt(0)."
+                ),
+            ])
+            .stderr(Stdio::null()),
+    );
+    let dream = tagged_line(&dream_out, "RESULT=").unwrap_or_else(|| {
+        panic!("DREAM produced no RESULT= line (boot-eval-direct hang?); got {dream_out:?}")
+    });
+    assert_eq!(
+        dream, otp,
+        "B1: a DIRECT boot-eval net_kernel:start + net_adm:ping must reach the OTP \
+         peer matching OTP.\n  OTP:   {otp}\n  DREAM: {dream}"
     );
 }

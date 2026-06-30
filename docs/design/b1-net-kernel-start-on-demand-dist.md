@@ -6,6 +6,31 @@ below were WRONG and corrected at implementation time -- see the addendum
 immediately after this paragraph; the backlog entry tracks the residual
 follow-ups (DRY extraction, boot-`-eval`-direct, `node/1` of pre-start pids).
 
+> **Update (boot-`-eval`-direct residual CLOSED):** a `net_kernel:start/1,2`
+> issued DIRECTLY from the synchronous boot-eval expression (`-eval`/`-s`/`-run`/
+> escript) -- where it traps the boot driver itself, before
+> `drive_scheduler_until_signal` exists -- no longer hangs. `BootExecutor` now
+> carries an optional `BootIdleHook` (`dreamvm-sched`,
+> `controllers/boot_executor.rs`); the non-daemon `dream erl` path
+> (`run_erl_shim_inner`) supplies a hook that, on each run-queue drain, drains the
+> `net_kernel:start` request queue and brings distribution up via
+> `bring_up_on_demand_dist` wrapped in `tokio::task::block_in_place` +
+> `handle.block_on` (the boot pump runs on the `runtime.block_on(run_node)`
+> thread, where a bare `handle.block_on` would runtime-panic; `block_in_place`
+> hands the worker back to the pool so the IO driver keeps ticking for the bounded
+> bring-up). The `OnDemandDist` is handed back through the shim chain into
+> `drive_scheduler_until_signal` so a non-halting `-noshell` node keeps
+> distribution alive (verified: an OTP peer pings the persistent DREAM node). The
+> on-demand bring-up now also honours the configured `-setcookie`/`ERL_COOKIE`/
+> `dream.toml` cookie (seeded into the cookie store before the shim runs;
+> `get_default_cookie_for` reads it from the scheduler's `Arc<VmRegistries>` on
+> the boot-pump thread, where the thread-current VM is unreliable) -- without it a
+> cookie-protected cross-node ping returned `pang`. New differential cases
+> `net_kernel_start_from_boot_eval_directly_matches_otp` and
+> `net_kernel_start_from_boot_eval_pings_otp_peer` (the latter pings a real OTP
+> peer). The daemon serve loop (`run_until_signal`) is byte-untouched; the hook is
+> inert (`None`) for in-process boots.
+
 > **Addendum (what actually landed vs the design):**
 > 1. **Wall 2 was NOT fully dissolved.** The design claimed `erlang:node/0`
 >    reads `VmRegistries.live_node` and that the daemon runs with `pid_gen` at
