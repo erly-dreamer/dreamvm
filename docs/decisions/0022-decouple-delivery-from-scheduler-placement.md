@@ -2,6 +2,17 @@
 
 ## Status
 
+Accepted (2026-06-30). Greenlit by Daniel as a v0.7 headline lever (R6
+scheduler scaling, co-equal with the JIT per ADR 0023). The build proceeds on
+the `perf/decoupled-delivery` branch per the `docs/perf/` branch-retention
+policy; it lands on `main` only when the validation DoD below holds (loom #1 +
+#6, the mnesia contended-txn reproducer green at S=2 AND S=4, the acceptance
+suite, and a criterion A/B showing no single-scheduler send-path regression).
+The placement-only bridge (`steal_enabled` default OFF) already holds
+correctness in the interim. Implementation plan:
+`docs/design/decoupled-delivery-plan.md`; lab notebook:
+`docs/perf/experiments/scheduler-decoupled-delivery.md`.
+
 Proposed (2026-06-29).
 
 ## Context
