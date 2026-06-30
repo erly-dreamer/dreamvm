@@ -643,17 +643,6 @@ remaining work items.
     scheduler)` extraction when a clean acceptance gate (liveview + multi-node
     Phoenix) is available to re-validate the daemon loop (the design's preferred
     variant).
-  - ~~**`net_kernel:start` from the boot `-eval` expression itself hangs.**~~
-    DONE: `BootExecutor` now takes an optional `BootIdleHook`; the non-daemon
-    `dream erl` boot path supplies a hook that, on each run-queue drain, drains the
-    `net_kernel:start` queue and brings dist up via `tokio::task::block_in_place` +
-    `handle.block_on` (the boot pump runs on the `runtime.block_on` thread, where a
-    bare `block_on` would runtime-panic). The `OnDemandDist` is handed back into
-    `drive_scheduler_until_signal` so a non-halting `-noshell` node stays
-    distributed; the on-demand bring-up now honours the configured
-    `-setcookie`/`ERL_COOKIE`/`dream.toml` cookie. Differential cases
-    `net_kernel_start_from_boot_eval_directly_matches_otp` +
-    `net_kernel_start_from_boot_eval_pings_otp_peer`. See the design doc update.
   (`dreamvm-bif-inet.md`, `dreamvm-cli.md`)
 - `meck`, `proper`, `triq` verification once `apply_fun` trap+resume
   + `code:load_binary/3` + `function_exported/3` land.
