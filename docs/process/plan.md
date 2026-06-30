@@ -60,20 +60,24 @@ counts as a win even with a null perf result.
 The two headline closers are **co-equal** (similar urgency, work in parallel):
 
 - **R6 scheduler scaling -- BUILD UNDERWAY on `perf/decoupled-delivery`.** ADR
-  0022 is ACCEPTED. Sub-chunks 1 + 2 are DONE on the branch (tested, not yet
-  wired): **(1)** the `Inbox` outer/inner split (`InboxProducer` +
-  `Inbox::ingest()`, the FIFO-sensitive core / plan Q1) -- isolation-tested AND
-  **loom-proven** (harness #1's 3 scenarios green; the riskiest unknown Q6
-  retired); **(2)** the sharded `pid -> Arc<InboxProducer>` `InboxDirectory`
-  (`dreamvm-process/src/inbox_directory.rs`, mirrors `MigrationOverride`;
-  standalone-tested). **Resume at sub-chunk 3 -- the live-path reroute**: wire the
-  directory (set at spawn/`install_migrated`, remove at exit, gated on N>1) +
-  reroute the cross-sched send arm (`table.rs:2119`, `drain.rs:944`) into the
-  producer + delete forward-on-miss, then loom #6 + the mnesia contended-txn
-  reproducer (S=2,4) + the acceptance suite + criterion A/B (no N=1 regression)
-  before merge to `main`. This sub-chunk carries the FIFO-critical live-path
-  change + the heavy validation DoD -- a focused multi-daemon/quiet-host session.
-  Plan: `docs/design/decoupled-delivery-plan.md`; logbook (on the branch):
+  0022 is ACCEPTED. Sub-chunks 1, 2, and **3 part A** are DONE on the branch
+  (all tested): **(1)** the `Inbox` outer/inner split (the FIFO-sensitive core /
+  plan Q1) -- isolation-tested AND **loom-proven** (harness #1's 3 scenarios
+  green; Q6 retired); **(2)** the sharded `InboxDirectory` (`pid ->
+  Arc<InboxProducer>`, mirrors `MigrationOverride`); **(3 part A)** the directory
+  POPULATION -- `ProcessTable` publishes resident producers at spawn/migrate +
+  scrubs at exit (gated on N>1; N=1 no-op), validated end-to-end (the directory
+  handle IS the resident process's own producer; staging through it reaches the
+  live inbox). Safe in isolation: nothing reads the directory yet, so zero
+  delivery/FIFO impact. **Resume at sub-chunk 3 part B -- the FIFO-critical send
+  reroute**: resolve the receiver's producer via the directory + stage directly +
+  poke `wake_home` (`table.rs:2119`, `drain.rs:944`), delete forward-on-miss,
+  then loom #6 + the mnesia contended-txn reproducer (S=2,4) + acceptance +
+  criterion A/B before merge. Part B changes LIVE N>1 delivery and its
+  correctness is a multi-daemon TIMING property (per-sender FIFO across
+  migration) -- a unit test cannot catch the race, so it is a focused
+  multi-daemon/quiet-host session. Plan:
+  `docs/design/decoupled-delivery-plan.md`; logbook (on the branch):
   `docs/perf/experiments/scheduler-decoupled-delivery.md`. Then
   [[experiments/scheduler-socket-pin]] builds on it.
 - **The type-specializing JIT (Tier 2)** -- the dispatch-ratio closer, unblocked
