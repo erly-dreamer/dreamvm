@@ -2462,22 +2462,45 @@ async fn run_node(
     // `-eval`/`-run`/`-s` workload that spawns independent compute children sees
     // them stolen onto idle siblings and SCALES. The siblings are returned ALIVE
     // and handed into the post-boot drive loop (a stolen long-lived process keeps
-    // running -- no process loss). On the distributed path (`config.node` set) the
-    // shim stays single-threaded: that path is served by `run_until_signal` at N=1
-    // (the DistInboxRouter N-shard fan-out is the documented follow-on), so scaling
-    // its shim would build siblings the serve loop cannot reuse. At N=1 it is
-    // byte-identical to a bare `run_erl_shim_flags` call.
-    let shim_scheduler_count = if config.node.is_none() {
-        resolve_scheduler_count(config.scheduler.scheduler_count)
+    // running -- no process loss). At N=1 it is byte-identical to a bare
+    // `run_erl_shim_flags` call.
+    //
+    // DIST-STARTUP ORDERING: the synchronous shim runs here ONLY on the
+    // NON-distributed path (`config.node.is_none()`). On the DISTRIBUTED path
+    // the `-eval`/`-s`/`-run` MFAs are DEFERRED and spawned concurrently with the
+    // serve loop AFTER distribution is brought up
+    // (`spawn_erl_shim_flags_concurrent`, just before `run_until_signal`).
+    //
+    // Why: OTP brings `net_kernel` up from `-name`/`-sname` as part of
+    // kernel-app start, BEFORE `init` runs any `-eval`/`-s`/`-run` MFA
+    // (`erts/preloaded/src/init.erl::do_boot/3` runs the boot script -- which
+    // starts the kernel app incl. net_kernel -- and only then `start_em/1` runs
+    // the shim entries). DREAM brings native distribution up in the block far
+    // below (qualify name -> `install_native_net_kernel_host` ->
+    // `seed_node_alive(true)` -> bind the dist listener). Running the shim HERE,
+    // before that block, makes an MFA observe `is_alive() = false`,
+    // `whereis(net_kernel) = undefined`, and `net_kernel:connect_node/1 =
+    // ignored` (the node is not alive and there is no serve loop to dial a
+    // peer) -- diverging from OTP. Deferring to the concurrent spawn matches OTP:
+    // by then net_kernel is registered, `is_alive()` is true, the listener is
+    // bound, and `run_until_signal` services the parked connect on its next
+    // iteration. (Mirrors the `-user` deferral landed for default-dist
+    // `peer:start_link` boot-concurrency.)
+    let (shim_exit, shim_siblings) = if config.node.is_none() {
+        let shim_scheduler_count = resolve_scheduler_count(config.scheduler.scheduler_count);
+        run_erl_shim_flags_scaled(
+            &mut scheduler,
+            &args,
+            effective_vm_args,
+            shim_scheduler_count,
+        )?
     } else {
-        1
+        // Distributed path: defer. No siblings here (the shim is single-threaded
+        // on this path -- served by `run_until_signal` at N=1), and no synchronous
+        // halt to surface (a halt/init:stop in a deferred MFA exits via the serve
+        // loop's HaltRequested branch).
+        (None, ShimSiblings::none())
     };
-    let (shim_exit, shim_siblings) = run_erl_shim_flags_scaled(
-        &mut scheduler,
-        &args,
-        effective_vm_args,
-        shim_scheduler_count,
-    )?;
     if let Some(exit_code) = shim_exit {
         // erlang:halt / init:stop was called during -eval/-s/-run dispatch.
         // Exit immediately without entering the idle/serve loop. This is the
@@ -2964,6 +2987,20 @@ async fn run_node(
     if let Some(user_mod) = custom_user_mod(&scheduler) {
         spawn_custom_user_process_concurrent(&mut scheduler, &user_mod)?;
     }
+
+    // DIST-STARTUP ORDERING: the deferred `-eval`/`-s`/`-run` shim MFAs. Spawn
+    // them NOW, to run concurrently with the serve loop below -- mirroring OTP's
+    // ordering (net_kernel up from `-name`/`-sname` BEFORE `init` runs the MFAs)
+    // and the `-user` deferral just above. Distribution is fully up by here:
+    // net_kernel is registered, `is_alive()` is seeded true, the dist listener is
+    // bound, the sync_nodes barrier has run, and the connected-peer node-pool
+    // snapshot has been pushed -- so an MFA's `net_kernel:connect_node/1` parks a
+    // connect request that the very next `run_until_signal` iteration dials, and
+    // `is_alive()` / `whereis(net_kernel)` answer as OTP does. A `halt()` /
+    // `init:stop` in an MFA surfaces as the serve loop's HaltRequested branch and
+    // exits the process with that code (the byte-identical synchronous-shim halt
+    // path on the non-distributed branch handles its own exit above).
+    spawn_erl_shim_flags_concurrent(&mut scheduler, &args, effective_vm_args)?;
 
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
     // then tear the node down cleanly (drop peer connections; EPMD is not
@@ -4209,8 +4246,22 @@ fn run_erl_shim_flags(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
 ) -> Result<Option<u8>, DaemonError> {
-    // Collect the ordered stream of -s / -run / -eval / -noshell flags from
-    // both sources (file first, then inline), preserving inter-flag order.
+    let s_entries = collect_shim_entries(args, effective_vm_args)?;
+    if s_entries.is_empty() {
+        return Ok(None);
+    }
+    run_erl_shim_inner(scheduler, &s_entries)
+}
+
+/// Collect the ordered stream of `-s` / `-run` / `-eval` / `-noshell` flags from
+/// both sources (vm.args file first, then inline `erl_flags`), preserving
+/// inter-flag order. Shared by the synchronous shim ([`run_erl_shim_flags`], the
+/// non-distributed path) and the concurrent spawn
+/// ([`spawn_erl_shim_flags_concurrent`], the distributed path).
+fn collect_shim_entries(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<Vec<(String, Vec<String>)>, DaemonError> {
     let mut s_entries: Vec<(String, Vec<String>)> = Vec::new(); // (kind, raw_args)
 
     if let Some(path) = effective_vm_args {
@@ -4230,11 +4281,7 @@ fn run_erl_shim_flags(
         }
     }
 
-    if s_entries.is_empty() {
-        return Ok(None);
-    }
-
-    run_erl_shim_inner(scheduler, &s_entries)
+    Ok(s_entries)
 }
 
 /// Execute the collected `-s`/`-run`/`-eval`/`-noshell` entries.
@@ -4268,106 +4315,26 @@ fn run_erl_shim_inner(
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use dreamvm_sched::{BootExecError, BootExecutor};
 
-    let mut instructions: Vec<BootInstruction> = Vec::new();
-
-    for (flag, raw_args) in entries {
-        match flag.as_str() {
-            "-noshell" => {
-                // No-op: already recorded in InitArgs; the daemon has no
-                // interactive shell to suppress. `init:get_argument(noshell)`
-                // answers `{ok, [[]]}` via the InitArgs the configure_init_args
-                // pass already stored.
-            }
-            "-eval" => {
-                // Dispatch as Apply(erl_eval, eval_str, [ExprBinary]).
-                //
-                // OTP reference: init.erl::start_it({eval, Bin}) calls
-                //   erl_scan:string(Str) + erl_parse:parse_exprs(Tokens)
-                //   -> erl_eval:exprs(Expr, erl_eval:new_bindings()).
-                //
-                // `erl_eval:eval_str/1` (stdlib, exported) does exactly this
-                // pipeline and is simpler to call from the boot executor than
-                // the three-step scan+parse+eval sequence init.erl uses
-                // internally (which would require building the AST in Rust).
-                //
-                // Requires `erl_eval.beam` (stdlib) on the auto-load code path.
-                // If stdlib is absent, the apply fails loudly via boot_failed.
-                //
-                // The expression string is joined from the raw_args tokens
-                // (OTP's fold_eval_args accumulates multiple -eval tokens into
-                // one expression; the parser has already done this for us via
-                // the vm_args/erl_flags parse above, so each entry here carries
-                // the full expression for one -eval flag).
-                //
-                // The trailing terminator is OPTIONAL in OTP: a period-less
-                // `-eval 'io:format("ok~n"), halt(0)'` runs and exits 0.
-                // `init.erl::start_it({eval, Bin})` scans the expression and,
-                // when the token stream does not already end in a `dot` token,
-                // appends one (`[{dot,_}|_] -> Ts; TsR -> reverse([{dot,..}|TsR])`)
-                // before `erl_parse:parse_exprs`. `erl_eval:eval_str/1` does NOT
-                // do this -- it requires the form to already terminate in a dot
-                // and otherwise raises `*** Incomplete form (missing .<cr>?)`.
-                // Bridge the gap exactly the way OTP does: append a `.`
-                // terminator when the expression does not already end in one.
-                // Trim trailing whitespace first so an already-terminated
-                // `expr. ` is not turned into `expr. .` (two dot tokens, which
-                // `parse_exprs` rejects); for a real expression a trimmed string
-                // ending in `.` is always the end-of-form dot token.
-                //
-                // The dot must be followed by whitespace (or EOF) for the
-                // scanner to close the form, so a trailing newline is appended
-                // after it -- harmless when the expression already ended in
-                // `. ` / `.\n`.
-                let mut expr = raw_args.join(" ");
-                if !expr.trim_end().ends_with('.') {
-                    expr.push('.');
-                }
-                if !expr.ends_with('\n') {
-                    expr.push('\n');
-                }
-                let expr_atom =
-                    erly_symbols::Atom::from_utf8(b"erl_eval").expect("erl_eval atom is ascii");
-                let eval_str_atom =
-                    erly_symbols::Atom::from_utf8(b"eval_str").expect("eval_str atom is ascii");
-                instructions.push(BootInstruction::Apply(ApplyEntry {
-                    module: expr_atom,
-                    function: eval_str_atom,
-                    args: vec![erly_etf::Term::Binary(expr.into_bytes())],
-                }));
-            }
-            "-s" => {
-                // -s M [F [A1 A2 ...]] -- M:F(ArgsAsList)
-                // OTP: init.erl run_args_to_mfa / bs2as -> atoms.
-                // With zero args: -s M -> M:start([])
-                // With one arg:   -s M F -> M:F([])
-                // With 2+ args:   -s M F A1 A2 -> M:F([[A1, A2]])
-                let (module, function, args_term) = s_flag_to_mfa(raw_args);
-                instructions.push(BootInstruction::Apply(ApplyEntry {
-                    module,
-                    function,
-                    args: args_term,
-                }));
-            }
-            "-run" => {
-                // -run M [F [A1 A2 ...]] -- M:F(A1, A2, ...)
-                // OTP: init.erl run_args_to_mfa / bs2ss -> binary strings.
-                // With zero args: -run M -> M:start()
-                // With one arg:   -run M F -> M:F()
-                // With 2+ args:   -run M F A1 A2 -> M:F([A1, A2]) as binaries
-                let (module, function, args_term) = run_flag_to_mfa(raw_args);
-                instructions.push(BootInstruction::Apply(ApplyEntry {
-                    module,
-                    function,
-                    args: args_term,
-                }));
-            }
-            _ => {}
-        }
-    }
-
-    if instructions.is_empty() {
+    let mfas = shim_entries_to_mfas(entries);
+    if mfas.is_empty() {
         return Ok(None);
     }
+
+    // Each entry is dispatched as a synchronous `Apply(M, F, Args)` on the boot
+    // driver process: the driver runs them in source order, inline, exactly as
+    // OTP's `init:start_em/1` evaluates each shim entry to completion before the
+    // next. (The distributed path uses `spawn_erl_shim_flags_concurrent` instead,
+    // which wraps each in `erlang:spawn/3` so the serve loop drives them.)
+    let instructions: Vec<BootInstruction> = mfas
+        .into_iter()
+        .map(|(module, function, args)| {
+            BootInstruction::Apply(ApplyEntry {
+                module,
+                function,
+                args,
+            })
+        })
+        .collect();
 
     let script = BootScript {
         name: "erl_shim_flags".into(),
@@ -4419,6 +4386,222 @@ fn run_erl_shim_inner(
         }
         Err(e) => Err(DaemonError::load(format!("erl shim flag: {e}"))),
     }
+}
+
+/// Convert the collected `-s`/`-run`/`-eval`/`-noshell` entries into the ordered
+/// `(module, function, args)` MFAs they dispatch. `-noshell` produces nothing
+/// (it is a flag, not an MFA). Shared by the synchronous shim
+/// ([`run_erl_shim_inner`], which wraps each in `Apply(M, F, Args)`) and the
+/// concurrent spawn ([`spawn_erl_shim_flags_concurrent`], which wraps each in
+/// `erlang:spawn(M, F, Args)`), so the `-eval` dot-terminator handling and the
+/// `-s`/`-run` argument shaping live in one place.
+fn shim_entries_to_mfas(
+    entries: &[(String, Vec<String>)],
+) -> Vec<(erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>)> {
+    let mut mfas = Vec::new();
+
+    for (flag, raw_args) in entries {
+        match flag.as_str() {
+            "-noshell" => {
+                // No-op: already recorded in InitArgs; the daemon has no
+                // interactive shell to suppress. `init:get_argument(noshell)`
+                // answers `{ok, [[]]}` via the InitArgs the configure_init_args
+                // pass already stored.
+            }
+            "-eval" => {
+                // Dispatch as `erl_eval:eval_str(ExprBinary)`.
+                //
+                // OTP reference: init.erl::start_it({eval, Bin}) calls
+                //   erl_scan:string(Str) + erl_parse:parse_exprs(Tokens)
+                //   -> erl_eval:exprs(Expr, erl_eval:new_bindings()).
+                //
+                // `erl_eval:eval_str/1` (stdlib, exported) does exactly this
+                // pipeline and is simpler to call than the three-step
+                // scan+parse+eval sequence init.erl uses internally (which would
+                // require building the AST in Rust).
+                //
+                // Requires `erl_eval.beam` (stdlib) on the auto-load code path.
+                // If stdlib is absent, the apply fails loudly via boot_failed.
+                //
+                // The expression string is joined from the raw_args tokens
+                // (OTP's fold_eval_args accumulates multiple -eval tokens into
+                // one expression; the parser has already done this for us via
+                // the vm_args/erl_flags parse, so each entry here carries the
+                // full expression for one -eval flag).
+                //
+                // The trailing terminator is OPTIONAL in OTP: a period-less
+                // `-eval 'io:format("ok~n"), halt(0)'` runs and exits 0.
+                // `init.erl::start_it({eval, Bin})` scans the expression and,
+                // when the token stream does not already end in a `dot` token,
+                // appends one (`[{dot,_}|_] -> Ts; TsR -> reverse([{dot,..}|TsR])`)
+                // before `erl_parse:parse_exprs`. `erl_eval:eval_str/1` does NOT
+                // do this -- it requires the form to already terminate in a dot
+                // and otherwise raises `*** Incomplete form (missing .<cr>?)`.
+                // Bridge the gap exactly the way OTP does: append a `.`
+                // terminator when the expression does not already end in one.
+                // Trim trailing whitespace first so an already-terminated
+                // `expr. ` is not turned into `expr. .` (two dot tokens, which
+                // `parse_exprs` rejects); for a real expression a trimmed string
+                // ending in `.` is always the end-of-form dot token.
+                //
+                // The dot must be followed by whitespace (or EOF) for the
+                // scanner to close the form, so a trailing newline is appended
+                // after it -- harmless when the expression already ended in
+                // `. ` / `.\n`.
+                let mut expr = raw_args.join(" ");
+                if !expr.trim_end().ends_with('.') {
+                    expr.push('.');
+                }
+                if !expr.ends_with('\n') {
+                    expr.push('\n');
+                }
+                let expr_atom =
+                    erly_symbols::Atom::from_utf8(b"erl_eval").expect("erl_eval atom is ascii");
+                let eval_str_atom =
+                    erly_symbols::Atom::from_utf8(b"eval_str").expect("eval_str atom is ascii");
+                mfas.push((
+                    expr_atom,
+                    eval_str_atom,
+                    vec![erly_etf::Term::Binary(expr.into_bytes())],
+                ));
+            }
+            "-s" => {
+                // -s M [F [A1 A2 ...]] -- M:F(ArgsAsList)
+                // OTP: init.erl run_args_to_mfa / bs2as -> atoms.
+                // With zero args: -s M -> M:start([])
+                // With one arg:   -s M F -> M:F([])
+                // With 2+ args:   -s M F A1 A2 -> M:F([[A1, A2]])
+                mfas.push(s_flag_to_mfa(raw_args));
+            }
+            "-run" => {
+                // -run M [F [A1 A2 ...]] -- M:F(A1, A2, ...)
+                // OTP: init.erl run_args_to_mfa / bs2ss -> binary strings.
+                // With zero args: -run M -> M:start()
+                // With one arg:   -run M F -> M:F()
+                // With 2+ args:   -run M F A1 A2 -> M:F([A1, A2]) as binaries
+                mfas.push(run_flag_to_mfa(raw_args));
+            }
+            _ => {}
+        }
+    }
+
+    mfas
+}
+
+/// Spawn the deferred `-eval`/`-s`/`-run` shim MFAs on the DISTRIBUTED path, to
+/// run CONCURRENTLY with the daemon serve loop (`run_until_signal`).
+///
+/// # Why concurrent, and why deferred to here
+///
+/// OTP brings `net_kernel` up from `-name`/`-sname` as part of kernel-app start,
+/// BEFORE `init` runs any `-eval`/`-s`/`-run` MFA
+/// (`erts/preloaded/src/init.erl::do_boot/3` runs the boot script, then
+/// `start_em/1` runs the shim entries). DREAM brings native distribution up in
+/// `run_node`'s dist block (qualify name -> `install_native_net_kernel_host` ->
+/// `seed_node_alive(true)` -> bind the dist listener -> `wait_sync_nodes`); the
+/// synchronous shim ([`run_erl_shim_flags`]) runs only on the non-distributed
+/// path. On the distributed path the MFAs are dispatched HERE -- after that whole
+/// block -- so an MFA observes `is_alive() = true`, `whereis(net_kernel) =/=
+/// undefined`, and a `net_kernel:connect_node/1` that actually dials (the serve
+/// loop services the parked connect), matching OTP.
+///
+/// Each entry is wrapped in `erlang:spawn(M, F, Args)`: the boot driver issues
+/// the spawns inline (each returns a pid immediately) and exits, leaving the MFA
+/// processes runnable for the immediately-following `run_until_signal` to drive
+/// -- the same indirection [`spawn_custom_user_process_concurrent`] uses for the
+/// `-user` process. The spawned MFA inherits the boot driver's group leader
+/// (`user`, set by the BootExecutor), so an `io:format` in the MFA reaches
+/// stdout exactly as the synchronous path. A `halt()`/`init:stop` in an MFA
+/// surfaces as `run_until_signal`'s `HaltRequested` branch and exits the process.
+///
+/// # Ordering caveat
+///
+/// The synchronous shim runs entries strictly in sequence (each to completion
+/// before the next), matching `init:start_em/1`. The concurrent spawn STARTS
+/// the entries in source order but lets them run concurrently under the serve
+/// loop -- byte-identical for the single-entry case (the realistic distributed
+/// invocation: one `-eval` probe, an Elixir release's `-run`/`-s`, a `-remsh`),
+/// and a benign reordering only when multiple shim entries with inter-entry
+/// side-effect dependencies are supplied to a single distributed node.
+fn spawn_erl_shim_flags_concurrent(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use dreamvm_sched::BootExecutor;
+    use erly_symbols::Atom;
+
+    let entries = collect_shim_entries(args, effective_vm_args)?;
+    let mfas = shim_entries_to_mfas(&entries);
+    if mfas.is_empty() {
+        return Ok(());
+    }
+
+    // Wrap each MFA in `erlang:spawn(erlang, apply, [M, F, ArgList])`. The boot
+    // driver runs the spawns inline and returns; the spawned processes are driven
+    // by the serve loop.
+    //
+    // The `erlang:apply/3` indirection is load-bearing: it makes the spawned
+    // process ENTER through `apply(M, F, Args)` -- exactly how `dreamvm_boot_driver`
+    // invokes a synchronous shim entry (`apply(Mod, Fun, Args)`). The interp's
+    // call-dispatch intercepts (`dispatch_init` for `init:stop/0,1` and
+    // `init:reboot/0`, and the other module intercepts) fire only on the
+    // call/`apply` dispatch path. A bare `erlang:spawn(M, F, Args)` would enter
+    // `M:F`'s bytecode at its entry point, BYPASSING those intercepts -- so a
+    // `-s init stop` (spawned as `init:stop/0`) would run the real preloaded
+    // `init.erl` body, send `{stop,stop}` to a non-existent `init` process, return
+    // `ok`, and NEVER arm the halt -- wedging the node. Routing through
+    // `erlang:apply/3` recovers the intercept (`init:stop` arms the halt, which
+    // `run_until_signal` surfaces at quiescence) and keeps the eval/-s/-run paths
+    // byte-identical to the synchronous boot-driver dispatch.
+    let spawn_atom = Atom::from_utf8(b"spawn").expect("spawn atom is ascii");
+    let erlang_atom = Atom::from_utf8(b"erlang").expect("erlang atom is ascii");
+    let apply_atom = Atom::from_utf8(b"apply").expect("apply atom is ascii");
+    let instructions: Vec<BootInstruction> = mfas
+        .into_iter()
+        .map(|(module, function, args_term)| {
+            // The MFA's own argument list as a proper list term.
+            let arg_list = erly_etf::Term::List {
+                elements: args_term,
+                tail: Box::new(erly_etf::Term::Nil),
+            };
+            // `[M, F, ArgList]` -- the argument list to `erlang:apply/3`.
+            let apply_args = erly_etf::Term::List {
+                elements: vec![
+                    erly_etf::Term::Atom(module),
+                    erly_etf::Term::Atom(function),
+                    arg_list,
+                ],
+                tail: Box::new(erly_etf::Term::Nil),
+            };
+            // erlang:spawn(erlang, apply, [M, F, ArgList]).
+            BootInstruction::Apply(ApplyEntry {
+                module: erlang_atom.clone(),
+                function: spawn_atom.clone(),
+                args: vec![
+                    erly_etf::Term::Atom(erlang_atom.clone()),
+                    erly_etf::Term::Atom(apply_atom.clone()),
+                    apply_args,
+                ],
+            })
+        })
+        .collect();
+
+    let script = BootScript {
+        name: "erl_shim_flags_spawn".into(),
+        version: "1.0".into(),
+        instructions,
+    };
+
+    BootExecutor::new(scheduler)
+        .run(&script)
+        .map_err(|e| DaemonError::load(format!("erl shim flag spawn: {e}")))?;
+
+    daemon_note!(
+        "dreamvm daemon: erl-shim flags (-eval/-s/-run) spawned concurrent with dist serve loop"
+    );
+    Ok(())
 }
 
 /// Build the OTP-faithful MFA for a `-s M [F [A1 A2...]]` entry.
