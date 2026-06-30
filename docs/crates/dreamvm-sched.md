@@ -12,13 +12,19 @@ OTP-truth flip; the daemon spawns `+S` threads, default 1 -- multi-scheduler
 runtime COMPLETE)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
-## Gate-2 parallelism -- R6 scaling (DEFERRED behind functional parity)
+## R6 parallel scaling -- v0.7 headline (co-equal with the JIT)
 
-> Owner-doc note for the scheduling half of the v0.6 Gate-2 perf story.
-> See `docs/crates/dreamvm-interp.md` ("Gate-2 dispatch performance") for
-> the dominant per-thread dispatch cliff, and
-> `docs/process/design-review-2026-06-15.md` #2. De-prioritised until the
-> functional-parity backlog is clear.
+> **v0.7 UPDATE.** This is now an ACTIVE v0.7 headline lever (ADR 0023),
+> co-equal with the JIT -- no longer deferred behind parity (v0.6 shipped).
+> And it is BOUNDED, not the multi-quarter reactor rebuild it was once filed
+> as: the 2026-06-30 research found the flat-`+S` root is two redistribution
+> mechanisms switched OFF by one migration-FIFO defect, plus an
+> over-conservative socket pin -- the "deep socket-resource migration" is
+> largely already done (shared tokio runtime + residency-drain). The lever
+> seeds: `docs/perf/experiments/scheduler-decoupled-delivery.md` (the ~3-6 day
+> steal re-enabler, ADR 0022) then `scheduler-socket-pin.md`. The per-thread
+> dispatch cliff (the orthogonal closer) is `docs/crates/dreamvm-interp.md` +
+> `docs/perf/experiments/jit-tier2.md`.
 
 DREAM currently does NOT scale with cores on the serving workload: BEAM
 spawn is local (child runs on the spawning scheduler) and inbound
@@ -851,10 +857,11 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
 #### Deferred (with engineering reason)
 
 - **Multi-pool scheduling (ThroughputPolicy, CooperativePolicy,
-  OsThreadPolicy).** v0.6-IN -- **this is the v0.6 performance-parity
-  gate**. Multi-scheduler execution is required for comparable-or-better
-  perf vs C BEAM on multi-core. Engineering reason: monomorphizing a
-  second pool before a second consumer exists produces dead generic code.
+  OsThreadPolicy).** **v0.7 -- part of the R6 parallel-scaling headline**
+  (see the "R6 parallel scaling" section above + the lever seeds in
+  `docs/perf/`). Multi-scheduler execution is required for parity-or-better
+  perf vs C BEAM on multi-core (ADR 0023). Engineering reason: monomorphizing
+  a second pool before a second consumer exists produces dead generic code.
   The `Pool<P>` generic is infrastructure-ready; the concrete
   instantiations wait for forcing consumers. `Pool<ThroughputPolicy>`
   lands when the performance bar requires it.

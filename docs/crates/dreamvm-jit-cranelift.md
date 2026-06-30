@@ -1,7 +1,7 @@
 # dreamvm-jit-cranelift
 
 Status: ready
-Milestone: v0.4 (C1); v0.6-CONTINGENT (perf bar -- Tier 2 type specialisation)
+Milestone: v0.4 (C1); **v0.7 -- Tier 2 type specialisation is the dispatch keystone** (ADR 0023)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -12,9 +12,14 @@ non-specialised, dynamically typed, shim-based dispatch. No guard-tree
 or type-specialisation at Tier 1.
 
 Tier 2 (type-guarded, polymorphic inline caches, consuming
-`dreamvm-types`) is v0.6-CONTINGENT (perf bar) -- it lands when Tier 1
-measurements demonstrate >=20% improvement on a realistic workload per
-ADR 0009.
+`dreamvm-types`) is the **v0.7 dispatch keystone**. ADR 0017 deferred it
+behind narrow-`Term`; that precondition is now MET (the `Term` flip
+shipped), and the post-N3 re-measurement (the 2026-06-30 application-
+latency run) puts the real-app classes at a coherent 2.9-3.9x dispatch
+floor -- in template-JIT reach, the first time the ADR-0018 trigger
+actually closes for a real workload. It still ships behind the
+`unsafe-jit` feature with ADR-0009 >=20%-criterion evidence. Full lever
+seed + sub-chunks: `docs/perf/experiments/jit-tier2.md`.
 
 ## Scope (v0.4 deliverable -- shipped)
 
@@ -97,12 +102,12 @@ exercised and correct without the feature gate.
   to Tier 2 or a dedicated v0.4 follow-on pass.
 - **`unsafe-jit` CI enablement.** Requires criterion benchmark evidence
   (>=20% improvement on a realistic workload) per ADR 0009. Benchmark
-  infrastructure is in place; evidence collection deferred to CI integration.
-  v0.6-CONTINGENT (perf bar).
+  infrastructure is in place; evidence collection lands with Tier 2. v0.7.
 - **Tier 2 type specialisation.** Type-guarded code paths with
-  `dreamvm-types`. v0.6-CONTINGENT (perf bar).
+  `dreamvm-types`. The v0.7 dispatch keystone (see the milestone line +
+  "Current state -> Gate-2" above; seed `docs/perf/experiments/jit-tier2.md`).
 
-### Deferred: JIT reduction accounting (v0.6-IN -- correctness gap for backward-branch loops)
+### Deferred: JIT reduction accounting (v0.7 -- correctness gap for backward-branch loops)
 
 The JIT does not decrement a reduction budget while executing compiled code,
 and the BIF dispatch shims do not charge per-BIF cost. This is deliberate and
@@ -137,10 +142,10 @@ What is deferred, concretely:
   reductions without a process pointer. Wiring a `cost`-returning dispatch path
   is part of the same sub-project.
 
-v0.6-IN classification: the backward-branch case (a JIT'd function with a
-backward conditional branch can spin without ever yielding, because the loop
-never decrements reductions) is a **correctness issue** even at Tier 1 -- not
-just a fairness concern -- once non-leaf functions are JIT'd. Leaf functions
+Classification (v0.7, with the JIT): the backward-branch case (a JIT'd function
+with a backward conditional branch can spin without ever yielding, because the
+loop never decrements reductions) is a **correctness issue** even at Tier 1 --
+not just a fairness concern -- once non-leaf functions are JIT'd. Leaf functions
 that return fast are not a concern; but any function with a loop body must
 decrement and check the reduction budget. This wiring lands as part of the K3
 reduction-accounting sub-project, sequenced so the interpreter, BIF, and JIT
@@ -325,23 +330,23 @@ design hooks for when (if) it triggers.
 
 ## Current state -> Gate-2 (sequenced path, honest)
 
-This section is the pickup map for the next agent. **Read it with the
-trigger above: the JIT is NOT the current Gate-2 lever and is not on the
-critical path.** ADR 0017 + 0018 adjudicate that the measured perf gap
-(sieve/fib/ring/gen_server still fail 1.5x post-substrate) is rooted in
-interpreter-side cost (dispatch mechanism: switch-over-592-variant-enum
-vs OTP's computed-goto threaded code; per-instruction dispatch; X-reg
-footprint) -- a layer **below** the JIT. C BEAM's own JIT (BeamAsm) is a
-~2x template JIT; DREAM's residual after the substrate wins is far larger
-than 2x and dispatch-shaped, so the interpreter dispatch levers
-(instruction encoding / superinstructions, IR instruction-count
-reduction, switch->threaded dispatch) come **first**. Tier 2 arms only
-after those are exhausted AND a workload's residual is both
-dispatch-attributable and within the ~2x-4x a template JIT can plausibly
-close. As of this writing fib's ~61x is not.
+This section is the pickup map for the next agent. **v0.7 UPDATE: the JIT
+IS now the dispatch keystone** -- the conditions ADR 0017/0018 set have
+been met. narrow-`Term` shipped (the precondition), and the interpreter
+dispatch levers are exhausted: superinstructions were measured + reverted
+(regressed fib), switch->threaded measured a regression, move-elim closed
+(see `docs/perf/experiments/dispatch-levers.md`). The post-N3 re-measure
+(2026-06-30) puts the real-application classes at a coherent 2.9-3.9x
+dispatch floor -- dispatch-attributable AND within the ~2-4x a template
+JIT can close, so the ADR-0018 trigger closes for a real workload for the
+first time. **fib (~45-61x near-pure dispatch) stays the documented floor
+-- report-only, never a gate; Tier 2 targets the app classes, not fib.**
+The lever seed + the full A/B target is `docs/perf/experiments/jit-tier2.md`.
+The readiness-frontier work below is what makes the JIT a viable execution
+path the day a chunk lands.
 
-Given that, the JIT's own readiness frontier -- the work that makes it a
-*viable* execution path the day the trigger fires -- is, in order:
+The JIT's readiness frontier -- the work that makes it a *viable*
+execution path -- is, in order:
 
 1. **Widen the leaf-function opcode set (in progress).** This is where the
    single-operand type-test cohort (`IsPid`/`IsList`/`IsNil`/

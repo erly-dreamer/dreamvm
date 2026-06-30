@@ -6,15 +6,18 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## Gate-2 dispatch performance -- current state + path to parity (canonical home)
 
-> **Priority: DEFERRED behind functional parity.** This is the owner-doc
-> home for the v0.6 Gate-2 perf story (the dispatch loop lives here). Per
-> ADR 0018 + `docs/process/design-review-2026-06-15.md`, the remaining
-> perf drift is NOT a v0.6-blocking engineering task -- it is de-prioritised
-> until the functional-parity (Gate-1) backlog is clear. The bar is
-> reframed (below), and the path to closing the residual *eventually* is
-> documented here + in `dreamvm-jit-cranelift.md` + `dreamvm-sched.md` so a
-> future perf push has a clear map. Do not nibble these levers ahead of
-> parity work.
+> **v0.7 UPDATE: this is now active.** v0.6 shipped; perf is the v0.7
+> program (ADR 0023, parity-or-best-safe-Rust). This is the owner-doc home
+> for the dispatch loop. The key v0.7 conclusion: the **interpreter-side
+> dispatch levers are EXHAUSTED** (superinstructions measured + reverted,
+> switch->threaded a measured regression, move-elim closed, operand
+> pre-resolution done -- see `docs/perf/experiments/dispatch-levers.md` +
+> `docs/design/threaded-dispatch-feasibility.md`). So the dispatch closer is
+> NOT a further interpreter lever -- it is the **type-specializing JIT**
+> (`dreamvm-jit-cranelift.md` + `docs/perf/experiments/jit-tier2.md`), now
+> unblocked (narrow-`Term` shipped) and armed for the real-app classes. The
+> parallel-scaling half is `dreamvm-sched.md` (R6). The gap analysis below
+> remains the canonical record of WHY the interpreter cannot close it alone.
 
 **The gap.** On throughput-bound / compute work DREAM runs ~26x C BEAM
 per thread (saturation), ~46x on fib (near-pure dispatch), ~10-14x sieve,
