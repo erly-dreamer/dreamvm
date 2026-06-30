@@ -221,6 +221,41 @@ pub struct ExtFunc {
 }
 
 // ---------------------------------------------------------------------------
+// MakeFun3Args
+// ---------------------------------------------------------------------------
+
+/// The boxed payload of [`Instruction::MakeFun3`].
+///
+/// Closure construction carries the most metadata of any opcode -- two
+/// `AtomIndex` (24B each) plus the captured-environment `Vec` -- which made the
+/// inline variant 96B and set the width of the entire `Instruction` enum. It is
+/// also a COLD opcode (a `fun` expression, not a hot-loop instruction), so the
+/// payload lives behind a `Box`: the variant shrinks to a pointer and every
+/// other instruction gets denser, at the cost of one indirection on the rare
+/// `make_fun3` dispatch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MakeFun3Args {
+    /// The defining module atom index.
+    pub module: AtomIndex,
+    /// The compiler-generated function name atom index.
+    pub function: AtomIndex,
+    /// The fun's arity (arguments visible to the caller, not counting env).
+    pub arity: u32,
+    /// Entry label in the module's `label_offsets` table.
+    pub fun_label: u32,
+    /// Number of free variables to capture.
+    pub num_free: u32,
+    /// Destination register for the resulting closure.
+    pub dst: Register,
+    /// Operands for the captured environment (length == `num_free`).
+    pub env: Vec<Operand>,
+    /// FunT index (mirrors `ErlFunEntry.index`).
+    pub index: u32,
+    /// Compiler uniqueness tag (`OldUniq`).
+    pub old_uniq: u32,
+}
+
+// ---------------------------------------------------------------------------
 // Instruction
 // ---------------------------------------------------------------------------
 
@@ -1275,26 +1310,14 @@ pub enum Instruction {
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `i_make_fun3`.
     /// Semantics: allocate `ErlFunThing` with `num_free` env slots from X[0..].
-    MakeFun3 {
-        /// The defining module atom index.
-        module: AtomIndex,
-        /// The compiler-generated function name atom index.
-        function: AtomIndex,
-        /// The fun's arity (arguments visible to the caller, not counting env).
-        arity: u32,
-        /// Entry label in the module's `label_offsets` table.
-        fun_label: u32,
-        /// Number of free variables to capture.
-        num_free: u32,
-        /// Destination register for the resulting closure.
-        dst: Register,
-        /// Operands for the captured environment (length == `num_free`).
-        env: Vec<Operand>,
-        /// FunT index (mirrors `ErlFunEntry.index`).
-        index: u32,
-        /// Compiler uniqueness tag (`OldUniq`).
-        old_uniq: u32,
-    },
+    ///
+    /// BOXED payload ([`MakeFun3Args`]): closure construction is RARE, but its
+    /// two `AtomIndex` (24B each) + env `Vec` made this the single 96B variant
+    /// that set `size_of::<Instruction>()` for the whole 592-variant enum. Boxing
+    /// the cold giant shrinks every instruction toward the common case (denser
+    /// instruction arrays -> better dispatch I-cache; the `Boxed`-shrink template
+    /// applied to the IR -- see `docs/perf/investigate-later.md`).
+    MakeFun3(Box<MakeFun3Args>),
 
     /// `call_fun {arity}` -- call the fun in X[arity] with X[0..arity-1] as args.
     ///
@@ -2953,20 +2976,13 @@ impl DreamModule {
             let mut map: std::collections::HashMap<(u32, u32), (AtomIndex, u32)> =
                 std::collections::HashMap::new();
             for instr in &self.instructions {
-                if let Instruction::MakeFun3 {
-                    function,
-                    arity: lambda_arity,
-                    fun_label,
-                    index: lambda_index,
-                    ..
-                } = instr
-                {
+                if let Instruction::MakeFun3(args) = instr {
                     // First-wins: a module never emits two `MakeFun3` for the
                     // same `(index, arity)` lambda, so insertion order is
                     // immaterial; `or_insert` keeps the map build allocation-
                     // free of overwrites.
-                    map.entry((*lambda_index, *lambda_arity))
-                        .or_insert_with(|| (function.clone(), *fun_label));
+                    map.entry((args.index, args.arity))
+                        .or_insert_with(|| (args.function.clone(), args.fun_label));
                 }
             }
             map
@@ -3522,5 +3538,32 @@ mod tests {
         assert_eq!(built.get(&Label(1)), Some(&0));
         assert_eq!(built.get(&Label(4)), Some(&99));
         assert_eq!(built.get(&Label(2)), None);
+    }
+}
+
+#[cfg(test)]
+mod instruction_size {
+    use super::*;
+
+    /// Every loaded module is a `Vec<Instruction>`, walked on the hot dispatch
+    /// path, so `size_of::<Instruction>()` is the per-opcode cache footprint:
+    /// the enum is the max over 592 variants, so one fat COLD variant taxes the
+    /// density of the whole stream. `MakeFun3` (a `fun` expression: two
+    /// `AtomIndex` at 24B each + an env `Vec`) was that variant at 96B; boxing
+    /// its payload dropped the enum to 72B. The next tier is the hot
+    /// `ExtFunc`-bearing `CallExt`/`CallExtOnly` (an external call target;
+    /// boxing those would add an indirection on the HOT call path -- left
+    /// inline). This guard fails if a new or grown variant re-inflates the
+    /// enum: box the cold giant rather than taxing every instruction. See arc A
+    /// / the Instruction-width note in `docs/perf/investigate-later.md`.
+    #[test]
+    fn instruction_stays_dense() {
+        let size = std::mem::size_of::<Instruction>();
+        assert!(
+            size <= 72,
+            "size_of::<Instruction>() = {size} > 72: a variant re-inflated the \
+             per-opcode dispatch footprint. Box the cold giant (cf. MakeFun3) \
+             rather than widening every instruction in the stream."
+        );
     }
 }

@@ -1524,7 +1524,7 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::Wait { .. } => Some("Wait"),
         Instruction::WaitTimeout { .. } => Some("WaitTimeout"),
         Instruction::Timeout => Some("Timeout"),
-        Instruction::MakeFun3 { .. } => Some("MakeFun3"),
+        Instruction::MakeFun3(..) => Some("MakeFun3"),
         Instruction::CallFun { .. } => Some("CallFun"),
         Instruction::CallFun2 { .. } => Some("CallFun2"),
         Instruction::CallFunLast { .. } => Some("CallFunLast"),

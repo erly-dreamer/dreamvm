@@ -10359,18 +10359,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::Raise { reason, .. } => self.op_raise(reason, module),
 
-            Instruction::MakeFun3 {
-                module: mod_idx,
-                function: fun_idx,
-                arity,
-                fun_label,
-                num_free,
-                dst,
-                env,
-                index,
-                old_uniq,
-            } => self.op_make_fun3(
-                mod_idx, fun_idx, arity, fun_label, num_free, dst, env, index, old_uniq, module,
+            Instruction::MakeFun3(args) => self.op_make_fun3(
+                &args.module,
+                &args.function,
+                &args.arity,
+                &args.fun_label,
+                &args.num_free,
+                &args.dst,
+                &args.env,
+                &args.index,
+                &args.old_uniq,
+                module,
             ),
 
             Instruction::CallFun { arity } => self.op_call_fun(arity, module),
@@ -25203,7 +25202,7 @@ mod tests {
         let bif_table = BifTable::new();
         // make_fun3 -> X[900], 0 free vars; then Return (returns X[0]).
         let module = minimal_module(vec![
-            Instruction::MakeFun3 {
+            Instruction::MakeFun3(Box::new(dreamvm_ir::MakeFun3Args {
                 module: test_atom.clone(),
                 function: test_atom.clone(),
                 arity: 0,
@@ -25213,7 +25212,7 @@ mod tests {
                 env: Vec::new(),
                 index: 0,
                 old_uniq: 0,
-            },
+            })),
             Instruction::Return,
         ]);
         let mut process = make_process();

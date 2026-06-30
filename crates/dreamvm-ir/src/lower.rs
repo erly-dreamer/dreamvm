@@ -11,8 +11,8 @@ use erly_symbols::Atom;
 
 use crate::{
     AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
-    FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap, ModuleMetadata, Operand,
-    Register, term_nil,
+    FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap, MakeFun3Args, ModuleMetadata,
+    Operand, Register, term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -1896,7 +1896,7 @@ fn lower_instruction_into(
             // is internally consistent and the interpreter does not need to
             // re-subtract num_free when creating the FunClosure.
             let callable_arity = lambda.arity.saturating_sub(lambda.num_free);
-            out.push(Instruction::MakeFun3 {
+            out.push(Instruction::MakeFun3(Box::new(MakeFun3Args {
                 module: module_idx,
                 function: function_idx,
                 arity: callable_arity,
@@ -1906,7 +1906,7 @@ fn lower_instruction_into(
                 env,
                 index: lambda.index,
                 old_uniq: lambda.old_uniq,
-            });
+            })));
         }
 
         // ------------------------------------------------------------------

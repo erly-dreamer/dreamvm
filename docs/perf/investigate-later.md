@@ -12,11 +12,6 @@ allocation, ETS keyed-select).
 Promote a candidate to `experiments/<lever>.md` + a `perf/<lever>` branch when we
 decide to scope it. Nothing here is off the table, including the large arcs.
 
-> **Several entries below have since LANDED on a `perf/*` branch (not yet merged
-> to `main`).** Each such entry is tagged inline `[LANDED on perf/<branch>]`; the
-> `main`-side index of what is done-but-unmerged is [`branches.md`](branches.md).
-> An untagged entry is still genuinely open.
-
 ## The biggest arcs (highest ceiling, multiple lanes converged)
 
 ### A. Intra-process boxed-term cost -- atomic refcount + per-term malloc + double-alloc tuples
@@ -45,13 +40,11 @@ tuple/map/record/atom-heavy code, i.e. almost all real Erlang.
   C BEAM lays a tuple flat (arity word + inline elements, one bump). **Fix**:
   inline small-tuple storage or a flat arena tuple. **M-L.** (Cache consequence:
   list-of-tuples thrashes between the dense cons spine and scattered boxed heads.)
-- **`size_of::<Boxed>()` is the max over all variants** `[LANDED on
-  perf/term-alloc-meter -- see branches.md]` (`tagged.rs:134-173`;
+- **`size_of::<Boxed>()` is the max over all variants** (`tagged.rs:134-173`;
   `Fun`/`MatchContext`/`BigInt` are the giants ~80B). Boxing an atom/float (8-16B
   payload) allocates the full ~88B. **Fix (S, mechanical)**: box the cold giant
   variants (`Box<FunClosure>`) to shrink `Boxed` toward the common case; add a
-  `const _ = assert!(size_of::<Boxed>() <= N)` guard. DONE: `Fun`+`MagicRef`
-  boxed, 136 -> 56 B, with the guard.
+  `const _ = assert!(size_of::<Boxed>() <= N)` guard.
 
 ### B. Refcounted / sub-binary binaries -- every slice copies
 DREAM has one whole-byte binary repr, a uniquely-owned `Vec<u8>` (`tagged.rs:168`,
@@ -60,15 +53,13 @@ DREAM has one whole-byte binary repr, a uniquely-owned `Vec<u8>` (`tagged.rs:168
   `<<_,Rest/binary>>` result) COPIES bytes where BEAM returns a zero-copy view
   (`term.rs:1150` `data[start..end].to_vec()`). Sub-byte sharing exists
   (`bit_binary.rs`, `Arc<[u8]>`); the plain binary is the odd one out.
-- `bs_start_match` double-copy COLLAPSED to one (2026-06-30):
-  `Arc::from(bytes.to_vec())` copied the subject twice (`to_vec` into a `Vec`,
-  then `Arc::from(Vec)` again into the Arc buffer); now `Arc::<[u8]>::from(bytes)`
-  copies once. A 1 MB binary parsed field-by-field no longer pays a wasted 1 MB
-  copy per match start. Behavior-identical (same bytes). The **L** full
-  refc-binary arc REMAINS: give `Boxed::Binary` an `Arc<[u8]>` backing so the
-  FIRST copy also goes away (zero-copy sub-binaries / shared sends), threaded
-  through sub-binary / match-context / ETF / NIF / ETS-key / send. Mirrors OTP's
-  `ONHEAP_BINARY_LIMIT=64` (DREAM already names it `tagged.rs:852`).
+- `bs_start_match` copies the WHOLE subject twice on every match start
+  (`dreamvm-interp/src/dispatch/binary.rs:121-122`: `bytes.to_vec()` then
+  `Arc::from`). A 1 MB binary parsed field-by-field pays a 1 MB copy per
+  `bs_start_match`. **S** to collapse the double-copy to one `Arc::from(&bytes)`;
+  **L** for the full refc-binary arc (give `Boxed::Binary` an `Arc<[u8]>` backing,
+  thread through sub-binary / match-context / ETF / NIF / ETS-key / send).
+  Mirrors OTP's `ONHEAP_BINARY_LIMIT=64` (DREAM already names it `tagged.rs:852`).
 - Large-message send deep-copies the payload (`process.rs:2362-2391`,
   OTP-faithful) -- refc binaries let >64B binaries move by refcount, not copy.
 
@@ -85,15 +76,16 @@ stay full-pid. **L / medium -- the most-executed hash key in the VM.** A
 `HashMap<u64,_>` vs `HashMap<ErlPid,_>` microbench with a real node name would
 quantify it first.
 
-### D. ETS keyed-select cliff + match-spec recompilation `[LANDED on perf/ets-keyed-select -- see branches.md]`
-The Phoenix.Registry / PubSub / mnesia keyed-select path. **Both entries below
-LANDED** (full `/2`+`/3` surface); this section is kept for the analysis.
-- `ets:select`/`match` copied the WHOLE table out with NO bound-key fast path.
-  **DONE:** bound-key + ordered_set key-range fast path across the whole select
-  family (`db_select_hash`/`db_select_tree`-shaped single-bucket / range scan).
-- The "compiled" match-spec stored the SOURCE term, so `select`/`match` re-parsed
-  every call. **DONE:** a per-scheduler compile memo (~1.38x on a keyed select,
-  `OffHeapTerm` key). `match_spec_run` is left uncached (low-traffic).
+### D. ETS keyed-select cliff + match-spec recompilation
+The Phoenix.Registry / PubSub / mnesia keyed-select path.
+- `ets:select`/`match` copies the WHOLE table out (`registry.rs:1071`
+  `t.tab2list()` -> per-object `copy_into`) and has NO bound-key fast path -- a
+  keyed select on a 1M-row table is O(n) deep-copies + O(n) match-runs where OTP
+  does a single-bucket lookup (`db_select_hash`/`db_select_tree`). **M-L.**
+- The "compiled" match-spec stores the SOURCE term, not a program
+  (`registry.rs:193`), so `select`/`match`/`match_spec_run` re-parse the spec
+  every call (`match_spec.rs:1146`). OTP compiles once. **M** -- cache a real
+  compiled program keyed by the ref.
 
 ### E. Lock-free atom-table read path
 Each of 16 shards is an `RwLock<ShardState>`; even the "already present" fast path
@@ -115,17 +107,29 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
 - **~26-deep `try_intercept_*` string-compare chain ahead of the BIF table**
   (`lib.rs:15402-15546`) walked on every external call. **M-L** -- gate on the
   module atom first / perfect hash.
-- **Instruction enum is 96B wide** (`dreamvm-ir/src/lib.rs:239`, 592 variants, no
-  `size_of` bound; measured 2026-06-30 -- worse than the earlier ~72-80B
-  estimate). `Operand` is 16B, so a 6-operand or Vec+operands variant sets the
-  width; >1.5 cache lines per instruction even for a trivial `Move`. **M-L** --
-  box the rare wide variants + intern `Operand` literals to u32; matters because
-  the 18x reduction density makes per-instruction footprint load-bearing.
-  CODEGEN-SENSITIVE (the C12-C16 lesson: perturbing the dispatch match layout
-  regresses LLVM): land it as a measured experiment with a dispatch-bench A/B,
-  not blind. Approach: a per-variant size diag to find the giant(s) (the `Boxed`
-  136->56 shrink is the template), box them, add a `size_of::<Instruction>()`
-  guard, A/B `dreamvm-interp/benches/dispatch.rs`.
+- **Instruction enum was 96B wide** (`dreamvm-ir/src/lib.rs:239`, 592 variants;
+  measured 2026-06-30). Root-caused: the SOLE 96B variant was `MakeFun3` (a `fun`
+  expression: two `AtomIndex` at 24B each + an env `Vec`); the next tier is the
+  HOT `ExtFunc`-bearing `CallExt`/`CallExtOnly` at 64B. **Branch
+  `perf/instruction-shrink`**: boxed `MakeFun3`'s payload -> enum **96->72B**
+  (-25%, a cold variant, hot arms untouched), with an `instruction_stays_dense`
+  guard. **A/B verdict: a modest but consistent dispatch WIN** (confirmed on a
+  quiet host, two careful 8s-measurement runs; a first quick 2s run had MISLED
+  with a +3.6% factorial20 "regression" that proved to be pure noise -- the
+  lesson: codegen-sensitive A/Bs need long measurement on a quiet host). Robust
+  result: **fib28 -1.7..-3.5% and list_walk -2.0..-4.3% IMPROVED** (instruction-
+  stream-heavy dispatch genuinely benefits from the denser stream), factorial5/
+  factorial20 neutral (noise-dominated +-2%, tiny loops fit L1 regardless),
+  call_resolution scan/cache neutral -- ZERO consistent regressions, plus the
+  systematic -25% loaded-module footprint. MERGE-READY (held on-branch only by
+  the session's batch-merge convention, no longer by an open measurement
+  question). The DEEPER systematic lever underneath is
+  `AtomIndex` = 24B (`atom_index.rs:57`: a 16B `Atom`/`Arc<str>` + an 8B packed
+  index): it sets `ExtFunc` (56B) and every atom-bearing variant, so shrinking it
+  (drop the `Arc<str>`, recover via the table; equality already has the packed
+  bits) shrinks many variants at once WITHOUT per-variant codegen perturbation --
+  but that touches the `erly-symbols` identity wrapper (ADR 0004 territory).
+  Interning `Operand` literals to u32 is the other sub-lever.
 - **Per-instruction `CostModel::cost()` is a second full 592-variant match** on
   the hot path (`lib.rs:9177`) -- fold the reduction charge into each dispatch
   arm. **M** (careful A/B -- the C12-C16 lesson: perturbing the match layout
@@ -164,18 +168,14 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
   (`table.rs:3258`) though the lookup returns `Cow::Borrowed`. **S.**
 - Redundant ~5x `table.get(&erl_pid)` in slot setup (`run_loop/mod.rs:591-691`) ->
   one `get_mut`. **S.**
-- `get_map_elements` allocs a `resolved` Vec per call (`dispatch/maps.rs:23`).
-  **Single-key fast path (the `#{K:=V}` shape) DONE `[LANDED on
-  perf/ets-keyed-select -- see branches.md]`;** the multi-key path + the scrutinee
-  clone remain (`peek_operand` no-clone lever). **S.**
+- `get_map_elements` clones the map scrutinee + allocs a `resolved` Vec per call
+  (`dispatch/maps.rs:23`) -- use the existing `peek_operand` no-clone lever. **S.**
 - Binary construction grows the `Vec` per-segment, ignoring the opcode's exact
   `alloc` size (`dispatch/binary.rs:504`; `with_capacity` exists, unused). **S.**
 - Double-clone of BIF args (interp -> slice, then `#[bif]` shim -> inner params,
   `bif-macro/src/lib.rs:763`). **M** -- inner fns take `&Term`.
-- ETS cursor `next`/`prev` is O(n) -> O(n^2) walk (`table.rs:1077`). **S-M** --
-  an ordered cursor. (`info(size)` landed 2026-06-30: set/ordered_set read O(1)
-  off `map.len()` -- one object per key, empty keys pruned on delete -- only
-  bag/duplicate_bag still sum; no maintained counter, so no drift risk.)
+- ETS `info(size)` is O(n) per call (`table.rs:1597`); cursor `next`/`prev` is
+  O(n) -> O(n^2) walk (`table.rs:1077`). **S-M** -- a size counter + ordered cursor.
 - Reusable per-scheduler GC scratch: `reclaim_dead` scans every dead young cell +
   materializes 2 Terms/cell (`collector.rs:477`); a fresh `HashSet` is allocated
   per collection (`collector.rs:188,396`); the rootset Vec is rebuilt per GC
