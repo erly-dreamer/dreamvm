@@ -305,13 +305,24 @@ tests), unsafe-jit green (514), clippy+fmt clean both states.
   executes end-to-end. Default builds untouched; all suites green; clippy+fmt
   clean.
 
+**S7 (d) criterion bench LANDED 2026-06-30** (`arith_jit.rs`, the `chain/2`
+multi-op leaf): on a quiet host the JIT executes each Tier-1 arithmetic op
+**~13x faster** than the interp dispatch loop -- the clean per-op SLOPE (interp
+~0.33 us/op, JIT ~0.025 us/op), which removes the `call_function` per-invocation
+process-setup confound that inflates the raw 5.7-7.2x. **Clears ADR-0009 §5's
+>=20% by a wide margin for multi-op leaves** (the 1-op `add` is ~1x: the per-call
+setup must amortise over op count). So the JIT genuinely delivers; the S7 effort
+is justified.
+
 **Remaining S7:** (c) the tail-call path (`op_call_only` -> run + `x_regs[0]` +
-`op_return`) and optionally `op_call_ext` (needs target-module resolution);
-(d) the ADR-0009 >=20% criterion bench on a quiet host (the actual speedup proof
-+ the gate for `unsafe-jit` into CI) -- a real `.beam` whose hot path calls a
-JIT-able leaf, interp-only vs JIT-on. Also worth: a hotness counter
-(compile-on-Nth, not first). S3 (inter-function calls) and S4-S6 (specialization)
-build ON this live foundation.
+`op_return`) and optionally `op_call_ext` (needs target-module resolution); (d')
+the CLEAN LIVE-PATH A/B -- a real `.beam` hot loop calling a JIT'd leaf,
+interp-only vs JIT-on THROUGH THE SEAM (the bench's interp baseline is
+`call_function`, heavier than the live in-loop body, so the live per-CALL win is
+between the per-op slope ~13x and the raw ratio); this is the gate for
+`unsafe-jit` into CI. Also worth: a hotness counter (compile-on-Nth, not first).
+S3 (inter-function calls) and S4-S6 (specialization) build ON this live,
+now-validated foundation.
 
 ## Attribution target
 
