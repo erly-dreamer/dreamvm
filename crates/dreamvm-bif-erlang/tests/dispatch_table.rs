@@ -290,6 +290,15 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "inet"
                     | "inet_udp"
                     | "prim_inet"
+                    // inet_db:register_socket/2 -- native shadow for the
+                    // socket-alternative `peer` accept path: OTP's clause guards
+                    // `is_port(Socket)` but DREAM's accepted socket is a Resource
+                    // Ref, so the `inet_db.beam` bytecode function_clauses. The
+                    // shadow returns `true` (the registration is dead weight --
+                    // nothing in DREAM calls `inet_db:lookup_socket` on these
+                    // native-shadowed sockets). See
+                    // `dreamvm-bif-inet::tcp::bif_inet_db_register_socket_2`.
+                    | "inet_db"
                     | "string"
                     // v0.6 BEAM-triggered outbound connect: dreamvm_dist:connect_node/1
                     // is the DREAM-internal primitive the net_kernel surrogate
