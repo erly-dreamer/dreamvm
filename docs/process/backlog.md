@@ -237,14 +237,13 @@ fanout 3.89); the mixed-basket cliff numbers are the synthetic saturation
 diagnostic (70x) + single-`+S1` co-load starvation inflating fanout to 96x (not
 a pg-mesh bug -- isolated fanout is 3.89x). The methodology is now DECIDED (ADR
 0023 + `docs/perf/experiments/meter-fix.md`): the gating basket is the real-app
-classes only; synthetic proxies are isolated diagnostics. Remaining work lives in
+classes only; synthetic proxies are isolated diagnostics. Both meter-math chunks
+have LANDED (verdict-tooling exclusion + basket recomposition: `saturation` is
+weighted 0 in `MixWeights::default()`, so the mixed driver runs only the 4
+real-app classes and the gate drops weight-0 classes; the fanout 3.9x->96x
+co-load starvation is gone by construction). Remaining work lives in
 `docs/perf/experiments/meter-fix.md`:
 
-- [ ] **Basket recomposition** -- stop running the synthetic diagnostics
-      (`saturation`, `fib`) as concurrent co-load (the verdict-math exclusion
-      landed; the co-load that inflated fanout 3.9x->96x has not). Drive only the
-      4 real-app classes concurrently for the gate; run the diagnostics isolated.
-      Touches `ws_load.rs` `run_mixed` + `perf-app-latency.sh`.
 - [ ] Switch attribution sampling from the standalone-aligned-node form to
       in-daemon `-eval`/cluster-rpc sampling into the live node (more faithful;
       portable today).

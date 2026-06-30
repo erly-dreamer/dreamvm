@@ -122,15 +122,19 @@ Two levers, named by in-VM attribution + the scaling axis:
   v0.6 drop-in story or pulls R6 forward is a stewardship question (`backlog.md`
   `## Application-latency`). At +S32 pingpong p99 also regressed (127 -> 185ms).
 
-METHODOLOGY (decided + partly landed; see `experiments/meter-fix.md` + ADR 0023):
-the gating basket is the real-app classes only (pingpong/fanout/presence/http);
-the synthetic proxies (saturation, fib) are report-only DIAGNOSTICS, run isolated,
-never co-load. The verdict tooling now enforces this -- `perf_app_latency_verdict.py`
+METHODOLOGY (LANDED; see `experiments/meter-fix.md` + ADR 0023): the gating
+basket is the real-app classes only (pingpong/fanout/presence/http); the
+synthetic proxies (saturation, fib) are report-only DIAGNOSTICS, run isolated,
+never co-load. BOTH meter-fix chunks have landed: (1) the verdict tooling
 excludes `saturation`/`fib` from the aggregate, anti-cliff, and zero-error
-condition (unit-test-proven). REMAINING: the basket-recomposition (stop running
-the diagnostics as concurrent co-load, which is what inflated fanout 3.9x->96x);
-until that lands the gating numbers are still measured under co-load (known
-over-pessimism). The +S1 figure is the dispatch gate; +S{4,32} the scaling gate.
+condition (`perf_app_latency_verdict.py`, unit-test-proven); (2) the basket
+recomposition stops co-loading the diagnostics -- `MixWeights::default()` is now
+`[40,0,15,10,20]` so the mixed driver runs only the 4 real-app classes
+concurrently, and the script drops weight-0 classes from the gate. The fanout
+3.9x->96x co-load starvation is therefore gone by construction; the next live run
+on a quiet host (owed -- needs the mise toolchain + acceptance ebins) will show
+each gating class at its isolated-equivalent ratio. The +S1 figure is the
+dispatch gate; +S{4,32} the scaling gate.
 
 ## Distribution throughput, Class-3 (`perf-dist-throughput.sh`)
 
@@ -163,8 +167,11 @@ measurement DEBT but two findings the run surfaced, tracked in `backlog.md`
 `## Application-latency`:
 
 - Meter-fix (`experiments/meter-fix.md`): the verdict-tooling exclusion of the
-  synthetic diagnostics LANDED; the basket-recomposition (stop co-loading them)
-  remains.
+  synthetic diagnostics LANDED, and the basket-recomposition (stop co-loading
+  them) LANDED too -- saturation is weighted 0 in the default basket. The only
+  remaining meter-fix item is chunk 3 (attribution faithfulness: in-daemon
+  cluster-rpc sampling). The owed live re-run on a quiet host will confirm the
+  recomposed gating numbers.
 - The parallel-scaling (R6) finding is the [[experiments/scheduler-decoupled-delivery]]
   + [[experiments/scheduler-socket-pin]] program -- a v0.7 headline (similar
   urgency to the JIT per ADR 0023), not a v0.6 question.

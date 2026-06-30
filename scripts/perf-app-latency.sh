@@ -41,16 +41,22 @@
 #   C BEAM scheduler_wall_time active/total is scheduler utilisation.
 #
 # THE METRIC (ADR 0019, see scripts/perf_app_latency_verdict.py for the authority)
-#   Per class c, a single lower-is-better ratio r_c:
-#     - saturation (throughput class) : r_c = CBEAM_throughput / DREAM_throughput
-#     - everyone else (latency class) : r_c = DREAM_p99 / CBEAM_p99
-#   aggregate = request-weighted GEOMETRIC mean of r_c (weights = the basket
-#   mix 40/15/15/10/20). PASS iff ALL of:
+#   The GATING basket is the four REAL-APPLICATION classes only -- pingpong,
+#   fanout, presence, http -- run concurrently (weights 40/0/15/10/20). They are
+#   all latency classes: r_c = DREAM_p99 / CBEAM_p99 (lower is better).
+#   aggregate = request-weighted GEOMETRIC mean of r_c. PASS iff ALL of:
 #     (1) aggregate <= 1.5
 #     (2) no class r_c > 3.0   (anti-cliff floor)
 #     (3) zero request errors
 #   GATED at +S1. +S{4,32} are MANDATORY-to-run + report but inform the R6
 #   scheduler lever, NOT the verdict.
+#
+#   `saturation` is a synthetic max-rate DIAGNOSTIC (ADR 0020 +
+#   docs/perf/experiments/meter-fix.md): it is weighted 0 here (NOT co-loaded --
+#   on one +S1 scheduler it starved the gating classes, inflating fanout 3.9x ->
+#   96x) and measured in ISOLATION by the sibling perf-phoenix-liveview-load.sh.
+#   `fib` is the analogous compute diagnostic via perf-throughput.sh. Neither
+#   gates this aggregate.
 #
 # MATCHED +S DISCIPLINE
 #   Both legs ALWAYS run at the SAME +S N in a given pass (NEVER unmatched: OTP
@@ -58,12 +64,14 @@
 #   apples-to-oranges). The per-pass header records N; this script refuses to
 #   print a ratio without N in that header.
 #
-# HONEST EXPECTATION (ADR 0019 / backlog)
-#   This likely FAILS at +S1 on the saturation + fanout classes (the per-class
-#   r_c>3.0 ceiling fires) -- that is the POINT: it names the dispatch/scheduler
-#   lever on a REAL app, the evidence that re-arms substrate-vs-JIT. A pass needs
-#   the dispatch cliff (dreamvm-interp.md) and/or R6 socket migration
-#   (dreamvm-sched.md), not the JIT.
+# HONEST EXPECTATION (ADR 0019 / ADR 0023 / backlog)
+#   This likely FAILS at +S1 on the fanout class (the per-class r_c>3.0 ceiling
+#   fires at ~3.9x) -- that is the POINT: it names the dispatch/scheduler lever
+#   on a REAL app, the evidence that re-arms substrate-vs-JIT. A pass needs the
+#   dispatch cliff (the JIT, dreamvm-jit-cranelift.md) and/or R6 scheduler
+#   scaling (dreamvm-sched.md). With saturation no longer co-loaded, the gating
+#   numbers now reflect each class's real (isolated-equivalent) ratio, not the
+#   single-scheduler co-load starvation the old basket measured.
 #
 # USAGE
 #   scripts/perf-app-latency.sh                  # full gate, +S{1,4,32}
@@ -79,7 +87,9 @@
 #                and gates on the lowest N present (still reports the rest).
 #   CLIENTS      total mixed-basket clients per leg (default 48).
 #   DURATION_MS  load duration per leg per pass, ms (default 8000).
-#   MIX_WEIGHTS  the basket weights (default 40,15,15,10,20).
+#   MIX_WEIGHTS  the basket weights (default 40,0,15,10,20 -- the four real-app
+#                classes gating; saturation weighted 0, never co-loaded). A
+#                class weighted 0 is dropped from the basket entirely.
 #   MIX_SEED     deterministic class-assignment seed (default 1).
 #   PIPELINE/BUMPS/CHURNS/WORK_N/WORK_SIZE -- per-class sub-driver knobs
 #                (defaults 8 / 50 / 30 / 64 / 4).
@@ -110,7 +120,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SCHED_LIST="${SCHED_LIST:-1 4 32}"
 CLIENTS="${CLIENTS:-48}"
 DURATION_MS="${DURATION_MS:-8000}"
-MIX_WEIGHTS="${MIX_WEIGHTS:-40,15,15,10,20}"
+MIX_WEIGHTS="${MIX_WEIGHTS:-40,0,15,10,20}"
 MIX_SEED="${MIX_SEED:-1}"
 PIPELINE="${PIPELINE:-8}"
 BUMPS="${BUMPS:-50}"
@@ -501,7 +511,7 @@ echo "  app     : dream_acceptance (real TLS WS + HTTP /api/work; mixed basket)"
 echo "  DREAM   : $DREAM_BIN (shipped flip-ON)"
 echo "  C BEAM  : mise OTP ${OTP_REL:-?} (29.0.1 pinned)"
 echo "  host    : $(uname -sm), $(nproc) CPUs"
-echo "  basket  : weights=$MIX_WEIGHTS seed=$MIX_SEED  (pingpong/saturation/fanout/presence/http)"
+echo "  basket  : weights=$MIX_WEIGHTS seed=$MIX_SEED  (pingpong/fanout/presence/http gating; saturation=0, isolated diagnostic)"
 echo "  load    : $CLIENTS clients, ${DURATION_MS}ms/leg/pass"
 echo "  metric  : request-weighted GEOMEAN of per-class r_c; PASS = agg<=1.5 AND no r_c>3.0 AND 0 errors"
 echo "  +S passes: $SCHED_LIST   (the +S1 pass GATES; others report the scaling axis)"
@@ -629,10 +639,17 @@ if len(wparts) == 5 and all("=" not in p for p in wparts):
 
 out_classes = []
 for name in ORDER:
+    # A class explicitly weighted 0 is NOT in the gating basket (the
+    # methodology decision: `saturation` is a synthetic diagnostic measured
+    # in isolation by the sibling rig, never co-loaded -- see
+    # docs/perf/experiments/meter-fix.md). Skip it entirely rather than
+    # emit a misleading degenerate row.
+    if weights and weights.get(name, 1) == 0:
+        continue
     if name not in d or name not in c:
-        # A class drew zero clients on one leg, or a leg failed to record it.
-        # Emit it as a degenerate (inf-ratio) class so the verdict fails LOUD
-        # rather than silently dropping a class from the basket.
+        # A GATING class (weight > 0) drew zero clients on one leg, or a leg
+        # failed to record it. Emit it as a degenerate (inf-ratio) class so the
+        # verdict fails LOUD rather than silently dropping a class from the basket.
         out_classes.append({"class": name, "dream": None, "cbeam": None,
                             "errors": 1, "weight": weights.get(name)})
         continue
@@ -737,8 +754,9 @@ if [ "$GATED_ANY" -eq 0 ]; then
   note "no gating pass ran (boot failures?) -- treating as FAIL"
   OVERALL=1
 fi
-echo "  Convention: lower r_c is better; saturation=throughput (CBEAM/DREAM),"
-echo "    rest=p99 latency (DREAM/CBEAM). GATE = the +S$GATE_N pass."
+echo "  Convention: lower r_c is better; gating classes (pingpong/fanout/presence/http)"
+echo "    = p99 latency (DREAM/CBEAM). saturation is an isolated diagnostic (sibling rig),"
+echo "    not co-loaded here. GATE = the +S$GATE_N pass."
 echo "  +S{4,32} passes are REPORTED scaling; they do NOT change the verdict"
 echo "  (R6 socket-migration is the scheduler lever -- dreamvm-sched.md)."
 echo

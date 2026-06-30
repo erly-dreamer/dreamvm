@@ -13,10 +13,11 @@ THE METRIC (decided in ADR 0019 / docs/process/backlog.md "## application-latenc
   Per class c, a single ratio r_c, lower-is-better:
     - throughput classes  -> r_c = CBEAM_throughput / DREAM_throughput
     - latency classes     -> r_c = DREAM_p99 / CBEAM_p99
-  The basket: pingpong / fanout / presence / http are LATENCY classes (p99);
-  the saturation class is the THROUGHPUT class (it measures the absolute
-  service-rate knee). Each class carries its mix WEIGHT w_c (the basket weights,
-  e.g. 40/15/15/10/20).
+  The GATING basket: pingpong / fanout / presence / http are LATENCY classes
+  (p99). The saturation class is the THROUGHPUT class, but it is a DIAGNOSTIC
+  (weighted 0 in the default basket, never co-loaded) -- excluded from gating;
+  see DIAGNOSTIC_CLASSES below. Each gating class carries its mix WEIGHT w_c (the
+  basket weights, e.g. 40/0/15/10/20).
 
   aggregate = weighted GEOMETRIC mean of r_c, weighted by w_c:
       aggregate = exp( sum_c( w_c * ln(r_c) ) / sum_c( w_c ) )
@@ -46,12 +47,15 @@ import math
 import sys
 
 # The default basket weights, parallel to CLASS_ORDER. Mirrors
-# `MixWeights::default()` in crates/dreamvm-acceptance/src/ws_load.rs and the
-# ADR-0019 40/15/15/10/20 split.
+# `MixWeights::default()` in crates/dreamvm-acceptance/src/ws_load.rs: the four
+# real-application gating classes 40/15/10/20 with `saturation` weighted 0 (a
+# synthetic diagnostic measured in isolation, never co-loaded -- see
+# docs/perf/experiments/meter-fix.md). saturation's weight is moot anyway: it is
+# a DIAGNOSTIC_CLASS and so is excluded from the aggregate regardless of weight.
 CLASS_ORDER = ["pingpong", "saturation", "fanout", "presence", "http"]
 DEFAULT_WEIGHTS = {
     "pingpong": 40,
-    "saturation": 15,
+    "saturation": 0,
     "fanout": 15,
     "presence": 10,
     "http": 20,

@@ -2,8 +2,11 @@
 
 - **Lever**: reconcile the application-latency gate with the decided methodology
   so it measures real-application latency, not latency-under-synthetic-stressor.
-- **Branch**: `perf/meter-fix`
-- **Status**: chunk 1 (verdict math) LANDED; chunk 2 (basket recomposition) open.
+- **Branch**: `perf/meter-fix` (both shipped chunks landed straight to `main` --
+  this is meter tooling, not a speculative perf lever, so it follows chunk 1's
+  pattern; no parked branch to retain).
+- **Status**: chunk 1 (verdict math) LANDED; chunk 2 (basket recomposition)
+  LANDED. chunk 3 (attribution faithfulness) open.
 
 ## The decision (settled 2026-06-30)
 
@@ -49,15 +52,23 @@ synthetic stressor.
    `gating: false` field. `test_perf_app_latency_verdict.py` updated + green
    (a 50x / degenerate / errored saturation leg cannot fail the gate; only the
    real-app classes do; case (f) proves the exclusion).
-2. **(M) Basket recomposition -- OPEN.** Stop running the diagnostics as
-   concurrent co-load. The mixed-basket driver (`crates/dreamvm-acceptance/
-   src/ws_load.rs` `run_mixed` + `MixWeights::default`) and `scripts/
-   perf-app-latency.sh` should drive only the 4 real-app classes concurrently for
-   the gate, and run `saturation` (+ `fib` via `perf-throughput.sh`) as separate
-   ISOLATED diagnostic passes. Until this lands, the verdict math is correct but
-   the gating-class numbers are still measured under saturation co-load (a known
-   over-pessimism); chunk 1 makes the *math* right, chunk 2 makes the *inputs*
-   right.
+2. **(M) Basket recomposition -- LANDED 2026-06-30.** The diagnostics are no
+   longer run as concurrent co-load. `MixWeights::default()` in
+   `crates/dreamvm-acceptance/src/ws_load.rs` is now `[40, 0, 15, 10, 20]`:
+   `saturation` is weighted 0, so `pick()` never assigns it and `run_mixed`
+   drives only the 4 real-app classes (pingpong/fanout/presence/http)
+   concurrently. `scripts/perf-app-latency.sh` defaults `MIX_WEIGHTS` to
+   `40,0,15,10,20` and its verdict-payload builder now SKIPS any class weighted 0
+   (so saturation is dropped from the gate cleanly, not emitted as a misleading
+   degenerate row); the fail-loud guard still fires for any gating class
+   (weight > 0) missing from a leg. The `saturation` diagnostic stays measured in
+   ISOLATION by the sibling `scripts/perf-phoenix-liveview-load.sh`; `fib` via
+   `scripts/perf-throughput.sh`. The Rust driver tests
+   (`pick_lands_in_the_right_cumulative_band` etc., 9/9) + the verdict unit tests
+   (`test_perf_app_latency_verdict.py`, all green) + an end-to-end payload-builder
+   smoke (4 gating classes, saturation absent, verdict computes) all pass. With
+   chunk 1 (math) + chunk 2 (inputs) both landed, the rig now measures real-app
+   latency under a realistic mix -- the co-load starvation artifact is gone.
 3. **(S) Attribution faithfulness (carried from the backlog).** Switch the
    attribution sampling from the standalone-aligned-node form to in-daemon
    cluster-rpc sampling into the live node (more faithful; portable today).
@@ -90,3 +101,13 @@ Fully safe. No ADR 0009/0021 trigger.
 - chunk 1 (verdict math): LANDED 2026-06-30. saturation no longer gates;
   unit-test-proven. Readability bonus: the `diag` row + `gating` field make the
   table self-documenting about what counts.
+- chunk 2 (basket recomposition): LANDED 2026-06-30. saturation weighted 0 in the
+  default gating basket (`MixWeights::default()` -> `[40,0,15,10,20]`); the
+  mixed driver runs only the 4 real-app classes concurrently; the script's
+  payload builder drops weight-0 classes. The gate now measures each class's own
+  ratio (the isolated ~2.9-3.9x band) instead of the single-+S1-scheduler
+  co-load starvation (which had inflated fanout to 96x). End-to-end verified
+  offline; the live re-run on a quiet host is the remaining confirmation (it
+  needs the mise OTP toolchain + built acceptance ebins).
+- chunk 3 (attribution faithfulness): still open -- switch the attribution
+  sampling to in-daemon cluster-rpc into the live node.

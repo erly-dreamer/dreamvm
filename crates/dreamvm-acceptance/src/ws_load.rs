@@ -60,11 +60,17 @@
 //! - [`run_http`] -- the Phase-0.5 `GET /api/work?n=..&size=..` HTTP work
 //!   endpoint (compute + minor-GC churn + Jason.encode! + an ETS counter) under
 //!   N concurrent clients. The HTTP-path leg of the mixed basket.
-//! - [`run_mixed`] -- the ADR-0019 Phase-0.5 weighted MIXED basket: each client
-//!   is assigned (seeded, deterministic) to one of the five classes above by a
-//!   fixed weight ratio (default 40/15/15/10/20), all classes run concurrently,
-//!   and PER-CLASS results are recorded so a later aggregate step can compute
-//!   the per-class DREAM/C-BEAM ratio.
+//! - [`run_mixed`] -- the ADR-0019 application-latency weighted MIXED basket:
+//!   each client is assigned (seeded, deterministic) to one of the classes above
+//!   by a fixed weight ratio (default 40/0/15/10/20), all assigned classes run
+//!   concurrently, and PER-CLASS results are recorded so a later aggregate step
+//!   can compute the per-class DREAM/C-BEAM ratio. The `saturation` class is
+//!   weighted 0 in the default gating basket on purpose: it is a synthetic
+//!   max-rate DIAGNOSTIC (ADR 0020 + `docs/perf/experiments/meter-fix.md`), and
+//!   co-loading it starved the real-app classes on one `+S1` scheduler (it
+//!   inflated fanout's measured ratio 3.9x -> 96x). Saturation is measured in
+//!   ISOLATION by the sibling rig (`scripts/perf-phoenix-liveview-load.sh`),
+//!   never as basket co-load.
 //!
 //! All three drive the SAME acceptance Phoenix app, the same `.beam` modules
 //! proven byte-correct by `tests/cluster.rs` (`g1b_pubsub_broadcast_crosses_nodes`,
@@ -1062,8 +1068,9 @@ impl MixClass {
 }
 
 /// The weighted mix of request classes, as raw (non-normalised) weights in the
-/// [`MixClass::ALL`] order. The ADR-0019 default is 40/15/15/10/20
-/// (pingpong/saturation/fanout/presence/http).
+/// [`MixClass::ALL`] order. The default gating basket is 40/0/15/10/20
+/// (pingpong/saturation/fanout/presence/http): the real-application classes run
+/// concurrently and `saturation` is weighted 0.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MixWeights {
     /// Weights indexed parallel to [`MixClass::ALL`].
@@ -1072,15 +1079,24 @@ pub struct MixWeights {
 
 impl Default for MixWeights {
     fn default() -> Self {
-        // ADR 0019 Phase-0.5 design weights.
+        // The application-latency gating basket: the four real-application
+        // classes (pingpong/fanout/presence/http) run concurrently; `saturation`
+        // is weighted 0 so it is NOT co-loaded. Per ADR 0020 + the methodology in
+        // docs/perf/experiments/meter-fix.md, saturation is a synthetic max-rate
+        // DIAGNOSTIC, and co-loading it on one +S1 scheduler starved the gating
+        // classes (it inflated fanout's measured ratio 3.9x -> 96x). The
+        // saturation diagnostic is measured in ISOLATION by the sibling rig
+        // (scripts/perf-phoenix-liveview-load.sh), not as basket co-load. A
+        // caller that genuinely wants saturation in the mix can still pass an
+        // explicit non-zero weight via --mix-weights.
         MixWeights {
-            weights: [40, 15, 15, 10, 20],
+            weights: [40, 0, 15, 10, 20],
         }
     }
 }
 
 impl MixWeights {
-    /// Parse a `pingpong=40,saturation=15,...` (or bare `40,15,15,10,20`) spec.
+    /// Parse a `pingpong=40,saturation=15,...` (or bare `40,0,15,10,20`) spec.
     /// Unspecified classes keep their default weight; an empty/whitespace spec
     /// yields the default. Returns `Err` on an unknown class or a non-integer.
     pub fn parse(spec: &str) -> Result<MixWeights, String> {
@@ -1885,33 +1901,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_weights_match_adr_0019() {
-        // ADR 0019 Phase-0.5: 40% pingpong / 15% saturation / 15% fanout /
-        // 10% presence / 20% http, in MixClass::ALL order.
+    fn default_weights_are_the_real_app_gating_basket() {
+        // The application-latency gating basket: 40 pingpong / 0 saturation /
+        // 15 fanout / 10 presence / 20 http, in MixClass::ALL order. Saturation
+        // is weighted 0 -- it is a synthetic max-rate DIAGNOSTIC (ADR 0020 +
+        // docs/perf/experiments/meter-fix.md) measured in isolation by the
+        // sibling rig, never co-loaded into the gating basket.
         let w = MixWeights::default();
-        assert_eq!(w.weights, [40, 15, 15, 10, 20]);
-        assert_eq!(w.total(), 100);
+        assert_eq!(w.weights, [40, 0, 15, 10, 20]);
+        assert_eq!(w.total(), 85);
     }
 
     #[test]
     fn pick_lands_in_the_right_cumulative_band() {
-        // Bands over the default 40/15/15/10/20 (cumulative 40,55,70,80,100):
-        //   [0,40)->pingpong [40,55)->saturation [55,70)->fanout
-        //   [70,80)->presence [80,100)->http.
+        // Bands over the default 40/0/15/10/20 (total 85; cumulative
+        // 40,40,55,65,85): the saturation band is EMPTY (weight 0), so pick
+        // never returns it:
+        //   [0,40)->pingpong [40,55)->fanout [55,65)->presence [65,85)->http.
         let w = MixWeights::default();
         assert_eq!(w.pick(0), MixClass::Pingpong);
         assert_eq!(w.pick(39), MixClass::Pingpong);
-        assert_eq!(w.pick(40), MixClass::Saturation);
-        assert_eq!(w.pick(54), MixClass::Saturation);
-        assert_eq!(w.pick(55), MixClass::Fanout);
-        assert_eq!(w.pick(69), MixClass::Fanout);
-        assert_eq!(w.pick(70), MixClass::Presence);
-        assert_eq!(w.pick(79), MixClass::Presence);
-        assert_eq!(w.pick(80), MixClass::Http);
-        assert_eq!(w.pick(99), MixClass::Http);
-        // The draw is reduced modulo the total, so 100 wraps to band 0.
-        assert_eq!(w.pick(100), MixClass::Pingpong);
-        assert_eq!(w.pick(140), MixClass::Saturation);
+        assert_eq!(w.pick(40), MixClass::Fanout);
+        assert_eq!(w.pick(54), MixClass::Fanout);
+        assert_eq!(w.pick(55), MixClass::Presence);
+        assert_eq!(w.pick(64), MixClass::Presence);
+        assert_eq!(w.pick(65), MixClass::Http);
+        assert_eq!(w.pick(84), MixClass::Http);
+        // The draw is reduced modulo the total (85), so 85 wraps to band 0.
+        assert_eq!(w.pick(85), MixClass::Pingpong);
+        assert_eq!(w.pick(125), MixClass::Fanout);
+        // The zero-weight saturation band is never landed in, for any draw.
+        for draw in 0u64..1_000 {
+            assert_ne!(w.pick(draw), MixClass::Saturation);
+        }
     }
 
     #[test]
@@ -1961,8 +1983,10 @@ mod tests {
             counts[idx] += 1;
         }
         assert_eq!(counts.iter().sum::<usize>(), n);
-        // Pingpong (40%) must dominate; http (20%) beats presence (10%).
-        assert!(counts[0] > counts[1], "pingpong(40) > saturation(15)");
+        // Pingpong (weight 40) must dominate; http (20) beats presence (10);
+        // saturation (weight 0) is never assigned.
+        assert_eq!(counts[1], 0, "saturation(0) is never assigned");
+        assert!(counts[0] > counts[2], "pingpong(40) > fanout(15)");
         assert!(counts[0] > counts[4], "pingpong(40) > http(20)");
         assert!(counts[4] > counts[3], "http(20) > presence(10)");
         // Each class within a generous +/-25% relative band of its expectation.
@@ -2062,7 +2086,7 @@ mod tests {
         assert!(lines[1].contains("\"class\":\"http\""));
         assert!(lines[2].contains("\"mode\":\"mixed-summary\""));
         assert!(lines[2].contains("\"seed\":7"));
-        assert!(lines[2].contains("\"weights\":[40,15,15,10,20]"));
+        assert!(lines[2].contains("\"weights\":[40,0,15,10,20]"));
         assert!(lines[2].contains("\"classes\":2"));
     }
 

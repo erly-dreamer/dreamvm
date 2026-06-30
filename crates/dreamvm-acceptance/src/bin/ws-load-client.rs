@@ -27,12 +27,13 @@
 //! - `http`       -- the Phase-0.5 `GET /api/work?n=..&size=..` work endpoint
 //!   (compute + GC + JSON + ETS) under N concurrent clients. JSON:
 //!   `requests`, `throughput_per_sec`, `p50_us`, `p99_us`.
-//! - `mixed`      -- the ADR-0019 weighted basket: each client is assigned to
-//!   one of the five classes above by `--mix-weights` (default
-//!   40/15/15/10/20), all classes run concurrently. Prints ONE JSON line per
-//!   populated class (`"mode":"mixed"`, tagged `"class"`) plus a
-//!   `"mode":"mixed-summary"` line, so the aggregate step computes per-class
-//!   ratios.
+//! - `mixed`      -- the ADR-0019 application-latency weighted basket: each
+//!   client is assigned to one of the classes above by `--mix-weights` (default
+//!   40/0/15/10/20 -- the four real-application classes; `saturation` is
+//!   weighted 0, a synthetic diagnostic measured in isolation, not co-loaded),
+//!   all assigned classes run concurrently. Prints ONE JSON line per populated
+//!   class (`"mode":"mixed"`, tagged `"class"`) plus a `"mode":"mixed-summary"`
+//!   line, so the aggregate step computes per-class ratios.
 //!
 //! ## Usage
 //!
@@ -44,7 +45,7 @@
 //! ws-load-client --mode mixed \
 //!   --port 4001 --ca ca.pem --cert client.pem --key client.key \
 //!   --clients 64 --duration-ms 10000 \
-//!   --mix-weights 40,15,15,10,20 --work-n 64 --work-size 4 --mix-seed 1
+//!   --mix-weights 40,0,15,10,20 --work-n 64 --work-size 4 --mix-seed 1
 //! ```
 //!
 //! `--port`, `--ca`, `--cert`, `--key` are required. `--clients` (default 16),
@@ -52,7 +53,7 @@
 //! `--pipeline` (default 8, saturation/mixed), `--bumps` (default 50,
 //! fanout/mixed), `--churns` (default 30, presence/mixed), `--work-n`
 //! (default 64, http/mixed), `--work-size` (default 4, http/mixed),
-//! `--mix-weights` (default `40,15,15,10,20`; positional `a,b,c,d,e` or named
+//! `--mix-weights` (default `40,0,15,10,20`; positional `a,b,c,d,e` or named
 //! `pingpong=..,http=..`), `--mix-seed` (default 1, mixed only) are optional.
 //! Exit status 0 on a completed run, 2 on a usage/arg error.
 
