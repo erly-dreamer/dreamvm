@@ -65,7 +65,8 @@ use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK};
 use crate::shims::{
     shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_is_atom, shim_is_binary,
     shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
-    shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map, shim_is_nil,
+    shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
+    shim_is_nil,
     shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_reference,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
     shim_select_val,
@@ -270,6 +271,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_is_reference", shim_is_reference as *const u8);
         jit_builder.symbol("shim_is_port", shim_is_port as *const u8);
         jit_builder.symbol("shim_is_function", shim_is_function as *const u8);
+        jit_builder.symbol("shim_is_function2", shim_is_function2 as *const u8);
         jit_builder.symbol("shim_is_boolean", shim_is_boolean as *const u8);
         jit_builder.symbol("shim_is_bitstring", shim_is_bitstring as *const u8);
         jit_builder.symbol("shim_select_val", shim_select_val as *const u8);
@@ -491,6 +493,7 @@ fn compile_one(
         is_reference: declare_shim(jit_module, "shim_is_reference", &sig)?,
         is_port: declare_shim(jit_module, "shim_is_port", &sig)?,
         is_function: declare_shim(jit_module, "shim_is_function", &sig)?,
+        is_function2: declare_shim(jit_module, "shim_is_function2", &sig)?,
         is_boolean: declare_shim(jit_module, "shim_is_boolean", &sig)?,
         is_bitstring: declare_shim(jit_module, "shim_is_bitstring", &sig)?,
         select_val: declare_shim(jit_module, "shim_select_val", &sig)?,
@@ -972,6 +975,30 @@ fn compile_one(
                 block_terminated = false;
             }
 
+            // `is_function2 {fail, src, arity}` -- a fun of EXACTLY `arity` args.
+            // Two-operand: both `src` and the literal-`Int` `arity` ride the
+            // standard operand encoding and are decoded in `shim_is_function2`.
+            // The pre-scan deopts a Y-register src/arity (encode_cmp_operand
+            // handles only X-reg + literal), so here both are X/literal.
+            Instruction::IsFunction2 { fail, src, arity } => {
+                if block_terminated {
+                    continue;
+                }
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let ar_e = encode_cmp_operand(&mut state, arity);
+                let av = builder.ins().iconst(I64, ar_e as i64);
+                let ret = call_shim!(
+                    builder, jit_module, shim_ids.is_function2, frame_ptr, ctx_ptr, sv, av, zero
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
             Instruction::SelectVal { src, fail, cases } => {
                 if block_terminated {
                     continue;
@@ -1141,6 +1168,7 @@ struct ShimIds {
     is_reference: FuncId,
     is_port: FuncId,
     is_function: FuncId,
+    is_function2: FuncId,
     is_boolean: FuncId,
     is_bitstring: FuncId,
     select_val: FuncId,
@@ -1538,6 +1566,15 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::IsBitstring { src, .. } => {
             if is_y_reg(src) {
                 Some("IsBitstring-YReg")
+            } else {
+                None
+            }
+        }
+        // is_function2 carries TWO operands; deopt if either is a Y-register
+        // (the shim decodes both via the X-reg/literal operand encoding).
+        Instruction::IsFunction2 { src, arity, .. } => {
+            if is_y_reg(src) || is_y_reg(arity) {
+                Some("IsFunction2-YReg")
             } else {
                 None
             }

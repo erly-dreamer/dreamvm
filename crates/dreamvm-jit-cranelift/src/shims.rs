@@ -735,6 +735,28 @@ mod shims_impl {
         ))
     }
 
+    /// `is_function2`: returns 1 if src is a fun of EXACTLY `arity_enc` arguments.
+    /// Mirrors the interpreter's `op_is_function2` (`ReprView::Fun` with
+    /// `f.arity == req_arity`). Both operands ride the standard operand encoding;
+    /// the required arity is a literal `Int` term. A non-`Int` arity returns 0
+    /// (fail) here -- the interpreter raises `badarg` for that shape, but the
+    /// pre-scan deopts any non-literal arity, so the shim only ever sees a literal
+    /// `Int` and the divergent path is unreachable for real bytecode.
+    pub extern "C" fn shim_is_function2(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        arity_enc: u64,
+        _unused: u64,
+    ) -> u64 {
+        let req_arity = match unsafe { decode_operand(frame, arity_enc) }.view() {
+            ReprView::Int(n) => n,
+            _ => return 0, // pre-scan deopts a non-Int arity; unreachable here
+        };
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(v.view(), ReprView::Fun(f) if f.arity as i64 == req_arity))
+    }
+
     // -----------------------------------------------------------------------
     // Shim: SelectVal
     // -----------------------------------------------------------------------
@@ -814,6 +836,7 @@ mod shims_impl {
     pub use shim_is_eq_exact as shim_is_eq_exact_impl;
     pub use shim_is_float as shim_is_float_impl;
     pub use shim_is_function as shim_is_function_impl;
+    pub use shim_is_function2 as shim_is_function2_impl;
     pub use shim_is_ge as shim_is_ge_impl;
     pub use shim_is_integer as shim_is_integer_impl;
     pub use shim_is_list as shim_is_list_impl;
@@ -895,6 +918,7 @@ mod shims_safe {
     safe_stub!(shim_is_reference_impl);
     safe_stub!(shim_is_port_impl);
     safe_stub!(shim_is_function_impl);
+    safe_stub!(shim_is_function2_impl);
     safe_stub!(shim_is_boolean_impl);
     safe_stub!(shim_is_bitstring_impl);
     safe_stub!(shim_select_val_impl);
@@ -911,7 +935,8 @@ pub use shims_impl::{
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,
-    shim_is_ge_impl as shim_is_ge, shim_is_integer_impl as shim_is_integer,
+    shim_is_function2_impl as shim_is_function2, shim_is_ge_impl as shim_is_ge,
+    shim_is_integer_impl as shim_is_integer,
     shim_is_list_impl as shim_is_list, shim_is_lt_impl as shim_is_lt,
     shim_is_map_impl as shim_is_map, shim_is_nil_impl as shim_is_nil,
     shim_is_nonempty_list_impl as shim_is_nonempty_list, shim_is_number_impl as shim_is_number,
@@ -930,7 +955,8 @@ pub use shims_safe::{
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,
-    shim_is_ge_impl as shim_is_ge, shim_is_integer_impl as shim_is_integer,
+    shim_is_function2_impl as shim_is_function2, shim_is_ge_impl as shim_is_ge,
+    shim_is_integer_impl as shim_is_integer,
     shim_is_list_impl as shim_is_list, shim_is_lt_impl as shim_is_lt,
     shim_is_map_impl as shim_is_map, shim_is_nil_impl as shim_is_nil,
     shim_is_nonempty_list_impl as shim_is_nonempty_list, shim_is_number_impl as shim_is_number,

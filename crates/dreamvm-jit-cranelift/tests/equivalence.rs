@@ -776,14 +776,15 @@ fn port_term() -> Term {
     Term::port(dreamvm_term::Port(erly_symbols::Port::new(node, 99, 5)))
 }
 
-fn fun_term(table: &AtomTable) -> Term {
+fn fun_term(table: &AtomTable, arity: u32) -> Term {
     use dreamvm_term::{FunClosure, FunKind};
-    // `is_function/1` only inspects the term's view (`ReprView::Fun`); it never
-    // resolves the fun, so an unresolvable `fun_label` is fine for the type test.
+    // The fun type-tests only inspect the term's view (`ReprView::Fun`) and its
+    // header `arity`; they never resolve the fun, so an unresolvable `fun_label`
+    // is fine for the type test.
     Term::fun(FunClosure {
         module: table.intern("m").expect("intern m"),
         function: table.intern("f").expect("intern f"),
-        arity: 1,
+        arity,
         fun_label: 0,
         env: vec![],
         index: 0,
@@ -852,10 +853,36 @@ fn is_function_equivalence() {
             src: Operand::Register(Register::X(0)),
         },
         &[
-            (fun_term(&table), true),
+            (fun_term(&table, 1), true),
             (Term::int(7), false),
             (atom_term(&table, "f"), false),
             (Term::nil(), false),
+        ],
+    );
+}
+
+#[test]
+fn is_function2_equivalence() {
+    // `is_function2 {fail, src, arity}` -- src must be a fun of EXACTLY `arity`
+    // args. The required arity is a literal Int operand; the wrong-arity fun and
+    // the non-fun both take the fail path. JIT == interp throughout.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "isfun2_mod",
+        "isfun2_fn",
+        |fail| Instruction::IsFunction2 {
+            fail,
+            src: Operand::Register(Register::X(0)),
+            arity: Operand::Literal(Term::int(1)),
+        },
+        &[
+            (fun_term(&table, 1), true),  // arity-1 fun matches required arity 1
+            (fun_term(&table, 2), false), // arity-2 fun fails required arity 1
+            (Term::int(7), false),        // a non-fun fails
+            (atom_term(&table, "f"), false),
         ],
     );
 }

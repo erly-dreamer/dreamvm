@@ -50,13 +50,20 @@ documented microbench floor, report-only, never a gate.
   differential under `--features unsafe-jit` (22/22 suite); default build +
   clippy green both feature states. Behind `unsafe-jit` (default OFF), on
   `perf/jit-tier2` -- cannot regress the shipped build. The `is_function`
-  POSITIVE case (a real `FunClosure` -> pass path) is now covered too. **S0b
-  follow-on** (not single-operand booleans, sized separately): `IsFunction2`
-  (carries an arity operand -> needs its own 2-arg shim + codegen arm, not the
-  single-operand cohort), `TestArity`, `SelectTupleArity`. (The `is_reference`
-  `Resource` arm has no dedicated positive case -- building a `ResourceRef` needs
-  a custom `ErasedResource` impl; it is covered transitively by interp-equivalence
-  since both the shim and the guard match `Ref | Resource`.)
+  POSITIVE case (a real `FunClosure` -> pass path) is covered too.
+- **S0b (partial) DONE 2026-06-30: `IsFunction2`.** The first TWO-operand
+  type-test in the JIT: a fun of EXACTLY the required arity. Its own codegen arm
+  (both `src` and the literal-`Int` `arity` ride the standard operand encoding,
+  decoded in `shim_is_function2`) + pre-scan (deopt if EITHER operand is a Y-reg)
+  + a JIT-vs-interp differential (arity-match -> pass, wrong-arity / non-fun ->
+  fail; 23/23 suite under `unsafe-jit`, default + clippy green). A non-`Int`
+  arity is deopted by the pre-scan, so the interpreter's `badarg` path stays
+  faithful. **S0b remainder**: `TestArity` + `SelectTupleArity` (tuple-arity
+  extraction / multi-target branch -- these border on the S1 data-access opcodes,
+  not single-operand booleans). (The `is_reference` `Resource` arm has no
+  dedicated positive case -- building a `ResourceRef` needs a custom
+  `ErasedResource` impl; covered transitively by interp-equivalence since both
+  the shim and the guard match `Ref | Resource`.)
   **Sizing (crate read 2026-06-30, ready to start):** the single-operand
   type-test cohort is already a clean template -- `IsNil`/`IsList`/`IsTuple`/
   `IsMap`/`IsFloat`/`IsPid` codegen identically (encode src operand -> call the
