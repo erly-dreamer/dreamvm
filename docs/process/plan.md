@@ -77,9 +77,12 @@ The two headline closers are **co-equal** (similar urgency, work in parallel):
   `docs/perf/experiments/scheduler-decoupled-delivery.md`. Then
   [[experiments/scheduler-socket-pin]] builds on it.
 - **The type-specializing JIT (Tier 2)** -- the dispatch-ratio closer, unblocked
-  now that narrow-`Term` shipped. S0 is sized + ready (the leaf type-test cohort
-  template + the exact recipe): [[experiments/jit-tier2]]. Orthogonal to R6;
-  start on `perf/jit-tier2` when capacity allows.
+  now that narrow-`Term` shipped. BUILD STARTED on `perf/jit-tier2`: **S0 DONE**
+  (the leaf type-test cohort widened with `IsReference`/`IsPort`/`IsFunction`/
+  `IsBoolean`/`IsBitstring`, JIT-vs-interp differential green under `unsafe-jit`).
+  Resume at S0b (`IsFunction2`/`TestArity`/`SelectTupleArity`) then the S1 GC-
+  safepoint / S2 reduction-accounting readiness bricks toward S4 specialization:
+  [[experiments/jit-tier2]]. Orthogonal to R6 -- run alongside.
 
 Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
 **meter-fix** is DONE (both chunks: verdict math + basket recomposition --
