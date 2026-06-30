@@ -299,7 +299,7 @@ trigger condition, the precise Tier 2 definition, and the perf-bar
 framing note. The summary:
 
 - The perf bar is now MEASURED, not hypothetical: 4 of 5 compute
-  workloads FAIL 1.5x (`docs/process/perf-throughput-2026-06-12.md`) --
+  workloads FAIL 1.5x (`docs/process/perf-status.md`) --
   fib 125x, sieve 1513x, ring 98x, gen_server 17.5x; factorial passes.
 - Three independent analyses (ADR 0013) trace the gap to a **single root
   cause**: `Term` is a 56-byte boxed enum with manual `Clone`/`Drop`, not

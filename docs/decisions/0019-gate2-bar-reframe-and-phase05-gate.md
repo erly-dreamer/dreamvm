@@ -123,7 +123,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
 
 ADR 0013 (narrow Term), ADR 0017 (JIT Tier 2 scope), ADR 0018 (trigger
 re-evaluation); `docs/design/threaded-dispatch-feasibility.md`;
-`docs/process/perf-bar-current-2026-06-14.md`;
+`docs/process/perf-status.md`;
 `docs/stewardship/performance-bar.md`;
 `docs/crates/dreamvm-interp.md` "Gate-2 dispatch performance";
 `~/github/erlang/otp/erts/emulator/beam/beam_emu.c`;

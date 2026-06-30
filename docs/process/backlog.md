@@ -1680,7 +1680,7 @@ says it does. "We might need this someday" is not a trigger.
   `arg_reg`) -- and narrow-`Term` NaN-boxing stay available, but the trigger
   is now the spawn-TIME axis (ring), NOT memory: at ~4.0 kB/proc (~40 MB at
   10k procs, well below the 32 kB floor estimate) the footprint case is gone.
-  Authoritative measurement: `docs/process/perf-bar-current-2026-06-14.md`.
+  Authoritative measurement: `docs/process/perf-status.md`.
 - **CATree ETS backend.** Trigger: concurrent ETS contention
   appears under multi-scheduler.
 - **Lock-free atom-table read path** (hazard-pointer). Trigger:
@@ -1707,7 +1707,7 @@ says it does. "We might need this someday" is not a trigger.
 The exact C-BEAM-relative compute/memory harnesses
 (`scripts/perf-throughput.sh`, `scripts/perf-spawn-rss.sh`) exist; the
 authoritative post-flip verdict and per-workload levers live in
-`docs/process/substrate-progress-post-n3.md` and the v0.6 readiness
+`docs/process/perf-status.md` and the v0.6 readiness
 audit. The ETS-contention, multi-scheduler-contention, and cold-start
 criterion rigs have landed (`crates/dreamvm-ets/benches/ets_ops.rs`,
 `crates/dreamvm/benches/sched_contention.rs`,
@@ -1757,7 +1757,7 @@ perf-rig work that still gates CONTINGENT triggers:
   The actionable lever is therefore ERLY-OWNED (async RTT path) -- routed
   below; the zero-copy cleanup is preserved on its branch but not merged
   (it does not move this bar). See
-  `docs/process/perf-bar-current-2026-06-14.md` Section 4.
+  `docs/process/perf-status.md` Section 4.
 
 - **Phoenix-under-load load rig** (Class-1) -- blocks the HAMT large-map
   trigger + the X-register-scale trigger + the Class-1 bar. Specified in
@@ -1784,7 +1784,7 @@ perf-rig work that still gates CONTINGENT triggers:
   the JIT. The Class-1 `fanout` mode (PubSub broadcast amplification,
   1 publish -> N LV diffs) is a more modest ~2-3x, the within-reach part of
   the same dispatch+copy lever. See
-  `docs/process/perf-phoenix-liveview-load-2026-06-14.md`.
+  `docs/process/perf-status.md`.
 - **Class-1 fan-out envelope residual is DISPATCH-bound, not copy-bound
   (2026-06-14).** Re-measured after the large-binary message-copy share +
   the `copy_into` immediate fast path: fan-out and saturation moved by ZERO

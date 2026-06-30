@@ -466,7 +466,7 @@ surface is still future work.
   ratio) is the documented post-R6 follow-on -- it needs a migration
   handoff that preserves a process's in-flight async I/O. See
   `docs/process/backlog.md` "Substrate / scheduler readiness" +
-  `docs/process/perf-bar-current-2026-06-14.md`.
+  `docs/process/perf-status.md`.
 
   **`+A N` wiring detail (#cg-2).** The tokio multi-thread runtime's
   `worker_threads` count must be supplied to the builder before `build()`;

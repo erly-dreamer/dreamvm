@@ -661,7 +661,7 @@ interpreter stays as the fallback for un-JIT'd functions and unsupported opcodes
     scheduler-shared X array save/restored at context switch, OTP's
     `ErtsSchedulerData.x_reg_array` / `arg_reg`) remains available if the
     per-process residual ever dominates again. See
-    `docs/process/perf-bar-measurement-flip-on-2026-06-14.md`.
+    `docs/process/perf-status.md`.
   - `bif_table: Option<Arc<BifTable>>` -- shared handle to the global BIF
     dispatch table, used by `BifProcess::apply_fun` for recursive dispatch from
     BIF code. **Shared, not per-process:** the scheduler holds ONE
@@ -1005,7 +1005,7 @@ dominant per-call cost on large OTP stdlib modules (gen_server, supervisor,
 code_server: dozens to ~200 functions). The intra-module `op_call` (fib) path
 is unaffected -- this is the *cross-module* lever, complementary to the
 `Term`-representation / `cur_module`-Arc work that targets fib (see
-`docs/process/dispatch-loop-profile-2026-06-12.md`).
+`docs/process/perf-status.md`).
 
 `DreamModule::resolve_function` (in `dreamvm-ir`) replaces the scan with a
 lazily-built `(name, arity) -> entry_ip` cache: the first call into a module

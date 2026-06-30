@@ -727,7 +727,7 @@ These must hold at every chunk and especially after the `Arc` flip:
    `TableId -> Arc<RwLock<Table>>` would remove most registry-lock
    traffic (the table `Arc` is stable across the table's life). Premature
    now; revisit with a multi-scheduler ETS-contention benchmark (which
-   `docs/process/perf-bar-measurement-2026-06-12.md:291` notes does not
+   `docs/process/perf-status.md` notes does not
    yet exist).
 
 ## Acceptance

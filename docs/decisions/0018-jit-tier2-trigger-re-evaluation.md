@@ -18,7 +18,7 @@ boxed-`Term` representation being the measured root cause -- a cost below
 the JIT that a ~2x BeamAsm-class template JIT cannot recover.
 
 Two findings since ADR 0017 and the post-N3 re-measurement
-(`docs/process/substrate-progress-post-n3.md`) change the calculus
+(`docs/process/perf-status.md`) change the calculus
 enough to warrant re-adjudicating the trigger explicitly rather than
 leaving it to the next ad-hoc reading:
 
@@ -300,7 +300,7 @@ The reframing, decided here:
   count -- register allocation / `Move` elimination (stable Rust); (c)
   dispatch mechanism -- switch -> threaded via `become`/`musttail` when
   stable, or a measured handler-table (nightly-gated / experimental).
-  These slot into the priority order from `substrate-progress-post-n3.md`
+  These slot into the priority order from `perf-status.md`
   *above* the JIT and *after* C4 / scheduler / mailbox (which dominate the
   non-fib residuals). They are candidates for a follow-on design doc, not
   decided-to-build here.
@@ -372,7 +372,7 @@ discipline applied to perf -- the opposite of a silent scope cut.
 - ADR 0009 (feature-gated unsafe) -- governs a `become`/handler-table
   threaded-dispatch experiment if it ever needs `unsafe` or a feature
   gate (the `unsafe-threaded-dispatch` gate named in `performance-bar.md`).
-- `docs/process/substrate-progress-post-n3.md` -- the re-measurement this
+- `docs/process/perf-status.md` -- the re-measurement this
   ADR re-adjudicates; gets the trigger-refinement + microbench-floor note.
 - `docs/stewardship/performance-bar.md`, `docs/design/02-roadmap.md` --
   get the fib microbench-floor note.

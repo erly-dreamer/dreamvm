@@ -1859,7 +1859,7 @@ impl Scheduler {
                 // generational promotion path (roots promoted to old every slot,
                 // periodically major-swept to dedup) and burns the GC root-clone
                 // + structural-liveness cost documented in
-                // `docs/process/list-gc-hotpath-profile-2026-06-12.md` (rank 4).
+                // `docs/process/perf-status.md` (the list/GC lever).
                 //
                 // Gating on `young_full()` matches BEAM's heap-full model: the
                 // root snapshot accumulates into the young generation across

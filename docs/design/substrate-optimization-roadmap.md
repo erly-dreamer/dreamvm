@@ -5,20 +5,20 @@ substrate analyses that landed independently on 2026-06-12. Its job is
 *sequencing*, not re-derivation: each chunk below cites the source doc
 that owns its detail and magnitude. The five sources:
 
-- `docs/process/dispatch-loop-profile-2026-06-12.md` -- fib 125x;
+- Dispatch-loop profile (2026-06-12, git history) -- fib 125x;
   data-movement root cause; the six ranked dispatch costs + a
   recommended single-stream sequence.
-- `docs/process/per-proc-memory-budget-2026-06-12.md` -- 248 kB/proc vs
+- Per-proc memory budget (2026-06-12, git history) -- 248 kB/proc vs
   C BEAM 2.4 kB; `size_of::<Term>() == 56`; four ranked reductions.
-- `docs/process/list-gc-hotpath-profile-2026-06-12.md` -- sieve 1513x;
+- List/GC hot-path profile (2026-06-12, git history) -- sieve 1513x;
   per-cons `Box::new`; GC targets A-D.
 - `docs/design/scheduler-environment-decomposition.md` -- the
   multi-scheduler prerequisite; eight `Environment`-sharing chunks.
 - `docs/design/bit-level-binary-representation.md` -- bit-granular
   bitstrings; five chunks (1-5) plus a refc/zero-copy follow-on (6).
 
-The adjudicated v0.6 perf bar (`scripts/perf-throughput.sh`,
-`docs/process/perf-throughput-2026-06-12.md`): factorial 0.68x **PASS**
+The adjudicated v0.6 perf bar (`scripts/perf-throughput.sh`; the 2026-06-12
+numbers below, current state in `docs/process/perf-status.md`): factorial 0.68x **PASS**
 (bignum-bound, tells us nothing about dispatch); gen_server 17.5x, ring
 98x, fib 125x, sieve 1513x **FAIL**; per-idle-process resident floor
 248 kB vs 2.4 kB. This roadmap is the plan to close the four FAILs.

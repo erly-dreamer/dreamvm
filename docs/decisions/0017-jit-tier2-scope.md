@@ -38,8 +38,7 @@ what "comparable to C BEAM" must mean given that C BEAM ships BeamAsm.
 ### The measured gap (DREAM today)
 
 Single-scheduler `dream run` vs OTP 29.0.1 `erl`, in-process compute
-ratios (`docs/process/perf-throughput-2026-06-12.md`,
-`substrate-progress-2026-06-12.md`); correctness equality-checked on
+ratios (`docs/process/perf-status.md`); correctness equality-checked on
 every workload, so these are pure performance gaps:
 
 | workload   | ratio (D-cmp / C-cmp) | verdict |
@@ -341,8 +340,7 @@ any in-scope lever -- which the current evidence does not show.
 - `docs/crates/dreamvm-jit-cranelift.md`, `dreamvm-types.md` -- the Tier
   2 design hooks (`JitFrame::fcalls`, Y->X pre-materialisation, the
   lattice consumer).
-- `docs/process/perf-throughput-2026-06-12.md`,
-  `substrate-progress-2026-06-12.md` -- the measured gap.
+- `docs/process/perf-status.md` -- the measured gap.
 - `~/github/erlang/otp/erts/emulator/internal_doc/BeamAsm.md` -- the
   primary evidence that BeamAsm is a ~2x template JIT, not an optimizing
   compiler.

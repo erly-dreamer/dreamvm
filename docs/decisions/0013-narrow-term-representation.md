@@ -10,20 +10,20 @@ agents who did not coordinate, converged on a single root cause for
 DREAM's perf gaps against C BEAM. They are the evidentiary spine of
 this ADR:
 
-- `docs/process/dispatch-loop-profile-2026-06-12.md` -- **fib 125x**.
+- **fib 125x** (dispatch-loop profile, 2026-06-12; in git history).
   Pure call/recurse, no lists, no spawn, no bignum: it isolates the
   dispatch cost. *Measured* via temporary `AtomicU64` counters driven
   through the real `Vm`: **100% of fib's term clones are `Int` clones**
   -- 10.5 per non-leaf call, 2.5M total for `fib(25)` -- each routed
   through `Term`'s manual `Clone`/`Drop` instead of a register move.
-- `docs/process/list-gc-hotpath-profile-2026-06-12.md` -- **sieve
-  1513x** (the ~12x list/GC tax above the 125x baseline). Every cons
+- **sieve 1513x** (list/GC hot-path profile, 2026-06-12; in git history --
+  the ~12x list/GC tax above the 125x baseline). Every cons
   cell is an independent `Box::new` (`Repr::Cons(Box<(Term, Term)>)`,
   `term.rs:498`); GC root materialization *deep-clones* list spines; the
   liveness check is a structural `HashSet<&Term>` walking the spine
   (O(K)) instead of O(1) pointer identity.
-- `docs/process/per-proc-memory-budget-2026-06-12.md` -- **248 kB/idle
-  proc vs C BEAM 2.4 kB (~103x)**. Measured `size_of::<Term>() == 56`
+- **248 kB/idle proc vs C BEAM 2.4 kB (~103x)** (per-proc memory budget,
+  2026-06-12; in git history). Measured `size_of::<Term>() == 56`
   (the wide `Repr` enum). That 56-byte slot is ~7x OTP's 8-byte `Eterm`
   and multiplies *every* per-process term store: the 1024-slot
   X-register file is `1024 * 56 = 57,344` bytes, the 233-slot young heap
