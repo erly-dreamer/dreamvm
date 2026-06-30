@@ -989,6 +989,141 @@ fn select_tuple_arity_equivalence() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Read-only data access (S1a): GetTupleElement / GetHd / GetTl / GetList.
+// Each `op` writes its result into X0; the function then returns X0. On a shape
+// mismatch the JIT deopts and the interpreter re-runs + raises -- which the
+// harness surfaces as the interpreter side producing an error (so these tests
+// pass only well-formed inputs; the mismatch path is the interp's job).
+// ---------------------------------------------------------------------------
+
+/// Build a single-data-op module: `L1 FuncInfo L2 <op> Return`. `op` writes X0.
+fn data_read_module(
+    table: &AtomTable,
+    module_name: &str,
+    func_name: &str,
+    op: Instruction,
+) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let module_atom = table.intern(module_name).expect("intern module");
+    let func_atom = table.intern(func_name).expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        op,
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    (module, func_atom)
+}
+
+#[test]
+fn get_tuple_element_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    // X0 = element[1] of the tuple in X0.
+    let (module, func) = data_read_module(
+        &table,
+        "gte_mod",
+        "gte_fn",
+        Instruction::GetTupleElement {
+            src: Operand::Register(Register::X(0)),
+            index: 1,
+            dst: Register::X(0),
+        },
+    );
+    let arg = Term::tuple(vec![Term::int(10), Term::int(20), Term::int(30)]);
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&arg), &bif);
+    assert_eq!(r, Term::int(20), "element[1] of {{10,20,30}}");
+}
+
+#[test]
+fn get_hd_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, func) = data_read_module(
+        &table,
+        "ghd_mod",
+        "ghd_fn",
+        Instruction::GetHd {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+        },
+    );
+    // X0 = [7 | 8] (an improper cons so head/tail are distinct atoms).
+    let arg = Term::cons(Term::int(7), Term::int(8));
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&arg), &bif);
+    assert_eq!(r, Term::int(7), "head of [7|8]");
+}
+
+#[test]
+fn get_tl_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, func) = data_read_module(
+        &table,
+        "gtl_mod",
+        "gtl_fn",
+        Instruction::GetTl {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+        },
+    );
+    let arg = Term::cons(Term::int(7), Term::int(8));
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&arg), &bif);
+    assert_eq!(r, Term::int(8), "tail of [7|8]");
+}
+
+#[test]
+fn get_list_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    // hd -> X0, tl -> X1; return X0 (head). A second module returns the tail.
+    let (m_hd, f_hd) = data_read_module(
+        &table,
+        "gl_hd_mod",
+        "gl_hd_fn",
+        Instruction::GetList {
+            src: Operand::Register(Register::X(0)),
+            hd: Register::X(0),
+            tl: Register::X(1),
+        },
+    );
+    let arg = Term::cons(Term::int(7), Term::int(8));
+    let r = assert_jit_matches_interp(&m_hd, f_hd, 1, std::slice::from_ref(&arg), &bif);
+    assert_eq!(r, Term::int(7), "get_list head of [7|8]");
+
+    // tl -> X0 to validate the second write lands in the right register.
+    let (m_tl, f_tl) = data_read_module(
+        &table,
+        "gl_tl_mod",
+        "gl_tl_fn",
+        Instruction::GetList {
+            src: Operand::Register(Register::X(0)),
+            hd: Register::X(1),
+            tl: Register::X(0),
+        },
+    );
+    let r = assert_jit_matches_interp(&m_tl, f_tl, 1, std::slice::from_ref(&arg), &bif);
+    assert_eq!(r, Term::int(8), "get_list tail of [7|8]");
+}
+
 #[test]
 fn is_boolean_equivalence() {
     // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),

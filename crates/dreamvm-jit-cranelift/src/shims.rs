@@ -847,6 +847,103 @@ mod shims_impl {
     }
 
     // -----------------------------------------------------------------------
+    // Shims: read-only data access (S1a -- alloc-free, no GC safepoint)
+    //
+    // Each reads from an existing tuple/cons and writes ONE element into an
+    // X-register. They allocate nothing, so a JIT'd leaf function running them
+    // can never trigger GC mid-execution -> no stack map is needed (the
+    // allocating PutList/PutTuple are S1b, which DO need stack maps). On a shape
+    // mismatch (a non-tuple / non-cons / out-of-bounds index -- unreachable for
+    // well-formed guarded bytecode) the shim returns 1 to DEOPT: the runtime
+    // re-runs the whole leaf function in the interpreter from the original args
+    // (`JITFRAME_DEOPT => call_function`), which raises the faithful
+    // badmatch/badarg. Leaf functions are side-effect-free, so the re-run is
+    // sound. Returns 0 on success (continue), 1 on mismatch (deopt). Y-register
+    // src/dst are deopted by the pre-scan, so only X-registers reach here.
+    // -----------------------------------------------------------------------
+
+    /// `get_tuple_element {src, index, dst}` -- `dst = element[index]` of the
+    /// tuple in `src`. Deopts if `src` is not a tuple or `index` is out of
+    /// bounds. Mirrors `dispatch::data::get_tuple_element`.
+    pub extern "C" fn shim_get_tuple_element(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        index: u64,
+        dst_idx: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        let elem = match v.view() {
+            ReprView::Tuple(elems) => match elems.get(index as usize) {
+                Some(e) => e.clone(),
+                None => return 1, // index out of bounds -> deopt
+            },
+            _ => return 1, // not a tuple -> deopt
+        };
+        unsafe { x_write(frame, dst_idx as usize, elem) };
+        0
+    }
+
+    /// `get_hd {src, dst}` -- `dst = head(src)` for a cons. Deopts on a non-cons.
+    /// Mirrors `dispatch::data::get_hd`.
+    pub extern "C" fn shim_get_hd(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        dst_idx: u64,
+        _unused: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        let head = match v.view() {
+            ReprView::Cons(h, _) => h.clone(),
+            _ => return 1, // not a cons -> deopt
+        };
+        unsafe { x_write(frame, dst_idx as usize, head) };
+        0
+    }
+
+    /// `get_tl {src, dst}` -- `dst = tail(src)` for a cons. Deopts on a non-cons.
+    /// Mirrors `dispatch::data::get_tl`.
+    pub extern "C" fn shim_get_tl(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        dst_idx: u64,
+        _unused: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        let tail = match v.view() {
+            ReprView::Cons(_, t) => t.clone(),
+            _ => return 1, // not a cons -> deopt
+        };
+        unsafe { x_write(frame, dst_idx as usize, tail) };
+        0
+    }
+
+    /// `get_list {src, hd, tl}` -- `hd = head(src); tl = tail(src)` for a cons.
+    /// Deopts on a non-cons. Mirrors `dispatch::data::get_list`. `hd`/`tl` are
+    /// packed into one argument (`(hd << 32) | tl`) since the shim ABI has only
+    /// three value slots and `src_enc` takes one.
+    pub extern "C" fn shim_get_list(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        hd_tl_packed: u64,
+        _unused: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        let (head, tail) = match v.view() {
+            ReprView::Cons(h, t) => (h.clone(), t.clone()),
+            _ => return 1, // not a cons -> deopt
+        };
+        let hd_idx = (hd_tl_packed >> 32) as usize;
+        let tl_idx = (hd_tl_packed & 0xffff_ffff) as usize;
+        unsafe { x_write(frame, hd_idx, head) };
+        unsafe { x_write(frame, tl_idx, tail) };
+        0
+    }
+
+    // -----------------------------------------------------------------------
     // Exception helpers
     // -----------------------------------------------------------------------
 
@@ -883,6 +980,10 @@ mod shims_impl {
     pub use shim_bif1 as shim_bif1_impl;
     pub use shim_bif2 as shim_bif2_impl;
     pub use shim_deallocate as shim_deallocate_impl;
+    pub use shim_get_hd as shim_get_hd_impl;
+    pub use shim_get_list as shim_get_list_impl;
+    pub use shim_get_tl as shim_get_tl_impl;
+    pub use shim_get_tuple_element as shim_get_tuple_element_impl;
     pub use shim_is_atom as shim_is_atom_impl;
     pub use shim_is_binary as shim_is_binary_impl;
     pub use shim_is_bitstring as shim_is_bitstring_impl;
@@ -957,6 +1058,10 @@ mod shims_safe {
     safe_stub!(shim_deallocate_impl);
     safe_stub!(shim_bif2_impl);
     safe_stub!(shim_bif1_impl);
+    safe_stub!(shim_get_tuple_element_impl);
+    safe_stub!(shim_get_hd_impl);
+    safe_stub!(shim_get_tl_impl);
+    safe_stub!(shim_get_list_impl);
     safe_stub!(shim_is_eq_exact_impl);
     safe_stub!(shim_is_ge_impl);
     safe_stub!(shim_is_lt_impl);
@@ -989,7 +1094,9 @@ mod shims_safe {
 #[cfg(feature = "unsafe-jit")]
 pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
-    shim_deallocate_impl as shim_deallocate, shim_is_atom_impl as shim_is_atom,
+    shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
+    shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
+    shim_get_tuple_element_impl as shim_get_tuple_element, shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,
@@ -1012,7 +1119,9 @@ pub use shims_impl::{
 #[cfg(not(feature = "unsafe-jit"))]
 pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
-    shim_deallocate_impl as shim_deallocate, shim_is_atom_impl as shim_is_atom,
+    shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
+    shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
+    shim_get_tuple_element_impl as shim_get_tuple_element, shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,

@@ -63,7 +63,8 @@ use dreamvm_term::{AtomIndex, Term};
 
 use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK};
 use crate::shims::{
-    shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_is_atom, shim_is_binary,
+    shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_get_hd, shim_get_list,
+    shim_get_tl, shim_get_tuple_element, shim_is_atom, shim_is_binary,
     shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
     shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
     shim_is_nil,
@@ -280,6 +281,13 @@ impl JitCompiler {
             shim_select_tuple_arity as *const u8,
         );
         jit_builder.symbol("shim_select_val", shim_select_val as *const u8);
+        jit_builder.symbol(
+            "shim_get_tuple_element",
+            shim_get_tuple_element as *const u8,
+        );
+        jit_builder.symbol("shim_get_hd", shim_get_hd as *const u8);
+        jit_builder.symbol("shim_get_tl", shim_get_tl as *const u8);
+        jit_builder.symbol("shim_get_list", shim_get_list as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
         Ok(Self { jit_module })
@@ -504,6 +512,10 @@ fn compile_one(
         test_arity: declare_shim(jit_module, "shim_test_arity", &sig)?,
         select_tuple_arity: declare_shim(jit_module, "shim_select_tuple_arity", &sig)?,
         select_val: declare_shim(jit_module, "shim_select_val", &sig)?,
+        get_tuple_element: declare_shim(jit_module, "shim_get_tuple_element", &sig)?,
+        get_hd: declare_shim(jit_module, "shim_get_hd", &sig)?,
+        get_tl: declare_shim(jit_module, "shim_get_tl", &sig)?,
+        get_list: declare_shim(jit_module, "shim_get_list", &sig)?,
     };
 
     // Declare the function.
@@ -1028,6 +1040,100 @@ fn compile_one(
                 block_terminated = false;
             }
 
+            // Read-only data access (S1a): read one element out of a tuple/cons
+            // into an X-register. Alloc-free -> no GC safepoint. On a shape
+            // mismatch the shim returns 1 and we branch to deopt_block: the
+            // runtime re-runs the leaf function in the interpreter from the
+            // original args, raising the faithful badmatch/badarg. Y src/dst are
+            // deopted by the pre-scan, so dst is always an X-register here.
+            Instruction::GetTupleElement { src, index, dst } => {
+                if block_terminated {
+                    continue;
+                }
+                let di = match dst {
+                    Register::X(i) => *i,
+                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                };
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let iv = builder.ins().iconst(I64, *index as i64);
+                let dv = builder.ins().iconst(I64, di as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.get_tuple_element,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    iv,
+                    dv
+                );
+                let cont = builder.create_block();
+                builder.ins().brif(ret, deopt_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::GetHd { src, dst } | Instruction::GetTl { src, dst } => {
+                if block_terminated {
+                    continue;
+                }
+                let di = match dst {
+                    Register::X(i) => *i,
+                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                };
+                let shim_id = match instr {
+                    Instruction::GetHd { .. } => shim_ids.get_hd,
+                    Instruction::GetTl { .. } => shim_ids.get_tl,
+                    _ => unreachable!("outer pattern restricts to GetHd/GetTl"),
+                };
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let dv = builder.ins().iconst(I64, di as i64);
+                let ret =
+                    call_shim!(builder, jit_module, shim_id, frame_ptr, ctx_ptr, sv, dv, zero);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, deopt_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::GetList { src, hd, tl } => {
+                if block_terminated {
+                    continue;
+                }
+                let hi = match hd {
+                    Register::X(i) => *i,
+                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                };
+                let ti = match tl {
+                    Register::X(i) => *i,
+                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                };
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                // Pack (hd << 32) | tl into one argument slot.
+                let packed = ((hi as u64) << 32) | (ti as u64);
+                let pv = builder.ins().iconst(I64, packed as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.get_list,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    pv,
+                    zero
+                );
+                let cont = builder.create_block();
+                builder.ins().brif(ret, deopt_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
             // `select_tuple_arity {src, fail, [(arity, label)]}` -- a multi-way
             // branch on a tuple's arity. Mirrors `SelectVal`: the case arities
             // are pinned as `Term::int(arity)` so the shared `(Term, u32)`
@@ -1261,6 +1367,10 @@ struct ShimIds {
     test_arity: FuncId,
     select_tuple_arity: FuncId,
     select_val: FuncId,
+    get_tuple_element: FuncId,
+    get_hd: FuncId,
+    get_tl: FuncId,
+    get_list: FuncId,
 }
 
 // ---------------------------------------------------------------------------
@@ -1677,6 +1787,30 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
                 None
             }
         }
+        // Read-only data access (S1a): supported with X-register src + dst; deopt
+        // if any operand is a Y-register (the shims read/write X-registers via the
+        // operand encoding, never a Y slot).
+        Instruction::GetTupleElement { src, dst, .. } => {
+            if is_y_reg(src) || reg_is_y(*dst) {
+                Some("GetTupleElement-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::GetHd { src, dst } | Instruction::GetTl { src, dst } => {
+            if is_y_reg(src) || reg_is_y(*dst) {
+                Some("GetHdTl-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::GetList { src, hd, tl } => {
+            if is_y_reg(src) || reg_is_y(*hd) || reg_is_y(*tl) {
+                Some("GetList-YReg")
+            } else {
+                None
+            }
+        }
 
         // --- SelectVal / SelectTupleArity: deopt if src is a Y-register ---
         Instruction::SelectVal { src, .. } => {
@@ -1703,10 +1837,6 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::CallExtOnly { .. } => Some("CallExtOnly"),
         Instruction::PutList { .. } => Some("PutList"),
         Instruction::PutTuple { .. } => Some("PutTuple"),
-        Instruction::GetTupleElement { .. } => Some("GetTupleElement"),
-        Instruction::GetHd { .. } => Some("GetHd"),
-        Instruction::GetTl { .. } => Some("GetTl"),
-        Instruction::GetList { .. } => Some("GetList"),
         Instruction::IsTaggedTuple { .. } => Some("IsTaggedTuple"),
         Instruction::IsAnyNativeRecord { .. } => Some("IsAnyNativeRecord"),
         Instruction::IsNativeRecord { .. } => Some("IsNativeRecord"),

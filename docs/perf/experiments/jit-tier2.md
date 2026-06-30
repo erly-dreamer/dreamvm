@@ -67,12 +67,29 @@ documented microbench floor, report-only, never a gate.
   chain, with a parallel `shim_select_tuple_arity` that extracts the tuple arity
   and returns the matching label. All JIT-vs-interp differential green (25/25
   suite under `unsafe-jit`); default + clippy green both feature states. The next
-  JIT brick is **S1** (the data-access opcodes `GetTupleElement`/`GetHd`/`GetTl`/
-  `PutList`/`PutTuple`, which forces real per-BB GC stack-map emission -- the
-  high-blast-radius prereq for specialization). (The `is_reference` `Resource` arm
-  has no dedicated positive case -- building a `ResourceRef` needs a custom
-  `ErasedResource` impl; covered transitively by interp-equivalence since both
-  the shim and the guard match `Ref | Resource`.)
+  JIT brick is S1.
+- **S1a (read-only data access) DONE 2026-06-30.** `GetTupleElement`/`GetHd`/
+  `GetTl`/`GetList` -- read one element out of a tuple/cons into an X-register.
+  KEY INSIGHT (corrected): these are ALLOC-FREE, so a JIT'd leaf function running
+  them can never trigger GC mid-execution -> NO stack map needed (only the
+  ALLOCATING `PutList`/`PutTuple` need stack maps -- that is S1b). And the cold
+  shape-mismatch path needs NO in-shim exception machinery: the shim returns 1 to
+  DEOPT, and the runtime re-runs the whole leaf function in the interpreter from
+  the ORIGINAL args (`JITFRAME_DEOPT => call_function`), which raises the faithful
+  badmatch/badarg -- sound because Tier-1 leaf functions are side-effect-free.
+  Each shim mirrors `dispatch::data::*` exactly; Y src/dst deopted by the
+  pre-scan; `GetList` packs `(hd<<32)|tl` into one ABI slot. 5 equivalence tests
+  (incl. both `get_list` writes) pass the JIT-vs-interp differential (29/29 suite
+  under `unsafe-jit`); default + clippy green both feature states.
+- **S1b (allocating data access) -- the real GC-stack-map work.** `PutList`/
+  `PutTuple` allocate on the process heap, so an allocation mid-leaf-function CAN
+  trigger GC, and the JIT frame's live X/Y `Term`s must be findable as roots ->
+  Cranelift `stack_map` emission + rootset handoff to the C4 collector, validated
+  with Miri/ASan. This is the high-blast-radius prereq (a missed root is a UAF) --
+  a focused session. (The `is_reference` `Resource` arm has no dedicated positive
+  case -- building a `ResourceRef` needs a custom `ErasedResource` impl; covered
+  transitively by interp-equivalence since both the shim and the guard match
+  `Ref | Resource`.)
   **Sizing (crate read 2026-06-30, ready to start):** the single-operand
   type-test cohort is already a clean template -- `IsNil`/`IsList`/`IsTuple`/
   `IsMap`/`IsFloat`/`IsPid` codegen identically (encode src operand -> call the
