@@ -61,10 +61,16 @@ documented microbench floor, report-only, never a gate.
   faithful. **`TestArity` DONE too** (a tuple of EXACTLY `arity` elements -- a
   view-only length check, NO element access so NO GC safepoint; the `arity` is
   the instruction's literal `u32`, passed straight to `shim_test_arity`;
-  JIT-vs-interp differential green, 24/24 suite). **S0b remainder**:
-  `SelectTupleArity` only (a multi-target branch on tuple arity -- mirrors the
-  existing `SelectVal` multi-way machinery, the last S0b piece). (The `is_reference` `Resource` arm has no
-  dedicated positive case -- building a `ResourceRef` needs a custom
+  JIT-vs-interp differential green). **`SelectTupleArity` DONE -- S0b is
+  COMPLETE.** A multi-way branch on tuple arity: the case arities are pinned as
+  `Term::int(arity)` to reuse the `SelectVal` `pin_cases` machinery + the dispatch
+  chain, with a parallel `shim_select_tuple_arity` that extracts the tuple arity
+  and returns the matching label. All JIT-vs-interp differential green (25/25
+  suite under `unsafe-jit`); default + clippy green both feature states. The next
+  JIT brick is **S1** (the data-access opcodes `GetTupleElement`/`GetHd`/`GetTl`/
+  `PutList`/`PutTuple`, which forces real per-BB GC stack-map emission -- the
+  high-blast-radius prereq for specialization). (The `is_reference` `Resource` arm
+  has no dedicated positive case -- building a `ResourceRef` needs a custom
   `ErasedResource` impl; covered transitively by interp-equivalence since both
   the shim and the guard match `Ref | Resource`.)
   **Sizing (crate read 2026-06-30, ready to start):** the single-operand

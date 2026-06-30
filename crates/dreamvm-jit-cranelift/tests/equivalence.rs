@@ -915,6 +915,81 @@ fn test_arity_equivalence() {
 }
 
 #[test]
+fn select_tuple_arity_equivalence() {
+    // A multi-way branch on a tuple's arity. cases = [(2 -> L4), (3 -> L6)],
+    // default L8; each target returns a distinct value so a mis-routed branch
+    // surfaces as an inequality. {1,2} -> 2, {1,2,3} -> 3, {1} / non-tuple -> 0.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("seltup_mod").expect("intern module");
+    let func_atom = table.intern("seltup_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::SelectTupleArity {
+            src: Operand::Register(Register::X(0)),
+            fail: Label(8),
+            cases: vec![(2, Label(4)), (3, Label(6))],
+        },
+        Instruction::Label { n: 4 },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(2)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 6 },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(3)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 8 },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(4), 4);
+    label_offsets.insert(Label(6), 7);
+    label_offsets.insert(Label(8), 10);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+
+    for (arg, want) in [
+        (Term::tuple(vec![Term::int(1), Term::int(2)]), 2),
+        (Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]), 3),
+        (Term::tuple(vec![Term::int(1)]), 0), // arity-1 tuple -> default
+        (Term::int(99), 0),                   // non-tuple -> default
+    ] {
+        let r = assert_jit_matches_interp(
+            &module,
+            func_atom.clone(),
+            1,
+            std::slice::from_ref(&arg),
+            &bif,
+        );
+        assert_eq!(r, Term::int(want), "select_tuple_arity arg {arg:?}");
+    }
+}
+
+#[test]
 fn is_boolean_equivalence() {
     // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),
     // not a single repr tag. Both the pass atoms and a non-bool atom are covered.

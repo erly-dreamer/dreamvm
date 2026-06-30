@@ -808,6 +808,44 @@ mod shims_impl {
         fail_label
     }
 
+    /// Multi-way branch on a tuple's ARITY. Returns the target label number.
+    ///
+    /// Mirrors the interpreter's `op_select_tuple_arity`: if `src` is a tuple,
+    /// match its element count against each case arity and return that case's
+    /// label; a non-tuple, or no matching arity, returns the fail label. The
+    /// case arities are pinned as `Term::int(arity)` so the `(Term, u32)`
+    /// `pin_cases` machinery (and this slice decode) is shared with
+    /// [`shim_select_val`]. Same `packed = (len << 32) | fail` encoding.
+    pub extern "C" fn shim_select_tuple_arity(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        cases_ptr: u64,
+        packed: u64,
+    ) -> u64 {
+        let cases_len = (packed >> 32) as usize;
+        let fail_label = packed & 0xffff_ffff;
+        // SAFETY: decode_operand is safe under the frame invariant.
+        let v = unsafe { decode_operand(frame, src_enc) };
+        let arity = match v.view() {
+            ReprView::Tuple(elems) => elems.len() as i64,
+            _ => return fail_label, // not a tuple -> default branch
+        };
+        if cases_ptr == 0 || cases_len == 0 {
+            return fail_label;
+        }
+        // SAFETY: cases_ptr was produced by `state.pin_cases` which keeps the
+        // Vec alive in `CompiledFunction._pinned_cases`. The slice is valid.
+        let cases: &[(Term, u32)] =
+            unsafe { std::slice::from_raw_parts(cases_ptr as *const (Term, u32), cases_len) };
+        for (case_arity, label) in cases {
+            if matches!(case_arity.view(), ReprView::Int(n) if n == arity) {
+                return *label as u64;
+            }
+        }
+        fail_label
+    }
+
     // -----------------------------------------------------------------------
     // Exception helpers
     // -----------------------------------------------------------------------
@@ -871,6 +909,7 @@ mod shims_impl {
     pub use shim_move_x_x as shim_move_x_x_impl;
     pub use shim_move_x_y as shim_move_x_y_impl;
     pub use shim_move_y_x as shim_move_y_x_impl;
+    pub use shim_select_tuple_arity as shim_select_tuple_arity_impl;
     pub use shim_select_val as shim_select_val_impl;
 }
 
@@ -939,6 +978,7 @@ mod shims_safe {
     safe_stub!(shim_is_boolean_impl);
     safe_stub!(shim_is_bitstring_impl);
     safe_stub!(shim_test_arity_impl);
+    safe_stub!(shim_select_tuple_arity_impl);
     safe_stub!(shim_select_val_impl);
 }
 
@@ -963,7 +1003,9 @@ pub use shims_impl::{
     shim_test_arity_impl as shim_test_arity, shim_move_lit_x_impl as shim_move_lit_x,
     shim_move_lit_y_impl as shim_move_lit_y,
     shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
-    shim_move_y_x_impl as shim_move_y_x, shim_select_val_impl as shim_select_val,
+    shim_move_y_x_impl as shim_move_y_x,
+    shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_select_val_impl as shim_select_val,
     take_frame_exception,
 };
 
@@ -984,5 +1026,7 @@ pub use shims_safe::{
     shim_test_arity_impl as shim_test_arity, shim_move_lit_x_impl as shim_move_lit_x,
     shim_move_lit_y_impl as shim_move_lit_y,
     shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
-    shim_move_y_x_impl as shim_move_y_x, shim_select_val_impl as shim_select_val,
+    shim_move_y_x_impl as shim_move_y_x,
+    shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_select_val_impl as shim_select_val,
 };

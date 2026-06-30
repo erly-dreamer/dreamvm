@@ -69,7 +69,7 @@ use crate::shims::{
     shim_is_nil,
     shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_reference,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
-    shim_select_val, shim_test_arity,
+    shim_select_tuple_arity, shim_select_val, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -275,6 +275,10 @@ impl JitCompiler {
         jit_builder.symbol("shim_is_boolean", shim_is_boolean as *const u8);
         jit_builder.symbol("shim_is_bitstring", shim_is_bitstring as *const u8);
         jit_builder.symbol("shim_test_arity", shim_test_arity as *const u8);
+        jit_builder.symbol(
+            "shim_select_tuple_arity",
+            shim_select_tuple_arity as *const u8,
+        );
         jit_builder.symbol("shim_select_val", shim_select_val as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
@@ -498,6 +502,7 @@ fn compile_one(
         is_boolean: declare_shim(jit_module, "shim_is_boolean", &sig)?,
         is_bitstring: declare_shim(jit_module, "shim_is_bitstring", &sig)?,
         test_arity: declare_shim(jit_module, "shim_test_arity", &sig)?,
+        select_tuple_arity: declare_shim(jit_module, "shim_select_tuple_arity", &sig)?,
         select_val: declare_shim(jit_module, "shim_select_val", &sig)?,
     };
 
@@ -1023,6 +1028,64 @@ fn compile_one(
                 block_terminated = false;
             }
 
+            // `select_tuple_arity {src, fail, [(arity, label)]}` -- a multi-way
+            // branch on a tuple's arity. Mirrors `SelectVal`: the case arities
+            // are pinned as `Term::int(arity)` so the shared `(Term, u32)`
+            // pin/decode machinery applies; the shim returns the matching label
+            // (or `fail`), then the same dispatch chain branches on it. View-only
+            // (reads the tuple arity, no element access) -> no GC safepoint.
+            Instruction::SelectTupleArity { src, fail, cases } => {
+                if block_terminated {
+                    continue;
+                }
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let case_pairs: Vec<(Term, u32)> = cases
+                    .iter()
+                    .map(|(a, l)| (Term::int(*a as i64), l.0))
+                    .collect();
+                let cases_len = case_pairs.len();
+                let cptr = state.pin_cases(case_pairs);
+                let cpv = builder.ins().iconst(I64, cptr as i64);
+                let fail_n = fail.0 as u64;
+                let packed = ((cases_len as u64) << 32) | fail_n;
+                let pv = builder.ins().iconst(I64, packed as i64);
+                let target = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.select_tuple_arity,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    cpv,
+                    pv
+                );
+
+                // Dispatch on the returned label number (same chain as SelectVal).
+                let mut lbls: Vec<u32> = cases.iter().map(|(_, l)| l.0).collect();
+                lbls.push(fail.0);
+                lbls.sort();
+                lbls.dedup();
+                for &lbl_n in &lbls {
+                    let check = builder.ins().iconst(I64, lbl_n as i64);
+                    let eq = builder.ins().icmp(IntCC::Equal, target, check);
+                    let tgt_block = if lbl_n == 0 {
+                        deopt_block
+                    } else {
+                        *state.label_blocks.get(&lbl_n).unwrap_or(&deopt_block)
+                    };
+                    let next = builder.create_block();
+                    builder.ins().brif(eq, tgt_block, &[], next, &[]);
+                    builder.seal_block(next);
+                    builder.switch_to_block(next);
+                    block_terminated = false;
+                }
+                if !block_terminated {
+                    builder.ins().jump(deopt_block, &[]);
+                    block_terminated = true;
+                }
+            }
+
             Instruction::SelectVal { src, fail, cases } => {
                 if block_terminated {
                     continue;
@@ -1196,6 +1259,7 @@ struct ShimIds {
     is_boolean: FuncId,
     is_bitstring: FuncId,
     test_arity: FuncId,
+    select_tuple_arity: FuncId,
     select_val: FuncId,
 }
 
@@ -1614,9 +1678,16 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
             }
         }
 
-        // --- SelectVal: deopt if src is a Y-register ---
+        // --- SelectVal / SelectTupleArity: deopt if src is a Y-register ---
         Instruction::SelectVal { src, .. } => {
             if is_y_reg(src) { Some("SelectVal-YReg") } else { None }
+        }
+        Instruction::SelectTupleArity { src, .. } => {
+            if is_y_reg(src) {
+                Some("SelectTupleArity-YReg")
+            } else {
+                None
+            }
         }
 
         // --- Swap: deopt if either operand is a Y-register ---
@@ -1659,7 +1730,6 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::GetMapElements { .. } => Some("GetMapElements"),
         Instruction::PutMapAssoc { .. } => Some("PutMapAssoc"),
         Instruction::PutMapExact { .. } => Some("PutMapExact"),
-        Instruction::SelectTupleArity { .. } => Some("SelectTupleArity"),
         Instruction::UpdateRecord { .. } => Some("UpdateRecord"),
         Instruction::Catch { .. } => Some("Catch"),
         Instruction::CatchEnd { .. } => Some("CatchEnd"),
