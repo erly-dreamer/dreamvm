@@ -11698,6 +11698,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         target_ip: usize,
         arity: u32,
     ) -> Option<Result<Term, InterpError>> {
+        // Tracing/breakpoint guard: the JIT path skips the callee's body (and so
+        // the `local_call_trace` seam), so when any breakpoint is set the JIT
+        // must STEP ASIDE and let the interpreter run the body, or a `[local]`
+        // trace / `int` breakpoint on a JIT'd leaf would silently not fire. A
+        // global "any breakpoint" atomic, so the common no-trace path pays one
+        // relaxed load. (KNOWN GAP, documented in the jit-tier2 experiment:
+        // fine-grained call_count/call_time/call_memory profiling of a JIT'd
+        // leaf is still under-counted; close before `unsafe-jit` graduates from
+        // opt-in.)
+        if dreamvm_bif_erlang::breakpoint::any_breakpoint_active() {
+            return None;
+        }
         let func = self.cur_module.function_at_ip(target_ip)?;
         if func.arity != arity {
             return None;
@@ -11808,6 +11820,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         let target_ip = resolve_label(&self.cur_module, *label)?;
+
+        // S7: tail call to a JIT-compiled leaf. A tail call pushes NO frame, so
+        // the leaf's result IS this function's result: run the leaf as
+        // `args -> result`, write `x_regs[0]`, then RETURN through the caller's
+        // frame (exactly what `op_return` does). Fail-safe + breakpoint-gated in
+        // `try_jit_local_leaf`, so a traced leaf falls through to the body below.
+        #[cfg(feature = "unsafe-jit")]
+        if let Some(result) = self.try_jit_local_leaf(target_ip, *arity) {
+            self.process.x_regs[0] = result?;
+            return self.op_return(module);
+        }
+
         if let Some(mark) = self.local_call_trace(target_ip) {
             // `{return_trace}` armed on a tail call: insert the trace return
             // frame. `caller_y_top` is the current watermark, but the sentinel
@@ -26750,10 +26774,13 @@ mod tests {
             _args: &[Term],
             _bif_table: &BifTable,
         ) -> Option<Result<Term, InterpError>> {
-            // Intercept only the uniquely-named test leaf; return None for
+            // Intercept only the uniquely-named test leaves; return None for
             // everything else so the registered factory is harmless to the rest
-            // of the suite (it is process-wide + first-wins).
-            if arity == 1 && func.atom().as_str() == "s7_leaf" {
+            // of the suite (it is process-wide + first-wins). `s7_leaf/1` drives
+            // the non-tail `op_call` test, `s7_tail_leaf/0` the tail-call
+            // `op_call_only` test -- both expect the JIT'd sentinel 999.
+            let name = func.atom().as_str();
+            if (arity == 1 && name == "s7_leaf") || (arity == 0 && name == "s7_tail_leaf") {
                 Some(Ok(Term::int(999)))
             } else {
                 None
@@ -26834,6 +26861,85 @@ mod tests {
             result,
             Term::int(999),
             "the JIT hook must intercept s7_leaf/1 (its real body returns 7)"
+        );
+    }
+
+    // S7 tail call (`op_call_only`): a tail call to a JIT'd leaf runs the hook,
+    // writes x_regs[0], and returns through the caller's frame -- so the leaf's
+    // result IS the tail-caller's result. `entry/0` calls `tail_caller/0`
+    // (non-tail), which TAIL-calls `s7_tail_leaf/0`; the body returns 7, the
+    // hook returns 999, so 999 proves the tail-call JIT path fired + returned.
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn s7_op_call_only_routes_a_tail_called_leaf_through_the_jit_hook() {
+        register_leaf_jit_factory(s7_mock_factory);
+        let atom_table = make_atom_table();
+        let modname = atom_table.intern("test").unwrap();
+        let entry = atom_table.intern("s7_tail_entry").unwrap();
+        let caller = atom_table.intern("s7_tail_caller").unwrap();
+        let leaf = atom_table.intern("s7_tail_leaf").unwrap();
+
+        let fi = |f: &AtomIndex| Instruction::FuncInfo {
+            module: modname.clone(),
+            function: f.clone(),
+            arity: 0,
+        };
+        let instrs = vec![
+            Instruction::Label { n: 1 },
+            fi(&entry),
+            Instruction::Label { n: 2 },
+            Instruction::Call {
+                arity: 0,
+                label: Label(4),
+            }, // entry calls caller (non-tail)
+            Instruction::Return,
+            Instruction::Label { n: 3 },
+            fi(&caller),
+            Instruction::Label { n: 4 },
+            Instruction::CallOnly {
+                arity: 0,
+                label: Label(6),
+            }, // caller TAIL-calls s7_tail_leaf
+            Instruction::Label { n: 5 },
+            fi(&leaf),
+            Instruction::Label { n: 6 },
+            Instruction::Move {
+                src: Operand::Literal(Term::int(7)),
+                dst: Register::X(0),
+            }, // real body returns 7
+            Instruction::Return,
+        ];
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        for (n, off) in [(1, 0), (2, 2), (3, 5), (4, 7), (5, 9), (6, 11)] {
+            label_offsets.insert(Label(n), off);
+        }
+        let functions = vec![
+            dreamvm_ir::FunctionIr {
+                name: entry.clone(),
+                arity: 0,
+                entry: Label(2),
+            },
+            dreamvm_ir::FunctionIr {
+                name: caller,
+                arity: 0,
+                entry: Label(4),
+            },
+            dreamvm_ir::FunctionIr {
+                name: leaf,
+                arity: 0,
+                entry: Label(6),
+            },
+        ];
+        let module = DreamModule::with_defaults(modname, functions, instrs, label_offsets);
+        let bif_table = BifTable::new();
+        let mut process = make_process();
+        process.ip = 3; // entry's Call (after L1/FuncInfo/L2)
+        let result = run(&mut process, &module, &bif_table, None)
+            .expect("run must succeed with the hook intercepting the tail-called s7_tail_leaf/0");
+        assert_eq!(
+            result,
+            Term::int(999),
+            "the tail-call JIT path must intercept s7_tail_leaf/0 and return its result (body returns 7)"
         );
     }
 
