@@ -1770,8 +1770,10 @@ diff files, incl. the contended-transaction case fixed for v0.6 by the ADR-0022
 placement-only bridge); the distributed-replication battery has LANDED
 (`mnesia_dist.rs`: cluster form + create-time replication + `add_table_copy` +
 `set_master_nodes` + partition/heal, all driven on a live 2-node DREAM cluster
-against the OTP 29.0.1 oracle). Owed: the standalone scope doc consolidating the
-mnesia surface.
+against the OTP 29.0.1 oracle). The standalone scope doc consolidating the mnesia
+surface has LANDED 2026-06-30: `docs/design/mnesia.md` (architecture seam, the
+full v0.6 scope by leg, the conformance battery index, the ADR-0022
+contended-txn fix, residuals). mnesia v0.6 scope COMPLETE.
 
 ## BIF coverage to 100% (scope discipline #3)
 
