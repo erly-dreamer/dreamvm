@@ -119,7 +119,13 @@ pub(crate) fn start_match<P: SchedulingPolicy>(
     // seeds the context from its bit view -- the chunk-2 path that makes
     // `<<_:3, T/bitstring>>` then matching `T` work.
     if let Some(bytes) = value.as_binary() {
-        let ctx = BinaryMatchContext::from_bytes(std::sync::Arc::from(bytes.to_vec()));
+        // One copy, not two: `Arc::<[u8]>::from(&[u8])` allocates the Arc buffer
+        // and copies the subject in once. `Arc::from(bytes.to_vec())` copied
+        // twice -- `to_vec()` into a `Vec`, then `Arc::from(Vec)` again into the
+        // Arc buffer -- a full second subject copy on EVERY match start (a 1 MB
+        // binary parsed field-by-field paid a wasted 1 MB copy each time). arc B
+        // in `docs/perf/investigate-later.md`.
+        let ctx = BinaryMatchContext::from_bytes(std::sync::Arc::<[u8]>::from(bytes));
         store_register(dst, Term::match_context(ctx), process)?;
         process.ip += 1;
         Ok(())

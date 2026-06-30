@@ -60,15 +60,15 @@ DREAM has one whole-byte binary repr, a uniquely-owned `Vec<u8>` (`tagged.rs:168
   `<<_,Rest/binary>>` result) COPIES bytes where BEAM returns a zero-copy view
   (`term.rs:1150` `data[start..end].to_vec()`). Sub-byte sharing exists
   (`bit_binary.rs`, `Arc<[u8]>`); the plain binary is the odd one out.
-- `bs_start_match` copies the WHOLE subject twice on every match start
-  (`dreamvm-interp/src/dispatch/binary.rs:121-122`: `bytes.to_vec()` then
-  `Arc::from`). A 1 MB binary parsed field-by-field pays a 1 MB copy per
-  `bs_start_match`. **S to collapse the double-copy to one `Arc::from(&bytes)` --
-  DONE `[LANDED on perf/binary-match-onecopy -- see branches.md]`;**
-  **L** for the full refc-binary arc (give `Boxed::Binary` an `Arc<[u8]>` backing,
-  thread through sub-binary / match-context / ETF / NIF / ETS-key / send) --
-  still open.
-  Mirrors OTP's `ONHEAP_BINARY_LIMIT=64` (DREAM already names it `tagged.rs:852`).
+- `bs_start_match` double-copy COLLAPSED to one (2026-06-30):
+  `Arc::from(bytes.to_vec())` copied the subject twice (`to_vec` into a `Vec`,
+  then `Arc::from(Vec)` again into the Arc buffer); now `Arc::<[u8]>::from(bytes)`
+  copies once. A 1 MB binary parsed field-by-field no longer pays a wasted 1 MB
+  copy per match start. Behavior-identical (same bytes). The **L** full
+  refc-binary arc REMAINS: give `Boxed::Binary` an `Arc<[u8]>` backing so the
+  FIRST copy also goes away (zero-copy sub-binaries / shared sends), threaded
+  through sub-binary / match-context / ETF / NIF / ETS-key / send. Mirrors OTP's
+  `ONHEAP_BINARY_LIMIT=64` (DREAM already names it `tagged.rs:852`).
 - Large-message send deep-copies the payload (`process.rs:2362-2391`,
   OTP-faithful) -- refc binaries let >64B binaries move by refcount, not copy.
 
