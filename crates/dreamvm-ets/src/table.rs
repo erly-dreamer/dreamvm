@@ -1594,8 +1594,22 @@ impl Table {
     // -----------------------------------------------------------------------
 
     /// Return the number of objects in the table.
+    ///
+    /// `set` / `ordered_set` hold exactly one object per key, and every delete
+    /// path prunes a key once its object list empties (a key is present iff it
+    /// has >= 1 object), so the distinct-key count IS the object count -- read
+    /// O(1) off the backing map's cached `len()`. Only `bag` / `duplicate_bag`
+    /// (a key may hold several objects) need the O(keys) sum. `ets:info(size)`
+    /// is hot on large tables (Phoenix.Registry / mnesia), so the common case
+    /// must not be O(n) -- arc D in `docs/perf/investigate-later.md`.
     pub(crate) fn item_count(&self) -> u64 {
         let guard = self.inner.read().unwrap();
+        if !self.options.table_type.is_bag() {
+            return match &*guard {
+                TableBackend::Hash(map) => map.len() as u64,
+                TableBackend::BTree(map) => map.len() as u64,
+            };
+        }
         match &*guard {
             TableBackend::Hash(map) => map.values().map(|v| v.len() as u64).sum(),
             TableBackend::BTree(map) => map.values().map(|v| v.len() as u64).sum(),
@@ -2001,6 +2015,56 @@ mod tests {
         t.insert_one(tuple_obj(1, 10)).unwrap(); // duplicate_bag: no dedup
         let results = t.lookup(&key(1));
         assert_eq!(results.len(), 2);
+    }
+
+    /// `item_count` reads O(1) off the map length for set/ordered_set; this
+    /// proves that fast path (and the bag sum path) tracks the GROUND TRUTH
+    /// object count -- `tab2list().len()` -- across a mix of mutations,
+    /// including the empty-key-prune invariant the O(1) path relies on. A drift
+    /// between the count and the materialized list fails here.
+    #[test]
+    fn item_count_matches_materialized_count_across_types() {
+        for ttype in [
+            TableType::Set,
+            TableType::OrderedSet,
+            TableType::Bag,
+            TableType::DuplicateBag,
+        ] {
+            let t = make_table(ttype);
+            let check = |t: &Table, ctx: &str| {
+                assert_eq!(
+                    t.item_count() as usize,
+                    t.tab2list().len(),
+                    "{ttype:?}: item_count drifted from the materialized count after {ctx}"
+                );
+            };
+            check(&t, "empty");
+
+            // Distinct keys.
+            t.insert_one(tuple_obj(1, 10)).unwrap();
+            t.insert_one(tuple_obj(2, 20)).unwrap();
+            t.insert_one(tuple_obj(3, 30)).unwrap();
+            check(&t, "3 distinct keys");
+
+            // Same key again: set/ordered_set overwrite (no growth); bag dedups
+            // the identical object (no growth); duplicate_bag grows by one.
+            t.insert_one(tuple_obj(1, 10)).unwrap();
+            check(&t, "re-insert identical object");
+
+            // A second VALUE under key 1: set/ordered_set overwrite to 1 object;
+            // bag/duplicate_bag add a second object under the key.
+            t.insert_one(tuple_obj(1, 11)).unwrap();
+            check(&t, "second value under an existing key");
+
+            // delete_object prunes the key when its last object goes (the
+            // invariant the O(1) map.len() relies on for non-bags).
+            t.delete_object(&tuple_obj(2, 20)).unwrap();
+            check(&t, "delete_object");
+
+            // delete_key removes the whole key.
+            t.delete_key(&key(3));
+            check(&t, "delete_key");
+        }
     }
 
     // -----------------------------------------------------------------------

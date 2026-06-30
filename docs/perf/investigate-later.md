@@ -167,10 +167,10 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
   `alloc` size (`dispatch/binary.rs:504`; `with_capacity` exists, unused). **S.**
 - Double-clone of BIF args (interp -> slice, then `#[bif]` shim -> inner params,
   `bif-macro/src/lib.rs:763`). **M** -- inner fns take `&Term`.
-- ETS `info(size)` is O(n) per call (`table.rs:1597`); cursor `next`/`prev` is
-  O(n) -> O(n^2) walk (`table.rs:1077`). **S-M** -- a size counter + ordered
-  cursor. **`info(size)` -> O(1) DONE `[LANDED on perf/ets-info-size -- see
-  branches.md]`;** the cursor walk remains.
+- ETS cursor `next`/`prev` is O(n) -> O(n^2) walk (`table.rs:1077`). **S-M** --
+  an ordered cursor. (`info(size)` landed 2026-06-30: set/ordered_set read O(1)
+  off `map.len()` -- one object per key, empty keys pruned on delete -- only
+  bag/duplicate_bag still sum; no maintained counter, so no drift risk.)
 - Reusable per-scheduler GC scratch: `reclaim_dead` scans every dead young cell +
   materializes 2 Terms/cell (`collector.rs:477`); a fresh `HashSet` is allocated
   per collection (`collector.rs:188,396`); the rootset Vec is rebuilt per GC
