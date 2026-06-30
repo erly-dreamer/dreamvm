@@ -1803,3 +1803,77 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
         "a non-leaf must be declined (None) so the interpreter runs it"
     );
 }
+
+/// End-to-end S7 composition: with the real Cranelift factory registered (as
+/// `Vm::new` does), a LIVE `call_function` run whose `main/0` calls a JIT-able
+/// `leaf/0` produces the correct result through the interpreter's `op_call`
+/// seam -> per-thread hook -> Cranelift. Proves the whole chain executes (no
+/// crash, right answer); the seam-routing and JIT-correctness are pinned
+/// separately by the interp mock test and `cranelift_leaf_jit_*`.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn s7_live_call_function_runs_a_jitted_leaf() {
+    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let modname = table.intern("s7_live").expect("intern module");
+    let main = table.intern("s7_live_main").expect("intern main");
+    let leaf = table.intern("s7_live_leaf").expect("intern leaf");
+
+    // main/0: call leaf/0; return its result. leaf/0: return 42 (JIT-able).
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: modname.clone(),
+            function: main.clone(),
+            arity: 0,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Call {
+            arity: 0,
+            label: Label(4),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: modname.clone(),
+            function: leaf.clone(),
+            arity: 0,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(42)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut offsets = dreamvm_ir::LabelOffsets::new();
+    offsets.insert(Label(1), 0);
+    offsets.insert(Label(2), 2);
+    offsets.insert(Label(3), 5);
+    offsets.insert(Label(4), 7);
+    let module = DreamModule::with_defaults(
+        modname,
+        vec![
+            FunctionIr {
+                name: main.clone(),
+                arity: 0,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: leaf,
+                arity: 0,
+                entry: Label(4),
+            },
+        ],
+        instrs,
+        offsets,
+    );
+    let result = dreamvm_interp::call_function(&module, main, &[], &bif)
+        .expect("the live JIT-wired run must succeed");
+    assert_eq!(
+        result,
+        Term::int(42),
+        "main/0 must return leaf/0's JIT'd result through the live op_call seam"
+    );
+}
