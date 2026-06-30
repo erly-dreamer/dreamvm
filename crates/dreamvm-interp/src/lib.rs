@@ -8915,8 +8915,13 @@ enum MfaDispatchOutcome {
 /// The interpreter's seam to a leaf-function JIT (S7). See the module-level
 /// comment above for why this is an inversion-of-control trait rather than a
 /// direct call into the JIT crate.
+///
+/// NOT `Send`: the hook is per-scheduler-thread (a thread-local built by the
+/// per-thread factory) and never crosses threads, so a non-`Send` JIT (Cranelift
+/// `JITModule` owns executable memory + raw pointers and is not `Send`) can
+/// implement it.
 #[cfg(feature = "unsafe-jit")]
-pub trait LeafJitHook: Send {
+pub trait LeafJitHook {
     /// Run `(module, func/arity)` as a JIT-compiled leaf over `args`, or return
     /// `None` if it is not JIT-compilable (or compilation declined) -- in which
     /// case the interpreter executes the callee normally. The implementation
