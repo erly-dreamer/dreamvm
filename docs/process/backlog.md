@@ -700,13 +700,22 @@ remaining work items.
     a real terminal) vs the same startup-ordering gap (remsh needs the local node
     alive EARLY to dial). Needs a pty-harness check. `-remsh` is v0.6-IN, so this is
     the one to nail down -- do NOT claim remsh works until proven.
-    (c) **Inbound `is_auth` on the native host.** On scripted-boot the native host
-    owns `net_kernel` but does not answer `{is_auth,Node}` (only the BEAM shim does),
-    so a PEER's `net_adm:ping` TO a scripted-boot (Elixir/Phoenix) dream node returns
-    `pang` (outbound ping FROM dream works). ON the v0.6 Phoenix-clustering headline.
-    One-line fix: add `handle_call({is_auth,_},_,S) -> {reply, yes, S}` (OTP
-    net_kernel.erl:1229; the `dreamvm_net_kernel.erl` shim already does it at L72) to
-    `net_kernel_host::serve()`. FAST FOLLOW-ON (lead picking up).
+    (c) **Inbound `net_adm:ping` to a scripted-boot node HANGS -- deeper than one
+    line.** ON the v0.6 Phoenix-clustering headline (a peer pinging an Elixir/Phoenix
+    dream node). EMPIRICALLY NAILED DOWN 2026-06-30 (lead): inbound CONNECT works
+    (an OTP peer's `net_kernel:connect_node('dnode@..')` -> `true`, peer's `nodes()`
+    lists the dream node), but `net_adm:ping(dnode)` HANGS (not `pang`) -- and
+    `net_adm:ping` uses an `infinity` timeout on its `'$gen_call' {is_auth, FromNode}`
+    to the target's `net_kernel`, so a hang means that inbound gen_call is never
+    REPLIED. Adding the obvious `IsAuth -> yes` arm to `net_kernel_host::serve()`
+    (OTP net_kernel.erl:1229; shim does it at `dreamvm_net_kernel.erl:72`) was tried
+    and REVERTED: it left ping still hanging, i.e. the arm is INERT here -- the
+    inbound remote `'$gen_call'` to the native-host `net_kernel` is not reaching
+    `serve()` / not being replied over dist at all (distinct from the connect surface,
+    which works). So the real gap is the inbound-remote-gen_call delivery+reply path
+    to the native host, and the `is_auth` arm is necessary-but-not-sufficient. Needs
+    its own lane with a peer-ping -> `pong` e2e gate (land the arm THERE, tested
+    against the real observable). Do NOT re-attempt as a one-liner.
     VERIFY-ITEM (Elixir-release): confirm a release boot brings dist up BEFORE
     `run_start_apps` -- a dist-dependent Application start callback running before
     L2659 would hit residual (a). (`-detached` flag rejection was FIXED earlier:
