@@ -86,17 +86,21 @@ The two headline closers are **co-equal** (similar urgency, work in parallel):
   type-test cohorts (`IsReference`/`IsPort`/`IsFunction`/`IsBoolean`/
   `IsBitstring`) + the `is_function` positive case. S0b: `IsFunction2` +
   `TestArity` (2-operand fun-arity / tuple-arity) + `SelectTupleArity` (the
-  multi-way branch). **S1a COMPLETE too** -- the read-only data-access opcodes
-  (`GetTupleElement`/`GetHd`/`GetTl`/`GetList`): alloc-free (no GC safepoint),
-  cold mismatch handled by deopt (the interp re-runs from original args + raises).
-  All JIT-vs-interp differential green under `unsafe-jit` (29/29); behind the
-  feature gate (default off), cannot regress the shipped build. **Resume at S1b**
-  -- the ALLOCATING data-access opcodes (`PutList`/`PutTuple`), which DO force
-  real per-BB GC stack-map emission (Cranelift `stack_map` + rootset handoff to
-  the C4 collector, Miri/ASan-validated). This is the genuine HIGH-BLAST-RADIUS
-  GC-correctness infrastructure (a missed root is a UAF) -- a focused session.
-  Then S2 (reduction accounting) toward S4 specialization:
-  [[experiments/jit-tier2]]. Orthogonal to R6 -- run alongside.
+  multi-way branch). **S1 COMPLETE** -- the data-access opcodes:
+  S1a read-only (`GetTupleElement`/`GetHd`/`GetTl`/`GetList`; alloc-free, cold
+  mismatch deopts) AND S1b allocating (`PutList`/`PutTuple`). S1b needed NO GC
+  stack map (corrected): DREAM's GC is SLOT-BOUNDARY only, so a JIT'd allocation
+  is identical to the interpreter's proven `put_*` (bumps the same slot-collected
+  arena), and the JIT is standalone (live-VM GC-survival is an S7 concern). All
+  JIT-vs-interp differential green under `unsafe-jit` (31/31); cannot regress the
+  shipped build. **The mechanical value-transform opcode surface (S0+S0b+S1) is
+  now EXHAUSTED.** What remains is STRUCTURAL, not mechanical: **S3** (inter-
+  function calls -- JIT->JIT ABI + JIT->interp trampoline + yield-safe suspension;
+  XL, the structural cliff that breaks the leaf-only assumption) and **S7**
+  (scheduler hot-loop integration -- the first time the JIT runs in the live VM,
+  where GC-survival + reduction accounting become testable). Those are focused
+  structural sessions, not opcode-widening. [[experiments/jit-tier2]]. Orthogonal
+  to R6 -- run alongside.
 
 Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
 **meter-fix** is DONE (both chunks: verdict math + basket recomposition --
