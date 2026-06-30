@@ -69,7 +69,7 @@ use crate::shims::{
     shim_is_nil,
     shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_reference,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
-    shim_select_val,
+    shim_select_val, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -274,6 +274,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_is_function2", shim_is_function2 as *const u8);
         jit_builder.symbol("shim_is_boolean", shim_is_boolean as *const u8);
         jit_builder.symbol("shim_is_bitstring", shim_is_bitstring as *const u8);
+        jit_builder.symbol("shim_test_arity", shim_test_arity as *const u8);
         jit_builder.symbol("shim_select_val", shim_select_val as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
@@ -496,6 +497,7 @@ fn compile_one(
         is_function2: declare_shim(jit_module, "shim_is_function2", &sig)?,
         is_boolean: declare_shim(jit_module, "shim_is_boolean", &sig)?,
         is_bitstring: declare_shim(jit_module, "shim_is_bitstring", &sig)?,
+        test_arity: declare_shim(jit_module, "shim_test_arity", &sig)?,
         select_val: declare_shim(jit_module, "shim_select_val", &sig)?,
     };
 
@@ -999,6 +1001,28 @@ fn compile_one(
                 block_terminated = false;
             }
 
+            // `test_arity {fail, src, arity}` -- src is a tuple of EXACTLY
+            // `arity` elements (a view-only length check; no element access ->
+            // no GC safepoint). `arity` is the instruction's literal `u32` field,
+            // passed straight as the shim's third argument.
+            Instruction::TestArity { fail, src, arity } => {
+                if block_terminated {
+                    continue;
+                }
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let av = builder.ins().iconst(I64, *arity as i64);
+                let ret = call_shim!(
+                    builder, jit_module, shim_ids.test_arity, frame_ptr, ctx_ptr, sv, av, zero
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
             Instruction::SelectVal { src, fail, cases } => {
                 if block_terminated {
                     continue;
@@ -1171,6 +1195,7 @@ struct ShimIds {
     is_function2: FuncId,
     is_boolean: FuncId,
     is_bitstring: FuncId,
+    test_arity: FuncId,
     select_val: FuncId,
 }
 
@@ -1579,6 +1604,15 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
                 None
             }
         }
+        // test_arity: the arity is a literal `u32` field, so only `src` can be a
+        // Y-register; deopt that case (same restriction as the type-test cohort).
+        Instruction::TestArity { src, .. } => {
+            if is_y_reg(src) {
+                Some("TestArity-YReg")
+            } else {
+                None
+            }
+        }
 
         // --- SelectVal: deopt if src is a Y-register ---
         Instruction::SelectVal { src, .. } => {
@@ -1639,7 +1673,6 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::BsStartMatch4 { .. } => Some("BsStartMatch4"),
         Instruction::BsGetTail { .. } => Some("BsGetTail"),
         Instruction::BsMatch { .. } => Some("BsMatch"),
-        Instruction::TestArity { .. } => Some("TestArity"),
         Instruction::RecvMarkerReserve { .. } => Some("RecvMarkerReserve"),
         Instruction::RecvMarkerBind { .. } => Some("RecvMarkerBind"),
         Instruction::RecvMarkerClear { .. } => Some("RecvMarkerClear"),

@@ -757,6 +757,22 @@ mod shims_impl {
         u64::from(matches!(v.view(), ReprView::Fun(f) if f.arity as i64 == req_arity))
     }
 
+    /// `test_arity`: returns 1 if src is a tuple of EXACTLY `arity` elements.
+    /// Mirrors `guards::test_arity` (`ReprView::Tuple(elems)` with
+    /// `elems.len() == arity`). View-only -- no element access, so no GC
+    /// safepoint. `arity` is the instruction's literal `u32` field, passed
+    /// directly as the third argument (not an operand encoding).
+    pub extern "C" fn shim_test_arity(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        arity: u64,
+        _unused: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(matches!(v.view(), ReprView::Tuple(elems) if elems.len() as u64 == arity))
+    }
+
     // -----------------------------------------------------------------------
     // Shim: SelectVal
     // -----------------------------------------------------------------------
@@ -849,6 +865,7 @@ mod shims_impl {
     pub use shim_is_port as shim_is_port_impl;
     pub use shim_is_reference as shim_is_reference_impl;
     pub use shim_is_tuple as shim_is_tuple_impl;
+    pub use shim_test_arity as shim_test_arity_impl;
     pub use shim_move_lit_x as shim_move_lit_x_impl;
     pub use shim_move_lit_y as shim_move_lit_y_impl;
     pub use shim_move_x_x as shim_move_x_x_impl;
@@ -921,6 +938,7 @@ mod shims_safe {
     safe_stub!(shim_is_function2_impl);
     safe_stub!(shim_is_boolean_impl);
     safe_stub!(shim_is_bitstring_impl);
+    safe_stub!(shim_test_arity_impl);
     safe_stub!(shim_select_val_impl);
 }
 
@@ -942,7 +960,8 @@ pub use shims_impl::{
     shim_is_nonempty_list_impl as shim_is_nonempty_list, shim_is_number_impl as shim_is_number,
     shim_is_pid_impl as shim_is_pid, shim_is_port_impl as shim_is_port,
     shim_is_reference_impl as shim_is_reference, shim_is_tuple_impl as shim_is_tuple,
-    shim_move_lit_x_impl as shim_move_lit_x, shim_move_lit_y_impl as shim_move_lit_y,
+    shim_test_arity_impl as shim_test_arity, shim_move_lit_x_impl as shim_move_lit_x,
+    shim_move_lit_y_impl as shim_move_lit_y,
     shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
     shim_move_y_x_impl as shim_move_y_x, shim_select_val_impl as shim_select_val,
     take_frame_exception,
@@ -962,7 +981,8 @@ pub use shims_safe::{
     shim_is_nonempty_list_impl as shim_is_nonempty_list, shim_is_number_impl as shim_is_number,
     shim_is_pid_impl as shim_is_pid, shim_is_port_impl as shim_is_port,
     shim_is_reference_impl as shim_is_reference, shim_is_tuple_impl as shim_is_tuple,
-    shim_move_lit_x_impl as shim_move_lit_x, shim_move_lit_y_impl as shim_move_lit_y,
+    shim_test_arity_impl as shim_test_arity, shim_move_lit_x_impl as shim_move_lit_x,
+    shim_move_lit_y_impl as shim_move_lit_y,
     shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
     shim_move_y_x_impl as shim_move_y_x, shim_select_val_impl as shim_select_val,
 };

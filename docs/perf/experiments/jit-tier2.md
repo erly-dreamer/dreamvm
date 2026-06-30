@@ -58,9 +58,12 @@ documented microbench floor, report-only, never a gate.
   + a JIT-vs-interp differential (arity-match -> pass, wrong-arity / non-fun ->
   fail; 23/23 suite under `unsafe-jit`, default + clippy green). A non-`Int`
   arity is deopted by the pre-scan, so the interpreter's `badarg` path stays
-  faithful. **S0b remainder**: `TestArity` + `SelectTupleArity` (tuple-arity
-  extraction / multi-target branch -- these border on the S1 data-access opcodes,
-  not single-operand booleans). (The `is_reference` `Resource` arm has no
+  faithful. **`TestArity` DONE too** (a tuple of EXACTLY `arity` elements -- a
+  view-only length check, NO element access so NO GC safepoint; the `arity` is
+  the instruction's literal `u32`, passed straight to `shim_test_arity`;
+  JIT-vs-interp differential green, 24/24 suite). **S0b remainder**:
+  `SelectTupleArity` only (a multi-target branch on tuple arity -- mirrors the
+  existing `SelectVal` multi-way machinery, the last S0b piece). (The `is_reference` `Resource` arm has no
   dedicated positive case -- building a `ResourceRef` needs a custom
   `ErasedResource` impl; covered transitively by interp-equivalence since both
   the shim and the guard match `Ref | Resource`.)

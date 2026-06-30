@@ -888,6 +888,33 @@ fn is_function2_equivalence() {
 }
 
 #[test]
+fn test_arity_equivalence() {
+    // `test_arity {fail, src, arity}` -- src is a tuple of EXACTLY `arity`
+    // elements (a literal `u32` arity). Right-arity tuple passes; wrong-arity
+    // tuple and non-tuples fail. JIT == interp throughout.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    assert_type_test(
+        &table,
+        &bif,
+        "testarity_mod",
+        "testarity_fn",
+        |fail| Instruction::TestArity {
+            fail,
+            src: Operand::Register(Register::X(0)),
+            arity: 2,
+        },
+        &[
+            (Term::tuple(vec![Term::int(1), Term::int(2)]), true), // {1,2} is arity 2
+            (Term::tuple(vec![Term::int(1)]), false),             // {1} is arity 1
+            (Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]), false), // arity 3
+            (Term::int(7), false),       // a non-tuple fails
+            (Term::nil(), false),        // [] (arity-0 list, not a tuple) fails
+        ],
+    );
+}
+
+#[test]
 fn is_boolean_equivalence() {
     // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),
     // not a single repr tag. Both the pass atoms and a non-bool atom are covered.
