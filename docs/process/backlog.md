@@ -695,27 +695,34 @@ remaining work items.
     `dreamvm-sched/src`) for the net_kernel:start-during-eval sub-case. Own lane,
     gated by a -remsh + Elixir-release e2e. Subsumes the old "net_kernel
     boot-eval-DIRECT hang" residual.
-    (b) **`-remsh` end-to-end UNPROVEN.** The connect HANDLER is fixed, but piped
-    `dream erl -name local -remsh tgt` HUNG (timed out) -- pty artifact (remsh wants
-    a real terminal) vs the same startup-ordering gap (remsh needs the local node
-    alive EARLY to dial). Needs a pty-harness check. `-remsh` is v0.6-IN, so this is
-    the one to nail down -- do NOT claim remsh works until proven.
-    (c) **Inbound `net_adm:ping` to a scripted-boot node HANGS -- deeper than one
-    line.** ON the v0.6 Phoenix-clustering headline (a peer pinging an Elixir/Phoenix
-    dream node). EMPIRICALLY NAILED DOWN 2026-06-30 (lead): inbound CONNECT works
-    (an OTP peer's `net_kernel:connect_node('dnode@..')` -> `true`, peer's `nodes()`
-    lists the dream node), but `net_adm:ping(dnode)` HANGS (not `pang`) -- and
-    `net_adm:ping` uses an `infinity` timeout on its `'$gen_call' {is_auth, FromNode}`
-    to the target's `net_kernel`, so a hang means that inbound gen_call is never
-    REPLIED. Adding the obvious `IsAuth -> yes` arm to `net_kernel_host::serve()`
-    (OTP net_kernel.erl:1229; shim does it at `dreamvm_net_kernel.erl:72`) was tried
-    and REVERTED: it left ping still hanging, i.e. the arm is INERT here -- the
-    inbound remote `'$gen_call'` to the native-host `net_kernel` is not reaching
-    `serve()` / not being replied over dist at all (distinct from the connect surface,
-    which works). So the real gap is the inbound-remote-gen_call delivery+reply path
-    to the native host, and the `is_auth` arm is necessary-but-not-sufficient. Needs
-    its own lane with a peer-ping -> `pong` e2e gate (land the arm THERE, tested
-    against the real observable). Do NOT re-attempt as a one-liner.
+    (b) **`-remsh` end-to-end UNPROVEN (reply side now unblocked).** The connect
+    HANDLER is fixed AND the inbound-reply path is fixed (residual (c) below), so
+    remsh is now unblocked on both the dial and the reply side. But piped `dream erl
+    -name local -remsh tgt` HUNG (timed out) -- still unresolved: pty artifact (remsh
+    wants a real terminal) vs the dist-startup-ordering gap (a) (remsh needs the
+    local node alive EARLY to dial). Needs a PTY-HARNESS check to disambiguate.
+    `-remsh` is v0.6-IN, so this is the one to nail down -- do NOT claim remsh works
+    until proven on a pty.
+    (c) **Inbound `net_adm:ping` to a scripted-boot node -- DONE 2026-06-30
+    (inbound-ping-pong lane).** ON the v0.6 Phoenix-clustering headline (a peer
+    pinging an Elixir/Phoenix dream node). Was HANGING (not `pang`): inbound CONNECT
+    worked but `net_adm:ping`'s `'$gen_call' {is_auth, FromNode}` (infinity timeout)
+    to the native-host `net_kernel` was never replied. ROOT CAUSE = reply-OUT: the
+    inbound gen_call DID reach `serve()`, but `reply_gen_call` pushed a
+    `HostOp::Reply` whose scheduler drain is a LOCAL `table.send(from_pid)` -- the
+    caller pid is on the REMOTE pinger node, so the send returned false and the reply
+    was silently dropped (that is exactly why the bare `IsAuth -> yes` serve() arm
+    was inert). FIX (`dreamvm-node-substrate::reply_gen_call`): branch on
+    `is_local_pid(from_pid)` -- LOCAL caller -> `HostOp::Reply` (unchanged); REMOTE
+    caller -> route the reply over dist via `HostOp::Send`, mirroring OTP
+    `gen:reply/2` (`[alias|Mref]` -> `DOP_ALIAS_SEND`, bare `Mref` -> `DOP_SEND`),
+    reusing the existing `apply_host_send`/`pending_dist_sends` infra (scheduler drain
+    + dist transport untouched). The `is_auth -> yes` arm landed HERE, now exercised
+    by ping. Verified: `inbound_ping_diff` (acceptance, OTP-vs-OTP oracle-gated)
+    FAILED pre-fix (hang), PASSES after; my own check: inbound OTP->DREAM ping=pong
+    (the formerly-hanging setup), outbound dream->OTP ping=pong (no regression),
+    workspace 628/0. Local-caller branch byte-identical so the daemon/peer/interactive
+    paths are unregressed (beam_triggered_connect_diff 1/0). Zero erly changes.
     VERIFY-ITEM (Elixir-release): confirm a release boot brings dist up BEFORE
     `run_start_apps` -- a dist-dependent Application start callback running before
     L2659 would hit residual (a). (`-detached` flag rejection was FIXED earlier:
