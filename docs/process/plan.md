@@ -92,18 +92,22 @@ The two headline closers are **co-equal** (similar urgency, work in parallel):
   stack map (corrected): DREAM's GC is SLOT-BOUNDARY only, so a JIT'd allocation
   is identical to the interpreter's proven `put_*` (bumps the same slot-collected
   arena), and the JIT is standalone (live-VM GC-survival is an S7 concern). All
-  shipped build. Plus **`IsTaggedTuple`** (a leaf tag-guard). 32/32 JIT-vs-interp
-  differential. **The clean template-mirror leaf surface is done** (~16 ops this
-  turn). Two MODERATE leaf ops remain (doable, but each with a real wrinkle, not
-  a template-mirror): **`Bif0`** (zero-arg BIF -- needs compile-time MFA->BifRef
-  resolution, unlike `bif1`'s pre-resolved index) and **`GetMapElements`**
-  (multi-key all-or-nothing read -- the shim must replicate BOTH the small-`Map`
-  binary-search and the `HamtMap` lookup, no unified `Term::map_get`). After
-  those it is STRUCTURAL: `PutMap*`/`MakeFun3` (allocating + capture), the
-  record/bit-syntax ops, **S3** (inter-function calls -- the leaf-only-breaking
-  cliff) and **S7** (live-VM scheduler integration, where GC-survival + reduction
-  accounting become testable). Resume at `Bif0`/`GetMapElements` (moderate) or a
-  structural session. [[experiments/jit-tier2]]. Orthogonal to R6 -- run alongside.
+  shipped build. Plus **`IsTaggedTuple`** (tag-guard) and **`GetMapElements`**
+  (the all-or-nothing multi-key map read -- both the small-`Map` binary-search
+  AND `HamtMap` lookup, the large-map case tested). **33/33** JIT-vs-interp
+  differential. **The leaf-opcode surface is essentially COMPLETE** -- every
+  value-transform/guard/data-access/map leaf op is now JIT'd (~18 this turn).
+  The ONE remaining leaf op is **`Bif0`** (zero-arg BIF), VERIFIED as genuinely
+  different: its IR carries an unresolved `ExtFunc` MFA, and `JitCompiler::new`
+  deliberately does not store the bif_table, so it needs either threading the
+  table into the compiler (architectural) or a runtime-resolving shim with
+  pdict-BIF deopt -- a scoped follow-on for the lowest-value leaf op, not a
+  pattern-mirror. **What's left is STRUCTURAL**: `PutMap*`/`MakeFun3`
+  (allocating + capture), record/bit-syntax ops, **S3** (inter-function calls --
+  the leaf-only-breaking cliff) and **S7** (live-VM scheduler integration, where
+  GC-survival + reduction accounting finally become testable). Resume at a
+  structural session (or `Bif0`'s scoped wrinkle). [[experiments/jit-tier2]].
+  Orthogonal to R6 -- run alongside.
 
 Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
 **meter-fix** is DONE (both chunks: verdict math + basket recomposition --
