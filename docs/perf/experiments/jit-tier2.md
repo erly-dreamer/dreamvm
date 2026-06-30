@@ -106,12 +106,20 @@ documented microbench floor, report-only, never a gate.
   branches to fail on mismatch like the type-test cohort. The tag atom rides the
   literal-operand encoding (a pinned `Term`), compared to `elems[0]` by `Term`
   equality. 1 equivalence test (right tag/arity -> pass; wrong tag, wrong arity,
-  non-tuple, bare atom -> fail); 32/32 suite. **Remaining mechanical leaf ops**
-  (the surface was NOT fully exhausted): `Bif0` (zero-arg BIF, mirrors the
-  existing `bif1`/`bif2` shims) and the map-read `GetMapElements` (multi-key
-  lookup). After those, what remains IS structural -- `PutMap*`/`MakeFun3`
-  (allocating + capture), the record/bit-syntax ops, and S3 (inter-function
-  calls) / S7 (live-VM integration). (The `is_reference` `Resource` arm has no
+  non-tuple, bare atom -> fail); 32/32 suite.
+- **`GetMapElements` DONE 2026-06-30** -- the ALL-OR-NOTHING multi-key map read.
+  The `(key, dst)` pairs are pinned FLAT (`[key_enc, dst_idx, ...]`, reusing
+  `pin_encodings`); `shim_get_map_elements` resolves all keys (replicating BOTH
+  the small-`Map` binary-search AND the `HamtMap` direct lookup, no unified
+  `Term::map_get`), writes all on success (ret 0 -> continue) or branches to fail
+  on any miss / non-map (ret 1). View-only -> no GC safepoint. 1 equivalence test
+  with 4 cases incl. a LARGE (>32-entry `HamtMap`) map exercising the second
+  lookup arm; 33/33 suite. **Remaining: `Bif0`** (zero-arg BIF -- needs
+  compile-time MFA->`BifRef` resolution, unlike `bif1`'s pre-resolved index; the
+  one genuinely-different leaf op left). After it, what remains IS structural --
+  `PutMap*`/`MakeFun3` (allocating + capture), the record/bit-syntax ops, and S3
+  (inter-function calls) / S7 (live-VM integration). (The `is_reference`
+  `Resource` arm has no
   dedicated positive case -- building a `ResourceRef` needs a custom
   `ErasedResource` impl; covered transitively by interp-equivalence since both
   the shim and the guard match `Ref | Resource`.)

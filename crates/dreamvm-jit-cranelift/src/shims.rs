@@ -1029,6 +1029,58 @@ mod shims_impl {
         u64::from(passed)
     }
 
+    /// `get_map_elements {fail, src, [(key, dst)]}` -- ALL-OR-NOTHING multi-key
+    /// map read. If `src` is a map and EVERY key is present, write each value to
+    /// its `dst` and return 0 (continue); on ANY missing key, or a non-map src,
+    /// write nothing and return 1 (the codegen branches to fail). Mirrors
+    /// `dispatch::maps::get_map_elements`, replicating BOTH the small-`Map`
+    /// binary-search and the `HamtMap` direct lookup. View-only (no allocation
+    /// -> no GC safepoint). The pairs are pinned FLAT: `[key_enc, dst_idx, ...]`,
+    /// two `u64` per pair, `count` pairs.
+    pub extern "C" fn shim_get_map_elements(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        pairs_ptr: u64,
+        count: u64,
+    ) -> u64 {
+        let count = count as usize;
+        let m = unsafe { decode_operand(frame, src_enc) };
+        // SAFETY: pairs_ptr was produced by `state.pin_encodings`, which keeps the
+        // flat `Vec<u64>` alive in `CompiledFunction._pinned_encodings`.
+        let pairs: &[u64] = unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
+        // Resolve all values first (all-or-nothing); no writes until all found.
+        let mut resolved: Vec<Term> = Vec::with_capacity(count);
+        match m.view() {
+            ReprView::Map(sm) => {
+                let entries = sm.as_slice();
+                for i in 0..count {
+                    let key = unsafe { decode_operand(frame, pairs[2 * i]) };
+                    match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
+                        Ok(idx) => resolved.push(entries[idx].1.clone()),
+                        Err(_) => return 1, // missing key -> fail (no writes)
+                    }
+                }
+            }
+            ReprView::HamtMap(hamt) => {
+                for i in 0..count {
+                    let key = unsafe { decode_operand(frame, pairs[2 * i]) };
+                    match hamt.get(&key) {
+                        Some(val) => resolved.push(val.clone()),
+                        None => return 1,
+                    }
+                }
+            }
+            _ => return 1, // not a map -> fail
+        }
+        // All keys found: write each resolved value to its dst register.
+        for (i, val) in resolved.into_iter().enumerate() {
+            let dst_idx = pairs[2 * i + 1] as usize;
+            unsafe { x_write(frame, dst_idx, val) };
+        }
+        0
+    }
+
     // -----------------------------------------------------------------------
     // Exception helpers
     // -----------------------------------------------------------------------
@@ -1069,6 +1121,7 @@ mod shims_impl {
     pub use shim_get_hd as shim_get_hd_impl;
     pub use shim_get_list as shim_get_list_impl;
     pub use shim_get_tl as shim_get_tl_impl;
+    pub use shim_get_map_elements as shim_get_map_elements_impl;
     pub use shim_get_tuple_element as shim_get_tuple_element_impl;
     pub use shim_is_atom as shim_is_atom_impl;
     pub use shim_put_list as shim_put_list_impl;
@@ -1151,6 +1204,7 @@ mod shims_safe {
     safe_stub!(shim_get_hd_impl);
     safe_stub!(shim_get_tl_impl);
     safe_stub!(shim_get_list_impl);
+    safe_stub!(shim_get_map_elements_impl);
     safe_stub!(shim_put_list_impl);
     safe_stub!(shim_put_tuple_impl);
     safe_stub!(shim_is_eq_exact_impl);
@@ -1189,6 +1243,7 @@ pub use shims_impl::{
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
+    shim_get_map_elements_impl as shim_get_map_elements,
     shim_put_list_impl as shim_put_list, shim_put_tuple_impl as shim_put_tuple,
     shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
@@ -1217,6 +1272,7 @@ pub use shims_safe::{
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
+    shim_get_map_elements_impl as shim_get_map_elements,
     shim_put_list_impl as shim_put_list, shim_put_tuple_impl as shim_put_tuple,
     shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,

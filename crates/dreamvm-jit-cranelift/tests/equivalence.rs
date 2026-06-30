@@ -1260,6 +1260,99 @@ fn is_tagged_tuple_equivalence() {
 }
 
 #[test]
+fn get_map_elements_equivalence() {
+    // ALL-OR-NOTHING multi-key map read. On all keys present -> X1/X2 get the
+    // values, then return X1 (key a's value). On any miss / non-map -> branch to
+    // fail -> return 0. Covers BOTH map reps: a small `Map` and a large
+    // `HamtMap` (>32 entries).
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let key_a = Term::atom_indexed(table.intern("a").expect("a"));
+    let key_b = Term::atom_indexed(table.intern("b").expect("b"));
+    let module_atom = table.intern("gme_mod").expect("intern module");
+    let func_atom = table.intern("gme_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::GetMapElements {
+            fail: Label(4),
+            src: Operand::Register(Register::X(0)),
+            pairs: vec![
+                (Operand::Literal(key_a.clone()), Register::X(1)),
+                (Operand::Literal(key_b.clone()), Register::X(2)),
+            ],
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 4 },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(4), 6);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+
+    // Small map, all keys present -> returns key a's value (10).
+    let full = Term::map_from_pairs(vec![
+        (key_a.clone(), Term::int(10)),
+        (key_b.clone(), Term::int(20)),
+    ]);
+    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, std::slice::from_ref(&full), &bif);
+    assert_eq!(r, Term::int(10), "small map, all keys present -> a's value");
+
+    // Small map, missing key b -> fail -> 0.
+    let partial = Term::map_from_pairs(vec![(key_a.clone(), Term::int(10))]);
+    let r =
+        assert_jit_matches_interp(&module, func_atom.clone(), 1, std::slice::from_ref(&partial), &bif);
+    assert_eq!(r, Term::int(0), "missing key -> fail");
+
+    // Non-map -> fail -> 0.
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom.clone(),
+        1,
+        std::slice::from_ref(&Term::int(7)),
+        &bif,
+    );
+    assert_eq!(r, Term::int(0), "non-map -> fail");
+
+    // LARGE map (>32 entries -> HamtMap rep) that includes a + b: exercises the
+    // second lookup arm. All keys present -> a's value (10).
+    let mut big_pairs = vec![
+        (key_a.clone(), Term::int(10)),
+        (key_b.clone(), Term::int(20)),
+    ];
+    for i in 0..40i64 {
+        big_pairs.push((Term::int(i), Term::int(i * 100)));
+    }
+    let big = Term::map_from_pairs(big_pairs);
+    let r = assert_jit_matches_interp(&module, func_atom, 1, std::slice::from_ref(&big), &bif);
+    assert_eq!(r, Term::int(10), "large (HamtMap) map, all keys present -> a's value");
+}
+
+#[test]
 fn is_boolean_equivalence() {
     // The non-trivial cohort: `is_boolean` is an atom-NAME test (`true`/`false`),
     // not a single repr tag. Both the pass atoms and a non-bool atom are covered.

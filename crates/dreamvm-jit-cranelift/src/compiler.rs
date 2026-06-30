@@ -64,7 +64,7 @@ use dreamvm_term::{AtomIndex, Term};
 use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK};
 use crate::shims::{
     shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_get_hd, shim_get_list,
-    shim_get_tl, shim_get_tuple_element, shim_is_atom, shim_is_binary,
+    shim_get_map_elements, shim_get_tl, shim_get_tuple_element, shim_is_atom, shim_is_binary,
     shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
     shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
     shim_is_nil,
@@ -292,6 +292,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_get_hd", shim_get_hd as *const u8);
         jit_builder.symbol("shim_get_tl", shim_get_tl as *const u8);
         jit_builder.symbol("shim_get_list", shim_get_list as *const u8);
+        jit_builder.symbol("shim_get_map_elements", shim_get_map_elements as *const u8);
         jit_builder.symbol("shim_put_list", shim_put_list as *const u8);
         jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
 
@@ -536,6 +537,7 @@ fn compile_one(
         get_hd: declare_shim(jit_module, "shim_get_hd", &sig)?,
         get_tl: declare_shim(jit_module, "shim_get_tl", &sig)?,
         get_list: declare_shim(jit_module, "shim_get_list", &sig)?,
+        get_map_elements: declare_shim(jit_module, "shim_get_map_elements", &sig)?,
         put_list: declare_shim(jit_module, "shim_put_list", &sig)?,
         put_tuple: declare_shim(jit_module, "shim_put_tuple", &sig)?,
     };
@@ -1156,6 +1158,51 @@ fn compile_one(
                 block_terminated = false;
             }
 
+            // `get_map_elements {fail, src, [(key, dst)]}` -- ALL-OR-NOTHING
+            // multi-key map read. The (key, dst) pairs are pinned FLAT
+            // (`[key_enc, dst_idx, ...]`); the shim resolves all keys (across both
+            // map reps), writes all on success (ret 0 -> continue) or branches to
+            // fail on any miss / non-map (ret 1). View-only -> no GC safepoint.
+            // Y src / key / dst deopted by the pre-scan.
+            Instruction::GetMapElements { fail, src, pairs } => {
+                if block_terminated {
+                    continue;
+                }
+                let src_e = encode_cmp_operand(&mut state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let mut flat: Vec<u64> = Vec::with_capacity(pairs.len() * 2);
+                for (key_op, dst) in pairs {
+                    let ke = encode_cmp_operand(&mut state, key_op);
+                    let di = match dst {
+                        Register::X(i) => *i as u64,
+                        Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                    };
+                    flat.push(ke);
+                    flat.push(di);
+                }
+                let count = pairs.len() as u64;
+                let pptr = state.pin_encodings(flat);
+                let pv = builder.ins().iconst(I64, pptr as i64);
+                let cv = builder.ins().iconst(I64, count as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.get_map_elements,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    pv,
+                    cv
+                );
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let cont = builder.create_block();
+                // ret==0: all keys found (continue); ret==1: miss/non-map -> fail.
+                builder.ins().brif(ret, fail_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
             // `put_list {head, tail, dst}` -- allocate `[head | tail]` into the
             // arena (S1b). SAFE without a stack map: DREAM's GC is slot-boundary
             // only, so this allocation is identical to the interpreter's -- it
@@ -1484,6 +1531,7 @@ struct ShimIds {
     get_hd: FuncId,
     get_tl: FuncId,
     get_list: FuncId,
+    get_map_elements: FuncId,
     put_list: FuncId,
     put_tuple: FuncId,
 }
@@ -1951,6 +1999,15 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
                 None
             }
         }
+        // get_map_elements: deopt if the src, any key, or any dst is a Y-register
+        // (the shim reads/writes X-registers via the operand encoding).
+        Instruction::GetMapElements { src, pairs, .. } => {
+            if is_y_reg(src) || pairs.iter().any(|(k, d)| is_y_reg(k) || reg_is_y(*d)) {
+                Some("GetMapElements-YReg")
+            } else {
+                None
+            }
+        }
 
         // --- SelectVal / SelectTupleArity: deopt if src is a Y-register ---
         Instruction::SelectVal { src, .. } => {
@@ -1994,7 +2051,6 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::CallFun2Last { .. } => Some("CallFun2Last"),
         Instruction::Apply { .. } => Some("Apply"),
         Instruction::ApplyLast { .. } => Some("ApplyLast"),
-        Instruction::GetMapElements { .. } => Some("GetMapElements"),
         Instruction::PutMapAssoc { .. } => Some("PutMapAssoc"),
         Instruction::PutMapExact { .. } => Some("PutMapExact"),
         Instruction::UpdateRecord { .. } => Some("UpdateRecord"),
