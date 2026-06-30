@@ -56,6 +56,7 @@
 
 pub mod alias_registry;
 pub mod inbox;
+pub mod inbox_directory;
 pub mod live_set;
 pub mod name_registry;
 mod pid_gen;
