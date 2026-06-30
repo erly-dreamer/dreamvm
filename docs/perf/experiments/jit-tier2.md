@@ -131,8 +131,11 @@ documented microbench floor, report-only, never a gate.
   - **`Bif0`**: `JitCompiler::new(_bif_table)` deliberately does not store the
     table -> compile-time MFA->`BifRef` resolution needs threading it in
     (architectural); the runtime path needs pdict-BIF deopt.
-  - The DREAM-specific record ops (`Repr::NativeRecord`) + the stateful bit-syntax
-    match machines (`BsStartMatch4`/`BsMatch`/`BsGetTail`) are a different kind.
+  - The stateful bit-syntax match machines (`BsStartMatch4`/`BsMatch`/
+    `BsGetTail`) are a different kind (in-flight match context, deopt for now).
+    (The native-record guards looked like "a different kind" but are NOT --
+    they always branch to fail, so they JIT to a bare jump; DONE 2026-06-30,
+    see below.)
   - **S3** (inter-function calls) / **S7** (live-VM integration) are structural.
 - **`GetMapElements` DONE 2026-06-30** -- the ALL-OR-NOTHING multi-key map read.
   The `(key, dst)` pairs are pinned FLAT (`[key_enc, dst_idx, ...]`, reusing
@@ -154,7 +157,7 @@ documented microbench floor, report-only, never a gate.
   handling. Lowest-value leaf op (0-arg BIFs are rare in hot loops); a legitimate
   scoped follow-on, not a turn-tail pattern-mirror. After it, what remains IS
   structural --
-  `PutMap*`/`MakeFun3` (allocating + capture), the record/bit-syntax ops, and S3
+  `PutMap*`/`MakeFun3` (allocating + capture), the bit-syntax ops, and S3
   (inter-function calls) / S7 (live-VM integration). (The `is_reference`
   `Resource` arm has no
   dedicated positive case -- building a `ResourceRef` needs a custom
@@ -177,6 +180,17 @@ documented microbench floor, report-only, never a gate.
   multi-target branch) -- size them as a SEPARATE S0b follow-on, not the first
   brick. Everything here is behind `unsafe-jit` (default OFF), lands on
   `perf/jit-tier2`, and cannot regress the shipped build.
+- **Native-record guards DONE 2026-06-30** -- the five OTP-29 record ops
+  (`is_any_native_record`, `is_native_record`, `get_record_elements`,
+  `is_record_accessible`, `get_record_field`) ALL always-branch-to-fail in the
+  interp (DREAM has no native-record repr). Tier-1 lowers them to ONE codegen
+  arm: an unconditional jump to the fail block (NO_FAIL -> deopt). No shim, no
+  operand read (the interp's eval is observationally pure for valid operands),
+  no Y-reg deopt. They had been pre-scan-rejected -> any record-syntax-using
+  function deopted; now the guards stay JIT'd. `update_record`/`bad_record`
+  stay deopt (they raise rather than branch, and are unreachable past the
+  always-failing guards). 1 equivalence test (int/nil/tuple/cons all take the
+  fail path, JIT == interp); 37/37 suite.
 - **S1 (L)** data-access opcodes (GetTupleElement/GetHd/GetTl/PutList/PutTuple)
   -- forces **real per-BB GC stack-map emission** (Cranelift `stack_map` +
   rootset handoff to the C4 collector). The biggest correctness gap; prereq.
