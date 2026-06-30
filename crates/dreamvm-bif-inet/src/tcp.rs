@@ -1089,6 +1089,62 @@ pub fn bif_prim_inet_async_accept_2(
 }
 
 // ---------------------------------------------------------------------------
+// inet_db:register_socket/2
+// ---------------------------------------------------------------------------
+
+/// `inet_db:register_socket(Socket, Module) -> boolean()`
+///
+/// Associate an accepted/opened socket with the `inet` backend module
+/// (`inet_tcp`, `inet6_tcp`, ...) that should drive it. OTP's only clause
+/// guards `is_port(Socket), is_atom(Module)` and stores the module as the
+/// port's data via `erlang:port_set_data/2` (`inet_db.erl:849`); a later
+/// `inet_db:lookup_socket(Socket)` reads it back to route `gen_tcp`/`gen_udp`
+/// operations to the right backend.
+///
+/// A DREAM socket is a `Resource`, not a port, so OTP's `is_port` guard fails
+/// and the bytecode `function_clause`s -- exactly the crash that breaks
+/// `peer.erl`'s socket-alternative accept path
+/// (`peer.erl:710`, `true = inet_db:register_socket(CliSocket, inet_tcp)`)
+/// after `prim_inet:async_accept/2` delivers a DREAM-resource `CliSocket`.
+/// This shadow accepts DREAM's socket shape.
+///
+/// DREAM has no separate backend dispatch keyed on this registration: a DREAM
+/// socket `Resource` already carries its own `SocketState`, and every consumer
+/// of the registration (`gen_tcp`/`gen_udp`/`inet`) is shadowed by native BIFs
+/// that resolve the resource directly -- nothing in DREAM calls
+/// `inet_db:lookup_socket/1` on these sockets. So the faithful behaviour is to
+/// return `true` for any DREAM socket resource (the open-socket answer OTP's
+/// `port_set_data` gives) and `badarg` for a non-resource term, mirroring the
+/// shape `inet:monitor/1` and the other resource-shadowed inet BIFs use.
+///
+/// OTP source: `lib/kernel/src/inet_db.erl:849` `register_socket/2`.
+#[dreamvm_bif_macro::bif(module = "inet_db", name = "register_socket", arity = 2, cost = 2)]
+pub fn bif_inet_db_register_socket_2(
+    socket_term: Term,
+    module_term: Term,
+) -> Result<Term, Exception> {
+    // OTP guards `is_atom(Module)`; a non-atom never reaches this internal call
+    // in practice, but mirror the guard so a misuse fails rather than silently
+    // registering.
+    if !matches!(module_term.view(), ReprView::Atom(_)) {
+        return Err(badarg());
+    }
+
+    let rref = match socket_term.view() {
+        ReprView::Resource(r) => r.clone(),
+        // Not a DREAM socket resource: OTP's lone clause `function_clause`s on a
+        // non-port; surface the equivalent `badarg` rather than a false success.
+        _ => return Err(badarg()),
+    };
+
+    if !is_known_socket_resource(&rref) {
+        return Err(badarg());
+    }
+
+    Ok(Term::atom(crate::atoms::atom_true()))
+}
+
+// ---------------------------------------------------------------------------
 // gen_tcp:connect/3
 // ---------------------------------------------------------------------------
 
@@ -7805,6 +7861,65 @@ mod tests {
         let _g = rt.enter();
         let result = bif_prim_inet_async_accept_2_inner(int(42), int(5000));
         assert!(result.is_err(), "non-listener must raise badarg");
+    }
+
+    // -----------------------------------------------------------------------
+    // inet_db:register_socket/2 (peer.erl socket-alternative accept path)
+    // -----------------------------------------------------------------------
+
+    /// `inet_db:register_socket(Socket, inet_tcp)` returns `true` for a DREAM
+    /// socket resource. This is the call `peer.erl:710` makes on the accepted
+    /// `CliSocket` (a DREAM `Resource`) in the `connection => Port` mode; OTP's
+    /// `is_port`-guarded clause would `function_clause` on it. A live listener is
+    /// a known socket resource, so it exercises the same accept path the shadow
+    /// follows (`is_known_socket_resource`).
+    #[test]
+    fn register_socket_returns_true_for_dream_socket_resource() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+
+        let result = bif_inet_db_register_socket_2_inner(lrref.clone(), atom_term("inet_tcp"))
+            .expect("register_socket on a DREAM socket resource must not raise");
+        assert!(
+            matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+            "register_socket must return the atom `true`, got {result:?}"
+        );
+
+        let _ = bif_close_1_inner(lrref);
+    }
+
+    /// A non-resource socket argument raises `badarg` -- OTP's lone clause
+    /// `function_clause`s on a non-port; DREAM surfaces the equivalent `badarg`
+    /// rather than a false success.
+    #[test]
+    fn register_socket_non_resource_raises_badarg() {
+        let result = bif_inet_db_register_socket_2_inner(int(42), atom_term("inet_tcp"));
+        assert!(
+            result.is_err(),
+            "register_socket on a non-resource must raise badarg, got {result:?}"
+        );
+    }
+
+    /// A non-atom `Module` argument raises `badarg`, mirroring OTP's
+    /// `is_atom(Module)` guard.
+    #[test]
+    fn register_socket_non_atom_module_raises_badarg() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let lrref = rref_term(&listen_result);
+
+        let result = bif_inet_db_register_socket_2_inner(lrref.clone(), int(7));
+        assert!(
+            result.is_err(),
+            "register_socket with a non-atom Module must raise badarg, got {result:?}"
+        );
+
+        let _ = bif_close_1_inner(lrref);
     }
 
     /// `prim_inet:async_accept/2` returns `{ok, Integer}` synchronously.

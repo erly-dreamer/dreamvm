@@ -27,10 +27,10 @@ use crate::resolve::{
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
     bif_controlling_process_2_shim, bif_getopts_2_shim, bif_getstat_1_shim, bif_getstat_2_shim,
-    bif_inet_cancel_monitor_1_shim, bif_inet_close_1_shim, bif_inet_info_1_shim,
-    bif_inet_monitor_1_shim, bif_listen_2_shim, bif_peername_1_shim, bif_peernames_1_shim,
-    bif_port_1_shim, bif_prim_inet_async_accept_2_shim, bif_recv_2_shim, bif_recv_3_shim,
-    bif_send_2_shim, bif_setopts_2_shim, bif_shutdown_2_shim, bif_sockname_1_shim,
+    bif_inet_cancel_monitor_1_shim, bif_inet_close_1_shim, bif_inet_db_register_socket_2_shim,
+    bif_inet_info_1_shim, bif_inet_monitor_1_shim, bif_listen_2_shim, bif_peername_1_shim,
+    bif_peernames_1_shim, bif_port_1_shim, bif_prim_inet_async_accept_2_shim, bif_recv_2_shim,
+    bif_recv_3_shim, bif_send_2_shim, bif_setopts_2_shim, bif_shutdown_2_shim, bif_sockname_1_shim,
     bif_socknames_1_shim,
 };
 use crate::udp::{
@@ -389,6 +389,22 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 10,
         func: bif_prim_inet_async_accept_2_shim,
+    },
+    // `inet_db:register_socket/2` -- shadowed because a DREAM socket is a
+    // `Resource`, not a port, so OTP's lone `is_port(Socket)`-guarded clause
+    // (`inet_db.erl:849`) `function_clause`s. `peer.erl`'s socket-alternative
+    // accept path (`peer:start_link(#{connection => Port})`) calls
+    // `true = inet_db:register_socket(CliSocket, inet_tcp)` on the
+    // `prim_inet:async_accept/2`-delivered `CliSocket` right after accept; that
+    // crash is what makes the `{Port, _}` peer mode fail on DREAM where OTP
+    // returns `{ok, Pid, Node}`. Returns `true` for a DREAM socket resource.
+    // See the body in `tcp.rs`.
+    BifEntry {
+        module: "inet_db",
+        function: "register_socket",
+        arity: 2,
+        cost: 2,
+        func: bif_inet_db_register_socket_2_shim,
     },
     // Note: `rand:seed/{1,2}` and `rand:uniform/{0,1}` previously lived
     // here as iter-46 boot-path stubs. They moved to
