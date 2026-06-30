@@ -66,8 +66,17 @@
 //! read-only state queries `nodename` / `get_state` / `ticktime` /
 //! `get_net_ticktime` / `longnames`.
 //!
+//! LANDED (connection control): `{connect, _Type, Node}` -- the
+//! `net_kernel:connect_node/1` front door. The host parks an outbound dial on
+//! the shared connect queue (`dreamvm_resources::connect_queue`) and replies
+//! `true`/`false` ASYNC once the daemon serve loop resolves it, exactly as the
+//! `dreamvm_dist:connect_node/1` BIF trap does. This is what lets an interactive
+//! `dream erl -sname` / scripted-boot (Elixir/iex/release) node -- where THIS
+//! host owns the registered `net_kernel`, not the `dreamvm_net_kernel` BEAM shim
+//! -- dial out from BEAM. See [`spawn_connect_reply`].
+//!
 //! DEFERRED (replied `{error, not_supported}`, never faked or hung): the
-//! connection-*control* surface (`{connect, ...}` / `{disconnect, Node}` /
+//! REMAINING connection-control surface (`{disconnect, Node}` /
 //! `{new_ticktime, ...}` / `setopts` / `getopts` / `{allow, Nodes}` /
 //! the kernel-spawn calls). DREAM's existing dist control owns connection
 //! lifecycle + tick management today; moving those onto the host is a follow-on
@@ -88,6 +97,7 @@ use dreamvm_node_substrate::{
     DreamSubstrateTx, HostOp, NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL,
 };
 use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_resources::connect_queue::{ConnectReq, push_connect_req};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
@@ -226,11 +236,12 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 /// and `longnames` records whether this node uses long names.
 ///
 /// The host is additive: it registers `net_kernel` and answers the read-only
-/// state-query protocol (`nodename` / `get_state` / `ticktime` / `longnames`),
-/// but does NOT modify the existing dist machinery. Connection control
-/// (`{connect, ...}` / `{disconnect, Node}` / tick management) stays on the
-/// existing Rust dist path and is replied `{error, not_supported}` via the
-/// host -- explicit, never silent.
+/// state-query protocol (`nodename` / `get_state` / `ticktime` / `longnames`).
+/// It serves ONE connection-control call -- `{connect, _, Node}` (outbound dial,
+/// parked on the shared connect queue and answered async); the remaining control
+/// calls (`{disconnect, Node}` / tick management) stay on the existing Rust dist
+/// path and are replied `{error, not_supported}` via the host -- explicit, never
+/// silent.
 ///
 /// No-collide contract: if `net_kernel` is already registered (e.g. the
 /// `dreamvm_net_kernel` BEAM shim started it), the caller must NOT call this
@@ -317,7 +328,11 @@ async fn drive(
     atom_table: Arc<AtomTable>,
     config: NetKernelConfig,
 ) {
-    let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, Arc::clone(&atom_table));
+    let mut tx = DreamSubstrateTx::new(
+        host_op_tx.clone(),
+        Arc::clone(&pid_gen),
+        Arc::clone(&atom_table),
+    );
     let mut state = NetKernelState::new();
 
     while let Some(dream_term) = inbound_rx.recv().await {
@@ -339,6 +354,17 @@ async fn drive(
         // a closed HostOp channel (scheduler gone); the next recv() then also
         // ends the loop, so continue.
         if let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) {
+            // Connection control: `{connect, _Type, Node}` -- the
+            // `net_kernel:connect_node/1` front door. DREAM owns the dist
+            // transport outside this gen_server, so this cannot be answered from
+            // our snapshot: park an outbound dial on the shared connect queue and
+            // reply `true`/`false` ASYNC once the daemon serve loop resolves it
+            // (mirrors the `dreamvm_dist:connect_node/1` BIF trap). The read-only
+            // state queries below still answer synchronously.
+            if let Some(node) = connect_request_node(&envelope.request) {
+                spawn_connect_reply(&host_op_tx, &pid_gen, &atom_table, &envelope, node);
+                continue;
+            }
             let reply = serve(&mut state, &config, &envelope);
             let _ = tx.reply_gen_call(&envelope, reply);
             continue;
@@ -346,6 +372,73 @@ async fn drive(
 
         // Anything else: a non-protocol info message; drop it silently.
     }
+}
+
+/// Decode a `{connect, _Type, Node}` net_kernel `'$gen_call'` into the target
+/// node name.
+///
+/// OTP's `net_kernel:connect_node(Node)` is `gen_server:call(net_kernel,
+/// {connect, normal, Node})` (`lib/kernel/src/net_kernel.erl` `connect_node/1`
+/// -> `request/1`). Returns `None` for any other request shape -- the read-only
+/// state queries and the other connection-control calls, which are not outbound
+/// dials.
+fn connect_request_node(request: &EtfTerm) -> Option<String> {
+    let EtfTerm::Tuple(elems) = request else {
+        return None;
+    };
+    let EtfTerm::Atom(tag) = elems.first()? else {
+        return None;
+    };
+    if tag.as_str() != "connect" || elems.len() != 3 {
+        return None;
+    }
+    let EtfTerm::Atom(node) = &elems[2] else {
+        return None;
+    };
+    Some(node.as_str().to_owned())
+}
+
+/// Park a `{connect, _, Node}` dial on the shared connect queue and spawn a task
+/// that replies `true`/`false` to the `'$gen_call'` once the daemon serve loop
+/// resolves it.
+///
+/// DREAM owns the dist transport outside this gen_server, so `connect_node/1`
+/// cannot be served synchronously here. It parks a [`ConnectReq`] (mirroring the
+/// `dreamvm_dist:connect_node/1` BIF trap) carrying a callback that forwards the
+/// outcome onto a `tokio::oneshot`; the spawned task awaits that and replies the
+/// gen_call via a fresh [`DreamSubstrateTx`] (the drive loop's own `tx` is
+/// borrowed across the `recv().await`, so the reply path uses cloned channel
+/// handles). The connect queue is the same one the daemon serve loop drains
+/// (`drain_beam_connect_requests` -> `DreamNode::connect`), so the dial rides
+/// the existing interactive/daemon drain with no new wiring.
+fn spawn_connect_reply(
+    host_op_tx: &StdSender<HostOp>,
+    pid_gen: &Arc<PidGenerator>,
+    atom_table: &Arc<AtomTable>,
+    envelope: &GenCallEnvelope,
+    node: String,
+) {
+    let (otx, orx) = tokio::sync::oneshot::channel::<bool>();
+    push_connect_req(ConnectReq {
+        node,
+        reply: Some(Box::new(move |connected| {
+            let _ = otx.send(connected);
+        })),
+    });
+
+    let host_op_tx = host_op_tx.clone();
+    let pid_gen = Arc::clone(pid_gen);
+    let atom_table = Arc::clone(atom_table);
+    let envelope = envelope.clone();
+    tokio::spawn(async move {
+        // A dropped sender (nothing drained the queue -- distribution is not
+        // being served) resolves `false`, so the caller's `gen_server:call`
+        // returns rather than hanging.
+        let connected = orx.await.unwrap_or(false);
+        let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, atom_table);
+        let reply = atom(if connected { "true" } else { "false" });
+        let _ = tx.reply_gen_call(&envelope, reply);
+    });
 }
 
 /// Lift a forwarded node-event sentinel term to a [`SubstrateEvent`].

@@ -44,6 +44,7 @@
 //! `docs/crates/dreamvm-resources.md`.
 
 pub mod async_bif;
+pub mod connect_queue;
 pub mod cross_sched;
 pub mod decoupled_inbox;
 pub mod dist_inbox;

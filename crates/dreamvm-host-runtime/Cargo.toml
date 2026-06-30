@@ -30,6 +30,12 @@ dreamvm-process = { path = "../dreamvm-process" }
 # pid's ProcessTable mailbox (RecvResult) each slot and ships the messages to
 # the tokio drive task. Same-layer (5) / downward, no cycle.
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+# The shared BEAM-triggered connect queue (`connect_queue`): the native
+# net_kernel host parks a `{connect, _, Node}` dial here, drained by the daemon
+# serve loop. Lives in dreamvm-resources (layer 5) so this host (8) and the BIF
+# surface (6) reach the same queue without an upward edge. Downward + acyclic
+# (resources does not name host-runtime) -- verified by `cargo xtask check-layers`.
+dreamvm-resources = { path = "../dreamvm-resources" }
 # The one production host-runtime (8) -> sched (7) edge: `install_file_server_2`
 # boots a SupervisedFileHost into a live Scheduler (new + spawn_rust_process +
 # start + install_rust_host). Downward + acyclic (sched does not name
@@ -94,11 +100,6 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # exempt from check-layers per ADR 0001.
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }
-# ADR 0015 C11 round-trip test: the DistEvent::NodeUp/NodeDown the node
-# coordinator pushes, fed through Scheduler::apply_dist_events (the real
-# producer path) to prove the net_kernel forward. Dev-only; the 8->5 edge is
-# downward and exempt from check-layers per ADR 0001.
-dreamvm-resources = { path = "../dreamvm-resources" }
 
 [lints]
 workspace = true

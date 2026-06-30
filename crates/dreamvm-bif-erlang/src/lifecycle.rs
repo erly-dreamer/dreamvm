@@ -975,52 +975,15 @@ pub fn drain_disconnect_requests() -> Vec<String> {
 // BEAM-triggered outbound connect (net_kernel:connect_node/1 + auto-connect)
 // ---------------------------------------------------------------------------
 
-/// A pending BEAM-triggered connect request queued for the daemon's serve loop.
-///
-/// The mirror of the disconnect queue, with one addition: connect must report a
-/// `true`/`false` RESULT back to the caller (OTP `net_kernel:connect_node/1`),
-/// not fire-and-forget. So a `connect_node` request carries a one-shot reply
-/// channel; the daemon drains the queue, drives `DreamNode::connect`, and sends
-/// the outcome on `reply`. An AUTO-connect request (the implicit connect a
-/// `gen:call` to a remote registered name performs -- the `net_adm:ping` leg)
-/// wants no reply (the monitor/send it rides reports the result), so `reply` is
-/// `None`.
-pub struct ConnectReq {
-    /// The peer node name to dial (`name@host`).
-    pub node: String,
-    /// The reply channel for `net_kernel:connect_node/1`: the daemon sends
-    /// `true` (connected, or already connected) or `false` (dial failed). `None`
-    /// for an auto-connect (no synchronous caller waiting on the bool).
-    pub reply: Option<tokio::sync::oneshot::Sender<bool>>,
-}
-
-/// Pending connect requests queued by `dreamvm_dist:connect_node/1` (the
-/// `net_kernel:connect_node` front door) and the auto-connect hook.
-///
-/// Seeded lazily; only drained by the daemon serve loop. Mirrors
-/// [`disconnect_queue`].
-fn connect_queue() -> &'static Mutex<Vec<ConnectReq>> {
-    static QUEUE: OnceLock<Mutex<Vec<ConnectReq>>> = OnceLock::new();
-    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// Nodes with an auto-connect in flight (queued but not yet resolved by the
-/// daemon).
-///
-/// Two jobs:
-/// 1. Dedupe: a second reference to the same disconnected node does not enqueue
-///    a redundant dial while one is already pending.
-/// 2. `[noconnect]` buffering: OTP's `[noconnect]` send does NOT auto-connect,
-///    but it DOES buffer onto a connection that is already being set up
-///    (PENDING). `gen:call` relies on this -- it monitors `{Name, Node}` (which
-///    triggers the connect) then sends with `[noconnect]`. So while a node is in
-///    this set, `erlang:send/3 [noconnect]` to it buffers (queues a pending dist
-///    send) instead of returning the atom `noconnect`. Cleared by the daemon
-///    once the dial resolves.
-fn pending_connect_nodes() -> &'static Mutex<std::collections::HashSet<String>> {
-    static SET: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-}
+// The connect-queue STATE lives in `dreamvm-resources` (layer 5) so BOTH this
+// BIF surface (the `dreamvm_dist:connect_node/1` trap + the auto-connect hook)
+// AND the native `net_kernel` host (`dreamvm-host-runtime`, layer 8) reach it
+// without a new upward dep edge. The functions below stay here as the
+// liveness-gated front doors (`is_alive_override` is this crate's state) and as
+// the public names the daemon + BIF callers already use; they delegate to the
+// shared queue. `ConnectReq` is re-exported so `dreamvm_bif_erlang::ConnectReq`
+// keeps resolving for the daemon serve loop.
+pub use dreamvm_resources::connect_queue::ConnectReq;
 
 /// Queue a `net_kernel:connect_node/1` request and return the receiver the
 /// caller (the `dreamvm_dist:connect_node` BIF trap) awaits for the `true`/
@@ -1028,22 +991,23 @@ fn pending_connect_nodes() -> &'static Mutex<std::collections::HashSet<String>> 
 ///
 /// Returns `None` only when distribution is not running (the BIF then resolves
 /// `false`, matching `net_kernel:connect_node` on a non-distributed node, which
-/// returns `ignored` -- the shim maps a non-`true` result to that) or the queue
-/// lock is poisoned.
+/// returns `ignored` -- the shim maps a non-`true` result to that).
+///
+/// The reply is delivered through a `tokio::oneshot`: the BIF trap awaits the
+/// returned receiver, and the daemon serve loop invokes the queued callback
+/// (which forwards the bool onto the sender) once the dial resolves.
 pub fn request_connect_node(node_name: &str) -> Option<tokio::sync::oneshot::Receiver<bool>> {
     if !is_alive_override() {
         return None;
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    if let Ok(mut q) = connect_queue().lock() {
-        q.push(ConnectReq {
-            node: node_name.to_owned(),
-            reply: Some(tx),
-        });
-        Some(rx)
-    } else {
-        None
-    }
+    dreamvm_resources::connect_queue::push_connect_req(ConnectReq {
+        node: node_name.to_owned(),
+        reply: Some(Box::new(move |connected| {
+            let _ = tx.send(connected);
+        })),
+    });
+    Some(rx)
 }
 
 /// Queue an AUTO-connect request for `node_name` (no reply) and mark it pending.
@@ -1057,20 +1021,15 @@ pub fn enqueue_auto_connect(node_name: &str) {
     if !is_alive_override() {
         return;
     }
-    // Dedupe on the pending set. `insert` returns false if already present.
-    if let Ok(mut pending) = pending_connect_nodes().lock() {
-        if !pending.insert(node_name.to_owned()) {
-            return;
-        }
-    } else {
+    // Dedupe on the pending set; `mark_connect_pending` returns false if already
+    // present (or the lock is poisoned).
+    if !dreamvm_resources::connect_queue::mark_connect_pending(node_name) {
         return;
     }
-    if let Ok(mut q) = connect_queue().lock() {
-        q.push(ConnectReq {
-            node: node_name.to_owned(),
-            reply: None,
-        });
-    }
+    dreamvm_resources::connect_queue::push_connect_req(ConnectReq {
+        node: node_name.to_owned(),
+        reply: None,
+    });
 }
 
 /// Whether an auto-connect to `node_name` is currently in flight (the node is in
@@ -1080,30 +1039,21 @@ pub fn enqueue_auto_connect(node_name: &str) {
 /// node whose connection is being set up buffers rather than returning the atom
 /// `noconnect`.
 pub(crate) fn is_connect_pending(node_name: &str) -> bool {
-    pending_connect_nodes()
-        .lock()
-        .map(|s| s.contains(node_name))
-        .unwrap_or(false)
+    dreamvm_resources::connect_queue::is_connect_pending(node_name)
 }
 
 /// Clear `node_name` from the pending-auto-connect set (the daemon calls this
 /// once a dial resolves, success or failure).
 pub fn clear_connect_pending(node_name: &str) {
-    if let Ok(mut pending) = pending_connect_nodes().lock() {
-        pending.remove(node_name);
-    }
+    dreamvm_resources::connect_queue::clear_connect_pending(node_name);
 }
 
 /// Drain all pending connect requests for the daemon serve loop to process.
 ///
 /// Returns the drained requests; the daemon dials each via `DreamNode::connect`
-/// and answers any `reply` channel with the outcome.
+/// and invokes any `reply` callback with the outcome.
 pub fn drain_connect_requests() -> Vec<ConnectReq> {
-    if let Ok(mut q) = connect_queue().lock() {
-        std::mem::take(&mut *q)
-    } else {
-        Vec::new()
-    }
+    dreamvm_resources::connect_queue::drain_connect_reqs()
 }
 
 /// `dreamvm_dist:connect_node(Node) -> boolean()` -- the BEAM-triggered outbound

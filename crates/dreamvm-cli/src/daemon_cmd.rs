@@ -8390,9 +8390,11 @@ async fn drain_beam_connect_requests(node: &mut DreamNode) {
         // Stop buffering `[noconnect]` sends to this node now the dial resolved.
         dreamvm_bif_erlang::clear_connect_pending(&req.node);
         if let Some(reply) = req.reply {
-            // A dropped receiver means the caller (the trapped BIF) already gave
-            // up; ignore. The reply is the `connect_node/1` boolean.
-            let _ = reply.send(connected);
+            // Invoke the producer's reply callback with the `connect_node/1`
+            // boolean. The BIF trap's callback forwards onto its `tokio::oneshot`
+            // (a dropped receiver -- the trapped BIF gave up -- is ignored); the
+            // native net_kernel host's callback replies the `'$gen_call'`.
+            reply(connected);
         }
     }
 }
