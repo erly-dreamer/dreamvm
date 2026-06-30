@@ -92,21 +92,21 @@ The two headline closers are **co-equal** (similar urgency, work in parallel):
   stack map (corrected): DREAM's GC is SLOT-BOUNDARY only, so a JIT'd allocation
   is identical to the interpreter's proven `put_*` (bumps the same slot-collected
   arena), and the JIT is standalone (live-VM GC-survival is an S7 concern). All
-  shipped build. Plus **`IsTaggedTuple`** (tag-guard) and **`GetMapElements`**
-  (the all-or-nothing multi-key map read -- both the small-`Map` binary-search
-  AND `HamtMap` lookup, the large-map case tested). **33/33** JIT-vs-interp
-  differential. **The leaf-opcode surface is essentially COMPLETE** -- every
-  value-transform/guard/data-access/map leaf op is now JIT'd (~18 this turn).
-  The ONE remaining leaf op is **`Bif0`** (zero-arg BIF), VERIFIED as genuinely
-  different: its IR carries an unresolved `ExtFunc` MFA, and `JitCompiler::new`
-  deliberately does not store the bif_table, so it needs either threading the
-  table into the compiler (architectural) or a runtime-resolving shim with
-  pdict-BIF deopt -- a scoped follow-on for the lowest-value leaf op, not a
-  pattern-mirror. **What's left is STRUCTURAL**: `PutMap*`/`MakeFun3`
-  (allocating + capture), record/bit-syntax ops, **S3** (inter-function calls --
-  the leaf-only-breaking cliff) and **S7** (live-VM scheduler integration, where
-  GC-survival + reduction accounting finally become testable). Resume at a
-  structural session (or `Bif0`'s scoped wrinkle). [[experiments/jit-tier2]].
+  shipped build. Plus the tag-guard `IsTaggedTuple` and the **entire map-op
+  family** (`HasMapFields`/`GetMapElements`/`PutMapAssoc`/`PutMapExact` -- both
+  reps; the `HamtMap` off-heap-insert discipline cleanly AVOIDED by JIT'ing the
+  small-`Map` path and deopting `HamtMap` to the proven interp). **36/36**
+  JIT-vs-interp differential. **The entire COMMON value-transform / guard /
+  data-access / map leaf-opcode surface is now JIT'd (~21 ops this turn).**
+  What remains is a DIFFERENT CLASS, not the "decode operands -> compute ->
+  write/branch" pattern: **`MakeFun3`** (closure construction with free-var
+  capture + lambda-metadata resolution), the DREAM-specific record ops
+  (`Repr::NativeRecord`), the stateful **bit-syntax** match machines, **`Bif0`**
+  (verified architectural: the compiler deliberately doesn't store the bif_table),
+  and the structural **S3** (inter-function calls -- the leaf-only-breaking cliff)
+  / **S7** (live-VM scheduler integration, where GC-survival + reduction
+  accounting finally become testable). Resume at one of those (each a focused,
+  distinct piece). [[experiments/jit-tier2]].
   Orthogonal to R6 -- run alongside.
 
 Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
