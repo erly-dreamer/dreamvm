@@ -347,7 +347,7 @@ remaining work items.
   structural cost) + genuine-move clones (`op_move`, `gc_bif2` owned args). The
   stable-Rust encoding/IR levers are exhausted; per ADR 0018 the structural
   residual is the JIT (`dreamvm-jit-cranelift`), the only path to threaded-code
-  parity. See `docs/process/v0.6-readiness-audit.md` Gate-2.
+  parity. See ADR 0019/0020 + `docs/process/perf-status.md`.
 
 ## Arena (C4 copying-collector)
 
@@ -771,7 +771,7 @@ Remaining residuals from the data-structure / encoding differential sweep:
   native `get_until` via the `NodeSubstrate::request_apply` VM-apply trampoline,
   so `file:consult` / `path_consult` / `io:read/2,3` / `dets` are served
   byte-faithfully on EVERY path (native host + kernel-boot OTP `file_io_server`),
-  per `docs/process/v0.6-keystones.md` K-B + `docs/design/ka3-ka4-native-file-front-door.md`.
+  per `docs/design/ka3-ka4-native-file-front-door.md` (Chain-A / K-B).
   KA-4 is the remaining architectural-purity cleanup (sub-flips KA-4a/KA-4b):
   retire OTP's `kernel_sup` `{file_server, start_link, []}` boot child + the
   interp's `dispatch_file_bif` whole-file intercept together so the native host
@@ -1663,7 +1663,7 @@ says it does. "We might need this someday" is not a trigger.
   `docs/design/threaded-dispatch-feasibility.md`). With the encoding axis
   closed and threaded dispatch NO-GO, the v0.6-scoped interpreter dispatch
   levers are EXHAUSTED -- the residual is the Gate-2 design decision (reframe
-  vs re-architect; v0.6-readiness-audit ESCALATION box). Full write-up:
+  vs re-architect; the Gate-2 escalation, ADR 0019/0020). Full write-up:
   `docs/crates/dreamvm-interp.md` ("Superinstruction encoding lever").
 - **JIT reduction accounting (Tier 1)** -- correctness item
   (currently 0 reductions = JIT can spin infinitely). **IN, not
@@ -2154,8 +2154,7 @@ is shipped. Open follow-ups:
 
 # Multi-scheduler (N=CPU default) residuals -- v0.7 / follow-up (2026-06-24)
 
-The N=CPU default is shipped. Known residuals (detail in
-`docs/process/v0.6-keystones.md` K-A):
+The N=CPU default is shipped. Known residuals (multi-scheduler, K-A):
 
 - **io-strand / reader-starvation dispatch cliff** under HEAVY N>1 contention:
   the io-reply leg of the migration strand can lose a trailing `io:format` line

@@ -145,3 +145,10 @@ before leaning on them.
   (a later cherry-pick reports "now empty"), or leave the main
   checkout on a stray branch -- integration step 5 exists because
   of this.
+- **Boot-path / keystone changes RIPPLE.** A change to the boot driver,
+  kernel-supervisor path, or scheduler boot sequence touches surfaces far
+  from the changed line (logger, SASL/profiling, erpc, dist). Validate such
+  a change against the FULL logger + profiling + erpc + dist-diff surface
+  plus a clean full workspace, not just the changed crate's tests -- a
+  narrow gate misses the ripple. (The 2026-06-22 K-B/K-C keystone attempt
+  regressed exactly this way and had to be reset.)

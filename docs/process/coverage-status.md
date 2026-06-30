@@ -31,7 +31,7 @@ and the per-module `## Stdlib BIFs` residuals.
 ## Opcode coverage -- 91.7% (132 active; 11 unsupported)
 
 All opcodes a STANDARD OTP 29 `erlc` emits are covered. The 11 unsupported
-(`docs/process/v0.6-keystones.md` opcode notes + `backlog.md` cross-cutting):
+(`backlog.md` cross-cutting):
 
 - `set_tuple_element/3` -- pre-OTP-29 `.beam` only; zero impact on OTP-29 code.
 - `executable_line/2`, `debug_line/4` -- coverage-instrumentation only.

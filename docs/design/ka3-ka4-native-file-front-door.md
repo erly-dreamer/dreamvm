@@ -1,7 +1,7 @@
 # KA-3 / KA-4: native erly file device `get_until` + sole file front door
 
 Status: DESIGNED 2026-06-26 (not yet implemented). Tracks the K-B
-Chain-A remainder in `docs/process/v0.6-keystones.md`. Authority for the
+Chain-A remainder. Authority for the
 implementation sequence below.
 
 ## Problem

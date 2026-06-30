@@ -2728,7 +2728,7 @@ async fn run_node(
         // non-distributed daemon spawns N scheduler threads over the shared
         // Arc<Environment>; the distributed path stays N=1 (the DistInboxRouter
         // N-shard fan-out is the documented follow-on). See ADR 0014 /
-        // multi-scheduler-runtime.md (R6) + docs/process/v0.6-keystones.md (K-A).
+        // multi-scheduler-runtime.md (R6 / K-A).
         let scheduler_count = resolve_scheduler_count(config.scheduler.scheduler_count);
         // K-A: `shim_siblings` carries the (already-running, steal-wired) sibling
         // threads the `-eval`/`-run`/`-s` shim spawned (active only at N>1 here);

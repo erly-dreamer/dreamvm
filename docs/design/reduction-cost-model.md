@@ -3,8 +3,7 @@
 ## Status
 
 Design + decision. Spec source: `docs/process/backlog.md`
-"## GC + reduction model (K3 cluster)" + the K3 residuals in
-`docs/process/v0.6-readiness-audit.md`. This doc decides the fidelity
+"## GC + reduction model (K3 cluster)" + the K3 residuals in `docs/process/backlog.md` (## GC + reduction model). This doc decides the fidelity
 target for DREAM's reduction charging and sequences the landable work.
 No code changes accompany it; the chunks below are the implementation
 arc.
