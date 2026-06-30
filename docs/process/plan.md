@@ -82,14 +82,17 @@ The two headline closers are **co-equal** (similar urgency, work in parallel):
   type-test cohorts (`IsReference`/`IsPort`/`IsFunction`/`IsBoolean`/
   `IsBitstring`) + the `is_function` positive case. S0b: `IsFunction2` +
   `TestArity` (2-operand fun-arity / tuple-arity) + `SelectTupleArity` (the
-  multi-way branch). All JIT-vs-interp differential green under `unsafe-jit`
-  (25/25); behind the feature gate (default off), cannot regress the shipped
-  build. **Resume at S1** -- the data-access opcodes (`GetTupleElement`/`GetHd`/
-  `GetTl`/`PutList`/`PutTuple`), which forces real per-BB GC stack-map emission
-  (Cranelift `stack_map` + rootset handoff to the C4 collector). This is the
-  HIGH-BLAST-RADIUS prereq for specialization (a missed root is a UAF) -- a
-  focused session, not a turn-tail. Then S2 (reduction accounting) toward S4
-  specialization: [[experiments/jit-tier2]]. Orthogonal to R6 -- run alongside.
+  multi-way branch). **S1a COMPLETE too** -- the read-only data-access opcodes
+  (`GetTupleElement`/`GetHd`/`GetTl`/`GetList`): alloc-free (no GC safepoint),
+  cold mismatch handled by deopt (the interp re-runs from original args + raises).
+  All JIT-vs-interp differential green under `unsafe-jit` (29/29); behind the
+  feature gate (default off), cannot regress the shipped build. **Resume at S1b**
+  -- the ALLOCATING data-access opcodes (`PutList`/`PutTuple`), which DO force
+  real per-BB GC stack-map emission (Cranelift `stack_map` + rootset handoff to
+  the C4 collector, Miri/ASan-validated). This is the genuine HIGH-BLAST-RADIUS
+  GC-correctness infrastructure (a missed root is a UAF) -- a focused session.
+  Then S2 (reduction accounting) toward S4 specialization:
+  [[experiments/jit-tier2]]. Orthogonal to R6 -- run alongside.
 
 Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
 **meter-fix** is DONE (both chunks: verdict math + basket recomposition --
