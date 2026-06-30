@@ -66,14 +66,11 @@ use crate::shims::{
     shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_get_hd, shim_get_list,
     shim_get_map_elements, shim_get_tl, shim_get_tuple_element, shim_has_map_fields, shim_is_atom,
     shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float,
-    shim_is_function,
-    shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
-    shim_is_nil,
-    shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_reference,
-    shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x,
-    shim_move_x_y, shim_move_y_x,
-    shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_tuple,
-    shim_select_tuple_arity, shim_select_val, shim_test_arity,
+    shim_is_function, shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt,
+    shim_is_map, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port,
+    shim_is_reference, shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y,
+    shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_put_list, shim_put_map_assoc,
+    shim_put_map_exact, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -1040,7 +1037,14 @@ fn compile_one(
                 let ar_e = encode_cmp_operand(&mut state, arity);
                 let av = builder.ins().iconst(I64, ar_e as i64);
                 let ret = call_shim!(
-                    builder, jit_module, shim_ids.is_function2, frame_ptr, ctx_ptr, sv, av, zero
+                    builder,
+                    jit_module,
+                    shim_ids.is_function2,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    av,
+                    zero
                 );
                 let fail_block = label_or_deopt(&state, *fail, deopt_block);
                 let cont = builder.create_block();
@@ -1062,7 +1066,14 @@ fn compile_one(
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let av = builder.ins().iconst(I64, *arity as i64);
                 let ret = call_shim!(
-                    builder, jit_module, shim_ids.test_arity, frame_ptr, ctx_ptr, sv, av, zero
+                    builder,
+                    jit_module,
+                    shim_ids.test_arity,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    av,
+                    zero
                 );
                 let fail_block = label_or_deopt(&state, *fail, deopt_block);
                 let cont = builder.create_block();
@@ -1123,8 +1134,9 @@ fn compile_one(
                 let src_e = encode_cmp_operand(&mut state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
-                let ret =
-                    call_shim!(builder, jit_module, shim_id, frame_ptr, ctx_ptr, sv, dv, zero);
+                let ret = call_shim!(
+                    builder, jit_module, shim_id, frame_ptr, ctx_ptr, sv, dv, zero
+                );
                 let cont = builder.create_block();
                 builder.ins().brif(ret, deopt_block, &[], cont, &[]);
                 builder.seal_block(cont);
@@ -1266,7 +1278,14 @@ fn compile_one(
                 let tv = builder.ins().iconst(I64, te as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
                 call_shim!(
-                    builder, jit_module, shim_ids.put_list, frame_ptr, ctx_ptr, hv, tv, dv
+                    builder,
+                    jit_module,
+                    shim_ids.put_list,
+                    frame_ptr,
+                    ctx_ptr,
+                    hv,
+                    tv,
+                    dv
                 );
             }
 
@@ -1292,7 +1311,14 @@ fn compile_one(
                 let packed = (count << 32) | (di as u64);
                 let pv = builder.ins().iconst(I64, packed as i64);
                 call_shim!(
-                    builder, jit_module, shim_ids.put_tuple, frame_ptr, ctx_ptr, epv, pv, zero
+                    builder,
+                    jit_module,
+                    shim_ids.put_tuple,
+                    frame_ptr,
+                    ctx_ptr,
+                    epv,
+                    pv,
+                    zero
                 );
             }
 
@@ -1341,6 +1367,25 @@ fn compile_one(
                 builder.seal_block(cont);
                 builder.switch_to_block(cont);
                 block_terminated = false;
+            }
+
+            // Native-record ops: DREAM has no native-record representation, so
+            // the OTP-29 `is_native_record` / `get_record_*` guards ALWAYS branch
+            // to fail (the interp evals the operand then unconditionally fails).
+            // The operand eval is a pure register/literal read with no observable
+            // effect for valid operands, so we skip it and jump straight to fail.
+            // NO_FAIL -> deopt (the interp raises GuardFailedNoBranch). No shim.
+            Instruction::IsAnyNativeRecord { fail, .. }
+            | Instruction::IsNativeRecord { fail, .. }
+            | Instruction::GetRecordElements { fail, .. }
+            | Instruction::IsRecordAccessible { fail, .. }
+            | Instruction::GetRecordField { fail, .. } => {
+                if block_terminated {
+                    continue;
+                }
+                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                builder.ins().jump(fail_block, &[]);
+                block_terminated = true;
             }
 
             // `is_tagged_tuple {fail, src, arity, tag}` -- a tuple of `arity`
@@ -2097,6 +2142,14 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         }
         // is_tagged_tuple: a guard; deopt only on a Y-reg src (the tag is a
         // pinned literal, the arity a u32 field).
+        // Native-record guards: DREAM has no native records, so these always
+        // jump to fail without reading any operand -> always supported, no Y-reg
+        // concern (codegen skips the operand eval).
+        Instruction::IsAnyNativeRecord { .. }
+        | Instruction::IsNativeRecord { .. }
+        | Instruction::GetRecordElements { .. }
+        | Instruction::IsRecordAccessible { .. }
+        | Instruction::GetRecordField { .. } => None,
         Instruction::IsTaggedTuple { src, .. } => {
             if is_y_reg(src) {
                 Some("IsTaggedTuple-YReg")
@@ -2145,11 +2198,6 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         Instruction::CallOnly { .. } => Some("CallOnly"),
         Instruction::CallExt { .. } => Some("CallExt"),
         Instruction::CallExtOnly { .. } => Some("CallExtOnly"),
-        Instruction::IsAnyNativeRecord { .. } => Some("IsAnyNativeRecord"),
-        Instruction::IsNativeRecord { .. } => Some("IsNativeRecord"),
-        Instruction::GetRecordElements { .. } => Some("GetRecordElements"),
-        Instruction::IsRecordAccessible { .. } => Some("IsRecordAccessible"),
-        Instruction::GetRecordField { .. } => Some("GetRecordField"),
         Instruction::Send => Some("Send"),
         Instruction::LoopRec { .. } => Some("LoopRec"),
         Instruction::LoopRecEnd { .. } => Some("LoopRecEnd"),

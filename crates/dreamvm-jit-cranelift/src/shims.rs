@@ -1125,7 +1125,8 @@ mod shims_impl {
         let m = unsafe { decode_operand(frame, src_enc) };
         // SAFETY: pairs_ptr was produced by `state.pin_encodings`, which keeps the
         // flat `Vec<u64>` alive in `CompiledFunction._pinned_encodings`.
-        let pairs: &[u64] = unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
+        let pairs: &[u64] =
+            unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
         // Resolve all values first (all-or-nothing); no writes until all found.
         let mut resolved: Vec<Term> = Vec::with_capacity(count);
         match m.view() {
@@ -1228,15 +1229,11 @@ mod shims_impl {
     pub use shim_deallocate as shim_deallocate_impl;
     pub use shim_get_hd as shim_get_hd_impl;
     pub use shim_get_list as shim_get_list_impl;
-    pub use shim_get_tl as shim_get_tl_impl;
     pub use shim_get_map_elements as shim_get_map_elements_impl;
-    pub use shim_has_map_fields as shim_has_map_fields_impl;
+    pub use shim_get_tl as shim_get_tl_impl;
     pub use shim_get_tuple_element as shim_get_tuple_element_impl;
+    pub use shim_has_map_fields as shim_has_map_fields_impl;
     pub use shim_is_atom as shim_is_atom_impl;
-    pub use shim_put_list as shim_put_list_impl;
-    pub use shim_put_map_assoc as shim_put_map_assoc_impl;
-    pub use shim_put_map_exact as shim_put_map_exact_impl;
-    pub use shim_put_tuple as shim_put_tuple_impl;
     pub use shim_is_binary as shim_is_binary_impl;
     pub use shim_is_bitstring as shim_is_bitstring_impl;
     pub use shim_is_boolean as shim_is_boolean_impl;
@@ -1257,14 +1254,18 @@ mod shims_impl {
     pub use shim_is_reference as shim_is_reference_impl;
     pub use shim_is_tagged_tuple as shim_is_tagged_tuple_impl;
     pub use shim_is_tuple as shim_is_tuple_impl;
-    pub use shim_test_arity as shim_test_arity_impl;
     pub use shim_move_lit_x as shim_move_lit_x_impl;
     pub use shim_move_lit_y as shim_move_lit_y_impl;
     pub use shim_move_x_x as shim_move_x_x_impl;
     pub use shim_move_x_y as shim_move_x_y_impl;
     pub use shim_move_y_x as shim_move_y_x_impl;
+    pub use shim_put_list as shim_put_list_impl;
+    pub use shim_put_map_assoc as shim_put_map_assoc_impl;
+    pub use shim_put_map_exact as shim_put_map_exact_impl;
+    pub use shim_put_tuple as shim_put_tuple_impl;
     pub use shim_select_tuple_arity as shim_select_tuple_arity_impl;
     pub use shim_select_val as shim_select_val_impl;
+    pub use shim_test_arity as shim_test_arity_impl;
 }
 
 // ---------------------------------------------------------------------------
@@ -1355,31 +1356,25 @@ mod shims_safe {
 pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
-    shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
-    shim_get_tuple_element_impl as shim_get_tuple_element,
-    shim_get_map_elements_impl as shim_get_map_elements,
-    shim_has_map_fields_impl as shim_has_map_fields,
-    shim_put_list_impl as shim_put_list,
-    shim_put_map_assoc_impl as shim_put_map_assoc,
-    shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,
-    shim_is_atom_impl as shim_is_atom,
+    shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
+    shim_get_tl_impl as shim_get_tl, shim_get_tuple_element_impl as shim_get_tuple_element,
+    shim_has_map_fields_impl as shim_has_map_fields, shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,
     shim_is_function2_impl as shim_is_function2, shim_is_ge_impl as shim_is_ge,
-    shim_is_integer_impl as shim_is_integer,
-    shim_is_list_impl as shim_is_list, shim_is_lt_impl as shim_is_lt,
-    shim_is_map_impl as shim_is_map, shim_is_nil_impl as shim_is_nil,
-    shim_is_nonempty_list_impl as shim_is_nonempty_list, shim_is_number_impl as shim_is_number,
-    shim_is_pid_impl as shim_is_pid, shim_is_port_impl as shim_is_port,
-    shim_is_reference_impl as shim_is_reference,
+    shim_is_integer_impl as shim_is_integer, shim_is_list_impl as shim_is_list,
+    shim_is_lt_impl as shim_is_lt, shim_is_map_impl as shim_is_map,
+    shim_is_nil_impl as shim_is_nil, shim_is_nonempty_list_impl as shim_is_nonempty_list,
+    shim_is_number_impl as shim_is_number, shim_is_pid_impl as shim_is_pid,
+    shim_is_port_impl as shim_is_port, shim_is_reference_impl as shim_is_reference,
     shim_is_tagged_tuple_impl as shim_is_tagged_tuple, shim_is_tuple_impl as shim_is_tuple,
-    shim_test_arity_impl as shim_test_arity, shim_move_lit_x_impl as shim_move_lit_x,
-    shim_move_lit_y_impl as shim_move_lit_y,
+    shim_move_lit_x_impl as shim_move_lit_x, shim_move_lit_y_impl as shim_move_lit_y,
     shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
-    shim_move_y_x_impl as shim_move_y_x,
-    shim_select_tuple_arity_impl as shim_select_tuple_arity,
-    shim_select_val_impl as shim_select_val,
+    shim_move_y_x_impl as shim_move_y_x, shim_put_list_impl as shim_put_list,
+    shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
+    shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_select_val_impl as shim_select_val, shim_test_arity_impl as shim_test_arity,
     take_frame_exception,
 };
 
@@ -1387,29 +1382,23 @@ pub use shims_impl::{
 pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
-    shim_get_list_impl as shim_get_list, shim_get_tl_impl as shim_get_tl,
-    shim_get_tuple_element_impl as shim_get_tuple_element,
-    shim_get_map_elements_impl as shim_get_map_elements,
-    shim_has_map_fields_impl as shim_has_map_fields,
-    shim_put_list_impl as shim_put_list,
-    shim_put_map_assoc_impl as shim_put_map_assoc,
-    shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,
-    shim_is_atom_impl as shim_is_atom,
+    shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
+    shim_get_tl_impl as shim_get_tl, shim_get_tuple_element_impl as shim_get_tuple_element,
+    shim_has_map_fields_impl as shim_has_map_fields, shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,
     shim_is_function2_impl as shim_is_function2, shim_is_ge_impl as shim_is_ge,
-    shim_is_integer_impl as shim_is_integer,
-    shim_is_list_impl as shim_is_list, shim_is_lt_impl as shim_is_lt,
-    shim_is_map_impl as shim_is_map, shim_is_nil_impl as shim_is_nil,
-    shim_is_nonempty_list_impl as shim_is_nonempty_list, shim_is_number_impl as shim_is_number,
-    shim_is_pid_impl as shim_is_pid, shim_is_port_impl as shim_is_port,
-    shim_is_reference_impl as shim_is_reference,
+    shim_is_integer_impl as shim_is_integer, shim_is_list_impl as shim_is_list,
+    shim_is_lt_impl as shim_is_lt, shim_is_map_impl as shim_is_map,
+    shim_is_nil_impl as shim_is_nil, shim_is_nonempty_list_impl as shim_is_nonempty_list,
+    shim_is_number_impl as shim_is_number, shim_is_pid_impl as shim_is_pid,
+    shim_is_port_impl as shim_is_port, shim_is_reference_impl as shim_is_reference,
     shim_is_tagged_tuple_impl as shim_is_tagged_tuple, shim_is_tuple_impl as shim_is_tuple,
-    shim_test_arity_impl as shim_test_arity, shim_move_lit_x_impl as shim_move_lit_x,
-    shim_move_lit_y_impl as shim_move_lit_y,
+    shim_move_lit_x_impl as shim_move_lit_x, shim_move_lit_y_impl as shim_move_lit_y,
     shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
-    shim_move_y_x_impl as shim_move_y_x,
-    shim_select_tuple_arity_impl as shim_select_tuple_arity,
-    shim_select_val_impl as shim_select_val,
+    shim_move_y_x_impl as shim_move_y_x, shim_put_list_impl as shim_put_list,
+    shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
+    shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_select_val_impl as shim_select_val, shim_test_arity_impl as shim_test_arity,
 };

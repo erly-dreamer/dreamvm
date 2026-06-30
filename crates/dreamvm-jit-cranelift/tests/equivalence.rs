@@ -906,10 +906,13 @@ fn test_arity_equivalence() {
         },
         &[
             (Term::tuple(vec![Term::int(1), Term::int(2)]), true), // {1,2} is arity 2
-            (Term::tuple(vec![Term::int(1)]), false),             // {1} is arity 1
-            (Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]), false), // arity 3
-            (Term::int(7), false),       // a non-tuple fails
-            (Term::nil(), false),        // [] (arity-0 list, not a tuple) fails
+            (Term::tuple(vec![Term::int(1)]), false),              // {1} is arity 1
+            (
+                Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]),
+                false,
+            ), // arity 3
+            (Term::int(7), false),                                 // a non-tuple fails
+            (Term::nil(), false), // [] (arity-0 list, not a tuple) fails
         ],
     );
 }
@@ -974,7 +977,10 @@ fn select_tuple_arity_equivalence() {
 
     for (arg, want) in [
         (Term::tuple(vec![Term::int(1), Term::int(2)]), 2),
-        (Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]), 3),
+        (
+            Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3)]),
+            3,
+        ),
         (Term::tuple(vec![Term::int(1)]), 0), // arity-1 tuple -> default
         (Term::int(99), 0),                   // non-tuple -> default
     ] {
@@ -1253,7 +1259,7 @@ fn is_tagged_tuple_equivalence() {
                 ]),
                 false,
             ), // wrong arity
-            (Term::int(7), false),          // non-tuple
+            (Term::int(7), false), // non-tuple
             (atom_term(&table, "rec"), false), // a bare atom, not a tuple
         ],
     );
@@ -1319,13 +1325,24 @@ fn get_map_elements_equivalence() {
         (key_a.clone(), Term::int(10)),
         (key_b.clone(), Term::int(20)),
     ]);
-    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, std::slice::from_ref(&full), &bif);
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom.clone(),
+        1,
+        std::slice::from_ref(&full),
+        &bif,
+    );
     assert_eq!(r, Term::int(10), "small map, all keys present -> a's value");
 
     // Small map, missing key b -> fail -> 0.
     let partial = Term::map_from_pairs(vec![(key_a.clone(), Term::int(10))]);
-    let r =
-        assert_jit_matches_interp(&module, func_atom.clone(), 1, std::slice::from_ref(&partial), &bif);
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom.clone(),
+        1,
+        std::slice::from_ref(&partial),
+        &bif,
+    );
     assert_eq!(r, Term::int(0), "missing key -> fail");
 
     // Non-map -> fail -> 0.
@@ -1349,7 +1366,11 @@ fn get_map_elements_equivalence() {
     }
     let big = Term::map_from_pairs(big_pairs);
     let r = assert_jit_matches_interp(&module, func_atom, 1, std::slice::from_ref(&big), &bif);
-    assert_eq!(r, Term::int(10), "large (HamtMap) map, all keys present -> a's value");
+    assert_eq!(
+        r,
+        Term::int(10),
+        "large (HamtMap) map, all keys present -> a's value"
+    );
 }
 
 /// Build a single-`put_map_*` module: `X0 = put_map_*(X0, pairs)`, then return X0.
@@ -1413,8 +1434,14 @@ fn put_map_assoc_equivalence() {
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
             pairs: vec![
-                (Operand::Literal(key_a.clone()), Operand::Literal(Term::int(10))),
-                (Operand::Literal(key_c.clone()), Operand::Literal(Term::int(30))),
+                (
+                    Operand::Literal(key_a.clone()),
+                    Operand::Literal(Term::int(10)),
+                ),
+                (
+                    Operand::Literal(key_c.clone()),
+                    Operand::Literal(Term::int(30)),
+                ),
             ],
         },
     );
@@ -1448,8 +1475,14 @@ fn put_map_exact_equivalence() {
             src: Operand::Register(Register::X(0)),
             dst: Register::X(0),
             pairs: vec![
-                (Operand::Literal(key_a.clone()), Operand::Literal(Term::int(10))),
-                (Operand::Literal(key_b.clone()), Operand::Literal(Term::int(20))),
+                (
+                    Operand::Literal(key_a.clone()),
+                    Operand::Literal(Term::int(10)),
+                ),
+                (
+                    Operand::Literal(key_b.clone()),
+                    Operand::Literal(Term::int(20)),
+                ),
             ],
         },
     );
@@ -1496,8 +1529,13 @@ fn has_map_fields_equivalence() {
     let r = assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&both), &bif);
     assert_eq!(r, Term::int(1), "both keys present -> pass");
     let partial = Term::map_from_pairs(vec![(key_a.clone(), Term::int(1))]);
-    let r =
-        assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&partial), &bif);
+    let r = assert_jit_matches_interp(
+        &module,
+        func.clone(),
+        1,
+        std::slice::from_ref(&partial),
+        &bif,
+    );
     assert_eq!(r, Term::int(0), "b missing -> fail");
     let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&Term::int(7)), &bif);
     assert_eq!(r, Term::int(0), "non-map -> fail");
@@ -1633,4 +1671,44 @@ fn chained_is_list_then_is_nonempty_list_equivalence() {
         &bif,
     );
     assert_eq!(r, Term::int(0), "tuple is not a list");
+}
+
+// ---------------------------------------------------------------------------
+// Native-record guards (always branch to fail in DREAM)
+// ---------------------------------------------------------------------------
+
+/// `is_any_native_record {fail, src}`: DREAM has no native-record
+/// representation, so the guard ALWAYS branches to fail -- no term can satisfy
+/// it. The JIT must take the fail path for every input, exactly as the interp
+/// does. (The other four record ops -- IsNativeRecord, GetRecordElements,
+/// IsRecordAccessible, GetRecordField -- share the identical always-fail
+/// codegen arm; IsAnyNativeRecord is the representative with the simplest
+/// operand shape.)
+#[test]
+fn is_any_native_record_always_fails_equivalence() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, func) = branch_module(
+        &table,
+        "rec_mod",
+        "rec_fn",
+        1,
+        Term::int(1), // pass: unreachable (no term is a native record)
+        Term::int(0), // fail: always taken
+        |fail| Instruction::IsAnyNativeRecord {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+    );
+
+    // Every shape takes the fail path -> 0, matching the interp.
+    for arg in [
+        Term::int(7),
+        Term::nil(),
+        Term::tuple(vec![Term::int(1), Term::int(2)]),
+        Term::cons(Term::int(1), Term::nil()),
+    ] {
+        let r = assert_jit_matches_interp(&module, func.clone(), 1, &[arg], &bif);
+        assert_eq!(r, Term::int(0), "no term satisfies a native-record guard");
+    }
 }
