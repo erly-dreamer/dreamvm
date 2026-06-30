@@ -136,7 +136,20 @@ deferred to make the tag. The known-but-deferred items become the
 v0.6 backlog. Performance bars (cold-start, throughput vs
 C BEAM) re-baselined to v0.6.
 
-## v0.6 -- "give it a try; it should feel basically the same" (current target)
+## v0.6 -- "give it a try; it should feel basically the same" (shipped 2026-06-30, internal milestone gate)
+
+**Shipped as an internal milestone gate (2026-06-30) -- not a public
+release.** The five gates below are met: the BEAM-shaped parity backlog is
+empty, the symlinked compat-binary tree is drop-in, the multi-node Phoenix
+LiveView cross-node-presence acceptance is green (`just acceptance` 23/23),
+and there are no open fidelity regressions. **Honest scope assessment:** v0.6
+deliberately defers PERFORMANCE to v0.7. The Phase 0.5 aggregate perf rig was
+run (2026-06-30) and FAILS at +S1 as ADR 0019 predicted -- the real-app
+latency classes sit at a coherent 2.9-3.9x isolated interpreter-dispatch
+floor; the dispatch-ratio close (the type-specializing JIT) and the
+parallel-scaling close (R6 scheduler / process migration) are v0.7. Per ADR
+0020 perf is a REPORT, not a gate, so this does not hold the milestone. The
+standing differential-testing tail is likewise v0.7.
 
 The usable, OTP-faithful milestone (ADR 0020): *you can use it, we
 think it should work, maybe not in production yet, but give it a try
@@ -172,8 +185,11 @@ v0.7 (the JIT). Five gates:
 **perceptible latency on real interactions** -- the p99 of real
 request/message round-trips stays in the same order of magnitude as
 C BEAM and below human-perception thresholds, measured on the Phase 0.5
-realistic-application rig (which already passes: HTTP `/api/work`
-compute+GC+JSON+ETS ~0.97x, presence ~1.44x, pingpong ~1.03x). The
+realistic-application rig (run 2026-06-30: the mixed-basket aggregate FAILS
+at +S1 as predicted; the real-app latency classes isolate to a coherent
+2.9-3.9x dispatch floor -- pingpong 2.94x, http 3.47x, presence 3.70x,
+fanout 3.89x -- closed by the v0.7 JIT + R6 levers; see
+`docs/process/perf-status.md`). The
 dispatch-isolating synthetic proxies (fib ~45x, sieve ~10x, ring ~54x,
 max-rate saturation ~26-56x) are tracked DIAGNOSTICS, NOT gates: the
 oracle is BeamAsm (a JIT), so the dispatch-bound bar is interpreter-vs-JIT

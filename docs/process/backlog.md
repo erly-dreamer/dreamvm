@@ -4,18 +4,20 @@ The durable v0.6 queue. The rolling plan -- *Now* plus the
 immediately-next item -- lives in `plan.md`; this doc holds
 everything queued behind it.
 
-v0.6 is the "give it a try; it should feel basically the same"
-milestone (ADR 0020): full OTP parity, no known incompatibilities,
-runs anything but NIFs via the symlinked interfaces, multi-node
-Phoenix LiveView with cross-node presence, no DREAM-shaped extensions
-in scope. Perf is a perceptible-LATENCY bar (not a throughput ratio)
-and a REPORT not a gate; the dispatch closer (JIT), NIFs, and io_uring
-are v0.7. **v0.6 EXIT criterion (ADR 0020): ships when the OTP-parity
-backlog is empty + the multi-node Phoenix-LiveView demo is clean +
-the symlinked interfaces are drop-in + no open fidelity regressions +
-the state-residency experiment is resolved (gate-5).** => this differential-parity
-backlog IS the v0.6 critical path. 1.0 follows v0.6 per ADR 0007. See
-`docs/design/02-roadmap.md`.
+**v0.6 CLOSED as a milestone gate (2026-06-30).** The five v0.6 gates
+(ADR 0020) are met: no known incompatibilities, runs-anything-but-NIFs via
+the symlinked interfaces, multi-node Phoenix LiveView with cross-node presence
+(`just acceptance` 23/23 green), no fidelity regressions, and an empty
+BEAM-shaped parity backlog. Perf is a REPORT not a gate (ADR 0020): the
+Phase-0.5 aggregate rig was run 2026-06-30 and FAILS at +S1 as predicted --
+the dispatch-ratio close (JIT) and the parallel-scaling close (R6) are v0.7,
+not v0.6 blockers. v0.6 is an INTERNAL milestone gate, not a public release.
+
+This file is now the **v0.7-and-beyond queue** plus the trigger-gated
+CONTINGENT items and the permanent OUT-of-scope record. The v0.7 surface is
+the perf release (the type-specializing JIT, the R6 scheduler-scaling lever,
+NIFs, io_uring) + the standing differential-testing residuals. 1.0 follows
+v0.6 per ADR 0007. See `docs/design/02-roadmap.md`.
 
 > **PRIORITY (2026-06-15, sharpened by ADR 0020 2026-06-22): functional
 > parity FIRST; the dispatch-ratio perf residual is v0.7.** The remaining
@@ -24,8 +26,10 @@ backlog IS the v0.6 critical path. 1.0 follows v0.6 per ADR 0007. See
 > parallelism) is reframed per ADR 0019/0020: the dispatch-bound throughput
 > RATIOS are v0.7 (the JIT/perf release), NOT a v0.6 task. v0.6's perf bar is
 > **perceptible latency on real interactions** (ADR 0020) -- a REPORT, not a
-> gate -- measured on the Phase-0.5 application rig (which already passes on
-> the real-app classes). The in-scope state-residency dispatch experiment
+> gate -- measured on the Phase-0.5 application rig (run 2026-06-30: FAILS at
+> +S1 as ADR 0019 predicted; the real-app latency classes sit at a coherent
+> 2.9-3.9x isolated dispatch floor, closed by the v0.7 JIT + R6 levers; see
+> `perf-status.md`). The in-scope state-residency dispatch experiment
 > (gate-5) is resolved (see the `# Performance` section). The fidelity/perf line:
 > scheduling / ordering / latency-CORRECTNESS gaps stay v0.6 FIDELITY (they
 > violate "feels the same"); throughput ratios are v0.7. Analysis +
@@ -176,22 +180,17 @@ rot after each sweep; the groomed backlog sections are the source of truth.
 
 ---
 
-# v0.6-IN -- BEAM-compat parity
+# v0.6 parity -- CLOSED (2026-06-30); residuals below are v0.7
 
-> **TOP PRIORITY: drop-in compat binaries.** Making `erl`, `erlc`,
-> `escript`, `elixir`, `iex`, `mix`, etc. behave identically when
-> basename-invoked from a user's PATH (correct argv[0] dispatch + faithful
-> args/flags) is the lead functional-parity goal. Remaining work:
-> **CB-4 basename-dispatch + flag fidelity** (spec'd in
-> `docs/design/compat-binary-install-and-arity.md`). **CB-4b** (FHS/`$ROOT`
-> system-install layout) is DE-EMPHASISED -- a test PATH dir suffices for
-> validation; a real installer is packaging, not a v0.6 goal. The **CB-4u**
-> usability floor (boot completes in tolerable time + memory) is a
-> functional prerequisite of the drop-in goal -- distinct from the Gate-2
-> *ratio* (within 1.5x of C BEAM), which is deferred to v0.7. Newly-surfaced
-> compat-tool functional gaps ride this lane until the drop-in PATH story
-> is ready. dialyzer's erts-PLT full build remains a per-instruction cliff
-> (a substrate/ratio concern, not a `--version` usability-floor question).
+> The BEAM-compat parity backlog is empty -- the v0.6 exit criterion. The
+> compat-binary drop-in tree landed (`erl`/`erlc`/`escript`/`elixir`/`iex`/
+> `mix` basename dispatch + flag fidelity, CB-4 + `dreamvm link`
+> copy-anywhere; the boot-time usability floor is met). What remains under
+> the v0.6-era headers below is v0.7: the perf REPORT + levers (Phase 0.5,
+> Gate-2 ratio, R6 scheduler scaling, the JIT) and the standing
+> differential-testing residuals. dialyzer's erts-PLT full build remains a
+> per-instruction substrate cliff (a v0.7 ratio concern). FHS/`$ROOT`
+> system-install layout is packaging, not a milestone goal.
 
 ## Phase 0.5 -- aggregate application latency gate (ADR 0019/0020)
 
@@ -1323,7 +1322,7 @@ specific v0.6 use case + wire-up location.
   DREAM-side / merge into `dreamvm-distribution`. Not blocking v0.6
   but worth a clean-up pass when other distribution work touches it.
 
-# Concrete v0.6-IN items with known fix locations
+# Concrete v0.7 residuals with known fix locations (none blocked v0.6)
 
 - **`put_record/6` (opcode 189) -- OTP 29+ native-record creation.**
   Stub landed: modules with opcode 189 load cleanly and a stale call
@@ -1339,7 +1338,7 @@ specific v0.6 use case + wire-up location.
 These are the remaining cross-crate items (fix spans crates a single-crate agent
 could not touch); each carries its OTP citation, fix location, and decision inline.
 
-### BEAM-compat divergences (v0.6-IN)
+### BEAM-compat divergences (v0.7 differential residuals)
 
 - **pg per-scope host isolation -- cross-node multi-scope routing.** Single-node
   per-scope BIF dispatch is wired (each `dreamvm-bif-pg::host_dispatch` `bif_*`
@@ -1356,14 +1355,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   multi-scope `ToPid` convergence needs `CapturedSend` to carry the scope (a
   separate erly seam). (The `demonitor/2` flush half is the self-mailbox sweep
   above, a separate item.)
-- **Export dual-source-of-truth -- niche, decline pending a real consumer.**
-  `function_exported/3` (ExpT-derived registry) vs external dispatch
-  (`module.functions`): a HAND-MUTATED `.beam` (ExpT `fact/99`, body `fact/1`) could
-  name a non-dispatchable export. Per the trust model, format crates trust bytes from
-  the user's OWN toolchain, so a corrupted export table is outside the single-tenant
-  threat model; the loader is OTP-faithful (validates ranges, not arity-vs-body).
-  Investigated 2026-06-27 without surfacing an actionable real-world divergence.
-  Decline unless a GENUINE consumer (not a hand-corrupted fixture) exhibits it.
 - **inet `+fn` warning-mode honoring (sub-chunk, deferred with reason).** The inet
   option surface is now STRICT: truly-unknown `setopts` options return
   `{error,einval}` (OTP `prim_inet:enc_opt_val` -> throw, matched exactly for the
@@ -1379,31 +1370,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   config field is the handoff. Deferred with engineering reason, not abandoned.
 ### Test-infra + oracle discipline (ADR 0008)
 
-- **ClusterLab `NodeKind::CBeam` daemon-level differentials self-skip in
-  loopback-constrained sandboxes -- CI runs them for real.** The
-  `cross_node_alias_demonitor_diff` + `cross_node_exit_named_alias_diff`
-  differentials boot a full DREAM daemon + a real `erl` peer and rely on the
-  daemon-level auto-connect mesh (`cluster ping` pong both directions). In a
-  sandboxed-loopback environment (e.g. the main-agent session host) that mesh
-  does not form, so the tests SELF-SKIP GREEN (printing
-  `SKIP ... connection never formed`) rather than fail -- the same posture as
-  `mnesia_dist`. They run for REAL in CI / the worktree-agent environment (that
-  is where the creation-normalization divergence was caught and the fix
-  confirmed). DO NOT read a green `cargo test` of these in a constrained sandbox
-  as a real C-peer pass -- check stderr for the SKIP sentinel. The in-sandbox
-  DREAM<->C-BEAM proof is the WIRE-level `dreamvm-distribution/tests/cbeam_peer.rs`
-  (`dream_connects_to_real_cbeam_and_round_trips`), which uses a direct
-  `PeerConnection` (no daemon mesh) and passes for real here (full handshake23 +
-  creation exchange). Possible follow-up: teach ClusterLab a loopback-robust
-  C-peer connect (explicit `net_kernel:connect_node` from the erl side, or a
-  hostname/epmd tweak) so the daemon-level differentials run in-sandbox too.
-- **Oracle regenerators -- pg + logger stay spot-check BY DESIGN
-  (principled-deferred).** The Required-tier generators are full/partial
-  regenerators driving the pinned OTP over the committed input set; pg +
-  logger remain spot-check generators because their entanglement (documented
-  in `crates/xtask/src/oracle/mod.rs`, spot-check generators section) is not
-  reproducibly drivable. The `oracle_tag` -> `otp_expr` harness is available
-  for a future migration if the entanglement is ever resolved.
 - **jiffy compat residuals (separate v0.6 jiffy-compat items).** DREAM
   implements only `jiffy:encode/1` + `jiffy:decode/1` (no arity-2 variants), so
   all of jiffy's encode/decode OPTIONS (`return_maps`, `uescape`, `pretty`,
@@ -1426,8 +1392,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   build cache for the actual compilation step) pay the boot latency only once
   per CLI invocation. Not a correctness issue. Owner: v0.7 cold-start
   performance arc (same as the broader dispatch-ratio gap).
-
-### Mix/Elixir empirical loop (2026-06-22): dreamvm-cli divergences
 
 ### Cleanups / low
 
@@ -1506,10 +1470,11 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   convention at the `wants_process` macro doc + add a compile-time
   check that the parameter type is the expected one.
 
-# Migration documentation (v0.6 pre-ship)
+# Migration documentation (pre-public-release / v0.7)
 
-User-facing documentation gaps. These do not gate the v0.6 code
-work but block external evaluators and BEAM-user migration.
+User-facing documentation gaps. These did not gate the v0.6 milestone
+(an internal gate, not a public release); they block external evaluators
+and BEAM-user migration, so they ride the v0.7 / pre-1.0 docs pass.
 
 - **`mix test` against DREAM -- complex-suite residuals.** The first-day flow and
   a multi-module OTP-behaviour suite run green (`dream_elixir_mix_project_diff` over

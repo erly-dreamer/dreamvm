@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "dreamvm-atom-table",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-acceptance"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-atom-table"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-loader",
  "dreamvm-term",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-asn1"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-crypto"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-erlang"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "adler",
  "aho-corasick",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-file"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "dreamvm-atom-table",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-inet"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-jiffy"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-macro",
@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-lists"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-macro"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-maps"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-bif-lists",
  "dreamvm-bif-macro",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-os-mon"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-password"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "base64",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-pg"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-inet",
@@ -1449,14 +1449,14 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-runtime-tools"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-trace",
 ]
 
 [[package]]
 name = "dreamvm-bif-ssl"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-bif-inet",
  "dreamvm-bif-macro",
@@ -1481,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-traits"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-error",
  "dreamvm-term",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-cli"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -1534,7 +1534,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-code-server"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-code-server-cluster"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-config"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-etf",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-distribution"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-error",
@@ -1626,7 +1626,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-error"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-etf"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "dreamvm-atom-table",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-ets"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "dreamvm-atom-table",
@@ -1674,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-gc"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "dreamvm-term",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-host-runtime"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-interp"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "dreamvm",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-ir"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-jit-cranelift"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-loader"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-test-fixtures",
  "erly-beam-disasm",
@@ -1810,7 +1810,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-logging"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "ciborium",
  "dreamvm-bif-macro",
@@ -1833,14 +1833,14 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-mailbox"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-term",
 ]
 
 [[package]]
 name = "dreamvm-node"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-pg",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-node-substrate"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-persistent-term"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-port"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-inet",
@@ -1919,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-process"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "dreamvm-atom-table",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-resources"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-rust-process"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-gc",
@@ -1960,7 +1960,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-sched"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "crossbeam-deque",
  "dreamvm-atom-table",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-term"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "erly-symbols",
@@ -2015,7 +2015,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-test-epmd"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "erly-epmd-host-tokio",
  "erly-epmd-tokio",
@@ -2026,11 +2026,11 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-test-fixtures"
-version = "0.6.0-dev"
+version = "0.6.0"
 
 [[package]]
 name = "dreamvm-test-harness"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm",
  "dreamvm-error",
@@ -2048,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-timer"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-trace"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-types"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
@@ -5541,7 +5541,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.6.0-dev"
+version = "0.6.0"
 dependencies = [
  "cargo_metadata",
  "digest 0.10.7",

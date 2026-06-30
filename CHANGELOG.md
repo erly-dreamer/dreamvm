@@ -5,6 +5,97 @@ follows Keep a Changelog; pre-1.0 versioning per ADR 0007.
 
 ## [Unreleased]
 
+v0.7 work accumulates here: the type-specializing JIT + the remaining
+dispatch-ratio close, NIFs, the R6 scheduler-scaling lever, and the standing
+differential-testing residuals. See `docs/process/backlog.md` (v0.7 sections)
+and `docs/design/02-roadmap.md`.
+
+## [0.6.0] -- 2026-06-30
+
+The production-grade OTP-fidelity milestone (ADR 0020): "give it a try; it
+should feel basically the same." ~2300 commits since v0.5.0. An internal
+milestone gate, not a public release. The five v0.6 gates (roadmap section
+"v0.6"): no known incompatibilities, runs-anything-but-NIFs via the same
+interfaces, multi-node Phoenix LiveView with cross-node presence, no fidelity
+regressions, and an empty BEAM-shaped backlog. Perf is a REPORT, not a gate
+(the dispatch-ratio close is v0.7).
+
+### Headline -- multi-node Phoenix LiveView, cross-node presence
+
+The `just acceptance` gate boots three same-host DREAM nodes over mutual-TLS
+dist + a shared EPMD, runs the real Phoenix app on each, and asserts genuine
+cross-node behaviour: a LiveView on n1 observes n2's `Phoenix.Presence.track`
+via the `pg` PubSub mesh, then n2's broadcast reaches n1. 23/23 acceptance
+files green (cluster, liveview_wire/deep_wire, phoenix_features, http2,
+partition_heal, tls_mesh, global_converge, mnesia_dist, cross-node alias/exit).
+
+### Distribution + clustering (completed)
+
+BEAM-triggered outbound connect (`net_kernel:connect_node` + `net_adm:ping`
+dial from inside a daemon, byte-matching OTP 29.0.1); on-demand
+`net_kernel:start/1,2`; default-dist `peer:start_link` boot-concurrency +
+socket-alt connection; inbound-ping reply over dist; dist-startup ordering;
+`DOP_*_FRAG` fragmentation; remote group-leader I/O + `rpc`/`erpc` over
+`spawn_request`; alias send; OTP-28 unified signal; registered-name cross-node
+monitors; growing-backoff auto-reconnect after dropped peers; node-down
+EXIT/DOWN fan-out; `mnesia` end-to-end over dist.
+
+### Observability / introspection (ADR 0016, O1-O8)
+
+Trace match-spec evaluation + `enable_trace`/`disable_trace` actions; trace
+timestamps + scheduler/proc events + `exception_from`; `system_monitor`
+busy/long_message_queue; cross-process `process_info` introspection (backtrace,
+stack_size, dictionary, garbage_collection_info, live `sequential_trace_token`);
+IP-tracer port + `:dbg`; `seq_trace`; `:recon` / `observer_cli`; crash-dump
+text producer; `statistics(io)` live counters.
+
+### Coverage -- 100% of the standard OTP 29 BIF surface
+
+Zero `erlang:*` residual where a standard OTP 29 build succeeds (the sole gap
+is the out-of-domain `wxe_util` GUI NIF). NIF-absent surfaces stay
+honest-`notsup`-matching-a-NIF-absent build. Opcode coverage 91.7% (every
+opcode a standard OTP 29 `erlc` emits). Per-module stdlib coverage verified
+against the OTP 29.0.1 export surface.
+
+### Compat-binary tree -- drop-in toolchain
+
+`erl`, `erlc`, `iex`, `elixir`, `mix` symlinked drop-in; VM startup flags
+(`+S`, `+P`, `+W`, `+fnu/+fna`, `+pc`); `$ELIXIR_ERL_OPTIONS`; `-user <Mod>` +
+`peer:start(standard_io)` round-trip; ERTS break menu (full input surface);
+`prim_tty` libc `wcwidth` FFI for host-faithful columns. Single self-contained
+binary: embedded OTP (`.beam` + include + priv) + embedded Elixir stdlib
+(`embedded-otp` / `embedded-elixir` features), `dreamvm link` relative
+symlinks, copy-anywhere proven; a real embedded Elixir `mix release` boots
+end-to-end.
+
+### Substrate / scheduler / GC
+
+Narrow-`Term` program N0-N5 (shrink-the-enum, dense node-index table, immediate
+pid/port packing, magic refs); multi-scheduler N-thread runtime (ADR 0014
+R1-R6) with `+S N` parallel-independent-compute scaling + N=CPU default; the C4
+copying collector default-on (the GC-spine milestone); HAMT backing for maps
+>32 entries (byte-identical to OTP 29.0.1); cross-scheduler `process_info`
+request/reply RESUME primitive.
+
+### Perf -- the Phase 0.5 report (FAIL at +S1, expected; closers are v0.7)
+
+The ADR-0019 aggregate application-latency rig landed + was first run
+2026-06-30 (`docs/process/perf-status.md`). Real-application latency classes
+cluster at a coherent 2.9-3.9x isolated interpreter-dispatch floor; the
+dispatch-ratio close (the JIT) and the parallel-scaling close (R6) are v0.7.
+Per ADR 0020 perf is a REPORT, so it does not gate the milestone.
+
+### Resilience + correctness
+
+`dream escript` O(n^2)-HAMT-copy host-OOM fix; Rust-substrate OOM safety
+bounds; `code:delete`/`code:purge` dispatch invalidation; `zlib:deflateParams`
+via necessary-FFI (ADR 0021); SSL compat gaps (close/2, certs_keys, active-N
+passive, transport_accept timeout); native `file:consult`/`path_consult` +
+`dets` `get_until` via the VM-apply trampoline (KA-3). Hundreds of
+differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
+
+## [0.5.0] -- 2026-06-04
+
 ### v0.5 -- active-mode socket delivery (A7)
 
 - **Active-mode socket messages**: `gen_tcp`/`ssl` `setopts({active, once | true
