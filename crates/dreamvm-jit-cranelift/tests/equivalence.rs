@@ -776,6 +776,24 @@ fn port_term() -> Term {
     Term::port(dreamvm_term::Port(erly_symbols::Port::new(node, 99, 5)))
 }
 
+fn fun_term(table: &AtomTable) -> Term {
+    use dreamvm_term::{FunClosure, FunKind};
+    // `is_function/1` only inspects the term's view (`ReprView::Fun`); it never
+    // resolves the fun, so an unresolvable `fun_label` is fine for the type test.
+    Term::fun(FunClosure {
+        module: table.intern("m").expect("intern m"),
+        function: table.intern("f").expect("intern f"),
+        arity: 1,
+        fun_label: 0,
+        env: vec![],
+        index: 0,
+        old_uniq: 0,
+        new_uniq: None,
+        kind: FunKind::Local,
+        creator: None,
+    })
+}
+
 #[test]
 fn is_reference_equivalence() {
     let table = AtomTable::default();
@@ -821,10 +839,7 @@ fn is_port_equivalence() {
 
 #[test]
 fn is_function_equivalence() {
-    // Positive (a real fun) needs a `FunClosure` builder; the negative cases
-    // prove the wiring (the opcode is JIT-supported, not deopted), the fail-
-    // branch direction, and JIT == interp. A fun-positive case is a documented
-    // follow-on (the interpreter guard is the transitive C BEAM oracle either way).
+    // A real fun takes the pass path; non-funs take fail. JIT == interp on both.
     let table = AtomTable::default();
     let bif = BifTable::new();
     assert_type_test(
@@ -837,6 +852,7 @@ fn is_function_equivalence() {
             src: Operand::Register(Register::X(0)),
         },
         &[
+            (fun_term(&table), true),
             (Term::int(7), false),
             (atom_term(&table, "f"), false),
             (Term::nil(), false),
