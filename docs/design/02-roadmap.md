@@ -1,19 +1,25 @@
 # Roadmap
 
-The milestone-by-milestone arc. v0.1-v0.5 shipped; v0.6 is the
-current target; 1.0 follows v0.6.
+The milestone-by-milestone arc. v0.1-v0.6 shipped (v0.6.0 tagged
+2026-06-30); v0.7 (performance + native-code) is the current
+target; 1.0 follows v0.6 after the API soak.
 
 ## The headline
 
 DREAM's purpose is to be a **drop-in replacement for the C BEAM
-VM**. The shipped milestones (v0.1-v0.5) built the foundation and
-the BEAM-node half. **v0.6 is the production-grade milestone:**
-full OTP parity with no known incompatibilities, comparable-or-
-better performance vs C BEAM on the named workloads, and an empty
-backlog of items that are BEAM-shaped. 1.0 follows v0.6 after the
-API soak per ADR 0007.
+VM**. The shipped milestones (v0.1-v0.6) built the foundation, the
+BEAM-node half, and -- at v0.6 -- the production-grade OTP-fidelity
+milestone: full OTP parity with no known incompatibilities,
+multi-node Phoenix LiveView with cross-node presence, and an empty
+BEAM-shaped parity backlog. Perf was a REPORT for v0.6, not a gate.
 
-Out of v0.6 scope, permanently: multi-tenant primitives, WASM,
+**v0.7 is the current target: the performance + native-code
+release.** The goal is parity-or-better -- as fast as C BEAM, or as
+fast as safe Rust gets, unsafe wins behind feature gates (ADR 0023,
+dropping the v0.6 1.5x ceiling). The program lives in `docs/perf/`.
+1.0 follows v0.6 after the API soak per ADR 0007.
+
+Out of scope, permanently: multi-tenant primitives, WASM,
 embedded microcontroller, DREAM-specific OpenTelemetry stack,
 anything that is not BEAM-shaped parity.
 

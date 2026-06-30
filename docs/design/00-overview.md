@@ -52,15 +52,19 @@ oracle are audited explicitly.
 
 ## Where DREAM is today
 
-v0.1 through v0.5 have shipped. The v0.5 acceptance test (a 3-node
-DREAM cluster running Phoenix LiveView with PubSub + Presence,
-TLS, hot code reload) passes on `main`.
+v0.1 through v0.6 have shipped (v0.6.0 tagged 2026-06-30, an
+internal milestone gate). v0.6 is the production-grade OTP-fidelity
+milestone: DREAM as a drop-in BEAM replacement, full OTP parity with
+no known incompatibilities, multi-node Phoenix LiveView with
+cross-node presence, and an empty BEAM-shaped parity backlog. Perf
+was a REPORT for v0.6, not a gate.
 
-**v0.6 is the current target.** It is the production-grade
-milestone: DREAM as a drop-in BEAM replacement, full OTP parity
-with no known incompatibilities, comparable-or-better performance
-than C BEAM on the named workloads, and an empty backlog of items
-that are BEAM-shaped but missing. 1.0 follows v0.6 after the API
+**v0.7 is the current target: the performance + native-code
+release.** The goal is parity-or-better -- as fast as C BEAM, or as
+fast as safe Rust gets, with unsafe wins behind feature gates (ADR
+0023, dropping the v0.6 1.5x ceiling); the headline levers are the
+type-specializing JIT and the R6 scheduler-scaling work, plus NIFs.
+The program lives in `docs/perf/`. 1.0 follows v0.6 after the API
 soak per ADR 0007.
 
 What v0.6 explicitly includes:

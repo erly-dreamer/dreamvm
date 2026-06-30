@@ -3,6 +3,18 @@
 What DREAM commits to on performance, what it doesn't, and how
 performance claims get measured rather than asserted.
 
+> **v0.7 update (2026-06-30).** v0.6 shipped with perf as a REPORT, not a gate.
+> For v0.7 the "within 1.5x of C BEAM" bar below is SUPERSEDED by **ADR 0023:
+> parity-or-better -- as fast as C BEAM, or as fast as safe Rust gets, with
+> unsafe wins behind feature gates**. The v0.7 program (goal, meter, experiments)
+> lives in `docs/perf/`. Two things in the body below are now historical: the
+> narrow-`Term` flip has SHIPPED (so the "17x-1500x gap is the boxed-`Term`
+> representation cost" framing is dated -- the residual is interpreter dispatch +
+> the boxed *interiors*, see `docs/perf/investigate-later.md`), and the JIT is no
+> longer "a ~2x amplifier we defer" but the v0.7 dispatch keystone (its
+> narrow-`Term` precondition is met). The BEAM-relative measurement discipline
+> below still holds.
+
 ## The bar is BEAM-relative
 
 DREAM is positioned as a Rust BEAM-compatible VM. Performance

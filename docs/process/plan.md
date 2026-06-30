@@ -30,86 +30,52 @@ See `loop.md` for how to update this file.
 
 ## Where DREAM is
 
-**v0.5 shipped.** Phoenix LiveView clustered (3 nodes, PubSub +
-Presence, TLS, hot reload) passes on `main`. The headline
-acceptance is green.
+**v0.6 shipped** (v0.6.0 tagged 2026-06-30, internal milestone gate). Full OTP
+parity (no known incompatibilities), multi-node Phoenix LiveView with cross-node
+presence (`just acceptance` 23/23), empty BEAM-shaped parity backlog. Perf was a
+REPORT, not a gate.
 
-**v0.6 is the current target.** Production-grade BEAM replacement:
-full OTP parity (no known incompatibilities), comparable-or-better
-performance vs C BEAM on the named workloads, empty BEAM-shaped
-backlog. 1.0 follows v0.6 per ADR 0007. See
-`docs/design/02-roadmap.md` for the full v0.6 scope and
-`docs/process/backlog.md` for the v0.6 work queue.
-
-The v0.6 backlog was reshaped from the audit; ~200 cross-cutting +
-per-crate items grouped into clusters (substrate / GC + reduction
-model / term repr / distribution / process model / BIF surface /
-stdlib BIFs / network+TLS / crypto / file I/O / code loading / ETS /
-OTP application / port / compat-binary tree / observability / test
-discipline / reduction-cost model). Some items are CONTINGENT on
-the perf bar (JIT Tier 2, X-reg scale, CATree ETS, etc.); some are
-explicitly OUT (multi-tenant, WASM, embedded, OTel stack).
+**v0.7 is the current target: the performance + native-code release.** The goal
+is parity-or-better (ADR 0023, dropping the 1.5x ceiling). The program -- goal,
+meter, experiment lab notebook, deeper-investigation queue -- lives in
+`docs/perf/`; the forward backlog is in `docs/process/backlog.md` (now the
+v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
+`docs/design/02-roadmap.md` for the milestone arc.
 
 ## Now
 
-**Front (2026-06-22 reprioritisation): the HARD v0.6 STRUCTURAL KEYSTONES,
-done FIRST -- before any more breadth/differential lanes.** The breadth work
-(small parity items + discovery loops) has been productive but was sidestepping
-the bulk of remaining v0.6 effort, which lives in a few deep keystones. Daniel's
-directive: work the hardest remaining v0.6 problems (and what blocks them) first.
-The differential/discovery grind is paused behind these. Keystones, in priority
-order (K-A/K-B/K-C are independent -> attack in parallel; D/E/F follow):
+**v0.6.0 is tagged + done (2026-06-30, internal milestone gate). v0.7 -- the
+performance + native-code release -- is the current target.** The goal is
+parity-or-better (ADR 0023, dropping the v0.6 1.5x ceiling): as fast as C BEAM,
+or as fast as safe Rust gets, unsafe wins behind feature gates; nothing off the
+table including large refactors.
 
-- **K-A -- Multi-scheduler hardening -> N=CPU default (OTP-FIDELITY).** The
-  N-thread runtime is BUILT (ADR 0014 R1-R6 + M1-M5) but defaults N=1. Running
-  N=1 makes DREAM secretly single-threaded -> parallel-independent-process
-  workloads (ExUnit `async`, `Task.async_stream`, batch fan-out) run ~800x slow
-  on a 32-core box (vs ~26x at N=CPU -- the residual is the v0.7 per-thread
-  dispatch gap). This is a "feels-the-same" FIDELITY gap, not a v0.7 perf ratio.
-  GATED ON concurrency hardening before flipping the default: the 5 owed ADR-0014
-  loom harnesses (work-stealing deque, DistInboxRouter sharding, PortTable notify
-  race, AsyncBifVmState isolation, migration-FIFO flush) + the spawn-time
-  migration race (M6, "breaks serving at scale") + the ~1/200 fairness-starvation
-  tail. THEN: default to `available_parallelism()`, pin DREAM's own deterministic
-  suites to `+S1`, measure contention on real workloads. DROP the D9 reporting
-  hack (reporting N you don't run delivers nothing + is inconsistent). **ACTIVE.**
-- **K-B -- Chain A remainder.** Boot `file_server_2` + `logger` + `timer`
-  through the REAL kernel supervisor (the seam is built; the supervised-boot
-  front door is not). Highest unblock-fan-out: SASL reports, `logger_olp`,
-  `user_drv` full stack, AC proper boot, `Config.Provider`, `mix release
-  --mode embedded`, the file-IO front door.
-- **K-C -- erly-consumption substrate (~14 capability crates).**
-  `erly-rpc-tokio`, `erly-erpc-host-tokio`, `erly-io-host-core`,
-  `erly-dist-pool-tokio`, the trace/profiling clients. Backbone for the
-  remaining distribution / RPC / observability parity. (erly-side work goes
-  through the erly agent-pool worktree discipline.)
-- **K-D -- Observability O5-O8** (IP-tracer port + `:dbg`, `seq_trace` cross-node,
-  trace differential oracle, `dreamvm-trace` extraction). Partly depends on K-B.
-- **K-E -- application-latency perf rig run** (quiesced-host aggregate-latency measurement;
-  the v0.6 perf REPORT). Depends on K-B + K-A.
-- **K-F -- Hot-upgrade/relup end-to-end + compat-binary tree completion.**
+**The v0.7 perf program lives in `docs/perf/`** -- the goal (ADR 0023), the
+meter (the application-latency rig + `status.md`), the experiment lab notebook
+(`experiments/`, 9 seeded levers), the dated runs, and the deeper-investigation
+queue (`investigate-later.md`, ~40 unmeasured structural wins). Perf branches are
+`perf/<lever>` and KEPT until merged (the retention policy). A readability win
+counts as a win even with a null perf result.
 
-**v0.6 SINGLE-NODE PARITY: EMPIRICALLY VERIFIED COMPLETE (2026-06-28).** A
-~480-probe differential sweep across the entire single-node BIF / stdlib /
-process surface found DREAM matches OTP 29.0.1 byte-for-byte; every concrete
-remaining backlog entry there is genuinely deferred-with-reason / contingent /
-v0.7, not a fixable gap. So the remaining v0.6 work is NOT single-node parity --
-it is (a) CLUSTER/ACC behaviour, which IS validatable in-sandbox via the
-ClusterLab `NodeKind::CBeam` real-C-peer differentials (a false-skip
-mesh-readiness harness bug -- not a sandbox-network limit -- was fixed, so they
-now run for real here; do NOT trust a green cluster differential without
-checking the SKIP sentinel is absent). Running them for real already caught +
-fixed two real BEAM-compat bugs (cross-node monitor DOWN handshake-flag gap;
-`exit/2` to a remote alias). Remaining cluster-code residuals: pg `Signal::Down`
-caller-pid cleanup, pg dist-acceptor-wire oracle. (b) v0.7-deferred (perf wall,
-busy_port, N4, live-X narrowing); (c) contingent/no-consumer. Closing v0.6 is
-now a small set of cluster-code residuals (validatable here) + v0.7/contingent
-tail, not new single-node implementation.
+The two headline closers are **co-equal** (similar urgency, work in parallel):
 
-First action: scope/assess K-A (empirical N>1 battery), K-B (Chain A chunk
-breakdown), K-C (erly crate readiness + consumption order) in parallel, then
-implement the scoped chunks hardest-first. The landed keystone record (C4 GC,
-substrate arcs) below is HISTORICAL -- durable detail in the design docs:
+- **R6 scheduler scaling** -- DREAM throughput is flat across `+S` while C BEAM
+  scales ~3.9x. The root is bounded (two redistribution mechanisms switched OFF,
+  not a missing primitive): [[experiments/scheduler-decoupled-delivery]] (the
+  ~3-6 day steal re-enabler, ADR 0022) then [[experiments/scheduler-socket-pin]].
+- **The type-specializing JIT (Tier 2)** -- the dispatch-ratio closer, unblocked
+  now that narrow-`Term` shipped: [[experiments/jit-tier2]].
+
+Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first) and the
+small **meter-fix** basket-recomposition ([[experiments/meter-fix]]). The
+differential-testing tail runs in parallel (the backlog).
+
+First action when picking up v0.7: open a `perf/<lever>` branch off `main` for
+decoupled-delivery and/or the JIT, log it in `docs/perf/experiments/`, and A/B
+against the rig on a quiet host.
+
+The v0.6 keystone record below (C4 GC, substrate arcs, the K-A..K-F keystones)
+is HISTORICAL -- all landed; durable detail in the design docs:
 
 1. **C4 copying collector (`docs/design/c4-copying-collector.md`, S0-S5).**
    The cons-cell slab pool (allocation half) is in. The *collection* half --

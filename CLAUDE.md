@@ -8,12 +8,22 @@ of the C BEAM; a ground-up Rust implementation that loads `.beam`
 files, speaks Erlang distribution, and participates as a real BEAM
 node in clusters.
 
-v0.1-v0.5 shipped. **v0.6 is the current target: a production-grade
-drop-in BEAM replacement** -- full OTP parity (no known
-incompatibilities), comparable-or-better performance vs C BEAM on the
-named workloads, and an empty BEAM-shaped backlog. 1.0 follows v0.6
-after the API soak per ADR 0007. See `docs/design/02-roadmap.md` for
-the full v0.6 scope.
+v0.1-v0.6 shipped. **v0.6.0 is tagged** (2026-06-30, an internal
+milestone gate -- not a public release): a production-grade drop-in
+BEAM replacement with full OTP parity (no known incompatibilities),
+multi-node Phoenix LiveView with cross-node presence, and an empty
+BEAM-shaped parity backlog. Perf was a REPORT for v0.6, not a gate.
+
+**v0.7 is the current target: the performance + native-code release.**
+The goal is parity-or-better -- as fast as C BEAM, or as fast as safe
+Rust gets, with unsafe wins behind feature-gated variants (ADR 0023,
+dropping the v0.6 1.5x ceiling). The headline levers are the
+type-specializing JIT and the R6 scheduler-scaling work (co-equal),
+plus NIFs. **The v0.7 perf program lives in `docs/perf/`** (the goal,
+the meter, the experiment lab notebook, the deeper-investigation
+queue); perf branches are `perf/<lever>` and kept until merged. 1.0
+follows v0.6 after the API soak per ADR 0007. See
+`docs/design/02-roadmap.md` for the milestone arc.
 
 This workspace is the implementation home and the authoritative
 source for all design + scope decisions. Workspace docs are self-
