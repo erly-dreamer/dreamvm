@@ -77,16 +77,19 @@ The two headline closers are **co-equal** (similar urgency, work in parallel):
   `docs/perf/experiments/scheduler-decoupled-delivery.md`. Then
   [[experiments/scheduler-socket-pin]] builds on it.
 - **The type-specializing JIT (Tier 2)** -- the dispatch-ratio closer, unblocked
-  now that narrow-`Term` shipped. BUILD UNDERWAY on `perf/jit-tier2`: **S0 DONE**
-  (the leaf type-test cohort widened with `IsReference`/`IsPort`/`IsFunction`/
-  `IsBoolean`/`IsBitstring` + the `is_function` positive case) and **S0b mostly
-  DONE** (`IsFunction2` + `TestArity` -- the 2-operand fun-arity / tuple-arity
-  tests). All JIT-vs-interp differential green under `unsafe-jit` (24/24);
-  behind the feature gate (default off), cannot regress the shipped build.
-  Resume at **`SelectTupleArity`** (the last S0b piece -- a multi-way branch
-  mirroring `SelectVal` + an arity-matching shim), then the S1 GC-safepoint /
-  S2 reduction-accounting readiness bricks toward S4 specialization:
-  [[experiments/jit-tier2]]. Orthogonal to R6 -- run alongside.
+  now that narrow-`Term` shipped. BUILD UNDERWAY on `perf/jit-tier2`: **S0 +
+  S0b COMPLETE** -- the full leaf-opcode-widening readiness chunk. S0: the 5
+  type-test cohorts (`IsReference`/`IsPort`/`IsFunction`/`IsBoolean`/
+  `IsBitstring`) + the `is_function` positive case. S0b: `IsFunction2` +
+  `TestArity` (2-operand fun-arity / tuple-arity) + `SelectTupleArity` (the
+  multi-way branch). All JIT-vs-interp differential green under `unsafe-jit`
+  (25/25); behind the feature gate (default off), cannot regress the shipped
+  build. **Resume at S1** -- the data-access opcodes (`GetTupleElement`/`GetHd`/
+  `GetTl`/`PutList`/`PutTuple`), which forces real per-BB GC stack-map emission
+  (Cranelift `stack_map` + rootset handoff to the C4 collector). This is the
+  HIGH-BLAST-RADIUS prereq for specialization (a missed root is a UAF) -- a
+  focused session, not a turn-tail. Then S2 (reduction accounting) toward S4
+  specialization: [[experiments/jit-tier2]]. Orthogonal to R6 -- run alongside.
 
 Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
 **meter-fix** is DONE (both chunks: verdict math + basket recomposition --
