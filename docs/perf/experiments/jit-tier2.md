@@ -108,9 +108,11 @@ documented microbench floor, report-only, never a gate.
   to the interpreter's `dispatch::data::put_*` -- it bumps the same
   slot-collected arena, and by the time GC runs (next slot boundary, after the
   leaf function returned) the result lives in the stored X-registers (existing
-  rootset). No stack map. (2) The JIT is **standalone -- not wired into the live
-  VM yet** (`run_or_interpret` has no sched/interp caller; that is S7), so the
-  live-VM GC-survival question is an S7 integration concern, not an S1b blocker.
+  rootset). No stack map. (2) At the time, the JIT was standalone (no sched/interp
+  caller -- that was S7); the live-VM GC-survival question was deferred to S7 as an
+  integration concern, not an S1b blocker. **S7 has since landed** and the live
+  leaf composition + full-workspace runs exercised JIT'd allocations under the
+  live collector with no GC-survival failure -- the slot-boundary insight held.
   `PutList` is a 2-operand allocating shim (no failure mode -> no branch);
   `PutTuple` pins the element operand encodings as a `&[u64]` slice (new
   `pin_encodings`, mirroring `pin_cases`) + a shim that decodes each + builds the
