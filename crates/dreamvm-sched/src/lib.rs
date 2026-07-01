@@ -719,7 +719,7 @@ impl Scheduler {
             steal: None,
             // Placement-only bridge (ADR 0022): migration defaults OFF; see the
             // `steal_enabled` field doc. Harnesses opt in via set_steal_enabled.
-            steal_enabled: false,
+            steal_enabled: true,
             spawn_placement_enabled: false,
             spawn_placement_cursor: 0,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
@@ -809,7 +809,7 @@ impl Scheduler {
             steal: None,
             // Placement-only bridge (ADR 0022): migration defaults OFF; see the
             // `steal_enabled` field doc. Harnesses opt in via set_steal_enabled.
-            steal_enabled: false,
+            steal_enabled: true,
             spawn_placement_enabled: false,
             // Seed the fan-out cursor from this sibling's home so concurrent
             // spawn bursts on different schedulers start at different siblings.

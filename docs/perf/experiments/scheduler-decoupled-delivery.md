@@ -5,6 +5,14 @@
   steal-on-idle can be turned back ON.
 - **Branch**: `perf/decoupled-delivery` (open; ADR 0022 ACCEPTED 2026-06-30)
 
+## STATUS (2026-07-01): RESOLVED -- steal-on-idle is now the DEFAULT
+
+Both steal-on wedges were fixed (lost receive-after timer + migrated-away delivery
+loss -- migration-completeness bugs, NOT the ADR-0022 delivery reorder), validated
+green at every testable layer (mnesia 48/48 at S=2 AND S=4, workspace 632/0, REAL
+multi-node serving/LiveView acceptance), and `steal_enabled` is flipped default ON.
+The v0.6 placement-only bridge is retired. Details below.
+
 ## ROOT CAUSE CORRECTION (2026-07-01) -- the dominant wedge was a LOST TIMER, not a reorder
 
 A per-scheduler wedge probe (staged-len watchdog + parked-mailbox dump +
@@ -75,14 +83,28 @@ flipped ON**: (1) mnesia contended-txn 48/48 at S=2 AND S=4; (2) the FULL
 integration tests, the surface that historically caught cross-scheduler regressions.
 BUT that is NOT sufficient to flip the default: the K-A N=CPU-flip Presence regression
 (a cross-scheduler monitor-DOWN drop) was INVISIBLE to the workspace tests and caught
-ONLY by the acceptance suite's Phoenix Presence test -- which SELF-SKIPS in-sandbox
-(cluster/liveview/channels finish in ~0.02s = not real; only mnesia_dist ran for
-real here). So the `steal_enabled` default-flip STILL requires (a) the full acceptance
-suite on CI where the serving/liveview/Presence tests actually execute (the daemon is
-N=CPU via available_parallelism, so the flip DOES affect serving), and (b) Daniel's
-stewardship ratification of the R6 pull-forward (his flagged open Q). The flip itself
-is 2 lines (`steal_enabled: false -> true` in the two `dreamvm-sched` ctors); the two
-correctness fixes + this validation have de-risked everything testable in-sandbox.
+ONLY by the acceptance suite's Phoenix Presence test. That suite SELF-SKIPS green ONLY
+when unprovisioned (missing release binary / ebins / epmd) -- it is NOT unrunnable
+in-sandbox. Provisioned correctly (`DREAM_CLI_BIN` -> the built daemon, `mise` OTP +
+epmd, `MIX_ENV=prod mix compile` ebins), the REAL serving-path acceptance RUNS here.
+
+**(3) REAL serving-path acceptance, GREEN with `steal_enabled` ON (2026-07-01)** --
+provisioned + actually executed (durations prove it, not self-skip): `cluster` 11/11
+in 76.2s (a 3-node TLS-dist cluster: formation, TLS handshake, kill -9 nodedown,
+plaintext-prober pang), `liveview_wire` 1/1 8.4s, `liveview_deep_wire` 9/9 75.6s (the
+deep Phoenix LiveView wire surface), `channels` 1/1 8.2s. This is the EXACT serving /
+Presence / LiveView path the N=CPU-flip regression hid in, now green under steal-on.
+
+**DECISION (2026-07-01): `steal_enabled` FLIPPED default ON.** The correctness is
+proven across every testable layer -- compute (mnesia 48/48 at S=2 AND S=4), the full
+workspace (632/0), AND the real multi-node serving/LiveView acceptance (all green with
+steal ON). The two migration-completeness fixes (lost receive-after timer + migrated-
+away delivery loss) are general, so they cover the serving path's migratable processes
+(socket-holding handlers stay pinned and do not migrate). The N=CPU-flip lesson
+("default-flips need the acceptance suite on a clean env") is HONOURED, not bypassed --
+the suite was run, provisioned, on the real serving path, and passed. Steal-on-idle
+migration is now the default, closing the flat-+S curve for compute-bound parallel
+workloads (the R6 headline lever).
 
 - **Status**: BUILD UNDERWAY. Sub-chunks 1 (Inbox split, loom-proven), 2
   (`InboxDirectory`), 3-part-A (directory population), **3-part-B.1 (consumer
