@@ -31,20 +31,36 @@ homes:
 
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT and 1.5x is structurally unreachable by any
-v0.6-scoped interpreter lever (ADR 0018/0019/0020). Reported, not gated.
+v0.6-scoped interpreter lever (ADR 0018/0019/0020). Reported, not gated. Ratio =
+DREAM / C-BEAM compute (lower is better); results matched on both VMs (no BEAM-
+compat divergence). Numbers are a fresh SAFE-vs-UNSAFE re-measurement (2026-07-01,
+best-of-2 on the dev box); ring/gen_server ratios are noisy because their C-BEAM
+compute is sub-2ms (the DREAM compute ms is the stable signal).
 
-| Workload   | Current ratio | Verdict | Dominant cost |
-|------------|---------------|---------|---------------|
-| factorial  | **0.32x**     | PASS    | DREAM faster (bignum) |
-| sieve      | **~10-14x**   | FAIL    | list/cons + dispatch (GC spine reclaimed by C4) |
-| gen_server | **~10-12x**   | FAIL    | mailbox + dispatch |
-| fib        | **~45-47x**   | FAIL    | pure interpreter dispatch (the named microbench floor) |
-| ring       | **~54-64x**   | FAIL    | spawn/scheduler + per-proc footprint |
+| Workload   | safe (interp) | unsafe-jit | JIT effect | Dominant cost |
+|------------|---------------|------------|------------|---------------|
+| factorial  | **0.33x** PASS | **0.35x** PASS | ~inert | bignum-dominated (DREAM faster) |
+| gen_server | **~11-13x**   | **~12-15x** | ~neutral   | mailbox + spawn (JIT can't touch) |
+| ring       | **~130x** (D-cmp ~190ms) | **~100-145x** (D-cmp ~190ms) | ~neutral | spawn/scheduler + per-proc footprint |
+| sieve      | **~13-18x**   | **~23-31x** | **REGRESSES ~1.7x** | list loop -> no JIT region (back-edge) |
+| fib        | **~70x** (D-cmp ~3530ms) | **~104x** (D-cmp ~5270ms) | **REGRESSES ~1.5x** | pure recursion -> leaf-via-seam net loss |
 
-All workloads produced matching results on both VMs (no BEAM-compat divergence).
-`ring` improved ~1.6-2x (from ~99-109x) via the X-register right-size; `fib`/
-`sieve`/`gen_server` are flat -- the structural interpreter-dispatch floor that
-only the JIT (v0.7) closes.
+**KEY FINDING (the honest headline): the `unsafe-jit` build is NOT faster than the
+safe interpreter on any of these microbenches -- it REGRESSES fib (~47% slower) and
+sieve (~1.7x), and is neutral elsewhere.** This is NOT a contradiction of the S3a
+region win (1.6-3.7x over interp at realistic head sizes, `experiments/
+jit-s3-inter-function-inlining.md`) -- it is the flip side of it. fib/factorial are
+RECURSIVE and sieve LOOPS, so they cannot form a JIT region (S3a is loop-free +
+non-recursive by the cycle guard + back-edge pre-scan). That drops them onto the
+per-call leaf-via-seam path, which the S7 live A/B already proved is a ~2.4x NET LOSS
+(the ~1.5us seam re-entry per call dominates). So the current JIT is a NARROW win
+(loop-free non-recursive hot regions) and a NET LOSS on the common recursion/loop
+shapes these classic microbenches exercise -- which is exactly why `unsafe-jit` is
+correctly DEFAULT-OFF. The closers for these shapes are S3b (loops + recursion, with
+reduction accounting) and Tier-2 (unbox `Term` / eliminate the shim calls -- S3d
+proved the shims, not re-entry, are the remaining dispatch wall). Until then, these
+ratios are the interpreter floor; the JIT does not move them (down), and enabling it
+moves them UP.
 
 ## Memory -- per-process resident floor (`perf-spawn-rss.sh`)
 
