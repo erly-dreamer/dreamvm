@@ -62,6 +62,37 @@ reduction-yield boundaries.
   (~1.39x) -- two of the loop's three per-iteration arithmetic ops (`N-1`, `Acc+...`)
   moved shim -> native. Both clear ADR-0009 s5's >=20% bar decisively.
 
+## Increment 2 (2026-07-01): fixnum comparison-guard specialization -- LANDED + MEASURED
+
+The `IsLt`/`IsGe` guard/test instructions (BEAM lowers `<`/`>`/`=<`/`>=` guards to
+these two) now specialize the same way: both operands fixnum at runtime -> an
+inline signed `icmp` (`SignedLessThan` / `SignedGreaterThanOrEqual`) + branch,
+skipping `shim_is_lt`/`shim_is_ge`. For two fixnums BEAM term order IS numeric
+order, so the signed compare on the extracted i61 values reproduces the guard
+exactly. A non-fixnum operand (float / mixed / general term ordering) DEOPTS the
+whole region -- that comparison is valid, not a BEAM failure, so it must NOT branch
+to the fail label; the interpreter runs the real numeric-coercing / term-ordering
+compare. Reuses the increment-1 machinery (`classify_fixnum_operand`,
+`fixnum_operand_value`, the guard chain). `IsEqExact` (`=:=`) stays shim-based -- its
+operands are frequently non-numeric (atoms/tuples in pattern matching), so a fixnum
+guard there would usually miss.
+
+**Correctness (differential vs interp, `unsafe-jit`):**
+`tier2_fixnum_is_lt_matches_interpreter` (`dbg_trace_smoke:step/1`, whose guards are
+`is_lt(0,X0)` / `is_lt(X0,0)`, over the i61 range incl. FIXNUM_MIN/MAX -- both taken
+and not-taken edges) and `tier2_fixnum_is_lt_deopts_on_a_float_operand`
+(`step(2.5)` -> the float guard misses -> whole-region deopt == interp).
+
+**Measured (`arith_jit` `cmp_chain` bench, `unsafe-jit`):** an all-passing `is_lt`
+chain -- interp `n64` ~42.5us vs JIT **~3.3us = ~13x** (JIT time flat across n16/n64
+while interp scales with per-op shim dispatch), on par with the arithmetic chain.
+
+**Remaining Tier-2 increments:** in-range `Mul` (needs an i64-overflow check before
+the fixnum path), the `Bif2` comparison FORM (`X = A < B` writing a bool, distinct
+from these guard/test instructions), and the cross-op unboxed lattice (keep an
+accumulator unboxed ACROSS the S3b backedge -- deferred; it must flush to X before
+`JITFRAME_YIELD`).
+
 ### Original plan (superseded by the LANDED note above)
 
 Post-S3a/S3b the JIT forms real regions (loop-free leaves via S3a, self-tail LOOPS
