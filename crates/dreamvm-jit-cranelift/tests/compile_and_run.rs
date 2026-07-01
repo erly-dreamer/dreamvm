@@ -1301,3 +1301,115 @@ fn heap_term_survives_register_move_chain() {
         "the original heap term must be untouched by the JIT run"
     );
 }
+
+/// S3b increment 1: `gc_stress:run/2` is a SELF-TAIL-RECURSIVE accumulator loop
+/// (`run(0, Acc) -> Acc; run(N, Acc) -> run(N-1, Acc + N*3 + 3)`). Before S3b the
+/// self `CallOnly` was rejected and the function fell back to `interpreter_only`;
+/// S3b compiles it as a NATIVE LOOP whose backedge charges reductions and yields
+/// (`JITFRAME_YIELD`) when the slot budget is spent.
+///
+/// This proves (a) the self-tail loop now forms a region (is JIT-compiled, not
+/// interpreter_only), and (b) `run_or_interpret`'s result matches the interpreter
+/// over a large `N` that crosses many reduction-yield boundaries -- a correct
+/// result requires the backedge + reduction-yield + resume to be correct across
+/// hundreds of yield/resume cycles (the standalone `run_or_interpret` loop drives
+/// the yields to completion, mirroring the scheduler re-dispatch).
+#[test]
+fn s3b_self_tail_loop_jit_compiles_and_matches_interpreter() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let run = atom_table.intern("run").expect("intern run");
+
+    // Large N so the loop crosses many SLOT_BUDGET (4000-reduction) boundaries.
+    let args = [Term::int(100_000), Term::int(0)];
+
+    let interp = dreamvm_interp::call_function(&module, run.clone(), &args, bif_table.as_ref())
+        .expect("interpreter must compute gc_stress:run/2");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        run.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must compute gc_stress:run/2");
+
+    // (a) S3b: the self-tail loop must form a region, NOT stay interpreter_only.
+    assert!(
+        cache.get_compiled(&module.name, &run, 2).is_some(),
+        "S3b: a self-tail-recursive loop must JIT-compile as a native loop"
+    );
+    assert!(
+        !cache.is_interpreter_only(&module.name, &run, 2),
+        "S3b: the self-tail loop must not be marked interpreter_only"
+    );
+    // (b) The JIT native-loop result must equal the interpreter (differential).
+    assert_eq!(
+        jit, interp,
+        "S3b self-tail native-loop result must equal the interpreter result"
+    );
+}
+
+/// S3b increment 1 (the safety property): a self-tail native loop MUST yield when
+/// its reduction budget is spent, or it would monopolise the scheduler. This drives
+/// the real hook (`leaf_jit_factory`) past the hotness gate, then runs `run/2` with
+/// a TINY reduction budget: the backedge reduction check must fire on the first
+/// iteration and return `LeafJitOutcome::Yielded` (not run the whole loop). Without
+/// the reduction-yield the outcome would be `Ran` (the loop ran to completion),
+/// which is the starvation regression this guards.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn s3b_self_tail_loop_yields_on_a_spent_budget() {
+    use dreamvm_interp::LeafJitOutcome;
+
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let run = atom_table.intern("run").expect("intern run");
+
+    let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let mut x_regs = vec![Term::nil(); 1024];
+
+    // Warm up past the hotness gate (cold calls return NotCompiled without running
+    // anything), then the hot call executes under the tiny budget. A budget of 1 is
+    // below any per-iteration cost, so the first backedge must yield.
+    let mut yielded = false;
+    for _ in 0..32 {
+        x_regs[0] = Term::int(1_000_000);
+        x_regs[1] = Term::int(0);
+        let mut fcalls: i32 = 1;
+        match hook.try_call(
+            &module,
+            &run,
+            2,
+            &mut x_regs,
+            bif_table.as_ref(),
+            &mut fcalls,
+        ) {
+            LeafJitOutcome::Yielded => {
+                assert!(fcalls <= 0, "a yield must leave the spent budget (<= 0)");
+                yielded = true;
+                break;
+            }
+            LeafJitOutcome::Ran(_) => {
+                panic!(
+                    "the loop ran to completion on a budget of 1 -- the reduction-yield did not fire (starvation regression)"
+                );
+            }
+            // Cold (below the hotness threshold): keep warming up.
+            LeafJitOutcome::NotCompiled | LeafJitOutcome::InterpreterOnly => {}
+        }
+    }
+    assert!(
+        yielded,
+        "the self-tail loop must compile and yield under a spent reduction budget"
+    );
+}

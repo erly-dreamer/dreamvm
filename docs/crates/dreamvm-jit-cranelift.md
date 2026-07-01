@@ -151,10 +151,15 @@ net loss on common recursion/loop shapes -- which is why `unsafe-jit` is DEFAULT
   type-guarded code paths / eliminate the shim calls S3d proved are the wall.
   `dreamvm-types` gets its first live consumer. Seed:
   `docs/perf/experiments/jit-tier2.md`.
-- **S3b (loops + recursion) -- the coverage gap.** Back-edges + reduction
-  accounting (`fcalls` decrement + yield) + GC-visible process-owned Y. This is
-  what would let recursion/loop workloads (fib/sieve) form regions instead of
-  net-losing on the seam. Prereq for the S3d native-call recursion class.
+- **S3b (loops + recursion) -- the coverage gap.** Increment 1 LANDED: SELF-TAIL
+  recursion compiles as a native loop with a reduction-yield backedge (the head's
+  entry-label block is the loop header; the self `CallOnly` lowers to `load
+  frame.fcalls / sub iter_cost / store / brif <=0 -> yield`; `JITFRAME_YIELD` + a
+  `LeafJitOutcome::Yielded` seam arm returning `InterpError::Yielded`). ~28% faster
+  than interp on a self-tail accumulator loop, fair on a single scheduler, Y-empty
+  fenced. See `docs/perf/experiments/jit-s3b.md`. REMAINING increments: mutual +
+  general (non-tail) recursion via the S3d native-call stack; loop-carried Y frames;
+  `young_alloc_pressure` at the backedge; `iter_cost` reduction parity.
 - **JIT policy fast-follow (cheap).** The `>=2x -> native-call` rule is runtime-
   suboptimal (inline beats native ~10%); correct policy is inline-when-it-fits +
   native ONLY as the over-budget/recursion safety valve, with a raised
@@ -164,7 +169,15 @@ net loss on common recursion/loop shapes -- which is why `unsafe-jit` is DEFAULT
 
 ### Deferred: JIT reduction accounting (v0.7 -- correctness gap for backward-branch loops)
 
-The JIT does not decrement a reduction budget while executing compiled code,
+**PARTLY CLOSED by S3b increment 1 (2026-07-01):** a self-tail native LOOP now
+decrements `frame.fcalls` per iteration at its backedge and YIELDS at zero (the
+backward-branch case -- the one that would actually starve the scheduler -- is
+handled; see `docs/perf/experiments/jit-s3b.md`). What remains deferred is the
+FINE-GRAINED charging below (per-op in a straight-line region, per-BIF in the
+shims): a loop-free leaf still under-charges, and the loop's per-iteration
+`iter_cost` is a slice-length proxy rather than the exact executed op count.
+
+The JIT does not decrement a reduction budget for straight-line compiled code,
 and the BIF dispatch shims do not charge per-BIF cost. This is deliberate and
 deferred -- it is the JIT slice of the workspace-wide reduction-accounting
 sub-project (the same sub-project that defers reduction-cost wiring across the

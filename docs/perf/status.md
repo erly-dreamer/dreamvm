@@ -57,10 +57,16 @@ on every call to those hot `interpreter_only` functions. Fixed with a three-way 
 outcome (`Ran` / `NotCompiled` / `InterpreterOnly`) + a thread-local skip cache
 (confirmed-`InterpreterOnly` call sites bypass the prelude) + a fast hasher for the
 skip probe. These ratios are now the interpreter floor and the JIT no longer moves
-them the wrong way. The JIT is still a NARROW WIN only on loop-free non-recursive hot
-regions (1.6-3.7x, `experiments/jit-s3-inter-function-inlining.md`); the closers that
-would make it help these recursion/loop shapes are S3b (loops + recursion) and Tier-2
-(unbox `Term` / eliminate the shims -- S3d proved the shims are the remaining wall).
+them the wrong way. Beyond the loop-free non-recursive regions (1.6-3.7x,
+`experiments/jit-s3-inter-function-inlining.md`), **S3b increment 1 has now landed
+(`experiments/jit-s3b.md`): a SELF-TAIL-recursive loop -- the universal BEAM
+iteration idiom -- now JIT-compiles as a native loop with a reduction-yield
+backedge, ~28% faster than the interpreter** (`count:run(2e7)` 1160ms vs 1609ms) --
+the first looping-workload win (was `interpreter_only` before), and it yields
+correctly (proven fair on a single scheduler). Still to come: S3b increments 2+
+(mutual/general recursion via the S3d native-call stack; loop-carried Y frames) and
+Tier-2 (unbox `Term` / eliminate the shims -- S3d proved the shims are the remaining
+per-op wall, which is why the S3b loop win is only ~28% so far).
 
 ## Memory -- per-process resident floor (`perf-spawn-rss.sh`)
 
