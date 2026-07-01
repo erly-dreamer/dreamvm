@@ -18,11 +18,26 @@ larger effort).
 
 ## Still unmerged
 
-**None.** Both headline structural closers (`perf/decoupled-delivery` / R6 and
-`perf/jit-tier2` / the JIT S3 program) MERGED to `main` 2026-07-01 and their
-branches were deleted. See "Merged + deleted" below. The next JIT lever (Tier-2:
-unbox `Term` / type-specialize / eliminate the shim calls S3d proved are the
-dispatch wall) starts as a fresh `perf/jit-tier2-core` branch off `main`.
+- **`perf/jit-tier2-core` (Tier-2 fixnum specialization) -- PARKED at the
+  FOUNDATION (2026-07-01, on origin).** The next JIT dispatch lever: replace the
+  per-op `shim_bif2` dispatch (S3d's remaining wall) with an inline fixnum-guarded
+  native `iadd`/`isub` over the tagged `Term`. Landed so far (behavior-neutral,
+  compiles + clippy-clean default AND unsafe-jit): `JitCompiler` now STORES the
+  bif_table (was ignored) + threads it to `compile_one`/`emit_instrs` for
+  compile-time `BifTable::int_fast_op` classification; `dreamvm-term` gained a public
+  `fixnum` module (the tag scheme, one owner). NOT merged to main -- this is
+  foundation, not the lever; the branch holds it until the codegen lands. Remaining
+  (scoped + risk-flagged in `experiments/jit-tier2.md` "Increment 1", design
+  validated by a Plan-agent pass): the drop-safe store shim, the fixnum
+  guard/extract emission, the `GcBif2` Add/Sub fast-path branch, equivalence +
+  bignum-deopt + `IntFastOp::eval`-parity tests, and an `arith_jit` count-loop slope
+  bench (target: beat the current ~28% S3b shim-based loop). Resume: fresh worktree
+  off `origin/perf/jit-tier2-core`.
+
+Both v0.7 HEADLINE structural closers (`perf/decoupled-delivery` / R6 and
+`perf/jit-tier2` / the JIT S3 program) MERGED to `main` 2026-07-01 and their branches
+were deleted (see "Merged + deleted"); the S3b self-tail-loop increment also merged
+(`84cbf6a3`). `perf/jit-tier2-core` above is the ONLY unmerged perf branch.
 
 ## Merged + deleted
 
