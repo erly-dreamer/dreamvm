@@ -336,30 +336,44 @@ breakpoint-guarded, fail-safe. The JIT now covers the full common call surface:
 LOCAL (`op_call`), TAIL (`op_call_only`), and CROSS-MODULE (`op_call_ext`). Test
 `s7_op_call_ext_routes_a_cross_module_leaf`.
 
-**S7 (d') LIVE-PATH A/B LANDED 2026-07-01 (`live_jit` bench) -- and the verdict
-is the JIT is NOT yet a net win, `unsafe-jit` is NOT CI-ready.** One workload
-(`call_function(caller/0)` -> local `Call` to a 32-op leaf), interp (no factory)
-vs JIT-on (Cranelift hook). RESULT: interp ~27.7us vs JIT ~44.6us -- **the JIT is
-1.6x SLOWER**. Root cause: `execute_jit` allocates a FRESH 1024-Term `x_regs` +
-256-slot `y_stack` ON EVERY CALL, while the interp `Call` reuses the process's
-registers (just a `ReturnFrame` push). That ~17us per-call frame-alloc overhead
-swamps the dispatch savings until the leaf is ~90+ ops (break-even). So the
-per-op slope (~13x) was real but the live integration LOSES on typical leaves --
-exactly the overhead the per-op microbench cannot see, and why the live-path A/B
-is the true ADR-0009 gate. **THE NEXT S7 STEP (now the critical one): reuse the
-running process's `x_regs`/`y_stack` as the `JitFrame`** -- pass them into
-`execute_jit` instead of allocating; a focused ABI change (the `LeafJitHook`
-trait passes the mutable register file, `execute_jit` points the frame at it,
-shims write the process regs directly, result is already in `x_regs[0]`). The
-y_stack reuse needs care (a leaf using Y-regs vs the caller's frame); the 1024-
-Term x_regs is the dominant cost. Stop-gap alternative: gate JIT'ing on a
-min-leaf-size (only JIT leaves big enough to amortise the frame alloc).
+**S7 (d') LIVE-PATH A/B LANDED 2026-07-01 (`live_jit` bench) -- the STRATEGIC
+verdict: the Tier-1 leaf-JIT-via-seam is NOT a net win, `unsafe-jit` is NOT
+CI-ready, and the dispatch win is unreachable this way.** Two rounds:
+- ROUND 1 (single call / fresh process): interp ~28us vs JIT ~45us (1.6x slower).
+  Root-caused to `execute_jit` allocating a fresh 1024-Term `x_regs` per call.
+- FIX LANDED -- frame-reuse: `execute_jit` runs over the CALLER's register bank
+  (`LeafJitHook::try_call(... x_regs: &mut [Term] ...)`; the seam grows the bank
+  to `X_REG_COUNT` once via `grow_x_regs_for_jit`; deopt re-runs from the args
+  saved before the JIT can clobber them). Sound (a BEAM call is caller-saved).
+- ROUND 2 (the CORRECT workload -- 50 sequential calls to a 32-op leaf in ONE
+  process, so the bank grows once + setup amortises): interp ~55us vs JIT ~131us
+  -- **STILL 2.4x SLOWER.** Frame-reuse was a necessary ~2x win but NOT
+  sufficient: ~1.5us/call remains -- the irreducible cost of RE-ENTERING native
+  code per leaf call: a fresh 256-slot `y_stack` + `call_stack` Box (per call),
+  the cache + hotness HashMap lookups, the `function_at_ip` scan, the
+  `JitFrame`/`ShimCtx` setup. A 32-op leaf's native saving can't amortise it.
 
-**Remaining S7:** the frame-reuse fix above (the blocker for any net live win /
-CI); closing the call_count/call_time/call_memory profiling gap on JIT'd leaves
-(the breakpoint guard covers breakpoints, not fine-grained profiling). S3
-(inter-function calls) and S4-S6 (specialization) build ON this live foundation
--- but ONLY become worthwhile after frame-reuse makes the live path a net win.
+**CONCLUSION (reshapes the JIT roadmap): JIT'ing leaves one-call-at-a-time
+through a re-entrant seam cannot deliver the dispatch win -- the per-leaf-call
+setup is the ceiling.** The actual win requires:
+- **S3 (now the real keystone, not just "remaining"):** JIT inter-function calls
+  so a hot function AND its leaf callees compile into ONE native body -- the
+  frame setup is paid ONCE per hot region, not per leaf call. This is what makes
+  the JIT worthwhile.
+- **and/or S4-S6 Tier-2:** inline the leaf into the caller's specialized native
+  code -- no per-call re-entry at all.
+
+Further per-call micro-opt (y_stack reuse, lookup caching, scan elimination)
+would shave the ~1.5us but the re-entry architecture is the limit. So the
+leaf-JIT-via-seam (S0-S7) is a CORRECT, fast-per-op FOUNDATION + the harness
+that proved this -- but the net win lives in S3/Tier-2. This is the load-bearing
+result of the live-path A/B: per-op speed (the microbench) does NOT imply a live
+win.
+
+**Remaining S7/JIT (re-sequenced):** S3 (inter-function calls -- the real
+keystone, promoted from "after frame-reuse" to "the thing that delivers"); S4-S6
+Tier-2; the call_count/call_time/call_memory profiling gap. `unsafe-jit` stays
+out of CI until a live net win exists (i.e. after S3 and/or Tier-2).
 
 ## Attribution target
 
