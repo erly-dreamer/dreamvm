@@ -40,25 +40,29 @@ no code yet on S3; nothing merges until a live net win exists. Detail:
 `experiments/jit-tier2.md` + `-jit-s3-inter-function-inlining.md` +
 `docs/crates/dreamvm-jit-cranelift.md` (all on the branch).
 
-### `perf/decoupled-delivery` -- ACTIVE (R6), blocked on the B.2 reroute
+### `perf/decoupled-delivery` -- ACTIVE (R6), blocked on B.3 (steal-on gate failed)
 Scheduler scaling (parallel-scaling close), the co-equal headline. LANDED on the
-branch: sub-chunks 1-2 (Inbox producer split + `InboxDirectory`), sub-chunk 3
-part A (directory population), **part B.1 (consumer-side `ingest` wiring: the
-producer-staged buffer is now folded in at `drain_signals`, the universal pre-
-observation hook; N=1 byte-identical via a `staged_len` atomic guard)**, and the
-**`ExitReason::from_exit_term` prerequisite** (the kill/normal-aware Term->reason
-mapping the cross-scheduler Exit reroute needs sender-side). **The full Part B
-design is RESOLVED** (`experiments/scheduler-decoupled-delivery.md` "Part B design
-(resolved 2026-07-01)"): delivery (stage into the producer, ordered/migration-
-stable) vs wakeup (an order-free `Wake(pid)` hint on the surviving per-scheduler
-inbox) are split; the reroute centralizes in the single `try_route_cross_sched`
-seam; the `io_reply` intercept moves to ingest time; dead-target detection becomes
-the directory-absence oracle. Remaining: **B.2 (the FIFO-critical reroute)** then
-sub-chunks 4-7. Why unmerged/ACTIVE: B.2 changes live N>1 delivery, touches the
-reserved scheduler/process files, and its correctness is a multi-daemon TIMING
-property -- gated on the mnesia contended-txn reproducer (S=2,4) + acceptance +
-criterion on a clean quiet host. Detail:
-`experiments/scheduler-decoupled-delivery.md`.
+branch: sub-chunks 1-2 (Inbox producer split + `InboxDirectory`), 3-part-A
+(directory population), **B.1 (consumer `ingest` at `drain_signals` + a
+`staged_len` atomic guard)**, the **`ExitReason::from_exit_term` prerequisite**,
+and **the full B.2 reroute**: the delivery family (Send/Exit/Link/Unlink/UnlinkAck/
+Monitor/Demonitor/MonitorDown/GroupLeader) routes through the receiver's producer
+via the single `try_route_cross_sched` seam + a payload-free `Wake(pid)` hint;
+`Signal::Demonitor`, `ProcessTable::ingest` (io_reply intercept moved to
+ingest-time), the Monitor dead-target directory-absence oracle, the
+`wire_scheduler_refs` directory install/back-fill, and a synchronous
+`pid -> (home, producer)` directory (Wake posts to that home). **N=1 GREEN: full
+workspace + the mnesia contended-txn differential vs OTP 29.0.1 = 40/40 with steal
+OFF.** BUT the real gate FAILED: flipping `steal_enabled` ON and running the
+reproducer UNDER migration gives 26-39/40 (occasional 0/40) -- residual
+migration-delivery REORDER races (a sender that migrates onto the target's
+scheduler jumps its own earlier still-staged message via the direct-push path).
+`steal_enabled` stays default OFF (bridge holds; no regression). Why unmerged:
+**B.3 (unify local delivery through the producer at N>1 -- one ordered queue, no
+direct-push race)** is the next increment, then re-run the steal-on gate at S=2 AND
+S=4. Focused multi-daemon lane (the races only surface under live migration).
+Detail: `experiments/scheduler-decoupled-delivery.md` "Part B.2 -- the steal-on
+gate FAILED (residual races)".
 
 ## Merged + deleted
 
