@@ -4,19 +4,21 @@
   so cross-table process migration is per-sender-FIFO-safe by construction and
   steal-on-idle can be turned back ON.
 - **Branch**: `perf/decoupled-delivery` (open; ADR 0022 ACCEPTED 2026-06-30)
-- **Status**: BUILD UNDERWAY. Sub-chunks 1 (Inbox outer/inner split, loom-proven),
-  2 (`InboxDirectory`), 3-part-A (directory population, write-only) and
-  **3-part-B.1 (consumer-side `ingest` wiring)** all LANDED on the branch. The
-  send path is fully mapped (2026-07-01) and the reroute design is resolved -- see
-  "Part B design (resolved 2026-07-01)" below. **Remaining: Part B.2 (the
-  FIFO-critical reroute: producer-stage the delivery family + the `Wake(pid)`
-  hint transport + `io_reply`-at-ingest), then sub-chunks 4-7.** Part B.2 is
-  environment-fragile (touches the reserved scheduler/process files, needs a
-  multi-daemon quiet-host validation) and is the last hard commit. ADR 0022
-  *Accepted*; full plan in `docs/design/decoupled-delivery-plan.md` (~3-6 days,
-  ~800-1200 lines net, ~70% confidence). The placement-only bridge
-  (`steal_enabled` default OFF) already landed and holds correctness in the
-  interim.
+- **Status**: BUILD UNDERWAY. Sub-chunks 1 (Inbox split, loom-proven), 2
+  (`InboxDirectory`), 3-part-A (directory population), **3-part-B.1 (consumer
+  `ingest`)**, and **3-part-B.2 (the full FIFO-critical reroute: delivery family
+  -> producer via the single seam + `Wake` hint + `Signal::Demonitor` +
+  `io_reply`-at-ingest + Monitor dead-target oracle + the directory install/
+  back-fill + the synchronous `(home, producer)` directory)** all LANDED. **N=1 is
+  green (full workspace + the mnesia contended-txn differential vs OTP 29.0.1,
+  40/40).** BUT the real B.2 gate -- flipping `steal_enabled` ON and running the
+  reproducer UNDER migration -- FAILED (26-39/40, occasional 0/40): residual
+  migration-delivery reorder races remain. `steal_enabled` stays default OFF (the
+  bridge holds; no regression). **NEXT: B.3 -- unify local delivery through the
+  producer at N>1** (kill the dual-path reorder), then re-run the steal-on gate.
+  See "Part B.2 -- the steal-on gate FAILED (residual races)" below. ADR 0022
+  *Accepted*; plan in `docs/design/decoupled-delivery-plan.md`. This is a focused
+  multi-daemon lane (the races only surface under live migration on a quiet host).
 
 ## Current state -- why stealing is OFF (the flat-+S serialization root)
 
@@ -112,16 +114,20 @@ prerequisite enabler for it.
      `InboxDirectory::len`). N=1 byte-identical; proven by an interp test staging a
      `Link` through the producer and asserting the receive-after drain ingests +
      applies it. dreamvm-process 175/0, dreamvm-interp 425/0.
-   - **Part B.2 (the FIFO-critical reroute) NEXT.** Reroute the cross-scheduler
-     DELIVERY signals (`table.rs:2116` `deliver_to_local_pid_routed`,
-     `drain.rs:929-1112` `apply_local_cross_sched_signal`): resolve the receiver's
-     producer via the directory + stage DIRECTLY into it, and replace the
-     message-carrying `CrossSchedSignal` with a lightweight `Wake(pid)` hint on the
-     current-home per-scheduler inbox (see the design below). This changes LIVE N>1
-     delivery; its correctness is a multi-daemon TIMING property (per-sender FIFO
-     across migration), so it is gated on the mnesia contended-txn reproducer
-     (S=2,4) + the acceptance suite + criterion -- a unit test cannot catch a
-     cross-scheduler FIFO race.
+   - **Part B.2 (the FIFO-critical reroute) LANDED 2026-07-01 -- but NOT yet
+     sufficient to flip steal on.** The whole delivery family
+     (Send/Exit/Link/Unlink/UnlinkAck/Monitor/Demonitor/MonitorDown/GroupLeader)
+     now routes through the receiver's producer via the single
+     `try_route_cross_sched` seam + a payload-free `Wake(pid)` hint; the
+     `Signal::Demonitor` variant, the `ProcessTable::ingest` consumer (with the
+     io_reply intercept moved to ingest-time), the Monitor dead-target directory-
+     absence oracle, and the `wire_scheduler_refs` directory install + back-fill
+     all landed. `InboxDirectory` stores `pid -> (home, producer)` published
+     synchronously at spawn/migration, and the `Wake` posts to that home (closes
+     the spawn-window wake-drop race). **N=1 byte-identical: full workspace green +
+     the mnesia contended-txn differential vs OTP 29.0.1 passes 40/40 with steal
+     OFF.** See "Part B.2 -- the steal-on gate FAILED (residual races)" below for
+     why steal stays OFF.
 4. **(M, mostly deletion)** strip the second delivery path (forward-on-miss
    `drain.rs:819-849`, `pending_migration_arrivals`, override-publish-for-delivery).
 5. **(S)** two semantic touches: `Demonitor` -> queued `Signal::Demonitor`;
@@ -225,6 +231,46 @@ the multi-daemon gate)
   dead-target directory oracle.
 - **B.2e** MULTI-DAEMON GATE: mnesia contended-txn reproducer un-ignored, green
   at S=2 AND S=4; acceptance suite; criterion A/B (N=1 send-path no-regress).
+
+## Part B.2 -- the steal-on gate FAILED (residual races, 2026-07-01)
+
+B.2a-d landed and the N=1 gate is green. Flipping `steal_enabled` default ON
+(sub-chunk 7) and running the contended reproducer under migration is the real
+B.2e gate -- and it FAILED: `workers_done` came back 26-39/40 (should be 40),
+with an occasional TOTAL wedge (0/40). So the reroute is correct N=1 but does NOT
+yet make steal-on-idle migration safe. `steal_enabled` was reverted to default
+OFF (the v0.6 bridge holds; no regression). Findings from the debugging pass
+(instrumented probes on the live `dream escript` reproducer at `+S2`):
+
+- **Spawn-window Wake-drop (FIXED).** A `Wake` posted to the pure `home_of` of a
+  just-spawned child (whose residency override lags to `drain_spawn_intents`)
+  lands on the wrong scheduler, is dropped, and strands the parked child. Fixed by
+  publishing `pid -> (home, producer)` in the directory synchronously at spawn and
+  posting the `Wake` to that home. Confirmed via a "Wake non-resident" probe:
+  eliminated the spawn-window drops -- but the reproducer STILL wedges.
+
+- **Dual-delivery-path reorder (ROOT of the residual wedge, NOT yet fixed).** Two
+  delivery paths with different visibility timing coexist: a SAME-scheduler send
+  direct-pushes into the inbox deque (`send_with_token`), a CROSS-scheduler send
+  stages into the producer (folded later at `ingest`). When a sender MIGRATES onto
+  the target's scheduler mid-stream, its newer message takes the direct-push path
+  while its OWN earlier message still sits un-ingested in the producer -- the next
+  `ingest` folds the earlier one BEHIND the newer, reordering that sender's stream
+  and corrupting the `mnesia_locker`/`mnesia_tm` handshake (hence the total wedge).
+  A partial mitigation (ingest the producer before each local push) was tried and
+  did NOT fully close it -- signals have the same dual-path hazard, and there are
+  likely further migration-handoff windows. **The real fix is the ADR-0022
+  "single delivery point" in full: at N>1 route EVERY send (same-scheduler too)
+  through the producer, so there is ONE ordered queue with one visibility point
+  and no direct-push path to race.** That is a larger change (the local hot path
+  moves to stage+ingest at N>1; the io_reply intercept + wakeup already handle it)
+  and is the clearly-scoped next increment -- **B.3: unify local delivery through
+  the producer at N>1**, then re-run the steal-on gate.
+
+This is a focused multi-daemon debugging lane: the residual races only surface
+under live migration on a quiet host, and each fix needs a re-run of the
+reproducer at S=2 AND S=4. The parked partial-fix ideas (ingest-before-local-push,
+a migration-arrival ingest backstop) are recorded here, not in code.
 
 ## Attribution target
 
