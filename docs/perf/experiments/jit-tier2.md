@@ -8,24 +8,42 @@
   cross-instruction optimization.
 - **Branch**: `perf/jit-tier2` (sub-chunks stack off it; nothing merges to main
   until the trigger holds + a re-measure confirms the gap is in template reach)
-- **Status**: BUILD STARTED. **S0 DONE 2026-06-30** (the leaf type-test cohort
-  widening); S1-S7 remain. The trigger is effectively armed for the app classes.
+- **Status**: BUILD WELL UNDERWAY. **DONE 2026-06-30/07-01**: S0 + S0b (leaf
+  type-test cohort incl. `IsFunction2`/`TestArity`/`SelectTupleArity`), S1a+S1b
+  (data access -- needed NO GC stack map, see below), the map ops
+  (`GetMapElements`/`PutMap*`/`HasMapFields`), the native-record guards, AND S7
+  (the JIT is now LIVE behind `unsafe-jit`: hotness counter, local + tail +
+  cross-module leaf calls, frame-reuse). **The live-path A/B then delivered the
+  pivotal verdict: the leaf-JIT-via-seam is a NET LOSS** (~2.4x slower on a
+  typical leaf) -- per-leaf-call re-entry overhead (y_stack alloc, call_stack
+  Box, HashMap lookups, `function_at_ip` scan, JitFrame setup) is the ceiling,
+  and JIT'ing leaves one-call-at-a-time through a re-entrant seam cannot beat it.
+  **So `unsafe-jit` stays OUT of CI until a live net win exists.** REMAINING and
+  now RE-SEQUENCED: **S3 (XL, inter-function inlining) is THE keystone** -- a hot
+  fn + its leaf callees compiled into ONE native body so frame setup is paid once
+  per hot region, not per leaf call -- then S4-S6 (Tier-2 specialization, gated
+  on S3). S2 (reduction accounting) is NOT owed: `Jump` is unsupported, so every
+  JIT-compiled leaf is loop-free by construction -> bounded steps -> the caller's
+  interp reduction charge keeps the scheduler fair without per-shim accounting.
 
 ## Current state
 
 Tier 1 (`crates/dreamvm-jit-cranelift`, doc `dreamvm-jit-cranelift.md:19-58`):
-leaf-function opcode subset only; **shim dispatch, not register specialization**
--- it emits `extern "C"` calls to Rust shims (`shims.rs`) doing the same `Term`
-ops the interpreter does (pre-narrow, `Term` couldn't pass through registers).
-No `Call`/`CallExt` (leaf only, permanent fallback otherwise); **no GC
-safepoints emitted** (per-BB stack maps are documented-but-unimplemented,
-`:363-373`); **no reduction accounting** (`fcalls` init 4000, never decremented
--- a correctness gap, now v0.7); `unsafe-jit` Cargo feature default-OFF (ADR
-0009); standalone -- no `dreamvm_jit` reference in interp or sched yet.
+still **shim dispatch, not register specialization** -- it emits `extern "C"`
+calls to Rust shims (`shims.rs`) doing the same `Term` ops the interpreter does.
+The leaf opcode surface is now WIDE (all the type-tests + data-access + map ops
++ record guards above); `Call`/`CallExt` are handled only as the S7 re-entrant
+seam (local/tail/cross-module leaf calls), NOT yet inlined (that is S3). S1b
+allocating data access emits no GC stack maps and needs none -- a JIT'd leaf runs
+to completion in-slot, allocating into the process arena, so its results are
+normal roots the next slot; GC-survival is an S3/live concern, not an S1 gap.
+`unsafe-jit` Cargo feature default-OFF (ADR 0009); the JIT IS now referenced from
+interp/`dreamvm` at boot (S7), but stays out of CI pending a live net win.
 
 `dreamvm-types` (the flat `Copy` `Type` lattice with `classify`/`meet`/`join`/
-`satisfies`) was built explicitly for JIT guard tables and **has no live
-consumer yet** -- it waits for Tier 2.
+`satisfies`) was built explicitly for JIT guard tables and **still has no live
+consumer** -- it waits for S4 (the first Tier-2 specialization), which is gated on
+S3 delivering the inter-function win first.
 
 ## Hypothesis
 
@@ -163,23 +181,11 @@ documented microbench floor, report-only, never a gate.
   dedicated positive case -- building a `ResourceRef` needs a custom
   `ErasedResource` impl; covered transitively by interp-equivalence since both
   the shim and the guard match `Ref | Resource`.)
-  **Sizing (crate read 2026-06-30, ready to start):** the single-operand
-  type-test cohort is already a clean template -- `IsNil`/`IsList`/`IsTuple`/
-  `IsMap`/`IsFloat`/`IsPid` codegen identically (encode src operand -> call the
-  per-type shim -> branch on the bool) at `compiler.rs:908-945`, with the
-  pre-scan deopting only a Y-reg src (`compiler.rs:1456-1503`). The IR variants
-  to add ALL EXIST (`dreamvm-ir/src/lib.rs`: `IsReference` :2223, `IsPort` :2235,
-  `IsBinary` :2247, `IsFunction` :2259, `IsBoolean` :2285, `IsBitstring` :2333).
-  So the bounded, clean part of S0 is 6 more boolean type-test cohorts, each:
-  (1) a shim in `shims.rs` mirroring the existing `is_nil`/`is_tuple` shims;
-  (2) a `ShimIds` field + registration; (3) add the variant to the cohort match
-  + shim-id selection (`compiler.rs:915-930`); (4) flip its pre-scan arm from
-  "unsupported" to "deopt-only-on-Y-reg"; (5) a real-`.beam` JIT-vs-interp
-  differential per type test. `IsFunction2` (carries `arity`) + `TestArity` +
-  `SelectTupleArity` are NOT single-operand booleans (arity extraction /
-  multi-target branch) -- size them as a SEPARATE S0b follow-on, not the first
-  brick. Everything here is behind `unsafe-jit` (default OFF), lands on
-  `perf/jit-tier2`, and cannot regress the shipped build.
+  (The S0 boolean type-test cohort widening this bullet was originally sizing --
+  the 6 predicates `IsReference`/`IsPort`/`IsBinary`/`IsFunction`/`IsBoolean`/
+  `IsBitstring` plus the S0b arity ops -- is DONE 2026-06-30; see the S0/S0b
+  entries above. Only `Bif0` remains of this cluster, and it is the
+  lowest-value leaf op.)
 - **Native-record guards DONE 2026-06-30** -- the five OTP-29 record ops
   (`is_any_native_record`, `is_native_record`, `get_record_elements`,
   `is_record_accessible`, `get_record_field`) ALL always-branch-to-fail in the
@@ -191,13 +197,21 @@ documented microbench floor, report-only, never a gate.
   stay deopt (they raise rather than branch, and are unreachable past the
   always-failing guards). 1 equivalence test (int/nil/tuple/cons all take the
   fail path, JIT == interp); 37/37 suite.
-- **S1 (L)** data-access opcodes (GetTupleElement/GetHd/GetTl/PutList/PutTuple)
-  -- forces **real per-BB GC stack-map emission** (Cranelift `stack_map` +
-  rootset handoff to the C4 collector). The biggest correctness gap; prereq.
-- **S2 (M)** reduction accounting in the shims (decrement `fcalls`, charge
-  per-BIF cost, backward-branch anti-spin) -- correctness.
-- **S3 (XL)** inter-function calls: JIT->JIT call ABI + JIT->interp trampoline +
-  yield-safe suspension. The structural cliff; must be incremental.
+> NOTE: the list below is the ORIGINAL pre-build plan; the annotated bullets
+> above carry the actual landed state. Three entries were superseded by what the
+> build learned -- corrected inline.
+- **S1 (L) DONE** data-access opcodes (GetTupleElement/GetHd/GetTl/PutList/
+  PutTuple). The plan expected this to force per-BB GC stack-map emission; S1b
+  proved it needs NONE (a JIT'd leaf runs to completion in-slot, results are
+  normal roots the next slot -- see the S1b bullet). GC-survival is an S3/live
+  concern, not an S1 gap.
+- **S2 (M) NOT OWED** reduction accounting in the shims. `Jump` is unsupported ->
+  every JIT'd leaf is loop-free -> bounded steps -> the caller's interp reduction
+  charge keeps the scheduler fair without per-shim accounting.
+- **S3 (XL) -- THE KEYSTONE (re-sequenced after the live A/B)** inter-function
+  calls: JIT->JIT call ABI + JIT->interp trampoline + yield-safe suspension. A hot
+  fn + its leaf callees compiled into ONE native body so frame setup is paid once
+  per hot region, not per leaf call. The structural cliff; must be incremental.
 - **S4 (L)** type-guarded specialization via `dreamvm-types` -- emit a `Type`
   guard + specialized fast path (small-int arith inlined to a tagged-word ALU op
   on the `i61`, skipping the shim) + deopt on `satisfies` failure. The lattice's
@@ -206,9 +220,13 @@ documented microbench floor, report-only, never a gate.
   (bounded to the immediate cohort until boxed interiors are unboxed).
 - **S6 (M)** guard-failure deopt mid-function (reconstruct interp X/Y, resume in
   interp at the failing IP). No speculative OSR needed for a BeamAsm-shaped tier.
-- **S7 (M)** scheduler hot-loop integration (hotness counter per MFA,
-  compile-on-Nth-call, `run_or_interpret`) + `unsafe-jit` into CI with ADR-0009
-  >=20% criterion evidence. **THE UNLOCK -- see the grounded design below.**
+- **S7 (M) DONE (live-wired) -- but NOT the win** scheduler hot-loop integration
+  (hotness counter per MFA, compile-on-Nth-call, local/tail/cross-module leaf
+  calls, frame-reuse). The JIT now runs live behind `unsafe-jit`, BUT the
+  live-path A/B proved the leaf-via-seam is a NET LOSS (re-entry overhead is the
+  ceiling), so `unsafe-jit` stays OUT of CI until S3 delivers a live net win --
+  the ADR-0009 >=20% gate is not yet clearable on the live seam. See the grounded
+  design below + the live A/B verdict in the Status section.
 
 ## S7 live-wiring design (settled 2026-06-30; grounded in the seams)
 
