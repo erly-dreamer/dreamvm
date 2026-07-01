@@ -1326,6 +1326,16 @@ enum InspectWhat {
 // ---------------------------------------------------------------------------
 
 fn main() -> ExitCode {
+    // Composition root for the S7 leaf JIT (ADR 0009): register the concrete
+    // Cranelift factory into the interpreter's process-wide `LeafJitHook` seam
+    // once at startup, before ANY subcommand runs BEAM code. Behind `unsafe-jit`
+    // (default OFF), so the default binary never installs it and the `op_call`
+    // seam stays a no-op. This wiring lives here (the binary, layer 9) -- NOT in
+    // `dreamvm::Vm::new` (the VM library, layer 7) -- so the VM crate does not
+    // depend upward on the JIT crate (layer 8). First registration wins.
+    #[cfg(feature = "unsafe-jit")]
+    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
+
     // argv[0]-aware OTP-compat dispatch: when the binary is invoked as `erl`,
     // `iex`, `elixir`, `mix`, or another OTP-shim name (via a symlink), bypass
     // clap subcommands and route through the appropriate launcher or OTP-flag

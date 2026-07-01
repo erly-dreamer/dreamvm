@@ -430,12 +430,13 @@ impl Vm {
     /// Performance: under 100us cold (atom-table init + BIF inventory walk
     /// + empty registry allocation).
     pub fn new() -> Self {
-        // S7: register the Cranelift leaf JIT as the interpreter's per-thread
-        // hook factory (process-wide, first-wins via `OnceLock`). Behind
-        // `unsafe-jit` (default OFF), so the default VM never installs it and the
-        // interpreter's `op_call` seam stays a no-op.
-        #[cfg(feature = "unsafe-jit")]
-        dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
+        // NOTE: the leaf-JIT factory is NOT registered here. Wiring the concrete
+        // `dreamvm-jit-cranelift` (layer 8) factory into the interpreter's
+        // `LeafJitHook` seam is done at the COMPOSITION ROOT (the `dreamvm-cli`
+        // binary, layer 9), so this VM library (layer 7) never depends upward on
+        // the JIT crate. An embedder that wants the JIT calls
+        // `dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory)`
+        // itself once at startup. See `dreamvm-cli/src/main.rs`.
 
         // Build the runtime once at construction. A failure here is an
         // unrecoverable init fault (no OS threads / fd exhaustion), so

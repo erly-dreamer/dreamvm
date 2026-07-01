@@ -23,17 +23,12 @@ default = ["unsafe-arena"]
 # Forwards to `dreamvm-sched/unsafe-arena` so a flip crate's whole differential
 # runs under the live copying collector.
 unsafe-arena = ["dreamvm-sched/unsafe-arena"]
-# S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT
-# (optional dep, only compiled here when enabled), turns on the interpreter's
-# `LeafJitHook` seam, and `Vm::new` registers the Cranelift factory at startup.
-unsafe-jit = [
-    "dep:dreamvm-jit-cranelift",
-    "dreamvm-jit-cranelift/unsafe-jit",
-    "dreamvm-interp/unsafe-jit",
-]
+# NOTE: no `unsafe-jit` feature here. The VM library (layer 7) must NOT depend
+# on `dreamvm-jit-cranelift` (layer 8); the leaf-JIT factory is wired into the
+# interpreter's `LeafJitHook` seam at the composition root (`dreamvm-cli`, the
+# binary, layer 9) under its own `unsafe-jit` feature. See `dreamvm-cli`.
 
 [dependencies]
-dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift", optional = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }

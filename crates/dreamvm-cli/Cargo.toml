@@ -27,6 +27,12 @@ dreamvm-config = { path = "../dreamvm-config" }
 # at startup via dreamvm_logging::configure.
 dreamvm-logging = { path = "../dreamvm-logging" }
 dreamvm-interp = { path = "../dreamvm-interp" }
+# S7 leaf JIT (ADR 0009): the composition root wires the concrete Cranelift
+# factory into the interpreter's `LeafJitHook` seam at startup. Optional +
+# behind `unsafe-jit` (default OFF). This lives at the binary (layer 9) -- NOT
+# in the `dreamvm` VM library (layer 7) -- so the VM crate does not depend
+# upward on the JIT crate (layer 8).
+dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift", optional = true }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-term = { path = "../dreamvm-term" }
@@ -101,6 +107,16 @@ tokio = { workspace = true, features = ["signal"] }
 default = ["unsafe-arena", "embedded-otp", "embedded-elixir"]
 # Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]
+# S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT
+# (optional dep, compiled only when enabled), turns on the interpreter's
+# `LeafJitHook` seam, and `main` registers the Cranelift factory at startup.
+# The wiring lives at this binary (the composition root) so the `dreamvm` VM
+# library (layer 7) does not depend on the JIT crate (layer 8).
+unsafe-jit = [
+    "dep:dreamvm-jit-cranelift",
+    "dreamvm-jit-cranelift/unsafe-jit",
+    "dreamvm-interp/unsafe-jit",
+]
 # Embed the full OTP `.beam` set (lib/*/ebin, named-boot scripts, .app
 # resources) into the binary as a compressed (deflate) ZIP, so `dreamvm` boots
 # with no OTP install on disk and no DREAM_OTP_ROOT set. DEFAULT ON. The blob is
