@@ -37,30 +37,30 @@ compat divergence). Numbers are a fresh SAFE-vs-UNSAFE re-measurement (2026-07-0
 best-of-2 on the dev box); ring/gen_server ratios are noisy because their C-BEAM
 compute is sub-2ms (the DREAM compute ms is the stable signal).
 
-| Workload   | safe (interp) | unsafe-jit | JIT effect | Dominant cost |
+| Workload   | safe (interp) | unsafe-jit (post-fix) | JIT effect | Dominant cost |
 |------------|---------------|------------|------------|---------------|
-| factorial  | **0.33x** PASS | **0.35x** PASS | ~inert | bignum-dominated (DREAM faster) |
-| gen_server | **~11-13x**   | **~12-15x** | ~neutral   | mailbox + spawn (JIT can't touch) |
-| ring       | **~130x** (D-cmp ~190ms) | **~100-145x** (D-cmp ~190ms) | ~neutral | spawn/scheduler + per-proc footprint |
-| sieve      | **~13-18x**   | **~23-31x** | **REGRESSES ~1.7x** | list loop -> no JIT region (back-edge) |
-| fib        | **~70x** (D-cmp ~3530ms) | **~104x** (D-cmp ~5270ms) | **REGRESSES ~1.5x** | pure recursion -> leaf-via-seam net loss |
+| factorial  | **0.33x** PASS | **0.34x** PASS | inert | bignum-dominated (DREAM faster) |
+| gen_server | **~11-13x**   | **~11-13x** | at floor   | mailbox + spawn (JIT can't touch) |
+| ring       | **~130x** (D-cmp ~190ms) | **~99-140x** (D-cmp ~190ms) | neutral | spawn/scheduler + per-proc footprint |
+| sieve      | **~13-18x**   | **~13-19x** | at floor | list-comp recursion (interp_only) |
+| fib        | **~70x** (D-cmp ~3530ms) | **~69-74x** (D-cmp ~3800ms) | at floor | pure recursion (interp_only) |
 
-**KEY FINDING (the honest headline): the `unsafe-jit` build is NOT faster than the
-safe interpreter on any of these microbenches -- it REGRESSES fib (~47% slower) and
-sieve (~1.7x), and is neutral elsewhere.** This is NOT a contradiction of the S3a
-region win (1.6-3.7x over interp at realistic head sizes, `experiments/
-jit-s3-inter-function-inlining.md`) -- it is the flip side of it. fib/factorial are
-RECURSIVE and sieve LOOPS, so they cannot form a JIT region (S3a is loop-free +
-non-recursive by the cycle guard + back-edge pre-scan). That drops them onto the
-per-call leaf-via-seam path, which the S7 live A/B already proved is a ~2.4x NET LOSS
-(the ~1.5us seam re-entry per call dominates). So the current JIT is a NARROW win
-(loop-free non-recursive hot regions) and a NET LOSS on the common recursion/loop
-shapes these classic microbenches exercise -- which is exactly why `unsafe-jit` is
-correctly DEFAULT-OFF. The closers for these shapes are S3b (loops + recursion, with
-reduction accounting) and Tier-2 (unbox `Term` / eliminate the shim calls -- S3d
-proved the shims, not re-entry, are the remaining dispatch wall). Until then, these
-ratios are the interpreter floor; the JIT does not move them (down), and enabling it
-moves them UP.
+**KEY FINDING (2026-07-01): `unsafe-jit` is now WIN-OR-NEUTRAL on every microbench,
+never a net loss.** (It was a net loss -- fib ~104x, sieve ~23-31x -- until the
+`perf/jit-admission-policy` fix; see `experiments/jit-admission-policy.md`.) The
+earlier "leaf-via-seam net loss" diagnosis was WRONG: recursion/loop functions
+already fail region formation and are marked `interpreter_only` (never compiled,
+never seam-executed) -- fib's `fib/1` and sieve's `sieve/1` + list-comp helper are
+all recursive. The real loss was the per-call ADMISSION round trip (`function_at_ip`
++ `AtomIndex` clone + `Arc::clone` + dynamic dispatch + a `SipHash` cache probe) paid
+on every call to those hot `interpreter_only` functions. Fixed with a three-way hook
+outcome (`Ran` / `NotCompiled` / `InterpreterOnly`) + a thread-local skip cache
+(confirmed-`InterpreterOnly` call sites bypass the prelude) + a fast hasher for the
+skip probe. These ratios are now the interpreter floor and the JIT no longer moves
+them the wrong way. The JIT is still a NARROW WIN only on loop-free non-recursive hot
+regions (1.6-3.7x, `experiments/jit-s3-inter-function-inlining.md`); the closers that
+would make it help these recursion/loop shapes are S3b (loops + recursion) and Tier-2
+(unbox `Term` / eliminate the shims -- S3d proved the shims are the remaining wall).
 
 ## Memory -- per-process resident floor (`perf-spawn-rss.sh`)
 

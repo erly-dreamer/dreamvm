@@ -8912,6 +8912,30 @@ enum MfaDispatchOutcome {
 // Entirely behind `unsafe-jit` (default OFF) per ADR 0009.
 // ===========================================================================
 
+/// The three outcomes of asking the leaf JIT to run a call. Distinguishing the
+/// two negative cases is load-bearing for the admission fast-path: a `NotCompiled`
+/// callee may still become hot and compile (keep asking), but an `InterpreterOnly`
+/// callee never will (recursion / an unsupported or looping op / too small to beat
+/// the call seam), so the interpreter records its call site and STOPS invoking the
+/// hook for it -- otherwise every future call pays the resolve + `Arc`-clone +
+/// dynamic-dispatch prelude only to be told "no" again, which is the measured
+/// net-loss on recursion/loop workloads (a hot recursive fn is `InterpreterOnly`
+/// but was re-asked on every one of its millions of calls).
+#[cfg(feature = "unsafe-jit")]
+pub enum LeafJitOutcome {
+    /// The leaf JIT ran (compiled + executed over `x_regs`, or deopted to a
+    /// faithful interpreter re-run). This `Result` is authoritative: the
+    /// interpreter uses it and skips the callee body. `Err` is the callee raising.
+    Ran(Result<Term, InterpError>),
+    /// Not compiled THIS call -- cold / below the hotness threshold, or a transient
+    /// step-aside (an active breakpoint, an unidentifiable target). Run the body in
+    /// the interpreter and ASK AGAIN next call; the callee may yet compile.
+    NotCompiled,
+    /// This `(module, func, arity)` will NEVER compile. Run the body in the
+    /// interpreter and record the call site so future calls skip the hook entirely.
+    InterpreterOnly,
+}
+
 /// The interpreter's seam to a leaf-function JIT (S7). See the module-level
 /// comment above for why this is an inversion-of-control trait rather than a
 /// direct call into the JIT crate.
@@ -8923,15 +8947,13 @@ enum MfaDispatchOutcome {
 #[cfg(feature = "unsafe-jit")]
 pub trait LeafJitHook {
     /// Run `(module, func/arity)` as a JIT-compiled leaf directly over the
-    /// caller's register file `x_regs` (the args are already at `[0..arity]`),
-    /// or return `None` if it is not JIT-compilable (or compilation declined) --
-    /// in which case the interpreter executes the callee normally. Reusing the
-    /// caller's `x_regs` avoids a per-call frame allocation (the live-path cost);
-    /// it is sound because a BEAM call is caller-saved (the callee may clobber
-    /// all X-registers), and the result lands in `x_regs[0]`. The caller MUST
-    /// pass at least `X_REG_COUNT` slots. The implementation owns its
-    /// cache/compiler behind interior mutability; the returned `Term` is also the
-    /// callee's `x_regs[0]`, and an `Err` is the callee raising.
+    /// caller's register file `x_regs` (the args are already at `[0..arity]`).
+    /// Reusing the caller's `x_regs` avoids a per-call frame allocation (the
+    /// live-path cost); it is sound because a BEAM call is caller-saved (the callee
+    /// may clobber all X-registers), and the result lands in `x_regs[0]`. The
+    /// caller MUST pass at least `X_REG_COUNT` slots. The implementation owns its
+    /// cache/compiler behind interior mutability. See [`LeafJitOutcome`] for the
+    /// three-way result and why `InterpreterOnly` is distinct from `NotCompiled`.
     fn try_call(
         &self,
         module: &DreamModule,
@@ -8939,7 +8961,7 @@ pub trait LeafJitHook {
         arity: u32,
         x_regs: &mut [Term],
         bif_table: &dreamvm_bif_erlang::BifTable,
-    ) -> Option<Result<Term, InterpError>>;
+    ) -> LeafJitOutcome;
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -8964,6 +8986,89 @@ thread_local! {
     /// change to the reserved scheduler crate).
     static LEAF_JIT_HOOK: std::cell::RefCell<Option<Box<dyn LeafJitHook>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Minimal FxHash-style hasher for the integer-keyed JIT skip set. The default
+/// `SipHash` is too slow for a per-call hot-path lookup -- it was the measured
+/// residual overhead on the fib/sieve recursion spine (every recursive `call`
+/// probes the skip set). The keys are already well-distributed (a module pointer
+/// plus an instruction index), so a single multiply-rotate mix suffices; this is
+/// the standard `rustc_hash` construction, inlined here to avoid a dependency.
+#[cfg(feature = "unsafe-jit")]
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+#[cfg(feature = "unsafe-jit")]
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, i: u64) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(SEED);
+    }
+}
+
+#[cfg(feature = "unsafe-jit")]
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        // Correct fallback; the `(usize, usize)` key hashes via `write_usize`.
+        for &b in bytes {
+            self.add(b as u64);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+#[cfg(feature = "unsafe-jit")]
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+
+#[cfg(feature = "unsafe-jit")]
+thread_local! {
+    /// Local call sites the leaf JIT has declared `InterpreterOnly`, keyed by
+    /// `(Arc::as_ptr(module), target_ip)`. `op_call`/`op_call_only` consult this
+    /// BEFORE the (relatively expensive) `try_jit_local_leaf` prelude -- resolve +
+    /// `AtomIndex` clone + `grow_x_regs` + `Arc::clone` + dynamic dispatch -- so a
+    /// hot function that will never JIT (recursion / loops / too small) pays one
+    /// fast-hashed set lookup per call instead of the whole round trip. `target_ip`
+    /// alone would collide across modules; a stale entry after code reload just
+    /// denies the JIT to a function (behaviourally safe -- the interpreter runs it)
+    /// until the pair no longer resolves. Thread-local to match the
+    /// per-scheduler-thread JIT cache.
+    static LEAF_JIT_SKIP_LOCAL:
+        std::cell::RefCell<std::collections::HashSet<(usize, usize), FxBuildHasher>> =
+        std::cell::RefCell::new(std::collections::HashSet::default());
+}
+
+/// True if the local call to `(module, target_ip)` is a known `InterpreterOnly`
+/// site (skip the hook entirely). Cheap: one thread-local set lookup.
+#[cfg(feature = "unsafe-jit")]
+#[inline]
+fn leaf_jit_skip_local(module: &Arc<DreamModule>, target_ip: usize) -> bool {
+    let key = (Arc::as_ptr(module) as usize, target_ip);
+    LEAF_JIT_SKIP_LOCAL.with(|s| s.borrow().contains(&key))
+}
+
+/// Record `(module, target_ip)` as a permanent `InterpreterOnly` local call site.
+#[cfg(feature = "unsafe-jit")]
+#[inline]
+fn leaf_jit_mark_skip_local(module: &Arc<DreamModule>, target_ip: usize) {
+    let key = (Arc::as_ptr(module) as usize, target_ip);
+    LEAF_JIT_SKIP_LOCAL.with(|s| {
+        s.borrow_mut().insert(key);
+    });
 }
 
 /// Run `f` against this thread's leaf-JIT hook, lazily creating it from the
@@ -11702,21 +11807,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
         func: &AtomIndex,
         arity: u32,
-    ) -> Option<Result<Term, InterpError>> {
+    ) -> LeafJitOutcome {
         if dreamvm_bif_erlang::breakpoint::any_breakpoint_active() {
-            return None;
+            return LeafJitOutcome::NotCompiled;
         }
         // A `call_ext` reaches only EXPORTED functions (a private target raises
         // `undef`, as on C BEAM). Gate the JIT on the SAME export check the
         // fallback uses, so the JIT never makes a private function callable.
-        module.resolve_exported_function(func, arity)?;
+        if module.resolve_exported_function(func, arity).is_none() {
+            return LeafJitOutcome::NotCompiled;
+        }
         // Frame-reuse: the JIT runs over the process's own register bank (no
         // per-call frame alloc). The codegen uses fixed X offsets, so grow the
         // bank to the full width first.
         self.grow_x_regs_for_jit();
         let bif = self.bif_table;
         let x_regs = &mut self.process.x_regs;
-        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, x_regs, bif)).flatten()
+        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, x_regs, bif))
+            .unwrap_or(LeafJitOutcome::NotCompiled)
     }
 
     /// Ensure the process X-register bank is at least `X_REG_COUNT` wide so a
@@ -11735,26 +11843,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Fail-safe: if the function cannot be identified or the arity disagrees,
     /// it returns `None`, so a miss is at worst a missed optimisation.
     #[cfg(feature = "unsafe-jit")]
-    fn try_jit_local_leaf(
-        &mut self,
-        target_ip: usize,
-        arity: u32,
-    ) -> Option<Result<Term, InterpError>> {
+    fn try_jit_local_leaf(&mut self, target_ip: usize, arity: u32) -> LeafJitOutcome {
         // Tracing/breakpoint guard: the JIT path skips the callee's body (and so
         // the `local_call_trace` seam), so when any breakpoint is set the JIT
         // must STEP ASIDE and let the interpreter run the body, or a `[local]`
         // trace / `int` breakpoint on a JIT'd leaf would silently not fire. A
         // global "any breakpoint" atomic, so the common no-trace path pays one
-        // relaxed load. (KNOWN GAP, documented in the jit-tier2 experiment:
+        // relaxed load. Transient (breakpoints clear) -> `NotCompiled`, never a
+        // permanent skip. (KNOWN GAP, documented in the jit-tier2 experiment:
         // fine-grained call_count/call_time/call_memory profiling of a JIT'd
         // leaf is still under-counted; close before `unsafe-jit` graduates from
         // opt-in.)
         if dreamvm_bif_erlang::breakpoint::any_breakpoint_active() {
-            return None;
+            return LeafJitOutcome::NotCompiled;
         }
-        let func = self.cur_module.function_at_ip(target_ip)?;
+        let Some(func) = self.cur_module.function_at_ip(target_ip) else {
+            return LeafJitOutcome::NotCompiled;
+        };
         if func.arity != arity {
-            return None;
+            return LeafJitOutcome::NotCompiled;
         }
         let name = func.name.clone();
         // Frame-reuse: run the JIT over the process's own register bank (no
@@ -11765,7 +11872,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let module = Arc::clone(&self.cur_module);
         let bif = self.bif_table;
         let x_regs = &mut self.process.x_regs;
-        with_leaf_jit_hook(|hook| hook.try_call(&module, &name, arity, x_regs, bif)).flatten()
+        with_leaf_jit_hook(|hook| hook.try_call(&module, &name, arity, x_regs, bif))
+            .unwrap_or(LeafJitOutcome::NotCompiled)
     }
 
     fn op_call(
@@ -11782,12 +11890,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // return point is `ip + 1`, so we write `x_regs[0]` and advance -- no
         // frame push, no body. Falls through to normal dispatch when there is no
         // hook registered or the callee is not JIT'd. Leaf = no nested calls, so
-        // there is no return-trace / frame bookkeeping to preserve.
+        // there is no return-trace / frame bookkeeping to preserve. The skip-cache
+        // guard makes a hot never-JIT callee (recursion / loops -- the measured
+        // net-loss) pay one set lookup instead of the whole hook prelude per call.
         #[cfg(feature = "unsafe-jit")]
-        if let Some(result) = self.try_jit_local_leaf(target_ip, *arity) {
-            self.process.x_regs[0] = result?;
-            self.process.ip += 1;
-            return Ok(DispatchStep::Continue);
+        if !leaf_jit_skip_local(&self.cur_module, target_ip) {
+            match self.try_jit_local_leaf(target_ip, *arity) {
+                LeafJitOutcome::Ran(result) => {
+                    self.process.x_regs[0] = result?;
+                    self.process.ip += 1;
+                    return Ok(DispatchStep::Continue);
+                }
+                LeafJitOutcome::InterpreterOnly => {
+                    leaf_jit_mark_skip_local(&self.cur_module, target_ip);
+                }
+                LeafJitOutcome::NotCompiled => {}
+            }
         }
 
         // O1: local-call trace + call_count/time/memory. Shared with the
@@ -11872,10 +11990,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `args -> result`, write `x_regs[0]`, then RETURN through the caller's
         // frame (exactly what `op_return` does). Fail-safe + breakpoint-gated in
         // `try_jit_local_leaf`, so a traced leaf falls through to the body below.
+        // Skip-cache guard as in `op_call` (the tail-recursion spine is the same
+        // net-loss shape).
         #[cfg(feature = "unsafe-jit")]
-        if let Some(result) = self.try_jit_local_leaf(target_ip, *arity) {
-            self.process.x_regs[0] = result?;
-            return self.op_return(module);
+        if !leaf_jit_skip_local(&self.cur_module, target_ip) {
+            match self.try_jit_local_leaf(target_ip, *arity) {
+                LeafJitOutcome::Ran(result) => {
+                    self.process.x_regs[0] = result?;
+                    return self.op_return(module);
+                }
+                LeafJitOutcome::InterpreterOnly => {
+                    leaf_jit_mark_skip_local(&self.cur_module, target_ip);
+                }
+                LeafJitOutcome::NotCompiled => {}
+            }
         }
 
         if let Some(mark) = self.local_call_trace(target_ip) {
@@ -16344,7 +16472,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .or(self.process.module_table.as_ref())
             .and_then(|mt| mt.get(&dest.module))
             .cloned()
-            && let Some(result) = self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity)
+            && let LeafJitOutcome::Ran(result) =
+                self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity)
         {
             self.process.x_regs[0] = result?;
             self.process.ip += 1;
@@ -26845,20 +26974,21 @@ mod tests {
             arity: u32,
             _x_regs: &mut [Term],
             _bif_table: &BifTable,
-        ) -> Option<Result<Term, InterpError>> {
-            // Intercept only the uniquely-named test leaves; return None for
+        ) -> LeafJitOutcome {
+            // Intercept only the uniquely-named test leaves; `NotCompiled` for
             // everything else so the registered factory is harmless to the rest
-            // of the suite (it is process-wide + first-wins). `s7_leaf/1` drives
-            // the non-tail `op_call` test, `s7_tail_leaf/0` the tail-call
-            // `op_call_only` test -- both expect the JIT'd sentinel 999.
+            // of the suite (it is process-wide + first-wins) and does not
+            // skip-cache them. `s7_leaf/1` drives the non-tail `op_call` test,
+            // `s7_tail_leaf/0` the tail-call `op_call_only` test -- both expect
+            // the JIT'd sentinel 999.
             let name = func.atom().as_str();
             if (arity == 1 && name == "s7_leaf")
                 || (arity == 0 && name == "s7_tail_leaf")
                 || (arity == 0 && name == "s7_ext_leaf")
             {
-                Some(Ok(Term::int(999)))
+                LeafJitOutcome::Ran(Ok(Term::int(999)))
             } else {
-                None
+                LeafJitOutcome::NotCompiled
             }
         }
     }

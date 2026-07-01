@@ -2708,6 +2708,9 @@ impl CraneliftLeafJit {
 }
 
 #[cfg(feature = "unsafe-jit")]
+use dreamvm_interp::LeafJitOutcome;
+
+#[cfg(feature = "unsafe-jit")]
 impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
     fn try_call(
         &self,
@@ -2716,23 +2719,26 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         arity: u32,
         x_regs: &mut [Term],
         bif_table: &BifTable,
-    ) -> Option<Result<Term, InterpError>> {
-        // Resolve to a compiled code pointer, or `None` to let the interpreter
-        // run the callee IN-LOOP. Returning `None` (not `call_function`) is
-        // load-bearing: `call_function` runs in a FRESH context without the
-        // current process, so a non-leaf with side effects must NOT be delegated
-        // to it -- only a leaf that actually compiled is run here. The cache /
-        // compiler borrows are released before `execute_jit` so a deopt's
-        // re-entrant `call_function` cannot double-borrow.
+    ) -> LeafJitOutcome {
+        // Resolve to a compiled code pointer, or a non-`Ran` outcome that leaves
+        // the callee to the interpreter. `InterpreterOnly` vs `NotCompiled` is
+        // load-bearing: the interpreter caches the former so a hot never-JIT callee
+        // (recursion / unsupported or looping op) is not re-asked on every call.
+        // Never delegate a miss to `call_function` -- it runs in a FRESH context
+        // without the current process, so a non-leaf with side effects must NOT go
+        // there; only a leaf that actually compiled runs here. The cache / compiler
+        // borrows are released before `execute_jit` so a deopt's re-entrant
+        // `call_function` cannot double-borrow.
         let code_ptr = {
             let mut cache = self.cache.borrow_mut();
             if cache.is_interpreter_only(&module.name, func, arity) {
-                return None;
+                return LeafJitOutcome::InterpreterOnly;
             }
             if !cache.is_known(&module.name, func, arity) {
-                // Hotness gate: count the call; run it in the interpreter (return
-                // `None`) until it has been seen `JIT_HOTNESS_THRESHOLD` times,
-                // then compile. Avoids spending Cranelift time on cold leaves.
+                // Hotness gate: count the call; run it in the interpreter until it
+                // has been seen `JIT_HOTNESS_THRESHOLD` times, then compile. Avoids
+                // spending Cranelift time on cold leaves. Cold -> `NotCompiled`
+                // (keep asking); it may still become hot.
                 let key = cache_key(&module.name, func, arity);
                 let hot = {
                     let mut counts = self.call_counts.borrow_mut();
@@ -2741,7 +2747,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     *c >= JIT_HOTNESS_THRESHOLD
                 };
                 if !hot {
-                    return None;
+                    return LeafJitOutcome::NotCompiled;
                 }
                 let mut compiler = self.compiler.borrow_mut();
                 match compiler.compile_function(module, func.clone(), arity) {
@@ -2749,18 +2755,24 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         cache.compiled.insert(key, compiled);
                     }
                     Err(_) => {
-                        // Not a JIT-able leaf (calls / unsupported op) -> interp.
+                        // Not a JIT-able leaf (recursion / unsupported/looping op)
+                        // -> permanently interpreter-only; tell the caller to stop
+                        // asking.
                         cache.mark_interpreter_only(&module.name, func, arity);
-                        return None;
+                        return LeafJitOutcome::InterpreterOnly;
                     }
                 }
             }
-            cache.get_compiled(&module.name, func, arity)?.code_ptr
+            match cache.get_compiled(&module.name, func, arity) {
+                Some(c) => c.code_ptr,
+                // Should not happen (just inserted), but be safe: retry next call.
+                None => return LeafJitOutcome::NotCompiled,
+            }
         };
         // Native leaf: runs DIRECTLY over the caller's `x_regs` (args already at
         // [0..arity]); shims allocate into the running process's thread-local
         // arena; the result is `x_regs[0]` (also returned).
-        Some(execute_jit(
+        LeafJitOutcome::Ran(execute_jit(
             code_ptr,
             func.clone(),
             arity,

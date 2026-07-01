@@ -1765,13 +1765,17 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     // must be None (the gate delays compilation); within a small bound the hook
     // must start returning the JIT'd result.
     assert!(
-        jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif)
-            .is_none(),
-        "the hotness gate must not compile a cold leaf on its first call"
+        matches!(
+            jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif),
+            dreamvm_interp::LeafJitOutcome::NotCompiled
+        ),
+        "the hotness gate must not compile a cold leaf on its first call (NotCompiled)"
     );
     let mut hot_result = None;
     for _ in 0..64 {
-        if let Some(r) = jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif) {
+        if let dreamvm_interp::LeafJitOutcome::Ran(r) =
+            jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif)
+        {
             hot_result = Some(r);
             break;
         }
@@ -1815,10 +1819,25 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
         caller_instrs,
         caller_offsets,
     );
+    // A non-leaf is NotCompiled (cold) until the hotness gate trips, THEN
+    // compilation fails and it is declined as InterpreterOnly (permanent) -- the
+    // signal the interpreter caches to stop re-asking. It must NEVER run natively.
+    let mut became_interp_only = false;
+    for _ in 0..64 {
+        match jit.try_call(&caller_module, &caller, 0, &mut x_regs, &bif) {
+            dreamvm_interp::LeafJitOutcome::Ran(_) => {
+                panic!("a non-leaf must never run natively")
+            }
+            dreamvm_interp::LeafJitOutcome::InterpreterOnly => {
+                became_interp_only = true;
+                break;
+            }
+            dreamvm_interp::LeafJitOutcome::NotCompiled => {} // cold: past the gate
+        }
+    }
     assert!(
-        jit.try_call(&caller_module, &caller, 0, &mut x_regs, &bif)
-            .is_none(),
-        "a non-leaf must be declined (None) so the interpreter runs it"
+        became_interp_only,
+        "a hot non-leaf must be declined as InterpreterOnly so the caller stops re-asking"
     );
 }
 
