@@ -250,9 +250,12 @@ co-load starvation is gone by construction). Remaining work lives in
 - [ ] Follow-on (CI hygiene, not the gate): an acceptance-tier N>1 WS-serving
       test so "0 errors at `+S32`" is CI-asserted, not just documented.
 
-The parallel-scaling (R6) finding is the v0.7 [[scheduler-decoupled-delivery]] +
-[[scheduler-socket-pin]] program (a headline, similar urgency to the JIT per ADR
-0023) -- seeded in `docs/perf/experiments/`, not a v0.6 question.
+The parallel-scaling (R6) program: the [[scheduler-decoupled-delivery]] half
+LANDED (2026-07-01) -- steal-on-idle migration is now DEFAULT ON, compute-parallel
+work scales (flat +S -> 2.3x at +S4). What REMAINS is the SERVING half,
+[[scheduler-socket-pin]] (connection handlers are socket-pinned so serving does not
+yet core-scale) + steal cadence tuning (+S8 regresses). See `docs/perf/status.md`
++ `branches.md`.
 
 ## Substrate / scheduler readiness
 
