@@ -4,12 +4,19 @@
   so cross-table process migration is per-sender-FIFO-safe by construction and
   steal-on-idle can be turned back ON.
 - **Branch**: `perf/decoupled-delivery` (open; ADR 0022 ACCEPTED 2026-06-30)
-- **Status**: BUILD STARTED. Sub-chunk 1 (the `Inbox` outer/inner split, the
-  FIFO-sensitive core / plan Q1) is implemented + proven in ISOLATION on the
-  branch -- NOT yet wired into the send path. ADR 0022 *Accepted*; full plan in
-  `docs/design/decoupled-delivery-plan.md` (~3-6 days, ~800-1200 lines net,
-  ~70% confidence). The placement-only bridge (`steal_enabled` default OFF)
-  already landed and holds correctness in the interim.
+- **Status**: BUILD UNDERWAY. Sub-chunks 1 (Inbox outer/inner split, loom-proven),
+  2 (`InboxDirectory`), 3-part-A (directory population, write-only) and
+  **3-part-B.1 (consumer-side `ingest` wiring)** all LANDED on the branch. The
+  send path is fully mapped (2026-07-01) and the reroute design is resolved -- see
+  "Part B design (resolved 2026-07-01)" below. **Remaining: Part B.2 (the
+  FIFO-critical reroute: producer-stage the delivery family + the `Wake(pid)`
+  hint transport + `io_reply`-at-ingest), then sub-chunks 4-7.** Part B.2 is
+  environment-fragile (touches the reserved scheduler/process files, needs a
+  multi-daemon quiet-host validation) and is the last hard commit. ADR 0022
+  *Accepted*; full plan in `docs/design/decoupled-delivery-plan.md` (~3-6 days,
+  ~800-1200 lines net, ~70% confidence). The placement-only bridge
+  (`steal_enabled` default OFF) already landed and holds correctness in the
+  interim.
 
 ## Current state -- why stealing is OFF (the flat-+S serialization root)
 
@@ -87,14 +94,34 @@ prerequisite enabler for it.
      IS the resident process's own producer (`Arc::ptr_eq`) + staging through it
      reaches the live inbox after `ingest`; the +S1 no-directory path is a no-op.
      Full crate 175/0 + clippy green.
-   - **Part B (the FIFO-critical reroute) NEXT.** Reroute the cross-scheduler send
-     arm (`table.rs:2119`, `drain.rs:944-1112`): resolve the receiver's producer
-     via the directory + stage DIRECTLY into it + poke via the existing
-     `wake_home`; delete the FIFO-sensitive Send/signal arms from the
-     per-scheduler-inbox drain. This changes LIVE N>1 delivery; its correctness is
-     a multi-daemon TIMING property (per-sender FIFO across migration), so it is
-     gated on the mnesia contended-txn reproducer (S=2,4) + the acceptance suite +
-     criterion -- a unit test cannot catch a cross-scheduler FIFO race.
+   - **Part B split into B.1 (consumer ingest) + B.2 (the reroute), after the
+     send path was fully mapped 2026-07-01.** Mapping the path surfaced three
+     design points the "one hard commit" framing under-specified; see the
+     "Part B design (resolved 2026-07-01)" section below. B.1 is landed; B.2 is
+     the FIFO-critical, multi-daemon-gated change.
+   - **Part B.1 (consumer-side ingest) DONE 2026-07-01.** Nothing consumed the
+     staged buffer yet -- `Inbox::ingest` had NO production call site, so a staged
+     entry was invisible. Wired it at the top of `drain_signals` (dreamvm-interp),
+     the universal pre-observation hook every receive scan (`op_loop_rec`) and
+     every reduction-boundary drain funnels through: one ingest there folds
+     cross-scheduler arrivals (messages AND signals -- the `Inbox` is unified) in
+     true arrival order before the process observes either. + an `InboxProducer`
+     `staged_len` `AtomicUsize` guard (maintained under the lock, read lock-free)
+     so a nothing-staged ingest is one relaxed atomic load, not a lock (the ADR's
+     "empty ingest is the only N=1 cost, must not regress" guard, mirroring
+     `InboxDirectory::len`). N=1 byte-identical; proven by an interp test staging a
+     `Link` through the producer and asserting the receive-after drain ingests +
+     applies it. dreamvm-process 175/0, dreamvm-interp 425/0.
+   - **Part B.2 (the FIFO-critical reroute) NEXT.** Reroute the cross-scheduler
+     DELIVERY signals (`table.rs:2116` `deliver_to_local_pid_routed`,
+     `drain.rs:929-1112` `apply_local_cross_sched_signal`): resolve the receiver's
+     producer via the directory + stage DIRECTLY into it, and replace the
+     message-carrying `CrossSchedSignal` with a lightweight `Wake(pid)` hint on the
+     current-home per-scheduler inbox (see the design below). This changes LIVE N>1
+     delivery; its correctness is a multi-daemon TIMING property (per-sender FIFO
+     across migration), so it is gated on the mnesia contended-txn reproducer
+     (S=2,4) + the acceptance suite + criterion -- a unit test cannot catch a
+     cross-scheduler FIFO race.
 4. **(M, mostly deletion)** strip the second delivery path (forward-on-miss
    `drain.rs:819-849`, `pending_migration_arrivals`, override-publish-for-delivery).
 5. **(S)** two semantic touches: `Demonitor` -> queued `Signal::Demonitor`;
@@ -103,6 +130,101 @@ prerequisite enabler for it.
    concurrent enqueue + the save_ptr/signal-fold invariant; harness #6 simplifies.
 7. **(S)** flip + measure: re-enable `steal_enabled` on the daemon compute path;
    criterion A/B.
+
+## Part B design (resolved 2026-07-01)
+
+Mapping the live send path (`table.rs` `deliver_to_local_pid_routed` /
+`send_with_token`, `drain.rs` `apply_local_cross_sched_signal`) resolved the
+shape of the reroute. Four load-bearing decisions:
+
+### 1. Delivery vs wakeup are two mechanisms, not one
+
+The per-scheduler MPSC inbox does two jobs today, welded together: it carries
+the message/signal PAYLOAD (ordering) AND it is how a parked target becomes
+runnable (the drain does `push_signal` + `pending_wakeups.push(pid)`). ADR 0022
+splits them:
+
+- **Delivery (ordered, migration-stable):** stage the message/signal DIRECTLY
+  into the receiver's `Arc<InboxProducer>` via the directory. One ordered queue,
+  one consumer -> per-sender FIFO by construction, regardless of migration.
+- **Wakeup (unordered hint):** the sender still cannot reach the target's
+  `pending_wakeups` (it is the owning scheduler's `&mut` state). So the
+  per-scheduler inbox SURVIVES, carrying only a lightweight `Wake(pid)` hint (ADR
+  0022 decision 5: "the inbox survives as a wakeup transport"). The owning
+  scheduler drains a `Wake(pid)`, and for a resident target does `ingest()` +
+  `pending_wakeups.push(pid)`. A `Wake` hint is **order-independent** -- it says
+  only "this pid may have new inbox entries," which is idempotent -- so it is
+  FIFO-safe even when it races migration or arrives stale, UNLIKE today's
+  message-carrying forward-on-miss. A lost/late `Wake` is a liveness bug (the
+  target wakes late), recovered by the next reduction-boundary ingest and by
+  `install_migrated` ingesting on arrival; it can never reorder messages.
+
+This is why the reroute is FIFO-safe where the current transport is not: the
+only thing that can now race migration is a wakeup HINT, and hint order does not
+matter.
+
+### 2. The DELIVERY family reroutes; the COORDINATION family stays
+
+`CrossSchedSignal` mixes two kinds. Only the first reroutes through the producer:
+
+- **Delivery (-> producer):** `Send` (`stage_message`) and the per-process
+  signal deliveries `Link`/`Unlink`/`UnlinkAck`/`Monitor`/`Demonitor`/
+  `MonitorDown`/`Exit`/`GroupLeader` (`stage_signal`). These all reduce to "push
+  into the target process's `Inbox`" today, so they are exactly what the producer
+  is for. Message-vs-signal arrival order is why they must all move TOGETHER (a
+  same-sender `P ! msg` then `exit(P, R)` must not split across two transports).
+- **Coordination (stays on the per-scheduler inbox):** `IntrospectRequest`/
+  `IntrospectReply` (process_info -- needs the owning scheduler to read/park
+  against the live `Process`), `CheckProcessCode`, and `MigrateRequest`/`Migrate`
+  (the placement protocol itself). These act on the scheduler/table, not a
+  process inbox, and are not ordered against a process's message stream, so they
+  keep their current path unchanged.
+
+### 3. Owning-scheduler-only logic moves to the consumer side
+
+Three things the drain does today run on the OWNING scheduler because pushes used
+to happen there. Two can be pre-computed by the sender; one must move to ingest:
+
+- **Exit reason `Term -> ExitReason`** (`term_to_exit_reason_sched`): pure ->
+  the sender converts before `stage_signal(Signal::Exit{..})`.
+- **Dead-target detection** (`Monitor` on an absent pid -> immediate `noproc`
+  DOWN): becomes the **directory-absence liveness oracle** (folds in sub-chunk
+  5). `directory.get(target) == None` means the target is dead ANYWHERE in the
+  cluster of schedulers (the directory holds every live process), so the sender
+  detects it directly and routes the `noproc` DOWN to the watcher -- strictly
+  simpler than today's "route to the target's home and have it detect absence."
+- **The `io_reply` intercept** (`send_with_token`, `table.rs:3306`): CANNOT be
+  sender-side -- it touches the target's `proc.io_reply_waiters` AND table state
+  (`self.demonitor`, `self.pending_dist_demonitors`). It moves to **ingest time
+  on the owning scheduler**: when the owning scheduler ingests a staged
+  `{io_reply, Ref, Reply}` message, it runs the intercept against the resident
+  proc + table. This is its natural home -- it is a receiver-side concern that
+  only ran at send-time because sends used to be applied by the owning
+  scheduler's drain. Same-scheduler (resident-target) sends keep the direct
+  `send_with_token` push with the inline intercept UNCHANGED (the N=1 path); only
+  the cross-scheduler stage defers the intercept to ingest.
+
+### 4. Consumer ingest choke point (LANDED, B.1)
+
+`drain_signals` is the single pre-observation hook. Ingest there folds staged
+messages+signals before every receive scan and every reduction-boundary signal
+drain. Done in B.1.
+
+### B.2 sub-steps (each validated as far as it allows; the reroute itself needs
+the multi-daemon gate)
+
+- **B.2a** Introduce the `Wake(pid)` `CrossSchedSignal` variant + its drain arm
+  (`ingest` resident target + `pending_wakeups`); forward-on-miss for a `Wake`
+  becomes a trivial re-poke (order-free). Unit-testable.
+- **B.2b** Reroute `Send` in `deliver_to_local_pid_routed`: cross-scheduler ->
+  `directory.get(target)?.stage_message` + `Wake(pid)` hint + `wake_home`.
+  Directory-absence = dead -> drop (OTP dead-pid no-op).
+- **B.2c** Move the `io_reply` intercept to ingest time on the owning scheduler.
+- **B.2d** Reroute the signal-delivery family (Link..GroupLeader) through
+  `stage_signal`, with the sender-side Exit-reason conversion + the Monitor
+  dead-target directory oracle.
+- **B.2e** MULTI-DAEMON GATE: mnesia contended-txn reproducer un-ignored, green
+  at S=2 AND S=4; acceptance suite; criterion A/B (N=1 send-path no-regress).
 
 ## Attribution target
 
