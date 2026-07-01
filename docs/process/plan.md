@@ -71,10 +71,14 @@ current state is:
   Measured (`arith_jit`, `unsafe-jit`): straight-line fixnum-add leaf raw ratio
   7.2x -> **10.5x**; `gc_stress:run/2` self-tail loop **2.35x** faster than interp
   (up from S3b's shim-based ~28%). 47/47 jit differential + 634/0 workspace green.
-  **Tier-2 increment 2 also landed (#34)**: the `IsLt`/`IsGe` comparison GUARDS
+  **Tier-2 increments 2 + 3 also landed**: (2, #34) `IsLt`/`IsGe` comparison GUARDS
   specialize to an inline signed `icmp` (both fixnum, else deopt) -- **~13x** on the
-  `cmp_chain` bench. `perf/jit-tier2-core` merged + deleted -- NO unmerged perf
-  branches now. `experiments/jit-tier2.md` "Increment 1"/"Increment 2".
+  `cmp_chain` bench; (3) `erlang:*` joins the arithmetic fast path (`imul` +
+  `smulhi` overflow detection -> deopt to the interp bignum on i64 overflow), taking
+  the `gc_stress:run/2` loop from 2.35x to **6.0x** (all three per-iteration
+  arithmetic ops native). The Tier-2 arithmetic surface is now COMPLETE (add/sub/mul;
+  div/rem correctly stay shim -- 0-divisor raise). NO unmerged perf branches.
+  `experiments/jit-tier2.md` "Increment 1/2/3".
 - **R6 SERVING HALF: the socket-pin relax LANDED + MERGED (task #32 done).**
   `holds_scheduler_bound_io` now pins ONLY port owners (OTP `ERTS_RUNQ_BOUND_FLAG`);
   the inet/UDP/TLS arms are gone, so connection handlers redistribute across
@@ -89,11 +93,13 @@ current state is:
 - **REMAINING v0.7 perf work.** #31 R6 steal cadence (+S8 compute regression --
   root-cause needs a profiling env the box lacks; the wall-clock A/Bs need a CLEAN
   env, so DEFERRED to a fresh/CI session, `investigate-later.md`); #33 S3b
-  increments 2+ (mutual/general recursion via the S3d native-call stack,
-  loop-carried Y, iter_cost parity); Tier-2 increments 3+ (in-range `Mul` with an
-  i64-overflow check, the `<`/`>` BIF form `X = A < B`, the cross-op unboxed
-  lattice across the S3b backedge). See `docs/perf/branches.md` + `status.md` +
-  tasks #31/#33.
+  increments 2+ -- **XL structural, the JIT correctness cliff** (mutual/general
+  recursion needs the S3d native-call stack + a deopt side-table + interp
+  trampoline; a missed GC root is a UAF, high blast radius -- a focused session,
+  not a rushed add); and minor Tier-2 refinements deferred on a value/cost basis
+  (the `<`/`>` BIF form `X = A < B` -- rare in hot code, adds unsafe surface; the
+  cross-op unboxed lattice across the S3b backedge -- flush-before-yield, deferred
+  by design). See `docs/perf/branches.md` + `status.md` + tasks #31/#33.
 
 ---
 
