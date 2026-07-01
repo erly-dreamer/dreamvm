@@ -290,6 +290,25 @@ under live migration on a quiet host. The parked partial-fix ideas (ingest-befor
 local-push, folded into `send_with_token`) are recorded here, not in code -- the
 full single-delivery-point rework supersedes them.
 
+**CONFIRM the residual mechanism BEFORE the broad refactor (2026-07-01).** Two
+message-path ingest-before-push attempts (at `deliver_to_local_pid_routed`, then
+inside `send_with_token` itself) BOTH failed to move the wedge -- so the MESSAGE
+dual-path is empirically ruled out as the (sole) cause. The residual is therefore
+the SIGNAL dual-path OR a deeper migration bug, and that is NOT yet confirmed. The
+B.3 signal refactor is broad (the local signal-delivery sites hold a `&mut Process`
+borrow and must restructure to ingest before `get_mut`, across the link/unlink/
+monitor/exit BIFs), so DO NOT do it blind. First INSTRUMENT: add `staged` vs
+`ingested` counters (per-process or global) to distinguish message-LOSS (stuck in a
+producer -> wakeup/consumer bug) from REORDER (protocol corruption), and/or a blunt
+one-shot experiment (ingest before every local `push_signal` site) to see if signals
+move the number. Earlier `DBG_WAKE` data: non-resident Wakes fired 0-2x/run and did
+NOT correlate with the 8-14 wedged transactions, and one run had `workers_done|0`
+(total deadlock) with ZERO non-resident Wakes -- consistent with a REORDER
+cascading on the single contended key, not a wakeup loss. Confirm this reading with
+the counters before committing to the signal refactor. The point-4 single-path
+invariant (ADR 0022 Refinement) is still the target; the instrumentation just tells
+us which path is leaking.
+
 ## Attribution target
 
 App-latency rig at +S{1,4,32}, throughput-scaling curve. **Primary signal: a

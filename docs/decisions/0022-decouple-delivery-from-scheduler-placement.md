@@ -83,6 +83,44 @@ This is the OTP-faithful shape (a process owns its message queue; scheduling is
 separate) and makes work-stealing migration trivially correct -- a stolen process
 can be moved freely with zero protocol risk.
 
+### Refinement (2026-07-01, from the B.2 -> B.3 implementation)
+
+The B.2 build honoured points 1-3 (the producer, the directory, cross-scheduler
+staging + a `Wake` hint) but SILENTLY DEVIATED from point 4's "no second delivery
+path": it kept the pre-existing SAME-scheduler direct-push (`send_with_token` /
+local `push_signal`) as a fast path, so at N>1 there were TWO delivery paths --
+producer (cross-scheduler) and direct-push (same-scheduler). That reorders a
+sender's stream when the sender or target migrates so a formerly-cross-scheduler
+pair becomes co-resident mid-stream: the newer delivery direct-pushes while the
+older one still sits un-ingested in the producer, and the next `ingest` folds the
+older behind the newer. Flipping steal on with B.2 wedged the mnesia contended-txn
+reproducer for exactly this reason. So point 4 is not merely aspirational -- it is
+CORRECTNESS-CRITICAL, and it applies to same-scheduler sends too. B.3 restores it.
+
+The implementation subtleties this surfaced (the ADR's "trivially correct / by
+construction" undersold them; recorded here so B.3 is built with eyes open):
+
+- **Same-scheduler sends still go through the producer -- but ingest
+  SYNCHRONOUSLY.** A resident-target send stages into the producer then, because
+  the sender IS the owning scheduler, ingests in-line (fold the producer into the
+  deque before returning). One ordered queue, immediate visibility preserved. This
+  is the concrete meaning of "no second delivery path" for the local case; it is
+  NOT "everything pays a slot of latency."
+- **The io_reply intercept forces the ingest to be TABLE-level, not a clean
+  Inbox-level structural fix.** A cross-scheduler `{io_reply, Ref, Reply}` message
+  must fill its `io_reply_waiters` trap slot (needs `&mut` table state), so the
+  producer fold that runs it has to live on `ProcessTable`, and every local push
+  (message AND signal) must route through that table-level ingest-before-push. The
+  local signal-delivery sites (link/unlink/monitor/exit BIFs) hold a `&mut Process`
+  borrow and so need restructuring to ingest before the `get_mut`.
+- **Wakeup windows are real.** The `Wake` hint must reach the target's CURRENT
+  home; the directory carries `pid -> (home, producer)` published synchronously at
+  spawn/migration, and `install_migration` ingests the producer on arrival to close
+  the in-flight-window (the message is safe in the stable producer either way).
+
+None of this changes the decision; it sharpens "how." The point-4 single-path
+invariant stands and is the thing B.3 must actually deliver.
+
 ## Consequences -- size + risk
 
 Bounded substrate change, NOT multi-quarter:
