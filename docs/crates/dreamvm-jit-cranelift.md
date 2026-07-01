@@ -95,11 +95,34 @@ at Tier 1. Benchmark comparison deferred until `unsafe-jit` is enabled
 in CI with evidence. The compilation path (Cranelift IR generation) is
 exercised and correct without the feature gate.
 
+### v0.7 S3a: non-tail `Call` inlining (landed, behind `unsafe-jit`)
+
+`compile_one` no longer rejects every `Call`. A call-bearing HEAD now compiles
+by INLINING the transitive closure of its inlinable local callees into ONE
+native region (S3a inter-function inlining, `docs/perf/experiments/jit-s3-inter-function-inlining.md`).
+The per-instruction loop is the re-entrant `emit_instrs`, which recurses at a
+`Call { label }` (resolved via a per-module `label -> FunctionIr` reverse map),
+namespaces label blocks by inline-instance id, and turns an inlined callee's
+`Return` into a `jump` to the caller's continuation block. Region formation is
+gated by `region_inlinable` (cycle guard against self/mutual recursion, an
+`S3_INLINE_BUDGET` instruction cap, whole-region rejection on any non-inlinable
+op -- no partial regions). Register-transparent: no shim changes (Y-registers
+are top-relative, so a callee's `Allocate`/`Deallocate` nest above the caller's
+frame). Deopt stays whole-region re-run-from-args (S3a keeps the region pure).
+`CallOnly` (tail) and `CallExt` (cross-module) remain deferred. **Measured
+result: a NULL against the ADR-0009 20% gate** -- the region time is flat in K
+while interp is linear, but the head's own per-entry seam re-entry dominates, so
+S3a crosses interp only around K~=8 at break-even (see the design doc's "S3a
+landing + measured result"). Re-sequences the win toward S3d (native JIT->JIT
+call, so the head is not a seam entry). `unsafe-jit` stays CI-off.
+
 ### Deferred from v0.4 scope
 
-- **`Call`/`CallOnly` support at Tier 1.** Requires a call-stack frame
-  mechanism and ABI for JIT->JIT and JIT->interpreter calls. Defers
-  to Tier 2 or a dedicated v0.4 follow-on pass.
+- **`CallOnly` (tail) + `CallExt` (cross-module) inlining.** S3a covers non-tail
+  local `Call` only; tail and cross-module calls defer to a later S3 sub-chunk.
+- **JIT->JIT / JIT->interpreter call ABI (S3d/S3c).** A call-stack frame
+  mechanism for recursive/oversized callees and side-effecting trampolines.
+  S3d is the sequenced next step after the S3a null result.
 - **`unsafe-jit` CI enablement.** Requires criterion benchmark evidence
   (>=20% improvement on a realistic workload) per ADR 0009. Benchmark
   infrastructure is in place; evidence collection lands with Tier 2. v0.7.

@@ -10,8 +10,11 @@
   replaced.
 - **Branch**: `perf/jit-tier2` (S3a-S3e sub-chunks stack off it; nothing merges
   to main until a live A/B clears ADR-0009's >=20% on a realistic workload).
-- **Status**: DESIGN (this doc). No code. Sequenced after the [[jit-tier2]]
-  live A/B verdict promoted S3 from "remaining" to "the thing that delivers."
+- **Status**: **S3a LANDED (behind `unsafe-jit`, compilation always-on)**;
+  S3b-S3e remain DESIGN. Sequenced after the [[jit-tier2]] live A/B verdict
+  promoted S3 from "remaining" to "the thing that delivers." The S3a A/B is a
+  measured NULL result against ADR-0009's 20% bar -- see "S3a landing +
+  measured result" at the end of this doc. It re-sequences the win toward S3d.
 - **Depends on / consumes**: [[jit-tier2]] (S0-S7 leaf surface + the live-path
   verdict), [[dispatch-levers]] (why the interpreter side is exhausted),
   ADR 0009 (unsafe feature-gate + >=20% criterion), ADR 0017/0018 (the trigger
@@ -420,3 +423,88 @@ evidence on a realistic workload (the K-swept region bench), per ADR 0009 s5.
   `stamp_caller_return_module`, `lib.rs:11841`) across a multi-level inline chain.
   Needs a spike against the real `op_return` path, not resolvable by reading
   alone.
+
+## S3a landing + measured result (2026-07-01)
+
+**What landed** (`perf/jit-tier2`, `crates/dreamvm-jit-cranelift/src/compiler.rs`):
+the four change points, exactly as specified in section 7, plus one
+generalisation.
+
+1. **Region pre-scan** -- `region_inlinable` replaces the "reject any `Call`"
+   pre-scan. It walks the region and rejects whole if a non-inlinable op remains
+   (unknown-label `Call`, recursive `Call` caught by the cycle guard, over-budget,
+   or any `unsupported_name` op). The head stays interpreter-only on rejection;
+   no partial regions.
+2. **Label namespace** -- `State.label_blocks` re-keyed `(inline_instance_id,
+   label_n)`; `label_or_deopt` and the select-dispatch chains thread the current
+   instance id. A callee spliced twice gets disjoint blocks.
+3. **`Return`** -- carries `Option<continuation_block>`: `None` for the head
+   (real `return_`), `Some` for an inlined body (`jump` to the caller's post-call
+   continuation).
+4. **Re-entrant `emit_instrs`** -- the per-instruction loop is now a free fn that
+   recurses at a `Call`: resolve the callee via a per-module `label -> FunctionIr`
+   reverse map, open a fresh continuation block + inline-instance id, recurse on
+   the callee slice, then `switch_to_block(cont)` and continue.
+
+**Generalisation vs the doc's "(a) JIT-able leaf".** The predicate is the
+RECURSIVE region form: a callee may itself contain inlinable `Call`s (bounded by
+the cycle guard + `S3_INLINE_BUDGET = 256`), not only strict no-`Call` leaves.
+This is what makes the nested `outer -> mid -> inner` case work and is exactly
+what change-point 4's recursion implies; the "JIT-able leaf" wording was the
+single-level special case. `CallOnly` (tail) and `CallExt` (cross-module) stay
+`unsupported_name`-rejected -- tail-call and cross-module inlining defer to a
+later sub-chunk (op_call only, as specified).
+
+**Zero shim changes / register-transparency confirmed.** Y-registers are
+addressed relative to the top of the shared Y-stack (`shim.rs` `y_write`:
+`slot = y_len - 1 - idx`), so an inlined callee's `Allocate`/`Deallocate` nest
+ABOVE the caller's frame exactly like the interpreter's stack discipline -- the
+caller's live Y slots survive the inlined call untouched. The
+`s3a_inline_preserves_caller_y_frame` equivalence test pins this (an
+absolute-addressing bug would clobber the head's Y0 and diverge).
+
+**Correctness (the spine).** Six `tests/equivalence.rs` cases, green both
+default and `--features unsafe-jit`: single-leaf inline; caller-Y-frame
+preservation across a callee that itself allocates; nested `outer->mid->inner`;
+whole-region deopt re-run-from-args (a `put_map_assoc` on a HamtMap deopts INSIDE
+the inlined callee -> the whole region re-runs from the head's saved args ->
+interp-identical); the cycle guard (a self-recursive head is rejected + stays
+correct via interp); whole-region rejection on a non-inlinable callee.
+
+**The A/B (K-swept region-vs-interp, `benches/s3a_region.rs`).** `driver/0`
+makes N=50 `op_call head/0`; `head/0` makes K `op_call leaf/2` (a 4-op add leaf);
+measured `call_function(driver)` interp vs JIT (median, per driver call, quiet
+host, 2026-07-01):
+
+```text
+K   interp     jit(region)   jit/interp
+1   41.2 us    100.6 us      2.44x SLOWER   (degenerate single-leaf Tier-1 regime)
+2   62.4 us     96.5 us      1.55x SLOWER
+4   76.6 us    101.9 us      1.33x SLOWER
+8  105.0 us     98.5 us      0.94x (6% faster)
+```
+
+**The honest verdict: S3a is directionally correct but does NOT clear ADR-0009's
+>=20% at realistic K -- a NULL result against the gate.** The region time is
+FLAT (~96-102 us across all K): folding K leaves into one region entry removes
+their per-call re-entry, so the cost is dominated by the head's OWN per-entry
+seam re-entry (~2 us x 50 entries), which does not grow with K. Interp is LINEAR
+in K. The two lines cross around K~=7; at K=8 the JIT is only ~6% faster (within
+run-to-run noise of break-even -- a repeat run had it 4% slower). At the design's
+"realistic K=3-4" the JIT is still 1.3-1.5x SLOWER. `unsafe-jit` is therefore
+STILL not CI-ready (the ADR-0009 s5 gate is unmet).
+
+**Why + the re-sequencing (this is the deliverable).** S3a moved the ceiling
+from "per leaf call" to "per HEAD call": the head is still entered through the
+seam once per `driver` call, paying the full ~2 us `execute_jit` setup (fresh
+256-slot `y_stack`, `call_stack` Box, cache/hotness lookups, `function_at_ip`
+scan, `JitFrame`/`ShimCtx` build). Amortising THAT is **S3d** -- fold the head's
+own caller in so the head is a native JIT->JIT call, not a seam entry (Model B,
+Q2). This is precisely the risk section flagged ("S3a may not clear 20% at
+realistic K ... the real win needs S3d"). Recommended next: S3d (native
+JIT->JIT call ABI to eliminate the per-head-call re-entry), NOT S3b/S3c -- the
+flat-region-vs-linear-interp shape proves the inlining mechanism works; the
+residual cost is entirely the seam boundary, which S3b (loops) and S3c
+(side-effects) do not touch. Secondary lever: shave the per-entry `execute_jit`
+setup itself (reuse the process `y_stack`/`call_stack` across entries instead of
+per-call allocation) -- a cheaper partial win that also helps every future tier.

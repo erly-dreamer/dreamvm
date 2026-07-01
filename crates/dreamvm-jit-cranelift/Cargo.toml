@@ -34,6 +34,12 @@ harness = false
 name = "live_jit"
 harness = false
 
+# S3a inter-function inlining: a hot head calling K leaves, region vs interp,
+# K swept. The ADR-0009 gate for whether inlining amortises the seam re-entry.
+[[bench]]
+name = "s3a_region"
+harness = false
+
 [features]
 # Enable actual JIT execution (unsafe: requires transmute for function pointer
 # and raw pointer operations). Off by default per ADR 0009. Enable for
