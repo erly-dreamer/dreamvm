@@ -290,24 +290,44 @@ under live migration on a quiet host. The parked partial-fix ideas (ingest-befor
 local-push, folded into `send_with_token`) are recorded here, not in code -- the
 full single-delivery-point rework supersedes them.
 
-**CONFIRM the residual mechanism BEFORE the broad refactor (2026-07-01).** Two
-message-path ingest-before-push attempts (at `deliver_to_local_pid_routed`, then
-inside `send_with_token` itself) BOTH failed to move the wedge -- so the MESSAGE
-dual-path is empirically ruled out as the (sole) cause. The residual is therefore
-the SIGNAL dual-path OR a deeper migration bug, and that is NOT yet confirmed. The
-B.3 signal refactor is broad (the local signal-delivery sites hold a `&mut Process`
-borrow and must restructure to ingest before `get_mut`, across the link/unlink/
-monitor/exit BIFs), so DO NOT do it blind. First INSTRUMENT: add `staged` vs
-`ingested` counters (per-process or global) to distinguish message-LOSS (stuck in a
-producer -> wakeup/consumer bug) from REORDER (protocol corruption), and/or a blunt
-one-shot experiment (ingest before every local `push_signal` site) to see if signals
-move the number. Earlier `DBG_WAKE` data: non-resident Wakes fired 0-2x/run and did
-NOT correlate with the 8-14 wedged transactions, and one run had `workers_done|0`
-(total deadlock) with ZERO non-resident Wakes -- consistent with a REORDER
-cascading on the single contended key, not a wakeup loss. Confirm this reading with
-the counters before committing to the signal refactor. The point-4 single-path
-invariant (ADR 0022 Refinement) is still the target; the instrumentation just tells
-us which path is leaking.
+**INSTRUMENTED FINDINGS (2026-07-01) -- message LOSS is ruled out; it is a REORDER
+or a MIGRATION-STATE bug, NOT delivery loss.** Four experiments, all reverted (the
+branch stays at the clean B.2 state):
+
+1. **Message dual-path ingest-before-push** at `deliver_to_local_pid_routed`, then
+   folded inside `send_with_token` itself (with a `deliver_or_intercept` extraction
+   to break the ingest recursion). Neither moved the wedge (still 27-40/40).
+2. **Signal ingest-before-push** at the exit / monitor-DOWN local-delivery sites
+   (`exit_process`, the cascades a completing transaction worker triggers). No
+   effect (26-35/40).
+3. **DBG_WAKE probe** (non-resident Wake on the drain arm): fired 0-2x/run,
+   UNCORRELATED with the 8-14 wedged transactions; one run wedged 0/40 with ZERO
+   non-resident Wakes.
+4. **DBG_MSGCOUNT** -- global cross-scheduler `staged` vs `ingested` message
+   counters. DEFINITIVE: `staged == ingested` in EVERY run (517=517, 571=571,
+   675=675). **Every cross-scheduler message that is staged IS ingested -- there
+   is no message loss / stranding.**
+
+So the delivery MECHANISM is sound (no loss, no stuck producers). The wedge is
+therefore one of: (a) a message REORDER that the ingest-before-push did not catch
+(a path not covered, or an ordering mnesia relies on that is NOT plain per-sender
+FIFO); (b) a SIGNAL reorder in a path other than exit/DOWN (Link/Unlink/Monitor);
+or MOST LIKELY (c) a **migration STATE-corruption bug** -- something in the M1-M5
+pack/install handoff (Task registers / call stack / IP / fcalls / Process flags)
+that corrupts a transaction mid-flight, exposed only now that steal-on actually
+migrates. (c) is newly plausible because delivery loss -- the thing ADR 0022's
+2026-06-29 root-cause named -- is now RULED OUT, yet the wedge persists.
+
+**Next-session plan (focused, multi-daemon):** do NOT do the broad B.3 signal
+refactor blind. First DISCRIMINATE (a/b) vs (c): (i) add PER-SENDER sequence
+numbers to the reproducer's messages (or an in-VM per-pair seqno assert) to
+confirm/refute a reorder directly; (ii) if no reorder, audit the migration handoff
+for state corruption (a differential of the migrated `Task`/`Process` records vs
+pre-migration, or a migration-stress unit test that round-trips a mid-computation
+process and checks register/stack integrity). The point-4 single-path invariant
+(ADR 0022 Refinement) is still worth landing for correctness, but it is NOT
+confirmed to be the wedge fix -- the instrumentation says the leak is not delivery
+loss, so chase reorder-vs-migration-state FIRST.
 
 ## Attribution target
 
