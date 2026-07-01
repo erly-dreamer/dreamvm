@@ -440,6 +440,16 @@ pub struct FunClosure {
 /// Float(_)` is always false; `Ref`/`Pid`/`Port` equality is `cmp() ==
 /// Equal`. Within the number rank an `Int`/`Float` numeric tie orders
 /// `Int < Float` (DREAM's sound-Rust-`Ord` tie-break, consistent with `Eq`).
+///
+/// ## Layout contract (`#[repr(transparent)]`)
+///
+/// `Term` is guaranteed to have the same size, alignment, and ABI as its inner
+/// `u64` tagged word. The Tier-2 JIT (`dreamvm-jit-cranelift`) relies on this:
+/// it loads an operand's tagged word directly out of the X-register slab with a
+/// native `load.i64` at an 8-byte stride (bypassing the shim) to test the fixnum
+/// tag and extract the value. `#[repr(transparent)]` makes that a language
+/// guarantee rather than an incidental property of a single-field newtype.
+#[repr(transparent)]
 pub struct Term(u64);
 
 // ---------------------------------------------------------------------------
