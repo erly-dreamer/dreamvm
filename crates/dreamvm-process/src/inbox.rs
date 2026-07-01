@@ -47,6 +47,7 @@
 //! from the two-container version. See the module-level audit in the design doc.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_term::Term;
@@ -117,6 +118,14 @@ pub struct InboxProducer {
     /// Newly-arrived entries awaiting the consumer's next [`Inbox::ingest`], in
     /// producer-arrival (lock-acquisition) order.
     staged: Mutex<Vec<InboxEntry>>,
+    /// Count of staged entries, maintained UNDER `staged`'s lock and read
+    /// lock-free by [`Self::take_staged`] so the nothing-staged path (every
+    /// ingest at `+S 1`, and every ingest of a process no sibling is sending to)
+    /// is a single relaxed atomic load, never a lock. This is the ADR-0022 "the
+    /// new `ingest()` of an empty Vec is the only N=1 cost -- must not regress"
+    /// guard, and it mirrors [`crate::inbox_directory::InboxDirectory::len`]'s
+    /// `is_empty` fast path exactly.
+    staged_len: AtomicUsize,
 }
 
 impl InboxProducer {
@@ -124,6 +133,7 @@ impl InboxProducer {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             staged: Mutex::new(Vec::new()),
+            staged_len: AtomicUsize::new(0),
         })
     }
 
@@ -131,30 +141,41 @@ impl InboxProducer {
     /// producers is the lock-acquisition order (the `Mutex` serialises them),
     /// which is the order [`Inbox::ingest`] folds them into the inner deque.
     pub fn stage_message(&self, term: Term, token: Option<Box<SeqTraceToken>>) {
-        self.staged
-            .lock()
-            .expect("inbox producer poisoned")
-            .push(InboxEntry::Message { term, token });
+        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        guard.push(InboxEntry::Message { term, token });
+        // Published under the lock so a lock-free `take_staged` reader that
+        // observes a non-zero count is guaranteed to see the entry once it
+        // acquires the lock.
+        self.staged_len.store(guard.len(), Ordering::Release);
     }
 
     /// Stage a signal for the owning process. High-priority routing (a direct
     /// kill preempting) is applied by [`Inbox::ingest`] via [`Inbox::push_signal`]
     /// at fold time, so it is identical to a directly-pushed signal.
     pub fn stage_signal(&self, signal: Signal) {
-        self.staged
-            .lock()
-            .expect("inbox producer poisoned")
-            .push(InboxEntry::Signal(Box::new(signal)));
+        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        guard.push(InboxEntry::Signal(Box::new(signal)));
+        self.staged_len.store(guard.len(), Ordering::Release);
     }
 
     /// Take the whole staged buffer (FIFO), leaving it empty. Consumer-side,
     /// called by [`Inbox::ingest`]. The lock is held only for the `mem::take`;
     /// routing then runs lock-free on the returned `Vec` -- the single-lock shape
     /// the loom-proven prototype (`dreamvm_resources::decoupled_inbox`) models.
-    /// On the empty (N=1 hot) path the take swaps in a fresh `Vec::new()` (which
-    /// does not allocate), so an empty ingest is just one lock + a header swap.
+    ///
+    /// The nothing-staged fast path (the overwhelming majority of ingests: every
+    /// one at `+S 1`, and every one for a process no sibling happens to be
+    /// sending to right now) reads `staged_len` and returns an empty, un-allocated
+    /// `Vec` WITHOUT taking the lock -- so an empty ingest costs one relaxed
+    /// atomic load, not a lock acquisition. A stager publishes the count under the
+    /// lock (Release) after pushing, so a reader that sees a non-zero count and
+    /// then locks is guaranteed to observe the staged entry.
     fn take_staged(&self) -> Vec<InboxEntry> {
+        if self.staged_len.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        self.staged_len.store(0, Ordering::Release);
         std::mem::take(&mut *guard)
     }
 }

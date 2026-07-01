@@ -21178,6 +21178,21 @@ fn drain_signals(
     ctx: &mut ProcessBifCtx<'_>,
     caller_erl_pid: &erly_symbols::Pid,
 ) -> Result<(), InterpError> {
+    // Fold any cross-scheduler arrivals staged into this process's `InboxProducer`
+    // into its arrival-ordered inner deque BEFORE it observes either its signals
+    // (the loop below) or its messages (the caller's `peek_current`, which runs
+    // after this returns). This is the ADR-0022 consumer end of decoupled
+    // delivery: a sender on a sibling scheduler stages directly into the
+    // migration-stable producer (one ordered queue), and the owning scheduler --
+    // the single consumer -- ingests here, at the universal pre-observation hook
+    // every receive scan and every reduction-boundary drain funnels through.
+    // `ingest` folds messages AND signals (the `Inbox` is unified), so this one
+    // call makes both visible in true arrival order. At `+S 1` the producer is
+    // never written, so `ingest` is a single relaxed atomic load (see
+    // `InboxProducer::take_staged`) -- byte-identical to the pre-split path.
+    if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+        proc.inbox.ingest();
+    }
     loop {
         // Acquire the next signal to drain: a high-priority kill first (it
         // preempts and is NOT part of the arrival-ordered deque, so it carries
@@ -32461,6 +32476,52 @@ mod tests {
         assert!(
             proc.links.contains(sender.inner()),
             "Link signal must be applied during the drain"
+        );
+    }
+
+    #[test]
+    fn drain_ingests_a_producer_staged_signal_before_the_receive_parks() {
+        // ADR-0022 decoupled-delivery consumer end: a cross-scheduler sender
+        // stages a signal into this process's migration-stable `InboxProducer`
+        // (NOT a direct `push_signal` -- the sender cannot reach the owning
+        // scheduler's `&mut` table). The signal is invisible until the owning
+        // scheduler's `drain_signals` folds it in via `Inbox::ingest`. This is
+        // the exact scenario of `wait_timeout_no_clause_drains_signal_before_parking`
+        // but delivered through the producer: if the ingest hook is missing, the
+        // staged Link is never applied and the `links.contains` assertion fails.
+        use dreamvm_process::signal_queue::Signal;
+
+        let sender = make_signal_sender_pid();
+        let sender_for_signal = sender.clone();
+        let (result, process_table, caller_erl_pid) =
+            run_wait_timeout_with_setup(Operand::Literal(Term::from(50i64)), |table, caller| {
+                // Stage through the producer end -- the cross-scheduler path --
+                // instead of pushing straight into the inner deque.
+                table
+                    .get_mut(caller)
+                    .expect("caller process exists")
+                    .inbox
+                    .producer()
+                    .stage_signal(Signal::Link {
+                        from: sender_for_signal,
+                    });
+            });
+
+        assert!(
+            matches!(result, Err(InterpError::WaitingForTimeout { .. })),
+            "receive-after must park after draining the ingested signal, got {result:?}"
+        );
+
+        let proc = process_table
+            .get(&caller_erl_pid)
+            .expect("caller process remains live");
+        assert!(
+            !proc.has_pending_signals(),
+            "the ingested signal must be drained before parking"
+        );
+        assert!(
+            proc.links.contains(sender.inner()),
+            "a producer-staged Link must be ingested and applied during the drain"
         );
     }
 
