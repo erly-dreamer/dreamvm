@@ -107,7 +107,9 @@ base-case path -- remains a further refinement.)
   gap is yield-BETWEEN-recursive-calls: a native recursion has no yield point, so
   without a deopt side-table (native PC -> interp X/Y) a work-capped attempt would
   regress deep recursion (burn native calls, then deopt + re-run from scratch).
-  This is the focused-session cliff.
+  This is the focused-session cliff. **Design + the full soundness analysis (why
+  cap-and-re-run regresses `fib`, what the side-table must reconstruct, the GC +
+  reduction correctness, the 4-part validation plan): `jit-recursion-deopt.md`.**
 - **`young_alloc_pressure` at the backedge**: mirror the interpreter's mid-slot
   alloc-pressure yield (a single thread-local read) to bound peak young-gen for a
   heavy-allocating loop body. The reduction-yield already bounds it; this tightens
