@@ -27,19 +27,25 @@ safe Rust**, with unsafe wins behind feature-gated variants.
 
 ## Branch-retention policy (READ THIS)
 
-**Perf-related branches are kept around until they are merged in.** Do not delete
-a `perf/<lever>` branch when an experiment stalls or a result is negative. We
-keep them so we can:
+**Keep PARKED / rejected experiment branches; DELETE merged ones.** The
+retention is about the experiments that did NOT land -- do not delete a
+`perf/<lever>` branch when it stalls or the result is negative. We keep those so
+we can:
 
 - go back and re-compare against a baseline or an alternative approach,
 - lift code out of a parked experiment to seed a new idea,
 - resurrect a lever when a dependency lands that changes its economics.
 
-Every experiment has a `perf/<lever>` branch and a matching
-`experiments/<lever>.md` logbook. A parked or rejected experiment keeps BOTH --
-the branch is the code, the file is the "how far it got and why it stopped." A
-negative result is a durable asset, not a dead end. Only delete a perf branch
-after it has merged to `main` (its content is then in history).
+Every such experiment keeps BOTH its `perf/<lever>` branch and its matching
+`experiments/<lever>.md` logbook -- the branch is the code, the file is the "how
+far it got and why it stopped." A negative result is a durable asset, not a dead
+end.
+
+Once a branch MERGES to `main`, DELETE it promptly (local + origin). Its content
+is in `main`'s history, so keeping the branch is just noise -- we would look at
+`main`'s log, never the merged branch. (If the merge was a squash, the branch's
+granular per-commit history is not in `main`; capture anything worth keeping in
+the squash commit message + the `experiments/` logbook BEFORE deleting.)
 
 **Reflect parked work in `main` (READ THIS TOO).** Retention keeps the DETAILED
 docs on the branch, but `main` is the authoritative record of current state -- so

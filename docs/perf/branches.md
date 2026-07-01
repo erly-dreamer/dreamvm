@@ -39,16 +39,12 @@ FIFO-critical send reroute. Why unmerged/parked: environment-fragile, touches th
 reserved scheduler/process files, and needs a multi-daemon quiet-host session to
 validate. Detail: `experiments/scheduler-decoupled-delivery.md`.
 
-## Merged to `main` (rows retired 2026-07-01)
+## Merged + deleted
 
-The five merge-ready efficiency levers landed in `main` and no longer need a
-ledger row (the `investigate-later.md` entries now state their done state
-directly). Their `perf/*` branches are RETAINED (detailed per-commit history)
-until deleted per the retention policy, but their content is in `main`:
-
-- `perf/ets-keyed-select` -- keyed-select fast path (`/2`+`/3`) + match-spec
-  compile memo + single-key `get_map_elements`.
-- `perf/term-alloc-meter` -- the `term_alloc` meter + `Boxed` 136 -> 56 B.
-- `perf/binary-match-onecopy` -- `bs_start_match` one-copy.
-- `perf/ets-info-size` -- `ets:info(size)` O(1) for set/ordered_set.
-- `perf/instruction-shrink` -- `MakeFun3` boxed, `Instruction` 96 -> 72 B.
+Five merge-ready efficiency levers (`ets-keyed-select`, `term-alloc-meter`,
+`binary-match-onecopy`, `ets-info-size`, `instruction-shrink`) landed in `main`
+2026-07-01 and their branches were DELETED (local + origin) -- once merged, the
+content is in `main`'s history, so keeping the branch is just noise. The
+`investigate-later.md` entries now state their done state directly. This is the
+norm: **delete a perf branch once it merges** (the retention policy is about
+keeping PARKED / rejected experiments, not merged ones).
