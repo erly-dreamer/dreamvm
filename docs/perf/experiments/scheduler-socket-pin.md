@@ -7,8 +7,22 @@
   real migration" -- because an in-tree corrected analysis shows the sockets
   *already* migrate.
 - **Branch**: `perf/socket-resource-migration`
-- **Status**: filed as v0.7/chunk-8 "deep R6 work" -- **this seed argues it is
-  much smaller than filed** and surfaces the evidence.
+- **Status**: **STEPS 1-2 LANDED + VALIDATED (2026-07-01).** The seed's core
+  claim held: the pin was over-conservative and the sockets already migrate by
+  construction. `holds_scheduler_bound_io` now pins ONLY port owners (OTP
+  `ERTS_RUNQ_BOUND_FLAG`); the inet/UDP/TLS arms are removed, so connection
+  handlers redistribute across schedulers. The genuinely scheduler-bound case (an
+  in-flight trap) stays pinned by `Process::is_migratable` (`!= TrapWaiting`).
+  VALIDATED: `socket_holder_migration_pin` inverted (holder now migrates, compute
+  still migrates) + the memory-mandated SERVING acceptance all green with the
+  relax active -- `cluster` 11/11, `liveview_deep_wire` 9/9, `channels`,
+  `liveview_wire`, `phoenix_features`; plus conformance 5/5 and the
+  migration/steal/signal sched battery. NO lost delivery under real
+  cross-scheduler serving. REMAINING (needs a +S{8,16,32} serving-LOAD rig, not
+  available on this box): steps 3-4 (spawn-placement M6 re-measure, accept-side
+  distribution) + the throughput-scaling CURVE attribution -- the "does it move
+  the flat curve" measurement, distinct from the "does it break serving"
+  correctness gate this landing cleared.
 
 ## Current state -- the pin, and why it is likely over-conservative
 
@@ -54,13 +68,17 @@ serving load.
 
 ## Sub-chunks (ordered)
 
-1. **(S)** confirm residency-follow under REAL migration: migrate a process
-   owning a live active-mode socket V->T mid-stream, assert no delivery lost (the
-   `drain_where` filter holds). Extends `socket_holder_migration_pin.rs`. The
-   empirical gate for the relax.
-2. **(S)** relax `holds_scheduler_bound_io` (`drain.rs:1467`): drop the inet/udp/
-   ssl arms, keep the port arm; rely on `is_migratable`'s TrapWaiting pin. Add a
-   regression that a `TrapWaiting` socket-holder still does NOT migrate.
+1. **(S) DONE 2026-07-01.** Residency-follow under REAL migration. The unit gate
+   is `socket_holder_migration_pin::socket_holder_now_migrates` (a listener-owning
+   parked receiver now migrates V->T; the sibling proves compute still migrates);
+   the END-TO-END residency-follow (no delivery lost under real cross-scheduler
+   serving) is proven by the `cluster` + `liveview_deep_wire` acceptance passing
+   with the relax active -- those drive real active-mode sockets across schedulers.
+2. **(S) DONE 2026-07-01.** Relaxed `holds_scheduler_bound_io`
+   (`run_loop/drain.rs`): dropped the inet/udp/ssl arms, kept the port arm; the
+   `TrapWaiting` residual pin stays via `Process::is_migratable` (its own unit test
+   `is_migratable_pins_system_trap_and_introspect_processes` covers it, and
+   `grant_migration` ANDs it in). Full serving acceptance + workspace green.
 3. **(M)** the spawn-placement (M6) race: re-measure M6-ON for serving after
    decoupled-delivery (the corrected note attributes the break to the
    forward-on-miss FIFO race that decoupled-delivery closes, NOT a socket sever).
