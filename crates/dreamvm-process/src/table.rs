@@ -2527,10 +2527,12 @@ impl ProcessTable {
             CrossSchedSignal::UnlinkAck { from, id, .. } => {
                 producer.stage_signal(Signal::UnlinkAck { from, id })
             }
-            CrossSchedSignal::Monitor { from, mref, .. } => producer.stage_signal(Signal::Monitor {
-                ref_id: mref.into_inner(),
-                by: from,
-            }),
+            CrossSchedSignal::Monitor { from, mref, .. } => {
+                producer.stage_signal(Signal::Monitor {
+                    ref_id: mref.into_inner(),
+                    by: from,
+                })
+            }
             CrossSchedSignal::Demonitor { mref, .. } => producer.stage_signal(Signal::Demonitor {
                 ref_id: mref.into_inner(),
             }),
@@ -2572,7 +2574,8 @@ impl ProcessTable {
         let Some((watcher_home, producer)) = dir.get(watcher.inner()) else {
             return; // watcher also gone: nothing to notify.
         };
-        let noproc = Term::atom_indexed(self.atom_table().intern("noproc").expect("atom table cap"));
+        let noproc =
+            Term::atom_indexed(self.atom_table().intern("noproc").expect("atom table cap"));
         producer.stage_signal(Signal::Down {
             ref_id: mref.into_inner(),
             pid: watched,
@@ -2758,7 +2761,22 @@ impl ProcessTable {
             Some(proc) if proc.is_migratable() => {}
             _ => return None,
         }
-        self.processes.remove(pid)
+        let mut process = self.processes.remove(pid)?;
+        // Migrate the `receive ... after T` timer WITH the process. Its live entry
+        // sits in THIS (origin) scheduler's per-table timer wheel, which the
+        // destination cannot see; left behind, it fires here with the process gone
+        // (a silent no-op in `expire_timers`) and NEVER fires on the destination, so
+        // a parked `receive ... after` (e.g. `timer:sleep/1` inside a migrating
+        // mnesia_tm restart) hangs forever. Cancel the stale origin entry and clear
+        // the origin-scoped ref; `receive_timeout_deadline` + `receive_timeout_ip`
+        // ride along on the record so `install_migrated` re-arms it on the
+        // destination wheel. (Message-delivering timers -- `start_timer`/`send_after`
+        // -- are unaffected: they fire on the origin wheel and route their message to
+        // the migrated pid through the normal cross-scheduler send path.)
+        if let Some(timer_ref) = process.receive_timer.take() {
+            self.timers.cancel(&timer_ref, 0);
+        }
+        Some(process)
     }
 
     /// Install a migrated process into this table (multi-scheduler M1).
@@ -2768,7 +2786,7 @@ impl ProcessTable {
     /// links / monitors / mailbox / signal queue are valid as-is because they are
     /// identity sets (pids / refs), not pointers into any table -- identity is
     /// location-independent, so no rewriting is needed on the new home.
-    pub fn install_migrated(&mut self, pid: ErlPid, process: Process) {
+    pub fn install_migrated(&mut self, pid: ErlPid, mut process: Process) {
         // Decoupled-delivery (ADR 0022): re-publish the migrated process's
         // producer into the shared directory + REFRESH its home to this scheduler
         // (the process just moved here), so a `Wake` posted after this reaches the
@@ -2778,6 +2796,23 @@ impl ProcessTable {
         let home = self.cross_sched_home();
         if let (Some(dir), Some(home)) = (&self.inbox_directory, home) {
             dir.set(pid.clone(), home, process.inbox.producer());
+        }
+        // Re-arm a migrated `receive ... after T` timer on THIS scheduler's wheel.
+        // `pack_for_migration` cancelled the origin entry and cleared the ref but
+        // preserved the deadline + resume IP on the record; mint a fresh wheel entry
+        // here so the timeout still fires on the process's new home. The ref is
+        // internal wheel bookkeeping (a `receive ... after` observes no `{timeout,
+        // Ref, _}` message), so a new ref is transparent. Without this, a process
+        // stolen while parked in a timed receive would never wake.
+        if let Some(deadline) = process.receive_timeout_deadline {
+            let pid_term = Term::pid(process.pid.clone());
+            let timer_ref = self.timers.start_abs(
+                deadline,
+                dreamvm_term::OffHeapTerm::detach(&pid_term),
+                dreamvm_term::OffHeapTerm::detach(&Term::nil()),
+                dreamvm_timer::DeliveryKind::ReceiveTimeout,
+            );
+            process.receive_timer = Some(timer_ref);
         }
         self.processes.insert(pid, process);
     }
@@ -4926,6 +4961,7 @@ impl ProcessTable {
                     // stale tombstone here must not resume the process.
                     if proc.receive_timer.as_ref() == Some(&timer_ref) {
                         proc.receive_timer = None;
+                        proc.receive_timeout_deadline = None;
                         // Promote the candidate resume IP into the fired signal
                         // so the scheduler resumes the process at the `after`
                         // clause (and a message wakeup, which never sets this,
@@ -5043,6 +5079,9 @@ impl ProcessTable {
         if let Some(proc) = self.processes.get_mut(pid) {
             proc.receive_timer = Some(timer_ref);
             proc.receive_timeout_ip = Some(resume_ip);
+            // Recorded so a cross-scheduler migration can re-arm this timer on the
+            // destination wheel (the wheel entry itself is per-scheduler).
+            proc.receive_timeout_deadline = Some(deadline);
         }
     }
 
@@ -5060,6 +5099,7 @@ impl ProcessTable {
             Some(proc) => {
                 proc.receive_timeout_ip = None;
                 proc.receive_timed_out = None;
+                proc.receive_timeout_deadline = None;
                 proc.receive_timer.take()
             }
             None => None,
@@ -5188,7 +5228,10 @@ mod tests {
         let pid = t.spawn(SpawnOpts::default());
         assert_eq!(dir.len(), 1, "spawn publishes one producer");
         let (dir_home, dir_producer) = dir.get(&pid).expect("directory has the entry");
-        assert_eq!(dir_home, 0, "the entry carries the spawning scheduler's home");
+        assert_eq!(
+            dir_home, 0,
+            "the entry carries the spawning scheduler's home"
+        );
         // The directory's handle IS the resident process's own producer.
         let live_producer = t.get(&pid).expect("resident").inbox.producer();
         assert!(
@@ -7753,7 +7796,11 @@ mod tests {
 
         // The message is staged, not yet in the mailbox.
         assert_eq!(
-            sched_b.get(&receiver).expect("receiver").inbox.message_len(),
+            sched_b
+                .get(&receiver)
+                .expect("receiver")
+                .inbox
+                .message_len(),
             0,
             "the message is staged in the producer, not yet ingested"
         );
@@ -7829,6 +7876,83 @@ mod tests {
             proc.inbox.peek_all(),
             vec![Term::from(99i64)],
             "the mailbox moves with the record verbatim"
+        );
+    }
+
+    /// M1 + A4: a `receive ... after T` timer must migrate WITH the process. Its
+    /// live entry lives in the OWNING scheduler's per-table wheel; if migration
+    /// left it behind, it would fire on the victim with the process gone (a
+    /// no-op) and NEVER fire on the thief, hanging a `timer:sleep/1` forever. This
+    /// is the concrete wedge behind the steal-on mnesia contended-transaction hang
+    /// (workers parked in `mnesia_tm:restart/9`'s `timer:sleep`). The timer must be
+    /// cancelled on the victim wheel at pack and re-armed on the thief wheel at
+    /// install, so it still fires on the process's new home.
+    #[test]
+    fn receive_after_timer_migrates_with_the_process() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut victim = ProcessTable::new(Arc::clone(&atoms));
+        let mut thief = ProcessTable::new(atoms);
+
+        let p = victim.spawn(SpawnOpts::default());
+        victim.get_mut(&p).unwrap().status = ProcessStatus::Waiting;
+        victim.arm_receive_timer(&p, 100, 42);
+        assert_eq!(
+            victim.next_timer_deadline(),
+            Some(100),
+            "the armed timer sits in the victim's wheel before migration"
+        );
+
+        // Pack: the victim's wheel entry is cancelled (no stranded stale fire),
+        // but the deadline + resume IP ride along on the record.
+        let packed = victim
+            .pack_for_migration(&p)
+            .expect("ordinary process packs");
+        assert_eq!(
+            victim.next_timer_deadline(),
+            None,
+            "pack_for_migration must cancel the stranded timer on the victim wheel"
+        );
+        assert_eq!(
+            packed.receive_timeout_deadline,
+            Some(100),
+            "the deadline travels on the migrating record"
+        );
+        assert_eq!(packed.receive_timeout_ip, Some(42), "so does the resume IP");
+
+        // Install: the timer is re-armed on the thief's wheel.
+        thief.install_migrated(p.clone(), packed);
+        assert_eq!(
+            thief.next_timer_deadline(),
+            Some(100),
+            "install_migrated must re-arm the receive-after timer on the thief wheel"
+        );
+        assert!(
+            thief.get(&p).unwrap().receive_timer.is_some(),
+            "the re-armed timer's ref is recorded on the process"
+        );
+
+        // The victim's wheel fires nothing (its entry was cancelled); the thief's
+        // fires at the deadline, waking the process at its after-clause resume IP.
+        assert_eq!(
+            victim.expire_timers(100),
+            0,
+            "the victim must not fire a migrated-away timer"
+        );
+        assert_eq!(
+            thief.expire_timers(100),
+            1,
+            "the thief fires the migrated timer at its deadline"
+        );
+        let proc = thief.get(&p).expect("P on thief");
+        assert_eq!(
+            proc.status,
+            ProcessStatus::Runnable,
+            "the migrated timer's expiry wakes the parked process"
+        );
+        assert_eq!(
+            proc.receive_timed_out,
+            Some(42),
+            "expiry records the after-clause resume IP on the new home"
         );
     }
 

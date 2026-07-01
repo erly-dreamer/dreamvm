@@ -1719,6 +1719,20 @@ pub struct Process {
     /// `c_p->i` (`wait.src`/`wait.int` in `emu/msg_instrs.tab`).
     pub receive_timeout_ip: Option<usize>,
 
+    /// Absolute monotonic-ms deadline of the armed `receive ... after` timer,
+    /// recorded alongside `receive_timer` / `receive_timeout_ip` at arm time.
+    ///
+    /// The timer's live entry lives in the OWNING scheduler's per-table
+    /// [`TimerWheel`](crate::table::TimerWheel), not on the process -- but the wheel
+    /// is per-scheduler, so a process that MIGRATES between schedulers would strand
+    /// its timer on the origin wheel (where it fires with the process gone -> a
+    /// no-op) and never re-arm on the destination, hanging a `receive ... after T`
+    /// forever. Carrying the deadline on the `Process` record lets
+    /// `install_migrated` re-arm the timer on the destination wheel after
+    /// `pack_for_migration` cancelled the origin entry. `None` when no receive-after
+    /// timer is armed. Cleared with `receive_timer` on cancel / fire.
+    pub receive_timeout_deadline: Option<u64>,
+
     /// Set by `expire_timers` ONLY when a `receive ... after` timer actually
     /// fires: `Some(ip)` is the `timeout`-opcode offset the scheduler must
     /// resume at to run the `after` clause.
@@ -2117,6 +2131,7 @@ impl Process {
             spawn_intent: None,
             receive_timer: None,
             receive_timeout_ip: None,
+            receive_timeout_deadline: None,
             receive_timed_out: None,
             pinned_code_gen: None,
             group_leader: None,
