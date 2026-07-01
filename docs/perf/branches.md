@@ -16,60 +16,48 @@ it from this file instead.
 State legend: **ACTIVE** (in progress) | **PARKED** (stalled or blocked on a
 larger effort).
 
-## Still unmerged -- the two headline structural closers
+## Still unmerged
 
-### `perf/jit-tier2` -- ACTIVE, blocked on S3
-The type-specializing JIT (dispatch-ratio close). LANDED on the branch: the
-Tier-1 leaf surface is wide -- S0/S0b type-test cohorts (all `Is*` +
-`IsFunction2`/`TestArity`/`SelectTupleArity`), S1a/S1b data access (+ map ops,
-native-record guards), and S7 live-wiring (the JIT runs live behind `unsafe-jit`:
-hotness counter, local/tail/cross-module leaf calls, frame-reuse). **The pivotal
-result: the live-path A/B proved the leaf-via-seam is a NET LOSS (~2.4x slower);
-per-call re-entry overhead is the ceiling.** So `unsafe-jit` stays OUT of CI, and
-**S3 (inter-function inlining) is now THE keystone** -- a hot fn + its leaf
-callees in ONE native body. S2 (reduction accounting) is NOT owed (loop-free
-leaves). S4-S6 (Tier-2) gate on S3. **The S3 design is now RESOLVED on the branch**
-(`experiments/jit-s3-inter-function-inlining.md`): true inlining is register-
-transparent over BEAM's shared caller-saved X-file, so the first increment **S3a**
-(pure loop-free head + pure inlined leaves, whole-region deopt re-run-from-args,
-no trampoline/S2/GC-work -- "a bigger leaf") is small and is where `unsafe-jit`
-first has a shot at ADR-0009's >=20% (K-swept region-vs-interp bench). S3b (back-
-edges/S2/GC-Y) -> S3c (deopt side-table + trampoline) -> S3d (Model-B native call
-for recursion) -> S3e (cross-module). Why unmerged: multi-session structural work,
-no code yet on S3; nothing merges until a live net win exists. Detail:
-`experiments/jit-tier2.md` + `-jit-s3-inter-function-inlining.md` +
-`docs/crates/dreamvm-jit-cranelift.md` (all on the branch).
-
-### `perf/decoupled-delivery` -- ACTIVE (R6), blocked on B.3 (steal-on gate failed)
-Scheduler scaling (parallel-scaling close), the co-equal headline. LANDED on the
-branch: sub-chunks 1-2 (Inbox producer split + `InboxDirectory`), 3-part-A
-(directory population), **B.1 (consumer `ingest` at `drain_signals` + a
-`staged_len` atomic guard)**, the **`ExitReason::from_exit_term` prerequisite**,
-and **the full B.2 reroute**: the delivery family (Send/Exit/Link/Unlink/UnlinkAck/
-Monitor/Demonitor/MonitorDown/GroupLeader) routes through the receiver's producer
-via the single `try_route_cross_sched` seam + a payload-free `Wake(pid)` hint;
-`Signal::Demonitor`, `ProcessTable::ingest` (io_reply intercept moved to
-ingest-time), the Monitor dead-target directory-absence oracle, the
-`wire_scheduler_refs` directory install/back-fill, and a synchronous
-`pid -> (home, producer)` directory (Wake posts to that home). **N=1 GREEN: full
-workspace + the mnesia contended-txn differential vs OTP 29.0.1 = 40/40 with steal
-OFF.** BUT the real gate FAILED: flipping `steal_enabled` ON and running the
-reproducer UNDER migration gives 26-39/40 (occasional 0/40) -- residual
-migration-delivery REORDER races (a sender that migrates onto the target's
-scheduler jumps its own earlier still-staged message via the direct-push path).
-`steal_enabled` stays default OFF (bridge holds; no regression). Why unmerged:
-**B.3 (unify local delivery through the producer at N>1 -- one ordered queue, no
-direct-push race)** is the next increment, then re-run the steal-on gate at S=2 AND
-S=4. Focused multi-daemon lane (the races only surface under live migration).
-Detail: `experiments/scheduler-decoupled-delivery.md` "Part B.2 -- the steal-on
-gate FAILED (residual races)".
+**None.** Both headline structural closers (`perf/decoupled-delivery` / R6 and
+`perf/jit-tier2` / the JIT S3 program) MERGED to `main` 2026-07-01 and their
+branches were deleted. See "Merged + deleted" below. The next JIT lever (Tier-2:
+unbox `Term` / type-specialize / eliminate the shim calls S3d proved are the
+dispatch wall) starts as a fresh `perf/jit-tier2-core` branch off `main`.
 
 ## Merged + deleted
 
-Five merge-ready efficiency levers (`ets-keyed-select`, `term-alloc-meter`,
-`binary-match-onecopy`, `ets-info-size`, `instruction-shrink`) landed in `main`
-2026-07-01 and their branches were DELETED (local + origin) -- once merged, the
-content is in `main`'s history, so keeping the branch is just noise. The
-`investigate-later.md` entries now state their done state directly. This is the
-norm: **delete a perf branch once it merges** (the retention policy is about
-keeping PARKED / rejected experiments, not merged ones).
+Both **v0.7 headline structural closers** merged to `main` 2026-07-01 (branches
+deleted local + origin -- once merged the content is in `main`'s history, so the
+branch is noise):
+
+- **`perf/decoupled-delivery` (R6 -- scheduler scaling).** Steal-on-idle
+  migration is now the DEFAULT. The steal-on mnesia wedge (which ADR 0022
+  misdiagnosed as a delivery reorder) was two migration-COMPLETENESS bugs -- a
+  lost `receive ... after` timer across migration + a migrated-away-pure-home
+  delivery loss -- both fixed (regression-tested). Validated green at every layer
+  with steal ON: mnesia contended-txn 48/48 at S=2 AND S=4, full `cargo test
+  --workspace` 632/0, and the REAL multi-node serving acceptance (cluster 11/11,
+  liveview_deep_wire 9/9, channels/liveview_wire) -- the exact serving/Presence
+  path the N=CPU-flip regression hid in. The ADR-0022 producer/`InboxDirectory`
+  infra ships too (the directory is load-bearing: the delivery-loss reroute
+  consults it as the authoritative residency map). Detail:
+  `experiments/scheduler-decoupled-delivery.md`.
+
+- **`perf/jit-tier2` (the JIT S3 program).** S3a inter-function inlining (correct,
+  a measured null on its own) + a per-thread `execute_jit` scratch-reuse that
+  FLIPPED that null past ADR-0009's 20% at realistic K (K=4 27% / K=8 48% faster,
+  region-vs-interp) = the shipped JIT dispatch win. Plus the check-layers fix
+  (leaf-JIT factory wired at the `dreamvm-cli` composition root, not the `dreamvm`
+  L7 crate). S3d (native JIT->JIT call) built + correct but a measured NULL --
+  root cause: a ~40us `call_function` process-setup floor confounded the seam
+  attribution; scratch-reuse already banked the removable seam cost; the residual
+  wall is Tier-1 SHIM execution, which S3d cannot touch. S3d is kept (gated behind
+  `unsafe-jit`, the native-call foundation for the recursion class). `unsafe-jit`
+  is now in CI (ADR 0009 s5, the >=20% evidence met). Next lever: Tier-2. Detail:
+  `experiments/jit-tier2.md` + `-jit-s3-inter-function-inlining.md`.
+
+Five earlier efficiency levers (`ets-keyed-select`, `term-alloc-meter`,
+`binary-match-onecopy`, `ets-info-size`, `instruction-shrink`) also landed in
+`main` 2026-07-01 with their branches deleted. The norm: **delete a perf branch
+once it merges** (the retention policy is about keeping PARKED / rejected
+experiments, not merged ones).
