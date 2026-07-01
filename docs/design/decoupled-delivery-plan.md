@@ -1,6 +1,18 @@
 # Decoupled-delivery implementation plan (ADR 0022)
 
-Status: scoping estimate (2026-06-29). Decision pending Daniel's go.
+Status: **LANDED + partly SUPERSEDED (2026-07-01).** The decouple-delivery build
+(producer + `InboxDirectory` + the reroute) shipped and merged to main, and
+`steal_enabled` is now default ON. But this plan's PREMISE -- that steal-on wedged
+due to a delivery-FIFO REORDER across migration -- was WRONG: the actual defects
+were two migration-completeness bugs (a stranded receive-after timer + a
+migrated-away delivery loss), not a reorder (see ADR 0022's ROOT-CAUSE CORRECTION +
+`docs/perf/experiments/scheduler-decoupled-delivery.md`). The infra this plan built
+is NOT wasted -- the directory is load-bearing as the authoritative residency map
+the delivery-loss reroute consults -- but the "B.3 single-delivery-path to kill the
+reorder race" this plan sequences toward was NEVER the fix and was not built. Kept
+for the HOW/HOW-BIG history of the shipped producer/directory mechanism.
+
+Status (original): scoping estimate (2026-06-29). Decision pending Daniel's go.
 
 This maps the current cross-scheduler send/delivery path against ADR 0022's
 decision (decouple message DELIVERY from scheduler PLACEMENT) and estimates the

@@ -44,6 +44,32 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
+**BOTH v0.7 HEADLINE PERF LEVERS MERGED TO MAIN (2026-07-01).** The detailed
+"BUILD UNDERWAY" narrative further down this section is PRE-MERGE history --
+current state is:
+
+- **R6 scheduler scaling -- COMPUTE half LANDED (steal-on-idle now DEFAULT ON).**
+  The mnesia wedge was NOT the ADR-0022 delivery reorder -- it was two migration-
+  completeness bugs (a stranded receive-after timer + a migrated-away delivery
+  loss), both fixed + regression-tested. Validated green with steal ON: mnesia
+  48/48 at S=2 AND S=4, workspace 632/0, real serving/LiveView acceptance, and a
+  measured compute-parallel scaling win (flat +S curve -> 2.3x at +S4). REMAINING:
+  the SERVING half (connection handlers are socket-pinned; core-scaling serving
+  needs socket-resource migration, `experiments/scheduler-socket-pin.md`) + steal
+  cadence tuning (+S8 regresses vs +S4).
+- **JIT S3 program LANDED; `unsafe-jit` now in CI.** S3a inter-function inlining +
+  per-thread scratch-reuse = the shipped dispatch win (1.6-3.7x over interp at
+  realistic head sizes). S3d native-call built correct but a measured NULL (the
+  wall is Tier-1 SHIM execution, not re-entry). HONEST caveat: on the classic
+  recursion/loop microbenches (fib/sieve) the JIT is a NET LOSS (they can't form a
+  region -> leaf-via-seam), which is why `unsafe-jit` is DEFAULT-OFF.
+- **NEXT LEVER = Tier-2** (unbox `Term` / type-specialize / eliminate the shim
+  calls S3 proved are the wall), a fresh `perf/jit-tier2-core` branch off main.
+  Behind it: S3b (loops/recursion), the JIT policy fast-follow, R6 socket-pin.
+  See `docs/perf/branches.md` + `status.md` + task #28.
+
+---
+
 **v0.6.0 is tagged + done (2026-06-30, internal milestone gate). v0.7 -- the
 performance + native-code release -- is the current target.** The goal is
 parity-or-better (ADR 0023, dropping the v0.6 1.5x ceiling): as fast as C BEAM,
@@ -121,10 +147,12 @@ Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
 co-load starvation; [[experiments/meter-fix]]). The differential-testing tail
 runs in parallel (the backlog).
 
-First action when resuming v0.7: `git checkout perf/decoupled-delivery` and
-continue at sub-chunk 3 (the live-path reroute -- a focused multi-daemon session
-with the mnesia reproducer + criterion DoD), OR pick up the JIT on its own
-branch. A/B against the rig on a quiet host once a lever's reroute lands.
+First action when resuming v0.7: both headline levers above are MERGED, so start
+the NEXT lever -- **Tier-2** (the JIT dispatch keystone; S3 proved the shims are
+the wall) on a fresh `perf/jit-tier2-core` branch off main; `dreamvm-types` gets
+its first live consumer. A/B against `perf-throughput.sh` (safe + `unsafe-jit`) on
+a quiet host. The R6 serving half (socket-pin) + S3b (loops/recursion) + the JIT
+policy fast-follow are the other queued units (`backlog.md` / task #28).
 
 The v0.6 keystone record below (C4 GC, substrate arcs, the K-A..K-F keystones)
 is HISTORICAL -- all landed; durable detail in the design docs:
