@@ -50,8 +50,8 @@ use std::sync::Arc;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::I64;
-use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, UserFuncName};
+use cranelift_codegen::ir::types::{I32, I64};
+use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlags, UserFuncName};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
@@ -61,7 +61,7 @@ use dreamvm_interp::{InterpError, call_function};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_term::{AtomIndex, Term};
 
-use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK};
+use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_YIELD};
 use crate::shims::{
     shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_get_hd, shim_get_list,
     shim_get_map_elements, shim_get_tl, shim_get_tuple_element, shim_has_map_fields, shim_is_atom,
@@ -75,7 +75,7 @@ use crate::shims::{
 
 // These imports are only used in the unsafe-jit execution path.
 #[cfg(feature = "unsafe-jit")]
-use crate::frame::{JITFRAME_EXCEPTION, JITFRAME_YIELD, JitFrame, X_REG_COUNT};
+use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
 #[cfg(feature = "unsafe-jit")]
 use crate::shims::{ShimCtx, take_frame_exception};
 
@@ -563,6 +563,28 @@ fn encode_cmp_operand(state: &mut State, op: &Operand) -> u64 {
 // Main compiler entry
 // ---------------------------------------------------------------------------
 
+/// S3b self-tail loop parameters threaded through `emit_instrs`: a `CallOnly` in
+/// the HEAD instance (`inst_id == 0`) whose target `label` + `arity` match the head
+/// is lowered as a native backedge with a per-iteration reduction check, instead of
+/// being rejected. Increment 1 covers self-tail recursion only.
+#[derive(Clone, Copy)]
+struct SelfLoop {
+    /// The head's entry label -- the backedge target (block key `(0, label)`).
+    label: u32,
+    /// The head's arity; the `CallOnly` must match it to be a valid self-tail.
+    arity: u32,
+    /// Reductions charged against `frame.fcalls` per backedge iteration.
+    iter_cost: i32,
+    /// The block that stores the spent budget and returns `JITFRAME_YIELD`.
+    yield_block: Block,
+}
+
+/// Byte offset of `JitFrame.fcalls`, for the S3b backedge reduction check to
+/// load/store it directly from generated code (no per-iteration shim call).
+/// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
+/// is ever reordered.
+const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, fcalls) as i32;
+
 #[allow(clippy::too_many_lines)]
 fn compile_one(
     jit_module: &mut JITModule,
@@ -676,6 +698,10 @@ fn compile_one(
     builder.append_block_params_for_function_params(entry_block);
 
     let deopt_block = builder.create_block();
+    // S3b: the self-tail loop backedge branches here when its reduction budget is
+    // spent, to return JITFRAME_YIELD. Loop state is already live in the X bank.
+    // (Unreachable + DCE'd for a function with no self-tail backedge.)
+    let yield_block = builder.create_block();
 
     builder.switch_to_block(entry_block);
     builder.seal_block(entry_block);
@@ -685,6 +711,18 @@ fn compile_one(
 
     // Convenience: constants.
     let zero = builder.ins().iconst(I64, 0);
+
+    // S3b self-tail loop descriptor (increment 1): a `CallOnly` in the head
+    // (inst_id 0) whose target label + arity match THIS function is a native
+    // backedge. `iter_cost` is charged per iteration; the head slice length is a
+    // conservative per-iteration proxy under the uniform cost model (>= 1 keeps
+    // the loop making budget progress so it always yields).
+    let self_loop = SelfLoop {
+        label: func_ir.entry.0,
+        arity: func_ir.arity,
+        iter_cost: (instrs.len() as i32).max(1),
+        yield_block,
+    };
 
     // Emit the head region (inline instance 0, no continuation: a `Return` here
     // returns from the whole native region). `emit_instrs` recursively splices
@@ -709,6 +747,7 @@ fn compile_one(
         0,
         &mut next_inst_id,
         &mut bif_scratch_count,
+        self_loop,
     )?;
 
     // Deopt block.
@@ -716,6 +755,15 @@ fn compile_one(
     builder.seal_block(deopt_block);
     let dv = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
     builder.ins().return_(&[dv]);
+
+    // Yield block (S3b). The backedge already decremented + stored `frame.fcalls`
+    // (the spent budget) before branching here, so this just reports the yield.
+    // Unreachable for a function without a self-tail backedge (DCE'd), but always
+    // well-formed (sealed + terminated).
+    builder.switch_to_block(yield_block);
+    builder.seal_block(yield_block);
+    let yv = builder.ins().iconst(I64, JITFRAME_YIELD as i64);
+    builder.ins().return_(&[yv]);
 
     // Seal any remaining unsealed blocks (label blocks that were targets
     // of branches but never switched-to as the "current" block).
@@ -769,6 +817,7 @@ fn emit_instrs(
     inst_id: u32,
     next_inst_id: &mut u32,
     bif_scratch_count: &mut usize,
+    self_loop: SelfLoop,
 ) -> Result<(), JitError> {
     // Create this instance's label-target blocks up front so forward branches
     // (fail labels, select dispatch) resolve. Namespaced by `inst_id` so a
@@ -781,6 +830,12 @@ fn emit_instrs(
                 .or_insert_with(|| builder.create_block());
         }
     }
+
+    // S3b: the head's own entry-label block is the self-tail loop header. It must
+    // NOT be sealed on first encounter (the Label handler below) because the
+    // backedge adds a second predecessor later; `seal_all_blocks` seals it once the
+    // whole region is emitted. Only the head instance (inst_id 0) can loop.
+    let loop_header_key = (inst_id == 0).then_some((0u32, self_loop.label));
 
     // `block_terminated`: true when the current block has a terminator
     // (return, jump, brif). New instructions should not be added.
@@ -797,7 +852,11 @@ fn emit_instrs(
                     builder.ins().jump(new_block, &[]);
                 }
                 builder.switch_to_block(new_block);
-                builder.seal_block(new_block);
+                // Defer sealing the self-tail loop header (the backedge adds a
+                // second predecessor later); `seal_all_blocks` seals it at the end.
+                if loop_header_key != Some((inst_id, *n)) {
+                    builder.seal_block(new_block);
+                }
                 block_terminated = false;
             }
 
@@ -1825,6 +1884,7 @@ fn emit_instrs(
                                 callee_id,
                                 next_inst_id,
                                 bif_scratch_count,
+                                self_loop,
                             )?;
                             builder.switch_to_block(cont_block);
                             builder.seal_block(cont_block);
@@ -1836,6 +1896,42 @@ fn emit_instrs(
                         }
                     }
                 }
+            }
+
+            // S3b self-tail backedge. The pre-scan (`region_inlinable`) admits a
+            // `CallOnly` here ONLY when it is the head calling itself with a matching
+            // arity and an empty Y frame, so this instruction IS the loop backedge.
+            // The tail call has already written the next iteration's args into
+            // x[0..arity]; charge the per-iteration reduction cost, yield if the
+            // budget is spent, else branch back to the loop header (the head's
+            // entry-label block) which re-reads the updated X regs.
+            Instruction::CallOnly { label, arity } => {
+                if block_terminated {
+                    continue;
+                }
+                debug_assert!(
+                    inst_id == 0 && label.0 == self_loop.label && *arity == self_loop.arity,
+                    "emit_instrs reached a CallOnly that is not the admitted self-tail backedge"
+                );
+                // frame.fcalls -= iter_cost   (i32 at FCALLS_OFFSET).
+                let fc = builder
+                    .ins()
+                    .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+                let cost = builder.ins().iconst(I32, i64::from(self_loop.iter_cost));
+                let fc2 = builder.ins().isub(fc, cost);
+                builder
+                    .ins()
+                    .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
+                // Budget spent (fcalls <= 0) -> yield; else loop back to the header.
+                let zero32 = builder.ins().iconst(I32, 0);
+                let spent = builder
+                    .ins()
+                    .icmp(IntCC::SignedLessThanOrEqual, fc2, zero32);
+                let header = state.label_blocks[&(0, self_loop.label)];
+                builder
+                    .ins()
+                    .brif(spent, self_loop.yield_block, &[], header, &[]);
+                block_terminated = true;
             }
 
             // All unsupported opcodes were caught in the pre-scan.
@@ -1869,6 +1965,10 @@ fn region_inlinable(
     budget: &mut usize,
     native: &HashSet<u32>,
 ) -> Result<(), &'static str> {
+    // Running Y-stack depth (Allocate/Deallocate balance) in THIS instance's
+    // linear scan. Used only to prove the Y-stack is empty at a self-tail backedge
+    // (S3b): the region-local scratch Y is not preserved across a yield.
+    let mut y_open: usize = 0;
     for instr in slice {
         if let Instruction::Call { label, .. } = instr {
             // S3d: a `native`-marked callee is reached by a native JIT->JIT call,
@@ -1905,6 +2005,28 @@ fn region_inlinable(
             );
             inline_stack.pop();
             res?;
+        } else if let Instruction::CallOnly { label, arity } = instr {
+            // S3b: a tail call to THIS head function is a native LOOP backedge, not
+            // a recursive inline. Accept only at the head level (inline depth 1),
+            // for a matching target + arity, and only when the Y-stack is provably
+            // empty here (no open frame) -- the region-local scratch Y is not
+            // preserved across a yield, so a loop-carried Y frame would be lost.
+            // `CallLast` (Deallocate + CallOnly) closes the frame first, so a normal
+            // accumulator loop passes; anything else deopts (increment 1 fence).
+            let is_self_tail = inline_stack.len() == 1
+                && *arity == inline_stack[0].1
+                && label_map
+                    .get(&label.0)
+                    .is_some_and(|c| c.name == inline_stack[0].0 && c.arity == inline_stack[0].1)
+                && y_open == 0;
+            if !is_self_tail {
+                return Err("CallOnly");
+            }
+            // else: the self-tail backedge; `emit_instrs` lowers it.
+        } else if let Instruction::Allocate { stack_need, .. } = instr {
+            y_open += *stack_need as usize;
+        } else if let Instruction::Deallocate { n } = instr {
+            y_open = y_open.saturating_sub(*n as usize);
         } else if let Some(name) = unsupported_name(instr) {
             return Err(name);
         }

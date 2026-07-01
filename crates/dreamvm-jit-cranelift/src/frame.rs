@@ -81,8 +81,8 @@ pub const JITFRAME_RETURN: u32 = 3;
 /// written back. The seam re-enters this same call site next slot, resuming the
 /// native loop from the updated X regs -- mirroring the interpreter's
 /// reduction-yield (`InterpError::Yielded`). Only emitted by a self-tail-recursive
-/// loop backedge (S3b increment 1).
-#[cfg(feature = "unsafe-jit")]
+/// loop backedge (S3b increment 1). Not feature-gated: the codegen that emits it
+/// (`compile_one`/`emit_instrs`) is always compiled; only *execution* is gated.
 pub const JITFRAME_YIELD: u32 = 4;
 
 /// Number of X-register slots in the JIT register file.
