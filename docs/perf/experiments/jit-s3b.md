@@ -65,12 +65,22 @@ resumes. The JIT replicates this exactly:
   (compare / add / sub); Tier-2 (unbox `Term`) is what pushes it further.
 - No regression: equivalence 70 + interp unsafe-jit + full workspace default green.
 
-### iter_cost fidelity (follow-up, not a correctness risk)
+### iter_cost fidelity -- LANDED 2026-07-01
 
-The per-iteration reduction charge is the head slice length (a conservative proxy
-under the uniform cost model). Fairness holds for any positive charge; reduction
-PARITY with the interpreter (statistics(reductions)) is approximate until
-`iter_cost` = the executed body op count. Refine with a reduction-parity oracle.
+`iter_cost` now charges the SUM of the interpreter's per-instruction reduction cost
+(`StandardCost::cost`) over the body, not the raw instruction count. The BEAM-
+faithful cost model charges 0 for guard tests (`is_lt`/`is_ge`/`is_eq_exact`/type
+tests), `LoopRec`, and `Deallocate`, and 1 for everything else -- so a loop's true
+per-iteration charge is well below its instruction count, and the old count-based
+proxy made the JIT OVER-yield and inflated its reduction density vs the interpreter.
+Every cost is >= 0, so the sum over the whole body is always >= the taken path's true
+cost (it can over-count a not-taken base-case branch -- exact CFG-aware costing is a
+further refinement), hence it can only OVER-charge, never starve. Validated:
+correctness (`gc_stress` differential) + fairness (the spent-budget yield test) both
+still green; the `count_loop` bench improved slightly (gc_stress is arithmetic-heavy,
+so few zero-cost instrs -- a guard-heavy loop gains more). The win is reduction-
+DENSITY parity, not raw speed. (Exact per-iteration parity -- excluding the not-taken
+base-case path -- remains a further refinement.)
 
 ## Increments 2+ (NOT yet done)
 

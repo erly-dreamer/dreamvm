@@ -57,7 +57,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
-use dreamvm_interp::{InterpError, call_function};
+use dreamvm_interp::{CostModel, InterpError, StandardCost, call_function};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_term::fixnum::{SMALL_TAG, TAG_MASK, TAG_SHIFT};
 use dreamvm_term::{AtomIndex, Term};
@@ -739,15 +739,32 @@ fn compile_one(
     // Convenience: constants.
     let zero = builder.ins().iconst(I64, 0);
 
-    // S3b self-tail loop descriptor (increment 1): a `CallOnly` in the head
-    // (inst_id 0) whose target label + arity match THIS function is a native
-    // backedge. `iter_cost` is charged per iteration; the head slice length is a
-    // conservative per-iteration proxy under the uniform cost model (>= 1 keeps
-    // the loop making budget progress so it always yields).
+    // S3b self-tail loop descriptor: a `CallOnly` in the head (inst_id 0) whose
+    // target label + arity match THIS function is a native backedge. `iter_cost`
+    // reductions are charged per iteration at the backedge.
+    //
+    // Increment 2 (iter_cost parity): charge the SUM of the interpreter's
+    // per-instruction reduction cost (`StandardCost::cost`) over the body, not the
+    // raw instruction COUNT. The BEAM-faithful cost model charges 0 for guard
+    // tests (`is_lt`/`is_ge`/`is_eq_exact`/type tests), `LoopRec`, and
+    // `Deallocate`, and 1 for everything else -- so a guard-heavy loop's true
+    // per-iteration charge is far below its instruction count. Matching the
+    // interpreter keeps the JIT's reduction DENSITY at parity (it no longer
+    // over-yields, and the reduction-density perf metric stops diverging on hot
+    // loops). Every cost is >= 0, so the sum over the whole body is always >= the
+    // true per-iteration cost of the taken path (it can over-count a not-taken
+    // base-case branch -- exact CFG-aware costing is a further refinement) --
+    // hence it can only OVER-charge, never starve the scheduler. `.max(1)` keeps
+    // the loop making budget progress (the backedge `CallOnly` alone costs 1).
+    let iter_cost = instrs
+        .iter()
+        .map(|i| StandardCost::cost(i) as i32)
+        .sum::<i32>()
+        .max(1);
     let self_loop = SelfLoop {
         label: func_ir.entry.0,
         arity: func_ir.arity,
-        iter_cost: (instrs.len() as i32).max(1),
+        iter_cost,
         yield_block,
     };
 
