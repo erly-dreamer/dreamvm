@@ -77,8 +77,12 @@ current state is:
   `smulhi` overflow detection -> deopt to the interp bignum on i64 overflow), taking
   the `gc_stress:run/2` loop from 2.35x to **6.0x** (all three per-iteration
   arithmetic ops native). The Tier-2 arithmetic surface is now COMPLETE (add/sub/mul;
-  div/rem correctly stay shim -- 0-divisor raise). NO unmerged perf branches.
-  `experiments/jit-tier2.md` "Increment 1/2/3".
+  div/rem correctly stay shim -- 0-divisor raise). **S3b iter_cost parity also
+  landed**: the self-tail loop now charges the interpreter's real per-op reduction
+  cost (`StandardCost::cost` -- 0 for guard tests / `LoopRec` / `Deallocate`) instead
+  of the raw instruction count, so the JIT no longer over-yields on loops (reduction-
+  density parity). NO unmerged perf branches. `experiments/jit-tier2.md`
+  "Increment 1/2/3" + `jit-s3b.md`.
 - **R6 SERVING HALF: the socket-pin relax LANDED + MERGED (task #32 done).**
   `holds_scheduler_bound_io` now pins ONLY port owners (OTP `ERTS_RUNQ_BOUND_FLAG`);
   the inet/UDP/TLS arms are gone, so connection handlers redistribute across
@@ -93,10 +97,13 @@ current state is:
 - **REMAINING v0.7 perf work.** #31 R6 steal cadence (+S8 compute regression --
   root-cause needs a profiling env the box lacks; the wall-clock A/Bs need a CLEAN
   env, so DEFERRED to a fresh/CI session, `investigate-later.md`); #33 S3b
-  increments 2+ -- **XL structural, the JIT correctness cliff** (mutual/general
-  recursion needs the S3d native-call stack + a deopt side-table + interp
-  trampoline; a missed GC root is a UAF, high blast radius -- a focused session,
-  not a rushed add); and minor Tier-2 refinements deferred on a value/cost basis
+  increments 2+ -- iter_cost parity DONE; the remaining two are **the structural
+  cliff** (mutual/general recursion: the native-call mechanism exists but recursion
+  is unsound without yield-between-calls -- a deopt side-table OR a validated
+  depth-cap-deopt with correct reduction accounting; loop-carried Y needs the
+  process-owned GC-visible Y-stack across the yield -- both GC/stack-safety
+  sensitive, UAF blast radius, a focused session not a rushed add); and minor
+  Tier-2 refinements deferred on a value/cost basis
   (the `<`/`>` BIF form `X = A < B` -- rare in hot code, adds unsafe surface; the
   cross-op unboxed lattice across the S3b backedge -- flush-before-yield, deferred
   by design). See `docs/perf/branches.md` + `status.md` + tasks #31/#33.
