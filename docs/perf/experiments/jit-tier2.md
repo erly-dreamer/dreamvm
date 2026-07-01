@@ -336,14 +336,30 @@ breakpoint-guarded, fail-safe. The JIT now covers the full common call surface:
 LOCAL (`op_call`), TAIL (`op_call_only`), and CROSS-MODULE (`op_call_ext`). Test
 `s7_op_call_ext_routes_a_cross_module_leaf`.
 
-**Remaining S7:** (d') the CLEAN LIVE-PATH A/B --
-a real `.beam` hot loop calling a JIT'd leaf, interp-only vs JIT-on THROUGH THE
-SEAM (the `arith_jit` bench's interp baseline is `call_function`, heavier than
-the live in-loop body, so the live per-CALL win is between the per-op slope ~13x
-and the raw ratio); this is the gate for `unsafe-jit` into CI. Also: closing the
-call_count/call_time/call_memory profiling gap on JIT'd leaves (the breakpoint
-guard covers breakpoints, not fine-grained profiling). S3 (inter-function calls)
-and S4-S6 (specialization) build ON this live, now-validated foundation.
+**S7 (d') LIVE-PATH A/B LANDED 2026-07-01 (`live_jit` bench) -- and the verdict
+is the JIT is NOT yet a net win, `unsafe-jit` is NOT CI-ready.** One workload
+(`call_function(caller/0)` -> local `Call` to a 32-op leaf), interp (no factory)
+vs JIT-on (Cranelift hook). RESULT: interp ~27.7us vs JIT ~44.6us -- **the JIT is
+1.6x SLOWER**. Root cause: `execute_jit` allocates a FRESH 1024-Term `x_regs` +
+256-slot `y_stack` ON EVERY CALL, while the interp `Call` reuses the process's
+registers (just a `ReturnFrame` push). That ~17us per-call frame-alloc overhead
+swamps the dispatch savings until the leaf is ~90+ ops (break-even). So the
+per-op slope (~13x) was real but the live integration LOSES on typical leaves --
+exactly the overhead the per-op microbench cannot see, and why the live-path A/B
+is the true ADR-0009 gate. **THE NEXT S7 STEP (now the critical one): reuse the
+running process's `x_regs`/`y_stack` as the `JitFrame`** -- pass them into
+`execute_jit` instead of allocating; a focused ABI change (the `LeafJitHook`
+trait passes the mutable register file, `execute_jit` points the frame at it,
+shims write the process regs directly, result is already in `x_regs[0]`). The
+y_stack reuse needs care (a leaf using Y-regs vs the caller's frame); the 1024-
+Term x_regs is the dominant cost. Stop-gap alternative: gate JIT'ing on a
+min-leaf-size (only JIT leaves big enough to amortise the frame alloc).
+
+**Remaining S7:** the frame-reuse fix above (the blocker for any net live win /
+CI); closing the call_count/call_time/call_memory profiling gap on JIT'd leaves
+(the breakpoint guard covers breakpoints, not fine-grained profiling). S3
+(inter-function calls) and S4-S6 (specialization) build ON this live foundation
+-- but ONLY become worthwhile after frame-reuse makes the live path a net win.
 
 ## Attribution target
 
