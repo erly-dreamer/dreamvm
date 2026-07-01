@@ -102,6 +102,28 @@ Only past all four does `unsafe-jit` recursion enter `main`. Until then the `Cal
 cycle guard (`native_callable`) stays -- recursion remains `interpreter_only`,
 which is correct (just not accelerated).
 
+## Foundation landed: the deopt backstop (2026-07-01)
+
+The first building block is in place: a **deopt backstop** in the live hook
+(`CraneliftLeafJit`). A compiled leaf that re-runs in the interpreter (a
+`JITFRAME_DEOPT` -- a type-specialization miss) is counted per MFA, and after
+`JIT_DEOPT_DEMOTE_THRESHOLD` deopts it is demoted to `interpreter_only` (removed
+from `compiled` + marked; `try_call` returns `InterpreterOnly` early for a demoted
+key, so it is stable). `execute_jit` signals the deopt via a thread-local read by
+the hook -- its signature and the `run_or_interpret` caller are untouched. This is
+sound (the interpreter is always a correct executor) and it does double duty:
+
+1. It hardens the SHIPPED Tier-2 fast paths (arithmetic + comparison guards)
+   against deopt-thrash -- a float/bignum-heavy leaf that guard-misses the fixnum
+   path every call now stops paying the wasted native entry after a bounded number
+   of deopts. Test: `deopt_backstop_demotes_a_persistently_deopting_leaf`
+   (`arith:add(1.5, 2.5)` -> always deopts -> demoted, result correct throughout).
+2. It is exactly the mechanism a work-capped native recursion needs to SELF-CORRECT
+   the deep case: a recursion that repeatedly exceeds its budget (deopts) is demoted
+   to `interpreter_only`, bounding the cap-and-re-run regression to a few initial
+   deopts rather than paying it forever. So even the interim (pre-side-table)
+   recursion increment is now backstopped.
+
 ## Relationship to the shipped work
 
 Self-tail recursion (the universal BEAM loop idiom) is ALREADY native (S3b

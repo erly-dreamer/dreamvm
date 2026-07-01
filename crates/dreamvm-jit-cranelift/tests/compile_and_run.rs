@@ -1672,3 +1672,62 @@ fn tier2_fixnum_is_lt_deopts_on_a_float_operand() {
          branch to the fail label"
     );
 }
+
+/// Deopt backstop: a compiled leaf that ALWAYS deopts -- a type-specialization miss
+/// it can never satisfy -- is demoted to `interpreter_only`, so it stops paying the
+/// wasted native entry + guard + deopt on every call. `arith:add(1.5, 2.5)` compiles
+/// (a leaf) but its float operands guard-miss the Tier-2 fixnum fast path on every
+/// call, so every native run deopts. Through the live hook: after the hotness warm-up
+/// compiles it and it has deopted `JIT_DEOPT_DEMOTE_THRESHOLD` times, the hook must
+/// return `InterpreterOnly`. The result stays correct (4.0) throughout -- each deopt
+/// re-runs the add in the interpreter. This also protects the shipped Tier-2 fast
+/// paths (arithmetic + comparisons) from deopt-thrash on float/bignum-heavy leaves.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
+    use dreamvm_interp::LeafJitOutcome;
+
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let add = atom_table.intern("add").expect("intern add");
+
+    let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let mut x_regs = vec![Term::nil(); 1024];
+    let expected = Term::float(4.0);
+
+    // 64 iterations comfortably exceeds JIT_HOTNESS_THRESHOLD (compile) +
+    // JIT_DEOPT_DEMOTE_THRESHOLD (demote).
+    let mut demoted = false;
+    for _ in 0..64 {
+        x_regs[0] = Term::float(1.5);
+        x_regs[1] = Term::float(2.5);
+        let mut fcalls: i32 = 4000;
+        match hook.try_call(
+            &module,
+            &add,
+            2,
+            &mut x_regs,
+            bif_table.as_ref(),
+            &mut fcalls,
+        ) {
+            LeafJitOutcome::InterpreterOnly => {
+                demoted = true;
+                break;
+            }
+            LeafJitOutcome::Ran(r) => {
+                assert_eq!(
+                    r.expect("add(1.5, 2.5) must succeed"),
+                    expected,
+                    "every deopt re-run must give the correct float result (4.0)"
+                );
+            }
+            LeafJitOutcome::NotCompiled | LeafJitOutcome::Yielded => {}
+        }
+    }
+    assert!(
+        demoted,
+        "a leaf that deopts on every call must be demoted to interpreter_only by the backstop"
+    );
+}

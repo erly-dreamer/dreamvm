@@ -3155,6 +3155,14 @@ pub struct CraneliftLeafJit {
     /// once it has been called [`JIT_HOTNESS_THRESHOLD`] times, so a one-shot /
     /// cold leaf runs in the interpreter and never pays Cranelift compile time.
     call_counts: std::cell::RefCell<HashMap<CacheKey, u32>>,
+    /// Per-MFA runtime-deopt counter feeding the DEOPT BACKSTOP: a compiled leaf
+    /// that keeps deopting at runtime (a type-specialization miss it can never
+    /// satisfy -- e.g. a leaf whose arithmetic operands are always floats/bignums,
+    /// so the fixnum fast path guard-misses every call) is demoted to
+    /// `interpreter_only` after [`JIT_DEOPT_DEMOTE_THRESHOLD`] deopts, so it stops
+    /// paying the wasted native entry + guard + deopt on every call and just runs
+    /// in the interpreter. Sound: the interpreter is always a correct executor.
+    deopt_counts: std::cell::RefCell<HashMap<CacheKey, u32>>,
 }
 
 /// Calls before a leaf is JIT-compiled (the tiered "compile-on-Nth" threshold).
@@ -3162,6 +3170,25 @@ pub struct CraneliftLeafJit {
 /// enough that a function called once or twice is never compiled.
 #[cfg(feature = "unsafe-jit")]
 const JIT_HOTNESS_THRESHOLD: u32 = 8;
+
+/// Runtime deopts before a compiled leaf is demoted to `interpreter_only` (the
+/// deopt backstop). A few deopts are tolerated (a mostly-fixnum leaf that hits an
+/// occasional float is still a net win); a leaf that ALWAYS deopts is a net loss
+/// (wasted native entry every call) and is better off interpreted.
+#[cfg(feature = "unsafe-jit")]
+const JIT_DEOPT_DEMOTE_THRESHOLD: u32 = 16;
+
+#[cfg(feature = "unsafe-jit")]
+thread_local! {
+    /// Set by [`execute_jit`] to signal whether the just-completed run RE-RAN in
+    /// the interpreter (a `JITFRAME_DEOPT` -- a type-specialization miss, or an
+    /// exception rebuilt with a faithful stacktrace) rather than completing
+    /// natively. The live hook reads it right after `execute_jit` to drive the
+    /// deopt backstop. A thread-local (not a return-value change) keeps
+    /// `execute_jit`'s signature -- and its other caller, `run_or_interpret` --
+    /// untouched. Only meaningful immediately after an `execute_jit` call.
+    static LAST_RUN_DEOPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(feature = "unsafe-jit")]
 impl CraneliftLeafJit {
@@ -3172,6 +3199,7 @@ impl CraneliftLeafJit {
             cache: std::cell::RefCell::new(JitCache::new()),
             compiler: std::cell::RefCell::new(compiler),
             call_counts: std::cell::RefCell::new(HashMap::new()),
+            deopt_counts: std::cell::RefCell::new(HashMap::new()),
         })
     }
 }
@@ -3244,7 +3272,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // arena; the result is `x_regs[0]`. `execute_jit` returns the outcome
         // (`Ran` result, or `Yielded` for a self-tail loop that spent its budget)
         // and threads the reduction budget through `fcalls`.
-        execute_jit(
+        let outcome = execute_jit(
             code_ptr,
             func.clone(),
             arity,
@@ -3252,7 +3280,29 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             x_regs,
             bif_table,
             fcalls,
-        )
+        );
+        // Deopt backstop: if this run re-ran in the interpreter (a specialization
+        // miss the compiled leaf can never satisfy), count it; once a leaf has
+        // deopted `JIT_DEOPT_DEMOTE_THRESHOLD` times, demote it to
+        // interpreter_only so it stops paying the wasted native entry every call.
+        // (try_call returns `InterpreterOnly` early for a demoted key, so this is
+        // stable -- no recompile/re-demote thrash.) Sound: the interpreter is
+        // always a correct executor of the leaf.
+        if LAST_RUN_DEOPTED.with(|d| d.get()) {
+            let key = cache_key(&module.name, func, arity);
+            let demote = {
+                let mut counts = self.deopt_counts.borrow_mut();
+                let c = counts.entry(key.clone()).or_insert(0);
+                *c += 1;
+                *c >= JIT_DEOPT_DEMOTE_THRESHOLD
+            };
+            if demote {
+                let mut cache = self.cache.borrow_mut();
+                cache.compiled.remove(&key);
+                cache.mark_interpreter_only(&module.name, func, arity);
+            }
+        }
+        outcome
     }
 }
 
@@ -3340,6 +3390,9 @@ pub fn execute_jit(
     // clobbered `x_regs[0..arity]` by the time it deopts. Saving `arity` terms
     // is cheap (vs the 1024-Term frame we no longer allocate).
     let saved_args: Vec<Term> = x_regs.iter().take(arity as usize).cloned().collect();
+    // Deopt-backstop signal: assume a clean native run unless the deopt/exception
+    // arm below flips it. The live hook reads this right after we return.
+    LAST_RUN_DEOPTED.with(|d| d.set(false));
 
     // Per-entry scratch REUSE (perf probe, behaviour-identical): the region-local
     // Y-stack and the reserved call-stack are drawn from a per-thread free-list
@@ -3421,6 +3474,10 @@ pub fn execute_jit(
                     let _ = take_frame_exception(&mut frame);
                 }
             }
+            // The native run did NOT complete -- it re-ran in the interpreter.
+            // Signal the deopt backstop (the live hook counts these and demotes a
+            // persistently-deopting leaf to interpreter_only).
+            LAST_RUN_DEOPTED.with(|d| d.set(true));
             LeafJitOutcome::Ran(call_function(module, name, &saved_args, bif_table))
         }
     };
