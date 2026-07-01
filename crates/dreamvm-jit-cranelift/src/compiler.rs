@@ -2583,6 +2583,44 @@ pub fn leaf_jit_factory() -> Box<dyn dreamvm_interp::LeafJitHook> {
     Box::new(CraneliftLeafJit::new().expect("Cranelift JIT failed to initialise"))
 }
 
+/// Number of Y-register slots in a JIT scratch Y-stack. `shim_allocate` deopts
+/// rather than growing past this, so it is both the slab length and `y_cap`.
+#[cfg(feature = "unsafe-jit")]
+const JIT_Y_STACK_SLOTS: usize = 256;
+
+/// A recycled per-entry scratch buffer for [`execute_jit`]: the region-local
+/// Y-stack (`JIT_Y_STACK_SLOTS` slots, all nil at rest) plus the reserved
+/// call-stack. Pooled per thread so the hot seam path does not malloc+zero a
+/// fresh Y-stack and a `Box` on every call.
+#[cfg(feature = "unsafe-jit")]
+struct JitScratch {
+    y_stack: Vec<Term>,
+    call_stack: Vec<usize>,
+}
+
+#[cfg(feature = "unsafe-jit")]
+impl JitScratch {
+    fn new() -> Self {
+        Self {
+            y_stack: vec![Term::nil(); JIT_Y_STACK_SLOTS],
+            call_stack: Vec::new(),
+        }
+    }
+}
+
+#[cfg(feature = "unsafe-jit")]
+thread_local! {
+    /// Per-thread free-list of reusable [`JitScratch`] buffers. A free-list (not
+    /// a single slot) because `execute_jit` RE-ENTERS on the deopt path
+    /// (`call_function` -> op_call seam -> `execute_jit`): each live entry holds
+    /// its own buffer for the duration of its call, and the list absorbs the max
+    /// nesting depth reached. Borrowed only for the O(1) pop/push -- never across
+    /// the native call or the deopt `call_function` -- so the re-entrant borrow
+    /// is always released first.
+    static JIT_SCRATCH_POOL: std::cell::RefCell<Vec<JitScratch>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Execute native code at `code_ptr` with the given arguments.
 ///
 /// # Safety
@@ -2620,22 +2658,31 @@ pub fn execute_jit(
     // is cheap (vs the 1024-Term frame we no longer allocate).
     let saved_args: Vec<Term> = x_regs.iter().take(arity as usize).cloned().collect();
 
-    let mut y_stack: Vec<Term> = vec![Term::nil(); 256];
-    let y_cap = y_stack.capacity();
+    // Per-entry scratch REUSE (perf probe, behaviour-identical): the region-local
+    // Y-stack and the reserved call-stack are drawn from a per-thread free-list
+    // instead of a fresh `vec![Term::nil(); 256]` + `Box<Vec>` per call. That
+    // per-call malloc-and-zero was part of the ~2us seam re-entry the live A/B
+    // measured; this reuses the buffers across calls. NOT the S3b frame-reuse:
+    // the Y-stack stays region-local (not process-owned / not GC-visible) -- a
+    // pure allocation optimisation with identical semantics. A free-list (not a
+    // single slot) because a deopt re-enters `call_function` -> op_call seam ->
+    // `execute_jit`, so nested entries each need their own buffer.
+    let mut scratch = JIT_SCRATCH_POOL
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_else(JitScratch::new);
+    debug_assert_eq!(scratch.y_stack.len(), JIT_Y_STACK_SLOTS);
 
-    let call_stack: Box<Vec<usize>> = Box::<Vec<usize>>::default();
-    let call_stack_ptr = Box::into_raw(call_stack);
     let ctx = ShimCtx {
         bif_table: bif_table as *const BifTable,
         module: module as *const DreamModule,
-        call_stack: call_stack_ptr,
+        call_stack: &mut scratch.call_stack as *mut Vec<usize>,
     };
 
     let mut frame = JitFrame {
         x_regs: x_regs.as_mut_ptr(),
-        y_regs: y_stack.as_mut_ptr(),
+        y_regs: scratch.y_stack.as_mut_ptr(),
         y_len: 0,
-        y_cap,
+        y_cap: JIT_Y_STACK_SLOTS,
         fcalls: 4000,
         status: JITFRAME_OK,
         exception_ptr: std::ptr::null_mut(),
@@ -2650,23 +2697,39 @@ pub fn execute_jit(
         fn_ptr(&mut frame, &ctx)
     };
 
-    // Clean up the call stack box.
-    // SAFETY: call_stack_ptr was produced by Box::into_raw.
-    unsafe {
-        drop(Box::from_raw(call_stack_ptr));
-    }
+    // Reclaim the exception (if any) before the buffer is cleaned/recycled; it
+    // lives outside the scratch buffer (a heap `Box` pointed at by the frame).
+    let exception = if status as u32 == JITFRAME_EXCEPTION {
+        // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
+        unsafe { take_frame_exception(&mut frame) }
+    } else {
+        None
+    };
 
-    match status as u32 {
+    let result = match status as u32 {
         JITFRAME_OK => Ok(x_regs[0].clone()),
         JITFRAME_DEOPT => call_function(module, name, &saved_args, bif_table),
-        JITFRAME_EXCEPTION => {
-            // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
-            let exc = unsafe { take_frame_exception(&mut frame) }
-                .unwrap_or_else(|| Exception::error(Term::nil()));
-            Err(InterpError::Exception(exc))
-        }
+        JITFRAME_EXCEPTION => Err(InterpError::Exception(
+            exception.unwrap_or_else(|| Exception::error(Term::nil())),
+        )),
         _ => call_function(module, name, &saved_args, bif_table),
+    };
+
+    // Recycle the buffer. Only the live Y slots `[0..y_len]` can hold owned
+    // Terms -- the invariant maintained by shim_allocate/deallocate keeps
+    // `[y_len..cap]` nil -- so dropping just those (via nil assignment) both
+    // frees any leftover heap Terms (a deopt/exception can leave `y_len > 0`)
+    // and restores the all-nil precondition the next entry relies on. A clean
+    // OK return has `y_len == 0`, so the common path clears nothing. Clamp to
+    // the slab size defensively (shim_allocate deopts before exceeding it).
+    let live = (frame.y_len).min(JIT_Y_STACK_SLOTS);
+    for slot in scratch.y_stack[..live].iter_mut() {
+        *slot = Term::nil();
     }
+    scratch.call_stack.clear();
+    JIT_SCRATCH_POOL.with(|p| p.borrow_mut().push(scratch));
+
+    result
 }
 
 // ---------------------------------------------------------------------------

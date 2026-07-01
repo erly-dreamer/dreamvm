@@ -10,11 +10,15 @@
   replaced.
 - **Branch**: `perf/jit-tier2` (S3a-S3e sub-chunks stack off it; nothing merges
   to main until a live A/B clears ADR-0009's >=20% on a realistic workload).
-- **Status**: **S3a LANDED (behind `unsafe-jit`, compilation always-on)**;
-  S3b-S3e remain DESIGN. Sequenced after the [[jit-tier2]] live A/B verdict
-  promoted S3 from "remaining" to "the thing that delivers." The S3a A/B is a
-  measured NULL result against ADR-0009's 20% bar -- see "S3a landing +
-  measured result" at the end of this doc. It re-sequences the win toward S3d.
+- **Status**: **S3a + per-entry scratch reuse LANDED (behind `unsafe-jit`,
+  compilation always-on)**; S3b-S3e remain DESIGN. Sequenced after the
+  [[jit-tier2]] live A/B verdict promoted S3 from "remaining" to "the thing that
+  delivers." S3a alone was a measured NULL vs ADR-0009's 20% bar; the follow-on
+  per-entry scratch reuse (killing the per-call `y_stack`/`call_stack` alloc,
+  ~44% of the seam re-entry) FLIPS it: region-vs-interp now clears >=20% at
+  realistic K (K=4: 27%, K=8: 48%). See "S3a landing + measured result" and
+  "Per-entry scratch reuse" at the end. The residual ~1.1 us/entry is structural
+  -> S3d still sequenced for the deeper win + the low-K regime.
 - **Depends on / consumes**: [[jit-tier2]] (S0-S7 leaf surface + the live-path
   verdict), [[dispatch-levers]] (why the interpreter side is exhausted),
   ADR 0009 (unsafe feature-gate + >=20% criterion), ADR 0017/0018 (the trigger
@@ -506,5 +510,58 @@ JIT->JIT call ABI to eliminate the per-head-call re-entry), NOT S3b/S3c -- the
 flat-region-vs-linear-interp shape proves the inlining mechanism works; the
 residual cost is entirely the seam boundary, which S3b (loops) and S3c
 (side-effects) do not touch. Secondary lever: shave the per-entry `execute_jit`
-setup itself (reuse the process `y_stack`/`call_stack` across entries instead of
+setup itself (reuse the `y_stack`/`call_stack` across entries instead of
 per-call allocation) -- a cheaper partial win that also helps every future tier.
+
+## Per-entry scratch reuse (the "secondary lever" -- LANDED, 2026-07-01)
+
+The S3a null attributed the ~2 us/head-entry ceiling to the `execute_jit` seam
+setup. To split that cost into "per-call allocation" vs "structural (shim ABI +
+frame build + deopt dispatch)", the region-local `y_stack` (a fresh
+`vec![Term::nil(); 256]`) and the reserved `call_stack` (`Box<Vec<usize>>`) are
+now drawn from a per-thread free-list (`JIT_SCRATCH_POOL`) instead of being
+allocated per call. Behaviour-identical -- NOT the S3b frame-reuse (the Y-stack
+stays region-local, not process-owned / not GC-visible); a pure allocation opt.
+
+Correctness rests on three facts: (1) a free-list, not a single slot, because
+`execute_jit` re-enters on deopt (`call_function` -> op_call seam ->
+`execute_jit`) and each live entry needs its own buffer; (2) the invariant
+`y_stack[y_len..cap]` is always nil (maintained by shim_allocate/deallocate), so
+recycling only needs to drop the live slots `[0..y_len]` -- zero on the common
+`y_len==0` OK return; (3) `shim_allocate` `ptr::write`s nil WITHOUT dropping, so
+the recycle MUST drop any leftover live Terms (a deopt/exception can leave
+`y_len>0`) to avoid a leak. Full crate suite green both feature configs
+(45 unsafe-jit / 43 default), stable across repeated runs (pool + global-factory
+re-entry ordering).
+
+Same K-swept A/B, same host, immediately after (median per driver call):
+
+```text
+K   interp    jit BEFORE  jit AFTER(reuse)  after vs interp
+1   41.1 us   100.6 us    55.4 us           1.35x SLOWER (degenerate single-leaf)
+2   62.4 us    96.5 us    55.2 us           0.88x (12% faster)
+4   76.3 us   101.9 us    55.8 us           0.73x (27% FASTER -- clears 20%)
+8  106.4 us    98.5 us    55.6 us           0.52x (48% FASTER -- clears 20%)
+```
+
+**Result: a banked partial win AND it flips the S3a verdict at realistic K.**
+The JIT region time dropped from ~98 us to a flat ~55 us for N=50 head entries:
+~0.86 us/entry saved out of the ~1.96 us per-entry cost -- the per-call
+allocation was ~44% of the seam re-entry (>> the 15% "banked win" bar). Interp is
+unchanged (no interp-path change), confirming the delta is real, not
+environmental. The residual ~1.1 us/entry is STRUCTURAL (shim ABI + frame build +
+cache/hotness lookups + `function_at_ip` scan + deopt dispatch).
+
+**Revised S3a verdict:** with scratch reuse, S3a **clears ADR-0009's >=20%
+region-vs-interp at realistic K** (K=4: 27% faster; K=8: 48%; K=2: 12%, just
+under; K=1: still slower -- the degenerate single-leaf regime, expected). The
+ADR-0009 s5 evidence the doc asked for is now on the table. Flipping `unsafe-jit`
+into CI is still a stewardship + full-acceptance-suite decision (not just this
+microbench), so it is RECOMMENDED, not unilaterally flipped.
+
+**S3d is still the deeper lever but no longer strictly required for the gate.**
+The remaining ~1.1 us/entry is the structural seam cost; S3d (fold the head's
+caller in so the head is a native JIT->JIT call, not a seam entry) removes it
+entirely and would also rescue the low-K / K=1 regime. Sequence S3d next for the
+structural residual; the scratch reuse banked the allocation half cheaply and
+helps every future tier (Tier-2 included).

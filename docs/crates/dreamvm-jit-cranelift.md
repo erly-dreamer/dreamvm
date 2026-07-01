@@ -109,12 +109,18 @@ gated by `region_inlinable` (cycle guard against self/mutual recursion, an
 op -- no partial regions). Register-transparent: no shim changes (Y-registers
 are top-relative, so a callee's `Allocate`/`Deallocate` nest above the caller's
 frame). Deopt stays whole-region re-run-from-args (S3a keeps the region pure).
-`CallOnly` (tail) and `CallExt` (cross-module) remain deferred. **Measured
-result: a NULL against the ADR-0009 20% gate** -- the region time is flat in K
-while interp is linear, but the head's own per-entry seam re-entry dominates, so
-S3a crosses interp only around K~=8 at break-even (see the design doc's "S3a
-landing + measured result"). Re-sequences the win toward S3d (native JIT->JIT
-call, so the head is not a seam entry). `unsafe-jit` stays CI-off.
+`CallOnly` (tail) and `CallExt` (cross-module) remain deferred. S3a ALONE was a
+null vs the ADR-0009 20% gate (region time flat in K, but the head's per-entry
+seam re-entry dominated). The follow-on **per-entry scratch reuse** in
+`execute_jit` (a per-thread `JIT_SCRATCH_POOL` free-list recycling the
+region-local `y_stack`/`call_stack` instead of a per-call malloc+`Box`,
+behaviour-identical -- NOT the S3b process-owned Y) killed ~44% of the ~2 us
+per-entry cost and FLIPS the verdict: region-vs-interp now clears >=20% at
+realistic K (K=4: 27% faster, K=8: 48%). The residual ~1.1 us/entry is
+structural (shim ABI + frame build + deopt dispatch) -> S3d (native JIT->JIT
+call) is the deeper lever + the low-K rescue. `unsafe-jit` CI-enable is now a
+stewardship + full-acceptance decision (the ADR-0009 s5 evidence is met; not
+unilaterally flipped). See the design doc's "Per-entry scratch reuse".
 
 ### Deferred from v0.4 scope
 
