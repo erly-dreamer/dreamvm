@@ -487,6 +487,33 @@ const LIT_FLAG: u64 = 1 << 63;
 /// `docs/perf/experiments/jit-s3-inter-function-inlining.md` (Q1).
 const S3_INLINE_BUDGET: usize = 256;
 
+/// The effective inline budget, overridable via `DREAM_JIT_BUDGET` for the S3d
+/// budget-bump A/B (comparing "raise the budget so S3a inlines the repeated head"
+/// against the native JIT->JIT call). Read once. NOT a production knob -- it
+/// exists so the perf lab can measure the inline-N-copies stopgap at realistic
+/// head sizes without a recompile; unset it falls back to `S3_INLINE_BUDGET`.
+fn s3_inline_budget() -> usize {
+    use std::sync::OnceLock;
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("DREAM_JIT_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(S3_INLINE_BUDGET)
+    })
+}
+
+/// When `DREAM_JIT_FORCE_INLINE` is set, `plan_native_targets` returns no native
+/// targets, forcing every eligible callee onto the S3a inline path. Read once.
+/// Bench-only (the budget-bump baseline leg of the S3d A/B), not a production
+/// knob -- it lets the lab measure inline-N-copies vs native-call on the same
+/// module by toggling an env var instead of recompiling.
+fn force_inline_only() -> bool {
+    use std::sync::OnceLock;
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| std::env::var_os("DREAM_JIT_FORCE_INLINE").is_some())
+}
+
 // ---------------------------------------------------------------------------
 // Scratch X-register slot allocation
 //
@@ -565,7 +592,7 @@ fn compile_one(
     // regions).
     {
         let mut inline_stack = vec![(func_ir.name.clone(), func_ir.arity)];
-        let mut budget = S3_INLINE_BUDGET;
+        let mut budget = s3_inline_budget();
         if let Err(name) = region_inlinable(
             module,
             &label_map,
@@ -1900,6 +1927,11 @@ fn plan_native_targets(
     slice: &[Instruction],
     self_mfa: (&AtomIndex, u32),
 ) -> Result<HashSet<u32>, &'static str> {
+    // Budget-bump A/B baseline: force every callee onto the S3a inline path so
+    // the lab can measure inline-N-copies vs the native call on the same module.
+    if force_inline_only() {
+        return Ok(HashSet::new());
+    }
     let mut counts: HashMap<u32, usize> = HashMap::new();
     for instr in slice {
         if let Instruction::Call { label, .. } = instr {

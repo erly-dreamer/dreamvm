@@ -647,3 +647,60 @@ needing S3b reduction accounting) -- fib territory, report-only. Recommend
 KEEPING it as the native-call foundation while banking S3a+reuse as the shipped
 perf win and re-sequencing the perf program to Tier-2. Do NOT chase S3d further
 as a straight-line dispatch win; the measurement says the win is not there.
+
+## S3d vs the budget-bump stopgap, swept by HEAD SIZE (2026-07-01) -- the decisive A/B
+
+The tiny-head `s3d_region` null was the wrong regime (a tiny head always favors
+inline: no call cost, no code blowup). The decisive question: is there a
+REALISTIC head size where inlining N copies blows code size / i-cache so the
+native call (1 copy + N cheap calls) wins? `s3d_budget_ab` answers it -- `outer`
+calls `head` N=50x, head is `M` real `GcBif2` adds, M swept; the SAME module is
+lowered NATIVE (default) or INLINE-N-copies (`DREAM_JIT_FORCE_INLINE=1
+DREAM_JIT_BUDGET=2000000`, bench-only env knobs, `s3_inline_budget` /
+`force_inline_only`). Same host:
+
+```text
+M (head ops)   interp     jit-native   jit-inline
+4              38.4 us     57.5 us       51.0 us
+16             58.9 us     56.4 us       51.7 us
+64             90.3 us     56.7 us       50.3 us
+256           212.2 us     57.5 us       52.5 us
+```
+
+**Three findings.**
+1. **The JIT is a REAL win over interp at realistic head sizes.** Both JIT
+   lowerings are ~flat ~50-57 us while interp scales with M (native arithmetic is
+   cheap; interp pays per-op dispatch). At M=64 the JIT is 1.6x interp; at M=256
+   it is 3.7x (57 vs 212 us). The earlier tiny-head `s3d`/`s3a` nulls (K leaves of
+   4 ops) MASKED this -- they were dominated by the ~40 us `call_function`
+   process-setup floor. So **S3a + scratch reuse is a genuine win for realistically
+   sized hot functions**, not just K>=4-of-tiny-leaves.
+2. **INLINE (budget-bump) beats NATIVE-call at EVERY size**, ~5-6 us (~10%),
+   including M=256. The i-cache-blowup-favors-native hypothesis did NOT
+   materialize: a tight-loop microbench caches even the ~320 KB inlined body
+   (L2/L3), so inline's only "cost" is amortized cache misses (small) while
+   native pays 50 real call overheads (register spill/reload around each) --
+   which dominates. Native-call does NOT win at any realistic size here.
+3. Therefore, on RUNTIME, **native-call (S3d) is a NULL vs the budget-bump**:
+   raising `S3_INLINE_BUDGET` so S3a inlines the repeated head is both simpler
+   and ~10% faster.
+
+**What the microbench cannot measure (native-call's only real edge):** code SIZE
+and Cranelift COMPILE TIME. Inlining head 50x is 50x the IR (M=256 -> a ~12800-op
+Cranelift function, ~320 KB of code) compiled on the scheduler thread at the
+hotness trip; native-call compiles head ONCE. The tight-loop bench amortises both
+(compiled once, code stays hot), so it cannot see the compile-time cost or the
+multi-region code-cache pressure a real app with many large hot functions would
+feel.
+
+**Verdict + the policy correction the data forces.** As a straight RUNTIME
+dispatch lever, S3d is a NULL -- inline wins whenever it fits. The v1 policy
+(">=2 calls -> native") is therefore RUNTIME-SUBOPTIMAL: it native-calls small
+repeated heads that would be ~10% faster inlined. The bench-driven policy is:
+**inline whenever it fits the budget (faster); native-call ONLY as the fallback
+for callees that CANNOT be inlined** -- over-budget (code-size safety valve to
+avoid a 50x-copy Cranelift blowup) or recursive (native self/mutual call, needs
+S3b). That matches the "OR over-budget" half of the ratified policy and DROPS the
+">=2x -> native" preference. Shipped runtime win: **S3a + scratch reuse + a raised
+`S3_INLINE_BUDGET` for repeated heads**. S3d is retained as the over-budget /
+recursion fallback, not chased as a runtime win.
