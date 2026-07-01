@@ -55,7 +55,11 @@ meter (the application-latency rig + `status.md`), the experiment lab notebook
 (`experiments/`, 9 seeded levers), the dated runs, and the deeper-investigation
 queue (`investigate-later.md`, ~40 unmeasured structural wins). Perf branches are
 `perf/<lever>` and KEPT until merged (the retention policy). A readability win
-counts as a win even with a null perf result.
+counts as a win even with a null perf result. **2026-07-01: the 5 merge-ready
+efficiency levers MERGED to main** (ets-keyed-select, term-alloc-meter,
+binary-match-onecopy, ets-info-size, instruction-shrink; full-workspace green
+8752/0); the 2 headline structural branches below remain unmerged.
+`docs/perf/branches.md` is the live ledger of what is still on a branch.
 
 The two headline closers are **co-equal** (similar urgency, work in parallel):
 
@@ -91,22 +95,24 @@ The two headline closers are **co-equal** (similar urgency, work in parallel):
   mismatch deopts) AND S1b allocating (`PutList`/`PutTuple`). S1b needed NO GC
   stack map (corrected): DREAM's GC is SLOT-BOUNDARY only, so a JIT'd allocation
   is identical to the interpreter's proven `put_*` (bumps the same slot-collected
-  arena), and the JIT is standalone (live-VM GC-survival is an S7 concern). All
-  shipped build. Plus the tag-guard `IsTaggedTuple` and the **entire map-op
-  family** (`HasMapFields`/`GetMapElements`/`PutMapAssoc`/`PutMapExact` -- both
-  reps; the `HamtMap` off-heap-insert discipline cleanly AVOIDED by JIT'ing the
-  small-`Map` path and deopting `HamtMap` to the proven interp). **36/36**
-  JIT-vs-interp differential. **The entire COMMON value-transform / guard /
-  data-access / map leaf-opcode surface is now JIT'd (~21 ops this turn).**
-  What remains is a DIFFERENT CLASS, not the "decode operands -> compute ->
-  write/branch" pattern: **`MakeFun3`** (closure construction with free-var
-  capture + lambda-metadata resolution), the DREAM-specific record ops
-  (`Repr::NativeRecord`), the stateful **bit-syntax** match machines, **`Bif0`**
-  (verified architectural: the compiler deliberately doesn't store the bif_table),
-  and the structural **S3** (inter-function calls -- the leaf-only-breaking cliff)
-  / **S7** (live-VM scheduler integration, where GC-survival + reduction
-  accounting finally become testable). Resume at one of those (each a focused,
-  distinct piece). [[experiments/jit-tier2]].
+  arena), and at the time the JIT was standalone. Plus the tag-guard
+  `IsTaggedTuple` and the **entire map-op family**
+  (`HasMapFields`/`GetMapElements`/`PutMapAssoc`/`PutMapExact` -- both reps; the
+  `HamtMap` off-heap-insert discipline cleanly AVOIDED by JIT'ing the small-`Map`
+  path and deopting `HamtMap` to the proven interp). **S7 has ALSO LANDED**: the
+  JIT is now LIVE behind `unsafe-jit` (hotness counter, local/tail/cross-module
+  leaf calls, frame-reuse) -- no longer standalone, and live-VM GC-survival held.
+  **BUT the live-path A/B delivered the pivotal verdict: the leaf-via-seam is a
+  NET LOSS (~2.4x slower); per-call re-entry overhead is the ceiling.** So
+  `unsafe-jit` stays OUT of CI, and **S3 (inter-function inlining) is now THE
+  keystone** -- a hot fn + its leaf callees in ONE native body so frame setup is
+  paid once per hot region. S2 (reduction accounting) is NOT owed (loop-free
+  leaves). What remains: **S3 (XL, the structural closer), then S4-S6 (Tier-2
+  specialization, gated on S3)**; the leftover leaf ops (`MakeFun3` -- verified
+  architectural, the stateful **bit-syntax** machines, **`Bif0`** -- lowest value)
+  are minor and do not move the dispatch gap. [[experiments/jit-tier2]] +
+  `docs/crates/dreamvm-jit-cranelift.md` carry the reconciled detail (on the
+  branch).
   Orthogonal to R6 -- run alongside.
 
 Plus **NIFs** ([[experiments/nif-abi]], decide the A/B/C ABI fork first). The
