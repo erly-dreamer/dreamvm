@@ -102,6 +102,36 @@ Only past all four does `unsafe-jit` recursion enter `main`. Until then the `Cal
 cycle guard (`native_callable`) stays -- recursion remains `interpreter_only`,
 which is correct (just not accelerated).
 
+## Empirical result: the cap-and-re-run shortcut is UNSOUND under the live hook (2026-07-01)
+
+A full work-capped self-recursion was IMPLEMENTED and validated in isolation
+(preserved on branch `perf/jit-self-recursion`, commit message has the detail):
+`region_inlinable` accepts a depth-1 self-`Call`; `emit_instrs` lowers it to a
+reduction-charged native self-call that deopts when the budget is spent;
+`plan_native_targets` skips the self-label; plus Y-register BIF-operand support
+(spill a Y source to scratch X via `move_y_x`) so `fib`'s Y-frame `+` compiles.
+Under `run_or_interpret` (no live hook) it is CORRECT: `fib(0..25)`,
+`factorial(20)`, and a self-recursive list-walker all match the interpreter
+(shallow completes natively; deep deopts + re-runs).
+
+**But it CRASHES under the live hook (SIGABRT).** This is the load-bearing
+finding -- empirical, not analytical. When a self-recursive function deopts,
+`execute_jit` re-runs it with `call_function`; the interpreter's `op_call` then
+routes the SAME self-recursive function BACK into the JIT hook, which deopts
+again -> `call_function` -> `op_call` -> hook -> ... infinite loop -> stack
+overflow. And even suppressing the JIT for the duration of a deopt re-run (a
+thread-local the hook checks -- the obvious fix) only trades the crash for a
+FAIRNESS violation: the re-run then executes the ENTIRE deep recursion
+synchronously in `call_function` with no scheduler yield, monopolizing the
+scheduler thread.
+
+**Conclusion (now empirical): the deopt-RE-RUN model is fundamentally wrong for
+recursion. The deopt must SUSPEND-and-RESUME in the scheduler, not re-run from
+the outermost args.** That is exactly the deopt side-table (below) -- the crash
+is the proof that the shortcut cannot be made both sound and fair. The attempt
+is preserved so the real effort starts from working codegen + Y-reg support + a
+precisely-located constraint, not a blank page.
+
 ## Foundation landed: the deopt backstop (2026-07-01)
 
 The first building block is in place: a **deopt backstop** in the live hook
