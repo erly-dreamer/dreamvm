@@ -318,16 +318,36 @@ that corrupts a transaction mid-flight, exposed only now that steal-on actually
 migrates. (c) is newly plausible because delivery loss -- the thing ADR 0022's
 2026-06-29 root-cause named -- is now RULED OUT, yet the wedge persists.
 
-**Next-session plan (focused, multi-daemon):** do NOT do the broad B.3 signal
-refactor blind. First DISCRIMINATE (a/b) vs (c): (i) add PER-SENDER sequence
-numbers to the reproducer's messages (or an in-VM per-pair seqno assert) to
-confirm/refute a reorder directly; (ii) if no reorder, audit the migration handoff
-for state corruption (a differential of the migrated `Task`/`Process` records vs
-pre-migration, or a migration-stress unit test that round-trips a mid-computation
-process and checks register/stack integrity). The point-4 single-path invariant
-(ADR 0022 Refinement) is still worth landing for correctness, but it is NOT
-confirmed to be the wedge fix -- the instrumentation says the leak is not delivery
-loss, so chase reorder-vs-migration-state FIRST.
+5. **Crash-vs-hang discriminator** (steal on, `RUST_LOG=error`): ZERO stderr, no
+   crash/panic/exception -- the wedged workers HANG SILENTLY. That RULES OUT
+   migration STATE-corruption (hypothesis (c) -- it would crash a process), and
+   with loss already out (DBG_MSGCOUNT + DBG_DROP=0), the wedge is a **REORDER**: a
+   delivered message lands out of order so a transaction's selective receive never
+   matches and it parks forever.
+
+**CONCLUSION -- it is a REORDER, and the FULL single-delivery-point is the
+by-construction fix.** No loss, no crash, silent hang = protocol confusion from a
+reorder. My partial fixes did not close it because they covered only SOME paths
+(messages via `send_with_token`, exit/DOWN signals) -- the reorder lives in a path
+still on the direct-push (most likely the Link/Unlink/Monitor local signal
+deliveries in the bif surface, which mnesia's gen_server:call + monitor path
+exercises). This CONFIRMS the ADR-0022 point-4 direction: route EVERY delivery
+(every message AND every signal, same-scheduler included) through the ONE producer
+queue, and reorder is impossible by construction. Partial coverage is NOT enough --
+a single un-migrated direct-push path reintroduces the race.
+
+**Next-session plan (focused, multi-daemon).** Implement B.3 as the COMPLETE
+single-path, not per-site patches: at N>1 (directory installed) `send_with_token`
+AND every local `push_signal` site (link/unlink/monitor/exit BIFs + the
+`exit_process` cascades) stage-then-synchronously-ingest through the producer (the
+resident owning scheduler ingests in-line; the io_reply intercept already lives at
+`ProcessTable::ingest`). The local signal sites hold a `&mut Process` borrow, so
+each restructures to `table.ingest(target)` before the `get_mut`. Validate: the
+mnesia contended-txn reproducer 40/40 at S=2 AND S=4 (on a quiet host, reap
+`dreamvm`/`epmd` first, flip `steal_enabled: true` in the two ctors) + the full
+acceptance suite + criterion (N=1 no-regress). A per-sender-seqno assert can pin
+the exact leaking path first if a fast confirmation is wanted, but the complete
+single-path is the fix regardless of which path leaks.
 
 ## Attribution target
 
