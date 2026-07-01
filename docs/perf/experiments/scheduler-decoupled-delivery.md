@@ -34,40 +34,39 @@ re-arms it on the destination wheel. Regression test
 `receive_after_timer_migrates_with_the_process` (fails without the fix). This took
 the steal-on S=2 gate from ~50% wedge to ~90% pass.
 
-**Residual (2026-07-01, NOT yet fixed) -- a `save_ptr` desync, NOT a delivery
-reorder**: ~10% of steal-on S=2 runs still leave ONE straggler, parked in
-`get_restarted` (`mnesia_tm.erl:978`, whose `rec/1` matches `{mnesia_tm, _, Reply}`)
-with a single `{restarted,Tid}` message at deque index 0 but `save_ptr=1` -- the
-awaited message sits BEHIND the scan cursor, invisible to every future scan, so the
-receive hangs. It VANISHES under `process_info` introspection (a timing Heisenbug).
+**Residual (2026-07-01, FIXED) -- a migration DELIVERY LOSS, not a save_ptr
+desync.** The rare (~10%) steal-on straggler was root-caused with a ZERO-I/O
+in-memory `save_ptr`-transition ring + a producer-staged peek (an `eprintln` trace
+perturbed timing and hid the Heisenbug; `process_info` hid it too -- the ring did
+not). The stranded worker (in `receive_release_tid_acc`) had ONLY `{restarted}` in
+its deque with `save_ptr` CORRECTLY advanced past it, AND an EMPTY producer -- the
+`mnesia_locker` `{tid_released}` reply it was waiting for was NEVER DELIVERED. So the
+earlier "save_ptr desync" hypothesis was WRONG (the `save_ptr=1` was correct
+behaviour); it is a genuine message loss.
 
-Analysis narrowing (for the next session -- do NOT restart from scratch):
-- The message MATCHES `rec/1`'s pattern, so if it were at/after `save_ptr` it would
-  be consumed. It is behind the cursor. For `save_ptr=1` with the sole message at
-  index 0, an index-1 entry (`{tid_released}`) was removed EARLIER WITHOUT resetting
-  `save_ptr` to 0. Every normal message consume (`try_receive`, `consume_current_*`)
-  DOES reset to 0, so the stranding removal is NOT a normal receive.
-- **Prime suspect: the signal-drain settle.** `Inbox::take_next_queued_signal`
-  (`inbox.rs`) removes a deque signal with a PLAIN `VecDeque::remove` and DEFERS the
-  `save_ptr` adjustment to the settle (`discard_signal_slot(i)` / `convert_signal_in_place(i)`),
-  using the ORIGINAL index `i`. The drain loop (`dreamvm-interp/src/lib.rs` ~21197,
-  `drain_signals`) takes -> processes the signal (arbitrary: Exit/Down/Monitor/Link,
-  can deliver `{'EXIT',...}` / DOWN messages, can re-ingest) -> settles. If anything
-  between take and settle shifts the deque below `i` or changes `save_ptr`, the
-  deferred `discard_signal_slot(i)` adjusts the WRONG cursor -> off-by-one strand.
-  mnesia's gen_server:call monitors the locker, so Monitor/DOWN signals DO interleave
-  with the `{restarted}`/`{tid_released}` messages in the worker's deque -- the exact
-  mixed-entry shape this path is fragile to.
-- **Ruled OUT**: `install_migrated` resetting `save_ptr` on arrival did NOT fix it
-  (tried + reverted), so the desync is established DURING receive/signal processing
-  on a scheduler, not at the migration handoff -- migration only perturbs the timing
-  that exposes it.
+Cause: `home_is_local` (and `try_route_cross_sched`) resolve residency via the
+STATIC `home_of` resolver (`pid.id() % N`), which does NOT track migration. A pid
+whose pure home is THIS scheduler but has been stolen away is reported self-owned, so
+the send takes the local direct-push, which MISSES the now-absent process and
+silently DROPS the message. (The earlier `R6DROP` probe read 0 because it ran on the
+TIMER wedge, before that fix -- those workers were in `timer:sleep`, not this loss.)
 
-Next step: trace `save_ptr` across the `drain_signals` take/process/settle window
-(env-gated, Rust-side -- the plain-driver reproduces it where `process_info` hides
-it) and check the deferred-index invariant holds when signal processing mutates the
-deque. This is a `dreamvm-process`/`dreamvm-interp` receive-path fix, NOT the
-delivery-transport B.3. `steal_enabled` stays default OFF until it closes.
+Fix (LANDED, commit "reroute a send to a migrated-away pure-home-local pid"): in
+`deliver_to_local_pid_routed`, when the target is absent here but the authoritative
+`InboxDirectory` still holds it, stage into its migration-stable producer + Wake its
+real home instead of dropping. Directory-absent = genuinely dead -> the direct push
+misses -> `None`, the OTP dead-pid no-op (preserved). N=1 byte-identical. FIFO-safe.
+Regression test `migrated_away_pure_home_here_reroutes_via_directory_not_drop`.
+
+**With BOTH fixes (receive-after-timer migration + this delivery-loss reroute) the
+mnesia contended-txn reproducer passes 48/48 with `steal_enabled` ON at S=2 AND
+S=4** (was ~50% wedge before the timer fix, ~10% before this). The B.2/B.3 "single
+delivery path" framing turned out NOT to be what these wedges needed -- both were
+migration-completeness bugs (per-scheduler state -- a timer, a residency resolution
+-- not travelling correctly with a stolen process), which the ADR-0022 delivery-
+reorder analysis had misdiagnosed. `steal_enabled` flip to default-ON now needs only
+the full acceptance-suite validation (per the "default-flips need the full
+acceptance sweep on a clean env" discipline).
 
 - **Status**: BUILD UNDERWAY. Sub-chunks 1 (Inbox split, loom-proven), 2
   (`InboxDirectory`), 3-part-A (directory population), **3-part-B.1 (consumer
