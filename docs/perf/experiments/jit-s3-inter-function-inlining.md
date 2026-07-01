@@ -10,15 +10,22 @@
   replaced.
 - **Branch**: `perf/jit-tier2` (S3a-S3e sub-chunks stack off it; nothing merges
   to main until a live A/B clears ADR-0009's >=20% on a realistic workload).
-- **Status**: **S3a + per-entry scratch reuse LANDED (behind `unsafe-jit`,
-  compilation always-on)**; S3b-S3e remain DESIGN. Sequenced after the
-  [[jit-tier2]] live A/B verdict promoted S3 from "remaining" to "the thing that
-  delivers." S3a alone was a measured NULL vs ADR-0009's 20% bar; the follow-on
-  per-entry scratch reuse (killing the per-call `y_stack`/`call_stack` alloc,
-  ~44% of the seam re-entry) FLIPS it: region-vs-interp now clears >=20% at
-  realistic K (K=4: 27%, K=8: 48%). See "S3a landing + measured result" and
-  "Per-entry scratch reuse" at the end. The residual ~1.1 us/entry is structural
-  -> S3d still sequenced for the deeper win + the low-K regime.
+- **Status**: **S3a + per-entry scratch reuse + S3d native-call ALL LANDED
+  (behind `unsafe-jit`, compilation always-on)**; S3b/S3c/S3e remain DESIGN.
+  Sequenced after the [[jit-tier2]] live A/B verdict promoted S3 from "remaining"
+  to "the thing that delivers." Arc: S3a alone was a NULL vs ADR-0009's 20% bar;
+  per-entry scratch reuse (killing the per-call `y_stack`/`call_stack` alloc)
+  FLIPPED it (clears >=20% at realistic K); then S3d native JIT->JIT calls landed
+  and measured a RUNTIME NULL -- inline (budget-bump) beats native ~10% at every
+  realistic head size, and the budget-bump A/B revealed the real story: **the JIT
+  is a 1.6-3.7x win over interp at realistic head sizes** (the tiny-head microbenches
+  had been masked by a ~40 us `call_function` process-setup floor). **Shipped win:
+  S3a + scratch reuse + a raised `S3_INLINE_BUDGET` for repeated heads.** S3d is
+  KEPT as the over-budget/recursion fallback (not a dispatch win); the next real
+  lever is **Tier-2** (unbox `Term` / specialize / eliminate shim calls -- the
+  shims are the wall, not dispatch). See "S3a landing + measured result",
+  "Per-entry scratch reuse", "S3d landing + measured NULL", and "S3d vs the
+  budget-bump stopgap, swept by HEAD SIZE" at the end.
 - **Depends on / consumes**: [[jit-tier2]] (S0-S7 leaf surface + the live-path
   verdict), [[dispatch-levers]] (why the interpreter side is exhausted),
   ADR 0009 (unsafe feature-gate + >=20% criterion), ADR 0017/0018 (the trigger
@@ -325,17 +332,36 @@ Sub-chunks:
   `(frame_ptr, ctx_ptr) -> status` shim ABI and returning the callee's status
   (test `s3d_spike::jitmodule_cross_batch_native_call_returns_callee_status`).
   No Cranelift blocker, so NO raw-pointer `call_indirect` fallback is needed.
-  Remaining S3d build: (1) cache the callee `FuncId` in `JitCache` and thread it
-  into `compile_one`; (2) the inline-vs-native-call decision (native-call a
-  recursive / oversized / repeatedly-called callee to dodge code blowup);
-  (3) deopt/exception propagation -- the head's native call returns status,
-  nonzero brifs to the head `deopt_block`, and (because the tree stays pure +
-  loop-free) the OUTERMOST `execute_jit` re-runs from saved args in the
-  interpreter, giving the interp-identical result AND stacktrace with NO S3c
-  side-table and NO live `call_stack` Vec; (4) a deopt-inside-native-callee
-  differential + the K-swept bench clearing 20% at K=1. Recursion (self-tail ->
+  **S3d EMISSION LANDED (2026-07-01, `59c7796b` foundation, `c1385868` emission,
+  `a1701091`/`b5873f55` benches) -- measured a RUNTIME NULL.** See "S3d landing
+  + measured NULL" and "S3d vs the budget-bump stopgap, swept by HEAD SIZE" at
+  the end of this doc for the full result. Headline: native-call is ~10% SLOWER
+  than the budget-bump inline at every realistic head size (up to M=256); the
+  seam cost S3d targeted was already banked by the scratch reuse; the residual is
+  Tier-1 shim execution (Tier-2 territory), not dispatch. What landed and is
+  green (47 equivalence tests under `unsafe-jit`): (1) `FuncId` in
+  `CompiledFunction` + a recursive compile-graph in `compile_function` (callee
+  compiled first into the shared `JITModule`, head OWNS the callee
+  `CompiledFunction`s -- structural keep-alive, not cache-eviction-hope);
+  (2) `plan_native_targets` (v1 policy: native-call a callee called >=2x that is
+  native-callable) -- SINGLE SOURCE OF TRUTH, one plan consumed identically by
+  the pre-scan (`region_inlinable`'s `native` set), the emitter
+  (`emit_instrs`'s `native_map`), and the compile-graph; the transitive-purity
+  gate (`native_callable`) rejects an impure callee anywhere in the tree
+  (`region_gate_rejects_a_transitively_impure_callee`); (3) native-call emission
+  (`declare_func_in_func` + `call` threading `frame_ptr`/`ctx_ptr`; nonzero
+  status propagated up; `execute_jit` re-runs the OUTERMOST on any non-OK for the
+  interp-identical result + faithful multi-frame stacktrace) -- no S3c
+  side-table, no live `call_stack`; (4) the deopt-inside-native-callee
+  differential + the K-swept bench + the budget-bump A/B. **Policy correction
+  the data forces:** the v1 ">=2x -> native" preference is runtime-suboptimal
+  (inline wins whenever it fits); native-call should be the FALLBACK for
+  un-inlinable callees only (over-budget code-size valve, or recursive). S3d is
+  KEPT as that fallback, not chased as a dispatch win. Recursion (self-tail ->
   native loop, fib) still needs S3b reduction accounting and stays deferred; the
   ABI is wired so recursion is a later add. fib stays report-only, never a gate.
+  Two bench-only env knobs (`DREAM_JIT_FORCE_INLINE`, `DREAM_JIT_BUDGET`, cached
+  `OnceLock`) drive the A/B; default behaviour unchanged.
 - **S3e (S) -- cross-module (`call_ext`) inlining.** Extend Q1 discovery across
   the module table with the `resolve_exported_function` export gate.
 
@@ -367,9 +393,19 @@ is UNCHANGED; what changes is only that C now compiles.
   into the frame once and both consumers are served.
 - The deopt path (S3c only): `JITFRAME_DEOPT` gains a resume-at-IP variant backed
   by the deopt side-table, alongside the S3a re-run-from-args variant.
-- `ShimCtx.call_stack` (`shims.rs:46`, reserved, currently an empty
-  `Box<Vec<usize>>` set up in `execute_jit`, `compiler.rs:2457`) becomes live at
-  S3d for the Model B native call return-address stack.
+- `ShimCtx.call_stack` (`shims.rs`, reserved, an empty `Vec<usize>` set up in
+  `execute_jit`) does NOT go live at S3d -- CORRECTION, spike-proven 2026-07-01
+  (`b931d2a3`). This doc originally predicted it would carry the Model B native
+  call return-address stack; it does not. A native JIT->JIT call is a real
+  Cranelift `call`, so the MACHINE stack carries return addresses, and a
+  deopt/exception propagates UP the native chain as the returned status value to
+  the OUTERMOST `execute_jit`, which re-runs from saved args (the pure-tree
+  re-run gives the interp-identical result + faithful stacktrace with no walk of
+  a software return stack). The spike also proved `call_stack` WORKS as a
+  bidirectional side-channel across a native call, but nothing in pure S3d needs
+  it. It therefore stays RESERVED/dormant until S3c (the impure deopt side-table
+  that reconstructs the interpreter `call_stack` for resume-at-IP). No dead
+  mechanism was wired.
 
 ## Attribution target
 
