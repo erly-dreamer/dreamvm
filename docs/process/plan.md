@@ -62,15 +62,25 @@ current state is:
   neutral on every microbench. **S3b LANDED**: self-tail recursion compiles as a
   native loop with a reduction-yield backedge -- the first looping-workload win,
   ~28% faster than interp, proven fair (`experiments/jit-s3b.md`).
-- **NEXT LEVER = Tier-2 (FOUNDATION PARKED on `origin/perf/jit-tier2-core`).**
-  Fixnum arithmetic specialization -- replace the per-op `shim_bif2` dispatch (S3d's
-  wall) with inline fixnum-guarded native `iadd`/`isub`. Foundation landed (behavior-
-  neutral: `bif_table` threaded for `int_fast_op`, public `dreamvm_term::fixnum`
-  surface); the codegen is scoped + risk-flagged in `experiments/jit-tier2.md`
-  "Increment 1". Resume: fresh worktree off `origin/perf/jit-tier2-core`. Behind it:
-  #33 (S3b increments 2+: mutual/general recursion, loop-carried Y, iter_cost
-  parity, the folded-in inline-vs-native policy), #32 R6 socket-pin. See
-  `docs/perf/branches.md` + `status.md` + tasks #28/#32/#33.
+- **JIT Tier-2 INCREMENT 1 LANDED + MERGED (task #28 done).** Fixnum `erlang:+`/
+  `erlang:-` (`GcBif2`/`Bif2`, X-register dst) now specialize to an inline
+  fixnum-guarded native `iadd`/`isub` over the tagged word, replacing the
+  `shim_bif2` dispatch S3d flagged as the per-op wall (`Term` is now
+  `#[repr(transparent)]` for the inline slab load; a guard miss deopts the whole
+  region; the drop-safe `shim_store_int` boxes via `Term::int` == `IntFastOp::eval`).
+  Measured (`arith_jit`, `unsafe-jit`): straight-line fixnum-add leaf raw ratio
+  7.2x -> **10.5x**; `gc_stress:run/2` self-tail loop **2.35x** faster than interp
+  (up from S3b's shim-based ~28%). 47/47 jit differential + 634/0 workspace green.
+  `perf/jit-tier2-core` merged + deleted -- NO unmerged perf branches now.
+  `experiments/jit-tier2.md` "Increment 1".
+- **NEXT: the remaining v0.7 perf work.** #32 R6 serving half (socket-resource
+  migration, `experiments/scheduler-socket-pin.md`); #31 R6 steal cadence (+S8
+  regression -- root-cause needs a profiling env the box lacks, but the
+  REBALANCE_INTERVAL + spawn-placement wall-clock A/Bs are runnable;
+  `investigate-later.md`); #33 S3b increments 2+ (mutual/general recursion via the
+  S3d native-call stack, loop-carried Y, iter_cost parity); Tier-2 increments 2+
+  (comparison guards, in-range `Mul`, the cross-op unboxed lattice across the S3b
+  backedge). See `docs/perf/branches.md` + `status.md` + tasks #31/#32/#33.
 
 ---
 
