@@ -248,7 +248,10 @@ mod tests {
         dir.set(pid(2), 1, b.producer());
         assert_eq!(dir.len(), 2);
         // A message for pid(1) reaches a, not b.
-        dir.get(&pid(1)).expect("a").1.stage_message(Term::int(1), None);
+        dir.get(&pid(1))
+            .expect("a")
+            .1
+            .stage_message(Term::int(1), None);
         let (mut a, mut b) = (a, b);
         a.ingest();
         b.ingest();

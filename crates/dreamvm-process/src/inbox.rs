@@ -1139,7 +1139,11 @@ mod tests {
         p.stage_message(int(2), None);
         p.stage_message(int(3), None);
         // Nothing is visible until the consumer ingests.
-        assert_eq!(ib.message_len(), 0, "staged entries are invisible pre-ingest");
+        assert_eq!(
+            ib.message_len(),
+            0,
+            "staged entries are invisible pre-ingest"
+        );
         ib.ingest();
         assert_eq!(ib.message_len(), 3);
         let order: Vec<Term> = ib.drain_messages().collect();
