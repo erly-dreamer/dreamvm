@@ -1,0 +1,389 @@
+# JIT S3 -- inter-function inlining (the dispatch-win keystone)
+
+- **Lever**: compile a hot function AND its callees into ONE native region,
+  entered from the interpreter seam ONCE per region call, so the per-call
+  re-entry cost that made the Tier-1 leaf-via-seam a NET LOSS (~2.4x slower,
+  ~1.5us/call irreducible; see [[jit-tier2]]) is paid once per hot region
+  instead of once per leaf call. This is what turns the correct-but-slow
+  Tier-1 foundation into an actual live win. Builds directly on the S0-S7
+  surface: same shim ABI, same `JitFrame`, same deopt model -- extended, not
+  replaced.
+- **Branch**: `perf/jit-tier2` (S3a-S3e sub-chunks stack off it; nothing merges
+  to main until a live A/B clears ADR-0009's >=20% on a realistic workload).
+- **Status**: DESIGN (this doc). No code. Sequenced after the [[jit-tier2]]
+  live A/B verdict promoted S3 from "remaining" to "the thing that delivers."
+- **Depends on / consumes**: [[jit-tier2]] (S0-S7 leaf surface + the live-path
+  verdict), [[dispatch-levers]] (why the interpreter side is exhausted),
+  ADR 0009 (unsafe feature-gate + >=20% criterion), ADR 0017/0018 (the trigger
+  arithmetic). Precedes S4-S6 Tier-2 specialization (still gated on S3
+  amortizing re-entry first).
+
+## The load-bearing idea
+
+BEAM's calling convention is already a **shared, caller-saved X-register
+file**: a callee reads its args from `X0..X_{arity-1}`, returns its result in
+`X0`, and is free to clobber every X-register (the caller spilled anything live
+to Y before the `call`). DREAM's Tier-1 codegen keeps every `Term` in the
+`JitFrame` register banks (X in `frame.x_regs`, Y in `frame.y_regs`) and only
+threads *indices/pointers* through Cranelift SSA values -- `Term` is fat and
+never rides a Cranelift register (`dreamvm-jit-cranelift.md:42-44`,
+`compiler.rs:461-481`).
+
+Together these two facts make **inlining register-transparent**: splicing a
+callee's instruction stream into the caller's Cranelift function needs NO
+register renaming and NO argument-marshalling ABI. The callee's ops already
+read `X0..` and write `X0`; they operate on the same `frame.x_regs` bank the
+caller uses. The only structural edit is the callee's `Return`: instead of
+`return_(JITFRAME_OK)` (`compiler.rs:626-632`) it becomes a `jump` to the
+caller's post-call continuation block. That is the whole trick. Everything else
+below is about bounding it and keeping deopt/GC/yield sound.
+
+This is why the recommendation is **true inlining first** (Model A), not a
+BeamAsm-style separate-compilation-plus-native-call ABI (Model B). BeamAsm does
+NOT inline -- it compiles each function independently and emits a native
+call/return between compiled bodies (verify against `~/github/erlang/otp/`
+`erts/emulator/beam/jit/` before citing as fact). Model B is the right
+generalization for recursion and code-size-prohibitive callees (S3d), but it is
+strictly more machinery than S3a needs, because DREAM's shared-X-file model
+makes inlining nearly free where BeamAsm's per-function ABI does not.
+
+## The 8 design questions
+
+### 1. Region selection -- what is an inlinable hot region
+
+A region is a **hot head function C** plus the transitive closure of its
+**inlined callees**, discovered at the hotness trip.
+
+- **Trip point**: the existing per-`{module,function,arity}` hotness counter
+  (`CraneliftLeafJit::call_counts`, `JIT_HOTNESS_THRESHOLD = 8`,
+  `compiler.rs:2322-2329`). Today it only fires for leaves reached through
+  `op_call`; S3 lets it fire for a call-bearing head C too. C is compiled the
+  first time it goes hot; the region is discovered during that one compile.
+- **Discovery**: walk C's instruction slice
+  (`function_instruction_range`, `compiler.rs:332-360`). For each
+  `Instruction::Call { arity, label }` (`compiler.rs:2197`), resolve the label
+  to a local `FunctionIr` via a per-module `label -> (FunctionIr)` reverse map
+  (the seam already needs the `label -> (func, arity)` half for
+  `try_jit_local_leaf`, `compiler.rs:11755` via `function_at_ip`; precompute the
+  full map once per module). If the callee passes the inline predicate, splice
+  its slice recursively; otherwise the region does not form (S3a) -- C stays
+  interpreter-only, exactly as today.
+- **Inline predicate (S3a)**: (a) the callee compiles under the EXISTING
+  pre-scan as a JIT-able leaf (no `Call`/unsupported ops -- reuse
+  `unsupported_name`, `compiler.rs:1936`); (b) it is not already on the inline
+  stack (cycle guard -- refuse to inline a `(module,func,arity)` that is an
+  ancestor, so self-recursion and mutual recursion never inline); (c) the
+  running total inlined IR-instruction count is under a budget
+  (`S3_INLINE_BUDGET`, start ~256 instrs) to bound code size and Cranelift
+  compile time.
+- **Local vs `call_ext`**: `op_call` (local label, callee in `cur_module`) is
+  the S3a target -- the callee IR is one `function_instruction_range` away, no
+  loading, no export gate. `op_call_ext` (`ExtFunc` MFA, cross-module,
+  `compiler.rs:2199`) additionally needs the target module `Arc` resolved from
+  the module table plus the `resolve_exported_function` export gate that
+  `try_jit_ext_leaf` already applies (`lib.rs:11712`); defer cross-module
+  inlining to S3d.
+
+### 2. The JIT->JIT call ABI -- inline, do not call
+
+**Recommendation: true inlining (Model A) for S3a-S3c; a native JIT->JIT call
+ABI (Model B) only at S3d for recursion / oversized callees.**
+
+Inlining means the callee's blocks are emitted INTO the caller's Cranelift
+function; there is no call and no ABI. It wins because (see "load-bearing idea")
+BEAM's shared caller-saved X-file makes it register-transparent: no arg
+marshalling, no register save/restore, callee ops target the same
+`frame.x_regs`. The `frame.x_regs` bank is the one already grown to
+`X_REG_COUNT` by `grow_x_regs_for_jit` (`lib.rs:11726`) and reused across the
+whole region -- so "frame setup paid once per region" falls out automatically:
+the seam enters `execute_jit` once for C, and every inlined callee runs inside
+that single `JitFrame`.
+
+Model B (compile each function separately, emit a native `call` from C's body
+to the callee's native entry, threading `frame_ptr`) is the correct escape
+hatch when inlining is illegal or too expensive: a recursive callee (unbounded
+inline depth) or a large callee inlined at many sites (code-size blowup). Model
+B keeps functions separate (bounded code) and lets the native machine stack
+carry recursion, at the cost of a native call/return per call -- which is ~ns,
+not the ~1.5us seam re-entry, so it still captures nearly all of the win. S3d
+adds it for the recursion case; S3a-S3c do not need it.
+
+### 3. The JIT->interp trampoline -- avoided in S3a, the deep item at S3c
+
+A region will eventually call a non-JIT-able callee (a side-effecting BIF via
+`Call`/`CallExt`, a non-leaf, an unsupported op). Two stances:
+
+- **S3a-S3b (no trampoline)**: only form a region when every callee inlines.
+  Any non-inlinable `Call` in C leaves the existing pre-scan rejection in place
+  -- C simply does not compile, precisely today's behaviour. This is the
+  minimal increment and needs none of the reification machinery below.
+- **S3c (trampoline)**: to call the interpreter mid-region and RESUME native
+  execution, the boundary must reify the interpreter's execution state OUT
+  (X regs -- already in `frame.x_regs`; Y regs -- must be in the process Y-stack,
+  see Q5; the resume `ip`; the reduction count) AND marshal the callee result
+  back into `X0`. This is a `JITFRAME_TRAMPOLINE` status carrying a resume-IP +
+  a target MFA/args descriptor; the seam runs the callee via the interpreter
+  (`call_function`, `lib.rs:21019`, or an in-loop dispatch for a non-leaf with a
+  real `&mut Process`), writes `X0`, and re-enters the region.
+
+**Is it the same machinery as deopt?** Related, strictly harder. Deopt is
+one-way (leave native, reconstruct interp state, do NOT return to native).
+The trampoline is two-way (leave, run one callee, come BACK to native at the
+next op). It reuses the same state-reification side-table as S3c deopt (Q6) for
+the "leave" direction and adds a re-entry point for the "return" direction --
+which is the OSR-flavoured part. Because re-entering native code mid-body is
+what OSR entry points cost, the pragmatic S3c design is: the trampoline does
+NOT resume native -- it deopts the remainder of the region to the interpreter
+after the callee returns. That collapses the trampoline into "deopt at a call
+safepoint, having reconstructed interp state," reusing Q6 wholesale and dodging
+OSR. True resume-native trampolining is a later optimization only if profiling
+shows a hot region repeatedly trampolines.
+
+### 4. Yield-safety and S2 reduction accounting -- comes due with the first back-edge
+
+S3a is **loop-free by construction** (no self/mutual recursion inlined; the head
+C's own `Jump`/back-edges are still pre-scan-unsupported, `compiler.rs:2222`),
+so it terminates in bounded steps and the caller's interpreter reduction charge
+keeps the scheduler fair -- S2 is STILL not owed, exactly as for Tier-1 leaves
+([[jit-tier2]] "no S2 needed"). This is the same argument that holds today; S3a
+does not weaken it.
+
+S2 comes due at **S3b**, the first increment that admits a back-edge (either
+inlining a callee that contains a loop, or S3d converting a self-recursive head
+to a native tail-loop). Then:
+
+- **Where the check goes**: decrement `frame.fcalls` (the field exists,
+  initialized to 4000, currently never decremented -- `frame.rs:49-50`,
+  `compiler.rs:2470`, `dreamvm-jit-cranelift.md:110-155`) at each **back-edge
+  only** (loop headers), and branch to a yield block when it reaches 0. Not
+  per-op (that was measured to cost more than it saves at Tier 1,
+  `dreamvm-jit-cranelift.md:67-73`) -- only back-edges can starve the scheduler.
+- **How a mid-region yield suspends and resumes**: a yield is a
+  **deopt-at-a-safepoint-plus-reschedule**. At the loop-header safepoint,
+  reconstruct interp state (Q6): live X already in `frame.x_regs`, live Y in the
+  process Y-stack (Q5), set `process.ip` to the loop-header IP, return a new
+  `JITFRAME_YIELD` status. The seam sets `process.ip` and returns the
+  scheduler's yield step; on resume the INTERPRETER runs from that IP (it may
+  re-trip hotness and re-JIT later). The region is NOT re-entered natively
+  mid-body -- no OSR. Yields fire every ~4000 reductions, so ceding native speed
+  for the interpreter to carry one loop across the yield boundary is negligible,
+  and it buys us out of the entire OSR-entry-point problem.
+
+### 5. GC safety across the region -- keep every live Term in a process-owned bank at safepoints
+
+Tier-1's premise ("a leaf runs to completion in one slot, no mid-instruction
+GC, results are roots at the next slot boundary" -- `compiler.rs:2437-2452`,
+[[jit-tier2]] S1b) holds unchanged for **S3a**: a pure loop-free region still
+runs to completion within one slot, allocates into the thread-local
+`current_arena` (`dreamvm-term/src/arena.rs:125`, the currently-scheduled
+process's arena -- no process pointer needed in the frame), and returns before
+the next slot-boundary GC with its result in `X0` as a normal root. So **S3a
+needs no stack maps** and no GC-visibility work -- it is "a bigger leaf."
+
+The premise BREAKS at S3b/S3c, where a yield or trampoline is a point at which
+GC CAN run mid-region while native frames hold live Terms. The rootset at those
+points is the process's X bank + Y-stack. **The containment strategy is to make
+those the SAME banks DREAM's GC already roots**, not to emit Cranelift stack
+maps:
+
+- X is already handled: frame-reuse made `frame.x_regs` the process's own
+  register bank (`lib.rs:11716-11719`, `execute_jit` runs over the caller's
+  `x_regs`), which the GC already roots.
+- Y is NOT yet: `execute_jit` allocates a region-local `y_stack: Vec<Term>`
+  (`compiler.rs:2454`) invisible to the GC. **S3b must extend frame-reuse to Y**
+  -- point `frame.y_regs` at the process's real Y-stack, mirroring the X fix --
+  so at any safepoint the live Y slots are GC-visible and a resumed interp run
+  finds them.
+
+With both banks process-owned, the rootset at every safepoint is
+`x_regs[0..live] + y_regs[0..y_len]`, already GC-rooted, **zero new stack maps**.
+The one invariant to hold: safepoints occur ONLY at BEAM-instruction boundaries
+(loop headers, pre-trampoline-call) where all live BEAM registers are flushed to
+the banks -- never mid-shim (shims run to completion) and never with a live
+owned `Term` stranded in a Cranelift SSA value. The Tier-1 model already
+satisfies the last part: SSA values carry only indices/pointers, never owned
+`Term`s, so there is nothing to spill. This is the highest-blast-radius surface
+(a missed root is a UAF); the mitigation is structural (banks are the GC's
+existing roots; safepoints are instruction-aligned), not a fragile stack-map
+table. S3b's validation MUST include a GC-stress run (a region that allocates
+across a forced slot-boundary collection).
+
+### 6. Deopt reconstruction with side effects -- re-run-from-args for S3a, resume-at-IP for S3c
+
+Tier-1 deopt re-runs the whole leaf in the interpreter from the ORIGINAL args
+(`JITFRAME_DEOPT => call_function(module, name, &saved_args, ...)`,
+`compiler.rs:2492`), sound because a leaf is side-effect-free.
+
+- **S3a keeps re-run-from-args UNCHANGED** by restricting the region head C to be
+  **itself pure** (its only impure ops are allocations -- which just make
+  slot-collected garbage on a re-run -- and calls to pure inlined leaves). A
+  guard failure anywhere in a pure region re-runs the whole region from C's
+  saved args, exactly like a leaf. No deopt side-table. `saved_args`
+  (`compiler.rs:2452`) already exists. This is the crucial simplification that
+  makes S3a small.
+- **S3c (side-effecting region) needs resume-at-IP**, because a region that has
+  already sent a message / mutated the dictionary CANNOT re-run from the top. It
+  replaces "re-run from args" with a **deopt side-table**: a map from each
+  native deopt/guard point to `(BEAM resume ip, reconstructed call_stack deltas,
+  y_len)`. On a mid-region guard failure the seam reads the entry, materializes
+  the interpreter `call_stack` (including a synthetic `ReturnFrame`,
+  `lib.rs:11816`, for each inlined call site still "open" at the failure IP so a
+  failure inside an inlined callee L resumes inside L with C's return frame
+  present), sets `process.ip`, and resumes the interpreter FORWARD from there.
+  This side-table is S3's genuinely novel correctness artifact (BeamAsm avoids it
+  by not inlining). It is also exactly what the S3c trampoline (Q3) and the S3b
+  yield (Q4) reuse -- one reconstruction mechanism, three callers.
+
+### 7. Incrementality -- the smallest live-net-win increment and the sequence
+
+**S3a is a real win** and needs almost none of the scary machinery: pure
+loop-free head C with pure JIT-able leaves inlined, whole-region deopt
+re-run-from-args, no trampoline (region-deopt on any non-inlinable callee), no
+S2 (loop-free), no new GC work (runs to completion in-slot like a big leaf). It
+converts "interpret C + one seam entry per leaf call" into "one seam entry for
+C's whole native region," which is precisely the re-entry cost the live A/B
+identified as the ceiling.
+
+**Honest success condition for S3a**: the win scales with K = the number of leaf
+calls folded into one region entry. At K=1 it degenerates to Tier-1 (the ~1x
+`add` case, [[jit-tier2]] S7(d)); it should clear ADR-0009's >=20% for a head
+that calls several leaves per invocation (K>=~3-4). The S3a criterion bench must
+be a hot head calling K leaf helpers, measured region-vs-interp, with K swept --
+NOT a single leaf. If S3a does not clear 20% at realistic K, that is the signal
+that the win needs S3d (folding C's own caller in too, so C is a native call not
+a seam entry), and that finding is itself the deliverable.
+
+Sub-chunks:
+
+- **S3a (L) -- pure inlining, no loops, no trampoline.** Factor the
+  per-instruction loop of `compile_one` (`compiler.rs:601`) into a re-entrant
+  `emit_instrs(builder, state, slice, inline_ctx)`; per-inline-instance label
+  namespace; callee `Return` -> jump to continuation; the inline predicate +
+  cycle guard + budget (Q1). Reuse the pre-scan, shim ABI, `JitFrame`, deopt
+  re-run-from-args, cache/hotness. Validation: `tests/equivalence.rs`
+  interp-vs-JIT differential on a head + inlined leaves (guard-fail, alloc,
+  nested inline); a K-swept criterion A/B. Ships behind `unsafe-jit`.
+- **S3b (L) -- back-edges + S2 + GC-visible Y.** Admit a loop (inlined looping
+  callee); `frame.fcalls` decrement + check at back-edges; `JITFRAME_YIELD` =
+  deopt-at-safepoint-plus-reschedule; extend frame-reuse to the process Y-stack
+  (Q5). Validation: a yielding region under multi-scheduler load + a GC-stress
+  run across a forced collection; differential vs interp.
+- **S3c (XL) -- the deopt side-table + interp trampoline.** Resume-at-IP
+  reconstruction (Q6) with synthetic inlined `ReturnFrame`s; region admits a
+  side-effecting non-inlinable callee via the trampoline (Q3, collapsed to
+  deopt-after-callee). This is the multi-session structural core; do not attempt
+  before S3a/S3b land and measure.
+- **S3d (M) -- Model B native JIT->JIT call + recursion.** A native call ABI
+  threading `frame_ptr` for recursive / oversized callees; optional self-tail
+  -> native loop for a recursive head. Only if S3a-S3c's measured win warrants
+  chasing the recursive-head class (fib stays report-only, never a gate).
+- **S3e (S) -- cross-module (`call_ext`) inlining.** Extend Q1 discovery across
+  the module table with the `resolve_exported_function` export gate.
+
+### 8. Tier-1 reuse vs change
+
+**Reused verbatim**: the whole shim ABI (`shims.rs`) -- inlined ops emit the
+same shim calls; `ShimCtx`; the `JitFrame` X/Y layout for S3a; `execute_jit`'s
+frame setup + deopt dispatch (`compiler.rs:2429-2501`); the pre-scan predicates
+(`unsupported_name`, `is_y_reg`) for validating inline candidates; the deopt
+re-run-from-args path + `saved_args`; the cache + hotness gate
+(`CraneliftLeafJit`, `compiler.rs:2316`); `function_instruction_range`; the seam
+(`try_jit_local_leaf`/`op_call`, `lib.rs:11738`/`11771`) -- the black-box
+`args -> result` contract still holds for a pure region, so `op_call` interception
+is UNCHANGED; what changes is only that C now compiles.
+
+**Changed / extended**:
+- `compile_one` -> re-entrant `emit_instrs` over a callee slice, with a
+  per-inline-instance label-block namespace (today `state.label_blocks` is keyed
+  by raw label `n`, `compiler.rs:396` -- inlining the same/different function
+  collides; namespace it per inline frame) and a continuation block for the
+  inlined `Return` (today `Return` emits `return_`, `compiler.rs:626`).
+- A per-module `label -> FunctionIr` reverse map (extends the `label -> (func,
+  arity)` the seam already builds).
+- `JitFrame` (S3b+ only): `fcalls` actively decremented + read back (exists,
+  unused); a `JITFRAME_YIELD` status (+ `JITFRAME_TRAMPOLINE` at S3c);
+  `y_regs` repointed at the process Y-stack (frame-reuse for Y). Note this is the
+  SAME frame-layout pressure the notebook flags for `MakeFun3` (needs the process
+  pid in the frame, `jit-tier2.md` "MakeFun3" bullet) -- fold a process handle
+  into the frame once and both consumers are served.
+- The deopt path (S3c only): `JITFRAME_DEOPT` gains a resume-at-IP variant backed
+  by the deopt side-table, alongside the S3a re-run-from-args variant.
+- `ShimCtx.call_stack` (`shims.rs:46`, reserved, currently an empty
+  `Box<Vec<usize>>` set up in `execute_jit`, `compiler.rs:2457`) becomes live at
+  S3d for the Model B native call return-address stack.
+
+## Attribution target
+
+The [[jit-tier2]] app-latency rig (the four isolated latency classes, currently
+2.9-3.9x dispatch floor) + the in-VM reduction-density delta (currently 18x)
+dropping toward parity on the specialized hot paths. The S3a criterion A/B (a
+K-swept hot head + leaf helpers, region-vs-interp) is the gate for `unsafe-jit`
+clearing ADR-0009 >=20% for the first time on a realistic shape. fib stays the
+reported floor, never a gate (it is a recursive head -- S3d territory at best).
+
+## Risks
+
+- **S3a may not clear 20% at realistic K.** If the leaf-call-per-region ratio in
+  the real app classes is low, S3a's win is thin and the real win needs S3d
+  (fold C's caller in). This is measurable at S3a; treat a null result as the
+  deliverable that re-sequences toward S3d, not a failure.
+- **The deopt side-table (S3c) is the correctness cliff.** A wrong
+  reconstructed `call_stack` at a mid-inlined-callee deopt is a silent BEAM
+  divergence (wrong stacktrace / wrong resume). Gate S3c on a stacktrace
+  differential across inlined deopt points. Keeping S3a/S3b on
+  re-run-from-args + pure regions is what keeps this cliff out of the early
+  increments.
+- **GC visibility at yield/trampoline (S3b+).** A live Term stranded outside a
+  process-owned bank at a safepoint is a UAF. Contained structurally (banks are
+  the GC's existing roots; safepoints instruction-aligned; SSA holds no owned
+  Terms) but must be proven with a GC-stress run, not assumed. Highest blast
+  radius.
+- **Code-size / compile-time blowup from inlining.** Bounded by
+  `S3_INLINE_BUDGET` + the cycle guard; measure Cranelift compile time per hot
+  region (it is paid on the scheduler thread at the hotness trip).
+- **Multi-session effort.** S3a-S3b are self-contained; S3c is XL and structural.
+  Do not attempt S3c as a single pass, and do not start it before S3a/S3b land
+  and measure.
+
+## Dependencies / sequencing
+
+Consumes the [[jit-tier2]] S0-S7 surface + its live-A/B verdict; precedes the
+S4-S6 Tier-2 specialization (which stays gated on S3 amortizing re-entry --
+specializing a leaf's ALU op does not move the needle while re-entry dominates,
+[[jit-tier2]] "Tier 2 core"). Orthogonal to the R6 scheduler program (different
+gap). The ADR-0018 trigger has already closed for the app classes; S3 is the
+mechanism that acts on it.
+
+## Safe/unsafe
+
+All S3 execution is behind the existing `unsafe-jit` feature gate (default OFF,
+ADR 0009): compilation stays safe, only execution needs the gate. S3 adds no new
+`unsafe` *surface* beyond the existing shim/execute boundary -- inlining reuses
+the same shims; the frame-layout extensions (Y frame-reuse, process handle,
+yield/trampoline status) live inside the already-unsafe `execute_jit`/shim
+blast-radius module. `unsafe-jit` enters CI only with the S3a >=20% criterion
+evidence on a realistic workload (the K-swept region bench), per ADR 0009 s5.
+
+## Open questions (could not close from the code alone)
+
+- **Exact K threshold for the 20% clear.** Needs the S3a bench built and the app
+  classes' actual leaf-calls-per-hot-region ratio measured; cannot be derived
+  from the code. This is the single biggest unknown and the S3a bench exists to
+  answer it.
+- **Whether the S3c trampoline ever needs true resume-native** (vs the
+  deopt-after-callee collapse). Depends on whether real hot regions repeatedly
+  trampoline through the same call site -- a profiling question, unanswerable
+  pre-S3c.
+- **Whether BeamAsm's non-inlining call ABI (Model B) is the better primary
+  strategy than inlining** for DREAM's actual workload mix. The register-transparency
+  argument makes inlining clearly simpler for S3a, but if the app classes are
+  dominated by large or recursive heads, Model B may dominate sooner than S3d.
+  Verify BeamAsm's approach against `~/github/erlang/otp/erts/emulator/beam/jit/`
+  before leaning on the comparison; this doc's BeamAsm characterization is from
+  general knowledge, not a fresh source read.
+- **`ReturnFrame` reconstruction fidelity for deeply-nested inlined deopt**
+  (S3c): whether the synthetic-frame deltas fully reproduce the interpreter's
+  `caller_y_top` / `return_module` bookkeeping (`lib.rs:11816-11821`,
+  `stamp_caller_return_module`, `lib.rs:11841`) across a multi-level inline chain.
+  Needs a spike against the real `op_return` path, not resolvable by reading
+  alone.

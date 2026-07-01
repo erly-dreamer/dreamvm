@@ -214,6 +214,16 @@ documented microbench floor, report-only, never a gate.
   calls: JIT->JIT call ABI + JIT->interp trampoline + yield-safe suspension. A hot
   fn + its leaf callees compiled into ONE native body so frame setup is paid once
   per hot region, not per leaf call. The structural cliff; must be incremental.
+  **Full design: [[jit-s3-inter-function-inlining]].** Its load-bearing call:
+  DREAM's shared caller-saved X-register file makes TRUE INLINING (splice the
+  callee's blocks into the caller's Cranelift fn -- no call, no ABI) register-
+  transparent, so the first increment **S3a** (pure loop-free head + pure inlined
+  leaves, whole-region deopt re-run-from-args, NO trampoline / NO S2 / NO new GC
+  work -- "a bigger leaf") is small and is where `unsafe-jit` first has a shot at
+  ADR-0009's >=20% (gated on a K-swept region-vs-interp bench, K = leaf calls
+  folded per region entry). S3b adds back-edges (S2 + GC-visible Y frame-reuse),
+  S3c the deopt side-table + interp trampoline (the correctness cliff), S3d the
+  Model-B native call for recursion, S3e cross-module.
 - **S4 (L)** type-guarded specialization via `dreamvm-types` -- emit a `Type`
   guard + specialized fast path (small-int arith inlined to a tagged-word ALU op
   on the `i61`, skipping the shim) + deopt on `satisfies` failure. The lattice's
