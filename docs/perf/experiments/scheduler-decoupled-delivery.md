@@ -13,6 +13,26 @@ green at every testable layer (mnesia 48/48 at S=2 AND S=4, workspace 632/0, REA
 multi-node serving/LiveView acceptance), and `steal_enabled` is flipped default ON.
 The v0.6 placement-only bridge is retired. Details below.
 
+**MEASURED WIN (2026-07-01) -- the lever DELIVERS the parallel-scaling it exists
+for.** Compute-bound parallel workload (16 independent CPU-bound worker process
+trees, no sockets, spawned on the acceptor's scheduler; best-of-3 wall time, release
+build, 32-core host):
+
+  +S | steal OFF (v0.6 bridge) | steal ON (default)
+  ---+-------------------------+-------------------
+  1  | 12283 ms                | 12373 ms
+  2  | 12287 ms  (FLAT)        |  6713 ms  (1.84x)
+  4  | (flat, workers pinned)  |  5360 ms  (2.31x)
+  8  |                         |  7583 ms  (steal-churn regresses past +S4)
+
+Steal OFF is FLAT (+S2 == +S1: all 16 workers stay on the spawner's scheduler, N-1
+idle -- the exact defect the lever targets). Steal ON scales to ~2.3x at +S4. This
+is the R6 headline: the flat-+S curve for compute-bound parallel work is closed.
+(Caveat: +S8 regresses vs +S4 -- steal/migration churn overhead at high scheduler
+counts on this workload; sweet spot here is +S4. Tuning steal cadence/cooldown for
+high +S is a follow-up, not a correctness issue. The serving daemon is unaffected:
+connection handlers are socket-pinned and do not migrate.)
+
 ## ROOT CAUSE CORRECTION (2026-07-01) -- the dominant wedge was a LOST TIMER, not a reorder
 
 A per-scheduler wedge probe (staged-len watchdog + parked-mailbox dump +
