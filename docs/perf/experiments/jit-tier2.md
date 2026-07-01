@@ -327,8 +327,16 @@ runs in the interpreter and never pays Cranelift compile time; only genuinely ho
 code is compiled. Test asserts the first call is interpreted (None) and the leaf
 becomes hot within a small bound.
 
-**Remaining S7:** optionally `op_call_ext` (cross-module leaf calls -- needs
-target-module resolution from the module_table); (d') the CLEAN LIVE-PATH A/B --
+**`op_call_ext` LANDED 2026-06-30:** cross-module `call_ext` into a JIT-able leaf
+now routes through the hook at the user-module FallThrough (clone the target Arc
+from the module_table, run, write `x_regs[0]`, resume `ip+1`). EXPORT-gated
+(`resolve_exported_function` -- the JIT never makes a private function
+cross-module-callable), reads both module_table sources (proc_ctx + process),
+breakpoint-guarded, fail-safe. The JIT now covers the full common call surface:
+LOCAL (`op_call`), TAIL (`op_call_only`), and CROSS-MODULE (`op_call_ext`). Test
+`s7_op_call_ext_routes_a_cross_module_leaf`.
+
+**Remaining S7:** (d') the CLEAN LIVE-PATH A/B --
 a real `.beam` hot loop calling a JIT'd leaf, interp-only vs JIT-on THROUGH THE
 SEAM (the `arith_jit` bench's interp baseline is `call_function`, heavier than
 the live in-loop body, so the live per-CALL win is between the per-op slope ~13x
