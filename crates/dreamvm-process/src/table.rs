@@ -2453,7 +2453,7 @@ impl ProcessTable {
         if let Some(dir) = &self.inbox_directory
             && is_cross_sched_delivery(&signal)
         {
-            self.deliver_cross_sched_via_producer(outbox, dir, home, signal);
+            self.deliver_cross_sched_via_producer(outbox, dir, signal);
             return true;
         }
         // Coordination signal (or no directory installed -- the R2 routing unit
@@ -2483,11 +2483,13 @@ impl ProcessTable {
         &self,
         outbox: &CrossSchedOutbox,
         dir: &InboxDirectory,
-        home: usize,
         signal: CrossSchedSignal,
     ) {
         let target = signal.target().clone();
-        let Some(producer) = dir.get(target.inner()) else {
+        // The Wake goes to the DIRECTORY's home (published synchronously at spawn /
+        // migration), NOT the pure `home_of` -- so it reaches the scheduler the
+        // target is actually resident on even inside the spawn window.
+        let Some((wake_home, producer)) = dir.get(target.inner()) else {
             // Dead target: directory absence is the liveness oracle (the directory
             // holds every live process). A `Monitor` of a dead pid delivers an
             // immediate `noproc` DOWN to the watcher (OTP's inline noproc DOWN);
@@ -2550,7 +2552,7 @@ impl ProcessTable {
             // is_cross_sched_delivery gates this arm to the delivery variants only.
             other => unreachable!("non-delivery signal staged into a producer: {other:?}"),
         }
-        self.post_wake(outbox, home, target);
+        self.post_wake(outbox, wake_home, target);
     }
 
     /// Deliver an immediate `noproc` DOWN to `watcher` for a `Monitor` of a pid
@@ -2567,7 +2569,7 @@ impl ProcessTable {
         mref: dreamvm_term::Ref,
         watched: Pid,
     ) {
-        let Some(producer) = dir.get(watcher.inner()) else {
+        let Some((watcher_home, producer)) = dir.get(watcher.inner()) else {
             return; // watcher also gone: nothing to notify.
         };
         let noproc = Term::atom_indexed(self.atom_table().intern("noproc").expect("atom table cap"));
@@ -2576,7 +2578,6 @@ impl ProcessTable {
             pid: watched,
             reason: noproc,
         });
-        let watcher_home = (outbox.home_of)(watcher.inner());
         self.post_wake(outbox, watcher_home, watcher);
     }
 
@@ -2769,12 +2770,14 @@ impl ProcessTable {
     /// location-independent, so no rewriting is needed on the new home.
     pub fn install_migrated(&mut self, pid: ErlPid, process: Process) {
         // Decoupled-delivery (ADR 0022): re-publish the migrated process's
-        // producer into the shared directory. Idempotent -- the producer handle
-        // is migration-stable, so this re-inserts the SAME `Arc` (the directory's
-        // re-set does not double-count). Keeps the entry present even if a
-        // process ever entered a table via migration without a prior spawn-set.
-        if let Some(dir) = &self.inbox_directory {
-            dir.set(pid.clone(), process.inbox.producer());
+        // producer into the shared directory + REFRESH its home to this scheduler
+        // (the process just moved here), so a `Wake` posted after this reaches the
+        // right scheduler. Idempotent -- the producer handle is migration-stable,
+        // so this re-inserts the SAME `Arc` (the directory's re-set does not
+        // double-count).
+        let home = self.cross_sched_home();
+        if let (Some(dir), Some(home)) = (&self.inbox_directory, home) {
+            dir.set(pid.clone(), home, process.inbox.producer());
         }
         self.processes.insert(pid, process);
     }
@@ -3027,10 +3030,17 @@ impl ProcessTable {
         }
 
         // Decoupled-delivery (ADR 0022): publish the new process's producer
-        // handle into the shared directory so a cross-scheduler send can reach
-        // it the instant it exists. No-op at +S 1 (directory not installed).
-        if let Some(dir) = &self.inbox_directory {
-            dir.set(erl_pid.clone(), process.inbox.producer());
+        // handle + its home (THIS scheduler -- spawn is local) into the shared
+        // directory so a cross-scheduler send can reach it, AND wake the right
+        // scheduler, the instant it exists. Publishing the home here (synchronously
+        // at spawn) is what closes the spawn-window Wake-drop race: the pure
+        // `home_of` resolver would name the child's `pid.id() % N` home, which is
+        // NOT necessarily this scheduler, and its residency override does not
+        // publish until the slot-tail `drain_spawn_intents`. No-op at +S 1
+        // (directory not installed).
+        let spawn_home = self.cross_sched_home();
+        if let (Some(dir), Some(home)) = (&self.inbox_directory, spawn_home) {
+            dir.set(erl_pid.clone(), home, process.inbox.producer());
         }
 
         self.processes.insert(erl_pid.clone(), process);
@@ -5165,14 +5175,20 @@ mod tests {
     #[test]
     fn inbox_directory_tracks_live_processes_and_routes_to_them() {
         use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
         let mut t = table();
+        // The directory rides with an outbox (installed together at N>1); the
+        // outbox home is what spawn publishes as each process's directory home.
+        let (tx, _rx) = Channel::<CrossSchedSignal>::new();
+        t.install_cross_sched_outbox(0, vec![tx], Box::new(|_| 0));
         let dir = Arc::new(InboxDirectory::new());
         t.install_inbox_directory(Arc::clone(&dir));
 
         // Spawn publishes the resident process's producer into the directory.
         let pid = t.spawn(SpawnOpts::default());
         assert_eq!(dir.len(), 1, "spawn publishes one producer");
-        let dir_producer = dir.get(&pid).expect("directory has the entry");
+        let (dir_home, dir_producer) = dir.get(&pid).expect("directory has the entry");
+        assert_eq!(dir_home, 0, "the entry carries the spawning scheduler's home");
         // The directory's handle IS the resident process's own producer.
         let live_producer = t.get(&pid).expect("resident").inbox.producer();
         assert!(
@@ -7700,7 +7716,8 @@ mod tests {
             .expect("receiver on B")
             .inbox
             .producer();
-        dir.set(receiver.clone(), Arc::clone(&receiver_producer));
+        // Publish the receiver at home 1 (B) -- the Wake is posted to THIS home.
+        dir.set(receiver.clone(), 1, Arc::clone(&receiver_producer));
 
         // A homes the receiver on B (index 1); install the SAME directory on A.
         let receiver_for_resolver = receiver.clone();

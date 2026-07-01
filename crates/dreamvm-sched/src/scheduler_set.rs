@@ -418,7 +418,7 @@ fn wire_scheduler_refs(
             let existing_pids: Vec<ErlPid> = sched.process_table().iter_pids().collect();
             for pid in existing_pids {
                 if let Some(proc) = sched.process_table().get(&pid) {
-                    inbox_directory.set(pid, proc.inbox.producer());
+                    inbox_directory.set(pid, i, proc.inbox.producer());
                 }
             }
             // R6 wakeup: poke the destination sibling's inbox notify after a

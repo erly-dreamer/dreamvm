@@ -53,14 +53,28 @@ use crate::inbox::InboxProducer;
 /// `OVERRIDE_SHARDS`.
 const DIRECTORY_SHARDS: usize = 16;
 
+/// A directory entry: the process's `(home_scheduler_index, producer_handle)`.
+/// The `home` is published synchronously with the producer (see [`InboxDirectory`]).
+type DirectoryEntry = (usize, Arc<InboxProducer>);
+
 /// The sharded `pid -> Arc<InboxProducer>` cross-scheduler addressing map.
 ///
 /// `Arc`-shared across every sibling `ProcessTable` via the scheduler
 /// `Environment`. See the module docs for the lifecycle and the N=1 fast path.
 pub struct InboxDirectory {
-    /// Per-shard `pid -> producer` maps. Empty until the first cross-scheduler-
-    /// reachable process is published (never, at `+S 1`).
-    shards: Vec<RwLock<HashMap<ErlPid, Arc<InboxProducer>>>>,
+    /// Per-shard `pid -> (home, producer)` maps. Empty until the first cross-
+    /// scheduler-reachable process is published (never, at `+S 1`).
+    ///
+    /// The `home` is the 0-based owning-scheduler index of the process, published
+    /// SYNCHRONOUSLY with the producer (at spawn and at migration-install), so it
+    /// is authoritative the instant the process exists -- UNLIKE the pure-resolver
+    /// `home_of` + the `MigrationOverride`, whose spawn-residency entry lags until
+    /// the slot-tail `drain_spawn_intents`. Decoupled delivery posts a `Wake` to
+    /// THIS home so the hint reaches the scheduler the process is actually resident
+    /// on, closing the spawn-window race (a message to a just-spawned child whose
+    /// pure home is a different scheduler would otherwise wake the wrong one and
+    /// strand the parked child).
+    shards: Vec<RwLock<HashMap<ErlPid, DirectoryEntry>>>,
     /// Total live entries across all shards. The `is_empty()` fast-path guard:
     /// [`Self::get`] reads this one atomic and skips the shard lock entirely when
     /// it is zero, so the no-cross-scheduler case pays one relaxed load, never a
@@ -99,12 +113,13 @@ impl InboxDirectory {
         self.len.load(Ordering::Acquire)
     }
 
-    /// The receiver's producer handle, or `None` when no entry exists (the
+    /// The receiver's `(home, producer)`, or `None` when no entry exists (the
     /// resident path applies, or the pid is gone). Short-circuits on the
     /// `is_empty` guard so the no-cross-scheduler path never takes a shard lock.
-    /// Clones the `Arc` out so the caller stages without holding the shard lock.
+    /// Clones the entry out so the caller stages + posts the `Wake` without
+    /// holding the shard lock.
     #[inline]
-    pub fn get(&self, pid: &ErlPid) -> Option<Arc<InboxProducer>> {
+    pub fn get(&self, pid: &ErlPid) -> Option<DirectoryEntry> {
         if self.is_empty() {
             return None;
         }
@@ -113,13 +128,14 @@ impl InboxDirectory {
         guard.get(pid).cloned()
     }
 
-    /// Publish `pid -> producer` (at spawn / `install_migrated`). Overwrites a
-    /// prior entry; the producer handle is migration-stable, so a re-publish on
-    /// migration re-inserts the SAME `Arc` (idempotent on the handle identity).
-    pub fn set(&self, pid: ErlPid, producer: Arc<InboxProducer>) {
+    /// Publish `pid -> (home, producer)` (at spawn / `install_migrated`).
+    /// Overwrites a prior entry; the producer handle is migration-stable, so a
+    /// re-publish on migration re-inserts the SAME `Arc` and refreshes `home` to
+    /// the new owning scheduler.
+    pub fn set(&self, pid: ErlPid, home: usize, producer: Arc<InboxProducer>) {
         let shard = &self.shards[Self::shard_index(&pid)];
         let mut guard = shard.write().expect("inbox directory shard poisoned");
-        if guard.insert(pid, producer).is_none() {
+        if guard.insert(pid, (home, producer)).is_none() {
             self.len.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -185,10 +201,11 @@ mod tests {
         let dir = InboxDirectory::new();
         let inbox = crate::inbox::Inbox::new();
         let producer = inbox.producer();
-        dir.set(pid(7), Arc::clone(&producer));
+        dir.set(pid(7), 0, Arc::clone(&producer));
         assert!(!dir.is_empty());
         assert_eq!(dir.len(), 1);
-        let got = dir.get(&pid(7)).expect("entry present");
+        let (home, got) = dir.get(&pid(7)).expect("entry present");
+        assert_eq!(home, 0, "the published home is returned");
         assert!(
             Arc::ptr_eq(&got, &producer),
             "the directory hands back the same producer Arc",
@@ -204,7 +221,7 @@ mod tests {
     fn remove_scrubs_and_restores_the_fast_path() {
         let dir = InboxDirectory::new();
         let inbox = crate::inbox::Inbox::new();
-        dir.set(pid(3), inbox.producer());
+        dir.set(pid(3), 0, inbox.producer());
         assert_eq!(dir.len(), 1);
         dir.remove(&pid(3));
         assert!(dir.is_empty(), "scrub restores the empty fast path");
@@ -215,8 +232,8 @@ mod tests {
     fn re_set_same_pid_does_not_double_count() {
         let dir = InboxDirectory::new();
         let inbox = crate::inbox::Inbox::new();
-        dir.set(pid(5), inbox.producer());
-        dir.set(pid(5), inbox.producer()); // re-publish (e.g. migration install)
+        dir.set(pid(5), 0, inbox.producer());
+        dir.set(pid(5), 1, inbox.producer()); // re-publish (e.g. migration install) refreshes home
         assert_eq!(dir.len(), 1, "overwrite does not bump the live count");
         dir.remove(&pid(5));
         assert_eq!(dir.len(), 0);
@@ -227,11 +244,11 @@ mod tests {
         let dir = InboxDirectory::new();
         let a = crate::inbox::Inbox::new();
         let b = crate::inbox::Inbox::new();
-        dir.set(pid(1), a.producer());
-        dir.set(pid(2), b.producer());
+        dir.set(pid(1), 0, a.producer());
+        dir.set(pid(2), 1, b.producer());
         assert_eq!(dir.len(), 2);
         // A message for pid(1) reaches a, not b.
-        dir.get(&pid(1)).expect("a").stage_message(Term::int(1), None);
+        dir.get(&pid(1)).expect("a").1.stage_message(Term::int(1), None);
         let (mut a, mut b) = (a, b);
         a.ingest();
         b.ingest();
@@ -243,7 +260,7 @@ mod tests {
     fn remove_of_unpublished_pid_is_a_noop() {
         let dir = InboxDirectory::new();
         let inbox = crate::inbox::Inbox::new();
-        dir.set(pid(1), inbox.producer());
+        dir.set(pid(1), 0, inbox.producer());
         dir.remove(&pid(99)); // never published
         assert_eq!(dir.len(), 1, "scrubbing an absent pid leaves the count");
     }
