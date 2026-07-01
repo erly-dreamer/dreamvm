@@ -1467,27 +1467,33 @@ impl Scheduler {
     /// or the new home (direct delivery) -- never a torn state where the pid is in
     /// neither table with no override.
     /// Whether `pid` holds I/O that is bound to THIS scheduler and therefore
-    /// must not migrate (multi-scheduler K-A chunk 5h, the socket-holder pin).
+    /// must not migrate -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue.
     ///
-    /// Three sources, all scheduler-bound:
-    /// - **a port** (`PortTable::any_owned_by`) -- OTP's `ERTS_RUNQ_BOUND_FLAG`;
-    /// - **a TCP/UDP socket or listener** (`dreamvm_bif_inet`) -- the reader
-    ///   task and `prim_inet:async_accept/2` completion routing are bound to the
-    ///   origin scheduler's per-VM registries;
-    /// - **a TLS socket or listener** (`dreamvm_bif_ssl`) -- same binding.
+    /// **Port ownership only** (`PortTable::any_owned_by`): a port's driver
+    /// callbacks run on the owning scheduler, so a port owner is genuinely
+    /// scheduler-bound.
     ///
-    /// A process owning any of these is pinned to its home until full socket-
-    /// resource migration lands (chunk 8 / v0.7). A pure-compute process owns
-    /// none, so it is still freely stolen -- the parallelism win is preserved.
-    /// Returns on the first match (port checked first: an `O(1)` table lookup vs
-    /// the socket tables' `O(n)` scan, and ports are the common pinned case).
+    /// **Sockets are NOT pinned here** (R6 serving scaler, 2026-07-01 -- the
+    /// inet/UDP/TLS arms were removed). The earlier socket pin was an
+    /// over-conservative v0.6 mitigation: it assumed a socket's reader task and
+    /// `prim_inet:async_accept/2` completion routing were bound to the origin
+    /// scheduler. They are not. There is ONE shared multi-thread tokio runtime
+    /// (`daemon_cmd.rs`); scheduler threads only `Handle::enter()` it, so no
+    /// scheduler owns an I/O driver, and every reader/accept/recv future is
+    /// `handle.spawn`ed onto that shared runtime independent of any scheduler.
+    /// Active-mode delivery (`socket_delivery_registry`) and async-accept
+    /// completion are drained per-scheduler FILTERED on actual residency
+    /// (`drain_where(|owner| table.contains(owner.inner()))`), so they FOLLOW the
+    /// process across a re-home -- no delivery is lost. The one genuinely
+    /// scheduler-bound case, an in-flight trap on a `TrapWaiting` process, is
+    /// already pinned by [`Process::is_migratable`] (status `!= TrapWaiting`),
+    /// which `grant_migration` ANDs in. So connection handlers now redistribute
+    /// across schedulers -- the mechanism that lets per-connection serving work
+    /// scale off the acceptor scheduler. Validated by the `cluster` +
+    /// `liveview_deep_wire` serving acceptance (no lost delivery under real
+    /// cross-scheduler migration). See `docs/perf/experiments/scheduler-socket-pin.md`.
     fn holds_scheduler_bound_io(&self, pid: &ErlPid) -> bool {
-        self.io.port_table.any_owned_by(pid) || {
-            let term_pid = dreamvm_term::Pid::new(pid.clone());
-            dreamvm_bif_inet::any_socket_owned_by(&term_pid)
-                || dreamvm_bif_inet::any_udp_owned_by(&term_pid)
-                || dreamvm_bif_ssl::any_socket_owned_by(&term_pid)
-        }
+        self.io.port_table.any_owned_by(pid)
     }
 
     fn grant_migration(&mut self, pid: DreamPid, requester_home: usize) {
