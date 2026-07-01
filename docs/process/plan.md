@@ -71,8 +71,10 @@ current state is:
   Measured (`arith_jit`, `unsafe-jit`): straight-line fixnum-add leaf raw ratio
   7.2x -> **10.5x**; `gc_stress:run/2` self-tail loop **2.35x** faster than interp
   (up from S3b's shim-based ~28%). 47/47 jit differential + 634/0 workspace green.
-  `perf/jit-tier2-core` merged + deleted -- NO unmerged perf branches now.
-  `experiments/jit-tier2.md` "Increment 1".
+  **Tier-2 increment 2 also landed (#34)**: the `IsLt`/`IsGe` comparison GUARDS
+  specialize to an inline signed `icmp` (both fixnum, else deopt) -- **~13x** on the
+  `cmp_chain` bench. `perf/jit-tier2-core` merged + deleted -- NO unmerged perf
+  branches now. `experiments/jit-tier2.md` "Increment 1"/"Increment 2".
 - **R6 SERVING HALF: the socket-pin relax LANDED + MERGED (task #32 done).**
   `holds_scheduler_bound_io` now pins ONLY port owners (OTP `ERTS_RUNQ_BOUND_FLAG`);
   the inet/UDP/TLS arms are gone, so connection handlers redistribute across
@@ -88,9 +90,10 @@ current state is:
   root-cause needs a profiling env the box lacks; the wall-clock A/Bs need a CLEAN
   env, so DEFERRED to a fresh/CI session, `investigate-later.md`); #33 S3b
   increments 2+ (mutual/general recursion via the S3d native-call stack,
-  loop-carried Y, iter_cost parity); Tier-2 increments 2+ (comparison guards,
-  in-range `Mul`, the cross-op unboxed lattice across the S3b backedge). See
-  `docs/perf/branches.md` + `status.md` + tasks #31/#33.
+  loop-carried Y, iter_cost parity); Tier-2 increments 3+ (in-range `Mul` with an
+  i64-overflow check, the `<`/`>` BIF form `X = A < B`, the cross-op unboxed
+  lattice across the S3b backedge). See `docs/perf/branches.md` + `status.md` +
+  tasks #31/#33.
 
 ---
 
