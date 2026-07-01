@@ -97,13 +97,13 @@ current state is:
 - **REMAINING v0.7 perf work.** #31 R6 steal cadence (+S8 compute regression --
   root-cause needs a profiling env the box lacks; the wall-clock A/Bs need a CLEAN
   env, so DEFERRED to a fresh/CI session, `investigate-later.md`); #33 S3b
-  increments 2+ -- iter_cost parity DONE; the remaining two are **the structural
-  cliff** (mutual/general recursion: the native-call mechanism exists but recursion
-  is unsound without yield-between-calls -- a deopt side-table OR a validated
-  depth-cap-deopt with correct reduction accounting; loop-carried Y needs the
-  process-owned GC-visible Y-stack across the yield -- both GC/stack-safety
-  sensitive, UAF blast radius, a focused session not a rushed add); and minor
-  Tier-2 refinements deferred on a value/cost basis
+  increments 2+ -- iter_cost parity DONE + loop-carried Y RESOLVED as a proven
+  non-case (BEAM tail calls always clean their frame, so `y_open==0` at every
+  self-tail backedge), leaving ONLY **mutual/general recursion** -- the deopt-
+  side-table cliff (the native-call mechanism exists but recursion is unsound
+  without yield-between-calls; any cap without a deopt side-table regresses the
+  over-cap case, so it needs S6-style mid-function deopt reconstruction, a focused
+  multi-step effort); and minor Tier-2 refinements deferred on a value/cost basis
   (the `<`/`>` BIF form `X = A < B` -- rare in hot code, adds unsafe surface; the
   cross-op unboxed lattice across the S3b backedge -- flush-before-yield, deferred
   by design). See `docs/perf/branches.md` + `status.md` + tasks #31/#33.
