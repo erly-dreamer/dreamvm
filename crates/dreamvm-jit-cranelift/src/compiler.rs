@@ -2752,7 +2752,7 @@ pub fn execute_jit(
 mod s3d_spike {
     use cranelift_codegen::Context;
     use cranelift_codegen::ir::types::I64;
-    use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, UserFuncName};
+    use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, MemFlags, UserFuncName};
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
     use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::{Linkage, Module};
@@ -2839,6 +2839,109 @@ mod s3d_spike {
             status, 7,
             "a later-compiled caller must resolve + return the earlier-finalized \
              callee's status via a native JIT->JIT call (the S3d mechanism)"
+        );
+    }
+
+    /// The `call_stack` side-channel across a native call. `ShimCtx.call_stack`
+    /// is a CALLER-PROVIDED pointer (`*mut Vec<usize>`) threaded to the callee as
+    /// the `ctx` arg; this proves a native callee can WRITE data back through
+    /// that pointer and the caller can READ it after the native return -- the
+    /// exact bidirectional channel the design reserved `call_stack` for. The
+    /// `callee` stores 42 through its `ctx` pointer and returns status 0; the
+    /// `caller` calls it, then LOADS `*ctx` and returns that.
+    ///
+    /// FINDING: this WORKS, so the mechanism is available if S3c ever needs it --
+    /// but note the CONTROL-FLOW return (who resumes after the call) rides the
+    /// MACHINE stack via the native `call`/`return_`, NOT this channel. So for
+    /// pure loop-free S3d, `call_stack` is NOT needed for returns; it stays
+    /// reserved for the S3c impure deopt side-table. This test pins that the
+    /// channel is real (not that S3d must use it).
+    #[test]
+    fn native_call_can_return_data_through_the_caller_provided_ctx_pointer() {
+        let mut m = JITModule::new(
+            JITBuilder::new(cranelift_module::default_libcall_names()).expect("jit builder"),
+        );
+        let mut sig = m.make_signature();
+        sig.params.push(AbiParam::new(I64)); // frame_ptr (unused here)
+        sig.params.push(AbiParam::new(I64)); // ctx_ptr (a *mut i64 side-channel)
+        sig.returns.push(AbiParam::new(I64)); // status / value
+
+        // Batch 1: callee stores 42 through `ctx_ptr`, returns status 0.
+        let callee_id = m
+            .declare_function("s3d_cs_callee", Linkage::Local, &sig)
+            .expect("declare callee");
+        {
+            let mut ctx = Context::new();
+            ctx.func = Function::with_name_signature(
+                UserFuncName::user(0, callee_id.as_u32()),
+                sig.clone(),
+            );
+            let mut fbc = FunctionBuilderContext::new();
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let blk = b.create_block();
+            b.append_block_params_for_function_params(blk);
+            b.switch_to_block(blk);
+            b.seal_block(blk);
+            let ctx_ptr = b.block_params(blk)[1];
+            let v = b.ins().iconst(I64, 42);
+            b.ins().store(MemFlags::trusted(), v, ctx_ptr, 0);
+            let ok = b.ins().iconst(I64, 0);
+            b.ins().return_(&[ok]);
+            b.finalize();
+            m.define_function(callee_id, &mut ctx)
+                .expect("define callee");
+            m.clear_context(&mut ctx);
+        }
+        m.finalize_definitions().expect("finalize batch 1");
+
+        // Batch 2: caller natively calls callee (threading its own ctx_ptr),
+        // then loads `*ctx_ptr` (written by the callee) and returns it.
+        let caller_id = m
+            .declare_function("s3d_cs_caller", Linkage::Local, &sig)
+            .expect("declare caller");
+        {
+            let mut ctx = Context::new();
+            ctx.func = Function::with_name_signature(
+                UserFuncName::user(0, caller_id.as_u32()),
+                sig.clone(),
+            );
+            let mut fbc = FunctionBuilderContext::new();
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let blk = b.create_block();
+            b.append_block_params_for_function_params(blk);
+            b.switch_to_block(blk);
+            b.seal_block(blk);
+            let fp = b.block_params(blk)[0];
+            let cp = b.block_params(blk)[1];
+            let fref = m.declare_func_in_func(callee_id, b.func);
+            b.ins().call(fref, &[fp, cp]);
+            // Read what the callee wrote through the shared ctx pointer.
+            let read_back = b.ins().load(I64, MemFlags::trusted(), cp, 0);
+            b.ins().return_(&[read_back]);
+            b.finalize();
+            m.define_function(caller_id, &mut ctx)
+                .expect("define caller");
+            m.clear_context(&mut ctx);
+        }
+        m.finalize_definitions().expect("finalize batch 2");
+
+        let caller_ptr = m.get_finalized_function(caller_id);
+        let mut channel: i64 = 0;
+        let channel_ptr = (&mut channel as *mut i64) as i64;
+        // SAFETY: caller_ptr is a finalized JIT function with the declared ABI;
+        // channel_ptr points at a live i64 for the duration of the call.
+        let returned = unsafe {
+            let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(caller_ptr);
+            f(0, channel_ptr)
+        };
+        assert_eq!(
+            returned, 42,
+            "caller must read back the value the native callee wrote through the \
+             caller-provided ctx pointer (the call_stack side-channel)"
+        );
+        assert_eq!(
+            channel, 42,
+            "the shared channel slot must hold the callee's write"
         );
     }
 }
