@@ -41,6 +41,20 @@ the branch is the code, the file is the "how far it got and why it stopped." A
 negative result is a durable asset, not a dead end. Only delete a perf branch
 after it has merged to `main` (its content is then in history).
 
+**Reflect parked work in `main` (READ THIS TOO).** Retention keeps the DETAILED
+docs on the branch, but `main` is the authoritative record of current state -- so
+landed-but-unmerged work must still be visible from `main`, or `main` silently
+lies (it will call landed work "unstarted" and the next agent redoes it). The
+rule: when a branch **parks** -- you end a session with landed work that is NOT
+an obvious fast-follow / same-session merge -- add or refresh its row in
+[`branches.md`](branches.md) (the `main`-side ledger of unmerged perf branches:
+what landed, current state, why unmerged, pointer to the branch docs). A branch
+that merges this session needs no row. Keep it a POINTER, not a copy -- the
+branch stays the single detailed source, or the two diverge. If a `main` doc
+would actively mislead (an `investigate-later.md` lever that is really done on a
+branch), leave a one-line `(LANDED on perf/<branch> -- see branches.md)` in place
+rather than a stale "unstarted" claim.
+
 ## The corrected v0.7 picture (research, 2026-06-30)
 
 A deep research pass corrected several stale premises -- act on the corrected
