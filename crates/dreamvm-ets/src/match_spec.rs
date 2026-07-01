@@ -165,10 +165,14 @@
 //!   ("tuples are written {{ ... }}").
 //! - `{element, N, E}` -- extract element N from the tuple produced by E.
 
+use std::cell::RefCell;
+use std::ops::Bound;
+use std::rc::Rc;
+
 use num_bigint::BigInt as NumBigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive};
 
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Pattern IR
@@ -869,6 +873,119 @@ pub struct MatchSpec {
     pub clauses: Vec<MatchSpecClause>,
 }
 
+impl MatchSpec {
+    /// If every clause's head binds the key position to the SAME ground literal,
+    /// return that key -- the bound-key fast path for `ets:select`/`match`.
+    ///
+    /// A head is a tuple pattern (`{K, ...}`); when its element at `keypos`
+    /// (1-based) is a `Literal`, only objects stored under that exact key can
+    /// match, so the caller can do a single keyed lookup instead of scanning
+    /// the whole table (OTP's `db_select_hash`/`db_select_tree` bound-key path).
+    /// Returns `None` -- i.e. fall back to a full scan -- when any clause's key
+    /// element is a variable/wildcard, when the head is not a tuple, when the
+    /// key index is out of range, when clauses bind DIFFERENT keys, or when the
+    /// spec is empty. Soundness: a `Literal` head element matches by exact term
+    /// equality, the same equality the table keys on, so the looked-up bucket is
+    /// the COMPLETE candidate set; guards/body in the spec still run unchanged
+    /// over those candidates.
+    pub fn bound_key(&self, keypos: usize) -> Option<Term> {
+        if keypos == 0 || self.clauses.is_empty() {
+            return None;
+        }
+        let mut key: Option<&Term> = None;
+        for clause in &self.clauses {
+            let Pattern::Tuple(elems) = &clause.head else {
+                return None;
+            };
+            let Some(Pattern::Literal(k)) = elems.get(keypos - 1) else {
+                return None;
+            };
+            match key {
+                None => key = Some(k),
+                Some(existing) if existing == k => {}
+                Some(_) => return None,
+            }
+        }
+        key.cloned()
+    }
+
+    /// For an `ordered_set` (BTree): if this is a single-clause spec whose head
+    /// binds the key position to a VARIABLE and whose guards bound that variable
+    /// against literals (`>=` / `>` / `=<` / `<`, either operand order, or the
+    /// explicit `{is_integer, Key, Lo, Hi}` range), return the `(lower, upper)`
+    /// key bounds for a BTree range scan. `None` => full scan.
+    ///
+    /// SOUND because the BTree orders by `OrderedKey` (BEAM term order) and the
+    /// match-spec comparison guards use the SAME term order, so `Key >= Lo` maps
+    /// exactly to `range(Lo..)`. Only the FIRST bound on each side is taken; any
+    /// further bounds (a tighter duplicate, an `is_integer` non-integer filter,
+    /// guards on other fields) just re-filter the candidates in the spec run, so
+    /// a WIDER range stays correct -- never narrower than the true match set.
+    pub fn key_range(&self, keypos: usize) -> Option<(Bound<Term>, Bound<Term>)> {
+        if keypos == 0 || self.clauses.len() != 1 {
+            return None;
+        }
+        let clause = &self.clauses[0];
+        let Pattern::Tuple(elems) = &clause.head else {
+            return None;
+        };
+        let Some(Pattern::Variable(key_var)) = elems.get(keypos - 1) else {
+            return None;
+        };
+        let key_var = *key_var;
+        let is_key = |e: &Expr| matches!(e, Expr::Var(v) if *v == key_var);
+        let lit = |e: &Expr| match e {
+            Expr::Literal(t) => Some(t.clone()),
+            _ => None,
+        };
+
+        let mut lower: Bound<Term> = Bound::Unbounded;
+        let mut upper: Bound<Term> = Bound::Unbounded;
+        for g in &clause.guards {
+            // A comparison guard is compiled to `Expr::BoolGuard(Box<Guard>)`
+            // (`compile_expr_call`); anything else (an arithmetic test, a guard
+            // on a different field) is ignored here and re-filtered in the spec
+            // run. Produce (lower-bound?, upper-bound?) from a guard that bounds
+            // the key var against a literal. `lit OP key` is the reversed form.
+            let Expr::BoolGuard(guard) = g else {
+                continue;
+            };
+            let (lo, up): (Option<Bound<Term>>, Option<Bound<Term>>) = match &**guard {
+                Guard::Ge(a, b) if is_key(a) => (lit(b).map(Bound::Included), None),
+                Guard::Gt(a, b) if is_key(a) => (lit(b).map(Bound::Excluded), None),
+                Guard::Le(a, b) if is_key(a) => (None, lit(b).map(Bound::Included)),
+                Guard::Lt(a, b) if is_key(a) => (None, lit(b).map(Bound::Excluded)),
+                // reversed: `lit >= key` <=> `key =< lit`, etc.
+                Guard::Ge(a, b) if is_key(b) => (None, lit(a).map(Bound::Included)),
+                Guard::Gt(a, b) if is_key(b) => (None, lit(a).map(Bound::Excluded)),
+                Guard::Le(a, b) if is_key(b) => (lit(a).map(Bound::Included), None),
+                Guard::Lt(a, b) if is_key(b) => (lit(a).map(Bound::Excluded), None),
+                // {is_integer, key, Lo, Hi}: Lo =< key =< Hi (the non-integer
+                // filter still runs in the spec, so the range is a superset).
+                Guard::IsIntegerRange(e, l, h) if is_key(e) => {
+                    (lit(l).map(Bound::Included), lit(h).map(Bound::Included))
+                }
+                _ => (None, None),
+            };
+            if matches!(lower, Bound::Unbounded)
+                && let Some(b) = lo
+            {
+                lower = b;
+            }
+            if matches!(upper, Bound::Unbounded)
+                && let Some(b) = up
+            {
+                upper = b;
+            }
+        }
+        if matches!(lower, Bound::Unbounded) && matches!(upper, Bound::Unbounded) {
+            None
+        } else {
+            Some((lower, upper))
+        }
+    }
+}
+
 /// Process context for evaluating a match spec.
 ///
 /// A few `guard_tab[]` BIFs depend on *who* is running the match rather than
@@ -1198,6 +1315,79 @@ pub fn compile_match_spec(spec: &Term) -> Result<MatchSpec, String> {
         });
     }
     Ok(MatchSpec { clauses })
+}
+
+/// Maximum distinct specs memoized per scheduler thread. Small: real callers
+/// (Phoenix.Registry / PubSub, mnesia) reuse a handful of specs in tight loops;
+/// the cap bounds a pathological caller that builds unique specs forever.
+const SPEC_CACHE_CAP: usize = 16;
+
+thread_local! {
+    /// Per-scheduler compiled-spec memo for [`compile_match_spec_cached`].
+    ///
+    /// ETS stores the SOURCE spec term, not a compiled program, so `select` /
+    /// `match` re-parse it on every call. Once the keyed fast path removed the
+    /// O(n) scan, that re-parse became ~41% of a keyed query's cost (measured,
+    /// `benches/ets_ops.rs`). This memo amortizes it: MRU-ordered (hot spec at
+    /// the back), keyed by STRUCTURAL spec equality (`Term: PartialEq`).
+    ///
+    /// Correctness: `compile_match_spec` is a pure function of the spec term
+    /// (the caller pid and keypos enter LATER, at the call site), so returning a
+    /// program compiled from a structurally-equal spec is identical to a fresh
+    /// compile -- and a miss always falls through to one. The only failure mode
+    /// would be a false hit, which a correct structural `==` (the same equality
+    /// ETS keys on) precludes.
+    ///
+    /// Move-safety: the key is an [`OffHeapTerm`] -- the spec `detach`ed into the
+    /// table-owned off-heap arena, the SAME primitive ETS / persistent_term use
+    /// so a stored term survives a process GC that relocates or reclaims the
+    /// process heap. The program is then compiled FROM the off-heap key, so its
+    /// `Literal` clones share only off-heap cells the cache entry keeps alive.
+    /// Sound under both collector flips (a plain `clone` is NOT: under the moving
+    /// flip it word-copies process-heap cells that the next GC frees -- the
+    /// `detach` is what escapes that).
+    ///
+    /// Thread-local => no lock and no cross-scheduler contention on the hot read
+    /// path; a spec is compiled at most once per scheduler that observes it.
+    static SPEC_CACHE: RefCell<Vec<(OffHeapTerm, Rc<MatchSpec>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Compile a match spec, memoized per scheduler thread (see [`SPEC_CACHE`]).
+///
+/// A drop-in, behaviour-identical optimization over [`compile_match_spec`] that
+/// returns a shared [`Rc<MatchSpec>`]: the parse is amortized across repeated
+/// identical specs (the Phoenix.Registry / mnesia hot pattern). A cache miss
+/// compiles exactly as [`compile_match_spec`] would; a hit returns a program
+/// compiled from a structurally-equal spec, which is the same program.
+pub fn compile_match_spec_cached(spec: &Term) -> Result<Rc<MatchSpec>, String> {
+    // Structural hit: return the memoized program and promote it to MRU.
+    let hit = SPEC_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.iter().rposition(|(k, _)| k == spec).map(|idx| {
+            let entry = cache.remove(idx);
+            let ms = Rc::clone(&entry.1);
+            cache.push(entry);
+            ms
+        })
+    });
+    if let Some(ms) = hit {
+        return Ok(ms);
+    }
+    // Miss: detach the spec into the table-owned off-heap arena (durable across a
+    // process GC under BOTH collector flips -- the primitive ETS storage uses),
+    // then compile FROM that copy so the program's literals share only off-heap
+    // cells the cache entry keeps alive (see [`SPEC_CACHE`]).
+    let key = OffHeapTerm::detach(spec);
+    let ms = Rc::new(compile_match_spec(key.as_term())?);
+    SPEC_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= SPEC_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((key, Rc::clone(&ms)));
+    });
+    Ok(ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -3691,6 +3881,86 @@ mod tests {
         let guards_list = list(guards);
         let clause = tuple(vec![head, guards_list, body]);
         list(vec![clause])
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-scheduler compiled-spec memo (compile_match_spec_cached)
+    // -----------------------------------------------------------------------
+
+    /// A repeated identical spec is a cache HIT: the second call returns the
+    /// SAME `Rc<MatchSpec>` allocation (proving no re-parse), and a structurally
+    /// DIFFERENT spec never aliases it. Both programs must also run correctly --
+    /// the memo is transparent, not just fast.
+    #[test]
+    fn cached_compile_hits_on_identical_spec_and_never_aliases_a_different_one() {
+        // Spec A: bind first element of a 2-tuple, return it. Use a distinctive
+        // literal so this test's entries do not collide with other tests sharing
+        // the worker thread's cache (a collision would be a correct hit anyway).
+        let a1 = build_spec(tuple(vec![atom("$1"), int(777_001)]), vec![], atom("$1"));
+        let first = compile_match_spec_cached(&a1).unwrap();
+        // A freshly-built but structurally-identical spec term must hit.
+        let a2 = build_spec(tuple(vec![atom("$1"), int(777_001)]), vec![], atom("$1"));
+        let second = compile_match_spec_cached(&a2).unwrap();
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "identical spec must return the memoized program (a cache hit)"
+        );
+
+        // A different spec must compile to its OWN program, never aliasing A.
+        let b = build_spec(tuple(vec![int(777_002), atom("$1")]), vec![], atom("$1"));
+        let b_prog = compile_match_spec_cached(&b).unwrap();
+        assert!(
+            !Rc::ptr_eq(&first, &b_prog),
+            "a structurally-different spec must not alias another's program"
+        );
+
+        // Both programs run correctly (transparency, not just identity).
+        assert_eq!(
+            first.run(&tuple(vec![int(5), int(777_001)])),
+            Some(int(5)),
+            "spec A binds+returns the first element"
+        );
+        assert_eq!(
+            b_prog.run(&tuple(vec![int(777_002), int(9)])),
+            Some(int(9)),
+            "spec B binds+returns the second element"
+        );
+    }
+
+    /// Interleaving two distinct specs many times (MRU churn) never cross-
+    /// contaminates: each always yields its own correct result. Then blow past
+    /// `SPEC_CACHE_CAP` with unique throwaway specs to force eviction and prove
+    /// a re-queried evicted spec recompiles correctly (miss falls through).
+    #[test]
+    fn cached_compile_interleaved_and_evicted_specs_stay_correct() {
+        let a = build_spec(tuple(vec![atom("$1"), atom("_")]), vec![], atom("$1"));
+        let b = build_spec(tuple(vec![atom("_"), atom("$1")]), vec![], atom("$1"));
+        let obj = tuple(vec![int(11), int(22)]);
+        for _ in 0..64 {
+            assert_eq!(
+                compile_match_spec_cached(&a).unwrap().run(&obj),
+                Some(int(11))
+            );
+            assert_eq!(
+                compile_match_spec_cached(&b).unwrap().run(&obj),
+                Some(int(22))
+            );
+        }
+        // Overflow the cache with unique specs (each pins a unique literal key),
+        // evicting A, then re-query A: a miss recompiles it correctly.
+        for k in 0..(SPEC_CACHE_CAP as i64 + 8) {
+            let junk = build_spec(
+                tuple(vec![int(900_000 + k), atom("$1")]),
+                vec![],
+                atom("$1"),
+            );
+            let _ = compile_match_spec_cached(&junk).unwrap();
+        }
+        assert_eq!(
+            compile_match_spec_cached(&a).unwrap().run(&obj),
+            Some(int(11)),
+            "an evicted spec recompiles to the correct program on re-query"
+        );
     }
 
     // -----------------------------------------------------------------------

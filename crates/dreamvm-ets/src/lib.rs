@@ -58,7 +58,8 @@ pub use ets_bif_table::{
 };
 pub use match_spec::{
     MatchEnv, MatchSpec, MatchSpecClause, TraceActions, TraceFlagAction, TraceMatchResult,
-    compile_match_spec, compile_trace_match_spec, term_to_list, vec_to_list,
+    compile_match_spec, compile_match_spec_cached, compile_trace_match_spec, term_to_list,
+    vec_to_list,
 };
 pub use owner_exit::EtsOwnerExitHook;
 pub use registry::{EtsRegistry, EtsTableSnapshot, TableId, parse_table_options, resume_ets_fold};

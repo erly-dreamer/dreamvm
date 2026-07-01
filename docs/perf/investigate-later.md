@@ -91,14 +91,73 @@ quantify it first.
 
 ### D. ETS keyed-select cliff + match-spec recompilation
 The Phoenix.Registry / PubSub / mnesia keyed-select path.
-- `ets:select`/`match` copies the WHOLE table out (`registry.rs:1071`
-  `t.tab2list()` -> per-object `copy_into`) and has NO bound-key fast path -- a
-  keyed select on a 1M-row table is O(n) deep-copies + O(n) match-runs where OTP
-  does a single-bucket lookup (`db_select_hash`/`db_select_tree`). **M-L.**
-- The "compiled" match-spec stores the SOURCE term, not a program
-  (`registry.rs:193`), so `select`/`match`/`match_spec_run` re-parse the spec
-  every call (`match_spec.rs:1146`). OTP compiles once. **M** -- cache a real
-  compiled program keyed by the ref.
+- `ets:select`/`match` copied the WHOLE table out (`tab2list()` -> per-object
+  `copy_into`) with NO bound-key fast path. **`select/2` bound-key fast path
+  LANDED (2026-06-30, `perf/ets-keyed-select`):** `MatchSpec::bound_key(keypos)`
+  detects a spec that pins the key position to a ground literal (the
+  Phoenix.Registry `[{ {Key,'$1'}, ... }]` shape) and `select/2` then does a
+  single `t.lookup(&key)` (O(1) hash / O(log n) tree) instead of an O(n) scan +
+  copy. Behavior-identical (the bucket is the complete candidate set; guards/body
+  still run); proven by unit tests across set/bag/guard/absent-key + var-key
+  fall-through. The fast path now covers the ENTIRE `/2` keyed query+delete
+  surface: `select/2`, `select_count`, `select_reverse`, `select_delete`
+  (drains only the bucket, prunes the emptied key so the O(1) `item_count`
+  invariant holds), and -- via delegation to `select`/`select_delete` --
+  `match/2`, `match_object/2`, `match_delete`, AND `select_replace` (keyed
+  in-place replace -- touches only the bound bucket). The paginated `/3` surface
+  (`select3`/`select_reverse3`, plus `match/3`/`match_object/3` routed through
+  `select3`) **LANDED 2026-07-01 (`perf/ets-keyed-select`):** same keyed
+  candidate selection narrows the continuation snapshot before pagination, with
+  a drain-and-compare regression test proving byte-equality with the
+  non-paginated `select/2` oracle (LOW value -- a keyed result is 1 object for a
+  set, so pagination rarely engages -- but it completes the keyed fast-path
+  surface across the WHOLE select family with no remaining scan-everything keyed
+  path). The ordered_set key-RANGE fast
+  path LANDED 2026-06-30 (`MatchSpec::key_range` + `Table::range_objects`):
+  guards bounding the key var (`>`/`<`/`>=`/`=<`, either operand order, or the
+  explicit `{is_integer,Key,Lo,Hi}` form) drive a BTree `range` scan instead of a
+  full scan -- the mnesia/ordered_set range-query win. SOUND because the BTree
+  orders by the SAME BEAM term order the guards compare in, so `Key >= Lo` maps
+  exactly to `range(Lo..)` (wider-range cases stay correct -- the spec
+  re-filters; the range is only a candidate-narrowing). Wired into
+  `select`/`select_reverse`/`select_count` (+ `match`/`match_object` via
+  delegation), hash tables fall through to scan; tests cover detection,
+  closed/open/is_integer ranges, and the hash fall-through.
+- The "compiled" match-spec stores the SOURCE term, not a program, so
+  `select`/`match` re-parse the spec every call. OTP compiles once. **LANDED
+  2026-07-01 (`perf/ets-keyed-select`): per-scheduler compiled-spec memo.**
+  Context: the keyed fast path removed the O(n) scan that used to hide the
+  re-parse; a bench (`benches/ets_ops.rs` `match_spec`) then measured the
+  re-parse at **~41% of a keyed query** (`compile_only` ~162ns / `lookup_floor`
+  ~165ns / `keyed_select` ~398ns). `compile_match_spec_cached` (match_spec.rs)
+  memoizes the parse in a `thread_local!` MRU cache (cap 16) keyed by STRUCTURAL
+  spec equality (`Term: PartialEq`), wired into select/select3/select_reverse(3)/
+  select_count/select_delete/match_delete/select_replace. **Measured result:
+  keyed_select ~398ns -> ~288ns (~1.38x)** -- the residual vs the ~1.7x ceiling is
+  the structural-`==` cache-lookup cost, the price of correctness-by-equality.
+  Correctness: `compile_match_spec` is a PURE function of the spec term (caller
+  pid + keypos enter later at the call site), so a program from a
+  structurally-equal spec is identical, and a miss always falls through to a
+  fresh compile -- the only failure mode is a false hit, precluded by a correct
+  structural `==`. **Move-safety (the subtle part -- and the WORKSPACE test earned
+  its keep here):** the cache key is an `OffHeapTerm` -- the spec `detach`ed into
+  the table-owned off-heap arena, the SAME primitive ETS/persistent_term storage
+  uses -- and the program is compiled FROM that off-heap copy so its `Literal`
+  clones share only off-heap cells the entry keeps alive. The FIRST attempt used
+  `OffHeapScope` + `spec.clone()`; that passed dreamvm-ets's own (flip-OFF) tests
+  but ABORTED `application_deep_conformance` under `unsafe-arena` (the moving
+  collector, the `dreamvm` crate default): `clone` there is a WORD-COPY that
+  SHARES process-heap cells (the scope only redirects `cons` allocation, not
+  `clone`), so the cached key dangled after the owning process GC'd -- the panic
+  was a stale key word reused as the ASCII bytes of a later `"close"` binary.
+  `OffHeapTerm::detach` (= `copy_into(Arena::off_heap())` + a `debug_assert_
+  off_heap` tripwire) is the fix: durable under BOTH flips, and it would have
+  caught the bug AT the store. Thread-local => no lock, no cross-scheduler
+  contention. Tests: `Rc::ptr_eq` hit proof, no cross-contamination across
+  interleaved distinct specs, eviction recompile, all 387 existing ETS behaviour
+  tests transparent, AND a clean full `cargo test --workspace` (0 FAILED / 8748
+  passed) under the moving collector. The compiled-ref path (`match_spec_run`/
+  `match_spec_compile`) is left uncached (low-traffic; already compile-once).
 
 ### E. Lock-free atom-table read path
 Each of 16 shards is an `RwLock<ShardState>`; even the "already present" fast path
@@ -181,8 +240,16 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
   (`table.rs:3258`) though the lookup returns `Cow::Borrowed`. **S.**
 - Redundant ~5x `table.get(&erl_pid)` in slot setup (`run_loop/mod.rs:591-691`) ->
   one `get_mut`. **S.**
-- `get_map_elements` clones the map scrutinee + allocs a `resolved` Vec per call
-  (`dispatch/maps.rs:23`) -- use the existing `peek_operand` no-clone lever. **S.**
+- `get_map_elements` allocs a `resolved` Vec per call (`dispatch/maps.rs:23`).
+  **Single-key fast path LANDED 2026-07-01 (`perf/ets-keyed-select`):** the
+  dominant `#{K := V} = Map` shape (one binding) has nothing to defer for the
+  all-or-nothing rule, so it now skips the Vec entirely (both `Map` and
+  `HamtMap` arms) -- one small malloc saved per single-field map match (~13-20 ns
+  on the term_alloc meter). Behaviour-identical; a `single_miss_fails_and_multi_
+  is_atomic` test guards the split (single-key miss branches to fail; multi-key
+  partial miss stays atomic -- no register written). REMAINING **S**: the
+  multi-key path still allocs (and the scrutinee clone) -- a stack/`SmallVec`
+  buffer or the `peek_operand` no-clone lever would close it.
 - Binary construction grows the `Vec` per-segment, ignoring the opcode's exact
   `alloc` size (`dispatch/binary.rs:504`; `with_capacity` exists, unused). **S.**
 - Double-clone of BIF args (interp -> slice, then `#[bif]` shim -> inner params,

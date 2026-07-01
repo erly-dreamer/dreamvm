@@ -77,7 +77,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use dreamvm_ets::{EtsRegistry, TableOptions, TableType};
+use dreamvm_ets::{EtsRegistry, TableOptions, TableType, compile_match_spec};
 use dreamvm_term::Term;
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -374,11 +374,85 @@ fn bench_mixed(c: &mut Criterion) {
     group.finish();
 }
 
+// ---------------------------------------------------------------------------
+// Match-spec recompilation cost on the (now keyed-fast-pathed) select path.
+//
+// Question this answers: with the keyed fast path in place, a keyed `select/2`
+// no longer scans -- it does ONE bound-key lookup. So the per-call
+// `compile_match_spec` re-parse (DREAM stores the SOURCE spec, not a compiled
+// program, and re-parses every call) may now be the DOMINANT cost of a keyed
+// query. Three bars isolate it:
+//   match_spec/compile_only -- just `compile_match_spec(&spec)`, the re-parse.
+//   match_spec/keyed_select -- full `select/2`: compile + bound_key + lookup
+//                              + run guards/body on the matched object.
+//   match_spec/lookup_floor -- raw `lookup/2`, the spec-free keyed floor.
+// If compile_only is a large fraction of (keyed_select - lookup_floor), a
+// compiled-spec memo is worth building; if it is noise, the item closes.
+// ---------------------------------------------------------------------------
+fn bench_match_spec(c: &mut Criterion) {
+    let mut group = c.benchmark_group("match_spec");
+    let owner = owner_pid();
+    const PREFILL: i64 = 1_000;
+    const KEY: i64 = 500;
+
+    let reg = registry_with_table("ms_set", TableType::Set, true);
+    let tid = table_name("ms_set");
+    for k in 0..PREFILL {
+        reg.insert(&tid, &owner, pair(k, k))
+            .expect("prefill insert");
+    }
+
+    // Phoenix.Registry-shaped keyed spec: head pins keypos 1 to a literal,
+    // returns the whole object. `[{ {KEY, '$2'}, [], ['$_'] }]`.
+    let var2 = Term::atom(Atom::from_utf8(b"$2").expect("atom"));
+    let all = Term::atom(Atom::from_utf8(b"$_").expect("atom"));
+    let head = Term::tuple(vec![Term::int(KEY), var2]);
+    let clause = Term::tuple(vec![head, Term::nil(), list_of(vec![all])]);
+    let spec = list_of(vec![clause]);
+    let key = Term::int(KEY);
+
+    group.bench_function("compile_only", |b| {
+        b.iter(|| {
+            let ms = compile_match_spec(black_box(&spec)).expect("compiles");
+            black_box(ms);
+        });
+    });
+    group.bench_function("keyed_select", |b| {
+        b.iter(|| {
+            let r = reg
+                .select(black_box(&tid), &owner, black_box(&spec))
+                .expect("select");
+            black_box(r);
+        });
+    });
+    group.bench_function("lookup_floor", |b| {
+        b.iter(|| {
+            let r = reg
+                .lookup(black_box(&tid), &owner, black_box(key.clone()))
+                .expect("lookup");
+            black_box(r);
+        });
+    });
+
+    group.finish();
+}
+
+/// Build a proper Erlang list term from a Vec (the bench needs `[..]` spec
+/// terms; `Term::list`-style helper kept local to avoid leaking it crate-wide).
+fn list_of(items: Vec<Term>) -> Term {
+    let mut acc = Term::nil();
+    for item in items.into_iter().rev() {
+        acc = Term::cons(item, acc);
+    }
+    acc
+}
+
 criterion_group!(
     benches,
     bench_insert,
     bench_counter,
     bench_lookup,
-    bench_mixed
+    bench_mixed,
+    bench_match_spec
 );
 criterion_main!(benches);

@@ -32,6 +32,25 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
         ReprView::Map(sm) => {
             // Small map (<=32 entries): sorted Vec -- binary_search is O(log n).
             let entries = sm.as_slice();
+            // Single-key fast path -- the dominant `#{K := V} = Map` shape. With
+            // one binding there is nothing to defer for the all-or-nothing rule,
+            // so skip the resolved-value Vec allocation entirely (arc-A: one
+            // small malloc per map-match, ~13-20 ns on the term_alloc meter).
+            if let [(key_op, dst)] = pairs {
+                let key = eval_operand(key_op, process)?;
+                if let Ok(idx) = entries.binary_search_by(|(k, _)| k.cmp(&key)) {
+                    let val = entries[idx].1.clone();
+                    store_register(*dst, val, process)?;
+                    process.ip += 1;
+                } else if fail == Label::NO_FAIL {
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badmatch_no_interner(map_val),
+                    ));
+                } else {
+                    process.ip = resolve_label(module, fail)?;
+                }
+                return Ok(());
+            }
             let mut resolved = Vec::with_capacity(pairs.len());
             let mut all_found = true;
             for (key_op, _dst) in pairs {
@@ -62,6 +81,22 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
             // rather than extracting and sorting all entries O(n log n).
             // Opcode key sets are typically tiny (1-3 keys), so a loop of
             // get() calls is far cheaper than a full sort.
+            // Single-key fast path (see the `Map` arm): skip the buffer alloc.
+            if let [(key_op, dst)] = pairs {
+                let key = eval_operand(key_op, process)?;
+                if let Some(val) = hamt.get(&key) {
+                    let val = val.clone();
+                    store_register(*dst, val, process)?;
+                    process.ip += 1;
+                } else if fail == Label::NO_FAIL {
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badmatch_no_interner(map_val),
+                    ));
+                } else {
+                    process.ip = resolve_label(module, fail)?;
+                }
+                return Ok(());
+            }
             let mut resolved = Vec::with_capacity(pairs.len());
             let mut all_found = true;
             for (key_op, _dst) in pairs {

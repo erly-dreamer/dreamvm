@@ -29272,6 +29272,69 @@ mod tests {
         assert_eq!(process.x_regs[1], val);
     }
 
+    // GetMapElements single-key MISS takes the fail label (fast path), and
+    // multi-key is ATOMIC: a partial miss writes NO registers (buffer path).
+    // Guards the single-vs-multi split that skips the resolved-Vec for one key.
+    #[test]
+    fn get_map_elements_single_miss_fails_and_multi_is_atomic() {
+        let atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+        let present = Term::atom_indexed(atom_table.intern("present").unwrap());
+        let absent = Term::atom_indexed(atom_table.intern("absent").unwrap());
+        let v1 = Term::from(11i64);
+        let map = Term::map_from_pairs(vec![(present.clone(), v1.clone())]);
+
+        // --- single-key MISS: fail label (1) is taken, X1 stays the sentinel.
+        let single = minimal_module(vec![
+            Instruction::GetMapElements {
+                fail: Label(1),
+                src: Operand::Register(Register::X(0)),
+                pairs: vec![(Operand::Literal(absent.clone()), Register::X(1))],
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.x_regs[0] = map.clone();
+        process.x_regs[1] = Term::from(-7i64); // sentinel: must be untouched
+        process.ip = 0;
+        let _ = run(&mut process, &single, &bif_table, None);
+        assert_eq!(
+            process.x_regs[1],
+            Term::from(-7i64),
+            "single-key miss must not write the destination register"
+        );
+
+        // --- multi-key PARTIAL miss (present then absent): atomic -- NEITHER
+        // X1 nor X2 is written; the fail label is taken.
+        let multi = minimal_module(vec![
+            Instruction::GetMapElements {
+                fail: Label(1),
+                src: Operand::Register(Register::X(0)),
+                pairs: vec![
+                    (Operand::Literal(present.clone()), Register::X(1)),
+                    (Operand::Literal(absent.clone()), Register::X(2)),
+                ],
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.x_regs[0] = map;
+        process.x_regs[1] = Term::from(-1i64);
+        process.x_regs[2] = Term::from(-2i64);
+        process.ip = 0;
+        let _ = run(&mut process, &multi, &bif_table, None);
+        assert_eq!(
+            process.x_regs[1],
+            Term::from(-1i64),
+            "atomic multi-key: no register is written when any key is absent"
+        );
+        assert_eq!(process.x_regs[2], Term::from(-2i64), "X2 also untouched");
+    }
+
     // PutMapAssoc: inserts/updates key in map
     #[test]
     fn put_map_assoc_inserts_key() {

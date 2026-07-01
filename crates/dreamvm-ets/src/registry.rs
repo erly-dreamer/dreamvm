@@ -28,7 +28,9 @@ use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{ApplyFunContinuation, BifReturn, EtsFoldKind};
 
 use crate::error::EtsError;
-use crate::match_spec::{MatchEnv, compile_match_spec, term_to_list, vec_to_list};
+use crate::match_spec::{
+    MatchEnv, compile_match_spec, compile_match_spec_cached, term_to_list, vec_to_list,
+};
 use crate::owner_exit::EtsOwnerExitHook;
 use crate::table::{
     AccessMode, CounterOp, HeirConfig, Stored, Table, TableOptions, TableType, atom_term, pid_term,
@@ -1063,13 +1065,28 @@ impl EtsRegistry {
     /// OTP source: `erl_db.c::ets_select_2`; per-backend
     /// `db_select_hash` / `db_select_tree`.
     pub fn select(&self, tid: &Term, caller: &ErlPid, spec_term: &Term) -> Result<Term, EtsError> {
-        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_read(caller)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
-        let all = t.tab2list();
-        let results: Vec<Term> = all
+        // Keyed fast paths, narrowest first (all behavior-identical -- each
+        // yields a SUPERSET of matching candidates that the spec then filters):
+        //   1. ordered_set key RANGE: guards bound the key var -> BTree range
+        //      scan (only the in-range slice, not the whole table).
+        //   2. bound KEY: the spec pins the key to a literal -> single lookup.
+        //   3. else: full scan.
+        let candidates = match ms
+            .key_range(t.options.keypos)
+            .and_then(|(lo, hi)| t.range_objects(lo, hi))
+        {
+            Some(objs) => objs,
+            None => match ms.bound_key(t.options.keypos) {
+                Some(key) => t.lookup(&key),
+                None => t.tab2list(),
+            },
+        };
+        let results: Vec<Term> = candidates
             .iter()
             .filter_map(|obj| ms.run_with_env(obj, &env))
             .collect();
@@ -1108,7 +1125,7 @@ impl EtsRegistry {
         spec_term: &Term,
         limit: i64,
     ) -> Result<Term, EtsError> {
-        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_read(caller)?;
@@ -1119,8 +1136,22 @@ impl EtsRegistry {
             return Err(EtsError::BadArg);
         }
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
-        let all: Vec<Term> = t
-            .tab2list()
+        // Keyed fast paths, narrowest first (identical to `select/2`): the
+        // candidate set is a superset the spec re-filters, and both keyed paths
+        // preserve the ascending key order `batch_results` paginates over
+        // (range_objects walks the BTree in order; a bound-key lookup is a
+        // single key's objects).
+        let candidates = match ms
+            .key_range(t.options.keypos)
+            .and_then(|(lo, hi)| t.range_objects(lo, hi))
+        {
+            Some(objs) => objs,
+            None => match ms.bound_key(t.options.keypos) {
+                Some(key) => t.lookup(&key),
+                None => t.tab2list(),
+            },
+        };
+        let all: Vec<Term> = candidates
             .iter()
             .filter_map(|obj| ms.run_with_env(obj, &env))
             .collect();
@@ -1178,14 +1209,27 @@ impl EtsRegistry {
         caller: &ErlPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
-        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_read(caller)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
         let is_ordered = t.options.table_type.is_ordered();
-        let all = t.tab2list();
-        let mut results: Vec<Term> = all
+        // Keyed fast paths (see `select`): ordered_set RANGE, then bound KEY,
+        // then full scan. range_objects yields ascending order; the
+        // descending-order reverse below still applies, so the result matches a
+        // full scan + reverse.
+        let candidates = match ms
+            .key_range(t.options.keypos)
+            .and_then(|(lo, hi)| t.range_objects(lo, hi))
+        {
+            Some(objs) => objs,
+            None => match ms.bound_key(t.options.keypos) {
+                Some(key) => t.lookup(&key),
+                None => t.tab2list(),
+            },
+        };
+        let mut results: Vec<Term> = candidates
             .iter()
             .filter_map(|obj| ms.run_with_env(obj, &env))
             .collect();
@@ -1227,14 +1271,27 @@ impl EtsRegistry {
         if limit < 1 {
             return Err(EtsError::BadArg);
         }
-        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_read(caller)?;
         let is_ordered = t.options.table_type.is_ordered();
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
-        let all = t.tab2list();
-        let mut results: Vec<Term> = all
+        // Keyed fast paths, narrowest first (identical to `select/2`). The
+        // candidate set is a superset the spec re-filters; range_objects yields
+        // ascending key order, which the `is_ordered` reverse below turns into
+        // the descending order `select_reverse/3` promises.
+        let candidates = match ms
+            .key_range(t.options.keypos)
+            .and_then(|(lo, hi)| t.range_objects(lo, hi))
+        {
+            Some(objs) => objs,
+            None => match ms.bound_key(t.options.keypos) {
+                Some(key) => t.lookup(&key),
+                None => t.tab2list(),
+            },
+        };
+        let mut results: Vec<Term> = candidates
             .iter()
             .filter_map(|obj| ms.run_with_env(obj, &env))
             .collect();
@@ -1324,7 +1381,7 @@ impl EtsRegistry {
         caller: &ErlPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
-        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_write(caller)?;
@@ -1350,7 +1407,7 @@ impl EtsRegistry {
     ) -> Result<Term, EtsError> {
         // match_delete(Tab, Pattern) == select_delete(Tab, [{Pattern,[],[true]}]).
         let spec_term = build_match_delete_spec(pattern);
-        let ms = compile_match_spec(&spec_term).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec_cached(&spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_write(caller)?;
@@ -1777,13 +1834,24 @@ impl EtsRegistry {
         caller: &ErlPid,
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
-        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
         let t = arc.read().unwrap();
         t.check_read(caller)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
-        let all = t.tab2list();
-        let count = all
+        // Keyed fast paths (see `select`): ordered_set RANGE, then bound KEY,
+        // then full scan -- count over the narrowed candidate set.
+        let candidates = match ms
+            .key_range(t.options.keypos)
+            .and_then(|(lo, hi)| t.range_objects(lo, hi))
+        {
+            Some(objs) => objs,
+            None => match ms.bound_key(t.options.keypos) {
+                Some(key) => t.lookup(&key),
+                None => t.tab2list(),
+            },
+        };
+        let count = candidates
             .iter()
             .filter(|obj| {
                 ms.run_with_env(obj, &env)
@@ -1842,7 +1910,7 @@ impl EtsRegistry {
         if !spec_keeps_key(spec_term, keypos) {
             return Err(EtsError::BadArg);
         }
-        let ms = compile_match_spec(spec_term).map_err(|_| EtsError::BadArg)?;
+        let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
         let replaced = t.select_replace(&ms, &env, keypos)?;
         Ok(Term::int(replaced))
@@ -3856,6 +3924,463 @@ mod tests {
         let result = reg.select(&tid, &owner, &spec).unwrap();
         let list = term_to_list(&result).unwrap();
         assert_eq!(list.len(), 2); // keys 4 and 5
+    }
+
+    // -----------------------------------------------------------------------
+    // Bound-key fast path (arc D): a spec that pins the key position to a
+    // literal must take the keyed lookup AND return exactly what a full scan
+    // would. These pin the equivalence; the fast path is only an optimisation.
+    // -----------------------------------------------------------------------
+
+    /// `bound_key` detects a literal key position and rejects var/wildcard keys.
+    #[test]
+    fn bound_key_detection() {
+        use crate::match_spec::compile_match_spec;
+        let key_lit = |k: Term, keypos: usize| {
+            let head = tuple(vec![k, atom("$1")]);
+            let clause = tuple(vec![head, Term::nil(), list_term(vec![atom("$_")])]);
+            compile_match_spec(&list_term(vec![clause]))
+                .unwrap()
+                .bound_key(keypos)
+        };
+        assert_eq!(key_lit(int(7), 1), Some(int(7)), "literal key -> fast path");
+        assert_eq!(key_lit(atom("$1"), 1), None, "variable key -> full scan");
+        assert_eq!(key_lit(atom("_"), 1), None, "wildcard key -> full scan");
+        // keypos 2: the SECOND element is the literal.
+        let head2 = tuple(vec![atom("$1"), int(9)]);
+        let clause2 = tuple(vec![head2, Term::nil(), list_term(vec![atom("$_")])]);
+        let ms2 = compile_match_spec(&list_term(vec![clause2])).unwrap();
+        assert_eq!(ms2.bound_key(2), Some(int(9)), "literal at keypos 2");
+        assert_eq!(ms2.bound_key(1), None, "var at keypos 1 -> full scan");
+        // Two clauses binding DIFFERENT keys cannot single-lookup.
+        let c_a = tuple(vec![
+            tuple(vec![int(1), atom("$1")]),
+            Term::nil(),
+            list_term(vec![atom("$_")]),
+        ]);
+        let c_b = tuple(vec![
+            tuple(vec![int(2), atom("$1")]),
+            Term::nil(),
+            list_term(vec![atom("$_")]),
+        ]);
+        let ms_multi = compile_match_spec(&list_term(vec![c_a, c_b])).unwrap();
+        assert_eq!(ms_multi.bound_key(1), None, "different keys -> full scan");
+    }
+
+    // -----------------------------------------------------------------------
+    // ordered_set key-RANGE fast path (arc D): guards bounding the key var ->
+    // a BTree range scan. These pin EXACT-MATCH equivalence (the range is only
+    // an optimisation; the spec still filters), incl. open-ended ranges, the
+    // is_integer/4 range form, and the hash-table fall-through.
+    // -----------------------------------------------------------------------
+
+    fn ordered_opts() -> TableOptions {
+        let mut o = default_opts();
+        o.table_type = TableType::OrderedSet;
+        o
+    }
+
+    /// `key_range` detects the bounded-key guards and rejects unbounded/var-only.
+    #[test]
+    fn key_range_detection() {
+        use crate::match_spec::compile_match_spec;
+        use std::ops::Bound;
+        let ms = |guards: Vec<Term>| {
+            let head = tuple(vec![atom("$1"), atom("$2")]);
+            let clause = tuple(vec![head, list_term(guards), list_term(vec![atom("$_")])]);
+            compile_match_spec(&list_term(vec![clause])).unwrap()
+        };
+        // 3 <= key <= 7
+        let r = ms(vec![
+            tuple(vec![atom(">="), atom("$1"), int(3)]),
+            tuple(vec![atom("=<"), atom("$1"), int(7)]),
+        ])
+        .key_range(1);
+        assert_eq!(r, Some((Bound::Included(int(3)), Bound::Included(int(7)))));
+        // key > 7 (open upper)
+        let r = ms(vec![tuple(vec![atom(">"), atom("$1"), int(7)])]).key_range(1);
+        assert_eq!(r, Some((Bound::Excluded(int(7)), Bound::Unbounded)));
+        // reversed: 7 >= key  <=>  key =< 7
+        let r = ms(vec![tuple(vec![atom(">="), int(7), atom("$1")])]).key_range(1);
+        assert_eq!(r, Some((Bound::Unbounded, Bound::Included(int(7)))));
+        // no key guard -> None
+        assert_eq!(ms(vec![]).key_range(1), None);
+        // a guard on a NON-key var -> None
+        assert_eq!(
+            ms(vec![tuple(vec![atom(">="), atom("$2"), int(3)])]).key_range(1),
+            None
+        );
+    }
+
+    /// On an ordered_set, a range select returns exactly the in-range matches.
+    #[test]
+    fn select_key_range_ordered_set() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), ordered_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=10 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        let range_select = |reg: &EtsRegistry, guards: Vec<Term>| -> Vec<Term> {
+            let head = tuple(vec![atom("$1"), atom("$2")]);
+            let clause = tuple(vec![head, list_term(guards), list_term(vec![atom("$_")])]);
+            let spec = list_term(vec![clause]);
+            term_to_list(&reg.select(&tid, &owner, &spec).unwrap()).unwrap()
+        };
+        // 3 <= key <= 7 -> keys 3,4,5,6,7
+        let r = range_select(
+            &reg,
+            vec![
+                tuple(vec![atom(">="), atom("$1"), int(3)]),
+                tuple(vec![atom("=<"), atom("$1"), int(7)]),
+            ],
+        );
+        assert_eq!(r.len(), 5);
+        assert_eq!(r[0], tuple(vec![int(3), int(30)]));
+        assert_eq!(r[4], tuple(vec![int(7), int(70)]));
+        // key > 7 -> 8,9,10 (open upper)
+        let r = range_select(&reg, vec![tuple(vec![atom(">"), atom("$1"), int(7)])]);
+        assert_eq!(r.len(), 3);
+        // {is_integer,'$1',2,4} -> 2,3,4
+        let r = range_select(
+            &reg,
+            vec![tuple(vec![atom("is_integer"), atom("$1"), int(2), int(4)])],
+        );
+        assert_eq!(r.len(), 3);
+    }
+
+    /// On a HASH table the same range spec falls through to the full scan
+    /// (range_objects returns None) and still returns the correct rows.
+    #[test]
+    fn select_key_range_hash_table_falls_back() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap(); // set (hash)
+        let tid = id.to_term();
+        for i in 1i64..=10 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let guards = vec![
+            tuple(vec![atom(">="), atom("$1"), int(3)]),
+            tuple(vec![atom("=<"), atom("$1"), int(7)]),
+        ];
+        let clause = tuple(vec![head, list_term(guards), list_term(vec![atom("$_")])]);
+        let spec = list_term(vec![clause]);
+        let r = term_to_list(&reg.select(&tid, &owner, &spec).unwrap()).unwrap();
+        assert_eq!(r.len(), 5, "hash table range query still returns keys 3..7");
+    }
+
+    /// The paginated `select/3` and `select_reverse/3` keyed fast paths yield
+    /// exactly what the non-paginated `select/2` does -- narrowing the candidate
+    /// source (BTree range / bound-key lookup) must not change the matched set,
+    /// only the work done to reach it. Drains every page and compares.
+    #[test]
+    fn select3_keyed_fast_path_matches_full_scan() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), ordered_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=10 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        // 3 <= key <= 7 -> range fast path engages.
+        let head = tuple(vec![atom("$1"), atom("$2")]);
+        let guards = vec![
+            tuple(vec![atom(">="), atom("$1"), int(3)]),
+            tuple(vec![atom("=<"), atom("$1"), int(7)]),
+        ];
+        let spec = list_term(vec![tuple(vec![
+            head,
+            list_term(guards),
+            list_term(vec![atom("$_")]),
+        ])]);
+
+        // Oracle: the non-paginated select/2 result (itself keyed fast-pathed).
+        let oracle = term_to_list(&reg.select(&tid, &owner, &spec).unwrap()).unwrap();
+        assert_eq!(oracle.len(), 5, "keys 3..7 -> 5 rows");
+
+        // Drain select/3 in pages of 2 and concatenate.
+        let drain = |first: Term| -> Vec<Term> {
+            let mut out = Vec::new();
+            let mut cur = first;
+            loop {
+                if matches!(cur.view(), ReprView::Atom(a) if a.atom().as_str() == "$end_of_table") {
+                    break;
+                }
+                let ReprView::Tuple(pair) = cur.view() else {
+                    panic!("paginated select must return {{Results, Cont}}, got {cur:?}");
+                };
+                out.extend(term_to_list(&pair[0]).unwrap());
+                let cont = pair[1].clone();
+                cur = reg.select_continue(&cont).unwrap();
+            }
+            out
+        };
+
+        let paged = drain(reg.select3(&tid, &owner, &spec, 2).unwrap());
+        assert_eq!(paged, oracle, "select/3 keyed pages must equal select/2");
+
+        // select_reverse/3 over the same range: same multiset, reversed order.
+        let paged_rev = drain(reg.select_reverse3(&tid, &owner, &spec, 2).unwrap());
+        let mut expect_rev = oracle.clone();
+        expect_rev.reverse();
+        assert_eq!(
+            paged_rev, expect_rev,
+            "select_reverse/3 keyed pages must be the reverse of select/2"
+        );
+    }
+
+    /// `select_replace` honours the bound-key fast path: a key-pinned spec
+    /// replaces only the matching bucket (not the whole table), and an absent
+    /// key replaces nothing.
+    #[test]
+    fn select_replace_bound_key() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        // [{{2,'$1'}, [], [{{2,999}}]}] -- match key 2, replace with {2,999}.
+        // `{{2,999}}` is the match-spec tuple-construction escape (key preserved).
+        let head = tuple(vec![int(2), atom("$1")]);
+        let body = list_term(vec![tuple(vec![tuple(vec![int(2), int(999)])])]);
+        let clause = tuple(vec![head, Term::nil(), body]);
+        let spec = list_term(vec![clause]);
+        assert_eq!(
+            reg.select_replace(&tid, &owner, &spec).unwrap(),
+            int(1),
+            "exactly the one key-2 object replaced"
+        );
+        let k2 = term_to_list(&reg.lookup(&tid, &owner, int(2)).unwrap()).unwrap();
+        assert_eq!(
+            k2,
+            vec![tuple(vec![int(2), int(999)])],
+            "key 2 -> {{2,999}}"
+        );
+        // Other keys untouched.
+        let k3 = term_to_list(&reg.lookup(&tid, &owner, int(3)).unwrap()).unwrap();
+        assert_eq!(k3, vec![tuple(vec![int(3), int(30)])]);
+
+        // Absent key replaces nothing.
+        let head_absent = tuple(vec![int(99), atom("$1")]);
+        let body_absent = list_term(vec![tuple(vec![tuple(vec![int(99), int(0)])])]);
+        let spec_absent = list_term(vec![tuple(vec![head_absent, Term::nil(), body_absent])]);
+        assert_eq!(
+            reg.select_replace(&tid, &owner, &spec_absent).unwrap(),
+            int(0)
+        );
+    }
+
+    /// A keyed select returns exactly the matching object -- same as a full
+    /// scan -- and an absent key returns the empty list.
+    #[test]
+    fn select_bound_key_set_matches_full_scan() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        // Keyed: [{{3,'$1'}, [], '$_'}] -- only key 3.
+        let head = tuple(vec![int(3), atom("$1")]);
+        let clause = tuple(vec![head, Term::nil(), list_term(vec![atom("$_")])]);
+        let spec = list_term(vec![clause]);
+        let result = reg.select(&tid, &owner, &spec).unwrap();
+        let list = term_to_list(&result).unwrap();
+        assert_eq!(list.len(), 1, "exactly the one object under key 3");
+        assert_eq!(list[0], tuple(vec![int(3), int(30)]));
+
+        // Absent key -> [].
+        let head_absent = tuple(vec![int(99), atom("$1")]);
+        let clause_absent = tuple(vec![head_absent, Term::nil(), list_term(vec![atom("$_")])]);
+        let spec_absent = list_term(vec![clause_absent]);
+        let result_absent = reg.select(&tid, &owner, &spec_absent).unwrap();
+        assert_eq!(term_to_list(&result_absent).unwrap().len(), 0);
+    }
+
+    /// On a bag, a keyed select returns ALL objects under that key (the lookup
+    /// bucket is the complete candidate set).
+    #[test]
+    fn select_bound_key_bag_returns_all_for_key() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let mut opts = default_opts();
+        opts.table_type = TableType::Bag;
+        let id = reg.new_table(atom("t"), opts, owner.clone()).unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(10)]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(1), int(11)]))
+            .unwrap();
+        reg.insert(&tid, &owner, tuple(vec![int(2), int(20)]))
+            .unwrap();
+        // Keyed: [{{1,'$1'}, [], '$_'}] -- both objects under key 1.
+        let head = tuple(vec![int(1), atom("$1")]);
+        let clause = tuple(vec![head, Term::nil(), list_term(vec![atom("$_")])]);
+        let spec = list_term(vec![clause]);
+        let result = reg.select(&tid, &owner, &spec).unwrap();
+        assert_eq!(
+            term_to_list(&result).unwrap().len(),
+            2,
+            "both key-1 objects"
+        );
+    }
+
+    /// A guard in a keyed spec still filters the candidates -- the fast path
+    /// only narrows the candidate SET, it does not skip the guard/body.
+    #[test]
+    fn select_bound_key_guard_still_applies() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        reg.insert(&tid, &owner, tuple(vec![int(3), int(30)]))
+            .unwrap();
+        // Keyed key 3, but guard demands value > 100 -> rejected -> [].
+        let head = tuple(vec![int(3), atom("$1")]);
+        let guard = tuple(vec![atom(">"), atom("$1"), int(100)]);
+        let clause = tuple(vec![
+            head,
+            list_term(vec![guard]),
+            list_term(vec![atom("$_")]),
+        ]);
+        let spec = list_term(vec![clause]);
+        let result = reg.select(&tid, &owner, &spec).unwrap();
+        assert_eq!(term_to_list(&result).unwrap().len(), 0, "guard rejects");
+    }
+
+    /// `select_count` honours the bound-key fast path and counts only the
+    /// matching bucket.
+    #[test]
+    fn select_count_bound_key() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        // Keyed key 3, body `true` -> count 1; absent key -> 0.
+        let mk = |k: i64| {
+            let head = tuple(vec![int(k), atom("$1")]);
+            let clause = tuple(vec![head, Term::nil(), list_term(vec![atom("true")])]);
+            list_term(vec![clause])
+        };
+        assert_eq!(reg.select_count(&tid, &owner, &mk(3)).unwrap(), int(1));
+        assert_eq!(reg.select_count(&tid, &owner, &mk(99)).unwrap(), int(0));
+    }
+
+    /// `select_reverse` honours the bound-key fast path; a single-key bucket on
+    /// a set yields exactly that object.
+    #[test]
+    fn select_reverse_bound_key() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        let head = tuple(vec![int(4), atom("$1")]);
+        let clause = tuple(vec![head, Term::nil(), list_term(vec![atom("$_")])]);
+        let spec = list_term(vec![clause]);
+        let result = reg.select_reverse(&tid, &owner, &spec).unwrap();
+        let list = term_to_list(&result).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0], tuple(vec![int(4), int(40)]));
+    }
+
+    /// `select_delete` honours the bound-key fast path: it removes only the
+    /// matching bucket, leaves other keys intact, and prunes the emptied key.
+    #[test]
+    fn select_delete_bound_key() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        // Keyed delete of key 3, body [true].
+        let head = tuple(vec![int(3), atom("$1")]);
+        let clause = tuple(vec![head, Term::nil(), list_term(vec![atom("true")])]);
+        let spec = list_term(vec![clause]);
+        assert_eq!(
+            reg.select_delete(&tid, &owner, &spec).unwrap(),
+            int(1),
+            "exactly one object (key 3) deleted"
+        );
+        // Key 3 gone, the other four remain (and the emptied key is pruned).
+        let k3 = reg.lookup(&tid, &owner, int(3)).unwrap();
+        assert!(term_to_list(&k3).unwrap().is_empty(), "key 3 deleted");
+        assert_eq!(reg.item_count_of(&tid), Some(4));
+
+        // Absent key -> deletes nothing.
+        let head_absent = tuple(vec![int(99), atom("$1")]);
+        let clause_absent = tuple(vec![
+            head_absent,
+            Term::nil(),
+            list_term(vec![atom("true")]),
+        ]);
+        let spec_absent = list_term(vec![clause_absent]);
+        assert_eq!(
+            reg.select_delete(&tid, &owner, &spec_absent).unwrap(),
+            int(0)
+        );
+        assert_eq!(reg.item_count_of(&tid), Some(4));
+    }
+
+    /// `match_object/2` builds a `[{Pattern,[],'$_'}]` spec and delegates to
+    /// `select`, so a literal-key pattern rides the bound-key fast path.
+    #[test]
+    fn match_object_bound_key_via_select() {
+        let mut reg = EtsRegistry::new();
+        let owner = make_pid(1);
+        let id = reg
+            .new_table(atom("t"), default_opts(), owner.clone())
+            .unwrap();
+        let tid = id.to_term();
+        for i in 1i64..=5 {
+            reg.insert(&tid, &owner, tuple(vec![int(i), int(i * 10)]))
+                .unwrap();
+        }
+        // Pattern {2, '$1'} -- literal key 2.
+        let pattern = tuple(vec![int(2), atom("$1")]);
+        let result = reg.match_object(&tid, &owner, &pattern).unwrap();
+        let list = term_to_list(&result).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0], tuple(vec![int(2), int(20)]));
     }
 
     // -----------------------------------------------------------------------

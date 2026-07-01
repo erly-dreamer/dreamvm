@@ -51,6 +51,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
+use std::ops::Bound;
 use std::sync::{Mutex, RwLock};
 
 use num_bigint::BigInt as NumBigInt;
@@ -890,6 +891,35 @@ impl Table {
         }
     }
 
+    /// Copy out every object whose key falls in `[lower, upper]` (BEAM term
+    /// order), in ascending key order -- the `ordered_set` keyed-RANGE fast path
+    /// for `ets:select`/`match` (`MatchSpec::key_range`). Returns `None` for a
+    /// hash-backed table (no key ordering -> the caller falls back to a scan).
+    /// Like `lookup`, objects are copied into the reader's arena.
+    pub(crate) fn range_objects(
+        &self,
+        lower: Bound<Term>,
+        upper: Bound<Term>,
+    ) -> Option<Vec<Term>> {
+        let guard = self.inner.read().unwrap();
+        let TableBackend::BTree(map) = &*guard else {
+            return None;
+        };
+        let to_ok = |b: Bound<Term>| match b {
+            Bound::Included(t) => Bound::Included(OrderedKey(t)),
+            Bound::Excluded(t) => Bound::Excluded(OrderedKey(t)),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let mut arena = Arena::current();
+        let mut objs = Vec::new();
+        for (_, v) in map.range((to_ok(lower), to_ok(upper))) {
+            for o in v {
+                objs.push(o.copy_into(&mut arena));
+            }
+        }
+        Some(objs)
+    }
+
     // -----------------------------------------------------------------------
     // member
     // -----------------------------------------------------------------------
@@ -1231,6 +1261,32 @@ impl Table {
                 }
             });
         };
+        // Bound-key fast path (see `MatchSpec::bound_key`): a key-pinned spec can
+        // only delete from the one bucket, so drain just it instead of walking
+        // every key. Prune the key when its last object goes -- the
+        // empty-key-pruned invariant the O(1) item_count relies on.
+        if let Some(key) = ms.bound_key(self.options.keypos) {
+            match &mut *guard {
+                TableBackend::Hash(map) => {
+                    if let Some(entries) = map.get_mut(&key) {
+                        drain(entries, &mut deleted);
+                        if entries.is_empty() {
+                            map.remove(&key);
+                        }
+                    }
+                }
+                TableBackend::BTree(map) => {
+                    let ok = OrderedKey(key);
+                    if let Some(entries) = map.get_mut(&ok) {
+                        drain(entries, &mut deleted);
+                        if entries.is_empty() {
+                            map.remove(&ok);
+                        }
+                    }
+                }
+            }
+            return deleted;
+        }
         match &mut *guard {
             TableBackend::Hash(map) => {
                 map.retain(|_k, entries| {
@@ -1312,6 +1368,10 @@ impl Table {
         env: &crate::match_spec::MatchEnv,
         keypos: usize,
     ) -> Result<i64, EtsError> {
+        // Bound-key fast path (see `MatchSpec::bound_key`): a key-pinned spec can
+        // only match (and replace) the one bucket -- compute it before taking
+        // the write lock.
+        let bound = ms.bound_key(keypos);
         let mut guard = self.inner.write().unwrap();
         let mut replaced: i64 = 0;
         // Replace each object in place. The match-spec body produces the new
@@ -1338,6 +1398,21 @@ impl Table {
             }
             Ok(())
         };
+        if let Some(key) = bound {
+            match &mut *guard {
+                TableBackend::Hash(map) => {
+                    if let Some(entries) = map.get_mut(&key) {
+                        apply(entries)?;
+                    }
+                }
+                TableBackend::BTree(map) => {
+                    if let Some(entries) = map.get_mut(&OrderedKey(key)) {
+                        apply(entries)?;
+                    }
+                }
+            }
+            return Ok(replaced);
+        }
         match &mut *guard {
             TableBackend::Hash(map) => {
                 for entries in map.values_mut() {
