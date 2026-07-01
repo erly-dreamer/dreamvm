@@ -2167,6 +2167,38 @@ impl ProcessTable {
                 return Some(target);
             }
         }
+        // `home_is_local` said "local" -- but it trusts the STATIC `home_of`
+        // resolver (`pid.id() % N`), which does not track migration. A pid whose
+        // pure home is THIS scheduler but has been STOLEN away is not actually
+        // resident here, yet `home_is_local` (and `try_route_cross_sched`, which
+        // uses the same resolver) both report it self-owned -- so the direct push
+        // below would MISS and silently DROP the message. The directory is the
+        // authoritative live-residency map (published synchronously at migration),
+        // so if the target is absent here but the directory still holds it, route
+        // into its migration-stable producer + wake its real home instead of
+        // dropping. This is the residual steal-on delivery-loss fix (a lost
+        // mnesia_locker `tid_released` reply to a migrated transaction worker). A
+        // target the directory does NOT hold is genuinely dead -> the direct push
+        // misses and returns None, the OTP dead-pid no-op.
+        if !self.processes.contains_key(&target)
+            && let Some((home, producer)) =
+                self.inbox_directory.as_ref().and_then(|d| d.get(&target))
+        {
+            #[cfg(feature = "unsafe-arena")]
+            let transient = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
+            #[cfg(not(feature = "unsafe-arena"))]
+            let transient = msg.clone();
+            producer.stage_message(transient, token.map(Box::new));
+            if let Some(outbox) = &self.cross_sched {
+                outbox.senders[home].send(CrossSchedSignal::Wake {
+                    target: Pid::new(target.clone()),
+                });
+                if let Some(wake) = &outbox.wake_home {
+                    wake(home);
+                }
+            }
+            return Some(target);
+        }
         // Self-owned (or N=1): deliver into the local mailbox / signal queue.
         if self.send_with_token(&target, msg, token) {
             if wake_target_on_success {
@@ -7812,6 +7844,72 @@ mod tests {
             sched_b.get(&receiver).expect("receiver").inbox.peek_all(),
             vec![msg],
             "the staged message is delivered into the mailbox on ingest"
+        );
+    }
+
+    /// R6 residual delivery-loss fix: a target whose STATIC pure home is this
+    /// scheduler but has MIGRATED away is not resident here, yet the migration-blind
+    /// `home_of` resolver reports it self-owned -- so `home_is_local` sends it to
+    /// the local direct-push, which MISSES and silently drops the message (the lost
+    /// `mnesia_locker` `tid_released` reply to a stolen transaction worker). The fix
+    /// reroutes via the authoritative directory into the target's migration-stable
+    /// producer instead of dropping.
+    #[test]
+    fn migrated_away_pure_home_here_reroutes_via_directory_not_drop() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::new(atoms);
+
+        // The target actually lives on B; publish it in the shared directory at
+        // home 1 (B) with its migration-stable producer.
+        let target = sched_b.spawn(SpawnOpts::default());
+        let target_producer = sched_b.get(&target).expect("target on B").inbox.producer();
+        let dir = Arc::new(InboxDirectory::new());
+        dir.set(target.clone(), 1, Arc::clone(&target_producer));
+
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
+
+        // A's STATIC resolver homes EVERY pid to A (index 0) -- the migration-blind
+        // `pid.id() % N` shape. So `home_is_local(target)` is wrongly TRUE (pure home
+        // matches) even though the target migrated to B and is absent from A.
+        sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_pid: &ErlPid| 0));
+        sched_a.install_inbox_directory(Arc::clone(&dir));
+
+        // A `!`-send from A to the migrated-away target: must NOT drop.
+        let msg = Term::from(99i64);
+        let out = sched_a.deliver_to_local_pid_routed(target.clone(), msg.clone(), None, true);
+        assert_eq!(
+            out,
+            Some(target.clone()),
+            "the send is accepted, not dropped"
+        );
+
+        // A Wake hint reaches B (the target's real home), and the payload is staged
+        // in the target's producer -- delivered on B's next ingest, not lost.
+        assert_eq!(
+            b_rx.drain().len(),
+            1,
+            "one Wake reaches the target's real home"
+        );
+        sched_b.ingest(&target);
+        assert_eq!(
+            sched_b.get(&target).expect("target").inbox.peek_all(),
+            vec![msg],
+            "the message reaches the migrated target's mailbox (no drop)"
+        );
+
+        // Control: a target the directory does NOT hold is genuinely dead -> the
+        // local push misses and the send is the OTP dead-pid no-op (None), NOT a
+        // spurious reroute.
+        let ghost = ErlPid::new(sched_a.local_node().clone(), 987_654, 0, 0);
+        assert_eq!(
+            sched_a.deliver_to_local_pid_routed(ghost, Term::from(1i64), None, true),
+            None,
+            "a truly-dead target (absent from the directory) stays an OTP no-op drop"
         );
     }
 
