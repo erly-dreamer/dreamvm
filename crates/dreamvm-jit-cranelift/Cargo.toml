@@ -29,6 +29,11 @@ criterion = { workspace = true }
 name = "arith_jit"
 harness = false
 
+# Live-path A/B (S7): the op_call SEAM end-to-end, interp vs JIT on one workload.
+[[bench]]
+name = "live_jit"
+harness = false
+
 [features]
 # Enable actual JIT execution (unsafe: requires transmute for function pointer
 # and raw pointer operations). Off by default per ADR 0009. Enable for
