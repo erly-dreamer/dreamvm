@@ -18,26 +18,8 @@ larger effort).
 
 ## Still unmerged
 
-- **`perf/jit-tier2-core` (Tier-2 fixnum specialization) -- PARKED at the
-  FOUNDATION (2026-07-01, on origin).** The next JIT dispatch lever: replace the
-  per-op `shim_bif2` dispatch (S3d's remaining wall) with an inline fixnum-guarded
-  native `iadd`/`isub` over the tagged `Term`. Landed so far (behavior-neutral,
-  compiles + clippy-clean default AND unsafe-jit): `JitCompiler` now STORES the
-  bif_table (was ignored) + threads it to `compile_one`/`emit_instrs` for
-  compile-time `BifTable::int_fast_op` classification; `dreamvm-term` gained a public
-  `fixnum` module (the tag scheme, one owner). NOT merged to main -- this is
-  foundation, not the lever; the branch holds it until the codegen lands. Remaining
-  (scoped + risk-flagged in `experiments/jit-tier2.md` "Increment 1", design
-  validated by a Plan-agent pass): the drop-safe store shim, the fixnum
-  guard/extract emission, the `GcBif2` Add/Sub fast-path branch, equivalence +
-  bignum-deopt + `IntFastOp::eval`-parity tests, and an `arith_jit` count-loop slope
-  bench (target: beat the current ~28% S3b shim-based loop). Resume: fresh worktree
-  off `origin/perf/jit-tier2-core`.
-
-Both v0.7 HEADLINE structural closers (`perf/decoupled-delivery` / R6 and
-`perf/jit-tier2` / the JIT S3 program) MERGED to `main` 2026-07-01 and their branches
-were deleted (see "Merged + deleted"); the S3b self-tail-loop increment also merged
-(`84cbf6a3`). `perf/jit-tier2-core` above is the ONLY unmerged perf branch.
+None. Every v0.7 perf branch has merged to `main` (see "Merged + deleted"). New
+levers branch fresh from `main` as `perf/<lever>`.
 
 ## Merged + deleted
 
@@ -79,6 +61,21 @@ branch is noise):
   `unsafe-jit`, the native-call foundation for the recursion class). `unsafe-jit`
   is now in CI (ADR 0009 s5, the >=20% evidence met). Next lever: Tier-2. Detail:
   `experiments/jit-tier2.md` + `-jit-s3-inter-function-inlining.md`.
+
+- **`perf/jit-tier2-core` (Tier-2 increment 1 -- fixnum arithmetic
+  specialization).** MERGED to `main` 2026-07-01 (branch deleted local + origin).
+  `erlang:+`/`erlang:-` with an X-register destination now specialize to an inline
+  fixnum-guarded native `iadd`/`isub` over the tagged word, replacing the
+  `shim_bif2` dispatch S3d flagged as the remaining per-op wall; `Term` is
+  `#[repr(transparent)]` so the inline slab word-load is a language-guaranteed ABI.
+  A guard miss deopts the whole region (a non-fixnum operand is a specialization
+  miss, not a BEAM guard failure); the drop-safe `shim_store_int` boxes the result
+  via `Term::int`, byte-identical to `IntFastOp::eval`. Measured (`arith_jit`,
+  `unsafe-jit`): straight-line fixnum-add leaf raw ratio 7.2x -> **10.5x**;
+  `gc_stress:run/2` self-tail loop **2.35x** faster than interp (up from S3b's
+  shim-based ~28%). Clears ADR-0009 s5. Remaining Tier-2 increments (comparisons,
+  in-range `Mul`, the cross-op unboxed lattice across the S3b backedge) branch
+  fresh. Detail: `experiments/jit-tier2.md` "Increment 1".
 
 Five earlier efficiency levers (`ets-keyed-select`, `term-alloc-meter`,
 `binary-match-onecopy`, `ets-info-size`, `instruction-shrink`) also landed in
