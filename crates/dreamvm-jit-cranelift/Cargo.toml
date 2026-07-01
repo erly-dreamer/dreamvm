@@ -40,6 +40,12 @@ harness = false
 name = "s3a_region"
 harness = false
 
+# S3d caller-fold: a JIT'd outer native-calls the head, so the seam entry is paid
+# once, not per head call. The K=1 rescue A/B (region-vs-interp, K swept).
+[[bench]]
+name = "s3d_region"
+harness = false
+
 [features]
 # Enable actual JIT execution (unsafe: requires transmute for function pointer
 # and raw pointer operations). Off by default per ADR 0009. Enable for

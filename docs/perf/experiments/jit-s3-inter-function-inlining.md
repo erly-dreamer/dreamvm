@@ -584,3 +584,66 @@ caller in so the head is a native JIT->JIT call, not a seam entry) removes it
 entirely and would also rescue the low-K / K=1 regime. Sequence S3d next for the
 structural residual; the scratch reuse banked the allocation half cheaply and
 helps every future tier (Tier-2 included).
+
+## S3d landing + measured NULL (2026-07-01) -- and the corrected attribution
+
+**S3d native JIT->JIT calls LANDED behind `unsafe-jit`** (`compiler.rs`): a hot
+function's repeatedly-called (>=2x, v1 policy) pure callees compile as separate
+functions reached by a real Cranelift `call` over the shared `JitFrame`
+(register-transparent), status propagated up the native chain, deopt/exception
+re-run at the OUTERMOST `execute_jit`. The transitive-purity gate + a
+deopt-inside-native-callee differential are green (47 equivalence tests under
+`unsafe-jit`). The mechanism is correct.
+
+**The K=1 A/B is a NULL: S3d does not beat S3a+reuse.** The `s3d_region` bench
+puts a JIT'd `outer` (one seam entry) native-calling `head` N=50 times (the
+caller-fold), K leaf helpers per head. Same host, back-to-back with `s3a_region`:
+
+```text
+K   interp     s3a+reuse jit   s3d jit     (s3d vs interp)
+1   40.6 us    55.3 us         55.8 us     1.37x SLOWER  <- the regime S3d targets
+2   62.4 us    56.7 us         56.4 us     0.90x
+4   76.2 us    55.4 us         56.3 us     0.74x
+8  104.5 us    55.7 us         56.3 us     0.54x
+```
+
+S3d == S3a+reuse within noise at every K. K=1 is NOT rescued. A deopt counter
+confirmed the native calls execute natively (ZERO re-runs) -- the null is real,
+not a hidden interp fallback.
+
+**Corrected attribution (the actual finding).** Scaling `n_head_calls` 50->200
+moved the JIT leg only ~1.5-1.7x (not 4x), exposing a large FIXED floor: the
+`call_function` PROCESS SETUP (~40 us) that BOTH legs pay (it is why interp K=1
+is also ~40 us). Above that floor the JIT compute is ~15 us flat (native
+execution is cheap and K-insensitive); interp compute scales (0 at K=1 -> ~64 us
+at K=8). So:
+
+- The residual per-head cost S3d set out to remove -- the SEAM ENTRY -- was
+  ALREADY small after the [[per-entry scratch reuse]] (which banked the per-call
+  256-Term `y_stack` + `call_stack` malloc, ~44% of the pre-reuse cost). The
+  earlier "~1.1 us/entry is structural seam cost" attribution was CONFOUNDED by
+  the process-setup floor; the truly removable seam cost was the allocation, and
+  scratch-reuse already took it.
+- What S3d cannot touch -- and what dominates the JIT compute -- is Tier-1 SHIM
+  EXECUTION (each `Move`/`GcBif2` is a shim call doing the real `Term` work). At
+  K=1 the native execution of 50 tiny heads still costs ~15 us of shims, which is
+  worse than interp's near-zero compute hidden under its own floor. Removing 49
+  of 50 seam entries (S3d) changes nothing because the seam entries were not the
+  cost.
+
+**Verdict against the ratified kill criterion:** S3d ships only if it BOTH (a)
+brings K=1 to >= interp parity AND (b) beats the "raise `S3_INLINE_BUDGET`"
+stopgap. It does NEITHER (K=1 stays 1.37x slower; it equals S3a+reuse). So as a
+PERF lever S3d is a NULL. The banked win remains **S3a + scratch reuse** (clears
+20% at K>=4). The next real lever is **Tier-2** (unbox `Term`, type-specialize,
+eliminate shim calls) -- exactly what [[jit-tier2]] "Tier 2 core" reserved; S3
+was gated as the re-entry amortizer, and the re-entry turned out already
+amortized by scratch reuse.
+
+**Keep vs revert the S3d code:** it is correct, tested, gated (`unsafe-jit`),
+and does NOT regress S3a (single-call callees stay on the inline path). It is
+the prerequisite for the RECURSION class (a native self/mutual call, still
+needing S3b reduction accounting) -- fib territory, report-only. Recommend
+KEEPING it as the native-call foundation while banking S3a+reuse as the shipped
+perf win and re-sequencing the perf program to Tier-2. Do NOT chase S3d further
+as a straight-line dispatch win; the measurement says the win is not there.
