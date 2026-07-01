@@ -263,6 +263,39 @@ Sub-chunks:
   re-run-from-args, cache/hotness. Validation: `tests/equivalence.rs`
   interp-vs-JIT differential on a head + inlined leaves (guard-fail, alloc,
   nested inline); a K-swept criterion A/B. Ships behind `unsafe-jit`.
+
+  **The exact S3a change points (verified against `compiler.rs`, 2026-07-01):**
+  1. **Pre-scan (`compiler.rs:496-500`)** rejects any `unsupported_name` up-front,
+     and `Call` is unsupported (`:2197`). S3a must NOT reject a `Call` whose target
+     resolves to an inlinable leaf -- change the pre-scan to walk the region
+     (head + would-be-inlined callees) and reject only if a NON-inlinable op
+     remains after inlining. Keep whole-region rejection (C stays interpreter-only)
+     when any callee fails the predicate -- no partial regions in S3a.
+  2. **Label blocks (`compiler.rs:396` `label_blocks: HashMap<u32, Block>`,
+     populated `:570-577`, read `:606-607`)** are keyed by the RAW label `n`.
+     Inlining a callee (or the same callee twice) collides. Namespace it:
+     key by `(inline_instance_id, label_n)` -- a per-splice id bumped for each
+     inlined callee -- so the head and each inlined body get disjoint blocks. The
+     block pre-pass (`:570-577`) and the `Label`/branch lookups (`:606`, `:1475`,
+     `:1527`, `:1910`) all thread the current instance id.
+  3. **`Instruction::Return` (`compiler.rs:626-631`)** emits `return_(JITFRAME_OK)`.
+     For an INLINED callee it must instead `jump` to the caller's post-call
+     continuation block (the `Call`'s fallthrough). Only the OUTERMOST (head)
+     `Return` keeps `return_`. So `emit_instrs` carries an
+     `Option<continuation_block>`: `Some` for an inlined body (jump there on
+     `Return`), `None` for the head (real return). `FuncInfo` (`:616-624`) stays
+     `return_(JITFRAME_DEOPT)` in both (a no-clause-matched deopt is region-wide).
+  4. **The instruction loop (`compiler.rs:601`)** becomes `emit_instrs(builder,
+     state, slice, cont, inst_id)`. At a `Call { arity, label }` to an inlinable
+     local leaf: resolve the callee `FunctionIr` via a per-module
+     `label -> FunctionIr` reverse map (the seam already needs half of this for
+     `try_jit_local_leaf`; `function_instruction_range` `:332` gives the slice),
+     create a fresh continuation block, recurse `emit_instrs(callee_slice,
+     Some(cont), new_inst_id)`, then `switch_to_block(cont)` and continue the head.
+     The cycle guard (refuse an ancestor `(m,f,a)`) + the `S3_INLINE_BUDGET`
+     instr-count cap bound it.
+  Everything else (shim declaration `:502-548`, frame setup, deopt dispatch,
+  `saved_args` re-run) is unchanged -- S3a is "a bigger `compile_one`."
 - **S3b (L) -- back-edges + S2 + GC-visible Y.** Admit a loop (inlined looping
   callee); `frame.fcalls` decrement + check at back-edges; `JITFRAME_YIELD` =
   deopt-at-safepoint-plus-reschedule; extend frame-reuse to the process Y-stack
