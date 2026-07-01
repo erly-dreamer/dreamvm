@@ -14,10 +14,17 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 > pre-resolution done -- see `docs/perf/experiments/dispatch-levers.md` +
 > `docs/design/threaded-dispatch-feasibility.md`). So the dispatch closer is
 > NOT a further interpreter lever -- it is the **type-specializing JIT**
-> (`dreamvm-jit-cranelift.md` + `docs/perf/experiments/jit-tier2.md`), now
-> unblocked (narrow-`Term` shipped) and armed for the real-app classes. The
-> parallel-scaling half is `dreamvm-sched.md` (R6). The gap analysis below
-> remains the canonical record of WHY the interpreter cannot close it alone.
+> (`dreamvm-jit-cranelift.md` + `docs/perf/experiments/jit-tier2.md`). **UPDATE
+> 2026-07-01:** the JIT S3 program shipped (S3a inlining + scratch-reuse = 1.6-3.7x
+> over interp at realistic head sizes, behind `unsafe-jit`, now in CI) and PINNED
+> the remaining dispatch wall: it is NOT re-entry (S3d proved that) but Tier-1 SHIM
+> execution -- the per-op `Term` boxing/unboxing work. So on the classic dispatch-
+> bound classes here (fib/sieve, which recurse/loop and can't form a JIT region),
+> the current JIT is actually a NET LOSS (leaf-via-seam), and the real closer is
+> **Tier-2** (unbox `Term` / eliminate the shims) + **S3b** (loops/recursion). The
+> parallel-scaling half (R6) LANDED for compute-bound work (`dreamvm-sched.md`). The
+> gap analysis below remains the canonical record of WHY the interpreter cannot
+> close it alone.
 
 **The gap.** On throughput-bound / compute work DREAM runs ~26x C BEAM
 per thread (saturation), ~46x on fib (near-pure dispatch), ~10-14x sieve,

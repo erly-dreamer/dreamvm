@@ -130,13 +130,16 @@ Two levers, named by in-VM attribution + the scaling axis:
   [[narrow-term-immediate-identity]] + the boxed-arena work in
   `investigate-later.md`). GC is NOT a factor (DREAM reclaimed 2.4M words vs C
   BEAM 857M; the C4 collector is not the bottleneck on this workload).
-- **Parallel scaling (R6 scheduler, currently v0.7):** DREAM throughput is ~FLAT
-  across `+S` (saturation 489 -> 583 -> 600/s at +S1/4/32) while C BEAM scales
-  ~3.9x (34.3k -> 127.8k -> 134.0k/s). A drop-in runs `+S=ncpu` and expects
-  throughput to scale with cores; the flat curve points at a hot-path
-  serialization point (`dreamvm-sched.md`). Whether this is acceptable for the
-  v0.6 drop-in story or pulls R6 forward is a stewardship question (`backlog.md`
-  `## Application-latency`). At +S32 pingpong p99 also regressed (127 -> 185ms).
+- **Parallel scaling (R6 scheduler) -- COMPUTE half LANDED (2026-07-01):**
+  steal-on-idle migration is now DEFAULT ON. A compute-bound parallel bench (16
+  independent CPU-bound workers) went from a FLAT curve (steal off: +S1 == +S2 ==
+  12.3s) to 2.3x at +S4 (steal on) -- the flat-`+S` curve for compute-parallel work
+  is CLOSED (`experiments/scheduler-decoupled-delivery.md`). The earlier flat
+  SATURATION-serving numbers (489 -> 583 -> 600/s at +S1/4/32) are still ~flat for
+  the SERVING path -- connection handlers are socket-pinned and do not migrate, so
+  serving core-scaling needs socket-resource migration (`dreamvm-sched.md` R6
+  increments 2-3, still open). Also open: steal cadence tuning (+S8 regresses vs +S4
+  on the compute bench). At +S32 pingpong p99 also regressed (127 -> 185ms).
 
 METHODOLOGY (LANDED; see `experiments/meter-fix.md` + ADR 0023): the gating
 basket is the real-app classes only (pingpong/fanout/presence/http); the
