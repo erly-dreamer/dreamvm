@@ -2301,7 +2301,17 @@ pub fn run_or_interpret(
 pub struct CraneliftLeafJit {
     cache: std::cell::RefCell<JitCache>,
     compiler: std::cell::RefCell<JitCompiler>,
+    /// Per-MFA call counter feeding the hotness gate: a leaf is compiled only
+    /// once it has been called [`JIT_HOTNESS_THRESHOLD`] times, so a one-shot /
+    /// cold leaf runs in the interpreter and never pays Cranelift compile time.
+    call_counts: std::cell::RefCell<HashMap<CacheKey, u32>>,
 }
+
+/// Calls before a leaf is JIT-compiled (the tiered "compile-on-Nth" threshold).
+/// Low enough that a hot loop's leaf warms up in a handful of iterations, high
+/// enough that a function called once or twice is never compiled.
+#[cfg(feature = "unsafe-jit")]
+const JIT_HOTNESS_THRESHOLD: u32 = 8;
 
 #[cfg(feature = "unsafe-jit")]
 impl CraneliftLeafJit {
@@ -2311,6 +2321,7 @@ impl CraneliftLeafJit {
         Some(Self {
             cache: std::cell::RefCell::new(JitCache::new()),
             compiler: std::cell::RefCell::new(compiler),
+            call_counts: std::cell::RefCell::new(HashMap::new()),
         })
     }
 }
@@ -2338,12 +2349,23 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 return None;
             }
             if !cache.is_known(&module.name, func, arity) {
+                // Hotness gate: count the call; run it in the interpreter (return
+                // `None`) until it has been seen `JIT_HOTNESS_THRESHOLD` times,
+                // then compile. Avoids spending Cranelift time on cold leaves.
+                let key = cache_key(&module.name, func, arity);
+                let hot = {
+                    let mut counts = self.call_counts.borrow_mut();
+                    let c = counts.entry(key.clone()).or_insert(0);
+                    *c += 1;
+                    *c >= JIT_HOTNESS_THRESHOLD
+                };
+                if !hot {
+                    return None;
+                }
                 let mut compiler = self.compiler.borrow_mut();
                 match compiler.compile_function(module, func.clone(), arity) {
                     Ok(compiled) => {
-                        cache
-                            .compiled
-                            .insert(cache_key(&module.name, func, arity), compiled);
+                        cache.compiled.insert(key, compiled);
                     }
                     Err(_) => {
                         // Not a JIT-able leaf (calls / unsupported op) -> interp.

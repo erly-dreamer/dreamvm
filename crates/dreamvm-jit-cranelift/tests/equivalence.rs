@@ -1758,13 +1758,28 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
         konst_instrs,
         konst_offsets,
     );
-    match jit.try_call(&konst_module, &konst, 0, &[], &bif) {
+    // Hotness gate: a leaf is interpreted (None) until it has been called the
+    // threshold number of times, THEN compiled + run natively. The first call
+    // must be None (the gate delays compilation); within a small bound the hook
+    // must start returning the JIT'd result.
+    assert!(
+        jit.try_call(&konst_module, &konst, 0, &[], &bif).is_none(),
+        "the hotness gate must not compile a cold leaf on its first call"
+    );
+    let mut hot_result = None;
+    for _ in 0..64 {
+        if let Some(r) = jit.try_call(&konst_module, &konst, 0, &[], &bif) {
+            hot_result = Some(r);
+            break;
+        }
+    }
+    match hot_result {
         Some(Ok(t)) => assert_eq!(
             t,
             Term::int(42),
-            "a JIT-able leaf must run natively and return its result"
+            "once hot, the JIT-able leaf must run natively and return its result"
         ),
-        other => panic!("expected Some(Ok(42)) from the JIT'd leaf, got {other:?}"),
+        other => panic!("expected the leaf to become hot and return Some(Ok(42)), got {other:?}"),
     }
 
     // A NON-leaf: `caller/0` contains a `Call` -> the JIT cannot compile it ->
