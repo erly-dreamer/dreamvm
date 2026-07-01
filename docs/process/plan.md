@@ -48,25 +48,29 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 "BUILD UNDERWAY" narrative further down this section is PRE-MERGE history --
 current state is:
 
-- **R6 scheduler scaling -- COMPUTE half LANDED (steal-on-idle now DEFAULT ON).**
-  The mnesia wedge was NOT the ADR-0022 delivery reorder -- it was two migration-
-  completeness bugs (a stranded receive-after timer + a migrated-away delivery
-  loss), both fixed + regression-tested. Validated green with steal ON: mnesia
-  48/48 at S=2 AND S=4, workspace 632/0, real serving/LiveView acceptance, and a
-  measured compute-parallel scaling win (flat +S curve -> 2.3x at +S4). REMAINING:
-  the SERVING half (connection handlers are socket-pinned; core-scaling serving
-  needs socket-resource migration, `experiments/scheduler-socket-pin.md`) + steal
-  cadence tuning (+S8 regresses vs +S4).
-- **JIT S3 program LANDED; `unsafe-jit` now in CI.** S3a inter-function inlining +
-  per-thread scratch-reuse = the shipped dispatch win (1.6-3.7x over interp at
-  realistic head sizes). S3d native-call built correct but a measured NULL (the
-  wall is Tier-1 SHIM execution, not re-entry). HONEST caveat: on the classic
-  recursion/loop microbenches (fib/sieve) the JIT is a NET LOSS (they can't form a
-  region -> leaf-via-seam), which is why `unsafe-jit` is DEFAULT-OFF.
-- **NEXT LEVER = Tier-2** (unbox `Term` / type-specialize / eliminate the shim
-  calls S3 proved are the wall), a fresh `perf/jit-tier2-core` branch off main.
-  Behind it: S3b (loops/recursion), the JIT policy fast-follow, R6 socket-pin.
-  See `docs/perf/branches.md` + `status.md` + task #28.
+- **R6 scheduler scaling -- COMPUTE half LANDED (steal-on-idle DEFAULT ON).** The
+  mnesia wedge was two migration-completeness bugs (a stranded receive-after timer
+  + a migrated-away delivery loss), not the ADR-0022 reorder. Validated green:
+  mnesia 48/48 at S=2&S=4, workspace 632/0, real serving/LiveView acceptance,
+  compute-parallel scaling flat->2.3x at +S4. REMAINING (task #32/#31): the SERVING
+  half (socket-resource migration, `experiments/scheduler-socket-pin.md`) + steal
+  cadence tuning (+S8 regresses; investigated + deferred, `investigate-later.md`).
+- **JIT: S3 + net-loss fix + S3b self-tail loops ALL LANDED; `unsafe-jit` in CI.**
+  S3a inlining + scratch-reuse (1.6-3.7x over interp at realistic head sizes). The
+  net-loss on fib/sieve is FIXED (`experiments/jit-admission-policy.md`): it was
+  per-call admission overhead, not leaf-via-seam -- `unsafe-jit` is now win-or-
+  neutral on every microbench. **S3b LANDED**: self-tail recursion compiles as a
+  native loop with a reduction-yield backedge -- the first looping-workload win,
+  ~28% faster than interp, proven fair (`experiments/jit-s3b.md`).
+- **NEXT LEVER = Tier-2 (FOUNDATION PARKED on `origin/perf/jit-tier2-core`).**
+  Fixnum arithmetic specialization -- replace the per-op `shim_bif2` dispatch (S3d's
+  wall) with inline fixnum-guarded native `iadd`/`isub`. Foundation landed (behavior-
+  neutral: `bif_table` threaded for `int_fast_op`, public `dreamvm_term::fixnum`
+  surface); the codegen is scoped + risk-flagged in `experiments/jit-tier2.md`
+  "Increment 1". Resume: fresh worktree off `origin/perf/jit-tier2-core`. Behind it:
+  #33 (S3b increments 2+: mutual/general recursion, loop-carried Y, iter_cost
+  parity, the folded-in inline-vs-native policy), #32 R6 socket-pin. See
+  `docs/perf/branches.md` + `status.md` + tasks #28/#32/#33.
 
 ---
 
