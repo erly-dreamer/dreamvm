@@ -54,27 +54,29 @@ read-your-writes inside a transaction; explicit lock acquisition
 the transaction-vs-dirty isolation boundary; lock-free concurrent (disjoint-key)
 transactions.
 
-#### Contended transactions -- FIXED for v0.6 via the ADR-0022 placement bridge
+#### Contended transactions -- FIXED (v0.7, 2026-07-01), steal-on-idle now DEFAULT
 
-N transactions serializing on a single write-locked key now commit all N
-byte-identical to OTP under `>=2` schedulers. This previously WEDGED (a
-non-deterministic subset never committed -- no lost updates, but the wedged
-transactions never progressed).
+N transactions serializing on a single write-locked key commit all N byte-identical
+to OTP under `>=2` schedulers, now with **steal-on-idle migration DEFAULT ON**
+(mnesia contended-txn reproducer 48/48 at S=2 AND S=4). This previously WEDGED (a
+non-deterministic subset never committed).
 
-Root cause (2026-06-29) was NOT a cross-scheduler wakeup gap (the bare-`receive`
-wakeup fires correctly -- pinned by `dreamvm-sched`'s
-`cross_sched_bare_receive_wakeup`). It was **steal-on-idle process MIGRATION
-breaking per-sender-pair message FIFO**: a transaction process migrating between
-scheduler inbox tables mid-protocol had its inbound messages split across the old
-home's forward-on-miss path and the new home's direct route, reordering them and
-corrupting the `mnesia_locker` / `mnesia_tm` handshake.
+Root cause (CORRECTED 2026-07-01): the 2026-06-29 analysis (a per-sender-pair message
+FIFO REORDER across migration) was WRONG. Instrumentation proved the wedge was TWO
+migration-COMPLETENESS bugs: (1) a `receive ... after T` timer (mnesia_tm restart's
+`timer:sleep`) stranded on the origin scheduler's per-table wheel across migration --
+fired there with the process gone, never re-armed on the destination, so the sleep
+hung forever; (2) the mnesia_locker `tid_released` reply dropped when the worker had
+migrated away but the STATIC pure-home resolver (`id % N`) still pointed the sender's
+local direct-push at this scheduler, missing the absent process. Both are fixed +
+regression-tested (`dreamvm-process`). See ADR 0022's "ROOT-CAUSE CORRECTION" + the
+lab notebook `docs/perf/experiments/scheduler-decoupled-delivery.md`.
 
-The v0.6 fix is the **ADR-0022 placement-only bridge**: `dreamvm-sched`'s
-`steal_enabled` defaults OFF, disabling migration on every shared path (including
-`dream escript`). The real fix -- decoupling message delivery from scheduler
-placement so steal can be re-enabled safely -- is the full ADR-0022 build,
-DEFERRED to early v0.7 (its payoff, compute-parallel scaling, is
-dispatch-cliff / JIT-bound v0.7 territory).
+The v0.6 placement-only bridge (`steal_enabled` default OFF) is RETIRED. The
+ADR-0022 decoupled-delivery producer/`InboxDirectory` shipped too -- and the
+directory is load-bearing (the delivery-loss reroute consults it as the
+authoritative live-residency map), even though the reorder it was designed for
+turned out not to exist.
 
 ### Distributed -- VERIFIED on a live 2-node DREAM cluster
 
@@ -144,8 +146,11 @@ Two-node, live-daemon (`#[ignore]`, run via `just acceptance` /
 
 ## Relationship to other docs
 
-- ADR 0022 -- the contended-transaction fix (placement-only bridge) + the
-  deferred decoupled-delivery build that is the real fix.
+- ADR 0022 -- the contended-transaction fix. NOTE its ROOT-CAUSE CORRECTION:
+  the wedge was two migration-completeness bugs (a stranded receive-after timer +
+  a migrated-away delivery loss), not the delivery reorder the ADR first assumed;
+  steal-on-idle is now default ON and the decoupled-delivery directory shipped as
+  the load-bearing residency map.
 - `docs/stewardship/beam-compatibility.md` -- why running the real `mnesia.beam`
   makes behaviour-equivalence structural.
 - `docs/process/backlog.md` (`## mnesia` section) -- the live scope-lock record

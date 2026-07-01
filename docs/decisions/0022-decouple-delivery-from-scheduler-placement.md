@@ -2,18 +2,33 @@
 
 ## Status
 
-Accepted (2026-06-30). Greenlit by Daniel as a v0.7 headline lever (R6
-scheduler scaling, co-equal with the JIT per ADR 0023). The build proceeds on
-the `perf/decoupled-delivery` branch per the `docs/perf/` branch-retention
-policy; it lands on `main` only when the validation DoD below holds (loom #1 +
-#6, the mnesia contended-txn reproducer green at S=2 AND S=4, the acceptance
-suite, and a criterion A/B showing no single-scheduler send-path regression).
-The placement-only bridge (`steal_enabled` default OFF) already holds
-correctness in the interim. Implementation plan:
-`docs/design/decoupled-delivery-plan.md`; lab notebook:
-`docs/perf/experiments/scheduler-decoupled-delivery.md`.
+**LANDED (2026-07-01). `steal_enabled` is now default ON; the placement-only
+bridge is retired.** Merged to `main` with the decoupled-delivery producer +
+`InboxDirectory` infra. Validated green with steal ON: mnesia contended-txn 48/48
+at S=2 AND S=4, full `cargo test --workspace` 632/0, the REAL multi-node serving/
+LiveView acceptance, and a measured compute-parallel scaling win (flat curve ->
+2.3x at +S4). Lab notebook: `docs/perf/experiments/scheduler-decoupled-delivery.md`.
 
-Proposed (2026-06-29).
+**ROOT-CAUSE CORRECTION (important -- this ADR's Context/Decision analysis below was
+WRONG about WHY steal-on wedged).** This ADR assumed the mnesia wedge was a
+message-delivery REORDER across migration (the "two delivery paths reorder the
+receiver's stream" story below) and built the decouple-delivery producer/directory
+to fix it. A 2026-07-01 instrumentation campaign (zero-I/O save_ptr ring +
+producer-staged peek, after an `eprintln` trace and `process_info` both hid the
+Heisenbug) proved the wedge was TWO migration-COMPLETENESS bugs, NOT a reorder:
+(1) a `receive ... after T` timer stranded on the origin scheduler's per-table
+wheel across migration (fired there with the process gone, never re-armed on the
+destination -> a parked `timer:sleep` hung forever); (2) a message dropped to a
+migrated-away pid whose STATIC pure-home (`id % N`) still resolved to this scheduler,
+so the local direct-push missed the absent process. Both are fixed (regression-
+tested). The producer/directory was aimed at a non-existent reorder -- BUT it is NOT
+wasted: the `InboxDirectory` is now LOAD-BEARING as the authoritative live-residency
+map the delivery-loss reroute consults. So the DECISION (decouple delivery; the
+directory as the addressing layer) stands and shipped; only the WHY in the Context/
+Decision below is superseded by the lab notebook's "ROOT CAUSE CORRECTION". Read the
+lab notebook for the true cause.
+
+Accepted (2026-06-30). Proposed (2026-06-29).
 
 ## Context
 

@@ -117,24 +117,50 @@ region-local `y_stack`/`call_stack` instead of a per-call malloc+`Box`,
 behaviour-identical -- NOT the S3b process-owned Y) killed ~44% of the ~2 us
 per-entry cost and FLIPS the verdict: region-vs-interp now clears >=20% at
 realistic K (K=4: 27% faster, K=8: 48%). The residual ~1.1 us/entry is
-structural (shim ABI + frame build + deopt dispatch) -> S3d (native JIT->JIT
-call) is the deeper lever + the low-K rescue. `unsafe-jit` CI-enable is now a
-stewardship + full-acceptance decision (the ADR-0009 s5 evidence is met; not
-unilaterally flipped). See the design doc's "Per-entry scratch reuse".
+the budget-A/B swept by HEAD SIZE (the truer measure) then showed the JIT is
+**1.6-3.7x FASTER than interp at realistic head sizes** (M=256 ops = 3.7x) -- the
+tiny-head 20% number undersold it, drowned in a ~40us `call_function` setup floor.
 
-### Deferred from v0.4 scope
+**S3d (native JIT->JIT call) LANDED + measured NULL (2026-07-01).** Built correct
+(47 equivalence tests incl. transitive-purity reject + deopt-in-native-callee re-run;
+compile-graph with structural callee keep-alive, no cache-eviction UAF). But a
+runtime NULL: inline (budget-bump) beats native-call ~10% at every realistic size,
+and the earlier "~1.1us structural seam" was CONFOUNDED by the ~40us floor -- the
+removable seam cost was the per-call alloc, already banked by scratch-reuse. The real
+wall is Tier-1 SHIM EXECUTION (per-op `Term` work), which S3d cannot touch. So S3d is
+kept (gated, the native-call foundation for the recursion class -- also needs S3b)
+but is NOT a dispatch win; Tier-2 is the next lever.
 
+**`unsafe-jit` is now IN CI (2026-07-01, ADR 0009 s5).** The `.github/workflows/
+ci.yml` `unsafe-jit` job runs clippy + the interp-vs-JIT equivalence suite under
+`--features unsafe-jit`. The layer edge from S7 wiring (`dreamvm` L7 -> this crate L8)
+was fixed: the `register_leaf_jit_factory` call moved from `Vm::new` to the
+`dreamvm-cli` composition root (`dreamvm` no longer depends on this crate).
+
+**HONEST both-modes measurement (`perf-throughput.sh`, safe vs unsafe-jit,
+`docs/perf/status.md`): the JIT is a NET LOSS on the classic microbenches** -- fib
+~47% SLOWER, sieve ~1.7x, neutral elsewhere. Not a contradiction of the region win:
+fib/factorial RECURSE and sieve LOOPS, so they cannot form a JIT region (loop-free +
+non-recursive only) and fall onto the per-call leaf-via-seam path (the S7 A/B's ~2.4x
+net loss). So the JIT is a NARROW win (loop-free non-recursive hot regions) and a
+net loss on common recursion/loop shapes -- which is why `unsafe-jit` is DEFAULT-OFF.
+
+### Deferred / next
+
+- **Tier 2 type specialisation (THE next dispatch lever).** Unbox `Term` /
+  type-guarded code paths / eliminate the shim calls S3d proved are the wall.
+  `dreamvm-types` gets its first live consumer. Seed:
+  `docs/perf/experiments/jit-tier2.md`.
+- **S3b (loops + recursion) -- the coverage gap.** Back-edges + reduction
+  accounting (`fcalls` decrement + yield) + GC-visible process-owned Y. This is
+  what would let recursion/loop workloads (fib/sieve) form regions instead of
+  net-losing on the seam. Prereq for the S3d native-call recursion class.
+- **JIT policy fast-follow (cheap).** The `>=2x -> native-call` rule is runtime-
+  suboptimal (inline beats native ~10%); correct policy is inline-when-it-fits +
+  native ONLY as the over-budget/recursion safety valve, with a raised
+  `S3_INLINE_BUDGET` (measure the right value on a multi-hot-function workload).
 - **`CallOnly` (tail) + `CallExt` (cross-module) inlining.** S3a covers non-tail
-  local `Call` only; tail and cross-module calls defer to a later S3 sub-chunk.
-- **JIT->JIT / JIT->interpreter call ABI (S3d/S3c).** A call-stack frame
-  mechanism for recursive/oversized callees and side-effecting trampolines.
-  S3d is the sequenced next step after the S3a null result.
-- **`unsafe-jit` CI enablement.** Requires criterion benchmark evidence
-  (>=20% improvement on a realistic workload) per ADR 0009. Benchmark
-  infrastructure is in place; evidence collection lands with Tier 2. v0.7.
-- **Tier 2 type specialisation.** Type-guarded code paths with
-  `dreamvm-types`. The v0.7 dispatch keystone (see the milestone line +
-  "Current state -> Gate-2" above; seed `docs/perf/experiments/jit-tier2.md`).
+  local `Call` only.
 
 ### Deferred: JIT reduction accounting (v0.7 -- correctness gap for backward-branch loops)
 

@@ -14,17 +14,25 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## R6 parallel scaling -- v0.7 headline (co-equal with the JIT)
 
-> **v0.7 UPDATE.** This is now an ACTIVE v0.7 headline lever (ADR 0023),
-> co-equal with the JIT -- no longer deferred behind parity (v0.6 shipped).
-> And it is BOUNDED, not the multi-quarter reactor rebuild it was once filed
-> as: the 2026-06-30 research found the flat-`+S` root is two redistribution
-> mechanisms switched OFF by one migration-FIFO defect, plus an
-> over-conservative socket pin -- the "deep socket-resource migration" is
-> largely already done (shared tokio runtime + residency-drain). The lever
-> seeds: `docs/perf/experiments/scheduler-decoupled-delivery.md` (the ~3-6 day
-> steal re-enabler, ADR 0022) then `scheduler-socket-pin.md`. The per-thread
-> dispatch cliff (the orthogonal closer) is `docs/crates/dreamvm-interp.md` +
-> `docs/perf/experiments/jit-tier2.md`.
+> **v0.7 LANDED (2026-07-01) -- COMPUTE-parallel half done; SERVING half remains.**
+> `steal_enabled` is now DEFAULT ON (merged to `main`). Steal-on-idle migration
+> scales compute-bound parallel workloads: a 16-worker CPU-bound bench went from a
+> FLAT +S curve (steal off: +S1 == +S2 == 12.3s) to 2.3x at +S4 (steal on). The two
+> defects that had forced steal OFF were NOT the migration-FIFO reorder the ADR 0022
+> analysis assumed -- they were two migration-COMPLETENESS bugs (a `receive...after`
+> timer stranded on the origin scheduler's wheel across migration; a message dropped
+> to a migrated-away pid whose static pure-home still pointed here), both fixed +
+> regression-tested. Validated green with steal ON: mnesia 48/48 at S=2 AND S=4,
+> workspace 632/0, real multi-node serving/LiveView acceptance. See ADR 0022's
+> ROOT-CAUSE CORRECTION + `experiments/scheduler-decoupled-delivery.md`.
+>
+> STILL REMAINING (the SERVING half, R6 increments 2-3 below): connection handlers
+> hold sockets bound to the acceptor's scheduler, so they stay SOCKET-PINNED and do
+> NOT migrate -- so serving does not yet core-scale (the flat-+S serving curve is
+> unchanged). Closing it needs socket-resource migration (`scheduler-socket-pin.md`).
+> Also open: steal cadence/cooldown tuning (+S8 regresses vs +S4 on the compute bench
+> -- steal-churn overhead at high scheduler counts). The per-thread dispatch cliff
+> (orthogonal closer) is `docs/crates/dreamvm-interp.md` + `experiments/jit-tier2.md`.
 
 DREAM currently does NOT scale with cores on the serving workload: BEAM
 spawn is local (child runs on the spawning scheduler) and inbound
