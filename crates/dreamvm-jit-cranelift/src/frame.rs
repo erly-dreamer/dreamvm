@@ -73,6 +73,17 @@ pub const JITFRAME_EXCEPTION: u32 = 2;
 /// Reserved for intra-module call support (Tier 2 / v0.5).
 #[allow(dead_code)]
 pub const JITFRAME_RETURN: u32 = 3;
+/// Status: the native loop spent its reduction budget and YIELDED (S3b).
+///
+/// Unlike DEOPT/EXCEPTION (which re-run the whole function from the saved args),
+/// a yield is NOT an error and MUST NOT re-run: the loop state is already live in
+/// the process's X-register bank (the frame reuses it), and `fcalls` has been
+/// written back. The seam re-enters this same call site next slot, resuming the
+/// native loop from the updated X regs -- mirroring the interpreter's
+/// reduction-yield (`InterpError::Yielded`). Only emitted by a self-tail-recursive
+/// loop backedge (S3b increment 1).
+#[cfg(feature = "unsafe-jit")]
+pub const JITFRAME_YIELD: u32 = 4;
 
 /// Number of X-register slots in the JIT register file.
 #[cfg(feature = "unsafe-jit")]

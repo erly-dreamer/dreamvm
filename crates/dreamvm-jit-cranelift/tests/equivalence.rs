@@ -1760,13 +1760,16 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     );
     // The hook runs over a caller-owned X bank (frame-reuse); supply one.
     let mut x_regs = vec![Term::nil(); 1024];
+    // The reduction budget threaded through the hook (a non-looping leaf leaves it
+    // unchanged; only a self-tail loop decrements it).
+    let mut fcalls = 4000i32;
     // Hotness gate: a leaf is interpreted (None) until it has been called the
     // threshold number of times, THEN compiled + run natively. The first call
     // must be None (the gate delays compilation); within a small bound the hook
     // must start returning the JIT'd result.
     assert!(
         matches!(
-            jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif),
+            jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif, &mut fcalls),
             dreamvm_interp::LeafJitOutcome::NotCompiled
         ),
         "the hotness gate must not compile a cold leaf on its first call (NotCompiled)"
@@ -1774,7 +1777,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     let mut hot_result = None;
     for _ in 0..64 {
         if let dreamvm_interp::LeafJitOutcome::Ran(r) =
-            jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif)
+            jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif, &mut fcalls)
         {
             hot_result = Some(r);
             break;
@@ -1824,7 +1827,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     // signal the interpreter caches to stop re-asking. It must NEVER run natively.
     let mut became_interp_only = false;
     for _ in 0..64 {
-        match jit.try_call(&caller_module, &caller, 0, &mut x_regs, &bif) {
+        match jit.try_call(&caller_module, &caller, 0, &mut x_regs, &bif, &mut fcalls) {
             dreamvm_interp::LeafJitOutcome::Ran(_) => {
                 panic!("a non-leaf must never run natively")
             }
@@ -1833,6 +1836,9 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
                 break;
             }
             dreamvm_interp::LeafJitOutcome::NotCompiled => {} // cold: past the gate
+            dreamvm_interp::LeafJitOutcome::Yielded => {
+                panic!("a non-leaf (never compiled) must never yield")
+            }
         }
     }
     assert!(

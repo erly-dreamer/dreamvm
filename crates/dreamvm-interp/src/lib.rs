@@ -8934,6 +8934,13 @@ pub enum LeafJitOutcome {
     /// This `(module, func, arity)` will NEVER compile. Run the body in the
     /// interpreter and record the call site so future calls skip the hook entirely.
     InterpreterOnly,
+    /// The JIT ran a slice of a native loop (S3b self-tail recursion) and spent its
+    /// reduction budget WITHOUT the loop terminating. Loop state is live in the
+    /// process's `x_regs`; the consumed budget was written back to `process.fcalls`.
+    /// The seam must yield the process (leave `ip` on THIS call site) so the next
+    /// slot re-enters the JIT and resumes the loop -- exactly the interpreter's
+    /// reduction-yield (`InterpError::Yielded`), not a result and not a re-run.
+    Yielded,
 }
 
 /// The interpreter's seam to a leaf-function JIT (S7). See the module-level
@@ -8953,7 +8960,12 @@ pub trait LeafJitHook {
     /// may clobber all X-registers), and the result lands in `x_regs[0]`. The
     /// caller MUST pass at least `X_REG_COUNT` slots. The implementation owns its
     /// cache/compiler behind interior mutability. See [`LeafJitOutcome`] for the
-    /// three-way result and why `InterpreterOnly` is distinct from `NotCompiled`.
+    /// four-way result.
+    ///
+    /// `fcalls` is the process's live reduction budget: the JIT runs the region on
+    /// it and writes back what remains (a self-tail loop decrements it per iteration
+    /// and returns [`LeafJitOutcome::Yielded`] when it hits zero). A leaf that does
+    /// not loop leaves it unchanged. The caller charges `budget_before - *fcalls`.
     fn try_call(
         &self,
         module: &DreamModule,
@@ -8961,6 +8973,7 @@ pub trait LeafJitHook {
         arity: u32,
         x_regs: &mut [Term],
         bif_table: &dreamvm_bif_erlang::BifTable,
+        fcalls: &mut i32,
     ) -> LeafJitOutcome;
 }
 
@@ -11823,7 +11836,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.grow_x_regs_for_jit();
         let bif = self.bif_table;
         let x_regs = &mut self.process.x_regs;
-        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, x_regs, bif))
+        let fcalls = &mut self.process.fcalls;
+        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, x_regs, bif, fcalls))
             .unwrap_or(LeafJitOutcome::NotCompiled)
     }
 
@@ -11872,7 +11886,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let module = Arc::clone(&self.cur_module);
         let bif = self.bif_table;
         let x_regs = &mut self.process.x_regs;
-        with_leaf_jit_hook(|hook| hook.try_call(&module, &name, arity, x_regs, bif))
+        let fcalls = &mut self.process.fcalls;
+        with_leaf_jit_hook(|hook| hook.try_call(&module, &name, arity, x_regs, bif, fcalls))
             .unwrap_or(LeafJitOutcome::NotCompiled)
     }
 
@@ -11900,6 +11915,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.x_regs[0] = result?;
                     self.process.ip += 1;
                     return Ok(DispatchStep::Continue);
+                }
+                LeafJitOutcome::Yielded => {
+                    // S3b: the JIT'd callee is a self-tail loop that spent its
+                    // reduction budget without terminating. Loop state is live in
+                    // x_regs; the consumed budget is already in self.process.fcalls.
+                    // Yield the slot leaving `ip` on THIS call so re-dispatch
+                    // re-enters the JIT and resumes -- the interpreter's own
+                    // reduction-yield. `self.process.ip` is unchanged (this call).
+                    return Err(InterpError::Yielded {
+                        resume_ip: self.process.ip,
+                    });
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     leaf_jit_mark_skip_local(&self.cur_module, target_ip);
@@ -11998,6 +12024,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 LeafJitOutcome::Ran(result) => {
                     self.process.x_regs[0] = result?;
                     return self.op_return(module);
+                }
+                LeafJitOutcome::Yielded => {
+                    // S3b self-tail loop yielded mid-iteration. Leave `ip` on this
+                    // `call_only` (do NOT op_return): re-dispatch re-enters the JIT
+                    // and resumes the loop from the updated x_regs. Mirrors the
+                    // interpreter's reduction-yield. This is the tail-recursion
+                    // spine's normal path once the loop is JIT'd.
+                    return Err(InterpError::Yielded {
+                        resume_ip: self.process.ip,
+                    });
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     leaf_jit_mark_skip_local(&self.cur_module, target_ip);
@@ -16472,12 +16508,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .or(self.process.module_table.as_ref())
             .and_then(|mt| mt.get(&dest.module))
             .cloned()
-            && let LeafJitOutcome::Ran(result) =
-                self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity)
         {
-            self.process.x_regs[0] = result?;
-            self.process.ip += 1;
-            return Ok(DispatchStep::Continue);
+            match self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity) {
+                LeafJitOutcome::Ran(result) => {
+                    self.process.x_regs[0] = result?;
+                    self.process.ip += 1;
+                    return Ok(DispatchStep::Continue);
+                }
+                LeafJitOutcome::Yielded => {
+                    // Cross-module call to a JIT'd self-tail loop that yielded mid-
+                    // iteration: leave `ip` on this `call_ext` so re-dispatch
+                    // re-enters the JIT and resumes (mirror the reduction-yield).
+                    return Err(InterpError::Yielded {
+                        resume_ip: self.process.ip,
+                    });
+                }
+                LeafJitOutcome::NotCompiled | LeafJitOutcome::InterpreterOnly => {}
+            }
         }
 
         let module_name: &str = dest.module.atom().as_str();
@@ -26974,6 +27021,7 @@ mod tests {
             arity: u32,
             _x_regs: &mut [Term],
             _bif_table: &BifTable,
+            _fcalls: &mut i32,
         ) -> LeafJitOutcome {
             // Intercept only the uniquely-named test leaves; `NotCompiled` for
             // everything else so the registered factory is harmless to the rest

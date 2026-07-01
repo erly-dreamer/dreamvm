@@ -75,7 +75,7 @@ use crate::shims::{
 
 // These imports are only used in the unsafe-jit execution path.
 #[cfg(feature = "unsafe-jit")]
-use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
+use crate::frame::{JITFRAME_EXCEPTION, JITFRAME_YIELD, JitFrame, X_REG_COUNT};
 #[cfg(feature = "unsafe-jit")]
 use crate::shims::{ShimCtx, take_frame_exception};
 
@@ -2658,14 +2658,30 @@ pub fn run_or_interpret(
             for (i, arg) in args.iter().enumerate().take(X_REG_COUNT) {
                 x_regs[i] = arg.clone();
             }
-            return execute_jit(
-                code_ptr,
-                function.clone(),
-                arity,
-                module,
-                &mut x_regs,
-                bif_table,
-            );
+            // No scheduler here to re-dispatch a yield, so drive the loop to
+            // completion ourselves: on `Yielded` (a self-tail loop that spent its
+            // slot budget), the loop state is live in `x_regs`, so reset the budget
+            // and re-enter -- re-reading `x_regs` resumes the loop -- exactly what
+            // the scheduler does across slots. Terminates when the base case returns
+            // `Ran`. `SLOT_BUDGET` matches the interpreter's per-slot reduction cap.
+            const SLOT_BUDGET: i32 = 4000;
+            loop {
+                let mut fcalls: i32 = SLOT_BUDGET;
+                match execute_jit(
+                    code_ptr,
+                    function.clone(),
+                    arity,
+                    module,
+                    &mut x_regs,
+                    bif_table,
+                    &mut fcalls,
+                ) {
+                    LeafJitOutcome::Ran(r) => return r,
+                    LeafJitOutcome::Yielded => continue,
+                    // execute_jit only ever produces Ran or Yielded.
+                    _ => unreachable!("execute_jit only produces Ran or Yielded"),
+                }
+            }
         }
     }
 
@@ -2719,6 +2735,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         arity: u32,
         x_regs: &mut [Term],
         bif_table: &BifTable,
+        fcalls: &mut i32,
     ) -> LeafJitOutcome {
         // Resolve to a compiled code pointer, or a non-`Ran` outcome that leaves
         // the callee to the interpreter. `InterpreterOnly` vs `NotCompiled` is
@@ -2769,17 +2786,20 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 None => return LeafJitOutcome::NotCompiled,
             }
         };
-        // Native leaf: runs DIRECTLY over the caller's `x_regs` (args already at
+        // Native region: runs DIRECTLY over the caller's `x_regs` (args already at
         // [0..arity]); shims allocate into the running process's thread-local
-        // arena; the result is `x_regs[0]` (also returned).
-        LeafJitOutcome::Ran(execute_jit(
+        // arena; the result is `x_regs[0]`. `execute_jit` returns the outcome
+        // (`Ran` result, or `Yielded` for a self-tail loop that spent its budget)
+        // and threads the reduction budget through `fcalls`.
+        execute_jit(
             code_ptr,
             func.clone(),
             arity,
             module,
             x_regs,
             bif_table,
-        ))
+            fcalls,
+        )
     }
 }
 
@@ -2849,7 +2869,8 @@ pub fn execute_jit(
     module: &DreamModule,
     x_regs: &mut [Term],
     bif_table: &BifTable,
-) -> Result<Term, InterpError> {
+    fcalls: &mut i32,
+) -> LeafJitOutcome {
     // Frame-reuse (S7 live-path fix): the JIT runs DIRECTLY over the caller's
     // register file (`x_regs`), which already holds the args at `[0..arity]` and
     // which a BEAM call is free to clobber (caller-saved). This avoids the
@@ -2892,7 +2913,9 @@ pub fn execute_jit(
         y_regs: scratch.y_stack.as_mut_ptr(),
         y_len: 0,
         y_cap: JIT_Y_STACK_SLOTS,
-        fcalls: 4000,
+        // The process's live reduction budget: a self-tail loop decrements it per
+        // iteration and yields at zero (S3b); a non-looping leaf leaves it as-is.
+        fcalls: *fcalls,
         status: JITFRAME_OK,
         exception_ptr: std::ptr::null_mut(),
     };
@@ -2909,15 +2932,34 @@ pub fn execute_jit(
     // Reclaim the exception (if any) before the buffer is cleaned/recycled; it
     // lives outside the scratch buffer (a heap `Box` pointed at by the frame).
     let result = match status as u32 {
-        JITFRAME_OK => Ok(x_regs[0].clone()),
-        // ANY non-OK status re-runs the OUTERMOST function from its saved args in
+        JITFRAME_OK => {
+            // Charge the reductions the region actually consumed (a self-tail loop
+            // decremented `frame.fcalls` per iteration; a non-looping leaf left it
+            // unchanged, so this is a no-op that preserves the existing leaf
+            // behaviour). The interpreter continues on the reduced budget.
+            *fcalls = frame.fcalls;
+            LeafJitOutcome::Ran(Ok(x_regs[0].clone()))
+        }
+        JITFRAME_YIELD => {
+            // S3b: a self-tail loop spent its reduction budget without terminating.
+            // The loop state is live in `x_regs` (the process's own bank) and the
+            // Y-stack is empty at the backedge (compile-time invariant), so nothing
+            // is lost by recycling the scratch. Write back the remaining budget
+            // (<= 0); the seam yields the process and the scheduler charges
+            // `SLOT_BUDGET - remaining`, then re-enters this call site next slot.
+            *fcalls = frame.fcalls;
+            LeafJitOutcome::Yielded
+        }
+        // DEOPT / EXCEPTION: re-run the OUTERMOST function from its saved args in
         // the interpreter. Sound because the region tree is PURE (the transitive
         // purity gate rejects any impure callee): the re-run reproduces the exact
         // result on a DEOPT, or the exact exception WITH the faithful multi-frame
         // stacktrace on an EXCEPTION. A JIT-raised exception from a shim deep in a
         // native/inlined callee carries only the leaf error, not the BEAM call
         // chain, so we discard it (reclaiming its `Box` to avoid a leak) and let
-        // the interpreter re-run rebuild the authoritative `{M,F,A}` stacktrace.
+        // the interpreter re-run rebuild the authoritative `{M,F,A}` stacktrace. Do
+        // NOT write `*fcalls` back here: the re-run charges its own reductions from
+        // the process budget, so a partial writeback would double-charge.
         _ => {
             if status as u32 == JITFRAME_EXCEPTION {
                 // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
@@ -2926,7 +2968,7 @@ pub fn execute_jit(
                     let _ = take_frame_exception(&mut frame);
                 }
             }
-            call_function(module, name, &saved_args, bif_table)
+            LeafJitOutcome::Ran(call_function(module, name, &saved_args, bif_table))
         }
     };
 
