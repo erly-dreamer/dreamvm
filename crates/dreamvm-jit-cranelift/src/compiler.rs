@@ -56,9 +56,10 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
-use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_erlang::{BifTable, IntFastOp};
 use dreamvm_interp::{InterpError, call_function};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_term::fixnum::{SMALL_TAG, TAG_MASK, TAG_SHIFT};
 use dreamvm_term::{AtomIndex, Term};
 
 use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_YIELD};
@@ -70,7 +71,8 @@ use crate::shims::{
     shim_is_map, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port,
     shim_is_reference, shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y,
     shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_put_list, shim_put_map_assoc,
-    shim_put_map_exact, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_test_arity,
+    shim_put_map_exact, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_store_int,
+    shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -311,6 +313,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_put_map_assoc", shim_put_map_assoc as *const u8);
         jit_builder.symbol("shim_put_map_exact", shim_put_map_exact as *const u8);
         jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
+        jit_builder.symbol("shim_store_int", shim_store_int as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
         Ok(Self {
@@ -601,6 +604,12 @@ struct SelfLoop {
 /// is ever reordered.
 const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, fcalls) as i32;
 
+/// Byte offset of `JitFrame.x_regs` (the `*mut Term` X-register slab base), for
+/// the Tier-2 fixnum fast path to load an operand's tagged word inline (no shim).
+/// `#[repr(C)]` on the frame + `#[repr(transparent)]` on `Term` make the resulting
+/// `load.i64` at an 8-byte stride a sound read of the tagged word.
+const X_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, x_regs) as i32;
+
 #[allow(clippy::too_many_lines)]
 fn compile_one(
     jit_module: &mut JITModule,
@@ -690,6 +699,7 @@ fn compile_one(
         put_map_assoc: declare_shim(jit_module, "shim_put_map_assoc", &sig)?,
         put_map_exact: declare_shim(jit_module, "shim_put_map_exact", &sig)?,
         put_tuple: declare_shim(jit_module, "shim_put_tuple", &sig)?,
+        store_int: declare_shim(jit_module, "shim_store_int", &sig)?,
     };
 
     // Declare the function.
@@ -997,6 +1007,35 @@ fn emit_instrs(
                 dst,
             } => {
                 if block_terminated {
+                    continue;
+                }
+                // Tier-2 fixnum fast path (increment 1): `erlang:+`/`erlang:-`
+                // with an X-register destination becomes an inline fixnum-guarded
+                // native `iadd`/`isub` + a cheap drop-safe store shim, skipping
+                // the `shim_bif2` BIF dispatch. A guard miss deopts the whole
+                // region (a non-fixnum operand is a specialization miss, not a
+                // BEAM guard failure). Mul/Div/Rem and comparisons stay on the
+                // generic path (Mul overflows i64; Div/Rem raise on a 0 divisor).
+                if let Register::X(dst_x) = dst
+                    && let Some(op) = bif_table.int_fast_op(*bif)
+                    && matches!(op, IntFastOp::Add | IntFastOp::Sub)
+                    && let (Some(fa), Some(fb)) =
+                        (classify_fixnum_operand(a), classify_fixnum_operand(b))
+                {
+                    emit_fixnum_add_sub(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        deopt_block,
+                        op,
+                        &fa,
+                        &fb,
+                        *dst_x as usize,
+                    );
+                    block_terminated = false;
                     continue;
                 }
                 let (ai, bi) = materialize_two(
@@ -2181,6 +2220,7 @@ struct ShimIds {
     put_map_assoc: FuncId,
     put_map_exact: FuncId,
     put_tuple: FuncId,
+    store_int: FuncId,
 }
 
 // ---------------------------------------------------------------------------
@@ -2308,6 +2348,134 @@ fn emit_move(
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tier-2 fixnum arithmetic fast path (increment 1: Add/Sub)
+// ---------------------------------------------------------------------------
+
+/// A `GcBif2`/`Bif2` operand as classified for the fixnum arithmetic fast path.
+enum FixnumOperand {
+    /// An X-register: its tagged word is loaded and fixnum-guarded at runtime.
+    XReg(usize),
+    /// A compile-time fixnum literal: its extracted i61 value (no runtime guard).
+    LitValue(i64),
+}
+
+/// Classify a `GcBif2`/`Bif2` operand for the fixnum fast path, or `None` to
+/// fall back to the generic shim.
+///
+/// A Y-register returns `None` (Y-reg BIF args are rejected by the pre-scan, so
+/// this arm is dead in a correct compilation, but the total match keeps it
+/// honest). A non-integer literal (a float, atom, ...) also returns `None`:
+/// `+`/`-` on it is not integer arithmetic, so the generic BIF must run. A
+/// fixnum literal is resolved to its value at compile time via [`Term::as_int`],
+/// which is `Some` exactly for the i61 fixnum representation (a bignum in i64
+/// range cannot exist under the demote invariant).
+fn classify_fixnum_operand(op: &Operand) -> Option<FixnumOperand> {
+    match op {
+        Operand::Register(Register::X(i)) => Some(FixnumOperand::XReg(*i as usize)),
+        Operand::Literal(t) => t.as_int().map(FixnumOperand::LitValue),
+        Operand::Register(Register::Y(_)) => None,
+    }
+}
+
+/// Emit the extracted i61 value for one fixnum operand, plus its runtime guard.
+///
+/// For an X-register, loads the tagged word inline from the slab (base at
+/// `X_REGS_OFFSET`, 8-byte stride), returns the fixnum-tag predicate
+/// (`word & TAG_MASK == SMALL_TAG`) for the caller to branch on, and the
+/// arithmetic value (`word >> TAG_SHIFT`, signed). For a literal the value is a
+/// compile-time constant and there is no guard.
+fn fixnum_operand_value(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    fo: &FixnumOperand,
+) -> (
+    cranelift_codegen::ir::Value,
+    Option<cranelift_codegen::ir::Value>,
+) {
+    match fo {
+        FixnumOperand::LitValue(n) => (builder.ins().iconst(I64, *n), None),
+        FixnumOperand::XReg(i) => {
+            let x_base = builder
+                .ins()
+                .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+            let word = builder
+                .ins()
+                .load(I64, MemFlags::trusted(), x_base, (*i * 8) as i32);
+            let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+            let is_fix = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
+            let val = builder.ins().sshr_imm(word, TAG_SHIFT as i64);
+            (val, Some(is_fix))
+        }
+    }
+}
+
+/// Emit the fixnum `Add`/`Sub` fast path in place of a `shim_bif2` dispatch.
+///
+/// Both operands' i61 values are extracted (X-registers loaded + guarded,
+/// literals folded); each X-register guard chains to `deopt_block` on a miss --
+/// a non-fixnum operand is a *specialization* miss (e.g. float arithmetic), NOT
+/// a BEAM guard failure, so it must re-run the whole region in the interpreter
+/// rather than branch to the BIF fail label. Two i61 values cannot overflow
+/// `i64`, so the native `iadd`/`isub` is exact; the drop-safe `shim_store_int`
+/// boxes it back (fixnum or bignum, via `Term::int`) into `X[dst]`, matching
+/// `IntFastOp::eval`. On return the builder is positioned on the fall-through
+/// (all-fixnum) block, not terminated.
+fn emit_fixnum_add_sub(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    op: IntFastOp,
+    a: &FixnumOperand,
+    b: &FixnumOperand,
+    dst_x: usize,
+) {
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, a);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, b);
+    let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
+
+    if !guards.is_empty() {
+        // Chain the fixnum guards: any miss deopts the whole region. The final
+        // guard's taken-edge lands on `fast` (the all-fixnum path).
+        let fast = builder.create_block();
+        for (idx, g) in guards.iter().enumerate() {
+            let next = if idx + 1 < guards.len() {
+                builder.create_block()
+            } else {
+                fast
+            };
+            builder.ins().brif(*g, next, &[], deopt_block, &[]);
+            // `next`'s only predecessor is this guard's branch, known now.
+            builder.seal_block(next);
+            builder.switch_to_block(next);
+        }
+    }
+
+    // Now on the all-fixnum path (either `fast`, or -- when both operands are
+    // literals -- the original current block).
+    let r = match op {
+        IntFastOp::Add => builder.ins().iadd(va, vb),
+        IntFastOp::Sub => builder.ins().isub(va, vb),
+        // The caller gates on Add/Sub; no other op reaches here.
+        _ => unreachable!("emit_fixnum_add_sub: op must be Add or Sub"),
+    };
+    let dst_v = builder.ins().iconst(I64, dst_x as i64);
+    call_shim!(
+        builder,
+        jit_module,
+        ids.store_int,
+        frame_ptr,
+        ctx_ptr,
+        r,
+        dst_v,
+        zero
+    );
 }
 
 /// Materialize two BIF arguments into X-register indices.

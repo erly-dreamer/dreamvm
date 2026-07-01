@@ -284,10 +284,74 @@ fn bench_chain(c: &mut Criterion) {
     group.finish();
 }
 
+// Self-tail count loop (`gc_stress:run/2` = `run(0,Acc)->Acc; run(N,Acc)->
+// run(N-1, Acc + N*3 + 3)`). Its `N-1` (Sub) and `Acc + ...` (Add) now take the
+// Tier-2 fixnum fast path (inline guard + native `iadd`/`isub` + a cheap store
+// shim); the `N*3` (Mul) stays shim-based. This is the SAME self-tail loop
+// workload S3b measured (the shim-based loop was ~28% faster than interp); this
+// bench measures the Tier-2 increment on a realistic hot loop. Each iteration
+// runs the whole N-iteration loop (run_or_interpret drives the reduction yields
+// to completion), so the ratio is a loop-slope proxy.
+fn bench_count_loop(c: &mut Criterion) {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let module_repr = parse_beam(bytes).expect("parse gc_stress.beam");
+    let lowerer = TableLowerer(&atom_table);
+    let module = lower(&module_repr, &lowerer, bif_table.as_ref()).expect("lower gc_stress");
+    let run = atom_table.intern("run").expect("intern run");
+
+    let mut group = c.benchmark_group("count_loop");
+    let args = [Term::int(100_000), Term::int(0)];
+    let expected = dreamvm_interp::call_function(&module, run.clone(), &args, &bif_table)
+        .expect("interp gc_stress:run/2");
+
+    group.bench_function("n100k/interp", |b| {
+        b.iter(|| {
+            let r =
+                dreamvm_interp::call_function(&module, run.clone(), black_box(&args), &bif_table);
+            debug_assert_eq!(r.unwrap(), expected);
+        });
+    });
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let _ = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        run.clone(),
+        2,
+        &args,
+        &bif_table,
+    );
+    assert!(
+        cache.get_compiled(&module.name, &run, 2).is_some()
+            && !cache.is_interpreter_only(&module.name, &run, 2),
+        "gc_stress:run/2 must JIT-compile as a native loop"
+    );
+    group.bench_function("n100k/jit", |b| {
+        b.iter(|| {
+            let r = run_or_interpret(
+                &mut cache,
+                &mut compiler,
+                &module,
+                run.clone(),
+                2,
+                black_box(&args),
+                &bif_table,
+            );
+            debug_assert_eq!(r.unwrap(), expected);
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_arith_add_interp,
     bench_arith_add_jit,
-    bench_chain
+    bench_chain,
+    bench_count_loop
 );
 criterion_main!(benches);

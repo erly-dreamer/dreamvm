@@ -1413,3 +1413,147 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
         "the self-tail loop must compile and yield under a spent reduction budget"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Tier-2 increment 1: fixnum Add/Sub specialization
+// ---------------------------------------------------------------------------
+
+/// Drive a 2-arg `arith` leaf through `run_or_interpret` (native code under
+/// `unsafe-jit`, interpreter fallback otherwise) and the pure interpreter, and
+/// assert they agree. The leaf must actually JIT-compile so the fixnum fast path
+/// is genuinely exercised (a fallback to interpreter_only would make the check
+/// vacuous). Returns the (shared) result term for further assertions.
+fn assert_arith_leaf_matches_interp(func: &str, a: i64, b: i64) -> Term {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let f = atom_table.intern(func).expect("intern arith function");
+    let args = [Term::int(a), Term::int(b)];
+
+    let interp = dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
+        .expect("interpreter must compute the arith leaf");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        f.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must compute the arith leaf");
+
+    assert!(
+        cache.get_compiled(&module.name, &f, 2).is_some(),
+        "arith:{func}/2 must JIT-compile so the fixnum fast path is exercised"
+    );
+    assert_eq!(
+        jit, interp,
+        "JIT fixnum fast path must equal the interpreter for {func}({a}, {b})"
+    );
+    interp
+}
+
+/// Tier-2 increment 1: the fixnum `Add`/`Sub` fast path must be byte-identical to
+/// the interpreter (`IntFastOp::eval`) across the full i61 edge vector -- including
+/// the boundaries where the native `iadd`/`isub` result crosses out of i61 range
+/// and the store shim must promote to a bignum via `Term::int`. Two i61 values can
+/// never overflow i64, so every native result is exact; the only question the edge
+/// vectors probe is the fixnum-vs-bignum boxing decision, which `Term::int`
+/// (== `Term::from(i64)`, the interpreter's own choice) owns.
+#[test]
+fn tier2_fixnum_add_sub_matches_interpreter_edge_vectors() {
+    use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
+
+    let vectors = [
+        (0, 0),
+        (1, 2),
+        (7, -3),
+        (-5, -9),
+        (100, -100),
+        (FIXNUM_MAX, 0),
+        (FIXNUM_MIN, 0),
+        (FIXNUM_MAX, FIXNUM_MAX),
+        (FIXNUM_MIN, FIXNUM_MIN),
+        (FIXNUM_MAX, -1),
+        (FIXNUM_MIN, 1),
+        (FIXNUM_MAX, FIXNUM_MIN),
+        (1_000_000_000, 1_000_000_000),
+    ];
+    for (a, b) in vectors {
+        assert_arith_leaf_matches_interp("add", a, b);
+        assert_arith_leaf_matches_interp("sub", a, b);
+    }
+}
+
+/// Tier-2 increment 1: when the native fixnum `iadd` result exceeds i61, the store
+/// shim must promote it to a bignum -- byte-identical to `IntFastOp::eval`'s `Add`
+/// arm (`checked_add` succeeds, then `Term::from(i64)` boxes the out-of-i61 value).
+/// Asserting the reference result IS a bignum proves the fast path genuinely drove
+/// the store-shim promotion rather than staying in the fixnum-word path.
+#[test]
+fn tier2_fixnum_add_result_promotes_to_bignum() {
+    use dreamvm_term::fixnum::FIXNUM_MAX;
+
+    let result = assert_arith_leaf_matches_interp("add", FIXNUM_MAX, FIXNUM_MAX);
+    assert!(
+        result.as_int().is_none(),
+        "FIXNUM_MAX + FIXNUM_MAX must be a bignum (out of i61 range): the store shim promoted it"
+    );
+}
+
+/// Tier-2 increment 1 (the deopt path): a fixnum-specialization miss -- an `Add`
+/// whose operand is NOT a fixnum -- must DEOPT the whole region to the interpreter,
+/// NOT branch to the BIF fail label. A non-fixnum operand is valid arithmetic (here
+/// bignum + bignum), not a BEAM guard failure, so branching to a fail label would be
+/// a semantic bug. `bignum_arith:big_plus_sq(A, B) = (A*A) + (B*B)` JIT-compiles as
+/// a leaf; with large A, B the `A*A`/`B*B` products are bignums, so the outer `+`'s
+/// fixnum guard misses at runtime and the region deopts. The result must still equal
+/// the interpreter (this MEANS the native deopt under `unsafe-jit`; in the default
+/// build `run_or_interpret` interprets throughout and the check is a lower bound).
+#[test]
+fn tier2_fixnum_guard_miss_deopts_to_interpreter() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("bignum_arith");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let f = atom_table
+        .intern("big_plus_sq")
+        .expect("intern big_plus_sq");
+    // 3e9^2 = 9e18 and 4e9^2 = 1.6e19, both > i61 max (~1.15e18): each square is a
+    // bignum, so both operands of the outer `+` fail the fixnum guard.
+    let args = [Term::int(3_000_000_000), Term::int(4_000_000_000)];
+
+    let interp = dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
+        .expect("interpreter must compute big_plus_sq");
+    assert!(
+        interp.as_int().is_none(),
+        "the sum of two bignums must itself be a bignum (test premise)"
+    );
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        f.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must compute big_plus_sq (via deopt under unsafe-jit)");
+
+    assert!(
+        cache.get_compiled(&module.name, &f, 2).is_some(),
+        "big_plus_sq must JIT-compile as a leaf (the fixnum-guard miss deopts at RUNTIME)"
+    );
+    assert_eq!(
+        jit, interp,
+        "a fixnum-guard-miss deopt must reproduce the interpreter result exactly"
+    );
+}

@@ -180,6 +180,30 @@ mod shims_impl {
     // Shim: Move
     // -----------------------------------------------------------------------
 
+    /// Store an integer arithmetic result into `X[dst]`, drop-safe.
+    ///
+    /// The Tier-2 fixnum fast path (`GcBif2`/`Bif2` for `erlang:+`/`erlang:-`
+    /// with both operands runtime fixnums) computes the result natively --
+    /// `iadd`/`isub` over the two i61 values extracted from the tagged words --
+    /// and calls this shim to box and store it, replacing the generic
+    /// `shim_bif2` dispatch. Two i61 values cannot overflow `i64`, so `result`
+    /// is the exact sum/difference; [`Term::int`] boxes it as a fixnum when it
+    /// lands back in i61 range or a bignum otherwise. That is byte-identical to
+    /// `IntFastOp::eval`'s `Add`/`Sub` arm, which returns `Term::from(i64)` on
+    /// the non-overflow path and `Term::from` == `Term::int`. The store drops
+    /// the previous X occupant (a bare `ptr::write` would leak a boxed one).
+    pub extern "C" fn shim_store_int(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        result: u64,
+        dst: u64,
+        _unused: u64,
+    ) -> u64 {
+        // SAFETY: frame is a valid JitFrame pointer.
+        unsafe { x_write(frame, dst as usize, Term::int(result as i64)) };
+        0
+    }
+
     /// Move X[src] -> X[dst].
     pub extern "C" fn shim_move_x_x(
         frame: *mut JitFrame,
@@ -1265,6 +1289,7 @@ mod shims_impl {
     pub use shim_put_tuple as shim_put_tuple_impl;
     pub use shim_select_tuple_arity as shim_select_tuple_arity_impl;
     pub use shim_select_val as shim_select_val_impl;
+    pub use shim_store_int as shim_store_int_impl;
     pub use shim_test_arity as shim_test_arity_impl;
 }
 
@@ -1346,6 +1371,7 @@ mod shims_safe {
     safe_stub!(shim_is_tagged_tuple_impl);
     safe_stub!(shim_select_tuple_arity_impl);
     safe_stub!(shim_select_val_impl);
+    safe_stub!(shim_store_int_impl);
 }
 
 // ---------------------------------------------------------------------------
@@ -1374,8 +1400,8 @@ pub use shims_impl::{
     shim_move_y_x_impl as shim_move_y_x, shim_put_list_impl as shim_put_list,
     shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
     shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
-    shim_select_val_impl as shim_select_val, shim_test_arity_impl as shim_test_arity,
-    take_frame_exception,
+    shim_select_val_impl as shim_select_val, shim_store_int_impl as shim_store_int,
+    shim_test_arity_impl as shim_test_arity, take_frame_exception,
 };
 
 #[cfg(not(feature = "unsafe-jit"))]
@@ -1400,5 +1426,6 @@ pub use shims_safe::{
     shim_move_y_x_impl as shim_move_y_x, shim_put_list_impl as shim_put_list,
     shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
     shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
-    shim_select_val_impl as shim_select_val, shim_test_arity_impl as shim_test_arity,
+    shim_select_val_impl as shim_select_val, shim_store_int_impl as shim_store_int,
+    shim_test_arity_impl as shim_test_arity,
 };
