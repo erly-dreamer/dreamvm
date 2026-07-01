@@ -4,6 +4,48 @@
   so cross-table process migration is per-sender-FIFO-safe by construction and
   steal-on-idle can be turned back ON.
 - **Branch**: `perf/decoupled-delivery` (open; ADR 0022 ACCEPTED 2026-06-30)
+
+## ROOT CAUSE CORRECTION (2026-07-01) -- the dominant wedge was a LOST TIMER, not a reorder
+
+A per-scheduler wedge probe (staged-len watchdog + parked-mailbox dump +
+save_ptr / force-wake discriminators, all reverted after use) plus VM
+introspection (`process_info` `current_stacktrace` on the stuck workers)
+DEFINITIVELY re-root-caused the steal-on mnesia contended-txn wedge. It is NOT
+the message-delivery reorder ADR 0022 assumed. Every wedged worker was parked in
+`timer:sleep/1` inside `mnesia_tm:restart/9` (the transaction retry backoff), with
+its restart-protocol messages (`{restarted,Tid}` / `{tid_released,Tid}`) correctly
+queued behind a sleep that NEVER RETURNED. The probe ruled out, in order: delivery
+loss (staged == ingested, DROP=0), un-ingested staging (total_staged == 0 at
+wedge), and wakeup gaps (force-waking every scannable-Waiting proc did not clear
+it). The stall was the `receive ... after T` timer.
+
+**Mechanism**: a `receive...after T` arms a timer whose live entry lives in the
+OWNING scheduler's per-table `TimerWheel`; the process holds only the ref + resume
+IP. `pack_for_migration` moved the `Process` but left the wheel entry stranded on
+the origin -- it fired there with the process gone (a silent no-op in
+`expire_timers`) and NEVER fired on the destination. Any process stolen while
+parked in a timed receive hung forever. This is the SAME class as the timer bug but
+was invisible to the delivery-reorder framing.
+
+**Fix (LANDED, commit "fix(sched): migrate the receive-after timer with the
+process")**: carry the deadline on the `Process` (`receive_timeout_deadline`);
+`pack_for_migration` cancels the stale origin wheel entry, `install_migrated`
+re-arms it on the destination wheel. Regression test
+`receive_after_timer_migrates_with_the_process` (fails without the fix). This took
+the steal-on S=2 gate from ~50% wedge to ~90% pass.
+
+**Residual (2026-07-01, NOT yet fixed)**: ~10% of steal-on S=2 runs still leave ONE
+straggler, now parked in `get_restarted` (`mnesia_tm.erl:978`) with a single
+`{restarted,Tid}` message BEHIND save_ptr (`save_ptr=1`, `scannable=false`) -- a
+genuine, rare message REORDER (the message was scanned-and-skipped, never
+re-examined). It VANISHES under `process_info` introspection (a timing-sensitive
+Heisenbug), consistent with a delivery/fold-ordering race, not a protocol bug. THIS
+is the reorder class B.2/B.3 targets; the timer fix exposed it by letting workers
+progress far enough to hit it. `steal_enabled` stays default OFF until it is closed.
+See "Part B.2 -- the steal-on gate FAILED" below for the (still-valid) single-path
+plan; the timer fix is an ADDITIONAL, independent prerequisite that had to land
+first.
+
 - **Status**: BUILD UNDERWAY. Sub-chunks 1 (Inbox split, loom-proven), 2
   (`InboxDirectory`), 3-part-A (directory population), **3-part-B.1 (consumer
   `ingest`)**, and **3-part-B.2 (the full FIFO-critical reroute: delivery family
