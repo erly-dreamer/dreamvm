@@ -101,6 +101,36 @@ impl ExitReason {
         matches!(self, ExitReason::Kill)
     }
 
+    /// Reconstruct an [`ExitReason`] from a raw exit-reason `Term`, mapping the
+    /// two sentinel atoms (`kill` -> [`ExitReason::Kill`], `normal` ->
+    /// [`ExitReason::Normal`]) and wrapping everything else as
+    /// [`ExitReason::Abnormal`].
+    ///
+    /// This is the inverse of [`Self::term_clone`] for signal routing, and the
+    /// canonical Term->ExitReason conversion for any boundary that carries an
+    /// exit reason as a bare `Term` and must re-derive the sentinel semantics --
+    /// notably a cross-scheduler `Exit` signal, whose reason crosses the thread
+    /// hop as a `Term` and must become a real [`ExitReason`] before it is pushed
+    /// as a `Signal::Exit` (a `kill` that decayed to `Abnormal(kill)` would be
+    /// trappable, breaking the unconditional-kill contract). The scheduler-layer
+    /// `term_to_exit_reason_sched` delegates here so the mapping lives in one
+    /// place, on the type that owns the sentinels.
+    ///
+    /// NB the LINK-propagation override (a `kill` arriving via `EXIT_LINKED`
+    /// stays a trappable abnormal `kill`) is applied at the drain call site,
+    /// gated on `link_exit` -- not here -- exactly as [`Self::term_clone`]
+    /// documents.
+    pub fn from_exit_term(reason: Term) -> Self {
+        match reason.view() {
+            ReprView::Atom(idx) => match idx.atom().as_str() {
+                "kill" => ExitReason::Kill,
+                "normal" => ExitReason::Normal,
+                _ => ExitReason::Abnormal(reason),
+            },
+            _ => ExitReason::Abnormal(reason),
+        }
+    }
+
     /// The term to put in the `{'EXIT', From, Reason}` or `{'DOWN', ...}`
     /// message. `Kill` delivers as the atom `killed`; `Normal` delivers as
     /// the atom `normal`.
@@ -764,6 +794,33 @@ mod tests {
 
     fn atom_table() -> AtomTable {
         AtomTable::default()
+    }
+
+    #[test]
+    fn from_exit_term_maps_the_two_sentinels_and_wraps_the_rest() {
+        let at = atom_table();
+        let kill = Term::atom_indexed(at.intern("kill").expect("atom"));
+        let normal = Term::atom_indexed(at.intern("normal").expect("atom"));
+        let shutdown = Term::atom_indexed(at.intern("shutdown").expect("atom"));
+        assert_eq!(ExitReason::from_exit_term(kill), ExitReason::Kill);
+        assert_eq!(ExitReason::from_exit_term(normal), ExitReason::Normal);
+        // A non-sentinel atom is abnormal, not a sentinel.
+        assert!(matches!(
+            ExitReason::from_exit_term(shutdown),
+            ExitReason::Abnormal(_)
+        ));
+        // A non-atom reason is always abnormal.
+        assert!(matches!(
+            ExitReason::from_exit_term(Term::int(42)),
+            ExitReason::Abnormal(_)
+        ));
+        // Round-trips term_clone for the sentinels: killed/normal atoms are the
+        // delivered form, but the *reason-term* fed to from_exit_term is the
+        // pre-delivery `kill`/`normal`, so the sentinel is recovered.
+        assert_eq!(
+            ExitReason::from_exit_term(Term::atom_indexed(at.intern("kill").expect("atom"))),
+            ExitReason::Kill
+        );
     }
 
     fn make_process() -> Process {

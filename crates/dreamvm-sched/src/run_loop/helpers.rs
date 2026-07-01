@@ -164,20 +164,12 @@ pub(super) fn max_heap_size_do_kill(
 /// operates on an already-decoded DREAM `Term` (the Q5 resolution: raw
 /// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
 /// Used by `Scheduler::apply_dist_events` when processing `DistEvent::Exit`.
+///
+/// Delegates to [`ExitReason::from_exit_term`] so the kill/normal-sentinel
+/// mapping lives once, on the type that owns the sentinels (the cross-scheduler
+/// `Exit` reroute derives the same conversion sender-side through it).
 pub(super) fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
-    match reason.view() {
-        ReprView::Atom(idx) => {
-            let name = idx.atom().as_str();
-            if name == "kill" {
-                return ExitReason::Kill;
-            }
-            if name == "normal" {
-                return ExitReason::Normal;
-            }
-            ExitReason::Abnormal(reason)
-        }
-        _ => ExitReason::Abnormal(reason),
-    }
+    ExitReason::from_exit_term(reason)
 }
 
 // ---------------------------------------------------------------------------
