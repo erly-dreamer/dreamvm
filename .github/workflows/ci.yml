@@ -165,6 +165,55 @@ jobs:
           cargo +nightly miri test -p dreamvm-term cons_pool
         working-directory: ${{ github.workspace }}
 
+  # ADR 0009 section 5: the feature-gated `unsafe-jit` execution path (the
+  # Cranelift leaf JIT + S3a inter-function inlining + the per-thread scratch
+  # reuse) now clears the >=20% K-swept region A/B, so `unsafe-jit` enters CI.
+  # `preflight` above builds/tests the DEFAULT (unsafe-jit OFF) surface; this job
+  # exercises the UNSAFE path: clippy -D warnings + the interp-vs-JIT differential
+  # equivalence suite that pins every JIT'd op (and the S3a inlining + whole-region
+  # deopt re-run-from-args paths) to interpreter-identical results. Only execution
+  # is gated; compilation stays safe (ADR 0009).
+  unsafe-jit:
+    name: unsafe-jit (Cranelift JIT execution path)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out dreamvm
+        uses: actions/checkout@v4
+
+      - name: Check out erly as sibling path dep
+        run: |
+          if [ -z "${{ vars.ERLY_REPO_URL }}" ]; then
+            echo "ERROR: repository variable ERLY_REPO_URL is not set."
+            exit 1
+          fi
+          git clone --depth 1 \
+            "${{ vars.ERLY_REPO_URL }}" \
+            "${{ github.workspace }}/../erly"
+
+      - name: Install mise and pinned toolchain
+        uses: jdx/mise-action@v2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ github.workspace }} -> target"
+
+      # clippy -D warnings on the unsafe-jit surface + the interp-vs-JIT
+      # differential equivalence suite (the correctness spine: every JIT'd op must
+      # produce interpreter-identical results). Also exercises the DEFAULT-feature
+      # tests to confirm the safe path is unaffected.
+      - name: clippy + equivalence (unsafe-jit)
+        run: |
+          cargo clippy -p dreamvm-jit-cranelift --all-targets --features unsafe-jit -- -D warnings
+          cargo test -p dreamvm-jit-cranelift --features unsafe-jit
+          cargo test -p dreamvm-jit-cranelift
+        working-directory: ${{ github.workspace }}
+
   # v0.5 G1 acceptance: spawn a 3-node DREAM cluster (real OS processes) over
   # TLS dist and assert cluster-formation + crash-handling. GATED: runs on the
   # nightly schedule and on manual dispatch only -- it spawns OS-process daemons
