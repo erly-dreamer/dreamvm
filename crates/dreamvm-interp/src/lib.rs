@@ -11687,6 +11687,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// call {arity, label}
     /// Opcode helper for [`Instruction::Call`] (extracted iter 42 Stage 2).
+    /// S7: try to satisfy a CROSS-MODULE (`call_ext`) call into `module`'s
+    /// `func`/`arity` via the per-thread leaf JIT. Used at the user-module
+    /// fallback (where the target is confirmed NOT a BIF/intercept). The target
+    /// `func` atom is known directly (from the `ExtFunc`), so no IP lookup is
+    /// needed. Same breakpoint guard + fail-safe as the local path: `None` ->
+    /// the normal cross-module dispatch runs the body.
+    #[cfg(feature = "unsafe-jit")]
+    fn try_jit_ext_leaf(
+        &self,
+        module: &DreamModule,
+        func: &AtomIndex,
+        arity: u32,
+    ) -> Option<Result<Term, InterpError>> {
+        if dreamvm_bif_erlang::breakpoint::any_breakpoint_active() {
+            return None;
+        }
+        // A `call_ext` reaches only EXPORTED functions (a private target raises
+        // `undef`, as on C BEAM). Gate the JIT on the SAME export check the
+        // fallback uses, so the JIT never makes a private function callable.
+        module.resolve_exported_function(func, arity)?;
+        let args = self.process.x_regs.get(..arity as usize)?;
+        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, args, self.bif_table))
+            .flatten()
+    }
+
     /// S7: try to satisfy a LOCAL call to `target_ip`/`arity` via the per-thread
     /// leaf JIT. Returns `Some(result)` only when a hook is registered AND the
     /// callee compiled as a leaf; otherwise `None` (the interpreter runs it).
@@ -16279,6 +16304,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         dest: &ExtFunc,
     ) -> Result<DispatchStep, InterpError> {
+        // S7: cross-module call to a JIT-compiled leaf. We are past the
+        // BIF/intercept exclusion (this is the user-module FallThrough), so the
+        // target is ordinary user code. Clone the target module's `Arc` out of
+        // the module table (releasing the borrow), run the leaf as
+        // `args -> result`, write `x_regs[0]`, and resume at `ip + 1` -- a
+        // non-tail `call_ext` returns to the next instruction, so no frame /
+        // module switch is needed. Fail-safe: `None` (not loaded, not a leaf,
+        // a breakpoint set) falls through to the normal cross-module dispatch.
+        #[cfg(feature = "unsafe-jit")]
+        if let Some(target_mod) = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.module_table.as_ref())
+            // proc_ctx-less entry (`Vm::call` / `call_function_with_modules`)
+            // seeds `process.module_table` instead -- try both, matching the
+            // fallback below.
+            .or(self.process.module_table.as_ref())
+            .and_then(|mt| mt.get(&dest.module))
+            .cloned()
+            && let Some(result) = self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity)
+        {
+            self.process.x_regs[0] = result?;
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        }
+
         let module_name: &str = dest.module.atom().as_str();
         let func_name: &str = dest.function.atom().as_str();
         let dest_arity: u32 = dest.arity;
@@ -26780,7 +26831,10 @@ mod tests {
             // the non-tail `op_call` test, `s7_tail_leaf/0` the tail-call
             // `op_call_only` test -- both expect the JIT'd sentinel 999.
             let name = func.atom().as_str();
-            if (arity == 1 && name == "s7_leaf") || (arity == 0 && name == "s7_tail_leaf") {
+            if (arity == 1 && name == "s7_leaf")
+                || (arity == 0 && name == "s7_tail_leaf")
+                || (arity == 0 && name == "s7_ext_leaf")
+            {
                 Some(Ok(Term::int(999)))
             } else {
                 None
@@ -26940,6 +26994,102 @@ mod tests {
             result,
             Term::int(999),
             "the tail-call JIT path must intercept s7_tail_leaf/0 and return its result (body returns 7)"
+        );
+    }
+
+    // S7 cross-module call (`op_call_ext`): a `call_ext` into another module's
+    // JIT'd leaf runs the hook (with the TARGET module) and resumes at ip+1.
+    // `caller/0` call_exts `helper:s7_ext_leaf/0`; the body returns 7, the hook
+    // returns 999, so 999 proves the cross-module JIT path fired + resumed.
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn s7_op_call_ext_routes_a_cross_module_leaf_through_the_jit_hook() {
+        use std::collections::HashMap;
+        register_leaf_jit_factory(s7_mock_factory);
+        let atom_table = make_atom_table();
+        let caller_mod = atom_table.intern("s7_ext_caller_mod").unwrap();
+        let helper_mod = atom_table.intern("s7_ext_helper_mod").unwrap();
+        let caller_fn = atom_table.intern("caller").unwrap();
+        let leaf = atom_table.intern("s7_ext_leaf").unwrap();
+
+        // caller/0: call_ext helper:s7_ext_leaf/0; return the result.
+        let caller_instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: caller_mod.clone(),
+                function: caller_fn.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::CallExt {
+                arity: 0,
+                dest: ExtFunc {
+                    module: helper_mod.clone(),
+                    function: leaf.clone(),
+                    arity: 0,
+                },
+            },
+            Instruction::Return,
+        ];
+        let mut caller_offsets = dreamvm_ir::LabelOffsets::new();
+        caller_offsets.insert(Label(1), 0);
+        caller_offsets.insert(Label(2), 2);
+        let caller_module = DreamModule::with_defaults(
+            caller_mod.clone(),
+            vec![dreamvm_ir::FunctionIr {
+                name: caller_fn.clone(),
+                arity: 0,
+                entry: Label(2),
+            }],
+            caller_instrs,
+            caller_offsets,
+        );
+
+        // helper:s7_ext_leaf/0 -> 7 (the body the hook stands in for).
+        let helper_instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: helper_mod.clone(),
+                function: leaf.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 },
+            Instruction::Move {
+                src: Operand::Literal(Term::int(7)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ];
+        let mut helper_offsets = dreamvm_ir::LabelOffsets::new();
+        helper_offsets.insert(Label(1), 0);
+        helper_offsets.insert(Label(2), 2);
+        let helper_module = DreamModule::with_defaults(
+            helper_mod.clone(),
+            vec![dreamvm_ir::FunctionIr {
+                name: leaf,
+                arity: 0,
+                entry: Label(2),
+            }],
+            helper_instrs,
+            helper_offsets,
+        );
+
+        let mut table: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
+        table.insert(caller_mod, Arc::new(caller_module.clone()));
+        table.insert(helper_mod, Arc::new(helper_module));
+        let bif_table = BifTable::new();
+        let result = call_function_with_modules::<LatencyPolicy>(
+            &caller_module,
+            caller_fn,
+            &[],
+            &bif_table,
+            Arc::new(table),
+        )
+        .expect("the cross-module JIT-wired run must succeed");
+        assert_eq!(
+            result,
+            Term::int(999),
+            "the cross-module JIT path must intercept helper:s7_ext_leaf/0 (body returns 7)"
         );
     }
 
