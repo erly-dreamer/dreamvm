@@ -12,6 +12,39 @@ allocation, ETS keyed-select).
 Promote a candidate to `experiments/<lever>.md` + a `perf/<lever>` branch when we
 decide to scope it. Nothing here is off the table, including the large arcs.
 
+## Scheduler: compute-parallel scaling regresses past +S4 (the R6 +S8 caveat)
+
+**Measured (2026-07-01):** a compute-bound parallel workload (16 independent
+CPU-bound worker process trees, no sockets; `scratchpad/parscale.escript`) scales
+steal-on to +S1 12328ms -> +S2 6845 -> +S4 **5396 (best)** -> +S8 **7615 (REGRESSES
+~41% vs +S4)** on a 32-core box. More schedulers make it SLOWER past +S4. Ideal
++S8 would be ~1540ms (16x/8), so even +S4 is already sub-linear (2.3x, not 4x).
+
+**Ruled OUT (code-read, not the cause):**
+- Steal-attempt frequency / churn. The `STEAL_MIN_VICTIM_LEN=2` guard
+  (`migration.rs`) means stealing STOPS once schedulers are balanced (<=2 in a
+  lane), so a per-scheduler steal-attempt backoff (the intuitive fix) is likely a
+  null -- or harmful (less stealing = worse initial spread). The existing
+  anti-thrash guards (16-slot per-process cooldown, min-victim, batch cap) already
+  bound churn.
+- Migration cost. `MigratableProcess` (`migration.rs`) moves `Box<LifecycleProcess>`
+  + `Box<Task>` by pointer with an `Arc<DreamModule>` clone -- zero heap rewriting,
+  cheap. Not a per-migration heap copy.
+
+**Likely cause (needs profiling to confirm -- the dev box has no `perf`):** a
+distribution-QUALITY / cache-locality issue. 16 workers all spawn on the escript
+main's scheduler and must be stolen out to the others; at +S8 the initial spread is
+uneven (chaotic concurrent steals from one clumped queue) and, once workers land,
+they run a large working set on a core where their heap is cache-cold. Candidate
+levers, each needs a bench + a profiling env: (1) **spawn-time placement** for the
+compute path -- `spawn_placement_enabled` exists but is default-OFF (held off for
+SERVING because of the socket-pin, but a socketless escript could round-robin
+workers at spawn and skip the clumped-then-steal churn entirely; connects to #32);
+(2) tune `REBALANCE_INTERVAL_SLOTS` (512) down so push-rebalance corrects an uneven
+spread sooner; (3) a locality-aware steal that prefers not to move a long-running
+compute process off a warm core. Do NOT ship the steal-attempt backoff without a
+bench showing it helps -- the analysis says it won't.
+
 ## The biggest arcs (highest ceiling, multiple lanes converged)
 
 ### A. Intra-process boxed-term cost -- atomic refcount + per-term malloc + double-alloc tuples
