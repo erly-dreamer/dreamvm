@@ -26,7 +26,43 @@
   JIT-compiled leaf is loop-free by construction -> bounded steps -> the caller's
   interp reduction charge keeps the scheduler fair without per-shim accounting.
 
-## Increment 1 (2026-07-01): fixnum arithmetic specialization -- FOUNDATION LANDED, codegen next
+## Increment 1 (2026-07-01): fixnum arithmetic specialization -- LANDED + MEASURED
+
+**DELIVERED 2026-07-01 (default + `unsafe-jit`, clippy/fmt clean, differential-green).**
+The `GcBif2`/`Bif2` arm now emits an inline fixnum-guarded native `iadd`/`isub`
+for `erlang:+`/`erlang:-` with an X-register destination, replacing the
+`shim_bif2` BIF dispatch. Each X-register operand's tagged word is loaded straight
+from the slab (`load.i64` at `X_REGS_OFFSET`, 8-byte stride -- `Term` is now
+`#[repr(transparent)]` so that read is a language-guaranteed ABI), fixnum-guarded
+(`band 7 == 0b010`), and extracted (`sshr 3`); a literal fixnum operand folds to a
+compile-time `iconst` with no guard. On a guard miss the region DEOPTS (a non-fixnum
+operand is a specialization miss -- e.g. bignum/float arithmetic -- NOT a BEAM guard
+failure, so it re-runs the whole region in the interp, never the fail label). The
+i61+i61 sum can't overflow i64, so the native op is exact; a small drop-safe
+`shim_store_int` boxes it back via `Term::int` (fixnum or bignum), byte-identical to
+`IntFastOp::eval`'s `Add`/`Sub`. `Mul`/`Div`/`Rem` and comparisons stay shim-based
+(`Mul` overflows i64; `Div`/`Rem` raise on a 0 divisor).
+
+**Correctness (differential vs the interpreter, `unsafe-jit`, 47/47 suite):**
+`tier2_fixnum_add_sub_matches_interpreter_edge_vectors` (13 i61 edge pairs incl.
+`FIXNUM_MIN`/`FIXNUM_MAX`, sign mixes, and results that cross out of i61 into
+bignum), `tier2_fixnum_add_result_promotes_to_bignum` (asserts `FIXNUM_MAX*2` boxes
+to a bignum -- the store-shim promotion path), `tier2_fixnum_guard_miss_deopts_to_interpreter`
+(`bignum_arith:big_plus_sq` with bignum operands -> guard miss -> whole-region deopt
+== interp), AND the pre-existing `s3b_self_tail_loop_jit_compiles_and_matches_interpreter`
+now runs the fast path (its `N-1`/`Acc+...`) over 100k iterations crossing many
+reduction-yield boundaries.
+
+**Measured win (`arith_jit` bench, `unsafe-jit`, quiet host):**
+- Straight-line fixnum-add leaf (`chain_add`): JIT `n16` 4.6us -> **3.60us** (~22%
+  faster than the pre-Tier-2 shim JIT), `n64` 5.8us -> **3.94us** (~32%); the raw
+  JIT-vs-interp ratio jumped 5.7-7.2x -> **10-11x**.
+- Self-tail loop (`count_loop`, `gc_stress:run/2` = the SAME workload S3b measured):
+  interp 13.79ms vs JIT **5.87ms = 2.35x**, up from S3b's shim-based ~28% loop win
+  (~1.39x) -- two of the loop's three per-iteration arithmetic ops (`N-1`, `Acc+...`)
+  moved shim -> native. Both clear ADR-0009 s5's >=20% bar decisively.
+
+### Original plan (superseded by the LANDED note above)
 
 Post-S3a/S3b the JIT forms real regions (loop-free leaves via S3a, self-tail LOOPS
 via S3b), and S3d proved the remaining wall is the per-op SHIM: every arithmetic /

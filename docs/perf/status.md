@@ -63,10 +63,19 @@ them the wrong way. Beyond the loop-free non-recursive regions (1.6-3.7x,
 iteration idiom -- now JIT-compiles as a native loop with a reduction-yield
 backedge, ~28% faster than the interpreter** (`count:run(2e7)` 1160ms vs 1609ms) --
 the first looping-workload win (was `interpreter_only` before), and it yields
-correctly (proven fair on a single scheduler). Still to come: S3b increments 2+
-(mutual/general recursion via the S3d native-call stack; loop-carried Y frames) and
-Tier-2 (unbox `Term` / eliminate the shims -- S3d proved the shims are the remaining
-per-op wall, which is why the S3b loop win is only ~28% so far).
+correctly (proven fair on a single scheduler).
+
+**Tier-2 increment 1 has now landed too (`experiments/jit-tier2.md`): fixnum
+`+`/`-` specialize to an inline guarded native `iadd`/`isub` over the tagged word,
+eliminating the `shim_bif2` dispatch that S3d had flagged as the remaining per-op
+wall.** Measured (`arith_jit` bench, `unsafe-jit`): the straight-line fixnum-add
+leaf `chain_add` JIT dropped ~22-32% (`n64` 5.8us -> 3.94us; raw ratio 7.2x ->
+10.5x), and the SAME `gc_stress:run/2` self-tail loop that S3b left at ~28% is now
+**2.35x faster than interp** (13.79ms -> 5.87ms) -- two of its three per-iteration
+arithmetic ops moved shim -> native. Still to come: Tier-2 increments 2+ (fold the
+comparison BIFs + `Mul` in-range onto the fast path; the cross-op unboxed lattice
+keeping an accumulator unboxed ACROSS the S3b backedge) and S3b increments 2+
+(mutual/general recursion via the S3d native-call stack; loop-carried Y frames).
 
 ## Memory -- per-process resident floor (`perf-spawn-rss.sh`)
 
