@@ -2440,3 +2440,181 @@ fn s3a_non_inlinable_callee_rejects_whole_region() {
         "head returns bad/1's passthrough result"
     );
 }
+
+// ---------------------------------------------------------------------------
+// S3d: native JIT->JIT calls (a callee reached by a real native call, not
+// inlined). The v1 policy native-calls a local callee iff it is called >=2
+// times in the head's slice (the caller-fold), so these heads call the callee
+// TWICE. The oracle is unchanged (JIT == interp); what is new is that the callee
+// runs as a separately-compiled native function entered by a native call over
+// the shared JitFrame, and a deopt inside it re-runs the WHOLE outermost region.
+// ---------------------------------------------------------------------------
+
+/// `head/1(x)` native-calls `leaf/1` TWICE (>=2 -> native, not inlined), each
+/// wrapping its arg in a list: leaf(z) = [z], so head(7) = [[7]]. Exercises the
+/// native-call ABI end to end: the callee runs over the caller's frame, writes
+/// X0, returns OK, and the caller consumes the result and calls it again.
+#[test]
+fn s3d_native_call_repeated_callee_matches_interp() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let m = table.intern("s3d_repeat").expect("intern module");
+    let head = table.intern("head").expect("intern head");
+    let leaf = table.intern("leaf").expect("intern leaf");
+
+    let instrs = vec![
+        // head/1: leaf(x); leaf(result); return. leaf is called twice -> native.
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: head.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Call {
+            arity: 1,
+            label: Label(4),
+        },
+        Instruction::Call {
+            arity: 1,
+            label: Label(4),
+        },
+        Instruction::Return,
+        // leaf/1: X0 = [X0].
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: leaf.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::PutList {
+            head: Operand::Register(Register::X(0)),
+            tail: Operand::Literal(Term::nil()),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let module = DreamModule::with_defaults(
+        m,
+        vec![
+            FunctionIr {
+                name: head.clone(),
+                arity: 1,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: leaf,
+                arity: 1,
+                entry: Label(4),
+            },
+        ],
+        instrs.clone(),
+        offsets_by_scan(&instrs),
+    );
+
+    let r = assert_jit_matches_interp(&module, head, 1, &[Term::int(7)], &bif);
+    assert_eq!(
+        r,
+        Term::cons(Term::cons(Term::int(7), Term::nil()), Term::nil()),
+        "head native-calls leaf twice -> [[7]]"
+    );
+}
+
+/// A deopt INSIDE a native-called callee must propagate up the native chain to
+/// the OUTERMOST execute_jit and re-run the whole region from saved args (S3d
+/// re-run-from-outermost). `leaf/1` does `put_map_assoc`, which the JIT handles
+/// for a small `Map` but DEOPTS on a large `HamtMap`; `head/1` native-calls it
+/// twice. Small map: both native calls succeed. Large map: the first native call
+/// deopts -> the head propagates -> the outermost re-runs in the interpreter.
+/// Both must equal the interpreter (pure region).
+#[test]
+fn s3d_deopt_inside_native_callee_reruns_whole_region() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let m = table.intern("s3d_deopt").expect("intern module");
+    let head = table.intern("head").expect("intern head");
+    let leaf = table.intern("leaf").expect("intern leaf");
+    let key_existing = Term::atom_indexed(table.intern("x1").expect("x1"));
+    let key_new = Term::atom_indexed(table.intern("nk").expect("nk"));
+
+    let instrs = vec![
+        // head/1(m): leaf(m); leaf(result); return. leaf called twice -> native.
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: head.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Call {
+            arity: 1,
+            label: Label(4),
+        },
+        Instruction::Call {
+            arity: 1,
+            label: Label(4),
+        },
+        Instruction::Return,
+        // leaf/1(m): X0 = m #{nk => 99}.
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: leaf.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::PutMapAssoc {
+            fail: Label(0),
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+            pairs: vec![(
+                Operand::Literal(key_new.clone()),
+                Operand::Literal(Term::int(99)),
+            )],
+        },
+        Instruction::Return,
+    ];
+    let module = DreamModule::with_defaults(
+        m,
+        vec![
+            FunctionIr {
+                name: head.clone(),
+                arity: 1,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: leaf,
+                arity: 1,
+                entry: Label(4),
+            },
+        ],
+        instrs.clone(),
+        offsets_by_scan(&instrs),
+    );
+
+    // Small map: both native calls succeed (add/update nk=99).
+    let small = Term::map_from_pairs(vec![(key_existing.clone(), Term::int(1))]);
+    let r = assert_jit_matches_interp(&module, head.clone(), 1, std::slice::from_ref(&small), &bif);
+    let want_small = Term::map_from_pairs(vec![
+        (key_existing.clone(), Term::int(1)),
+        (key_new.clone(), Term::int(99)),
+    ]);
+    assert_eq!(r, want_small, "small map via two native calls");
+
+    // Large (HamtMap) map: the first native call to leaf deopts -> the head
+    // propagates the deopt -> the outermost re-runs the whole region in interp.
+    let mut big_pairs = vec![(key_existing.clone(), Term::int(1))];
+    for i in 0..40i64 {
+        big_pairs.push((Term::int(i), Term::int(i * 10)));
+    }
+    let big = Term::map_from_pairs(big_pairs.clone());
+    let r = assert_jit_matches_interp(&module, head, 1, std::slice::from_ref(&big), &bif);
+    let mut want_big_pairs = big_pairs;
+    want_big_pairs.push((key_new, Term::int(99)));
+    let want_big = Term::map_from_pairs(want_big_pairs);
+    assert_eq!(
+        r, want_big,
+        "HamtMap deopt inside a native callee re-runs the whole outermost region"
+    );
+}

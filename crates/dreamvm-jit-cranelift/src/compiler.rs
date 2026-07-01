@@ -45,7 +45,7 @@
 // of Cranelift's builder API split.
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cranelift_codegen::Context;
@@ -78,8 +78,6 @@ use crate::shims::{
 use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
 #[cfg(feature = "unsafe-jit")]
 use crate::shims::{ShimCtx, take_frame_exception};
-#[cfg(feature = "unsafe-jit")]
-use dreamvm_error::Exception;
 
 // ---------------------------------------------------------------------------
 // JitError
@@ -325,12 +323,42 @@ impl JitCompiler {
             .ok_or_else(|| JitError::FunctionNotFound {
                 name: name.clone(),
                 arity,
-            })?;
+            })?
+            .clone();
 
-        let (start_ip, end_ip) = function_instruction_range(module, func_ir);
+        let (start_ip, end_ip) = function_instruction_range(module, &func_ir);
         let instrs = &module.instructions[start_ip..end_ip];
 
-        compile_one(&mut self.jit_module, module, func_ir, instrs)
+        // S3d compile-graph. Plan which local callees are reached by a native
+        // JIT->JIT call (v1: called >=2x in this slice + native-callable = pure
+        // and acyclic transitively). Compile each native callee FIRST -- into the
+        // SAME shared JITModule, so its `FuncId` is stable and referenceable --
+        // then compile THIS function emitting native calls to those FuncIds. The
+        // compiled callees are OWNED by this function's `CompiledFunction` so
+        // their pinned literals outlive the native code that calls into them
+        // (the executable code itself lives in the JITModule). A plan error
+        // (impure/recursive native target) rejects the whole region.
+        let label_map: HashMap<u32, &FunctionIr> =
+            module.functions.iter().map(|f| (f.entry.0, f)).collect();
+        let native_targets =
+            plan_native_targets(module, &label_map, instrs, (&func_ir.name, func_ir.arity))
+                .map_err(|name| JitError::UnsupportedOpcode { name })?;
+
+        let mut native_map: HashMap<u32, FuncId> = HashMap::new();
+        let mut owned_callees: Vec<CompiledFunction> = Vec::new();
+        for label_n in &native_targets {
+            let callee = *label_map.get(label_n).ok_or(JitError::UnsupportedOpcode {
+                name: "Call-unresolved-callee",
+            })?;
+            let compiled = self.compile_function(module, callee.name.clone(), callee.arity)?;
+            native_map.insert(*label_n, compiled.func_id);
+            owned_callees.push(compiled);
+        }
+
+        let mut compiled =
+            compile_one(&mut self.jit_module, module, &func_ir, instrs, &native_map)?;
+        compiled._native_callees = owned_callees;
+        Ok(compiled)
     }
 }
 
@@ -514,6 +542,7 @@ fn compile_one(
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
+    native_map: &HashMap<u32, FuncId>,
 ) -> Result<CompiledFunction, JitError> {
     // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
     // resolves a local `Call { label }` to the callee IR through this so the
@@ -521,19 +550,30 @@ fn compile_one(
     let label_map: HashMap<u32, &FunctionIr> =
         module.functions.iter().map(|f| (f.entry.0, f)).collect();
 
+    // The S3d native-call set for THIS function: labels the caller
+    // (`compile_function`) already validated as native-callable and compiled as
+    // separate functions (their `FuncId`s are in `native_map`). The pre-scan and
+    // the emitter both treat these as native calls, not inline targets.
+    let native: HashSet<u32> = native_map.keys().copied().collect();
+
     // Region pre-scan BEFORE allocating Cranelift resources (avoids leaving the
-    // JITModule in a partially-defined state). Unlike the Tier-1 leaf pre-scan
-    // -- which rejected ANY `Call` -- S3a walks the region (the head plus the
-    // transitive closure of its inlinable callees) and rejects only if a
-    // genuinely non-inlinable op remains after inlining. Whole-region rejection:
-    // if any callee fails the predicate the head stays interpreter-only (no
-    // partial regions in S3a).
+    // JITModule in a partially-defined state). Walks the region (the head plus
+    // the transitive closure of its INLINED callees; `native` callees are
+    // separate compiled functions and treated as leaves here) and rejects if a
+    // genuinely non-inlinable op remains. Whole-region rejection: if any inlined
+    // callee fails the predicate the head stays interpreter-only (no partial
+    // regions).
     {
         let mut inline_stack = vec![(func_ir.name.clone(), func_ir.arity)];
         let mut budget = S3_INLINE_BUDGET;
-        if let Err(name) =
-            region_inlinable(module, &label_map, instrs, &mut inline_stack, &mut budget)
-        {
+        if let Err(name) = region_inlinable(
+            module,
+            &label_map,
+            instrs,
+            &mut inline_stack,
+            &mut budget,
+            &native,
+        ) {
             return Err(JitError::UnsupportedOpcode { name });
         }
     }
@@ -632,6 +672,7 @@ fn compile_one(
         jit_module,
         module,
         &label_map,
+        native_map,
         frame_ptr,
         ctx_ptr,
         zero,
@@ -691,6 +732,7 @@ fn emit_instrs(
     jit_module: &mut JITModule,
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
+    native_map: &HashMap<u32, FuncId>,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -1694,50 +1736,77 @@ fn emit_instrs(
                 }
             }
 
-            // `call {arity, label}` -- a non-tail local call. S3a inlines the
-            // callee body directly into this region: it is register-transparent
-            // (the callee reads its args from the shared X bank and writes its
-            // result to X0, exactly as a real call would), so no arg marshalling
-            // is needed. The region pre-scan already proved every callee inlines,
-            // so resolution + recursion always succeed here; the `None` arm is
-            // defensive (deopt the whole region rather than emit a bad call).
+            // `call {arity, label}` -- a non-tail local call. Two lowerings:
+            //
+            // S3d NATIVE CALL (label in `native_map`): emit a real Cranelift
+            // `call` to the callee's already-compiled native entry, threading
+            // this function's `frame_ptr`/`ctx_ptr` so the callee runs over the
+            // SAME `JitFrame` (shared X bank + Y-stack) -- register-transparent,
+            // no arg marshalling. The callee returns a status; on nonzero we
+            // PROPAGATE the exact status up (`return_(status)`), so the OUTERMOST
+            // `execute_jit` handles it: DEOPT re-runs the outermost from saved
+            // args (sound because the whole tree is pure), EXCEPTION is reclaimed
+            // there (no `exception_ptr` leak). The seam frame setup is paid once
+            // at the outermost entry, not per call -- the caller-fold win.
+            //
+            // S3a INLINE (otherwise): splice the callee body into this region
+            // (register-transparent, reads args from X, writes X0). The pre-scan
+            // proved every inlined callee is JIT-able; the `None` arm is
+            // defensive (deopt rather than emit a bad call).
             Instruction::Call { label, .. } => {
                 if block_terminated {
                     continue;
                 }
-                match label_map.get(&label.0).copied() {
-                    Some(callee_ir) => {
-                        let (s, e) = function_instruction_range(module, callee_ir);
-                        let callee_slice = &module.instructions[s..e];
-                        // Fresh continuation block (post-call fallthrough) + a
-                        // fresh inline-instance id for the callee's label blocks.
-                        let cont_block = builder.create_block();
-                        let callee_id = *next_inst_id;
-                        *next_inst_id += 1;
-                        emit_instrs(
-                            builder,
-                            state,
-                            shim_ids,
-                            jit_module,
-                            module,
-                            label_map,
-                            frame_ptr,
-                            ctx_ptr,
-                            zero,
-                            deopt_block,
-                            callee_slice,
-                            Some(cont_block),
-                            callee_id,
-                            next_inst_id,
-                            bif_scratch_count,
-                        )?;
-                        builder.switch_to_block(cont_block);
-                        builder.seal_block(cont_block);
-                        block_terminated = false;
-                    }
-                    None => {
-                        builder.ins().jump(deopt_block, &[]);
-                        block_terminated = true;
+                if let Some(&callee_fid) = native_map.get(&label.0) {
+                    let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
+                    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                    let status = builder.inst_results(call)[0];
+                    let fail = builder.create_block();
+                    let cont_block = builder.create_block();
+                    // status != 0 -> propagate; == 0 -> continue.
+                    builder.ins().brif(status, fail, &[], cont_block, &[]);
+                    builder.switch_to_block(fail);
+                    builder.seal_block(fail);
+                    builder.ins().return_(&[status]);
+                    builder.switch_to_block(cont_block);
+                    builder.seal_block(cont_block);
+                    block_terminated = false;
+                } else {
+                    match label_map.get(&label.0).copied() {
+                        Some(callee_ir) => {
+                            let (s, e) = function_instruction_range(module, callee_ir);
+                            let callee_slice = &module.instructions[s..e];
+                            // Fresh continuation block (post-call fallthrough) + a
+                            // fresh inline-instance id for the callee's blocks.
+                            let cont_block = builder.create_block();
+                            let callee_id = *next_inst_id;
+                            *next_inst_id += 1;
+                            emit_instrs(
+                                builder,
+                                state,
+                                shim_ids,
+                                jit_module,
+                                module,
+                                label_map,
+                                native_map,
+                                frame_ptr,
+                                ctx_ptr,
+                                zero,
+                                deopt_block,
+                                callee_slice,
+                                Some(cont_block),
+                                callee_id,
+                                next_inst_id,
+                                bif_scratch_count,
+                            )?;
+                            builder.switch_to_block(cont_block);
+                            builder.seal_block(cont_block);
+                            block_terminated = false;
+                        }
+                        None => {
+                            builder.ins().jump(deopt_block, &[]);
+                            block_terminated = true;
+                        }
                     }
                 }
             }
@@ -1771,9 +1840,17 @@ fn region_inlinable(
     slice: &[Instruction],
     inline_stack: &mut Vec<(AtomIndex, u32)>,
     budget: &mut usize,
+    native: &HashSet<u32>,
 ) -> Result<(), &'static str> {
     for instr in slice {
         if let Instruction::Call { label, .. } = instr {
+            // S3d: a `native`-marked callee is reached by a native JIT->JIT call,
+            // NOT inlined -- it is a separate compiled function (validated + built
+            // by `compile_function`), so it is a leaf w.r.t. THIS function's
+            // inline tree: do not recurse into it and do not charge the budget.
+            if native.contains(&label.0) {
+                continue;
+            }
             let callee = label_map
                 .get(&label.0)
                 .copied()
@@ -1791,7 +1868,14 @@ fn region_inlinable(
             }
             *budget -= callee_slice.len();
             inline_stack.push((callee.name.clone(), callee.arity));
-            let res = region_inlinable(module, label_map, callee_slice, inline_stack, budget);
+            let res = region_inlinable(
+                module,
+                label_map,
+                callee_slice,
+                inline_stack,
+                budget,
+                native,
+            );
             inline_stack.pop();
             res?;
         } else if let Some(name) = unsupported_name(instr) {
@@ -1799,6 +1883,76 @@ fn region_inlinable(
         }
     }
     Ok(())
+}
+
+/// The S3d native-call plan for one function's compiled body: the set of callee
+/// entry labels reached by a native JIT->JIT call rather than inlined. v1 policy
+/// (kept deliberately simple -- the bench drives any refinement): native-call a
+/// local callee iff it is called >=2 times in this function's OWN slice (the
+/// caller-fold: pay the seam entry once, then cheap native calls). All other
+/// calls follow the S3a inline path. A native target must additionally be
+/// native-callable (pure + acyclic transitively -- checked by
+/// [`native_callable`]); if a >=2-call callee is NOT native-callable the whole
+/// region does not form. Returns `Err` if a native target is impure/recursive.
+fn plan_native_targets(
+    module: &DreamModule,
+    label_map: &HashMap<u32, &FunctionIr>,
+    slice: &[Instruction],
+    self_mfa: (&AtomIndex, u32),
+) -> Result<HashSet<u32>, &'static str> {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for instr in slice {
+        if let Instruction::Call { label, .. } = instr {
+            *counts.entry(label.0).or_insert(0) += 1;
+        }
+    }
+    let mut native: HashSet<u32> = HashSet::new();
+    for (label_n, count) in counts {
+        if count < 2 {
+            continue;
+        }
+        let callee = label_map
+            .get(&label_n)
+            .copied()
+            .ok_or("Call-unresolved-callee")?;
+        // A native target must be pure + acyclic transitively (the ratified
+        // soundness invariant for re-run-from-outermost). The self mfa seeds the
+        // cycle guard so a callee that reaches back to THIS function is rejected.
+        native_callable(module, label_map, callee, self_mfa)?;
+        native.insert(label_n);
+    }
+    Ok(native)
+}
+
+/// True (`Ok`) iff `callee` and its whole transitive callee tree are pure +
+/// JIT-able + acyclic -- the requirement for a native JIT->JIT call target. Uses
+/// [`region_inlinable`] with an UNBOUNDED budget (a native callee may be any
+/// size) and no nested native set: the check only cares that the tree is
+/// JIT-compilable at all (the callee's own compile decides inline-vs-native for
+/// its sub-callees). `ancestor` seeds the cycle guard so mutual native recursion
+/// (A native-calls B, B native-calls A) is rejected.
+fn native_callable(
+    module: &DreamModule,
+    label_map: &HashMap<u32, &FunctionIr>,
+    callee: &FunctionIr,
+    ancestor: (&AtomIndex, u32),
+) -> Result<(), &'static str> {
+    let (s, e) = function_instruction_range(module, callee);
+    let callee_slice = &module.instructions[s..e];
+    let mut stack = vec![
+        (ancestor.0.clone(), ancestor.1),
+        (callee.name.clone(), callee.arity),
+    ];
+    let mut budget = usize::MAX;
+    let empty = HashSet::new();
+    region_inlinable(
+        module,
+        label_map,
+        callee_slice,
+        &mut stack,
+        &mut budget,
+        &empty,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2710,20 +2864,26 @@ pub fn execute_jit(
 
     // Reclaim the exception (if any) before the buffer is cleaned/recycled; it
     // lives outside the scratch buffer (a heap `Box` pointed at by the frame).
-    let exception = if status as u32 == JITFRAME_EXCEPTION {
-        // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
-        unsafe { take_frame_exception(&mut frame) }
-    } else {
-        None
-    };
-
     let result = match status as u32 {
         JITFRAME_OK => Ok(x_regs[0].clone()),
-        JITFRAME_DEOPT => call_function(module, name, &saved_args, bif_table),
-        JITFRAME_EXCEPTION => Err(InterpError::Exception(
-            exception.unwrap_or_else(|| Exception::error(Term::nil())),
-        )),
-        _ => call_function(module, name, &saved_args, bif_table),
+        // ANY non-OK status re-runs the OUTERMOST function from its saved args in
+        // the interpreter. Sound because the region tree is PURE (the transitive
+        // purity gate rejects any impure callee): the re-run reproduces the exact
+        // result on a DEOPT, or the exact exception WITH the faithful multi-frame
+        // stacktrace on an EXCEPTION. A JIT-raised exception from a shim deep in a
+        // native/inlined callee carries only the leaf error, not the BEAM call
+        // chain, so we discard it (reclaiming its `Box` to avoid a leak) and let
+        // the interpreter re-run rebuild the authoritative `{M,F,A}` stacktrace.
+        _ => {
+            if status as u32 == JITFRAME_EXCEPTION {
+                // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
+                // Reclaim + drop it; the interp re-run supersedes it.
+                unsafe {
+                    let _ = take_frame_exception(&mut frame);
+                }
+            }
+            call_function(module, name, &saved_args, bif_table)
+        }
     };
 
     // Recycle the buffer. Only the live Y slots `[0..y_len]` can hold owned
@@ -3147,12 +3307,14 @@ mod tests {
         // Unbounded budget == the S3d "native-callable" check (a native callee
         // may be any size, but must be pure + acyclic transitively).
         let mut budget = usize::MAX;
+        let no_native = HashSet::new();
         let res = region_inlinable(
             &module,
             &label_map,
             &module.instructions[s..e],
             &mut stack,
             &mut budget,
+            &no_native,
         );
         assert_eq!(
             res,
@@ -3186,6 +3348,7 @@ mod tests {
                 &module_ok.instructions[s2..e2],
                 &mut stack2,
                 &mut budget2,
+                &no_native,
             ),
             Ok(()),
             "the impurity-free tree must form (the gate rejects impurity, not structure)"
