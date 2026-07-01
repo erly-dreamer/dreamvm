@@ -1682,6 +1682,19 @@ impl Scheduler {
                 self.apply_local_cross_sched_signal(signal);
             }
         }
+        // Decoupled-delivery arrival ingest (ADR 0022): a message may have been
+        // STAGED into this process's migration-stable producer during the in-flight
+        // window (after `pack_for_migration` removed it from the victim but before
+        // it seated here), with its `Wake` hint posted to the now-stale
+        // pre-migration home -- so neither delivered here nor buffered above. The
+        // payload is safe in the producer regardless; ingest it now that the
+        // records are seated + queue a wakeup, so a parked receiver whose message
+        // raced the handoff is delivered-to and woken rather than stranded. The
+        // directory home only refreshes at THIS install, so ingesting on arrival is
+        // what closes the stale-home Wake window. Idempotent (an empty producer is a
+        // no-op; the wakeup gates on status).
+        self.table.ingest(&key);
+        self.table.pending_wakeups.push(key);
         // M2: count the migration (the fairness oracle asserts a bounded ceiling;
         // a livelocking steal policy would blow it).
         self.env
