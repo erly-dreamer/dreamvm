@@ -82,13 +82,32 @@ so few zero-cost instrs -- a guard-heavy loop gains more). The win is reduction-
 DENSITY parity, not raw speed. (Exact per-iteration parity -- excluding the not-taken
 base-case path -- remains a further refinement.)
 
-## Increments 2+ (NOT yet done)
+## Increments 2+
+
+- **iter_cost parity** -- DONE 2026-07-01 (see the "iter_cost fidelity" section
+  above).
+- **Loop-carried Y frames** -- RESOLVED as a NON-CASE 2026-07-01 (verified by BEAM
+  disassembly). `y_open != 0` at a self-tail `CallOnly` cannot occur in valid BEAM:
+  a tail call always cleans its frame -- either there is none (`call_only`, e.g. a
+  pure X-register accumulator loop like `gc_stress:run/2`) or `call_last N Label
+  Dealloc` deallocates the frame and THEN tail-calls (confirmed on a real Y-frame
+  loop: `allocate 2` ... `call helper` ... `call_last 2 sumf/2 2`). DREAM lowers
+  `call_last` to `Deallocate + CallOnly`, so `y_open` is 0 at the backedge. A live
+  frame at a tail call would leak, which the BEAM compiler never emits. The
+  `y_open==0` fence is therefore defensive and never rejects a real self-tail loop.
+  A genuine "loop-carried Y" only arises for a backward-`Jump` loop (a live frame
+  across a within-function back-edge), which the JIT rejects wholesale via the
+  unsupported-`Jump` check -- a separate, larger feature, not an S3b increment.
+
+### Still remaining (the structural cliff)
 
 - **Mutual tail recursion** (a -> b -> a) + **general non-tail recursion** (fib):
   need the S3d native JIT->JIT call stack (built + gated) as the recursion
-  foundation. The `Call` cycle guard stays until then.
-- **Loop-carried Y frames**: lift the `y_open == 0` fence (process-owned,
-  GC-visible Y across the yield).
+  foundation. The `Call` cycle guard stays until then. The unresolved soundness
+  gap is yield-BETWEEN-recursive-calls: a native recursion has no yield point, so
+  without a deopt side-table (native PC -> interp X/Y) a work-capped attempt would
+  regress deep recursion (burn native calls, then deopt + re-run from scratch).
+  This is the focused-session cliff.
 - **`young_alloc_pressure` at the backedge**: mirror the interpreter's mid-slot
   alloc-pressure yield (a single thread-local read) to bound peak young-gen for a
   heavy-allocating loop body. The reduction-yield already bounds it; this tightens

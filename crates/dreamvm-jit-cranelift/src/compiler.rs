@@ -2128,8 +2128,20 @@ fn region_inlinable(
             // for a matching target + arity, and only when the Y-stack is provably
             // empty here (no open frame) -- the region-local scratch Y is not
             // preserved across a yield, so a loop-carried Y frame would be lost.
-            // `CallLast` (Deallocate + CallOnly) closes the frame first, so a normal
-            // accumulator loop passes; anything else deopts (increment 1 fence).
+            //
+            // NON-CASE (verified by BEAM disassembly): `y_open != 0` at a self-tail
+            // `CallOnly` cannot occur in valid BEAM. A tail call ALWAYS cleans its
+            // frame -- either there is none (`call_only`, e.g. a pure X-register
+            // accumulator loop) or `call_last N Label Dealloc` deallocates the frame
+            // and THEN tail-calls, which DREAM lowers to `Deallocate(N) + CallOnly`,
+            // driving `y_open` back to 0 before this point (the `Deallocate` arm
+            // below). So a genuine Y-frame loop (`allocate` ... `call helper` ...
+            // `call_last`) passes too. A live frame at a tail call would leak, which
+            // the BEAM compiler never emits. The fence is therefore defensive and is
+            // never observed to reject a real self-tail loop; a "loop-carried Y"
+            // increment would only matter for backward-`Jump` loops (a live frame
+            // across a within-function back-edge), which the JIT rejects wholesale
+            // via the unsupported-`Jump` check -- a separate, larger feature.
             let is_self_tail = inline_stack.len() == 1
                 && *arity == inline_stack[0].1
                 && label_map
