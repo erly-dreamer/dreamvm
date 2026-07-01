@@ -2736,6 +2736,113 @@ pub fn execute_jit(
 // Unit tests
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// S3d spike: JIT->JIT native call feasibility (docs/perf/experiments/
+// jit-s3-inter-function-inlining.md, S3d). De-risks the ONE core unknown before
+// the full compile-graph build: can a function compiled+finalized in one batch
+// be CALLED (via its stable `FuncId`, `declare_func_in_func`) by a function
+// compiled in a LATER batch, threading the shim ABI and returning the callee's
+// status across the native call? That is exactly what a head native-calling an
+// already-compiled callee needs. If this holds, the mechanism is GO and the
+// remaining S3d work is integration (cache the FuncId, choose native-call vs
+// inline, propagate deopt to the outermost re-run) -- not a Cranelift blocker.
+// Gated on unsafe-jit because it transmutes + executes JIT'd code (ADR 0009).
+#[cfg(all(test, feature = "unsafe-jit"))]
+#[allow(unsafe_code)]
+mod s3d_spike {
+    use cranelift_codegen::Context;
+    use cranelift_codegen::ir::types::I64;
+    use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, UserFuncName};
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_jit::{JITBuilder, JITModule};
+    use cranelift_module::{Linkage, Module};
+
+    /// A later-compiled `caller` natively calls an earlier-finalized `callee`
+    /// (by `FuncId`) with the `(frame_ptr, ctx_ptr) -> status` ABI and returns
+    /// the callee's status. Two separate `finalize_definitions` batches, exactly
+    /// as S3d needs (the callee is compiled/cached first, the head references it
+    /// later). A non-`7` result would mean the cross-batch native call did not
+    /// resolve -> the design would need the raw-pointer `call_indirect` fallback.
+    #[test]
+    fn jitmodule_cross_batch_native_call_returns_callee_status() {
+        let mut m = JITModule::new(
+            JITBuilder::new(cranelift_module::default_libcall_names()).expect("jit builder"),
+        );
+        let mut sig = m.make_signature();
+        sig.params.push(AbiParam::new(I64)); // frame_ptr
+        sig.params.push(AbiParam::new(I64)); // ctx_ptr
+        sig.returns.push(AbiParam::new(I64)); // status
+
+        // Batch 1: define + finalize `callee`, which returns the sentinel 7.
+        let callee_id = m
+            .declare_function("s3d_callee", Linkage::Local, &sig)
+            .expect("declare callee");
+        {
+            let mut ctx = Context::new();
+            ctx.func = Function::with_name_signature(
+                UserFuncName::user(0, callee_id.as_u32()),
+                sig.clone(),
+            );
+            let mut fbc = FunctionBuilderContext::new();
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let blk = b.create_block();
+            b.append_block_params_for_function_params(blk);
+            b.switch_to_block(blk);
+            b.seal_block(blk);
+            let v = b.ins().iconst(I64, 7);
+            b.ins().return_(&[v]);
+            b.finalize();
+            m.define_function(callee_id, &mut ctx)
+                .expect("define callee");
+            m.clear_context(&mut ctx);
+        }
+        m.finalize_definitions().expect("finalize batch 1");
+
+        // Batch 2: define + finalize `caller`, which calls the already-finalized
+        // `callee` by FuncId and returns its status.
+        let caller_id = m
+            .declare_function("s3d_caller", Linkage::Local, &sig)
+            .expect("declare caller");
+        {
+            let mut ctx = Context::new();
+            ctx.func = Function::with_name_signature(
+                UserFuncName::user(0, caller_id.as_u32()),
+                sig.clone(),
+            );
+            let mut fbc = FunctionBuilderContext::new();
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let blk = b.create_block();
+            b.append_block_params_for_function_params(blk);
+            b.switch_to_block(blk);
+            b.seal_block(blk);
+            let fp = b.block_params(blk)[0];
+            let cp = b.block_params(blk)[1];
+            // Reference the earlier-finalized callee by its stable FuncId.
+            let fref = m.declare_func_in_func(callee_id, b.func);
+            let call = b.ins().call(fref, &[fp, cp]);
+            let status = b.inst_results(call)[0];
+            b.ins().return_(&[status]);
+            b.finalize();
+            m.define_function(caller_id, &mut ctx)
+                .expect("define caller");
+            m.clear_context(&mut ctx);
+        }
+        m.finalize_definitions().expect("finalize batch 2");
+
+        let caller_ptr = m.get_finalized_function(caller_id);
+        // SAFETY: caller_ptr is a finalized JIT function with the declared ABI.
+        let status = unsafe {
+            let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(caller_ptr);
+            f(0, 0)
+        };
+        assert_eq!(
+            status, 7,
+            "a later-compiled caller must resolve + return the earlier-finalized \
+             callee's status via a native JIT->JIT call (the S3d mechanism)"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

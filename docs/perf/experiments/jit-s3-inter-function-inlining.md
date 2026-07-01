@@ -315,8 +315,27 @@ Sub-chunks:
   before S3a/S3b land and measure.
 - **S3d (M) -- Model B native JIT->JIT call + recursion.** A native call ABI
   threading `frame_ptr` for recursive / oversized callees; optional self-tail
-  -> native loop for a recursive head. Only if S3a-S3c's measured win warrants
-  chasing the recursive-head class (fib stays report-only, never a gate).
+  -> native loop for a recursive head. Re-sequenced to NEXT after the S3a scratch
+  reuse (the residual per-entry cost is structural seam re-entry -- S3d amortises
+  it by making the head a native call, not a per-call seam entry, which also
+  rescues the K=1/low-K regime). **Spike GO (2026-07-01):** the core mechanism is
+  proven feasible -- a later-compiled `caller` natively calls an
+  earlier-finalized `callee` by its stable `FuncId` (`declare_func_in_func`)
+  across two `finalize_definitions` batches, threading the
+  `(frame_ptr, ctx_ptr) -> status` shim ABI and returning the callee's status
+  (test `s3d_spike::jitmodule_cross_batch_native_call_returns_callee_status`).
+  No Cranelift blocker, so NO raw-pointer `call_indirect` fallback is needed.
+  Remaining S3d build: (1) cache the callee `FuncId` in `JitCache` and thread it
+  into `compile_one`; (2) the inline-vs-native-call decision (native-call a
+  recursive / oversized / repeatedly-called callee to dodge code blowup);
+  (3) deopt/exception propagation -- the head's native call returns status,
+  nonzero brifs to the head `deopt_block`, and (because the tree stays pure +
+  loop-free) the OUTERMOST `execute_jit` re-runs from saved args in the
+  interpreter, giving the interp-identical result AND stacktrace with NO S3c
+  side-table and NO live `call_stack` Vec; (4) a deopt-inside-native-callee
+  differential + the K-swept bench clearing 20% at K=1. Recursion (self-tail ->
+  native loop, fib) still needs S3b reduction accounting and stays deferred; the
+  ABI is wired so recursion is a later add. fib stays report-only, never a gate.
 - **S3e (S) -- cross-module (`call_ext`) inlining.** Extend Q1 discovery across
   the module table with the `resolve_exported_function` export gate.
 
