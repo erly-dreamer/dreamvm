@@ -1487,7 +1487,37 @@ fn tier2_fixnum_add_sub_matches_interpreter_edge_vectors() {
     for (a, b) in vectors {
         assert_arith_leaf_matches_interp("add", a, b);
         assert_arith_leaf_matches_interp("sub", a, b);
+        // `mul` (increment 3) rides the same edge vectors: the products span
+        // in-i61 fixnums, i61 < p <= i64 (store-shim bignum), and p > i64
+        // (`smulhi` overflow -> deopt -> the interpreter's bignum).
+        assert_arith_leaf_matches_interp("mul", a, b);
     }
+}
+
+/// Tier-2 increment 3: fixnum `Mul`. The product of two i61 values can exceed i64,
+/// so the fast path detects overflow via `smulhi` and DEOPTS to the interpreter
+/// (whose `IntFastOp::eval` `Mul` takes its `checked_mul`-None branch and builds
+/// the full bignum). A product that fits i64 but exceeds i61 goes to `store_int`,
+/// which boxes the bignum -- matching eval's `Some` branch. Both classes must equal
+/// the interpreter and be genuine bignums.
+#[test]
+fn tier2_fixnum_mul_overflow_and_promotion() {
+    use dreamvm_term::fixnum::FIXNUM_MAX;
+
+    // p > i64: FIXNUM_MAX^2 ~ 2^120 -- the smulhi overflow -> deopt path.
+    let overflow = assert_arith_leaf_matches_interp("mul", FIXNUM_MAX, FIXNUM_MAX);
+    assert!(
+        overflow.as_int().is_none(),
+        "FIXNUM_MAX * FIXNUM_MAX must be a bignum (product overflows i64 -> deopt -> interp bignum)"
+    );
+
+    // i61 < p <= i64: (2^60 - 1) * 2 = 2^61 - 2 fits i64 but not i61 -- the
+    // store-shim bignum-promotion path (no deopt, product fits i64).
+    let promoted = assert_arith_leaf_matches_interp("mul", FIXNUM_MAX, 2);
+    assert!(
+        promoted.as_int().is_none(),
+        "FIXNUM_MAX * 2 must be a bignum (fits i64, exceeds i61): store_int promoted it"
+    );
 }
 
 /// Tier-2 increment 1: when the native fixnum `iadd` result exceeds i61, the store

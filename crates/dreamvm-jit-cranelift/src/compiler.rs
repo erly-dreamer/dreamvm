@@ -1009,20 +1009,21 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                // Tier-2 fixnum fast path (increment 1): `erlang:+`/`erlang:-`
-                // with an X-register destination becomes an inline fixnum-guarded
-                // native `iadd`/`isub` + a cheap drop-safe store shim, skipping
+                // Tier-2 fixnum fast path: `erlang:+`/`erlang:-`/`erlang:*` with
+                // an X-register destination become inline fixnum-guarded native
+                // `iadd`/`isub`/`imul` + a cheap drop-safe store shim, skipping
                 // the `shim_bif2` BIF dispatch. A guard miss deopts the whole
                 // region (a non-fixnum operand is a specialization miss, not a
-                // BEAM guard failure). Mul/Div/Rem and comparisons stay on the
-                // generic path (Mul overflows i64; Div/Rem raise on a 0 divisor).
+                // BEAM guard failure); `Mul` also deopts when the product
+                // overflows i64 (the interp builds the bignum). Div/Rem stay on
+                // the generic path (they raise on a 0 divisor).
                 if let Register::X(dst_x) = dst
                     && let Some(op) = bif_table.int_fast_op(*bif)
-                    && matches!(op, IntFastOp::Add | IntFastOp::Sub)
+                    && matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul)
                     && let (Some(fa), Some(fb)) =
                         (classify_fixnum_operand(a), classify_fixnum_operand(b))
                 {
-                    emit_fixnum_add_sub(
+                    emit_fixnum_arith(
                         builder,
                         jit_module,
                         shim_ids,
@@ -2448,18 +2449,19 @@ fn fixnum_operand_value(
     }
 }
 
-/// Emit the fixnum `Add`/`Sub` fast path in place of a `shim_bif2` dispatch.
+/// Emit the fixnum `Add`/`Sub`/`Mul` fast path in place of a `shim_bif2` dispatch.
 ///
 /// Both operands' i61 values are extracted (X-registers loaded + guarded,
 /// literals folded); each X-register guard chains to `deopt_block` on a miss --
 /// a non-fixnum operand is a *specialization* miss (e.g. float arithmetic), NOT
 /// a BEAM guard failure, so it must re-run the whole region in the interpreter
-/// rather than branch to the BIF fail label. Two i61 values cannot overflow
-/// `i64`, so the native `iadd`/`isub` is exact; the drop-safe `shim_store_int`
-/// boxes it back (fixnum or bignum, via `Term::int`) into `X[dst]`, matching
-/// `IntFastOp::eval`. On return the builder is positioned on the fall-through
-/// (all-fixnum) block, not terminated.
-fn emit_fixnum_add_sub(
+/// rather than branch to the BIF fail label. `Add`/`Sub` are exact in `i64`
+/// (two i61 values cannot overflow it); `Mul` can, so it deopts when the product
+/// overflows `i64` (the interpreter then builds the bignum). The drop-safe
+/// `shim_store_int` boxes the result (fixnum or bignum, via `Term::int`) into
+/// `X[dst]`, matching `IntFastOp::eval`. On return the builder is positioned on
+/// the fall-through (all-fixnum, non-overflowing) block, not terminated.
+fn emit_fixnum_arith(
     builder: &mut FunctionBuilder<'_>,
     jit_module: &mut JITModule,
     ids: &ShimIds,
@@ -2496,10 +2498,32 @@ fn emit_fixnum_add_sub(
     // Now on the all-fixnum path (either `fast`, or -- when both operands are
     // literals -- the original current block).
     let r = match op {
+        // Two i61 values can never overflow i64, so the sum/difference is exact.
         IntFastOp::Add => builder.ins().iadd(va, vb),
         IntFastOp::Sub => builder.ins().isub(va, vb),
-        // The caller gates on Add/Sub; no other op reaches here.
-        _ => unreachable!("emit_fixnum_add_sub: op must be Add or Sub"),
+        // The product of two i61 values CAN exceed i64. Detect that with the
+        // high half (`smulhi`): the low 64 bits are a faithful product iff the
+        // high 64 bits equal the sign-extension of the low bits. On overflow,
+        // DEOPT -- the interpreter's `IntFastOp::eval` `Mul` takes its `None`
+        // (checked_mul overflow) branch and builds the full bignum. On no
+        // overflow the i64 product goes to `store_int`, which boxes it as a
+        // fixnum or (for an i61 < p <= i64 product) a bignum, matching eval's
+        // `Some` branch (`Term::from(i64)`).
+        IntFastOp::Mul => {
+            let lo = builder.ins().imul(va, vb);
+            let hi = builder.ins().smulhi(va, vb);
+            let sign = builder.ins().sshr_imm(lo, 63);
+            let overflow = builder.ins().icmp(IntCC::NotEqual, hi, sign);
+            let no_overflow = builder.create_block();
+            builder
+                .ins()
+                .brif(overflow, deopt_block, &[], no_overflow, &[]);
+            builder.seal_block(no_overflow);
+            builder.switch_to_block(no_overflow);
+            lo
+        }
+        // The caller gates on Add/Sub/Mul; no other op reaches here.
+        _ => unreachable!("emit_fixnum_arith: op must be Add, Sub, or Mul"),
     };
     let dst_v = builder.ins().iconst(I64, dst_x as i64);
     call_shim!(
