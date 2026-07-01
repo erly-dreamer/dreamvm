@@ -254,7 +254,7 @@ impl Term {
             ReprOwned::Float(v) => Term::float(v),
             ReprOwned::Atom(a) => Term::from_boxed(Boxed::Atom(a)),
             ReprOwned::Ref(r) => Term::from_boxed(Boxed::Ref(r)),
-            ReprOwned::Fun(c) => Term::from_boxed(Boxed::Fun(c)),
+            ReprOwned::Fun(c) => Term::from_boxed(Boxed::Fun(Box::new(c))),
             ReprOwned::Port(p) => Term::from_boxed(Boxed::Port(p)),
             ReprOwned::Resource(r) => Term::from_boxed(Boxed::Resource(r)),
             ReprOwned::Pid(p) => Term::from_boxed(Boxed::Pid(p)),

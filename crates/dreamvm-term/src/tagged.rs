@@ -149,9 +149,21 @@ pub(crate) enum Boxed {
     /// `Term::magic_payload`. The `erly_symbols::Ref` identity drives every term
     /// observable; the payload rides along, opaque, and frees with the term.
     /// ADR 0013 section 3 (magic refs).
-    MagicRef(Ref, crate::MagicPayload),
-    /// A closure (fun term).
-    Fun(FunClosure),
+    ///
+    /// BOXED: `(Ref, MagicPayload)` is ~64 bytes and magic refs are RARE (ETS
+    /// match-spec / compiled regex / binary pattern only). After `Fun` is boxed
+    /// this is the next variant inflating every common boxed alloc; boxing it
+    /// drops `Boxed` to the `Ref`-bound floor (~56 bytes). `Ref` itself stays
+    /// inline -- it is hot (every monitor / spawn / `make_ref`).
+    MagicRef(Box<(Ref, crate::MagicPayload)>),
+    /// A closure (fun term). BOXED: `FunClosure` is ~136 bytes (env `Vec` +
+    /// lambda metadata) -- by far the largest payload, and a COLD one (closures
+    /// are rare next to tuple/map/binary construction). Inlining it forced every
+    /// boxed term -- atom, float, small tuple -- to allocate the full
+    /// `size_of::<Boxed>()`. Boxing the giant shrinks `Boxed` from 136 to ~64
+    /// bytes, so the common shapes alloc roughly half as much (arc A,
+    /// `docs/perf/investigate-later.md`; metered by `benches/term_alloc.rs`).
+    Fun(Box<FunClosure>),
     /// A port identifier -- boxed (canonical identity needs the node table).
     Port(Port),
     /// A resource (opaque, reference-counted NIF handle).
@@ -904,7 +916,7 @@ fn clone_boxed(b: &Boxed) -> Boxed {
         Boxed::Atom(a) => Boxed::Atom(a.clone()),
         Boxed::Ref(r) => Boxed::Ref(r.clone()),
         // The `Ref` identity deep-clones; the payload is an `Arc` refcount bump.
-        Boxed::MagicRef(r, p) => Boxed::MagicRef(r.clone(), p.clone()),
+        Boxed::MagicRef(b) => Boxed::MagicRef(b.clone()),
         Boxed::Fun(c) => Boxed::Fun(c.clone()),
         Boxed::Port(p) => Boxed::Port(p.clone()),
         Boxed::Resource(r) => Boxed::Resource(r.clone()),
@@ -947,7 +959,7 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
                 // A magic ref projects as an ordinary ref: is_reference-true,
                 // ref-ordered, ref-printed. Only `Term::magic_payload` sees the
                 // program.
-                Boxed::MagicRef(r, _) => ReprView::Ref(r),
+                Boxed::MagicRef(b) => ReprView::Ref(&b.0),
                 Boxed::Fun(c) => ReprView::Fun(c),
                 Boxed::Port(p) => ReprView::Port(p),
                 Boxed::Resource(r) => ReprView::Resource(r),
@@ -972,7 +984,7 @@ pub(crate) fn magic_payload(t: &Term) -> Option<&crate::MagicPayload> {
         // SAFETY: `w` is a live boxed word owned by `t`; the borrow does not
         // outlive `t`.
         Tag::Boxed => match unsafe { boxed_ref(w) } {
-            Boxed::MagicRef(_, p) => Some(p),
+            Boxed::MagicRef(b) => Some(&b.1),
             _ => None,
         },
         _ => None,
@@ -1177,7 +1189,7 @@ pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
                 Boxed::Ref(r) => ReprViewMut::Ref(r),
                 // A magic ref mutably-projects as an ordinary ref (the payload
                 // is opaque to the projection surface).
-                Boxed::MagicRef(r, _) => ReprViewMut::Ref(r),
+                Boxed::MagicRef(b) => ReprViewMut::Ref(&mut b.0),
                 Boxed::Fun(c) => ReprViewMut::Fun(c),
                 Boxed::Port(p) => ReprViewMut::Port(p),
                 Boxed::Resource(r) => ReprViewMut::Resource(r),
@@ -1218,8 +1230,11 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
                 // Consuming a magic ref by value yields its ref identity; the
                 // opaque program is dropped (no owned `ReprOwned` arm carries
                 // it -- consumers that need the program use `magic_payload`).
-                Boxed::MagicRef(r, _) => ReprOwned::Ref(r),
-                Boxed::Fun(c) => ReprOwned::Fun(c),
+                Boxed::MagicRef(b) => {
+                    let (r, _) = *b;
+                    ReprOwned::Ref(r)
+                }
+                Boxed::Fun(c) => ReprOwned::Fun(*c),
                 Boxed::Port(p) => ReprOwned::Port(p),
                 Boxed::Resource(r) => ReprOwned::Resource(r),
                 Boxed::Pid(p) => ReprOwned::Pid(p),
@@ -1237,6 +1252,27 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Boxed` is allocated (as `Arc<Boxed>` / `Box<Boxed>`) for EVERY boxed
+    /// term -- atom, float, small tuple, map node, binary -- so its size is the
+    /// per-term malloc cost (arc A, `docs/perf/investigate-later.md`; metered by
+    /// `benches/term_alloc.rs`). Its size is the max over all variants, so a
+    /// single fat COLD variant taxes every common term. `Fun` (~136 B) and the
+    /// magic-ref payload (~64 B) are boxed away to keep `Boxed` at the `Ref`
+    /// floor (~48 B + the enum discriminant). This guard fails loudly if a new
+    /// or grown variant re-inflates it: box the giant, do not let `Boxed` creep.
+    /// `Ref` (every monitor / spawn / `make_ref`) is the largest HOT variant and
+    /// intentionally stays inline -- it sets the floor.
+    #[test]
+    fn boxed_stays_at_the_ref_floor_so_common_terms_alloc_cheap() {
+        let size = std::mem::size_of::<Boxed>();
+        assert!(
+            size <= 56,
+            "size_of::<Boxed>() = {size} > 56: a variant re-inflated the \
+             per-term alloc. Box the new giant (cf. Fun / MagicRef) rather than \
+             taxing every boxed term. See arc A in docs/perf/investigate-later.md."
+        );
+    }
 
     /// The store-site off-heap checker walks a term and reports the first cell
     /// resident in a registered young `Region`. An off-heap (`Box`-RAII) term has

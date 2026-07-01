@@ -956,7 +956,7 @@ impl Term {
     /// Called by the `make_fun3` opcode dispatch arm in `dreamvm-interp`.
     #[inline]
     pub fn fun(closure: FunClosure) -> Term {
-        Term::from_boxed(Boxed::Fun(closure))
+        Term::from_boxed(Boxed::Fun(Box::new(closure)))
     }
 
     /// Returns `true` iff this term is a fun (closure).
@@ -1302,7 +1302,7 @@ impl Term {
     /// identity. ADR 0013 section 3.
     #[inline]
     pub fn magic_reference(r: Ref, program: MagicPayload) -> Term {
-        Term::from_boxed(Boxed::MagicRef(r, program))
+        Term::from_boxed(Boxed::MagicRef(Box::new((r, program))))
     }
 
     /// Borrow the opaque magic payload if this term is a MAGIC reference.

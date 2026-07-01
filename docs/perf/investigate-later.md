@@ -18,6 +18,25 @@ decide to scope it. Nothing here is off the table, including the large arcs.
 The single highest-leverage data-model cluster; flagged independently by two
 lanes. Invisible to fib/sieve (they stay in immediate `i61`s) -- it only shows on
 tuple/map/record/atom-heavy code, i.e. almost all real Erlang.
+
+**METER (2026-06-30): `dreamvm-term/benches/term_alloc.rs`** -- construct +
+clone/drop across tuple/record/cons/flatmap/HAMT shapes, both flip states.
+Baseline: `docs/perf/runs/term-alloc-baseline-2026-06-30.md`. Headline: under
+the SHIPPED `unsafe-arena` flip `clone_drop` is already a near-constant ~8.6 ns
+atomic RMW for ALL boxed shapes (vs the default Box-RAII deep copy that scales
+with structure: flatmap32 217 ns, nested 208 ns -- 24-25x). So the refcount RMW
+is the residual clone cost the "split atomic vs non-atomic ownership" fix below
+targets. The meter ALSO surfaced a tradeoff: the arena front-loads cost into
+cons-heavy CONSTRUCTION (cons8 42->135 ns, nested 96->318 ns, ~3.3x) to make
+clone cheap -- any boxed-payload-arena work (the second bullet) must hold that
+construction line. Before/after of every fix in this cluster shows up here.
+
+**FIRST WIN LANDED (2026-06-30):** boxed the cold giant `Boxed` variants
+(`Fun` was 136 B and set the whole enum; `MagicRef` 64 B, rare). `Boxed`
+136 -> 56 B (-59%, now `Ref`-bound; `Ref` stays inline -- it is hot). Construct
+-31% small_tuple / -21% record5; a `boxed_stays_at_the_ref_floor` test guards
+re-inflation. Detail: `runs/term-alloc-baseline-2026-06-30.md`. Remaining arc-A
+bullets below (atomic refcount, boxed-payload arena, flat-tuple double-alloc).
 - **Atomic `Arc` refcount on every boxed clone/drop** (`tagged.rs:544-561`,
   `:509-524`; hit via `eval_operand` `dreamvm-interp/src/lib.rs:21722`). A BEAM
   process is single-threaded over its own heap -- C BEAM terms are bare pointers
@@ -40,12 +59,6 @@ tuple/map/record/atom-heavy code, i.e. almost all real Erlang.
   C BEAM lays a tuple flat (arity word + inline elements, one bump). **Fix**:
   inline small-tuple storage or a flat arena tuple. **M-L.** (Cache consequence:
   list-of-tuples thrashes between the dense cons spine and scattered boxed heads.)
-- **`size_of::<Boxed>()` is the max over all variants** (`tagged.rs:134-173`;
-  `Fun`/`MatchContext`/`BigInt` are the giants ~80B). Boxing an atom/float (8-16B
-  payload) allocates the full ~88B. **Fix (S, mechanical)**: box the cold giant
-  variants (`Box<FunClosure>`) to shrink `Boxed` toward the common case; add a
-  `const _ = assert!(size_of::<Boxed>() <= N)` guard.
-
 ### B. Refcounted / sub-binary binaries -- every slice copies
 DREAM has one whole-byte binary repr, a uniquely-owned `Vec<u8>` (`tagged.rs:168`,
 `term.rs:1115`) -- no OTP-style refc ProcBin. Flagged by two lanes.

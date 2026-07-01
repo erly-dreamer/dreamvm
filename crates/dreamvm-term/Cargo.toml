@@ -62,6 +62,17 @@ harness = false
 name = "map_ops"
 harness = false
 
+# Per-term construction (malloc + flat-tuple double-alloc) + boxed-term
+# clone/drop (the atomic-Arc refcount RMW pair) -- the meter for arc A in
+# `docs/perf/investigate-later.md` (the doc's #1 "bench first" cluster: the
+# largest plausible win outside the dispatch loop). Distinct from `term_copy`,
+# which measures the cross-arena send deep-copy; this measures the
+# intra-process allocation + refcount cost a term pays just being built and
+# shared.
+[[bench]]
+name = "term_alloc"
+harness = false
+
 # Narrow-Term N3 (ADR 0013 section 4): the workspace default is
 # `unsafe_code = "forbid"`. This crate cannot inherit `[lints] workspace =
 # true` and also override `unsafe_code`, so it inlines the workspace rust
