@@ -70,16 +70,16 @@ correctly (proven fair on a single scheduler).
 eliminating the `shim_bif2` dispatch that S3d had flagged as the remaining per-op
 wall.** Measured (`arith_jit` bench, `unsafe-jit`): the straight-line fixnum-add
 leaf `chain_add` JIT dropped ~22-32% (`n64` 5.8us -> 3.94us; raw ratio 7.2x ->
-10.5x), and the SAME `gc_stress:run/2` self-tail loop that S3b left at ~28% is now
-**2.35x faster than interp** (13.79ms -> 5.87ms) -- two of its three per-iteration
-arithmetic ops moved shim -> native. **Tier-2 increment 2 also landed**: the
-`IsLt`/`IsGe` comparison GUARDS (BEAM lowers `<`/`>`/`=<`/`>=` guards to these)
-specialize to an inline signed `icmp` when both operands are fixnums (else deopt to
-the interp's real term/numeric compare) -- measured **~13x** on the `cmp_chain`
-bench (interp ~42.5us vs JIT ~3.3us at n64). Still to come: Tier-2 increments 3+
-(in-range `Mul`, the `<`/`>` BIF form `X = A < B`, the cross-op unboxed lattice
-keeping an accumulator unboxed ACROSS the S3b backedge) and S3b increments 2+
-(mutual/general recursion via the S3d native-call stack; loop-carried Y frames).
+10.5x). **Increments 2 + 3 also landed**: the `IsLt`/`IsGe` comparison GUARDS (BEAM
+lowers `<`/`>`/`=<`/`>=` guards to these) specialize to an inline signed `icmp` when
+both operands are fixnums (~**13x** on `cmp_chain`), and `erlang:*` joins the
+arithmetic fast path (`imul` + `smulhi` overflow detection -> deopt to the interp
+bignum on i64 overflow). With `Mul` native, the SAME `gc_stress:run/2` self-tail
+loop that S3b left at ~28% is now **6.0x faster than interp** (~14.0ms -> ~2.32ms) --
+all three per-iteration arithmetic ops (`N-1`, `N*3`, `Acc+...`) native. Still to
+come: the `<`/`>` BIF form (`X = A < B`, rarer), the cross-op unboxed lattice
+(accumulator unboxed ACROSS the S3b backedge) and S3b increments 2+ (mutual/general
+recursion via the S3d native-call stack; loop-carried Y frames).
 
 ## Memory -- per-process resident floor (`perf-spawn-rss.sh`)
 

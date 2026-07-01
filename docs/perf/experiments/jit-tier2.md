@@ -87,11 +87,31 @@ and not-taken edges) and `tier2_fixnum_is_lt_deopts_on_a_float_operand`
 chain -- interp `n64` ~42.5us vs JIT **~3.3us = ~13x** (JIT time flat across n16/n64
 while interp scales with per-op shim dispatch), on par with the arithmetic chain.
 
-**Remaining Tier-2 increments:** in-range `Mul` (needs an i64-overflow check before
-the fixnum path), the `Bif2` comparison FORM (`X = A < B` writing a bool, distinct
-from these guard/test instructions), and the cross-op unboxed lattice (keep an
-accumulator unboxed ACROSS the S3b backedge -- deferred; it must flush to X before
-`JITFRAME_YIELD`).
+## Increment 3 (2026-07-01): fixnum `Mul` -- LANDED + MEASURED
+
+`erlang:*` joins `+`/`-` on the fast path. The product of two i61 values CAN exceed
+i64, so the emitter computes the low 64 bits (`imul`) plus the high 64 bits
+(`smulhi`) and detects overflow as `smulhi(a,b) != sign_extend(imul(a,b))`. On
+overflow it DEOPTS -- the interpreter's `IntFastOp::eval` `Mul` then takes its
+`checked_mul`-None branch and builds the full bignum. On no overflow the i64 product
+goes to `store_int`, which boxes a fixnum or (for an i61 < p <= i64 product) a bignum
+-- matching eval's `Some` branch (`Term::from(i64)`). `Div`/`Rem` stay shim-based
+(they raise on a 0 divisor).
+
+**Correctness (`unsafe-jit`):** the `arith:mul/2` edge vectors ride the same i61
+table (products spanning fixnum, i61 < p <= i64 store-shim bignum, and p > i64
+smulhi-overflow deopt) + `tier2_fixnum_mul_overflow_and_promotion` (asserts both the
+overflow-deopt bignum and the fits-i64 store-shim bignum).
+
+**Measured:** re-running the `count_loop` bench (`gc_stress:run/2`, whose `N*3` was
+the one remaining shim op) -- the loop jumped from **2.35x -> 6.0x** faster than
+interp (interp ~14.0ms vs JIT **~2.32ms**): all three per-iteration arithmetic ops
+(`N-1`, `N*3`, `Acc+...`) are now native.
+
+**Remaining Tier-2 increments:** the `Bif2` comparison FORM (`X = A < B` writing a
+bool, distinct from the guard/test instructions increment 2 handled -- lower value,
+rarer in hot code), and the cross-op unboxed lattice (keep an accumulator unboxed
+ACROSS the S3b backedge -- deferred; it must flush to X before `JITFRAME_YIELD`).
 
 ### Original plan (superseded by the LANDED note above)
 
