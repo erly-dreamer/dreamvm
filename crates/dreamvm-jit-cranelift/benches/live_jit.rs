@@ -23,28 +23,37 @@
 //! Without `unsafe-jit` the seam is compiled out, so both legs are interp (the
 //! bench still runs; the ratio is ~1x -- only the feature build is meaningful).
 //!
-//! ## RESULT (2026-07-01, quiet host) -- the JIT is currently a NET LOSS here
+//! ## RESULT (2026-07-01, quiet host) -- the JIT is a NET LOSS in the live path
+//!
+//! 50 sequential calls to a 32-op leaf in ONE process (so the X-bank grows once
+//! and the per-process setup amortises):
 //!
 //! ```text
-//! live_call/n32/interp  ~27.7 us      live_call/n32/jit  ~44.6 us   (1.6x SLOWER)
+//! live_50call/n32/interp  ~55 us       live_50call/n32/jit  ~131 us   (2.4x SLOWER)
 //! ```
 //!
-//! The per-op slope said ~13x; the LIVE seam says the JIT is **1.6x slower** for
-//! a 32-op leaf. Root cause: `execute_jit` allocates a FRESH `Vec<Term>` of
-//! `X_REG_COUNT` (1024) + a 256-slot `y_stack` ON EVERY CALL
-//! (`compiler.rs::execute_jit`), whereas the interp path reuses the process's
-//! existing registers (a `Call` is just a `ReturnFrame` push). That ~17 us
-//! per-call frame-allocation overhead swamps the dispatch savings until the leaf
-//! is large enough to amortise it -- break-even ~90 ops (17 us / ~0.3 us-saved
-//! per op).
+//! The per-op slope said ~13x; the LIVE seam says the JIT is **2.4x slower** for
+//! a 32-op leaf even AFTER the `x_regs` frame-reuse (which removed the
+//! per-call 1024-Term allocation -- a real ~2x improvement that was necessary
+//! but NOT sufficient). The remaining ~1.5 us/call of JIT overhead is the
+//! IRREDUCIBLE-ish cost of re-entering native code per leaf call: a fresh
+//! 256-slot `y_stack` + a `call_stack` Box (per call), the cache + hotness
+//! HashMap lookups, the `function_at_ip` scan, and the `JitFrame`/`ShimCtx`
+//! setup. For a 32-op leaf the JIT's native execution saving does not amortise
+//! that per-CALL setup.
 //!
-//! **CONSEQUENCE: `unsafe-jit` is NOT CI-ready.** S7 is functionally complete +
-//! correct + fast PER-OP, but the live integration loses on typical leaves. The
-//! fix is to REUSE the running process's `x_regs`/`y_stack` as the `JitFrame`
-//! (pass them into `execute_jit` instead of allocating) -- a focused ABI change,
-//! the clear next S7 step -- or, as a stop-gap, gate JIT'ing on a min-leaf-size.
-//! THIS is why the live-path A/B (not the per-op slope) is the ADR-0009 gate: it
-//! catches the integration overhead the microbench cannot.
+//! **CONCLUSION (the hard, honest one): the Tier-1 leaf-JIT-via-seam is NOT a
+//! net win for typical leaves, and `unsafe-jit` is NOT CI-ready.** The dispatch
+//! win the v0.7 program needs is NOT reachable by JIT'ing leaves one-call-at-a-
+//! time through a re-entrant seam -- the per-call setup dominates. The real win
+//! requires either S3 (JIT inter-function calls so a hot function and its leaf
+//! callees run as ONE native body, paying the frame setup ONCE per hot region,
+//! not per leaf call) and/or S4-S6 Tier-2 (inline the leaf into the caller's
+//! specialized code, no re-entry at all). Further per-call micro-opt (y_stack
+//! reuse, lookup caching, scan elimination) would shave the ~1.5 us but the
+//! architecture's per-leaf-call re-entry is the ceiling. THIS is why the
+//! live-path A/B is the ADR-0009 gate: it reveals that the per-op speed
+//! (the microbench) does not translate to a live win without S3/Tier-2.
 
 #![allow(missing_docs)]
 
@@ -79,12 +88,18 @@ fn plus_bif_ref(atom_table: &AtomTable, bif_table: &BifTable) -> BifRef {
     panic!("arith.beam must contain a GcBif2 (erlang:'+'/2)");
 }
 
-/// One module with `caller/0` -> local `Call chain/2`, and `chain/2` = N adds.
-/// `caller/0` sets X0=3, X1=4, calls `chain/2` (the JIT'd leaf), returns its
-/// result (3 + 4*N). The `Call` is the seam hook point.
+/// One module with `caller/0` -> `n_calls` sequential local `Call chain/2`, and
+/// `chain/2` = `n_ops` adds. Each call block is `Move 3->X0; Move 4->X1; Call
+/// chain` (the seam hook point); `caller` returns the last result (3 + 4*n_ops).
+///
+/// `n_calls` MUST be > 1: the whole point is to call the leaf MANY times in ONE
+/// process so the frame-reuse win shows -- the process X bank is grown to full
+/// width on the first call and REUSED on the rest. (A single call per process
+/// pays the grow every time and hides the win.)
 fn caller_and_chain(
     atom_table: &AtomTable,
     plus: BifRef,
+    n_calls: usize,
     n_ops: usize,
 ) -> (DreamModule, AtomIndex) {
     let modname = atom_table.intern("livemod").expect("intern module");
@@ -99,27 +114,31 @@ fn caller_and_chain(
             arity: 0,
         },
         Instruction::Label { n: 2 }, // caller entry
-        Instruction::Move {
+    ];
+    // n_calls sequential call blocks (3 instrs each): set args, call chain.
+    for _ in 0..n_calls {
+        instrs.push(Instruction::Move {
             src: Operand::Literal(Term::int(3)),
             dst: Register::X(0),
-        },
-        Instruction::Move {
+        });
+        instrs.push(Instruction::Move {
             src: Operand::Literal(Term::int(4)),
             dst: Register::X(1),
-        },
-        Instruction::Call {
+        });
+        instrs.push(Instruction::Call {
             arity: 2,
             label: Label(4),
-        },
-        Instruction::Return,
-        Instruction::Label { n: 3 },
-        Instruction::FuncInfo {
-            module: modname.clone(),
-            function: chain.clone(),
-            arity: 2,
-        },
-        Instruction::Label { n: 4 }, // chain entry
-    ];
+        });
+    }
+    instrs.push(Instruction::Return);
+    // chain/2.
+    instrs.push(Instruction::Label { n: 3 });
+    instrs.push(Instruction::FuncInfo {
+        module: modname.clone(),
+        function: chain.clone(),
+        arity: 2,
+    });
+    instrs.push(Instruction::Label { n: 4 }); // chain entry
     for _ in 0..n_ops {
         instrs.push(Instruction::GcBif2 {
             fail: Label(0),
@@ -132,12 +151,15 @@ fn caller_and_chain(
     }
     instrs.push(Instruction::Return);
 
+    // Layout: 0:L1, 1:FI(caller), 2:L2, then 3*n_calls call-block instrs (last at
+    // index `2 + 3*n_calls`), then Return (+1), L3 (+2), FI(chain) (+3), L4 /
+    // chain entry (+4).
+    let last_call_instr = 2 + 3 * n_calls;
     let mut offsets = LabelOffsets::new();
     offsets.insert(Label(1), 0);
     offsets.insert(Label(2), 2);
-    // L3 (chain FuncInfo) is at index 7 (0:L1,1:FI,2:L2,3:Move,4:Move,5:Call,6:Return,7:L3).
-    offsets.insert(Label(3), 7);
-    offsets.insert(Label(4), 9);
+    offsets.insert(Label(3), last_call_instr + 2);
+    offsets.insert(Label(4), last_call_instr + 4);
     let module = DreamModule::with_defaults(
         modname,
         vec![
@@ -163,12 +185,16 @@ fn bench_live(c: &mut Criterion) {
     let bif_table = BifTable::new();
     let plus = plus_bif_ref(&atom_table, &bif_table);
 
-    let n = 32usize;
-    let (module, caller) = caller_and_chain(&atom_table, plus, n);
-    let expected = Term::int(3 + 4 * n as i64);
+    // 50 sequential calls to a 32-op leaf in ONE process: the X bank grows once
+    // and is reused on the other 49 (the frame-reuse win), and the per-process
+    // setup amortises so the ratio reflects per-CALL cost.
+    let n_calls = 50usize;
+    let n_ops = 32usize;
+    let (module, caller) = caller_and_chain(&atom_table, plus, n_calls, n_ops);
+    let expected = Term::int(3 + 4 * n_ops as i64); // caller returns the last call's result
 
     // INTERP leg FIRST -- no factory registered, so the op_call seam is a no-op.
-    c.bench_function("live_call/n32/interp", |b| {
+    c.bench_function("live_50call/n32/interp", |b| {
         b.iter(|| {
             let r =
                 dreamvm_interp::call_function(&module, caller.clone(), black_box(&[]), &bif_table);
@@ -182,7 +208,7 @@ fn bench_live(c: &mut Criterion) {
 
     // JIT leg -- the seam now routes chain/2 through Cranelift (criterion's
     // warm-up runs past the hotness threshold, so the measured phase is JIT'd).
-    c.bench_function("live_call/n32/jit", |b| {
+    c.bench_function("live_50call/n32/jit", |b| {
         b.iter(|| {
             let r =
                 dreamvm_interp::call_function(&module, caller.clone(), black_box(&[]), &bif_table);

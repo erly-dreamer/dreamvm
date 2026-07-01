@@ -8922,19 +8922,22 @@ enum MfaDispatchOutcome {
 /// implement it.
 #[cfg(feature = "unsafe-jit")]
 pub trait LeafJitHook {
-    /// Run `(module, func/arity)` as a JIT-compiled leaf over `args`, or return
-    /// `None` if it is not JIT-compilable (or compilation declined) -- in which
-    /// case the interpreter executes the callee normally. The implementation
-    /// owns its cache/compiler behind interior mutability; a Tier-1 leaf is
-    /// side-effect-free, so the only output is the returned `Term` (the callee's
-    /// `x_regs[0]`). A returned `Err` is the callee raising -- propagated as if
-    /// the interpreter had run it.
+    /// Run `(module, func/arity)` as a JIT-compiled leaf directly over the
+    /// caller's register file `x_regs` (the args are already at `[0..arity]`),
+    /// or return `None` if it is not JIT-compilable (or compilation declined) --
+    /// in which case the interpreter executes the callee normally. Reusing the
+    /// caller's `x_regs` avoids a per-call frame allocation (the live-path cost);
+    /// it is sound because a BEAM call is caller-saved (the callee may clobber
+    /// all X-registers), and the result lands in `x_regs[0]`. The caller MUST
+    /// pass at least `X_REG_COUNT` slots. The implementation owns its
+    /// cache/compiler behind interior mutability; the returned `Term` is also the
+    /// callee's `x_regs[0]`, and an `Err` is the callee raising.
     fn try_call(
         &self,
         module: &DreamModule,
         func: &AtomIndex,
         arity: u32,
-        args: &[Term],
+        x_regs: &mut [Term],
         bif_table: &dreamvm_bif_erlang::BifTable,
     ) -> Option<Result<Term, InterpError>>;
 }
@@ -11695,7 +11698,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// the normal cross-module dispatch runs the body.
     #[cfg(feature = "unsafe-jit")]
     fn try_jit_ext_leaf(
-        &self,
+        &mut self,
         module: &DreamModule,
         func: &AtomIndex,
         arity: u32,
@@ -11707,9 +11710,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `undef`, as on C BEAM). Gate the JIT on the SAME export check the
         // fallback uses, so the JIT never makes a private function callable.
         module.resolve_exported_function(func, arity)?;
-        let args = self.process.x_regs.get(..arity as usize)?;
-        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, args, self.bif_table))
-            .flatten()
+        // Frame-reuse: the JIT runs over the process's own register bank (no
+        // per-call frame alloc). The codegen uses fixed X offsets, so grow the
+        // bank to the full width first.
+        self.grow_x_regs_for_jit();
+        let bif = self.bif_table;
+        let x_regs = &mut self.process.x_regs;
+        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, x_regs, bif)).flatten()
+    }
+
+    /// Ensure the process X-register bank is at least `X_REG_COUNT` wide so a
+    /// JIT'd leaf can run directly over it (the Cranelift codegen uses fixed
+    /// offsets up to `X_REG_COUNT`). Grows once per process; persists.
+    #[cfg(feature = "unsafe-jit")]
+    fn grow_x_regs_for_jit(&mut self) {
+        if self.process.x_regs.len() < X_REG_COUNT {
+            self.process.x_regs.resize(X_REG_COUNT, Term::nil());
+        }
     }
 
     /// S7: try to satisfy a LOCAL call to `target_ip`/`arity` via the per-thread
@@ -11719,7 +11736,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// it returns `None`, so a miss is at worst a missed optimisation.
     #[cfg(feature = "unsafe-jit")]
     fn try_jit_local_leaf(
-        &self,
+        &mut self,
         target_ip: usize,
         arity: u32,
     ) -> Option<Result<Term, InterpError>> {
@@ -11740,11 +11757,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let name = func.name.clone();
-        let args = self.process.x_regs.get(..arity as usize)?;
-        with_leaf_jit_hook(|hook| {
-            hook.try_call(&self.cur_module, &name, arity, args, self.bif_table)
-        })
-        .flatten()
+        // Frame-reuse: run the JIT over the process's own register bank (no
+        // per-call frame alloc). Grow it to the full width (the codegen uses
+        // fixed X offsets), then clone the `cur_module` Arc so the X bank can be
+        // mutably borrowed without aliasing `self.cur_module`.
+        self.grow_x_regs_for_jit();
+        let module = Arc::clone(&self.cur_module);
+        let bif = self.bif_table;
+        let x_regs = &mut self.process.x_regs;
+        with_leaf_jit_hook(|hook| hook.try_call(&module, &name, arity, x_regs, bif)).flatten()
     }
 
     fn op_call(
@@ -26822,7 +26843,7 @@ mod tests {
             _module: &DreamModule,
             func: &AtomIndex,
             arity: u32,
-            _args: &[Term],
+            _x_regs: &mut [Term],
             _bif_table: &BifTable,
         ) -> Option<Result<Term, InterpError>> {
             // Intercept only the uniquely-named test leaves; return None for

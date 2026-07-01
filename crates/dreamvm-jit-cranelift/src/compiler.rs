@@ -2284,7 +2284,22 @@ pub fn run_or_interpret(
             .get_compiled(&module.name, &function, arity)
             .map(|c| c.code_ptr)
         {
-            return execute_jit(code_ptr, function.clone(), arity, module, args, bif_table);
+            // Standalone entry (no live process): `execute_jit` now runs over a
+            // caller-owned X bank, so allocate one here, seed the args, and run.
+            // (The LIVE seam reuses the process bank -- that is the frame-reuse
+            // win; this path is for tests/benches and pays the alloc.)
+            let mut x_regs: Vec<Term> = vec![Term::nil(); X_REG_COUNT];
+            for (i, arg) in args.iter().enumerate().take(X_REG_COUNT) {
+                x_regs[i] = arg.clone();
+            }
+            return execute_jit(
+                code_ptr,
+                function.clone(),
+                arity,
+                module,
+                &mut x_regs,
+                bif_table,
+            );
         }
     }
 
@@ -2333,7 +2348,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         module: &DreamModule,
         func: &AtomIndex,
         arity: u32,
-        args: &[Term],
+        x_regs: &mut [Term],
         bif_table: &BifTable,
     ) -> Option<Result<Term, InterpError>> {
         // Resolve to a compiled code pointer, or `None` to let the interpreter
@@ -2376,14 +2391,15 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             }
             cache.get_compiled(&module.name, func, arity)?.code_ptr
         };
-        // Native leaf: shims allocate into the running process's thread-local
-        // arena; the caller writes the returned `Term` to `x_regs[0]`.
+        // Native leaf: runs DIRECTLY over the caller's `x_regs` (args already at
+        // [0..arity]); shims allocate into the running process's thread-local
+        // arena; the result is `x_regs[0]` (also returned).
         Some(execute_jit(
             code_ptr,
             func.clone(),
             arity,
             module,
-            args,
+            x_regs,
             bif_table,
         ))
     }
@@ -2413,15 +2429,27 @@ pub fn leaf_jit_factory() -> Box<dyn dreamvm_interp::LeafJitHook> {
 pub fn execute_jit(
     code_ptr: *const u8,
     name: AtomIndex,
-    _arity: u32,
+    arity: u32,
     module: &DreamModule,
-    args: &[Term],
+    x_regs: &mut [Term],
     bif_table: &BifTable,
 ) -> Result<Term, InterpError> {
-    let mut x_regs: Vec<Term> = (0..X_REG_COUNT).map(|_| Term::nil()).collect();
-    for (i, arg) in args.iter().enumerate().take(X_REG_COUNT) {
-        x_regs[i] = arg.clone();
-    }
+    // Frame-reuse (S7 live-path fix): the JIT runs DIRECTLY over the caller's
+    // register file (`x_regs`), which already holds the args at `[0..arity]` and
+    // which a BEAM call is free to clobber (caller-saved). This avoids the
+    // ~1024-Term per-call allocation the old fresh-Vec frame paid -- the cost
+    // that made the live JIT a NET LOSS vs the interpreter. The caller MUST pass
+    // a slice of at least `X_REG_COUNT` (the codegen uses fixed offsets); the
+    // seam grows the process register bank before calling.
+    debug_assert!(
+        x_regs.len() >= X_REG_COUNT,
+        "JIT frame needs the full X bank"
+    );
+    // Save the args for the deopt re-run: `JITFRAME_DEOPT` re-runs the whole
+    // leaf in the interpreter from the ORIGINAL args, but the JIT may have
+    // clobbered `x_regs[0..arity]` by the time it deopts. Saving `arity` terms
+    // is cheap (vs the 1024-Term frame we no longer allocate).
+    let saved_args: Vec<Term> = x_regs.iter().take(arity as usize).cloned().collect();
 
     let mut y_stack: Vec<Term> = vec![Term::nil(); 256];
     let y_cap = y_stack.capacity();
@@ -2461,14 +2489,14 @@ pub fn execute_jit(
 
     match status as u32 {
         JITFRAME_OK => Ok(x_regs[0].clone()),
-        JITFRAME_DEOPT => call_function(module, name, args, bif_table),
+        JITFRAME_DEOPT => call_function(module, name, &saved_args, bif_table),
         JITFRAME_EXCEPTION => {
             // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
             let exc = unsafe { take_frame_exception(&mut frame) }
                 .unwrap_or_else(|| Exception::error(Term::nil()));
             Err(InterpError::Exception(exc))
         }
-        _ => call_function(module, name, args, bif_table),
+        _ => call_function(module, name, &saved_args, bif_table),
     }
 }
 

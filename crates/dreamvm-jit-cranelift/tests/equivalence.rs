@@ -1758,17 +1758,20 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
         konst_instrs,
         konst_offsets,
     );
+    // The hook runs over a caller-owned X bank (frame-reuse); supply one.
+    let mut x_regs = vec![Term::nil(); 1024];
     // Hotness gate: a leaf is interpreted (None) until it has been called the
     // threshold number of times, THEN compiled + run natively. The first call
     // must be None (the gate delays compilation); within a small bound the hook
     // must start returning the JIT'd result.
     assert!(
-        jit.try_call(&konst_module, &konst, 0, &[], &bif).is_none(),
+        jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif)
+            .is_none(),
         "the hotness gate must not compile a cold leaf on its first call"
     );
     let mut hot_result = None;
     for _ in 0..64 {
-        if let Some(r) = jit.try_call(&konst_module, &konst, 0, &[], &bif) {
+        if let Some(r) = jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif) {
             hot_result = Some(r);
             break;
         }
@@ -1813,7 +1816,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
         caller_offsets,
     );
     assert!(
-        jit.try_call(&caller_module, &caller, 0, &[], &bif)
+        jit.try_call(&caller_module, &caller, 0, &mut x_regs, &bif)
             .is_none(),
         "a non-leaf must be declined (None) so the interpreter runs it"
     );
