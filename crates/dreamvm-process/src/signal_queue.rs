@@ -217,6 +217,26 @@ pub enum Signal {
         by: Pid,
     },
 
+    /// An incoming demonitor request: an observer is cancelling a monitor it
+    /// holds on this process.
+    ///
+    /// When drained, the receiver removes `ref_id` from `monitors_in` (so a
+    /// later exit no longer fires a DOWN to that observer). Carries no
+    /// collectable term.
+    ///
+    /// This is the queued form of the cross-scheduler demonitor: the same-
+    /// scheduler path mutates `monitors_in` directly under `&mut`, but a
+    /// demonitor of a process homed on a *sibling* scheduler must ride the
+    /// receiver's `Inbox` (ADR 0022 decoupled delivery) so it stays in per-sender
+    /// arrival order behind the matching `Signal::Monitor` -- a split transport
+    /// could apply the demonitor before the monitor and strand a live entry.
+    ///
+    /// OTP: `erl_proc_sig_queue.h` `ERTS_SIG_Q_OP_DEMONITOR`.
+    Demonitor {
+        /// The monitor reference being cancelled.
+        ref_id: ErlRef,
+    },
+
     /// A link request: `from` is asking to establish a link.
     ///
     /// When drained, the receiver inserts `from` into its `links` set.
@@ -338,6 +358,7 @@ impl Signal {
                 ..
             }
             | Signal::Monitor { .. }
+            | Signal::Demonitor { .. }
             | Signal::Link { .. }
             | Signal::Unlink { .. }
             | Signal::UnlinkAck { .. }

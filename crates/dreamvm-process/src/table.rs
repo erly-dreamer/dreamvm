@@ -50,6 +50,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::inbox::InboxEntry;
 use crate::inbox_directory::InboxDirectory;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::ExportLookup;
@@ -59,6 +60,31 @@ use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 
 /// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
 type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
+
+/// Whether a [`CrossSchedSignal`] is a DELIVERY signal -- one that ends up in the
+/// target process's `Inbox` (as a message or a drained signal) and is therefore
+/// subject to per-sender FIFO against the target's message stream.
+///
+/// These are the signals ADR 0022 routes through the receiver's `InboxProducer`
+/// (the decoupled-delivery path). The COORDINATION signals -- `IntrospectRequest`
+/// / `IntrospectReply` / `CheckProcessCode` (act on the owning scheduler's live
+/// `Process`/table state, not a mailbox) and `MigrateRequest` / `Migrate` (the
+/// placement protocol itself), plus the `Wake` hint (the wakeup half of the
+/// split) -- are NOT mailbox-ordered and keep the per-scheduler-inbox transport.
+fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
+    matches!(
+        signal,
+        CrossSchedSignal::Send { .. }
+            | CrossSchedSignal::Exit { .. }
+            | CrossSchedSignal::Link { .. }
+            | CrossSchedSignal::Unlink { .. }
+            | CrossSchedSignal::UnlinkAck { .. }
+            | CrossSchedSignal::Monitor { .. }
+            | CrossSchedSignal::Demonitor { .. }
+            | CrossSchedSignal::MonitorDown { .. }
+            | CrossSchedSignal::GroupLeader { .. }
+    )
+}
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
@@ -2412,17 +2438,200 @@ impl ProcessTable {
         if home == outbox.home {
             return false; // self-owned: local fast path.
         }
-        // Sibling-owned: enqueue onto its inbox, then poke its wakeup so a parked
-        // sibling drains promptly. The transport is FIFO per sender, satisfying
-        // the per-sender message-order invariant. The wake must follow the send
-        // (enqueue-then-signal) so the woken sibling sees the signal already in
-        // its inbox. `wake_home` is `None` only in the R2 routing unit test,
-        // which polls the inbox directly; production (R6) always installs it.
+        // Sibling-owned. ADR 0022 splits DELIVERY from PLACEMENT. A DELIVERY
+        // signal -- one that ends up in the target's `Inbox` as a message or a
+        // drained signal (Send/Exit/Link/Unlink/UnlinkAck/Monitor/Demonitor/
+        // MonitorDown/GroupLeader) -- is decoupled: staged DIRECTLY into the
+        // receiver's migration-stable `InboxProducer` (one ordered queue -> per-
+        // sender FIFO by construction, stable across migration), then a payload-
+        // free `Wake` hint is posted to the receiver's CURRENT owning scheduler so
+        // it ingests the producer + schedules the target. A COORDINATION signal
+        // (Introspect / CheckProcessCode / Migrate) -- and the `Wake` hint itself
+        // -- acts on the scheduler/table, not a mailbox, and is unordered against
+        // the message stream, so it rides the surviving per-scheduler inbox
+        // unchanged.
+        if let Some(dir) = &self.inbox_directory
+            && is_cross_sched_delivery(&signal)
+        {
+            self.deliver_cross_sched_via_producer(outbox, dir, home, signal);
+            return true;
+        }
+        // Coordination signal (or no directory installed -- the R2 routing unit
+        // test drives the outbox without a directory): the per-scheduler inbox,
+        // drained at the owning scheduler's next slot boundary. Enqueue-then-poke
+        // so a woken sibling sees the signal already present. `wake_home` is
+        // `None` only in that R2 test, which polls the inbox directly.
         outbox.senders[home].send(signal);
         if let Some(wake) = &outbox.wake_home {
             wake(home);
         }
         true
+    }
+
+    /// Deliver a sibling-owned DELIVERY signal by the ADR-0022 decoupled path:
+    /// stage it into the receiver's migration-stable producer, then post a
+    /// payload-free [`CrossSchedSignal::Wake`] to the receiver's current owning
+    /// scheduler (`home`) so it ingests the producer + schedules the target.
+    ///
+    /// The caller has already confirmed the target is sibling-owned and the
+    /// signal is a delivery signal ([`is_cross_sched_delivery`]). The signal's
+    /// heap terms are already off-heap-detached by the transport contract (the
+    /// same one the per-scheduler-inbox path relied on -- the terms cross a
+    /// sibling thread that GCs independently), so staging them into the producer
+    /// needs no further detach.
+    fn deliver_cross_sched_via_producer(
+        &self,
+        outbox: &CrossSchedOutbox,
+        dir: &InboxDirectory,
+        home: usize,
+        signal: CrossSchedSignal,
+    ) {
+        let target = signal.target().clone();
+        let Some(producer) = dir.get(target.inner()) else {
+            // Dead target: directory absence is the liveness oracle (the directory
+            // holds every live process). A `Monitor` of a dead pid delivers an
+            // immediate `noproc` DOWN to the watcher (OTP's inline noproc DOWN);
+            // every other delivery signal to a dead pid is the OTP dead-process
+            // no-op (drop) -- matching the old drain arms, which no-op'd when
+            // `get_mut(target)` missed.
+            if let CrossSchedSignal::Monitor {
+                from,
+                mref,
+                target: watched,
+            } = signal
+            {
+                self.deliver_noproc_down(outbox, dir, from, mref, watched);
+            }
+            return;
+        };
+        match signal {
+            CrossSchedSignal::Send { msg, .. } => producer.stage_message(msg, None),
+            CrossSchedSignal::Exit {
+                from,
+                reason,
+                link_exit,
+                ..
+            } => producer.stage_signal(Signal::Exit {
+                from,
+                reason: ExitReason::from_exit_term(reason),
+                link_exit,
+                normal_kills: false,
+                trace_token: None,
+            }),
+            CrossSchedSignal::Link { from, .. } => producer.stage_signal(Signal::Link { from }),
+            CrossSchedSignal::Unlink { from, id, .. } => {
+                producer.stage_signal(Signal::Unlink { from, id })
+            }
+            CrossSchedSignal::UnlinkAck { from, id, .. } => {
+                producer.stage_signal(Signal::UnlinkAck { from, id })
+            }
+            CrossSchedSignal::Monitor { from, mref, .. } => producer.stage_signal(Signal::Monitor {
+                ref_id: mref.into_inner(),
+                by: from,
+            }),
+            CrossSchedSignal::Demonitor { mref, .. } => producer.stage_signal(Signal::Demonitor {
+                ref_id: mref.into_inner(),
+            }),
+            CrossSchedSignal::MonitorDown {
+                mref,
+                watched,
+                reason,
+                ..
+            } => producer.stage_signal(Signal::Down {
+                ref_id: mref.into_inner(),
+                pid: watched,
+                reason,
+            }),
+            CrossSchedSignal::GroupLeader { group_leader, .. } => {
+                producer.stage_signal(Signal::SetGroupLeader {
+                    new_leader: group_leader,
+                })
+            }
+            // is_cross_sched_delivery gates this arm to the delivery variants only.
+            other => unreachable!("non-delivery signal staged into a producer: {other:?}"),
+        }
+        self.post_wake(outbox, home, target);
+    }
+
+    /// Deliver an immediate `noproc` DOWN to `watcher` for a `Monitor` of a pid
+    /// that is already dead (absent from the directory). Mirrors the old drain
+    /// arm's dead-target branch, but resolves the watcher through the producer
+    /// path -- the watcher is alive (it just issued the monitor), so it is in the
+    /// directory; stage the `Signal::Down` + `Wake` its home. `noproc` is an
+    /// immediate atom (no process-local heap), so it crosses without detaching.
+    fn deliver_noproc_down(
+        &self,
+        outbox: &CrossSchedOutbox,
+        dir: &InboxDirectory,
+        watcher: Pid,
+        mref: dreamvm_term::Ref,
+        watched: Pid,
+    ) {
+        let Some(producer) = dir.get(watcher.inner()) else {
+            return; // watcher also gone: nothing to notify.
+        };
+        let noproc = Term::atom_indexed(self.atom_table().intern("noproc").expect("atom table cap"));
+        producer.stage_signal(Signal::Down {
+            ref_id: mref.into_inner(),
+            pid: watched,
+            reason: noproc,
+        });
+        let watcher_home = (outbox.home_of)(watcher.inner());
+        self.post_wake(outbox, watcher_home, watcher);
+    }
+
+    /// Post a payload-free [`CrossSchedSignal::Wake`] for `target` onto the
+    /// scheduler at `home` and poke its wakeup, so it ingests `target`'s producer
+    /// and marks it runnable. A `Wake` carries no ordering obligation, so posting
+    /// it AFTER the producer stage is sufficient (the stage is already visible);
+    /// a stale-home `Wake` is forwarded one hop by the drain's forward-on-miss
+    /// like any process-targeted signal, and can never reorder messages.
+    fn post_wake(&self, outbox: &CrossSchedOutbox, home: usize, target: Pid) {
+        outbox.senders[home].send(CrossSchedSignal::Wake { target });
+        if let Some(wake) = &outbox.wake_home {
+            wake(home);
+        }
+    }
+
+    /// Fold `pid`'s staged cross-scheduler entries into its `Inbox`, routing each
+    /// so the ADR-0022 decoupled-delivery path preserves the owning-scheduler-only
+    /// semantics the old cross-scheduler drain arms ran inline. This is the
+    /// CONSUMER end of decoupled delivery -- the owning scheduler is the single
+    /// consumer of the migration-stable producer.
+    ///
+    /// - A staged `{io_reply, Ref, Reply}` message hits the `io_reply_waiters`
+    ///   trap-slot intercept (via [`Self::send_with_token`]) instead of the
+    ///   mailbox. The intercept needs `&mut` table state (`demonitor`,
+    ///   `pending_dist_demonitors`), so it MUST run HERE on the owning scheduler,
+    ///   not at the sender's stage point -- this is why the intercept moved from
+    ///   send-time to ingest-time under ADR 0022.
+    /// - Every other message pushes in arrival order.
+    /// - Signals fold verbatim (arrival-ordered against the messages).
+    ///
+    /// Called at every point a process is about to observe its inbox (the interp
+    /// signal drain) and when a `Wake` hint schedules it. Nothing-staged is the
+    /// fast path (one relaxed atomic load in `take_staged`); at `+S 1` no producer
+    /// is ever written, so this is a no-op -- byte-identical to the pre-split path.
+    pub fn ingest(&mut self, pid: &ErlPid) {
+        let staged = match self.processes.get(pid) {
+            Some(proc) => proc.inbox.take_staged(),
+            None => return,
+        };
+        for entry in staged {
+            match entry {
+                InboxEntry::Message { term, token } => {
+                    // send_with_token runs the io_reply intercept and otherwise
+                    // pushes to the mailbox tail -- arrival order is preserved
+                    // because we route the taken buffer in its recorded order.
+                    self.send_with_token(pid, term, token.map(|boxed| *boxed));
+                }
+                InboxEntry::Signal(signal) => {
+                    if let Some(proc) = self.processes.get_mut(pid) {
+                        proc.inbox.push_signal(*signal);
+                    }
+                }
+            }
+        }
     }
 
     /// Deliver a computed introspection reply to `requester`, choosing the local
@@ -7462,6 +7671,83 @@ mod tests {
             sched_b.pending_wakeups,
             vec![receiver],
             "B must queue a wakeup for the delivered-to receiver"
+        );
+    }
+
+    /// ADR 0022 decoupled delivery (Part B.2): with an `InboxDirectory` installed,
+    /// a cross-scheduler Send STAGES directly into the receiver's producer (not
+    /// onto the owning scheduler's inbox) and posts a payload-free `Wake` hint --
+    /// FIFO-safe by construction, migration-stable.
+    #[test]
+    fn cross_scheduler_send_stages_into_producer_and_wakes_with_directory() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::new(atoms);
+
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
+
+        let receiver = sched_b.spawn(SpawnOpts::default());
+
+        // The shared producer directory: publish B's receiver so any scheduler
+        // resolves its migration-stable producer without B's &mut table.
+        let dir = Arc::new(InboxDirectory::new());
+        let receiver_producer = sched_b
+            .get(&receiver)
+            .expect("receiver on B")
+            .inbox
+            .producer();
+        dir.set(receiver.clone(), Arc::clone(&receiver_producer));
+
+        // A homes the receiver on B (index 1); install the SAME directory on A.
+        let receiver_for_resolver = receiver.clone();
+        sched_a.install_cross_sched_outbox(
+            0,
+            vec![a_tx, b_tx],
+            Box::new(
+                move |pid: &ErlPid| {
+                    if *pid == receiver_for_resolver { 1 } else { 0 }
+                },
+            ),
+        );
+        sched_a.install_inbox_directory(Arc::clone(&dir));
+
+        // Route a Send from A. With a directory installed, delivery decouples:
+        // STAGE into the receiver's producer, then a Wake hint to B (home 1).
+        let msg = Term::from(42i64);
+        let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
+            target: Pid::new(receiver.clone()),
+            msg: msg.clone(),
+        });
+        assert!(routed, "a sibling-homed send must be handled");
+
+        // B's inbox carries the Wake HINT, not the Send payload.
+        let queued = b_rx.drain();
+        assert_eq!(queued.len(), 1, "exactly one Wake hint reaches B");
+        match &queued[0] {
+            CrossSchedSignal::Wake { target } => {
+                assert_eq!(target.inner(), &receiver, "the Wake names the receiver")
+            }
+            other => panic!("expected a Wake hint, got {other:?}"),
+        }
+
+        // The message is staged, not yet in the mailbox.
+        assert_eq!(
+            sched_b.get(&receiver).expect("receiver").inbox.message_len(),
+            0,
+            "the message is staged in the producer, not yet ingested"
+        );
+
+        // B ingests the receiver's producer (what the Wake drain arm drives): the
+        // message is now in the receiver's mailbox, in arrival order.
+        sched_b.ingest(&receiver);
+        assert_eq!(
+            sched_b.get(&receiver).expect("receiver").inbox.peek_all(),
+            vec![msg],
+            "the staged message is delivered into the mailbox on ingest"
         );
     }
 

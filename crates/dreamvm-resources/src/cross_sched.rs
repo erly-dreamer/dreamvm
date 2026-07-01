@@ -179,6 +179,25 @@ pub enum CrossSchedSignal {
         /// The new group-leader pid.
         group_leader: Pid,
     },
+    /// A wakeup hint for `target` (ADR 0022 decoupled delivery): "new entries may
+    /// have been staged into `target`'s `Inbox` -- ingest and schedule it."
+    ///
+    /// This is the wakeup half of the delivery/placement split. A cross-scheduler
+    /// sender delivers by staging DIRECTLY into the receiver's migration-stable
+    /// `Arc<InboxProducer>` (ordered, FIFO-safe) and then emits this `Wake` onto
+    /// the receiver's CURRENT owning-scheduler inbox so that scheduler ingests the
+    /// producer + marks `target` runnable. UNLIKE the delivery signals this
+    /// replaced, a `Wake` carries NO payload and NO ordering obligation -- it is
+    /// idempotent ("ingest whatever is staged"), so a `Wake` that races migration,
+    /// arrives stale, or is dropped can never reorder messages; it only affects
+    /// wake latency (recovered by the next reduction-boundary ingest and by
+    /// `install_migrated` ingesting on arrival). It is therefore forwardable one
+    /// hop like any process-targeted signal, but as a coordination hint (the
+    /// per-scheduler inbox), never re-staged into a producer.
+    Wake {
+        /// The process to ingest + schedule.
+        target: Pid,
+    },
     /// An introspection request (`erlang:process_info(OtherPid, Key)` for a
     /// snapshot key) routed to the target's owning scheduler (observability
     /// O4a, ADR 0016 / `docs/design/observability-o4-introspection.md`).
@@ -562,6 +581,7 @@ impl CrossSchedSignal {
             | CrossSchedSignal::MonitorDown { target, .. }
             | CrossSchedSignal::Exit { target, .. }
             | CrossSchedSignal::GroupLeader { target, .. }
+            | CrossSchedSignal::Wake { target, .. }
             | CrossSchedSignal::IntrospectRequest { target, .. }
             | CrossSchedSignal::IntrospectReply { target, .. }
             | CrossSchedSignal::CheckProcessCode { target, .. } => target,

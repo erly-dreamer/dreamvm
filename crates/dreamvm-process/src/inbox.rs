@@ -244,6 +244,31 @@ impl Inbox {
         Arc::clone(&self.producer)
     }
 
+    /// Take this inbox's staged cross-scheduler entries (FIFO), leaving the
+    /// producer empty. The owning scheduler uses this when it must ROUTE each
+    /// staged entry rather than blindly fold it -- specifically so a staged
+    /// `{io_reply, Ref, Reply}` message can hit the `io_reply_waiters` trap-slot
+    /// intercept (which needs `&mut` table state, above this layer) instead of
+    /// landing in the mailbox. [`Inbox::ingest`] is the blind-fold counterpart for
+    /// callers with no intercept concern (the inbox unit tests). The nothing-
+    /// staged fast path returns an empty un-allocated `Vec` after one relaxed
+    /// atomic load (see [`InboxProducer::take_staged`]).
+    pub fn take_staged(&self) -> Vec<InboxEntry> {
+        self.producer.take_staged()
+    }
+
+    /// Push a single already-taken staged entry into the inner arrival-ordered
+    /// deque (message or non-high-priority signal at the tail, high-prio kill to
+    /// the preempt queue) -- the per-entry counterpart of [`Inbox::ingest`], for
+    /// the routing caller ([`Inbox::take_staged`]) that has to handle messages
+    /// specially but folds signals verbatim.
+    pub fn fold_entry(&mut self, entry: InboxEntry) {
+        match entry {
+            InboxEntry::Message { term, token } => self.push_message(term, token),
+            InboxEntry::Signal(signal) => self.push_signal(*signal),
+        }
+    }
+
     /// Fold every staged entry into the inner arrival-ordered deque, in the
     /// producer-arrival order the staging buffer recorded.
     ///

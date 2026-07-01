@@ -21186,13 +21186,14 @@ fn drain_signals(
     // migration-stable producer (one ordered queue), and the owning scheduler --
     // the single consumer -- ingests here, at the universal pre-observation hook
     // every receive scan and every reduction-boundary drain funnels through.
-    // `ingest` folds messages AND signals (the `Inbox` is unified), so this one
-    // call makes both visible in true arrival order. At `+S 1` the producer is
-    // never written, so `ingest` is a single relaxed atomic load (see
-    // `InboxProducer::take_staged`) -- byte-identical to the pre-split path.
-    if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-        proc.inbox.ingest();
-    }
+    // The table-level `ingest` folds messages AND signals (the `Inbox` is
+    // unified) in true arrival order, AND routes a staged `{io_reply, Ref, Reply}`
+    // message through the owning-scheduler `io_reply_waiters` intercept (which
+    // needs `&mut` table state, so it cannot run at the sender's stage point). At
+    // `+S 1` the producer is never written, so `ingest` is a single relaxed atomic
+    // load (see `InboxProducer::take_staged`) -- byte-identical to the pre-split
+    // path.
+    ctx.table.ingest(caller_erl_pid);
     loop {
         // Acquire the next signal to drain: a high-priority kill first (it
         // preempts and is NOT part of the arrival-ordered deque, so it carries
@@ -21437,6 +21438,19 @@ fn drain_signals(
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     let observer_erl_pid = by.inner().clone();
                     proc.monitors_in.insert(ref_id, observer_erl_pid);
+                }
+                DrainOutcome::Discard
+            }
+            Signal::Demonitor { ref_id } => {
+                // The queued (cross-scheduler) demonitor: the observer cancelled
+                // a monitor it holds on us, so drop the `monitors_in` entry -- a
+                // later exit no longer fires a DOWN to it. Drained in arrival
+                // order behind the matching `Signal::Monitor` (ADR 0022), so the
+                // establish-then-cancel pair can never reorder. Mirrors the
+                // same-scheduler direct `monitors_in.remove` (the drain-side of
+                // the old `CrossSchedSignal::Demonitor` arm).
+                if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                    proc.monitors_in.remove(&ref_id);
                 }
                 DrainOutcome::Discard
             }

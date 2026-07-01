@@ -68,6 +68,7 @@ use std::sync::Arc;
 use crate::queue::StealHandles;
 use crate::{Scheduler, SchedulerId};
 
+use dreamvm_process::inbox_directory::InboxDirectory;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, Sender as CrossSchedSender};
 use erly_symbols::Pid as ErlPid;
 
@@ -384,6 +385,14 @@ fn wire_scheduler_refs(
     // resolver maps every target pid to its home. At N=1 we install nothing
     // (no sibling to route to), so home_is_local stays the pure node check
     // and the inbox stays empty -- byte-identical to the pre-R6 scheduler.
+    // Decoupled delivery (ADR 0022): ONE shared `InboxProducer` directory across
+    // all siblings, so a sender on any scheduler resolves any receiver's
+    // migration-stable producer without `&mut` on the owning table. Installed at
+    // N>1 alongside the outbox; the delivery signals (Send/Exit/Link/Unlink/
+    // UnlinkAck/Monitor/Demonitor/MonitorDown/GroupLeader) route through it, the
+    // coordination signals keep the per-scheduler inbox. At N=1 it is never
+    // created -- byte-identical.
+    let inbox_directory = Arc::new(InboxDirectory::new());
     if scheds.len() > 1 {
         for (i, sched) in scheds.iter_mut().enumerate() {
             let senders_for_i = senders.clone();
@@ -393,6 +402,25 @@ fn wire_scheduler_refs(
                 senders_for_i,
                 Box::new(move |pid: &ErlPid| resolver(pid)),
             );
+            // Install the shared producer directory + back-fill every process
+            // ALREADY resident at wiring time. The spawn-time publish (Part A,
+            // `spawn_impl`) only covers processes spawned AFTER a directory is
+            // installed; the daemon boots its whole kernel/app tree BEFORE wiring
+            // siblings, so those predate it and MUST be published here or a
+            // cross-scheduler delivery to a pre-wiring process would find no
+            // producer and wrongly drop it as a dead pid (the directory-absence
+            // liveness oracle). Every live process is addressable (unlike the
+            // residency override, which stays minimal): a delivery can target any
+            // of them.
+            sched
+                .process_table_mut()
+                .install_inbox_directory(Arc::clone(&inbox_directory));
+            let existing_pids: Vec<ErlPid> = sched.process_table().iter_pids().collect();
+            for pid in existing_pids {
+                if let Some(proc) = sched.process_table().get(&pid) {
+                    inbox_directory.set(pid, proc.inbox.producer());
+                }
+            }
             // R6 wakeup: poke the destination sibling's inbox notify after a
             // cross-scheduler route, so a parked sibling drains the signal
             // within the same loop trip instead of waiting out its bounded

@@ -1111,6 +1111,23 @@ impl Scheduler {
                 }
             }
 
+            // The wakeup half of ADR-0022 decoupled delivery. Entries were staged
+            // DIRECTLY into `target`'s migration-stable producer by the sender;
+            // this hint says "ingest and schedule it." `ingest` folds the staged
+            // messages/signals into the inbox in arrival order and runs the
+            // io_reply intercept; then `target` is marked runnable. Idempotent and
+            // order-free: a redundant or stale `Wake` just re-ingests an (empty)
+            // producer, so it can never reorder the delivered stream. The
+            // forward-on-miss guard above already re-routed a `Wake` whose target
+            // migrated away, so here the target is resident (or a genuinely dead
+            // pid, for which `ingest` is a no-op and the wakeup harmlessly finds
+            // no process).
+            CrossSchedSignal::Wake { target } => {
+                let key = target.into_inner();
+                self.table.ingest(&key);
+                self.table.pending_wakeups.push(key);
+            }
+
             // Observability O4a (ADR 0016): a cross-process introspection
             // request. The drain does NOT answer it -- the snapshot values
             // (call_stack / pdict / ip) live in the layer-7 `ProcessImpl`,
