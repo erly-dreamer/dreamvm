@@ -336,8 +336,35 @@ exercises). This CONFIRMS the ADR-0022 point-4 direction: route EVERY delivery
 queue, and reorder is impossible by construction. Partial coverage is NOT enough --
 a single un-migrated direct-push path reintroduces the race.
 
-**Next-session plan (focused, multi-daemon).** Implement B.3 as the COMPLETE
-single-path, not per-site patches: at N>1 (directory installed) `send_with_token`
+**Update: even Link/Unlink/Exit local signal-ingest does NOT fix it.** A 6th
+experiment added ingest-before-push at the bif Link/Unlink/Exit local signal sites
+(the untested gen_server-adjacent paths) -- still 29-37/40. So ingest-before-push
+at EVERY message path (send_with_token, deliver_to_local_pid_routed) AND the
+exit/DOWN + Link/Unlink/Exit signal paths fails to close the wedge. That
+CONTRADICTS the simple "local push jumps a producer entry" model -- if that were
+the whole story, folding the producer before every local push would fix it. So the
+mechanism is subtler. Two live possibilities the next session MUST instrument to
+tell apart (do NOT patch blind further):
+  - **A reorder in a path still not covered** -- the Monitor local establishment
+    (does it push `Signal::Monitor` to the callee's inbox, or insert `monitors_in`
+    directly? if the latter it is off the ordered queue entirely), or the
+    cross-scheduler producer's OWN ordering under concurrent stagers, or a
+    message-vs-signal fold order at `ingest`.
+  - **An ingested-but-not-re-woken message** -- `staged == ingested` proves a
+    message LEAVES the producer, but NOT that the parked receiver is scheduled to
+    scan it. An `ingest` on a path that does not pair a `pending_wakeups` push (or
+    a `Waiting` process not flipped `Runnable`) would leave the message sitting in
+    the deque unread -> silent hang, indistinguishable from a reorder at the
+    workers_done level. `DBG_WAKE` (non-resident) was 0-2/run, but that only counts
+    ONE wakeup-loss mode.
+  The definitive instrument: a PER-SENDER SEQNO on the reproducer's messages (or an
+  in-VM per-pair assert) settles reorder directly; a "parked process with a
+  non-empty deque" probe at wedge time settles the wakeup mode. Build ONE of those
+  FIRST -- six blind ingest-patches have now failed, so stop guessing.
+
+**Prior next-session plan (still the likely fix once the mechanism is confirmed):**
+implement B.3 as the COMPLETE single-path, not per-site patches: at N>1 (directory
+installed) `send_with_token`
 AND every local `push_signal` site (link/unlink/monitor/exit BIFs + the
 `exit_process` cascades) stage-then-synchronously-ingest through the producer (the
 resident owning scheduler ingests in-line; the io_reply intercept already lives at
