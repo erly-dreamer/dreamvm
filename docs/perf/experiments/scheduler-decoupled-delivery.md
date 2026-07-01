@@ -64,9 +64,25 @@ S=4** (was ~50% wedge before the timer fix, ~10% before this). The B.2/B.3 "sing
 delivery path" framing turned out NOT to be what these wedges needed -- both were
 migration-completeness bugs (per-scheduler state -- a timer, a residency resolution
 -- not travelling correctly with a stolen process), which the ADR-0022 delivery-
-reorder analysis had misdiagnosed. `steal_enabled` flip to default-ON now needs only
-the full acceptance-suite validation (per the "default-flips need the full
-acceptance sweep on a clean env" discipline).
+reorder analysis had misdiagnosed. (The B.2 producer/directory infra is NOT wasted --
+the directory is now LOAD-BEARING as the authoritative live-residency map the
+delivery-loss reroute consults.)
+
+**Steal-on validation done in-sandbox (2026-07-01), all GREEN with `steal_enabled`
+flipped ON**: (1) mnesia contended-txn 48/48 at S=2 AND S=4; (2) the FULL
+`cargo test --workspace` = 632 test-blocks ok / 0 FAILED -- including the
+`dreamvm-node-substrate` conformance battery + all `dream escript` differential
+integration tests, the surface that historically caught cross-scheduler regressions.
+BUT that is NOT sufficient to flip the default: the K-A N=CPU-flip Presence regression
+(a cross-scheduler monitor-DOWN drop) was INVISIBLE to the workspace tests and caught
+ONLY by the acceptance suite's Phoenix Presence test -- which SELF-SKIPS in-sandbox
+(cluster/liveview/channels finish in ~0.02s = not real; only mnesia_dist ran for
+real here). So the `steal_enabled` default-flip STILL requires (a) the full acceptance
+suite on CI where the serving/liveview/Presence tests actually execute (the daemon is
+N=CPU via available_parallelism, so the flip DOES affect serving), and (b) Daniel's
+stewardship ratification of the R6 pull-forward (his flagged open Q). The flip itself
+is 2 lines (`steal_enabled: false -> true` in the two `dreamvm-sched` ctors); the two
+correctness fixes + this validation have de-risked everything testable in-sandbox.
 
 - **Status**: BUILD UNDERWAY. Sub-chunks 1 (Inbox split, loom-proven), 2
   (`InboxDirectory`), 3-part-A (directory population), **3-part-B.1 (consumer
