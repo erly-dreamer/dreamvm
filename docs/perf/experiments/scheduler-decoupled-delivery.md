@@ -249,28 +249,46 @@ OFF (the v0.6 bridge holds; no regression). Findings from the debugging pass
   posting the `Wake` to that home. Confirmed via a "Wake non-resident" probe:
   eliminated the spawn-window drops -- but the reproducer STILL wedges.
 
-- **Dual-delivery-path reorder (ROOT of the residual wedge, NOT yet fixed).** Two
-  delivery paths with different visibility timing coexist: a SAME-scheduler send
-  direct-pushes into the inbox deque (`send_with_token`), a CROSS-scheduler send
-  stages into the producer (folded later at `ingest`). When a sender MIGRATES onto
-  the target's scheduler mid-stream, its newer message takes the direct-push path
-  while its OWN earlier message still sits un-ingested in the producer -- the next
-  `ingest` folds the earlier one BEHIND the newer, reordering that sender's stream
-  and corrupting the `mnesia_locker`/`mnesia_tm` handshake (hence the total wedge).
-  A partial mitigation (ingest the producer before each local push) was tried and
-  did NOT fully close it -- signals have the same dual-path hazard, and there are
-  likely further migration-handoff windows. **The real fix is the ADR-0022
-  "single delivery point" in full: at N>1 route EVERY send (same-scheduler too)
-  through the producer, so there is ONE ordered queue with one visibility point
-  and no direct-push path to race.** That is a larger change (the local hot path
-  moves to stage+ingest at N>1; the io_reply intercept + wakeup already handle it)
-  and is the clearly-scoped next increment -- **B.3: unify local delivery through
-  the producer at N>1**, then re-run the steal-on gate.
+- **Dual-delivery-path reorder (ROOT of the residual wedge -- my reroute violates
+  the ADR's core invariant).** ADR 0022's guarantee is ONE ordered queue, ONE
+  consumer. My B.2 implementation kept TWO paths: a SAME-scheduler send direct-
+  pushes into the inbox deque (`send_with_token` / local `push_signal`), a CROSS-
+  scheduler send stages into the producer (folded later at `ingest`). When a sender
+  MIGRATES onto the target's scheduler mid-stream, its newer delivery takes the
+  direct-push path while its OWN earlier delivery still sits un-ingested in the
+  producer -- the next `ingest` folds the earlier one BEHIND the newer, reordering
+  that sender's stream and corrupting the `mnesia_locker`/`mnesia_tm` handshake
+  (hence the total wedge). Two partial mitigations were tried on the branch and
+  REVERTED (unproven on a hot path): (a) ingest-before-local-push in
+  `deliver_to_local_pid_routed`, then (b) the same folded into `send_with_token`
+  itself (with a `deliver_or_intercept` extraction to break the ingest recursion).
+  Neither closed the wedge (still 27-40/40), because the SIGNAL path has the exact
+  same dual-path hazard (gen_server:call's monitor/DOWN + the reply) and there are
+  many local `push_signal` sites -- so patching per-site is fragile.
+
+- **The real fix is the ADR-0022 "single delivery point" in full -- B.3.** At N>1
+  route EVERY delivery, message AND signal, same-scheduler too, through the
+  receiver's producer, so there is exactly ONE ordered queue with one visibility
+  point (`ingest`) and NO direct-push path to race. Concretely: when a directory
+  is installed, `deliver_to_local_pid_routed` and the local signal-delivery sites
+  stage into the producer + wake (local wake is a `pending_wakeups` push, not a
+  cross-sched `Wake`) instead of direct-pushing; the resident target ingests at its
+  next `drain_signals` / when scheduled. Design points to settle: (1) SELF-send +
+  synchronous internal patterns need the message visible at the next receive --
+  `drain_signals` already ingests before every scan, so a self-send stages then is
+  seen at the receive (verify no code reads the mailbox between a local send and
+  the receive without an intervening ingest); (2) the io_reply intercept already
+  moved to ingest-time, so a local io_reply staging is fine; (3) N=1 stays direct-
+  push (no directory) -- byte-identical; (4) the same-scheduler local-wake must
+  flip `Waiting -> Runnable` (it already does via `pending_wakeups` +
+  `drain_table_signal_wakeups`). This is a substantial, hot-path rework with broad
+  blast radius -- a dedicated multi-daemon debugging session (each fix re-runs the
+  reproducer at S=2 AND S=4 on a quiet host), NOT a tail-of-session patch.
 
 This is a focused multi-daemon debugging lane: the residual races only surface
-under live migration on a quiet host, and each fix needs a re-run of the
-reproducer at S=2 AND S=4. The parked partial-fix ideas (ingest-before-local-push,
-a migration-arrival ingest backstop) are recorded here, not in code.
+under live migration on a quiet host. The parked partial-fix ideas (ingest-before-
+local-push, folded into `send_with_token`) are recorded here, not in code -- the
+full single-delivery-point rework supersedes them.
 
 ## Attribution target
 
