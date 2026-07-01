@@ -142,13 +142,16 @@ What is deferred, concretely:
   reductions without a process pointer. Wiring a `cost`-returning dispatch path
   is part of the same sub-project.
 
-Classification (v0.7, with the JIT): the backward-branch case (a JIT'd function
-with a backward conditional branch can spin without ever yielding, because the
-loop never decrements reductions) is a **correctness issue** even at Tier 1 --
-not just a fairness concern -- once non-leaf functions are JIT'd. Leaf functions
-that return fast are not a concern; but any function with a loop body must
-decrement and check the reduction budget. This wiring lands as part of the K3
-reduction-accounting sub-project, sequenced so the interpreter, BIF, and JIT
+Classification (v0.7, with the JIT): **not owed by the CURRENT JIT.** `Jump` is
+an unsupported opcode, so every JIT-compiled function is loop-free BY
+CONSTRUCTION -- it has no backward branch, terminates in bounded steps, and the
+caller's interpreter reduction charge keeps the scheduler fair. The
+backward-branch spin (a JIT'd loop body running without yielding) therefore
+CANNOT occur today; it becomes a real **correctness** item only when S3
+introduces non-leaf / looping / suspendable JIT bodies -- at which point any
+function with a loop body must decrement and check the reduction budget. This
+wiring lands as part of the K3 reduction-accounting sub-project, sequenced so the
+interpreter, BIF, and JIT
 tiers charge reductions consistently.
 
 ## Out of scope
@@ -346,63 +349,56 @@ The readiness-frontier work below is what makes the JIT a viable execution
 path the day a chunk lands.
 
 The JIT's readiness frontier -- the work that makes it a *viable*
-execution path -- is, in order:
+execution path. **Steps 1, 2, and 6 LANDED 2026-06-30 (`perf/jit-tier2`);
+3 and 4 were superseded by what the build learned; 5 (S3) is now THE
+keystone.** The detailed per-step ledger + the live A/B verdict live in
+`docs/perf/experiments/jit-tier2.md`.
 
-1. **Widen the leaf-function opcode set (in progress).** This is where the
-   single-operand type-test cohort (`IsPid`/`IsList`/`IsNil`/
-   `IsNonemptyList`/`IsTuple`/`IsMap`/`IsFloat`/`IsNumber`/`IsBinary`)
-   landed: it removed nine whole-function deopt triggers, each lowered via
-   a predicate shim that mirrors the interpreter guard exactly. Remaining
-   cheap, scheduler-independent cohorts of the same shape:
-   `IsReference`, `IsPort`, `IsFunction`, `IsBitstring`, `IsBoolean`
-   (single `ReprView`/`Term::is_*` predicate, `{fail, src}` shape) and the
-   two-operand `IsTaggedTuple` / `TestArity` / `SelectTupleArity` (need a
-   tuple-arity + element read shim). Each is one shim + one codegen arm +
-   one equivalence test. **None require scheduler wiring.**
-2. **Data-access opcodes** (`GetTupleElement`, `GetHd`, `GetTl`,
-   `GetList`, `PutList`, `PutTuple`). These need allocation shims
-   (cons/tuple construction touches the process heap) and a boxed-term
-   read shim. The allocation shims are the first place the JIT must
-   interact with the GC/arena -- the GC-safepoint design (per-basic-block
-   stack maps, currently a documented decision but **not emitted**) has to
-   become real here, because a JIT'd `PutList` can trigger a collection.
-   This is the boundary between "leaf arithmetic/guards" and "real BEAM
-   function bodies."
-3. **GC safepoints (currently a decision, not an implementation).** The
-   per-basic-block stack-map decision (lib.rs, "Stack-map granularity")
-   is recorded but the compiler emits **no** stack maps today. Before any
-   JIT'd code that allocates can be GC-correct, Cranelift's `stack_map`
-   support must be wired and the rootset (live X/Y slots at each
-   safepoint) handed to the collector. This is a prerequisite for step 2
-   and for any non-leaf JIT, and it is the single largest correctness gap
-   between "compiles some opcodes" and "can run a real hot function."
-4. **Reduction accounting (correctness, IN not CONTINGENT).** Already
-   documented above as a deferred gap: the JIT decrements no `fcalls` and
-   charges no per-BIF cost, so a JIT'd function with a backward branch can
-   spin without yielding. This is a **correctness** item the moment any
-   looping (non-leaf) function is JIT'd. Must land with step 5.
-5. **Inter-function calls (`Call`/`CallOnly`/`CallExt`/`CallExtOnly`).**
-   The structural cliff: this is what lets a function past the leaf
-   boundary, and it is the FIRST increment that requires the
-   scheduler/hot-loop integration point. Needs (a) a JIT->JIT call ABI
-   threading `JitFrame`, (b) a JIT->interpreter trampoline for callees
-   that did not compile, (c) the `call_stack` field in `ShimCtx` (reserved
-   today) made live, and (d) yield-safe suspension points so a JIT'd call
-   chain can be preempted (`JitFrame::fcalls` + the `Yielded` machinery
-   the interpreter already has -- see backlog "Mid-run preemption (JIT
-   only)"). **This is the scheduler-integration milestone and must not be
-   attempted as a single pass.**
-6. **Scheduler hot-loop integration.** The JIT is standalone today: no
-   `dreamvm_jit` reference exists in interp or sched. Wiring is: a hotness
-   counter per `{module, function, arity}` that, past a threshold, routes a
-   call through `run_or_interpret` instead of `call_function`; a tiering
-   policy (compile-on-Nth-call); and the `unsafe-jit` feature enabled in a
-   build that carries criterion evidence of >=20% on a realistic workload
-   per ADR 0009. Until step 5 lands, this only ever runs leaf functions,
-   so its standalone-ness is not currently blocking anything.
-7. **Tier 2 (type specialisation + `dreamvm-types`).** Only if the trigger
-   above fires after all interpreter dispatch levers are exhausted. Not on
-   the v0.6 critical path.
+1. **Widen the leaf-function opcode set -- DONE.** The single-operand
+   type-test cohort (`IsPid`/`IsList`/`IsNil`/`IsNonemptyList`/`IsTuple`/
+   `IsMap`/`IsFloat`/`IsNumber`/`IsBinary`/`IsReference`/`IsPort`/
+   `IsFunction`/`IsBitstring`/`IsBoolean`), the two-operand
+   `IsTaggedTuple`/`IsFunction2`/`TestArity`/`SelectTupleArity`, and the
+   native-record guards all lowered, each a shim mirroring the interp guard
+   + a real-`.beam` differential.
+2. **Data-access opcodes -- DONE.** `GetTupleElement`/`GetHd`/`GetTl`/
+   `PutList`/`PutTuple` + the full map-op family
+   (`GetMapElements`/`PutMapAssoc`/`PutMapExact`/`HasMapFields`).
+3. **GC safepoints -- SUPERSEDED (not needed for leaves).** The S1b build
+   proved a JIT'd leaf allocates into the SAME slot-collected arena the
+   interpreter uses and returns BEFORE the next slot-boundary GC, so its
+   result is a normal root the next slot -- no per-basic-block stack maps.
+   DREAM's GC is slot-boundary only, never mid-instruction. Stack maps only
+   become relevant for step 5 (non-leaf / suspendable JIT bodies that are
+   live across a collection).
+4. **Reduction accounting -- NOT OWED (for leaves).** `Jump` is unsupported,
+   so every JIT-compiled leaf is loop-free by construction -> bounded steps
+   -> the caller's interpreter reduction charge keeps the scheduler fair
+   without per-shim `fcalls` accounting. Becomes a real item only when step
+   5 introduces looping / suspendable JIT bodies.
+5. **Inter-function calls (`Call`/`CallOnly`/`CallExt`/`CallExtOnly`) -- S3,
+   THE KEYSTONE, remaining.** The structural cliff. The live-path A/B
+   (step 6) proved that JIT'ing leaves one-call-at-a-time through the
+   re-entrant seam is a NET LOSS (~2.4x slower; per-call re-entry overhead
+   is the ceiling). The win requires compiling a hot function AND its leaf
+   callees into ONE native body so frame setup is paid once per hot region.
+   Needs (a) a JIT->JIT call ABI threading `JitFrame`, (b) a JIT->interp
+   trampoline for callees that did not compile, (c) the `call_stack` field
+   in `ShimCtx` made live, (d) yield-safe suspension. **Must not be
+   attempted as a single pass; it is the multi-session structural core of
+   the v0.7 JIT program.**
+6. **Scheduler hot-loop integration -- DONE (S7), but NOT the win.** The JIT
+   is NO LONGER standalone: `dreamvm-jit-cranelift` registers a
+   `LeafJitHook` at VM boot (behind `unsafe-jit`), a per-`{module,function,
+   arity}` hotness counter compiles on the Nth call, and `op_call`/
+   `op_call_only`/`op_call_ext` route local/tail/cross-module leaf calls
+   through it (frame-reuse over the caller's x_regs). BUT the live-path A/B
+   verdict (see step 5) means `unsafe-jit` stays OUT of CI -- the ADR-0009
+   >=20% gate is not clearable on the live seam until S3 delivers.
+7. **Tier 2 (type specialisation + `dreamvm-types`) -- v0.7, gated on S3.**
+   `dreamvm-types` still has no live consumer; S4 is its first, and it only
+   pays off once S3 amortizes the per-call re-entry (specializing a leaf's
+   ALU op does not move the needle while re-entry dominates).
 
 **Honest bottom line for the next agent:** steps 1-2 are real,
 self-contained increments that widen the JIT cheaply and are fully
