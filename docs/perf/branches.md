@@ -45,8 +45,17 @@ branch is noise):
 
 - **`perf/jit-tier2` (the JIT S3 program).** S3a inter-function inlining (correct,
   a measured null on its own) + a per-thread `execute_jit` scratch-reuse that
-  FLIPPED that null past ADR-0009's 20% at realistic K (K=4 27% / K=8 48% faster,
-  region-vs-interp) = the shipped JIT dispatch win. Plus the check-layers fix
+  FLIPPED that null past ADR-0009's 20% = the shipped JIT dispatch win. The truer
+  measure (budget-bump A/B swept by HEAD SIZE): the JIT is **1.6-3.7x faster than
+  interp at REALISTIC head sizes** (M=256 ops = 3.7x); the tiny-head "20% at K>=4"
+  badly undersold it (those were drowned in a ~40us call_function process-setup
+  floor + trivial leaves). Policy DEBT MARKER (documented, fast-follow): the shipped
+  ">=2x -> native-call" rule is runtime-suboptimal -- inline beats native-call ~10%
+  at every realistic size (i-cache holds even a 320KB inlined body in a tight loop),
+  so the corrected policy is INLINE-when-it-fits + native ONLY as the over-budget/
+  recursion code-size safety valve, coupled with a raised default `S3_INLINE_BUDGET`
+  (needs its own measurement on a multi-hot-function workload, not the microbench).
+  Plus the check-layers fix
   (leaf-JIT factory wired at the `dreamvm-cli` composition root, not the `dreamvm`
   L7 crate). S3d (native JIT->JIT call) built + correct but a measured NULL --
   root cause: a ~40us `call_function` process-setup floor confounded the seam
