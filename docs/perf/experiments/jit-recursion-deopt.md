@@ -132,6 +132,23 @@ is the proof that the shortcut cannot be made both sound and fair. The attempt
 is preserved so the real effort starts from working codegen + Y-reg support + a
 precisely-located constraint, not a blank page.
 
+### Why even the "suppress JIT during the re-run" fix fails (code-grounded)
+
+Tracing the interpreter's `op_call` hook integration (`dreamvm-interp/src/lib.rs`
+~11914) closes the argument. `LeafJitOutcome::Ran(result)` does
+`x_regs[0] = result?; ip += 1` -- so if the deopt re-run's `call_function`
+YIELDS, the `Yielded` propagates and re-dispatch re-enters `op_call` at THIS
+call's args, restarting the recursion from scratch (the partial native
+computation is gone) -> a deep recursion never makes progress. The only other
+option is `call_function` driving the ENTIRE deep recursion to completion
+synchronously with no yield -> it monopolizes the scheduler thread (a single
+`fib(40)` would block every other process on that scheduler for 100M+ calls).
+
+So the deopt-RE-RUN model has NO sound-and-fair form for recursion: yield loses
+progress, no-yield monopolizes. Suspend-and-resume (this side-table) is not one
+option among several -- it is the ONLY correct design. That is the complete,
+code-grounded justification for the S3c/S6 effort below.
+
 ## Foundation landed: the deopt backstop (2026-07-01)
 
 The first building block is in place: a **deopt backstop** in the live hook
