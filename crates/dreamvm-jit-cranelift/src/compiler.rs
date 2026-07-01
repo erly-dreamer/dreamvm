@@ -121,6 +121,10 @@ pub struct CompiledFunction {
     /// The native code entry point.
     /// Signature: `extern "C" fn(*mut JitFrame, *const ShimCtx) -> i64`
     pub code_ptr: *const u8,
+    /// The Cranelift `FuncId` of this function within the compiler's shared
+    /// `JITModule`. Stable for the module's lifetime, so a later-compiled head
+    /// can emit a native call to this function via `declare_func_in_func` (S3d).
+    pub func_id: FuncId,
     /// Name of the compiled function.
     pub name: AtomIndex,
     /// Arity of the compiled function.
@@ -131,6 +135,11 @@ pub struct CompiledFunction {
     pub _pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
     /// `put_tuple` element-encoding slices kept alive for the compiled code.
     pub _pinned_encodings: Vec<Box<Vec<u64>>>,
+    /// S3d native-call callees compiled as part of THIS function's region tree,
+    /// owned here purely to keep their pinned literals alive for as long as this
+    /// function's native code (which calls into them by `FuncId`) can run. Their
+    /// executable code lives in the shared `JITModule`, not here.
+    pub _native_callees: Vec<CompiledFunction>,
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
@@ -654,11 +663,13 @@ fn compile_one(
 
     Ok(CompiledFunction {
         code_ptr,
+        func_id,
         name: func_ir.name.clone(),
         arity: func_ir.arity,
         _pinned_literals: state.pinned_literals,
         _pinned_cases: state.pinned_cases,
         _pinned_encodings: state.pinned_encodings,
+        _native_callees: Vec::new(),
     })
 }
 
@@ -3042,6 +3053,142 @@ mod tests {
             cache_key(&m_idx, &idx_foo, 1),
             cache_key(&m_idx, &idx_bar, 1),
             "different atoms must produce different cache keys"
+        );
+    }
+
+    /// S3d TRANSITIVE PURITY GATE (the ratified soundness invariant): a region
+    /// only forms if EVERY function in the native-call/inline tree is pure
+    /// (JIT-able Tier-1 ops only). An impure op ANYWHERE -- even two callees deep
+    /// -- must reject the whole region so it stays interpreter-only, because
+    /// S3d's deopt re-run-from-outermost would re-execute (re-send / re-mutate)
+    /// an impure op. `region_inlinable` is the gate; with an unbounded budget it
+    /// is also the S3d "native-callable" check, so this pins that the recursive
+    /// `unsupported_name` walk catches a `Send` buried in a transitive callee.
+    #[test]
+    fn region_gate_rejects_a_transitively_impure_callee() {
+        use dreamvm_ir::LabelOffsets;
+
+        let atom = |s: &str| AtomIndex::pack(s.parse::<erly_symbols::Atom>().expect("atom"), 1, 0);
+        let m = atom("puretree");
+        let head = atom("head");
+        let mid = atom("mid");
+        let bad = atom("bad");
+
+        // head/0 -> Call mid/0 -> Call bad/0 -> Send (impure, two levels deep).
+        let instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: m.clone(),
+                function: head.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 2 }, // head entry
+            Instruction::Call {
+                arity: 0,
+                label: Label(4),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 3 },
+            Instruction::FuncInfo {
+                module: m.clone(),
+                function: mid.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 4 }, // mid entry
+            Instruction::Call {
+                arity: 0,
+                label: Label(6),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 5 },
+            Instruction::FuncInfo {
+                module: m.clone(),
+                function: bad.clone(),
+                arity: 0,
+            },
+            Instruction::Label { n: 6 }, // bad entry
+            Instruction::Send,           // <-- the impure op the gate must catch
+            Instruction::Return,
+        ];
+        let mut offsets = LabelOffsets::new();
+        for (i, ins) in instrs.iter().enumerate() {
+            if let Instruction::Label { n } = ins {
+                offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            m,
+            vec![
+                FunctionIr {
+                    name: head.clone(),
+                    arity: 0,
+                    entry: Label(2),
+                },
+                FunctionIr {
+                    name: mid,
+                    arity: 0,
+                    entry: Label(4),
+                },
+                FunctionIr {
+                    name: bad,
+                    arity: 0,
+                    entry: Label(6),
+                },
+            ],
+            instrs,
+            offsets,
+        );
+
+        let label_map: HashMap<u32, &FunctionIr> =
+            module.functions.iter().map(|f| (f.entry.0, f)).collect();
+        let head_ir = &module.functions[0];
+        let (s, e) = function_instruction_range(&module, head_ir);
+        let mut stack = vec![(head_ir.name.clone(), head_ir.arity)];
+        // Unbounded budget == the S3d "native-callable" check (a native callee
+        // may be any size, but must be pure + acyclic transitively).
+        let mut budget = usize::MAX;
+        let res = region_inlinable(
+            &module,
+            &label_map,
+            &module.instructions[s..e],
+            &mut stack,
+            &mut budget,
+        );
+        assert_eq!(
+            res,
+            Err("Send"),
+            "a Send two callees deep must reject the WHOLE region (transitive purity)"
+        );
+
+        // Sanity: the SAME tree without the impure op forms cleanly (proves the
+        // rejection is caused by the impurity, not a structural walk bug).
+        let mut instrs_ok = module.instructions.clone();
+        // Replace the `Send` (index of bad's entry + 1) with a no-op Line.
+        let bad_send_ip = *module.label_offsets.get(&Label(6)).expect("bad entry") + 1;
+        assert!(matches!(instrs_ok[bad_send_ip], Instruction::Send));
+        instrs_ok[bad_send_ip] = Instruction::Line { index: 0 };
+        let module_ok = DreamModule::with_defaults(
+            module.name.clone(),
+            module.functions.clone(),
+            instrs_ok,
+            module.label_offsets.clone(),
+        );
+        let label_map_ok: HashMap<u32, &FunctionIr> =
+            module_ok.functions.iter().map(|f| (f.entry.0, f)).collect();
+        let head_ok = &module_ok.functions[0];
+        let (s2, e2) = function_instruction_range(&module_ok, head_ok);
+        let mut stack2 = vec![(head_ok.name.clone(), head_ok.arity)];
+        let mut budget2 = usize::MAX;
+        assert_eq!(
+            region_inlinable(
+                &module_ok,
+                &label_map_ok,
+                &module_ok.instructions[s2..e2],
+                &mut stack2,
+                &mut budget2,
+            ),
+            Ok(()),
+            "the impurity-free tree must form (the gate rejects impurity, not structure)"
         );
     }
 }
