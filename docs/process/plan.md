@@ -73,14 +73,24 @@ current state is:
   (up from S3b's shim-based ~28%). 47/47 jit differential + 634/0 workspace green.
   `perf/jit-tier2-core` merged + deleted -- NO unmerged perf branches now.
   `experiments/jit-tier2.md` "Increment 1".
-- **NEXT: the remaining v0.7 perf work.** #32 R6 serving half (socket-resource
-  migration, `experiments/scheduler-socket-pin.md`); #31 R6 steal cadence (+S8
-  regression -- root-cause needs a profiling env the box lacks, but the
-  REBALANCE_INTERVAL + spawn-placement wall-clock A/Bs are runnable;
-  `investigate-later.md`); #33 S3b increments 2+ (mutual/general recursion via the
-  S3d native-call stack, loop-carried Y, iter_cost parity); Tier-2 increments 2+
-  (comparison guards, in-range `Mul`, the cross-op unboxed lattice across the S3b
-  backedge). See `docs/perf/branches.md` + `status.md` + tasks #31/#32/#33.
+- **R6 SERVING HALF: the socket-pin relax LANDED + MERGED (task #32 done).**
+  `holds_scheduler_bound_io` now pins ONLY port owners (OTP `ERTS_RUNQ_BOUND_FLAG`);
+  the inet/UDP/TLS arms are gone, so connection handlers redistribute across
+  schedulers -- the enabler for per-connection serving to scale off the acceptor.
+  Sound because the shared tokio runtime + residency-filtered delivery make the
+  socket FOLLOW the process (the `TrapWaiting` residual stays pinned via
+  `is_migratable`). VALIDATED with the relax active: serving acceptance (cluster
+  11/11, liveview_deep_wire 9/9, channels, liveview_wire, phoenix_features) +
+  conformance + migration battery + workspace 632/0. The +S{8,16,32} serving-
+  scaling CURVE measurement + steps 3-4 (spawn-placement, accept-side distribution)
+  need a serving-load rig this box lacks -- follow-on (`scheduler-socket-pin.md`).
+- **REMAINING v0.7 perf work.** #31 R6 steal cadence (+S8 compute regression --
+  root-cause needs a profiling env the box lacks; the wall-clock A/Bs need a CLEAN
+  env, so DEFERRED to a fresh/CI session, `investigate-later.md`); #33 S3b
+  increments 2+ (mutual/general recursion via the S3d native-call stack,
+  loop-carried Y, iter_cost parity); Tier-2 increments 2+ (comparison guards,
+  in-range `Mul`, the cross-op unboxed lattice across the S3b backedge). See
+  `docs/perf/branches.md` + `status.md` + tasks #31/#33.
 
 ---
 
