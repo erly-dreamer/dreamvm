@@ -243,15 +243,22 @@ impl Default for JitCache {
 /// The Cranelift-backed JIT compiler.
 pub struct JitCompiler {
     jit_module: JITModule,
+    /// The BIF table, held for COMPILE-TIME classification only (Tier-2): the
+    /// `GcBif2`/`GcBif1` lowering consults `BifTable::int_fast_op` to decide
+    /// whether a BIF has an inline small-integer form worth specialising. `BifRef`
+    /// indices are inventory-deterministic, so this table's classification matches
+    /// the runtime table's. Execution still threads the process's own BIF table
+    /// through `ShimCtx`; this one is never called on the hot path.
+    bif_table: Arc<BifTable>,
 }
 
 impl JitCompiler {
     /// Create a new `JitCompiler`.
     ///
-    /// The `_bif_table` parameter is accepted for API consistency with
-    /// `run_or_interpret` but is not stored; the BIF table is threaded per-call
-    /// through `ShimCtx` at execution time.
-    pub fn new(_bif_table: Arc<BifTable>) -> Result<Self, JitError> {
+    /// `bif_table` is held for compile-time `int_fast_op` classification (Tier-2
+    /// integer specialisation); execution threads the process's own table through
+    /// `ShimCtx`.
+    pub fn new(bif_table: Arc<BifTable>) -> Result<Self, JitError> {
         let mut jit_builder = JITBuilder::new(cranelift_module::default_libcall_names())?;
 
         // Register all shim symbols.
@@ -306,7 +313,10 @@ impl JitCompiler {
         jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
-        Ok(Self { jit_module })
+        Ok(Self {
+            jit_module,
+            bif_table,
+        })
     }
 
     /// Compile one function by name from `module`.
@@ -355,8 +365,14 @@ impl JitCompiler {
             owned_callees.push(compiled);
         }
 
-        let mut compiled =
-            compile_one(&mut self.jit_module, module, &func_ir, instrs, &native_map)?;
+        let mut compiled = compile_one(
+            &mut self.jit_module,
+            module,
+            &func_ir,
+            instrs,
+            &native_map,
+            self.bif_table.as_ref(),
+        )?;
         compiled._native_callees = owned_callees;
         Ok(compiled)
     }
@@ -592,6 +608,7 @@ fn compile_one(
     func_ir: &FunctionIr,
     instrs: &[Instruction],
     native_map: &HashMap<u32, FuncId>,
+    bif_table: &BifTable,
 ) -> Result<CompiledFunction, JitError> {
     // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
     // resolves a local `Call { label }` to the callee IR through this so the
@@ -748,6 +765,7 @@ fn compile_one(
         &mut next_inst_id,
         &mut bif_scratch_count,
         self_loop,
+        bif_table,
     )?;
 
     // Deopt block.
@@ -799,6 +817,10 @@ fn compile_one(
 /// `inst_id` namespaces this instance's label blocks; `next_inst_id` hands each
 /// splice a fresh id. See
 /// `docs/perf/experiments/jit-s3-inter-function-inlining.md`.
+// `bif_table` is threaded to the `GcBif2`/`Bif2` arms so the Tier-2 fixnum
+// fast-path can classify a BIF via `BifTable::int_fast_op` at compile time; the
+// consumer lands with the fast-path codegen (see `docs/perf/experiments/jit-tier2.md`).
+#[allow(clippy::only_used_in_recursion)]
 #[allow(clippy::too_many_lines)]
 fn emit_instrs(
     builder: &mut FunctionBuilder<'_>,
@@ -818,6 +840,7 @@ fn emit_instrs(
     next_inst_id: &mut u32,
     bif_scratch_count: &mut usize,
     self_loop: SelfLoop,
+    bif_table: &BifTable,
 ) -> Result<(), JitError> {
     // Create this instance's label-target blocks up front so forward branches
     // (fail labels, select dispatch) resolve. Namespaced by `inst_id` so a
@@ -1885,6 +1908,7 @@ fn emit_instrs(
                                 next_inst_id,
                                 bif_scratch_count,
                                 self_loop,
+                                bif_table,
                             )?;
                             builder.switch_to_block(cont_block);
                             builder.seal_block(cont_block);

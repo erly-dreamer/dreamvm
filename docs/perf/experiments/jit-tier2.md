@@ -26,6 +26,61 @@
   JIT-compiled leaf is loop-free by construction -> bounded steps -> the caller's
   interp reduction charge keeps the scheduler fair without per-shim accounting.
 
+## Increment 1 (2026-07-01): fixnum arithmetic specialization -- FOUNDATION LANDED, codegen next
+
+Post-S3a/S3b the JIT forms real regions (loop-free leaves via S3a, self-tail LOOPS
+via S3b), and S3d proved the remaining wall is the per-op SHIM: every arithmetic /
+comparison op in a region is an `extern "C"` call over boxed `Term`s (BIF dispatch +
+>= 3 clones). Tier-2 increment 1 ports the interpreter's existing small-integer fast
+path (`op_gc_bif2` -> `BifTable::int_fast_op` -> `IntFastOp::eval`) into Cranelift IR:
+a `GcBif2` whose BIF is an integer fast-op, with both operands fixnums at runtime,
+becomes a native guard + `iadd`/`isub` instead of a `shim_bif2` call.
+
+**Design (validated, from a Plan-agent investigation this session):**
+- **Fixnum representation** (`dreamvm-term`): tag = low 3 bits; a fixnum is
+  `w & 0b111 == 0b010`; value = `(w as i64) >> 3` (arithmetic); box = `Term::int(n)`
+  (fixnum for the i61 range `[-2^60, 2^60-1]`, else a heap bignum). Exposed this
+  session as the public `dreamvm_term::fixnum` module (SMALL_TAG / TAG_MASK /
+  TAG_SHIFT / FIXNUM_MIN / FIXNUM_MAX) so the JIT never hardcodes the layout.
+- **Recognition**: `BifTable::int_fast_op(bif) -> Option<IntFastOp>` classifies
+  `Add`/`Sub`/`Mul`/`Lt`/`Ge`/... at COMPILE time (BifRef indices are inventory-
+  deterministic). The `bif_table` is now threaded into `compile_one`/`emit_instrs`
+  (was ignored by `JitCompiler::new`).
+- **The Add/Sub fast path** (the recommended first landing; Mul/Div/Rem stay
+  shim-based -- Mul overflows i64): load both operand words from the X slab
+  (`materialize_two` already puts them in X, spilling literals), guard both are
+  fixnums (`band 7`, `icmp eq 2`) -> on either miss DEOPT to the whole-region block
+  (NOT the guard fail-label -- a specialization miss is not a BEAM guard failure),
+  extract (`sshr 3`), native `iadd`/`isub` (two i61 values can't overflow i64, so the
+  sum is exact), then a small drop-safe store shim `x_write(dst, Term::int(r))` --
+  `Term::int` boxes fixnum-or-bignum EXACTLY like `IntFastOp::eval`, so overflow
+  needs no separate handling. This replaces the `shim_bif2` dispatch with one cheap
+  store shim; comparisons (`IsLt`/`IsGe`) can get the same guard + `icmp` + `brif`
+  with no store (a cheap add).
+- **GC-safety**: an unboxed fixnum is never a heap pointer and lives only between
+  guard and re-box within one op (no allocation/safepoint between), so the X slab is
+  coherent at every op boundary -- increment 1 is GC-safe by construction, and the
+  loop-carried values stay boxed-in-X at the S3b backedge so yield/resume is
+  unaffected. (The cross-op unboxed lattice -- keeping the accumulator unboxed ACROSS
+  the backedge -- is increment (B): it must flush to X before `JITFRAME_YIELD` and is
+  deferred precisely because of that.)
+
+**Foundation landed this session (compiles clean, default + unsafe-jit, clippy green):**
+`bif_table` stored + threaded to `compile_one`/`emit_instrs`; public
+`dreamvm_term::fixnum` surface. **Remaining codegen** (next, fresh budget): the
+drop-safe store shim (fn + registration boilerplate); the fixnum guard/extract
+emission; the `GcBif2` Add/Sub fast-path branch; tests (the `gc_stress` self-tail
+loop still matches interp -- the equivalence harness is the correctness net; plus a
+loop that OVERFLOWS i61 into bignum to prove the `Term::int` boxing path; plus a JIT-
+vs-`IntFastOp::eval` edge-vector parity test); and the `arith_jit` bench extended
+with a count-loop slope to measure the win over the current ~28% (S3b) shim-based loop.
+
+**Risks flagged (heed on implementation):** (1) range must be i61 not i64 -- handled
+by delegating the boxing to `Term::int`; (2) the store MUST be drop-safe (a bare
+store leaks a boxed previous occupant) -- use the store shim; (3) deopt to the region
+block, not the guard fail-label; (4) exclude `Mul` (i64 overflow) from the first
+landing.
+
 ## Current state
 
 Tier 1 (`crates/dreamvm-jit-cranelift`, doc `dreamvm-jit-cranelift.md:19-58`):

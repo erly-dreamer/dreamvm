@@ -102,7 +102,7 @@ pub(crate) const TAG_BOXED: u64 = 0b000;
 /// `0b001` -- a pointer to a heap [`ConsCell`].
 pub(crate) const TAG_CONS: u64 = 0b001;
 /// `0b010` -- a small integer; bits `[63:3]` are a sign-extended `i61`.
-const TAG_SMALL: u64 = 0b010;
+pub(crate) const TAG_SMALL: u64 = 0b010;
 /// `0b110` -- a special immediate; bits `[5:3]` select the subtag.
 const TAG_SPECIAL: u64 = 0b110;
 
@@ -120,8 +120,8 @@ pub(crate) const NIL_WORD: u64 = (SPECIAL_NIL << SPECIAL_SUBTAG_SHIFT) | TAG_SPE
 pub(crate) const NON_VALUE_WORD: u64 = (SPECIAL_NON_VALUE << SPECIAL_SUBTAG_SHIFT) | TAG_SPECIAL;
 
 /// The `i61` small-integer range: `[-2^60, 2^60 - 1]`.
-const SMALL_MIN: i64 = -(1i64 << 60);
-const SMALL_MAX: i64 = (1i64 << 60) - 1;
+pub(crate) const SMALL_MIN: i64 = -(1i64 << 60);
+pub(crate) const SMALL_MAX: i64 = (1i64 << 60) - 1;
 
 // ---------------------------------------------------------------------------
 // Heap payloads.

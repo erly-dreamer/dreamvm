@@ -85,6 +85,27 @@ pub mod resource;
 mod tagged;
 mod term;
 
+/// The fixnum (small-integer) tag scheme, exposed for the JIT
+/// (`dreamvm-jit-cranelift`) to emit inline fixnum guards + native arithmetic that
+/// MUST stay bit-identical to the kernel's `tagged::small_encode`/`small_decode`.
+/// One owner: these re-export the kernel constants so the JIT never hardcodes the
+/// layout (ADR 0013). A word `w` is a fixnum iff `w & TAG_MASK == SMALL_TAG`; its
+/// value is `(w as i64) >> TAG_SHIFT` (arithmetic shift, sign-extends); a value
+/// `n` in `[FIXNUM_MIN, FIXNUM_MAX]` boxes as `((n as u64) << TAG_SHIFT) | SMALL_TAG`
+/// (a value outside that range must promote to a heap bignum).
+pub mod fixnum {
+    /// A word is a fixnum iff `word & TAG_MASK == SMALL_TAG`.
+    pub const SMALL_TAG: u64 = crate::tagged::TAG_SMALL;
+    /// Mask selecting the primary tag.
+    pub const TAG_MASK: u64 = crate::tagged::TAG_MASK;
+    /// Shift between a fixnum's value and its tagged word.
+    pub const TAG_SHIFT: u32 = crate::tagged::TAG_BITS;
+    /// Inclusive lower bound of the fixnum value range (`-2^60`).
+    pub const FIXNUM_MIN: i64 = crate::tagged::SMALL_MIN;
+    /// Inclusive upper bound of the fixnum value range (`2^60 - 1`).
+    pub const FIXNUM_MAX: i64 = crate::tagged::SMALL_MAX;
+}
+
 pub use arena::{
     Arena, OffHeapScope, clear_current_arena, clear_young_alloc_cap, current_arena_ptr,
     set_current_arena, set_young_alloc_cap, young_alloc_pressure,
