@@ -393,7 +393,15 @@ struct State {
     pinned_literals: Vec<Box<Term>>,
     pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
     pinned_encodings: Vec<Box<Vec<u64>>>,
-    label_blocks: HashMap<u32, Block>,
+    /// Label-target Cranelift blocks, keyed by `(inline_instance_id, label_n)`.
+    ///
+    /// Raw label numbers are unique per module, but S3a inter-function inlining
+    /// (see `docs/perf/experiments/jit-s3-inter-function-inlining.md`) can splice
+    /// the SAME callee twice into one region, so its labels appear twice and must
+    /// map to DISTINCT blocks. Namespacing by a per-splice instance id keeps the
+    /// head (id 0) and each inlined body on disjoint blocks. A plain leaf compile
+    /// only ever uses instance id 0.
+    label_blocks: HashMap<(u32, u32), Block>,
 }
 
 impl State {
@@ -434,6 +442,13 @@ impl State {
 
 /// LIT_FLAG: high bit set means the u64 is a pointer to a `Term`.
 const LIT_FLAG: u64 = 1 << 63;
+
+/// S3a inline budget: the maximum total IR-instruction count that may be spliced
+/// into one region (the head plus the transitive closure of its inlined callees).
+/// Bounds code size and Cranelift compile time; a region that would exceed it is
+/// rejected whole and the head stays interpreter-only. See
+/// `docs/perf/experiments/jit-s3-inter-function-inlining.md` (Q1).
+const S3_INLINE_BUDGET: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Scratch X-register slot allocation
@@ -487,14 +502,29 @@ fn encode_cmp_operand(state: &mut State, op: &Operand) -> u64 {
 #[allow(clippy::too_many_lines)]
 fn compile_one(
     jit_module: &mut JITModule,
-    _module: &DreamModule,
+    module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
 ) -> Result<CompiledFunction, JitError> {
-    // Pre-scan for unsupported opcodes BEFORE allocating Cranelift resources.
-    // This avoids leaving the JITModule in a partially-defined state.
-    for instr in instrs {
-        if let Some(name) = unsupported_name(instr) {
+    // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
+    // resolves a local `Call { label }` to the callee IR through this so the
+    // callee's instruction slice can be spliced into the head's native region.
+    let label_map: HashMap<u32, &FunctionIr> =
+        module.functions.iter().map(|f| (f.entry.0, f)).collect();
+
+    // Region pre-scan BEFORE allocating Cranelift resources (avoids leaving the
+    // JITModule in a partially-defined state). Unlike the Tier-1 leaf pre-scan
+    // -- which rejected ANY `Call` -- S3a walks the region (the head plus the
+    // transitive closure of its inlinable callees) and rejects only if a
+    // genuinely non-inlinable op remains after inlining. Whole-region rejection:
+    // if any callee fails the predicate the head stays interpreter-only (no
+    // partial regions in S3a).
+    {
+        let mut inline_stack = vec![(func_ir.name.clone(), func_ir.arity)];
+        let mut budget = S3_INLINE_BUDGET;
+        if let Err(name) =
+            region_inlinable(module, &label_map, instrs, &mut inline_stack, &mut budget)
+        {
             return Err(JitError::UnsupportedOpcode { name });
         }
     }
@@ -563,18 +593,11 @@ fn compile_one(
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
 
-    // Pre-allocate blocks: entry + one per label.
+    // Pre-allocate the entry block. Label-target blocks are created per inline
+    // instance inside `emit_instrs` (the head is instance 0), so a spliced
+    // callee's labels land on their own namespaced blocks.
     let entry_block = builder.create_block();
     builder.append_block_params_for_function_params(entry_block);
-
-    for instr in instrs {
-        if let Instruction::Label { n } = instr {
-            state
-                .label_blocks
-                .entry(*n)
-                .or_insert_with(|| builder.create_block());
-        }
-    }
 
     let deopt_block = builder.create_block();
 
@@ -587,16 +610,101 @@ fn compile_one(
     // Convenience: constants.
     let zero = builder.ins().iconst(I64, 0);
 
+    // Emit the head region (inline instance 0, no continuation: a `Return` here
+    // returns from the whole native region). `emit_instrs` recursively splices
+    // inlinable local callees. `next_inst_id` hands each splice a fresh instance
+    // id; `bif_scratch_count` stays unique across the whole region.
+    let mut next_inst_id: u32 = 1;
+    let mut bif_scratch_count: usize = 0;
+    emit_instrs(
+        &mut builder,
+        &mut state,
+        &shim_ids,
+        jit_module,
+        module,
+        &label_map,
+        frame_ptr,
+        ctx_ptr,
+        zero,
+        deopt_block,
+        instrs,
+        None,
+        0,
+        &mut next_inst_id,
+        &mut bif_scratch_count,
+    )?;
+
+    // Deopt block.
+    builder.switch_to_block(deopt_block);
+    builder.seal_block(deopt_block);
+    let dv = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
+    builder.ins().return_(&[dv]);
+
+    // Seal any remaining unsealed blocks (label blocks that were targets
+    // of branches but never switched-to as the "current" block).
+    builder.seal_all_blocks();
+    builder.finalize();
+
+    // Compile.
+    jit_module.define_function(func_id, &mut ctx)?;
+    jit_module.clear_context(&mut ctx);
+    jit_module.finalize_definitions()?;
+
+    let code_ptr = jit_module.get_finalized_function(func_id);
+
+    Ok(CompiledFunction {
+        code_ptr,
+        name: func_ir.name.clone(),
+        arity: func_ir.arity,
+        _pinned_literals: state.pinned_literals,
+        _pinned_cases: state.pinned_cases,
+        _pinned_encodings: state.pinned_encodings,
+    })
+}
+
+/// Emit one region instance's instructions into the current Cranelift block.
+///
+/// Re-entrant: at a local `Call` to an inlinable callee it recurses on the
+/// callee's slice (S3a inter-function inlining), so a hot head and its callees
+/// compile into ONE native region entered once from the seam. `cont` is the
+/// caller's post-call continuation block for an inlined body (a callee `Return`
+/// jumps there); `None` marks the head (a `Return` returns from the region).
+/// `inst_id` namespaces this instance's label blocks; `next_inst_id` hands each
+/// splice a fresh id. See
+/// `docs/perf/experiments/jit-s3-inter-function-inlining.md`.
+#[allow(clippy::too_many_lines)]
+fn emit_instrs(
+    builder: &mut FunctionBuilder<'_>,
+    state: &mut State,
+    shim_ids: &ShimIds,
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    label_map: &HashMap<u32, &FunctionIr>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    instrs: &[Instruction],
+    cont: Option<Block>,
+    inst_id: u32,
+    next_inst_id: &mut u32,
+    bif_scratch_count: &mut usize,
+) -> Result<(), JitError> {
+    // Create this instance's label-target blocks up front so forward branches
+    // (fail labels, select dispatch) resolve. Namespaced by `inst_id` so a
+    // callee spliced more than once gets disjoint blocks per splice.
+    for instr in instrs {
+        if let Instruction::Label { n } = instr {
+            state
+                .label_blocks
+                .entry((inst_id, *n))
+                .or_insert_with(|| builder.create_block());
+        }
+    }
+
     // `block_terminated`: true when the current block has a terminator
     // (return, jump, brif). New instructions should not be added.
     let mut block_terminated = false;
-
-    // Per-call-site scratch slot allocator for BIF Y-dst temporaries (A.10 fix).
-    // Each Bif2/GcBif2/Bif1/GcBif1 instruction with a Y-register destination
-    // gets a unique scratch X-slot from BIF_Y_SCRATCH_BASE..BIF_Y_SCRATCH_BASE+BIF_Y_SCRATCH_SLOTS.
-    // This prevents two consecutive BIF-with-Y-dst operations from sharing a slot
-    // and potentially aliasing each other's intermediate result in X-register space.
-    let mut bif_scratch_count: usize = 0;
 
     for instr in instrs {
         match instr {
@@ -604,7 +712,7 @@ fn compile_one(
             Instruction::Line { .. } | Instruction::TestHeap { .. } | Instruction::Trim { .. } => {}
 
             Instruction::Label { n } => {
-                let new_block = state.label_blocks[n];
+                let new_block = state.label_blocks[&(inst_id, *n)];
                 if !block_terminated {
                     builder.ins().jump(new_block, &[]);
                 }
@@ -625,8 +733,18 @@ fn compile_one(
 
             Instruction::Return => {
                 if !block_terminated {
-                    let v = builder.ins().iconst(I64, JITFRAME_OK as i64);
-                    builder.ins().return_(&[v]);
+                    match cont {
+                        // Head region: a real return from the whole native body.
+                        None => {
+                            let v = builder.ins().iconst(I64, JITFRAME_OK as i64);
+                            builder.ins().return_(&[v]);
+                        }
+                        // Inlined callee (S3a): jump to the caller's post-call
+                        // continuation block instead of returning natively.
+                        Some(cont_block) => {
+                            builder.ins().jump(cont_block, &[]);
+                        }
+                    }
                     block_terminated = true;
                 }
             }
@@ -636,15 +754,7 @@ fn compile_one(
                     continue;
                 }
                 emit_move(
-                    &mut builder,
-                    &mut state,
-                    &shim_ids,
-                    jit_module,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    src,
-                    *dst,
+                    builder, state, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, src, *dst,
                 );
             }
 
@@ -728,23 +838,15 @@ fn compile_one(
                     continue;
                 }
                 let (ai, bi) = materialize_two(
-                    &mut state,
-                    &mut builder,
-                    jit_module,
-                    &shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    a,
-                    b,
+                    state, builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, a, b,
                 );
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let ab_packed = builder.ins().iconst(I64, ((ai as i64) << 16) | (bi as i64));
                 // Allocate a per-call-site scratch slot (A.10 fix): consecutive
                 // Bif2/GcBif2 instructions with Y destinations each get a distinct
                 // slot so they cannot alias each other's intermediate X-register value.
-                let scratch = BIF_Y_SCRATCH_BASE + (bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
-                bif_scratch_count += 1;
+                let scratch = BIF_Y_SCRATCH_BASE + (*bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
+                *bif_scratch_count += 1;
                 let di = x_or_scratch(*dst, scratch);
                 // Pack guarded flag into bits 16+ of dst.
                 // guarded = fail.0 != 0 (fail label of 0 means unguarded/always-raises).
@@ -760,7 +862,7 @@ fn compile_one(
                     ab_packed,
                     dst_v
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 builder.ins().brif(ret, fail_block, &[], cont, &[]);
                 builder.seal_block(cont);
@@ -790,21 +892,14 @@ fn compile_one(
                     continue;
                 }
                 let ai = materialize_one(
-                    &mut state,
-                    &mut builder,
-                    jit_module,
-                    &shim_ids,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    a,
+                    state, builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, a,
                 );
                 let bif_v = builder.ins().iconst(I64, bif.0 as i64);
                 let av = builder.ins().iconst(I64, ai as i64);
                 // Allocate a per-call-site scratch slot (A.10 fix): same counter
                 // as Bif2 to keep all BIF-with-Y-dst operations from sharing a slot.
-                let scratch = BIF_Y_SCRATCH_BASE + (bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
-                bif_scratch_count += 1;
+                let scratch = BIF_Y_SCRATCH_BASE + (*bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
+                *bif_scratch_count += 1;
                 let di = x_or_scratch(*dst, scratch);
                 let guarded_bit: i64 = if fail.0 != 0 { 1 << 16 } else { 0 };
                 let dst_v = builder.ins().iconst(I64, (di as i64) | guarded_bit);
@@ -818,7 +913,7 @@ fn compile_one(
                     av,
                     dst_v
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 builder.ins().brif(ret, fail_block, &[], cont, &[]);
                 builder.seal_block(cont);
@@ -844,8 +939,8 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let ae = encode_cmp_operand(&mut state, a);
-                let be = encode_cmp_operand(&mut state, b);
+                let ae = encode_cmp_operand(state, a);
+                let be = encode_cmp_operand(state, b);
                 let av = builder.ins().iconst(I64, ae as i64);
                 let bv = builder.ins().iconst(I64, be as i64);
                 let ret = call_shim!(
@@ -858,7 +953,7 @@ fn compile_one(
                     bv,
                     zero
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 // ret==1: equal (continue), ret==0: branch to fail.
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
@@ -871,8 +966,8 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let ae = encode_cmp_operand(&mut state, a);
-                let be = encode_cmp_operand(&mut state, b);
+                let ae = encode_cmp_operand(state, a);
+                let be = encode_cmp_operand(state, b);
                 let av = builder.ins().iconst(I64, ae as i64);
                 let bv = builder.ins().iconst(I64, be as i64);
                 let ret = call_shim!(
@@ -885,7 +980,7 @@ fn compile_one(
                     bv,
                     zero
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
                 builder.seal_block(cont);
@@ -897,8 +992,8 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let ae = encode_cmp_operand(&mut state, a);
-                let be = encode_cmp_operand(&mut state, b);
+                let ae = encode_cmp_operand(state, a);
+                let be = encode_cmp_operand(state, b);
                 let av = builder.ins().iconst(I64, ae as i64);
                 let bv = builder.ins().iconst(I64, be as i64);
                 let ret = call_shim!(
@@ -911,7 +1006,7 @@ fn compile_one(
                     bv,
                     zero
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
                 builder.seal_block(cont);
@@ -923,7 +1018,7 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let e = encode_cmp_operand(&mut state, src);
+                let e = encode_cmp_operand(state, src);
                 let v = builder.ins().iconst(I64, e as i64);
                 let ret = call_shim!(
                     builder,
@@ -935,7 +1030,7 @@ fn compile_one(
                     zero,
                     zero
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
                 builder.seal_block(cont);
@@ -947,7 +1042,7 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let e = encode_cmp_operand(&mut state, src);
+                let e = encode_cmp_operand(state, src);
                 let v = builder.ins().iconst(I64, e as i64);
                 let ret = call_shim!(
                     builder,
@@ -959,7 +1054,7 @@ fn compile_one(
                     zero,
                     zero
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
                 builder.seal_block(cont);
@@ -1009,12 +1104,12 @@ fn compile_one(
                     // type-test variants above; no other case is reachable.
                     _ => unreachable!("type-test arm reached with non-type-test instruction"),
                 };
-                let e = encode_cmp_operand(&mut state, src);
+                let e = encode_cmp_operand(state, src);
                 let v = builder.ins().iconst(I64, e as i64);
                 let ret = call_shim!(
                     builder, jit_module, shim_id, frame_ptr, ctx_ptr, v, zero, zero
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 // ret==1: predicate holds (continue), ret==0: branch to fail.
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
@@ -1032,9 +1127,9 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
-                let ar_e = encode_cmp_operand(&mut state, arity);
+                let ar_e = encode_cmp_operand(state, arity);
                 let av = builder.ins().iconst(I64, ar_e as i64);
                 let ret = call_shim!(
                     builder,
@@ -1046,7 +1141,7 @@ fn compile_one(
                     av,
                     zero
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
                 builder.seal_block(cont);
@@ -1062,7 +1157,7 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let av = builder.ins().iconst(I64, *arity as i64);
                 let ret = call_shim!(
@@ -1075,7 +1170,7 @@ fn compile_one(
                     av,
                     zero
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
                 builder.seal_block(cont);
@@ -1097,7 +1192,7 @@ fn compile_one(
                     Register::X(i) => *i,
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let iv = builder.ins().iconst(I64, *index as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
@@ -1131,7 +1226,7 @@ fn compile_one(
                     Instruction::GetTl { .. } => shim_ids.get_tl,
                     _ => unreachable!("outer pattern restricts to GetHd/GetTl"),
                 };
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
                 let ret = call_shim!(
@@ -1156,7 +1251,7 @@ fn compile_one(
                     Register::X(i) => *i,
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 // Pack (hd << 32) | tl into one argument slot.
                 let packed = ((hi as u64) << 32) | (ti as u64);
@@ -1191,12 +1286,9 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
-                let encs: Vec<u64> = keys
-                    .iter()
-                    .map(|k| encode_cmp_operand(&mut state, k))
-                    .collect();
+                let encs: Vec<u64> = keys.iter().map(|k| encode_cmp_operand(state, k)).collect();
                 let count = keys.len() as u64;
                 let kptr = state.pin_encodings(encs);
                 let kpv = builder.ins().iconst(I64, kptr as i64);
@@ -1211,7 +1303,7 @@ fn compile_one(
                     kpv,
                     cv
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 // ret==1: all keys present (continue); ret==0: miss/non-map -> fail.
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
@@ -1224,11 +1316,11 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let mut flat: Vec<u64> = Vec::with_capacity(pairs.len() * 2);
                 for (key_op, dst) in pairs {
-                    let ke = encode_cmp_operand(&mut state, key_op);
+                    let ke = encode_cmp_operand(state, key_op);
                     let di = match dst {
                         Register::X(i) => *i as u64,
                         Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
@@ -1250,7 +1342,7 @@ fn compile_one(
                     pv,
                     cv
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 // ret==0: all keys found (continue); ret==1: miss/non-map -> fail.
                 builder.ins().brif(ret, fail_block, &[], cont, &[]);
@@ -1272,8 +1364,8 @@ fn compile_one(
                     Register::X(i) => *i,
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
-                let he = encode_cmp_operand(&mut state, head);
-                let te = encode_cmp_operand(&mut state, tail);
+                let he = encode_cmp_operand(state, head);
+                let te = encode_cmp_operand(state, tail);
                 let hv = builder.ins().iconst(I64, he as i64);
                 let tv = builder.ins().iconst(I64, te as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
@@ -1303,7 +1395,7 @@ fn compile_one(
                 };
                 let encs: Vec<u64> = elements
                     .iter()
-                    .map(|e| encode_cmp_operand(&mut state, e))
+                    .map(|e| encode_cmp_operand(state, e))
                     .collect();
                 let count = encs.len() as u64;
                 let eptr = state.pin_encodings(encs);
@@ -1341,12 +1433,12 @@ fn compile_one(
                     Register::X(i) => *i,
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let mut flat: Vec<u64> = Vec::with_capacity(pairs.len() * 2);
                 for (key_op, val_op) in pairs {
-                    flat.push(encode_cmp_operand(&mut state, key_op));
-                    flat.push(encode_cmp_operand(&mut state, val_op));
+                    flat.push(encode_cmp_operand(state, key_op));
+                    flat.push(encode_cmp_operand(state, val_op));
                 }
                 let count = pairs.len() as u64;
                 let pptr = state.pin_encodings(flat);
@@ -1383,7 +1475,7 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 builder.ins().jump(fail_block, &[]);
                 block_terminated = true;
             }
@@ -1402,13 +1494,11 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let av = builder.ins().iconst(I64, *arity as i64);
-                let tag_e = encode_cmp_operand(
-                    &mut state,
-                    &Operand::Literal(Term::atom_indexed(tag.clone())),
-                );
+                let tag_e =
+                    encode_cmp_operand(state, &Operand::Literal(Term::atom_indexed(tag.clone())));
                 let tv = builder.ins().iconst(I64, tag_e as i64);
                 let ret = call_shim!(
                     builder,
@@ -1420,7 +1510,7 @@ fn compile_one(
                     av,
                     tv
                 );
-                let fail_block = label_or_deopt(&state, *fail, deopt_block);
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
                 let cont = builder.create_block();
                 builder.ins().brif(ret, cont, &[], fail_block, &[]);
                 builder.seal_block(cont);
@@ -1438,7 +1528,7 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let case_pairs: Vec<(Term, u32)> = cases
                     .iter()
@@ -1472,7 +1562,10 @@ fn compile_one(
                     let tgt_block = if lbl_n == 0 {
                         deopt_block
                     } else {
-                        *state.label_blocks.get(&lbl_n).unwrap_or(&deopt_block)
+                        *state
+                            .label_blocks
+                            .get(&(inst_id, lbl_n))
+                            .unwrap_or(&deopt_block)
                     };
                     let next = builder.create_block();
                     builder.ins().brif(eq, tgt_block, &[], next, &[]);
@@ -1490,7 +1583,7 @@ fn compile_one(
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(&mut state, src);
+                let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let case_pairs: Vec<(Term, u32)> =
                     cases.iter().map(|(t, l)| (t.clone(), l.0)).collect();
@@ -1524,7 +1617,10 @@ fn compile_one(
                     let tgt_block = if lbl_n == 0 {
                         deopt_block
                     } else {
-                        *state.label_blocks.get(&lbl_n).unwrap_or(&deopt_block)
+                        *state
+                            .label_blocks
+                            .get(&(inst_id, lbl_n))
+                            .unwrap_or(&deopt_block)
                     };
                     let next = builder.create_block();
                     builder.ins().brif(eq, tgt_block, &[], next, &[]);
@@ -1587,6 +1683,54 @@ fn compile_one(
                 }
             }
 
+            // `call {arity, label}` -- a non-tail local call. S3a inlines the
+            // callee body directly into this region: it is register-transparent
+            // (the callee reads its args from the shared X bank and writes its
+            // result to X0, exactly as a real call would), so no arg marshalling
+            // is needed. The region pre-scan already proved every callee inlines,
+            // so resolution + recursion always succeed here; the `None` arm is
+            // defensive (deopt the whole region rather than emit a bad call).
+            Instruction::Call { label, .. } => {
+                if block_terminated {
+                    continue;
+                }
+                match label_map.get(&label.0).copied() {
+                    Some(callee_ir) => {
+                        let (s, e) = function_instruction_range(module, callee_ir);
+                        let callee_slice = &module.instructions[s..e];
+                        // Fresh continuation block (post-call fallthrough) + a
+                        // fresh inline-instance id for the callee's label blocks.
+                        let cont_block = builder.create_block();
+                        let callee_id = *next_inst_id;
+                        *next_inst_id += 1;
+                        emit_instrs(
+                            builder,
+                            state,
+                            shim_ids,
+                            jit_module,
+                            module,
+                            label_map,
+                            frame_ptr,
+                            ctx_ptr,
+                            zero,
+                            deopt_block,
+                            callee_slice,
+                            Some(cont_block),
+                            callee_id,
+                            next_inst_id,
+                            bif_scratch_count,
+                        )?;
+                        builder.switch_to_block(cont_block);
+                        builder.seal_block(cont_block);
+                        block_terminated = false;
+                    }
+                    None => {
+                        builder.ins().jump(deopt_block, &[]);
+                        block_terminated = true;
+                    }
+                }
+            }
+
             // All unsupported opcodes were caught in the pre-scan.
             _ => {}
         }
@@ -1597,32 +1741,53 @@ fn compile_one(
         builder.ins().jump(deopt_block, &[]);
     }
 
-    // Deopt block.
-    builder.switch_to_block(deopt_block);
-    builder.seal_block(deopt_block);
-    let dv = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
-    builder.ins().return_(&[dv]);
+    Ok(())
+}
 
-    // Seal any remaining unsealed blocks (label blocks that were targets
-    // of branches but never switched-to as the "current" block).
-    builder.seal_all_blocks();
-    builder.finalize();
-
-    // Compile.
-    jit_module.define_function(func_id, &mut ctx)?;
-    jit_module.clear_context(&mut ctx);
-    jit_module.finalize_definitions()?;
-
-    let code_ptr = jit_module.get_finalized_function(func_id);
-
-    Ok(CompiledFunction {
-        code_ptr,
-        name: func_ir.name.clone(),
-        arity: func_ir.arity,
-        _pinned_literals: state.pinned_literals,
-        _pinned_cases: state.pinned_cases,
-        _pinned_encodings: state.pinned_encodings,
-    })
+/// Whole-region S3a inline predicate. Walks `slice` (a head or callee body) and
+/// returns `Ok(())` iff every op is either JIT-able at Tier 1 or a local `Call`
+/// whose callee is itself inlinable (recursively). A callee is inlinable when it
+/// (a) resolves to a local `FunctionIr`, (b) is not already on the inline stack
+/// (cycle guard -- self/mutual recursion never inlines), and (c) keeps the
+/// running total inlined IR-instruction count under `budget`. Any failure
+/// rejects the WHOLE region (the head stays interpreter-only -- no partial
+/// regions in S3a). `CallOnly`/`CallExt` and every other unsupported op are
+/// rejected via `unsupported_name`, so tail and cross-module calls defer to a
+/// later sub-chunk. See `docs/perf/experiments/jit-s3-inter-function-inlining.md`.
+fn region_inlinable(
+    module: &DreamModule,
+    label_map: &HashMap<u32, &FunctionIr>,
+    slice: &[Instruction],
+    inline_stack: &mut Vec<(AtomIndex, u32)>,
+    budget: &mut usize,
+) -> Result<(), &'static str> {
+    for instr in slice {
+        if let Instruction::Call { label, .. } = instr {
+            let callee = label_map
+                .get(&label.0)
+                .copied()
+                .ok_or("Call-unresolved-callee")?;
+            if inline_stack
+                .iter()
+                .any(|(n, a)| *n == callee.name && *a == callee.arity)
+            {
+                return Err("Call-recursive-inline");
+            }
+            let (s, e) = function_instruction_range(module, callee);
+            let callee_slice = &module.instructions[s..e];
+            if callee_slice.len() > *budget {
+                return Err("Call-inline-budget");
+            }
+            *budget -= callee_slice.len();
+            inline_stack.push((callee.name.clone(), callee.arity));
+            let res = region_inlinable(module, label_map, callee_slice, inline_stack, budget);
+            inline_stack.pop();
+            res?;
+        } else if let Some(name) = unsupported_name(instr) {
+            return Err(name);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1902,12 +2067,16 @@ fn x_or_scratch(reg: Register, scratch: usize) -> usize {
     }
 }
 
-/// Get the Cranelift Block for a label, or the deopt block if not found.
-fn label_or_deopt(state: &State, label: Label, deopt: Block) -> Block {
+/// Get the Cranelift Block for a label within inline instance `inst_id`, or the
+/// deopt block if the label is `NO_FAIL` (0) or not defined in this instance.
+fn label_or_deopt(state: &State, label: Label, inst_id: u32, deopt: Block) -> Block {
     if label.0 == 0 {
         deopt
     } else {
-        *state.label_blocks.get(&label.0).unwrap_or(&deopt)
+        *state
+            .label_blocks
+            .get(&(inst_id, label.0))
+            .unwrap_or(&deopt)
     }
 }
 

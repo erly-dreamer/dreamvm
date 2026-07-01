@@ -1895,3 +1895,548 @@ fn s7_live_call_function_runs_a_jitted_leaf() {
         "main/0 must return leaf/0's JIT'd result through the live op_call seam"
     );
 }
+
+// ---------------------------------------------------------------------------
+// S3a: inter-function inlining (a head + its inlined local callees compile into
+// ONE native region). See docs/perf/experiments/jit-s3-inter-function-inlining.md.
+//
+// The oracle is unchanged (JIT == interp). What is new is that the head -- a
+// CALL-bearing function that the Tier-1 pre-scan rejected outright -- now
+// compiles by splicing its callees. Each test asserts the head actually
+// JIT-compiled (region formed) so a regression that stops inlining surfaces
+// here rather than degrading silently to interp-only.
+// ---------------------------------------------------------------------------
+
+/// Compute a `LabelOffsets` by scanning the instruction stream (mirrors the
+/// loader's own label-offset pass), so a multi-function fixture does not need
+/// hand-maintained offsets.
+fn offsets_by_scan(instrs: &[Instruction]) -> dreamvm_ir::LabelOffsets {
+    let mut o = dreamvm_ir::LabelOffsets::new();
+    for (i, ins) in instrs.iter().enumerate() {
+        if let Instruction::Label { n } = ins {
+            o.insert(Label(*n), i);
+        }
+    }
+    o
+}
+
+/// `head/2(a, b) = [a | b]` via a single inlined `leaf/2 -> [X0 | X1]`. The head
+/// is pure Call+Return; the whole region must compile and match the interpreter.
+#[test]
+fn s3a_inline_single_leaf() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let m = table.intern("s3a_single").expect("intern module");
+    let head = table.intern("head").expect("intern head");
+    let leaf = table.intern("leaf").expect("intern leaf");
+
+    let instrs = vec![
+        // head/2: call leaf/2 (args already in X0,X1), return its result.
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: head.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Call {
+            arity: 2,
+            label: Label(4),
+        },
+        Instruction::Return,
+        // leaf/2: X0 = [X0 | X1].
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: leaf.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::PutList {
+            head: Operand::Register(Register::X(0)),
+            tail: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let module = DreamModule::with_defaults(
+        m,
+        vec![
+            FunctionIr {
+                name: head.clone(),
+                arity: 2,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: leaf,
+                arity: 2,
+                entry: Label(4),
+            },
+        ],
+        instrs.clone(),
+        offsets_by_scan(&instrs),
+    );
+
+    let r = assert_jit_matches_interp(&module, head, 2, &[Term::int(7), Term::nil()], &bif);
+    assert_eq!(
+        r,
+        Term::cons(Term::int(7), Term::nil()),
+        "head inlines leaf -> [7]"
+    );
+}
+
+/// The load-bearing Y-frame test: the head holds a live value in its Y-frame
+/// ACROSS an inlined call whose callee ALSO allocates and writes its own Y0. Y
+/// registers are addressed relative to the top of stack, so the callee's frame
+/// nests ABOVE the caller's -- the head's Y0 must survive. An absolute-addressing
+/// bug would clobber it and the result would diverge from the interpreter.
+#[test]
+fn s3a_inline_preserves_caller_y_frame() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let m = table.intern("s3a_yframe").expect("intern module");
+    let head = table.intern("head").expect("intern head");
+    let leaf = table.intern("leaf").expect("intern leaf");
+
+    let instrs = vec![
+        // head/2(a,b): save a in Y0; call leaf; restore a; return [a | leaf].
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: head.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 2,
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::Y(0),
+        },
+        Instruction::Call {
+            arity: 2,
+            label: Label(4),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::Y(0)),
+            dst: Register::X(1),
+        },
+        Instruction::PutList {
+            head: Operand::Register(Register::X(1)),
+            tail: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Deallocate { n: 1 },
+        Instruction::Return,
+        // leaf/2(x,y): allocate its OWN Y0 (above the head's), build [x|y].
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: leaf.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 2,
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::Y(0),
+        },
+        Instruction::PutList {
+            head: Operand::Register(Register::X(0)),
+            tail: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::Y(0)),
+            dst: Register::X(1),
+        },
+        Instruction::Deallocate { n: 1 },
+        Instruction::Return,
+    ];
+    let module = DreamModule::with_defaults(
+        m,
+        vec![
+            FunctionIr {
+                name: head.clone(),
+                arity: 2,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: leaf,
+                arity: 2,
+                entry: Label(4),
+            },
+        ],
+        instrs.clone(),
+        offsets_by_scan(&instrs),
+    );
+
+    // a=7, b=nil: leaf(7,nil)=[7]; head restores a=7, builds [7 | [7]] = [7,7].
+    let r = assert_jit_matches_interp(&module, head, 2, &[Term::int(7), Term::nil()], &bif);
+    assert_eq!(
+        r,
+        Term::cons(Term::int(7), Term::cons(Term::int(7), Term::nil())),
+        "head's Y0 must survive the inlined callee's own Y-frame"
+    );
+}
+
+/// Nested inlining: `outer -> mid -> inner`, three functions folded into one
+/// region (a callee that itself calls a callee). Exercises the recursive
+/// `emit_instrs` splice + the per-splice label namespace across two levels.
+#[test]
+fn s3a_nested_inline_leaf_calls_leaf() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let m = table.intern("s3a_nested").expect("intern module");
+    let outer = table.intern("outer").expect("intern outer");
+    let mid = table.intern("mid").expect("intern mid");
+    let inner = table.intern("inner").expect("intern inner");
+
+    let instrs = vec![
+        // outer/1: call mid/1; return.
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: outer.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Call {
+            arity: 1,
+            label: Label(4),
+        },
+        Instruction::Return,
+        // mid/1: X0 = [X0]; call inner/1; return.
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: mid.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::PutList {
+            head: Operand::Register(Register::X(0)),
+            tail: Operand::Literal(Term::nil()),
+            dst: Register::X(0),
+        },
+        Instruction::Call {
+            arity: 1,
+            label: Label(6),
+        },
+        Instruction::Return,
+        // inner/1: X0 = [X0]; return.
+        Instruction::Label { n: 5 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: inner.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 6 },
+        Instruction::PutList {
+            head: Operand::Register(Register::X(0)),
+            tail: Operand::Literal(Term::nil()),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let module = DreamModule::with_defaults(
+        m,
+        vec![
+            FunctionIr {
+                name: outer.clone(),
+                arity: 1,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: mid,
+                arity: 1,
+                entry: Label(4),
+            },
+            FunctionIr {
+                name: inner,
+                arity: 1,
+                entry: Label(6),
+            },
+        ],
+        instrs.clone(),
+        offsets_by_scan(&instrs),
+    );
+
+    // outer(7): mid -> [7]; inner -> [[7]].
+    let r = assert_jit_matches_interp(&module, outer, 1, &[Term::int(7)], &bif);
+    assert_eq!(
+        r,
+        Term::cons(Term::cons(Term::int(7), Term::nil()), Term::nil()),
+        "outer -> mid -> inner nested inline -> [[7]]"
+    );
+}
+
+/// A deopt raised INSIDE an inlined callee must re-run the WHOLE region from the
+/// head's saved args (S3a whole-region re-run-from-args). `put_map_assoc` on a
+/// large (HamtMap) source deopts -- the JIT handles only the small `Map` rep --
+/// so the region deopts and the interpreter re-runs the head from its original
+/// map, producing the identical result. The small-map case takes the native
+/// path (no deopt). Both must equal the interpreter.
+#[test]
+fn s3a_deopt_reruns_whole_region() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let m = table.intern("s3a_deopt").expect("intern module");
+    let head = table.intern("head").expect("intern head");
+    let leaf = table.intern("leaf").expect("intern leaf");
+    let key_existing = Term::atom_indexed(table.intern("x1").expect("x1"));
+    let key_new = Term::atom_indexed(table.intern("new_key").expect("new_key"));
+
+    let instrs = vec![
+        // head/1(m): call leaf/1; return.
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: head.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Call {
+            arity: 1,
+            label: Label(4),
+        },
+        Instruction::Return,
+        // leaf/1(m): X0 = m #{new_key => 99}; return.
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: leaf.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::PutMapAssoc {
+            fail: Label(0),
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+            pairs: vec![(
+                Operand::Literal(key_new.clone()),
+                Operand::Literal(Term::int(99)),
+            )],
+        },
+        Instruction::Return,
+    ];
+    let module = DreamModule::with_defaults(
+        m,
+        vec![
+            FunctionIr {
+                name: head.clone(),
+                arity: 1,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: leaf,
+                arity: 1,
+                entry: Label(4),
+            },
+        ],
+        instrs.clone(),
+        offsets_by_scan(&instrs),
+    );
+
+    // Small map -> native put_map_assoc (no deopt).
+    let small = Term::map_from_pairs(vec![(key_existing.clone(), Term::int(1))]);
+    let r = assert_jit_matches_interp(&module, head.clone(), 1, std::slice::from_ref(&small), &bif);
+    let want_small = Term::map_from_pairs(vec![
+        (key_existing.clone(), Term::int(1)),
+        (key_new.clone(), Term::int(99)),
+    ]);
+    assert_eq!(r, want_small, "small-map assoc through the inlined leaf");
+
+    // Large (HamtMap, >32 entries) source -> the inlined put_map_assoc deopts ->
+    // the WHOLE region re-runs from the head's saved map in the interpreter.
+    let mut big_pairs = vec![(key_existing.clone(), Term::int(1))];
+    for i in 0..40i64 {
+        big_pairs.push((Term::int(i), Term::int(i * 10)));
+    }
+    let big = Term::map_from_pairs(big_pairs.clone());
+    let r = assert_jit_matches_interp(&module, head, 1, std::slice::from_ref(&big), &bif);
+    let mut want_big_pairs = big_pairs;
+    want_big_pairs.push((key_new, Term::int(99)));
+    let want_big = Term::map_from_pairs(want_big_pairs);
+    assert_eq!(
+        r, want_big,
+        "HamtMap assoc deopts inside the inlined leaf and re-runs the whole region"
+    );
+}
+
+/// The cycle guard: a self-recursive head must NOT inline (that would splice
+/// unboundedly). The region is rejected whole, the head stays interpreter-only,
+/// and the interpreter produces the correct result. This is the safety property
+/// that keeps unbounded/mutual recursion out of S3a.
+#[test]
+fn s3a_recursive_head_not_inlined_stays_correct() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let m = table.intern("s3a_rec").expect("intern module");
+    let rec = table.intern("rec").expect("intern rec");
+    let done = table.intern("done").expect("intern done");
+
+    // rec/1(list): if [] -> return `done`; else tl -> X0, recurse.
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: rec.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::IsNil {
+            fail: Label(4),
+            src: Operand::Register(Register::X(0)),
+        },
+        Instruction::Move {
+            src: Operand::Literal(Term::atom_indexed(done.clone())),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 4 },
+        Instruction::GetTl {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Call {
+            arity: 1,
+            label: Label(2),
+        },
+        Instruction::Return,
+    ];
+    let module = DreamModule::with_defaults(
+        m.clone(),
+        vec![FunctionIr {
+            name: rec.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs.clone(),
+        offsets_by_scan(&instrs),
+    );
+
+    let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
+    let interp =
+        dreamvm_interp::call_function(&module, rec.clone(), std::slice::from_ref(&list), &bif)
+            .expect("interp must walk the list");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        rec.clone(),
+        1,
+        std::slice::from_ref(&list),
+        &bif,
+    )
+    .expect("run_or_interpret must produce a result");
+
+    assert!(
+        cache.is_interpreter_only(&module.name, &rec, 1),
+        "a self-recursive head must be rejected by the cycle guard (interpreter-only)"
+    );
+    assert!(
+        cache.get_compiled(&module.name, &rec, 1).is_none(),
+        "a rejected recursive head must not be compiled"
+    );
+    assert_eq!(jit, interp, "the interpreter fallback must be correct");
+    assert_eq!(
+        jit,
+        Term::atom_indexed(done),
+        "rec walks to [] and returns `done`"
+    );
+}
+
+/// Whole-region rejection: if ANY callee contains a non-inlinable op (here a
+/// `Jump`, which the JIT does not support), the entire region is rejected and
+/// the head stays interpreter-only -- there are no partial regions in S3a. The
+/// interpreter still runs it correctly.
+#[test]
+fn s3a_non_inlinable_callee_rejects_whole_region() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let m = table.intern("s3a_reject").expect("intern module");
+    let head = table.intern("head").expect("intern head");
+    let bad = table.intern("bad").expect("intern bad");
+
+    let instrs = vec![
+        // head/1: call bad/1; return.
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: head.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Call {
+            arity: 1,
+            label: Label(4),
+        },
+        Instruction::Return,
+        // bad/1: Jump L6 (JIT-unsupported); L6: return X0 unchanged.
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: m.clone(),
+            function: bad.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::Jump { label: Label(6) },
+        Instruction::Label { n: 6 },
+        Instruction::Return,
+    ];
+    let module = DreamModule::with_defaults(
+        m.clone(),
+        vec![
+            FunctionIr {
+                name: head.clone(),
+                arity: 1,
+                entry: Label(2),
+            },
+            FunctionIr {
+                name: bad,
+                arity: 1,
+                entry: Label(4),
+            },
+        ],
+        instrs.clone(),
+        offsets_by_scan(&instrs),
+    );
+
+    let arg = Term::int(42);
+    let interp =
+        dreamvm_interp::call_function(&module, head.clone(), std::slice::from_ref(&arg), &bif)
+            .expect("interp runs the head");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        head.clone(),
+        1,
+        std::slice::from_ref(&arg),
+        &bif,
+    )
+    .expect("run_or_interpret must produce a result");
+
+    assert!(
+        cache.is_interpreter_only(&module.name, &head, 1),
+        "a region with a non-inlinable callee must be rejected whole (interpreter-only)"
+    );
+    assert_eq!(jit, interp);
+    assert_eq!(
+        jit,
+        Term::int(42),
+        "head returns bad/1's passthrough result"
+    );
+}
