@@ -1557,3 +1557,88 @@ fn tier2_fixnum_guard_miss_deopts_to_interpreter() {
         "a fixnum-guard-miss deopt must reproduce the interpreter result exactly"
     );
 }
+
+/// Tier-2 increment 2: the fixnum `IsLt`/`IsGe` comparison-guard fast path must be
+/// byte-identical to the interpreter. `dbg_trace_smoke:step/1` is a leaf whose
+/// guards lower to `is_lt(0, X0)` (`N > 0`) and `is_lt(X0, 0)` (`N < 0`) plus an
+/// `is_eq_exact` -- exactly the fast-path shape (one literal-0 operand + the
+/// X-register). For two fixnums BEAM term order is numeric order, so the inline
+/// signed `icmp` reproduces `is_lt`/`is_ge`; the result branch (positive / zero /
+/// negative) proves the taken-and-not-taken edges both agree with the interpreter.
+#[test]
+fn tier2_fixnum_is_lt_matches_interpreter() {
+    use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
+
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("dbg_trace_smoke");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let step = atom_table.intern("step").expect("intern step");
+
+    for n in [5i64, 1, 0, -1, -7, FIXNUM_MAX, FIXNUM_MIN] {
+        let args = [Term::int(n)];
+        let interp =
+            dreamvm_interp::call_function(&module, step.clone(), &args, bif_table.as_ref())
+                .expect("interpreter must compute step/1");
+
+        let mut cache = JitCache::new();
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        let jit = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            step.clone(),
+            1,
+            &args,
+            bif_table.as_ref(),
+        )
+        .expect("run_or_interpret must compute step/1");
+
+        assert!(
+            cache.get_compiled(&module.name, &step, 1).is_some(),
+            "step/1 must JIT-compile so the is_lt fast path is exercised"
+        );
+        assert_eq!(
+            jit, interp,
+            "the fixnum is_lt/is_ge fast path must equal the interpreter for step({n})"
+        );
+    }
+}
+
+/// Tier-2 increment 2 (the deopt path): a NON-fixnum operand to `is_lt` must deopt
+/// the whole region -- a float/mixed comparison is valid (numeric coercion / term
+/// ordering), not a BEAM guard failure, so it must NOT branch to the fail label but
+/// re-run in the interpreter. `step(2.5)` drives `is_lt(0, 2.5)`; the `2.5` is a
+/// runtime float, so the fixnum guard misses and the region deopts. The result must
+/// still equal the interpreter (`2.5 > 0` -> `positive`).
+#[test]
+fn tier2_fixnum_is_lt_deopts_on_a_float_operand() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("dbg_trace_smoke");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let step = atom_table.intern("step").expect("intern step");
+    let args = [Term::float(2.5)];
+
+    let interp = dreamvm_interp::call_function(&module, step.clone(), &args, bif_table.as_ref())
+        .expect("interpreter must compute step(2.5)");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        step.clone(),
+        1,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must compute step(2.5) via deopt");
+
+    assert_eq!(
+        jit, interp,
+        "a float operand must deopt the is_lt fast path to the interpreter, not \
+         branch to the fail label"
+    );
+}

@@ -226,6 +226,107 @@ fn chain_module(atom_table: &AtomTable, plus: BifRef, n_ops: usize) -> (DreamMod
     (module, chain)
 }
 
+/// Build `cmp_chain/2`: `Label; FuncInfo; Label; (IsLt X0 < X1 -> fail L3) * n;
+/// Return; L3: Return`. Called with A < B so every guard passes and the body runs
+/// the whole `is_lt` chain (returning A). A single straight-line leaf, so the JIT
+/// compiles it -- isolating the Tier-2 fixnum comparison fast path (inline `icmp`)
+/// against `n` `shim_is_lt` calls in the interpreter.
+fn cmp_chain_module(atom_table: &AtomTable, n_ops: usize) -> (DreamModule, AtomIndex) {
+    let modname = atom_table.intern("cmpchainmod").expect("intern module");
+    let cmp = atom_table.intern("cmp_chain").expect("intern cmp_chain");
+    let mut instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: modname.clone(),
+            function: cmp.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+    ];
+    for _ in 0..n_ops {
+        instrs.push(Instruction::IsLt {
+            fail: Label(3),
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+        });
+    }
+    instrs.push(Instruction::Return);
+    instrs.push(Instruction::Label { n: 3 });
+    instrs.push(Instruction::Return);
+    let mut offsets = LabelOffsets::new();
+    offsets.insert(Label(1), 0);
+    offsets.insert(Label(2), 2);
+    offsets.insert(Label(3), 3 + n_ops + 1);
+    let module = DreamModule::with_defaults(
+        modname,
+        vec![FunctionIr {
+            name: cmp.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instrs,
+        offsets,
+    );
+    (module, cmp)
+}
+
+fn bench_cmp_chain(c: &mut Criterion) {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+
+    let mut group = c.benchmark_group("cmp_chain");
+    for &n in &[4usize, 16, 64] {
+        let (module, cmp) = cmp_chain_module(&atom_table, n);
+        // A < B, so every is_lt passes and the body returns A (= 3).
+        let args = [Term::int(3), Term::int(4)];
+        let expected = Term::int(3);
+
+        group.bench_function(format!("n{n}/interp"), |b| {
+            b.iter(|| {
+                let r = dreamvm_interp::call_function(
+                    &module,
+                    cmp.clone(),
+                    black_box(&args),
+                    &bif_table,
+                );
+                debug_assert_eq!(r.unwrap(), expected);
+            });
+        });
+
+        let mut cache = JitCache::new();
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        let _ = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            cmp.clone(),
+            2,
+            &args,
+            &bif_table,
+        );
+        assert!(
+            cache.get_compiled(&module.name, &cmp, 2).is_some()
+                && !cache.is_interpreter_only(&module.name, &cmp, 2),
+            "cmp_chain/2 (n={n}) must be JIT-compiled, not interpreter-only"
+        );
+        group.bench_function(format!("n{n}/jit"), |b| {
+            b.iter(|| {
+                let r = run_or_interpret(
+                    &mut cache,
+                    &mut compiler,
+                    &module,
+                    cmp.clone(),
+                    2,
+                    black_box(&args),
+                    &bif_table,
+                );
+                debug_assert_eq!(r.unwrap(), expected);
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_chain(c: &mut Criterion) {
     let (arith_module, bif_table, atom_table) = setup();
     let plus = plus_bif_ref(&arith_module);
@@ -352,6 +453,7 @@ criterion_group!(
     bench_arith_add_interp,
     bench_arith_add_jit,
     bench_chain,
+    bench_cmp_chain,
     bench_count_loop
 );
 criterion_main!(benches);

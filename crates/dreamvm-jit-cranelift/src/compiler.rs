@@ -1167,6 +1167,24 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
+                // Tier-2 fixnum comparison fast path (increment 2): both operands
+                // fixnum -> inline signed `icmp` + branch, skipping `shim_is_ge`.
+                if let (Some(fa), Some(fb)) =
+                    (classify_fixnum_operand(a), classify_fixnum_operand(b))
+                {
+                    let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                    emit_fixnum_cmp(
+                        builder,
+                        frame_ptr,
+                        deopt_block,
+                        fail_block,
+                        IntCC::SignedGreaterThanOrEqual,
+                        &fa,
+                        &fb,
+                    );
+                    block_terminated = false;
+                    continue;
+                }
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
                 let av = builder.ins().iconst(I64, ae as i64);
@@ -1191,6 +1209,24 @@ fn emit_instrs(
 
             Instruction::IsLt { fail, a, b } => {
                 if block_terminated {
+                    continue;
+                }
+                // Tier-2 fixnum comparison fast path (increment 2): both operands
+                // fixnum -> inline signed `icmp` + branch, skipping `shim_is_lt`.
+                if let (Some(fa), Some(fb)) =
+                    (classify_fixnum_operand(a), classify_fixnum_operand(b))
+                {
+                    let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                    emit_fixnum_cmp(
+                        builder,
+                        frame_ptr,
+                        deopt_block,
+                        fail_block,
+                        IntCC::SignedLessThan,
+                        &fa,
+                        &fb,
+                    );
+                    block_terminated = false;
                     continue;
                 }
                 let ae = encode_cmp_operand(state, a);
@@ -2476,6 +2512,56 @@ fn emit_fixnum_add_sub(
         dst_v,
         zero
     );
+}
+
+/// Emit the fixnum comparison-guard fast path (`IsLt`/`IsGe`) in place of a
+/// `shim_is_lt`/`shim_is_ge` call.
+///
+/// Both operands' i61 values are extracted (X-registers loaded + fixnum-guarded,
+/// literals folded); each guard chains to `deopt_block` on a miss. On the
+/// all-fixnum path a native signed `icmp` (`cc`) decides the guard: for two
+/// fixnums BEAM term order IS numeric order, so `SignedLessThan` /
+/// `SignedGreaterThanOrEqual` on the extracted i64s reproduce `IsLt`/`IsGe`
+/// exactly. The comparison branches straight to `fail_block` (guard did not hold)
+/// or falls through to a fresh continuation. A non-fixnum operand deopts the
+/// whole region -- a float/mixed/term comparison is valid, not a BEAM failure, so
+/// the interpreter must run the real (numeric-coercing / term-ordering)
+/// comparison. On return the builder is positioned on the (sealed) continuation.
+fn emit_fixnum_cmp(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    fail_block: Block,
+    cc: IntCC,
+    a: &FixnumOperand,
+    b: &FixnumOperand,
+) {
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, a);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, b);
+    let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
+
+    if !guards.is_empty() {
+        // Chain the fixnum guards: any miss deopts the whole region. The final
+        // guard's taken-edge lands on the all-fixnum comparison block.
+        let ok = builder.create_block();
+        for (idx, g) in guards.iter().enumerate() {
+            let next = if idx + 1 < guards.len() {
+                builder.create_block()
+            } else {
+                ok
+            };
+            builder.ins().brif(*g, next, &[], deopt_block, &[]);
+            builder.seal_block(next);
+            builder.switch_to_block(next);
+        }
+    }
+
+    // All-fixnum path: the native comparison decides the guard.
+    let held = builder.ins().icmp(cc, va, vb);
+    let cont = builder.create_block();
+    builder.ins().brif(held, cont, &[], fail_block, &[]);
+    builder.seal_block(cont);
+    builder.switch_to_block(cont);
 }
 
 /// Materialize two BIF arguments into X-register indices.
