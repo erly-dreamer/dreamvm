@@ -55,6 +55,40 @@ app profile). See `investigate-later.md`.
 
 Boxed-term clone/drop no longer pays an atomic `Arc` RMW for PROCESS-LOCAL boxes (non-atomic `Rc`); only SHARED-cross-thread boxes (module literals + off-heap ETS/persistent_term) stay atomic `Arc`, via a per-box bit-48 tag. Validated UB-critical (four multi-scheduler ASan stress rigs clean at -S8; workspace 632/0; differentials byte-identical). Message-passing ~2-4% (pingpong 1700->1670, gen_server 3652->3496); modest because atoms/literals stay atomic -- scales with process-local non-atom box density. `experiments/arc-a-refcount.md`.
 
+## The 4-lane parallel batch (merged 2026-07-02, consolidated quiet-box A/B)
+
+Four parallel worktree lanes integrated + validated as one batch (workspace
+635/0, unsafe-jit suites green, recursion tests green under the moving
+collector, `just gate` clean). Interleaved min+median A/B
+(`scripts/perf-ab-interleaved.sh`), pre-batch vs post-batch binaries:
+
+- **JIT non-tail self-recursion (Shape-1 unwind-to-interp) -- the headline.**
+  `fib(32)`: pre-batch JIT 657ms median (NEUTRAL vs interp 632 -- the
+  documented recursion cliff) -> post-batch JIT **418ms = 1.57x**, interp path
+  untouched (626). The JIT compute win now extends to recursive code. Headroom
+  remains: fib's Y-operand `+` still pays `shim_bif2` (the Tier-2 Y-operand
+  inline load is the queued follow-on) and each burst pays the unwind cadence.
+  `experiments/jit-recursion-deopt.md`.
+- **Binary u64 bit-field fast paths**: extract ~19-67x per field on the
+  criterion meter (1134ns -> 24ns at 64 bits), construct ~1.7-3.6x;
+  OTP-pinned fixture + exhaustive fast-vs-BigInt property matrix.
+  `experiments/binary-u64-fastpath.md`.
+- **Hot papercuts** (10 items: signal_count O(1), wakeup-buffer reuse, GC scan
+  scratch, io_reply gate, pid-clone, map multi-key, trace-sync fold, ...):
+  pingpong 400K escript interp 2229 -> 2196 (~1.5%); gs_pingpong a wash within
+  noise. Small but real; the value is also the removed per-slot O(n) scans.
+- **Const-generic `run<const JIT: bool>` split + native-exec-density flip:**
+  mechanism verified (msg-passing processes settle JIT=false; compute stays
+  enabled; recursion unwinds count as native activity), 0-byte binary delta,
+  and the JIT-vs-interp msg-passing gap NARROWED but did NOT zero: pingpong
+  escript 9.3% -> 7.9%, gs_pingpong 5.6% -> 4.1% (this session's binaries).
+  The residual is therefore NOT (only) per-call hook code -- whole-binary
+  layout (89MB unsafe-jit vs 83MB) is the open suspect; needs fresh `perf`
+  attribution on the escript rig. Honest state: win-or-neutral everywhere,
+  zero-residual goal not yet met.
+- **Holds:** gc_stress Tier-2 loop 448 -> 440 (intact), parscale JIT 793 ->
+  786 (intact).
+
 ## The JIT default-on question (`experiments/jit-net-win.md`) -- 2026-07-02
 
 `unsafe-jit` is the INTENDED default once proven a net win. Quiet-box A/B (both

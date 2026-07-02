@@ -319,13 +319,47 @@ most real Erlang. So the recursion deopt cliff (`jit-recursion-deopt.md`) is not
 into "wins on compute generally." The skip-bitmap got message-passing to
 near-neutral; the recursion cliff is the compute unlock.
 
+## Batch snapshot 2026-07-02 evening (recursion + const-split MERGED, 4-binary A/B)
+
+`scripts/perf-ab-interleaved.sh`, quiet box, pre-batch (`base-*`) vs post-batch
+(`new-*`) release binaries, median ms:
+
+| workload | base-interp | base-jit | new-interp | new-jit | read |
+|---|---|---|---|---|---|
+| `fib:fib/1 32` (dream run) | 632 | 657 | 626 | **418** | **RECURSION CLIFF CLOSED for self-recursion: 1.57x vs base-jit, 1.50x vs interp** (was NEUTRAL) |
+| `pingpong.escript 400K` | 2229 | 2437 | 2196 | 2369 | gap to interp 9.3% -> **7.9%**: const-split narrows, does NOT zero |
+| `gs_pingpong.escript 300K` | 4272 | 4512 | 4284 | 4459 | gap 5.6% -> **4.1%**: same pattern |
+| `gc_stress:run/2 20M` | -- | 448 | -- | 440 | Tier-2 loop HOLDS |
+| `parscale 16 3 400K` | -- | 793 | 853 (new) | 786 | compute HOLDS |
+
+**The const-split verdict (honest):** the mechanism is real and verified (the
+density flip demotes message-passing processes within a few slots, compute
+processes never demote, recursion unwinds count as native activity, binary size
+delta 0) -- and it recovered only a SLICE of the escript-rig gap. The residual
+~4-8% on the escript msg-passing rigs is therefore NOT (only) the per-call hook
+code the split removes. Open suspects, in order: (a) whole-binary layout -- the
+unsafe-jit build is 89MB vs 83MB, and escript-driven runs touch far more of the
+VM than the dispatch loop; (b) `cfg(unsafe-jit)` code OUTSIDE the split
+(try_jit helpers, the hook thread-local init, sched-side paths); (c) the
+earlier "~2% residual" was measured on the `ping_pong_bench` FIXTURE via
+`dream run` -- the escript rig has always shown the larger figure (the
+definitive 7-round table above: 7.1%), so rig choice explains part of the
+apparent gap. NEXT on this lever: frame-pointer `perf` diff of new-jit vs
+new-interp on `pingpong.escript` (attribution first, no more mechanism
+guesses); note a JIT=false process's dispatch loop is now PROVEN byte-identical
+code, so any remaining delta must attribute OUTSIDE it.
+
 ## Bigger picture
 
 Two things must both hold before `unsafe-jit` defaults on: (1) this net-win fix
-(win-or-neutral everywhere -- skip-bitmap landed, ~2% residual on pure
-message-passing, const-generic split is the only lever left to zero it), and (2)
-the JIT's correctness cliff closed for the safe subset it compiles (the recursion
-deopt side-table, `jit-recursion-deopt.md`, so a compiled leaf never mis-behaves)
--- which is ALSO the lever that extends the compute win to recursive code (see the
-snapshot above). This doc is (1)'s scope; the A/B rig is the three escripts in
+(win-or-neutral everywhere -- skip-bitmap + const-split landed; the remaining
+msg-passing residual on the escript rigs needs perf attribution, see the batch
+snapshot), and (2) the JIT's correctness cliff closed for the safe subset it
+compiles -- the recursion deopt side-table HAS now landed for non-tail
+SELF-recursion with the full 4-part gate (differential incl. deep-raise
+stacktraces, fairness, GC-survival under the moving collector, live-hook
+regression), and it delivered the compute unlock (fib 1.5x, was neutral).
+Remaining before default-on: the residual attribution above, mutual/general
+recursion (increment 2), and the Tier-2 Y-operand inline load that widens the
+recursion win. This doc is (1)'s scope; the A/B rig is the three escripts in
 `docs/perf/rigs/` plus the `dream run` fixture A/B above.

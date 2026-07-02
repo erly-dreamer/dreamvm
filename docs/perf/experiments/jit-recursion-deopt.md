@@ -413,3 +413,22 @@ non-tail self-recursion.
   `y_top`. Leaf functions rarely `Trim`, so this is latent, but it is a real
   pre-existing mismatch worth a dedicated check before `unsafe-jit` graduates
   from opt-in.
+
+**Integration updates (2026-07-02, batch merge):**
+
+- The Trim mismatch noted above is now CLOSED: `unsupported_name` rejects `Trim`
+  (`Trim-y-renumber`) so a trimming region stays interpreter-only, with a
+  regression test pinning the minimal diverging shape (`allocate 2; trim 1;
+  move Y0->X0`). Landed in the same batch as this increment because the window
+  widened exactly when Y-reg BIF operands became compilable.
+- **Gate part 4 (perf, MEASURED on the quiet-box batch A/B):** `fib(32)` median
+  657ms (pre-batch JIT, neutral-vs-interp) -> **418ms post-batch = 1.57x**, with
+  the interpreter path unchanged (632 -> 626) and NO regression band anywhere in
+  the batch sweep (pingpong/gs_pingpong/gc_stress/parscale all hold or improve).
+  All four gate parts are now green; increment 1 is COMPLETE and merged.
+- Known headroom for the next increments: fib's Y-operand `+` still routes
+  through `shim_bif2` (the Tier-2 Y-operand inline load is the queued follow-on
+  in `investigate-later.md`), and each burst pays the unwind/reconstruct cadence
+  (burst = 2048, env-tunable -- not yet swept). Increment 2 remains
+  mutual/general recursion (multi-function unwind; the machinery generalizes --
+  spill records are module-level ips).

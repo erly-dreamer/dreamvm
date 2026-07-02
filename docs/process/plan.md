@@ -101,6 +101,9 @@ leaves compile); the 1.64x compute win is leaf-heavy `parscale` only.** So the
 recursion cliff is the COMPUTE UNLOCK (most real Erlang is recursive), not just a
 correctness nicety. `experiments/jit-net-win.md` has the current numbers.
 
+**CONTINUED 2026-07-02 evening (the 4-lane batch is MERGED -- see the resolution
+paragraph after the dispatch record below):**
+
 **CONTINUED 2026-07-02 (parallel perf batch DISPATCHED, 4 lanes in flight):**
 the two big levers below plus two queue items are being built concurrently on
 agent-pool worktrees, to be consolidated with ONE quiet-box perf session after
@@ -122,6 +125,27 @@ touch the interp hook arms). A "Re-investigation queue" was added to
 atom-table read path + cross-sched MPSC are now measurable since steal-on
 landed, and the S3d inline-policy debt marker that was documented but never
 executed).
+
+**RESOLUTION (same day): all four lanes landed, integrated on
+`perf/batch-integration` (24 commits incl. two integration fixes), validated
+(workspace 635/0 no-fail-fast; unsafe-jit suites green; recursion tests green
+under the moving collector; gate clean) and MERGED to main.** Quiet-box A/B
+verdicts (`status.md` "The 4-lane parallel batch" has the table): **fib(32)
+JIT 657 -> 418ms = 1.57x -- the recursion cliff is CLOSED for non-tail
+SELF-recursion** (all four validation-gate parts green; `jit-recursion-deopt.md`
+increment 1 COMPLETE); binary u64 extract ~19-67x on the criterion meter;
+papercuts ~1.5% on pingpong-interp; const-split mechanism verified but the
+escript-rig msg-passing residual only narrowed (9.3%->7.9%, 5.6%->4.1%) -- the
+remainder is NOT hook code, attribution item queued. Integration ALSO shipped
+two fixes the lanes could not know about each other: recursion unwinds count as
+native activity in the const-split's density pick, and `Trim` is now REJECTED
+at JIT region admission (a latent Y-renumbering divergence the recursion lane's
+Y-depth work exposed -- regression-tested). Also same day: the 135-doc
+`zeek/perf-ideas` brainstorm was fully triaged (verdict record in
+`runs/zeek-triage-2026-07-02.md`; 11 winners pulled into `experiments/` with
+correction notes). Remaining JIT arc: mutual/general recursion (increment 2),
+Tier-2 Y-operand inline loads (widens the fib win), the escript-rig residual
+attribution.
 
 **NEXT (all large, forward, now-characterized): (a) the recursion deopt cliff
 (`jit-recursion-deopt.md`)** -- now the highest-value JIT lever: it both extends the
