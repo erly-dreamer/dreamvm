@@ -178,3 +178,159 @@ increment 1, `jit-s3b.md`) -- that covers accumulator loops. This lever is the
 NON-tail recursion class. The two S3b increment-2+ siblings are closed:
 iter_cost parity landed, and loop-carried Y was resolved as a non-case (BEAM tail
 calls always clean their frame). This deopt-side-table is the remaining piece.
+
+## CONCRETE Shape-1 design (2026-07-02) -- the implementation spec
+
+A full code-read of the interpreter's stack model + the JIT execution machinery
+collapses the "side-table" to something much simpler than the original sketch.
+The three load-bearing facts:
+
+1. **The interpreter's stack is already a reified side-table.** DREAM separates
+   the CP into `ProcessImpl::call_stack: Vec<ReturnFrame>` (fields: `return_ip`,
+   `return_module: Option<Arc<DreamModule>>`, `caller_y_top`, `return_trace`) and
+   the Y frames into `y_stack: Vec<Term>` + the `y_top` watermark. `op_call`
+   pushes `{return_ip: ip+1, return_module: None, caller_y_top: y_top}`. So
+   "hand each activation back to the interpreter" = push ReturnFrames + extend
+   `y_stack` -- no new interpreter machinery.
+2. **The shim execution model is instruction-boundary faithful.** Every admitted
+   instruction loads its operands from and stores its result to the live X/Y
+   slabs (Tier-2 fixnum ops guard BEFORE storing; `shim_allocate` checks
+   capacity BEFORE writing). There is no cross-instruction register caching (the
+   cross-op unboxed lattice is deferred). Therefore at ANY instruction boundary,
+   `(X bank, native Y stack)` IS the complete interpreter state -- any
+   non-completing instruction is a valid resume point, and "reconstruct live
+   X/Y" is trivial: X is already the process's own bank (frame-reuse), Y is a
+   contiguous slice per activation.
+3. **Both Y conventions are identical.** Interp `Y(i) = y_stack[y_top-1-i]`;
+   shims `Y(i) = y_regs[y_len-1-i]`. A spilled native frame slice
+   `y_regs[base..base+len]` appends verbatim to the interp `y_stack`.
+
+**The uniform unwind rule: `resume_ip` = the module-level ip of the instruction
+that could not complete natively; that instruction has NOT observably executed;
+spill every live activation's Y frame; the interpreter re-executes from
+`resume_ip` on the reconstructed stack.** Every non-OK exit reduces to this:
+
+- budget spent at a self-call site -> resume AT the `Call` (interp re-executes
+  `op_call`, which re-enters the hook next burst/slot);
+- a callee's unwind propagating through a call site -> the caller spills its own
+  frame with `resume_ip = call_ip + 1` (where it continues when the callee's
+  result eventually returns through the interp `Return`);
+- Tier-2 fixnum guard miss / Mul overflow -> resume AT the arithmetic op (the
+  interpreter runs the generic/bignum path);
+- unguarded BIF raise (`fail=0`) -> DROP the shim's exception object, resume AT
+  the BIF; the interp re-executes it and raises with the full reconstructed
+  stacktrace (sound: the region is pure and the raise deterministic);
+- `FuncInfo` reached (no clause matched) -> resume AT `FuncInfo`; interp raises
+  function_clause;
+- `shim_allocate` slab-full -> resume AT the `Allocate` (this is also the
+  natural native DEPTH cap for allocating recursions);
+- S3b loop backedge budget check, when the function ALSO body-recurses -> unwind
+  at the backedge `CallOnly` ip (y_open==0 there, proven).
+
+**No persistent side-table is needed.** The spill buffer lives only inside the
+hook call: `execute_jit` returns `LeafJitOutcome::Unwound { frames }` (a new
+outcome variant; `UnwoundFrame { resume_ip: usize, y_frame: Vec<Term> }`,
+innermost-first), and the `op_call`/`op_call_only`/`op_call_ext` handlers
+reconstruct into the process stack IMMEDIATELY, before returning to the
+dispatch loop. GC runs only at dispatch boundaries, so the terms are rooted
+(process `y_stack`) before any collection can observe them -- the GC-survival
+crux is solved by construction, not by a scanned side structure.
+
+### Reconstruction (the op_call Unwound arm)
+
+```text
+push ReturnFrame { return_ip: ip+1, return_module: None,
+                   caller_y_top: y_top }          # the call being made
+for act in frames outermost->innermost:            # frames.iter().rev()
+    y_stack[y_top..y_top+len] = act.y_frame        # verbatim slice, mirrors
+    y_top += len                                   #   op_allocate_local growth
+    if act is not innermost:
+        push ReturnFrame { return_ip: act.resume_ip, return_module: None,
+                           caller_y_top: y_top }   # act's pending call
+    else:
+        ip = act.resume_ip                          # the faulting instruction
+then: if process.fcalls <= 0 -> Err(Yielded { resume_ip: ip })  # budget unwind
+      else -> Ok(Continue)                          # deopt unwind: keep running
+```
+
+Site variants: `op_call_only` pushes NO entry frame (tail semantics -- act_0
+returns through the pre-existing caller frame; `y_top` at a tail call equals the
+caller's watermark, so `caller_y_top` restore stays consistent). `op_call_ext`'s
+entry frame carries `return_module: Some(old cur_module)` and switches
+`cur_module` to the target module before reconstruction (all resume ips are
+target-module-level). Every handler MUST reconstruct -- dropping the frames
+loses the computation (X was clobbered by the native run). `run_or_interpret`
+(standalone, no process) is the one exception: it re-runs from its saved args
+(sound: pure region; it is a test/bench-only path).
+
+### Codegen
+
+- Per-instruction static Y depth: a linear pass computes the pre-instruction
+  `y_open` and VERIFIES label consistency (record the running depth at each
+  branch target; mismatch or unverifiable join -> reject the region,
+  interpreter-only). This turns the S3b linear-scan assumption into a checked
+  invariant. Spill length at any unwind site is a compile-time constant.
+- In recursion mode, the shared `deopt_block` is shadowed PER INSTRUCTION by a
+  small cold block: `shim_spill_frame(frame, ctx, resume_ip_const, len_const);
+  return JITFRAME_UNWIND` -- so every existing `brif(.., deopt_block, ..)` arm
+  picks up the per-site constants with no per-arm edits. `FuncInfo`'s direct
+  `return DEOPT` and the backedge yield target are converted the same way.
+- Self-call lowering (ported from the preserved `perf/jit-self-recursion`
+  branch): charge `iter_cost` (the S3b `StandardCost` body sum -- overcharges a
+  multi-call body, which is the safe direction) against `frame.fcalls` at each
+  self-call site; spent -> unwind AT the call; else native self-call, and a
+  non-zero returned status spills this activation's frame (`resume_ip =
+  call_ip+1`) and propagates. Statuses inside a recursive region are only
+  {OK, UNWIND}: every deopt/exception source is converted, so the unsound
+  DEOPT-re-run can never fire. Defensive never-taken paths (end-of-function
+  fallthrough) return a distinct `JITFRAME_BAIL`; the hook handles BAIL by
+  marking interpreter_only FIRST and then re-running from saved args (pure ->
+  sound; mark-first breaks any re-entry cycle).
+- `shim_spill_frame` MOVES the frame slice out (`ptr::read` + nil write, no
+  clone, no drop) into the ctx-carried `Vec<UnwoundFrame>`; `y_len -= len`.
+- Y-register BIF operands (fib's `+` reads a saved operand from Y): port the
+  branch's `materialize_two/one` spill-to-scratch-X via `move_y_x`. The pdict
+  rejection stays. Comparisons keep their X/literal-only restriction.
+- **Burst clamp** (bounds the native machine stack with ZERO per-call cost):
+  for a recursive function, `try_call` runs `execute_jit` on
+  `min(fcalls, JIT_RECURSION_BURST)` (default 2048, env-tunable
+  `DREAM_JIT_RECURSION_BURST`) and writes back the consumed amount. Budget
+  bounds work AND depth (every self-call charges >= 1); slab capacity bounds
+  allocating depth harder (256 slots). A mid-slot burst exhaustion unwinds
+  WITHOUT yielding (real fcalls > 0 -> `Ok(Continue)` -> the next `op_call`
+  re-enters with a fresh burst); only real-budget exhaustion yields. fib(35)
+  (depth <= 35) unwinds a <=35-frame chain every ~2048 reductions -- amortized
+  noise. Deep LINEAR recursion alternates native descent bursts with
+  interp-executed returns (the known Shape-1 trade).
+
+### Admission (increment 1: SELF-recursion only)
+
+Recursion mode engages when the head contains a depth-1 self-`Call`. In that
+mode: NO S3a inlining, NO S3d native targets, NO calls to any other function
+(`Call`/`CallOnly` to non-self -> reject); the S3b self-tail backedge is still
+admitted (unwind-converted). Everything else is the standard Tier-1/Tier-2
+admitted set. Mutual recursion is increment 2: the machinery generalizes (spill
+records are module-level ips, so partner functions in the same module need no
+extra identity), but every participant must be unwind-mode-compiled and the
+validation doubles -- deliberately deferred.
+
+### Backstop + demotion
+
+Budget unwinds are NORMAL operation (like loop yields) -- not counted. A
+NON-budget unwind (spec-miss / raise: `consumed < burst`) counts toward the
+existing `JIT_DEOPT_DEMOTE_THRESHOLD`; a float-heavy recursion that
+guard-misses every burst is demoted to interpreter_only exactly like a
+thrashing leaf.
+
+### What stays out (documented non-changes)
+
+- Leaves keep the shipped deopt-RE-RUN model (proven; re-run of a non-recursive
+  pure leaf cannot re-enter itself). Unifying leaves onto unwind-resume is a
+  possible follow-on simplification, not part of this increment.
+- Tier-2 fixnum fast paths still classify a Y operand as non-specializable
+  (falls to `shim_bif2`); inline Y-operand loads (load `y_len`, index
+  `y_regs[y_len-1-i]`) are a follow-on perf increment -- fib's hot `+` pays the
+  shim in increment 1.
+- The `catch`/`try` ops remain unadmitted, so no `catch_stack` interaction
+  exists inside a region; a raise unwinds to the reconstructed interp stack and
+  propagates to OUTER catch frames exactly as interpreted code would.
