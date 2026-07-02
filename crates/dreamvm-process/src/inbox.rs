@@ -214,6 +214,13 @@ pub struct Inbox {
     /// Cached count of [`InboxEntry::Message`] entries in `entries`, so
     /// `message_len` / `message_is_empty` stay O(1) on the hot path.
     message_count: usize,
+    /// Cached count of pending signals across BOTH the high-priority queue and
+    /// the `InboxEntry::Signal` entries in `entries`. Mirrors `message_count`
+    /// so `signal_len` / `signal_is_empty` -- polled every scheduler slot --
+    /// stay O(1) instead of scanning the whole deque. Every signal
+    /// enqueue/dequeue updates it; a debug reconciliation against the O(n) scan
+    /// (`scan_signal_len`) guards against a missed update.
+    signal_count: usize,
     /// The thread-safe outer staging buffer (ADR 0022): any sender on any
     /// scheduler stages into this; the owning scheduler folds it into `entries`
     /// via [`Inbox::ingest`] before each scan. STABLE across migration -- the
@@ -229,6 +236,7 @@ impl Inbox {
             high_prio: VecDeque::new(),
             save_ptr: 0,
             message_count: 0,
+            signal_count: 0,
             producer: InboxProducer::new(),
         }
     }
@@ -582,6 +590,7 @@ impl Inbox {
         } else {
             self.entries.push_back(InboxEntry::Signal(Box::new(signal)));
         }
+        self.signal_count += 1;
     }
 
     /// Remove the entry at physical index `i`, keeping the message-scan save
@@ -612,6 +621,7 @@ impl Inbox {
     /// of the surrounding messages and remaining signals.
     pub fn next_signal(&mut self) -> Option<Signal> {
         if let Some(sig) = self.high_prio.pop_front() {
+            self.signal_count -= 1;
             return Some(sig);
         }
         let i = self
@@ -619,7 +629,10 @@ impl Inbox {
             .iter()
             .position(|e| matches!(e, InboxEntry::Signal(_)))?;
         match self.remove_entry(i) {
-            InboxEntry::Signal(sig) => Some(*sig),
+            InboxEntry::Signal(sig) => {
+                self.signal_count -= 1;
+                Some(*sig)
+            }
             InboxEntry::Message { .. } => unreachable!("position matched a Signal"),
         }
     }
@@ -631,7 +644,11 @@ impl Inbox {
     /// never touches the deque or the save pointer. A kill is untrappable, so it
     /// never converts to a message; the caller terminates the owner and is done.
     pub fn pop_high_prio_signal(&mut self) -> Option<Signal> {
-        self.high_prio.pop_front()
+        let sig = self.high_prio.pop_front();
+        if sig.is_some() {
+            self.signal_count -= 1;
+        }
+        sig
     }
 
     /// Take the first arrival-ordered signal entry out of the deque for
@@ -663,7 +680,10 @@ impl Inbox {
             .iter()
             .position(|e| matches!(e, InboxEntry::Signal(_)))?;
         match self.entries.remove(i).expect("index in-bounds") {
-            InboxEntry::Signal(sig) => Some((i, *sig)),
+            InboxEntry::Signal(sig) => {
+                self.signal_count -= 1;
+                Some((i, *sig))
+            }
             InboxEntry::Message { .. } => unreachable!("position matched a Signal"),
         }
     }
@@ -708,15 +728,21 @@ impl Inbox {
 
     /// Whether any signal is pending (either queue).
     pub fn signal_is_empty(&self) -> bool {
-        self.high_prio.is_empty()
-            && !self
-                .entries
-                .iter()
-                .any(|e| matches!(e, InboxEntry::Signal(_)))
+        debug_assert_eq!(self.signal_count, self.scan_signal_len());
+        self.signal_count == 0
     }
 
     /// Total number of pending signals across both queues.
     pub fn signal_len(&self) -> usize {
+        debug_assert_eq!(self.signal_count, self.scan_signal_len());
+        self.signal_count
+    }
+
+    /// O(n) ground-truth signal count over both queues -- the definition
+    /// `signal_count` mirrors. Retained as the debug-build reconciliation oracle
+    /// (a missed counter update trips the `debug_assert_eq!` above) and as the
+    /// backing for the dedicated drift test.
+    fn scan_signal_len(&self) -> usize {
         self.high_prio.len()
             + self
                 .entries
@@ -762,6 +788,7 @@ impl Inbox {
         });
         if let Some(i) = pos {
             self.remove_entry(i);
+            self.signal_count -= 1;
         }
     }
 }
@@ -1005,6 +1032,69 @@ mod tests {
         assert_eq!(ib.signal_len(), 1);
         ib.flush_down_signal(&r);
         assert_eq!(ib.signal_len(), 0);
+    }
+
+    // -- signal_count mirror: cached O(1) len must track the O(n) scan --------
+
+    #[test]
+    fn signal_count_mirrors_scan_across_every_mutation() {
+        // Drives all four removal paths (next_signal via the arrival deque,
+        // next_signal/pop_high_prio_signal via the high-priority queue,
+        // take_next_queued_signal, flush_down_signal) plus the message-only
+        // sweep (which must NOT touch the signal count), asserting the cached
+        // `signal_count` equals the ground-truth scan at every step.
+        let node = "nonode@nohost".parse::<Atom>().expect("atom");
+        let down_ref = erly_symbols::Ref::new(node, 0, &[7]).expect("ref");
+        let mut ib = Inbox::new();
+        let check = |ib: &Inbox, expect: usize| {
+            assert_eq!(ib.signal_len(), ib.scan_signal_len());
+            assert_eq!(ib.signal_len(), expect);
+            assert_eq!(ib.signal_is_empty(), expect == 0);
+        };
+        check(&ib, 0);
+
+        // Interleave messages, normal (FIFO) signals, a direct kill
+        // (high-priority queue), and a Down.
+        ib.push_message(int(1), None);
+        ib.push_signal(exit_sig(ExitReason::Abnormal(int(9)), true)); // normal, in deque
+        check(&ib, 1);
+        ib.push_message(int(2), None);
+        ib.push_signal(exit_sig(ExitReason::Kill, false)); // high-priority
+        check(&ib, 2);
+        ib.push_signal(Signal::Down {
+            ref_id: down_ref.clone(),
+            pid: make_pid(),
+            reason: Term::nil(),
+        });
+        check(&ib, 3);
+
+        // A message-only sweep removes messages but keeps every signal.
+        let removed = ib.sweep(|t| match t.view() {
+            ReprView::Int(1) => SweepAction::<Pid>::Remove,
+            _ => SweepAction::Keep,
+        });
+        assert_eq!(removed.len(), 1);
+        check(&ib, 3);
+
+        // flush_down_signal drops the Down.
+        ib.flush_down_signal(&down_ref);
+        check(&ib, 2);
+
+        // pop_high_prio_signal drains the kill; a second call is a no-op.
+        assert!(ib.pop_high_prio_signal().is_some());
+        check(&ib, 1);
+        assert!(ib.pop_high_prio_signal().is_none());
+        check(&ib, 1);
+
+        // take_next_queued_signal + discard drains the remaining deque signal.
+        let (i, _sig) = ib.take_next_queued_signal().expect("the queued signal");
+        check(&ib, 0);
+        ib.discard_signal_slot(i);
+        check(&ib, 0);
+
+        // next_signal on an empty inbox stays at zero.
+        assert!(ib.next_signal().is_none());
+        check(&ib, 0);
     }
 
     // -- arrival order is preserved by construction (chunk-1 substrate) -----
