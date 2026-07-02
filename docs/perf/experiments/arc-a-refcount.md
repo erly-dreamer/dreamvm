@@ -99,6 +99,27 @@ non-atomic `Rc` count being RMW'd by two threads and hitting zero early. Reverti
 UNSOUND, and the bridge (deep_copy makes fresh boxes) was necessary but NOT
 sufficient. **Validate arc A with this rig -- it caught the UB in one `-S8` run.**
 
+**ASan CORRECTION 2026-07-02 (the hypothesis below was WRONG -- the real culprit is
+MODULE LITERALS, not the off-heap send path).** Built with `-Zsanitizer=address` and
+re-ran the stress: ASan reported a HEAP-USE-AFTER-FREE whose freed object was
+"previously allocated by `dreamvm_ir::lower::lower_operand_val`" -- a MODULE LITERAL
+(a constant term, e.g. a `{nested,tuple}`/list baked into the loaded `DreamModule` at
+lower time). Scheduler thread T34 dropped its `Rc<Boxed>` (`store_register` ->
+`Rc<Boxed>::drop_slow`) while another thread cloned it (`put_tuple` ->
+`eval_operand` -> `Term::clone`). The `DreamModule` is ONE shared `Arc<DreamModule>`
+across every scheduler thread, so ALL processes that reference a module literal share
+the SAME boxed term, and its non-atomic `Rc` count is RMW'd concurrently from
+multiple threads -> premature free -> UAF. Confirmed steal is OFF everywhere
+(`steal_on=false`), so migration is NOT involved -- purely shared-literal contention.
+The shared-cross-thread term sources are therefore (at least): **(1) module literals
+(dreamvm-ir lowering)** -- the dominant one ASan caught; (2) the off-heap form
+(copy_into off_heap: ETS/persistent_term/cross-sched transient). BOTH must alloc
+ATOMIC `Arc` boxes; process-arena stays `Rc`. Enumerating ALL shared sources is the
+completeness-critical part -- ASan (`-Zsanitizer=address` + `mscheduler_stress.escript`
+`-S2`) is the tool: it pinpoints each missed source's alloc site exactly. The
+`boxed_alloc`-is-flip-determined framing below is right in SPIRIT (shared boxes need
+atomic) but the OFF-HEAP was not the (only) offender -- the LITERALS were.
+
 **Root cause: `boxed_alloc` is FLIP-determined, not ARENA-determined.** The off-heap
 form (`Term::copy_into(&mut Arena::off_heap())` -- used for ETS, persistent_term, AND
 cross-scheduler transient delivery / detach) allocates its boxes through the SAME
