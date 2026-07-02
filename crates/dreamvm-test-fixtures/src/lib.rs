@@ -232,6 +232,8 @@ static FIB_BEAM: &[u8] = include_bytes!("../fixtures/fib.beam");
 // JIT Shape-1 recursion-unwind validation fixtures (non-tail self-recursion).
 static REC_RAISE_BEAM: &[u8] = include_bytes!("../fixtures/rec_raise.beam");
 static REC_HOLD_BEAM: &[u8] = include_bytes!("../fixtures/rec_hold.beam");
+// JIT increment-2 mutual-recursion (SCC) validation fixture.
+static REC_MUTUAL_BEAM: &[u8] = include_bytes!("../fixtures/rec_mutual.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
 // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
@@ -1744,6 +1746,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // JIT Shape-1 recursion-unwind validation fixtures.
         "rec_raise" => REC_RAISE_BEAM,
         "rec_hold" => REC_HOLD_BEAM,
+        "rec_mutual" => REC_MUTUAL_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
         "fairness_balanced" => FAIRNESS_BALANCED_BEAM,
@@ -2461,6 +2464,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ranch_acceptor_model_echo",
         "rand_pdict_drain",
         "rec_hold",
+        "rec_mutual",
         "rec_raise",
         "recv_marker_test",
         "ring",
