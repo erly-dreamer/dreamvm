@@ -218,10 +218,31 @@ message-passing regression (pingpong, gs_pingpong) must be checked, plus the
 interpreter build must be UNCHANGED (the `cfg(unsafe-jit)` code compiles out).
 Then the full `unsafe-jit` differential + workspace.
 
+## Current snapshot 2026-07-02 (post skip-bitmap, JIT vs interp, fresh main binaries)
+
+`dream run` fixture A/B, 9-round interleaved min+median, quiet box:
+
+| workload            | interp min/med | jit min/med | read                          |
+|---------------------|----------------|-------------|-------------------------------|
+| `fib:fib/1 35`      | 2557 / 2680    | 2581 / 2646 | **NEUTRAL** -- fib is self-recursive, JIT compiles only LEAVES, so fib runs in the interpreter (recursion cliff) |
+| `ping_pong_bench 150k` | 1492 / 1530 | 1524 / 1564 | **~2% slower** -- residual message-passing gap (down from 5-7% pre-skip-bitmap) |
+
+The compute WIN (1.64x, robust) is on `parscale` -- a LEAF-heavy compute workload
+(`busy/1` tight-loop leaves the JIT compiles). fib gets nothing because its hot
+function IS the recursion. **Strategic takeaway:** with leaf-only compilation the
+JIT wins only on leaf-heavy compute and is neutral on RECURSIVE compute -- which is
+most real Erlang. So the recursion deopt cliff (`jit-recursion-deopt.md`) is not a
+"nice to have": it is what turns the JIT from "wins on a narrow leaf-heavy slice"
+into "wins on compute generally." The skip-bitmap got message-passing to
+near-neutral; the recursion cliff is the compute unlock.
+
 ## Bigger picture
 
 Two things must both hold before `unsafe-jit` defaults on: (1) this net-win fix
-(win-or-neutral everywhere -- the concrete next task), and (2) the JIT's
-correctness cliff closed for the safe subset it compiles (the recursion deopt
-side-table, `jit-recursion-deopt.md`, so a compiled leaf never mis-behaves). This
-doc is (1)'s scope; the A/B rig is the three escripts in `docs/perf/rigs/`.
+(win-or-neutral everywhere -- skip-bitmap landed, ~2% residual on pure
+message-passing, const-generic split is the only lever left to zero it), and (2)
+the JIT's correctness cliff closed for the safe subset it compiles (the recursion
+deopt side-table, `jit-recursion-deopt.md`, so a compiled leaf never mis-behaves)
+-- which is ALSO the lever that extends the compute win to recursive code (see the
+snapshot above). This doc is (1)'s scope; the A/B rig is the three escripts in
+`docs/perf/rigs/` plus the `dream run` fixture A/B above.
