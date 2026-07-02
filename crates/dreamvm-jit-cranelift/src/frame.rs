@@ -84,6 +84,26 @@ pub const JITFRAME_RETURN: u32 = 3;
 /// loop backedge (S3b increment 1). Not feature-gated: the codegen that emits it
 /// (`compile_one`/`emit_instrs`) is always compiled; only *execution* is gated.
 pub const JITFRAME_YIELD: u32 = 4;
+/// Status: a native NON-tail recursion UNWOUND to the interpreter (Shape-1).
+///
+/// Unlike DEOPT (re-run the whole leaf from the outermost args -- proven both
+/// unsound and unfair for recursion, see
+/// `docs/perf/experiments/jit-recursion-deopt.md`),
+/// an unwind means each in-flight activation has already spilled its
+/// `(resume_ip, live-Y-frame)` into the `ShimCtx.unwind` buffer (innermost
+/// first, via `shim_spill_frame`), and control has returned all the way to
+/// `execute_jit`. The caller reconstructs the interpreter call stack from the
+/// buffer and resumes there. Emitted only by a recursion-mode region
+/// (`compile_one` self-recursion codegen); never by a leaf. Not feature-gated
+/// (the codegen is always compiled; only execution is gated).
+pub const JITFRAME_UNWIND: u32 = 5;
+/// Status: a recursion-mode region hit a DEFENSIVE never-taken path (an
+/// end-of-function fall-through that a well-formed function reaches only if the
+/// static analysis was wrong). The hook handles it by marking the function
+/// `interpreter_only` FIRST (breaking any re-entry cycle) and then re-running
+/// from the saved args in the interpreter (sound: the region is pure). Distinct
+/// from UNWIND so a genuine bail can never be mistaken for an in-flight unwind.
+pub const JITFRAME_BAIL: u32 = 6;
 
 /// Number of X-register slots in the JIT register file.
 #[cfg(feature = "unsafe-jit")]

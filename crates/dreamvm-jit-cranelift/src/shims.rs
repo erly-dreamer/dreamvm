@@ -44,6 +44,13 @@ pub struct ShimCtx {
     pub module: *const dreamvm_ir::DreamModule,
     /// Return-address stack for intra-module calls (reserved for Tier 2).
     pub call_stack: *mut Vec<usize>,
+    /// Recursion-unwind spill buffer (Shape-1). `shim_spill_frame` pushes one
+    /// [`dreamvm_interp::UnwoundFrame`] per in-flight activation (innermost
+    /// first) as the native recursion unwinds; `execute_jit` takes it into a
+    /// [`dreamvm_interp::LeafJitOutcome::Unwound`] and the interpreter
+    /// reconstructs its call stack from it. Owned by the `execute_jit` entry;
+    /// null / unused for a non-recursion (leaf) region.
+    pub unwind: *mut Vec<dreamvm_interp::UnwoundFrame>,
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +342,68 @@ mod shims_impl {
             }
             (*frame).y_len = new_len;
         }
+        0
+    }
+
+    // -----------------------------------------------------------------------
+    // Shim: recursion unwind spill (Shape-1)
+    // -----------------------------------------------------------------------
+
+    /// Spill the CURRENT activation's live Y frame to the unwind buffer, moving
+    /// the top `len` Y slots out (no clone, no drop) and pushing an
+    /// [`dreamvm_interp::UnwoundFrame`] `{resume_ip, y_frame}` onto
+    /// `ctx.unwind`. Then decrement `y_len` by `len` so the caller's frame
+    /// becomes the new top. Returns 0.
+    ///
+    /// Emitted by a recursion-mode region at every native unwind site: a
+    /// budget-spent self-call (`resume_ip` = the call ip), a callee that itself
+    /// unwound (`resume_ip` = call ip + 1), or a specialisation-miss / raise
+    /// (`resume_ip` = the faulting op). `len` is a compile-time constant (the
+    /// statically-verified Y depth at `resume_ip`). Frames accumulate INNERMOST
+    /// first, which is exactly the order the native stack unwinds (the deepest
+    /// activation spills before returning to its caller).
+    ///
+    /// The MOVE (not clone) is essential: the term leaves the native Y-stack and
+    /// its ownership transfers into the buffer, so `execute_jit`'s buffer-cleanup
+    /// (which nils `[0..y_len]`) does not double-free it, and the interpreter
+    /// owns it after reconstruction.
+    pub extern "C" fn shim_spill_frame(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        resume_ip: u64,
+        len: u64,
+        _unused: u64,
+    ) -> u64 {
+        let len = len as usize;
+        // SAFETY: ctx_ptr is a valid *const ShimCtx for the duration of JIT
+        // execution; `unwind` points at the `execute_jit`-owned Vec.
+        let ctx = unsafe { &*(ctx_ptr as *const ShimCtx) };
+        // SAFETY: frame is valid; y_regs points at a live Vec<Term> buffer.
+        let (y_ptr, y_len) = unsafe { ((*frame).y_regs, (*frame).y_len) };
+        let base = y_len.saturating_sub(len);
+        let mut y_frame: Vec<Term> = Vec::with_capacity(len);
+        for i in base..y_len {
+            // SAFETY: i < y_len <= y_cap; the slot holds an initialized Term.
+            // `ptr::read` MOVES ownership out; write nil back so the slot stays
+            // a valid (droppable, non-aliased) Term and the cleanup pass does
+            // not free the moved term a second time.
+            unsafe {
+                let t = ptr::read(y_ptr.add(i));
+                ptr::write(y_ptr.add(i), Term::nil());
+                y_frame.push(t);
+            }
+        }
+        // SAFETY: frame is valid.
+        unsafe {
+            (*frame).y_len = base;
+        }
+        // SAFETY: ctx.unwind points at the execute_jit-owned Vec, valid for the
+        // duration of the call.
+        let unwind = unsafe { &mut *ctx.unwind };
+        unwind.push(dreamvm_interp::UnwoundFrame {
+            resume_ip: resume_ip as usize,
+            y_frame,
+        });
         0
     }
 
@@ -1289,6 +1358,7 @@ mod shims_impl {
     pub use shim_put_tuple as shim_put_tuple_impl;
     pub use shim_select_tuple_arity as shim_select_tuple_arity_impl;
     pub use shim_select_val as shim_select_val_impl;
+    pub use shim_spill_frame as shim_spill_frame_impl;
     pub use shim_store_int as shim_store_int_impl;
     pub use shim_test_arity as shim_test_arity_impl;
 }
@@ -1371,6 +1441,7 @@ mod shims_safe {
     safe_stub!(shim_is_tagged_tuple_impl);
     safe_stub!(shim_select_tuple_arity_impl);
     safe_stub!(shim_select_val_impl);
+    safe_stub!(shim_spill_frame_impl);
     safe_stub!(shim_store_int_impl);
 }
 
@@ -1400,8 +1471,9 @@ pub use shims_impl::{
     shim_move_y_x_impl as shim_move_y_x, shim_put_list_impl as shim_put_list,
     shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
     shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
-    shim_select_val_impl as shim_select_val, shim_store_int_impl as shim_store_int,
-    shim_test_arity_impl as shim_test_arity, take_frame_exception,
+    shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
+    shim_store_int_impl as shim_store_int, shim_test_arity_impl as shim_test_arity,
+    take_frame_exception,
 };
 
 #[cfg(not(feature = "unsafe-jit"))]
@@ -1426,6 +1498,6 @@ pub use shims_safe::{
     shim_move_y_x_impl as shim_move_y_x, shim_put_list_impl as shim_put_list,
     shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
     shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
-    shim_select_val_impl as shim_select_val, shim_store_int_impl as shim_store_int,
-    shim_test_arity_impl as shim_test_arity,
+    shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
+    shim_store_int_impl as shim_store_int, shim_test_arity_impl as shim_test_arity,
 };

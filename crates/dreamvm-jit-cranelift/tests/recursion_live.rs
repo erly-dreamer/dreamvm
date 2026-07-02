@@ -1,0 +1,180 @@
+//! Shape-1 recursion-unwind validation UNDER THE LIVE HOOK.
+//!
+//! `tests/compile_and_run.rs` drives recursion through `run_or_interpret`
+//! (standalone): a mid-flight unwind there re-runs in the interpreter and never
+//! reaches the interpreter's stack-reconstruction arms. THIS file registers the
+//! real `LeafJitHook` and drives the recursion through the full interpreter
+//! (`call_function` -> `op_call` -> `try_call` -> `Unwound` ->
+//! `reconstruct_unwind_and_resume`), so a deep recursion actually UNWINDS the
+//! native stack thousands of times and the interpreter rebuilds + resumes its
+//! call stack from the spill buffer. A wrong reconstruction shows up as a wrong
+//! result, a wrong exception, or a crash.
+//!
+//! Registering the per-thread JIT factory is process-global (a `OnceLock`), so
+//! once set every `call_function` in this binary is hook-backed. To keep a
+//! genuine JIT-vs-interpreter differential, the ONE test here computes every pure
+//! interpreter reference FIRST and registers the factory only afterwards -- a
+//! single test has no internal parallelism, so the references are contamination
+//! free.
+#![cfg(feature = "unsafe-jit")]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{
+    AtomLowerer, DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, lower,
+};
+use dreamvm_loader::parse_beam;
+use dreamvm_term::{AtomIndex, Term};
+
+struct TableLowerer<'a>(&'a AtomTable);
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+        self.0.intern(atom.as_str()).expect("intern must succeed")
+    }
+}
+
+fn load(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+    let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse_beam");
+    lower(&repr, &TableLowerer(atoms), bif).expect("lower")
+}
+
+/// The whole live-hook recursion gate in one test: references first (pure
+/// interpreter), then register the JIT hook, then re-run everything hook-backed
+/// and assert identical results / exceptions / heap survival.
+#[test]
+fn shape1_recursion_matches_interpreter_under_the_live_hook() {
+    let atoms = AtomTable::default();
+    let bif = Arc::new(BifTable::new());
+
+    let fib_mod = load("fib", &atoms, &bif);
+    let fib = atoms.intern("fib").expect("fib");
+    let fact_mod = load("factorial", &atoms, &bif);
+    let fact = atoms.intern("fact").expect("fact");
+    let raise_mod = load("rec_raise", &atoms, &bif);
+    let r = atoms.intern("r").expect("r");
+    let hold_mod = load("rec_hold", &atoms, &bif);
+    let hold = atoms.intern("hold").expect("hold");
+
+    let not_num = Term::atom_indexed(atoms.intern("not_a_number").expect("atom"));
+    let raise_args = [Term::int(40), not_num.clone()];
+    // A heap term that must survive spill + reconstruction across every unwind.
+    let heap = Term::tuple(vec![
+        Term::atom_indexed(atoms.intern("held").expect("held")),
+        Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil())),
+    ]);
+    let hold_args = [Term::int(200), heap.clone()];
+
+    // --- PURE interpreter references (BEFORE registering the hook) ---
+    let fib_refs: Vec<Term> = (0..=32i64)
+        .map(|n| {
+            dreamvm_interp::call_function(&fib_mod, fib.clone(), &[Term::int(n)], &bif)
+                .unwrap_or_else(|e| panic!("interp fib({n}): {e:?}"))
+        })
+        .collect();
+    let fact_ref = dreamvm_interp::call_function(&fact_mod, fact.clone(), &[Term::int(20)], &bif)
+        .expect("interp fact(20)");
+    let raise_ref = dreamvm_interp::call_function(&raise_mod, r.clone(), &raise_args, &bif);
+    assert!(
+        raise_ref.is_err(),
+        "the reference raise must be an exception"
+    );
+    let hold_ref = dreamvm_interp::call_function(&hold_mod, hold.clone(), &hold_args, &bif)
+        .expect("interp hold");
+
+    // --- Register the live JIT hook (process-global; hook-backed hereafter) ---
+    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
+
+    // fib across depths: deep N (>= ~20) forces thousands of native unwinds +
+    // reconstructions per top-level call; each must land on the exact result.
+    for (n, want) in fib_refs.iter().enumerate() {
+        let got =
+            dreamvm_interp::call_function(&fib_mod, fib.clone(), &[Term::int(n as i64)], &bif)
+                .unwrap_or_else(|e| panic!("JIT fib({n}) under live hook: {e:?}"));
+        assert_eq!(&got, want, "live-hook fib({n}) must match the interpreter");
+    }
+
+    // Non-tail bignum recursion.
+    let fact_got = dreamvm_interp::call_function(&fact_mod, fact.clone(), &[Term::int(20)], &bif)
+        .expect("JIT fact(20) under live hook");
+    assert_eq!(
+        fact_got, fact_ref,
+        "live-hook fact(20) must match interpreter"
+    );
+
+    // Deep RAISE: the reconstructed interpreter stack must re-raise the identical
+    // exception class + reason AND stacktrace as the pure interpreter.
+    let raise_got = dreamvm_interp::call_function(&raise_mod, r.clone(), &raise_args, &bif);
+    match (&raise_ref, &raise_got) {
+        (Err(re), Err(ge)) => assert_eq!(
+            format!("{re:?}"),
+            format!("{ge:?}"),
+            "the live-hook deep raise must match the interpreter exception + stacktrace"
+        ),
+        other => panic!("both deep-raise runs must be exceptions; got {other:?}"),
+    }
+
+    // Deep HEAP-in-Y recursion: the tuple held in a Y slot across 200 non-tail
+    // self-calls must survive every spill + reconstruction and come back intact.
+    let hold_got = dreamvm_interp::call_function(&hold_mod, hold.clone(), &hold_args, &bif)
+        .expect("JIT hold under live hook");
+    assert_eq!(hold_got, heap, "the held heap term must survive intact");
+    assert_eq!(hold_got, hold_ref, "live-hook hold must match interpreter");
+
+    // Cross-module reconstruction (`op_call_ext`): a driver module calls
+    // `fib:fib(N)` NON-tail via `call_ext`, so the OUTERMOST fib activation is
+    // entered cross-module. A deep fib unwinds all the way to that `call_ext`,
+    // exercising the `UnwindEntry::CallExt` arm (switch `cur_module` to fib +
+    // `return_module = Some(driver)` on the entry frame). The result must still
+    // equal `fib(30)`.
+    let drv_name = atoms.intern("recdrv").expect("recdrv");
+    let go = atoms.intern("go").expect("go");
+    let drv_instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: drv_name.clone(),
+            function: go.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::CallExt {
+            arity: 1,
+            dest: ExtFunc {
+                module: fib_mod.name.clone(),
+                function: fib.clone(),
+                arity: 1,
+            },
+        },
+        Instruction::Return,
+    ];
+    let mut off = LabelOffsets::new();
+    off.insert(Label(1), 0);
+    off.insert(Label(2), 2);
+    let drv_mod = DreamModule::with_defaults(
+        drv_name.clone(),
+        vec![FunctionIr {
+            name: go.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        drv_instrs,
+        off,
+    );
+    let mut mt: HashMap<AtomIndex, Arc<DreamModule>> = HashMap::new();
+    mt.insert(fib_mod.name.clone(), Arc::new(fib_mod.clone()));
+    mt.insert(drv_name.clone(), Arc::new(drv_mod.clone()));
+    let cross = dreamvm_interp::call_function_with_modules::<dreamvm_interp::LatencyPolicy>(
+        &drv_mod,
+        go.clone(),
+        &[Term::int(30)],
+        &bif,
+        Arc::new(mt),
+    )
+    .expect("cross-module go(30)");
+    assert_eq!(
+        cross, fib_refs[30],
+        "cross-module (call_ext) recursion must reconstruct + match the interpreter"
+    );
+}

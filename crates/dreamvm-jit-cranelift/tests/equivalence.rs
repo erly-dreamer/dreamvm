@@ -1792,8 +1792,11 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
         other => panic!("expected the leaf to become hot and return Some(Ok(42)), got {other:?}"),
     }
 
-    // A NON-leaf: `caller/0` contains a `Call` -> the JIT cannot compile it ->
-    // the hook must DECLINE so the interpreter runs it (with the real process).
+    // A NON-leaf, NON-recursion function the JIT cannot compile: `caller/0`
+    // contains a `Send` (an unsupported op) -> the hook must DECLINE
+    // (`InterpreterOnly`) so the interpreter runs it. (A self-recursive `Call`
+    // now COMPILES in recursion mode -- that path is covered by the dedicated
+    // `cranelift_leaf_jit_self_recursion_*` tests below.)
     let caller = table.intern("caller").expect("intern caller");
     let caller_instrs = vec![
         Instruction::Label { n: 1 },
@@ -1803,10 +1806,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             arity: 0,
         },
         Instruction::Label { n: 2 },
-        Instruction::Call {
-            arity: 0,
-            label: Label(2),
-        },
+        Instruction::Send,
         Instruction::Return,
     ];
     let mut caller_offsets = dreamvm_ir::LabelOffsets::new();
@@ -1838,6 +1838,9 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             dreamvm_interp::LeafJitOutcome::NotCompiled => {} // cold: past the gate
             dreamvm_interp::LeafJitOutcome::Yielded => {
                 panic!("a non-leaf (never compiled) must never yield")
+            }
+            dreamvm_interp::LeafJitOutcome::Unwound { .. } => {
+                panic!("a non-recursive non-leaf must never unwind")
             }
         }
     }
@@ -2294,12 +2297,14 @@ fn s3a_deopt_reruns_whole_region() {
     );
 }
 
-/// The cycle guard: a self-recursive head must NOT inline (that would splice
-/// unboundedly). The region is rejected whole, the head stays interpreter-only,
-/// and the interpreter produces the correct result. This is the safety property
-/// that keeps unbounded/mutual recursion out of S3a.
+/// A self-recursive head is never INLINED (that would splice unboundedly -- the
+/// S3a cycle guard). It is instead compiled in RECURSION MODE (Shape-1
+/// unwind-to-interpreter): a native self-call that unwinds on budget/burst
+/// exhaustion. This handcrafted `rec/1` list-walker (non-tail `Call` + `Return`)
+/// walks a short list -- only a couple of frames deep, so `run_or_interpret`
+/// completes it natively -- and must match the interpreter's `done` result.
 #[test]
-fn s3a_recursive_head_not_inlined_stays_correct() {
+fn recursion_mode_list_walker_matches_interpreter() {
     let table = AtomTable::default();
     let bif = BifTable::new();
     let m = table.intern("s3a_rec").expect("intern module");
@@ -2365,14 +2370,20 @@ fn s3a_recursive_head_not_inlined_stays_correct() {
     .expect("run_or_interpret must produce a result");
 
     assert!(
-        cache.is_interpreter_only(&module.name, &rec, 1),
-        "a self-recursive head must be rejected by the cycle guard (interpreter-only)"
+        !cache.is_interpreter_only(&module.name, &rec, 1),
+        "a self-recursive head compiles in recursion mode, not interpreter-only"
     );
+    let compiled = cache
+        .get_compiled(&module.name, &rec, 1)
+        .expect("a self-recursive head must be compiled in recursion mode");
     assert!(
-        cache.get_compiled(&module.name, &rec, 1).is_none(),
-        "a rejected recursive head must not be compiled"
+        compiled.recursive,
+        "the self-recursive head must be flagged recursion-mode"
     );
-    assert_eq!(jit, interp, "the interpreter fallback must be correct");
+    assert_eq!(
+        jit, interp,
+        "the JIT recursion result must match the interpreter"
+    );
     assert_eq!(
         jit,
         Term::atom_indexed(done),

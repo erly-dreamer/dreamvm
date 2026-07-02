@@ -138,13 +138,14 @@ fn run_or_interpret_arith_add_matches_interpreter() {
     );
 }
 
-/// `factorial/1` contains `Call`/`CallOnly` opcodes (unsupported at Tier 1).
-/// After `run_or_interpret`, the function is marked interpreter-only and the
-/// call returns the correct answer via the interpreter fallback.
-///
-/// The JIT compilation failure is expected and by design.
+/// `factorial/1` is a NON-tail self-recursion (`N * fact(N-1)`), so it now
+/// compiles in RECURSION MODE (Shape-1 unwind-to-interpreter) rather than falling
+/// back to the interpreter. `run_or_interpret` compiles it, runs it natively
+/// (`fact(20)` is only 20 deep, well within the standalone slot budget, so it
+/// completes without unwinding), and returns the exact interpreter result. The
+/// function lands in the COMPILED cache marked `recursive`, not interpreter-only.
 #[test]
-fn factorial_falls_back_to_interpreter() {
+fn factorial_compiles_in_recursion_mode_and_matches_interpreter() {
     let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
@@ -163,24 +164,147 @@ fn factorial_falls_back_to_interpreter() {
         &[Term::int(20)],
         bif_table.as_ref(),
     )
-    .expect("fact(20) must succeed via interpreter fallback");
+    .expect("fact(20) must succeed");
 
-    // Result must equal the interpreter's answer.
+    // Result must equal the interpreter's answer (bignum multiply chain).
     assert_eq!(
         result,
         Term::int(2_432_902_008_176_640_000i64),
         "factorial(20) must equal 2432902008176640000"
     );
 
-    // After the call: fact/1 must be marked interpreter-only.
+    // fact/1 now compiles in recursion mode -- it is in the compiled cache and
+    // NOT marked interpreter-only.
     assert!(
-        cache.is_interpreter_only(&module.name, &fact_atom, 1),
-        "factorial/1 must be marked interpreter-only (contains Call opcode)"
+        !cache.is_interpreter_only(&module.name, &fact_atom, 1),
+        "factorial/1 compiles in recursion mode, not interpreter-only"
     );
+    let compiled = cache
+        .get_compiled(&module.name, &fact_atom, 1)
+        .expect("factorial/1 must appear in the compiled cache (recursion mode)");
     assert!(
-        cache.get_compiled(&module.name, &fact_atom, 1).is_none(),
-        "factorial/1 must not appear in the compiled cache"
+        compiled.recursive,
+        "factorial/1 must be flagged as a recursion-mode compile"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Shape-1 recursion-unwind: standalone (`run_or_interpret`) differential.
+//
+// `run_or_interpret` compiles a non-tail self-recursion in RECURSION MODE and
+// runs it natively; a recursion that completes within the standalone slot budget
+// returns natively, and one that exceeds it UNWINDS and re-runs in the
+// interpreter (the standalone fallback). Either way the result must equal the
+// pure interpreter (`call_function`), across a range of depths. This exercises
+// the recursion CODEGEN (native self-call + reduction charge + spill-and-unwind);
+// the live-hook reconstruction path is covered in `tests/recursion_live.rs`.
+// ---------------------------------------------------------------------------
+
+/// `fib/1` (non-tail, fixnum arithmetic, a Y-register `+`/`-` operand) compiled
+/// in recursion mode matches the interpreter across shallow AND deep N -- shallow
+/// completes natively, deep unwinds + falls back, both correct.
+#[test]
+fn recursion_mode_fib_matches_interpreter_across_depths() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("fib");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let fib = atom_table.intern("fib").expect("intern fib");
+
+    for n in 0..=27i64 {
+        let interp = dreamvm_interp::call_function(
+            &module,
+            fib.clone(),
+            &[Term::int(n)],
+            bif_table.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("interp fib({n}) raised: {e:?}"));
+        // Fresh cache/compiler per N so the standalone loop drives each cleanly.
+        let mut cache = JitCache::new();
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        let jit = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            fib.clone(),
+            1,
+            &[Term::int(n)],
+            bif_table.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("JIT fib({n}) raised: {e:?}"));
+        assert_eq!(jit, interp, "JIT fib({n}) must equal the interpreter");
+    }
+}
+
+/// `rec_raise:r/2` -- a non-tail self-recursion that RAISES `badarith` deep in
+/// the tree. The JIT recursion must UNWIND the raise and re-raise the identical
+/// exception class + reason as the pure interpreter (checked standalone here;
+/// the reconstructed multi-frame stacktrace is checked under the live hook).
+#[test]
+fn recursion_mode_deep_raise_matches_interpreter() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("rec_raise");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let r = atom_table.intern("r").expect("intern r");
+    let bad = atom_table.intern("not_a_number").expect("intern atom");
+    let args = [Term::int(20), Term::atom_indexed(bad)];
+
+    let interp = dreamvm_interp::call_function(&module, r.clone(), &args, bif_table.as_ref());
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        r,
+        2,
+        &args,
+        bif_table.as_ref(),
+    );
+
+    match (&interp, &jit) {
+        (Err(ie), Err(je)) => assert_eq!(
+            format!("{ie:?}"),
+            format!("{je:?}"),
+            "the JIT recursion raise must match the interpreter exception"
+        ),
+        other => panic!("both must raise badarith; got {other:?}"),
+    }
+}
+
+/// `rec_hold:hold/2` -- a non-tail self-recursion holding a HEAP term (a tuple)
+/// in a Y slot across every self-call, returning it unchanged. The spilled +
+/// reconstructed Y root must survive, so the JIT result must equal the input
+/// heap term and the interpreter's result.
+#[test]
+fn recursion_mode_heap_in_y_survives() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("rec_hold");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let hold = atom_table.intern("hold").expect("intern hold");
+    let a = atom_table.intern("alpha").expect("intern alpha");
+    let heap = Term::tuple(vec![Term::atom_indexed(a), Term::int(1), Term::int(2)]);
+    let args = [Term::int(25), heap.clone()];
+
+    let interp = dreamvm_interp::call_function(&module, hold.clone(), &args, bif_table.as_ref())
+        .expect("interp hold must return the held term");
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        hold,
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("JIT hold must return the held term");
+
+    assert_eq!(jit, heap, "hold must return the held heap term unchanged");
+    assert_eq!(jit, interp, "JIT hold must equal the interpreter");
 }
 
 /// After calling `run_or_interpret` for two functions -- one compilable
@@ -1406,6 +1530,9 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
             }
             // Cold (below the hotness threshold): keep warming up.
             LeafJitOutcome::NotCompiled | LeafJitOutcome::InterpreterOnly => {}
+            LeafJitOutcome::Unwound { .. } => {
+                panic!("a self-tail loop must yield, not unwind (non-tail recursion path)")
+            }
         }
     }
     assert!(
@@ -1724,6 +1851,9 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
                 );
             }
             LeafJitOutcome::NotCompiled | LeafJitOutcome::Yielded => {}
+            LeafJitOutcome::Unwound { .. } => {
+                panic!("a non-recursive leaf must never unwind")
+            }
         }
     }
     assert!(

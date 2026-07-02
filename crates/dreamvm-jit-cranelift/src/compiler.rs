@@ -62,7 +62,7 @@ use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register}
 use dreamvm_term::fixnum::{SMALL_TAG, TAG_MASK, TAG_SHIFT};
 use dreamvm_term::{AtomIndex, Term};
 
-use crate::frame::{JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_YIELD};
+use crate::frame::{JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_UNWIND, JITFRAME_YIELD};
 use crate::shims::{
     shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_get_hd, shim_get_list,
     shim_get_map_elements, shim_get_tl, shim_get_tuple_element, shim_has_map_fields, shim_is_atom,
@@ -71,8 +71,8 @@ use crate::shims::{
     shim_is_map, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port,
     shim_is_reference, shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y,
     shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_put_list, shim_put_map_assoc,
-    shim_put_map_exact, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_store_int,
-    shim_test_arity,
+    shim_put_map_exact, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_spill_frame,
+    shim_store_int, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -140,6 +140,13 @@ pub struct CompiledFunction {
     /// function's native code (which calls into them by `FuncId`) can run. Their
     /// executable code lives in the shared `JITModule`, not here.
     pub _native_callees: Vec<CompiledFunction>,
+    /// True when this function was compiled in RECURSION MODE (Shape-1 non-tail
+    /// self-recursion): its native self-calls unwind to the interpreter on budget
+    /// exhaustion / spec-miss rather than deopt-re-running. The hook clamps such a
+    /// function's native execution to a bounded reduction BURST (bounding the
+    /// machine-stack depth) and treats an `Unwound` outcome as a resume, not a
+    /// re-run. A leaf function is `false` and keeps the shipped deopt-re-run model.
+    pub recursive: bool,
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
@@ -314,6 +321,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_put_map_exact", shim_put_map_exact as *const u8);
         jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
         jit_builder.symbol("shim_store_int", shim_store_int as *const u8);
+        jit_builder.symbol("shim_spill_frame", shim_spill_frame as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
         Ok(Self {
@@ -353,24 +361,35 @@ impl JitCompiler {
         // (impure/recursive native target) rejects the whole region.
         let label_map: HashMap<u32, &FunctionIr> =
             module.functions.iter().map(|f| (f.entry.0, f)).collect();
-        let native_targets = plan_native_targets(
-            module,
-            &label_map,
-            instrs,
-            (&func_ir.name, func_ir.arity),
-            self.bif_table.as_ref(),
-        )
-        .map_err(|name| JitError::UnsupportedOpcode { name })?;
+
+        // RECURSION MODE (Shape-1 non-tail self-recursion): a head with a depth-1
+        // self-`Call` compiles with unwind-to-interpreter semantics and NO S3a
+        // inlining / S3d native targets (the region is exactly the head; its own
+        // self-calls are native, everything else rejects). Skip the native-target
+        // planning entirely so a self-cycle is never (wrongly) treated as an
+        // acyclic native callee.
+        let recursion = head_has_self_call(&func_ir, instrs);
 
         let mut native_map: HashMap<u32, FuncId> = HashMap::new();
         let mut owned_callees: Vec<CompiledFunction> = Vec::new();
-        for label_n in &native_targets {
-            let callee = *label_map.get(label_n).ok_or(JitError::UnsupportedOpcode {
-                name: "Call-unresolved-callee",
-            })?;
-            let compiled = self.compile_function(module, callee.name.clone(), callee.arity)?;
-            native_map.insert(*label_n, compiled.func_id);
-            owned_callees.push(compiled);
+        if !recursion {
+            let native_targets = plan_native_targets(
+                module,
+                &label_map,
+                instrs,
+                (&func_ir.name, func_ir.arity),
+                self.bif_table.as_ref(),
+            )
+            .map_err(|name| JitError::UnsupportedOpcode { name })?;
+
+            for label_n in &native_targets {
+                let callee = *label_map.get(label_n).ok_or(JitError::UnsupportedOpcode {
+                    name: "Call-unresolved-callee",
+                })?;
+                let compiled = self.compile_function(module, callee.name.clone(), callee.arity)?;
+                native_map.insert(*label_n, compiled.func_id);
+                owned_callees.push(compiled);
+            }
         }
 
         let mut compiled = compile_one(
@@ -379,6 +398,7 @@ impl JitCompiler {
             &func_ir,
             instrs,
             &native_map,
+            recursion,
             self.bif_table.as_ref(),
         )?;
         compiled._native_callees = owned_callees;
@@ -603,6 +623,30 @@ struct SelfLoop {
     yield_block: Block,
 }
 
+/// Recursion-mode parameters (Shape-1 non-tail self-recursion) threaded through
+/// `emit_instrs`. Present (`Some`) only when the head contains a depth-1 self
+/// `Call`; then the region is compiled with UNWIND-to-interpreter semantics
+/// instead of the leaf deopt-re-run: every potential deopt spills the live
+/// activation frame and returns [`JITFRAME_UNWIND`], and each native self-call
+/// charges reductions + propagates a callee unwind. See
+/// `docs/perf/experiments/jit-recursion-deopt.md`.
+#[derive(Clone, Copy)]
+struct RecursionCtx {
+    /// The head's own `FuncId`, so a self-`Call` lowers to a native self-call.
+    self_func_id: FuncId,
+    /// The head entry label; a `Call` to it (matching arity) is the self-call.
+    self_label: u32,
+    /// The head arity the self-call must match.
+    self_arity: u32,
+    /// Module-level ip of the FIRST instruction in this function's slice, so a
+    /// slice-relative index `i` maps to the module-level resume ip `base_ip + i`.
+    base_ip: usize,
+    /// Reductions charged against `frame.fcalls` at each native self-call
+    /// (mirrors the interpreter's per-call cost so the native recursion's
+    /// reduction density matches; over-charges a multi-op body, the safe way).
+    iter_cost: i32,
+}
+
 /// Byte offset of `JitFrame.fcalls`, for the S3b backedge reduction check to
 /// load/store it directly from generated code (no per-iteration shim call).
 /// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
@@ -622,6 +666,7 @@ fn compile_one(
     func_ir: &FunctionIr,
     instrs: &[Instruction],
     native_map: &HashMap<u32, FuncId>,
+    recursion: bool,
     bif_table: &BifTable,
 ) -> Result<CompiledFunction, JitError> {
     // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
@@ -636,14 +681,14 @@ fn compile_one(
     // the emitter both treat these as native calls, not inline targets.
     let native: HashSet<u32> = native_map.keys().copied().collect();
 
-    // Region pre-scan BEFORE allocating Cranelift resources (avoids leaving the
-    // JITModule in a partially-defined state). Walks the region (the head plus
-    // the transitive closure of its INLINED callees; `native` callees are
-    // separate compiled functions and treated as leaves here) and rejects if a
-    // genuinely non-inlinable op remains. Whole-region rejection: if any inlined
-    // callee fails the predicate the head stays interpreter-only (no partial
-    // regions).
-    {
+    // Region pre-scan BEFORE allocating Cranelift resources. Recursion mode runs
+    // the dedicated `recursion_admit` (which also yields the per-instruction
+    // Y-depth used as spill lengths); the leaf / S3a path runs `region_inlinable`.
+    // Either rejection keeps the head interpreter-only (no partial regions).
+    let y_depth: Vec<usize> = if recursion {
+        recursion_admit(func_ir, instrs, bif_table)
+            .map_err(|name| JitError::UnsupportedOpcode { name })?
+    } else {
         let mut inline_stack = vec![(func_ir.name.clone(), func_ir.arity)];
         let mut budget = s3_inline_budget();
         if let Err(name) = region_inlinable(
@@ -657,7 +702,8 @@ fn compile_one(
         ) {
             return Err(JitError::UnsupportedOpcode { name });
         }
-    }
+        Vec::new()
+    };
 
     // Declare shims.
     let sig = shim_sig(jit_module);
@@ -706,6 +752,7 @@ fn compile_one(
         put_map_exact: declare_shim(jit_module, "shim_put_map_exact", &sig)?,
         put_tuple: declare_shim(jit_module, "shim_put_tuple", &sig)?,
         store_int: declare_shim(jit_module, "shim_store_int", &sig)?,
+        spill_frame: declare_shim(jit_module, "shim_spill_frame", &sig)?,
     };
 
     // Declare the function.
@@ -774,6 +821,17 @@ fn compile_one(
         yield_block,
     };
 
+    // Recursion mode context: a native self-call charges `iter_cost` (reuse the
+    // S3b body-sum -- over-charges a multi-call body, the safe direction) and
+    // resume ips are module-level (`base_ip` + slice index).
+    let rec: Option<RecursionCtx> = recursion.then(|| RecursionCtx {
+        self_func_id: func_id,
+        self_label: func_ir.entry.0,
+        self_arity: func_ir.arity,
+        base_ip: function_instruction_range(module, func_ir).0,
+        iter_cost,
+    });
+
     // Emit the head region (inline instance 0, no continuation: a `Return` here
     // returns from the whole native region). `emit_instrs` recursively splices
     // inlinable local callees. `next_inst_id` hands each splice a fresh instance
@@ -798,6 +856,8 @@ fn compile_one(
         &mut next_inst_id,
         &mut bif_scratch_count,
         self_loop,
+        rec,
+        &y_depth,
         bif_table,
     )?;
 
@@ -837,6 +897,7 @@ fn compile_one(
         _pinned_cases: state.pinned_cases,
         _pinned_encodings: state.pinned_encodings,
         _native_callees: Vec::new(),
+        recursive: recursion,
     })
 }
 
@@ -873,8 +934,17 @@ fn emit_instrs(
     next_inst_id: &mut u32,
     bif_scratch_count: &mut usize,
     self_loop: SelfLoop,
+    rec: Option<RecursionCtx>,
+    y_depth: &[usize],
     bif_table: &BifTable,
 ) -> Result<(), JitError> {
+    // Recursion-mode unwind blocks to fill after the main emission: each spills
+    // the live activation frame (`shim_spill_frame` with a compile-time
+    // `resume_ip` + `len`) and returns `JITFRAME_UNWIND`. Collected here (rather
+    // than filled inline) so the emitter never has to switch away from the block
+    // it is building. Empty (and unused) outside recursion mode.
+    let mut unwind_blocks: Vec<(Block, i64, i64)> = Vec::new();
+
     // Create this instance's label-target blocks up front so forward branches
     // (fail labels, select dispatch) resolve. Namespaced by `inst_id` so a
     // callee spliced more than once gets disjoint blocks per splice.
@@ -897,7 +967,25 @@ fn emit_instrs(
     // (return, jump, brif). New instructions should not be added.
     let mut block_terminated = false;
 
-    for instr in instrs {
+    for (idx, instr) in instrs.iter().enumerate() {
+        // Recursion mode: shadow the shared `deopt_block` with a per-instruction
+        // cold UNWIND block. Any arm that would branch to `deopt_block` (a fixnum
+        // guard miss, an unguarded BIF raise, a data-access shape mismatch, a
+        // slab-full `allocate`, a select fall-to-deopt) instead spills THIS
+        // activation's live Y frame at `resume_ip = base_ip + idx` (the faulting
+        // op, which has not observably executed) and returns `JITFRAME_UNWIND`.
+        // The block is filled after the main emission (see `unwind_blocks`); a
+        // block no arm branches to is dead and DCE'd. Leaf mode keeps the shared
+        // block (deopt re-run) untouched.
+        let deopt_block = if let Some(rec) = rec.as_ref() {
+            let ub = builder.create_block();
+            let resume_ip = (rec.base_ip + idx) as i64;
+            let len = y_depth.get(idx).copied().unwrap_or(0) as i64;
+            unwind_blocks.push((ub, resume_ip, len));
+            ub
+        } else {
+            deopt_block
+        };
         match instr {
             // No-ops.
             Instruction::Line { .. } | Instruction::TestHeap { .. } | Instruction::Trim { .. } => {}
@@ -917,11 +1005,19 @@ fn emit_instrs(
             }
 
             Instruction::FuncInfo { .. } => {
-                // Reaching FuncInfo at runtime = no clause matched.
-                // Return deopt so interpreter raises function_clause.
+                // Reaching FuncInfo at runtime = no clause matched. Leaf mode
+                // returns DEOPT (re-run raises function_clause); recursion mode
+                // UNWINDS at this ip (the reconstructed interp run raises the
+                // function_clause with the faithful recursive stacktrace). A
+                // FuncInfo never actually appears in a head slice (the slice ends
+                // before the next prologue), so this is defensive either way.
                 if !block_terminated {
-                    let v = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
-                    builder.ins().return_(&[v]);
+                    if rec.is_some() {
+                        builder.ins().jump(deopt_block, &[]);
+                    } else {
+                        let v = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
+                        builder.ins().return_(&[v]);
+                    }
                     block_terminated = true;
                 }
             }
@@ -1961,8 +2057,62 @@ fn emit_instrs(
             // (register-transparent, reads args from X, writes X0). The pre-scan
             // proved every inlined callee is JIT-able; the `None` arm is
             // defensive (deopt rather than emit a bad call).
-            Instruction::Call { label, .. } => {
+            Instruction::Call { label, arity } => {
                 if block_terminated {
+                    continue;
+                }
+                // `arity` is consumed only by the recursion-mode `debug_assert`
+                // below (compiled out in release); bind it off so the leaf path
+                // does not warn.
+                let _ = arity;
+                // RECURSION MODE self-call (Shape-1). Admission guarantees the
+                // only `Call` here is to the head itself. Charge `iter_cost`; if
+                // the budget is spent, UNWIND at this call (`resume_ip = call_ip`,
+                // so the interp re-executes the call, re-entering the JIT with a
+                // fresh burst or yielding). Otherwise native-call self (shared
+                // frame -- args are already staged in X); a non-OK callee status
+                // is a propagated unwind, so spill THIS activation's frame at
+                // `resume_ip = call_ip + 1` (continue past the call once the
+                // callee's result returns) and return `JITFRAME_UNWIND`.
+                if let Some(rec) = rec.as_ref() {
+                    debug_assert!(
+                        label.0 == rec.self_label && *arity == rec.self_arity,
+                        "recursion admission admits only the self-call"
+                    );
+                    // Charge reductions against frame.fcalls.
+                    let fc = builder
+                        .ins()
+                        .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+                    let fc2 = builder.ins().iadd_imm(fc, i64::from(-rec.iter_cost));
+                    builder
+                        .ins()
+                        .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
+                    let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc2, 0);
+                    // Budget-spent unwind: spill at the call ip (re-execute it).
+                    let spent_blk = builder.create_block();
+                    let spent_ip = (rec.base_ip + idx) as i64;
+                    let spent_len = y_depth.get(idx).copied().unwrap_or(0) as i64;
+                    unwind_blocks.push((spent_blk, spent_ip, spent_len));
+                    let do_call = builder.create_block();
+                    builder.ins().brif(spent, spent_blk, &[], do_call, &[]);
+                    builder.seal_block(do_call);
+                    builder.switch_to_block(do_call);
+                    // Native self-call over the shared frame.
+                    let fref = jit_module.declare_func_in_func(rec.self_func_id, builder.func);
+                    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                    let status = builder.inst_results(call)[0];
+                    // Callee unwound (status != OK): spill OUR frame, continuing
+                    // past the call when the eventual return threads back through.
+                    let prop_blk = builder.create_block();
+                    let prop_ip = (rec.base_ip + idx + 1) as i64;
+                    let prop_len =
+                        y_depth.get(idx + 1).copied().unwrap_or(spent_len as usize) as i64;
+                    unwind_blocks.push((prop_blk, prop_ip, prop_len));
+                    let cont_block = builder.create_block();
+                    builder.ins().brif(status, prop_blk, &[], cont_block, &[]);
+                    builder.seal_block(cont_block);
+                    builder.switch_to_block(cont_block);
+                    block_terminated = false;
                     continue;
                 }
                 if let Some(&callee_fid) = native_map.get(&label.0) {
@@ -2007,6 +2157,10 @@ fn emit_instrs(
                                 next_inst_id,
                                 bif_scratch_count,
                                 self_loop,
+                                // Inlining happens only in the leaf / S3a path
+                                // (recursion mode admits no inline callees).
+                                None,
+                                &[],
                                 bif_table,
                             )?;
                             builder.switch_to_block(cont_block);
@@ -2062,9 +2216,40 @@ fn emit_instrs(
         }
     }
 
-    // Fallthrough at end of function: deopt.
+    // Fallthrough at end of function. Leaf mode deopts (re-run). Recursion mode
+    // takes a defensive `JITFRAME_BAIL` -- a well-formed function always leaves
+    // via `Return` / unwind, so this is reached only if the static analysis was
+    // wrong; the hook then marks the function interpreter_only (breaking any
+    // re-entry) and re-runs from the saved args.
     if !block_terminated {
-        builder.ins().jump(deopt_block, &[]);
+        if rec.is_some() {
+            let bv = builder.ins().iconst(I64, JITFRAME_BAIL as i64);
+            builder.ins().return_(&[bv]);
+        } else {
+            builder.ins().jump(deopt_block, &[]);
+        }
+    }
+
+    // Recursion mode: fill every per-instruction / self-call unwind block. Each
+    // spills the current activation's live Y frame (`resume_ip` + `len` constants)
+    // and returns `JITFRAME_UNWIND`. Filled here so the emitter never switched
+    // away from the block it was building; dead ones are DCE'd.
+    for (blk, resume_ip, len) in unwind_blocks {
+        builder.switch_to_block(blk);
+        let rip = builder.ins().iconst(I64, resume_ip);
+        let lenv = builder.ins().iconst(I64, len);
+        call_shim!(
+            builder,
+            jit_module,
+            shim_ids.spill_frame,
+            frame_ptr,
+            ctx_ptr,
+            rip,
+            lenv,
+            zero
+        );
+        let uv = builder.ins().iconst(I64, JITFRAME_UNWIND as i64);
+        builder.ins().return_(&[uv]);
     }
 
     Ok(())
@@ -2250,6 +2435,188 @@ fn native_callable(
 }
 
 // ---------------------------------------------------------------------------
+// Recursion mode (Shape-1 non-tail self-recursion) admission
+// ---------------------------------------------------------------------------
+
+/// True if the head's own slice contains a depth-1 self-`Call` (a NON-tail
+/// recursion, `fib(N-1) + fib(N-2)` class). Detection is purely structural: a
+/// `Call` whose target label is the head's entry label and whose arity matches.
+/// This is the gate that engages recursion mode (unwind-to-interpreter codegen)
+/// instead of the leaf / S3a-inline path.
+fn head_has_self_call(func_ir: &FunctionIr, instrs: &[Instruction]) -> bool {
+    instrs.iter().any(|i| {
+        matches!(i, Instruction::Call { label, arity }
+            if label.0 == func_ir.entry.0 && *arity == func_ir.arity)
+    })
+}
+
+/// The in-slice label targets an instruction may branch to (fail labels + select
+/// cases), for the recursion-mode Y-depth join verification. Deopt-only ops
+/// (`get_tuple_element`, `put_map_*`, ...) branch to the shadow unwind block, not
+/// an in-slice label, so they contribute no target here. `NO_FAIL` (label 0) is
+/// filtered by the caller.
+fn branch_target_labels(instr: &Instruction) -> Vec<u32> {
+    match instr {
+        Instruction::GcBif2 { fail, .. }
+        | Instruction::Bif2 { fail, .. }
+        | Instruction::GcBif1 { fail, .. }
+        | Instruction::Bif1 { fail, .. }
+        | Instruction::IsEqExact { fail, .. }
+        | Instruction::IsGe { fail, .. }
+        | Instruction::IsLt { fail, .. }
+        | Instruction::IsInteger { fail, .. }
+        | Instruction::IsAtom { fail, .. }
+        | Instruction::IsPid { fail, .. }
+        | Instruction::IsList { fail, .. }
+        | Instruction::IsNil { fail, .. }
+        | Instruction::IsNonemptyList { fail, .. }
+        | Instruction::IsTuple { fail, .. }
+        | Instruction::IsMap { fail, .. }
+        | Instruction::IsFloat { fail, .. }
+        | Instruction::IsNumber { fail, .. }
+        | Instruction::IsBinary { fail, .. }
+        | Instruction::IsReference { fail, .. }
+        | Instruction::IsPort { fail, .. }
+        | Instruction::IsFunction { fail, .. }
+        | Instruction::IsBoolean { fail, .. }
+        | Instruction::IsBitstring { fail, .. }
+        | Instruction::IsFunction2 { fail, .. }
+        | Instruction::TestArity { fail, .. }
+        | Instruction::IsTaggedTuple { fail, .. }
+        | Instruction::HasMapFields { fail, .. }
+        | Instruction::GetMapElements { fail, .. }
+        | Instruction::IsAnyNativeRecord { fail, .. }
+        | Instruction::IsNativeRecord { fail, .. }
+        | Instruction::GetRecordElements { fail, .. }
+        | Instruction::IsRecordAccessible { fail, .. }
+        | Instruction::GetRecordField { fail, .. } => vec![fail.0],
+        Instruction::SelectVal { fail, cases, .. } => {
+            let mut v: Vec<u32> = cases.iter().map(|(_, l)| l.0).collect();
+            v.push(fail.0);
+            v
+        }
+        Instruction::SelectTupleArity { fail, cases, .. } => {
+            let mut v: Vec<u32> = cases.iter().map(|(_, l)| l.0).collect();
+            v.push(fail.0);
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// True if `instr`'s recursion-mode codegen TERMINATES the current basic block
+/// (so the textual fall-through is unreachable). Mirrors what `emit_instrs`
+/// emits: `Return` returns, `select_*` and the native-record guards jump away,
+/// `func_info` unwinds. (`func_info` never appears in a head slice -- the slice
+/// ends before the next function's prologue -- but is handled for safety.)
+fn recursion_terminates_block(instr: &Instruction) -> bool {
+    matches!(
+        instr,
+        Instruction::Return
+            | Instruction::FuncInfo { .. }
+            | Instruction::SelectVal { .. }
+            | Instruction::SelectTupleArity { .. }
+            | Instruction::IsAnyNativeRecord { .. }
+            | Instruction::IsNativeRecord { .. }
+            | Instruction::GetRecordElements { .. }
+            | Instruction::IsRecordAccessible { .. }
+            | Instruction::GetRecordField { .. }
+    )
+}
+
+/// Admit a recursion-mode region and produce the per-instruction PRE-execution
+/// Y-depth (the number of live Y slots), used as the compile-time spill length
+/// at every unwind site. Rejects (falling the whole function back to the
+/// interpreter, which is always sound) if: a `Call` targets anything but the
+/// head itself; a `CallOnly` appears (increment 1 is pure non-tail self-recursion
+/// -- a function mixing tail and non-tail self-calls stays interpreted); a `Trim`
+/// appears (its Y-depth effect is not modelled by the JIT's no-op lowering); any
+/// op outside the Tier-1/Tier-2 support set appears; or the Y-depth cannot be
+/// statically verified consistent at a control-flow join.
+fn recursion_admit(
+    func_ir: &FunctionIr,
+    instrs: &[Instruction],
+    bif_table: &BifTable,
+) -> Result<Vec<usize>, &'static str> {
+    let self_label = func_ir.entry.0;
+    let self_arity = func_ir.arity;
+    let n = instrs.len();
+    let mut depth = vec![0usize; n];
+    let mut label_depth: HashMap<u32, usize> = HashMap::new();
+    let mut y_open: usize = 0;
+    // Whether the current point is reachable by fall-through (false right after a
+    // block terminator, until the next label re-establishes reachability).
+    let mut reachable = true;
+    let mut saw_self_call = false;
+
+    for (idx, instr) in instrs.iter().enumerate() {
+        if let Instruction::Label { n: ln } = instr {
+            // Adopt (or verify) the depth established by branches into this label.
+            match label_depth.get(ln) {
+                Some(&d) => {
+                    if reachable && y_open != d {
+                        return Err("recursion-y-depth-join");
+                    }
+                    y_open = d;
+                }
+                None => {
+                    label_depth.insert(*ln, y_open);
+                }
+            }
+            depth[idx] = y_open;
+            reachable = true;
+            continue;
+        }
+
+        depth[idx] = y_open;
+
+        match instr {
+            Instruction::Call { label, arity } => {
+                if label.0 != self_label || *arity != self_arity {
+                    return Err("recursion-nonself-call");
+                }
+                saw_self_call = true;
+            }
+            Instruction::CallOnly { .. } => return Err("recursion-call-only"),
+            Instruction::Trim { .. } => return Err("recursion-trim"),
+            Instruction::Allocate { stack_need, .. } => {
+                y_open += *stack_need as usize;
+            }
+            Instruction::Deallocate { n } => {
+                y_open = y_open.saturating_sub(*n as usize);
+            }
+            other => {
+                if let Some(name) = unsupported_name(other, bif_table) {
+                    return Err(name);
+                }
+                for tgt in branch_target_labels(other) {
+                    if tgt == 0 {
+                        continue;
+                    }
+                    match label_depth.get(&tgt) {
+                        Some(&d) => {
+                            if d != y_open {
+                                return Err("recursion-y-depth-branch");
+                            }
+                        }
+                        None => {
+                            label_depth.insert(tgt, y_open);
+                        }
+                    }
+                }
+            }
+        }
+
+        reachable = !recursion_terminates_block(instr);
+    }
+
+    if !saw_self_call {
+        return Err("recursion-no-self-call");
+    }
+    Ok(depth)
+}
+
+// ---------------------------------------------------------------------------
 // Shim IDs bundle
 // ---------------------------------------------------------------------------
 
@@ -2298,6 +2665,7 @@ struct ShimIds {
     put_map_exact: FuncId,
     put_tuple: FuncId,
     store_int: FuncId,
+    spill_frame: FuncId,
 }
 
 // ---------------------------------------------------------------------------
@@ -2644,9 +3012,24 @@ fn materialize_two(
 ) -> (usize, usize) {
     let ai = match a {
         Operand::Register(Register::X(i)) => *i as usize,
-        // Y-reg BIF args are rejected by unsupported_name pre-scan. This arm
-        // is dead in correct compilations.
-        Operand::Register(Register::Y(_)) => 1022,
+        // Y-reg source: spill Y[i] into scratch X[1022] via `move_y_x` (the same
+        // immediate-before-use pattern as a literal spill), so the shim reads it
+        // from X. Enables Y-frame arithmetic (e.g. fib's `+`/`-`).
+        Operand::Register(Register::Y(i)) => {
+            let s = builder.ins().iconst(I64, *i as i64);
+            let d = builder.ins().iconst(I64, 1022i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_y_x,
+                frame_ptr,
+                ctx_ptr,
+                s,
+                d,
+                zero
+            );
+            1022
+        }
         Operand::Literal(t) => {
             let ptr = state.pin_literal(t.clone());
             let pv = builder.ins().iconst(I64, ptr as i64);
@@ -2666,7 +3049,23 @@ fn materialize_two(
     };
     let bi = match b {
         Operand::Register(Register::X(i)) => *i as usize,
-        Operand::Register(Register::Y(_)) => 1021,
+        // Y-reg source -> scratch X[1021] (distinct from `a`'s 1022 so a two-Y
+        // BIF does not alias).
+        Operand::Register(Register::Y(i)) => {
+            let s = builder.ins().iconst(I64, *i as i64);
+            let d = builder.ins().iconst(I64, 1021i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_y_x,
+                frame_ptr,
+                ctx_ptr,
+                s,
+                d,
+                zero
+            );
+            1021
+        }
         Operand::Literal(t) => {
             let ptr = state.pin_literal(t.clone());
             let pv = builder.ins().iconst(I64, ptr as i64);
@@ -2699,8 +3098,22 @@ fn materialize_one(
 ) -> usize {
     match a {
         Operand::Register(Register::X(i)) => *i as usize,
-        // Y-reg BIF args are rejected by unsupported_name pre-scan. Dead arm.
-        Operand::Register(Register::Y(_)) => 1022,
+        // Y-reg source -> spill into scratch X[1022] via `move_y_x`.
+        Operand::Register(Register::Y(i)) => {
+            let s = builder.ins().iconst(I64, *i as i64);
+            let d = builder.ins().iconst(I64, 1022i64);
+            call_shim!(
+                builder,
+                jit_module,
+                ids.move_y_x,
+                frame_ptr,
+                ctx_ptr,
+                s,
+                d,
+                zero
+            );
+            1022
+        }
         Operand::Literal(t) => {
             let ptr = state.pin_literal(t.clone());
             let pv = builder.ins().iconst(I64, ptr as i64);
@@ -2777,35 +3190,24 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         | Instruction::Deallocate { .. }
         | Instruction::InitYregs { .. } => None,
 
-        // --- GcBif2 / Bif2: deopt if any source operand is a Y-register ---
-        // The shim receives X-register indices for `a` and `b`. Y-registers
-        // are not materialized into X before the call (materialize_two returns
-        // a stale scratch index). Deopt the whole function.
-        Instruction::GcBif2 { a, b, bif, .. } | Instruction::Bif2 { a, b, bif, .. } => {
-            if is_y_reg(a) {
-                Some("GcBif2/Bif2-YRegA")
-            } else if is_y_reg(b) {
-                Some("GcBif2/Bif2-YRegB")
-            } else if bif_table.is_pdict_bif(*bif) {
-                // A process-dictionary BIF (`erlang:put/2`) is served by the
-                // interpreter's pdict intercept, which reads the live process
-                // pdict; the JIT's `shim_bif2` has only a `BifTable` handle, so
-                // it would reach the misroute stub. Keep the whole region
-                // interpreter-only. (No pdict BIF is a `gcbif`, so a `GcBif2`
-                // never matches -- the check is on the shared arm for clarity.)
+        // --- GcBif2 / Bif2 / GcBif1 / Bif1: Y-register SOURCE operands are
+        // supported (`materialize_two`/`materialize_one` spill a Y source into a
+        // scratch X slot via `move_y_x` immediately before the shim reads it, so
+        // a Y-frame arithmetic op -- e.g. fib's `+` reading a saved operand from
+        // Y -- compiles). The Tier-2 fixnum fast path still classifies a Y operand
+        // as non-specialisable (`classify_fixnum_operand` returns `None`), so it
+        // routes through this generic materialise path. Only the pdict BIFs stay
+        // rejected: they are served by the interpreter's pdict intercept (the
+        // shim would reach the misroute stub). ---
+        Instruction::GcBif2 { bif, .. } | Instruction::Bif2 { bif, .. } => {
+            if bif_table.is_pdict_bif(*bif) {
                 Some("Bif2-pdict")
             } else {
                 None
             }
         }
-
-        // --- GcBif1 / Bif1: deopt if the argument operand is a Y-register ---
-        Instruction::GcBif1 { a, bif, .. } | Instruction::Bif1 { a, bif, .. } => {
-            if is_y_reg(a) {
-                Some("GcBif1/Bif1-YRegA")
-            } else if bif_table.is_pdict_bif(*bif) {
-                // See Bif2 above -- `erlang:{get,erase,get_keys}/1` need the
-                // interpreter pdict intercept; the shim would misroute.
+        Instruction::GcBif1 { bif, .. } | Instruction::Bif1 { bif, .. } => {
+            if bif_table.is_pdict_bif(*bif) {
                 Some("Bif1-pdict")
             } else {
                 None
@@ -3158,8 +3560,13 @@ pub fn run_or_interpret(
                 ) {
                     LeafJitOutcome::Ran(r) => return r,
                     LeafJitOutcome::Yielded => continue,
-                    // execute_jit only ever produces Ran or Yielded.
-                    _ => unreachable!("execute_jit only produces Ran or Yielded"),
+                    // A recursion-mode region unwound (budget/burst spent) or took
+                    // the never-taken BAIL. Standalone there is no scheduler stack
+                    // to reconstruct into, so re-run the whole function in the
+                    // interpreter from the original args -- sound because a
+                    // recursion region is pure, and this is a test/bench-only path
+                    // (the live seam reconstructs + resumes instead).
+                    _ => return call_function(module, function.clone(), args, bif_table),
                 }
             }
         }
@@ -3205,6 +3612,29 @@ const JIT_HOTNESS_THRESHOLD: u32 = 8;
 #[cfg(feature = "unsafe-jit")]
 const JIT_DEOPT_DEMOTE_THRESHOLD: u32 = 16;
 
+/// Default reductions a recursion-mode region may run natively before it MUST
+/// unwind (Shape-1 burst clamp). Bounds the native machine-stack depth (each
+/// self-call charges >= 1 reduction, so depth <= burst) AND the work per native
+/// entry, with zero per-call cost. Env-overridable via `DREAM_JIT_RECURSION_BURST`
+/// for the perf lab; unset falls back to this. `fib(35)` (depth <= 35) unwinds a
+/// <=35-frame chain roughly every burst -- amortised noise.
+#[cfg(feature = "unsafe-jit")]
+const JIT_RECURSION_BURST: i32 = 2048;
+
+/// The effective recursion burst (see [`JIT_RECURSION_BURST`]). Read once.
+#[cfg(feature = "unsafe-jit")]
+fn jit_recursion_burst() -> i32 {
+    use std::sync::OnceLock;
+    static BURST: OnceLock<i32> = OnceLock::new();
+    *BURST.get_or_init(|| {
+        std::env::var("DREAM_JIT_RECURSION_BURST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(JIT_RECURSION_BURST)
+    })
+}
+
 #[cfg(feature = "unsafe-jit")]
 thread_local! {
     /// Set by [`execute_jit`] to signal whether the just-completed run RE-RAN in
@@ -3215,6 +3645,14 @@ thread_local! {
     /// `execute_jit`'s signature -- and its other caller, `run_or_interpret` --
     /// untouched. Only meaningful immediately after an `execute_jit` call.
     static LAST_RUN_DEOPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Set by [`execute_jit`] when a recursion-mode region took the defensive
+    /// `JITFRAME_BAIL` path (an end-of-function fall-through that should be
+    /// unreachable). The hook reads it right after `execute_jit`: it marks the
+    /// function `interpreter_only` FIRST (so a re-entrant `op_call` cannot loop
+    /// back into the JIT) and then re-runs from the saved args in the
+    /// interpreter. Only meaningful immediately after an `execute_jit` call.
+    static LAST_RUN_BAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -3254,7 +3692,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // there; only a leaf that actually compiled runs here. The cache / compiler
         // borrows are released before `execute_jit` so a deopt's re-entrant
         // `call_function` cannot double-borrow.
-        let code_ptr = {
+        let (code_ptr, recursive) = {
             let mut cache = self.cache.borrow_mut();
             if cache.is_interpreter_only(&module.name, func, arity) {
                 return LeafJitOutcome::InterpreterOnly;
@@ -3289,11 +3727,86 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 }
             }
             match cache.get_compiled(&module.name, func, arity) {
-                Some(c) => c.code_ptr,
+                Some(c) => (c.code_ptr, c.recursive),
                 // Should not happen (just inserted), but be safe: retry next call.
                 None => return LeafJitOutcome::NotCompiled,
             }
         };
+
+        // RECURSION MODE (Shape-1): run the native recursion on a bounded
+        // reduction BURST so the machine-stack depth stays bounded (each self-call
+        // charges >= 1), then write back the amount actually consumed against the
+        // real budget. An `Unwound` outcome flows back to the call-site handler,
+        // which reconstructs the interpreter stack and continues (burst
+        // exhaustion, real budget remaining) or yields (real budget spent).
+        if recursive {
+            // Save the args for the defensive BAIL re-run (the native run
+            // clobbers `x_regs`). Cheap: `arity` terms, only on the recursion path.
+            let saved_args: Vec<Term> = x_regs.iter().take(arity as usize).cloned().collect();
+            let real = *fcalls;
+            // Bound the native machine-stack depth at the burst. When the process
+            // still has budget, clamp the burst to it so the yield lands at the
+            // slot boundary; when the budget is already spent (a resumed yield, or
+            // a non-preemptible run that lets `fcalls` go negative), run a full
+            // burst so progress does not collapse to one reduction per unwind.
+            let burst = if real > 0 {
+                real.min(jit_recursion_burst()).max(1)
+            } else {
+                jit_recursion_burst()
+            };
+            let mut burst_fcalls = burst;
+            let outcome = execute_jit(
+                code_ptr,
+                func.clone(),
+                arity,
+                module,
+                x_regs,
+                bif_table,
+                &mut burst_fcalls,
+            );
+            let consumed = burst - burst_fcalls; // >= 0
+            *fcalls = real - consumed;
+
+            // Defensive BAIL: a never-taken static-analysis miss. Mark
+            // interpreter_only FIRST (so the re-run's `op_call` cannot loop back
+            // into the JIT), then re-run from the saved args (sound: pure region).
+            if LAST_RUN_BAILED.with(|b| b.get()) {
+                let key = cache_key(&module.name, func, arity);
+                {
+                    let mut cache = self.cache.borrow_mut();
+                    cache.compiled.remove(&key);
+                    cache.mark_interpreter_only(&module.name, func, arity);
+                }
+                return LeafJitOutcome::Ran(call_function(
+                    module,
+                    func.clone(),
+                    &saved_args,
+                    bif_table,
+                ));
+            }
+
+            // Demotion: a NON-budget unwind (a specialisation miss / raise, so the
+            // burst budget still had room) counts toward the deopt backstop -- a
+            // recursion that guard-misses every burst (e.g. float-heavy) is demoted
+            // to interpreter_only exactly like a thrashing leaf. A budget unwind
+            // (burst spent) is normal operation and is NOT counted.
+            if matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0 {
+                let key = cache_key(&module.name, func, arity);
+                let demote = {
+                    let mut counts = self.deopt_counts.borrow_mut();
+                    let c = counts.entry(key.clone()).or_insert(0);
+                    *c += 1;
+                    *c >= JIT_DEOPT_DEMOTE_THRESHOLD
+                };
+                if demote {
+                    let mut cache = self.cache.borrow_mut();
+                    cache.compiled.remove(&key);
+                    cache.mark_interpreter_only(&module.name, func, arity);
+                }
+            }
+            return outcome;
+        }
+
         // Native region: runs DIRECTLY over the caller's `x_regs` (args already at
         // [0..arity]); shims allocate into the running process's thread-local
         // arena; the result is `x_regs[0]`. `execute_jit` returns the outcome
@@ -3355,6 +3868,12 @@ const JIT_Y_STACK_SLOTS: usize = 256;
 struct JitScratch {
     y_stack: Vec<Term>,
     call_stack: Vec<usize>,
+    /// Recursion unwind spill buffer (Shape-1). `shim_spill_frame` pushes here;
+    /// `execute_jit` `mem::take`s it into a `LeafJitOutcome::Unwound` on an
+    /// UNWIND return, leaving it empty for the next recycle. Pooled with the rest
+    /// of the scratch so the recursion hot path does not allocate a fresh Vec per
+    /// entry.
+    unwind: Vec<dreamvm_interp::UnwoundFrame>,
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -3363,6 +3882,7 @@ impl JitScratch {
         Self {
             y_stack: vec![Term::nil(); JIT_Y_STACK_SLOTS],
             call_stack: Vec::new(),
+            unwind: Vec::new(),
         }
     }
 }
@@ -3420,6 +3940,8 @@ pub fn execute_jit(
     // Deopt-backstop signal: assume a clean native run unless the deopt/exception
     // arm below flips it. The live hook reads this right after we return.
     LAST_RUN_DEOPTED.with(|d| d.set(false));
+    // Recursion BAIL signal: cleared here, set only by the defensive BAIL arm.
+    LAST_RUN_BAILED.with(|b| b.set(false));
 
     // Per-entry scratch REUSE (perf probe, behaviour-identical): the region-local
     // Y-stack and the reserved call-stack are drawn from a per-thread free-list
@@ -3439,6 +3961,7 @@ pub fn execute_jit(
         bif_table: bif_table as *const BifTable,
         module: module as *const DreamModule,
         call_stack: &mut scratch.call_stack as *mut Vec<usize>,
+        unwind: &mut scratch.unwind as *mut Vec<dreamvm_interp::UnwoundFrame>,
     };
 
     let mut frame = JitFrame {
@@ -3483,6 +4006,41 @@ pub fn execute_jit(
             *fcalls = frame.fcalls;
             LeafJitOutcome::Yielded
         }
+        JITFRAME_UNWIND => {
+            // Shape-1 recursion: every in-flight activation spilled its
+            // `(resume_ip, Y-frame)` into `scratch.unwind` (innermost first).
+            // Reclaim any exception object a shim raised before we converted it to
+            // an unwind (an unguarded BIF raise sets `exception_ptr` then the
+            // codegen unwinds -- the interp re-run rebuilds the authoritative
+            // exception + stacktrace, so this one is dropped). Write back the
+            // remaining budget so the caller can tell a real budget exhaustion
+            // (<= 0 -> yield) from a mere native-burst exhaustion (> 0 -> continue).
+            if !frame.exception_ptr.is_null() {
+                // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
+                unsafe {
+                    let _ = take_frame_exception(&mut frame);
+                }
+            }
+            *fcalls = frame.fcalls;
+            let frames = std::mem::take(&mut scratch.unwind);
+            LeafJitOutcome::Unwound { frames }
+        }
+        JITFRAME_BAIL => {
+            // Defensive never-taken path (a recursion-mode end-of-function
+            // fall-through). The hook marks the function interpreter_only FIRST
+            // (breaking any re-entry cycle) and re-runs from the saved args, so
+            // signal via the thread-local and return a neutral placeholder the
+            // hook overrides. Reclaim any stray exception + spilled frames.
+            if !frame.exception_ptr.is_null() {
+                // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
+                unsafe {
+                    let _ = take_frame_exception(&mut frame);
+                }
+            }
+            scratch.unwind.clear();
+            LAST_RUN_BAILED.with(|b| b.set(true));
+            LeafJitOutcome::NotCompiled
+        }
         // DEOPT / EXCEPTION: re-run the OUTERMOST function from its saved args in
         // the interpreter. Sound because the region tree is PURE (the transitive
         // purity gate rejects any impure callee): the re-run reproduces the exact
@@ -3521,6 +4079,10 @@ pub fn execute_jit(
         *slot = Term::nil();
     }
     scratch.call_stack.clear();
+    // The UNWIND arm `mem::take`s the buffer (leaving it empty) and BAIL clears
+    // it; every other path leaves it empty (no spill). Clear defensively so a
+    // recycled buffer never leaks a stale frame into the next entry.
+    scratch.unwind.clear();
     JIT_SCRATCH_POOL.with(|p| p.borrow_mut().push(scratch));
 
     result
