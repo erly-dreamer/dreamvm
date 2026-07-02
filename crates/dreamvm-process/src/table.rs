@@ -3734,8 +3734,13 @@ impl ProcessTable {
         // our processes are keyed under the generator's creation. Without this
         // the lookup misses and the message is silently dropped. See
         // `localize_pid_for_lookup`.
-        let target = self.localize_pid_for_lookup(target).into_owned();
-        let target = &target;
+        // `localize_pid_for_lookup` returns `Cow::Borrowed` for a
+        // non-round-tripped local pid (the common case), so hold the Cow and
+        // deref it rather than `into_owned()`-cloning the pid on every send.
+        // The Cow borrows the `target` param, not `&self`, so it coexists with
+        // the `&mut self.processes` lookup below.
+        let target_local = self.localize_pid_for_lookup(target);
+        let target: &ErlPid = &target_local;
         // For the io_reply intercept below: a ReplyAs ref minted by
         // `fresh_reply_ref` carries creation 0, but once it round-trips through
         // dist (a REMOTE group_leader io:format) the inbound ref carries the live
