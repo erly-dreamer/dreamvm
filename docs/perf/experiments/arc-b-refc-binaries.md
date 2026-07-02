@@ -8,8 +8,27 @@
   because `deep_copy_word` shares a large binary's `Arc<Boxed>` cross-thread; giving
   the BYTES their own atomic `Arc<[u8]>` decouples them so the `Boxed` WRAPPER can be
   `Rc`.
-- **Status**: SCOPED (this doc), not started.
-- **Branch**: `perf/arc-b-refc-binaries` (when scoped in).
+- **Status**: **B-1 LANDED 2026-07-02** (`Boxed::Binary(Vec<u8>) -> Arc<[u8]>` +
+  the `bs_start_match` zero-copy share). B-2 (offset-sharing sub-binaries) + the arc-A
+  follow-on remain.
+- **Branch**: `perf/arc-b-refc-binaries`.
+
+## What LANDED (B-1, 2026-07-02)
+
+- `Boxed::Binary(Arc<[u8]>)` -- contained to dreamvm-term (~10 rep sites). `ReprView::
+  Binary` stays `&[u8]` (read sites transparent via Deref); `ReprViewMut::Binary` ->
+  `&mut Arc<[u8]>` (no consumer -- exhaustiveness only); `ReprOwned::Binary` stays
+  `Vec<u8>` (one `to_vec()` at that owned edge; phash2/checksum/binary_builder
+  consumers unchanged). `Term::binary(Vec<u8>)` keeps its signature (one copy at
+  construction). `deep_copy_boxed` now SHARES small-binary bytes (Arc bump, was a Vec
+  copy); the byte-aligned WHOLE-binary demote in `Term::bitstring` shares directly.
+- **`bs_start_match` zero-copy**: new `tagged::binary_arc` / `Term::as_binary_arc`
+  (clone the inner `Arc`, no byte copy); `start_match` shares the subject's `Arc<[u8]>`
+  into the (already-`Arc`) match context instead of `Arc::from(&[u8])` copying it every
+  match start. A 1 MB binary parsed field-by-field paid one full copy per start; now
+  zero.
+- Validated: workspace 632/0 (the rep change), dreamvm-interp suite green, and a
+  binary-match + `split_binary` differential BYTE-IDENTICAL to OTP 29 (1000000 both).
 
 ## Current state + the cost
 
