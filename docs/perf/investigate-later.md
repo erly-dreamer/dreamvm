@@ -456,33 +456,6 @@ Candidates surfaced by a fresh code-read of the shipped JIT/scheduler work:
 places where a closed item left value on the table, a documented follow-up was
 never executed, or a "measure later" trigger has since been ARMED.
 
-- **JIT msg-passing residual: attribute the escript-rig gap OUTSIDE the
-  dispatch loop (post-const-split, 2026-07-02 batch).** The
-  `run<const JIT: bool>` split makes a JIT=false process's dispatch loop
-  provably hook-free, yet the batch A/B still shows new-jit ~7.9%/4.1% behind
-  interp on the `pingpong`/`gs_pingpong` escripts. Whatever remains is NOT
-  per-call hook code: suspects are whole-binary layout (89MB vs 83MB),
-  `cfg(unsafe-jit)` code outside the split, and rig choice (the fixture rig
-  historically reads ~2%, the escript rigs ~5-9%). Frame-pointer `perf` diff
-  of new-jit vs new-interp on the escript rig; no more mechanism changes until
-  attributed. See `jit-net-win.md` "Batch snapshot".
-- **S3d inline-vs-native policy debt -- documented fast-follow, NEVER EXECUTED.**
-  `branches.md` (the merged `perf/jit-tier2` row) records the measured verdict:
-  inline beats the shipped ">=2 calls -> native-call" rule by ~10% at every
-  realistic size (i-cache holds even a 320KB inlined body), so the corrected
-  policy is INLINE-when-it-fits + native only as the over-budget safety valve,
-  plus a raised default `S3_INLINE_BUDGET` re-measured on a multi-hot-function
-  workload (not the microbench). The policy flip is a ~5-line change in
-  `plan_native_targets`; nobody ever shipped it. Do it after
-  `perf/jit-recursion-unwind` merges (same file).
-- **Tier-2 Y-operand inline loads.** `classify_fixnum_operand` returns `None`
-  for a Y register, so a Y-sourced `+`/`-`/`*`/compare falls back to
-  `shim_bif2`/`shim_is_*` -- and a NON-TAIL recursion's accumulation op (fib's
-  `+` of a Y-saved intermediate) is exactly this shape. Inline Y load = load
-  `y_len` from the frame, index `y_regs[y_len-1-i]`, fixnum-guard -- 3-4 native
-  ops replacing a shim call on what becomes (post-recursion-lane) the hottest
-  op in every body-recursive function. Compounds directly with the recursion
-  lever; do it right after it merges.
 - **ARMED trigger: lock-free atom-table read path (arc E above).** Its note says
   "measure AFTER steal/spawn-placement come back on, or it reads as flat" --
   steal-on-idle has been DEFAULT ON since 2026-07-01, so the precondition is

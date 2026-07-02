@@ -372,7 +372,33 @@ impl JitCompiler {
 
         let mut native_map: HashMap<u32, FuncId> = HashMap::new();
         let mut owned_callees: Vec<CompiledFunction> = Vec::new();
-        if !recursion {
+        // S3d policy v2 (the measured correction of the v1 ">=2 calls ->
+        // native-call" rule): INLINE-when-it-fits, native calls ONLY as the
+        // over-budget safety valve. The budget-bump A/B (see branches.md's
+        // merged perf/jit-tier2 row) measured inline ~10% faster than a native
+        // call at every realistic head size -- i-cache holds even large inlined
+        // bodies in a tight loop -- so a region that fully fits the inline
+        // budget should never pay the call seam. A cheap pure pre-scan with an
+        // EMPTY native set decides: fits -> no natives (max inline); otherwise
+        // fall back to the v1 plan (>=2-call callees become native, shrinking
+        // the inline pressure), exactly today's behaviour for over-budget
+        // regions.
+        let fully_inlinable = !recursion && {
+            let mut stack = vec![(func_ir.name.clone(), func_ir.arity)];
+            let mut budget = s3_inline_budget();
+            let empty = HashSet::new();
+            region_inlinable(
+                module,
+                &label_map,
+                instrs,
+                &mut stack,
+                &mut budget,
+                &empty,
+                self.bif_table.as_ref(),
+            )
+            .is_ok()
+        };
+        if !recursion && !fully_inlinable {
             let native_targets = plan_native_targets(
                 module,
                 &label_map,

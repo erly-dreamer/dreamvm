@@ -46,12 +46,13 @@ branch is noise):
   measure (budget-bump A/B swept by HEAD SIZE): the JIT is **1.6-3.7x faster than
   interp at REALISTIC head sizes** (M=256 ops = 3.7x); the tiny-head "20% at K>=4"
   badly undersold it (those were drowned in a ~40us call_function process-setup
-  floor + trivial leaves). Policy DEBT MARKER (documented, fast-follow): the shipped
-  ">=2x -> native-call" rule is runtime-suboptimal -- inline beats native-call ~10%
-  at every realistic size (i-cache holds even a 320KB inlined body in a tight loop),
-  so the corrected policy is INLINE-when-it-fits + native ONLY as the over-budget/
-  recursion code-size safety valve, coupled with a raised default `S3_INLINE_BUDGET`
-  (needs its own measurement on a multi-hot-function workload, not the microbench).
+  floor + trivial leaves). The policy DEBT MARKER (">=2x -> native-call" is
+  runtime-suboptimal; corrected policy = INLINE-when-it-fits + native only as
+  the over-budget safety valve) was CLOSED 2026-07-02: `compile_function` now
+  pre-scans with an empty native set and plans natives only when the pure
+  inline attempt exceeds the budget (gs_pingpong ~1.4% better, others neutral).
+  The raised-default-`S3_INLINE_BUDGET` half remains unmeasured (needs a
+  genuinely multi-hot-function rig).
   Plus the check-layers fix
   (leaf-JIT factory wired at the `dreamvm-cli` composition root, not the `dreamvm`
   L7 crate). S3d (native JIT->JIT call) built + correct but a measured NULL --
