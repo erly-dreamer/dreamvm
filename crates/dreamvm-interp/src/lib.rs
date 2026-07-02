@@ -12139,7 +12139,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "unsafe-jit")]
         if JIT && !self.cur_module.jit_skip_get(target_ip) {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
-            if matches!(&outcome, LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded) {
+            if matches!(
+                &outcome,
+                LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded | LeafJitOutcome::Unwound { .. }
+            ) {
                 self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
             }
             match outcome {
@@ -12265,7 +12268,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "unsafe-jit")]
         if JIT && !self.cur_module.jit_skip_get(target_ip) {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
-            if matches!(&outcome, LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded) {
+            if matches!(
+                &outcome,
+                LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded | LeafJitOutcome::Unwound { .. }
+            ) {
                 self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
             }
             match outcome {
@@ -16783,7 +16789,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .cloned()
         {
             let outcome = self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity);
-            if matches!(&outcome, LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded) {
+            if matches!(
+                &outcome,
+                LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded | LeafJitOutcome::Unwound { .. }
+            ) {
                 self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
             }
             match outcome {
