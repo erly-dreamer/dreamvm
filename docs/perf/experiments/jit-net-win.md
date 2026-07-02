@@ -3,11 +3,17 @@
 - **Goal**: `unsafe-jit` is intended to become the DEFAULT once proven a real net
   win across workloads (the feature flag then exists only so safety-conscious
   users can opt OUT). This doc is the measured net-win status + the ONE blocker.
-- **Status**: MEASURED 2026-07-02, then CORRECTED. The JIT is a large COMPUTE win;
-  the message-passing "regression" is SMALL (~2% on careful min-of-N measurement --
-  the scary -17% was saturated-box noise from a single run). A runtime cold-hook
-  gate was implemented + A/B'd + DISPROVED. The real next step is a QUIET-HOST A/B,
-  not more code -- the JIT may already be net-positive across a mixed workload.
+- **Status (CURRENT, read this first)**: the JIT is a large COMPUTE win on
+  LEAF-heavy code (parscale 1.64x, robust) but NEUTRAL on recursive compute (fib --
+  the JIT compiles only leaves); message-passing was a ~5-7% regression, now **~2%**
+  after the **skip-bitmap landed** (see "Part 2 skip bitmap LANDED" below). Two
+  levers remain before `unsafe-jit` can default on: (1) the recursion deopt cliff
+  (extends the compute win to recursive code + is the correctness gate), and (2) the
+  const-generic `run<const JIT: bool>` split to zero the ~2% residual (the `#[cold]`
+  nudge and the runtime cold-hook gate are both exhausted). **The narrative below is
+  the day's measure-first trail (a -17% single-run scare -> ~2% min-of-3 -> ~5-7%
+  quiet-box -> ~2% after the skip-bitmap); the sections are dated, read top-to-bottom
+  for how the number moved and why.**
 
 ## QUIET-BOX A/B 2026-07-02 (definitive -- box had headroom; corrects the "~2% noise" read)
 
