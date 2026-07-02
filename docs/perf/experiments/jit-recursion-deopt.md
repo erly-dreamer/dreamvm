@@ -456,3 +456,63 @@ TWO. Default moved 2048 -> 4096 (the tightest cap with one-cycle-per-slot;
 fairness unchanged -- the clamp never exceeds remaining fcalls). Verified
 266 -> 257ms median on the rebuilt default. fib cumulative for the day:
 657 -> 257 = 2.56x.
+
+## Increment 2 spec (2026-07-02): MUTUAL recursion -- the SCC extension
+
+Increment 1 deliberately restricted recursion mode to SELF-calls. The unwind
+machinery already generalizes -- spill records carry MODULE-LEVEL resume ips
+and the interp reconstruction never assumes one function -- so mutual
+recursion (`odd/even`, `parse_expr/parse_term`) is an ADMISSION + BATCH-COMPILE
+extension, not new deopt machinery.
+
+### Admission: the recursion SCC
+
+From a head H (module M), walk the local call graph over non-tail `Call`
+targets. Accept iff the reachable set S = {H, F1..Fk} is CLOSED (every `Call`
+in every member targets a member -- self-calls included) and every member
+individually passes `recursion_admit` generalized: per-member verified static
+Y-depths; `CallOnly`/`Trim`/non-Tier-set ops reject the WHOLE set; every
+member must live in M (cross-module rejects). Practical bound: cap |S| (e.g.
+8) -- real mutual recursion is 2-3 functions; a giant SCC stays interpreted.
+The existing `head_has_self_call` detection becomes "head participates in a
+local recursion SCC" (a self-call is the |S|=1 case -- increment 1 falls out
+as a special case, do NOT keep two code paths).
+
+### Batch compile: declare-all-then-define-each
+
+`compile_function` on any member compiles the WHOLE SCC into the shared
+JITModule: declare every member's FuncId first, then define each body --
+call sites to members lower exactly like increment 1's self-call
+(reduction-charged, budget-spent -> unwind at the call ip, callee status
+!= OK -> spill own frame at call ip+1, propagate). This is the
+declare-then-define shape the S3d cross-batch spike proved. Cache: every
+member lands in the JitCache marked `recursive: true` (any member can be a
+future entry point); the ENTRY member's CompiledFunction owns the others
+(the `_native_callees` ownership pattern) so pinned literals outlive the
+code. Demotion/backstop: demoting one member must demote the SET (a compiled
+member calling a demoted member would native-call a stale FuncId -- simplest:
+the deopt counter keys on the entry MFA and demotion marks every member
+interpreter_only).
+
+### What does NOT change
+
+The spill shim, UnwoundFrame, the interp reconstruction arms, burst clamp,
+yield-vs-continue policy, the backstop mechanics -- all increment-1 machinery
+-- are UNTOUCHED. Resume ips land in whichever member's body the interp
+should continue in; `return_module: None` stays correct (same module).
+
+### Validation (the same 4-part gate, mutual-shaped)
+
+1. Differential: mutual `odd/even` (deep, alternating members), a 3-function
+   cycle, an SCC with BOTH self- and cross-calls (`f -> f | g`, `g -> f`),
+   and a deep mutual raise (stacktrace must interleave the members exactly as
+   the interpreter's) -- standalone AND live hook, both collector flips.
+2. Fairness: deep mutual recursion yields and resumes across slots to the
+   exact result (the recursion_fairness harness, mutual fixture).
+3. GC-survival: a mutual recursion holding heap terms in BOTH members' Y
+   frames across yield/resume boundaries under the moving collector.
+4. Perf A/B: mutual odd/even at realistic N vs interp -- net win, NO
+   regression band; fib must HOLD (the |S|=1 special case must not regress).
+
+New fixtures: `rec_mutual.erl` (odd/even + a heap-holding variant +
+a deep-raise variant), compiled against the pinned OTP, force-added.
