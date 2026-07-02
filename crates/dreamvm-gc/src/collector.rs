@@ -61,6 +61,7 @@
 //! exactly what the live collector must do for a list whose elements are ints or
 //! boxed terms.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 use dreamvm_term::Term;
@@ -167,6 +168,24 @@ pub fn evacuate(from: ConsPtr, to_space: &mut Region) -> ConsPtr {
         from.mark_forwarded(to);
         to
     }
+}
+
+/// Per-thread reusable GC scan scratch: the `visited` set and the two work-
+/// stack `Vec`s the Cheney scan needs. Held thread-local and cleared (not
+/// freed) between collections so a GC does not allocate + drop three fresh
+/// containers every cycle. The buffers are moved into the [`Scan`] for the
+/// duration of a collection and returned (cleared) afterwards; re-entrancy is
+/// benign -- an inner GC takes empty defaults and restores its own on return,
+/// and the `RefCell` borrow is released before the collection body runs.
+#[derive(Default)]
+struct GcScratch {
+    visited: HashSet<usize>,
+    pending_boxes: Vec<u64>,
+    pending_old_cons: Vec<ConsPtr>,
+}
+
+thread_local! {
+    static GC_SCRATCH: RefCell<GcScratch> = RefCell::new(GcScratch::default());
 }
 
 /// The scan's mutable bookkeeping, threaded through evacuation so the boxed
@@ -392,10 +411,21 @@ pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
     to_space: &mut Region,
     scan_start: usize,
 ) {
+    // Reuse per-thread scratch (clear-don't-free): a fresh HashSet + two work-
+    // stack Vecs would otherwise be allocated and dropped every collection. The
+    // borrow is released before the scan body runs, so a re-entrant GC is safe.
+    let (visited, pending_boxes, pending_old_cons) = GC_SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        (
+            std::mem::take(&mut s.visited),
+            std::mem::take(&mut s.pending_boxes),
+            std::mem::take(&mut s.pending_old_cons),
+        )
+    });
     let mut scan = Scan {
-        visited: HashSet::new(),
-        pending_boxes: Vec::new(),
-        pending_old_cons: Vec::new(),
+        visited,
+        pending_boxes,
+        pending_old_cons,
         from,
     };
 
@@ -447,6 +477,25 @@ pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
         drain_pending(to_space, &mut scan);
         scan_idx += 1;
     }
+
+    // Return the buffers to the per-thread scratch, cleared but with their
+    // capacity retained for the next collection. The work-stacks are already
+    // drained empty; `visited` is cleared here so the next GC starts clean.
+    let Scan {
+        mut visited,
+        mut pending_boxes,
+        mut pending_old_cons,
+        ..
+    } = scan;
+    visited.clear();
+    pending_boxes.clear();
+    pending_old_cons.clear();
+    GC_SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        s.visited = visited;
+        s.pending_boxes = pending_boxes;
+        s.pending_old_cons = pending_old_cons;
+    });
 }
 
 /// Fire the `ResourceDropHook` for the boxed heads of DEAD from-space cells,
