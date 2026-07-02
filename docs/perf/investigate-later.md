@@ -509,6 +509,16 @@ session record and none is acted on yet:
   (cons8 42->135ns). Needs a design pass WITH the meter (fun-construction
   benches + a send-share bench) before any repr change; same family as the
   boxed-payload arena, likely the same eventual solution.
+  **METER LANDED (2026-07-02, `dreamvm-term/benches/fun_closure.rs`, flip-ON =
+  the decision input):** construct env0/2/8 = 53/60/65ns; send_copy env0 38ns,
+  env8_imm 52ns, env2_tuple 79ns, **env8_tuple 204ns**. The numbers reshape the
+  design: detach-at-construction taxes the COMMON case (most funs are local --
+  map/fold arguments never sent) to speed the rare sent one. The better shape
+  is **lazy detach at FIRST send**: the first `copy_into` detaches the closure
+  off-heap and marks it shared; every subsequent hop is a refcount bump
+  (~190ns/hop saved on boxed envs); never-sent funs pay zero. Design pass can
+  now proceed from these baselines; the multi-hop win case is exactly
+  `mscheduler_stress`'s every-worker-pings-every-worker shape.
 
 ## Pulled from the zeek review (2026-07-02)
 

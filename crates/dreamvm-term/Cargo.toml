@@ -80,6 +80,12 @@ harness = false
 name = "binary_bitfield"
 harness = false
 
+# Meter for the FunClosure construction-vs-share trade (the arc-B-style fun
+# sharing design pass), per docs/perf/investigate-later.md.
+[[bench]]
+name = "fun_closure"
+harness = false
+
 # Narrow-Term N3 (ADR 0013 section 4): the workspace default is
 # `unsafe_code = "forbid"`. This crate cannot inherit `[lints] workspace =
 # true` and also override `unsafe_code`, so it inlines the workspace rust
