@@ -229,6 +229,9 @@ static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 
 static SIEVE_BEAM: &[u8] = include_bytes!("../fixtures/sieve.beam");
 static FIB_BEAM: &[u8] = include_bytes!("../fixtures/fib.beam");
+// JIT Shape-1 recursion-unwind validation fixtures (non-tail self-recursion).
+static REC_RAISE_BEAM: &[u8] = include_bytes!("../fixtures/rec_raise.beam");
+static REC_HOLD_BEAM: &[u8] = include_bytes!("../fixtures/rec_hold.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
 // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
@@ -1736,6 +1739,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.6 perf-bar benchmark fixtures.
         "sieve" => SIEVE_BEAM,
         "fib" => FIB_BEAM,
+        // JIT Shape-1 recursion-unwind validation fixtures.
+        "rec_raise" => REC_RAISE_BEAM,
+        "rec_hold" => REC_HOLD_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
         "fairness_balanced" => FAIRNESS_BALANCED_BEAM,
@@ -2449,6 +2455,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "raise_reraise_test",
         "ranch_acceptor_model_echo",
         "rand_pdict_drain",
+        "rec_hold",
+        "rec_raise",
         "recv_marker_test",
         "ring",
         "run_queue_probe",
