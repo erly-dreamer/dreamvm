@@ -462,7 +462,7 @@ impl CodePath {
             // `read_module_bytes`, which routes the same virtual dir back here).
             if self
                 .embedded_archives()
-                .any(|e| e.read_module_bytes(dir, module.as_str()).is_some())
+                .any(|e| e.contains_module(dir, module.as_str()))
             {
                 return Some(dir.join(&filename));
             }

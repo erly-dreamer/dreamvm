@@ -177,13 +177,35 @@ impl EmbeddedOtp {
     /// `<EMBEDDED_OTP_ROOT>/lib/kernel-11.0.1/ebin`; the in-archive entry is
     /// `lib/kernel-11.0.1/ebin/<module>.beam`.
     pub fn read_module_bytes(&self, dir: &Path, module: &str) -> Option<Vec<u8>> {
+        let entry = self.module_entry_name(dir, module)?;
+        self.read_entry(&entry)
+    }
+
+    /// The virtual ZIP entry name for `<dir>/<module>.beam`, or `None` if `dir`
+    /// is not under the embedded root. Shared by [`Self::read_module_bytes`] and
+    /// [`Self::contains_module`].
+    fn module_entry_name(&self, dir: &Path, module: &str) -> Option<String> {
         let rel = self.strip_root(dir)?;
-        let entry = if rel.is_empty() {
+        Some(if rel.is_empty() {
             format!("{module}.beam")
         } else {
             format!("{}/{module}.beam", rel.trim_end_matches('/'))
+        })
+    }
+
+    /// Whether `<dir>/<module>.beam` EXISTS in the embedded set, WITHOUT inflating
+    /// it. `CodePath::which` checks module existence per code-path dir; using
+    /// `read_module_bytes(..).is_some()` there decompressed the whole module just
+    /// to discard it (~20% of a message-passing workload, since boot + lazy loads
+    /// probe every dir). `by_name` locates the entry via the parsed central
+    /// directory's O(1) name map and reads only its local header -- no payload
+    /// inflate.
+    pub fn contains_module(&self, dir: &Path, module: &str) -> bool {
+        let Some(entry) = self.module_entry_name(dir, module) else {
+            return false;
         };
-        self.read_entry(&entry)
+        self.with_archive(|zip| Some(zip.by_name(&entry).is_ok()))
+            .unwrap_or(false)
     }
 
     /// Read an arbitrary file (e.g. a `.app` resource or a `.boot` script) at
