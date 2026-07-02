@@ -1138,6 +1138,23 @@ impl LocalPidMap {
     fn iter(&self) -> impl Iterator<Item = (ErlPid, &Process)> + '_ {
         self.inner.values().map(|p| (p.pid.inner().clone(), p))
     }
+
+    /// The pids of processes that currently carry a pending spawn intent.
+    ///
+    /// The slot-tail `drain_spawn_intents` runs EVERY slot; the old form
+    /// (`iter_pids().filter(|pid| get(pid).spawn_intent.is_some())`) cloned every
+    /// pid AND re-looked-each-up per slot, even in steady state when nothing has
+    /// an intent (~11%+10% of a message-passing workload). This scans `values`
+    /// directly -- a bare `Option::is_some` field read per process, no clone, no
+    /// re-lookup -- and clones only the (usually zero) pids that actually carry an
+    /// intent.
+    fn pids_with_spawn_intents(&self) -> Vec<ErlPid> {
+        self.inner
+            .values()
+            .filter(|p| p.spawn_intent.is_some())
+            .map(|p| p.pid.inner().clone())
+            .collect()
+    }
 }
 
 /// The process registry for a single DREAM node.
@@ -3542,6 +3559,14 @@ impl ProcessTable {
     /// don't yet have a Task in the pool, and creates a Task for each.
     pub fn iter_pids(&self) -> impl Iterator<Item = ErlPid> + '_ {
         self.processes.pids()
+    }
+
+    /// The pids of processes that currently carry a pending spawn intent -- the
+    /// slot-tail `drain_spawn_intents` fast path. Scans process values for the
+    /// `spawn_intent` field (no per-pid clone or re-lookup) and returns only the
+    /// (usually zero) pids that carry one. See [`LocalPidMap::pids_with_spawn_intents`].
+    pub fn pids_with_spawn_intents(&self) -> Vec<ErlPid> {
+        self.processes.pids_with_spawn_intents()
     }
 
     /// Returns `true` if the table is empty.

@@ -3504,16 +3504,17 @@ impl Scheduler {
     /// Called after each `run_one` slot and on `Drained` to ensure no orphaned
     /// spawn intents remain.
     pub(super) fn drain_spawn_intents(&mut self) {
-        // Collect PIDs with pending spawn intents (avoid borrow conflict).
+        // PIDs with pending spawn intents (avoid borrow conflict). Runs every
+        // slot, so the source scan reads the `spawn_intent` field over process
+        // values directly rather than cloning + re-looking-up every pid -- in
+        // steady state (no pending intents) it returns an empty Vec without any
+        // pid clone or table lookup (the old form was ~11%+10% of a
+        // message-passing workload).
         let pids_with_intents: Vec<ErlPid> = self
             .table
-            .iter_pids()
-            .filter(|pid| {
-                self.table
-                    .get(pid)
-                    .map(|p| p.spawn_intent.is_some() && !self.pool.has_task(pid))
-                    .unwrap_or(false)
-            })
+            .pids_with_spawn_intents()
+            .into_iter()
+            .filter(|pid| !self.pool.has_task(pid))
             .collect();
 
         // Multi-scheduler M3: the children this drain freshly enqueues onto the

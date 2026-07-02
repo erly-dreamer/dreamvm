@@ -51,6 +51,34 @@ question; a code-read guess with no profiler is worth less than nothing when it
 "rules out" the actual cause. (`spawn_placement_enabled` for the compute path may
 still help initial spread -- but it is a separate, smaller lever, not this bug.)
 
+## Per-slot scheduler drains build a Vec every slot (frame-pointer attribution, 2026-07-02)
+
+The pingpong `try_fold`/`from_iter` ~23% (mis-blamed on tuple copy above) is
+actually the scheduler's **per-slot drains building `Vec`s even when there's
+nothing to drain** -- the #31 class again, found by rebuilding with
+`RUSTFLAGS=-Cforce-frame-pointers=yes` + `perf --call-graph fp` (release dwarf is
+too shallow; do this FIRST next time).
+
+- **`drain_spawn_intents` -- FIXED 2026-07-02 (~10% pingpong: 2065->1848ms).** Ran
+  every slot and did `iter_pids().filter(|pid| get(pid).spawn_intent.is_some())
+  .collect()` -- cloning EVERY pid (arc-C made `iter_pids` clone) + a `get()` per
+  pid + a `collect`, all to find intents that are ~always zero in steady state.
+  Now `ProcessTable::pids_with_spawn_intents` scans process VALUES directly (a
+  bare `spawn_intent.is_some()` field read, no clone, no re-lookup) and clones
+  only the (usually zero) intent-bearing pids. `drain_spawn_intents` 11% -> 1.3%.
+- **`get_mut_with_pending_dist_roots` -- OPEN (~5.5% inclusive).** Builds a
+  `Vec<&mut Term>` chaining 9 `pending_dist_*` queues' `term_roots_mut` for the
+  GC rootset, per slot. An emptiness-gate was tried and REVERTED because it was
+  INERT: the frame-pointer profile shows it STILL calling `from_iter` at
+  single-node, i.e. **the `pending_dist_*` queues are NON-EMPTY at +S1** -- which
+  they should not be with no distribution. Investigate whether entries accumulate
+  and never drain single-node (a slow leak + a per-slot fold cost); if that's a
+  real bug, fixing the accumulation removes both. Don't ship the gate until the
+  queues are actually empty single-node.
+- **Still ~12% `from_iter` unattributed** after the drain fix -- re-attribute with
+  frame pointers (the release dwarf can't name it). Likely another per-slot drain
+  (wakeups / signals / timers / dist-inbox) in the `run_one` prologue.
+
 ## The biggest arcs (highest ceiling, multiple lanes converged)
 
 ### A. Intra-process boxed-term cost -- atomic refcount + per-term malloc + double-alloc tuples
