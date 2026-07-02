@@ -39,16 +39,29 @@ change bounded: ~1847 tuple read sites were transparent through the slice view).
 core representation change is bounded; the perf WINS are in the CONSUMER paths that
 today copy (sub-binary, `bs_start_match`) and would instead share/offset.
 
+## The consumer is ALREADY `Arc<[u8]>`-ready (de-risks B-1)
+
+`BinaryMatchContext` (`match_context.rs:21-27`) ALREADY holds its base bytes as
+`Arc<[u8]>` and spawns sub-binaries (`BitBinary`, also `Arc<[u8]>`) that alias the
+base WITHOUT copying -- "no `unsafe`, no per-field clone of the underlying bytes." So
+the whole binary-MATCH consumer surface is already zero-copy over `Arc<[u8]>`. The
+ONLY reason `bs_start_match` still copies is that the SOURCE `Boxed::Binary` is a
+`Vec<u8>`, so match-start must `Arc::from(&vec)` to hand the context its `Arc<[u8]>`.
+Make `Boxed::Binary` carry the `Arc<[u8]>` and match-start SHARES it directly -- zero
+copy, no new consumer code. This means **B-1 is the real fix and B-0 is likely
+unnecessary** (do not build the interim one-copy; go straight to the backing change,
+whose consumer is already in place).
+
 ## Increments (ordered)
 
-- **B-0 (S) `bs_start_match` one-copy.** Collapse the double-copy of the subject to a
-  single `Arc::from(&bytes)` at match-start; the match context holds the `Arc<[u8]>`
-  + a bit cursor (BitBinary already models offset/len over `Arc<[u8]>`). Standalone
-  win on any binary-parsing workload; does not yet change `Boxed::Binary`.
-- **B-1 (L) `Boxed::Binary(Arc<[u8]>)`.** Change the backing (follow BitBinary). Update
-  the ~10 rep sites; construction takes `Arc<[u8]>` (or `impl Into`); `ReprView::Binary`
-  stays `&[u8]`. `deep_copy_word`'s large-binary arm shares the `Arc<[u8]>` (already
-  atomic, Send+Sync) inside a fresh outer box -- the exact decoupling arc A needs.
+- **B-1 (L) `Boxed::Binary(Arc<[u8]>)` -- the load-bearing change.** Change the
+  backing (follow the `BitBinary` sibling). Update the ~10 rep sites; construction
+  takes `Arc<[u8]>` (or `impl Into`); `ReprView::Binary` stays `&[u8]` (read sites
+  transparent). Two immediate payoffs the moment it lands: (i) `bs_start_match`
+  SHARES the `Arc<[u8]>` into the already-`Arc`-based match context (zero-copy
+  match-start, no consumer change); (ii) `deep_copy_word`'s large-binary arm shares
+  the `Arc<[u8]>` (already atomic, Send+Sync) inside a fresh outer box -- the exact
+  decoupling arc A needs.
 - **B-2 (M) zero-copy sub-binaries.** `binary:part`/`split_binary`/match-tail return a
   sub-binary VIEW (shared `Arc<[u8]>` + offset + len) instead of a copied `Vec`. This
   is where the sub-binary win lands. Must stay BEAM-faithful: `binary_to_list`,
