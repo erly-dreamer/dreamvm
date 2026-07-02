@@ -78,7 +78,9 @@ fn recursion_perf_indicative() {
     println!(
         "\n[indicative] ev(4000) mutual: interp {ev_interp:?} -> jit {ev_jit:?}  = {ev_ratio:.2}x"
     );
-    println!("[indicative] fib(30) self:    interp {fib_interp:?} -> jit {fib_jit:?}  = {fib_ratio:.2}x\n");
+    println!(
+        "[indicative] fib(30) self:    interp {fib_interp:?} -> jit {fib_jit:?}  = {fib_ratio:.2}x\n"
+    );
 
     assert!(
         ev_ratio > 1.0,
