@@ -66,33 +66,29 @@ too shallow; do this FIRST next time).
   Now `ProcessTable::pids_with_spawn_intents` scans process VALUES directly (a
   bare `spawn_intent.is_some()` field read, no clone, no re-lookup) and clones
   only the (usually zero) intent-bearing pids. `drain_spawn_intents` 11% -> 1.3%.
-- **`get_mut_with_pending_dist_roots` -- OPEN (~4.3% inclusive), TWO levers.**
-  Builds a `Vec<&mut Term>` chaining 9 `pending_dist_*` queues' `term_roots_mut`
-  for the GC rootset, at `run_loop/mod.rs:1814` -- fetched EVERY slot but only
-  *needed* when GC actually runs (rare). **CONFIRMED by an in-code counter
-  (2026-07-02): exactly 11 `pending_dist_*` entries PERSIST at +S1** (non-empty on
-  799995/800000 calls, `last_n=11` constant). So an emptiness-gate is genuinely
-  inert. Two independent fixes: (1) **defer the dist-roots build to the GC branch**
-  -- don't fold the 11-entry Vec every slot when no GC runs; delicate because the
-  combined `get_mut_with_pending_dist_roots` exists precisely to co-fetch `proc`
-  (borrows `self.processes`) + the roots (borrow `self.pending_dist_*`) as disjoint
-  `&mut` in one call, and the GC rootset is UAF-critical -- validate under both
-  collector flips. (2) **root-cause the persistent entries -- DONE, it is a real
-  leak.** Per-queue diagnostic: all ~10-11 entries are in
-  **`pending_dist_link_exits`** (outbound `EXIT_LINKED` dist signals). That queue
-  is drained ONLY by the DAEMON serve loop (`take_pending_dist_link_exits` ->
-  route, `daemon_cmd.rs`), but the **escript / `-eval` / `-run` / Gleam / mix
-  paths drive via `boot_executor`, which NEVER drains the `pending_dist_*`
-  queues** -- so on every non-daemon path these signals accumulate and are never
-  sent or dropped (a slow leak AND the per-slot rootset fold). Fix: drain the
-  `pending_dist_*` queues on the boot_executor path too (parity with the daemon;
-  at +S1 with no connection this just drops the undeliverable ones), OR don't
-  queue a dist-link-exit when the linked partner is local / there is no dist
-  connection. Higher-value than the defer-to-GC restructure (1): it closes a
-  correctness leak AND removes the ~4% per-slot cost.
-- **Still ~12% `from_iter` unattributed** after the drain fix -- re-attribute with
-  frame pointers (the release dwarf can't name it). Likely another per-slot drain
-  (wakeups / signals / timers / dist-inbox) in the `run_one` prologue.
+- **`get_mut_with_pending_dist_roots` -- the ~4% cost is CLOSED via the leak fix
+  (2026-07-02); a residual defer-to-GC restructure is now low priority.** Builds a
+  `Vec<&mut Term>` chaining 9 `pending_dist_*` queues' `term_roots_mut` for the GC
+  rootset every slot but only *needed* when GC runs (rare). An in-code counter had
+  confirmed exactly 11 entries PERSISTED at +S1 (non-empty on 799995/800000 calls)
+  -- **root-caused as a real LEAK and FIXED**: those were all in
+  `pending_dist_link_exits` (outbound `EXIT_LINKED` signals), drained ONLY by the
+  daemon serve loop, so the escript / `-eval` / `-run` / Gleam / mix paths (which
+  drive via `boot_executor`, never draining the `pending_dist_*` queues) accumulated
+  them forever. The fix (`fix/dist-link-exit-leak`, merged): don't queue a reverse
+  DOP_EXIT on an UN-distributed node (`nonode@nohost` => no peer => no remote linker
+  => sound to skip). So on the non-distributed path the queues are now EMPTY and the
+  per-slot fold is cheap (nothing to fold) -- the ~4% is recovered AND the leak is
+  closed. RESIDUAL (low priority): fix (1) **defer the dist-roots build to the GC
+  branch** still matters for a HEAVILY-distributed node with genuinely-churning
+  link-exits (the queues can transiently be non-empty there); delicate because the
+  combined call co-fetches `proc` + the roots as disjoint `&mut` and the GC rootset
+  is UAF-critical -- validate under both collector flips. Not worth it until a
+  distributed workload shows the fold as hot.
+- **`from_iter` on the pingpong path is now SPREAD THIN** after the drain + leak +
+  tuple fixes -- the gen_server app profile (arc A above) shows it at ~3.6% with no
+  single dominant caller (residual per-slot wakeup/signal/timer drains). Diminishing;
+  attribute with frame pointers before chasing any single one.
 
 ## The biggest arcs (highest ceiling, multiple lanes converged)
 
