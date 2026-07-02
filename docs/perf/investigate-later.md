@@ -494,9 +494,21 @@ session record and none is acted on yet:
   Remaining named drop-glue residual: `drop_in_place<RunResult>` ~1%
   (once-per-slot scheduler plumbing; small ceiling, S if ever).
 - **`FunClosure` clone 4.7% + drop 4.3% + `clone_boxed` 6.2% on the boxed
-  cross-scheduler stress**: fun-carrying messages deep-copy the closure per
-  hop. Related to the arc-A residual (boxed interiors); a fun-heavy PubSub-ish
-  workload would hit this; queue behind a named gate workload.
+  cross-scheduler stress** (`mscheduler_stress.escript` -- the rig EXISTS and
+  reproduces; an earlier note wrongly said this needs a new workload). The
+  copies are the MAILBOX-BOUNDARY deep copy of fun-carrying messages -- 
+  semantically required per BEAM message semantics, so the lever is arc-B-style
+  SHARING: funs are immutable values, so an `Arc`-backed `FunClosure` could
+  cross the boundary by refcount like `Arc<[u8]>` binaries do. THE REAL
+  BLOCKER is GC design, not measurement: a closure's env holds TERMS that live
+  in the owning process's heap under the moving collector, so sharing the
+  closure across processes requires the env to be detached off-heap at fun
+  CONSTRUCTION (the `OffHeapTerm::detach` discipline) -- which taxes every
+  fun ever built to speed the ones that get sent. That is the same
+  construction-vs-share trade the term-alloc meter flagged for the cons arena
+  (cons8 42->135ns). Needs a design pass WITH the meter (fun-construction
+  benches + a send-share bench) before any repr change; same family as the
+  boxed-payload arena, likely the same eventual solution.
 
 ## Pulled from the zeek review (2026-07-02)
 
