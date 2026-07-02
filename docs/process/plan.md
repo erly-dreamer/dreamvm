@@ -63,15 +63,15 @@ path; gated on the node being distributed) -- closes both a correctness leak and
 `get_mut_with_pending_dist_roots` per-slot cost.
 
 *The JIT default-on question (unsafe-jit is the INTENDED default once proven a net
-win):* built `--features unsafe-jit` + A/B'd. **Compute: 1.63x win (robust).
-Message-passing: ~2% (min-of-3), NOT the -17% a single noisy run showed.** So the
-JIT may already be net-positive on any workload with meaningful compute. Landed the
-`call_ext` JIT skip-cache (part 1; the ext path had none). DISPROVED a per-process
-cold-hook gate (never fires -- gen_server's OTP graph compiles a leaf, defeating a
-binary trigger; real workloads are mixed) and a per-module skip bitmap (the local
-hook is only 1.15%). Full map: `experiments/jit-net-win.md`. Confirmed the top
-message-passing STRUCTURAL lever is **arc-A atomic `Arc<Boxed>` refcount** (gen_server
-profile: `Term::clone`/`drop` the largest non-dispatch cluster), scoped in
+win):* SETTLED by a quiet-box 7-round A/B -- **compute 1.64x win (robust),
+message-passing ~5-7% SLOWER (real, consistent; the earlier "~2% min-of-3" was a lucky
+run on a saturated box).** So the JIT is NOT a uniform net win and CANNOT default on
+without a structural dispatch change (distributed dispatch-loop bloat a runtime gate
+can't remove -- a per-process cold-hook gate was DISPROVED, never fires because mixed
+workloads compile >=1 leaf) + the recursion cliff. Landed the `call_ext` JIT skip-cache
+(part 1). Full map: `experiments/jit-net-win.md`. The top message-passing STRUCTURAL
+lever was **arc-A atomic `Arc<Boxed>` refcount** (gen_server profile: `Term::clone`/
+`drop` the largest non-dispatch cluster) -- NOW SHIPPED (see above), scoped in
 `experiments/arc-a-refcount.md` (entangled with arc-B binary sharing).
 
 *arc-B refc binaries SHIPPED (B-1):* `Boxed::Binary(Vec<u8>) -> Arc<[u8]>` + the
@@ -80,10 +80,19 @@ outer `Arc<Boxed>`, so cross-thread binary sharing is on the inner atomic `Arc<[
 Workspace 632/0; binary-match + 1MB-cross-process differentials byte-identical to OTP.
 `experiments/arc-b-refc-binaries.md`. *arc-A refcount SHIPPED:* per-box refcount kind (bit-48 tag) -- process-local boxes are non-atomic `Rc` (the win), shared-cross-thread boxes (module literals + off-heap) atomic `Arc`. A blanket `Arc->Rc` heap-corrupted (ASan: UAF on a module literal); the per-box split is the fix. VALIDATED: workspace 632/0, four multi-scheduler ASan stress rigs clean at -S8, differentials byte-identical to OTP. Perf ~2-4% on message-passing (atoms/literals stay atomic). `experiments/arc-a-refcount.md`.
 
-**NEXT (all env-/effort-gated): (a) arc-A per-box refcount-kind tag** (the scoped hard
-remainder -- validate with `mscheduler_stress.escript`); (b) a QUIET-HOST JIT A/B (this
-box is saturated) + the JIT recursion cliff before default-on; (c) NIFs (exit criterion,
-ABI decision NIF-0). NO unmerged perf branches; main clean.
+*JIT net-win SETTLED (quiet-box 7-round A/B, both binaries incl. arc-A):* compute
+**1.64x faster** (robust), message-passing **~5-7% slower** (real, not the earlier
+"~2% noise"). So `unsafe-jit` is NOT a uniform net win and cannot default on without a
+STRUCTURAL dispatch change (the per-call hook overhead is distributed dispatch-loop
+bloat a runtime gate can't remove) + the recursion cliff. `experiments/jit-net-win.md`.
+
+**NEXT (all large, forward, now-characterized): (a) the JIT default-on dispatch
+refactor** -- a JIT-vs-plain loop monomorphization selected per-process to erase the
+~5% message-passing cost, plus the recursion correctness cliff (`jit-recursion-deopt.md`);
+(b) **NIFs** (exit criterion, ABI decision NIF-0, `nif-abi.md`); (c) secondary
+data-model: immediate atoms/pids (`narrow-term-immediate-identity.md`) would enlarge
+arc-A's win (atoms currently stay atomic). The two data-model arcs (A+B) are DONE. NO
+unmerged perf branches; main clean.
 
 ---
 

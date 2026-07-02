@@ -139,8 +139,8 @@ identity remains in erly.
   encoding.** `classify_word` / `visit_boxed_interior_slots` / the
   `boxed_ref`/`boxed_mut` helpers REQUIRE a live, well-formed term word from
   their callers: a `0b000` (boxed) word's pointer bits MUST be a non-null,
-  8-aligned live `Arc<Boxed>` / `Box<Boxed>` address, and a `0b001` (cons)
-  word MUST address a live cell. The kernel never produces a malformed word
+  8-aligned live `Rc<Boxed>` / `Arc<Boxed>` (per-box kind, arc A) / `Box<Boxed>`
+  (flip OFF) address, and a `0b001` (cons) word MUST address a live cell. The kernel never produces a malformed word
   and treats its appearance as a caller invariant violation, not a case to
   handle.
 
@@ -185,36 +185,49 @@ identity remains in erly.
   was measured and REVERTED -- it won on tiny shapes but regressed real lists
   ~2-4x (per-frame cost dominates the tight loop), a clear no-win.
 
-  **`copy_into` large-binary share (Gate-2 messaging lever).** A whole-byte
-  binary is `Boxed::Binary(Vec<u8>)`. Under the flip the boxed payload is an
-  `Arc<Boxed>`, and `deep_copy_word` used to make a fresh box with the bytes
-  `clone`d for EVERY binary -- so a 1 MB binary message was O(1 MB) to "copy".
-  C BEAM does NOT byte-copy a large binary on send: a binary over the on-heap
-  limit (`ERL_ONHEAP_BINARY_LIMIT` = 64, `erts/emulator/beam/erl_bits.h:167`)
-  is an off-heap, refcounted `BinRef`, and `copy_struct` shares it via a refcount
-  bump (`copy.c:836`, `erts_refc_inc(&(from_br->val)->intern.refc, 2)`) -- only
-  the small heap wrapper is per-process. DREAM now mirrors this: `deep_copy_word`
-  shares a binary larger than `tagged::ONHEAP_BINARY_LIMIT` (64) across the copy
-  boundary via an `Arc<Boxed>` refcount bump (`boxed_clone_word`) instead of
-  byte-copying it; binaries at or below 64 bytes are still copied inline (OTP's
-  on-heap bitstrings). This is sound under the same argument that already lets
+  **`copy_into` binary share (Gate-2 messaging lever; arc B, 2026-07-02).** A
+  whole-byte binary is `Boxed::Binary(Arc<[u8]>)` (arc B: the bytes carry their
+  OWN atomic refcount, decoupled from the outer box -- the `BitBinary` sibling
+  already did this). C BEAM does NOT byte-copy a large binary on send: a binary
+  over the on-heap limit (`ERL_ONHEAP_BINARY_LIMIT` = 64) is an off-heap,
+  refcounted `BinRef` that `copy_struct` shares via a refcount bump (`copy.c:836`).
+  DREAM mirrors this on the INNER `Arc<[u8]>`: `deep_copy_word` makes a FRESH outer
+  box for a binary of ANY size but SHARES the inner `Arc<[u8]>` (an `Arc` bump, O(1),
+  no byte copy) -- `deep_copy_boxed`'s `Boxed::Binary(bytes.clone())`. It no longer
+  aliases the outer `Arc<Boxed>` word (the pre-arc-B `boxed_clone_word` large-binary
+  shortcut was removed -- the "bridge"), and `ONHEAP_BINARY_LIMIT` was retired from
+  the copy path (the size boundary no longer gates the share: all sizes share the
+  inner bytes). This decoupling is the arc-A precondition -- the cross-thread share
+  now lives entirely on the inner atomic `Arc<[u8]>`, so the outer box is free to be
+  non-atomic `Rc` (see the arc-A note below). Sound under the same argument that lets
   `HamtMap` / `BitBinary` / `Resource` share their off-heap interiors in
   `deep_copy_boxed`: a `Boxed::Binary` carries NO interior `Term` into either
-  process's collectable Region, and the `Arc`-owned `Vec<u8>` is a heap-
+  process's collectable Region, and the `Arc<[u8]>` is a heap-
   independent allocation that outlives both processes' GCs, freed only at
-  strong-count zero. Binaries are immutable -- `ReprViewMut::Binary` is
-  constructed in `view_mut` but never matched by any consumer, and a writable
-  binary in OTP is pinned/copied before mutation (`erts_pin_writable_binary`),
-  so a shared reference is observationally identical to a deep copy. The
-  criterion `term_copy` bench (`--features unsafe-arena`) measures the share:
-  binary65 ~31 ns -> ~10 ns, binary4k ~67 ns -> ~11 ns, binary64k ~617 ns ->
-  ~11 ns, binary1m **~15.1 us -> ~10.7 ns (~1400x)** -- the large-binary copy is
-  now O(1), flat regardless of size. binary64 stays ~27-29 ns (on-heap, still
-  copied inline). Refcount correctness is proved by the flip-ON-gated
-  `deep_copy_shares_large_binary_copies_small` test (strong count 1 -> 2 on
-  share, last reference survives the source's drop) and Miri-clean on the share
-  + drop path. Cross-crate proof: `dreamvm-process` / `dreamvm-sched` (the live
-  message send/receive path) green flip-ON and flip-OFF. Maps were measured and
+  strong-count zero. Binaries are immutable -- `ReprViewMut::Binary` (now
+  `&mut Arc<[u8]>` under arc B) is constructed in `view_mut` but never matched by
+  any consumer, and a writable binary in OTP is pinned/copied before mutation
+  (`erts_pin_writable_binary`), so a shared reference is observationally identical
+  to a deep copy. Refcount correctness is proved by the flip-ON-gated
+  `deep_copy_binary_shares_inner_bytes_in_a_fresh_outer_box` test (fresh outer box +
+  shared inner `Arc<[u8]>` + drop-safety across sizes 8/64/65/4096) and the four
+  multi-scheduler ASan stress rigs. `bs_start_match` also SHARES the subject's
+  `Arc<[u8]>` (`Term::as_binary_arc`) -- zero-copy match-start, was a full subject
+  copy per match start. Cross-crate proof: `dreamvm-process` / `dreamvm-sched` (the
+  live message send/receive path) green flip-ON and flip-OFF.
+
+  **arc-A per-box refcount kind (2026-07-02).** The outer boxed payload is no longer
+  unconditionally `Arc<Boxed>` under the flip: a per-box bit-48 tag
+  (`BOXED_ATOMIC_FLAG`) selects NON-ATOMIC `Rc<Boxed>` for process-local boxes (the
+  common case -- a single scheduler thread owns them, so no atomic RMW on the
+  clone/drop hot path) and ATOMIC `Arc<Boxed>` for SHARED-cross-thread boxes (module
+  literals baked into the shared `Arc<DreamModule>`, and the off-heap form --
+  ETS/persistent_term/detach). Chosen at alloc via a thread-local (`with_shared_boxes`
+  / `OffHeapScope` set it), recovered at clone/drop from the word bit so
+  `clone_word`/`boxed_drop`/`boxed_take`/`boxed_strong_count` dispatch atomic-vs-not
+  (the collector is unchanged -- it routes through those). `boxed_ptr` masks bit 48.
+  ASan-validated (a blanket `Arc->Rc` heap-corrupted on a shared module literal; the
+  per-box split is the fix). See `docs/perf/experiments/arc-a-refcount.md`. Maps were measured and
   left unchanged: a large `HamtMap` already shares its off-heap interiors
   (`imbl::HashMap` structural share, ~30 ns flat), and a small `Map` (sorted Vec)
   is an OTP on-heap map that is correctly copied per-pair -- no waste to remove.
@@ -325,8 +338,9 @@ identity remains in erly.
   - `Tuple(Vec<Term>)` -- **boxed** (`Boxed::Tuple`).
   - `Map(SortedMap)` / `HamtMap(imbl::HashMap<Term, Term>)` -- **boxed**
     (`Boxed::Map` / `Boxed::HamtMap`); small/large map representations.
-  - `Binary(Vec<u8>)` -- **boxed** (`Boxed::Binary`); the byte-aligned,
-    owned binary fast path.
+  - `Binary(Arc<[u8]>)` -- **boxed** (`Boxed::Binary`); the byte-aligned binary
+    fast path. `Arc<[u8]>` backing (arc B, 2026-07-02) -- shared, not byte-copied,
+    on cross-process send.
   - `BitBinary(BitBinary)` -- **boxed** (`Boxed::BitBinary`); a bit-granular bitstring: a `bit_len`-bit
     view at `bit_offset` over shared `Arc<[u8]>` backing bytes (OTP's
     `ErlSubBits` + `BinRef` fused; `erl_bits.h:60`/`:135`). Ranks with
@@ -1014,9 +1028,10 @@ layer-5 dreamvm-resources). Key decisions:
 - **Map representation choice.** RESOLVED: `Repr::Map(SortedMap)` for
   small maps (<=32 entries), `Repr::HamtMap(im::HashMap)` for large maps
   (>32 entries). See Deferred section for the full plan and known divergences.
-- **Binary representation choice.** RESOLVED: `Repr::Binary(Vec<u8>)` for
-  all binaries. Heap-binary / refc-binary threshold deferred to v0.6;
-  the sorted-Vec binary shape is correct and safe. The binary-cloning
+- **Binary representation choice.** RESOLVED + EVOLVED: started as
+  `Repr::Binary(Vec<u8>)`; arc B (2026-07-02) moved it to `Boxed::Binary(Arc<[u8]>)`
+  so binaries are refc-shared (not byte-copied) on cross-process send -- matching
+  OTP's refc-binary model. The binary-cloning
   perf issue is tracked in the post-mortem items below.
 - **`Term` `Display` impl.** RESOLVED at v0.4 W0.
 - **ETF round-trip real-fixture tests.** v0.6-IN. Trigger: when a
@@ -1034,9 +1049,10 @@ Items deferred from v0.3/v0.4 that need v0.5 attention.
   shrank proportionally. The remaining gap to OTP's 8-byte `Eterm` (8 kB
   X-reg) is N3 (the tagged-`u64` flip). OTP packs tighter via tagged-pointer
   rep; v0.6-IN performance-parity continues through N1-N3.
-- **Binary cloning on send** (post-mortem B). `Repr::Binary(Vec<u8>)`
-  is owned; send-to-N = N copies. OTP uses refc-binaries (atomic
-  refcount, shared bytes) for binaries > 64 bytes. Phoenix HTML
+- **Binary cloning on send** (post-mortem B). RESOLVED by arc B (2026-07-02):
+  `Boxed::Binary` is now `Arc<[u8]>`, so send-to-N shares the bytes (an `Arc` bump
+  per recipient) instead of N byte-copies -- OTP's refc-binary model (atomic
+  refcount, shared bytes). Phoenix HTML
   broadcast = 10MB+ churn per send. v0.6-IN performance-parity gap.
 - **No bigint** (post-mortem C). RESOLVED at v0.4 P2. `Repr::BigInt(BigInt)`
   added; arith BIFs auto-promote on `i64` overflow and demote back when result

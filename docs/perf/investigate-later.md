@@ -92,7 +92,15 @@ too shallow; do this FIRST next time).
 
 ## The biggest arcs (highest ceiling, multiple lanes converged)
 
-### A. Intra-process boxed-term cost -- atomic refcount + per-term malloc + double-alloc tuples
+> **STATUS 2026-07-02: arc A (refcount) and arc B (refc binaries) are BOTH SHIPPED.**
+> The refcount atomic (arc A) is gone for process-local boxes (per-box bit-48 tag:
+> `Rc` local, `Arc` shared) -- `experiments/arc-a-refcount.md`; binaries are `Arc<[u8]>`
+> (arc B) -- `experiments/arc-b-refc-binaries.md`. Both ASan/differential-validated.
+> The bullets below are the ORIGINAL analysis (kept as the trail); the residual within
+> arc A is the flat-tuple double-alloc (partly addressed by inline SmallVec tuples) and
+> the boxed-payload arena, and within arc B the offset-sharing sub-binary (B-2).
+
+### A. Intra-process boxed-term cost -- atomic refcount [SHIPPED] + per-term malloc + double-alloc tuples
 
 **GEN_SERVER APP-PATH PROFILE (2026-07-02, `docs/perf/rigs/gs_pingpong.escript` --
 gen_server:call ping/pong, the real "pingpong" exit-criterion class, 13.8x off OTP
@@ -179,12 +187,14 @@ bullets below (atomic refcount, boxed-payload arena, flat-tuple double-alloc).
     in-place `visit`, no alloc), NOT `put_tuple` (`with_capacity`+`push`, not
     `collect`). Build with `RUSTFLAGS=-Cforce-frame-pointers=yes` (or a debug=1
     profile) and `perf --call-graph fp` to name it before touching the term repr.
-### B. Refcounted / sub-binary binaries -- every slice copies
+### B. Refcounted / sub-binary binaries -- every slice copies [B-1 SHIPPED]
 
-> **SCOPED: `experiments/arc-b-refc-binaries.md`** (2026-07-02) -- now also the
-> confirmed PREREQUISITE for arc A (the large-binary cross-thread Arc share means
-> the bytes must be `Arc<[u8]>` before the `Boxed` wrapper can be `Rc`). Increments
-> B-0 (bs_start_match one-copy) .. B-3 there.
+> **B-1 SHIPPED: `experiments/arc-b-refc-binaries.md`** (2026-07-02) -- `Boxed::Binary`
+> is now `Arc<[u8]>`; `bs_start_match` shares the subject (zero-copy match-start); the
+> bridge made `deep_copy_word` share the inner `Arc<[u8]>` (not the outer box), which
+> unblocked arc A. RESIDUAL: B-2 offset-sharing byte-aligned sub-binaries (`binary:part`
+> / `split_binary` still copy the slice). The rest of this section is the original
+> analysis.
 DREAM has one whole-byte binary repr, a uniquely-owned `Vec<u8>` (`tagged.rs:168`,
 `term.rs:1115`) -- no OTP-style refc ProcBin. Flagged by two lanes.
 - Every byte-aligned sub-binary (`binary:part`, `split_binary`,

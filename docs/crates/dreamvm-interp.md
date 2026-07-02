@@ -356,8 +356,10 @@ notably hpax/HPACK HTTP/2 header decoding, which decoded zero headers):
 1. The handler wrote the advanced context back to the source register (the
    flip-OFF mechanism).
 2. Under the `unsafe-arena` flip (ADR 0009, default-ON), a boxed `Term` clone
-   is an `Arc<Boxed>` strong-count bump that SHARES the payload
-   (`dreamvm-term::tagged::clone_word`); there is no copy-on-write in
+   is a strong-count bump that SHARES the payload
+   (`dreamvm-term::tagged::clone_word`) -- NON-ATOMIC `Rc<Boxed>` for a
+   process-local box, atomic `Arc<Boxed>` for a shared box (arc-A per-box kind);
+   there is no copy-on-write in
    `boxed_mut`. So advancing the context behind a `&mut` of an `eval_operand`
    clone mutated the *register's* context IN PLACE, corrupting it even without
    the write-back (the flip-ON mechanism).

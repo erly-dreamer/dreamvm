@@ -410,10 +410,13 @@ remaining work items.
   for a low-usage debug BIF. Documented as a known limitation in `erts_debug.rs`. If
   a real consumer ever needs closer values, OTP's own `HASHMAP_ESTIMATED_HEAP_SIZE`
   (~3.8*N, within ~2%) is the available approximation; exactness is not on the table.
-- **Refc-binary repr / zero-copy send -- bit-binary chunk 6.** The
-  `BitBinary` `Arc<[u8]>` backing serves this; binary cloning on send is
-  a measured Phoenix HTML broadcast cost. Perf follow-on, behind a
-  criterion benchmark.
+- **Refc-binary repr / zero-copy send -- B-1 SHIPPED (arc B, 2026-07-02).**
+  `Boxed::Binary` now carries `Arc<[u8]>` (the `BitBinary` backing generalized),
+  so binaries SHARE their bytes on a cross-process copy (Arc bump, O(1)) instead
+  of byte-copying, and `bs_start_match` shares the subject (zero-copy match-start).
+  `experiments/arc-b-refc-binaries.md`. RESIDUAL: B-2 -- offset-sharing byte-aligned
+  sub-binaries (`binary:part` / `split_binary` still copy the slice; the match
+  context is already `Arc<[u8]>`-ready). Perf follow-on, behind a bench.
 
 ## Distribution
 
