@@ -221,6 +221,26 @@ pub struct Inbox {
     /// enqueue/dequeue updates it; a debug reconciliation against the O(n) scan
     /// (`scan_signal_len`) guards against a missed update.
     signal_count: usize,
+    /// Signal scan floor: `entries[..signal_floor]` contains NO
+    /// [`InboxEntry::Signal`] -- a monotone lower bound the signal scanners
+    /// start from instead of index 0.
+    ///
+    /// WHY: in the OTP signal-queue model every incoming message is a SIGNAL
+    /// until the owner converts it in place, so under sustained delivery the
+    /// deque is a long converted-message prefix followed by fresh signals at
+    /// the tail. Scanning from 0 per take made `take_next_queued_signal` the
+    /// single hottest symbol of the cross-scheduler stress rig (14.1%,
+    /// `mscheduler_stress.escript`, frame-pointer perf 2026-07-02). The floor
+    /// marches past the prefix: each conversion advances it one slot, so the
+    /// steady-state scan is O(1).
+    ///
+    /// Maintenance: signal pushes APPEND (tail), so they never invalidate the
+    /// bound; message removals below the floor shift it down by one (the same
+    /// adjustment `save_ptr` makes); the signal scanners reset it to the index
+    /// they removed from; the in-place conversion advances it past the message
+    /// it inserted. A debug reconciliation (`debug_assert_signal_floor`) runs
+    /// in every scanner, mirroring the `signal_count` oracle.
+    signal_floor: usize,
     /// The thread-safe outer staging buffer (ADR 0022): any sender on any
     /// scheduler stages into this; the owning scheduler folds it into `entries`
     /// via [`Inbox::ingest`] before each scan. STABLE across migration -- the
@@ -237,6 +257,7 @@ impl Inbox {
             save_ptr: 0,
             message_count: 0,
             signal_count: 0,
+            signal_floor: 0,
             producer: InboxProducer::new(),
         }
     }
@@ -365,6 +386,9 @@ impl Inbox {
                 };
                 self.message_count -= 1;
                 self.save_ptr = 0;
+                if i < self.signal_floor {
+                    self.signal_floor -= 1;
+                }
                 return RecvResult::Consumed(term);
             }
         }
@@ -415,6 +439,9 @@ impl Inbox {
         };
         self.message_count -= 1;
         self.save_ptr = 0;
+        if i < self.signal_floor {
+            self.signal_floor -= 1;
+        }
         Some(token)
     }
 
@@ -498,6 +525,9 @@ impl Inbox {
             self.entries.remove(i);
             self.message_count -= 1;
             self.save_ptr = 0;
+            if i < self.signal_floor {
+                self.signal_floor -= 1;
+            }
             true
         } else {
             false
@@ -610,7 +640,32 @@ impl Inbox {
         if i < self.save_ptr {
             self.save_ptr -= 1;
         }
+        if i < self.signal_floor {
+            self.signal_floor -= 1;
+        }
         entry
+    }
+
+    /// Debug reconciliation for [`Self::signal_floor`]: the prefix below the
+    /// floor must contain no signal. Runs in every signal scanner (debug builds
+    /// only), mirroring the `signal_count` oracle -- a missed floor adjustment
+    /// trips here, at the site, instead of surfacing as a stranded signal.
+    #[inline]
+    fn debug_assert_signal_floor(&self) {
+        debug_assert!(
+            self.signal_floor <= self.entries.len(),
+            "signal_floor {} exceeds entries len {}",
+            self.signal_floor,
+            self.entries.len()
+        );
+        debug_assert!(
+            self.entries
+                .iter()
+                .take(self.signal_floor)
+                .all(|e| matches!(e, InboxEntry::Message { .. })),
+            "a Signal exists below signal_floor {}",
+            self.signal_floor
+        );
     }
 
     /// Dequeue the next signal in drain order: the high-priority queue first,
@@ -624,10 +679,16 @@ impl Inbox {
             self.signal_count -= 1;
             return Some(sig);
         }
-        let i = self
-            .entries
-            .iter()
-            .position(|e| matches!(e, InboxEntry::Signal(_)))?;
+        if self.signal_count == 0 {
+            return None;
+        }
+        self.debug_assert_signal_floor();
+        let i = (self.signal_floor..self.entries.len())
+            .find(|&i| matches!(self.entries[i], InboxEntry::Signal(_)))?;
+        // Everything before `i` is messages; the removal shifts nothing below
+        // it, so `i` is the new floor (remove_entry's `i < floor` adjust does
+        // not fire -- floor <= i).
+        self.signal_floor = i;
         match self.remove_entry(i) {
             InboxEntry::Signal(sig) => {
                 self.signal_count -= 1;
@@ -675,10 +736,20 @@ impl Inbox {
     /// [`Inbox::remove_entry`] save-pointer semantics, with no double-adjust to
     /// get wrong at the `index == save_ptr - 1` boundary.
     pub fn take_next_queued_signal(&mut self) -> Option<(usize, Signal)> {
-        let i = self
-            .entries
-            .iter()
-            .position(|e| matches!(e, InboxEntry::Signal(_)))?;
+        if self.signal_count == self.high_prio.len() {
+            // Every pending signal (if any) is high-priority; the deque scan
+            // below could only miss. O(1) early-out for the common
+            // nothing-queued slot.
+            return None;
+        }
+        self.debug_assert_signal_floor();
+        let i = (self.signal_floor..self.entries.len())
+            .find(|&i| matches!(self.entries[i], InboxEntry::Signal(_)))?;
+        // `i` becomes the new floor: the prefix stays signal-free after the
+        // plain remove (which shifts only entries AFTER `i`). The in-place
+        // conversion that usually follows advances it one further past the
+        // message it inserts.
+        self.signal_floor = i;
         match self.entries.remove(i).expect("index in-bounds") {
             InboxEntry::Signal(sig) => {
                 self.signal_count -= 1;
@@ -708,6 +779,12 @@ impl Inbox {
         self.entries
             .insert(index, InboxEntry::Message { term, token });
         self.message_count += 1;
+        // The converted message sits at `index`; everything at or below it is
+        // messages, so the floor advances past it -- this is what makes the
+        // steady-state (convert-in-arrival-order) scan O(1). (`index` below the
+        // floor -- an insert into the signal-free prefix -- shifts it up by one,
+        // which the same expression yields.)
+        self.signal_floor = self.signal_floor.max(index) + 1;
     }
 
     /// Settle a non-converting drained signal: apply the save-pointer
@@ -779,9 +856,10 @@ impl Inbox {
     /// (backs `demonitor(Ref, [flush])`'s in-flight-DOWN scrub). Down signals
     /// are never high-priority, so only the arrival-ordered deque is scanned.
     pub fn flush_down_signal(&mut self, target_ref: &erly_symbols::Ref) {
-        let pos = self.entries.iter().position(|e| {
+        self.debug_assert_signal_floor();
+        let pos = (self.signal_floor..self.entries.len()).find(|&i| {
             matches!(
-                e,
+                &self.entries[i],
                 InboxEntry::Signal(s)
                     if matches!(&**s, Signal::Down { ref_id, .. } if ref_id == target_ref)
             )
@@ -1349,5 +1427,54 @@ mod tests {
             .collect();
         got.sort_unstable();
         assert_eq!(got, vec![0, 1, 2, 3]);
+    }
+
+    /// `signal_floor` must stay a valid lower bound (no Signal below it) across
+    /// EVERY mutation path, and scanning from the floor must yield exactly what
+    /// scanning from zero would -- interleaves pushes, in-place conversions,
+    /// selective receives, message flushes, and signal takes. (The floor's
+    /// debug_assert oracle also runs inside every scanner call here.)
+    #[test]
+    fn signal_floor_stays_a_valid_lower_bound_across_every_mutation() {
+        let mut inbox = Inbox::new();
+        let msg = |n: i64| Term::from(n);
+        let sig = || exit_sig(ExitReason::Normal, true);
+        // interleave: msg, sig, msg, sig, sig, msg
+        inbox.push_message(msg(1), None);
+        inbox.push_signal(sig());
+        inbox.push_message(msg(2), None);
+        inbox.push_signal(sig());
+        inbox.push_signal(sig());
+        inbox.push_message(msg(3), None);
+
+        // Take + convert the first signal in place (the hot delivery path):
+        // the floor marches past the converted message.
+        let (i, _s) = inbox.take_next_queued_signal().expect("first signal");
+        inbox.convert_signal_in_place(i, msg(100), None);
+
+        // Selective receive removes a message BELOW the floor: the floor shifts
+        // down and stays valid (the scanners' debug oracle checks on each call).
+        let r = inbox.try_receive(|t| *t == msg(1));
+        assert!(matches!(r, RecvResult::Consumed(_)));
+
+        // Flush a message below the floor via the predicate path.
+        inbox.push_message(msg(4), None);
+        assert!(inbox.flush_first_matching_message(|t| *t == msg(2)));
+
+        // Take the remaining two signals; each scan starts at the floor and
+        // must still find them in arrival order.
+        let (i2, _s2) = inbox.take_next_queued_signal().expect("second signal");
+        inbox.convert_signal_in_place(i2, msg(101), None);
+        let (_i3, _s3) = inbox.take_next_queued_signal().expect("third signal");
+        assert!(inbox.take_next_queued_signal().is_none(), "deque drained");
+
+        // next_signal path: a fresh signal after the long converted prefix.
+        inbox.push_signal(sig());
+        assert!(inbox.next_signal().is_some());
+        assert!(inbox.next_signal().is_none());
+
+        // Ground truth: converted + original messages all present, in order.
+        let msgs: Vec<Term> = inbox.message_iter().cloned().collect();
+        assert_eq!(msgs, vec![msg(100), msg(101), msg(3), msg(4)]);
     }
 }

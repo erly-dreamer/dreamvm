@@ -484,11 +484,6 @@ never executed, or a "measure later" trigger has since been ARMED.
 Surfaced while retiring the armed triggers; each has a verbatim profile in the
 session record and none is acted on yet:
 
-- **`Inbox::take_next_queued_signal` = 14.1% of the cross-scheduler
-  boxed-message stress rig** (`mscheduler_stress.escript`). The papercut bundle
-  cached `signal_count` (the LEN queries), but TAKING the next signal still
-  walks the deque to find it. Same fix family: an index/partition so signal
-  takes are O(1). The rig to beat is committed.
 - **Per-instruction Result-machinery drops = ~11.6% of compute-parallel
   dispatch** (`parscale`): `drop_in_place<DispatchStep>` 7.25% +
   `drop_in_place<InterpError>` 4.39%. The dispatch loop returns
