@@ -488,6 +488,73 @@ never executed, or a "measure later" trigger has since been ARMED.
   would remove it. Same shape as the medium item; re-ranked here because the
   gen_server profile shows `Term::clone`/`drop` still ~6% AFTER arc-A.
 
+## Pulled from the zeek review (2026-07-02)
+
+A sibling agent's 135-doc perf brainstorm (`origin/zeek/perf-ideas`) was fully
+triaged -- every doc has a verdict in `runs/zeek-triage-2026-07-02.md` (never
+re-triage the branch). Eleven docs were pulled into `experiments/` with
+corrections in each file's "Triage note"; the rest of the value is this queue.
+None of these gate v0.7 -- they are the vetted long tail, picked up as capacity
+allows.
+
+Pulled docs (see each file): [[experiments/binary-bif-borrowed-inputs]] +
+[[experiments/decode-packet-borrowed-parse]] (serving-path input borrows, the
+arc-B follow-through), [[experiments/allocator-and-arenas]] (global-allocator
+A/B only -- a half-day experiment), [[experiments/lists-hot-bifs]] (qlc-named
+`member/2` + key* borrowed iteration), [[experiments/list-sort-and-term-ordering]]
+(comparator double-walk; compat-sensitive), [[experiments/rand-seed-virtual-pdict]]
+(per-draw tuple+pdict waste), [[experiments/process-bif-context-setup]] (the
+run_one-prologue Arc/Vec churn; ArcSwap trigger armed),
+[[experiments/password-hashing-dirty-and-marshalling]] (a FAIRNESS bug first:
+100-300ms synchronous KDFs freeze the scheduler; + a likely argon2
+double-compute), [[experiments/scheduler-task-process-slot-join]] (RunningSlot;
+sequenced after the papercut bundle), [[experiments/jiffy-native-json-path]]
+(JSON is a gated basket class -- confirm routing first),
+[[experiments/live-pid-liveness-fast-path]] (`is_process_alive` global RwLock,
+hit per log event).
+
+Strong-MAYBEs left on the branch (queue, not pulled -- one line each):
+- iodata-streaming: ONE shared non-recursive iolist walker + streaming
+  hash/CRC/zlib + buffered `read_line` (kills byte-at-a-time reads); do when
+  touching crypto/file.
+- unicode-chardata-streaming: borrowed valid-UTF-8 fast path for
+  `characters_to_binary`/`~ts` (skip decode/re-encode).
+- wakeup-queue-batching dedup leg: only helps monitor/link/purge STORMS (fanout
+  wakes distinct pids); gate on a unique-vs-total wake counter. (The
+  capacity-preserving-drain leg went into the in-flight papercut bundle.)
+- unsafe-arena-exact-roots: ~19%-on-sieve ceiling, but memory-safety-critical
+  and already tried+reverted once. DO NOT open standalone -- the per-callsite
+  liveness metadata it needs is the SAME infrastructure the JIT recursion-deopt
+  side-table builds; add the root-verifier as a second consumer when that
+  liveness pipeline exists.
+- dirty-work-and-long-bifs: the dirty-CPU pool substrate (OTP has dirty
+  schedulers; DREAM lacks one) -- the prerequisite for the password-hashing
+  routing fix and a general fairness story for 100ms+ BIFs; scope as its own
+  arc.
+- erly-pg-membership-indexes: real algorithmic smells (`format!("{:?}")`-keyed
+  diff sort, member-down scans every group) on the cross-node-Presence path;
+  wants a pg-churn bench first.
+- Serving cluster (attribution-first, post-R6-serving-rig):
+  socket-port-receive-pipeline, socket-resource-registry, tls-record-data-path,
+  resource-access-model -- copies/locks on the socket data path; arc-B makes
+  retained receive buffers feasible; profile before building.
+- persistent-term-read-path (arc-swap lock-free get), map-ordering-cache
+  (`maps:keys/values` needn't sort), map-bulk-builders, timer-cardinality
+  (timing wheel), phash-borrowed-traversal, port-table-ready-queues,
+  numeric-conversion-micro-paths, counters-and-atomics (cached result atom),
+  file-io-buffering, regex-run-pipeline, host-metadata-and-tls-caches /
+  tls-pem-material-cache (PEM reparse per setup; `clear_pem_cache` is a no-op
+  stub), io-formatting-pipeline, logger-backend-hot-path,
+  higher-order-fun-entry / higher-order-list-drivers, identity-term-fast-paths,
+  inbox-selective-receive (back-match index), process-death-cleanup (owner
+  indexes), self-mailbox empty fast path, string/tuple/zlib micro-BIF
+  cleanups -- all plausible, all unattributed; each needs its trigger.
+
+The SKIP tier (profile contracts, research-VM directions, cold paths,
+diagnostics) is recorded with reasons in the triage file; the
+profile-contract cluster is v0.9 "beyond BEAM" material by stewardship, not
+v0.7 perf work.
+
 ## Where to bench first
 
 The two clusters worth a measured campaign before the headline v0.7 levers
