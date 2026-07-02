@@ -9117,10 +9117,17 @@ pub trait LeafJitHook {
     /// caller's register file `x_regs` (the args are already at `[0..arity]`).
     /// Reusing the caller's `x_regs` avoids a per-call frame allocation (the
     /// live-path cost); it is sound because a BEAM call is caller-saved (the callee
-    /// may clobber all X-registers), and the result lands in `x_regs[0]`. The
-    /// caller MUST pass at least `X_REG_COUNT` slots. The implementation owns its
-    /// cache/compiler behind interior mutability. See [`LeafJitOutcome`] for the
-    /// four-way result.
+    /// may clobber all X-registers), and the result lands in `x_regs[0]`.
+    ///
+    /// Passed as the process's live `Vec` so the IMPLEMENTATION grows it to the
+    /// full JIT width (1024 slots) lazily -- ONLY when native code will actually
+    /// run. Growing in the caller's prelude (the old shape) permanently widened
+    /// the bank of EVERY hook-touched process, and under the C4 flip the per-slot
+    /// GC rootset roots the full allocated bank -- a 16-64x wider walk every slot
+    /// for pure message-passing processes that never compile anything (measured
+    /// ~4pp of pingpong CPU inside `run_one`; the residual the const-split could
+    /// not remove). The implementation owns its cache/compiler behind interior
+    /// mutability. See [`LeafJitOutcome`] for the outcome contract.
     ///
     /// `fcalls` is the process's live reduction budget: the JIT runs the region on
     /// it and writes back what remains (a self-tail loop decrements it per iteration
@@ -9131,7 +9138,7 @@ pub trait LeafJitHook {
         module: &DreamModule,
         func: &AtomIndex,
         arity: u32,
-        x_regs: &mut [Term],
+        x_regs: &mut Vec<Term>,
         bif_table: &dreamvm_bif_erlang::BifTable,
         fcalls: &mut i32,
     ) -> LeafJitOutcome;
@@ -11947,24 +11954,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return LeafJitOutcome::NotCompiled;
         }
         // Frame-reuse: the JIT runs over the process's own register bank (no
-        // per-call frame alloc). The codegen uses fixed X offsets, so grow the
-        // bank to the full width first.
-        self.grow_x_regs_for_jit();
+        // per-call frame alloc). The HOOK grows it to the full JIT width lazily,
+        // only when native code will actually run -- growing here in the prelude
+        // permanently widened every hook-touched process's bank and made the
+        // per-slot GC rootset walk 16-64x wider (see the trait doc).
         let bif = self.bif_table;
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
         with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, x_regs, bif, fcalls))
             .unwrap_or(LeafJitOutcome::NotCompiled)
-    }
-
-    /// Ensure the process X-register bank is at least `X_REG_COUNT` wide so a
-    /// JIT'd leaf can run directly over it (the Cranelift codegen uses fixed
-    /// offsets up to `X_REG_COUNT`). Grows once per process; persists.
-    #[cfg(feature = "unsafe-jit")]
-    fn grow_x_regs_for_jit(&mut self) {
-        if self.process.x_regs.len() < X_REG_COUNT {
-            self.process.x_regs.resize(X_REG_COUNT, Term::nil());
-        }
     }
 
     /// Rebuild the interpreter call stack from a native recursion unwind
@@ -12100,10 +12098,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let name = func.name.clone();
         // Frame-reuse: run the JIT over the process's own register bank (no
-        // per-call frame alloc). Grow it to the full width (the codegen uses
-        // fixed X offsets), then clone the `cur_module` Arc so the X bank can be
-        // mutably borrowed without aliasing `self.cur_module`.
-        self.grow_x_regs_for_jit();
+        // per-call frame alloc; the hook grows it lazily iff native code runs).
+        // Clone the `cur_module` Arc so the X bank can be mutably borrowed
+        // without aliasing `self.cur_module`.
         let module = Arc::clone(&self.cur_module);
         let bif = self.bif_table;
         let x_regs = &mut self.process.x_regs;
@@ -27325,7 +27322,7 @@ mod tests {
             _module: &DreamModule,
             func: &AtomIndex,
             arity: u32,
-            _x_regs: &mut [Term],
+            _x_regs: &mut Vec<Term>,
             _bif_table: &BifTable,
             _fcalls: &mut i32,
         ) -> LeafJitOutcome {

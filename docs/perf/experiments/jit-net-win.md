@@ -397,3 +397,34 @@ the `try_fold`/`from_iter` pair ~9% each (residual per-slot drains), vdso
 timestamp/observability reads the zeek `observability-active-hooks` doc
 flagged), and `ProcessTable::get`/`get_mut` ~8% combined (the RunningSlot
 slot-join lever).
+
+## Residual attribution round 2 + FIX (2026-07-02): the speculative X-bank growth
+
+Rebuilt both FP binaries with `CARGO_PROFILE_RELEASE_DEBUG=1` and used
+`perf report --inline`: the JIT build's extra `run_one` self-time decomposed
+into an inlined `Vec` extend over `&mut Term` + `write<&mut Term>` (~4pp) --
+the per-slot GC ROOTSET build (`roots.extend(x_regs[..x_root_extent])`,
+run_loop ~1892), which under the C4 flip roots the FULL allocated X bank.
+
+Root cause: `try_jit_local_leaf`/`try_jit_ext_leaf` called
+`grow_x_regs_for_jit()` in the PRELUDE -- before knowing whether anything
+would run natively -- permanently widening every hook-touched process's bank
+to 1024 slots. A pure message-passing process (never compiles anything) paid
+a 16-64x wider rootset walk EVERY SLOT, forever. This was the residual the
+const-split could not remove: it was never dispatch-loop code.
+
+FIX: `LeafJitHook::try_call` now takes `&mut Vec<Term>` and the HOOK grows
+the bank lazily, only once a code_ptr resolved (native code will actually
+run) -- covering both the recursion-burst and leaf branches. Measured
+(quiet box, interleaved): pingpong.escript 400K JIT 2372 -> 2268ms median,
+**gap to interp now 3.2%** (was 9.3% this morning pre-batch, ~8% pre-fix);
+gs_pingpong 4519 -> 4485; fib(32) HOLDS (269 vs 267 median over 11 rounds --
+an initial 5-round read said -10%, which more rounds exposed as box drift:
+the interleaved-drift lesson again). Suites: jit-cranelift unsafe 6/0,
+interp unsafe + default 0 FAILED, gate clean.
+
+Remaining gap ~3%: next candidate is the same-shape y_stack/pdict rootset
+walk deltas and the not-yet-attributed tail; re-profile after this lands if
+the default-on bar demands it. ALSO NOTE for the queue: native-running
+processes keep 1024-wide banks forever -- a shrink-on-demote could reclaim
+that for processes the density flip turns off, if their rootset cost shows.

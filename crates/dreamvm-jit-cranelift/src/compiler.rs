@@ -3751,7 +3751,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         module: &DreamModule,
         func: &AtomIndex,
         arity: u32,
-        x_regs: &mut [Term],
+        x_regs: &mut Vec<Term>,
         bif_table: &BifTable,
         fcalls: &mut i32,
     ) -> LeafJitOutcome {
@@ -3804,6 +3804,18 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 None => return LeafJitOutcome::NotCompiled,
             }
         };
+
+        // Native code WILL run (a code_ptr resolved): NOW grow the bank to the
+        // full JIT width the codegen's fixed X offsets require -- this covers
+        // BOTH the recursion-burst and leaf branches below. Lazy on purpose:
+        // growing in the interpreter's prelude widened every hook-touched
+        // process's bank permanently, and the per-slot GC rootset roots the full
+        // allocated bank under the C4 flip (a measured ~4pp of pingpong CPU for
+        // processes that never compile anything). Grows once per NATIVE-running
+        // process; persists (the codegen requirement is unconditional).
+        if x_regs.len() < X_REG_COUNT {
+            x_regs.resize(X_REG_COUNT, Term::nil());
+        }
 
         // RECURSION MODE (Shape-1): run the native recursion on a bounded
         // reduction BURST so the machine-stack depth stays bounded (each self-call
