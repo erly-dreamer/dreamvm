@@ -2155,6 +2155,37 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// exactly as `call_time` snapshots the monotonic clock.
     pub alloc_words: u64,
 
+    /// Const-split JIT gate: whether THIS slot runs the `JIT = true` dispatch
+    /// monomorphization (the one carrying the leaf-JIT call hooks) or the
+    /// `JIT = false` one (byte-identical to the non-`unsafe-jit` interpreter
+    /// hot loop -- no hook code at all). Chosen once per slot by
+    /// [`Self::jit_pick_slot`] from the process's recent native-exec density,
+    /// so a pure message-passing process (a gen_server that never compiles a
+    /// leaf) settles on `false` within a few slots and pays ZERO per-call hook
+    /// cost, while a compute process keeps `true`. Default `true` (every
+    /// process starts optimistic). See `docs/perf/experiments/jit-net-win.md`.
+    #[cfg(feature = "unsafe-jit")]
+    pub jit_active: bool,
+    /// Count of native leaf-JIT runs (`LeafJitOutcome::Ran` / `Yielded`) during
+    /// the CURRENT slot. Bumped ONLY in those two hook arms -- never on the
+    /// never-JIT hot path -- and reset to 0 at each slot start by
+    /// [`Self::jit_pick_slot`]. Its previous-slot value is what the pick reads
+    /// to decide whether the process is still JIT-useful.
+    #[cfg(feature = "unsafe-jit")]
+    pub jit_native_runs: u32,
+    /// Consecutive JIT-enabled slots that produced zero native runs. When it
+    /// reaches [`JIT_IDLE_SLOTS_TO_DISABLE`] the process flips to
+    /// `jit_active = false`. Reset to 0 by any slot with a native run (or on
+    /// re-arm).
+    #[cfg(feature = "unsafe-jit")]
+    pub jit_idle_slots: u16,
+    /// While `jit_active = false`, the number of slots left before the process
+    /// re-arms (retries `jit_active = true` for one trial slot) so a process
+    /// that later turns compute-heavy recovers the JIT. Counts down once per
+    /// disabled slot; re-arm fires at 0. See [`JIT_REARM_SLOTS`].
+    #[cfg(feature = "unsafe-jit")]
+    pub jit_rearm_countdown: u16,
+
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
 }
@@ -6847,6 +6878,67 @@ pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
     Some(bound.min(X_REG_COUNT))
 }
 
+/// Consecutive JIT-enabled slots with zero native leaf runs before a process
+/// is demoted to the hook-free (`JIT = false`) dispatch monomorphization. Small
+/// so a pure message-passing process settles on `false` within a few slots (the
+/// task's "steady state for gen_server-style processes is JIT=false within a few
+/// slots"), but > 1 so a single quiet slot on an otherwise-compute process does
+/// not thrash the pick.
+#[cfg(feature = "unsafe-jit")]
+pub const JIT_IDLE_SLOTS_TO_DISABLE: u16 = 3;
+
+/// While demoted (`JIT = false`), how many slots to wait before re-arming (one
+/// trial slot with the hooks live again) so a process that later turns
+/// compute-heavy recovers the JIT. The re-evaluation is free -- it rides the
+/// per-slot pick, no per-call cost -- so this only trades a tiny periodic hook
+/// re-exposure (1 slot in `JIT_REARM_SLOTS + few`) for recovery latency.
+#[cfg(feature = "unsafe-jit")]
+pub const JIT_REARM_SLOTS: u16 = 64;
+
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Choose this slot's dispatch monomorphization (`JIT = true`/`false`) from
+    /// the process's recent native-exec density, and reset the per-slot native
+    /// run counter. Called ONCE per slot at [`Dispatcher::run`] entry (the slot
+    /// boundary), so the whole heuristic costs a single branch per slot -- never
+    /// anything per instruction or per call.
+    ///
+    /// The counter it reads (`jit_native_runs`) still holds the PREVIOUS slot's
+    /// tally (it is reset at the end of this method), so the decision is "did the
+    /// slot that just ran actually use the JIT?":
+    /// - `jit_active` and zero native runs -> the slot was a wasted hook-carrying
+    ///   run; after [`JIT_IDLE_SLOTS_TO_DISABLE`] such slots, demote to `false`.
+    /// - `jit_active` and >= 1 native run -> still useful; stay `true`, reset idle.
+    /// - demoted -> count down [`JIT_REARM_SLOTS`], then re-arm one trial slot.
+    ///
+    /// All processes start `jit_active = true` (optimistic); a leaf-heavy compute
+    /// process sets `jit_native_runs` on its first native run and so never demotes.
+    #[cfg(feature = "unsafe-jit")]
+    #[inline]
+    pub fn jit_pick_slot(&mut self) -> bool {
+        if self.jit_active {
+            if self.jit_native_runs == 0 {
+                self.jit_idle_slots = self.jit_idle_slots.saturating_add(1);
+                if self.jit_idle_slots >= JIT_IDLE_SLOTS_TO_DISABLE {
+                    self.jit_active = false;
+                    self.jit_rearm_countdown = JIT_REARM_SLOTS;
+                }
+            } else {
+                self.jit_idle_slots = 0;
+            }
+        } else if self.jit_rearm_countdown == 0 {
+            // Re-arm: one trial slot with the hooks live again. `jit_idle_slots`
+            // is reset so the trial gets a fresh `JIT_IDLE_SLOTS_TO_DISABLE`
+            // budget to prove itself before demoting again.
+            self.jit_active = true;
+            self.jit_idle_slots = 0;
+        } else {
+            self.jit_rearm_countdown -= 1;
+        }
+        self.jit_native_runs = 0;
+        self.jit_active
+    }
+}
+
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Create a new process with zeroed registers and a fresh reduction budget.
     ///
@@ -6884,6 +6976,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             save_calls_depth: None,
             gc_live_hint: None,
             alloc_words: 0,
+            #[cfg(feature = "unsafe-jit")]
+            jit_active: true,
+            #[cfg(feature = "unsafe-jit")]
+            jit_native_runs: 0,
+            #[cfg(feature = "unsafe-jit")]
+            jit_idle_slots: 0,
+            #[cfg(feature = "unsafe-jit")]
+            jit_rearm_countdown: 0,
             _policy: std::marker::PhantomData,
         }
     }
@@ -9184,7 +9284,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// the same field when the pool/JIT dispatch path is active; that path is not
     /// yet wired into the interpreter (BifTable still routes through the shim),
     /// but the slot-entry drain is already correct for it when it lands.
-    pub fn run(mut self) -> Result<Term, InterpError> {
+    ///
+    /// Const-split entry: this picks the slot's dispatch monomorphization
+    /// (`run_slot::<true>` -- hooks live -- or `run_slot::<false>` -- byte-
+    /// identical to the non-`unsafe-jit` hot loop) with ONE branch per slot, from
+    /// the process's recent native-exec density (see [`ProcessImpl::jit_pick_slot`]
+    /// and `docs/perf/experiments/jit-net-win.md`). Without `unsafe-jit` there is
+    /// only the hook-free `run_slot::<false>`, so the interpreter build is
+    /// unchanged.
+    pub fn run(self) -> Result<Term, InterpError> {
+        #[cfg(feature = "unsafe-jit")]
+        {
+            // The `&mut` borrow ends before `self` is moved into `run_slot`.
+            let jit = self.process.jit_pick_slot();
+            if jit {
+                self.run_slot::<true>()
+            } else {
+                self.run_slot::<false>()
+            }
+        }
+        #[cfg(not(feature = "unsafe-jit"))]
+        {
+            self.run_slot::<false>()
+        }
+    }
+
+    /// One scheduler slot's dispatch, monomorphized over whether the leaf-JIT
+    /// call hooks are live (`JIT`). See [`Self::run`] for the per-slot pick. With
+    /// `JIT = false` (or without `unsafe-jit`) every `if JIT` hook block folds to
+    /// dead code, so the hot loop is identical to the plain interpreter's.
+    fn run_slot<const JIT: bool>(mut self) -> Result<Term, InterpError> {
         // Serve any parked cross-process introspection requests (observability
         // O4a) before running the slot body. This is the yield-safe serve point:
         // the target's live `call_stack` / `pdict` / `ip` are in hand here (the
@@ -9387,7 +9516,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             let module: &DreamModule = &module_arc;
-            match self.dispatch_instr(instr, module, &mut ip, &mut fcalls) {
+            match self.dispatch_instr::<JIT>(instr, module, &mut ip, &mut fcalls) {
                 Ok(DispatchStep::Continue) => {
                     // Immediate-yield-on-self-GC: if the instruction just run was
                     // an explicit `erlang:garbage_collect/{0,1}` (self) /
@@ -9961,7 +10090,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(if is_tail {
             self.op_call_ext_only_user_module_fallback(&dest)
         } else {
-            self.op_call_ext_user_module_fallback(&dest)
+            // Rare UTF-16/32 redirect; use the hook-free monomorphization (a
+            // missed cross-module leaf JIT here is negligible, and it keeps the
+            // non-`unsafe-jit` build to a single instantiation).
+            self.op_call_ext_user_module_fallback::<false>(&dest)
         })
     }
 
@@ -10071,7 +10203,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Behaviour is byte-identical to the pre-split monolith -- the cold arms call
     /// the exact same `op_*` methods, just from a different (non-inlined) home.
-    fn dispatch_instr(
+    fn dispatch_instr<const JIT: bool>(
         &mut self,
         instr: &Instruction,
         module: &DreamModule,
@@ -10129,15 +10261,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Instruction::Return => self.with_canonical_state(ip, fcalls, |s| s.op_return(module)),
 
             Instruction::Call { arity, label } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_call(arity, label, module))
+                self.with_canonical_state(ip, fcalls, |s| s.op_call::<JIT>(arity, label, module))
             }
 
-            Instruction::CallOnly { arity, label } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_call_only(arity, label, module))
-            }
+            Instruction::CallOnly { arity, label } => self
+                .with_canonical_state(ip, fcalls, |s| s.op_call_only::<JIT>(arity, label, module)),
 
             Instruction::CallExt { arity, dest } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_call_ext(arity, dest, module))
+                self.with_canonical_state(ip, fcalls, |s| s.op_call_ext::<JIT>(arity, dest, module))
             }
 
             Instruction::IsGe { fail, a, b } => {
@@ -10316,11 +10447,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::Return => self.op_return(module),
 
-            Instruction::Call { arity, label } => self.op_call(arity, label, module),
+            // Cold path: the hot `dispatch_instr` match already handles these in
+            // practice, so these arms are unreachable at steady state. Use the
+            // hook-free `JIT = false` monomorphization -- not attempting the leaf
+            // JIT here is a negligible missed-opt on an unreachable arm, and it
+            // keeps the non-`unsafe-jit` build to a SINGLE instantiation of each
+            // op (identical codegen to before this split).
+            Instruction::Call { arity, label } => self.op_call::<false>(arity, label, module),
 
-            Instruction::CallOnly { arity, label } => self.op_call_only(arity, label, module),
+            Instruction::CallOnly { arity, label } => {
+                self.op_call_only::<false>(arity, label, module)
+            }
 
-            Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
+            Instruction::CallExt { arity, dest } => self.op_call_ext::<false>(arity, dest, module),
 
             Instruction::CallExtOnly { arity, dest } => self.op_call_ext_only(arity, dest, module),
 
@@ -11973,7 +12112,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .unwrap_or(LeafJitOutcome::NotCompiled)
     }
 
-    fn op_call(
+    fn op_call<const JIT: bool>(
         &mut self,
         arity: &u32,
         label: &Label,
@@ -11990,9 +12129,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // there is no return-trace / frame bookkeeping to preserve. The skip-cache
         // guard makes a hot never-JIT callee (recursion / loops -- the measured
         // net-loss) pay one set lookup instead of the whole hook prelude per call.
+        //
+        // `JIT` (const): the whole block is dead in the `JIT = false`
+        // monomorphization the scheduler picks for a JIT-useless process, so its
+        // hot loop is byte-identical to the plain interpreter's (no skip lookup,
+        // no hook prelude). A native run bumps the per-slot counter that drives
+        // the next slot's pick -- counted OUTSIDE the match so the outcome arms
+        // (edited elsewhere) stay untouched.
         #[cfg(feature = "unsafe-jit")]
-        if !self.cur_module.jit_skip_get(target_ip) {
-            match self.try_jit_local_leaf(target_ip, *arity) {
+        if JIT && !self.cur_module.jit_skip_get(target_ip) {
+            let outcome = self.try_jit_local_leaf(target_ip, *arity);
+            if matches!(&outcome, LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded) {
+                self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
+            }
+            match outcome {
                 LeafJitOutcome::Ran(result) => {
                     self.process.x_regs[0] = result?;
                     self.process.ip += 1;
@@ -12095,7 +12245,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// trace frame (OTP grows the stack with a `return_trace` continuation at
     /// this seam, `erl_trace.c:1062`); `op_return` fires `return_from` and then
     /// re-returns through the real caller, keeping the tail call's semantics.
-    fn op_call_only(
+    fn op_call_only<const JIT: bool>(
         &mut self,
         arity: &u32,
         label: &Label,
@@ -12110,10 +12260,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // frame (exactly what `op_return` does). Fail-safe + breakpoint-gated in
         // `try_jit_local_leaf`, so a traced leaf falls through to the body below.
         // Skip-cache guard as in `op_call` (the tail-recursion spine is the same
-        // net-loss shape).
+        // net-loss shape). `JIT` (const) folds the whole block away for the
+        // hook-free monomorphization; see `op_call`.
         #[cfg(feature = "unsafe-jit")]
-        if !self.cur_module.jit_skip_get(target_ip) {
-            match self.try_jit_local_leaf(target_ip, *arity) {
+        if JIT && !self.cur_module.jit_skip_get(target_ip) {
+            let outcome = self.try_jit_local_leaf(target_ip, *arity);
+            if matches!(&outcome, LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded) {
+                self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
+            }
+            match outcome {
                 LeafJitOutcome::Ran(result) => {
                     self.process.x_regs[0] = result?;
                     return self.op_return(module);
@@ -16533,7 +16688,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Non-BIF external calls (e.g. inter-module calls to user code) are
     /// unsupported and return UnsupportedInstruction.
     /// Opcode helper for [`Instruction::CallExt`] (extracted iter 42 Stage 2).
-    fn op_call_ext(
+    fn op_call_ext<const JIT: bool>(
         &mut self,
         arity: &u32,
         dest: &ExtFunc,
@@ -16572,7 +16727,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         match self.dispatch_resolved_mfa(module_name, func_name, dest.arity, DispatchSite::CallExt)
         {
             MfaDispatchOutcome::Handled(step) => step,
-            MfaDispatchOutcome::FallThrough => self.op_call_ext_user_module_fallback(dest),
+            MfaDispatchOutcome::FallThrough => self.op_call_ext_user_module_fallback::<JIT>(dest),
         }
     }
 
@@ -16584,7 +16739,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// target module is loaded; otherwise signals autoload (ctx-present) or
     /// raises `undef` (no-ctx unit / inner-loop path). Verbatim from the old
     /// inlined Fallback 3 -- frame management is identical.
-    fn op_call_ext_user_module_fallback(
+    fn op_call_ext_user_module_fallback<const JIT: bool>(
         &mut self,
         dest: &ExtFunc,
     ) -> Result<DispatchStep, InterpError> {
@@ -16606,10 +16761,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `call_ext`-heavy (`gen_server:call` -> `gen:call` -> ...), all
         // interpreter-only. `self.process.ip` is the `call_ext` callsite (only the
         // `Ran` arm advances it). See `docs/perf/experiments/jit-net-win.md`.
+        // `JIT` (const): the whole cross-module JIT attempt folds away in the
+        // hook-free monomorphization (gen_server:call is `call_ext`-heavy, so
+        // this is the biggest slice of the message-passing residual). A native
+        // run bumps the per-slot counter, counted OUTSIDE the match so the
+        // outcome arms (edited elsewhere) stay untouched.
         #[cfg(feature = "unsafe-jit")]
         let ext_callsite_ip = self.process.ip;
         #[cfg(feature = "unsafe-jit")]
-        if !self.cur_module.jit_skip_get(ext_callsite_ip)
+        if JIT
+            && !self.cur_module.jit_skip_get(ext_callsite_ip)
             && let Some(target_mod) = self
                 .proc_ctx
                 .as_ref()
@@ -16621,7 +16782,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .and_then(|mt| mt.get(&dest.module))
                 .cloned()
         {
-            match self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity) {
+            let outcome = self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity);
+            if matches!(&outcome, LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded) {
+                self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
+            }
+            match outcome {
                 LeafJitOutcome::Ran(result) => {
                     self.process.x_regs[0] = result?;
                     self.process.ip += 1;
