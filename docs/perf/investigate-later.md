@@ -456,15 +456,16 @@ Candidates surfaced by a fresh code-read of the shipped JIT/scheduler work:
 places where a closed item left value on the table, a documented follow-up was
 never executed, or a "measure later" trigger has since been ARMED.
 
-- **ARMED trigger: lock-free atom-table read path (arc E above).** Its note says
-  "measure AFTER steal/spawn-placement come back on, or it reads as flat" --
-  steal-on-idle has been DEFAULT ON since 2026-07-01, so the precondition is
-  met and nobody has re-profiled. Profile parscale/pingpong/gs_pingpong at
-  +S8/+S16 looking for `RwLock::read` in the atom shards.
-- **ARMED trigger: cross-scheduler inbox `Arc<Mutex<Vec>>` funnel (medium list
-  above).** Same "measure after steal is back on" gate, same landing -- now
-  measurable. The all-producers-one-lock funnel only shows once processes
-  actually migrate, which they now do.
+- **RETIRED 2026-07-02 (measured flat): the two "measure after steal-on"
+  triggers.** Profiled with frame-pointer `perf` on the workloads they named:
+  compute-parallel (`parscale 16/3/400K`, all schedulers) shows the atom-table
+  read path at 0.07% and cross-sched delivery at 0.05%; the dedicated
+  cross-scheduler BOXED-message stress (`mscheduler_stress.escript`) shows
+  `Mutex::lock_contended` 0.11% + `RwLock::read_contended` 0.01% (the
+  cross-sched DELIVERY work is ~2.7% -- real work, not lock contention). The
+  arc-E lock-free atom-table rewrite and the cross-sched MPSC replacement are
+  NOT justified by current evidence; re-arm only if a dist/atom-heavy or
+  much-higher-fanout workload shows the locks.
 - **+S32 pingpong p99 regression (127 -> 185ms).** Left open when #31 closed
   (it was NOT the trace-gate RMW -- the fix moved +S8/+S16 but the +S32 serving
   tail regressed). A serving-path scaling item; needs the serving-load rig task
@@ -477,6 +478,32 @@ never executed, or a "measure later" trigger has since been ARMED.
   `&Term` inner ABI for the ~20 hottest BIFs (or guard-BIFs specifically)
   would remove it. Same shape as the medium item; re-ranked here because the
   gen_server profile shows `Term::clone`/`drop` still ~6% AFTER arc-A.
+
+## Fresh attribution finds (2026-07-02 late, frame-pointer profiles)
+
+Surfaced while retiring the armed triggers; each has a verbatim profile in the
+session record and none is acted on yet:
+
+- **`Inbox::take_next_queued_signal` = 14.1% of the cross-scheduler
+  boxed-message stress rig** (`mscheduler_stress.escript`). The papercut bundle
+  cached `signal_count` (the LEN queries), but TAKING the next signal still
+  walks the deque to find it. Same fix family: an index/partition so signal
+  takes are O(1). The rig to beat is committed.
+- **Per-instruction Result-machinery drops = ~11.6% of compute-parallel
+  dispatch** (`parscale`): `drop_in_place<DispatchStep>` 7.25% +
+  `drop_in_place<InterpError>` 4.39%. The dispatch loop returns
+  `Result<DispatchStep, InterpError>` per instruction and neither type's drop
+  is being proven trivial (non-trivial payload variants poison the whole enum's
+  drop glue). Candidate: make the hot `Continue`-class steps a payload-free
+  enum (or split the rare payload-carrying variants behind a Box) so the
+  per-instruction drop compiles out. This is NOT ADR-0018 dispatch-encoding
+  territory -- it is Rust drop-glue on the loop's plumbing types.
+  `local_call_trace` at 4.0% on the same profile is a related known shape (the
+  per-call trace gate).
+- **`FunClosure` clone 4.7% + drop 4.3% + `clone_boxed` 6.2% on the boxed
+  cross-scheduler stress**: fun-carrying messages deep-copy the closure per
+  hop. Related to the arc-A residual (boxed interiors); a fun-heavy PubSub-ish
+  workload would hit this; queue behind a named gate workload.
 
 ## Pulled from the zeek review (2026-07-02)
 
