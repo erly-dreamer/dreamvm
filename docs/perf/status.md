@@ -285,6 +285,20 @@ on a quiet host (owed -- needs the mise toolchain + acceptance ebins) will show
 each gating class at its isolated-equivalent ratio. The +S1 figure is the
 dispatch gate; +S{4,32} the scaling gate.
 
+## OPEN BUG: multi-scheduler serving stall (found 2026-07-03 by the first +S curve)
+
+The first-ever `SCHEDULERS={1,4,8,16}` saturation curve exposed a per-client
+join-path race: at `+S > 1` individual WS clients stall FOREVER after connect;
+on current main the trip rate is ~100% of clients (0 rt/s at S4/8/16), on
+other binaries ~2% -- the per-binary rate is set by code LAYOUT, which is why
+it survived every functional suite and cannot be bisected (a docs-only commit
+flips the verdict). The race predates the measured range; JIT, the batch, and
+the socket-pin relax are all exonerated by statistics. When it does not trip,
+serving SCALES: 1911 -> 7600 -> ~10800 rt/s at S1 -> S4 -> S8/16 (the R6 #32
+curve answer, incidentally). Full statistics, symptom localisation, and the
+fix session's warm start: `experiments/serving-multisched-stall.md`. Until
+fixed, NO multi-scheduler serving number is trustworthy.
+
 ## Distribution throughput, Class-3 (`perf-dist-throughput.sh`)
 
 Small-msg RTT **~1.15-1.46x** (median ~1.46x, host-noise-dominated -- on the bar
