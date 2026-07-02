@@ -8941,6 +8941,66 @@ pub enum LeafJitOutcome {
     /// slot re-enters the JIT and resumes the loop -- exactly the interpreter's
     /// reduction-yield (`InterpError::Yielded`), not a result and not a re-run.
     Yielded,
+    /// The JIT ran a native NON-tail recursion (fib/factorial class) that could
+    /// not complete natively -- the reduction budget (or the native burst) was
+    /// spent, or an instruction hit a specialisation-miss / raise it could not
+    /// serve. Instead of re-running from the outermost args (proven unsound +
+    /// unfair -- see `docs/perf/experiments/jit-recursion-deopt.md`), the native
+    /// stack UNWOUND to the interpreter: each in-flight activation spilled its
+    /// `(resume_ip, live-Y-frame)` into `frames`, INNERMOST FIRST. The call-site
+    /// handler (`op_call` / `op_call_only` / `op_call_ext`) reconstructs the
+    /// interpreter call stack from these frames and resumes execution there. The
+    /// activations' X registers are already live in the process bank (frame-reuse);
+    /// only the Y frames need reconstruction. The handler MUST consume every frame
+    /// -- dropping one loses the computation (X was clobbered by the native run).
+    #[cfg(feature = "unsafe-jit")]
+    Unwound {
+        /// In-flight activations, innermost first. `frames.iter().rev()` walks
+        /// outermost -> innermost, the order the interpreter stack is rebuilt in.
+        frames: Vec<UnwoundFrame>,
+    },
+}
+
+/// One in-flight native recursion activation spilled to the interpreter on an
+/// unwind (see [`LeafJitOutcome::Unwound`]). Produced by the `shim_spill_frame`
+/// JIT shim, consumed by the call-site reconstruction. `cfg(unsafe-jit)`-gated
+/// like the outcome it rides in.
+#[cfg(feature = "unsafe-jit")]
+#[derive(Debug)]
+pub struct UnwoundFrame {
+    /// Module-level instruction pointer this activation resumes at. For the
+    /// innermost activation this becomes `process.ip`; for each outer activation
+    /// it is the `return_ip` of the `ReturnFrame` pushed for it. It is the ip of
+    /// the instruction that had NOT observably executed natively (a budget-spent
+    /// self-call re-executes the call; a callee-unwound caller continues at
+    /// `call_ip + 1`; a spec-miss / raise re-executes the faulting op).
+    pub resume_ip: usize,
+    /// This activation's live Y-register frame, in native `y_stack` order
+    /// (`y_frame[len-1]` is `Y(0)`). Appended VERBATIM to the process `y_stack`
+    /// during reconstruction -- both conventions index `Y(i)` from the top, so a
+    /// slice copy is register-correct. Moved out of the native Y-stack (no clone),
+    /// so the terms are owned and rooted in the process heap once reconstructed.
+    pub y_frame: Vec<Term>,
+}
+
+/// How the interpreter entered the JIT for a recursion, so the unwind
+/// reconstruction can rebuild the correct entry frame (see
+/// [`Dispatcher::reconstruct_unwind_and_resume`]).
+#[cfg(feature = "unsafe-jit")]
+enum UnwindEntry {
+    /// A non-tail local `call`: the outermost activation returns to `return_ip`
+    /// (the instruction after the call) in the same module.
+    Call { return_ip: usize },
+    /// A tail call (`call_only`): the outermost activation returns through the
+    /// pre-existing caller frame -- no entry frame is pushed.
+    TailCall,
+    /// A non-tail cross-module `call_ext`: the outermost activation returns to
+    /// `return_ip` in `return_module` (the ORIGINAL module). The caller switches
+    /// `cur_module` to the target before reconstruction so resume ips resolve.
+    CallExt {
+        return_ip: usize,
+        return_module: Arc<DreamModule>,
+    },
 }
 
 /// The interpreter's seam to a leaf-function JIT (S7). See the module-level
@@ -11768,6 +11828,111 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Rebuild the interpreter call stack from a native recursion unwind
+    /// ([`LeafJitOutcome::Unwound`]) and resume execution, either continuing or
+    /// yielding depending on the process's remaining reduction budget.
+    ///
+    /// The reconstruction is the inverse of what the native recursion built: each
+    /// in-flight activation becomes a `ReturnFrame` + an appended Y frame, laid
+    /// down OUTERMOST first so the interpreter's later `Return`s pop them innermost
+    /// first (the natural stack order). See the concrete design in
+    /// `docs/perf/experiments/jit-recursion-deopt.md`.
+    ///
+    /// SOUNDNESS: at any native instruction boundary `(X bank, Y frames)` IS the
+    /// complete interpreter state (no cross-instruction register caching), so the
+    /// resumed interpreter run is behaviourally identical to what it would have
+    /// built had it interpreted the recursion from the start. GC only runs at a
+    /// dispatch boundary, and every spilled Term is rooted in the process
+    /// `y_stack` before this returns, so the GC-survival crux is solved by
+    /// construction. Every frame MUST be consumed: dropping one loses that
+    /// activation's computation (its X registers were clobbered by the native run).
+    #[cfg(feature = "unsafe-jit")]
+    fn reconstruct_unwind_and_resume(
+        &mut self,
+        frames: Vec<UnwoundFrame>,
+        entry: UnwindEntry,
+    ) -> Result<DispatchStep, InterpError> {
+        debug_assert!(
+            !frames.is_empty(),
+            "an unwind always spills at least the innermost activation"
+        );
+        // Entry frame: the call the interpreter was making when it entered the
+        // JIT. `op_call` returns to `ip+1` in the same module; `op_call_ext`
+        // returns to `ip+1` in the ORIGINAL module (recorded here) after the
+        // caller has already switched `cur_module` to the target; a tail call
+        // pushes NO entry frame (its result flows through the pre-existing
+        // caller frame -- true tail semantics).
+        match entry {
+            UnwindEntry::Call { return_ip } => {
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip,
+                    return_module: None,
+                    caller_y_top: self.process.y_top,
+                    return_trace: None,
+                });
+            }
+            UnwindEntry::TailCall => {}
+            UnwindEntry::CallExt {
+                return_ip,
+                return_module,
+            } => {
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip,
+                    return_module: Some(return_module),
+                    caller_y_top: self.process.y_top,
+                    return_trace: None,
+                });
+            }
+        }
+
+        let n = frames.len();
+        for (i, act) in frames.into_iter().rev().enumerate() {
+            // Append this activation's Y frame verbatim, mirroring
+            // `op_allocate_local`'s growth (resize / overwrite [y_top..new_top]).
+            let len = act.y_frame.len();
+            let base = self.process.y_top;
+            let new_top = base + len;
+            if self.process.y_stack.len() < new_top {
+                self.process.y_stack.resize(new_top, Term::nil());
+            }
+            for (j, t) in act.y_frame.into_iter().enumerate() {
+                self.process.y_stack[base + j] = t;
+            }
+            self.process.y_top = new_top;
+
+            if i + 1 == n {
+                // Innermost: the currently-executing activation. Resume here.
+                self.process.ip = act.resume_ip;
+            } else {
+                // An outer activation waiting for its callee to return. Push the
+                // frame the callee returns THROUGH: `caller_y_top` is this
+                // activation's watermark (INCLUDING the frame just appended).
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: act.resume_ip,
+                    return_module: None,
+                    caller_y_top: self.process.y_top,
+                    return_trace: None,
+                });
+            }
+        }
+
+        // Budget-driven resume: on a PREEMPTIBLE slot a real reduction-budget
+        // exhaustion yields the process (the scheduler re-dispatches at `ip`); a
+        // mere native-burst exhaustion (real budget remains) continues, and the
+        // resumed `op_call` re-enters the JIT with a fresh burst. A NON-preemptible
+        // slot (`call_function`, HO-BIF nested loop) has no scheduler to resume a
+        // yield, so it always continues and drives the recursion to completion --
+        // exactly as the interpreter's own reduction-yield check is gated on
+        // `self.preemptible` (see the `run` loop).
+        if self.preemptible && self.process.fcalls <= 0 {
+            Err(InterpError::Yielded {
+                resume_ip: self.process.ip,
+            })
+        } else {
+            Ok(DispatchStep::Continue)
+        }
+    }
+
     /// S7: try to satisfy a LOCAL call to `target_ip`/`arity` via the per-thread
     /// leaf JIT. Returns `Some(result)` only when a hook is registered AND the
     /// callee compiled as a leaf; otherwise `None` (the interpreter runs it).
@@ -11843,6 +12008,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(InterpError::Yielded {
                         resume_ip: self.process.ip,
                     });
+                }
+                LeafJitOutcome::Unwound { frames } => {
+                    // A native non-tail recursion unwound. Rebuild the interp
+                    // call stack and resume; the outermost activation returns to
+                    // `ip+1` in this module (non-tail `call` semantics).
+                    return self.reconstruct_unwind_and_resume(
+                        frames,
+                        UnwindEntry::Call {
+                            return_ip: self.process.ip + 1,
+                        },
+                    );
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     self.cur_module.jit_skip_mark(target_ip);
@@ -11951,6 +12127,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(InterpError::Yielded {
                         resume_ip: self.process.ip,
                     });
+                }
+                LeafJitOutcome::Unwound { frames } => {
+                    // A native non-tail recursion unwound at a TAIL call: the
+                    // outermost activation returns through the pre-existing
+                    // caller frame (no entry frame pushed).
+                    return self.reconstruct_unwind_and_resume(frames, UnwindEntry::TailCall);
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     self.cur_module.jit_skip_mark(target_ip);
@@ -16452,6 +16634,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(InterpError::Yielded {
                         resume_ip: self.process.ip,
                     });
+                }
+                LeafJitOutcome::Unwound { frames } => {
+                    // A native non-tail cross-module recursion unwound. The
+                    // outermost activation returns to `ip+1` in the ORIGINAL
+                    // module; switch `cur_module` to the target so the resume ips
+                    // (target-module-level) resolve, then reconstruct.
+                    let return_module = Arc::clone(&self.cur_module);
+                    let return_ip = self.process.ip + 1;
+                    self.cur_module = Arc::clone(&target_mod);
+                    return self.reconstruct_unwind_and_resume(
+                        frames,
+                        UnwindEntry::CallExt {
+                            return_ip,
+                            return_module,
+                        },
+                    );
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     // Never JIT-able here -- stop paying the prelude every call.
