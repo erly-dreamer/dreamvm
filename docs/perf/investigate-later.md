@@ -97,6 +97,27 @@ too shallow; do this FIRST next time).
 ## The biggest arcs (highest ceiling, multiple lanes converged)
 
 ### A. Intra-process boxed-term cost -- atomic refcount + per-term malloc + double-alloc tuples
+
+**GEN_SERVER APP-PATH PROFILE (2026-07-02, `docs/perf/rigs/gs_pingpong.escript` --
+gen_server:call ping/pong, the real "pingpong" exit-criterion class, 13.8x off OTP
+vs bare send/receive's ~10x): confirms arc-A refcount as the top structural lever.**
+`perf` of 300K gen_server:calls (interpreter, unsafe-jit off = the safe path)
+showed the cost SPREAD, no single dominant caller, dominated by: interpreter
+dispatch (`Dispatcher::run` ~6%, JIT territory but the JIT is a default-off feature
+gate so it does not help the safe-path measurement), **term clone/drop atomic
+refcount (`Term::clone` ~2.9% + `Term::drop` ~3.5% + `Arc::drop_slow` -- the arc-A
+refcount bullet below; the gen_server request/reply/{ref,reply} terms are boxed
+pid/ref, so every copy is an atomic RMW),** the residual per-slot `from_iter`
+drains (~7%, now spread thin after the 2026-07-02 scheduler fixes), pid-keyed
+`get`/SipHash (~3.4%), and ~12% tokio-runtime idle overhead on the rt-workers
+(NOT the receive-after timeout -- that uses the scheduler's own
+`next_timer_deadline`, not a per-call tokio timer; the tokio % is parallel
+idle-runtime work, not critical path). **Takeaway:** the clean per-slot-drain /
+pid-keying / inline-tuple wins are extracted (message-passing 2.75x this session);
+the app-path remainder is the two BIG structural arcs -- the atomic Arc refcount
+(this arc A, highest-leverage, confirmed) and interpreter dispatch (the JIT, an
+unsafe-path lever). Both are multi-session efforts, not quick wins.
+
 The single highest-leverage data-model cluster; flagged independently by two
 lanes. Invisible to fib/sieve (they stay in immediate `i61`s) -- it only shows on
 tuple/map/record/atom-heavy code, i.e. almost all real Erlang.
