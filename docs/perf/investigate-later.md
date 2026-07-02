@@ -141,13 +141,27 @@ vs OTP 167ms, 28x -> 15.5x)**; `sip::Hasher` 19% -> 3%. Differential vs OTP
 (register/whereis/monitor/DOWN/is_process_alive) byte-identical at +S1 and +S4.
 
 **Still open (same node-hash cost, other per-scheduler-local maps):** the run
-queue's `in_queue` set + `pool.tasks`/`pool.wake` (`pool.rs`, `queue.rs`) and the
-cross-sched routing maps (`cross_sched.rs`) still key by full `ErlPid`. Same
-`LocalPidMap`-style treatment applies. After this ProcessTable fix the residual
-`get`/`get_mut` (~19% combined) is bucket-probe + the surviving pid-keyed maps --
-profile again before the next slice. The post-fix pingpong profile also flags a
-hot `try_fold`/`from_iter` (~21%, a Vec build on the send/mailbox path) as the
-next distinct lever.
+queue's `in_queue` set + `pool.tasks` (`pool.rs`) and the cross-sched routing maps
+(`cross_sched.rs`) still key by full `ErlPid`. Same `LocalPidMap`-style treatment
+applies -- but with a correctness caveat scouted 2026-07-02: `Pool.in_queue` is a
+pure membership set (never iterated, so a `u64` key needs no pid reconstruction)
+and `Task` carries `pid` (line 52, so `tasks` can reconstruct), BUT `Pool` has NO
+local-node field, so the foreign-pid gate that makes the ProcessTable key sound
+can't be added without threading the local node in from the `Scheduler` (which
+has `pid_gen`). The pool is scheduler-internal (not BIF-facing), so a correct
+caller only ever passes LOCAL pids -- for which `(id,serial)` is already unique
+and gate-free -- but shipping it needs a caller audit confirming no path queries
+the pool with a foreign pid (the risk that bit the ProcessTable BIF path). A
+proper fresh unit of work, not a mechanical repeat.
+
+**After the ProcessTable fix, the post-fix pingpong profile (+S1, 2290ms, 13.7x
+off OTP) is now dominated by:** a hot `try_fold`/`from_iter` ~23% (a `Vec<Term>`
+build on the send/mailbox path -- the `{ping,self()}` message deep-copy rebuilding
+the tuple's backing Vec; this is arc A's flat-tuple lever, the biggest single
+addressable chunk), `run_one` ~11% (slot prologue -- the redundant-`table.get`
+papercut lives here but the calls are borrow-interleaved, a delicate refactor),
+and residual pid-hashing ~4% (the pool/in_queue maps above). The big mover is arc
+A flat tuples; the rest are smaller/riskier.
 
 ### D. ETS keyed-select cliff + match-spec recompilation
 The Phoenix.Registry / PubSub / mnesia keyed-select path.
