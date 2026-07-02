@@ -334,3 +334,82 @@ thrashing leaf.
 - The `catch`/`try` ops remain unadmitted, so no `catch_stack` interaction
   exists inside a region; a raise unwinds to the reconstructed interp stack and
   propagates to OUTER catch frames exactly as interpreted code would.
+
+## LANDED (2026-07-02): increment 1 -- non-tail self-recursion, unwind-to-interp
+
+The Shape-1 spec above is IMPLEMENTED behind `unsafe-jit` on
+`perf/jit-recursion-unwind`. `fib`/`factorial` and the non-tail-recursion class
+now JIT-compile and run native, unwinding to the interpreter on budget/burst
+exhaustion, spec-miss, or raise -- no more `interpreter_only` fallback for
+non-tail self-recursion.
+
+**What landed, per component:**
+
+- `dreamvm-interp`: `UnwoundFrame { resume_ip, y_frame }` +
+  `LeafJitOutcome::Unwound { frames }` (innermost-first); the
+  `reconstruct_unwind_and_resume` helper + a private `UnwindEntry` (Call /
+  TailCall / CallExt); Unwound arms at all three hook sites (`op_call`,
+  `op_call_only`, `op_call_ext_user_module_fallback`). The yield-vs-continue
+  decision is gated on `self.preemptible` (a non-preemptible `call_function`
+  slot drives to completion; a preemptible scheduler slot yields at a spent
+  budget and resumes at the innermost `resume_ip`).
+- `frame.rs`: `JITFRAME_UNWIND = 5`, `JITFRAME_BAIL = 6`.
+- `shims.rs`: `ShimCtx.unwind: *mut Vec<UnwoundFrame>` + `shim_spill_frame`
+  (MOVES the top `len` Y slots out with `ptr::read` + nil-write -- no clone/drop
+  -- pushes an `UnwoundFrame`, decrements `y_len`). Safe stub for the non-unsafe
+  build.
+- `compiler.rs`: recursion-mode detection (`head_has_self_call`) + admission
+  (`recursion_admit`, which also produces the verified per-instruction Y-depth
+  used as the compile-time spill `len`); recursion codegen (per-instruction cold
+  unwind blocks shadowing `deopt_block`; the reduction-charged native self-call
+  with budget-spent + callee-unwound spills; FuncInfo->unwind; end-of-function
+  `JITFRAME_BAIL`); `CompiledFunction.recursive`; the `try_call` burst clamp
+  (`JIT_RECURSION_BURST` = 2048, env `DREAM_JIT_RECURSION_BURST`) with
+  non-budget-unwind demotion + defensive BAIL handling (mark interpreter_only
+  FIRST, then re-run); `execute_jit` UNWIND (reclaim exception, take the buffer)
+  + BAIL arms; the Y-register BIF-operand relaxation (`materialize_two/one` spill
+  a Y source via `move_y_x`; pdict + comparison restrictions kept).
+
+**Validation (all four gate parts GREEN):**
+
+1. Differential: `fib(0..=32)`, `factorial(20)` (bignum), a self-recursive
+   list-walker, `rec_raise` (deep `badarith` -- exception class/reason AND
+   stacktrace match), and `rec_hold` (heap term held in Y) all match the pure
+   interpreter, both via standalone `run_or_interpret`
+   (`tests/compile_and_run.rs`) and UNDER THE LIVE HOOK (`tests/recursion_live.rs`
+   -- `call_function` with the real `LeafJitHook`, so the deep runs actually
+   unwind + reconstruct thousands of times).
+2. Fairness: `tests/recursion_fairness.rs` drives a real preemptible `Dispatcher`
+   slot loop on a tiny budget; deep `fib(26)` yields 20+ times and resumes to the
+   exact result, and `rec_hold` survives across many yield/resume slots.
+3. GC-survival: the heap term in `rec_hold`'s Y frame survives every spill +
+   reconstruction (rooted in the process `y_stack` before any dispatch-boundary
+   GC by construction). Physical forced-GC over the moving collector is left to
+   the full-scheduler path.
+4. Live-hook regression: `cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf`
+   (the test the prior re-run attempt SIGABRT'd on) passes -- a self-recursive
+   function under the live hook unwinds cleanly, no loop/crash.
+
+**Deviations from the spec (all scoping the increment tighter, each sound):**
+
+- `CallOnly` (a self-TAIL call) is REJECTED in recursion mode, not admitted. A
+  function mixing non-tail and tail self-calls is exotic (no natural example
+  found) and falls back to the interpreter -- sound, just not accelerated. The
+  spec's "backedge unwind" is deferred with mutual recursion (increment 2).
+- `Trim` is rejected in recursion mode (its Y-depth effect is unmodelled by the
+  JIT's no-op `Trim` lowering); such a function falls back to the interpreter.
+  `fib`/`factorial` do not `Trim`.
+- The `shim_allocate` slab-full DEPTH cap (>256 Y slots deep) unwinds with budget
+  remaining, so it counts as a non-budget unwind toward demotion. A recursion
+  that allocates > 256 Y frames deep is therefore demoted to interpreter_only
+  after a few hits -- a perf policy, not a correctness issue (the interpreter is
+  always a correct executor). `fib`/`factorial` use 0-1 Y slots per frame.
+
+**Noted along the way (outside this lane's scope):**
+
+- `Trim` is a NO-OP in the leaf JIT codegen (`emit_instrs`) but LOWERS `y_top` in
+  the interpreter (`op_trim`). For a leaf that both `Trim`s and later reads a Y
+  register through a shim, the JIT `y_len` would diverge from the interpreter's
+  `y_top`. Leaf functions rarely `Trim`, so this is latent, but it is a real
+  pre-existing mismatch worth a dedicated check before `unsafe-jit` graduates
+  from opt-in.
