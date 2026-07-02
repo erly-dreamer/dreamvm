@@ -403,10 +403,20 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
   (`dreamvm-etf/src/codec.rs:677,766`) -- a second copy of the term tree per
   `term_to_binary`/`binary_to_term`. **L** -- a `Term`-native codec; trades
   against the deliberate single-conversion-home layering, measure first.
-- **`u64` fast path for binary bit-field extract/construct** -- `<<X:32>>` uses a
-  per-bit `BigInt` accumulator (`match_context.rs:321-338`,
-  `binary_builder.rs:267`); fields <=64 bits (the common case) want a `u64`
-  register accumulator. **M / low risk -- good first target.**
+- **Remaining per-bit `BigInt` readers adjacent to the u64 bit-field fast
+  path** -- the `<=64`-bit integer extract/construct fast path landed
+  (`experiments/binary-u64-fastpath.md`: `u64`-register readers/pushers, 19-67x
+  extract / 1.7-3.6x construct vs the BigInt reference, byte-identical). Three
+  callers in `match_context.rs` still route through the per-bit `BigInt`
+  readers and could reuse the new `read_{big,little}_endian_u64`: (1)
+  **`get_float`** reads the raw bits via `read_*_endian` (BigInt) then narrows
+  to `u64` via `try_into` -- and a float is ALWAYS 16/32/64 bits (`<=64`), so
+  this is a mechanical, semantics-identical swap to the `u64` reader (the
+  clearest follow-on; deliberately left out of the integer lane's scope). (2)
+  **`match_eq`** (`=:=` literal compare) and (3) **`match_bytes`**
+  (`bs_match_string` unaligned slow path) read `<=64`-bit chunks into a `BigInt`
+  only to compare against an `i64`/`u128` literal -- a `u64` compare would do.
+  **S / low risk each.** (utf8/utf16/utf32 already decode without BigInt.)
 
 ## Cheap papercuts (bundle as one low-risk pass, gen_server-throughput A/B)
 
