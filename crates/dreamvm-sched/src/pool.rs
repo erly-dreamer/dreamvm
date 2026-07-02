@@ -188,8 +188,19 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// this call.
     pub fn remove_task(&mut self, pid: &ErlPid) {
         self.tasks.remove(&pool_key(pid));
-        self.in_queue.remove(&pool_key(pid));
-        self.run_queue.remove_by_pid(pid);
+        // Only scrub the run-queue deque if the pid was actually queued.
+        // `remove_by_pid` drains+rebuilds all three priority lanes, so on the
+        // common exit path -- a process that was just dequeued into slot and then
+        // exited (so it is NOT on the queue) -- the unconditional scrub rebuilt
+        // the whole run queue for nothing. `in_queue` is the O(1) membership
+        // mirror; it only ever OVER-claims (a steal-pop removes the deque token
+        // but leaves `in_queue` set until `reenqueue_stolen` reconciles), never
+        // under-claims, so `in_queue` absent implies the deque token is absent
+        // too -- skipping the scrub then is sound. (The stale-token case the
+        // scrub guarded is the over-claim direction, where this still fires.)
+        if self.in_queue.remove(&pool_key(pid)) {
+            self.run_queue.remove_by_pid(pid);
+        }
     }
 
     /// Move a process from runnable to waiting (blocked on receive).
