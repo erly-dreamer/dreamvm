@@ -146,6 +146,11 @@ pub fn with_shared_boxes<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// True if `w` is a boxed word whose payload is atomically (`Arc`) refcounted.
+///
+/// Only the refcounting collector flip (`unsafe-arena`, non-`safe-cons-box`)
+/// distinguishes `Arc` from `Rc` boxes; the RAII flip has no refcount to
+/// dispatch on, so this and its callers are gated to that build.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
 pub(crate) fn boxed_is_atomic(w: u64) -> bool {
     w & BOXED_ATOMIC_FLAG != 0
@@ -1564,7 +1569,11 @@ mod tests {
         for len in [8usize, 64, 65, 4096] {
             let src = Term::binary(vec![0xABu8; len]);
             let src_w = src.raw_word();
-            assert_eq!(boxed_strong_count(src_w), 1, "fresh box starts at 1 (len={len})");
+            assert_eq!(
+                boxed_strong_count(src_w),
+                1,
+                "fresh box starts at 1 (len={len})"
+            );
             let copy = Term::from_raw_word(deep_copy_word(src_w));
             assert_eq!(copy, src, "byte-equal copy (len={len})");
             assert_ne!(

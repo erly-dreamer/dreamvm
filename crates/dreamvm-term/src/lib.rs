@@ -116,9 +116,6 @@ pub use arena::{
     set_freeing_owner,
 };
 pub use atom_index::AtomIndex;
-/// arc A: wrap the construction of any SHARED-cross-thread term (module literals,
-/// off-heap copies) so its boxes are atomically (`Arc`) refcounted, not `Rc`.
-pub use tagged::with_shared_boxes;
 pub use bif_ref::{BifRef, BifResolver};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 pub use bit_binary::BitBinary;
@@ -130,4 +127,7 @@ pub use node_index::{LOCAL_NODE_INDEX, NodeIndexTable, PackedWord, RefKey, chann
 pub use off_heap::OffHeapTerm;
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
+/// arc A: wrap the construction of any SHARED-cross-thread term (module literals,
+/// off-heap copies) so its boxes are atomically (`Arc`) refcounted, not `Rc`.
+pub use tagged::with_shared_boxes;
 pub use term::{FunClosure, FunKind, SortedMap, Term, UNTABLED_GEN};

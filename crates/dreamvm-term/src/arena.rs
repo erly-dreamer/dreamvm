@@ -125,6 +125,10 @@ impl Arena {
     /// form ([`Arena::off_heap`]). Terms copied here are SHARED cross-thread
     /// (ETS / persistent_term / cross-scheduler transient / detach), so their boxes
     /// must be atomically (`Arc`) refcounted.
+    // Only the refcounting flip's `copy_into` consults this (to choose atomic
+    // vs non-atomic boxes for cross-thread-shared off-heap copies); gated to
+    // that build so the RAII flip doesn't carry it as dead code.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     #[inline]
     pub(crate) fn is_off_heap(&self) -> bool {
         self.dest == copy_into_sentinel()
