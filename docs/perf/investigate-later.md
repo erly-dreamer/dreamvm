@@ -93,11 +93,32 @@ bullets below (atomic refcount, boxed-payload arena, flat-tuple double-alloc).
   list-spine code (sieve/ring), NOT record/map code. Consistent with the
   app-latency run reclaiming far less than C BEAM. **Fix**: extend the arena to
   boxed payloads (flat header + inline payload, OTP-style). **L, the largest arc.**
-- **Tuples double-allocated** (`tagged.rs:162` `Tuple(Vec<Term>)`): a 2-tuple =
-  two allocations (the `Arc<Boxed>` box + the inner `Vec`) + two pointer-chases.
-  C BEAM lays a tuple flat (arity word + inline elements, one bump). **Fix**:
-  inline small-tuple storage or a flat arena tuple. **M-L.** (Cache consequence:
-  list-of-tuples thrashes between the dense cons spine and scattered boxed heads.)
+- **Tuples double-allocated** (`tagged.rs:174` `Tuple(Vec<Term>)`): a 2-tuple =
+  two allocations (the `Box<Boxed>` + the inner `Vec`) + two pointer-chases.
+  C BEAM lays a tuple flat (arity word + inline elements, one bump). This is the
+  `~23%` `try_fold`/`from_iter` on the pingpong copy path (`deep_copy_boxed`
+  `tagged.rs:873-877` rebuilds the tuple's `Vec` on every message send). **Fix**:
+  inline small-tuple storage or a flat arena tuple. **M-L.**
+  - **ATTEMPTED + REVERTED 2026-07-02 -- the increment is CORRECT but the
+    attribution was WRONG (measure-first caught it).** Implemented
+    `Boxed::Tuple(SmallVec<[Term; 4]>)` (smallvec vetted lock dep; 40B, under the
+    56B `Boxed` bound). The blast radius was exactly as scoped and SMALL: it
+    compiled clean WORKSPACE-WIDE with only 4 boundary edits -- `ReprView::Tuple`
+    is a slice (the ~1847 read sites are transparent to SmallVec via deref),
+    `ReprViewMut::Tuple` is 4 sites, `ReprOwned::Tuple` kept as `Vec` (126 sites
+    untouched, converted at the edge with `from_vec`/`into_vec`). Differential vs
+    OTP clean. **BUT it delivered ZERO pingpong win (2065 -> 2080ms, noise).**
+    Re-profiling showed the ~23% `try_fold`/`from_iter` is STILL there and STILL a
+    `Vec::from_iter` -- the tuple copy dropped to ~0.4% (SmallVec), so **the hot
+    `Vec<Term>` build is NOT the tuple copy.** My attribution ("the `{ping,self()}`
+    copy rebuilds the tuple's Vec") was wrong. Reverted (no measured benefit + a
+    dep + a latent `to_owned` alloc regression = does not earn its place). **NEXT
+    TIME, attribute FIRST:** the release binary's dwarf unwind is too shallow to
+    name the `.map(deep_copy_word).collect::<Vec<Term>>()` caller; it is NOT
+    `deep_copy_boxed`'s tuple arm (SmallVec now), NOT `arena_kernel.rs:202` (an
+    in-place `visit`, no alloc), NOT `put_tuple` (`with_capacity`+`push`, not
+    `collect`). Build with `RUSTFLAGS=-Cforce-frame-pointers=yes` (or a debug=1
+    profile) and `perf --call-graph fp` to name it before touching the term repr.
 ### B. Refcounted / sub-binary binaries -- every slice copies
 DREAM has one whole-byte binary repr, a uniquely-owned `Vec<u8>` (`tagged.rs:168`,
 `term.rs:1115`) -- no OTP-style refc ProcBin. Flagged by two lanes.
