@@ -101,8 +101,12 @@ impl Scheduler {
     /// across this drain (for out-of-slot events) and the per-slot
     /// `signal_wakeups` drain (for in-slot BIF calls).
     pub(super) fn drain_table_signal_wakeups(&mut self) {
-        let pending = self.table.take_pending_wakeups();
-        for pid in pending {
+        // Take the list by value so the loop body can freely re-borrow
+        // `self.table` / `self.pool`. `drain` (not `into_iter`) so the buffer
+        // keeps its capacity; hand it back afterwards so steady-state slots
+        // reuse one allocation instead of reallocating pending_wakeups from zero.
+        let mut pending = self.table.take_pending_wakeups();
+        for pid in pending.drain(..) {
             let status = self.table.get(&pid).map(|p| p.status.clone());
             match status {
                 Some(ProcessStatus::Waiting) => {
@@ -169,6 +173,10 @@ impl Scheduler {
                 _ => {}
             }
         }
+        // `pending` is now empty but retains its capacity; give it back so the
+        // next slot's wakeups reuse the allocation. If the loop body enqueued
+        // fresh wakeups into the field, those are kept and this buffer dropped.
+        self.table.restore_wakeups_buffer(pending);
     }
 
     /// Un-park a just-parked process iff a signal landed in its queue during

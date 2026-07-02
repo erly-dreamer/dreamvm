@@ -1703,6 +1703,23 @@ impl ProcessTable {
         std::mem::take(&mut self.pending_wakeups)
     }
 
+    /// Return a drained wakeups buffer to `pending_wakeups` so its heap
+    /// allocation is reused next slot, instead of reallocating from zero on
+    /// every non-empty slot (the steady state under message/signal traffic:
+    /// [`Self::take_pending_wakeups`] hands the buffer away and leaves the field
+    /// empty with no capacity).
+    ///
+    /// `buf` must already be drained (the caller consumed the entries via
+    /// `drain`). If the field accumulated fresh wakeups while the caller was
+    /// processing the drained ones, those are kept and `buf` is dropped instead
+    /// -- so no wakeup is ever lost or reordered.
+    pub fn restore_wakeups_buffer(&mut self, buf: Vec<ErlPid>) {
+        debug_assert!(buf.is_empty(), "restore expects an already-drained buffer");
+        if self.pending_wakeups.is_empty() {
+            self.pending_wakeups = buf;
+        }
+    }
+
     /// Consume the one-shot self-GC request flag set by an explicit
     /// `erlang:garbage_collect/{0,1}` (self) / `erts_internal:garbage_collect/1`
     /// BIF during this slot.
