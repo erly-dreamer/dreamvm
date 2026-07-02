@@ -434,7 +434,7 @@ pub(crate) fn get_position<P: SchedulingPolicy>(
     let value = eval_operand(ctx, process)?;
     let pos = value
         .as_match_context()
-        .ok_or(InterpError::UnsupportedInstruction {
+        .ok_or_else(|| InterpError::UnsupportedInstruction {
             opcode: 167, // bs_get_position
             name: "bs_get_position: register did not hold a match context",
         })?
@@ -472,12 +472,13 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
     let new_pos = new_pos as usize;
     let mut value = eval_operand(ctx, process)?;
     {
-        let context = value
-            .as_match_context_mut()
-            .ok_or(InterpError::UnsupportedInstruction {
-                opcode: 168, // bs_set_position
-                name: "bs_set_position: register did not hold a match context",
-            })?;
+        let context =
+            value
+                .as_match_context_mut()
+                .ok_or_else(|| InterpError::UnsupportedInstruction {
+                    opcode: 168, // bs_set_position
+                    name: "bs_set_position: register did not hold a match context",
+                })?;
         if new_pos > context.bit_len() {
             return Err(InterpError::UnsupportedInstruction {
                 opcode: 168, // bs_set_position
@@ -588,12 +589,13 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
     // a clone, but a successful read advances the position, so we write the
     // advanced context back -- mirroring the `bs_match` Binary command path.
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 119, // bs_get_binary2
-            name: "bs_get_binary2: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 119, // bs_get_binary2
+                name: "bs_get_binary2: source register did not hold a match context",
+            })?;
 
     let result = match num_bits {
         Some(bits) => ctx.get_binary(bits),
@@ -656,12 +658,13 @@ pub(crate) fn get_integer2<P: SchedulingPolicy>(
     let num_bits = (n as usize) * (unit as usize);
 
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 117, // bs_get_integer2
-            name: "bs_get_integer2: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 117, // bs_get_integer2
+                name: "bs_get_integer2: source register did not hold a match context",
+            })?;
 
     match ctx.get_integer(num_bits, term_flags(flags)) {
         Ok(term) => {
@@ -706,12 +709,13 @@ pub(crate) fn get_float2<P: SchedulingPolicy>(
     let num_bits = (n as usize) * (unit as usize);
 
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 118, // bs_get_float2
-            name: "bs_get_float2: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 118, // bs_get_float2
+                name: "bs_get_float2: source register did not hold a match context",
+            })?;
 
     match ctx.get_float(num_bits, term_flags(flags)) {
         Ok(term) => {
@@ -762,12 +766,13 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
     let num_bits = (n as usize) * (unit as usize);
 
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 120, // bs_skip_bits2
-            name: "bs_skip_bits2: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 120, // bs_skip_bits2
+                name: "bs_skip_bits2: source register did not hold a match context",
+            })?;
 
     match ctx.skip(num_bits) {
         Ok(()) => {
@@ -802,7 +807,7 @@ pub(crate) fn test_tail2<P: SchedulingPolicy>(
     let value = eval_operand(ms, process)?;
     let ctx = value
         .as_match_context()
-        .ok_or(InterpError::UnsupportedInstruction {
+        .ok_or_else(|| InterpError::UnsupportedInstruction {
             opcode: 121, // bs_test_tail2
             name: "bs_test_tail2: source register did not hold a match context",
         })?;
@@ -835,12 +840,13 @@ pub(crate) fn match_string<P: SchedulingPolicy>(
     let ms_reg = ctx_register(ms)?;
 
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 132, // bs_match_string
-            name: "bs_match_string: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 132, // bs_match_string
+                name: "bs_match_string: source register did not hold a match context",
+            })?;
 
     match ctx.match_bytes(bits as usize, string) {
         Ok(true) => {
@@ -871,12 +877,13 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
     let ms_reg = ctx_register(ms)?;
 
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 138, // bs_get_utf8
-            name: "bs_get_utf8: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 138, // bs_get_utf8
+                name: "bs_get_utf8: source register did not hold a match context",
+            })?;
 
     match ctx.get_utf8() {
         Ok(cp) => {
@@ -912,12 +919,13 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
     let ms_reg = ctx_register(ms)?;
 
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 139, // bs_skip_utf8
-            name: "bs_skip_utf8: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 139, // bs_skip_utf8
+                name: "bs_skip_utf8: source register did not hold a match context",
+            })?;
 
     match ctx.get_utf8() {
         Ok(_cp) => {
@@ -954,12 +962,13 @@ pub(crate) fn skip_utf16<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 141, // bs_skip_utf16
-            name: "bs_skip_utf16: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 141, // bs_skip_utf16
+                name: "bs_skip_utf16: source register did not hold a match context",
+            })?;
 
     match ctx.get_utf16(term_flags(flags)) {
         Ok(_cp) => {
@@ -998,12 +1007,13 @@ pub(crate) fn skip_utf32<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 143, // bs_skip_utf32
-            name: "bs_skip_utf32: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 143, // bs_skip_utf32
+                name: "bs_skip_utf32: source register did not hold a match context",
+            })?;
 
     match ctx.get_utf32(term_flags(flags)) {
         Ok(_cp) => {
@@ -1038,12 +1048,13 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 140, // bs_get_utf16
-            name: "bs_get_utf16: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 140, // bs_get_utf16
+                name: "bs_get_utf16: source register did not hold a match context",
+            })?;
 
     match ctx.get_utf16(term_flags(flags)) {
         Ok(cp) => {
@@ -1079,12 +1090,13 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
 ) -> Result<(), InterpError> {
     let ms_reg = ctx_register(ms)?;
     let mut ctx_term = eval_operand(ms, process)?;
-    let ctx = ctx_term
-        .as_match_context_mut()
-        .ok_or(InterpError::UnsupportedInstruction {
-            opcode: 142, // bs_get_utf32
-            name: "bs_get_utf32: source register did not hold a match context",
-        })?;
+    let ctx =
+        ctx_term
+            .as_match_context_mut()
+            .ok_or_else(|| InterpError::UnsupportedInstruction {
+                opcode: 142, // bs_get_utf32
+                name: "bs_get_utf32: source register did not hold a match context",
+            })?;
 
     match ctx.get_utf32(term_flags(flags)) {
         Ok(cp) => {

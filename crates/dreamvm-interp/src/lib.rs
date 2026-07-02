@@ -21781,7 +21781,7 @@ fn call_function_inner<P: SchedulingPolicy>(
     let entry_ip =
         module
             .resolve_function(&function, arity)
-            .ok_or(InterpError::FunctionNotFound {
+            .ok_or_else(|| InterpError::FunctionNotFound {
                 name: function,
                 arity,
             })?;
@@ -22688,7 +22688,7 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
         .label_offsets
         .get(&label)
         .copied()
-        .ok_or(InterpError::InvalidLabel(label))
+        .ok_or_else(|| InterpError::InvalidLabel(label))
 }
 
 /// Resolve `function/arity` to its entry-IP inside `module`, or `None` if no

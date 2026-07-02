@@ -88,7 +88,7 @@ pub(crate) fn get_tuple_element<P: SchedulingPolicy>(
             elems
                 .get(idx)
                 .cloned()
-                .ok_or(InterpError::UnsupportedInstruction {
+                .ok_or_else(|| InterpError::UnsupportedInstruction {
                     opcode: 66, // get_tuple_element
                     name: "get_tuple_element: index out of bounds",
                 })?
