@@ -167,6 +167,14 @@ bullets below (atomic refcount, boxed-payload arena, flat-tuple double-alloc).
   `~23%` `try_fold`/`from_iter` on the pingpong copy path (`deep_copy_boxed`
   `tagged.rs:873-877` rebuilds the tuple's `Vec` on every message send). **Fix**:
   inline small-tuple storage or a flat arena tuple. **M-L.**
+  - **STATUS CORRECTION 2026-07-02 (later the same day): RE-LANDED.** The
+    revert story below is the morning's state; the increment was re-landed in
+    the afternoon pingpong session (`perf(term): inline small-tuple storage
+    (arc A)` + the locked `smallvec` dep) on its own merits (killing the tuple
+    copy's inner Vec) once the profile attribution was redone with frame
+    pointers. `Boxed::Tuple(TupleElems)` with `TupleElems =
+    SmallVec<[Term; 4]>` IS the current tree; `smallvec` IS a workspace dep.
+    The paragraph below is kept as the measure-first lesson only.
   - **ATTEMPTED + REVERTED 2026-07-02 -- the increment is CORRECT but the
     attribution was WRONG (measure-first caught it).** Implemented
     `Boxed::Tuple(SmallVec<[Term; 4]>)` (smallvec vetted lock dep; 40B, under the
