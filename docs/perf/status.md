@@ -65,9 +65,11 @@ collector, `just gate` clean). Interleaved min+median A/B
 - **JIT non-tail self-recursion (Shape-1 unwind-to-interp) -- the headline.**
   `fib(32)`: pre-batch JIT 657ms median (NEUTRAL vs interp 632 -- the
   documented recursion cliff) -> post-batch JIT **418ms = 1.57x**, interp path
-  untouched (626). The JIT compute win now extends to recursive code. Headroom
-  remains: fib's Y-operand `+` still pays `shim_bif2` (the Tier-2 Y-operand
-  inline load is the queued follow-on) and each burst pays the unwind cadence.
+  untouched (626). The JIT compute win now extends to recursive code.
+  **Same-evening follow-on (increment 1b): Tier-2 Y-operand inline loads
+  landed -- fib(32) 418 -> 274ms, another 1.53x; CUMULATIVE 657 -> 274 = 2.4x
+  from the morning's cliff-neutral state.** Remaining headroom: the burst
+  cadence sweep and mutual recursion (increment 2).
   `experiments/jit-recursion-deopt.md`.
 - **Binary u64 bit-field fast paths**: extract ~19-67x per field on the
   criterion meter (1134ns -> 24ns at 64 bits), construct ~1.7-3.6x;
