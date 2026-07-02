@@ -16497,17 +16497,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // non-tail `call_ext` returns to the next instruction, so no frame /
         // module switch is needed. Fail-safe: `None` (not loaded, not a leaf,
         // a breakpoint set) falls through to the normal cross-module dispatch.
+        // Per-callsite skip: a `call_ext` site proven `InterpreterOnly` skips the
+        // WHOLE cross-module JIT attempt (the `module_table` lookup + `Arc::clone`
+        // + the hook prelude) on every subsequent call -- the same cheap
+        // `(module_ptr, ip)` skip the local `call` path uses (11912). WITHOUT this
+        // the ext path re-ran the full prelude on EVERY `call_ext` (the arm below
+        // used to `{}` on `InterpreterOnly`, never marking), which is the
+        // message-passing net-loss vs the interpreter: gen_server:call is
+        // `call_ext`-heavy (`gen_server:call` -> `gen:call` -> ...), all
+        // interpreter-only. `self.process.ip` is the `call_ext` callsite (only the
+        // `Ran` arm advances it). See `docs/perf/experiments/jit-net-win.md`.
         #[cfg(feature = "unsafe-jit")]
-        if let Some(target_mod) = self
-            .proc_ctx
-            .as_ref()
-            .and_then(|ctx| ctx.module_table.as_ref())
-            // proc_ctx-less entry (`Vm::call` / `call_function_with_modules`)
-            // seeds `process.module_table` instead -- try both, matching the
-            // fallback below.
-            .or(self.process.module_table.as_ref())
-            .and_then(|mt| mt.get(&dest.module))
-            .cloned()
+        let ext_callsite_ip = self.process.ip;
+        #[cfg(feature = "unsafe-jit")]
+        if !leaf_jit_skip_local(&self.cur_module, ext_callsite_ip)
+            && let Some(target_mod) = self
+                .proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.module_table.as_ref())
+                // proc_ctx-less entry (`Vm::call` / `call_function_with_modules`)
+                // seeds `process.module_table` instead -- try both, matching the
+                // fallback below.
+                .or(self.process.module_table.as_ref())
+                .and_then(|mt| mt.get(&dest.module))
+                .cloned()
         {
             match self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity) {
                 LeafJitOutcome::Ran(result) => {
@@ -16523,7 +16536,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         resume_ip: self.process.ip,
                     });
                 }
-                LeafJitOutcome::NotCompiled | LeafJitOutcome::InterpreterOnly => {}
+                LeafJitOutcome::InterpreterOnly => {
+                    // Never JIT-able here -- stop paying the prelude every call.
+                    leaf_jit_mark_skip_local(&self.cur_module, ext_callsite_ip);
+                }
+                LeafJitOutcome::NotCompiled => {}
             }
         }
 

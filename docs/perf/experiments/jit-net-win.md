@@ -39,7 +39,23 @@ interpreter build compiles all of it out, so it pays nothing. On call-heavy code
 (gen_server drives many local calls per `gen_server:call`) that per-call check IS
 the 8-17%.
 
-## The fix: make the skip check a single cheap memory read
+## Fix part 1 LANDED 2026-07-02: the call_ext path had NO skip cache
+
+`op_call_ext`'s JIT attempt (`interp/src/lib.rs:16512`) invoked the hook on EVERY
+`call_ext` -- the module_table lookup + `Arc::clone` + `try_call` (atom-hashing
+`is_interpreter_only`) -- and its `InterpreterOnly` arm did `{}` (never marked the
+callsite skip), unlike the local `call` path. Since gen_server:call is
+`call_ext`-heavy (`gen_server:call` -> `gen:call` -> ...), all interpreter-only,
+this was a big slice of the message-passing regression. Fix: guard the ext JIT
+attempt with the same `leaf_jit_skip_local((cur_module, callsite_ip))` check the
+local path uses, and MARK on `InterpreterOnly`. Behaviour-preserving (a skipped
+callsite just runs the interpreter). **gen_server:call 4105 -> 3910ms (~5%)**;
+parscale compute win held (2862ms); pingpong unchanged (few call_ext). JIT
+differential (23) + interp-unsafe-jit (45) green.
+
+Still +11% vs interp on gen_server -- fix part 2 (below) is the remaining piece.
+
+## The fix part 2: make the LOCAL skip check a single cheap memory read
 
 The skip determination is permanent per `(module, callee-entry-ip)`. Replace the
 per-call thread-local+RefCell+hash with an O(1), no-hash, no-thread-local read:
