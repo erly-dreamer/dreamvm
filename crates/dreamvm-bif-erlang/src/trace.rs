@@ -2200,8 +2200,26 @@ pub fn bif_trace_delivered(
 
 static SYSTEM_PROFILE: OnceLock<RwLock<Option<(ErlPid, Term)>>> = OnceLock::new();
 
+/// Cheap "is any system_profile target registered" gate, mirroring the
+/// `Option` in [`SYSTEM_PROFILE`]. The scheduler consults `runnable_procs_active`
+/// / `emit_scheduler` on EVERY schedule event, and each of those went through
+/// `system_profile_target()` -- an `RwLock` read plus a `pid.clone()` +
+/// `opts.clone()` -- just to discover, in the overwhelmingly common case, that no
+/// profiler is attached (the same shared-lock-on-the-hot-path shape as R6 #31).
+/// A relaxed `AtomicBool` load short-circuits that to nothing. Written only under
+/// the `profile_store()` write lock (rare: `erlang:system_profile/2`), so it
+/// never races the `Option` it mirrors.
+static SYSTEM_PROFILE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn profile_store() -> &'static RwLock<Option<(ErlPid, Term)>> {
     SYSTEM_PROFILE.get_or_init(|| RwLock::new(None))
+}
+
+/// Whether a system_profile target is currently registered -- a single relaxed
+/// atomic load, safe to call on the scheduler hot path before any lock.
+pub fn system_profile_is_active() -> bool {
+    SYSTEM_PROFILE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `erlang:system_profile() -> undefined | {ProfilerPid, Options}`.
@@ -2302,6 +2320,8 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
         || matches!(profiler_pid.view(), ReprView::Atom(a) if a.atom().as_str() == "undefined");
     if clears {
         *guard = None;
+        // Mirror the cheap hot-path gate (under the write lock, so consistent).
+        SYSTEM_PROFILE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         return Ok(prev);
     }
     match profiler_pid.view() {
@@ -2310,6 +2330,7 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
             // the prior profiler untouched (OTP commits only on success).
             let canon = canonicalize_system_profile_opts(&options)?;
             *guard = Some((p.inner().clone(), canon));
+            SYSTEM_PROFILE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         _ => return Err(Exception::badarg_no_interner()),
     }

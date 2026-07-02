@@ -105,6 +105,12 @@ fn profile_timestamp(ts_type: u32) -> Term {
 /// scheduler checks this before building the (possibly non-trivial) `{M,F,A}`
 /// `where` term, so the hot path pays nothing when no profiler is attached.
 pub fn runnable_procs_active() -> bool {
+    // Cheap gate first: the common case (no profiler attached) pays one relaxed
+    // atomic load instead of an RwLock read + two clones. Called per schedule
+    // event, so this is the hot one.
+    if !crate::trace::system_profile_is_active() {
+        return false;
+    }
     crate::trace::system_profile_target()
         .map(|(_, opts)| options_request(&opts, "runnable_procs"))
         .unwrap_or(false)
@@ -129,6 +135,9 @@ pub fn emit_runnable_proc(
     activity: &str,
     where_term: Term,
 ) {
+    if !crate::trace::system_profile_is_active() {
+        return;
+    }
     let Some((profiler, options)) = crate::trace::system_profile_target() else {
         return;
     };
@@ -167,6 +176,9 @@ pub fn emit_scheduler(
     activity: &str,
     active_count: u32,
 ) {
+    if !crate::trace::system_profile_is_active() {
+        return;
+    }
     let Some((profiler, options)) = crate::trace::system_profile_target() else {
         return;
     };
